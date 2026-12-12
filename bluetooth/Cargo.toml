@@ -1,0 +1,10 @@
+[package]
+name = "bluetooth"
+version = "0.1.0"
+edition = "2021"
+description = "Bluetooth's host controller interface (HCI) over USB: commands, events, the controller's start, finding devices"
+publish = false
+
+[dependencies]
+# SDP (bt-sdp-1): a HID device's report descriptor, read by its parser.
+hid = { path = "../hid" }

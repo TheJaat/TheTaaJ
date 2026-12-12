@@ -138,10 +138,11 @@ The same stack today, with the names you will find in the source tree (`user/src
    core      keeper/init  registry  service  proc  dev
    data      fs (TaajFS, FAT)  swapd  settingsd  keyring
    system    net  display  logd  auditd  notify  mixer  keyd  timesync
+             btd (Bluetooth host)
  ----------------------------------------------------------------------
  DRIVERS (user space, one process each)
    storage   blk (virtio)  ahci  nvme  usbstorage
-   devices   usb  usbhid  hid  kbd  e1000  nic  gpu  audio (hda)
+   devices   usb  usbhid  usbbt  hid  kbd  e1000  nic  gpu  audio (hda)
              serial  power
  ======================  user / kernel boundary  ======================
  MICROKERNEL (ring 0 / EL1, kernel/kernel64)

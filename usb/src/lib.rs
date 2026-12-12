@@ -33,6 +33,8 @@
 //!     mouse (the HID "boot protocol", which every one of them speaks),
 //!     or a USB stick;
 //!   - `storage`: a stick's SCSI commands over the Bulk-Only Transport.
+//!   - `net`: network adapters (CDC-ECM): finding one, its address, its
+//!     notifications, and its frames put back together (usbnet-1).
 //!
 //! All of it is written against `xhci::Bus` and tested on the host
 //! against a simulated controller with simulated devices (`tests/`).
@@ -44,7 +46,12 @@ pub mod class;
 pub mod dbc;
 pub mod descriptor;
 pub mod device;
+pub mod net;
+pub mod rndis;
+pub mod serial;
 pub mod storage;
+pub mod uvc;
+pub mod suspend;
 pub mod xhci;
 
 #[cfg(test)]

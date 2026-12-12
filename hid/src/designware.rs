@@ -1,0 +1,238 @@
+//! The Synopsys DesignWare I2C controller (DW_apb_i2c): the I2C bus of
+//! Intel's and AMD's laptop chipsets, where the touchpad is. ACPI names
+//! it (`INT33C2`/`INT33C3`, `INT3432`/`INT3433`, `INT34B*`, `AMDI0010`,
+//! ...); on Intel since Skylake it is also a PCI function (the "Serial
+//! IO" I2C controllers, class 0C.80) with the same registers in BAR 0.
+//!
+//! As master: the target's address in IC_TAR, then each byte to send and
+//! each byte to receive as a command in IC_DATA_CMD - bit 8 "read", bit
+//! 9 "stop after this one", bit 10 "a repeated start before this one" -
+//! through a FIFO of a few to 64 entries; what is read comes back through
+//! another. A target that does not answer its address makes the
+//! controller abort the transfer (TX_ABRT, with the reason in
+//! IC_TX_ABRT_SOURCE). The driver polls: the touchpad's own interrupt is
+//! a GPIO line, not this controller's.
+
+use crate::i2c::{Bus, Failure};
+
+pub mod reg {
+    pub const CON: usize = 0x00;
+    pub const TAR: usize = 0x04;
+    pub const DATA_CMD: usize = 0x10;
+    pub const SS_SCL_HCNT: usize = 0x14;
+    pub const SS_SCL_LCNT: usize = 0x18;
+    pub const FS_SCL_HCNT: usize = 0x1C;
+    pub const FS_SCL_LCNT: usize = 0x20;
+    pub const INTR_MASK: usize = 0x30;
+    pub const RAW_INTR_STAT: usize = 0x34;
+    pub const RX_TL: usize = 0x38;
+    pub const TX_TL: usize = 0x3C;
+    pub const CLR_INTR: usize = 0x40;
+    pub const CLR_TX_ABRT: usize = 0x54;
+    pub const CLR_STOP_DET: usize = 0x60;
+    pub const ENABLE: usize = 0x6C;
+    pub const STATUS: usize = 0x70;
+    pub const TXFLR: usize = 0x74;
+    pub const RXFLR: usize = 0x78;
+    pub const SDA_HOLD: usize = 0x7C;
+    pub const TX_ABRT_SOURCE: usize = 0x80;
+    pub const ENABLE_STATUS: usize = 0x9C;
+    pub const COMP_PARAM_1: usize = 0xF4;
+    pub const COMP_TYPE: usize = 0xFC;
+
+    /// IC_CON: master, the speed (1 standard, 2 fast), repeated starts
+    /// allowed, the slave side off.
+    pub const CON_MASTER: u32 = 1 << 0;
+    pub const CON_SPEED_STANDARD: u32 = 1 << 1;
+    pub const CON_SPEED_FAST: u32 = 2 << 1;
+    pub const CON_RESTART: u32 = 1 << 5;
+    pub const CON_SLAVE_OFF: u32 = 1 << 6;
+
+    /// IC_DATA_CMD's command bits.
+    pub const CMD_READ: u32 = 1 << 8;
+    pub const CMD_STOP: u32 = 1 << 9;
+    pub const CMD_RESTART: u32 = 1 << 10;
+
+    /// IC_RAW_INTR_STAT: a transfer aborted; the stop condition seen.
+    pub const TX_ABRT: u32 = 1 << 6;
+    pub const STOP_DET: u32 = 1 << 9;
+
+    /// IC_TX_ABRT_SOURCE: no ACK for the address (7-bit, 10-bit's two
+    /// bytes).
+    pub const ABRT_ADDRESS_NOACK: u32 = 0b1111;
+
+    /// IC_STATUS: activity.
+    pub const STATUS_ACTIVITY: u32 = 1 << 0;
+
+    /// What IC_COMP_TYPE reads on every DesignWare I2C controller: "DW"
+    /// and 0x0140.
+    pub const DESIGNWARE: u32 = 0x4457_0140;
+}
+
+/// The controller's registers and the time.
+pub trait Registers {
+    fn read(&mut self, register: usize) -> u32;
+    fn write(&mut self, register: usize, value: u32);
+    /// Gives the CPU away for a moment (polling).
+    fn pause(&mut self);
+    /// Ticks (100 a second).
+    fn ticks(&mut self) -> u64;
+}
+
+/// How long a transfer may stand still: 100 ms (a touchpad's report is
+/// a few dozen bytes: 1 ms at 400 kHz).
+pub const TRANSFER_WAIT: u64 = 10;
+
+/// The bus's speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speed {
+    /// 100 kHz.
+    Standard,
+    /// 400 kHz: what touchpads are on.
+    Fast,
+}
+
+/// The SCL high and low counts for `speed` from the controller's input
+/// clock (`clock_khz`): the I2C specification's least high and low times
+/// (standard 4.0 and 4.7 us, fast 0.6 and 1.3 us), rounded up, with
+/// Linux's margins for the rise and fall times (0.3 us).
+pub fn scl_counts(clock_khz: u32, speed: Speed) -> (u32, u32) {
+    let (high_ns, low_ns) = match speed {
+        Speed::Standard => (4000 + 300, 4700 + 300),
+        Speed::Fast => (600 + 300, 1300 + 300),
+    };
+    let count = |ns: u32| (u64::from(clock_khz) * u64::from(ns)).div_ceil(1_000_000) as u32;
+    // The controller adds a few cycles to the high count itself (the
+    // spike filter and the fixed 7): taken back, never below 6.
+    (count(high_ns).saturating_sub(8).max(6), count(low_ns).saturating_sub(1).max(8))
+}
+
+/// A DesignWare controller, set up as master.
+pub struct Controller<R: Registers> {
+    pub registers: R,
+    tx_depth: u32,
+    rx_depth: u32,
+}
+
+impl<R: Registers> Controller<R> {
+    /// Checks the controller is one, and sets it up: off, master at
+    /// `speed`, its SCL counts from `clock_khz` (ACPI's or the chipset's:
+    /// 100 MHz, 133 MHz, 216 MHz...), polled.
+    pub fn start(mut registers: R, clock_khz: u32, speed: Speed) -> Result<Controller<R>, &'static str> {
+        if registers.read(reg::COMP_TYPE) != reg::DESIGNWARE {
+            return Err("not a DesignWare I2C controller");
+        }
+        let parameters = registers.read(reg::COMP_PARAM_1);
+        // FIFO depths minus one, in bits 23:16 (TX) and 15:8 (RX); a
+        // controller without the parameter register reads 0: 1-entry FIFOs
+        // would do, slowly.
+        let tx_depth = ((parameters >> 16) & 0xFF) + 1;
+        let rx_depth = ((parameters >> 8) & 0xFF) + 1;
+        let mut controller = Controller { registers, tx_depth, rx_depth };
+        controller.disable()?;
+        let (high, low) = scl_counts(clock_khz, Speed::Standard);
+        controller.registers.write(reg::SS_SCL_HCNT, high);
+        controller.registers.write(reg::SS_SCL_LCNT, low);
+        let (high, low) = scl_counts(clock_khz, Speed::Fast);
+        controller.registers.write(reg::FS_SCL_HCNT, high);
+        controller.registers.write(reg::FS_SCL_LCNT, low);
+        let speed = match speed {
+            Speed::Standard => reg::CON_SPEED_STANDARD,
+            Speed::Fast => reg::CON_SPEED_FAST,
+        };
+        controller.registers.write(reg::CON, reg::CON_MASTER | speed | reg::CON_RESTART | reg::CON_SLAVE_OFF);
+        controller.registers.write(reg::TX_TL, 0);
+        controller.registers.write(reg::RX_TL, 0);
+        controller.registers.write(reg::INTR_MASK, 0);
+        let _ = controller.registers.read(reg::CLR_INTR);
+        Ok(controller)
+    }
+
+    /// The FIFOs' depths.
+    pub fn depths(&self) -> (u32, u32) {
+        (self.tx_depth, self.rx_depth)
+    }
+
+    fn disable(&mut self) -> Result<(), &'static str> {
+        self.registers.write(reg::ENABLE, 0);
+        let start = self.registers.ticks();
+        while self.registers.read(reg::ENABLE_STATUS) & 1 != 0 {
+            if self.registers.ticks() - start > TRANSFER_WAIT {
+                return Err("the controller would not stop");
+            }
+            self.registers.pause();
+        }
+        Ok(())
+    }
+}
+
+impl<R: Registers> Bus for Controller<R> {
+    fn transfer(&mut self, address: u16, write: &[u8], read: &mut [u8]) -> Result<(), Failure> {
+        // The target is set with the controller off.
+        self.disable().map_err(|_| Failure::TimedOut)?;
+        self.registers.write(reg::TAR, u32::from(address & 0x3FF));
+        self.registers.write(reg::ENABLE, 1);
+        let _ = self.registers.read(reg::CLR_INTR);
+
+        let total = write.len() + read.len();
+        let (mut sent, mut received) = (0, 0);
+        let mut start = self.registers.ticks();
+        loop {
+            let before = (sent, received);
+            // Commands in, as far as the TX FIFO has room and the RX FIFO
+            // will have room for what they read.
+            while sent < total && self.registers.read(reg::TXFLR) < self.tx_depth {
+                let in_flight_reads = sent.saturating_sub(write.len()) - received;
+                let mut command = if sent < write.len() {
+                    u32::from(write[sent])
+                } else {
+                    if in_flight_reads as u32 >= self.rx_depth {
+                        break;
+                    }
+                    let mut c = reg::CMD_READ;
+                    if sent == write.len() && !write.is_empty() {
+                        c |= reg::CMD_RESTART;
+                    }
+                    c
+                };
+                if sent + 1 == total {
+                    command |= reg::CMD_STOP;
+                }
+                self.registers.write(reg::DATA_CMD, command);
+                sent += 1;
+            }
+            while received < read.len() && self.registers.read(reg::RXFLR) > 0 {
+                read[received] = self.registers.read(reg::DATA_CMD) as u8;
+                received += 1;
+            }
+            let raw = self.registers.read(reg::RAW_INTR_STAT);
+            if raw & reg::TX_ABRT != 0 {
+                let source = self.registers.read(reg::TX_ABRT_SOURCE);
+                let _ = self.registers.read(reg::CLR_TX_ABRT);
+                return Err(if source & reg::ABRT_ADDRESS_NOACK != 0 { Failure::NoDevice } else { Failure::Aborted(source) });
+            }
+            if sent == total && received == read.len() && raw & reg::STOP_DET != 0 {
+                let _ = self.registers.read(reg::CLR_STOP_DET);
+                return Ok(());
+            }
+            // The limit is on standing still, not on the whole transfer:
+            // a long read (a report descriptor of hundreds of bytes)
+            // goes on as long as bytes move.
+            if (sent, received) != before {
+                start = self.registers.ticks();
+                continue;
+            }
+            if self.registers.ticks() - start > TRANSFER_WAIT {
+                return Err(Failure::TimedOut);
+            }
+            self.registers.pause();
+        }
+    }
+
+    fn wait(&mut self, ticks: u64) {
+        let until = self.registers.ticks() + ticks;
+        while self.registers.ticks() < until {
+            self.registers.pause();
+        }
+    }
+}

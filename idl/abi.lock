@@ -324,3 +324,9 @@ display 1 Chosen 27 status:u8 name:text &file
 window 1 Choose 16 save:u8 title:text8 name:text
 window 1 Done 17 kept:u8
 window 1 Chosen reply kind:u8 status:u8 name:text &file
+bluetooth 1 Version 0 version:u16 &answer
+bluetooth 1 Ping 1 &answer
+bluetooth 1 Radios 2 &answer
+bluetooth 1 Scan 3 seconds:u8 &answer
+bluetooth 1 Devices 4 &answer
+bluetooth 1 Answer reply status:u8 text:text

@@ -30,7 +30,8 @@
 //! PS/2 keyboard and mouse), hid (virtio keyboards, mice and
 //! tablets, if there are any) and usb (an xHCI controller and its
 //! hubs, if there is one), with its class drivers usbhid (the USB
-//! keyboards and mice) and usbstorage (the sticks) - K78.
+//! keyboards and mice) and usbstorage (the sticks) - K78 - and usbbt
+//! (Bluetooth radios' transport, K219) with btd, the Bluetooth host.
 //!
 //! The terminal is a window on the screen when the machine has a screen
 //! and a keyboard. A PC always does; an AArch64 machine does when QEMU
@@ -1390,6 +1391,27 @@ fn main() -> i64 {
     let Ok((usb_storage_link, usbstorage_link)) = keeper.pair("usb.storage.link") else { return 2 };
     let Ok((usbhid_ping_tx, usbhid_ping_rx)) = keeper.pair("usbhid.ping.tx") else { return 2 };
     let Ok((usbstorage_ping_tx, usbstorage_ping_rx)) = keeper.pair("usbstorage.ping.tx") else { return 2 };
+    // And usbserial, the serial adapters' driver (usbserial-1).
+    let Ok((usb_serial_link, usbserial_link)) = keeper.pair("usb.serial.link") else { return 2 };
+    let Ok((usbserial_ping_tx, usbserial_ping_rx)) = keeper.pair("usbserial.ping.tx") else { return 2 };
+    // And usbnet, the network adapters' driver (usbnet-1): its link to
+    // usb, its pings, and its requests - served as "nic.usb".
+    let Ok((usb_net_link, usbnet_link)) = keeper.pair("usb.net.link") else { return 2 };
+    // And to usbbt, the Bluetooth radios' driver (K219): usb's end, like
+    // usbnet's, goes in usb's description message.
+    let Ok((usb_bt_link, usbbt_link)) = keeper.pair("usb.bt.link") else { return 2 };
+    let Ok((usbbt_ping_tx, usbbt_ping_rx)) = keeper.pair("usbbt.ping.tx") else { return 2 };
+    // And between usbbt, the transport, and btd, the Bluetooth host
+    // (bt-3): whole HCI packets both ways.
+    let Ok((usbbt_hci, btd_hci)) = keeper.pair("bt.hci.link") else { return 2 };
+    let Ok((btd_ping_tx, btd_ping_rx)) = keeper.pair("btd.ping.tx") else { return 2 };
+    // btd's requests (bt-4), served as "bluetooth".
+    let Ok((bluetooth_in, bluetooth_out)) = keeper.pair("bluetooth.in") else { return 2 };
+    let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
+    let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
+    // power's selective suspend policy to usb, the bus (usb-suspend-1):
+    // power sends, usb receives; both ends kept, so either restarts.
+    let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
         keeper.close_end("net.in", (net_in, net_out), 0);
@@ -1409,7 +1431,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 115] = [
+    let named: [(&str, Handle); 135] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1497,6 +1519,26 @@ fn main() -> i64 {
         ("usb.ping.tx", usb_ping_tx),
         ("usb.hid.link", usb_hid_link),
         ("usb.storage.link", usb_storage_link),
+        ("usb.serial.link", usb_serial_link),
+        ("usb.power.rx", usb_power_rx),
+        ("usb.power.tx", usb_power_tx),
+        ("usbnet.link", usbnet_link),
+        ("usbnet.ping.rx", usbnet_ping_rx),
+        ("usbnet.ping.tx", usbnet_ping_tx),
+        ("usbnet.in", usbnet_in),
+        ("usbbt.link", usbbt_link),
+        ("usbbt.ping.rx", usbbt_ping_rx),
+        ("usbbt.ping.tx", usbbt_ping_tx),
+        ("usbbt.hci", usbbt_hci),
+        ("btd.hci", btd_hci),
+        ("btd.ping.rx", btd_ping_rx),
+        ("btd.ping.tx", btd_ping_tx),
+        ("bluetooth.in", bluetooth_in),
+        ("bluetooth.out", bluetooth_out),
+        ("usbnet.out", usbnet_out),
+        ("usbserial.link", usbserial_link),
+        ("usbserial.ping.rx", usbserial_ping_rx),
+        ("usbserial.ping.tx", usbserial_ping_tx),
         ("usbhid.link", usbhid_link),
         ("usbhid.ping.rx", usbhid_ping_rx),
         ("usbhid.ping.tx", usbhid_ping_tx),
@@ -1889,8 +1931,8 @@ fn main() -> i64 {
         if let (Some((info, _, _)), "usb") = (usb_controller, service.name) {
             let mut message = [0u8; PciDeviceInfo::SIZE + 8];
             message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let mut copies = [0u64; 1];
-            let count = match usb_buffer {
+            let mut copies = [0u64; 3];
+            let mut count = match usb_buffer {
                 Some((memory, physical)) => {
                     message[PciDeviceInfo::SIZE..].copy_from_slice(&physical.to_le_bytes());
                     copies[0] = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER)?;
@@ -1898,7 +1940,27 @@ fn main() -> i64 {
                 }
                 None => 0,
             };
-            if let Err(error) = taaj::send(usb_info_tx, &message, &copies[..count]) {
+            // And its ends of usbnet's channel (usbnet-1) and usbbt's
+            // (K219), in that order, after the buffer: usb has all eight
+            // startup handles a program can be given
+            // (abi::SPAWN_HANDLES_MAX), so these come here instead.
+            for link in [usb_net_link, usb_bt_link] {
+                match taaj::duplicate(link, SEND | RECEIVE | TRANSFER) {
+                    Ok(copy) => {
+                        copies[count] = copy;
+                        count += 1;
+                    }
+                    Err(error) => {
+                        for &copy in &copies[..count] {
+                            let _ = taaj::close(copy);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            // Only the buffer's physical address when there is a buffer.
+            let length = if usb_buffer.is_some() { message.len() } else { PciDeviceInfo::SIZE };
+            if let Err(error) = taaj::send(usb_info_tx, &message[..length], &copies[..count]) {
                 for &copy in &copies[..count] {
                     let _ = taaj::close(copy);
                 }

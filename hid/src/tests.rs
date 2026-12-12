@@ -1,0 +1,460 @@
+//! Report descriptors as real devices give them, a precision touchpad's
+//! reports taken apart, and HID over I2C through a simulated DesignWare
+//! controller with a simulated touchpad on its bus.
+
+use crate::designware::{self, reg, Controller, Speed};
+use crate::i2c::{self, Bus, Device, Failure, HidDescriptor};
+use crate::report::{self, Descriptor, Error, Kind};
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+/// A wheel mouse's descriptor (the common one: three buttons, 8-bit X
+/// and Y, a wheel).
+const MOUSE: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
+    0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F,
+    0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0,
+];
+
+/// A precision touchpad's descriptor, laid out as Microsoft's sample is:
+/// report 1, two fingers (tip switch, confidence, contact ID, 12-bit X
+/// and Y), scan time, contact count, the button; and a feature report
+/// (2) with the most contacts.
+fn touchpad_descriptor() -> Vec<u8> {
+    let finger = [
+        0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, // Digitizer, Finger, Collection (Logical)
+        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, // 0..1, 1 bit
+        0x09, 0x47, 0x81, 0x02, // Confidence
+        0x09, 0x42, 0x81, 0x02, // Tip Switch
+        0x95, 0x06, 0x81, 0x03, // 6 bits of padding
+        0x75, 0x08, 0x95, 0x01, 0x25, 0x05, 0x09, 0x51, 0x81, 0x02, // Contact ID, 8 bits
+        0x05, 0x01, 0x75, 0x10, 0x26, 0xFF, 0x0F, // Generic Desktop, 16 bits, max 4095
+        0x09, 0x30, 0x81, 0x02, // X
+        0x26, 0xFF, 0x07, 0x09, 0x31, 0x81, 0x02, // max 2047, Y
+        0xC0,
+    ];
+    let mut d = vec![0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01]; // Digitizer, Touch Pad, Application, ID 1
+    d.extend_from_slice(&finger);
+    d.extend_from_slice(&finger);
+    d.extend_from_slice(&[
+        0x05, 0x0D, 0x55, 0x0C, 0x66, 0x01, 0x10, 0x47, 0xFF, 0xFF, 0x00, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00, // unit, scan-time range
+        0x75, 0x10, 0x95, 0x01, 0x09, 0x56, 0x81, 0x02, // Scan Time
+        0x09, 0x54, 0x25, 0x7F, 0x95, 0x01, 0x75, 0x08, 0x81, 0x02, // Contact Count
+        0x05, 0x09, 0x09, 0x01, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // Button 1
+        0x95, 0x07, 0x81, 0x03, // padding
+        0x05, 0x0D, 0x85, 0x02, 0x09, 0x55, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, // feature: Contact Count Maximum
+        0xC0,
+    ]);
+    d
+}
+
+#[test]
+fn a_wheel_mouse_report_is_taken_apart() {
+    let d = Descriptor::parse(MOUSE).unwrap();
+    assert!(!d.has_ids);
+    assert_eq!(d.applications().collect::<Vec<_>>(), [report::MOUSE]);
+    assert_eq!(d.report_length(Kind::Input, 0), 4);
+    // Buttons 1 and 3, X -5, Y +3, the wheel down one.
+    assert_eq!(report::pointer(&d, &[0b101, (-5i8) as u8, 3, 0xFF]), Some((0b101, -5, 3, -1)));
+    assert_eq!(report::pointer(&d, &[0b101, 1]), None, "a report cut short");
+    assert!(report::touchpad(&d, &[0; 4]).is_none());
+}
+
+#[test]
+fn a_precision_touchpads_fingers_are_read() {
+    let d = Descriptor::parse(&touchpad_descriptor()).unwrap();
+    assert!(d.has_ids);
+    assert_eq!(d.applications().collect::<Vec<_>>(), [report::TOUCH_PAD]);
+    // Two fingers of 6 bytes, scan time 2, count 1, button 1: 16 bytes.
+    assert_eq!(d.report_length(Kind::Input, 1), 16);
+    assert_eq!(d.report_length(Kind::Feature, 2), 1);
+    let mut r = vec![1u8];
+    // Finger 0: confident, touching, ID 3, X 1000, Y 500.
+    r.extend_from_slice(&[0b11, 3, 0xE8, 0x03, 0xF4, 0x01]);
+    // Finger 1: lifted, ID 4, X 4095, Y 2047.
+    r.extend_from_slice(&[0b01, 4, 0xFF, 0x0F, 0xFF, 0x07]);
+    r.extend_from_slice(&[0x10, 0x27, 2, 1]);
+    let t = report::touchpad(&d, &r).unwrap();
+    assert_eq!(t.contacts[0], Some(report::Contact { id: 3, touching: true, x: 1000, y: 500 }));
+    assert_eq!(t.contacts[1], Some(report::Contact { id: 4, touching: false, x: 4095, y: 2047 }));
+    assert_eq!(t.contacts[2], None);
+    assert_eq!(t.count, Some(2));
+    assert!(t.button);
+    // Another report ID is not this report.
+    r[0] = 2;
+    assert!(report::touchpad(&d, &r).is_none());
+}
+
+#[test]
+fn bad_descriptors_are_refused_and_push_pop_and_long_items_read() {
+    assert_eq!(Descriptor::parse(&[0x05, 0x01, 0xA1, 0x01]).err(), Some(Error::Unbalanced));
+    assert_eq!(Descriptor::parse(&[0xC0]).err(), Some(Error::Unbalanced));
+    assert_eq!(Descriptor::parse(&[0x26, 0xFF]).err(), Some(Error::Truncated));
+    assert_eq!(Descriptor::parse(&[0x75, 0x40, 0x95, 0x01, 0x81, 0x02]).err(), Some(Error::FieldTooWide));
+    assert_eq!(Descriptor::parse(&[0xB4]).err(), Some(Error::Unbalanced), "Pop with nothing pushed");
+    // Push the 8-bit size, change it, pop it back; a long item skipped;
+    // a four-byte usage naming its own page.
+    let d = Descriptor::parse(&[
+        0x75, 0x08, 0x95, 0x01, 0xA4, 0x75, 0x04, 0xB4, 0xFE, 0x02, 0x00, 0xAA, 0xBB, 0x0B, 0x30, 0x00, 0x01, 0x00, 0x81, 0x02,
+    ])
+    .unwrap();
+    let field = d.fields()[0];
+    assert_eq!((field.size, field.usage), (8, report::X));
+    // A 16-bit signed range: -32768..32767.
+    let d = Descriptor::parse(&[0x05, 0x01, 0x09, 0x30, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x01, 0x81, 0x06]).unwrap();
+    assert_eq!(d.fields()[0].value(&[0x00, 0x80], false), Some(-32768));
+    assert_eq!(d.fields()[0].value(&[0xFF, 0x7F], false), Some(32767));
+}
+
+/// QEMU's usb-tablet (hw/usb/dev-hid.c's report descriptor): a mouse
+/// application whose X and Y are absolute, 0..0x7FFF, three buttons, a
+/// relative wheel - the device the PC's usb64-test boot has plugged in.
+pub fn qemu_tablet() -> Vec<u8> {
+    std::vec![
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
+        0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x35,
+        0x00, 0x46, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00,
+        0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    ]
+}
+
+#[test]
+fn a_tablets_absolute_reports_are_scaled_to_the_screen() {
+    let d = Descriptor::parse(&qemu_tablet()).unwrap();
+    assert_eq!(report::pointing(&d), report::Pointing::Absolute);
+    assert_eq!(report::pointer(&d, &[0; 6]), None, "not a relative pointer");
+    // Left button, the middle of the surface, the wheel one step down.
+    let got = report::absolute(&d, &[0x01, 0x00, 0x40, 0xFF, 0x7F, 0xFF]).unwrap();
+    assert_eq!(got, report::Absolute { buttons: 1, x: 0x4000 * 0x7FFF / 0x7FFF, y: report::ABSOLUTE_MAX, wheel: -1 });
+    assert_eq!(report::absolute(&d, &[0x04, 0, 0, 0]), None, "a report cut short before Y");
+    // The wheel mouse above is relative.
+    let mouse = Descriptor::parse(&touchpad_descriptor()).unwrap();
+    assert_ne!(report::pointing(&mouse), report::Pointing::Relative, "a touchpad's fingers are absolute");
+}
+
+#[test]
+fn coordinates_are_clamped_into_the_range_and_an_empty_range_is_refused() {
+    use report::{scale, ABSOLUTE_MAX};
+    assert_eq!(scale(0, 0, 100), Some(0));
+    assert_eq!(scale(100, 0, 100), Some(ABSOLUTE_MAX));
+    assert_eq!(scale(50, 0, 100), Some(ABSOLUTE_MAX / 2));
+    // More than the device promised: on the edge, never past it.
+    assert_eq!(scale(1000, 0, 100), Some(ABSOLUTE_MAX));
+    assert_eq!(scale(-5, 0, 100), Some(0));
+    // Signed ranges, and the widest one there is.
+    assert_eq!(scale(0, -100, 100), Some(ABSOLUTE_MAX / 2));
+    assert_eq!(scale(i32::MAX, i32::MIN, i32::MAX), Some(ABSOLUTE_MAX));
+    assert_eq!(scale(i32::MIN, i32::MIN, i32::MAX), Some(0));
+    // Nothing between min and max: no division by zero.
+    assert_eq!(scale(5, 7, 7), None);
+    assert_eq!(scale(5, 9, 1), None);
+    // A tablet whose X range is empty gives no report at all.
+    let mut bytes = qemu_tablet();
+    let at = bytes.windows(3).position(|w| w == [0x26, 0xFF, 0x7F]).unwrap();
+    bytes[at..at + 3].copy_from_slice(&[0x26, 0x00, 0x00]);
+    let d = Descriptor::parse(&bytes).unwrap();
+    assert_eq!(report::absolute(&d, &[0, 1, 0, 1, 0, 0]), None);
+}
+
+#[test]
+fn a_descriptor_past_the_bound_is_refused() {
+    // 4 KiB of Usage items is read; one byte more is not.
+    let mut bytes = std::vec![0x09u8, 0x01].repeat(report::DESCRIPTOR_MAX / 2);
+    assert!(Descriptor::parse(&bytes).is_ok());
+    bytes.push(0x00);
+    assert_eq!(Descriptor::parse(&bytes).err(), Some(Error::TooBig));
+    // Collections nested past DEPTH_MAX, Push past PUSH_MAX.
+    assert_eq!(Descriptor::parse(&[0xA1, 0x00].repeat(report::DEPTH_MAX + 1)).err(), Some(Error::TooBig));
+    assert_eq!(Descriptor::parse(&[0xA4].repeat(report::PUSH_MAX + 1)).err(), Some(Error::TooBig));
+    // A long item that says it runs past the end.
+    assert_eq!(Descriptor::parse(&[0xFE, 0x40, 0x00]).err(), Some(Error::Truncated));
+    // A usage range at the very top, with many fields: no overflow.
+    assert!(Descriptor::parse(&[0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0x2B, 0xFF, 0xFF, 0xFF, 0xFF, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02]).is_ok());
+}
+
+/// The coordinator's rule for untrusted device input: random descriptors
+/// and random reports, many of them - nothing panics, and nothing an
+/// absolute pointer gives is off the screen. (The libFuzzer target
+/// `hid_report` goes further, steered by coverage.)
+#[test]
+fn random_descriptors_and_reports_never_panic_or_leave_the_screen() {
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Items more likely than noise: the prefixes a descriptor is made of.
+    const PREFIXES: [u8; 24] = [
+        0x05, 0x09, 0x19, 0x29, 0x15, 0x25, 0x26, 0x16, 0x75, 0x95, 0x81, 0x91, 0xB1, 0xA1, 0xC0, 0x85, 0xA4, 0xB4, 0x0B, 0x27, 0x17, 0xFE, 0x35, 0x45,
+    ];
+    let rounds = if cfg!(miri) { 50 } else { 20_000 };
+    let mut parsed = 0;
+    for round in 0..rounds {
+        let length = (next() % 200) as usize;
+        let mut bytes = std::vec::Vec::with_capacity(length);
+        if round % 3 == 0 {
+            // A real descriptor, a few bytes changed.
+            bytes = qemu_tablet();
+            for _ in 0..1 + next() % 4 {
+                let at = (next() as usize) % bytes.len();
+                bytes[at] = next() as u8;
+            }
+        } else {
+            while bytes.len() < length {
+                if next() % 4 == 0 {
+                    bytes.push(next() as u8);
+                } else {
+                    bytes.push(PREFIXES[(next() % PREFIXES.len() as u64) as usize]);
+                    for _ in 0..(next() % 3) {
+                        bytes.push(next() as u8);
+                    }
+                }
+            }
+        }
+        let Ok(d) = Descriptor::parse(&bytes) else { continue };
+        parsed += 1;
+        for _ in 0..8 {
+            let report: std::vec::Vec<u8> = (0..next() % 40).map(|_| next() as u8).collect();
+            let _ = report::pointer(&d, &report);
+            let _ = report::touchpad(&d, &report);
+            let _ = report::pointing(&d);
+            if let Some(a) = report::absolute(&d, &report) {
+                assert!((0..=report::ABSOLUTE_MAX).contains(&a.x) && (0..=report::ABSOLUTE_MAX).contains(&a.y), "{a:?} from {bytes:02x?}");
+            }
+            for kind in [Kind::Input, Kind::Output, Kind::Feature] {
+                let _ = d.report_length(kind, report.first().copied().unwrap_or(0));
+            }
+        }
+    }
+    assert!(parsed > rounds / 10, "only {parsed} of {rounds} parsed: the test is not reaching the readers");
+}
+
+// HID over I2C through a simulated DesignWare controller.
+
+/// A touchpad on the bus at 0x2C: its registers as a real one's are laid
+/// out (the HID descriptor at 0x0020, as ELAN's and Synaptics' are).
+struct Touchpad {
+    descriptor: [u8; 30],
+    report_descriptor: Vec<u8>,
+    reports: VecDeque<Vec<u8>>,
+    powered: bool,
+    reset: bool,
+    commands: Vec<Vec<u8>>,
+}
+
+const ADDRESS: u16 = 0x2C;
+const DESCRIPTOR_REGISTER: u16 = 0x0020;
+
+impl Touchpad {
+    fn new() -> Touchpad {
+        let report_descriptor = touchpad_descriptor();
+        let mut descriptor = [0u8; 30];
+        let words: [u16; 13] = [30, 0x0100, report_descriptor.len() as u16, 0x0021, 0x0022, 32, 0x0023, 8, 0x0024, 0x0025, 0x04F3, 0x3057, 0x0002];
+        for (n, w) in words.iter().enumerate() {
+            descriptor[2 * n..2 * n + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        Touchpad { descriptor, report_descriptor, reports: VecDeque::new(), powered: false, reset: false, commands: Vec::new() }
+    }
+
+    /// What the device answers to a read after `written`.
+    fn answer(&mut self, written: &[u8]) -> Vec<u8> {
+        match written {
+            [0x20, 0x00] => self.descriptor.to_vec(),
+            [0x21, 0x00] => self.report_descriptor.clone(),
+            [] => {
+                // The input register, read plainly.
+                if std::mem::take(&mut self.reset) {
+                    return vec![0, 0];
+                }
+                match self.reports.pop_front() {
+                    Some(r) => {
+                        let mut out = ((r.len() + 2) as u16).to_le_bytes().to_vec();
+                        out.extend_from_slice(&r);
+                        out.resize(32, 0);
+                        out
+                    }
+                    None => vec![0; 32],
+                }
+            }
+            other => panic!("read after {other:?}"),
+        }
+    }
+
+    fn written(&mut self, bytes: &[u8]) {
+        self.commands.push(bytes.to_vec());
+        match bytes {
+            [0x24, 0x00, 0x00, 0x08] => self.powered = true,
+            [0x24, 0x00, 0x00, 0x01] => {
+                assert!(self.powered, "reset before power on");
+                self.reset = true;
+            }
+            other => panic!("write of {other:?}"),
+        }
+    }
+}
+
+/// The controller: commands are carried out as they are written; what
+/// is read waits in the RX FIFO, whose depth the driver must respect.
+struct Sim {
+    regs: [u32; 64],
+    enabled: bool,
+    target: u16,
+    device: Touchpad,
+    writing: Vec<u8>,
+    answer: VecDeque<u8>,
+    reading: bool,
+    rx: VecDeque<u8>,
+    rx_depth: usize,
+    aborted: bool,
+    time: u64,
+}
+
+impl Sim {
+    fn new() -> Sim {
+        let mut regs = [0u32; 64];
+        regs[reg::COMP_TYPE / 4] = reg::DESIGNWARE;
+        // 16-entry TX FIFO, 8-entry RX.
+        regs[reg::COMP_PARAM_1 / 4] = 15 << 16 | 7 << 8;
+        Sim { regs, enabled: false, target: 0, device: Touchpad::new(), writing: Vec::new(), answer: VecDeque::new(), reading: false, rx: VecDeque::new(), rx_depth: 8, aborted: false, time: 0 }
+    }
+
+    fn command(&mut self, command: u32) {
+        assert!(self.enabled, "a command with the controller off");
+        if self.aborted {
+            return;
+        }
+        if self.target != ADDRESS {
+            // No ACK for the address: the transfer is aborted.
+            self.aborted = true;
+            self.regs[reg::RAW_INTR_STAT / 4] |= reg::TX_ABRT;
+            self.regs[reg::TX_ABRT_SOURCE / 4] = 1;
+            return;
+        }
+        if command & reg::CMD_READ != 0 {
+            if !self.reading {
+                assert_eq!(command & reg::CMD_RESTART != 0, !self.writing.is_empty(), "a repeated start exactly between a write and a read");
+                let written = std::mem::take(&mut self.writing);
+                self.answer = self.device.answer(&written).into();
+                self.reading = true;
+            }
+            let byte = self.answer.pop_front().expect("read past the device's answer");
+            self.rx.push_back(byte);
+            assert!(self.rx.len() <= self.rx_depth, "the RX FIFO overflowed: the driver queued more reads than it holds");
+        } else {
+            assert!(!self.reading, "a write after a read in one transfer");
+            self.writing.push(command as u8);
+        }
+        if command & reg::CMD_STOP != 0 {
+            if !self.reading {
+                let written = std::mem::take(&mut self.writing);
+                self.device.written(&written);
+            }
+            self.reading = false;
+            self.regs[reg::RAW_INTR_STAT / 4] |= reg::STOP_DET;
+        }
+    }
+}
+
+impl designware::Registers for Sim {
+    fn read(&mut self, register: usize) -> u32 {
+        match register {
+            reg::DATA_CMD => u32::from(self.rx.pop_front().expect("DATA_CMD read with the RX FIFO empty")),
+            reg::RXFLR => self.rx.len() as u32,
+            reg::TXFLR => 0,
+            reg::ENABLE_STATUS => u32::from(self.enabled),
+            reg::CLR_TX_ABRT => {
+                self.regs[reg::RAW_INTR_STAT / 4] &= !reg::TX_ABRT;
+                0
+            }
+            reg::CLR_STOP_DET => {
+                self.regs[reg::RAW_INTR_STAT / 4] &= !reg::STOP_DET;
+                0
+            }
+            reg::CLR_INTR => {
+                self.regs[reg::RAW_INTR_STAT / 4] = 0;
+                0
+            }
+            _ => self.regs[register / 4],
+        }
+    }
+    fn write(&mut self, register: usize, value: u32) {
+        match register {
+            reg::ENABLE => {
+                self.enabled = value & 1 != 0;
+                if self.enabled {
+                    self.aborted = false;
+                    self.writing.clear();
+                    self.reading = false;
+                }
+            }
+            reg::TAR => {
+                assert!(!self.enabled, "TAR written with the controller on");
+                self.target = value as u16;
+            }
+            reg::DATA_CMD => self.command(value),
+            _ => self.regs[register / 4] = value,
+        }
+    }
+    fn pause(&mut self) {
+        self.time += 1;
+    }
+    fn ticks(&mut self) -> u64 {
+        self.time
+    }
+}
+
+#[test]
+fn a_touchpad_on_the_designware_bus_starts_and_reports() {
+    let controller = Controller::start(Sim::new(), 133_000, Speed::Fast).unwrap();
+    assert_eq!(controller.depths(), (16, 8));
+    let con = controller.registers.regs[reg::CON / 4];
+    assert_eq!(con, reg::CON_MASTER | reg::CON_SPEED_FAST | reg::CON_RESTART | reg::CON_SLAVE_OFF);
+    let mut device = Device::start(controller, ADDRESS, DESCRIPTOR_REGISTER).unwrap();
+    assert_eq!((device.descriptor.vendor, device.descriptor.product), (0x04F3, 0x3057));
+    assert_eq!(device.bus.registers.device.commands, [vec![0x24, 0, 0x00, 0x08], vec![0x24, 0, 0x00, 0x01]]);
+    // The report descriptor: longer than the RX FIFO many times over.
+    let mut bytes = [0u8; 512];
+    let descriptor = device.report_descriptor(&mut bytes).unwrap().to_vec();
+    assert_eq!(descriptor, touchpad_descriptor());
+    let parsed = Descriptor::parse(&descriptor).unwrap();
+    // A report: one finger down.
+    let mut r = vec![1u8, 0b11, 7, 0x10, 0x00, 0x20, 0x00];
+    r.extend_from_slice(&[0; 6]);
+    r.extend_from_slice(&[0, 0, 1, 0]);
+    device.bus.registers.device.reports.push_back(r);
+    let mut input = [0u8; 32];
+    let got = device.input(&mut input).unwrap().to_vec();
+    let touches = report::touchpad(&parsed, &got).unwrap();
+    assert_eq!(touches.contacts[0], Some(report::Contact { id: 7, touching: true, x: 16, y: 32 }));
+    // Nothing more: an empty report.
+    assert!(device.input(&mut input).unwrap().is_empty());
+}
+
+#[test]
+fn nobody_at_the_address_is_said_as_such() {
+    let mut controller = Controller::start(Sim::new(), 100_000, Speed::Standard).unwrap();
+    let mut read = [0u8; 30];
+    assert_eq!(controller.transfer(0x15, &[0x20, 0], &mut read), Err(Failure::NoDevice));
+    // The bus works afterwards.
+    assert!(controller.transfer(ADDRESS, &[0x20, 0], &mut read).is_ok());
+    assert_eq!(HidDescriptor::parse(&read).unwrap().input_register, 0x0022);
+    assert!(Controller::start(Sim { regs: [0; 64], ..Sim::new() }, 100_000, Speed::Fast).is_err(), "not a DesignWare controller");
+}
+
+#[test]
+fn hid_descriptors_and_commands_byte_for_byte() {
+    let mut bytes = [0u8; 5];
+    let n = i2c::command(0x0005, i2c::opcode::GET_REPORT, 1, 3, &mut bytes);
+    assert_eq!(&bytes[..n], [5, 0, 0x13, 2]);
+    let n = i2c::command(0x0005, i2c::opcode::GET_REPORT, 3, 20, &mut bytes);
+    assert_eq!(&bytes[..n], [5, 0, 0x3F, 2, 20]);
+    let mut bad = Touchpad::new().descriptor;
+    bad[3] = 0; // version 0x0100 -> 0x0000
+    assert_eq!(HidDescriptor::parse(&bad), Err(Failure::BadDescriptor));
+    assert_eq!(HidDescriptor::parse(&[30, 0]), Err(Failure::BadDescriptor));
+    // SCL counts at 133 MHz: 400 kHz's 0.9 and 1.6 us.
+    assert_eq!(designware::scl_counts(133_000, Speed::Fast), (112, 212));
+    assert_eq!(designware::scl_counts(100_000, Speed::Standard), (422, 499));
+}

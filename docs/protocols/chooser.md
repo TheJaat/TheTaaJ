@@ -4,7 +4,7 @@
 
 The file chooser (K279, gui::chooser): the display passes a window's request for a file on "chooser.in", a channel only the display and the chooser have (init's pair, never a name in the registry), with a channel made for that one choice. On the choice's channel the chooser opens its window and answers (display protocol Chosen, 27); the display then sends a save's end - Done or Abandoned - and closes it. A choice's channel closed before its end gives the save up.
 
-Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
 ## Version (request 0)
 

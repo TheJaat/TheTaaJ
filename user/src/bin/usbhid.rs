@@ -11,7 +11,15 @@
 //!     Shift and Ctrl are the PS/2 keyboard's - and the terminal bytes go
 //!     to the keys' channel, as kbd's and hid's do. A held key repeats
 //!     here (a USB keyboard does not repeat by itself);
-//!   - a mouse's reports go to the display as pointer reports.
+//!   - a mouse's reports go to the display as pointer reports;
+//!   - any other HID device with an interrupt endpoint (a tablet, a
+//!     touchscreen, a mouse without the boot protocol) comes with its
+//!     report descriptor (usb-hid-report-1): read here with the `hid`
+//!     crate, bounded, as the device's own untrusted words - an absolute
+//!     pointer's reports go to the display as positions on 0..=0x7FFF,
+//!     clamped to the range the descriptor gave (an empty range is not
+//!     driven), a relative one's as movements. Anything else is said
+//!     and not driven.
 //!
 //! A bug here costs this program a restart (init's), not the controller,
 //! the stick or anything else on the bus. Started again, it says `Hello`
@@ -26,6 +34,11 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use hid::report::{self as hid_report, Descriptor, Pointing};
+
 use abi::display::Pointer;
 use input::pointer::Report;
 use input::usb::{boot_mouse, BootKeyboard, Repeat};
@@ -38,11 +51,40 @@ taaj::program!(main);
 /// Keyboards and mice at once: more than a machine has USB ports for.
 const FUNCTIONS: usize = 32;
 
+// The display's absolute range is the hid crate's.
+const _: () = assert!(hid_report::ABSOLUTE_MAX == abi::display::ABSOLUTE_MAX);
+
 /// A keyboard or a mouse of a device the bus handed over.
 struct Function {
     slot: u8,
     dci: u8,
     keyboard: Option<(BootKeyboard, Decoder, Repeat)>,
+    /// A report-protocol device's descriptor, read, and what it is.
+    described: Option<(Box<Descriptor>, Pointing)>,
+}
+
+/// A report descriptor lent by usb: `length` bytes at the start of the
+/// page `memory`, copied out and read. Why not, if it cannot be.
+fn read_descriptor(memory: Option<Handle>, length: u16) -> Result<(Box<Descriptor>, Pointing), &'static str> {
+    let memory = memory.ok_or("its report descriptor did not come")?;
+    let length = usize::from(length);
+    if length == 0 || length > hid_report::DESCRIPTOR_MAX {
+        return Err("its report descriptor is longer than allowed");
+    }
+    let size = taaj::memory_size(memory).map_err(|_| "its report descriptor is not memory")? as usize;
+    if size < length {
+        return Err("its report descriptor is shorter than said");
+    }
+    let base = taaj::memory_map(memory, false).map_err(|_| "its report descriptor could not be mapped")?;
+    let mut bytes = [0u8; hid_report::DESCRIPTOR_MAX];
+    // SAFETY: mapped for reading, at least `length` bytes (checked); the
+    // bytes are copied out before anything else looks at them, so a
+    // writer elsewhere could change only what is not read.
+    unsafe { core::ptr::copy_nonoverlapping(base, bytes.as_mut_ptr(), length) };
+    let _ = taaj::memory_unmap(base);
+    let descriptor = Descriptor::parse(&bytes[..length]).map_err(|_| "its report descriptor is not one this reads")?;
+    let pointing = hid_report::pointing(&descriptor);
+    Ok((Box::new(descriptor), pointing))
 }
 
 struct Driver {
@@ -55,26 +97,46 @@ struct Driver {
 }
 
 impl Driver {
-    fn message(&mut self, message: Message) {
+    /// `handles`: what came with the message - a report device's
+    /// descriptor - closed by the caller afterwards.
+    fn message(&mut self, message: Message, handles: &[Handle]) {
         match message {
             // The bus (re)started, or answers our Hello: what follows is
             // all there is.
             Message::Welcome { .. } => self.functions = [const { None }; FUNCTIONS],
             Message::Attached(device) => {
-                let (dci, keyboard) = match device.what {
-                    What::Keyboard { dci, .. } => (dci, true),
-                    What::Mouse { dci, .. } => (dci, false),
-                    What::Stick(_) => return,
+                let place = Place(device.port, device.route);
+                let (dci, keyboard, described) = match device.what {
+                    What::Keyboard { dci, .. } => (dci, true, None),
+                    What::Mouse { dci, .. } => (dci, false, None),
+                    What::Report { dci, length, .. } => match read_descriptor(handles.first().copied(), length) {
+                        Ok((d, Pointing::Neither)) => {
+                            drop(d);
+                            println!("[usbhid] port {place}: {:04x}:{:04x} is no pointer this drives - not driven", device.vendor, device.product);
+                            return;
+                        }
+                        Ok(read) => (dci, false, Some(read)),
+                        Err(why) => {
+                            println!("[usbhid] port {place}: {:04x}:{:04x} - not driven: {why}", device.vendor, device.product);
+                            return;
+                        }
+                    },
+                    What::Stick(_) | What::Serial { .. } | What::Network { .. } | What::Radio { .. } => return,
                 };
                 // Said once it is this program's: what is typed from
                 // here on arrives (tests wait for this line, not for
                 // usb's, which comes before the hand-over).
-                let kind = if keyboard { "keys" } else { "movements" };
-                println!("[usbhid] port {}: {kind} from {:04x}:{:04x}", Place(device.port, device.route), device.vendor, device.product);
+                let kind = match (keyboard, &described) {
+                    (true, _) => "keys",
+                    (false, Some((_, Pointing::Absolute))) => "positions",
+                    (false, _) => "movements",
+                };
+                println!("[usbhid] port {place}: {kind} from {:04x}:{:04x}", device.vendor, device.product);
                 let function = Function {
                     slot: device.slot,
                     dci,
                     keyboard: keyboard.then(|| (BootKeyboard::new(), Decoder::new(), Repeat::new())),
+                    described,
                 };
                 match self.functions.iter_mut().find(|f| f.is_none()) {
                     Some(free) => *free = Some(function),
@@ -91,6 +153,23 @@ impl Driver {
             Message::Report { slot, dci, length, data } => {
                 let Some(function) = self.functions.iter_mut().flatten().find(|f| f.slot == slot && f.dci == dci) else { return };
                 let data = &data[..usize::from(length)];
+                if let Some((descriptor, pointing)) = &function.described {
+                    let message = match pointing {
+                        Pointing::Absolute => hid_report::absolute(descriptor, data)
+                            .map(|a| Pointer { absolute: true, x: a.x, y: a.y, buttons: a.buttons, wheel: a.wheel.clamp(-128, 127) as i8 }),
+                        _ => hid_report::pointer(descriptor, data).map(|(buttons, dx, dy, wheel)| Pointer {
+                            absolute: false,
+                            x: dx,
+                            y: dy,
+                            buttons,
+                            wheel: wheel.clamp(-128, 127) as i8,
+                        }),
+                    };
+                    if let Some(message) = message {
+                        let _ = taaj::send(self.pointer_out, &message.to_message(), &[]);
+                    }
+                    return;
+                }
                 match &mut function.keyboard {
                     Some((keyboard, decoder, repeat)) => {
                         let n = data.len().min(8);
@@ -106,8 +185,20 @@ impl Driver {
                     }
                 }
             }
-            // Requests, and answers to them, are usbstorage's.
-            Message::Hello { .. } | Message::Bulk { .. } | Message::ClearStall { .. } | Message::Reset { .. } | Message::Done { .. } => {}
+            // Requests, and answers to them, are usbstorage's, usbserial's
+            // usbnet's and usbbt's; frames are usbnet's, ACL packets usbbt's.
+            Message::Hello { .. }
+            | Message::Bulk { .. }
+            | Message::ClearStall { .. }
+            | Message::Reset { .. }
+            | Message::Done { .. }
+            | Message::SerialOut { .. }
+            | Message::NetIn { .. }
+            | Message::NetOut { .. }
+            | Message::NetDropped { .. }
+            | Message::Command { .. }
+            | Message::AclIn { .. }
+            | Message::AclOut { .. } => {}
         }
     }
 
@@ -190,14 +281,14 @@ fn main() -> i64 {
         match ready {
             Ok(Some(0)) => match taaj::receive(driver.link, &mut message, &mut handles) {
                 Ok((n, given)) => {
-                    for &handle in &handles[..given] {
-                        let _ = taaj::close(handle);
-                    }
                     if let Some(m) = Message::decode(&message[..n]) {
                         welcomed |= m == Message::Welcome { nonce };
                         if welcomed {
-                            driver.message(m);
+                            driver.message(m, &handles[..given]);
                         }
+                    }
+                    for &handle in &handles[..given] {
+                        let _ = taaj::close(handle);
                     }
                 }
                 Err(Error::PeerClosed) => return 0,

@@ -1,0 +1,8 @@
+[package]
+name = "hid"
+version = "0.1.0"
+edition = "2021"
+description = "HID: report descriptors read, reports taken apart; HID over I2C, and the DesignWare I2C controller it runs on in laptops"
+publish = false
+
+[dependencies]

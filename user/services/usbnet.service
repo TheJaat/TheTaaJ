@@ -1,0 +1,12 @@
+# USB network adapters (CDC-ECM; usbnet-1): handed over by usb, the bus
+# driver. Served as a network card, with the same protocol as nic, e1000
+# and rtl8168 - under its own name, "nic.usb". Not in a recovery start
+# (K133).
+when usb
+unless recovery
+grant usbnet.link send receive
+grant usbnet.ping.rx receive
+grant usbnet.in receive
+serves nic.usb usbnet.out send
+watch usbnet.ping.tx ping 200
+priority watched

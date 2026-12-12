@@ -21,10 +21,12 @@ pub const DEVICE: u8 = 1;
 pub const CONFIGURATION: u8 = 2;
 pub const INTERFACE: u8 = 4;
 pub const ENDPOINT: u8 = 5;
+pub const STRING: u8 = 3;
 
 /// Standard requests.
 pub const GET_DESCRIPTOR: u8 = 6;
 pub const SET_CONFIGURATION: u8 = 9;
+pub const SET_INTERFACE: u8 = 11;
 pub const CLEAR_FEATURE: u8 = 1;
 /// CLEAR_FEATURE's feature for an endpoint: its halt (stall).
 pub const ENDPOINT_HALT: u16 = 0;
@@ -37,9 +39,18 @@ pub const HID_SET_PROTOCOL: u8 = 0x0B;
 /// Interface classes, as far as this driver cares.
 pub const CLASS_HID: u8 = 3;
 pub const CLASS_HUB: u8 = 9;
+/// Wireless controllers (E0), radio frequency (01), Bluetooth (01): a
+/// Bluetooth radio speaking HCI over USB (K219).
+pub const CLASS_WIRELESS: u8 = 0xE0;
+pub const WIRELESS_RF: u8 = 0x01;
+pub const RF_BLUETOOTH: u8 = 0x01;
 pub const CLASS_STORAGE: u8 = 8;
 /// HID: the boot subclass, and its two protocols.
 pub const HID_BOOT: u8 = 1;
+/// The HID class descriptor (in the configuration, after its
+/// interface), and the report descriptor it gives the length of.
+pub const HID: u8 = 0x21;
+pub const HID_REPORT: u8 = 0x22;
 pub const HID_KEYBOARD: u8 = 1;
 pub const HID_MOUSE: u8 = 2;
 /// Mass storage: SCSI commands (the subclass), carried by the Bulk-Only
@@ -52,6 +63,42 @@ pub const fn get_descriptor(kind: u8, length: u16) -> Setup {
     Setup { request_type: 0x80, request: GET_DESCRIPTOR, value: (kind as u16) << 8, index: 0, length }
 }
 
+/// The `index`-th descriptor of `kind`: a device with several
+/// configurations (an ECM adapter's is often its second, after RNDIS's;
+/// usbnet-1).
+pub const fn get_descriptor_at(kind: u8, index: u8, length: u16) -> Setup {
+    Setup { request_type: 0x80, request: GET_DESCRIPTOR, value: (kind as u16) << 8 | index as u16, index: 0, length }
+}
+
+/// String descriptor `index`, in US English (0x0409) - the language
+/// every device that has strings has.
+pub const fn get_string(index: u8, length: u16) -> Setup {
+    Setup { request_type: 0x80, request: GET_DESCRIPTOR, value: (STRING as u16) << 8 | index as u16, index: 0x0409, length }
+}
+
+/// Puts `interface` in its alternate setting `setting` (an ECM data
+/// interface's setting 1: the one with the bulk endpoints).
+pub const fn set_interface(interface: u8, setting: u8) -> Setup {
+    Setup { request_type: 0x01, request: SET_INTERFACE, value: setting as u16, index: interface as u16, length: 0 }
+}
+
+/// A class request asking `interface` for `length` bytes (NCM's NTB
+/// parameters; usbnet-2).
+pub const fn class_from_interface(request: u8, interface: u8, length: u16) -> Setup {
+    Setup { request_type: 0xA1, request, value: 0, index: interface as u16, length }
+}
+
+/// A class request giving `interface` `length` bytes (NCM's NTB input
+/// size; usbnet-2).
+pub const fn class_to_interface_data(request: u8, interface: u8, length: u16) -> Setup {
+    Setup { request_type: 0x21, request, value: 0, index: interface as u16, length }
+}
+
+/// A class request with no data, to `interface` (ECM's packet filter).
+pub const fn class_to_interface(request: u8, value: u16, interface: u8) -> Setup {
+    Setup { request_type: 0x21, request, value, index: interface as u16, length: 0 }
+}
+
 pub const fn set_configuration(value: u8) -> Setup {
     Setup { request_type: 0x00, request: SET_CONFIGURATION, value: value as u16, index: 0, length: 0 }
 }
@@ -59,6 +106,13 @@ pub const fn set_configuration(value: u8) -> Setup {
 /// HID: report in the boot protocol (0), not the report protocol.
 pub const fn set_boot_protocol(interface: u8) -> Setup {
     Setup { request_type: 0x21, request: HID_SET_PROTOCOL, value: 0, index: interface as u16, length: 0 }
+}
+
+/// HID: the report descriptor of `interface`, `length` bytes (the HID
+/// descriptor's wDescriptorLength) - asked of the interface, not the
+/// device.
+pub const fn get_report_descriptor(interface: u8, length: u16) -> Setup {
+    Setup { request_type: 0x81, request: GET_DESCRIPTOR, value: (HID_REPORT as u16) << 8, index: interface as u16, length }
 }
 
 /// HID: report only when something changes (idle rate 0).
@@ -85,6 +139,16 @@ pub const C_BH_PORT_RESET: u16 = 29;
 pub const GET_STATUS: u8 = 0;
 pub const SET_FEATURE: u8 = 3;
 pub const PORT_RESET: u16 = 4;
+/// Selective suspend below a hub (hub-suspend-1, K83): a USB 2 hub's
+/// port suspended by SET_FEATURE(PORT_SUSPEND), and said so by its
+/// status's bit 2; a USB 3 hub's link set by SET_FEATURE(PORT_LINK_STATE)
+/// with the state in wIndex's high byte (USB 3.2, 10.16.2.10), and said
+/// in its status's bits 8:5.
+pub const PORT_SUSPEND: u16 = 2;
+pub const PORT_LINK_STATE: u16 = 5;
+pub const PORT_SUSPENDED: u16 = 1 << 2;
+pub const PORT_LINK_SHIFT: u16 = 5;
+pub const PORT_LINK_MASK: u16 = 0xF << PORT_LINK_SHIFT;
 pub const PORT_POWER: u16 = 8;
 pub const C_PORT_CONNECTION: u16 = 16;
 /// The other change bits a hub port keeps (USB 2.0, 11.24.2.7.2): each
@@ -125,6 +189,11 @@ pub fn tiers(route: u32) -> u16 {
 /// Sets (or clears) `feature` of the hub's port `port` (from 1).
 pub const fn hub_port_feature(set: bool, port: u8, feature: u16) -> Setup {
     Setup { request_type: 0x23, request: if set { SET_FEATURE } else { CLEAR_FEATURE }, value: feature, index: port as u16, length: 0 }
+}
+
+/// A USB 3 hub's port `port`'s link put into `state` (U3: 3).
+pub const fn hub_port_link_state(port: u8, state: u8) -> Setup {
+    Setup { request_type: 0x23, request: SET_FEATURE, value: PORT_LINK_STATE, index: port as u16 | (state as u16) << 8, length: 0 }
 }
 
 /// The status of the hub's port `port`: four bytes, the status then
@@ -193,6 +262,9 @@ pub struct Interface {
     /// (address, packet size)
     pub bulk_in: Option<(u8, u16)>,
     pub bulk_out: Option<(u8, u16)>,
+    /// A HID interface's report descriptor's length, as its HID
+    /// descriptor says (0: none said).
+    pub report_length: u16,
 }
 
 /// A configuration: its number, and its interfaces (the first eight).
@@ -238,11 +310,18 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
                 // interface as configured: skipped.
                 if d[3] == 0 {
                     config.interfaces[count] =
-                        Some(Interface { number: d[2], class: d[5], subclass: d[6], protocol: d[7], interrupt_in: None, bulk_in: None, bulk_out: None });
+                        Some(Interface { number: d[2], class: d[5], subclass: d[6], protocol: d[7], interrupt_in: None, bulk_in: None, bulk_out: None, report_length: 0 });
                     current = Some(count);
                     count += 1;
                 } else {
                     current = None;
+                }
+            }
+            // A HID descriptor: its first class descriptor is the report
+            // descriptor (HID 1.11, 6.2.1), and how long it is.
+            HID if length >= 9 && d[6] == HID_REPORT => {
+                if let Some(Some(interface)) = current.map(|n| &mut config.interfaces[n]) {
+                    interface.report_length = u16::from_le_bytes([d[7], d[8]]);
                 }
             }
             ENDPOINT if length >= 7 => {

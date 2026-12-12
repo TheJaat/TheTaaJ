@@ -1,0 +1,13 @@
+# The Bluetooth host (K219, bt-3): HCI to each radio over usbbt's link;
+# where connections, pairing (Secure Connections only) and the profiles
+# live. Holds no hardware: a bug here costs no USB device. Started with
+# usb, as usbbt is; it waits for radios.
+when usb
+unless recovery
+grant btd.hci send receive
+grant btd.ping.rx receive
+# Its requests (bt-4): radios, scans, what was found.
+grant bluetooth.in receive
+serves bluetooth bluetooth.out send
+watch btd.ping.tx ping 200
+priority watched

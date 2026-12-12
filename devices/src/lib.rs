@@ -20,6 +20,11 @@
 
 #![no_std]
 
+extern crate alloc;
+
+/// USB selective suspend's policy, power to the bus (usb-suspend-1).
+pub mod usb_power;
+
 /// What a driver is to the rest of the system: the service it stands
 /// in for. init wires each kind to its clients (fs to the disk, net to
 /// the card, display to the inputs).

@@ -108,6 +108,27 @@ while at + 16 <= len(data) and n < 40:
     n += 1
 PCAP
         ;;
+    usb_net)
+        # usbnet-2: an NCM block of two frames (chooser 0), and a
+        # phone's NTB parameters (chooser 1, capabilities 0x20).
+        python3 -I -c '
+import struct, sys
+frames = [bytes(range(60)), bytes(range(100))]
+block = bytearray(400)
+block[0:12] = b"NCMH" + struct.pack("<HHHH", 12, 0, len(block), 12)
+block[12:32] = b"NCM0" + struct.pack("<HHHHHHHH", 20, 0, 100, 60, 200, 100, 0, 0)
+block[100:160] = frames[0]
+block[200:300] = frames[1]
+open(sys.argv[1] + "/ntb", "wb").write(bytes([0]) + bytes(block))
+answer = struct.pack("<HHIHHHHIHHHH", 28, 1, 16384, 4, 0, 4, 0, 16384, 4, 0, 4, 0)
+open(sys.argv[1] + "/parameters", "wb").write(bytes([1, 0x20]) + answer)
+# usbnet-3: an RNDIS initialize answer as QEMU gives it (chooser 5), two packets
+# (chooser 6).
+init = struct.pack("<13I", 0x80000002, 52, 1, 0, 1, 0, 1, 0, 1, 1580, 0, 0, 0)
+open(sys.argv[1] + "/rndis-init", "wb").write(bytes([5]) + init)
+pkts = b"".join(struct.pack("<11I", 1, 44 + len(f), 36, len(f), 0, 0, 0, 0, 0, 0, 0) + f for f in frames)
+open(sys.argv[1] + "/rndis-packets", "wb").write(bytes([6]) + pkts)' "$2"
+        ;;
     acpi_aml)
         # QEMU's DSDT as acpi/src/tests.rs makes it: a scope, a device,
         # Name (\_S5, Package (4) { Zero, Zero, Zero, Zero }), a method.
@@ -118,6 +139,83 @@ body += bytes([0x08]) + b"\\_S5_" + bytes([0x12, 0x06, 0x04, 0, 0, 0, 0])
 body += bytes([0x14, 0x08]) + b"_PTS" + bytes([0x01, 0xA3])
 table = b"DSDT" + struct.pack("<I", 36 + len(body)) + bytes(28) + body
 open(sys.argv[1], "wb").write(table)' "$2/qemu-dsdt"
+        ;;
+    bt_link)
+        # bt-3: a link message carrying an event (chooser 0); an ACL
+        # packet of 1028 bytes over two transfers, then a short one
+        # (chooser 1); Command Complete in 16-byte packets (chooser 2).
+        python3 -I -c '
+import struct, sys
+event = bytes([0x0E, 4, 1, 0x03, 0x0C, 0])
+open(sys.argv[1] + "/event", "wb").write(bytes([0, 4, 7, 4]) + struct.pack("<H", len(event)) + event)
+acl = struct.pack("<HH", 0x2040, 1024) + bytes(range(256)) * 4
+small = struct.pack("<HH", 0x2041, 3) + bytes([1, 2, 3])
+tail = acl[1024:] + small
+pieces = bytes([0x80]) + acl[:1024] + bytes([len(tail)]) + tail
+open(sys.argv[1] + "/acl", "wb").write(bytes([1]) + pieces)
+open(sys.argv[1] + "/events", "wb").write(bytes([2]) + bytes([0x0E, 4, 1, 0x03, 0x0C, 0]) + bytes(10))' "$2"
+        ;;
+    bt_l2cap)
+        # bt-4: a classic link up (0), a peer's connection request to SDP
+        # in an ACL packet (2), its configuration request; then time
+        # passing (3), the link encrypted (4), a channel asked for (5).
+        python3 -I -c '
+import struct, sys
+def signal(code, ident, data):
+    return struct.pack("<BBH", code, ident, len(data)) + data
+def acl(payload, cid=1):
+    frame = struct.pack("<HH", len(payload), cid) + payload
+    return bytes([2, 0, 2, len(frame)]) + frame
+connect = signal(2, 1, struct.pack("<HH", 1, 0x40))
+configure = signal(4, 2, struct.pack("<HH", 0x40, 0) + bytes([1, 2, 0x80, 0x02]))
+steps = bytes([0, 0]) + acl(connect) + acl(configure) + bytes([3, 60, 4, 4, 5, 0, 1, 0])
+open(sys.argv[1] + "/sdp", "wb").write(steps)
+le = bytes([0, 4]) + acl(bytes([1, 3, 0, 0x2D, 16, 7, 7]), cid=6) + acl(signal(0x14, 1, bytes(10)), cid=5)
+open(sys.argv[1] + "/le", "wb").write(le)' "$2"
+        ;;
+    bt_sdp)
+        # bt-sdp-1: a HID mouse's record as elements (chooser 0), as an
+        # answer (1), and as an answer in two pieces with a continuation
+        # state between them (2).
+        python3 -I -c '
+import struct, sys
+def el(kind, data, fixed=True):
+    sizes = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4}
+    if fixed and len(data) in sizes:
+        return bytes([kind << 3 | sizes[len(data)]]) + data
+    return bytes([kind << 3 | 5, len(data)]) + data
+seq = lambda *items: el(6, b"".join(items), False)
+u16 = lambda v: el(1, struct.pack(">H", v))
+u8 = lambda v: el(1, bytes([v]))
+uuid = lambda v: el(3, struct.pack(">H", v))
+text = lambda b: el(4, b, False)
+boolean = lambda b: bytes([5 << 3, b])
+mouse = bytes.fromhex("05010902a1010901a100050919012903150025019503750181029501750581010501093009311581257f750895028106c0c0")
+record = seq(u16(1), seq(uuid(0x1124)), u16(4), seq(seq(uuid(0x100), u16(0x11)), seq(uuid(0x11))),
+             u16(0xD), seq(seq(seq(uuid(0x100), u16(0x13)), seq(uuid(0x11)))), u16(0x100), text(b"Mouse"),
+             u16(0x202), u8(0x80), u16(0x206), seq(seq(u8(0x22), text(mouse))), u16(0x20E), boolean(1))
+answer = seq(record)
+open(sys.argv[1] + "/elements", "wb").write(bytes([0]) + answer)
+open(sys.argv[1] + "/record", "wb").write(bytes([1]) + answer)
+cut = 60
+first = bytes([1 | 1 << 6]) + answer[:cut] + bytes([0xC0])
+second = bytes([1]) + answer[cut:]
+open(sys.argv[1] + "/pieces", "wb").write(bytes([2, len(first)]) + first + bytes([len(second)]) + second)' "$2"
+        ;;
+    bt_adv)
+        # bt-adv-1: a keyboard's advertisement (flags, appearance, the HID
+        # service), its scan response (its name, with an escape in it),
+        # and an extended inquiry result with a name.
+        python3 -I -c '
+import sys
+def adv(kind, atype, addr, data, rssi):
+    return bytes([0, 1, kind, atype]) + addr + bytes([len(data)]) + data + bytes([rssi & 0xFF])
+k = bytes([1, 2, 3, 4, 5, 6])
+ad1 = bytes([2, 1, 6, 3, 0x19, 0xC1, 0x03, 3, 3, 0x12, 0x18])
+rsp = bytes([10, 9]) + b"Kbd\x1b[2J\xe2\x80\xae"
+eir = bytes([1, 6, 5, 4, 3, 2, 1, 1, 0, 0x40, 0x25, 0, 0, 0, 0xC0]) + bytes([5, 9]) + b"Keys"
+pieces = [adv(0, 0, k, ad1, -40), adv(4, 0, k, rsp, -41), bytes([3]) + eir]
+open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p in pieces))' "$2"
         ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"

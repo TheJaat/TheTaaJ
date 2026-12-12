@@ -15,6 +15,13 @@ name = "ahci"
 version = "0.1.0"
 
 [[package]]
+name = "bluetooth"
+version = "0.1.0"
+dependencies = [
+ "hid",
+]
+
+[[package]]
 name = "bochs"
 version = "0.1.0"
 
@@ -97,6 +104,10 @@ version = "0.1.0"
 
 [[package]]
 name = "heap"
+version = "0.1.0"
+
+[[package]]
+name = "hid"
 version = "0.1.0"
 
 [[package]]
@@ -235,6 +246,7 @@ dependencies = [
  "abi",
  "acpi",
  "ahci",
+ "bluetooth",
  "bochs",
  "console",
  "crypto",
@@ -249,6 +261,7 @@ dependencies = [
  "gui",
  "hda",
  "heap",
+ "hid",
  "html",
  "image",
  "input",

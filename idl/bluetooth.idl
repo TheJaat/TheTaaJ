@@ -1,0 +1,24 @@
+# Bluetooth (K219), served by btd, the host, on "bluetooth": the radios, looking for devices, and what was found. Answers are text, a line each; statuses: 0 OK, 1 NO_RADIO (none is driven), 2 BUSY (a search is already running), 3 FAILED (the radio refused; the reason is the text), 4 REFUSED (no request of this protocol). Pairing, connecting and forgetting come with bt-5 and bt-6, on "bluetooth.admin".
+protocol bluetooth 1
+
+# Init's watchdog asks: answered Answer with OK.
+request Ping 1
+    handle answer
+
+# The radios driven: a line each - its number, where it is plugged in, its address, HCI version, maker, LE or not. Answered Answer.
+request Radios 2
+    handle answer
+
+# Looks for devices for `seconds` (1 to 30; others are taken as 10), classic inquiry and LE scanning, then answers Answer with what was found, a line each: address, LE or classic, the signal, the name if it said one, and whether it is a keyboard or mouse. Found devices stay listed for Devices. Nothing is connected to.
+request Scan 3
+    seconds: u8
+    handle answer
+
+# What the last search found, as Scan answers it, without looking again. Answered Answer.
+request Devices 4
+    handle answer
+
+# What a request is answered: its status, and its text.
+reply Answer
+    status: u8
+    text: text
