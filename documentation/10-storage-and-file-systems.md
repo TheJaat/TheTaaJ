@@ -185,6 +185,7 @@ Until entry 322 every write went straight to the disk. Now writes wait in the ca
 | Writes, since J78 | Held until the volume's flushes, written in sorted runs (entry 322) | A write-back thread or timer: the order a commit needs would be the cache's to know; the flushes already say it |
 | Eviction | LRU by scanning every entry (entry 018) | A cleverer structure: 256 entries scan in far less time than one disk read |
 | Long reads | Not kept in the cache (entry 080) | Keeping them: a big program pushes out the metadata every request needs |
+| The blocks' memory | One arena for the whole cache, a block-sized slot each, slots let go reused (block-arena-1) | A `Box` per block: measured, in the guest every later lookup and read was slower, with fs-defer on up to a fifth, and 4 KiB files' reads took twice as long |
 
 ### See it work
 
