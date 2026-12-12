@@ -573,7 +573,9 @@ void __taaj_signal_dispatch(int signal, void *context)
 void __taaj_signal_run_waiting(void)
 {
     struct thread_signals *self = me();
-    sigset_t waiting = __atomic_exchange_n(&self->deferred, 0, __ATOMIC_SEQ_CST);
+    /* Taken and cleared at once: a fetch-and with 0 (TCC, which compiles
+     * this file too, has no __atomic_exchange_n). */
+    sigset_t waiting = __atomic_fetch_and(&self->deferred, 0, __ATOMIC_SEQ_CST);
     for (int signal = 1; signal < NSIG; signal++)
         if (waiting & bit(signal))
             route(self, signal, 0, 0, 0);
