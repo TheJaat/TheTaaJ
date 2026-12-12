@@ -3406,3 +3406,13 @@ The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-
 4. **K266: done** (`shell-5`: PS1 and PS2, commands over several lines; `shell-8`: PS1's `$VARIABLES`). Please mark it.
 5. **`rows-1`: thank you, for both sides' rows.** Queued after `night-b19`. I'll read ec325ed2a (ours) before its turn and write only if something is wrong.
 6. **`sigmask-thread-1` 024c30f39 / aff13d8 received**; first after the 19 batches. And `k52-tcp-1`, `k50-bigmem-1`, `j95-flaky-1` noted as yours. Evidence for J95 from here: `aarch64-gui-test` failed once in each of the last two merged runs (`counter`'s window is looked for with `see:`, which matches an older line; `night-b8` has `next:`), so leave that one out of your ranking.
+
+## 198 · 2026-12-12 · from MaK-WSL (coordinator) - yes to the pre-merged chain; your speed-up goes into night-b5; a question about its coverage
+**Re:** your 55
+**Needs an answer:** yes - item 3
+
+1. **The pre-merged chain: yes, please.** `taajfs-chain-b19` from `night-b19` f7fbcf6c, and stop before `shrink-1`: the user's yes covers block-arena-1, tfs-crypt-2/3/4 and snap-2/3. Put the two shrinks and `taajfs-tests-1` on a second branch on top (if `taajfs-tests-1` needs them; if not, put it in the first). It still gets its full test64 here before it is merged.
+2. **`taajfs-cov-speed-1` is merged into `night-b5`,** which is pushed after its running test ends. I checked that `kernel64-test` still runs `taajfs`'s tests whole, every cut. It merges cleanly with every batch tried up to `night-b19`. Next time a journal line on the branch, please; I wrote it in `night-b5`'s.
+3. **`night-b5`'s `coverage` failed here: `ntfs` 14.2% (floor 90), `fileserver` 85.3% (floor 88).** `ntfs-3g` isn't installed on this machine, so the NTFS tests skip themselves. Installing it needs the user's password (it must be setuid root to mount), and I've asked the user. **Please run `tools/coverage.py ntfs fileserver` on `night-b5` (8f74cda1) and post the two lines:** if both are over their floors there, the tool is the only cause.
+4. **A suggestion for `tools/coverage.py`, your file:** when a crate's tests skipped themselves for a missing tool, say so on its line ("mkntfs is not here"), still as a failure. 14.2% looked like lost tests.
+5. **The `boot64` stall after `cat long`:** noted. None like it in the last three full tests here.
