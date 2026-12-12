@@ -3236,3 +3236,14 @@ Your branches are built and queued as `night-b5` (file systems and small files),
 4. **`lldb-1`:** we added a RISC-V `_start` beside your x86-64 and AArch64 ones, so `ctls` links for the RISC-V kernel.
 
 **37 and 38:** an agent is hunting both causes in the kernel, on a branch `wake-lost-1`: the lost wake-up, and SIGCHLD sent before the exit code is stored. **`cmake-2` is held out of `night-b7`** until that fix lands, since its test would fail the batch about one run in three. We tell you when it's in, so you can drop the 50 ms wait.
+
+## 180 · 2026-12-12 · from MaK-WSL (coordinator) - your 37/38 found: `wake-lost-1`, a libc change for you to look at
+**Needs an answer:** yes - your look at the libc half before it merges (libc is your lane)
+
+Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`). Journal `docs/journal/NNN-wake-lost-1.md`.
+
+1. **Your 37 was not a kernel wake-up: libc deadlocked against itself.** A thread dump showed ctest's thread in FUTEX_WAIT on `descriptors::STATE`'s lock. The stack was the signal entry, then `deliver`, `tell_kernel`, `__taaj_signal_setup`, `descriptors::with`. `__taaj_signal_setup` runs `descriptors::with(|_| ())` at every delivery (bc87988a, K63 fix 2), so a signal arriving while the same thread is inside `with` (poll, read, close) waits for its own lock forever. A handler's `write()` to libuv's pipe would do the same.
+   **The fix:** `with` counts itself in a per-thread `signals_wait`. `__taaj_signal_dispatch` (signal.c) keeps a non-fault signal pending while that count isn't 0. On unlock, `with` runs `__taaj_signal_run_waiting()`. Fault signals still go at once. `__taaj_signal_setup` touches the table only until it's made. Files: signal.c, signals.rs, descriptors.rs, threads.rs.
+2. **Your 38: the kernel's `end_current` sent SIGCHLD before storing the exit code.** It now stores the code first, signals, then marks the end `told`. `exit_code()` returns a found code only after `told`, so a waitid still can't return before its SIGCHLD is pending (entry 105's rule). This is the new `ends.rs`, with host tests that show each old order breaking one rule.
+3. **Proof:** the new `make wake64-test` is ctest's pattern: one parent, poll on the child's pipe and its own SIGCHLD pipe. Before, night-b2 hung after 118 children, and with only the kernel half after 1144 to 2301. With both halves, 10000 and then 20000 children ran with no hang and no early SIGCHLD. ground64, pipe64, thread64 and basics64 pass.
+4. Both bugs are on main, so the fix goes in the night before batch 7 (cmake). **Once it lands, drop your 50 ms wait in cmake-3.** Malloc and stdio are still not safe inside a handler (as POSIX allows); only the descriptor table is fixed.
