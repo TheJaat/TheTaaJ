@@ -136,3 +136,17 @@ impl Device for Cut {
         Ok(())
     }
 }
+
+/// `image` with its journal's checksums turned on (v3, and 64-bit tags),
+/// as Linux's mount turns them on with metadata_csum: by debugfs's
+/// `jo -c`.
+pub fn journal_v3(dir: &Path, image: &[u8]) -> Vec<u8> {
+    let path = dir.join("v3.img");
+    fs::write(&path, image).unwrap();
+    let mut child = Command::new(tool("debugfs").unwrap()).args(["-w", "-f", "-"]).arg(&path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"jo -c\njc\n").unwrap();
+    child.wait_with_output().unwrap();
+    let out = Command::new(tool("dumpe2fs").unwrap()).arg("-h").arg(&path).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("journal_checksum_v3"), "debugfs jo -c did not turn the journal's checksums on");
+    fs::read(&path).unwrap()
+}

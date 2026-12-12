@@ -39,6 +39,12 @@ fn status(error: Error) -> Status {
         Error::Device(_) | Error::NotExt4(_) | Error::Unsupported(_) | Error::Journal(_) | Error::ExternalJournal(_) | Error::Corrupt(_) | Error::Checksum(..) => {
             Status::DiskError
         }
+        Error::ReadOnly(_) => Status::ReadOnly,
+        Error::NotWritten(_) => Status::NotSupported,
+        Error::Full => Status::Full,
+        Error::Exists => Status::Exists,
+        Error::NotEmpty => Status::NotEmpty,
+        Error::IntoItself => Status::IntoItself,
     }
 }
 

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use crate::extent::{find, normalize, Extent};
 use crate::write::{put16, put32};
-use crate::{u16_at, u32_at, Device, Error, Ext4, Inode, Kind, INODE_FLAG_EA_INODE, INODE_FLAG_EXTENTS, INODE_FLAG_HUGE_FILE};
+use crate::{u16_at, u32_at, Device, Error, Ext4, Inode, Kind, INODE_FLAG_EA_INODE, INODE_FLAG_HUGE_FILE};
 
 /// The last logical block an extent can name.
 const LOGICAL_MAX: u64 = u32::MAX as u64;
@@ -282,6 +282,3 @@ impl<D: Device> Ext4<D> {
         }
     }
 }
-
-/// Whether an inode's blocks are an extent tree's: for new ones.
-pub(crate) const EXTENTS: u32 = INODE_FLAG_EXTENTS;

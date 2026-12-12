@@ -196,9 +196,12 @@ fn a_cut_at_any_write_of_a_file_change_leaves_it_whole_or_not_at_all() {
     if !have_tools() {
         return;
     }
-    for (name, args) in [("default", &[][..]), ("1k", &["-b", "1024"][..])] {
+    for (name, args) in [("default", &[][..]), ("1k", &["-b", "1024"][..]), ("journal-v3", &[][..])] {
         let dir = scratch(&format!("w-cut-{name}"));
-        let image = make(&dir, args, 32, &fill);
+        let mut image = make(&dir, args, 32, &fill);
+        if name == "journal-v3" {
+            image = journal_v3(&dir, &image);
+        }
         // d/inner as four extents (every other block): the fifth needs a
         // node block.
         let mut v = Ext4::mount(MemDevice(image)).unwrap();
