@@ -46,3 +46,7 @@ None found: every line compiled and its host tests passed as merged.
 - **Host tests:** `protocols` 41, `net` 145, `ring` 11, `wifi` 29, `tls` 38 (with `audited`), `crypto` 57 (`--release --features c,audited`, as the Makefile runs them).
 - **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`; `tools/ready-check.py --full` under the test lock.
 - **The night's boot tests** (order.md): `tcp64-test`, `net64-test`, `route64-test`, `tls64-test`, `aarch64-tls-test`, `crypto-ct`, `boot64-test`, `aarch64-test`; their journals' (hosts, DNS over IPv6, the rings).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b5`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; this batch's test disks are BOOT_TEST_DISK_BLOCKS, which main keeps.
