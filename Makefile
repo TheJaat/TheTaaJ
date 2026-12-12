@@ -345,12 +345,22 @@ LIBM_LD_A64  = $(filter-out $(LIBM_LD_MUSL_DOUBLE),$(LIBM_LD_X86)) $(LIBM_LD128)
 # - before the C half joins it: a C program then links with the C
 # library's own (libc/c/fp128.c, float.c), or not at all, never with
 # one that would read its arguments from the wrong registers.
+# Since hardfloat-1 the Rust half has floating-point registers, and its
+# support library has every maths function, as one object (build-std):
+# a program that needed anything of that object got its weak log1p,
+# expm1, sinh, tgamma and the rest too, before the linker came to ours.
+# Rust's do not raise C's exception flags as they must (libc-test's
+# math/log1p and seven more, in batch 2's night test). So every name
+# both halves define is made local in Rust's: the third and fourth
+# lines are the ones the first two did not have.
 # The Rust objects also carry their LLVM bitcode (.llvmbc, .llvmcmd), for
 # link-time optimisation by a linker that can do it; no linker here
 # does, and it is most of their size, so it goes too.
 LIBC_RUST_PRIVATE = --remove-section=.llvmbc --remove-section=.llvmcmd \
                     --regex --localize-symbol='^__[a-z]*tf[a-z]*[0-9]?$$' \
-                    --localize-symbol='^(sqrt|rint|cbrt|hypot|fmin|fmax|fma|floor|ceil|trunc|round|exp|exp2|log|log2|log10|pow|sin|cos|tan|atan|atan2|fabs|copysign|fmod|ldexp|frexp|scalbn)[fl]?$$'
+                    --localize-symbol='^(sqrt|rint|cbrt|hypot|fmin|fmax|fma|floor|ceil|trunc|round|exp|exp2|log|log2|log10|pow|sin|cos|tan|atan|atan2|fabs|copysign|fmod|ldexp|frexp|scalbn)[fl]?$$' \
+                    --localize-symbol='^(a?(sin|cos|tan)h?|erfc?|expm1|log1p|fdim|[lt]gamma)f?(_r)?$$' \
+                    --localize-symbol='^(lgammaf?_r|wcslen|__(mul|div)[sd]c3)$$'
 # The stack protector and stack probes (K26), for every C and C++ program
 # and libc's own C:
 #   -fstack-protector-strong   a function with an array, or a local whose
@@ -2592,7 +2602,7 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
-	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 8192 >/dev/null
+	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 16384 >/dev/null
 	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
 	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image

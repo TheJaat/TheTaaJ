@@ -885,6 +885,8 @@ mod tests {
         let mut pixels = vec![0u32; 2];
         let mut surface = Surface::new(&mut pixels, 2, 1, 2).unwrap();
         surface.coverage_rgb(0, 0, 2, &[255, 0, 0, 0, 0, 255], 0xFFFFFF, &xrgb);
+        // A glyph of no width (a space): nothing drawn.
+        surface.coverage_rgb(0, 0, 0, &[], 0xFFFFFF, &xrgb);
         assert_eq!(pixels, [0xFF0000, 0x0000FF]);
     }
 

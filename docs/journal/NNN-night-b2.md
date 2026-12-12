@@ -96,6 +96,26 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
   - Fix: the Makefile hands the script `SYSTEM_PATH`, and its two RISC-V lints run with it.
   - Proof: with LLVM 23 in `host-tools/` and every RISC-V output deleted (user/, libc/, the kernel's and `build/`'s), `make unsafe-check` and `make riscv64-test` passed.
 
+- **The first full test (2026-12-12, 08:30 UTC): the causes of its eleven failed parts.** Two of them are bugs in programs, one hid behind a third; the others are tests that the batch had outgrown.
+
+- **An exec'd C program read its signal mask from the wrong place: a program that sent itself SIGTERM went on ("and its signal: killed by SIGTERM", `aarch64-ground2-test`).**
+  - Evidence: process 67 `ground2` of `build/aarch64/ground2.log`, after an exec, "exited with code 99": `raise(SIGTERM)` returned. On the PC the same step passed.
+  - Cause: libc's `_start` finds the top of the stack from the address of a local variable, rounded up to a page, and reads the old program's mask just under it (j57-5). That needs a frame under a page. With hardfloat-1 the Rust half is built with build-std, and the message buffers of `set_startup` and `command_line` are inlined into `_start`: its frame was more than 16 KiB on both CPUs (disassembled), so the top came out four pages too low. The mask was then whatever the stack held there: zeros on the PC, a word with SIGTERM's bit on AArch64, which made it a blocked signal. `pthread_getattr_np`'s stack top (K25) was four pages too low as well, on both.
+  - Fix: `_start` only finds the top, and calls `begin`, never inlined, with it. The address is worked out once.
+  - Proof: `_start`'s frame is 16 bytes on AArch64 and 8 on the PC (disassembled).
+- **C programs got Rust's `log1p`, `expm1`, `sinh`, `tgamma` and `lgamma_r`, not libc's (`conformance64-test`, `aarch64-conformance-test`: eight and nine math tests that passed before).**
+  - Evidence: "bad fp exception: RN log1p(-0x1p+0)=-inf, want DIVBYZERO got 0". `llvm-nm` on `libc.a` showed both: `T log1p` in `log1p.o`, and `W log1p` in the `compiler_builtins` object.
+  - Cause: also hardfloat-1. Rust's support library for a target with floating-point registers has every maths function, and build-std makes it one object. Anything a program needs of that object brings in its weak maths too, and the linker then never comes to ours. Rust's do not raise C's exception flags.
+  - Fix: `LIBC_RUST_PRIVATE` (Makefile) makes local every name both halves define: 33 more on each CPU. `tools/thin-archive.py` now stops the build if there is one, so a new toolchain cannot bring this back.
+  - Proof: no name is in both, in `libc.a` for the PC, AArch64 and RISC-V.
+- **`cexec` could not exec itself: "no such file or directory" (`boot64-test`, `boot64-uefi-test`).** It asked for `/cexec`, and the disk keeps programs in `/bin` since batch 3. The same failure is in AArch64's `keys.log`, where nothing checks for it. Because `cexec` stopped there, its check that the mask crosses an exec never ran, which hid the first bug. Fix: `/bin/cexec`.
+- **`coverage`: net 96.8% (floor 97), gfx 99.6% (100), gui 94.1% (95).** The batch's new code came with too few tests. Fix: tests for the toolkit's grid and large labels, subpixel glyphs and cut glyphs, an empty glyph, and the HTTP client's refusals. Now 97.2, 100 and 95.5; the floors stay.
+- **`aarch64-crashrec-test`: "Disk full".** Its 8 MiB boot partition holds two kernels, and they have grown. Fix: 16 MiB.
+- **`trace64-test`: no trace.** It waits for "the last", from `trace`'s "the last 12 events". debug-kernel-2's self-test now says "since the last detach" at boot, so the wait ended at once, and the machine was stopped before the two seconds were over. Fix: it waits for the whole phrase.
+- **`crashstop64-test`: "init-2: the next boot's loader did not hand init's record over".** The boot never began: its log file was never made. The script counted its 150 seconds from when it asked `boot-slots.sh` for a turn, and the machine was full. Fix: the time counts from QEMU's start, in `crashwords-test.sh` too, which printed the same "cannot open" and passed by luck.
+- **`logspace64-test`: "two copies of a 51 KiB program did not fit".** They did fit: the program is 47,176 bytes now, and the test looked for 51,272. Fix: the size is read from the disk.
+- **`aarch64-smmu-test`: "16 refusals".** All 16 are edu's one write after its mapping closed, at the right page. QEMU translates its 64 bytes in pieces there, and the SMMU reports each one. This test had never been booted (iommu-4 left it for the night). Fix: every refusal must be that write's, however many.
+
 ## Testing note
 
 - **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass, 2 ignored. `abi`'s tests: 74 pass.
