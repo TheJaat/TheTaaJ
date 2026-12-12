@@ -1933,6 +1933,30 @@ static int masks_report(void)
 
 static int chld_count;
 
+/* wake-lost-1's pattern: a handler that writes to a pipe (libuv's
+ * does), its signal coming while this thread and another are both in
+ * descriptor calls - the descriptor table's lock held by one or the
+ * other. Never run inside it: its write() would wait for its own
+ * thread's lock. */
+static int write_pipe[2];
+static int write_runs, write_stop;
+
+static void masks_write_handler(int signal)
+{
+    (void)signal;
+    char one = 's';
+    if (write(write_pipe[1], &one, 1) == 1)
+        __atomic_fetch_add(&write_runs, 1, __ATOMIC_SEQ_CST);
+}
+
+static void *masks_descriptor_calls(void *unused)
+{
+    (void)unused;
+    while (!__atomic_load_n(&write_stop, __ATOMIC_SEQ_CST))
+        fcntl(write_pipe[0], F_GETFL);
+    return NULL;
+}
+
 static void masks_on_chld(int signal)
 {
     (void)signal;
@@ -2052,6 +2076,41 @@ static void thread_masks(void)
 
     sigaction(SIGUSR1, &old1, NULL);
     sigaction(SIGUSR2, &old2, NULL);
+
+    /* A handler that writes, while two threads make descriptor calls:
+     * 300 signals to the process, sent by this thread one at a time,
+     * every one run - its byte in the pipe - and nothing hangs. */
+    if (pipe(write_pipe) == 0) {
+        fcntl(write_pipe[0], F_SETFL, O_NONBLOCK);
+        struct sigaction writes = {0}, old_writes;
+        writes.sa_handler = masks_write_handler;
+        sigaction(SIGUSR1, &writes, &old_writes);
+        write_runs = 0;
+        write_stop = 0;
+        pthread_t other;
+        pthread_create(&other, NULL, masks_descriptor_calls, NULL);
+        int done = 0, read_back = 0;
+        for (int i = 0; i < 300; i++) {
+            kill(getpid(), SIGUSR1);
+            long long until = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+            while (__atomic_load_n(&write_runs, __ATOMIC_SEQ_CST) <= i && now_ns(CLOCK_MONOTONIC) < until)
+                fcntl(write_pipe[0], F_GETFL);
+            done += __atomic_load_n(&write_runs, __ATOMIC_SEQ_CST) > i;
+            char bytes[64];
+            ssize_t got;
+            while ((got = read(write_pipe[0], bytes, sizeof bytes)) > 0)
+                read_back += (int)got;
+        }
+        __atomic_store_n(&write_stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(other, NULL);
+        check(done == 300 && write_runs == 300 && read_back == 300,
+              "a handler that writes to a pipe, sent while two threads make descriptor calls: each run once, none hung");
+        sigaction(SIGUSR1, &old_writes, NULL);
+        close(write_pipe[0]);
+        close(write_pipe[1]);
+    } else {
+        check(0, "a pipe for the writing handler");
+    }
 
     /* SIGCHLD through hand-offs: this thread blocks it, another takes it;
      * one for each child, no more. */
