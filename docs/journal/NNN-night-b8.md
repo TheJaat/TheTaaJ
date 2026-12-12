@@ -77,7 +77,13 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
   - *Evidence:* `boot64-test`: `FAIL: no output matching "^got hup\s*$"`; the log has the usage line for `kill -s HUP $$`, and "unknown command: hello".
   - *Cause:* in `shell.rs`, one pattern served `kill -NAME TARGET` and `kill -s NAME TARGET`, and its guard wanted a dash on the name in both; with `-s` the name has none, so it never matched. And shell-7's test typed `hello &`: `hello` is a boot module, not a program on the test's disk, so nothing started and no SIGCHLD came.
   - *Fix:* a pattern for each form, both through `signal_named`. The test types `wc welcome &`.
-  - *Proof:* `cargo check` of `shell`; the boot is written below the batch's merge, or is its test64.
+  - *Proof:* `boot64-test` booted on the fixed batch (2026-12-12): `got hup` and `got chld` are in its log.
+- **Three more checks of `boot64-test` looked in the log for what is only drawn.** Every pattern of the test was run over that boot's log, not only up to the first miss.
+  - *Evidence:* `33m'q q'`, `41m|` and "syntax error: '|' where a command should be" are in no PC log.
+  - *Cause:* as "-c  bytes" above: shell-10, -12 and -14 draw the line being typed with `screen_only`.
+  - *Fix:* they are `EXPECT_SH1_DRAWN`, set for `aarch64-keys-test` alone: its terminal is the serial port, so its log is the screen.
+  - *Proof:* `aarch64-keys-test` booted: all three are in its log.
+- **`cexec` fails on this batch until main is merged in** (both boots): `/cexec` for `/bin/cexec`, and an exec'd program reading its signal mask from the wrong place. Both are `night-b2`'s fixes (4427604d), on main.
 
 1. **term-24's shell did not compile with K45's.**
    - Evidence: after the textual merge, `cargo check` of `shell` gave three errors:
