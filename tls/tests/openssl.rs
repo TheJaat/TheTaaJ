@@ -232,14 +232,15 @@ fn our_client_to_openssls_server() {
 /// Our server, echoing a line back, and `openssl s_client` checking it:
 /// the chain to root.pem, the name, and the echo.
 fn s_client_to_our_server(suite: &str) {
-    s_client_to_a_server(suite, false, None);
+    s_client_to_a_server::<Ours>(suite, false, None);
 }
 
 /// As above; with `ecdsa`, our server's key is ECDSA P-256 (tls-3), read
 /// from its PKCS #8 file, and s_client trusts only the ECDSA root.
 /// `groups`, if any, is s_client's -groups: its key share is the first's
-/// (tls-4: our server takes X25519's or P-256's).
-fn s_client_to_a_server(suite: &str, ecdsa: bool, groups: Option<&str>) {
+/// (tls-4: our server takes X25519's or P-256's). `S` is the server's
+/// suite.
+fn s_client_to_a_server<S: Suite>(suite: &str, ecdsa: bool, groups: Option<&str>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let serving = std::thread::spawn(move || {
@@ -251,7 +252,7 @@ fn s_client_to_a_server(suite: &str, ecdsa: bool, groups: Option<&str>) {
             let chain = vec![std::fs::read(certs("leaf.der")).unwrap(), std::fs::read(certs("intermediate.der")).unwrap()];
             (chain, ServerKey::Ed25519(std::fs::read(certs("leaf.seed")).unwrap().try_into().unwrap()))
         };
-        let mut server = Connection::<Ours>::server(ServerConfig { chain, key, random: random::<SERVER_RANDOM>(2) }).unwrap();
+        let mut server = Connection::<S>::server(ServerConfig { chain, key, random: random::<SERVER_RANDOM>(2) }).unwrap();
         pump(&mut server, &mut stream, |s| s.readable() >= 6 || s.peer_closed()).unwrap();
         let mut line = vec![0u8; server.readable()];
         server.read(&mut line);
@@ -294,20 +295,24 @@ fn openssls_client_to_our_ecdsa_server() {
     if !have_openssl() {
         return;
     }
-    s_client_to_a_server("TLS_AES_128_GCM_SHA256", true, None);
-    s_client_to_a_server("TLS_CHACHA20_POLY1305_SHA256", true, None);
+    s_client_to_a_server::<Ours>("TLS_AES_128_GCM_SHA256", true, None);
+    s_client_to_a_server::<Ours>("TLS_CHACHA20_POLY1305_SHA256", true, None);
 }
 
 /// s_client with only X25519MLKEM768 (mlkem-1), with it first, with only
 /// P-256, with P-256 first, and with only X25519 (tls-4): our server takes
-/// the share it is sent. OpenSSL names the group it used.
+/// the share it is sent. OpenSSL names the group it used. Our server in
+/// each suite: with the audited one, mlkem-native encapsulates to
+/// OpenSSL's ML-KEM key (mlkem-2).
 #[test]
 fn openssls_client_to_our_server_by_group() {
     if !have_openssl() {
         return;
     }
     for groups in ["X25519MLKEM768", "X25519MLKEM768:X25519", "P-256", "P-256:X25519", "X25519"] {
-        s_client_to_a_server("TLS_AES_128_GCM_SHA256", false, Some(groups));
+        s_client_to_a_server::<Ours>("TLS_AES_128_GCM_SHA256", false, Some(groups));
+        #[cfg(feature = "audited")]
+        s_client_to_a_server::<crypto::Audited>("TLS_AES_128_GCM_SHA256", false, Some(groups));
     }
 }
 
