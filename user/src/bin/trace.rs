@@ -26,13 +26,13 @@ use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-const KINDS: [u16; 9] = [kind::SYSCALL, kind::SEND, kind::RECEIVE, kind::SWITCH, kind::FAULT, kind::INTERRUPT, kind::SAMPLE, kind::IPC, kind::SYSCALL_END];
+const KINDS: [u16; 10] = [kind::SYSCALL, kind::SEND, kind::RECEIVE, kind::SWITCH, kind::FAULT, kind::INTERRUPT, kind::SAMPLE, kind::IPC, kind::SYSCALL_END, kind::CHOSEN];
 
 /// The span's events, counted.
 #[derive(Default)]
 struct Counts {
     events: u64,
-    by_kind: [u64; 9],
+    by_kind: [u64; 10],
     by_cpu: Vec<u64>,
     by_pid: Vec<(u32, u64)>,
 }
@@ -123,7 +123,7 @@ fn main() -> i64 {
         lost += trace.read(&mut from, |event| batch.push(event));
         batch.sort_by_key(|event| event.time);
         if calls {
-            const STEPS_OF_A_CALL: [u16; 6] = [kind::SYSCALL, kind::SYSCALL_END, kind::IPC, kind::SWITCH, kind::SEND, kind::RECEIVE];
+            const STEPS_OF_A_CALL: [u16; 7] = [kind::SYSCALL, kind::SYSCALL_END, kind::IPC, kind::CHOSEN, kind::SWITCH, kind::SEND, kind::RECEIVE];
             kept.extend(batch.iter().filter(|e| STEPS_OF_A_CALL.contains(&e.kind)));
         }
         for event in &batch {

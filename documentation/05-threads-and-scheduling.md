@@ -815,7 +815,7 @@ Rust notes: `compare_exchange(false, true, ...)` is an atomic "if it is false, m
 
 The idle CPU must not miss a thread that arrives just as it decides to sleep. That is rule 2 again: in `pick_next_as`, a CPU about to idle first says so (`this.idling.store(true, SeqCst)`), then a memory fence, then looks once more at all the queues. A host test, `a_cpu_about_to_idle_takes_a_thread_woken_as_it_looked` (`sched.rs:3207`), checks this.
 
-The tick stays as a **safety net**: even if an interrupt were lost, the idle CPU would look again at its next tick.
+The tick stays as a **safety net**: even if an interrupt were lost, the idle CPU would look again at its next tick. (Since K72, below, an idle CPU other than CPU 0 has no tick. The net is then CPU 0's tick: an idle CPU 0 looks at every queue's published head at each tick, and takes a thread left waiting in any of them.)
 
 Entry 047 measured the gain. A thread woken by a busy CPU ran on an idle one after a median of 207-459 us with the interrupt, against 2841-4801 us without it.
 
@@ -840,6 +840,46 @@ fn stop_ticks_while_idle() {
 
 CPU 0 keeps ticking because it keeps the system's time. When the idle CPU is woken (by a reschedule interrupt or its timer), `schedule_as` starts with `arch::timer_resume_ticks()`: the chosen thread needs its slice counted. Entry 252 also fixed a race that sometimes mixed the shell's greeting with boot output.
 
+**sched-13 (K?-cpu2-idle): the last look, with interrupts masked up to the halt.** Twice, AArch64's 4-CPU boot had a CPU that ran none of the self-test's four spinning threads. The cause was a gap between the idle loop's last look and its halt. The idle loop used to:
+1. look at its `reschedule` flag, with interrupts on;
+2. stop its ticks;
+3. halt.
+
+An interrupt between 1 and 3 runs `schedule` on the way out (section 2). Suppose that while it runs, another CPU claims this one again, and marks it in `pokes` to be interrupted. `schedule` ends with `tell_idle_cpus`, which collects the marks and leaves out its own CPU: "it is not halted, and will look". But then it returns past the look, and halts. The CPU sleeps with its promise set, so every later offer passes it over, and no interrupt is coming. Step by step:
+
+| # | CPU 0 | CPU 1 (idle, ticks stopped) |
+|---|---|---|
+| 1 | | looks: no request |
+| 2 | claims CPU 1 for thread A, interrupts it; then takes A itself | |
+| 3 | | takes the interrupt after its look: `schedule` finds nothing |
+| 4 | claims CPU 1 again for thread B, marks it in `pokes` | |
+| 5 | finds `pokes` empty: sends nothing | collects its own mark: sends nothing |
+| 6 | | returns past its look, and halts, claimed |
+
+The fix makes the look the last thing before the halt, with nothing able to run in between. The loop is now `Scheduler::idle_round`, in the library so that the host tests can drive it, with the CPU's part behind a trait, `IdleCpu`:
+
+`kernel/kernel64/src/sched.rs` (`idle_round`, trimmed)
+```rust
+        here.disable_interrupts();
+        compiler_fence(SeqCst);
+        if self.reschedule_pending(cpu) {
+            here.enable_interrupts();
+            here.preempt();
+            return;
+        }
+        here.stop_ticks();
+        here.halt();
+        here.enable_interrupts();
+```
+
+`halt` is `arch::halt_masked`. On x86 it is `sti; hlt`: the `sti` takes effect only after the next instruction, so no interrupt can come between the two. On AArch64 it is a `wfi` with interrupts still masked. A pending interrupt ends a `wfi` even when it is masked, and is taken when the loop unmasks right after. Either way an interrupt that comes after the look ends the halt at once, and the next turn looks again.
+
+Rust note: `compiler_fence` emits no instruction. It stops the compiler from moving memory accesses across it. `disable_interrupts` is inline assembly marked `nomem`, which tells the compiler it touches no memory, so without the fence the compiler could load `reschedule` before the mask.
+
+The host test `an_idle_cpu_never_halts_claimed` plays CPU 0's moves at every point where CPU 1 lets interrupts in. A copy of the old loop loses CPU 1 (asserted, to show the bug); `idle_round` never does.
+
+On the PC this race could only delay a thread by up to a tick, because CPU 0's tick is the safety net above. On AArch64 the 4-CPU self-test, which waits for every CPU to run a spinner, showed it as a failure. The same branch also put a `dsb ishst` before AArch64's cross-CPU interrupt (chapter 17).
+
 ### Why this way
 
 From entries 047, 181 and 252:
@@ -855,6 +895,7 @@ From entries 047, 181 and 252:
 | Vector | 0xF0, high priority class (047) | A low vector: it would wait behind device interrupts |
 | Idle polling | Not kept (181) | 50/100/200 us of polling: no measurable gain under nested KVM |
 | Idle CPUs' tick | Stopped, except on CPU 0 (252) | 100 interrupts a second each for nothing |
+| The idle loop's last look | With interrupts masked, up to a halt that keeps them masked (sched-13) | With interrupts on: an interrupt between the look and the halt could leave the CPU halted, claimed, with nobody to interrupt it |
 
 ### See it work
 
