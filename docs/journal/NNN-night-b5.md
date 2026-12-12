@@ -60,6 +60,14 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
    - Fix: the test expects `NameTooLong`, as WRITE.
    - Proof: `fileserver`'s 145 host tests pass.
 
+- **`coverage` failed in the batch's full test: `ntfs` 14.2% (floor 90), `fileserver` 85.3% (floor 88).**
+  - *Evidence:* `test64`'s `coverage`, 2026-12-12, on MaK-WSL. The same log has `ntfs-check: mkntfs is not installed ... not checked`.
+  - *Cause:* the machine, not the batch. `ntfs`'s tests make volumes with `mkntfs` and fill them through `ntfs-3g`; `fileserver`'s NTFS tests do too. Without those programs the tests skip themselves and pass, and the lines they would run are not counted. The batch was built on TheJat-WSL, which has them.
+  - *Fix:* `ntfs-3g` and `exfatprogs` installed on the machine that tests. Unpacking the package is not enough: without root, `ntfs-3g` mounts only as the installed program, which is setuid root. The floors are left as they are.
+  - *Proof:* `coverage` on a machine that has them.
+
+`taajfs-cov-speed-1` (TheJat-WSL) was merged in here, so that the rest of the queue has it. Under coverage only (`TAAJ_COVERAGE`, set by `tools/coverage.py`), taajfs's longest tests run fewer rounds and the crate is built at opt-level 1: 883 s of CPU to 315 s on TheJat-WSL, with its lines still at 95% or more. `cargo test` in `kernel64-test` runs them whole, so every cut is still tested on every night.
+
 ## Risks
 
 - **`serve.rs` is joined by hand from four branches** (smallfiles-2 to -4, watch-sweep-1) on night-b4's scrub, trim and live queries. The tests that cover it: `taajfs`, `scrub`, `trim`, `livecheck`, `watchcheck`, `mnt64-test`, `smallfiles64-test` (not in test64).
