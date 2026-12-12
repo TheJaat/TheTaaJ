@@ -68,6 +68,7 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
 
 ## Risks
 
+- **On `night-b10a`, not `night-b10` (night-b11a).** TheKernel's side was rebuilt so no commit is authored `TheJat` (see night-b10's journal, its first risk): every TheKernel commit after night-b9's kernel (ba7759d) written again with `git filter-branch --env-filter` changing only the name `TheJat` to `The-Jat`. This batch's own kernel commits got new hashes as they descend from the re-authored ones; trees, messages and dates are as they were. `night-b11`'s TheKernel (9598657) and `night-b11a`'s (e7ebafa) have the same tree. TheTaaJ's `night-b11a` is `night-b11` with `night-b10a` merged in, `kernel` at e7ebafa, and these notes. `night-b10` and `night-b11` are left as they were: no force-push.
 - **`net-usb-1` comes in after `usbnet-fix-1`**, as mailbox 176/36 asks; `usb64-test` and `net64-test` test the pair.
 - **The boot record on AArch64** (step 8) is handed to init beside the command line; init reads `bootdisk` the same way on both. `usb64-test`'s stick-as-disk boot and `boot64-uefi-test` test it.
 - **`usb-iso-1` and `watchdog-1`** (U's class numbers) are not in yet.
