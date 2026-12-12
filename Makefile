@@ -1421,6 +1421,15 @@ endif
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/nvme-test.sh $(ISO64_IMG) $(NVME64_LOG).disk $(NVME64_LOG)
 	@echo "nvme64-test passed"
 
+# The system's disk on an SD card in an SD card reader (K220): QEMU's
+# sdhci-pci and a 16 MiB sd-card - a power of two, as QEMU wants - so
+# the test disk is 4096 blocks (scripts/sdhci-test.sh).
+SDHCI64_LOG = $(BUILD_DIR)/sdhci64.log
+sdhci64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SDHCI64_LOG).disk,4096)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/sdhci-test.sh $(ISO64_IMG) $(SDHCI64_LOG).disk $(SDHCI64_LOG)
+	@echo "sdhci64-test passed"
+
 # The IOMMU (K27) and DMA into a program's own memory (K80): a q35 with
 # QEMU's VT-d, the disk on NVMe through it, and QEMU's edu device, whose
 # driver checks what a device may and may not reach
@@ -2032,7 +2041,7 @@ tools-check:
 # miri`) it says so and passes.
 BIGENDIAN_TARGET = s390x-unknown-linux-gnu
 BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
-BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb registry syslog acpi heap input console gfx gui script
+BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme sdhci usb registry syslog acpi heap input console gfx gui script
 BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto aml)
 HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
 .PHONY: bigendian-test $(BIGENDIAN_PARTS)
@@ -2075,6 +2084,7 @@ kernel64-test:
 	cd virtio && cargo test
 	cd ahci && cargo test
 	cd nvme && cargo test
+	cd sdhci && cargo test
 	cd acpi && cargo test
 	cd e1000 && cargo test
 	cd hda && cargo test
@@ -4798,6 +4808,7 @@ TEST64_PARTS = \
 	uefi-place64-test \
 	ahci64-test \
 	nvme64-test \
+	sdhci64-test \
 	iommu64-test \
 	iommu64-amd-test \
 	install64-test \

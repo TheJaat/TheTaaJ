@@ -38,6 +38,7 @@ dependencies = [
  "e1000",
  "hda",
  "nvme",
+ "sdhci",
  "usb",
  "virtio",
 ]
@@ -177,6 +178,10 @@ name = "script"
 version = "0.1.0"
 
 [[package]]
+name = "sdhci"
+version = "0.1.0"
+
+[[package]]
 name = "servicefile"
 version = "0.1.0"
 dependencies = [
@@ -257,6 +262,7 @@ dependencies = [
  "registry",
  "ring",
  "script",
+ "sdhci",
  "servicefile",
  "speech",
  "syslog",

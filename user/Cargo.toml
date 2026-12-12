@@ -52,6 +52,7 @@ virtio = { path = "../virtio" }
 bochs = { path = "../bochs" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
+sdhci = { path = "../sdhci" }
 e1000 = { path = "../e1000" }
 hda = { path = "../hda" }
 usb = { path = "../usb" }
