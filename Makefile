@@ -1780,7 +1780,11 @@ idl-check:
 	@for h in protocols/include/taaj/*.h; do printf '#include <taaj/%s>\nint main(void) { return 0; }\n' "$$(basename $$h)" | cc -x c -fsyntax-only -Wall -Werror -Iprotocols/include - || exit 1; done
 	@echo "idl-check: every protocol is what idl/ says, no released layout changed under its version, and the C headers compile"
 
-unsafe-check: user64 user-aarch64
+# user-riscv64 and cprogs-riscv64 too: the RISC-V kernel it lints takes those programs in with
+# include_bytes!, and a tree that never built them stopped ready-check
+# ("couldn't read .../riscv64gc-unknown-none-elf/release/hello": night-b2's
+# night test, 2026-12-12).
+unsafe-check: user64 user-aarch64 user-riscv64 cprogs-riscv64
 	@USER_A64_BINS="$(USER_A64_BINS)" sh tools/unsafe-check.sh
 
 # The host tests under Miri, every crate with unsafe in it (K187): a

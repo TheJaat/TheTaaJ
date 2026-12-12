@@ -78,6 +78,12 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
 - **None of this is booted here.** The night's `make test64` on this branch is the test. `riscv64-test` and `loongarch64-test` cover the two kernels' `_skip`.
 - **`debugserver` on RISC-V refuses.** Debugging programs there needs gdbremote's RISC-V layout and the kernel's debugging calls on RISC-V: an item for later, not this batch.
 
+- **ready-check's unsafe-check failed in the night runner's tree: "couldn't read .../user/target/riscv64-cc/riscv64gc-unknown-none-elf/release/hello", then `build/c-riscv64/ctls`.**
+  - Evidence: night-b2's second try (2026-12-12) stopped in ready-check before make test64. The same `make unsafe-check` in a fresh worktree gave the same errors.
+  - Cause: `tools/unsafe-check.sh` lints the RISC-V kernel (K169), and that kernel takes the RISC-V user programs and the C program `ctls` in with `include_bytes!`. `unsafe-check` depended only on `user64` and `user-aarch64`, so a tree that had never built the RISC-V programs could not compile the kernel it was linting. Developers' trees had them from earlier builds.
+  - Fix: `unsafe-check` also depends on `user-riscv64` and `cprogs-riscv64`, with a comment saying why.
+  - Proof: `make unsafe-check` in that fresh worktree then passed ("every unsafe block, impl and public unsafe fn says why").
+
 ## Testing note
 
 - **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass, 2 ignored. `abi`'s tests: 74 pass.
