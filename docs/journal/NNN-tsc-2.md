@@ -1,6 +1,14 @@
 # The clock's rate: kvmclock's scale under KVM, refined against the CMOS clock elsewhere (tsc-2)
 
+> **Author note (2026-12-10, the user's decision):** TheKernel commit(s) a9f8649 on this branch carry the author `TheJat` (a fresh worktree's submodule, before its `user.name` was set). They are re-authored as `The-Jat` when merged; the branch is not rewritten (no force-push).
+
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. On `tsc-1` (needs it first). The rest of tsc-1, the bug found by TheJat-WSL's soak-1.*
+
+
+> **Merge tsc-2 and tsc-3 together, never tsc-2 alone** (2026-12-10). Under host load tsc-2's PIT measurement can be 8.6% off (-86025 ppm in tsc-3's runs with every host CPU busy). Under KVM tsc-2 uses kvmclock's rate and only logs the PIT beside it, but its 1000 ppm check then fails the boot. Without kvmclock, the PIT's rate is the clock's until the CMOS clock refines it. tsc-3 fixes the measurement.
+
+
+> **Author name, to fix at merge (2026-12-10):** this branch's TheKernel commit(s) a9f8649 carry the author `TheJat`, not `The-Jat` (rule 3). The worktree's fresh submodule clone had no local `user.name`, so it used the global one. The email is the usual one. Not force-pushed: whether to re-author them at merge or to rewrite the branch is the user's decision. All six such commits: 98d4cab, 71087c2 (console-fast-1), a9f8649 (tsc-2), 29709f0 (tsc-3), 42bc319 (k14-prt-1), eef0ad7 (k80-nvme-1).
 
 ## Why
 
@@ -75,3 +83,23 @@ tsc-1 brought the clock's rate under KVM from about +600 ppm to about +90 ppm by
 
 - kvmclock's time as the clock itself, for a TSC KVM does not mark stable. This KVM marks it stable. Such a host would now log it.
 - The same on AArch64, whose CNTFRQ states its rate and needs none of this.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests: `kvmclock_rate` (this PC's 2918.4 MHz scale, a slow TSC, nonsense scales, offered only by KVM with the bit) and `rate_from_cmos_edges`. Together with tsc-1's tests, the `tscrate` and `hypervisor` tests (9) pass.
+- **soak-1's measure** (`make soak64 SOAK_MINUTES=3`, KVM, this PC, host TSC 2918.400 MHz). Each run used soak-1 with this kernel merged locally; the merge was not pushed. "Refined" is the same run with QEMU given `-cpu qemu64,kvmclock=off` by a wrapper for the run only, so that the PIT path and its refinement were used.
+
+  | | rate | vs the host's TSC | drift column (64 s, 124 s, 182 s) |
+  |---|---|---|---|
+  | before tsc-1 | 2920185200 Hz | +612 ppm | -569, -599, -611 |
+  | tsc-1 | 2918654870 Hz | +87 ppm | -59, -92, -82 |
+  | tsc-2, kvmclock | 2918400000 Hz | 0 ppm | +49, -30, -19 |
+  | tsc-2, refined (PIT -35 ppm) | 2918382284 Hz | -6 ppm | +78, +7, +25 |
+
+  The rate is now exact under KVM, and within 10 ppm where it is refined. The drift column no longer follows the rate: it moves by ±50-80 ppm around zero from sample to sample. That is the soak's own resolution (the guest's time is read through the shell), not the clock's.
+- Boots: `make boot64-test smp64-test` (KVM) passed, with `TSC 2918400000 Hz: stated by KVM (kvmclock's scale) ...; the PIT measured ... (+70 ppm)`.
+- TCG (The-Jat's way): `make boot64-test TAAJ_ACCEL=tcg` (which runs `smp64-test` first) passed after bugs 2-4 below. Under TCG there is no kvmclock, so the PIT path and the refiner run: `[clock] the TSC's rate refined against the CMOS clock over 5 s: 2918387177 Hz, to within 1 ppm; the PIT's was +35 ppm`. One edge was retried, so the span was 5 s.
+- KVM again after those fixes: `make boot64-test` (with `smp64-test`) passed.
+- The soak runs above were taken before the thread was moved and kept (bugs 2 and 3). Those changes do not touch the measurement.
