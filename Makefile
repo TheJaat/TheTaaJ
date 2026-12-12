@@ -2319,6 +2319,8 @@ libc-test:
 	$(LIBC_DIR)/target/words-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/sh.rs -o $(LIBC_DIR)/target/sh-test
 	$(LIBC_DIR)/target/sh-test
+	rustc --edition 2021 --test $(LIBC_DIR)/src/imaged.rs -o $(LIBC_DIR)/target/imaged-test
+	$(LIBC_DIR)/target/imaged-test
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(LIBC_DIR)/target/host
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \

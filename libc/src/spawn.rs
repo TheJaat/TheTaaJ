@@ -985,7 +985,7 @@ fn start(
                 // writable, it stays as it was, which is no error.
                 let _ = taaj::memory_seal(memory);
                 times.mark(4);
-                Ok((file, String::from(files.directory()), memory))
+                Ok((file, String::from(files.directory()), memory, size))
             }
             _ => {
                 let _ = taaj::close(memory);
@@ -995,10 +995,21 @@ fn start(
     });
     match found {
         // In its own tree, it starts at its root.
-        Ok((file, directory, memory)) => {
+        Ok((file, directory, memory, size)) => {
             let directory = if root.is_some() { String::new() } else { directory };
-            let asked = ask_init(&file, &directory, memory, name, arguments, standard, environment, root.as_ref(), exec);
+            // K216: a program linked against shared libraries is started
+            // from the image imaged prepares; a static one asks nothing.
+            let image = match prepared(&file, memory, size) {
+                Ok(image) => image,
+                Err(code) => {
+                    let _ = taaj::close(memory);
+                    standard.close();
+                    return Err(code);
+                }
+            };
             times.mark(5);
+            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec);
+            times.mark(6);
             times.say();
             asked
         }
@@ -1013,6 +1024,100 @@ extern "C" {
     fn getenv(name: *const c_char) -> *const c_char;
 }
 
+/// What init is handed for the program in `memory` (its sealed file,
+/// `size` bytes): the file itself, or - for a program linked against
+/// shared libraries, if imaged prepared it - the image, the file then
+/// let go of. ENOEXEC if imaged refused it (the reason to stderr).
+/// The decision is imaged.rs's, tested on the host.
+fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
+    use crate::imaged::{decide, Answer, Ask, Start, PATIENCE_TICKS, REASON_MAX};
+    // The header and program headers, read where the file already is:
+    // mapped, read-only. Only the pages read are touched.
+    let Ok(address) = taaj::memory_map(memory, false) else {
+        return Ok(memory);
+    };
+    let Ok(length) = usize::try_from(size) else {
+        let _ = taaj::memory_unmap(address);
+        return Ok(memory);
+    };
+    // SAFETY: the mapping is `size` bytes, read-only, and is unmapped
+    // below, after its last use.
+    let bytes = unsafe { core::slice::from_raw_parts(address, length) };
+    // Only now, and only for a dynamic program, the registry is asked.
+    struct Imaged {
+        file: Handle,
+    }
+    impl Ask for Imaged {
+        type Handle = Handle;
+        fn ask<'a>(&mut self, request: &[u8], reason: &'a mut [u8; REASON_MAX]) -> Answer<'a, Handle> {
+            use taaj::rights::{READ, TRANSFER};
+            let Some(service) = taaj::services().and_then(|services| services.lookup("imaged").ok()) else {
+                return Answer::None;
+            };
+            let close = |handles: &[Handle]| {
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+            };
+            // The file read-only, and a channel for the answer: the
+            // service's own is every asker's.
+            let (Ok(file), Ok((ours, theirs))) = (taaj::duplicate(self.file, READ | TRANSFER), taaj::channel_create()) else {
+                close(&[service]);
+                return Answer::None;
+            };
+            if taaj::send(service, request, &[file, theirs]).is_err() {
+                close(&[service, file, theirs, ours]);
+                return Answer::None;
+            }
+            close(&[service]);
+            let deadline = taaj::ticks() + PATIENCE_TICKS;
+            let mut message = [0u8; 4 + REASON_MAX];
+            let mut handles = [0 as Handle; 1];
+            let got = match taaj::object_wait_until(&[ours], deadline) {
+                Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
+                _ => None,
+            };
+            close(&[ours]);
+            let Some((n, count)) = got else {
+                return Answer::None;
+            };
+            let image = (count > 0).then_some(handles[0]);
+            match crate::imaged::prepared(&message[..n]) {
+                Some((status, text)) => {
+                    reason[..text.len()].copy_from_slice(text.as_bytes());
+                    let reason = core::str::from_utf8(&reason[..text.len()]).unwrap_or("");
+                    Answer::Given { status, reason, image }
+                }
+                None => {
+                    if let Some(image) = image {
+                        close(&[image]);
+                    }
+                    Answer::None
+                }
+            }
+        }
+        fn close(&mut self, handle: Handle) {
+            let _ = taaj::close(handle);
+        }
+    }
+    let mut reason = [0u8; REASON_MAX];
+    let start = decide(&mut Imaged { file: memory }, bytes, file, &mut reason);
+    let _ = taaj::memory_unmap(address);
+    match start {
+        Start::File => Ok(memory),
+        Start::Image(image) => {
+            let _ = taaj::close(memory);
+            Ok(image)
+        }
+        Start::Refused(why) => {
+            let line = alloc::format!("posix_spawn: imaged refused /{file}: {why}\n");
+            // SAFETY: the line's bytes, for as long as the call.
+            let _ = unsafe { crate::descriptors::write(2, line.as_ptr().cast(), line.len()) };
+            Err(ENOEXEC)
+        }
+    }
+}
+
 /// Where a command - a name with no '/' - is looked for, in order: the
 /// directories in PATH, split at ':' (an empty one is the current
 /// directory), or, with no PATH, the root and then /bin. Commands have
@@ -1025,13 +1130,13 @@ extern "C" {
 struct Times {
     on: bool,
     from: u64,
-    at: [u64; 6],
+    at: [u64; 7],
 }
 
 impl Times {
     fn new(environment: &[u8]) -> Times {
         let on = environment.split(|&byte| byte == 0).any(|entry| entry == b"TAAJ_SPAWN_TIMES=1");
-        Times { on, from: if on { taaj::monotonic_ns() } else { 0 }, at: [0; 6] }
+        Times { on, from: if on { taaj::monotonic_ns() } else { 0 }, at: [0; 7] }
     }
 
     fn mark(&mut self, step: usize) {
@@ -1045,7 +1150,7 @@ impl Times {
             return;
         }
         let mut before = self.from;
-        let mut us = [0u64; 6];
+        let mut us = [0u64; 7];
         for (step, &at) in self.at.iter().enumerate() {
             // A step not reached (an error) counts as nothing.
             let at = at.max(before);
@@ -1053,8 +1158,8 @@ impl Times {
             before = at;
         }
         let line = alloc::format!(
-            "spawn times: search {} us, size {} us, memory_create {} us, read_into {} us, seal {} us, init's answer {} us\n",
-            us[0], us[1], us[2], us[3], us[4], us[5]
+            "spawn times: search {} us, size {} us, memory_create {} us, read_into {} us, seal {} us, header and imaged {} us, init's answer {} us\n",
+            us[0], us[1], us[2], us[3], us[4], us[5], us[6]
         );
         // SAFETY: the line's bytes, for as long as the call.
         let _ = unsafe { crate::descriptors::write(2, line.as_ptr().cast(), line.len()) };

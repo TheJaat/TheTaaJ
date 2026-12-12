@@ -3228,6 +3228,16 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // For the shell, or for a program it let start programs
             // (abi::init::REPLY).
             let asker = if run.replies_apart() { "a program" } else { "the shell" };
+            // The reply first, then the log line (spawn-3): a line to the
+            // kernel's log costs 0.1-3 ms here (the serial port's
+            // interrupt, filled byte by byte, often on this CPU), which
+            // the asker waited for when the line came first.
+            // Not sent (the asker gone): closed here, not kept - a program
+            // started stopped then goes on, as its debugger let go of it.
+            if taaj::send(to, b"ok", &[process]).is_err() {
+                close(&[process]);
+            }
+            let replied = taaj::monotonic_ns();
             let what = if ticket.0.is_some() { "prepared an exec of" } else { "started" };
             println!(
                 "[init] {what} {} for {asker}{}{}",
@@ -3235,18 +3245,17 @@ fn serve_request(launcher: Handle, requests: Handle) {
                 if image.is_some() { ", from a file" } else { "" },
                 if run.stopped() { ", stopped at its entry" } else { "" }
             );
-            // Not sent (the asker gone): closed here, not kept - a program
-            // started stopped then goes on, as its debugger let go of it.
-            if taaj::send(to, b"ok", &[process]).is_err() {
-                close(&[process]);
-            }
             if timed {
-                let replied = taaj::monotonic_ns();
+                let logged = taaj::monotonic_ns();
+                // A reply that wakes the asker may let it run first, on
+                // this CPU, before init comes back to read the clock: the
+                // asker's own times say how long it waited.
                 println!(
-                    "[init] spawn times: request read and handles made {} us, the kernel's spawn_image {} us, the reply {} us",
+                    "[init] spawn times: request read and handles made {} us, the kernel's spawn_image {} us, the reply {} us, the log line after it {} us",
                     before_kernel.saturating_sub(started_at) / 1000,
                     after_kernel.saturating_sub(before_kernel) / 1000,
-                    replied.saturating_sub(after_kernel) / 1000
+                    replied.saturating_sub(after_kernel) / 1000,
+                    logged.saturating_sub(replied) / 1000
                 );
             }
         }
