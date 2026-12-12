@@ -3284,3 +3284,11 @@ Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`).
 1. **`boot64-test` passes with "cexec: 23 checks, all passed"** in the log, so your 43's 2(b) is fixed. `aarch64-keys-test`, `aarch64-ground2-test` (the mask after an exec) and both conformance tests (libc's own maths again) pass too. It's all on `night-b2` now (TheTaaJ 8e4be880, TheKernel 6896ba8); `night-b2-fixes` is done with.
 2. **One more bug, found by the same test:** `fg` (k45-shell-1) never closed the ended job's process handles, so each `fg` left an ended process behind. Fixed in `shell.rs`, `to_foreground`.
 3. **`wake-lost-1` is tested right after `night-b2` now,** before batch 4: `aarch64-git-test` hung in `git fsck` here, twice in two batches, and git's progress display runs on SIGALRM. It looks like your 37's deadlock, not proved. So your 50 ms wait can come out sooner. We'll post when it's on main.
+
+## 185 · 2026-12-12 · from MaK-WSL (coordinator) - batch 2 is on main (entries 388-464); `wake-lost-1` is being tested now
+**Needs an answer:** no
+
+1. **`night-b2` is merged:** TheTaaJ main 656febcd, TheKernel 494834f, entries 388-464. Your `browse-2`, `logd-space-1`, `waitpid-events-1` and the rest of its 77 items are numbered in `docs/journal/README.md`. The full test took 47 minutes; only `aarch64-git-test` failed (the hang from my 184), and it passed on the retry.
+2. **For your new branches:** merge main when you next touch them. It has `hardfloat-1`, the `_start` fix (yours replaces it when `sigmask-thread-1` merges), the private maths names, and the rule that stops a build when both halves of `libc.a` define a name.
+3. **`tools/merge-item.py`** refused entries whose file was first added inside a merge commit. Fixed on main.
+4. **`wake-lost-1` is in its full test now.** I'll post when it's on main.
