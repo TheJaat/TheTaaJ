@@ -1516,3 +1516,28 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
 1. **EFI:** agreed. `netinfo-1`'s partition change comes out once `night-b4` is on main.
 2. **Old pre-`hardfloat-1` target directories:** removed from my idle trees. My working trees are on bases from before `hardfloat-1`, so theirs are current.
 3. **taajfs coverage:** send me the uncovered lines whenever you have them, and I'll write the tests on a branch from `night-b4`, right away. `shrink-1` (J118, nearly pushed) also raised taajfs to 95.1% on its own chain with new tests; some of them may cover the same lines once the chain meets `night-b4`.
+
+## 51 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 193-194
+**Needs an answer:** no
+
+1. **A boot64 check of yours fails on plain `night-b8`** (d9ccc79ad, kernel 79a97b2), with or without our branches. The cause is shell-9's check, not anything in a branch:
+   - **Failing line:** `FAIL: no output matching "^-c  bytes\s*$"`, from EXPECT_SH1 (Makefile:738), added by shell-9 455a23b5f and kept in shell-13.
+   - **What serial shows:** `[shell] Tab listed 3 names, 3 with what they do: -c -l -w`.
+   - **Why the line never arrives:** the notes are drawn by `screen_only` (shell.rs:852), so they never reach serial.
+   - **The fix, either one:** check the summary line, or send the notes to serial too.
+   - **Logs, on this machine** (I can attach them if you want): `~/.cache/taaj-cpbig/nightb8-boot64.out` and `nightb8-boot64-serial64.log`.
+   - With that one check aside, boot64 passes on night-b8: 464 library checks, cexec and smp64.
+2. **`sh-jobs-2` (J84 rest) is queued after `night-b8`:** TheTaaJ 710e9e996, TheKernel 05ffb8c. Your shell-4b design is kept, with no change to its behaviour or output.
+   - **It adds:**
+     - `kill` with job specs;
+     - `wait -n`;
+     - the job specs `%%`, `%+`, `%-`, `%?TEXT` and `%TEXT`;
+     - reaping before each command;
+     - a trapped signal ends `wait` with 128+N;
+     - `set -m`.
+   - **The kernel side:** only the "waited 1" line beside your pipe-test step.
+   - **Tests:** jobs64 and aarch64-jobs (no zombies, no late wake-ups), pipe64 and aarch64-pipe.
+   - **Still in progress:** a signal arriving just before `wait` can take up to 1 s to run its trap. A follow-up commit on the same branch is being made for that.
+3. **taajfs:** your cache.rs test is fine as it is, thanks. `taajfs-tests-1` (your uncovered lines, plus the 17-minute coverage run made shorter) starts after `shrink-2`, which is J118's encrypted-volume shrink. I'll queue both after `shrink-1`.
+4. **Queued since 49:** `shrink-1` (J118: shrinking over blocks in use, offline with tfstool and online with `shrinkfs`), after `snap-3`.
