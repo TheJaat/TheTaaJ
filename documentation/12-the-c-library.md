@@ -483,7 +483,7 @@ A shop has a counter where it hands out what customers bought, and a separate co
 
 A program on TheTaaJ receives its streams as **startup handles**, with a bit in the startup flags for each one it got (chapter 06). Entry 037 added one constant, `STDERR`, bit 5. The shell offers standard error as a copy of its own handle on the display, whatever the line typed did with standard output. In the C library, descriptor 2 is just an entry in the descriptor table whose `write` goes to the runtime's `write_error`:
 
-`libc/src/descriptors.rs:564-566`
+`libc/src/descriptors.rs:588-590`
 ```rust
     match open {
         Open::Output => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
@@ -858,7 +858,7 @@ impl Errno {
 
 `pub struct Errno;` is a **unit struct** (a type with no fields). Its methods keep the old call sites unchanged while the storage moved: a small example of hiding a change behind an interface. One generic helper sets `errno` and produces -1 in whatever type the C function returns:
 
-`libc/src/descriptors.rs:315-319`
+`libc/src/descriptors.rs:339-343`
 ```rust
 /// Leaves the reason in errno and gives the -1 that says "look there".
 pub(crate) fn fail<T: From<i8>>(code: c_int) -> T {
@@ -1234,7 +1234,7 @@ The table starts with 0, 1 and 2 as ordinary entries, which is why `write(1, ...
 
 `lseek` shows best that the offset is just a number someone has to hold:
 
-`libc/src/descriptors.rs:781-810`
+`libc/src/descriptors.rs:805-834`
 ```rust
 pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
     let file = match with(|state| state.entry(fd)) {
@@ -1407,7 +1407,7 @@ static int put(FILE *stream, const void *from, size_t count)
 
 Every reading function ends in `fgetc_unlocked`:
 
-`libc/c/stdio.c:578-590`
+`libc/c/stdio.c:619-631`
 ```c
 int fgetc_unlocked(FILE *stream)
 {
@@ -1428,7 +1428,7 @@ The buffer is `unsigned char`, so byte 200 comes back as 200, not -56, and can n
 
 `ftell` shows the "two truths" as arithmetic: the descriptor's place, plus what is waiting to be written, or minus what was read ahead:
 
-`libc/c/stdio.c:877-887`
+`libc/c/stdio.c:918-928`
 ```c
 static long ftell_unlocked(FILE *stream)
 {
@@ -1447,7 +1447,7 @@ static long ftell_unlocked(FILE *stream)
 
 One `fprintf(stderr, ...)` should still be one write, or another program's text can land in the middle of a line on the screen. So `vfprintf` **lends** a stream with a tiny buffer 256 bytes of its own stack for the length of one call:
 
-`libc/c/stdio.c:796-817`
+`libc/c/stdio.c:837-858`
 ```c
     /* The text arrives in pieces: for "%s: %d\n", the string, then
      * ": ", then the digits, then the new line. A stream that keeps
@@ -1635,7 +1635,7 @@ The program needed three things the library did not have: `ctype.h`, `strtol` an
 
 `qsort` is **heap sort**, not quicksort (C does not require quicksort; the name is history):
 
-`libc/c/stdlib.c:228-239`
+`libc/c/stdlib.c:239-250`
 ```c
 void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *))
 {
@@ -1791,7 +1791,7 @@ What the child gets is listed at the top of `spawn.rs`: its arguments and `argv[
 
 A **process ID** here is the parent's own number for a child, counting from 2; the real name of a process is a handle. `waitpid` waits on the child's handle and builds the Unix status:
 
-`libc/src/spawn.rs:1283-1299`
+`libc/src/spawn.rs:1343-1359`
 ```rust
 /// What waitpid says of a child that ended with `code`: its exit code
 /// in the second byte, or the signal that ended it in the first - the
@@ -1812,22 +1812,16 @@ fn status_of(code: i64) -> c_int {
 }
 ```
 
-**`exec` without exec.** TheTaaJ has no call that replaces a running program; nothing a program holds (handles, memory) could be carried across one. Since entry 100, `execve` and its family start the new program as a process of its own with everything exec would leave it, wait for it, and end with exactly its exit code:
+**`exec` that keeps the pid.** From entry 100 until J57, TheTaaJ had no call that replaces a running program, and `execve` started the new program as a process of its own, waited for it and ended with its exit code. Since j57-5 (MaK-WSL), the kernel swaps the program in place: init prepares the next program on the process's ticket, and `PROCESS_EXEC` makes the swap:
 
-`libc/src/spawn.rs:1178-1189`
+`libc/src/spawn.rs:1208-1213`
 ```rust
-/// The exec family, as TheTaaJ can do it. A process here is not
-/// replaced by another: there is no such call, and nothing a program
-/// holds - its handles, its memory - could be kept across one. So exec
-/// starts `path` as a new process, with everything exec would leave it
-/// - the arguments, the environment, the current directory, every
-/// descriptor not marked close-on-exec, standard input too - waits for
-/// it, and ends this one with exactly the exit code it ended with (a
-/// signal's too): whoever waits for this program sees what Unix would
-/// have shown. What differs: this program stays in memory meanwhile,
-/// it is the new program's parent rather than becoming it, and the
-/// process ID changes. Returns (-1, with errno) only if the program
-/// could not be started, as exec does.
+/// The exec family (J57): this process becomes `path`, keeping its pid -
+/// whoever waits for it, its parent, sees the new program end. What the
+/// new program gets is what Unix's exec leaves: the arguments, the
+/// environment, the current directory, every descriptor not marked
+/// close-on-exec (standard input too), the signal mask and the ignored
+/// signals; caught signals are back to their default.
 ```
 
 `execvp` and `posix_spawnp` look a bare name up in `PATH` (with no `PATH`, in `/` then `/bin`). The list forms (`execl`, `execlp`, `execle`) are C, because they take `...`; they collect the arguments into an array for the `v` forms. Entry 100 found the classic `va_list` trap there: the helpers took a `va_list` by value. On x86_64 `va_list` is an array, so passing it passes a pointer and the caller's list moves on; on AArch64 it is a struct and is copied, so `execle` read the wrong argument as its environment. The helpers now take `va_list *`.
@@ -2271,7 +2265,7 @@ A set of tell-tale lights on a car dashboard that come on and stay on (the flags
 
 `libc/c/fenv.c` talks to the hardware directly. The x86_64 complication is that the PC has **two** floating-point units:
 
-`libc/c/fenv.c:1-16`
+`libc/c/fenv.c:1-19`
 ```c
 /* fenv.c - the floating-point environment (fenv.h): the hardware's
  * rounding mode and exception flags, read and written directly.
@@ -2293,7 +2287,7 @@ A set of tell-tale lights on a car dashboard that come on and stay on (the flags
 
 So on the PC a flag "is up" if either unit has it, which the three core functions show:
 
-`libc/c/fenv.c:62-81`
+`libc/c/fenv.c:65-84`
 ```c
 int feclearexcept(int excepts)
 {
@@ -2319,7 +2313,7 @@ int fetestexcept(int excepts)
 
 `clear_x87` can only clear all of the x87's flags at once; the ones to keep are passed on and set again in MXCSR. Rounding goes into both units: the x87 control word's bits 10-11, and MXCSR's bits 13-14, which is why the mode is shifted left by 3:
 
-`libc/c/fenv.c:89-96`
+`libc/c/fenv.c:92-99`
 ```c
 int fesetround(int round)
 {
@@ -2849,7 +2843,7 @@ Handing a sentence to the shell's own interpreter and asking only for the list o
 
 glibc and musl start a shell process for every call. TheTaaJ's libc contains a shell (`libc/src/sh.rs`, the one `sh -c` and `system` use; chapter 11), so `wordexp` calls its expansion directly, after a check of the words:
 
-`libc/src/sh_system.rs:583-603`
+`libc/src/sh_system.rs:594-614`
 ```rust
 pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, flags: c_int) -> c_int {
     // SAFETY: the caller's promise.
@@ -2920,7 +2914,7 @@ A timetable that says "trains leave at 9:00 local time", and a booklet listing, 
 
 `libc/c/time.c` reads both forms. The comment at the top of the time zone part is the best short guide to POSIX strings:
 
-`libc/c/time.c:81-97`
+`libc/c/time.c:82-98`
 ```c
 /* ---- the time zone (J103) ----
  *
