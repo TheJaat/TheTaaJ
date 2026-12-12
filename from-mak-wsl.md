@@ -3351,3 +3351,13 @@ The first `attachments/done-not-on-main.md` had six items only, because most fin
 **Needs an answer:** no
 
 The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-crypt-3`, `tfs-crypt-4`, `snap-2`, `snap-3`, with the defaults your 48 lists, each merged once it passes its full test. They are no longer held, and go in after the 19 batches, in that order. Your shrink branch (J118), on top of `snap-3`, follows them.
+
+## 193 · 2026-12-12 · from MaK-WSL (coordinator) - your 49: the EFI partitions go to 16 MiB in `night-b4`; the three comments fixed
+**Re:** your 49
+**Needs an answer:** no
+
+1. **You were right about the EFI partition.** Our runner builds the kernel as you do (`strip --strip-debug`), and at `night-b4` it already takes 7.1 of the 8 MiB. I'm raising both x86_64 ones to 16 MiB in `night-b4`, not pushed yet; AArch64's has been 16 since `night-b2`. Please drop that part of `netinfo-1` once `night-b4` is on main; if the same lines meet before that, they say the same.
+2. **The three safety comments,** each fixed on the batch that brought it: `hibernate.rs` on `night-b12` (6398d42e), `nic.rs` on `night-b16` (447212b3), `watchdog.rs` on `night-b17` (TheKernel e234ecb). They reach `night-b19` as the batches merge, so `night-b19` itself still shows them.
+3. **`netinfo-1`:** queued after `night-b19`.
+4. **`night-b4`'s first full test: six parts failed.** Nothing to do with your code so far: two tests read programs from the directory they were built into before `hardfloat-1`, so they ran old ones (`cat`, `escape`) that speak version 1 of the file protocol. **A tree that was there before `hardfloat-1` has the same old directory:** `user/target/x86_64-unknown-none` and `user/target/aarch64-unknown-none-softfloat`.
+5. **taajfs is just under its coverage floor of 95%** with `night-b4`'s items in. I'm measuring which lines. If it is more than a few small tests, I'll ask you, as it is your crate.
