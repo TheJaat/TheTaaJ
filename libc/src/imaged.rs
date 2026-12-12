@@ -17,9 +17,13 @@ pub const VERSION: u16 = 1;
 pub const OP_PREPARE: u8 = 1;
 /// Version 2's (shlib-8): Load, a library for this running process, and
 /// Image, one of its images, sent before it on a channel of its own.
-pub const LOAD_VERSION: u16 = 2;
+/// Version 3 (shlib-9): Reserve after the images, the free part of this
+/// process's thread-local reserve - a library with thread-locals goes in
+/// it. Load says 3.
+pub const LOAD_VERSION: u16 = 3;
 pub const OP_LOAD: u8 = 2;
 pub const OP_IMAGE: u8 = 3;
+pub const OP_RESERVE: u8 = 4;
 /// How long dlopen waits for imaged: linking a library is work, and
 /// imaged serves one asker at a time - 10 s, in 10 ms ticks.
 pub const LOAD_PATIENCE_TICKS: u64 = 1000;
@@ -117,6 +121,16 @@ pub fn load(name: &[u8], global: bool, count: u8, out: &mut [u8]) -> Option<usiz
 /// number and whether it is in the global scope. Three bytes.
 pub fn image(index: u8, global: bool) -> [u8; 3] {
     [OP_IMAGE, index, u8::from(global)]
+}
+
+/// Reserve (idl/imaged.idl, version 3): the free part of the reserve,
+/// from the thread pointer. 17 bytes.
+pub fn reserve(low: i64, high: i64) -> [u8; 17] {
+    let mut out = [0u8; 17];
+    out[0] = OP_RESERVE;
+    out[1..9].copy_from_slice(&low.to_le_bytes());
+    out[9..].copy_from_slice(&high.to_le_bytes());
+    out
 }
 
 /// The name imaged is asked for, from dlopen's: a bare name, or a path
@@ -455,17 +469,22 @@ mod tests {
 
     #[test]
     fn a_load_is_laid_out_as_the_protocol_says() {
-        // op 2, version 2, flags 1 (global), 3 images, the name's length,
+        // op 2, version 3, flags 1 (global), 3 images, the name's length,
         // the name: what protocols' Load::encode writes (idl/abi.lock:
         // "Load 2 version:u16 flags:u16 count:u8 length:u16 name:text").
         let mut out = [0u8; 64];
         let n = load(b"libm.so", true, 3, &mut out).unwrap();
-        assert_eq!(&out[..n], b"\x02\x02\x00\x01\x00\x03\x07\x00libm.so");
+        assert_eq!(&out[..n], b"\x02\x03\x00\x01\x00\x03\x07\x00libm.so");
         assert_eq!(load(b"libm.so", false, 1, &mut out).map(|_| out[3]), Some(0));
         assert_eq!(load(&[b'a'; NAME_MAX + 1], false, 1, &mut out), None);
         assert_eq!(load(b"libm.so", false, 1, &mut [0u8; 8]), None);
         assert_eq!(image(4, true), [3, 4, 1]);
         assert_eq!(image(0, false), [3, 0, 0]);
+        // Reserve 4 low:i64 high:i64 (version 3, shlib-9).
+        let r = reserve(-1088, -64);
+        assert_eq!(r[0], 4);
+        assert_eq!(i64::from_le_bytes(r[1..9].try_into().unwrap()), -1088);
+        assert_eq!(i64::from_le_bytes(r[9..].try_into().unwrap()), -64);
     }
 
     #[test]

@@ -1,16 +1,17 @@
-//! The `imaged` protocol, version 2. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
+//! The `imaged` protocol, version 3. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
 //!
 //! Written by tools/idl from idl/imaged.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "imaged";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_PREPARE: u8 = 1;
 pub const OP_LOAD: u8 = 2;
 pub const OP_IMAGE: u8 = 3;
+pub const OP_RESERVE: u8 = 4;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -189,6 +190,38 @@ impl Image {
     }
 }
 
+/// Version 3 (shlib-9): thread-locals in a library loaded later. With a Load of version 3, after its `count` Image messages, one Reserve on the same `images` channel: the free part of the static reserve libc keeps in every thread's area, from the thread pointer (signed, `low` to `high`). imaged places each new library's thread-locals in it (x86_64 from the top down, AArch64 from the bottom up, at most 64-byte aligned), writes their offsets as constants, and says where each went in a PT_TAAJ_LATE_TLS header of the image. A Load of version 2 has no Reserve: a library with thread-locals is refused for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reserve {
+    pub low: i64,
+    pub high: i64,
+}
+
+impl Reserve {
+    pub const OP: u8 = 4;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_i64(out, &mut at, self.low)?;
+        put_i64(out, &mut at, self.high)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let low = get_i64(message, &mut at)?;
+        let high = get_i64(message, &mut at)?;
+        (at == message.len()).then_some(Reserve { low, high })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -196,6 +229,7 @@ pub enum Request<'a> {
     Prepare(Prepare<'a>),
     Load(Load<'a>),
     Image(Image),
+    Reserve(Reserve),
 }
 
 impl<'a> Request<'a> {
@@ -206,6 +240,7 @@ impl<'a> Request<'a> {
             Prepare::OP => Prepare::decode(message).map(Request::Prepare),
             Load::OP => Load::decode(message).map(Request::Load),
             Image::OP => Image::decode(message).map(Request::Image),
+            Reserve::OP => Reserve::decode(message).map(Request::Reserve),
             _ => None,
         }
     }
@@ -239,5 +274,10 @@ mod written_tests {
         assert_eq!(Image::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Image(sent)));
         assert_eq!(Image::decode(&out[..n + 1]), None);
+        let sent = Reserve { low: -3, high: -3 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Reserve::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Reserve(sent)));
+        assert_eq!(Reserve::decode(&out[..n + 1]), None);
     }
 }

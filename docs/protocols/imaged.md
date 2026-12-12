@@ -1,6 +1,6 @@
 # The `imaged` protocol
 
-*Version 2. Written by `tools/idl` from `idl/imaged.idl`.*
+*Version 3. Written by `tools/idl` from `idl/imaged.idl`.*
 
 Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
 
@@ -68,4 +68,14 @@ One of the asking process's images, for Load, on its `images` channel: `index` i
 | 2 | global | u8 |
 
 Handles, in order: image.
+
+## Reserve (request 4)
+
+Version 3 (shlib-9): thread-locals in a library loaded later. With a Load of version 3, after its `count` Image messages, one Reserve on the same `images` channel: the free part of the static reserve libc keeps in every thread's area, from the thread pointer (signed, `low` to `high`). imaged places each new library's thread-locals in it (x86_64 from the top down, AArch64 from the bottom up, at most 64-byte aligned), writes their offsets as constants, and says where each went in a PT_TAAJ_LATE_TLS header of the image. A Load of version 2 has no Reserve: a library with thread-locals is refused for it.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 4 |
+| 1 | low | i64 |
+| 9 | high | i64 |
 

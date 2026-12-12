@@ -1,15 +1,16 @@
-/* The `imaged` protocol, version 2. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
+/* The `imaged` protocol, version 3. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
  * Written by tools/idl from idl/imaged.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_IMAGED_H
 #define TAAJ_PROTOCOL_IMAGED_H
 
 #include <taaj/wire.h>
 
-#define IMAGED_VERSION 2
+#define IMAGED_VERSION 3
 #define IMAGED_OP_VERSION 0
 #define IMAGED_OP_PREPARE 1
 #define IMAGED_OP_LOAD 2
 #define IMAGED_OP_IMAGE 3
+#define IMAGED_OP_RESERVE 4
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t imaged_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -78,6 +79,19 @@ static inline size_t imaged_image_encode(unsigned char *out, size_t room, uint8_
     if (!taaj_put_u8(out, room, &at, index))
         return 0;
     if (!taaj_put_u8(out, room, &at, global))
+        return 0;
+    return at;
+}
+
+/* Version 3 (shlib-9): thread-locals in a library loaded later. With a Load of version 3, after its `count` Image messages, one Reserve on the same `images` channel: the free part of the static reserve libc keeps in every thread's area, from the thread pointer (signed, `low` to `high`). imaged places each new library's thread-locals in it (x86_64 from the top down, AArch64 from the bottom up, at most 64-byte aligned), writes their offsets as constants, and says where each went in a PT_TAAJ_LATE_TLS header of the image. A Load of version 2 has no Reserve: a library with thread-locals is refused for it. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t imaged_reserve_encode(unsigned char *out, size_t room, int64_t low, int64_t high)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 4))
+        return 0;
+    if (!taaj_put_i64(out, room, &at, low))
+        return 0;
+    if (!taaj_put_i64(out, room, &at, high))
         return 0;
     return at;
 }

@@ -231,50 +231,92 @@ struct Template {
     file_size: usize,
     memory_size: usize,
     align: usize,
+    /// The static reserve's bytes (shlib-9): RESERVE in a program imaged
+    /// linked (it may load a library later), 0 in one linked whole.
+    reserve: usize,
 }
 
 struct TemplateCell(UnsafeCell<Template>);
 // SAFETY: written only by `init`, before a second thread can exist.
 unsafe impl Sync for TemplateCell {}
-static TEMPLATE: TemplateCell = TemplateCell(UnsafeCell::new(Template { address: 0, file_size: 0, memory_size: 0, align: 1 }));
+static TEMPLATE: TemplateCell = TemplateCell(UnsafeCell::new(Template { address: 0, file_size: 0, memory_size: 0, align: 1, reserve: 0 }));
 
 const PT_TLS: u32 = 7;
+/// imaged's table of an image's objects (shlib-6): its program may load
+/// libraries later, so its threads keep the reserve.
+const PT_TAAJ_OBJECTS: u32 = 0x6000_7a03;
+
+/// The static reserve (shlib-9): room in every thread's area for the
+/// thread-locals of libraries loaded later, as glibc keeps a "static TLS
+/// surplus" (1664 bytes). Measured before it was chosen (shlib-9's
+/// journal): real libraries' parts are small - libstdc++ 32 bytes,
+/// glibc 128, libpython 25, libLLVM 48, libgomp 136. 1 KiB a thread,
+/// in a program imaged linked only.
+const RESERVE: usize = 1024;
+/// The thread pointer's alignment when there is a reserve: a late
+/// library's part may ask for up to this (imaged refuses more).
+const RESERVE_ALIGN: usize = 64;
+/// The most late libraries with thread-locals (their parts' records).
+pub(crate) const LATE_PARTS_MAX: usize = 64;
+
+/// The late libraries' parts (shlib-9), each (its place from the thread
+/// pointer, its template's address, the template's bytes), and the
+/// reserve's free range from the thread pointer. Written with THREADS
+/// held (dlopen, under its lock), read with it held (pthread_create), so
+/// a thread is either in THREADS when a part is added - and gets it
+/// copied - or made after, and copies it itself.
+struct LateParts {
+    parts: [(i64, usize, usize); LATE_PARTS_MAX],
+    count: usize,
+    free: Option<(i64, i64)>,
+}
+static LATE_PARTS: Mutex<LateParts> = Mutex::new(LateParts { parts: [(0, 0, 0); LATE_PARTS_MAX], count: 0, free: None });
 /// The TCB's size: two words.
 const TCB: usize = 16;
 
 /// Finds PT_TLS among the program's headers (the kernel copies them).
 fn read_template() -> Template {
     let mut headers = [0u8; 56 * 32];
-    let mut found = Template { address: 0, file_size: 0, memory_size: 0, align: 1 };
+    let mut found = Template { address: 0, file_size: 0, memory_size: 0, align: 1, reserve: 0 };
     let Ok(total) = taaj::program_headers(&mut headers) else { return found };
     let word = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap_or([0; 8])) as usize;
+    let mut reserve = 0;
     for h in headers[..total.min(headers.len())].chunks_exact(56) {
-        if u32::from_le_bytes(h[0..4].try_into().unwrap_or([0; 4])) == PT_TLS {
-            found = Template {
-                address: word(h, 16),
-                file_size: word(h, 32),
-                memory_size: word(h, 40),
-                align: word(h, 48).max(1),
-            };
+        match u32::from_le_bytes(h[0..4].try_into().unwrap_or([0; 4])) {
+            PT_TLS => {
+                found = Template {
+                    address: word(h, 16),
+                    file_size: word(h, 32),
+                    memory_size: word(h, 40),
+                    align: word(h, 48).max(1),
+                    reserve: 0,
+                }
+            }
+            PT_TAAJ_OBJECTS => reserve = RESERVE,
+            _ => {}
         }
     }
+    found.reserve = reserve;
     found
 }
 
 /// Where things go in a thread-local area for template `t`: (its size,
 /// its alignment, the thread pointer's offset in it, the block's).
 fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
-    // The alignment the block needs, and the TCB's (two words, kept at 16).
-    let align = t.align.max(16).next_power_of_two();
+    // The alignment the block needs, and the TCB's (two words, kept at
+    // 16) - and with a reserve, RESERVE_ALIGN, so that a late library's
+    // part, placed by imaged from the thread pointer, is on its own.
+    let align = t.align.max(16).max(if t.reserve > 0 { RESERVE_ALIGN } else { 1 }).next_power_of_two();
     // x86_64: the block ends where the TCB begins, the thread pointer;
     // the linker placed each variable at a negative offset from it of
     // the block's size rounded up to its alignment. AArch64: the block
     // begins after the TCB, at 16 rounded up to its alignment. RISC-V:
     // below.
     let block = t.memory_size.next_multiple_of(t.align);
+    // The reserve (shlib-9) below the block on x86_64.
     #[cfg(target_arch = "x86_64")]
     let (size, tp_offset, block_offset) = {
-        let tp = block.next_multiple_of(align);
+        let tp = (block + t.reserve).next_multiple_of(align);
         (tp + TCB, tp, tp - block)
     };
     // The block starts where the template's own address puts it modulo
@@ -286,10 +328,11 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // at TP+32 while this put the block at TP+64 (desktop-2's night test,
     // 2026-12-07: "the main thread's thread-locals start as the template
     // says" and three more failed).
+    // The reserve (shlib-9) after the block on AArch64.
     #[cfg(target_arch = "aarch64")]
     let (size, tp_offset, block_offset) = {
         let start = TCB + (t.address.wrapping_sub(TCB) & (t.align - 1));
-        (start + block, 0, start)
+        (start + block + t.reserve, 0, start)
     };
     // RISC-V (K169): variant I as well, but with no gap - the thread
     // pointer is where the block's alignment is counted from, and the
@@ -303,6 +346,120 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
         (start + block, align, start)
     };
     (size, align, tp_offset, block_offset)
+}
+
+/// The reserve's range from the thread pointer (shlib-9), as
+/// `area_layout` lays it out: x86_64, from the area's start up to the
+/// block; AArch64, from the block's end to the area's. None without one.
+fn reserve_range(t: &Template) -> Option<(i64, i64)> {
+    if t.reserve == 0 {
+        return None;
+    }
+    let (size, _, tp_offset, block_offset) = area_layout(t);
+    #[cfg(target_arch = "x86_64")]
+    let range = (-(tp_offset as i64), block_offset as i64 - tp_offset as i64);
+    #[cfg(target_arch = "aarch64")]
+    let range = ((size - t.reserve) as i64, size as i64);
+    let _ = (size, tp_offset, block_offset);
+    Some(range)
+}
+
+/// What is still free of the reserve, for imaged (dlopen, under its
+/// lock): None in a program with no reserve.
+pub(crate) fn reserve_free() -> Option<(i64, i64)> {
+    // SAFETY: set before any thread but the first existed; read-only since.
+    let t = unsafe { &*TEMPLATE.0.get() };
+    let mut late = LATE_PARTS.lock();
+    if late.free.is_none() {
+        late.free = reserve_range(t);
+    }
+    late.free
+}
+
+/// How many more late parts can be recorded.
+pub(crate) fn late_parts_left() -> usize {
+    LATE_PARTS_MAX - LATE_PARTS.lock().count
+}
+
+/// Copies every late part's template into the area whose thread pointer
+/// is `tp`. The rest of each part is zero already: the area was made
+/// zeroed, and nothing else writes the reserve.
+///
+/// # Safety
+/// `tp` is a live thread's, its area made by `tls_area` with a reserve
+/// holding every part; `parts` the recorded ones.
+unsafe fn copy_parts(tp: usize, parts: &[(i64, usize, usize)]) {
+    for &(at, template, bytes) in parts {
+        if bytes > 0 {
+            // SAFETY: the caller's promise; the template is the late
+            // image's, mapped for the program's life.
+            unsafe { ptr::copy_nonoverlapping(template as *const u8, (tp as isize + at as isize) as *mut u8, bytes) };
+        }
+    }
+}
+
+/// A thread's thread pointer, from its record's area.
+///
+/// # Safety
+/// `thread` is a live record with its area made.
+unsafe fn tp_of(thread: *mut Thread, t: &Template) -> usize {
+    // SAFETY: the caller's promise.
+    unsafe { (*thread).tls as usize + area_layout(t).2 }
+}
+
+/// A late image's thread-local parts (shlib-9), each (its place from the
+/// thread pointer, its template's address - moved -, the template's
+/// bytes, the part's bytes): recorded, the free range shrunk, and each
+/// template copied into every thread's reserve - the main thread's and
+/// every one in THREADS - before the image's constructors run. Never
+/// fails: dlopen checked `late_parts_left` before the map, and imaged
+/// placed the parts inside the free range it was given.
+pub(crate) fn add_late_parts(new: &[(i64, usize, usize, usize)]) {
+    // SAFETY: set before any thread but the first existed; read-only since.
+    let t = unsafe { &*TEMPLATE.0.get() };
+    let threads = THREADS.lock();
+    let mut late = LATE_PARTS.lock();
+    let first = late.count;
+    for &(at, template, bytes, size) in new.iter().take(LATE_PARTS_MAX - first) {
+        let n = late.count;
+        late.parts[n] = (at, template, bytes);
+        late.count += 1;
+        if let Some((low, high)) = late.free.as_mut() {
+            if cfg!(target_arch = "x86_64") {
+                *high = (*high).min(at);
+            } else {
+                *low = (*low).max(at + size as i64);
+            }
+        }
+    }
+    let added = &late.parts[first..late.count];
+    // SAFETY: every record in THREADS is live while the list is held
+    // (free_thread takes it out first), and MAIN lives for the program;
+    // each area has the reserve (the template says so for all).
+    unsafe {
+        copy_parts(tp_of(MAIN.0.get(), t), added);
+        for &thread in &threads.0 {
+            copy_parts(tp_of(thread, t), added);
+        }
+    }
+}
+
+/// This thread's thread pointer (what `__tls_get_addr` counts a late
+/// library's offsets from, shlib-9).
+pub(crate) fn thread_pointer() -> usize {
+    let tp: usize;
+    // SAFETY: reads the thread pointer: on x86_64 the TCB's first word
+    // is its own address (see the top of this file).
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, readonly, preserves_flags))
+    };
+    // SAFETY: reading TPIDR_EL0.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    tp
 }
 
 /// This thread's thread-local block - what dl_iterate_phdr calls
@@ -755,7 +912,17 @@ pub unsafe extern "C" fn pthread_create(
         (*thread).tls = area;
         (*thread).tls_layout = layout;
     }
-    THREADS.lock().0.push(thread);
+    {
+        // The late libraries' thread-locals (shlib-9), with THREADS held:
+        // a part dlopen adds after this, it copies here itself.
+        let mut threads = THREADS.lock();
+        let late = LATE_PARTS.lock();
+        // SAFETY: the area just made, with the reserve; the thread has
+        // not started.
+        unsafe { copy_parts(tp, &late.parts[..late.count]) };
+        drop(late);
+        threads.0.push(thread);
+    }
     LIVE.fetch_add(1, Ordering::Relaxed);
     let detached = attr.is_some_and(Attributes::detached);
     if detached {

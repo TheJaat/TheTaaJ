@@ -521,10 +521,20 @@ struct Headers {
     table: u64,
     init: (u64, u64),
     fini: (u64, u64),
+    /// Its libraries' thread-locals (shlib-9): each (the place from the
+    /// thread pointer, the template's address as linked, the template's
+    /// bytes, the part's bytes).
+    tls: [(i64, u64, u64, u64); crate::threads::LATE_PARTS_MAX],
+    tls_count: usize,
 }
 
 const PT_TAAJ_INIT_ARRAY: u32 = 0x6000_7a01;
 const PT_TAAJ_FINI_ARRAY: u32 = 0x6000_7a02;
+/// A late library's thread-locals (shlib-9, imaged's link.rs).
+const PT_TAAJ_LATE_TLS: u32 = 0x6000_7a04;
+/// `__tls_get_addr`'s module for them: the offset is from the thread
+/// pointer.
+const TLS_MODULE_FROM_THREAD: usize = 2;
 
 /// The headers of the image in the sealed object `image`: mapped
 /// read-only, read, unmapped. None if it is not an image imaged made.
@@ -537,7 +547,7 @@ fn late_headers(image: taaj::Handle) -> Option<Headers> {
     let read = || -> Option<Headers> {
         let first = usize::try_from(word(32)?).ok()?;
         let count = usize::from(u16::from_le_bytes(bytes.get(56..58)?.try_into().ok()?));
-        let mut headers = Headers { table: 0, init: (0, 0), fini: (0, 0) };
+        let mut headers = Headers { table: 0, init: (0, 0), fini: (0, 0), tls: [(0, 0, 0, 0); crate::threads::LATE_PARTS_MAX], tls_count: 0 };
         for n in 0..count {
             let h = first.checked_add(n * PHENT)?;
             let kind = u32::from_le_bytes(bytes.get(h..h + 4)?.try_into().ok()?);
@@ -546,6 +556,13 @@ fn late_headers(image: taaj::Handle) -> Option<Headers> {
                 PT_TAAJ_OBJECTS => headers.table = address,
                 PT_TAAJ_INIT_ARRAY => headers.init = (address, size),
                 PT_TAAJ_FINI_ARRAY => headers.fini = (address, size),
+                PT_TAAJ_LATE_TLS => {
+                    // More than can be recorded: not mapped at all.
+                    let n = headers.tls_count;
+                    let part = headers.tls.get_mut(n)?;
+                    *part = (word(h + 24)? as i64, address, word(h + 32)?, size);
+                    headers.tls_count += 1;
+                }
                 _ => {}
             }
         }
@@ -587,6 +604,13 @@ unsafe fn load_late(name: &[u8], global: bool) -> Result<(usize, Headers), &'sta
             return Err("its images could not be handed to imaged");
         }
     }
+    // The reserve's free part, for a library with thread-locals
+    // (version 3, shlib-9).
+    let (low, high) = crate::threads::reserve_free().unwrap_or((0, 0));
+    if taaj::send(images_in, &crate::imaged::reserve(low, high), &[]).is_err() {
+        close(&[images_in, images_out]);
+        return Err("its images could not be handed to imaged");
+    }
     close(&[images_in]);
     let mut request = [0u8; 16 + crate::imaged::NAME_MAX];
     let Some(length) = load_message(name, global, count as u8, &mut request) else {
@@ -623,6 +647,10 @@ unsafe fn load_late(name: &[u8], global: bool) -> Result<(usize, Headers), &'sta
                 close(&[image]);
                 return Err("imaged's image could not be read");
             };
+            if headers.tls_count > crate::threads::late_parts_left() {
+                close(&[image]);
+                return Err("too many libraries with thread-locals loaded later");
+            }
             let mapped = taaj::process_map_image(image);
             close(&[image]);
             match mapped {
@@ -700,12 +728,18 @@ pub unsafe extern "C" fn dlopen(name: *const c_char, flags: c_int) -> *mut c_voi
     // The design's order: the record reserved, then imaged and the map,
     // then the record - or the record given back and nothing changed.
     let mut arrays = None;
+    let mut parts = [(0i64, 0usize, 0usize, 0usize); crate::threads::LATE_PARTS_MAX];
+    let mut parts_count = 0;
     // SAFETY: the dlopen lock is held.
     let loaded = unsafe {
         crate::loaded::load(&LATE, mode.global, || match load_late(library, mode.global) {
             Ok((bias, headers)) => {
                 let moved = |(address, bytes): (u64, u64)| (bias.wrapping_add(address as usize), bytes as usize);
                 arrays = Some((moved(headers.init), moved(headers.fini)));
+                parts_count = headers.tls_count;
+                for (part, &(at, template, bytes, size)) in parts.iter_mut().zip(&headers.tls[..headers.tls_count]) {
+                    *part = (at, bias.wrapping_add(template as usize), bytes as usize, size as usize);
+                }
                 Ok((bias, bias.wrapping_add(headers.table as usize)))
             }
             // imaged's reason is dlerror's already.
@@ -722,6 +756,11 @@ pub unsafe extern "C" fn dlopen(name: *const c_char, flags: c_int) -> *mut c_voi
             return ptr::null_mut();
         }
     };
+    // Its thread-locals (shlib-9), in every thread's reserve before any
+    // of its code runs.
+    if parts_count > 0 {
+        crate::threads::add_late_parts(&parts[..parts_count]);
+    }
     // Recorded: a constructor's dlopen of it finds it. Its destructors
     // are registered for exit before its constructors run, as glibc's
     // order; then the constructors, each library before those that need
@@ -996,8 +1035,10 @@ core::arch::global_asm!(
 );
 
 /// `__tls_get_addr(&{module, offset})`: the address of `offset` in this
-/// thread's block. Module 1 is the only one (the image's one block);
-/// another is a program's bug, and gets null.
+/// thread's block - module 1, the start image's one block - or, module 2
+/// (shlib-9), `offset` from this thread's thread pointer: a library
+/// loaded later, its part in the reserve. Another is a program's bug,
+/// and gets null.
 ///
 /// # Safety
 /// `index` points at two words.
@@ -1005,6 +1046,9 @@ core::arch::global_asm!(
 pub unsafe extern "C" fn __tls_get_addr(index: *const usize) -> *mut c_void {
     // SAFETY: the caller's two words.
     let (module, offset) = unsafe { (*index, *index.add(1)) };
+    if module == TLS_MODULE_FROM_THREAD {
+        return crate::threads::thread_pointer().wrapping_add(offset) as *mut c_void;
+    }
     let block = crate::threads::tls_block();
     if module != 1 || block.is_null() {
         return ptr::null_mut();

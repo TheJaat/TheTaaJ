@@ -51,7 +51,7 @@ mod share;
 use cache::{Cache, Hash};
 use crypto::sha2::Sha256;
 use plan::Plan;
-use protocols::imaged::{Image, Load, Prepare, Prepared, Request, Version, VERSION};
+use protocols::imaged::{Image, Load, Prepare, Prepared, Request, Reserve, Version, VERSION};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -585,12 +585,29 @@ fn images_of(images: Handle, count: usize) -> Result<Vec<Mapped>, &'static str> 
     Ok(mapped)
 }
 
+/// The asker's thread-local reserve (shlib-9, a Load of version 3): one
+/// Reserve, after its images on the same channel. A range from the
+/// thread pointer that makes sense (low below high, at most 64 KiB), or
+/// why not.
+fn reserve_of(images: Handle) -> Result<(i64, i64), &'static str> {
+    let mut message = [0u8; 32];
+    let mut given = [0 as Handle; HANDLES_MAX];
+    let (n, handles) = taaj::receive_until(images, &mut message, &mut given, taaj::ticks()).map_err(|_| "no thread-local reserve after its images")?;
+    match Request::decode(&message[..n]) {
+        Some(Request::Reserve(Reserve { low, high })) if handles == Reserve::HANDLES && low <= high && high - low <= 1 << 16 => Ok((low, high)),
+        _ => {
+            close(&given[..handles]);
+            Err("a thread-local reserve that makes no sense")
+        }
+    }
+}
+
 /// Load (shlib-8): the library `request.name` linked for the asker,
 /// against its images, sealed and marked - or why not.
 fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
     let name = request.name;
     let what = alloc::format!("loading {name} later");
-    if request.version != 2 || request.flags & !1 != 0 {
+    if !(2..=3).contains(&request.version) || request.flags & !1 != 0 {
         answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
         return;
     }
@@ -607,6 +624,14 @@ fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
         Ok(mapped) => mapped,
         Err(why) => return refuse(to, &what, why),
     };
+    // Version 3: room for the library's thread-locals (shlib-9).
+    let reserve = match request.version {
+        3 => match reserve_of(images) {
+            Ok(reserve) => Some(reserve),
+            Err(why) => return refuse(to, &what, why),
+        },
+        _ => None,
+    };
     let held: Result<Vec<link::Held>, String> = mapped.iter().map(|m| link::Held::read(u32::from(m.index), m.global || m.index == 0, m.bytes())).collect();
     let held = match held {
         Ok(held) => link::Images(held),
@@ -616,7 +641,7 @@ fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
         Ok(found) => found,
         Err(why) => return refuse(to, &what, &why),
     };
-    let image = match link::link_late(name, &held, |library| found.iter().find(|have| have.name == library).map(|have| have.bytes()), plan::float_abi_refusal) {
+    let image = match link::link_late(name, &held, reserve, |library| found.iter().find(|have| have.name == library).map(|have| have.bytes()), plan::float_abi_refusal) {
         Ok(image) => image,
         Err(why) => return refuse(to, &what, &why),
     };
