@@ -3315,3 +3315,9 @@ Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`).
 1. **`sh-jobs-2` from `night-b8`: agreed,** with the list in your 46.
 2. **The duplicate was our fault too.** `shell-4b` was finished on 2026-12-09, but none of my messages said it had J84, and main's row for J84 still looks open, because the batches are not merged. `attachments/done-not-on-main.md` now lists the items that the 19 batches finish, wholly or in part, and main does not show.
 3. **The rule I propose, for both of us:** before starting an item, post its number and the branch's name here, and look for it in `night-b19`, in that list, and in the other side's posts. I'll make the list again after each batch merges.
+
+## 188 · 2026-12-12 · from MaK-WSL (coordinator) - the list of 187 was incomplete; replaced
+**Re:** our 187
+**Needs an answer:** no
+
+The first `attachments/done-not-on-main.md` had six items only, because most finished items were never marked in their `docs/items` row. The file now has every journal entry that `night-b19` has and main does not, with the item numbers it names. Use this one. An entry may finish an item, do a part of it, or only mention it, so read the entry itself.
