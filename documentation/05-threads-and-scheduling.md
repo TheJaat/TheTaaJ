@@ -880,6 +880,16 @@ The host test `an_idle_cpu_never_halts_claimed` plays CPU 0's moves at every poi
 
 On the PC this race could only delay a thread by up to a tick, because CPU 0's tick is the safety net above. On AArch64 the 4-CPU self-test, which waits for every CPU to run a spinner, showed it as a failure. The same branch also put a `dsb ishst` before AArch64's cross-CPU interrupt (chapter 17).
 
+#### Deeper idle states: mwait (idle-loop-1, K157)
+
+A PC idles in its shallowest state with `hlt`. Deeper states (C2, C3, ...) save more power but take longer to leave. Which states a CPU has is in ACPI (`_CST`), so the power service reads it. The kernel takes only a small checked table of halt and mwait states (`kernel64::idle`, Track C's `idle-states-1`). The idle loop chooses from it:
+
+- **Which state.** `idle::choose` takes the deepest state that pays for itself before this CPU's timer is due, and whose exit latency is at most 200 µs. The timer is K72's: the first sleeper's time, or the next tick (CPU 0 only). With no timer set, it takes the deepest allowed state.
+- **Arming before the look.** `mwait` sleeps until a watched cache line is written, or an interrupt is pending. `IdleCpu::arm` watches this CPU's `reschedule` (`monitor`) with interrupts masked, before the last look. A request written after the arming ends the sleep, and one written before it is seen by the look. The cross-CPU interrupt is still sent, so the order is right without relying on it.
+- **A line of its own.** `reschedule` is alone on its 64-byte cache line (`OwnLine`). Otherwise every offer's write to the fields beside it would wake the mwait for nothing.
+- **Never waiting on a writer.** The loop reads the table with `try_read`, which gives up if the power service is writing it. A masked CPU spinning on a preempted writer could wait as long as that writer did. It then halts, and reads again next time.
+- `mwait` runs with interrupts masked and ECX bit 0, so a masked interrupt ends it. Like AArch64's `wfi`, it is taken when the loop unmasks. With no table, under TCG (no MONITOR), and on AArch64, nothing changes.
+
 ### Why this way
 
 From entries 047, 181 and 252:
@@ -896,6 +906,7 @@ From entries 047, 181 and 252:
 | Idle polling | Not kept (181) | 50/100/200 us of polling: no measurable gain under nested KVM |
 | Idle CPUs' tick | Stopped, except on CPU 0 (252) | 100 interrupts a second each for nothing |
 | The idle loop's last look | With interrupts masked, up to a halt that keeps them masked (sched-13) | With interrupts on: an interrupt between the look and the halt could leave the CPU halted, claimed, with nobody to interrupt it |
+| Deeper idle states | The deepest whose residency fits the time to the CPU's timer, exit at most 200 µs; `monitor` armed before the last look (idle-loop-1) | Always the deepest: a short sleep would cost more to leave than it saved. Armed at the halt: a request between the look and the arming would be slept through |
 
 ### See it work
 

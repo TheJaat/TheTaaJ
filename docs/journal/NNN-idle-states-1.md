@@ -92,6 +92,13 @@ Track A writes the idle loop's half (choosing and entering a state) on this call
 - **Per-CPU tables:** the MADT's ACPI processor ids, and power sending one per UID.
 - **Sending again** when `_CST` is notified (0x81).
 
+## Added by the idle loop's half (idle-loop-1, Track A)
+
+- **`Published::read` spins while a writer is at it.** The idle loop reads the table with interrupts masked. A writer preempted half way through `publish` would keep that CPU spinning until the writer ran again, and the masked CPU could not take it. Agreed with the coordinator: the idle loop never waits on a writer.
+- So `Published::try_read` was added to this module, in Track A's stacked branch `idle-loop-1`. It reads once and gives None if a writer is at it, before or during the read. On None the idle loop halts as if there were no table, and reads again at its next round.
+- Its host tests: `a_read_during_a_write_returns_none` (an odd count gives None at once), and `try_read_never_sees_a_torn_table` (200,000 reads against a writer alternating two tables: never a mix).
+- `read` is kept for callers that may wait.
+
 ## Testing note
 
 Under TCG the table is always refused: there is no MONITOR. Under KVM it depends on the host's CPUID, and a host without ARAT or an invariant TSC refuses C2. Read the `[idle]` line first, then power's. If power says "no POWER right", `power.service` still has `grant system none`: the servicefile word and that line belong together.
