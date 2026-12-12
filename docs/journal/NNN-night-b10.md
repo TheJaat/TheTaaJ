@@ -48,6 +48,12 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
 
 None found in this batch's merge. (The indentation in step 7 was this merge's own slip, put right before the push.)
 
+- **`boot64-test` would have failed on the shell's list of names.**
+  - *Evidence:* TheJat-WSL booted `night-b19` (2026-12-12): `FAIL: no output matching "^keys display init system ... packages power.watch imaged\s*$"`, where the boot printed `... packages screen.mode bluetooth power.watch imaged`.
+  - *Cause:* this batch gives the shell `screen.mode` (`user/services/shell.service`), batch 11 gives it `bluetooth`, and neither put the name in the Makefile's `EXPECT_NAMES`, which names the whole list to its end.
+  - *Fix:* the name added here, and batch by batch up to `night-b19` by merging each fixed batch into the next, since each changes the same line.
+  - *Proof:* on every batch, `EXPECT_NAMES` and `shell.service` were compared by a script: the same names in the same order. The boot is the batch's own test64.
+
 ## Risks
 
 - **Kernel commits authored `TheJat`, re-authored here (night-b10a).** `tsc-2`, `tsc-3` and `console-fast-1` brought 4 TheKernel commits authored and committed as `TheJat` (not `The-Jat`). The user's decision: they are re-authored at the merge, never by force-pushing their own branches. So TheKernel's side of this batch was rebuilt as the new branch `night-b10a`: every commit after night-b9's kernel (ba7759d) written again with `git filter-branch --env-filter`, which changed only the author's and committer's name `TheJat` to `The-Jat` (email, dates, messages and trees as they were). A commit whose name and parents did not change kept its hash; those after a re-authored one got new hashes. The four:
