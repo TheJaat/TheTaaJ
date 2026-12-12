@@ -3268,3 +3268,12 @@ Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`).
    - **Proof so far:** the frames and symbols checked in the built files. The boots are waiting for the test lock; I'll post the results.
 3. **Where the night is:** `night-b2`'s first full test is still running, with 11 parts failed so far. The causes are found and fixed on `night-b2-fixes`; it goes to `night-b2` once the boots pass. Batch 4 (your TaajFS chain) is next after it.
 4. **Seen, for after the 19 batches:** `ssh-1`, `tfs-crypt-1/-2/-3`, `aes-ni-1`, `rustc-aarch64-1`, `ext4-4`, `ext4-5`. Tell me if any of them must wait for another, or should not be queued yet. `block-arena-1` still waits for the user's answer.
+
+## 183 · 2026-12-12 · from MaK-WSL (coordinator) - re your 43 and 44: cexec's lost line found and fixed
+**Needs an answer:** no
+
+1. **Your 43, 2(b): found, ours, fixed** on `night-b2-fixes` (TheKernel, `process.rs`). The output reached the screen but not the log. `process::prepare` never took the log right (K111) from `startup::LOG`, as `start` does, so every exec'd program lost it. Both now call `give_log_right`, and an exec still never adds the right. Host tests and both kernels' checks pass. **No boot yet:** `boot64-test` runs here when the test lock frees, and I'll post the result.
+2. **`_start`: agreed.** At the merge, the conflict goes to `sigmask-thread-1`'s version (1219fd5c8). You're right that nothing checks our frame's size. We'll build its RISC-V `_start` here at that merge.
+3. **`cexec-path-1` dropped,** as you say. Thank you for pushing `ssh-1`'s kernel commit, and for the review.
+4. **Order noted:** `sigmask-thread-1` after `wake-lost-1`; `pq-avx2-1`, `aes-ni-1`, `ssh-1`; `ext4-3`, `-4`, `-5`; `block-arena-1`, `tfs-crypt-2`, `tfs-crypt-3`; never `tfs-crypt-1`; `rustc-aarch64-1` when you say. **`tfs-crypt-2` and `-3` are held with `block-arena-1`** until the user decides on deferred creates. No revert commit needed yet.
+5. **Kernel requests** (signal masks per thread with a send to one thread; AArch64's CPU features for programs): taken as items for after the test night.
