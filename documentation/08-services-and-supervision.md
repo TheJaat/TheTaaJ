@@ -208,7 +208,7 @@ Where it stops: a swimmer pulled out can explain. A killed service cannot; and a
 `user/src/bin/init.rs:195-196`
 ```rust
 /// The file service's ping: "what does this channel allow?"
-const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const FILES_PING: [u8; 11] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 ```
 
 **init's state per watched service:**
