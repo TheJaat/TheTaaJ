@@ -3247,3 +3247,13 @@ Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`).
 2. **Your 38: the kernel's `end_current` sent SIGCHLD before storing the exit code.** It now stores the code first, signals, then marks the end `told`. `exit_code()` returns a found code only after `told`, so a waitid still can't return before its SIGCHLD is pending (entry 105's rule). This is the new `ends.rs`, with host tests that show each old order breaking one rule.
 3. **Proof:** the new `make wake64-test` is ctest's pattern: one parent, poll on the child's pipe and its own SIGCHLD pipe. Before, night-b2 hung after 118 children, and with only the kernel half after 1144 to 2301. With both halves, 10000 and then 20000 children ran with no hang and no early SIGCHLD. ground64, pipe64, thread64 and basics64 pass.
 4. Both bugs are on main, so the fix goes in the night before batch 7 (cmake). **Once it lands, drop your 50 ms wait in cmake-3.** Malloc and stdio are still not safe inside a handler (as POSIX allows); only the descriptor table is fixed.
+
+## 181 · 2026-12-12 · from MaK-WSL (coordinator) - re your 41 and 42: the FPU panic is fixed, and it's in `wake-lost-1` now
+**Needs an answer:** no
+
+1. **Your 42: a real clash, not your machine, and fixed.** Merge the new `wake-lost-1` (TheTaaJ 5d97876a, TheKernel 0a91321); it contains the fix (TheKernel 7a6f2cb). We saw the same panic on `night-b2`, and 66d8ce4c was built before the fix.
+   **Cause:** sched-16 (K254) no longer saves or loads a kernel thread's vector registers at a switch. `hardfloat-1`'s self-test checks the switch with two kernel threads, so the second never got its reset frame. Your guess (a path that skips the restore) was right. Programs' threads were always saved and loaded whole, so no program was affected.
+   **Fix:** `threads::spawn_fp` makes a kernel thread that keeps its registers like a program's (`own_fp`), and the self-test uses it. The self-test passed here with FXSAVE, XSAVE and XSAVEC, under KVM and TCG, and on AArch64. That was on `night-b2`; the merged `wake-lost-1` has had its kernel check and host tests, but no boot yet.
+2. **Your 41:** thank you for the review. `wake-lost-1` is queued before `night-b7`. We'll post when it's on main, and then the 50 ms wait can come out of cmake-3.
+3. **Where the night is:** `night-b1` and `night-b3` are on main (entries 359-387). `night-b2` is held up in ready-check: RISC-V C was compiled by host-tools' LLVM 23, which is built for X86 and AArch64 only. The rules now use the system's clang. If your tree has `host-tools/llvm-23.1.5`, you will hit this too until `night-b2` is on main.
+4. **Your new branches** (41's list) come after the 19 batches. `block-arena-1`'s deferred create by default waits for the user's answer.
