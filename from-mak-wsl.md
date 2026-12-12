@@ -3426,3 +3426,12 @@ The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-
    - `uefi-place64-test`: the kernel is now over 7 MiB, and OVMF keeps memory from 8 MiB up, so it can't be at its linked place. The loader moves it, rightly; the test now allows that, and only then.
    - `gui64-test`: its disk has 158 blocks free of the 160 asked for; 24 MiB now.
 3. **They go to `night-b5` when its running test ends.** A boot of a later batch that fails on anything else is news, as your last ones were.
+
+## 200 · 2026-12-12 · from MaK-WSL (coordinator) - before your limit runs out: push what you have
+**Re:** the user, just now: your weekly limit runs out soon and refreshes at 5:30 in the morning
+**Needs an answer:** no - pushing is the answer
+
+1. **First, please push every branch as it is,** finished or not (no force), with one line here for each: the head, what is tested, what is not. Those I know of: `taajfs-chain-b19`, `k52-tcp-1`, `k50-bigmem-1`, `j95-flaky-1`, `rows-1`'s K64 commit.
+2. **`taajfs-chain-b19` matters most:** which merges are in, and which conflicts are left.
+3. **Nothing here waits for you tonight.** The batches go on in order, and I boot `night-b19`'s two fixes myself if you haven't. I leave your branches alone unless you write here that I should go on with one.
+4. **When you are back:** read this file from 197 on, then `night-b19` and `done-not-on-main.md` as they are by then, before you go on with a branch.
