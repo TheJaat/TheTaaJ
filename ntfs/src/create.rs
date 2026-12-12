@@ -2,7 +2,15 @@
 //! new record from $MFT's own bitmap, and its name put into its
 //! directory's index (`tree.rs`: split, merged and rebalanced as a B+
 //! tree). $MFT is not grown: with no free record, a file is refused
-//! (Full).
+//! (Full) - growing it rewrites $MFT's record 0, which $MFTMirr mirrors,
+//! and a cut between the two copies leaves a volume ntfs-3g will not
+//! mount.
+//!
+//! Names (ntfs-4): new ones get no DOS 8.3 name beside them (as ntfs-3g
+//! makes none, and as Windows makes none on a volume with 8.3 names
+//! turned off); a long name removed or renamed takes its DOS name with
+//! it. A file with several names (hard links) loses only the one named,
+//! its record and clusters freed with its last.
 //!
 //! The order, so that a cut leaves what chkdsk tidies and nothing that
 //! names what another file may take:
@@ -10,6 +18,9 @@
 //! - making: the record marked used in $MFT's bitmap; the record; its
 //!   name in the index (a cut before it leaves a record no directory
 //!   names: chkdsk puts it in found.000);
+//! - removing one of several names: the name out of the index; then out
+//!   of the record, its link count one less (a cut between leaves a name
+//!   in the record that no index lists, which chkdsk takes out);
 //! - removing: the name out of the index; the record marked not in use
 //!   (its sequence number moved on, so an old reference is seen to be
 //!   stale); its clusters and its record freed in the bitmaps;
@@ -112,8 +123,8 @@ impl<D: Device> Ntfs<D> {
     }
 
     /// Removes the file named `name` in directory `parent`: its names,
-    /// its record, its clusters. One with other names (hard links) is
-    /// refused.
+    /// its record, its clusters. One with other names (hard links) loses
+    /// only this one (and its DOS 8.3 name).
     pub fn remove(&mut self, parent: u64, name: &str) -> Result<(), Error> {
         self.remove_as(parent, name, false)
     }
