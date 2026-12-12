@@ -1,6 +1,6 @@
 # exFAT at /mnt, read only (exfat-2)
 
-*Journal entry #NNN · exfat-2, written on TheJat-WSL, 2026-12-09. J119's second step, in the `files` lane; stacked on exfat-1 (whose entry, `NNN-exfat-1.md`, comes with it until that is merged).*
+*Journal entry #487 · exfat-2, written on TheJat-WSL, 2026-12-09. J119's second step, in the `files` lane; stacked on exfat-1 (whose entry, `486-exfat-1.md`, comes with it until that is merged).*
 
 ## Why
 

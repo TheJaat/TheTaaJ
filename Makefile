@@ -3709,7 +3709,7 @@ fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench
 	@echo "fsbench64-test passed"
 
-# Small files beside Linux (J115, journal entry NNN): fsbench's `small
+# Small files beside Linux (J115, journal entry 492): fsbench's `small
 # SIZE COUNT` on TheTaaJ (a PC under KVM where there is one, and AArch64
 # emulated), the same steps on ext4 in a Linux guest on the same QEMU
 # machine and disk, and TaajFS's own code on the host. The Linux guest
@@ -3727,7 +3727,7 @@ smallfiles64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench "$(SMALLFILES_LINUX)" $(SMALLFILES_MODULES)
 	@echo "smallfiles64-test passed"
 
-# A big copy (cp-big-1, journal entry NNN): cp of a 16 MiB file on a PC
+# A big copy (cp-big-1, journal entry 498): cp of a 16 MiB file on a PC
 # (KVM where there is one), its commits counted by two files' stamps and
 # its time said; the copy byte for byte the file. Its megabyte requests
 # go 8 at a time and are committed together: 3 commits (the first

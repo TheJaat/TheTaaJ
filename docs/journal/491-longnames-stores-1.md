@@ -1,6 +1,6 @@
 # Long names on other systems' volumes (longnames-stores-1)
 
-*Journal entry #NNN · longnames-stores-1, written on TheJat-WSL, 2026-12-10. J118's names on J119's volumes, in the `files` lane; ntfs-1 with names255-2 merged in (in TheTaaJ and in TheKernel: the kernel at `b0de56a`, names255-2's `3446f21` with spawn-1's `870cad6` merged, and this branch's `mnt-test.sh`).*
+*Journal entry #491 · longnames-stores-1, written on TheJat-WSL, 2026-12-10. J118's names on J119's volumes, in the `files` lane; ntfs-1 with names255-2 merged in (in TheTaaJ and in TheKernel: the kernel at `b0de56a`, names255-2's `3446f21` with spawn-1's `870cad6` merged, and this branch's `mnt-test.sh`).*
 
 ## Why
 

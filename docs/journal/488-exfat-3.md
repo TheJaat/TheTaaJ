@@ -1,6 +1,6 @@
 # exFAT written (exfat-3)
 
-*Journal entry #NNN · exfat-3, written on TheJat-WSL, 2026-12-10. J119's third step, in the `files` lane; stacked on exfat-2 (whose entry, and exfat-1's, come with it until they are merged).*
+*Journal entry #488 · exfat-3, written on TheJat-WSL, 2026-12-10. J119's third step, in the `files` lane; stacked on exfat-2 (whose entry, and exfat-1's, come with it until they are merged).*
 
 ## Why
 

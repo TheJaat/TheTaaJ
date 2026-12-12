@@ -1,10 +1,10 @@
 # Where a file request's time goes in the file service, and a lookup six times faster (smallfiles-2)
 
-*Journal entry #NNN · J115's second step, in the `taajfs` and `files` lanes, on branch `smallfiles-2`, stacked on `smallfiles-1`. Written on TheJat-WSL, the night of 2026-12-09 to 10, while the user slept. The file service, `fileserver` and `taajfs` (no format change); no kernel change.*
+*Journal entry #493 · J115's second step, in the `taajfs` and `files` lanes, on branch `smallfiles-2`, stacked on `smallfiles-1`. Written on TheJat-WSL, the night of 2026-12-09 to 10, while the user slept. The file service, `fileserver` and `taajfs` (no format change); no kernel change.*
 
 ## Why
 
-Entry NNN (smallfiles-1) measured TheTaaJ's small files beside Linux's ext4 on the same QEMU machine and disk. Its first item of the plan was this: a lookup by name took 154 µs, of which TaajFS's own code was 9.6 µs and a bare request 28.5 µs. The remaining 116 µs were spent somewhere in the file service, and nobody knew where. So the file service first had to say where its time goes, and only then could the right thing be fixed.
+Entry 493 (smallfiles-1) measured TheTaaJ's small files beside Linux's ext4 on the same QEMU machine and disk. Its first item of the plan was this: a lookup by name took 154 µs, of which TaajFS's own code was 9.6 µs and a bare request 28.5 µs. The remaining 116 µs were spent somewhere in the file service, and nobody knew where. So the file service first had to say where its time goes, and only then could the right thing be fixed.
 
 ## What it is
 
@@ -47,7 +47,7 @@ Entry NNN (smallfiles-1) measured TheTaaJ's small files beside Linux's ext4 on t
 
 TheJat-WSL, KVM, one CPU, 512 MiB, a disk of 256 MiB (`virtio-blk-pci`, `cache=unsafe`), 1000 files in one directory. "Before" is smallfiles-1's file service; "after" is this branch's. There were three runs of each, alternating before and after, on a host loaded by other sessions' builds. The table gives µs per file as the mean of the three runs, with the range in brackets.
 
-| Step | Size | Before | After | Linux ext4, fsync each (entry NNN) |
+| Step | Size | Before | After | Linux ext4, fsync each (entry 493) |
 |---|---|---|---|---|
 | Looked up (STAT by name) | 0-4 KiB | 177 (169-200) | **30** (26-37) | 1.2-1.7 |
 | STAT on an open file | - | 83 (74-94) | **28** (26-33) | - |
@@ -108,10 +108,10 @@ An earlier run with only the first two fixes (one walk, and no look when nothing
 ## Not done
 
 1. **The kernel's `port_wait` with a deadline already past** (`kernel64/src/ipc.rs`): take the waiting path only when the deadline is still ahead. It costs 18 µs a request now, for every change and for every service that looks for more requests. That is a kernel change, out of this branch's scope.
-2. **One commit for a file made and written** (entry NNN's item 2): OPEN with CREATE, then WRITE, is two commits of 300-570 µs each. That is now most of a small file's cost.
+2. **One commit for a file made and written** (entry 493's item 2): OPEN with CREATE, then WRITE, is two commits of 300-570 µs each. That is now most of a small file's cost.
 3. **OPEN's serve step, 90-166 µs:** a stat, a write that makes the file, the STAT reply, and the open file's handle left with the keeper (`hold.keep`, a message to it). This needs timing inside the step.
 4. **The map cache's budget and the bigger block cache:** both count against `fs`'s memory. The map cache's ceiling is set at start (32 MiB over what it used then), so the block cache's growth, up to 16 MiB, comes out of it.
-5. **Lookups without the service** (entry NNN's item 4): 30 µs is now mostly the round trip.
+5. **Lookups without the service** (entry 493's item 4): 30 µs is now mostly the round trip.
 
 ## What I learned
 

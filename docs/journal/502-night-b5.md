@@ -1,6 +1,6 @@
 # The night's batch 5, built (night-b5)
 
-*Journal entry #NNN · MaK-WSL (the night's batch builder), 2026-12-11, the test night. Asked for by the coordinator. On `night-b4` (0a83508d, TheKernel ee565cd, TheBootloader d7f804a), which holds batches 1 to 4. This is `docs/merge-plans/order.md`'s batch 5 (branch `night-order`, 70a45efe): TheJat-WSL's other file systems and small files, with their merge notes from mailbox posts 34 to 36, and their branches queued since post 34 whose base is in batch 4 or 5.*
+*Journal entry #502 · MaK-WSL (the night's batch builder), 2026-12-11, the test night. Asked for by the coordinator. On `night-b4` (0a83508d, TheKernel ee565cd, TheBootloader d7f804a), which holds batches 1 to 4. This is `docs/merge-plans/order.md`'s batch 5 (branch `night-order`, 70a45efe): TheJat-WSL's other file systems and small files, with their merge notes from mailbox posts 34 to 36, and their branches queued since post 34 whose base is in batch 4 or 5.*
 
 ## Why
 

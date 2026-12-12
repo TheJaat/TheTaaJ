@@ -493,6 +493,23 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 483 | [A TaajFS volume id - version 20 (volid-1) (MaK-WSL/night, merged after its night test)](483-volid-1.md) | written | `8dd74a2c` (TheKernel `a5ae96e`) |
 | 484 | [The scrub's walk in steps (scrub-steps-1) (MaK-WSL/night, merged after its night test)](484-scrub-steps-1.md) | written | `77c6674e` (TheKernel `a5ae96e`) |
 | 485 | [The night's batch 4, built (night-b4) (MaK-WSL/night, merged after its night test)](485-night-b4.md) | written | `52d239e2` (TheKernel `a5ae96e`) |
+| 486 | [exFAT, read only (exfat-1) (MaK-WSL/night, merged after its night test)](486-exfat-1.md) | written | `e91bd4f9` (TheKernel `6774e82`) |
+| 487 | [exFAT at /mnt, read only (exfat-2) (MaK-WSL/night, merged after its night test)](487-exfat-2.md) | written | `9819314f` (TheKernel `6774e82`) |
+| 488 | [exFAT written (exfat-3) (MaK-WSL/night, merged after its night test)](488-exfat-3.md) | written | `8116f373` (TheKernel `6774e82`) |
+| 489 | [ext4, read only (ext4-1) (MaK-WSL/night, merged after its night test)](489-ext4-1.md) | written | `52fa1777` (TheKernel `6774e82`) |
+| 490 | [NTFS, read only (ntfs-1) (MaK-WSL/night, merged after its night test)](490-ntfs-1.md) | written | `19838e74` (TheKernel `6774e82`) |
+| 491 | [Long names on other systems' volumes (longnames-stores-1) (MaK-WSL/night, merged after its night test)](491-longnames-stores-1.md) | written | `7cbadc35` (TheKernel `6774e82`) |
+| 492 | [Small files measured beside Linux's ext4, and TaajFS's block check made four times faster (smallfiles-1) (MaK-WSL/night, merged after its night test)](492-smallfiles-1.md) | written | `b65571a7` (TheKernel `6774e82`) |
+| 493 | [Where a file request's time goes in the file service, and a lookup six times faster (smallfiles-2) (MaK-WSL/night, merged after its night test)](493-smallfiles-2.md) | written | `119f6742` (TheKernel `6774e82`) |
+| 494 | [A file made by OPEN, answered before its commit - built, measured, and left off (smallfiles-3) (MaK-WSL/night, merged after its night test)](494-smallfiles-3.md) | written | `b09379bc` (TheKernel `6774e82`) |
+| 495 | [A closed watch let go when it is closed (watch-sweep-1) (MaK-WSL/night, merged after its night test)](495-watch-sweep-1.md) | written | `c807af5f` (TheKernel `6774e82`) |
+| 496 | [The deferred create's slowdown, bisected to its one commit - and left off (smallfiles-4) (MaK-WSL/night, merged after its night test)](496-smallfiles-4.md) | written | `ccda3524` (TheKernel `6774e82`) |
+| 497 | [A file's whole contents in one request (write-whole-1) (MaK-WSL/night, merged after its night test)](497-write-whole-1.md) | written | `b39db71b` (TheKernel `6774e82`) |
+| 498 | [A big copy in few commits (cp-big-1) (MaK-WSL/night, merged after its night test)](498-cp-big-1.md) | written | `4fb81380` (TheKernel `6774e82`) |
+| 499 | [A big read in few requests (cp-big-2) (MaK-WSL/night, merged after its night test)](499-cp-big-2.md) | written | `649591e9` (TheKernel `6774e82`) |
+| 500 | [C's big reads in few requests (fread-big-1) (MaK-WSL/night, merged after its night test)](500-fread-big-1.md) | written | `47e14d6e` (TheKernel `6774e82`) |
+| 501 | [Every clib run adds up to the same whole (clib-count-1) (MaK-WSL/night, merged after its night test)](501-clib-count-1.md) | written | `541cdba7` (TheKernel `6774e82`) |
+| 502 | [The night's batch 5, built (night-b5) (MaK-WSL/night, merged after its night test)](502-night-b5.md) | written | `54338699` (TheKernel `6774e82`) |
 
 ## How to run what the entries describe
 

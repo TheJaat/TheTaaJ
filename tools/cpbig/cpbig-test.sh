@@ -1,5 +1,5 @@
 #!/bin/sh
-# cpbig-test.sh - a big copy on TheTaaJ (cp-big-1, journal entry NNN):
+# cpbig-test.sh - a big copy on TheTaaJ (cp-big-1, journal entry 498):
 # `cp` of a 16 MiB file, how many commits it made and how long it took,
 # and that the copy is the file, byte for byte.
 #

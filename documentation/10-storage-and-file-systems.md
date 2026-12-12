@@ -196,7 +196,7 @@ cd taajfs && cargo test cache
 
 The cache tests check that a second read does not reach the device, that the least recently used block is evicted, that held writes are written in runs at a flush, and a power cut at every request through a small cache (entry 322).
 
-On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of C blocks; mounted in X ms`. C is a thirty-second of the memory the service may use, from 256 blocks (1 MiB) to 4096 (16 MiB): about 3800 on a 512 MiB machine (entry NNN, smallfiles-2, which found that 256 blocks could not hold a thousand files' inodes). The pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`.
+On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of C blocks; mounted in X ms`. C is a thirty-second of the memory the service may use, from 256 blocks (1 MiB) to 4096 (16 MiB): about 3800 on a 512 MiB machine (entry 493, smallfiles-2, which found that 256 blocks could not hold a thousand files' inodes). The pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`.
 
 ### Read more
 
@@ -1832,7 +1832,7 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
         for answer in answers.drain(..) {
 ```
 
-`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only for a group that will commit something of its own (entries NNN, smallfiles-2 and -3): a group of reads has no commit to share, on any store - `/dev` and memory included - and the look is a system call that cost 17 µs under KVM, at every request. With a file `etc/fs-defer` on the store, an OPEN that only made an empty file is answered before its commit, and committed with the next change, the next request on an open file, or 10 to 20 ms later (smallfiles-3). It is off by default: measured, it made a 100-byte file a fifth faster to make, and every later request slower for a reason not yet found. libc's `fsync` asks its file's status, which commits whatever is held first. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
+`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only for a group that will commit something of its own (entries 494, smallfiles-2 and -3): a group of reads has no commit to share, on any store - `/dev` and memory included - and the look is a system call that cost 17 µs under KVM, at every request. With a file `etc/fs-defer` on the store, an OPEN that only made an empty file is answered before its commit, and committed with the next change, the next request on an open file, or 10 to 20 ms later (smallfiles-3). It is off by default: measured, it made a 100-byte file a fifth faster to make, and every later request slower for a reason not yet found. libc's `fsync` asks its file's status, which commits whatever is held first. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 
@@ -2374,7 +2374,7 @@ On the host: `make fatcheck` runs the crate's 16 tests, builds the `fattool` exa
 
 `make mnt64-test` boots the PC twice with a second disk (a FAT32 volume on virtio, then an MBR with a FAT16 partition on NVMe) and types, among others, `ls /mnt`, `cat /mnt/hello.txt`, `write /mnt/made.txt written by taaj`, `mkdir /mnt/made`, `cp /mnt/hello.txt /mnt/made/copy.txt`, `rm /mnt/dir/note.txt`. Afterwards, on the host, `mtype` must find `written by taaj` and `hello from the host`, and `fsck.fat -n` must find both volumes clean (`mnt-test.sh`).
 
-### Since entry NNN: exFAT, read
+### Since entry 486: exFAT, read
 
 Most USB sticks and every SD card over 32 GiB are **exFAT**, not FAT. exFAT keeps the table of links between clusters, and changes nearly everything else:
 - a **bitmap** says which clusters are used;
@@ -2382,7 +2382,7 @@ Most USB sticks and every SD card over 32 GiB are **exFAT**, not FAT. exFAT keep
 - a name is up to 255 UTF-16 units, compared without case through an **up-case table** the volume carries;
 - each directory entry is a **set** of 32-byte entries with a checksum, and a hash of the name to find it fast.
 
-The `fat` crate's `exfat` module (entry NNN, J119's first step) reads it. It checks:
+The `fat` crate's `exfat` module (entry 486, J119's first step) reads it. It checks:
 - the boot region's checksum, falling back to its backup;
 - each set's checksum, and the name's hash;
 - every cluster against the volume and the bitmap.
@@ -2420,7 +2420,7 @@ fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {
 
 `make fatcheck` now also ends with `exfat-check: 67 checks, fsck.exfat and dump.exfat agree` (with exfatprogs installed).
 
-### Since entry NNN: exFAT at /mnt, read only
+### Since entry 487: exFAT at /mnt, read only
 
 `mnt` now serves an exFAT volume too (J119's second step). Three small pieces join the reader to the service:
 - **`ExFatStore`** (`fileserver/src/exfat.rs`), beside `FatStore`. In this step it says it is read-only, so every channel to it is, and an open to write is refused at once. A change asked for anyway is refused with `ReadOnly` (`the files are read-only here`), or with what another store would say first: `NotFound`, `Exists`, `IsDirectory`. Files show as `r--`, directories as `r-x`.
@@ -2431,7 +2431,7 @@ The test disk comes from the same builder as the reader's tests, moved into the 
 
 `make mnt64-test` (and `aarch64-mnt-test`) now ends with `tools/mnt-exfat-test.sh`: two more boots, the volume on a whole disk and in an MBR partition. They type `ls`, `cat` and `wc` (a file whose clusters lie apart, and one with no chain), then `write`, `mkdir` and `rm`, which must each say `the files are read-only here`. Afterwards the disk must be byte for byte as it was made.
 
-### Since entry NNN: exFAT written
+### Since entry 488: exFAT written
 
 The `fat` crate writes exFAT too (`fat/src/exfat/write.rs`, J119's third step), and `mnt` mounts it read-write.
 
@@ -2447,7 +2447,7 @@ The tests cut a run of changes off after each of its writes. `make fatcheck` hol
 
 `make mnt64-test` now writes on `/mnt`. It runs `write`, `mkdir`, `cp` of 78,000 bytes, a `mv` across directories, a rename and an `rm`. Then, on the host, fsck.exfat must find the volume clean, its dirty flag clear, and every file as written. A second boot gives `mnt` a dirty volume, which it must serve read only.
 
-### Since entry NNN: ext4, read
+### Since entry 489: ext4, read
 
 Linux's disks, and many of its sticks, are ext4 (or ext2 and ext3, which it grew from). A crate of its own, `ext4`, reads them, for the same `mnt` (J119):
 - the **superblock**, and the features it says; an incompatible one it does not know is refused by name;
@@ -2461,7 +2461,7 @@ A volume whose journal needs recovery is refused: what its blocks hold is not wh
 
 The tests make volumes with Linux's own `mkfs.ext4 -d` (no root needed) in seven shapes: ext4 as mkfs makes it, without checksums or 64bit, with inline data, with meta_bg and TEA's hash, with the legacy hash, ext3, and ext2. They read each back against the tree it was made from, and flip random bytes in small ones, which must give errors, never a panic. `make ext4check` runs them and `tools/ext4-check.sh`. `make mnt64-test` then boots a volume in a Linux partition (MBR type 0x83) and reads it at `/mnt`.
 
-### Since entry NNN: NTFS, read
+### Since entry 490: NTFS, read
 
 Windows' own disks, and the external disks and sticks people carry from it, are NTFS. A crate of its own, `ntfs`, reads them for `mnt`. In NTFS everything is a file, its table of files ($MFT) too, and everything about a file is an **attribute** in its 1 KiB record. The crate reads:
 - **records**, each checked by its update sequence: the last two bytes of every 512 are saved aside and replaced by a number, so a write cut in the middle shows. A torn record is an error naming its byte. A file too big for one record has an **attribute list**, naming the other records its attributes are in;
@@ -2479,11 +2479,11 @@ With this, all four systems J119 names are read: FAT, exFAT, ext4 and NTFS.
 
 - [248 FAT](../docs/journal/248-fat.md)
 - [320 /mnt: a FAT volume on a second disk](../docs/journal/320-files-1.md)
-- Entry NNN, exfat-1: exFAT, read only ([the journal's list](../docs/journal/README.md))
-- Entry NNN, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
-- Entry NNN, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
-- Entry NNN, ext4-1: ext4, read only ([the journal's list](../docs/journal/README.md))
-- Entry NNN, ntfs-1: NTFS, read only ([the journal's list](../docs/journal/README.md))
+- Entry 486, exfat-1: exFAT, read only ([the journal's list](../docs/journal/README.md))
+- Entry 487, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
+- Entry 488, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
+- Entry 489, ext4-1: ext4, read only ([the journal's list](../docs/journal/README.md))
+- Entry 490, ntfs-1: NTFS, read only ([the journal's list](../docs/journal/README.md))
 
 ---
 

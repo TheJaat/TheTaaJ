@@ -1,6 +1,6 @@
 # A big read in few requests (cp-big-2)
 
-*Journal entry #NNN · cp-big-2, written on TheJat-WSL, 2026-12-11. cp-big-1's Not done, in the `taajfs` lane; on cp-big-1.*
+*Journal entry #499 · cp-big-2, written on TheJat-WSL, 2026-12-11. cp-big-1's Not done, in the `taajfs` lane; on cp-big-1.*
 
 ## Why
 

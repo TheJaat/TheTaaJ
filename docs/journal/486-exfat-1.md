@@ -1,6 +1,6 @@
 # exFAT, read only (exfat-1)
 
-*Journal entry #NNN · exfat-1, written on TheJat-WSL, 2026-12-09, in the night the user asked for every item of the day to get its next step. J119's first step, in the `files` lane; stacked on lanes-1.*
+*Journal entry #486 · exfat-1, written on TheJat-WSL, 2026-12-09, in the night the user asked for every item of the day to get its next step. J119's first step, in the `files` lane; stacked on lanes-1.*
 
 ## Why
 

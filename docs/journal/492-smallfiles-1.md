@@ -1,6 +1,6 @@
 # Small files measured beside Linux's ext4, and TaajFS's block check made four times faster (smallfiles-1)
 
-*Journal entry #NNN · J115's first step (measure first), in the `taajfs` lane, on branch `smallfiles-1` from `lanes-1`. Written on TheJat-WSL, the night of 2026-12-09, while the user slept and every planned item got its next real step. No format change: J116-J118 change the format on `copies-1`, `names255-1` and `trim-1` tonight.*
+*Journal entry #492 · J115's first step (measure first), in the `taajfs` lane, on branch `smallfiles-1` from `lanes-1`. Written on TheJat-WSL, the night of 2026-12-09, while the user slept and every planned item got its next real step. No format change: J116-J118 change the format on `copies-1`, `names255-1` and `trim-1` tonight.*
 
 ## Why
 

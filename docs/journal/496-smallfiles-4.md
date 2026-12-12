@@ -1,6 +1,6 @@
 # The deferred create's slowdown, bisected to its one commit - and left off (smallfiles-4)
 
-*Journal entry #NNN · J115's next step: smallfiles-3's open question, on branch `smallfiles-4` from `watch-sweep-1` (smallfiles-3 with watch-sweep-1). Written on TheJat-WSL, 2026-12-11. The file service's timing points only; no change to what the service does.*
+*Journal entry #496 · J115's next step: smallfiles-3's open question, on branch `smallfiles-4` from `watch-sweep-1` (smallfiles-3 with watch-sweep-1). Written on TheJat-WSL, 2026-12-11. The file service's timing points only; no change to what the service does.*
 
 ## Why
 

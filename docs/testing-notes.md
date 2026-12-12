@@ -9470,3 +9470,185 @@ Batches 1 and 3 went into `main`, and `night-b2` was moved: the FP self-test fix
 - **`ab-test.sh`:** this batch made the EFI system partition 24 MiB, and `main` 32 MiB, for the same reason: `kernels try` needs room for a third kernel. Main's 32 MiB is kept, as `install` makes it, with a sentence about the 24.
 - **`fstools-test.sh`** (fstools-1, this batch) had the test disk's size written in: 4096 blocks, grown to 5120, `df` 16 and 20 MiB. It now works the size out from the image, as `main`'s ahci, nvme, usb and aarch64-pci tests do since night-b3, and grows it by 1024 blocks.
 - `TEST_DISK_BLOCKS` 4096, the HTTP and languages disks' 5120, tcc's 48 MiB and escape's `NOT_RANDOM_TOO` are `main`'s. No other test of this batch writes a disk size in.
+
+---
+
+## 486 · exFAT, read only (exfat-1)
+
+[The entry](journal/486-exfat-1.md)
+
+- `cd fat && cargo test`: "30 passed".
+- `make fatcheck` (with exfatprogs installed): ends with `exfat-check: 67 checks, fsck.exfat and dump.exfat agree (49 volumes of the tests', 6 of mkfs.exfat's)`; without it, `exfat-check: mkfs.exfat is not installed (sudo apt install exfatprogs): not checked`.
+- `python3 tools/coverage.py fat`: `fat 94.0% ... 93`, at its floor.
+
+---
+
+## 487 · exFAT at /mnt, read only (exfat-2)
+
+[The entry](journal/487-exfat-2.md)
+
+- `cd fileserver && cargo test exfat`: "5 passed".
+- `make mnt64-test`: after the FAT boots, `mnt-exfat: whole: read, every change refused, the disk unchanged`, `mnt-exfat: parted: ...`, then `mnt64-test passed`.
+- `make aarch64-mnt-test`: the same on AArch64.
+
+---
+
+## 488 · exFAT written (exfat-3)
+
+[The entry](journal/488-exfat-3.md)
+
+- `cd fat && cargo test exfat::write_tests`: "11 passed".
+- `make fatcheck` (exfatprogs installed): ends with `exfat-check: 207 checks, ... 5 written; 60 cut off, 18 of them mended by fsck.exfat -y`.
+- `make mnt64-test`: after the FAT boots, `mnt-exfat: whole: written by the machine, clean by fsck.exfat, read back as written`, `mnt-exfat: dirty: read only, and said why; read, every change refused, the disk unchanged`, then `mnt64-test passed`. `make aarch64-mnt-test`: the same on AArch64.
+
+---
+
+## 489 · ext4, read only (ext4-1)
+
+[The entry](journal/489-ext4-1.md)
+
+- `cd ext4 && cargo test`: "4 passed" twice (unit, volumes); without e2fsprogs the volume tests say so and pass.
+- `make ext4check`: ends with `ext4-check: 21230 checks, mkfs.ext4's volumes read back as the tree they were made from`.
+- `make mnt64-test`: after the FAT and exFAT boots, `mnt-ext4: read through a Linux partition - a hashed directory, a deep tree, fast and slow links - every change refused, the disk unchanged`, then `mnt64-test passed`. `make aarch64-mnt-test`: the same on AArch64.
+
+---
+
+## 490 · NTFS, read only (ntfs-1)
+
+[The entry](journal/490-ntfs-1.md)
+
+- `cd ntfs && cargo test`: "4 passed" and "3 passed"; without ntfs-3g or FUSE the volume tests say so and pass.
+- `make ntfscheck`: ends with `ntfs-check: 6099 checks, ntfs-3g's volumes read back as the tree put on them`.
+- `make mnt64-test`: after the FAT, exFAT and ext4 boots, `mnt-ntfs: read through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file - every change refused, the disk unchanged`, then `mnt64-test passed`. `make aarch64-mnt-test`: the same on AArch64.
+
+---
+
+## 491 · Long names on other systems' volumes (longnames-stores-1)
+
+[The entry](journal/491-longnames-stores-1.md)
+
+- `cd fileserver && cargo test long_names`: "4 passed".
+- `cd fat && cargo test cut_off`: "2 passed".
+- `make mnt64-test`: each kind's step ends as before; the FAT, exFAT, ext4 and NTFS boots also read `kept for the host` from a name of 255 bytes, and the FAT and exFAT ones make, rename and remove one, which mtools and fattool find on the host.
+
+---
+
+## 492 · Small files measured beside Linux's ext4, and TaajFS's block check made four times faster (smallfiles-1)
+
+[The entry](journal/492-smallfiles-1.md)
+
+- `make smallfiles64-test`: the table, with `smallfiles64-test passed`. `QUICK=1 make smallfiles64-test` runs only the PC with 1000 files. It takes 10-30 minutes, with a Linux guest when the WSL kernel is there.
+- `cd fileserver && cargo run --release --example smallfiles`: TaajFS's code alone on the host, with the blocks and flushes per file.
+- On TheTaaJ, with `fsbench` on the disk: `with files fsbench small 100 1000`. It prints two `fsbench: small 100 B x 1000:` lines (the steps, and a request's floor) and `fsbench: TaajFS's code here, ...`.
+- `cd taajfs && cargo test block_check`: 3 tests.
+
+---
+
+## 493 · Where a file request's time goes in the file service, and a lookup six times faster (smallfiles-2)
+
+[The entry](journal/493-smallfiles-2.md)
+
+- `QUICK=1 TIMES=1 make smallfiles64-test`: the summary ends with `[fs] times, KIND xN: receive ..., top ... us each` lines. Without `TIMES`, no such line appears in the log.
+- On TheTaaJ: with `etc/fs-times` on the disk (`tfstool put DISK etc/fs-times FILE`), `fs` says `[fs] times: on (etc/fs-times is there) - ...; a clock read costs N ns` at boot, and a line per kind of request every 1000 requests.
+- The `fs` ready line says the cache's size: `a cache of 3774 blocks` on the 512 MiB test machine.
+- `cd fileserver && cargo test one_walk held`, `cd taajfs && cargo test cache`.
+
+---
+
+## 494 · A file made by OPEN, answered before its commit - built, measured, and left off (smallfiles-3)
+
+[The entry](journal/494-smallfiles-3.md)
+
+- `cd fileserver && cargo test made committed power_cut last_opened`: the four new tests.
+- `QUICK=1 DEFER=1 TIMES=1 make smallfiles64-test`:
+  - `[fs] files made by OPEN answered before their commit (etc/fs-defer is there)` at boot;
+  - `OPEN xN: ...; N answered before a commit of what was held` in the times.
+- Without `DEFER`, no such line appears, and every OPEN is answered after its commit, as before.
+- On TheTaaJ: a C program's `fsync` returns after one request on its file (`basics64-test`).
+
+---
+
+## 495 · A closed watch let go when it is closed (watch-sweep-1)
+
+[The entry](journal/495-watch-sweep-1.md)
+
+- `cd fileserver && cargo test watch`.
+- `make watch64-test`:
+  - `change notification (x86_64): watchcheck: N checks passed; a closed watch let go at once (100 channels before and after)`;
+  - the AArch64 line too.
+- On TheTaaJ: `ps`, then `with files watchcheck quiet`, then `ps` again, then `with files watchcheck quiet`, then `ps`. The last two counts are the same.
+
+---
+
+## 496 · The deferred create's slowdown, bisected to its one commit - and left off (smallfiles-4)
+
+[The entry](journal/496-smallfiles-4.md)
+
+- `QUICK=1 TIMES=1 make smallfiles64-test`, with and without `DEFER=1`: the times lines end in `N blocks read each, M of them from the disk`.
+- The bisect's builds were one-line changes, not committed. Their results are in the table above.
+
+---
+
+## 497 · A file's whole contents in one request (write-whole-1)
+
+[The entry](journal/497-write-whole-1.md)
+
+- `cd taajfs && cargo test`: "286 passed". `cd fileserver && cargo test`: "107 passed".
+- `make idl-check`: "every protocol is what idl/ says".
+- boot64, aarch64, fsbench64, tools64, watch64: each "passed". boot64's first run failed on the known stale screen ("4901 sampled pixels of text, more than the 700 a cleared screen should have", the line after `cat`'s 300 not run), as MaK-WSL has seen; the rerun passed.
+
+---
+
+## 498 · A big copy in few commits (cp-big-1)
+
+[The entry](journal/498-cp-big-1.md)
+
+- `cd fileserver && cargo test`: "109 passed".
+- cpbig64: "cp of 16 MiB: 8 commits between the marks …; the copy is the file", "passed".
+- boot64, aarch64, tools64: each "passed".
+
+---
+
+## 499 · A big read in few requests (cp-big-2)
+
+[The entry](journal/499-cp-big-2.md)
+
+- `cd fileserver && cargo test`: "112 passed". `make idl-check`: "every protocol is what idl/ says".
+- cpbig64: "wc of 16 MiB (reading alone): took 0.07 s", "passed".
+- boot64, aarch64, tools64, fsbench64: each "passed".
+
+---
+
+## 500 · C's big reads in few requests (fread-big-1)
+
+[The entry](journal/500-fread-big-1.md)
+
+- clib: "library: 336 checks, all passed" in boot64 (321 before, 15 new); "321 checks" from the clib tcc builds on TheTaaJ in tcc64, "327" in aarch64-tcc.
+- cpbig64: "C, one fread of 16 MiB: took 0.06 s; read() of 1 MiB at a time: took 0.06 s; the file's bytes both ways", "passed".
+- tcc64, aarch64-tcc, boot64, pipe64: each "passed".
+
+---
+
+## 501 · Every clib run adds up to the same whole (clib-count-1)
+
+[The entry](journal/501-clib-count-1.md)
+
+- tcc64: "library: 321 checks, all passed", "library: and 21 skipped, said above: 342 in all".
+- boot64: "library: 336 checks, all passed", "library: and 6 skipped, said above: 342 in all".
+
+---
+
+## 502 · The night's batch 5, built (night-b5)
+
+[The entry](journal/502-night-b5.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass. `abi`: 74 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V, with only `play.rs`'s known warning (`Format`).
+- **`libc`:** checked for x86-64 and AArch64.
+- **Host tests:** `protocols` 41, `taajfs` 289 (one warning in a test from TheJat-WSL's branches: an unneeded `mut`), `fileserver` 145, `fat` 44, `ext4` 8, `ntfs` 7, `tfstool-rs` 12.
+- **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`; `tools/ready-check.py --full` under the test lock.
+- **The night's boot tests** (order.md): their journals' (exFAT, ext4, NTFS, long names, small files, watch sweep, write-whole, cp-big); `boot64-test`, `aarch64-test`, `mnt64-test`, `longnames64-test`; `kernel64-test` (the host tests).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b4`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; no test of this batch writes a disk size in.

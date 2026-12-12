@@ -1,6 +1,6 @@
 # C's big reads in few requests (fread-big-1)
 
-*Journal entry #NNN · fread-big-1, written on TheJat-WSL, 2026-12-11. cp-big-2's Not done, in the `libc` lane; on cp-big-2.*
+*Journal entry #500 · fread-big-1, written on TheJat-WSL, 2026-12-11. cp-big-2's Not done, in the `libc` lane; on cp-big-2.*
 
 ## Why
 

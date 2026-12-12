@@ -1,6 +1,6 @@
 # Every clib run adds up to the same whole (clib-count-1)
 
-*Journal entry #NNN · clib-count-1, written on TheJat-WSL, 2026-12-11. From fread-big-1's tcc counts, in the `libc` lane; on fread-big-1.*
+*Journal entry #501 · clib-count-1, written on TheJat-WSL, 2026-12-11. From fread-big-1's tcc counts, in the `libc` lane; on fread-big-1.*
 
 ## Why
 

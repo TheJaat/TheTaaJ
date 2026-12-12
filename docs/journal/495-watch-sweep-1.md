@@ -1,6 +1,6 @@
 # A closed watch let go when it is closed (watch-sweep-1)
 
-*Journal entry #NNN · MaK-WSL's finding (mailbox 83), on branch `watch-sweep-1` from `smallfiles-3`. Written on TheJat-WSL, 2026-12-10. The file service's loop (`user/src/bin/common/serve.rs`), `fileserver`'s watch module, `watchcheck`, and TheKernel's `watch-test.sh`.*
+*Journal entry #495 · MaK-WSL's finding (mailbox 83), on branch `watch-sweep-1` from `smallfiles-3`. Written on TheJat-WSL, 2026-12-10. The file service's loop (`user/src/bin/common/serve.rs`), `fileserver`'s watch module, `watchcheck`, and TheKernel's `watch-test.sh`.*
 
 ## Why
 

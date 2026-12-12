@@ -1,6 +1,6 @@
 # A file's whole contents in one request (write-whole-1)
 
-*Journal entry #NNN · write-whole-1, written on TheJat-WSL, 2026-12-11. In the `taajfs` lane; on scrub-steps-1.*
+*Journal entry #497 · write-whole-1, written on TheJat-WSL, 2026-12-11. In the `taajfs` lane; on scrub-steps-1.*
 
 ## Why
 

@@ -1,10 +1,10 @@
 # A file made by OPEN, answered before its commit - built, measured, and left off (smallfiles-3)
 
-*Journal entry #NNN · J115's third step, in the `taajfs` and `files` lanes, on branch `smallfiles-3`, stacked on `smallfiles-2`. Written on TheJat-WSL, 2026-12-10. The file service, `fileserver`, `taajfs` (no format change) and libc; no kernel change.*
+*Journal entry #494 · J115's third step, in the `taajfs` and `files` lanes, on branch `smallfiles-3`, stacked on `smallfiles-2`. Written on TheJat-WSL, 2026-12-10. The file service, `fileserver`, `taajfs` (no format change) and libc; no kernel change.*
 
 ## Why
 
-Entry NNN (smallfiles-2) left one cost bigger than the rest: a small file made the way C makes it costs two commits of 300-570 µs each. The first is the OPEN that makes the empty file, and the second is the WRITE of its bytes. Linux makes it in one journal commit, at `fsync` or later. Item 2 of the plan was a file made by OPEN, answered before its commit and committed with what comes next.
+Entry 494 (smallfiles-2) left one cost bigger than the rest: a small file made the way C makes it costs two commits of 300-570 µs each. The first is the OPEN that makes the empty file, and the second is the WRITE of its bytes. Linux makes it in one journal commit, at `fsync` or later. Item 2 of the plan was a file made by OPEN, answered before its commit and committed with what comes next.
 
 ## Design decisions
 
