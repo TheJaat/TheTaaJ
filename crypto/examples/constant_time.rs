@@ -274,6 +274,12 @@ fn suite<S: Suite>(budget: Duration, name: &str) {
         let mut data = message;
         sink ^= S::chacha20poly1305_seal(key, &[1; 12], b"ad", &mut data)[0];
     });
+    measure("ChaCha20 (Bernstein's, ssh-1), the key", name, budget, |key| {
+        let mut data = message;
+        S::chacha20_djb_xor(key, &[1; 8], 1, &mut data);
+        sink ^= data[0];
+    });
+    measure("Poly1305 (ssh-1), the key", name, budget, |key| sink ^= S::poly1305(key, &message)[0]);
     measure("AES-128-GCM seal, the key", name, budget, |key| {
         let mut data = message;
         sink ^= S::aes_gcm_seal(&key[..16], &[1; 12], b"ad", &mut data).map_or(0, |t| t[0]);

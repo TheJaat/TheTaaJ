@@ -1654,6 +1654,7 @@ kernel64-test:
 	cd net && cargo test
 	cd wifi && cargo test
 	cd tls && cargo test --features audited
+	cd ssh && cargo test --release --features audited
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited
 	cd tools/pkgtool && cargo test
@@ -2660,6 +2661,30 @@ ifeq ($(HAVE_A64),yes)
 	@$(call put-program,$(TLS_A64_LOG).disk,tlsserve,$(A64_USER_BIN)/tlsserve)
 	@$(KERNEL64_DIR)/scripts/tls-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TLS_A64_LOG).disk $(TLS_A64_LOG)
 	@echo "aarch64-tls-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# SSH (K185, ssh-1; kernel64/scripts/ssh-test.sh): the machine's ssh to
+# an sshd of the test's own on this host - no root, a free port - an
+# unknown host key refused, then taken with accept-new, a command run, a
+# key sshd does not have refused. Passed over where there is no sshd
+# (SSHD names one). ssh goes on these disks only, as tlsserve does.
+SSH64_LOG     = $(BUILD_DIR)/ssh64.log
+SSH_A64_LOG   = $(BUILD_DIR)/aarch64/ssh.log
+ssh64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SSH64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	@$(call put-program,$(SSH64_LOG).disk,ssh,$(USER_BIN)/ssh)
+	@$(KERNEL64_DIR)/scripts/ssh-test.sh x86_64 $(ISO64_IMG) $(SSH64_LOG).disk $(SSH64_LOG)
+	@echo "ssh64-test passed"
+
+aarch64-ssh-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SSH_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
+	@$(call put-program,$(SSH_A64_LOG).disk,ssh,$(A64_USER_BIN)/ssh)
+	@$(KERNEL64_DIR)/scripts/ssh-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSH_A64_LOG).disk $(SSH_A64_LOG)
+	@echo "aarch64-ssh-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -3778,6 +3803,8 @@ TEST64_PARTS = \
 	aarch64-tcp-test \
 	tls64-test \
 	aarch64-tls-test \
+	ssh64-test \
+	aarch64-ssh-test \
 	ipv6-64-test \
 	aarch64-ipv6-test \
 	mnt64-test \

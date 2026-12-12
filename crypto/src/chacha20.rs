@@ -67,3 +67,25 @@ pub fn xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {
         crate::ct::wipe(&mut stream);
     }
 }
+
+/// The original ChaCha20 (Bernstein's, before RFC 8439): an 8-byte
+/// nonce and a 64-bit block counter. SSH's chacha20-poly1305@openssh.com
+/// (ssh-1) uses it with the packet's sequence number as the nonce. The
+/// same state as RFC 8439's, but with words 12 and 13 a 64-bit counter,
+/// so a block of it is RFC 8439's block with the counter's high half
+/// leading the nonce - made so here, a block at a time, so the counter
+/// carries from word 12 into word 13 as Bernstein's does.
+pub fn xor_djb(key: &[u8; 32], nonce: &[u8; 8], counter: u64, data: &mut [u8]) {
+    let mut wide = [0u8; 12];
+    wide[4..].copy_from_slice(nonce);
+    for (n, chunk) in data.chunks_mut(64).enumerate() {
+        let at = counter.wrapping_add(n as u64);
+        wide[..4].copy_from_slice(&((at >> 32) as u32).to_le_bytes());
+        let mut stream = [0u8; 64];
+        block_into(key, &wide, at as u32, &mut stream);
+        for (byte, k) in chunk.iter_mut().zip(stream) {
+            *byte ^= k;
+        }
+        crate::ct::wipe(&mut stream);
+    }
+}

@@ -50,6 +50,7 @@ devices = { path = "../devices" }
 acpi = { path = "../acpi" }
 net = { path = "../net" }
 tls = { path = "../tls" }
+ssh = { path = "../ssh" }
 syslog = { path = "../syslog" }
 keyring = { path = "../keyring", features = ["audited"] }
 

@@ -2262,7 +2262,7 @@ This is the same *sans-I/O* shape as the `net` crate's TCP earlier in this chapt
 
 The handshake is a state machine; a message in the wrong state is an error:
 
-`tls/src/lib.rs:184-199`
+`tls/src/lib.rs:266-283`
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -2284,10 +2284,12 @@ enum State {
 
 The key schedule (`tls/src/keys.rs`) is HKDF over HMAC-SHA-256, and every intermediate secret is wiped as soon as it has been used:
 
-`tls/src/keys.rs:103-111`
+`tls/src/keys.rs:103-113`
 ```rust
 /// The handshake secret, from the X25519 shared secret.
-pub fn handshake_secret<S: Suite>(shared: &[u8; 32]) -> [u8; HASH] {
+/// `shared`: the key exchange's secret - 32 bytes for X25519 and
+/// P-256, 64 for X25519MLKEM768 (ML-KEM's and X25519's, mlkem-1).
+pub fn handshake_secret<S: Suite>(shared: &[u8]) -> [u8; HASH] {
     let mut early = extract::<S>(&[0; HASH], &[0; HASH]);
     let mut derived = derive_secret::<S>(&early, b"derived", &S::sha256(&[]));
     let secret = extract::<S>(&derived, shared);
@@ -2316,7 +2318,7 @@ The connection's own secrets are wiped when it is dropped (`impl Drop for Side`,
 
 Each record's nonce:
 
-`tls/src/keys.rs:183-194`
+`tls/src/keys.rs:185-196`
 ```rust
     /// The nonce of the next record (5.3). None at the last number
     /// (2^64 - 1), which may not be used: the connection must end.
@@ -2334,7 +2336,7 @@ Each record's nonce:
 
 and the key is changed (KeyUpdate) well before AES-GCM's safe limit:
 
-`tls/src/keys.rs:151-154`
+`tls/src/keys.rs:153-156`
 ```rust
 /// Records protected with one key before its sender moves to a new one
 /// (5.5: AES-GCM's limit is 2^24.5 full records; ChaCha20-Poly1305's far
@@ -2344,7 +2346,7 @@ pub const RECORDS_PER_KEY: u64 = 1 << 24;
 
 **Certificates** (`tls/src/x509.rs`) are DER read strictly, Ed25519 only. The host name is checked as RFC 6125 says, from the subject alternative names alone, with a wildcard only as the whole first label:
 
-`tls/src/x509.rs:393-397`
+`tls/src/x509.rs:538-542`
 ```rust
     /// Whether `name` - a DNS name, or an IPv4 address written as one -
     /// is one of its subject alternative names (RFC 6125: no falling back
@@ -2355,7 +2357,7 @@ pub const RECORDS_PER_KEY: u64 = 1 << 24;
 
 The chain check holds the bug a second reader found. An anchor may be the server's own certificate (**pinned**); but the first version also let a pinned leaf act as an *issuer*, so its key could sign a certificate for any name and the client took it. Now a pinned leaf trusts only itself, and an anchor signs only if it is a CA allowed to sign certificates:
 
-`tls/src/x509.rs:463-483`
+`tls/src/x509.rs:608-628`
 ```rust
         // A certificate pinned: the leaf itself is trusted.
         if self.roots.iter().any(|root| root == leaf_der) {
@@ -2382,7 +2384,7 @@ The chain check holds the bug a second reader found. An anchor may be the server
 
 The same review found that a record in the clear was allowed 256 bytes too many (that slack belongs to protected records only):
 
-`tls/src/lib.rs:467-472`
+`tls/src/lib.rs:665-670`
 ```rust
             // A protected record may be 256 bytes longer than its
             // content; one in the clear, not (5.1, 5.2).
@@ -2396,7 +2398,7 @@ and that EncryptedExtensions were not checked: now an extension the client did n
 
 The cryptography is a type parameter: `Connection<crypto::Ours>` or `Connection<crypto::Audited>` (chapter 16 explains the two). The program `tlsget` uses the audited libraries, as the rule for real secrets says, and gets its randomness from the kernel:
 
-`user/src/bin/tlsget.rs:76-86`
+`user/src/bin/tlsget.rs:77-87`
 ```rust
     let mut random = [0u8; CLIENT_RANDOM];
     if taaj::random(&mut random).is_err() {
@@ -2443,6 +2445,54 @@ Host: `cd tls && cargo test --features audited`: RFC 8448's trace byte for byte,
 - [323 Sockets that outlive the network service, and TLS 1.3](../docs/journal/323-net-8.md)
 - Chapter 16, [Security](16-security.md), for the two crypto suites and constant-time code.
 
+## SSH: running a command on another machine
+
+### The idea
+
+SSH is how one machine runs a command on another over a network that nobody trusts. Three layers, each in its own RFC: the **transport** (RFC 4253) agrees on algorithms, makes shared keys by a key exchange, and from then on seals every packet; **authentication** (RFC 4252) proves who the user is, here by a signature with the user's private key; the **connection** (RFC 4254) carries channels inside the one connection, each with its own flow control, and the first of them, a *session*, runs one command and brings back its output, its errors and its exit status.
+
+The server proves who it is by signing the key exchange with its host key. That proves the key, not the machine: the client has to know which key belongs to which host. OpenSSH keeps that list in `known_hosts`, and so does TheTaaJ's `ssh`: a host it has not seen is refused unless told to take the key and write it down, and a host whose key has changed is refused always.
+
+### An analogy
+
+A sealed envelope service between two offices. First the two clerks agree on a cipher and, by a trick that nobody watching can follow, on a key only they know; the far clerk stamps the agreement with the office seal, which the near clerk compares with a list of seals it keeps. Then the near clerk shows a signed letter of introduction for the person who wants the work done. Then the work goes back and forth in numbered envelopes, never more at a time than the other desk has said it has room for.
+
+### How TheTaaJ does it
+
+The `ssh` crate is bytes in and bytes out, as the `tls` crate is: `Client::new` takes the user, the command, an Ed25519 identity and 32 random bytes, and has its version line and KEXINIT ready to send; `receive` takes what came; `take_output` gives what to send. Between the key exchange and anything else it stops: `host_key()` returns the server's key, already checked against its signature on the exchange hash, and nothing more is sent until the caller calls `trust_host_key()`. So the decision about known_hosts is the program's, and the crate can be driven on the host by tests and on the machine by `user/src/bin/ssh.rs`.
+
+What it speaks: the key exchange `mlkem768x25519-sha256` (ML-KEM-768 and X25519 together, OpenSSH 9.9's default) and `curve25519-sha256`; the ciphers `chacha20-poly1305@openssh.com` and `aes256-gcm@openssh.com`, both AEAD, so no separate MAC; `ssh-ed25519` host keys and user keys. The strict key exchange that OpenSSH 9.6 added against the Terrapin attack is on: during the first exchange any message but its own ends the connection, and the packet counters start again at zero after NEWKEYS.
+
+The ChaCha20 cipher is OpenSSH's own construction, not RFC 8439's AEAD: two keys, one for the 4-byte length alone and one for the rest, the packet's sequence number as Bernstein's 8-byte nonce, Poly1305 over the whole sealed packet. The crypto suites gained the two pieces it is built from, `chacha20_djb_xor` and `poly1305`, in ours and in the audited one (Monocypher's `crypto_chacha20_djb` and `crypto_poly1305`).
+
+The channel has its window both ways. The server may send at most 2 MiB that the program has not yet taken; when the program takes its output and at least half the window is free again, the client sends WINDOW_ADJUST. Input goes no faster than the server's window, in pieces no larger than its maximum packet.
+
+```
+ssh [-v] [-i KEY] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=FILE] USER@HOST COMMAND...
+```
+
+### Why this way
+
+From the ssh-1 journal entry:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| The crate's shape | Bytes in and out, stopping for the host key | Over `taaj::net` directly: no host tests; a callback for the host key: the program would have to give the crate its file service |
+| Ciphers | Two AEADs only | CTR with HMAC: more code, and every OpenSSH since 6.5 has ChaCha20 |
+| Unknown host | Refused, unless `accept-new` | Taking it silently: the first connection would be the one an attacker in the middle wants |
+| Padding | Random, from a ChaCha20 generator seeded once | Zeros: allowed for AEADs, but OpenSSH sends random and so does this |
+
+### See it work
+
+`make ssh64-test` starts an sshd of its own on the host (no root: a configuration, host key and authorized_keys in a temporary directory, on a free port), and types on the machine an `ssh` to a host it does not know (refused), the same with `-o StrictHostKeyChecking=accept-new` (the key added, `uname -s` run), again now that the key is known, and with a key sshd does not have (refused). Without an sshd it says so and passes over.
+
+Host: `cd ssh && cargo test --release --features audited`: the client against a server made in the tests from the crate's pieces (every method and cipher, the windows, strictness, refusals, streams changed at random), known answers made by `ssh/tests/make-vectors.py` with Python's `cryptography`, and in `ssh/tests/openssh.rs` the client against sshd.
+
+### Read more
+
+- The ssh-1 journal entry in [docs/journal](../docs/journal/).
+- Chapter 16, [Security](16-security.md), for the two crypto suites and constant-time code.
+
 ## Summary
 
 - The `net` crate is the whole protocol stack (Ethernet, ARP, IPv4, IPv6, ICMP, UDP, TCP, DHCP, DNS, NTP, HTTP parsing) with no I/O and no clock of its own, so it is tested on the host, two stacks on one simulated wire. The network service (`user/src/bin/net.rs`) is the only program that drives it.
@@ -2455,6 +2505,7 @@ Host: `cd tls && cargo test --features audited`: RFC 8448's trace byte for byte,
 - Sockets and listeners survive a restart of the network service through init's hold; connections cannot, and clients are told "the network went away" (ENETDOWN in C).
 - The time can be set from NTP, but only by a holder of the system handle with WRITE.
 - TLS 1.3 is a bytes-in, bytes-out crate checked against RFC 8448 and OpenSSL; its certificates are Ed25519, its secrets are wiped, and a second reader's review found real bugs in the chain check.
+- SSH is a bytes-in, bytes-out client: ML-KEM-768 with X25519, ChaCha20-Poly1305 or AES-256-GCM, Ed25519 keys, one command per connection, known_hosts checked strictly.
 
 ## Glossary
 

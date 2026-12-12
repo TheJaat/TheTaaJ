@@ -168,6 +168,29 @@ fn chacha20_poly1305() {
     });
 }
 
+/// Bernstein's ChaCha20 and bare Poly1305 (ssh-1), the pieces of
+/// SSH's chacha20-poly1305@openssh.com: counters near 2^32 too, where
+/// ours has to carry into the counter's high word as Monocypher does.
+#[test]
+fn chacha20_djb_and_poly1305() {
+    knob();
+    differential("ChaCha20 (DJB) and Poly1305", rounds(), |r| {
+        let (key, nonce) = (r.array::<32>(), r.array::<8>());
+        let counter = match r.between(0, 3) {
+            0 => r.between(0, 2) as u64,
+            1 => 0xFFFF_FFFF - r.between(0, 3) as u64,
+            2 => u64::MAX - r.between(0, 3) as u64,
+            _ => r.next(),
+        };
+        let message = r.some();
+        let (mut a, mut b) = (message.clone(), message.clone());
+        Ours::chacha20_djb_xor(&key, &nonce, counter, &mut a);
+        Audited::chacha20_djb_xor(&key, &nonce, counter, &mut b);
+        same(&format!("xor from block {counter:#x}"), &a, &b)?;
+        same("poly1305", Ours::poly1305(&key, &message), Audited::poly1305(&key, &message))
+    });
+}
+
 #[test]
 fn aes_gcm() {
     knob();

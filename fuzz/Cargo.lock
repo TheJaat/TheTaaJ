@@ -39,10 +39,12 @@ name = "fuzz"
 version = "0.1.0"
 dependencies = [
  "acpi",
+ "crypto",
  "fileserver",
  "image",
  "kernel64",
  "net",
+ "ssh",
  "taajfs",
  "usb",
 ]
@@ -75,6 +77,13 @@ dependencies = [
 [[package]]
 name = "script"
 version = "0.1.0"
+
+[[package]]
+name = "ssh"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "taajfs"

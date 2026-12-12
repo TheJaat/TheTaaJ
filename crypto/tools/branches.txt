@@ -14,6 +14,7 @@ aarch64-unknown-none-softfloat 3 Poly1305::finish
 aarch64-unknown-none-softfloat 5 Poly1305::update
 aarch64-unknown-none-softfloat 4 argon2::compress
 aarch64-unknown-none-softfloat 1 chacha20::block_into
+aarch64-unknown-none-softfloat 6 chacha20::xor_djb
 aarch64-unknown-none-softfloat 6 ct::equal
 aarch64-unknown-none-softfloat 1 ecdsa Nonces::next
 aarch64-unknown-none-softfloat 1 ecdsa sign_with
@@ -193,6 +194,7 @@ x86_64-unknown-none 3 Poly1305::finish
 x86_64-unknown-none 6 Poly1305::update
 x86_64-unknown-none 4 argon2::compress
 x86_64-unknown-none 1 chacha20::block_into
+x86_64-unknown-none 5 chacha20::xor_djb
 x86_64-unknown-none 6 ct::equal
 x86_64-unknown-none 1 ecdsa Nonces::next
 x86_64-unknown-none 1 ecdsa sign_with

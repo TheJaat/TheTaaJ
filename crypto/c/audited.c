@@ -150,6 +150,18 @@ int __taaj_audited_chacha20poly1305_open(const uint8_t key[32], const uint8_t no
     return mismatch ? -1 : 0;
 }
 
+/* Bernstein's ChaCha20 and bare Poly1305 (ssh-1: SSH's
+   chacha20-poly1305@openssh.com is built from the two), in place. */
+void __taaj_audited_chacha20_djb(const uint8_t key[32], const uint8_t nonce[8], uint64_t counter, uint8_t *data, size_t length)
+{
+    crypto_chacha20_djb(data, data, length, key, nonce, counter);
+}
+
+void __taaj_audited_poly1305(uint8_t tag[16], const uint8_t key[32], const uint8_t *data, size_t length)
+{
+    crypto_poly1305(tag, data, length, key);
+}
+
 void __taaj_audited_x25519_raw(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32])
 {
     crypto_x25519(out, scalar, point);
