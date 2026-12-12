@@ -77,7 +77,7 @@ So the seals live in a tree of their own, beside the tree they protect, and ever
 - **Nodes:** a node holds the seals of up to 102 children (nonce 16, tag 16, which of the child's two places holds it: 1 byte, then 7 spare). Levels are added until one node covers every leaf. A 4 GiB volume (2^20 blocks) has 8192 leaves under 81 nodes under one root, three levels. A 10.6 TiB one (version 17's most) has five: leaves and four levels of nodes.
 - **The root's seal and place** are in the superblock (below).
 - **Leaves and nodes are sealed like any block,** their aad naming them as the seal tree's (block number ORed with 1 << 63), so a seal block can never pass for a data block or the reverse.
-- **The region:** every leaf and node has two fixed places, A and B, in a region mkfs sets aside and marks used in the free map. The superblock records where the region is. It costs about 1.6% of the volume (two places of 32 bytes per block), and nothing is ever allocated for it at a commit. That is what keeps it out of the free map's way: the free map's own blocks are sealed in the tree, and the tree never takes a block from the map.
+- **The region:** every leaf and node has two fixed places, A and B, in a region after the volume's last block: the device holds the volume's blocks, then the region, so the region is outside the free map altogether (the volume's block count stops before it). The superblock records where the region is. It costs about 1.6% of the volume (two places of 32 bytes per block), and nothing is ever allocated for it at a commit. That is what keeps it out of the free map's way: the free map's own blocks are sealed in the tree, and the tree never takes a block from the map.
 
 **A commit:**
 1. Writing a block (any of TaajFS's, by its usual code) seals it with a fresh nonce and puts its seal in its leaf, in memory.
@@ -95,7 +95,7 @@ This is the copy-on-write rule TaajFS already keeps, applied to the seal tree wi
 
 **Reading a block:** its leaf, then the leaf's node and so on up, are opened first (and kept in the cache). The block is then opened with its seal. A tag that fails is `Error::Checksum`, which the copies of version 16 already catch: the block is read from its copy, which has a seal of its own at its own address.
 
-**The CRC32 in pointers stays,** checked after opening. It costs little, keeps every layout and its code, and is itself inside sealed blocks, so it gives nothing away. The superblock's two plaintext checks (root, free map) are written as 0 on an encrypted volume, which TaajFS already reads as "not checked": the seal tree checks those blocks, and a CRC of a block's plaintext in the clear would tell something about it.
+**The CRC32 in pointers stays,** checked after opening. It costs little, keeps every layout and its code, and is itself inside sealed blocks, so it gives nothing away. The superblock's two plaintext checks (root, free map) are written **masked** on an encrypted volume: XORed with 8 bytes of BLAKE2b keyed by the superblock key over "TaajFS checks" and the generation, a key stream that differs at every commit. A CRC of a block's plaintext in the clear would tell something about it; masked, it tells nothing, and the device unmasks it on read, so the volume sees the check as it does on any volume. (The first draft wrote them as 0, "not checked"; masking keeps what a check of the root gives: version 16's fall-back to the root's copy when the root reads wrong.) The superblock's own CRC32s are computed over the masked bytes, so the superblock still parses as one without the key.
 
 **Compared with ZFS's.** ZFS's indirect blocks hold its block pointers unencrypted but authenticated (a SHA-512 of the MACs below), and its dnodes are only partly encrypted. A scrub can walk it without the key, but anyone can read the shape of every file. Here the structure is sealed too, and the seal tree carries the authentication. A scrub then needs the key (Interactions), and gives nothing away.
 
@@ -117,7 +117,7 @@ Plaintext, because a mount must read it before it has a key. In one 512-byte sec
 Everything a mount needs before the key stays readable:
 - the magic, version, features, block size and block count;
 - the generation;
-- the root directory's and free map's block numbers (no checks: they are 0);
+- the root directory's and free map's block numbers (their checks masked);
 - the volume id and the crypto header.
 
 The rest of the volume is sealed. The MAC is checked as soon as the master key is unwrapped: a superblock changed in any field, or pointing at another seal root, is refused before a block is read.

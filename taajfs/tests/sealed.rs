@@ -1,0 +1,461 @@
+//! Encrypted volumes (K184, version 21): made with a key, mounted with
+//! it, refused without it; every block sealed, so a flipped bit anywhere
+//! is found (or read from a copy) and never read as data; a cut at every
+//! write leaves the volume as before or as after; and no nonce - no
+//! block key - is ever used twice, over long runs, remounts, cuts and a
+//! cloned disk.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+
+use crypto::{Ours, Suite};
+use taajfs::device::{BlockDevice, DeviceError, MemDevice};
+use taajfs::format::{Attribute, Block, BLOCK_SIZE, FEATURE_ENCRYPTED, TYPE_DIR, TYPE_SYMLINK, VERSION_ENCRYPTED};
+use taajfs::seal::{volume_blocks, Crypto, OpenError, Sealed, WRAPPED_SIZE};
+use taajfs::{format_encrypted, Error, Volume};
+
+const ID: [u8; 16] = *b"sealed-volume-id";
+const KEY_NAME: &str = "test key";
+const WRAPPING: [u8; 32] = [7; 32];
+
+/// The tests' cryptography: ours, a random source of their own, and a
+/// record of every key a seal was made with (one per nonce).
+#[derive(Clone)]
+struct Test {
+    state: Rc<Cell<u64>>,
+    stuck: bool,
+    keys: Rc<RefCell<HashSet<[u8; 32]>>>,
+    repeats: Rc<Cell<u64>>,
+    seals: Rc<Cell<u64>>,
+}
+
+impl Test {
+    fn new() -> Test {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+        Test { state: Rc::new(Cell::new(seed | 1)), stuck: false, keys: Rc::default(), repeats: Rc::default(), seals: Rc::default() }
+    }
+
+    /// The same record, with a random source of its own (another
+    /// machine's, for a cloned disk) or none at all (`stuck`).
+    fn sibling(&self, seed: u64, stuck: bool) -> Test {
+        Test { state: Rc::new(Cell::new(seed | 1)), stuck, ..self.clone() }
+    }
+}
+
+impl Crypto for Test {
+    fn seal(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        self.seals.set(self.seals.get() + 1);
+        if !self.keys.borrow_mut().insert(*key) {
+            self.repeats.set(self.repeats.get() + 1);
+        }
+        Ours::chacha20poly1305_seal(key, &[0; 12], aad, data)
+    }
+
+    fn open(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
+        Ours::chacha20poly1305_open(key, &[0; 12], aad, data, tag).is_ok()
+    }
+
+    fn blake2b(&mut self, out: &mut [u8], key: &[u8], data: &[u8]) {
+        Ours::blake2b(out, key, data).expect("1 to 64 bytes");
+    }
+
+    fn random(&mut self, out: &mut [u8]) {
+        if self.stuck {
+            out.fill(0);
+            return;
+        }
+        // splitmix64
+        for chunk in out.chunks_mut(8) {
+            let mut z = self.state.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+            self.state.set(z);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+    }
+}
+
+/// The master key wrapped as keyd's seal is: a random nonce of 24, a key
+/// for it made from the wrapping key, ChaCha20-Poly1305.
+fn wrap(crypto: &mut Test, wrapping: &[u8; 32], master: &[u8; 32]) -> [u8; WRAPPED_SIZE] {
+    let mut out = [0u8; WRAPPED_SIZE];
+    crypto.random(&mut out[..24]);
+    let mut key = [0u8; 32];
+    Ours::blake2b(&mut key, wrapping, &out[..24]).unwrap();
+    out[24..56].copy_from_slice(master);
+    let tag = Ours::chacha20poly1305_seal(&key, &[0; 12], b"TaajFS master key", &mut out[24..56]);
+    out[56..].copy_from_slice(&tag);
+    out
+}
+
+fn unwrap(wrapping: &[u8; 32], wrapped: &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]> {
+    let mut key = [0u8; 32];
+    Ours::blake2b(&mut key, wrapping, &wrapped[..24]).unwrap();
+    let mut master: [u8; 32] = wrapped[24..56].try_into().unwrap();
+    let tag: [u8; 16] = wrapped[56..].try_into().unwrap();
+    Ours::chacha20poly1305_open(&key, &[0; 12], b"TaajFS master key", &mut master, &tag).ok()?;
+    Some(master)
+}
+
+type Disk = Sealed<MemDevice, Test>;
+
+/// A new encrypted volume on a disk of `blocks`, mounted.
+fn made(crypto: &Test, blocks: u32) -> Volume<Disk> {
+    let mut c = crypto.clone();
+    let mut master = [0u8; 32];
+    c.random(&mut master);
+    let wrapped = wrap(&mut c, &WRAPPING, &master);
+    let mut sealed = Sealed::create(MemDevice::new(blocks), c, u64::from(blocks), &master, ID, KEY_NAME, &wrapped).unwrap();
+    let total = sealed.blocks();
+    format_encrypted(&mut sealed, total, ID).unwrap();
+    let v = Volume::mount(sealed).unwrap();
+    assert!(v.encrypted());
+    assert_eq!(v.superblock().version, VERSION_ENCRYPTED);
+    v
+}
+
+/// The volume on `disk`, opened with the test's key and mounted.
+fn mounted(crypto: &Test, disk: MemDevice) -> taajfs::volume::Result<Volume<Disk>> {
+    let sealed = Sealed::open(disk, crypto.clone(), |name, wrapped| (name == KEY_NAME).then(|| unwrap(&WRAPPING, wrapped)).flatten())
+        .map_err(|e| Error::Corrupt(format!("{e:?}")))?;
+    Volume::mount(sealed)
+}
+
+fn disk(v: Volume<Disk>) -> MemDevice {
+    v.into_device().into_inner()
+}
+
+fn pattern(length: usize, seed: u8) -> Vec<u8> {
+    (0..length).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 9) as u8).collect()
+}
+
+/// Every file's bytes, and every name, as the volume reads them.
+fn tree<D: BlockDevice>(v: &mut Volume<D>) -> taajfs::volume::Result<BTreeMap<String, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut directories = vec![String::new()];
+    while let Some(directory) = directories.pop() {
+        for file in v.list_in(&directory)? {
+            let path = if directory.is_empty() { file.name.clone() } else { format!("{directory}/{}", file.name) };
+            if file.kind == TYPE_DIR {
+                out.insert(format!("{path}/"), Vec::new());
+                directories.push(path);
+            } else if file.kind == TYPE_SYMLINK {
+                out.insert(format!("{path} ->"), v.read_link(&path)?);
+            } else {
+                let bytes = v.read_all(&file)?;
+                out.insert(path, bytes);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A volume with every kind of block: directories, a small file, a big
+/// one (index blocks), a symbolic link, a hard link (the inode table),
+/// attributes; a snapshot; the free map.
+fn filled(crypto: &Test) -> Volume<Disk> {
+    let mut v = made(crypto, 2048);
+    v.make_directory("docs").unwrap();
+    v.put("docs/secret.txt", b"the plaintext no disk thief may read").unwrap();
+    v.put("big.bin", &pattern(1_300_000, 3)).unwrap();
+    v.symlink("docs/to-secret", b"secret.txt").unwrap();
+    v.link("docs/secret.txt", "docs/again.txt").unwrap();
+    v.set_attribute("docs/secret.txt", Attribute::new("rating", taajfs::format::attribute_type::STRING, b"classified")).unwrap();
+    v.snapshot("before").unwrap();
+    v.put("docs/after.txt", b"written after the snapshot").unwrap();
+    v
+}
+
+fn raw(disk: &MemDevice) -> Vec<u8> {
+    disk.blocks.iter().flat_map(|b| b.iter().copied()).collect()
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn an_encrypted_volume_reads_back_what_was_written_and_shows_none_of_it() {
+    let crypto = Test::new();
+    let mut v = filled(&crypto);
+    let expected = tree(&mut v).unwrap();
+    assert!(expected.contains_key("docs/again.txt") && expected.contains_key("docs/to-secret ->"));
+    let disk = disk(v);
+    // On the disk: none of it in the clear.
+    let bytes = raw(&disk);
+    for clear in [&b"the plaintext no disk"[..], b"secret.txt", b"rating", b"classified", b"written after", b"before", &pattern(1_300_000, 3)[4096..4160]] {
+        assert!(!contains(&bytes, clear), "{:?} is on the disk in the clear", String::from_utf8_lossy(clear));
+    }
+    // Mounted again with the key: all of it, and fsck finds it sound.
+    let mut v = mounted(&crypto, disk).unwrap();
+    assert_eq!(tree(&mut v).unwrap(), expected);
+    assert_eq!(v.attribute("docs/secret.txt", "rating").unwrap().map(|a| a.value), Some(b"classified".to_vec()));
+    let mut sealed = v.into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.version, VERSION_ENCRYPTED);
+    // Written to after the remount, and again.
+    let mut v = Volume::mount(sealed).unwrap();
+    v.put("docs/third.txt", b"a third mount").unwrap();
+    v.delete("big.bin").unwrap();
+    let mut v = mounted(&crypto, disk_of(v)).unwrap();
+    let got = tree(&mut v).unwrap();
+    assert_eq!(got.get("docs/third.txt").map(Vec::as_slice), Some(&b"a third mount"[..]));
+    assert!(!got.contains_key("big.bin"));
+    assert_eq!(crypto.repeats.get(), 0);
+}
+
+fn disk_of(v: Volume<Disk>) -> MemDevice {
+    disk(v)
+}
+
+#[test]
+fn a_wrong_key_is_refused_before_anything_is_read() {
+    let crypto = Test::new();
+    let disk = disk(filled(&crypto));
+    // No key for the slot's name, or the wrong one: WrongKey, naming it.
+    let none = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _| None);
+    assert_eq!(none.err(), Some(OpenError::WrongKey(vec![KEY_NAME.to_string()])));
+    let wrong = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, wrapped| unwrap(&[8; 32], wrapped));
+    assert_eq!(wrong.err(), Some(OpenError::WrongKey(vec![KEY_NAME.to_string()])));
+    // A master key that is not this volume's (a slot put there from
+    // another): no superblock's MAC holds.
+    let other = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _| Some([9; 32]));
+    assert!(matches!(other.err(), Some(OpenError::Damaged(_))));
+    // Without the seal: the volume is refused by its version, or (read
+    // raw) its tree is ciphertext.
+    let raw_mount = Volume::mount(disk.clone_blocks());
+    assert!(raw_mount.is_err(), "mounted without its key");
+    // A volume that is not encrypted: told so.
+    let mut plain = MemDevice::new(64);
+    taajfs::volume::format17(&mut plain, 64).unwrap();
+    assert_eq!(Sealed::open(plain, crypto.clone(), |_, _| None).err(), Some(OpenError::NotEncrypted));
+}
+
+trait CloneBlocks {
+    fn clone_blocks(&self) -> MemDevice;
+}
+
+impl CloneBlocks for MemDevice {
+    fn clone_blocks(&self) -> MemDevice {
+        MemDevice { blocks: self.blocks.clone(), writes_left: None }
+    }
+}
+
+/// A device that remembers which blocks were read.
+struct Reads {
+    inner: MemDevice,
+    read: Rc<RefCell<HashSet<u32>>>,
+}
+
+impl BlockDevice for Reads {
+    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.read.borrow_mut().insert(number);
+        self.inner.read_block(number, buffer)
+    }
+    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        self.inner.write_block(number, buffer)
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+}
+
+/// What reading the whole volume on `disk` gives: its tree, or the
+/// first error.
+fn read_whole(crypto: &Test, disk: MemDevice) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut v = mounted(crypto, disk).map_err(|e| e.to_string())?;
+    let t = tree(&mut v).map_err(|e| e.to_string())?;
+    // The snapshot's names too: its tree is read through its own blocks.
+    let mut t = t;
+    for directory in ["", "docs"] {
+        for file in v.snapshot_list("before", directory).map_err(|e| e.to_string())? {
+            t.insert(format!("@before/{directory}/{}", file.name), file.size.to_le_bytes().to_vec());
+        }
+    }
+    Ok(t)
+}
+
+#[test]
+fn a_flipped_bit_in_any_block_is_found_or_read_from_a_copy_and_never_read_as_data() {
+    for copies in [false, true] {
+        let crypto = Test::new();
+        let mut v = filled(&crypto);
+        if copies {
+            v.allow_copies().unwrap();
+        }
+        // The last two commits leave the same files, so that a superblock
+        // damaged and passed over for the other slot reads the same.
+        v.set_attribute("big.bin", Attribute::new("n", taajfs::format::attribute_type::STRING, b"1")).unwrap();
+        v.set_attribute("big.bin", Attribute::new("n", taajfs::format::attribute_type::STRING, b"2")).unwrap();
+        let total = v.superblock().total_blocks;
+        let files = tree(&mut v).unwrap();
+        let disk = disk(v);
+        let expected = read_whole(&crypto, disk.clone_blocks()).unwrap();
+        // Which blocks the whole volume's reading reaches.
+        let read = Rc::new(RefCell::new(HashSet::new()));
+        let sealed = Sealed::open(Reads { inner: disk.clone_blocks(), read: read.clone() }, crypto.clone(), |_, w| unwrap(&WRAPPING, w)).unwrap();
+        let mut whole = Volume::mount(sealed).unwrap();
+        // What the mount reads of the older slot's tree (to keep it for
+        // repairs) is not needed to read the volume: not counted.
+        read.borrow_mut().retain(|&n| n < 2);
+        assert_eq!(tree(&mut whole).unwrap(), files);
+        for directory in ["", "docs"] {
+            whole.snapshot_list("before", directory).unwrap();
+        }
+        let mut reached: HashSet<u32> = read.borrow().clone();
+        // A block never written reads as zeros, whatever is there: the
+        // volume reads one (its device's last block, to find its size).
+        let mut sealed = whole.into_device();
+        reached.retain(|&n| n < 2 || n >= total || sealed.written(n).unwrap());
+        let mut kinds = BTreeMap::new();
+        let mut found = 0;
+        for number in 0..disk.blocks.len() as u32 {
+            let live = reached.contains(&number);
+            // Every block the reading reaches, the superblocks and the
+            // whole seal tree; one in eight of the rest.
+            if !live && number >= 2 && number < total && number % 8 != 0 {
+                continue;
+            }
+            let mut damaged = disk.clone_blocks();
+            let byte = (number as usize * 7919) % BLOCK_SIZE;
+            damaged.blocks[number as usize][byte] ^= 1 << (number % 8);
+            let kind = match number {
+                0 | 1 => "superblock",
+                n if n >= total => "seal tree",
+                _ if live => "block in use",
+                _ => "free block",
+            };
+            match read_whole(&crypto, damaged) {
+                Ok(got) => {
+                    assert_eq!(got, expected, "copies {copies}: block {number} ({kind}) damaged: read as other data");
+                    // A block in use is read only through its seal: it
+                    // passed only from its copy.
+                    if kind == "block in use" && !copies {
+                        panic!("block {number}, in use, damaged and read without an error");
+                    }
+                }
+                Err(_) => found += 1,
+            }
+            *kinds.entry(kind).or_insert(0) += 1;
+        }
+        println!("copies {copies}: {kinds:?} damaged, {found} found (the rest read from a copy, another slot, or unused)");
+        assert!(found > 0);
+        assert_eq!(crypto.repeats.get(), 0);
+    }
+}
+
+/// A change cut after `allowed` writes: the disk then.
+fn cut(crypto: &Test, start: &MemDevice, allowed: usize, change: &dyn Fn(&mut Volume<Disk>) -> taajfs::volume::Result<()>) -> MemDevice {
+    let mut disk = start.clone_blocks();
+    disk.writes_left = Some(allowed);
+    if let Ok(mut v) = mounted(crypto, disk) {
+        let _ = change(&mut v);
+        let mut d = disk_of(v);
+        d.writes_left = None;
+        return d;
+    }
+    unreachable!("the mount itself writes nothing")
+}
+
+#[test]
+fn a_cut_at_any_write_leaves_the_volume_as_before_or_as_after() {
+    let crypto = Test::new();
+    let start = disk(filled(&crypto));
+    let cases: [(&str, &dyn Fn(&mut Volume<Disk>) -> taajfs::volume::Result<()>); 5] = [
+        ("a file made", &|v| v.put("new.txt", b"made in one commit")),
+        ("a big file written", &|v| v.put("docs/big2.bin", &pattern(300_000, 9))),
+        ("a file removed", &|v| v.delete("big.bin")),
+        ("a directory moved", &|v| v.rename("docs", "papers")),
+        ("copies made", &|v| v.allow_copies()),
+    ];
+    for (what, change) in cases {
+        let before = read_whole(&crypto, start.clone_blocks()).unwrap();
+        let mut whole = start.clone_blocks();
+        whole.writes_left = Some(usize::MAX);
+        let mut v = mounted(&crypto, whole).unwrap();
+        change(&mut v).unwrap();
+        let after = tree(&mut v).unwrap();
+        let mut d = disk_of(v);
+        let total = usize::MAX - d.writes_left.take().unwrap();
+        for allowed in 0..total {
+            let got = read_whole(&crypto, cut(&crypto, &start, allowed, change)).unwrap_or_else(|e| panic!("{what}, cut after {allowed} of {total}: {e}"));
+            assert!(got == before || got == after, "{what}, cut after {allowed} of {total}: neither before nor after");
+        }
+        // And the volume cut is written on: a fsck finds it sound.
+        let mut v = mounted(&crypto, cut(&crypto, &start, total / 2, change)).unwrap();
+        v.put("after-the-cut.txt", b"written on").unwrap();
+        let mut sealed = v.into_device();
+        let report = taajfs::check::check(&mut sealed).unwrap();
+        assert!(report.problems.is_empty(), "{what}: {:?}", report.problems);
+        println!("{what}: {total} writes, each cut");
+    }
+    assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
+}
+
+#[test]
+fn no_block_key_is_used_twice_over_long_runs_remounts_cuts_and_a_cloned_disk() {
+    let crypto = Test::new();
+    let mut v = made(&crypto, 4096);
+    // A long run: many commits rewriting the same few blocks (copy on
+    // write gives the same addresses out again and again).
+    for round in 0..1000u32 {
+        v.put(&format!("f{}", round % 7), &pattern(20_000 + (round as usize % 5) * 4096, round as u8)).unwrap();
+    }
+    let mut disk = disk(v);
+    // Remounts, each with writes, and cuts among them.
+    for round in 0..30u32 {
+        if round % 3 == 0 {
+            disk.writes_left = Some(5 + round as usize);
+        }
+        let mut v = mounted(&crypto, disk).unwrap();
+        let _ = v.put("again", &pattern(50_000, round as u8));
+        disk = disk_of(v);
+        disk.writes_left = None;
+    }
+    // A cloned disk, both copies mounted on machines of their own.
+    let clone = disk.clone_blocks();
+    for (seed, d) in [(11, disk.clone_blocks()), (12, clone)] {
+        let other = crypto.sibling(seed, false);
+        let mut v = mounted(&other, d).unwrap();
+        for i in 0..20 {
+            v.put("on-the-clone", &pattern(30_000, i)).unwrap();
+        }
+    }
+    // A random source that gives only zeros: still no repeat in a mount,
+    // nor across mounts of the same disk (each mount id differs).
+    let stuck = crypto.sibling(0, true);
+    let mut d = disk;
+    for round in 0..5 {
+        let mut v = mounted(&stuck, d).unwrap();
+        for i in 0..10 {
+            v.put("stuck", &pattern(10_000, i + round)).unwrap();
+        }
+        d = disk_of(v);
+    }
+    println!("{} seals, {} keys, {} repeats", crypto.seals.get(), crypto.keys.borrow().len(), crypto.repeats.get());
+    assert!(crypto.seals.get() > 10_000);
+    assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
+}
+
+#[test]
+fn what_an_encrypted_volume_does_not_do_it_says() {
+    let crypto = Test::new();
+    let mut v = made(&crypto, 512);
+    assert!(matches!(v.resize(400), Err(Error::Encrypted(_))));
+    assert!(matches!(v.trim(), Err(Error::Encrypted(_))));
+    assert_ne!(v.superblock().features() & FEATURE_ENCRYPTED, 0);
+    // With TRIM asked for, it runs.
+    let mut sealed = v.into_device();
+    sealed.allow_discards(true);
+    let mut v = Volume::mount(sealed).unwrap();
+    v.put("x", b"y").unwrap();
+    v.delete("x").unwrap();
+    assert!(v.trim().is_ok());
+    // A device too small for its seal tree; the tree's size.
+    assert_eq!(volume_blocks(7), None);
+    let (blocks, region) = volume_blocks(1 << 20).unwrap();
+    assert!(u64::from(blocks) + region <= 1 << 20 && region < (1 << 20) / 50, "{blocks} {region}");
+}

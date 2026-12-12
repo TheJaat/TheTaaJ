@@ -57,7 +57,7 @@ use crate::format::{
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
     OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, Quota,
-    FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
+    FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, FEATURE_ENCRYPTED, VERSION_ENCRYPTED, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
 };
 use crate::btree::{self, Record, Tree};
@@ -129,6 +129,8 @@ pub enum Error {
     Quota(u32),
     /// A scrub (J116) on a volume whose metadata has no copies.
     NoCopies,
+    /// What is not done on an encrypted volume (K184): why.
+    Encrypted(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -156,6 +158,7 @@ impl fmt::Display for Error {
             Error::NoCopies => f.write_str("the volume's metadata has no copies (tfstool copies)"),
             Error::InUse(count) => write!(f, "{count} blocks at or past the new end are in use: a volume is made smaller only over free blocks"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
+            Error::Encrypted(why) => write!(f, "not done on an encrypted volume: {why}"),
         }
     }
 }
@@ -481,6 +484,39 @@ pub fn format<D: BlockDevice>(device: &mut D, total_blocks: u32) -> Result<()> {
     device.write_block(SUPER_B, &empty_block())?;
     device.flush()?;
     Ok(())
+}
+
+/// Writes an empty encrypted volume (version 21, K184) on `device` - a
+/// `seal::Sealed`, made by `Sealed::create` - of `total_blocks`
+/// (`Sealed::blocks`), with its volume id: version 17's limits, no
+/// copies (`allow_copies` asks for them).
+pub fn format_encrypted<D: BlockDevice>(device: &mut D, total_blocks: u32, volume_id: [u8; VOLUME_ID_SIZE]) -> Result<()> {
+    if !(8..=max_blocks(VERSION_ENCRYPTED)).contains(&total_blocks) {
+        return Err(Error::BadSize);
+    }
+    if volume_id == [0; VOLUME_ID_SIZE] {
+        return Err(Error::Encrypted("an encrypted volume needs a volume id"));
+    }
+    let root = DirBlock::new8(Vec::new(), 0, 0, Some((Meta::new(MODE_DIR), 0))).to_block();
+    device.write_block(FIRST_DATA, &root)?;
+    device.flush()?;
+    let mut sb = Superblock { version: VERSION_ENCRYPTED, root_check: block_check(&root), volume_id, ..Superblock::new(total_blocks, 1, FIRST_DATA) };
+    sb.reserved[1] = FEATURE_ENCRYPTED | FEATURE_VOLUME_ID;
+    device.write_block(SUPER_A, &sb.sealed().to_block())?;
+    device.write_block(SUPER_B, &empty_block())?;
+    device.flush()?;
+    Ok(())
+}
+
+/// A device error as the volume tells it: a block whose seal does not
+/// hold (an encrypted volume's, `seal::SEAL_FAILED`) is a checksum error,
+/// as a CRC32 that does not is.
+fn sealed_error(number: u32, error: DeviceError) -> Error {
+    if error.what == crate::seal::SEAL_FAILED {
+        Error::Checksum(number)
+    } else {
+        Error::Device(error)
+    }
 }
 
 /// Writes an empty volume of version 8 (J74-J76): what `format` and then
@@ -1128,8 +1164,14 @@ impl<D: BlockDevice> Volume<D> {
 
     fn read(&mut self, number: u32) -> Result<Block> {
         let mut block = empty_block();
-        self.device.read_block(number, &mut block)?;
+        self.device.read_block(number, &mut block).map_err(|e| sealed_error(number, e))?;
         Ok(block)
+    }
+
+    /// Whether the volume is encrypted (version 21, K184): its device
+    /// seals every block (`seal::Sealed`).
+    pub fn encrypted(&self) -> bool {
+        self.sb.features() & FEATURE_ENCRYPTED != 0
     }
 
     /// A block read through a pointer: checked against the CRC32 the
@@ -3019,6 +3061,9 @@ impl<D: BlockDevice> Volume<D> {
     /// A whole-volume trim begun (fstools-1: the file service's TRIM, in
     /// steps between other requests): the other slot's tree walked once.
     pub fn trim_start(&mut self) -> Result<Trim> {
+        if self.encrypted() && !self.device.discards() {
+            return Err(Error::Encrypted("TRIM is off: it would show which blocks are free (turned on when the volume is opened)"));
+        }
         self.commit_held_first()?;
         Ok(Trim { next: FIRST_DATA, generation: self.sb.generation, older: self.older_tree(), told: 0 })
     }
@@ -3131,6 +3176,10 @@ impl<D: BlockDevice> Volume<D> {
             }
             if version >= VERSION_VOLUME_ID && self.sb.volume_id != [0; VOLUME_ID_SIZE] {
                 reserved[1] |= FEATURE_VOLUME_ID;
+            }
+            // Version 21: encrypted from mkfs on, for good.
+            if version >= VERSION_ENCRYPTED && self.encrypted() {
+                reserved[1] |= FEATURE_ENCRYPTED;
             }
         }
         let mut map_check = 0;
@@ -3662,6 +3711,9 @@ impl<D: BlockDevice> Volume<D> {
     pub fn resize(&mut self, total: u32) -> Result<()> {
         if total == self.sb.total_blocks {
             return Ok(());
+        }
+        if self.encrypted() {
+            return Err(Error::Encrypted("not resized: its seal tree is after its last block"));
         }
         if !(8..=MAX_BLOCKS17).contains(&total) {
             return Err(Error::BadSize);
@@ -5667,7 +5719,7 @@ impl<D: BlockDevice> Volume<D> {
                 end += 1;
             }
             run.resize((end - piece) * BLOCK_SIZE, 0);
-            self.device.read_blocks(first, &mut run)?;
+            self.device.read_blocks(first, &mut run).map_err(|e| sealed_error(first, e))?;
             for (n, &((number, check), within, chunk, _)) in pieces[piece..end].iter().enumerate() {
                 // Each block of the run is checked whole, though only a
                 // piece of it may be wanted: a block that is not what was

@@ -8,3 +8,16 @@ publish = false
 [dependencies]
 # None: core and alloc only, so the same code runs on the host and in
 # ring 3 on TheTaaJ.
+
+[dev-dependencies]
+# The tests' cryptography for sealed volumes (K184): ours, pure Rust.
+# The crate itself keeps none (`seal::Crypto` is given to it).
+crypto = { path = "../crypto" }
+
+# The sealed volumes' tests seal and open every block: the crypto crate
+# built optimised, or the tamper and cut tests take minutes.
+[profile.dev.package.crypto]
+opt-level = 3
+
+[profile.test.package.crypto]
+opt-level = 3
