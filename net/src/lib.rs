@@ -31,6 +31,7 @@ pub mod checksum;
 pub mod dhcp;
 pub mod dns;
 pub mod hosts;
+pub mod hotplug;
 pub mod ntp;
 pub mod http;
 pub mod stack;

@@ -105,7 +105,7 @@ The layers are listed at the top of the crate:
 
 Each layer reads one small number and picks who is next: the EtherType picks ARP, IPv4 or IPv6; the IP protocol number picks ICMP, UDP or TCP; the port picks the program. The stack's `receive_on` is the first of those decisions:
 
-`net/src/stack.rs:846-852`
+`net/src/stack.rs:875-881`
 ```rust
         let received = match ethernet::parse(frame) {
             Some(frame) if frame.kind == ethernet::TYPE_ARP => self.receive_arp(frame.payload, on, now, wire),
@@ -381,7 +381,7 @@ The stack's whole interface takes `now`, a number of milliseconds that is only e
 
 **ARP.** The stack answers "who has my address?" to the asker alone, and refuses to believe anyone else claiming its address:
 
-`net/src/stack.rs:864-894`
+`net/src/stack.rs:893-923`
 ```rust
     fn receive_arp<'a>(&mut self, payload: &[u8], on: usize, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let Some(packet) = arp::parse(payload) else {
@@ -439,7 +439,7 @@ pub const ARP_KEEP_MS: u64 = 60_000;
 
 **Ping.** A ping sent to everyone is not answered, because if every machine answered, one forged packet would make a whole network shout at one address:
 
-`net/src/stack.rs:928-937`
+`net/src/stack.rs:957-966`
 ```rust
                 match message.kind {
                     // A ping to everyone is not answered: a way to make
@@ -797,7 +797,7 @@ On a connection's channel, each message starts with one byte saying what it is:
 
 **Back-pressure in both directions.** Neither the network nor the program may make the service keep unlimited bytes. The service only *waits on* a stream's channel while the connection has room for a whole message:
 
-`user/src/bin/net.rs:1378-1402`
+`user/src/bin/net.rs:1539-1563`
 ```rust
     /// What to wait on besides the card and the requests: written to
     /// `handles` and `which`, the count returned. A stream's channel
@@ -833,7 +833,7 @@ The `?` inside the closures is the "try" operator on `Option`: if the value is `
 
 When a program goes away, its channel closes, the service sees an error on receive, and the connection is closed in order by the stack alone:
 
-`user/src/bin/net.rs:1163-1170`
+`user/src/bin/net.rs:1324-1331`
 ```rust
             // The program has gone: what it wrote is still sent, and
             // the connection closed in order - by the stack alone.
@@ -1135,7 +1135,7 @@ Non-blocking calls are like checking a row of letterboxes without standing in fr
 
 **Loopback** is a route of its own inside the stack (entry 278, K33). A frame for this machine is not given to the card but queued and received back as if it came from the card:
 
-`net/src/stack.rs:1008-1022`
+`net/src/stack.rs:1037-1051`
 ```rust
         let next_hop = match route {
             // To this machine itself (K33): not to the card, but back in.
@@ -1156,7 +1156,7 @@ Non-blocking calls are like checking a row of letterboxes without standing in fr
 
 A packet to `127.x` comes *from* `127.0.0.1`, so the answer goes to the address that was asked and TCP recognises its replies:
 
-`net/src/stack.rs:639-650`
+`net/src/stack.rs:668-679`
 ```rust
     fn source_for4(&self, to: Ipv4) -> Ipv4 {
         if to.0[0] == 127 {
@@ -1285,7 +1285,7 @@ DHCP is arriving at a hotel without a room: you shout at the lobby "is there a r
 
 The messages are bytes in `net/src/dhcp.rs` and `net/src/dns.rs`, tested on the host. The network service asks DHCP before its main loop, on each card:
 
-`user/src/bin/net.rs:742-750`
+`user/src/bin/net.rs:787-795`
 ```rust
     fn ask_dhcp(&mut self, card: &mut [Nic], on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
         let mac = self.stack.interfaces().get(on)?.mac;
@@ -1441,7 +1441,7 @@ The keyed-hash ISN is like a cloakroom that numbers its tickets with a secret co
 
 **K29.** The first number is a BLAKE2s (from the `crypto` crate, see [16-security](16-security.md)) keyed with a 32-byte secret, of the two addresses and ports, plus the clock in four-microsecond steps:
 
-`net/src/stack.rs:1388-1407`
+`net/src/stack.rs:1417-1436`
 ```rust
     fn first_number(&self, local_port: u16, remote: Ip, remote_port: u16, now: u64) -> u32 {
         // The two addresses, of either kind, then the two ports.
@@ -1467,7 +1467,7 @@ The keyed-hash ISN is like a cloakroom that numbers its tickets with a secret co
 
 The secret comes from the kernel's random numbers when the service starts (`taaj::random`, chapter [16-security](16-security.md)); without them the service falls back to the clock and the card, and says so:
 
-`user/src/bin/net.rs:1675-1681`
+`user/src/bin/net.rs:1839-1845`
 ```rust
     let mut secret = [0u8; net::stack::SECRET];
     if taaj::random(&mut secret).is_err() {
@@ -1480,7 +1480,7 @@ The secret comes from the kernel's random numbers when the service starts (`taaj
 
 **K34, fragments.** The stack keeps the pieces of up to 4 packets at once, each up to 16 KiB plus a UDP header, for 30 s. A complete packet goes back in through the loopback queue as if it came in one frame. Pieces that overlap drop the whole packet:
 
-`net/src/stack.rs:1242-1250`
+`net/src/stack.rs:1271-1279`
 ```rust
         let blocks = header.offset / 8..end.div_ceil(8);
         let wrong = end > WHOLE_MAX
@@ -1513,7 +1513,7 @@ In C, a *connected* UDP socket's next receive then fails with `ECONNREFUSED`, as
 
 **K56, who may listen where.** The service has a second name, `net.admin`: the same requests on a second channel, but only through it may a program bind or listen below port 1024, or set the filter's rules:
 
-`user/src/bin/net.rs:1595-1600`
+`user/src/bin/net.rs:1756-1761`
 ```rust
 /// Whether a program may bind or listen on port `asked` (K56): any
 /// port above the first 1024 (0 is "any free one", which is), and
@@ -1703,7 +1703,7 @@ A routing table is a set of signposts at a junction: "Town centre (this district
 
 **K32.** The service asks each card's driver for its link once a second (`LINK_LOOK = 100` ticks) and says what changed:
 
-`user/src/bin/net.rs:954-969`
+`user/src/bin/net.rs:1002-1018`
 ```rust
             if !info.link_up {
                 println!("[net] the link is down{which}: nothing reaches the network until it is back");
@@ -1711,7 +1711,8 @@ A routing table is a set of signposts at a junction: "Town centre (this district
             }
             println!("[net] the link is back{which}: asking DHCP again");
             let config = self.stack.interfaces()[on];
-            match self.ask_dhcp(card, on, &mut frames[on]) {
+            let Some(listened) = frames[on].as_mut() else { continue };
+            match self.ask_dhcp(card, on, listened) {
                 Some(lease) => {
                     self.stack.set_interface(on, Config { mac: config.mac, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
                     if let Some(dns) = lease.dns.filter(|_| on == 0) {
@@ -1727,7 +1728,7 @@ Without an answer the address stays: a cable put back into the same network shou
 
 **K57.** The stack has interfaces (a card each, with address, prefix and router) and a list of routes set. The choice is the longest match; between two equally long, a route set wins over a network, a network over a default, and an earlier interface over a later one:
 
-`net/src/stack.rs:689-714`
+`net/src/stack.rs:718-743`
 ```rust
         // (prefix, rank: 2 set, 1 a network, 0 a default; the route.)
         let mut best: Option<(u8, u8, usize, Ipv4)> = None;
@@ -1761,6 +1762,25 @@ Rust note: comparing tuples `(prefix, rank) > (p, r)` compares the first element
 
 ARP and the packets held while it asks are kept per interface (the same address on two networks is two machines), and a packet leaves from the address of the card it leaves by. init drives a second card (`card2.service`, registered as `nic.2`).
 
+**A card that comes and goes (net-usb-1).** A USB network adapter (`usbnet`, MaK-WSL's, registered as `nic.usb`) can be plugged in at any time, pulled out, and replaced by another. Its driver answers INFO only once an adapter is there, so the network service never waits for it: it asks, binds the answer's channel into its port, and goes on; the answer, when it comes, is read like a frame. What an answer means is decided by a little state machine in the `net` crate, tested on the host:
+
+`net/src/hotplug.rs:81-91`
+```rust
+    pub fn answered(&mut self, mac: Mac, link_up: bool) -> Change {
+        let change = match self.attached {
+            None => Change::Attach { mac, link_up },
+            Some((was, _)) if was != mac => Change::Replace { mac, link_up },
+            Some((_, was_up)) if was_up == link_up => Change::Nothing,
+            Some(_) if link_up => Change::LinkUp,
+            Some(_) => Change::LinkDown,
+        };
+        self.attached = Some((mac, link_up));
+        change
+    }
+```
+
+The stack keeps interface numbers stable, so a replaced adapter gets the same interface back, cleared of everything the old one had - its routes, neighbours, held frames and IPv6 (`Stack::reset_interface`). A machine with no other card keeps its first interface empty for the adapter, and `net.service` says `when card usb`: a `when` of several facts holds if any does.
+
 ### Why this way
 
 From entry 310:
@@ -1771,10 +1791,12 @@ From entry 310:
 | When it comes back | DHCP asked again, the address kept without an answer | Dropping the address at once: a cable put back into the same network would lose every connection |
 | One stack or one per card | One stack, interfaces in it | A stack per card: a socket would belong to a card, and a reply would go out of whichever card its socket happened to be on |
 | Which route | The longest match, then set, network, default | The first that fits: a default before a network would send a neighbour's packets to a router |
+| A card that comes and goes (net-usb-1) | INFO asked without waiting, one question at a time, its answer through the port; the interface number kept and cleared | Asking with `Nic::info` as for the others: the adapter's driver answers nothing until one is plugged in, and the loop would stop each time; removing interfaces: every other interface's number would move |
 
 ### See it work
 
 - `make net64-test` pulls the cable out and puts it back through QEMU's monitor (`set_link`) and requires `[net] the link is down: nothing reaches the network until it is back`, `[net] the link is back: asking DHCP again`, and `[net] no DHCP server answered: still ...`.
+- `make net-usb64-test` boots with QEMU's usb-net as the only card: DHCP and a TCP connection through it, then the adapter pulled out and another put in through QEMU's monitor (`device_del`, `device_add`), and used.
 - `make route64-test` and `make aarch64-route-test` boot with two cards on two networks (`10.0.2.0/24` and `192.168.7.0/24`) and type `ping 10.0.2.2 2` and `ping 192.168.7.2 2`; each router is on one network only, so an answer proves the ping left by the right card. The log must show `[net] and 192.168.7.15/24 on a second card ..., with its router at 192.168.7.2`.
 
 ### Read more
@@ -1979,7 +2001,7 @@ The consumer checks everything it reads of the producer's before it touches memo
 
 The card protocol gains `LISTEN_RING` (`abi::nic`, 11): the client (the network service) makes the memory, `RING_MEMORY` bytes holding two rings of `RING_CAPACITY` (256 KiB) each, one each way, and gives it to the driver, which sets a word (`RING_TAKEN`) if it took it. An older driver simply closes the handles, and the client listens with messages as before. The service asks for rings for as long as it takes:
 
-`user/src/bin/net.rs:1602-1612`
+`user/src/bin/net.rs:1763-1773`
 ```rust
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs. Both
@@ -2209,7 +2231,7 @@ const SOLICIT_WAIT_MS: u64 = 4000;
 
 The addresses are made from the card's MAC:
 
-`net/src/lib.rs:230-235`
+`net/src/lib.rs:231-236`
 ```rust
     /// The last 64 bits made from a card's address (EUI-64, RFC 4291
     /// appendix A): ff:fe in its middle, and the bit that says "this
@@ -2221,7 +2243,7 @@ The addresses are made from the card's MAC:
 
 So QEMU's card `52:54:00:12:34:56` becomes `fe80::5054:ff:fe12:3456` (`0x52 ^ 0x02 = 0x50`), and with QEMU's advertised prefix `fec0::/64`, `fec0::5054:ff:fe12:3456`.
 
-`net/src/lib.rs:253-260`
+`net/src/lib.rs:254-261`
 ```rust
     /// ff02::1:ffXX:XXXX, with this address's last three bytes: where
     /// "who has this address?" is asked (RFC 4291 2.7.1), so that only
@@ -2292,7 +2314,7 @@ A hotel changes receptionist mid-shift. The guest list and the room keys stay in
 
 **K59.** Entry 300 (K146) gave services a **hold**: named entries of a few bytes and some handles, kept by init across a service's restarts. The network service now leaves each UDP socket and each listener in it as it is made:
 
-`user/src/bin/net.rs:518-534`
+`user/src/bin/net.rs:521-537`
 ```rust
 /// Socket `socket` left in the hold (K59): under its port, whether it is
 /// IPv6's, and its channel.
@@ -2315,7 +2337,7 @@ fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
 
 A new service takes them all back before its first request. Note how it treats what it reads from the hold as untrusted bytes: the port must parse and not be 0, the data must have exactly the expected shape, the port must still be free; anything else is "gone", and its handles are closed:
 
-`user/src/bin/net.rs:693-708`
+`user/src/bin/net.rs:738-753`
 ```rust
         for (udp, name, (data, handles)) in held {
             let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);

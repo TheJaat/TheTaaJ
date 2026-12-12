@@ -480,7 +480,9 @@ pub struct Stack {
     /// The packet filter's rules (K56).
     rules: Vec<Rule>,
     /// What the card does itself (K58).
-    offloads: Offloads,
+    /// What each interface's card does itself (K58; per card since
+    /// net-usb-1: a USB adapter beside a virtio card does none of it).
+    offloads: Vec<Offloads>,
     /// The HINT for the frame being sent (in `out`), if the card is to
     /// finish its checksum.
     hint: Option<Hint>,
@@ -506,7 +508,7 @@ impl Stack {
             secret: [0; SECRET],
             wholes: (0..WHOLES).map(|_| None).collect(),
             rules: Vec::new(),
-            offloads: Offloads::default(),
+            offloads: alloc::vec![Offloads::default()],
             hint: None,
             six: alloc::vec![six::Six::default()],
         }
@@ -519,19 +521,37 @@ impl Stack {
         self.secret = secret;
     }
 
-    /// What the card does itself, from now on (K58): what it does, the
-    /// stack leaves to it.
+    /// What the first card does itself, from now on (K58): what it
+    /// does, the stack leaves to it.
     pub fn set_offloads(&mut self, offloads: Offloads) {
-        self.offloads = offloads;
+        self.set_offloads_on(0, offloads);
+    }
+
+    /// What interface `n`'s card does itself (net-usb-1). A new interface,
+    /// or one given to another card, does none of it until told.
+    pub fn set_offloads_on(&mut self, n: usize, offloads: Offloads) {
+        if let Some(slot) = self.offloads.get_mut(n) {
+            *slot = offloads;
+        }
+    }
+
+    /// What the card a packet to `to` leaves by does itself (K58): none
+    /// for a packet that goes back in to this machine, or nowhere - and
+    /// none over IPv6 (K36): what the cards are told is said for IPv4's
+    /// header.
+    fn offloads_to(&self, to: Ip) -> Offloads {
+        let on = match (to, self.route(to)) {
+            (Ip::V4(_), Route::Everyone(on) | Route::Via(on, _) | Route::Group(on, _)) => on,
+            _ => return Offloads::default(),
+        };
+        self.offloads.get(on).copied().unwrap_or_default()
     }
 
     /// Whether a TCP or UDP packet to `to` may leave its checksum to
-    /// the card (K58): the card does it, and the packet goes to the
-    /// card - not back in to this machine.
+    /// the card (K58): the card it leaves by does it, and the packet goes
+    /// to a card - not back in to this machine.
     fn card_sums(&self, to: Ip) -> bool {
-        // Not over IPv6 (K36): what the cards are told (K58) is said for
-        // IPv4's header.
-        matches!(to, Ip::V4(_)) && self.offloads.checksum && !matches!(self.route(to), Route::Local | Route::None)
+        self.offloads_to(to).checksum
     }
 
     /// The packet filter's rules from now on, in place of the old
@@ -568,6 +588,7 @@ impl Stack {
             return None;
         }
         self.interfaces.push(config);
+        self.offloads.push(Offloads::default());
         self.six.push(six::Six::default());
         Some(self.interfaces.len() - 1)
     }
@@ -577,6 +598,36 @@ impl Stack {
         if let Some(slot) = self.interfaces.get_mut(n) {
             *slot = config;
         }
+    }
+
+    /// Interface `n` given to another card (net-usb-1: a USB adapter
+    /// pulled out and another plugged in): `config` in place of what it
+    /// had, and all that was the old card's dropped - the routes through
+    /// it, its neighbours and the frames held for them, its IPv6 (off
+    /// until `enable_ipv6` again; its groups' generation moved on, so the
+    /// card is told them again). Its number stays: no other interface's
+    /// changes. Connections from its old address end by themselves.
+    pub fn reset_interface(&mut self, n: usize, config: Config) {
+        if n >= self.interfaces.len() {
+            return;
+        }
+        self.interfaces[n] = config;
+        self.offloads[n] = Offloads::default();
+        self.routes.retain(|route| route.interface != n);
+        for neighbour in &mut self.neighbours {
+            if matches!(*neighbour, Neighbour::Asking { on, .. } | Neighbour::Known { on, .. } if on == n) {
+                *neighbour = Neighbour::Free;
+            }
+        }
+        for held in &mut self.held {
+            if held.used && held.on == n {
+                held.used = false;
+            }
+        }
+        if self.pinned == Some(n) {
+            self.pinned = None;
+        }
+        self.reset6(n);
     }
 
     pub fn interfaces(&self) -> &[Config] {
@@ -1561,7 +1612,10 @@ impl Stack {
         let Some(at) = self.connections[n].as_ref().map(|slot| inner_at(slot.remote)) else { return };
         let data_at = at + tcp::HEADER;
         loop {
-            let large = self.offloads.segment && self.offloads.checksum && self.connections[n].as_ref().is_some_and(|slot| self.card_sums(slot.remote));
+            let large = self.connections[n].as_ref().is_some_and(|slot| {
+                let offloads = self.offloads_to(slot.remote);
+                offloads.segment && offloads.checksum
+            });
             let Some(slot) = self.connections[n].as_mut() else { return };
             let again = slot.connection.retransmitted();
             // A segment the card cuts up may be SEGMENT_MAX long (K58);
@@ -2977,6 +3031,92 @@ mod tests {
         assert_eq!(stack.add_interface(stack.interfaces()[0]), Some(2));
         assert_eq!(stack.add_interface(stack.interfaces()[0]), Some(3));
         assert_eq!(stack.add_interface(stack.interfaces()[0]), None, "INTERFACES_MAX");
+    }
+
+    /// Cards that say whether each frame came with a HINT.
+    #[derive(Default)]
+    struct HintedCards(Vec<(usize, bool)>);
+
+    impl Wire for HintedCards {
+        fn send(&mut self, _: &[u8]) {
+            self.0.push((0, false));
+        }
+        fn send_on(&mut self, interface: usize, _: &[u8]) {
+            self.0.push((interface, false));
+        }
+        fn send_hinted_on(&mut self, interface: usize, _: &[u8], _: Hint) {
+            self.0.push((interface, true));
+        }
+    }
+
+    #[test]
+    fn each_card_is_left_only_what_it_does_itself() {
+        // net-usb-1: a virtio card that finishes checksums beside a USB
+        // adapter that does nothing of the sort; a second card's offloads
+        // once were the first's.
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
+        stack.set_offloads(Offloads { checksum: true, segment: true });
+        let usb = stack.add_interface(Config { mac: SECOND_MAC, address: SECOND, prefix: 24, gateway: Ipv4::NONE }).unwrap();
+        let mut cards = HintedCards::default();
+        let mut answer = |stack: &mut Stack, on: usize, mac: Mac, ip: Ipv4, ours: Ipv4| {
+            let mut frame = [0u8; ethernet::HEADER + arp::SIZE];
+            ethernet::write(&mut frame, EVERYONE, mac, ethernet::TYPE_ARP);
+            arp::Packet { operation: arp::REPLY, sender_mac: mac, sender_ip: ip, target_mac: [0; 6], target_ip: ours }.write(&mut frame[ethernet::HEADER..]);
+            stack.receive_on(on, &frame, false, 0, &mut HintedCards::default());
+        };
+        answer(&mut stack, 0, PEER_MAC, PEER, OURS);
+        answer(&mut stack, usb, [2, 0, 0, 0, 0, 0x33], SECOND_PEER, SECOND);
+        stack.send_udp(5000, PEER, 53, b"to the first", 0, &mut cards);
+        stack.send_udp(5000, SECOND_PEER, 53, b"to the second", 0, &mut cards);
+        assert_eq!(cards.0, alloc::vec![(0, true), (usb, false)], "the hint to the card that finishes the sum only");
+        // Told what the adapter does: then it too.
+        stack.set_offloads_on(usb, Offloads { checksum: true, segment: false });
+        cards.0.clear();
+        stack.send_udp(5000, SECOND_PEER, 53, b"again", 0, &mut cards);
+        assert_eq!(cards.0, alloc::vec![(usb, true)]);
+        // Given to another card: none again until told.
+        stack.reset_interface(usb, Config { mac: SECOND_MAC, address: SECOND, prefix: 24, gateway: Ipv4::NONE });
+        answer(&mut stack, usb, [2, 0, 0, 0, 0, 0x33], SECOND_PEER, SECOND);
+        cards.0.clear();
+        stack.send_udp(5000, SECOND_PEER, 53, b"new card", 0, &mut cards);
+        assert_eq!(cards.0, alloc::vec![(usb, false)]);
+        stack.set_offloads_on(9, Offloads { checksum: true, segment: true });
+    }
+
+    #[test]
+    fn an_interface_given_to_another_card_keeps_nothing_of_the_old_one() {
+        // net-usb-1: a USB adapter's interface, another adapter plugged in.
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4([10, 0, 2, 2]) });
+        let mut cards = Cards::default();
+        let usb = stack.add_interface(Config { mac: SECOND_MAC, address: SECOND, prefix: 24, gateway: Ipv4::NONE }).unwrap();
+        assert!(stack.set_routes(&[RouteRule { network: Ipv4([172, 16, 0, 0]), prefix: 12, via: Ipv4([192, 168, 7, 1]), interface: usb }, RouteRule { network: Ipv4([172, 17, 0, 0]), prefix: 16, via: Ipv4([10, 0, 2, 2]), interface: 0 }]));
+        stack.enable_ipv6(usb, 0);
+        stack.enable_ipv6(0, 0);
+        // A neighbour learnt, and a frame held for one being asked, on it.
+        let mut frame = [0u8; ethernet::HEADER + arp::SIZE];
+        ethernet::write(&mut frame, SECOND_MAC, PEER_MAC, ethernet::TYPE_ARP);
+        arp::Packet { operation: arp::REPLY, sender_mac: PEER_MAC, sender_ip: Ipv4([192, 168, 7, 30]), target_mac: SECOND_MAC, target_ip: SECOND }.write(&mut frame[ethernet::HEADER..]);
+        stack.receive_on(usb, &frame, false, 0, &mut cards);
+        let _ = stack.send_udp(1000, Ipv4([192, 168, 7, 40]), 2000, b"held", 0, &mut cards);
+        assert!(stack.neighbours.iter().any(|n| matches!(n, Neighbour::Known { on, .. } if *on == usb)));
+        assert!(stack.held.iter().any(|held| held.used && held.on == usb));
+        let groups = stack.generation6();
+        let new_mac = [0x52, 0x54, 0, 0x12, 0x34, 0x59];
+        stack.reset_interface(usb, Config { mac: new_mac, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        assert_eq!(stack.interfaces()[usb], Config { mac: new_mac, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        assert_eq!(stack.interfaces()[0].address, OURS, "the other interface as it was");
+        assert_eq!(stack.routes().len(), 1, "the route through it gone, the other kept");
+        assert_eq!(stack.routes()[0].interface, 0);
+        assert!(!stack.neighbours.iter().any(|n| matches!(n, Neighbour::Asking { on, .. } | Neighbour::Known { on, .. } if *on == usb)));
+        assert!(!stack.held.iter().any(|held| held.used && held.on == usb));
+        assert!(stack.addresses6(usb).is_empty() && stack.groups6(usb).is_empty(), "IPv6 off on it");
+        assert!(!stack.addresses6(0).is_empty(), "and on the other still on");
+        assert_ne!(stack.generation6(), groups, "the card to be told its groups again");
+        stack.enable_ipv6(usb, 0);
+        assert_eq!(stack.addresses6(usb)[0].address, Ipv6::link_local(new_mac), "the new card's own link-local address");
+        // An interface there is not: nothing.
+        stack.reset_interface(9, stack.interfaces()[0]);
+        assert_eq!(stack.interfaces().len(), 2);
     }
 
     #[test]
