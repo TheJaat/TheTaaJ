@@ -90,6 +90,10 @@ struct Gpu {
     queue: Queue,
     notify: *mut u16,
     interrupt: Option<Handle>,
+    /// On its pin (K14, gpu-pin-1): its interrupt status byte, where its
+    /// capability says - read after each interrupt to let the pin down.
+    /// None on MSI-X or polled.
+    isr: Option<*mut u8>,
     /// The command page, mapped, and its physical address.
     commands: *mut u8,
     commands_physical: u64,
@@ -151,6 +155,25 @@ impl Gpu {
             match self.interrupt {
                 Some(line) => {
                     let _ = taaj::interrupt_wait(line);
+                    if let Some(isr) = self.isr {
+                        // SAFETY: the ISR byte inside the BAR (`isr_at`
+                        // checked it). Volatile: the read clears it and
+                        // lets the pin down - before the look at the
+                        // queue, so a command finishing after the look
+                        // raises the pin again.
+                        let cause = modern::isr_cause(unsafe { isr.read_volatile() });
+                        // Not ours (0): a shared pin raised by another
+                        // device. The look below then finds nothing and
+                        // the loop waits again - the line was rearmed by
+                        // the wait, and goes up again only when a device
+                        // on it asks. Ours: the look finds the answer.
+                        if cause.config {
+                            // The display changed (a new size): said,
+                            // not acted on yet - as on MSI-X, where it
+                            // is not even seen (no config vector).
+                            println!("[gpu] the display's configuration changed (not acted on yet)");
+                        }
+                    }
                 }
                 None => taaj::yield_now(),
             }
@@ -253,7 +276,7 @@ impl Costs {
     }
 }
 
-fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<(Gpu, *mut u8), &'static str> {
+fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, mut interrupt: Option<Handle>) -> Result<(Gpu, *mut u8), &'static str> {
     let offset = (info.registers % taaj::page_size()) as usize;
     let mapped = taaj::memory_size(registers).unwrap_or(0);
     let size = info.registers_size.min(mapped.saturating_sub(offset as u64));
@@ -273,10 +296,25 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
     // virtio-gpu's configuration: events_read, events_clear, num_scanouts.
     let outputs = structures.device.and_then(region).map_or(1, |mut config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
+    // On its pin (no MSI-X): its ISR, as its own capability says, or
+    // none - then the pin would stay up: let it go, and poll.
+    let mut isr = None;
+    if interrupt.is_some() && !info.msix {
+        match structures.isr_at(structures.common.bar, size) {
+            // SAFETY: inside the BAR (`isr_at` checked).
+            Ok(at) => isr = Some(unsafe { bar.add(at as usize) }),
+            Err(why) => {
+                println!("[gpu] not on its pin: {why} - polled");
+                if let Some(line) = interrupt.take() {
+                    let _ = taaj::close(line);
+                }
+            }
+        }
+    }
     let queue_at = info.dma_size - QUEUE_AREA - COMMAND_AREA;
     // SAFETY: the DMA memory's last pages, mapped here.
     unsafe { memory.add(queue_at as usize).write_bytes(0, QUEUE_AREA as usize) };
-    let wanted_queue = Wanted { index: 0, physical: info.dma_physical + queue_at, room: QUEUE_AREA as usize, vector: interrupt.map(|_| 0) };
+    let wanted_queue = Wanted { index: 0, physical: info.dma_physical + queue_at, room: QUEUE_AREA as usize, vector: interrupt.filter(|_| info.msix).map(|_| 0) };
     let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
     modern::start(&mut modern::Pci(common), 0, &[wanted_queue], &mut given)?;
     let notify = u64::from(given[0].notify_off) * u64::from(structures.notify_multiplier);
@@ -291,7 +329,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let commands_at = queue_at + QUEUE_AREA;
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
-    Ok((Gpu { queue, notify, interrupt, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs }, memory))
+    Ok((Gpu { queue, notify, interrupt, isr, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs }, memory))
 }
 
 fn main() -> i64 {
@@ -332,14 +370,16 @@ fn main() -> i64 {
     }
     let read = |at: u8| taaj::device::config_read(device, u64::from(at), 1).map_or(0, |byte| byte as u8);
     let structures = match modern::structures(read) {
-        Ok(found) if found.one_bar().is_some() => found,
+        // In one BAR (its ISR may be elsewhere: then MSI-X or polled).
+        Ok(found) if found.main_bar().is_some() => found,
         _ => {
             println!("[gpu] not a virtio device with its structures in one BAR");
             return 2;
         }
     };
-    let bar = structures.one_bar().unwrap_or(0);
-    let (registers, interrupt) = match taaj::device::claim_pci(device, &mut info, u64::from(bar), &[abi::device::MSIX], "gpu") {
+    let bar = structures.main_bar().unwrap_or(0);
+    // MSI-X, else its pin (K14: wired, its ISR read - `start`), else none.
+    let (registers, interrupt) = match taaj::device::claim_pci(device, &mut info, u64::from(bar), &[abi::device::MSIX, abi::device::WIRED], "gpu") {
         Ok(claimed) => claimed,
         Err(error) => {
             println!("[gpu] the device's registers or interrupt: {error:?}");
@@ -441,7 +481,7 @@ fn main() -> i64 {
         info.device,
         info.function,
         if own.is_some() { "" } else { " (the device said no size: the biggest that fits)" },
-        if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
+        match (info.msix, gpu.interrupt.is_some()) { (true, _) => "MSI-X interrupts", (_, true) => "its pin's interrupts (wired)", _ => "polled" }
     );
     // The framebuffer, to init - as the kernel gives a firmware's.
     let fb = FramebufferInfo { width, height, pitch: stride, bpp: 32, red_size: 8, red_shift: 16, green_size: 8, green_shift: 8, blue_size: 8, blue_shift: 0 };
