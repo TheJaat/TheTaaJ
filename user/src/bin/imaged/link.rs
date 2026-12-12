@@ -52,6 +52,8 @@ const PT_DYNAMIC: u32 = 2;
 const PT_TLS: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
+#[cfg(test)]
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 /// TheTaaJ's own headers (shlib-4), in the OS-specific range: where the
 /// image's constructors and destructors are, the program's and every
 /// library's, in the order they run - for libc's start
@@ -60,6 +62,20 @@ const PT_GNU_RELRO: u32 = 0x6474_e552;
 /// p_vaddr, p_memsz bytes; the kernel moves p_vaddr with the image.
 pub const PT_TAAJ_INIT_ARRAY: u32 = 0x6000_7a01;
 pub const PT_TAAJ_FINI_ARRAY: u32 = 0x6000_7a02;
+/// The image's objects (shlib-6): the program and each library, with
+/// its own program headers as in its file - for libc's dl_iterate_phdr,
+/// which reports each, as a dynamic linker does. An unwinder (C++'s
+/// exceptions, Rust's backtraces) finds an object's frames through its
+/// PT_GNU_EH_FRAME; the image's own headers have none. The table, read-
+/// only, needs no relocation:
+///
+/// - u64: the address this table was linked at (the kernel moves the
+///   header's p_vaddr: the difference is how far the image moved);
+/// - u64: how many objects; then for each, 32 bytes: its name's and its
+///   headers' places (from the table's start), how many headers, and
+///   its base (linked; `dlpi_addr` is that, moved);
+/// - the names, each ending in 0; the headers, 56 bytes each.
+pub const PT_TAAJ_OBJECTS: u32 = 0x6000_7a03;
 
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
@@ -95,7 +111,7 @@ pub const LIBRARIES_MAX: usize = 64;
 /// What this linker is, for the images imaged keeps (cache.rs): part of
 /// every image's key. Changed whenever an image this file makes would
 /// differ, so that an image kept by an older imaged is never taken.
-pub const VERSION: &str = "imaged-link 5";
+pub const VERSION: &str = "imaged-link 6";
 pub const IMAGE_MAX: u64 = 1 << 30;
 /// Libraries are placed this far apart, at least: AArch64's largest page
 /// (K205), so no two objects share a page of any size.
@@ -754,8 +770,9 @@ pub fn link<'a>(
     // their addresses within a page, after the headers.
     let loads: usize = objects.iter().map(|o| o.loads.len()).sum();
     // The loads, the TLS template's, the arrays', the table's, TLS, stack,
-    // dynamic, the two arrays; and a RELRO for each object.
-    let headers = loads + 8 + objects.len();
+    // dynamic, the two arrays, the objects' table and its segment; and a
+    // RELRO for each object.
+    let headers = loads + 10 + objects.len();
     let mut offset = (64 + headers as u64 * 56).next_multiple_of(PAGE);
     let mut placed: Vec<(u64, u64, u64, u64, u32, u64)> = Vec::new(); // address, offset, file, memory, flags, align
     let mut bytes = vec![0u8; offset as usize];
@@ -970,6 +987,42 @@ pub fn link<'a>(
         cursor = address + size;
     }
 
+    // The objects' table (shlib-6), in a read-only segment of its own.
+    let objects_header = {
+        let address = cursor.next_multiple_of(SPACING);
+        offset = (bytes.len() as u64).next_multiple_of(PAGE);
+        bytes.resize(offset as usize, 0);
+        let entries = 16 + 32 * objects.len() as u64;
+        let mut names = Vec::new();
+        let mut headers_of = Vec::new();
+        let mut places = Vec::new();
+        for object in &objects {
+            let name_at = entries + names.len() as u64;
+            names.extend_from_slice(object.name.as_bytes());
+            names.push(0);
+            let (first, count) = (u64_at(object.file, 32)?, u64::from(u16_at(object.file, 56)?));
+            let own = object.file.get(first as usize..(first + count * 56) as usize).ok_or_else(|| format!("{}: its program headers are past its file", object.name))?;
+            places.push((name_at, headers_of.len() as u64, count, object.base));
+            headers_of.extend_from_slice(own);
+        }
+        let headers_at = (entries + names.len() as u64).next_multiple_of(8);
+        for word in [address, objects.len() as u64] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for &(name_at, at, count, base) in &places {
+            for word in [name_at, headers_at + at, count, base] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&names);
+        bytes.resize((offset + headers_at) as usize, 0);
+        bytes.extend_from_slice(&headers_of);
+        let size = headers_at + headers_of.len() as u64;
+        placed.push((address, offset, size, size, 4, PAGE));
+        cursor = address + size;
+        (address, offset, size)
+    };
+
     // The entry: the program's, or `_start` from a library (libc.so's).
     let mut entry = u64_at(program, 24)?;
     if entry == 0 {
@@ -1050,6 +1103,10 @@ pub fn link<'a>(
         table.push(header(PT_TAAJ_INIT_ARRAY, 4, at, address, init, init, 8));
         table.push(header(PT_TAAJ_FINI_ARRAY, 4, at + init, address + init, fini, fini, 8));
     }
+    {
+        let (address, at, size) = objects_header;
+        table.push(header(PT_TAAJ_OBJECTS, 4, at, address, size, size, 8));
+    }
     if let Some((address, at, size)) = tail_header {
         table.push(header(PT_DYNAMIC, 4, at, address, size, size, 8));
     }
@@ -1124,12 +1181,14 @@ void _start(void) { for (;;) {} }
         std::fs::write(dir.join("main.c"), PROGRAM).unwrap();
         let target = format!("--target={triple}");
         for (source, model) in [("lib.c", "-fPIC"), ("other.c", "-fPIC"), ("main.c", "-fPIE")] {
-            run(&dir, "clang", &[&target, "-O2", "-ffreestanding", "-fno-plt", model, "-c", source])?;
+            run(&dir, "clang", &[&target, "-O2", "-ffreestanding", "-fno-plt", "-funwind-tables", model, "-c", source])?;
         }
+        // With the index of their unwinding tables (PT_GNU_EH_FRAME), as
+        // libc.so and dynamic programs are linked (shlib-6).
         for (object, output) in [("lib.o", "libtest.so"), ("other.o", "other.so")] {
-            run(&dir, "ld.lld", &["-shared", "-z", "now", "-z", "undefs", "-soname", "libtest.so", object, "-o", output])?;
+            run(&dir, "ld.lld", &["-shared", "-z", "now", "-z", "undefs", "--eh-frame-hdr", "-soname", "libtest.so", object, "-o", output])?;
         }
-        run(&dir, "ld.lld", &["-pie", "-z", "now", "--export-dynamic", "-e", "_start", "main.o", "libtest.so", "-o", "program"])?;
+        run(&dir, "ld.lld", &["-pie", "-z", "now", "--eh-frame-hdr", "--export-dynamic", "-e", "_start", "main.o", "libtest.so", "-o", "program"])?;
         let read = |file: &str| std::fs::read(dir.join(file)).unwrap();
         Some((dir.clone(), read("program"), read("libtest.so"), read("other.so")))
     }
@@ -1202,6 +1261,29 @@ void _start(void) { for (;;) {} }
         let n = (0..count).find(|&n| kind(n) == PT_GNU_RELRO && header(n, 16) == library_base + address).unwrap();
         let load = (0..count).find(|&m| kind(m) == PT_LOAD && header(m, 16) <= header(n, 16) && header(n, 16) < header(m, 16) + header(m, 40)).unwrap();
         assert_eq!(header(n, 8) - header(load, 8), header(n, 16) - header(load, 16));
+        // shlib-6: the objects' table, read from the loaded image as
+        // libc's dl_iterate_phdr reads it: each object's own headers,
+        // and through them its unwinding index, where it is in memory.
+        let objects_header = (0..count).find(|&n| kind(n) == PT_TAAJ_OBJECTS).expect("a table of the objects");
+        let table = header(objects_header, 16); // as linked; loaded at base + it
+        let at = |offset: u64| (table + offset) as usize;
+        let read = |place: usize| u64::from_le_bytes(memory[place..place + 8].try_into().unwrap());
+        assert_eq!(read(at(0)), table, "the table knows where it was linked");
+        assert_eq!(read(at(8)), 2, "the program and libtest.so");
+        for (n, (name, file, base)) in [("/program", &program, 0u64), ("libtest.so", &library, library_base)].into_iter().enumerate() {
+            let entry = at(16 + 32 * n as u64);
+            let name_at = at(read(entry));
+            assert_eq!(&memory[name_at..name_at + name.len() + 1], format!("{name}\0").as_bytes());
+            let (headers, count, object_base) = (at(read(entry + 8)), read(entry + 16) as usize, read(entry + 24));
+            assert_eq!(object_base, base, "{name}'s base");
+            assert_eq!(count, u16::from_le_bytes([file[56], file[57]]) as usize, "{name}: all its headers");
+            let own = |h: usize, field: usize| u64::from_le_bytes(memory[headers + h * 56 + field..headers + h * 56 + field + 8].try_into().unwrap());
+            let eh = (0..count).find(|&h| u32::from_le_bytes(memory[headers + h * 56..headers + h * 56 + 4].try_into().unwrap()) == PT_GNU_EH_FRAME).expect("an unwinding index");
+            // dlpi_addr + p_vaddr: the index, as in its file, in memory.
+            let (offset, size) = (own(eh, 8) as usize, own(eh, 32) as usize);
+            let there = (object_base + own(eh, 16)) as usize;
+            assert_eq!(&memory[there..there + size], &file[offset..offset + size], "{name}'s .eh_frame_hdr in place");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

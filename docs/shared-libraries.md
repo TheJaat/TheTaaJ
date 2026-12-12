@@ -149,6 +149,10 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 
 - The kernel maps the whole pages of every PT_GNU_RELRO read-only once their relocations are written, so the GOT and constant pointers of every library cannot be overwritten. imaged keeps each object's RELRO in the image, moved. Journal NNN-shlib-5.
 
+### 3i. dl_iterate_phdr once per object (shlib-6, 2026-12-10)
+
+- Every image imaged links carries a table of its objects (`PT_TAAJ_OBJECTS`): each object's name, base and own program headers. libc.so's `dl_iterate_phdr` reports the program and each library from it, as a dynamic linker does, so an unwinder finds a library's code and its PT_GNU_EH_FRAME. Journal NNN-shlib-6.
+
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
 ELF has no field for how floating-point values are passed. A soft-float program and a hard-float library link, and then pass each other garbage. So:

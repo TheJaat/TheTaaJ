@@ -13,9 +13,9 @@ extern "C" {
 #define ElfW(type) Elf64_##type
 
 struct dl_phdr_info {
-    ElfW(Addr) dlpi_addr;          /* load bias: 0, programs are not moved */
-    const char *dlpi_name;         /* "": the program */
-    const ElfW(Phdr) *dlpi_phdr;   /* its program headers (a copy) */
+    ElfW(Addr) dlpi_addr;          /* load bias: what to add to p_vaddr (0 for one object) */
+    const char *dlpi_name;         /* "": the program; else a library's name */
+    const ElfW(Phdr) *dlpi_phdr;   /* its program headers (with libraries: as in its file) */
     ElfW(Half) dlpi_phnum;
     unsigned long long dlpi_adds;
     unsigned long long dlpi_subs;
