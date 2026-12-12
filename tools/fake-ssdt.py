@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -26,6 +26,12 @@ chooses them by making the table:
               _LID is 1 (open) for its first N readings and 0 (closed)
               after - a lid closed while the machine runs, as QEMU has
               no lid to close.
+  \\_SB.CPX0   with --cst 1 (cst-1, K157): a processor (ACPI0007, _UID 0)
+              whose _CST has three idle states - C1 a halt (Intel's
+              fixed hardware, class 1), C2 mwait hint 0x10, hardware
+              coordinated (class 2), C3 a read of port 0x415 (System
+              I/O) - latencies 1, 50 and 100 us, powers 1000, 500 and
+              100 mW. QEMU's own processors have no _CST.
 
 Hand-assembled AML (no iasl on these machines): the encodings are
 ACPI 6.5's section 20.2. Also used to make the host tests' tables
@@ -180,6 +186,23 @@ ARG0 = b"\x68"
 ARG1 = b"\x69"
 
 
+def generic_register(space, width, offset, access, address):
+    # A Generic Register descriptor (0x82, length 12) and the end tag:
+    # the buffer a _CST state's register is (ACPI 6.5, 6.4.3.7, 8.4.1.1).
+    return (bytes([0x82, 12, 0, space, width, offset, access]) + struct.pack("<Q", address)
+            + bytes([0x79, 0x00]))
+
+
+def cst_states():
+    fixed, io, intel = 0x7F, 1, 1
+    states = [
+        (generic_register(fixed, intel, 1, 0, 0), 1, 1, 1000),
+        (generic_register(fixed, intel, 2, 1, 0x10), 2, 50, 500),
+        (generic_register(io, 8, 0, 1, 0x415), 3, 100, 100),
+    ]
+    return package([integer(len(states))] + [package([buffer(r), integer(t), integer(l), integer(p)]) for r, t, l, p in states])
+
+
 def add(a, b):
     return b"\x72" + a + b + b"\x00"
 
@@ -188,8 +211,10 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None):
     sb = b""
+    if cst:
+        sb += device("CPX0", name("_HID", string("ACPI0007")) + name("_UID", integer(0)) + name("_CST", cst_states()))
     if device_power:
         # devpower-2: a PCI function's ACPI companion (_ADR 5.0) with
         # _PS0/_PS3 that record the state in PSTA, a wake GPE (_PRW:
@@ -281,6 +306,8 @@ def main(argv):
             kw["ec"] = int(v)
         elif k == "--device-power":
             kw["device_power"] = int(v)
+        elif k == "--cst":
+            kw["cst"] = int(v)
         elif k == "--lid-closes-after":
             kw["lid_closes_after"] = int(v)
         else:

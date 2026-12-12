@@ -28,6 +28,7 @@ pub mod usb_power;
 pub mod hibernate;
 pub mod power;
 pub mod acpi_battery;
+pub mod acpi_cstate;
 pub mod acpi_ec;
 pub mod acpi_gpe;
 pub mod acpi_lid;

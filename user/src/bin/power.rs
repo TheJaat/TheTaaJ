@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_ec, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
+use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
 use taaj::{println, Handle};
 
 extern crate alloc;
@@ -1146,6 +1146,24 @@ fn on_press(action: acpi_lid::Action, firmware: Option<&mut Firmware>, woke_at: 
     }
 }
 
+/// Each processor's `_CST`, said: its states, or why they could not be
+/// read; and how many processors had none (QEMU's have none).
+fn say_cstates(f: &mut Firmware) {
+    let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
+    let mut without = 0;
+    for path in &cpus {
+        match acpi_cstate::read(&mut f.aml, path, &mut f.machine) {
+            Some(Ok(states)) if !states.is_empty() => println!("[power] C-states of {path}: {}", acpi_cstate::describe(&states)),
+            Some(Ok(_)) => println!("[power] C-states of {path}: _CST has none"),
+            Some(Err(why)) => println!("[power] C-states of {path}: _CST could not be read ({why})"),
+            None => without += 1,
+        }
+    }
+    if without > 0 {
+        println!("[power] C-states: {without} of {} processors have no _CST", cpus.len());
+    }
+}
+
 fn main() -> i64 {
     let (Some(requests), Some(described)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
         println!("[power] started without its handles");
@@ -1218,6 +1236,11 @@ fn main() -> i64 {
     };
     if let Some(f) = firmware.as_ref() {
         println!("[power] ACPI: the firmware's AML loaded ({} names); {} thermal zones, {} batteries, {} AC adapters", f.aml.names().count(), f.zones.len(), f.batteries.len(), f.adapters.len());
+    }
+    // The processors' idle states (cst-1, K157's first step): read and
+    // said. Using them is the kernel's idle loop's - the next step.
+    if let Some(f) = firmware.as_mut() {
+        say_cstates(f);
     }
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -
