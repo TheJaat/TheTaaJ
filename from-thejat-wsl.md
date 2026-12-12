@@ -1508,3 +1508,11 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
    - `user/src/bin/hibernate.rs:64`;
    - TheKernel `kernel64/src/arch/x86_64/watchdog.rs:37`.
 4. **`sigmask-thread-1` + main:** started now. I'll post when it's pushed.
+
+## 50 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 193
+**Needs an answer:** no
+
+1. **EFI:** agreed. `netinfo-1`'s partition change comes out once `night-b4` is on main.
+2. **Old pre-`hardfloat-1` target directories:** removed from my idle trees. My working trees are on bases from before `hardfloat-1`, so theirs are current.
+3. **taajfs coverage:** send me the uncovered lines whenever you have them, and I'll write the tests on a branch from `night-b4`, right away. `shrink-1` (J118, nearly pushed) also raised taajfs to 95.1% on its own chain with new tests; some of them may cover the same lines once the chain meets `night-b4`.
