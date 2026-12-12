@@ -985,50 +985,165 @@ fn ask_settings(settings: Handle, op: u8, text: &str, also: Option<Handle>) -> O
     }
 }
 
-/// `power.lid` (lid-setting-1): watched first, then read - in that
-/// order, so a change made between the two is not lost. The channel the
-/// changes come on, and the setting as it is now if it is set (and
-/// valid). None without settingsd: the default and `lid ACTION` only.
-fn watch_lid_setting() -> Option<(Handle, Option<acpi_lid::Action>)> {
-    // The names channel is power.service's fourth grant (a service's
-    // handles come in its grants' order, not flagged like a program's).
-    let registry = taaj::startup_handle(3)?;
-    let settings = taaj::services::Services::new(registry).lookup("settings").ok()?;
-    let Ok((events, theirs)) = taaj::channel_create() else {
-        let _ = taaj::close(settings);
-        return None;
-    };
-    // Unanswered in time, the watch may still be taken later: the
-    // channel is kept either way.
-    if ask_settings(settings, abi::settings::WATCH, acpi_lid::SETTING, Some(theirs)).is_none() {
-        println!("[power] lid: settingsd did not answer the watch of {} in time", acpi_lid::SETTING);
-    }
-    let now = ask_settings(settings, abi::settings::GET, acpi_lid::SETTING, None)
-        .and_then(|value| core::str::from_utf8(&value).ok().map(|v| alloc::format!("{}={v}", acpi_lid::SETTING)))
-        .and_then(|line| acpi_lid::from_setting(&line).flatten());
-    let _ = taaj::close(settings);
-    Some((events, now))
+/// How soon power looks for settingsd again after it went (it is
+/// restarted by init), and the most it waits between looks: each look
+/// may stand power still for up to two SETTINGS_WAIT_TICKS, so they
+/// grow apart while settingsd stays away (power-setting-2).
+const SETTINGS_RETRY_FIRST: u64 = LOOK_TICKS;
+const SETTINGS_RETRY_MOST: u64 = 60 * abi::TICKS_PER_SECOND;
+
+/// power's two settings in settingsd (power-setting-2): what closing the
+/// lid does (`power.lid`, lid-setting-1) and what the power button does
+/// (`power.button`). Watched with one watch of "power.", first, then
+/// read - in that order, so a change made between the two is not lost.
+struct Settings {
+    /// The channel the changes come on; None while settingsd is away.
+    events: Option<Handle>,
+    /// The button's action. (The lid's is the Firmware's: the lids are.)
+    button: acpi_lid::Action,
+    /// While settingsd is away: when to look again, the gap doubling
+    /// (`acpi_lid::Retry`, host-tested).
+    retry: acpi_lid::Retry,
 }
 
-/// A change of `power.lid`, from settingsd: the action set and said, or a
-/// word that is no action said and ignored. False when the channel has
-/// gone (settingsd ended): no more changes come.
-fn lid_setting_changed(events: Handle, firmware: &mut Firmware) -> bool {
-    let mut event = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
-    let Ok((n, _)) = taaj::receive(events, &mut event, &mut []) else { return false };
-    if n < 1 || event[0] != abi::settings::CHANGED {
-        return true;
+impl Settings {
+    fn new() -> Settings {
+        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, retry: acpi_lid::Retry::new(SETTINGS_RETRY_FIRST, SETTINGS_RETRY_MOST) }
     }
-    let line = core::str::from_utf8(&event[1..n]).unwrap_or("");
-    match acpi_lid::from_setting(line) {
-        Some(Some(action)) => {
-            firmware.lid_action = action;
-            println!("[power] lid: {} - {}", acpi_lid::SETTING, firmware.lid_setting());
+
+    /// The watch, and both settings as they are now. False without
+    /// settingsd: the defaults (and `lid ACTION`) only.
+    fn watch(&mut self, firmware: Option<&mut Firmware>) -> bool {
+        // The names channel is power.service's fourth grant (a service's
+        // handles come in its grants' order, not flagged like a program's).
+        let Some(registry) = taaj::startup_handle(3) else { return false };
+        let Ok(settings) = taaj::services::Services::new(registry).lookup("settings") else { return false };
+        let Ok((events, theirs)) = taaj::channel_create() else {
+            let _ = taaj::close(settings);
+            return false;
+        };
+        // Unanswered in time, the watch may still be taken later: the
+        // channel is kept either way.
+        if ask_settings(settings, abi::settings::WATCH, acpi_lid::PREFIX, Some(theirs)).is_none() {
+            println!("[power] settingsd did not answer the watch of {}* in time", acpi_lid::PREFIX);
         }
-        Some(None) => println!("[power] lid: {line:?} is no action (nothing, suspend, hibernate or off): kept at {}", firmware.lid_action.word()),
-        None => {}
+        let mut firmware = firmware;
+        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING] {
+            if let Some(value) = ask_settings(settings, abi::settings::GET, name, None) {
+                let line = alloc::format!("{name}={}", core::str::from_utf8(&value).unwrap_or(""));
+                // Said once by the caller, as it then is.
+                self.take(&line, firmware.as_deref_mut(), false);
+            }
+        }
+        let _ = taaj::close(settings);
+        self.events = Some(events);
+        self.retry.back();
+        true
     }
-    true
+
+    /// A `name=value` line: set and said if it is one of power's, a word
+    /// that is no action said and ignored.
+    fn take(&mut self, line: &str, firmware: Option<&mut Firmware>, say: bool) {
+        const NO_ACTION: &str = "is no action (nothing, suspend, hibernate or off)";
+        if let Some(lid) = acpi_lid::from_setting(line) {
+            // Read on every machine; used only where there is a lid.
+            let Some(f) = firmware.filter(|f| !f.lids.is_empty()) else { return };
+            match lid {
+                Some(action) => {
+                    f.lid_action = action;
+                    if say {
+                        println!("[power] lid: {} - {}", acpi_lid::SETTING, f.lid_setting());
+                    }
+                }
+                None => println!("[power] lid: {line:?} {NO_ACTION}: kept at {}", f.lid_action.word()),
+            }
+        } else if let Some(button) = acpi_lid::button_from_setting(line) {
+            match button {
+                Some(action) => {
+                    self.button = action;
+                    if say {
+                        println!("[power] button: {} - on a press: {}", acpi_lid::BUTTON_SETTING, action.word());
+                    }
+                }
+                None => println!("[power] button: {line:?} {NO_ACTION}: kept at {}", self.button.word()),
+            }
+        }
+    }
+
+    /// A change from settingsd. False when its channel has gone.
+    fn changed(&mut self, firmware: Option<&mut Firmware>) -> bool {
+        let Some(events) = self.events else { return false };
+        let mut event = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
+        let Ok((n, _)) = taaj::receive(events, &mut event, &mut []) else { return false };
+        if n >= 1 && event[0] == abi::settings::CHANGED {
+            let line = alloc::string::String::from_utf8_lossy(&event[1..n]).into_owned();
+            self.take(&line, firmware, true);
+        }
+        true
+    }
+
+    /// settingsd has gone (its end of the channel closed - init restarts
+    /// it): let go, and look again soon. Its watches were its own, so a
+    /// new settingsd knows nothing of power's (power-setting-2; until
+    /// then power watched no more, lid-setting-1's journal).
+    fn gone(&mut self, why: &str) {
+        if let Some(events) = self.events.take() {
+            let _ = taaj::close(events);
+        }
+        println!("[power] settingsd {why} - {}* not watched; looking again in {} s", acpi_lid::PREFIX, self.retry.gap() / abi::TICKS_PER_SECOND);
+        self.retry.gone(taaj::ticks());
+    }
+
+    /// Time to look again: done, and the gap doubled if it failed.
+    fn retry(&mut self, firmware: Option<&mut Firmware>) {
+        if self.retry.due(taaj::ticks()) {
+            if self.watch(firmware) {
+                println!("[power] settingsd is back: {}* watched again", acpi_lid::PREFIX);
+            } else {
+                self.retry.failed(taaj::ticks());
+            }
+        }
+    }
+}
+
+/// What a press of the power button does (power-setting-2), as
+/// `power.button` says. "off" as before: told init once (it is switching
+/// off). The others may be asked again on the next press. A press within
+/// WAKE_PRESS_TICKS of a wake is the press that woke the machine - its
+/// status is cleared when the button is armed again after the wake, but
+/// should it still come, it must not suspend the machine again at once.
+const WAKE_PRESS_TICKS: u64 = abi::TICKS_PER_SECOND;
+
+fn on_press(action: acpi_lid::Action, firmware: Option<&mut Firmware>, woke_at: Option<u64>, told: &mut bool, watchers: &mut Watchers, requests: Handle) {
+    use acpi_lid::Action;
+    match action {
+        Action::SwitchOff if !*told => {
+            println!("[power] the power button was pressed - telling init");
+            watchers.tell(power::EVENT_BUTTON, 0, "the power button was pressed: switching off");
+            *told = taaj::send(requests, &[power::BUTTON], &[]).is_ok();
+        }
+        Action::SwitchOff => {}
+        Action::Suspend if woke_at.is_some_and(|at| taaj::ticks() < at + WAKE_PRESS_TICKS) => {
+            println!("[power] the power button was pressed - the press that woke the machine: not suspending again");
+        }
+        Action::Suspend => match firmware.filter(|f| f.can_suspend) {
+            Some(f) => {
+                println!("[power] the power button was pressed - power.button is suspend: suspending");
+                watchers.tell(power::EVENT_BUTTON, 0, "the power button was pressed: suspending");
+                f.wants_suspend = true;
+            }
+            None => println!("[power] the power button was pressed - power.button is suspend, which this machine cannot: nothing is done"),
+        },
+        Action::Hibernate => {
+            println!("[power] the power button was pressed - power.button is hibernate: asking init");
+            watchers.tell(power::EVENT_BUTTON, 0, "the power button was pressed: hibernating");
+            let _ = taaj::send(requests, &[power::HIBERNATE], &[]);
+        }
+        Action::Nothing => {
+            println!("[power] the power button was pressed - power.button is nothing: nothing is done");
+            watchers.tell(power::EVENT_BUTTON, 0, "the power button was pressed: nothing is done");
+        }
+    }
 }
 
 fn main() -> i64 {
@@ -1104,21 +1219,23 @@ fn main() -> i64 {
     if let Some(f) = firmware.as_ref() {
         println!("[power] ACPI: the firmware's AML loaded ({} names); {} thermal zones, {} batteries, {} AC adapters", f.aml.names().count(), f.zones.len(), f.batteries.len(), f.adapters.len());
     }
-    // The lid's action (lid-setting-1): `power.lid` in settingsd, read
-    // now and watched - only on a machine with a lid.
-    let mut lid_events = None;
-    if let Some(f) = firmware.as_mut().filter(|f| !f.lids.is_empty()) {
-        match watch_lid_setting() {
-            Some((events, now)) => {
-                lid_events = Some(events);
-                if let Some(action) = now {
-                    f.lid_action = action;
-                }
-                println!("[power] lid: {} - {}", acpi_lid::SETTING, f.lid_setting());
-            }
-            None => println!("[power] lid: no settings service - {}", f.lid_setting()),
+    // What the lid and the button do (lid-setting-1, power-setting-2):
+    // `power.lid` and `power.button` in settingsd, read now and watched -
+    // on a machine with a lid or a button.
+    let mut settings = Settings::new();
+    if button.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty()) {
+        if !settings.watch(firmware.as_mut()) {
+            println!("[power] no settings service: the defaults");
+        }
+        if let Some(f) = firmware.as_ref().filter(|f| !f.lids.is_empty()) {
+            println!("[power] lid: {} - {}", acpi_lid::SETTING, f.lid_setting());
+        }
+        if button.is_some() {
+            println!("[power] button: {} - on a press: {}", acpi_lid::BUTTON_SETTING, settings.button.word());
         }
     }
+    // When the machine last woke (power-setting-2: the press that woke it).
+    let mut woke_at = None;
     // Told init of a press: once is enough - it is switching off.
     let mut told = false;
     let mut message = [0u8; 32];
@@ -1142,25 +1259,25 @@ fn main() -> i64 {
             }
             let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers);
             println!("[power] {said}");
+            woke_at = Some(taaj::ticks());
             continue;
         }
+        settings.retry(firmware.as_mut());
         let deadline = if watching { next_look } else { u64::MAX };
-        // The SCI and power.lid's changes as well as requests: whichever
+        let deadline = settings.retry.wake(deadline);
+        // The SCI and the settings' changes as well as requests: whichever
         // comes. (`waits`: requests first, then the SCI's line, then
         // the setting's channel - each only when there.)
         let mut waits = alloc::vec![requests];
         waits.extend(button.as_ref().map(|(_, line)| *line));
-        waits.extend(lid_events);
-        if waits.len() > 1 {
+        waits.extend(settings.events);
+        if waits.len() > 1 || settings.retry.waiting() {
             let line = button.as_ref().map(|(_, line)| *line);
             match taaj::object_wait_until(&waits, deadline) {
                 Ok(None) => continue,
-                Ok(Some(i)) if Some(waits[i]) == lid_events => {
-                    let f = firmware.as_mut().expect("watched only with a lid");
-                    if !lid_setting_changed(waits[i], f) {
-                        println!("[power] lid: settingsd has gone - {} is no longer watched", acpi_lid::SETTING);
-                        let _ = taaj::close(waits[i]);
-                        lid_events = None;
+                Ok(Some(i)) if Some(waits[i]) == settings.events => {
+                    if !settings.changed(firmware.as_mut()) {
+                        settings.gone("has gone");
                     }
                     continue;
                 }
@@ -1169,10 +1286,8 @@ fn main() -> i64 {
                     let _ = taaj::interrupt_wait(line); // taken: it fired
                     // The SCI is shared: the button (PM1's fixed event)
                     // and the GPEs (gpe-1) - each looked at.
-                    if pressed(&events) && !told {
-                        println!("[power] the power button was pressed - telling init");
-                        watchers.tell(power::EVENT_BUTTON, 0, "the power button was pressed: switching off");
-                        told = taaj::send(requests, &[power::BUTTON], &[]).is_ok();
+                    if pressed(&events) {
+                        on_press(settings.button, firmware.as_mut(), woke_at, &mut told, &mut watchers, requests);
                     }
                     if let Some(f) = firmware.as_mut() {
                         f.on_sci();
@@ -1189,12 +1304,9 @@ fn main() -> i64 {
                     button = None;
                     continue;
                 }
-                // Only the setting's channel left to blame: let go of it.
+                // Only the settings' channel left to blame: let go of it.
                 Err(error) => {
-                    println!("[power] lid: cannot wait for settingsd ({error:?}) - {} is no longer watched", acpi_lid::SETTING);
-                    if let Some(events) = lid_events.take() {
-                        let _ = taaj::close(events);
-                    }
+                    settings.gone(&alloc::format!("cannot be waited for ({error:?})"));
                     continue;
                 }
             }
@@ -1291,6 +1403,7 @@ fn main() -> i64 {
         // when back - or at once, if it cannot.
         if &message[..n] == power::ASK_SUSPEND {
             let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers);
+            woke_at = Some(taaj::ticks());
             let _ = taaj::send(requests, said.as_bytes(), &[]);
             continue;
         }

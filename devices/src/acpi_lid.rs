@@ -3,7 +3,8 @@
 //! a change with a Notify, from a GPE's method or the EC's `_Qxx` - by
 //! the SCI - so `power` reads `_LID` after every SCI, and every 2 s.
 //!
-//! What a close does is a setting: `power.lid` in settingsd (K150), which
+//! What a close does is a setting (and what the power button does,
+//! `power.button`, power-setting-2): `power.lid` in settingsd (K150), which
 //! lasts and is watched (lid-setting-1), or `lid ACTION` in the shell, until
 //! the next start or the next change of `power.lid`. It is nothing,
 //! suspend, hibernate, or switch off. The default is **suspend when the
@@ -50,6 +51,15 @@ impl Action {
 /// The setting's name in settingsd.
 pub const SETTING: &str = "power.lid";
 
+/// What a press of the power button does (power-setting-2): the same
+/// four actions, its default switching off - a press is asked for, unlike
+/// a lid closed into a bag, and it is what the button has always done.
+pub const BUTTON_SETTING: &str = "power.button";
+pub const BUTTON_DEFAULT: Action = Action::SwitchOff;
+
+/// What power watches in settingsd: both settings above, with one watch.
+pub const PREFIX: &str = "power.";
+
 /// What a setting's `name=value` line (settingsd's Changed, or `SETTING`
 /// and a Get's value joined) says of the lid: None if it is another
 /// setting; Some(None) for `power.lid` with a word that is no action -
@@ -57,12 +67,21 @@ pub const SETTING: &str = "power.lid";
 /// stop it suspending; Some(Some(action)) otherwise. An empty value is
 /// the setting taken away: the default again.
 pub fn from_setting(line: &str) -> Option<Option<Action>> {
+    read_setting(line, SETTING, Action::DEFAULT)
+}
+
+/// The same for the power button's `power.button`.
+pub fn button_from_setting(line: &str) -> Option<Option<Action>> {
+    read_setting(line, BUTTON_SETTING, BUTTON_DEFAULT)
+}
+
+fn read_setting(line: &str, setting: &str, default: Action) -> Option<Option<Action>> {
     let (name, value) = line.split_once('=')?;
-    if name != SETTING {
+    if name != setting {
         return None;
     }
     Some(match value.trim() {
-        "" => Some(Action::DEFAULT),
+        "" => Some(default),
         word => Action::parse(word),
     })
 }
@@ -107,8 +126,98 @@ impl Watch {
     }
 }
 
+/// When power looks for settingsd again after it has gone (init starts
+/// it again; power-setting-2): `first` ticks on, then each failed look
+/// doubles the gap, up to `most` - and back to `first` once watching.
+/// Its arithmetic, kept here to be tested on the host (from
+/// lid-setting-2, superseded by power-setting-2 but for this).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    first: u64,
+    most: u64,
+    gap: u64,
+    /// The next look, or None: watching.
+    at: Option<u64>,
+}
+
+impl Retry {
+    pub const fn new(first: u64, most: u64) -> Retry {
+        Retry { first, most, gap: first, at: None }
+    }
+
+    /// The gap before the next look, in ticks (said in the log).
+    pub fn gap(&self) -> u64 {
+        self.gap
+    }
+
+    /// The watch's channel went at `now`: look again a gap on.
+    pub fn gone(&mut self, now: u64) {
+        self.at = Some(now.saturating_add(self.gap));
+    }
+
+    /// Whether a look is due at `now`.
+    pub fn due(&self, now: u64) -> bool {
+        self.at.is_some_and(|at| now >= at)
+    }
+
+    /// Whether looks are still to come (settingsd away).
+    pub fn waiting(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// A look failed at `now`: the gap doubled (up to `most`), the next
+    /// look that far on.
+    pub fn failed(&mut self, now: u64) {
+        self.gap = self.gap.saturating_mul(2).min(self.most);
+        self.gone(now);
+    }
+
+    /// Watching again: no more looks, and the next loss starts at `first`.
+    pub fn back(&mut self) {
+        self.at = None;
+        self.gap = self.first;
+    }
+
+    /// The loop's wait ends by `deadline`, or by the next look if sooner.
+    pub fn wake(&self, deadline: u64) -> u64 {
+        self.at.map_or(deadline, |at| at.min(deadline))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settingsd_is_looked_for_again_with_a_doubling_gap_until_it_is_back() {
+        use super::Retry;
+        let mut retry = Retry::new(200, 6000);
+        // Watching: nothing due, the loop's own deadline kept.
+        assert!(!retry.waiting() && !retry.due(u64::MAX));
+        assert_eq!(retry.wake(777), 777);
+        // Gone at 1000: the first look at 1200, and the loop wakes for it.
+        retry.gone(1000);
+        assert!(retry.waiting() && !retry.due(1199) && retry.due(1200));
+        assert_eq!(retry.wake(u64::MAX), 1200);
+        assert_eq!(retry.wake(1100), 1100);
+        // Each failure doubles the gap: 400, 800, ... up to 6000.
+        let mut now = 1200;
+        let mut gaps = Vec::new();
+        for _ in 0..7 {
+            retry.failed(now);
+            gaps.push(retry.gap());
+            now += retry.gap();
+            assert!(retry.due(now) && !retry.due(now - 1));
+        }
+        assert_eq!(gaps, [400, 800, 1600, 3200, 6000, 6000, 6000]);
+        // Back: nothing more due, and the next loss starts at 200 again.
+        retry.back();
+        assert!(!retry.waiting());
+        retry.gone(50_000);
+        assert!(retry.due(50_200) && !retry.due(50_199));
+        // Near the end of time: no wrap.
+        retry.gone(u64::MAX - 1);
+        assert!(!retry.due(u64::MAX - 2) && retry.due(u64::MAX));
+    }
+
     extern crate std;
     use super::*;
 
@@ -169,5 +278,15 @@ mod tests {
         assert_eq!(from_setting("power.lidx=off"), None, "another setting");
         assert_eq!(from_setting("power.button=off"), None);
         assert_eq!(from_setting("power.lid"), None, "not name=value");
+    }
+
+    #[test]
+    fn the_buttons_setting() {
+        assert_eq!(button_from_setting("power.button=suspend"), Some(Some(Action::Suspend)));
+        assert_eq!(button_from_setting("power.button="), Some(Some(Action::SwitchOff)), "taken away: off, as always");
+        assert_eq!(button_from_setting("power.button=reboot"), Some(None));
+        assert_eq!(button_from_setting("power.lid=off"), None);
+        assert_eq!(from_setting("power.button=off"), None);
+        assert!(SETTING.starts_with(PREFIX) && BUTTON_SETTING.starts_with(PREFIX), "one watch covers both");
     }
 }
