@@ -1235,7 +1235,10 @@ extern "C" {
 fn handler_ran() -> impl FnMut() -> bool {
     // SAFETY: signal.c's counter, read atomically there.
     let before = unsafe { __taaj_handlers_run() };
-    move || unsafe { __taaj_handlers_run() } != before
+    move || {
+        // SAFETY: the same counter, read the same way.
+        unsafe { __taaj_handlers_run() } != before
+    }
 }
 
 /// This program's key for fcntl's locks (fileserver's `locks`): 64 random
