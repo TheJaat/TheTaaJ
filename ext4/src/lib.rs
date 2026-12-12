@@ -1,5 +1,6 @@
-//! Linux's ext4, read only (TheTaaJ J119) - and so ext2 and ext3, which
-//! it grew from: the file system of Linux's disks and many of its sticks.
+//! Linux's ext4 (TheTaaJ J119), read and written - and ext2 and ext3,
+//! which it grew from, read: the file system of Linux's disks and many
+//! of its sticks.
 //!
 //! What is read:
 //!
@@ -23,7 +24,17 @@
 //!
 //! - **the journal** (`journal.rs`, ext4-2), when the volume was not
 //!   unmounted cleanly (`needs_recovery`): replayed in memory, into an
-//!   overlay every read looks in first. Nothing is ever written.
+//!   overlay every read looks in first, and the volume left read only;
+//! - **extended attributes** (`xattr.rs`), in the inode and its block.
+//!
+//! What is written (ext4-3 to ext4-5), on a clean ext4 volume whose every
+//! feature is known (`write.rs`, `read_only_because` says why not): each
+//! change one jbd2 transaction, as Linux's data=ordered - files' bytes
+//! and sizes (`change.rs`, `extent.rs`); names made, removed, renamed and
+//! linked, hashed directories split and deepened (`names.rs`); symbolic
+//! links, modes, owners, times (`attrs.rs`); files removed while open,
+//! in the orphan file or list (`orphan.rs`); extended attributes
+//! (`xattr.rs`).
 //!
 //! What is refused, with its reason, rather than read wrong: an
 //! incompatible feature this crate does not know (by its name); a
@@ -54,6 +65,8 @@ mod change;
 mod names;
 mod attrs;
 mod orphan;
+mod xattr;
+pub use xattr::{Attribute, USER_ATTRIBUTES};
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -155,6 +168,9 @@ pub enum Error {
     NotEmpty,
     /// A directory moved into itself, or below it.
     IntoItself,
+    /// No room for it where it must be kept: a file's extended attributes
+    /// (its inode's space and one block) are full (ext4-5).
+    TooBig,
 }
 
 impl From<DeviceError> for Error {
@@ -193,6 +209,7 @@ impl fmt::Display for Error {
             Error::Exists => f.write_str("the name is there already"),
             Error::NotEmpty => f.write_str("the directory is not empty"),
             Error::IntoItself => f.write_str("a directory cannot move into itself"),
+            Error::TooBig => f.write_str("no room left in the file's extended attributes"),
         }
     }
 }

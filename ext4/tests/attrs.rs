@@ -10,11 +10,12 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use common::*;
-use ext4::{Error, Ext4, MemDevice, ROOT};
+use ext4::{Attribute, Error, Ext4, MemDevice, ROOT, USER_ATTRIBUTES};
 
 /// mkfs.ext4's defaults (an orphan file among them), metadata_csum and
 /// 64bit asked for, and one without an orphan file (the orphan list).
@@ -390,6 +391,201 @@ fn orphans_another_writer_left_in_the_orphan_file_are_freed_at_mount() {
     }
 }
 
+/// An attribute's full name, as Linux and debugfs give it.
+fn full_name(a: &Attribute) -> String {
+    let prefix = match a.index {
+        1 => "user.",
+        2 => "system.posix_acl_access",
+        3 => "system.posix_acl_default",
+        4 => "trusted.",
+        6 => "security.",
+        7 => "system.",
+        _ => "?.",
+    };
+    format!("{prefix}{}", String::from_utf8_lossy(&a.name))
+}
+
+/// Inode `path`'s attributes as ours reads them: full name, value.
+fn ours_attributes(image: &[u8], path: &str) -> BTreeMap<String, Vec<u8>> {
+    let mut v = Ext4::mount(MemDevice(image.to_vec())).unwrap();
+    let n = v.lookup(path).unwrap();
+    v.attributes(n).unwrap().iter().map(|a| (full_name(a), a.value.clone())).collect()
+}
+
+/// Inode `path`'s attributes as debugfs reads them: `ea_list` for the
+/// names, `ea_get -f` for each value.
+fn their_attributes(d: &Path, image: &[u8], path: &str) -> BTreeMap<String, Vec<u8>> {
+    let listed = debugfs(d, image, &format!("ea_list \"{path}\"\n"));
+    let names: Vec<String> = listed.lines().filter_map(|l| l.strip_prefix("  ")).filter_map(|l| l.split(" (").next()).map(String::from).collect();
+    let mut script = String::new();
+    for (i, name) in names.iter().enumerate() {
+        script += &format!("ea_get -f {} \"{path}\" {name}\n", d.join(format!("value-{i}")).display());
+    }
+    debugfs(d, image, &script);
+    names.iter().enumerate().map(|(i, name)| (name.clone(), fs::read(d.join(format!("value-{i}"))).unwrap_or_default())).collect()
+}
+
+/// The attributes of a.txt, b.bin and d as ours reads them (replaying
+/// the journal in memory if it must); a file not there has none.
+fn attribute_state(image: &[u8]) -> Vec<BTreeMap<String, Vec<u8>>> {
+    let mut v = Ext4::mount(MemDevice(image.to_vec())).unwrap();
+    ["a.txt", "b.bin", "d"]
+        .iter()
+        .map(|path| match v.lookup(path) {
+            Ok(n) => v.attributes(n).unwrap().iter().map(|a| (full_name(a), a.value.clone())).collect(),
+            Err(_) => BTreeMap::new(),
+        })
+        .collect()
+}
+
+/// i_file_acl of `path`, from debugfs.
+fn file_acl(d: &Path, image: &[u8], path: &str) -> u64 {
+    stat(d, image, path).split("File ACL: ").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn attributes_are_kept_in_the_inode_then_in_a_block_as_linux_reads_them() {
+    if !have_tools() {
+        return;
+    }
+    let volumes: [(&str, &[&str]); 5] = [
+        ("default", &[]),
+        ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit"]),
+        ("1k", &["-b", "1024"]),
+        ("no-csum", &["-O", "^metadata_csum"]),
+        ("128-byte inodes", &["-I", "128"]),
+    ];
+    for (name, args) in volumes {
+        let d = scratch(&format!("x-attrs-{}", name.replace(' ', "-")));
+        let start = make(&d, args, 32, &fill);
+        let before = counts(&start);
+        let small_inodes = name == "128-byte inodes";
+        let mut v = Ext4::mount(MemDevice(start.clone())).unwrap();
+        let a = v.lookup("a.txt").unwrap();
+        let mut expected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let check = |v: Ext4<MemDevice>, expected: &BTreeMap<String, Vec<u8>>, step: &str| -> Ext4<MemDevice> {
+            let image = v.into_device().0;
+            let (clean, said) = fsck(&d, &image);
+            assert!(clean, "{name}: {step}: e2fsck -fn: {said}");
+            assert_eq!(&their_attributes(&d, &image, "a.txt"), expected, "{name}: {step}: debugfs");
+            assert_eq!(&ours_attributes(&image, "a.txt"), expected, "{name}: {step}: ours");
+            Ext4::mount(MemDevice(image)).unwrap()
+        };
+        // A small one: in the inode (no block), but for 128-byte inodes.
+        v.set_attribute(a, USER_ATTRIBUTES, b"small", b"hello").unwrap();
+        expected.insert("user.small".into(), b"hello".to_vec());
+        let v = check(v, &expected, "a small one");
+        let image = v.into_device().0;
+        assert_eq!(file_acl(&d, &image, "a.txt") != 0, small_inodes, "{name}: a small one in the inode");
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        // Two more, too big for the inode: a block, made.
+        v.set_attribute(a, USER_ATTRIBUTES, b"big", &[b'b'; 700]).unwrap();
+        v.set_attribute(a, 6, b"selinux", b"system_u:object_r:etc_t:s0\0").unwrap();
+        expected.insert("user.big".into(), vec![b'b'; 700]);
+        expected.insert("security.selinux".into(), b"system_u:object_r:etc_t:s0\0".to_vec());
+        let v = check(v, &expected, "a block made");
+        let image = v.into_device().0;
+        assert_ne!(file_acl(&d, &image, "a.txt"), 0, "{name}: a block");
+        assert_eq!(counts(&image).0, before.0 - 1, "{name}: one block taken");
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        // Replaced: bigger, smaller, empty.
+        v.set_attribute(a, USER_ATTRIBUTES, b"small", &[b's'; 40]).unwrap();
+        v.set_attribute(a, USER_ATTRIBUTES, b"big", b"now small").unwrap();
+        v.set_attribute(a, USER_ATTRIBUTES, b"empty", b"").unwrap();
+        expected.insert("user.small".into(), vec![b's'; 40]);
+        expected.insert("user.big".into(), b"now small".to_vec());
+        expected.insert("user.empty".into(), Vec::new());
+        let mut v = check(v, &expected, "replaced");
+        // Too much for the inode and the block together: TooBig, nothing
+        // changed.
+        let too_much = vec![b'x'; (v.block_size() as usize) - 100];
+        assert_eq!(v.set_attribute(a, USER_ATTRIBUTES, b"huge", &too_much), Err(Error::TooBig), "{name}");
+        assert_eq!(v.set_attribute(a, USER_ATTRIBUTES, b"", b"x"), Err(Error::Name));
+        assert_eq!(v.remove_attribute(a, USER_ATTRIBUTES, b"never"), Err(Error::NotFound));
+        let mut v = check(v, &expected, "refused");
+        // Removed, each: the block freed with the last in it.
+        for (index, attribute) in [(USER_ATTRIBUTES, "small"), (6, "selinux"), (USER_ATTRIBUTES, "big"), (USER_ATTRIBUTES, "empty")] {
+            v.remove_attribute(a, index, attribute.as_bytes()).unwrap();
+            expected.retain(|k, _| !k.ends_with(&format!(".{attribute}")));
+            v = check(v, &expected, &format!("{attribute} removed"));
+        }
+        let image = v.into_device().0;
+        assert_eq!(file_acl(&d, &image, "a.txt"), 0, "{name}: the block given up");
+        assert_eq!(counts(&image), before, "{name}: all given back");
+        // What debugfs made, read; a user one changed beside a security
+        // one, which stays.
+        let path = d.join("theirs.img");
+        fs::write(&path, &start).unwrap();
+        let out = std::process::Command::new(tool("debugfs").unwrap()).env("DEBUGFS_PAGER", "__none__").args(["-w", "-f", "-"]).arg(&path).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(b"ea_set b.bin user.theirs made-by-debugfs\nea_set b.bin security.selinux ctx\nea_set b.bin trusted.t 1234\n")?;
+            c.wait_with_output()
+        }).unwrap();
+        assert!(out.status.success());
+        let theirs = fs::read(&path).unwrap();
+        assert_eq!(ours_attributes(&theirs, "b.bin"), their_attributes(&d, &theirs, "b.bin"), "{name}: debugfs's read");
+        let mut v = Ext4::mount(MemDevice(theirs)).unwrap();
+        let b = v.lookup("b.bin").unwrap();
+        v.set_attribute(b, USER_ATTRIBUTES, b"theirs", b"changed by ours").unwrap();
+        assert_eq!(v.attribute(b, USER_ATTRIBUTES, b"theirs").unwrap().as_deref(), Some(&b"changed by ours"[..]));
+        let image = v.into_device().0;
+        let (clean, said) = fsck(&d, &image);
+        assert!(clean, "{name}: changed beside theirs: {said}");
+        let got = their_attributes(&d, &image, "b.bin");
+        assert_eq!(got["user.theirs"], b"changed by ours");
+        assert_eq!(got["security.selinux"], b"ctx");
+        assert_eq!(got["trusted.t"], b"1234");
+        // A file with attributes removed: its block too.
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        v.set_attribute(b, USER_ATTRIBUTES, b"big", &[7; 900]).unwrap();
+        v.unlink(ROOT, b"b.bin").unwrap();
+        let image = v.into_device().0;
+        let (clean, said) = fsck(&d, &image);
+        assert!(clean, "{name}: removed with its attributes: {said}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[test]
+fn a_shared_attributes_block_is_copied_before_it_is_changed() {
+    if !have_tools() {
+        return;
+    }
+    for (name, args) in &VOLUMES[..2] {
+        let d = scratch(&format!("x-shared-{name}"));
+        let (image, shared) = shared_attributes(&d, &make(&d, args, 32, &fill));
+        let free = counts(&image).0;
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        let a = v.lookup("a.txt").unwrap();
+        // a.txt's change: in a block of its own; b.bin keeps the shared
+        // one, now its alone (counted down to 1).
+        v.set_attribute(a, USER_ATTRIBUTES, b"mine", &[b'm'; 600]).unwrap();
+        let image = v.into_device().0;
+        let (clean, said) = fsck(&d, &image);
+        assert!(clean, "{name}: copied: {said}");
+        let own = file_acl(&d, &image, "a.txt");
+        assert_ne!(own, shared, "{name}: a.txt's block is its own");
+        assert_eq!(file_acl(&d, &image, "b.bin"), shared);
+        assert_eq!(u32::from_le_bytes(image[(shared * 4096) as usize + 4..][..4].try_into().unwrap()), 1, "{name}: the shared block counted down");
+        assert_eq!(counts(&image).0, free - 1, "{name}: one block taken for the copy");
+        let a_attrs = their_attributes(&d, &image, "a.txt");
+        assert_eq!(a_attrs.keys().collect::<Vec<_>>(), ["user.big", "user.mine"], "{name}");
+        assert_eq!(a_attrs["user.big"], vec![b'v'; 1500]);
+        let b_attrs = their_attributes(&d, &image, "b.bin");
+        assert_eq!(b_attrs.keys().collect::<Vec<_>>(), ["user.big"], "{name}");
+        // b.bin's change now: its block is its alone, changed in place.
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        let b = v.lookup("b.bin").unwrap();
+        v.remove_attribute(b, USER_ATTRIBUTES, b"big").unwrap();
+        let image = v.into_device().0;
+        let (clean, said) = fsck(&d, &image);
+        assert!(clean, "{name}: the last removed: {said}");
+        assert_eq!(file_acl(&d, &image, "b.bin"), 0, "{name}: b.bin's block freed");
+        assert_eq!(counts(&image).0, free, "{name}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
 type Op = fn(&mut Ext4<Cut>) -> Result<(), Error>;
 
 #[test]
@@ -400,7 +596,23 @@ fn a_cut_at_any_write_of_these_changes_leaves_them_whole_or_not_at_all() {
     for (name, args) in VOLUMES {
         let d = scratch(&format!("a-cut-{name}"));
         let (image, _) = shared_attributes(&d, &make(&d, args, 32, &fill));
-        let cases: [(&str, Op); 6] = [
+        let cases: [(&str, Op); 10] = [
+            ("an attribute in the inode", |v| {
+                let a = v.lookup("a.txt")?;
+                v.set_attribute(a, USER_ATTRIBUTES, b"small", b"hello")
+            }),
+            ("an attributes block made", |v| {
+                let d = v.lookup("d")?;
+                v.set_attribute(d, USER_ATTRIBUTES, b"big", &[b'b'; 700])
+            }),
+            ("a shared attributes block copied", |v| {
+                let a = v.lookup("a.txt")?;
+                v.set_attribute(a, USER_ATTRIBUTES, b"mine", &[b'm'; 600])
+            }),
+            ("an attribute taken from a shared block", |v| {
+                let b = v.lookup("b.bin")?;
+                v.remove_attribute(b, USER_ATTRIBUTES, b"big")
+            }),
             ("a fast link made", |v| v.symlink(ROOT, b"link", b"a.txt").map(drop)),
             ("a slow link made", |v| v.symlink(ROOT, b"link", &[b'x'; 300]).map(drop)),
             ("its mode and owner set", |v| {
@@ -422,6 +634,8 @@ fn a_cut_at_any_write_of_these_changes_leaves_them_whole_or_not_at_all() {
             let after_bytes = whole.into_device();
             let total = after_bytes.writes;
             let before = ours_tree(image.clone());
+            let attributes_before = attribute_state(&image);
+            let attributes_after = attribute_state(&after_bytes.bytes);
             let after = ours_tree(after_bytes.bytes);
             // (Mode and owner are not in the tree: that case is checked
             // by e2fsck alone.)
@@ -431,6 +645,8 @@ fn a_cut_at_any_write_of_these_changes_leaves_them_whole_or_not_at_all() {
                 let cut = v.into_device().bytes;
                 let replayed = ours_tree(cut.clone());
                 assert!(replayed == before || replayed == after, "{what}, cut after {allowed} of {total}: ext4-2's replay is neither before nor after");
+                let attributes = attribute_state(&cut);
+                assert!(attributes == attributes_before || attributes == attributes_after, "{what}, cut after {allowed} of {total}: ext4-2's replay has attributes neither before nor after");
                 // A cut that leaves the volume clean (after a commit's
                 // checkpoint): our mount writes it, freeing any orphan,
                 // and e2fsck -fn finds nothing to say.
@@ -443,6 +659,8 @@ fn a_cut_at_any_write_of_these_changes_leaves_them_whole_or_not_at_all() {
                 assert!(code <= 1, "{what}, cut after {allowed} of {total}: e2fsck -fy exit {code}: {said}");
                 let (clean, said) = fsck(&d, &fixed);
                 assert!(clean, "{what}, cut after {allowed} of {total}: e2fsck -fn after -fy: {said}");
+                let attributes = attribute_state(&fixed);
+                assert!(attributes == attributes_before || attributes == attributes_after, "{what}, cut after {allowed} of {total}: e2fsck's replay has attributes neither before nor after");
                 let theirs = theirs(&d, &fixed);
                 assert!(theirs == before || theirs == after, "{what}, cut after {allowed} of {total}: e2fsck's replay is neither before nor after");
             }

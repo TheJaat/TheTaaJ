@@ -42,6 +42,8 @@
 #   ln -s hello.txt /mnt/newlink         a fast symbolic link (ext4-4)
 #   cat /mnt/newlink                     followed
 #   ln /mnt/renamed.txt /mnt/hard        a hard link
+#   attr set /mnt/hello.txt colour blue  an extended attribute (ext4-5):
+#   attr get /mnt/hello.txt colour       user.colour, read back raw (hex)
 #
 # Then here: e2fsck -fn finds the volume clean, and debugfs reads it as
 # TheTaaJ left it. And a second boot, of an unclean volume (ext4-2): read
@@ -77,7 +79,8 @@ $(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'cat /mnt/made.txt') 
 $(keys 'rm /mnt/gone.txt') ret ~ $(keys 'write /mnt/many/added by taaj') ret ~ $(keys 'rm /mnt/many/n1500') ret ~ \
 $(keys 'mkdir /mnt/newdir') ret ~ $(keys 'mv /mnt/made.txt /mnt/newdir/moved.txt') ret ~ $(keys 'mv /mnt/big.txt /mnt/renamed.txt') ret ~ \
 $(keys 'mkdir /mnt/empty') ret ~ $(keys 'rm /mnt/empty') ret ~ $(keys 'ls /mnt/newdir') ret ~ $(keys 'ls /mnt') ret ~ \
-$(keys 'ln -s hello.txt /mnt/newlink') ret ~ $(keys 'cat /mnt/newlink') ret ~ $(keys 'ln /mnt/renamed.txt /mnt/hard') ret ~"
+$(keys 'ln -s hello.txt /mnt/newlink') ret ~ $(keys 'cat /mnt/newlink') ret ~ $(keys 'ln /mnt/renamed.txt /mnt/hard') ret ~ \
+$(keys 'attr set /mnt/hello.txt colour blue') ret ~ $(keys 'attr get /mnt/hello.txt colour') ret ~"
 
 TREE=$LOG.tree
 rm -rf "$TREE"
@@ -151,6 +154,8 @@ grep -aEq ' gone\.txt.?$' "$log" && fail "ext4: ls still lists gone.txt"
 said ' moved\.txt.?$' "ls /mnt/newdir did not list the moved file"
 grep -aEq '^ln: ' "$log" && fail "ext4: ln failed"
 [ "$(grep -ac '^hello from the host' "$log")" -ge 3 ] || fail "ext4: cat did not follow the new link"
+grep -aEq '^attr: ' "$log" && fail "ext4: attr failed"
+said '^626c7565' "attr get did not read the attribute back"
 # Here: the volume taken out of the disk, clean by e2fsck, read by
 # debugfs as TheTaaJ left it.
 cmp -s "$file" "$file.before" && fail "ext4: nothing was written"
@@ -174,9 +179,10 @@ look() {
     look 'stat newlink' | grep -q 'Fast link dest: "hello.txt"'
     look 'stat hard' | grep -q 'Links: 2'
     [ "$(look 'cat hard' | wc -l)" = 3000 ]
+    look 'ea_get hello.txt user.colour' | grep -q '^user.colour (4) = "blue"'
 ) || fail "ext4: debugfs does not read what TheTaaJ wrote"
 rm -f "$file" "$file.before" "$LOG.mkfs" "$LOG.fsck" "$VOLUME"
-echo "mnt-ext4: read and written through a Linux partition - a hashed directory, a deep tree, fast and slow links; a file made, written, moved, removed; a name added to and taken from a hashed directory; a directory made and removed; a symbolic link and a hard link made; e2fsck and debugfs agree"
+echo "mnt-ext4: read and written through a Linux partition - a hashed directory, a deep tree, fast and slow links; a file made, written, moved, removed; a name added to and taken from a hashed directory; a directory made and removed; a symbolic link and a hard link made; an extended attribute set; e2fsck and debugfs agree"
 
 # 2. Unclean (ext4-2): a volume Linux did not unmount, its last changes
 # in its journal only - made by debugfs: a copy changed in place, the

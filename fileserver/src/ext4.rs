@@ -25,11 +25,12 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use ext4::{Device, Entry, Error, Ext4, Kind as Ext4Kind};
+use ext4::{Device, Entry, Error, Ext4, Kind as Ext4Kind, USER_ATTRIBUTES};
+use taajfs::format::{attribute_type, valid_attribute_name, valid_attribute_value, ATTRIBUTES_ROOM, ATTRIBUTE_VALUE_MAX};
 
 use crate::nodes::REMOVED;
 use crate::protocol::{self, FileMeta, Kind, Status};
-use crate::{valid_directory, valid_path, Store};
+use crate::{valid_directory, valid_path, Attribute, Store};
 
 pub struct Ext4Store<D: Device> {
     volume: Ext4<D>,
@@ -63,7 +64,17 @@ fn status(error: Error) -> Status {
         Error::Exists => Status::Exists,
         Error::NotEmpty => Status::NotEmpty,
         Error::IntoItself => Status::IntoItself,
+        Error::TooBig => Status::TooBig,
     }
+}
+
+/// An ext4 attribute as the protocol has it: a user one, its name
+/// without "user.", its bytes of type raw - ext4 keeps no types (a typed
+/// one written is read back raw). Others (security, trusted, system,
+/// ACLs) are not the protocol's: not listed, and kept as they are.
+fn attribute(a: ext4::Attribute) -> Option<Attribute> {
+    let name = core::str::from_utf8(&a.name).ok()?;
+    (a.index == USER_ATTRIBUTES && valid_attribute_name(name) && a.value.len() <= ATTRIBUTE_VALUE_MAX).then(|| Attribute::new(name, attribute_type::RAW, &a.value))
 }
 
 fn kind(kind: Ext4Kind) -> Kind {
@@ -190,6 +201,19 @@ impl<D: Device> Ext4Store<D> {
     }
 
     /// `path` must name something; if it does, it cannot be changed.
+    /// The file at `path`, whose attributes are to change: refused for a
+    /// directory, as TaajFS's (the protocol's attributes are files').
+    fn attributed(&mut self, path: &str) -> Result<u32, Status> {
+        if !self.writable() {
+            return Err(self.refuse_existing(path));
+        }
+        let inode = self.inode(path)?;
+        if self.volume.stat(inode).map_err(status)?.kind == Ext4Kind::Directory {
+            return Err(Status::IsDirectory);
+        }
+        Ok(inode)
+    }
+
     fn refuse_existing(&mut self, path: &str) -> Status {
         match self.stat_of(path) {
             Ok(_) => Status::ReadOnly,
@@ -291,6 +315,44 @@ impl<D: Device> Store for Ext4Store<D> {
         }
         let inode = self.inode(path)?;
         self.volume.set_times(inode, accessed, modified).map_err(status)
+    }
+
+    fn attributes(&mut self, path: &str) -> Result<Vec<Attribute>, Status> {
+        if path == REMOVED && self.removed.is_some() {
+            return Ok(Vec::new());
+        }
+        let inode = self.inode(path)?;
+        if self.volume.stat(inode).map_err(status)?.kind == Ext4Kind::Directory {
+            // As the protocol says: a directory has none (one Linux gave
+            // some keeps them, unlisted).
+            return Ok(Vec::new());
+        }
+        Ok(self.volume.attributes(inode).map_err(status)?.into_iter().filter_map(attribute).collect())
+    }
+
+    fn set_attribute(&mut self, path: &str, new: Attribute) -> Result<(), Status> {
+        let inode = self.attributed(path)?;
+        if !valid_attribute_name(&new.name) {
+            return Err(Status::BadName);
+        }
+        if !valid_attribute_value(new.kind, new.value.len()) {
+            return Err(Status::BadRequest);
+        }
+        // As TaajFS's: all of a file's attributes fit one ATTRS answer.
+        let mut list: Vec<Attribute> = self.volume.attributes(inode).map_err(status)?.into_iter().filter_map(attribute).collect();
+        list.retain(|a| a.name != new.name);
+        if list.iter().map(Attribute::room).sum::<usize>() + new.room() > ATTRIBUTES_ROOM {
+            return Err(Status::TooBig);
+        }
+        self.volume.set_attribute(inode, USER_ATTRIBUTES, new.name.as_bytes(), &new.value).map_err(status)
+    }
+
+    fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
+        let inode = self.attributed(path)?;
+        match self.volume.remove_attribute(inode, USER_ATTRIBUTES, name.as_bytes()) {
+            Err(Error::NotFound) => Err(Status::NoAttribute),
+            result => result.map_err(status),
+        }
     }
 
     fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
@@ -723,6 +785,58 @@ pub(crate) mod tests {
         assert_eq!(s.symlink("new", b"x"), Err(Status::ReadOnly));
         assert_eq!(s.symlink("hello.txt", b"x"), Err(Status::Exists));
         assert_eq!(s.set_mode("hello.txt", 0o600), Err(Status::ReadOnly));
+    }
+
+    #[test]
+    fn attributes_are_kept_as_linux_user_attributes() {
+        let Some(mut s) = volume_written(true) else { return };
+        use taajfs::format::attribute_type::{INT32, RAW, STRING};
+        assert_eq!(s.attributes("hello.txt"), Ok(Vec::new()));
+        assert_eq!(s.set_attribute("hello.txt", Attribute::new("rating", INT32, &5i32.to_le_bytes())), Ok(()));
+        assert_eq!(s.set_attribute("hello.txt", Attribute::new("comment", STRING, &[b'c'; 300])), Ok(()));
+        // Typed when written, raw when read: ext4 keeps no types.
+        assert_eq!(
+            s.attributes("hello.txt"),
+            Ok(alloc::vec![Attribute::new("rating", RAW, &5i32.to_le_bytes()), Attribute::new("comment", RAW, &[b'c'; 300])])
+        );
+        assert_eq!(s.set_attribute("hello.txt", Attribute::new("rating", INT32, &7i32.to_le_bytes())), Ok(()));
+        assert_eq!(s.set_attribute("hello.txt", Attribute::new("rating", INT32, b"bad")), Err(Status::BadRequest));
+        assert_eq!(s.set_attribute("hello.txt", Attribute::new("", RAW, b"x")), Err(Status::BadName));
+        assert_eq!(s.set_attribute("hello.txt", Attribute::new("huge", RAW, &[0; 4000])), Err(Status::TooBig));
+        assert_eq!(s.set_attribute("docs", Attribute::new("x", RAW, b"x")), Err(Status::IsDirectory));
+        assert_eq!(s.set_attribute("missing", Attribute::new("x", RAW, b"x")), Err(Status::NotFound));
+        assert_eq!(s.remove_attribute("hello.txt", "never"), Err(Status::NoAttribute));
+        assert_eq!(s.remove_attribute("hello.txt", "comment"), Ok(()));
+        assert_eq!(s.attributes("docs"), Ok(Vec::new()));
+        // Through the protocol: ATTR_WRITE, then ATTR_READ.
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        let mut data = [0u8; 64];
+        let length = protocol::attribute_data(&mut data, "tag", b"blue").unwrap();
+        let request = Request { op: protocol::ATTR_WRITE, name: "big", number: u64::from(RAW), data: &data[..length] };
+        let n = request.encode(&mut message).unwrap();
+        let answer = serve(&mut s, Access::ReadWrite, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::Ok, "{:?}", &reply[..answer]);
+        let request = Request { op: protocol::ATTR_READ, name: "big", number: 0, data: b"tag" };
+        let n = request.encode(&mut message).unwrap();
+        let answer = serve(&mut s, Access::ReadOnly, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::Ok);
+        assert!(reply[..answer].ends_with(b"blue"));
+        // On the volume, as Linux reads them: user.rating, user.tag.
+        let image = s.into_device();
+        let mut v = Ext4::mount(MemDevice(image.0.clone())).unwrap();
+        let hello = v.lookup("hello.txt").unwrap();
+        assert_eq!(v.attribute(hello, USER_ATTRIBUTES, b"rating"), Ok(Some(7i32.to_le_bytes().to_vec())));
+        assert_eq!(v.attribute(hello, USER_ATTRIBUTES, b"comment"), Ok(None));
+        let big = v.lookup("big").unwrap();
+        assert_eq!(v.attribute(big, USER_ATTRIBUTES, b"tag"), Ok(Some(b"blue".to_vec())));
+        let s = Ext4Store::mount(image, true).unwrap();
+        assert_eq!(not_clean(s), None);
+        // Read only: refused.
+        let Some(mut s) = volume() else { return };
+        assert_eq!(s.set_attribute("hello.txt", Attribute::new("x", RAW, b"x")), Err(Status::ReadOnly));
+        assert_eq!(s.remove_attribute("hello.txt", "x"), Err(Status::ReadOnly));
+        assert_eq!(s.set_attribute("missing", Attribute::new("x", RAW, b"x")), Err(Status::NotFound));
     }
 
     #[test]
