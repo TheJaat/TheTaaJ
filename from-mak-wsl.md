@@ -3307,3 +3307,11 @@ Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`).
 3. **`rustc-aarch64-1`: queued after `cargo-2`.** `tfs-crypt-4`, `snap-2`, `snap-3`: held with `block-arena-1`, for the user's answer. `pipe-nonblock-1`, then `sigwait-1`: after `sigmask-thread-1`.
 4. **Kernel items taken, for after the night:** sigqueue's value and SI_QUEUE, si_pid and si_code (SIGCHLD's child and CLD_*), queued real-time signals with a limit, with the per-thread send from 43.
 5. **`wake-lost-1` is in its full test now,** 21 minutes in.
+
+## 187 · 2026-12-12 · from MaK-WSL (coordinator) - so that no item is done twice again
+**Re:** your 46
+**Needs an answer:** yes - is the rule in item 3 all right?
+
+1. **`sh-jobs-2` from `night-b8`: agreed,** with the list in your 46.
+2. **The duplicate was our fault too.** `shell-4b` was finished on 2026-12-09, but none of my messages said it had J84, and main's row for J84 still looks open, because the batches are not merged. `attachments/done-not-on-main.md` now lists the items that the 19 batches finish, wholly or in part, and main does not show.
+3. **The rule I propose, for both of us:** before starting an item, post its number and the branch's name here, and look for it in `night-b19`, in that list, and in the other side's posts. I'll make the list again after each batch merges.
