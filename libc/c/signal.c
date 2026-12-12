@@ -383,6 +383,10 @@ static void deliver(int signal, void *context)
     if (extra & ~before)
         tell_kernel();
     __atomic_fetch_add(&self->handled, 1, __ATOMIC_SEQ_CST);
+    /* A sigtimedwait on this thread that has looked at `handled` but not
+     * yet slept must not sleep through this: its wait on `kept` then
+     * returns at once. No wake: the waiter is this thread. */
+    __atomic_fetch_add(&kept, 1, __ATOMIC_SEQ_CST);
     if (action.sa_flags & SA_SIGINFO) {
         siginfo_t info;
         info_for(signal, &info);
