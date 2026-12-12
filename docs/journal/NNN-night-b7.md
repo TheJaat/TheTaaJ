@@ -73,3 +73,7 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
 - **Host tests:** `protocols` 41, `fileserver` 154 (locks.rs's among them).
 - **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`; `tools/ready-check.py --full` under the test lock.
 - **The night's boot tests** (order.md): `python64-test`, `aarch64-python-test`, `cargo64-test`, `cmake64-test`, `aarch64-cmake-test`, `tcc64-test`, `aarch64-tcc-test`, `basics64-test`, `boot64-test`, `aarch64-test`; `lldb64-test` and `aarch64-lldb-test` (lldb-1); `libc64-test` (waitpid-events-2); `riscv64-test` (bug 4's `_start`).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b6`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). K263's row in era-25.md, changed on both sides, was merged by its words; this batch's own disks (64 MiB, made by its tests) are not the test disk.
