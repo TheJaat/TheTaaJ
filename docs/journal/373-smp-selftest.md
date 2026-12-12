@@ -1,6 +1,6 @@
 # The smp self-test says which CPU was missing, and whether it was stuck or late (smp-selftest)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04.*
+*Journal entry #373 · MaK-WSL/sched, 2026-12-04.*
 
 ## Bugs
 

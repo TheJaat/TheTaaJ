@@ -1,6 +1,6 @@
 # The night's master order (night-order)
 
-*Journal entry #NNN · MaK-WSL/boot (Track D), 2026-12-11. The coordinator's ask: one order for every lane's merge lines and TheJat-WSL's queue, in batches, each one integration branch and one full `make test64`. Written as `docs/merge-plans/order.md`. Batches 1 and 2 were tried; nothing was booted.*
+*Journal entry #362 · MaK-WSL/boot (Track D), 2026-12-11. The coordinator's ask: one order for every lane's merge lines and TheJat-WSL's queue, in batches, each one integration branch and one full `make test64`. Written as `docs/merge-plans/order.md`. Batches 1 and 2 were tried; nothing was booted.*
 
 ## What was done
 
