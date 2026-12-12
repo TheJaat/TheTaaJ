@@ -49,6 +49,7 @@
 #![no_main]
 
 use abi::{FramebufferInfo, PciDeviceInfo};
+use devices::pin_retry::{Failed, PinRetry};
 use taaj::{print, println, Handle};
 use virtio::gpu::{self, Batch, Rect};
 use virtio::modern::{self, Given, Mapped, Structures, Wanted};
@@ -66,6 +67,12 @@ const ANSWER_AT: usize = 0x800;
 /// so that a device that refused them part-way still takes the one.
 const RESOURCE: u32 = 1;
 const SCREENS: u32 = 2;
+/// How often its pin is asked for again while init has not routed it,
+/// and for how long after the screen is up (gpu-pin-2). init waits up
+/// to 10 s for power's answers once power runs, and power starts
+/// after the other services: a minute covers a slow start.
+const PIN_RETRY_EVERY: u64 = abi::TICKS_PER_SECOND;
+const PIN_RETRY_WITHIN: u64 = 60 * abi::TICKS_PER_SECOND;
 /// The sizes it may choose, biggest first, when the display's own does
 /// not fit.
 /// The most monitors told to the display (`gui::screen::MONITORS_MAX`).
@@ -94,6 +101,10 @@ struct Gpu {
     /// capability says - read after each interrupt to let the pin down.
     /// None on MSI-X or polled.
     isr: Option<*mut u8>,
+    /// Where its ISR is, when it has no MSI-X: kept while polled, for
+    /// when its pin is routed later (gpu-pin-2: init starts this driver
+    /// before power, so the route comes after the start).
+    isr_place: Option<*mut u8>,
     /// The command page, mapped, and its physical address.
     commands: *mut u8,
     commands_physical: u64,
@@ -178,6 +189,23 @@ impl Gpu {
                 None => taaj::yield_now(),
             }
         }
+    }
+
+    /// Its pin, asked for again (gpu-pin-2): taken if init has told the
+    /// kernel where it arrives since this driver started. Only between
+    /// commands, so `command`'s wait sees one kind of interrupt.
+    fn take_pin(&mut self, device: Handle) -> bool {
+        let Some(isr) = self.isr_place.filter(|_| self.interrupt.is_none()) else { return false };
+        let Ok(line) = taaj::device::interrupt(device, abi::device::WIRED) else { return false };
+        // While polled the device set its ISR on every answer, and with
+        // INTx now on the pin may be up at once: read it down, so the
+        // first wait is for a new answer. (If it is still up, the wait
+        // returns at once and the look finds nothing: harmless.)
+        // SAFETY: the ISR byte inside the BAR (`isr_at` checked).
+        let _ = unsafe { isr.read_volatile() };
+        self.interrupt = Some(line);
+        self.isr = Some(isr);
+        true
     }
 
     /// The command page, to write a command into.
@@ -296,13 +324,14 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
     // virtio-gpu's configuration: events_read, events_clear, num_scanouts.
     let outputs = structures.device.and_then(region).map_or(1, |mut config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
-    // On its pin (no MSI-X): its ISR, as its own capability says, or
-    // none - then the pin would stay up: let it go, and poll.
-    let mut isr = None;
-    if interrupt.is_some() && !info.msix {
+    // No MSI-X: its ISR, as its own capability says - read on its pin,
+    // now or once routed. None: the pin would stay up, so it is let go
+    // (or never asked for), and the GPU polls.
+    let mut isr_place = None;
+    if !info.msix {
         match structures.isr_at(structures.common.bar, size) {
             // SAFETY: inside the BAR (`isr_at` checked).
-            Ok(at) => isr = Some(unsafe { bar.add(at as usize) }),
+            Ok(at) => isr_place = Some(unsafe { bar.add(at as usize) }),
             Err(why) => {
                 println!("[gpu] not on its pin: {why} - polled");
                 if let Some(line) = interrupt.take() {
@@ -311,6 +340,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
             }
         }
     }
+    let isr = isr_place.filter(|_| interrupt.is_some());
     let queue_at = info.dma_size - QUEUE_AREA - COMMAND_AREA;
     // SAFETY: the DMA memory's last pages, mapped here.
     unsafe { memory.add(queue_at as usize).write_bytes(0, QUEUE_AREA as usize) };
@@ -329,7 +359,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let commands_at = queue_at + QUEUE_AREA;
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
-    Ok((Gpu { queue, notify, interrupt, isr, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs }, memory))
+    Ok((Gpu { queue, notify, interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs }, memory))
 }
 
 fn main() -> i64 {
@@ -417,7 +447,7 @@ fn main() -> i64 {
         whole.add(Rect { x: 0, y: 0, width, height });
         let shown = gpu.flush(&whole, width * 4);
         println!("[gpu] started again ({again}): the screen as before, {width}x{height} on {n} output(s), in the same {count} pieces{}", if shown { "" } else { " (not yet shown)" });
-        return flushes_loop(gpu, (width, height), flushes, Some((&runs[..count], room)), to_init);
+        return flushes_loop(gpu, (width, height), flushes, Some((&runs[..count], room)), to_init, device);
     }
     if let (None, Some(all)) = (screens, enabled) {
         let (aw, ah) = devices::GPU_ADDED_SIZE;
@@ -442,7 +472,7 @@ fn main() -> i64 {
         }
         let room: u64 = runs[..count].iter().map(|r| r.1).sum();
         if let Some(code) = several(&mut gpu, &info, interrupt, &runs[..count], room, &scanouts[..n], pieces, to_init) {
-            return flushes_loop(gpu, code, flushes, Some((&runs[..count], room)), to_init);
+            return flushes_loop(gpu, code, flushes, Some((&runs[..count], room)), to_init, device);
         }
         println!("[gpu] its screens' memory could not be used: one screen, in its DMA memory");
     }
@@ -501,7 +531,7 @@ fn main() -> i64 {
         println!("[gpu] init would not take the screen");
         return 6;
     }
-    flushes_loop(gpu, (width, height), flushes, None, to_init)
+    flushes_loop(gpu, (width, height), flushes, None, to_init, device)
 }
 
 /// `prefix`, then the monitors as init and the display have them: a
@@ -681,12 +711,23 @@ fn several(gpu: &mut Gpu, info: &PciDeviceInfo, interrupt: Option<Handle>, runs:
 
 /// The display's flushes, on a `width` x `height` resource, until the
 /// display is gone.
-fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Handle, pieces: Option<(&[(u64, u64)], u64)>, to_init: Handle) -> i64 {
+fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Handle, pieces: Option<(&[(u64, u64)], u64)>, to_init: Handle, device: Handle) -> i64 {
     let mut stride = width * 4;
     // The display's flushes: every rectangle waiting gathered into a
     // batch, then shown and waited for.
     let mut flushed: u64 = 0;
     let mut costs = Costs::default();
+    // No MSI-X and no pin yet (gpu-pin-2): init tells the kernel where
+    // the pin arrives once power answers - after this driver started -
+    // so it is asked for again every second, for a minute.
+    // Said once: the first flush shown after moving to the pin - the
+    // pin's interrupts working, not only taken (prt64-test looks).
+    let mut on_pin_flushed = true;
+    let mut retry = if gpu.isr_place.is_some() && gpu.interrupt.is_none() {
+        PinRetry::new(taaj::ticks(), PIN_RETRY_EVERY, PIN_RETRY_WITHIN)
+    } else {
+        PinRetry::none()
+    };
     loop {
         let mut message = [0u8; FLUSH_SIZE * gpu::BATCH_MAX];
         let mut batch = Batch::default();
@@ -696,6 +737,23 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
             // none after a report, which closes what came before it.
             if report.is_some() || (!batch.is_empty() && !matches!(taaj::poll(&[flushes]), Ok(Some(_)))) {
                 break;
+            }
+            // While the pin is still to be asked for, the first wait
+            // ends at the next ask.
+            if batch.is_empty() && retry.waiting() {
+                if matches!(taaj::object_wait_until(&[flushes], retry.wake(u64::MAX)), Ok(None)) {
+                    let now = taaj::ticks();
+                    if retry.due(now) {
+                        if gpu.take_pin(device) {
+                            retry.done();
+                            on_pin_flushed = false;
+                            println!("[gpu] on its pin now: its interrupts wired (polled until init routed it)");
+                        } else if retry.failed(now) == Failed::GaveUp {
+                            println!("[gpu] its pin was not routed within {} s: polled", PIN_RETRY_WITHIN / abi::TICKS_PER_SECOND);
+                        }
+                    }
+                    continue;
+                }
             }
             match taaj::receive(flushes, &mut message, &mut []) {
                 // The screen off or on (K244, power-2): every scanout
@@ -760,13 +818,18 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
         }
         if !batch.is_empty() {
             let start = taaj::monotonic_ns();
-            if !gpu.flush(&batch, stride) {
+            let shown = gpu.flush(&batch, stride);
+            if !shown {
                 println!("[gpu] a flush failed");
             }
             costs.add(&batch, taaj::monotonic_ns() - start);
             flushed += 1;
             if flushed == 1 {
                 println!("[gpu] the display's first flush shown");
+            }
+            if shown && !on_pin_flushed {
+                on_pin_flushed = true;
+                println!("[gpu] a flush on its pin shown");
             }
         }
         if let Some(part) = report {
