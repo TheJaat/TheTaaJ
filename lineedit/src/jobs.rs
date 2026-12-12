@@ -1,7 +1,8 @@
-//! The shell's jobs, as the user names them (K45's first part): job
-//! specs (`%1`, `%%`, `%+`, `%-`, `%vi`, `%?notes`), the current and
-//! previous job (`jobs`' `+` and `-`), which job `fg` may take, and
-//! which of a job's programs a signal key reaches.
+//! The shell's jobs, as the user names them (K45): job specs (`%1`,
+//! `%%`, `%+`, `%-`, `%vi`, `%?notes`), the current and previous job
+//! (`jobs`' `+` and `-`), which job `fg` and `bg` may take, which of a
+//! job's programs a signal key reaches, and whether a job - one
+//! program, or a pipeline's several - is running, stopped or over.
 //!
 //! Pure logic, so it is tested on the host. The shell keeps its jobs
 //! itself (`Job` in shell.rs); it hands the parts that matter here as
@@ -18,11 +19,10 @@
 //! A name that fits two jobs is refused (`Problem::Ambiguous`), as bash
 //! does: the user meant one of them, and guessing could end the other.
 //!
-//! "Current" is the newest job sent to the background. A Unix shell
-//! makes a job stopped by Ctrl+Z current too. Nothing is stopped here
-//! until K45's kernel half (the kernel cannot hold a process stopped
-//! yet), so the newest job is the current one, and the one before it
-//! the previous.
+//! "Current" is the job with the highest number, the previous the one
+//! below it. A job sent to the background, or stopped in the
+//! foreground (Ctrl+Z), is given the next number, so it becomes the
+//! current job - as POSIX's shell makes it (k45-shell-1).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -37,6 +37,37 @@ pub struct Listed<'a> {
     pub text: &'a str,
     /// Every program of it has ended.
     pub over: bool,
+    /// It is stopped (`state` says `Stopped`).
+    pub stopped: bool,
+}
+
+/// A job's state, from its programs'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Running,
+    /// Every program still there is stopped (at least one is).
+    Stopped,
+    /// Every program has ended.
+    Over,
+}
+
+/// A job's state: `codes` its programs' exit codes (None while one is
+/// there), `stopped` whether each is stopped now. A pipeline is
+/// stopped only when every program that has not ended is stopped: one
+/// stopped and one ended is stopped; one stopped and one still running
+/// is running (the coordinator's rule, as bash's) - Ctrl+Z reaches
+/// every program of the job, and the shell waits until all have
+/// stopped before it gives the prompt back.
+pub fn state(codes: &[Option<i64>], stopped: &[bool]) -> State {
+    let mut there = codes.iter().zip(stopped.iter().chain(core::iter::repeat(&false))).filter(|(code, _)| code.is_none()).peekable();
+    if there.peek().is_none() {
+        return State::Over;
+    }
+    if there.all(|(_, &stopped)| stopped) {
+        State::Stopped
+    } else {
+        State::Running
+    }
 }
 
 /// A job spec, read.
@@ -63,6 +94,8 @@ pub enum Problem {
     /// The job is over: `fg` cannot give it the keyboard. Its end is
     /// told at the next prompt, as any background job's.
     Over(usize),
+    /// `bg` of a job that is running already.
+    Running(usize),
 }
 
 /// Reads a job spec: `%N` or a bare `N` (the shell's `kill N` took a
@@ -117,20 +150,38 @@ pub fn find(spec: &Spec, jobs: &[Listed]) -> Result<usize, Problem> {
     }
 }
 
+/// The job `bg` takes: what `words` names (`bg` alone: the current
+/// job), and only if it is stopped.
+pub fn for_background(words: &[&str], jobs: &[Listed]) -> Result<usize, Problem> {
+    let number = named(words, jobs)?;
+    match jobs.iter().find(|job| job.number == number) {
+        Some(job) if job.over => Err(Problem::Over(number)),
+        Some(job) if !job.stopped => Err(Problem::Running(number)),
+        Some(_) => Ok(number),
+        None => Err(Problem::NoSuch),
+    }
+}
+
+/// The job `words` names: none, the current job; one, a spec.
+fn named(words: &[&str], jobs: &[Listed]) -> Result<usize, Problem> {
+    let spec = match words {
+        [] => Spec::Current,
+        [word] => parse(word)?,
+        _ => return Err(Problem::NotASpec),
+    };
+    find(&spec, jobs)
+}
+
 /// The job `fg` takes: what `words` names (`fg` alone: the current
-/// job), and only if it is not over.
+/// job), and only if it is not over - running, or stopped (it is then
+/// continued).
 ///
 /// A job that is over is never made the foreground. Its programs are
 /// gone, so a Ctrl+C or Ctrl+Z would have nothing to reach. Worse, the
 /// shell would wait for a foreground job that has already ended. Its
 /// end is told at the next prompt instead.
 pub fn for_foreground(words: &[&str], jobs: &[Listed]) -> Result<usize, Problem> {
-    let spec = match words {
-        [] => Spec::Current,
-        [word] => parse(word)?,
-        _ => return Err(Problem::NotASpec),
-    };
-    let number = find(&spec, jobs)?;
+    let number = named(words, jobs)?;
     match jobs.iter().find(|job| job.number == number) {
         Some(job) if job.over => Err(Problem::Over(number)),
         Some(_) => Ok(number),
@@ -171,6 +222,7 @@ pub fn describe(problem: Problem) -> String {
         Problem::Ambiguous => String::from("more than one job fits that name (see jobs)"),
         Problem::NoCurrent => String::from("no current job (see jobs)"),
         Problem::Over(number) => alloc::format!("job {number} has already ended"),
+        Problem::Running(number) => alloc::format!("job {number} is running already"),
     }
 }
 
@@ -179,7 +231,7 @@ mod tests {
     use super::*;
 
     fn listed<'a>(jobs: &'a [(usize, &'a str, bool)]) -> Vec<Listed<'a>> {
-        jobs.iter().map(|&(number, text, over)| Listed { number, text, over }).collect()
+        jobs.iter().map(|&(number, text, over)| Listed { number, text, over, stopped: false }).collect()
     }
 
     #[test]
@@ -248,9 +300,49 @@ mod tests {
         assert!(signal_targets(Some(&[])).is_empty());
     }
 
+    /// The coordinator's rule (k45-shell-1): a pipeline is stopped only
+    /// when every program still there has stopped.
+    #[test]
+    fn a_pipeline_is_stopped_only_when_all_its_programs_still_there_are() {
+        // One program.
+        assert_eq!(state(&[None], &[false]), State::Running);
+        assert_eq!(state(&[None], &[true]), State::Stopped);
+        assert_eq!(state(&[Some(0)], &[false]), State::Over);
+        // One stopped, one ended: stopped.
+        assert_eq!(state(&[None, Some(0)], &[true, false]), State::Stopped);
+        assert_eq!(state(&[Some(141), None], &[false, true]), State::Stopped);
+        // One stopped, one still running: running.
+        assert_eq!(state(&[None, None], &[true, false]), State::Running);
+        assert_eq!(state(&[None, None, None], &[true, true, false]), State::Running);
+        // All stopped; all ended.
+        assert_eq!(state(&[None, None], &[true, true]), State::Stopped);
+        assert_eq!(state(&[Some(0), Some(1)], &[true, true]), State::Over);
+        // Nothing said of a program: running.
+        assert_eq!(state(&[None, None], &[true]), State::Running);
+        assert_eq!(state(&[], &[]), State::Over);
+    }
+
+    #[test]
+    fn bg_takes_only_a_stopped_job_and_fg_a_stopped_or_running_one() {
+        let jobs = [
+            Listed { number: 1, text: "sleep 50", over: false, stopped: true },
+            Listed { number: 2, text: "make", over: false, stopped: false },
+            Listed { number: 3, text: "echo hi", over: true, stopped: false },
+        ];
+        assert_eq!(for_background(&["%1"], &jobs), Ok(1));
+        assert_eq!(for_background(&["%2"], &jobs), Err(Problem::Running(2)));
+        assert_eq!(for_background(&["%3"], &jobs), Err(Problem::Over(3)));
+        assert_eq!(for_background(&[], &jobs), Err(Problem::Over(3)));
+        assert_eq!(for_background(&[], &jobs[..2]), Err(Problem::Running(2)));
+        assert_eq!(for_background(&["%-"], &jobs[..2]), Ok(1));
+        assert_eq!(for_foreground(&["%1"], &jobs), Ok(1));
+        assert_eq!(for_foreground(&["%2"], &jobs), Ok(2));
+        assert_eq!(for_background(&["%9"], &jobs), Err(Problem::NoSuch));
+    }
+
     #[test]
     fn every_problem_is_said() {
-        for problem in [Problem::NotASpec, Problem::NoSuch, Problem::Ambiguous, Problem::NoCurrent, Problem::Over(4)] {
+        for problem in [Problem::NotASpec, Problem::NoSuch, Problem::Ambiguous, Problem::NoCurrent, Problem::Over(4), Problem::Running(2)] {
             assert!(!describe(problem).is_empty());
         }
         assert_eq!(describe(Problem::Over(4)), "job 4 has already ended");

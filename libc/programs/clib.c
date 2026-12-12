@@ -562,6 +562,36 @@ static void scheduling(void)
     CPU_SET(63, &one);
     errno = 0;
     check(sched_setaffinity(0, sizeof one, &one) == -1 && errno == EINVAL, "sched_setaffinity to no CPU there: EINVAL");
+    /* K258: CPUs past 64 can be named. On this machine (fewer than 100
+     * CPUs) CPU 100 alone is no CPU there; with CPU 0 it is ignored. */
+    CPU_ZERO(&one);
+    CPU_SET(100, &one);
+    errno = 0;
+    check(sched_setaffinity(0, sizeof one, &one) == -1 && errno == EINVAL, "sched_setaffinity to CPU 100 alone: EINVAL");
+    CPU_SET(0, &one);
+    CPU_SET(CPU_SETSIZE - 1, &one);
+    check(sched_setaffinity(0, sizeof one, &one) == 0 && sched_getaffinity(0, sizeof read, &read) == 0
+              && CPU_COUNT(&read) == 1 && CPU_ISSET(0, &read) && !CPU_ISSET(100, &read),
+          "sched_setaffinity: CPUs 0, 100 and 1023 is CPU 0, read back");
+    /* A set of one word, as programs built for 64 CPUs pass: the same
+     * meaning for CPUs 0-63. */
+    unsigned long word = 1;
+    check(sched_setaffinity(0, sizeof word, (cpu_set_t *)&word) == 0
+              && sched_getaffinity(0, sizeof word, (cpu_set_t *)&word) == 0 && word == 1,
+          "sched_setaffinity with an 8-byte set: CPU 0");
+    errno = 0;
+    check(sched_getaffinity(0, 0, &read) == -1 && errno == EINVAL, "sched_getaffinity of 0 bytes: EINVAL");
+    /* A get too short for a CPU of the set is refused, not cut: kept to
+     * CPU 8 (if there is one), a 1-byte buffer cannot say so. */
+    if (CPU_COUNT(&all) > 8) {
+        CPU_ZERO(&one);
+        CPU_SET(8, &one);
+        unsigned char byte = 0;
+        errno = 0;
+        check(sched_setaffinity(0, sizeof one, &one) == 0
+                  && sched_getaffinity(0, sizeof byte, (cpu_set_t *)&byte) == -1 && errno == EINVAL,
+              "sched_getaffinity too short for CPU 8: EINVAL");
+    }
     check(pthread_setaffinity_np(pthread_self(), sizeof all, &all) == 0
               && pthread_getaffinity_np(pthread_self(), sizeof read, &read) == 0 && CPU_COUNT(&read) == CPU_COUNT(&all),
           "pthread_setaffinity_np: every CPU again");
@@ -1504,6 +1534,28 @@ static void attributes(void)
     check(unlink("clibattr") == 0, "the file with attributes is gone again");
 }
 
+/* unlink takes a symbolic link itself, never what it names (K260: a
+ * link to nothing - git's probe at `git init` - was left behind, ENOENT,
+ * and one to a directory refused, EISDIR, when unlinkat followed it). */
+static void unlinking_links(void)
+{
+    struct stat st;
+    int file = open("clibkept", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    check(file >= 0 && write(file, "kept", 4) == 4 && close(file) == 0, "a file a link names");
+    check(mkdir("clibdir", 0755) == 0, "a directory a link names");
+    check(symlink("clibkept", "cliblink") == 0 && unlink("cliblink") == 0, "unlink of a link to a file");
+    check(lstat("cliblink", &st) == -1 && stat("clibkept", &st) == 0 && st.st_size == 4, "the link is gone, the file is not");
+    check(symlink("clibnowhere", "cliblink") == 0 && unlink("cliblink") == 0, "unlink of a link to nothing");
+    check(lstat("cliblink", &st) == -1 && errno == ENOENT, "that link is gone too");
+    check(symlink("clibdir", "cliblink") == 0, "a link to a directory");
+    errno = 0;
+    check(unlinkat(AT_FDCWD, "cliblink", AT_REMOVEDIR) == -1 && errno == ENOTDIR, "rmdir of it (AT_REMOVEDIR): ENOTDIR");
+    check(lstat("cliblink", &st) == 0 && S_ISLNK(st.st_mode) && stat("clibdir", &st) == 0 && S_ISDIR(st.st_mode),
+          "and nothing was removed");
+    check(unlink("cliblink") == 0 && lstat("cliblink", &st) == -1 && stat("clibdir", &st) == 0, "unlink takes the link, not the directory");
+    check(rmdir("clibdir") == 0 && unlink("clibkept") == 0, "the directory and the file are gone again");
+}
+
 /* ---- job control (K45): stopped and continued children ---- */
 
 /* The child's side: says 'r', then, for "wait", waits for signals until
@@ -2074,6 +2126,7 @@ int main(int argc, char **argv)
     timers();
     files();
     attributes();
+    unlinking_links();
     for_cxx();
     for_llvm();
     text();

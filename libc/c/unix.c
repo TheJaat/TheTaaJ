@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fnmatch.h>
+#include <getopt.h>
 #include <glob.h>
 #include <libgen.h>
 #include <stdio.h>
@@ -113,6 +114,131 @@ int getopt(int argc, char *const argv[], const char *optstring)
         }
     }
     return c;
+}
+
+/* ---- getopt_long (getopt.h) ----------------------------------------- */
+
+/* The long option in word (its "--" or "-" taken off), as getopt_long
+ * says; -2 if only_letters and no long option has that name, so that
+ * the word is letters. */
+static int long_option(int argc, char *const argv[], const char *word, int quiet,
+                       const struct option *longopts, int *longindex, int only)
+{
+    const char *equals = strchr(word, '=');
+    size_t length = equals ? (size_t)(equals - word) : strlen(word);
+    int found = -1, exact = 0, ambiguous = 0;
+    for (int n = 0; longopts[n].name != NULL; n++) {
+        if (strncmp(longopts[n].name, word, length) != 0)
+            continue;
+        if (strlen(longopts[n].name) == length) {
+            found = n;
+            exact = 1;
+            break;
+        }
+        if (found < 0)
+            found = n;
+        else if (longopts[n].has_arg != longopts[found].has_arg || longopts[n].flag != longopts[found].flag
+                 || longopts[n].val != longopts[found].val)
+            ambiguous = 1;
+    }
+    if (found < 0 || (ambiguous && !exact)) {
+        if (only)
+            return -2;
+        optind++;
+        optopt = 0;
+        if (opterr && !quiet)
+            fprintf(stderr, "%s: %s option --%.*s\n", argv[0], found < 0 ? "unknown" : "ambiguous", (int)length, word);
+        return '?';
+    }
+    const struct option *o = &longopts[found];
+    optind++;
+    optarg = NULL;
+    if (equals != NULL) {
+        if (o->has_arg == no_argument) {
+            optopt = o->flag ? 0 : o->val;
+            if (opterr && !quiet)
+                fprintf(stderr, "%s: option --%s takes no argument\n", argv[0], o->name);
+            return '?';
+        }
+        optarg = (char *)equals + 1;
+    } else if (o->has_arg == required_argument) {
+        if (optind < argc && argv[optind] != NULL) {
+            optarg = argv[optind++];
+        } else {
+            optopt = o->flag ? 0 : o->val;
+            if (opterr && !quiet)
+                fprintf(stderr, "%s: option --%s needs an argument\n", argv[0], o->name);
+            return quiet ? ':' : '?';
+        }
+    }
+    if (longindex != NULL)
+        *longindex = found;
+    if (o->flag != NULL) {
+        *o->flag = o->val;
+        return 0;
+    }
+    return o->val;
+}
+
+static int getopt_long_either(int argc, char *const argv[], const char *optstring,
+                              const struct option *longopts, int *longindex, int only)
+{
+    if (optind == 0) {
+        optind = 1;
+        letter = 1;
+    }
+    const char *letters = optstring;
+    if (*letters == '+')
+        letters++;
+    int quiet = *letters == ':';
+    /* A word's first option (not the middle of "-ab"): a long one? */
+    if (letter == 1 && longopts != NULL && optind < argc && argv[optind] != NULL && argv[optind][0] == '-') {
+        const char *word = argv[optind];
+        if (word[1] == '-' && word[2] != '\0')
+            return long_option(argc, argv, word + 2, quiet, longopts, longindex, 0);
+        /* getopt_long_only: "-name" - but "-x", a letter optstring
+         * has, stays that letter (as glibc's). */
+        if (only && word[1] != '-' && word[1] != '\0' && (word[2] != '\0' || strchr(letters, word[1]) == NULL)) {
+            int c = long_option(argc, argv, word + 1, quiet, longopts, longindex, 1);
+            if (c != -2)
+                return c;
+        }
+    }
+    return getopt(argc, argv, optstring);
+}
+
+int getopt_long(int argc, char *const argv[], const char *optstring, const struct option *longopts, int *longindex)
+{
+    return getopt_long_either(argc, argv, optstring, longopts, longindex, 0);
+}
+
+int getopt_long_only(int argc, char *const argv[], const char *optstring, const struct option *longopts, int *longindex)
+{
+    return getopt_long_either(argc, argv, optstring, longopts, longindex, 1);
+}
+
+/* ---- getloadavg (stdlib.h) ------------------------------------------ */
+
+/* The load averages - over 1, 5 and 15 minutes - as /proc/loadavg says
+ * them (Linux's format, the first three numbers), up to n of them; how
+ * many, or -1 where there is no such file. */
+int getloadavg(double loads[], int n)
+{
+    if (n < 0)
+        return -1;
+    FILE *file = fopen("/proc/loadavg", "r");
+    if (file == NULL)
+        return -1;
+    double read[3];
+    int got = fscanf(file, "%lf %lf %lf", &read[0], &read[1], &read[2]);
+    fclose(file);
+    if (got != 3)
+        return -1;
+    if (n > 3)
+        n = 3;
+    for (int i = 0; i < n; i++)
+        loads[i] = read[i];
+    return n;
 }
 
 /* ---- the environment ----------------------------------------------- */

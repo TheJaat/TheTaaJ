@@ -30,7 +30,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use gfx::{Format, Rect, Surface};
 use script::{arabic, bidi, cluster, Bidi};
-use ttf::{rasterise, CharMap, Font, Glyph};
+use ttf::{rasterise_with, CharMap, Font, Glyph, Render};
 
 /// Glyphs kept, drawn once each: a screen of text uses a few hundred.
 const KEEP: usize = 512;
@@ -99,6 +99,9 @@ pub struct Glyphs {
     /// The bitmap font's baseline, below a cell's top: under its seventh
     /// row, where ',' and 'g' go on into the eighth.
     baseline: i32,
+    /// How glyphs are drawn (text-1): hinted and darkened, in grey,
+    /// unless `set_render` says otherwise.
+    render: Render,
 }
 
 /// One cluster of a line, as shown: characters `start..end` of the
@@ -210,7 +213,7 @@ impl Glyphs {
     pub fn new(scale: usize) -> Option<Glyphs> {
         let built_in = vec![Font::parse(ttf::embedded::MONO)?, Font::parse(ttf::embedded::SANS)?];
         let scale = scale.max(1) as u32;
-        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32 })
+        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32, render: Render::DEFAULT })
     }
 
     /// The fonts on the disk, from `files`: looked for at the first
@@ -223,6 +226,19 @@ impl Glyphs {
     /// Whether fonts from the disk can be loaded.
     pub fn has_files(&self) -> bool {
         self.files.is_some()
+    }
+
+    /// How glyphs are drawn from now on - subpixels for an LCD, say: the
+    /// glyphs kept are drawn again.
+    pub fn set_render(&mut self, render: Render) {
+        if render != self.render {
+            self.render = render;
+            self.kept.clear();
+        }
+    }
+
+    pub fn render(&self) -> Render {
+        self.render
     }
 
     /// Pixels per em the built-in fonts are drawn at.
@@ -354,7 +370,8 @@ impl Glyphs {
         let at = match self.kept.iter().position(|k| k.font == n && k.glyph == glyph && k.size == size) {
             Some(at) => at,
             None => {
-                let drawn = self.font(n).and_then(|font| rasterise(font, glyph, size));
+                let render = self.render;
+                let drawn = self.font(n).and_then(|font| rasterise_with(font, glyph, size, render));
                 if self.kept.len() >= KEEP {
                     self.kept.remove(0);
                 }
@@ -401,7 +418,7 @@ impl Glyphs {
             let mut advance = 0;
             if let Some(image) = self.image(n, glyph, size) {
                 (origin, advance) = (x + (width as i32 - image.advance as i32) / 2, image.advance as i32);
-                surface.coverage(origin + image.left, baseline - image.top, image.width, &image.coverage, colour, format);
+                laid(surface, format, origin + image.left, baseline - image.top, image, colour);
             }
             // A joined Arabic letter, narrower than its cell: the joining
             // stroke (a tatweel's) across the gap on the sides it joins -
@@ -439,7 +456,7 @@ impl Glyphs {
         for placed in &shaped.glyphs {
             let (gx, gy) = ((placed.x * size as i32 + em / 2) / em, (placed.y * size as i32 + em / 2) / em);
             if let Some(image) = self.image(n, placed.glyph, size) {
-                surface.coverage(left + gx + image.left, baseline - gy - image.top, image.width, &image.coverage, colour, format);
+                laid(surface, format, left + gx + image.left, baseline - gy - image.top, image, colour);
             }
         }
     }
@@ -525,13 +542,30 @@ fn clipped(surface: &mut Surface, format: &Format, x: i32, y: i32, image: &Glyph
     if first >= last {
         return;
     }
-    let rows = image.coverage.len() / (image.width as usize).max(1);
+    // Three coverages a pixel for subpixels.
+    let across = if image.subpixel { 3 } else { 1 };
+    let stride = image.width as usize * across;
+    let rows = image.coverage.len() / stride.max(1);
     let width = last - first;
-    let mut part = Vec::with_capacity(width * rows);
-    for row in image.coverage.chunks(image.width as usize).take(rows) {
-        part.extend_from_slice(&row[first..last]);
+    let mut part = Vec::with_capacity(width * across * rows);
+    for row in image.coverage.chunks(stride).take(rows) {
+        part.extend_from_slice(&row[first * across..last * across]);
     }
-    surface.coverage(x + first as i32, y, width as u32, &part, colour, format);
+    if image.subpixel {
+        surface.coverage_rgb(x + first as i32, y, width as u32, &part, colour, format);
+    } else {
+        surface.coverage(x + first as i32, y, width as u32, &part, colour, format);
+    }
+}
+
+/// `image` laid on the surface with its top-left corner at (x, y): grey
+/// coverage, or three a pixel for subpixels.
+fn laid(surface: &mut Surface, format: &Format, x: i32, y: i32, image: &Glyph, colour: u32) {
+    if image.subpixel {
+        surface.coverage_rgb(x, y, image.width, &image.coverage, colour, format);
+    } else {
+        surface.coverage(x, y, image.width, &image.coverage, colour, format);
+    }
 }
 
 fn base_of(chars: &[char]) -> char {

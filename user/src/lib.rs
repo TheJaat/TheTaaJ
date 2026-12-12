@@ -27,10 +27,12 @@ pub mod speaker;
 pub mod start;
 pub mod swap;
 pub mod keyring;
+pub mod machine;
 pub mod sync;
 pub mod pool;
 pub mod thread;
 pub mod window;
+pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
 
@@ -100,6 +102,27 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
              in("x8") number,
              inlateout("x0") a => result,
              in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on RISC-V 64 (K169):
+/// `ecall`, the number in a7 and the arguments in a0 to a5, the answer
+/// in a0 - the RISC-V convention. `ecall` changes no register by
+/// itself, and the kernel returns every one but a0 as it found it
+/// (arch/riscv64/traps.rs).
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("ecall",
+             in("a7") number,
+             inlateout("a0") a => result,
+             in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f,
              options(nostack));
     }
     result
@@ -485,6 +508,29 @@ pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<(), Error> {
 /// abi::sched), CPUs, or a process's ceiling (journal entry 124).
 pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<(), Error> {
     abi::decode(syscall5(call::SCHED_SET, target, id, what, value, 0)).map(|_| ())
+}
+
+/// SCHED_AFFINITY's set (K258): a thread's or a process's CPUs from
+/// `bits` (bit n of byte i is CPU 8i + n), past the first 64 too. CPUs
+/// not there are ignored; InvalidArgument if none is there.
+pub fn sched_affinity_set(target: u64, id: u64, bits: &[u8]) -> Result<(), Error> {
+    let op = abi::sched::AFFINITY_SET;
+    abi::decode(syscall5(call::SCHED_AFFINITY, target, id, op, bits.as_ptr() as u64, bits.len() as u64)).map(|_| ())
+}
+
+/// SCHED_AFFINITY's get (K258): its CPUs into `bits` (the bytes written,
+/// abi::sched::AFFINITY_BYTES at most); InvalidArgument if one of them
+/// does not fit - never a set cut short.
+pub fn sched_affinity_get(target: u64, id: u64, bits: &mut [u8]) -> Result<usize, Error> {
+    let op = abi::sched::AFFINITY_GET;
+    abi::decode(syscall5(call::SCHED_AFFINITY, target, id, op, bits.as_mut_ptr() as u64, bits.len() as u64)).map(|n| n as usize)
+}
+
+/// ROBUST_LIST_SET (K211): where the calling thread's list of the robust
+/// mutexes it holds is (abi::robust's layout; 0: none), for the kernel
+/// to walk when the thread ends.
+pub fn robust_list_set(head: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::ROBUST_LIST_SET, head, abi::robust::HEAD_BYTES, 0)).map(|_| ())
 }
 
 /// SCHED_GET: what SCHED_SET sets, and the calling thread's number.
@@ -1064,6 +1110,14 @@ pub fn sched_context_create(priority: i64, capacity_ns: u64, period_ns: u64) -> 
     abi::decode(syscall(call::SCHED_CONTEXT_CREATE, abi::sched::level(priority), capacity_ns, period_ns))
 }
 
+/// A group of processes sharing one fair share (K100, sched-18): inside
+/// `parent`, a group handle, or - None - beside this process, in its own
+/// group. A program is put in it by starting it with the handle and
+/// `abi::startup::GROUP`; the handle may be sent, as any.
+pub fn sched_group_create(parent: Option<Handle>) -> Result<Handle, Error> {
+    abi::decode(syscall(call::SCHED_GROUP_CREATE, parent.unwrap_or(0), 0, 0))
+}
+
 /// The calling thread runs on `context` from now on (K97): at its
 /// priority, and within its budget.
 pub fn sched_context_bind(context: Handle) -> Result<(), Error> {
@@ -1213,6 +1267,25 @@ pub fn futex_wait_ns_once(word: &AtomicU32, expected: u32, deadline: u64) -> Res
     abi::decode(syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
 }
 
+/// `futex_wait_ns_once` for a word several programs map (K211): met by
+/// its memory object and offset where it is in one mapped shared, so
+/// `futex_wake_shared` from another program wakes it. Err(Interrupted)
+/// is returned, not waited through.
+pub fn futex_wait_shared_once(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::FUTEX_WAIT_SHARED, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
+/// The same, waited through a signal.
+pub fn futex_wait_shared(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    restarting(|| syscall(call::FUTEX_WAIT_SHARED, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
+/// Wakes up to `count` threads waiting on `word` with
+/// `futex_wait_shared` (K211); how many it woke.
+pub fn futex_wake_shared(word: &AtomicU32, count: u32) -> u64 {
+    abi::decode(syscall(call::FUTEX_WAKE_SHARED, word as *const AtomicU32 as u64, u64::from(count), 0)).unwrap_or(0)
+}
+
 /// Wakes up to `count` threads waiting on `word`; how many it woke.
 pub fn futex_wake(word: &AtomicU32, count: u32) -> u64 {
     abi::decode(syscall(call::FUTEX_WAKE, word as *const AtomicU32 as u64, u64::from(count), 0)).unwrap_or(0)
@@ -1286,6 +1359,7 @@ pub fn memory_used() -> u64 {
 
 static STARTUP_HANDLES: AtomicU64 = AtomicU64::new(0);
 static STARTUP_ARGUMENT: AtomicU64 = AtomicU64::new(0);
+static STARTUP_GROUP: AtomicU64 = AtomicU64::new(0);
 
 /// The startup handle a flag stands for, if the parent set that flag:
 /// flagged handles come first, in the order of the flags' bits
@@ -1456,8 +1530,25 @@ pub fn crash_record() -> Option<(servicefile::crashes::Crashes<'static>, Option<
     Some(servicefile::crashes::Crashes::open(words))
 }
 
+/// The `n`th handle this program was started with - never its group
+/// (`startup_group`): a group handed over with abi::startup::GROUP is
+/// the last handle, after every one a program looks for by number.
+/// Counted in, it was taken for one of them: usbstorage, started by init
+/// with a group and without a disk's channels, took the group for the
+/// disk's channel (startup handle 2), waited on it, was refused
+/// (WrongType) and ended with code 3, five times (night-b1's usb64-test).
 pub fn startup_handle(n: u64) -> Option<Handle> {
     (n < STARTUP_HANDLES.load(Ordering::Relaxed)).then_some(n + 1)
+}
+
+/// The group of processes this program was started in, if its starter
+/// handed one over (abi::startup::GROUP, K100): the last startup handle,
+/// kept apart from `startup_handle`'s.
+pub fn startup_group() -> Option<Handle> {
+    match STARTUP_GROUP.load(Ordering::Relaxed) {
+        0 => None,
+        group => Some(group),
+    }
 }
 
 /// The bootstrap channel: by convention, the first startup handle. 0 if
@@ -1468,7 +1559,14 @@ pub fn bootstrap() -> Handle {
 
 #[doc(hidden)]
 pub fn set_startup(count: u64, argument: u64) {
+    // A group handed over is the last handle (abi::startup::GROUP): not
+    // one of those `startup_handle` numbers.
+    let (count, group) = match argument & abi::startup::GROUP != 0 && count > 0 {
+        true => (count - 1, count),
+        false => (count, 0),
+    };
     STARTUP_HANDLES.store(count, Ordering::Relaxed);
+    STARTUP_GROUP.store(group, Ordering::Relaxed);
     STARTUP_ARGUMENT.store(argument, Ordering::Relaxed);
     // The version of the system calls this program was built against
     // (K153), stated first. A kernel too old for it refuses: then nothing

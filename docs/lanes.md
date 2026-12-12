@@ -43,6 +43,8 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
 - K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
+- K276, a Linux compatibility layer: in no lane, the user's decision (U10: not for now, 2026-12-09). The user's other items of 2026-12-09 for TheJat-WSL's lanes are in their tables (`lanes-1`).
+- J90 (a shared libc): out of `libc`'s table, to `sched`'s with K216 (U9, 2026-12-09); `sched`'s session adds its row (rule 6).
 
 ## Across lanes
 
@@ -53,13 +55,13 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `sched` K98 | K97 scheduling contexts (K61 done, K65 entry 308) | `sched` |
 | `ipc` K73 services with several threads; `taajfs` J78's reads during a commit | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs`; J78's disk half done (`taajfs-10`) |
 | ~~`taajfs` J79 a shared page cache~~ | ~~K88 a generic pager~~, J58 sealed objects | done (`taajfs-10`) |
-| `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
+| `sched` J90 a shared libc, with K216 (U9: MaK-WSL's, 2026-12-09) | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
 | ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | ~~`arch` K161/K162 (page size, page-table shape)~~ | ~~`memory`'s K90/K91 merged (both change `paging.rs`)~~ | `memory` - done (`arch-2`) |
-| `crypto` K106 signed programs, `boot` K107 (~~`network` K37 TLS~~: done, `net-8`) | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
+| `crypto` K106 signed programs, ~~`boot` K107~~ (done, entry 349) (~~`network` K37 TLS~~: done, `net-8`) | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), ~~J76 owners~~ | `taajfs` - J76 done (`taajfs-8`) |
@@ -77,6 +79,7 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
+| K251 | 3 | IPC as fast as seL4: a request and its reply's fast path (a direct switch to the waiting server, no queue), measured on one CPU and across. Capabilities still checked on every call (the user's condition): a table of the goals kept in each step's entry |
 
 ### `memory` - TheJat-WSL/memory · Era 16, and the memory parts of Eras 9 and 18
 
@@ -95,6 +98,11 @@ Its files: the test rules of the `Makefile`, `kernel/kernel64/scripts/*-test.sh`
 | J95 | 2 | No flaky tests (every part 50 times) |
 | K50 | 2 | `bigmem64-test` once did not finish under KVM |
 | K52 | 2 | `aarch64-tcp-test`'s late segment |
+| K260 | 3 | git on TheTaaJ: **first of these five** (the user, 2026-12-09). Its object format, a commit read and written, host-tested; then clone and push (after K185 for SSH) |
+| K261 | 3 | cargo on TheTaaJ: crates from a local mirror first, no network needed |
+| K262 | 3 | A real debugger: lldb on TheTaaJ's own debugging calls (entry 170) |
+| K263 | 3 | CMake and Ninja. Ninja built on `ninja-1`; CMake next (fork in libuv and kwsys: posix_spawn instead) |
+| K264 | 3 | Python: CPython ported, for builds and `tools/` |
 
 ### `network` - TheJat-WSL/network · Era 12's network items
 
@@ -105,6 +113,7 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
 | K209 | 3 | Routes and interfaces from a program (after K57) |
 | K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
+| K228 | 3 | The network faster than Linux's: K210 first, then measured beside a Linux guest on the same QEMU card. Never at the microkernel's cost (the user's condition): a table of the goals kept in each step's entry |
 
 ### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18
 
@@ -113,7 +122,6 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | Item | Wave | Note |
 |---|---|---|
 | E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147); left: a hung init, and the shell |
-| K204 | 3 | The display's windows survive its restart (K146's hold; the display is the desktop lane's) |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 
@@ -121,13 +129,33 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 
 | Item | Wave | Note |
 |---|---|---|
-| K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off **2026-12-03 (`sched-5`, entry 314):** the night tests' machine-wide stalls were MaK-WSL's host - memory, and QEMU's vCPUs compacting it for huge pages (eight machines silent in the same second); 280 boots of main to the SMP self-test without one. The host's setting changed (the user's choice). |
-| K?-cpu2-idle | 2 | AArch64's 4-CPU boot: CPU 2 ran none of the self-test's spinning threads in 2 s (`{0, 1, 3}`), twice (entry 283, entry 315); not reproduced in 60 boots. Look at an idle CPU claimed (`reschedule`) whose interrupt is lost: later offers pass it over, and its ticks are stopped |
+| K?-blk-stall | 2 | **Closed by `blk-stall-2` (2026-12-10): not seen since entry 314.** Every stop of `blk` no test asked for in the kept night logs of 2026-12-03 to 2026-12-08 (7 logs, all AArch64) came after CPU 0 had no tick for seconds - the machine, not `blk`, stood still - and none during `bigmem`. Two were the host (many machines silent at once); five were K?-oom-stall. `tools/stall-scan.py` finds them |
+| K?-oom-stall | 2 | New (`blk-stall-2`, 2026-12-10): while libc-test's four memory tests use up memory, CPU 0 takes no tick for seconds - 536 of AArch64 conformance's 537 gaps of 1 s or more in 38 night boots, 5 of them long enough for init to stop `blk`; x86_64 too, shorter. The machine alone, not the host. Candidates: a lock with interrupts off on the out-of-memory path, or TCG's broadcast TLB flushes. Whose (memory lane or sched) to be agreed. **Cause found and fixed on `oom-stall-1` (2026-12-10):** libc-test's `t_vmfill` maps up to 64 GiB `PROT_NONE` again and again, and `protect_memory`/`unmap_range` walked every 4 KiB page of it (16M walks, 70 ms natively) under `IrqLock`s, one the global frame lock - also a security bug (any program could freeze the machine). Walks now skip absent tables (`next_present`). Proof: the night experiment in its journal |
+| K?-long-unmap | 2 | New (`oom-stall-1`, 2026-12-10): `munmap`/`mprotect` of a large range that was all touched walks every mapped page in one hold of `mappings` and the tables lock, both `IrqLock`s - 393,216 pages for 1.5 GiB, interrupts off. Needs the range held back while it is walked, or `mappings` made a lock that sleeps; see `oom-stall-1`'s journal. **`munmap` done on `long-unmap-1` (2026-12-10):** the region marked leaving, not removed, and walked 512 pages per hold with the locks let go between; **`mprotect`/`MADV_DONTNEED` on `long-unmap-2`:** the part walked marked in the reservation's record, a fault there runs again, a second change or the unmap waits. Left: a measurement under emulation |
+| K?-cpu2-idle | 2 | AArch64's 4-CPU boot: CPU 2 ran none of the self-test's spinning threads in 2 s (`{0, 1, 3}`), twice (entry 283, entry 315); not reproduced in 60 boots. Look at an idle CPU claimed (`reschedule`) whose interrupt is lost: later offers pass it over, and its ticks are stopped. Seen again on TheJat-WSL (2026-12-09, `pages-16k-el2v3`, `{0, 1, 2}` of 4, ~20 tests queued on the host; passed again): on `sched-10` the self-test waits up to 20 s, not 2, and says when it took more than 2 - a CPU that is only slow then passes and is seen, one whose wake-up is lost still fails |
 | K?-cat-stall | 2 | The PC's `boot64-test`: after `cat long`, the shell never came back and the serial line said nothing more - twice in about twenty boots (entry 317, `devices-irq-dma`), before and after its bug 3's fix. `qemu-boot.sh` now leaves every CPU's registers (`$LOG.cpus`) for the next one; whether it is older than COM1's transmit interrupt is not known |
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
 | J59 | 2 | More on `sched-5` (entry 314): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K211 |
-| K211 | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
-| K100 | 3 | **Done for processes (entry 315)**; groups of processes not yet |
+| K211 | 2 | Futexes in shared memory: **the futexes and libc's pshared done (`sched-7`); robust mutexes between programs (`sched-23`)**; named semaphores left (J59's rest) |
+| K212 | 2 | **Start a program faster than Linux** (the user, 2026-12-09: one item, owned here). Measured that day on MaK-WSL by `schedbench`'s spawn (start and wait for a program that exits at once): TheTaaJ 3.5-5.2 ms, Linux 6.6 0.36-0.49 ms, the same program on the same PC. Steps, each its own branch and night test: (1) time each step of one spawn; (2) fewer round trips (one request to the file service for the program's pages, init's handle kept, the child's setup in the start request); (3) a prepared image per program file, cloned for each start; (4) memory on first touch, pages zeroed while CPUs idle, an ended process freed after `waitpid`. **The user's condition: never at the cost of the microkernel's goals** (who-does-what.md, Goals). So: no file, path or page cache in the kernel - the prepared image is held by a service as a sealed memory object, and the kernel only clones a memory object's pages copy-on-write; init still decides every start, and the ELF file is still checked (once, when sealed); every start still gets its own random addresses (ASLR); a sandboxed program gets no more than it was handed; no global lock on the spawn path; idle zeroing never delays the input and display path. Each step's journal entry has a table of the goals: kept, and how. Steps 2-4 change files of TheJat-WSL's `ipc`, `services` and `memory` lanes (libc's spawn, init, memory objects): told to TheJat-WSL before each branch |
+| K265 | 3 | **Big tools start fast** (the user, 2026-12-09: for later): `ld.lld --version` 7.6 s and clang 13 s on AArch64, loading at ~6 MB/s (entry 76's notes) - with K212's prepared images and faster file reads |
+| K213 | 3 | **A soak test** (the user, 2026-12-09: for later). TheTaaJ under a steady load for 24-72 hours - programs started and ended, files written and read, the network, the desktop - counting stalls, restarts, leaks (memory, handles, frames) and the clock's drift. Run by the night runner on nights with a short queue. Why: the longest runs so far are test boots of minutes; reliability over days is unmeasured |
+| K214 | 3 | **Faults injected at random times** (the user, 2026-12-09: for later). Any service or driver killed at a random moment, power cut at any point of a write, memory starved: many runs, counting the ones the system did not recover from. Why: `kill64-test`, the power-loss tests and `fuzz64-test` check chosen moments; random ones find the cases nobody thought of. Kills of TheJat-WSL's services (`services`, `network`) told to TheJat-WSL first |
+| K215 | 3 | **The same failures on Linux** (the user, 2026-12-09: for later). The failures both can survive, done to both on this PC: a user-space service killed, a virtual disk pulled in the middle of a write, power cut during a write, memory starved. What each lost and how long it took to recover, side by side - the first fair reliability comparison with another OS (Windows and macOS would follow the same way where they can be run) |
+| K216 | 3 | **Shared libraries, the whole plan** (the user, 2026-12-09: for later; about 3-4 weeks, a first working version 1-2). Owner MaK-WSL (U9, the user, 2026-12-09), with J90, the shared libc - J90 comes into this table when `libc`'s session takes it out of its own (rule 6; asked in the mailbox). What is there: read-only pages shared with their file (J29), data copied when written (entry 272, K201), the page cache shared with programs (entry 322), programs placed anywhere with RELATIVE relocations (K25). `elf.rs` refuses PT_INTERP and DT_NEEDED. Steps: (1) the design - the dynamic linker a program, not in the kernel; libraries only from sealed, signed packages (`/system`); (2) `ld.so`: DT_NEEDED, symbol lookup, every relocation, init and fini order, RELRO; (3) `libc.so` (libc is a Rust staticlib today) and its start files; (4) thread-local storage across libraries, and `dl_iterate_phdr` for C++ exceptions and Rust's unwinding; (5) `dlopen`, `dlsym`, `dlclose`; (6) x86_64 and AArch64, tests, clang and lld on TheTaaJ making dynamic programs; (7) later, libc++ and Rust's std shared. **Rules:** static stays the default - the self-hosting build must not change; every start keeps its own random addresses; designed with K212's step 3, so a dynamic program's prepared image holds its libraries already linked and starts as fast as a static one |
+| K248 | 3 | **A sandbox-escape fuzzer** (the user, 2026-12-09: for later): programs with no handles, or only a few, trying every way out - files, the network, other programs' memory and channels, the kernel's objects, handles guessed or forged, rights widened by duplicating - over many seeds; any reach beyond what was handed is a failure. Grows K104's system-call fuzzer (entry 123, `ci`'s): told to TheJat-WSL first. Security measured, not claimed, as K213-K215 for reliability |
+| K249 | 3 | **Linux's past bugs, checked against TheTaaJ** (the user, 2026-12-09: for later): the kinds of Linux's serious CVEs of recent years (use-after-free in a driver, a privilege gained through a file system, memory read past a buffer, and so on) - for each kind, whether it is possible here, and why not (Rust, capabilities, the driver a program, the IOMMU); written up as evidence for the design's claims, with the kinds that are still possible made items |
+| K250 | 3 | **An outside security review** (the user, 2026-12-09: for later): people who did not build TheTaaJ look at the kernel, the capability model, the drivers' isolation and the crypto, before anyone relies on it; after K108 (users) and K106 (signed programs) exist, so the review sees the whole model |
+| K252 | 2 | **A woken thread on a busy machine as fast as Linux** (the user, 2026-12-09: for later): **first of the scheduler's.** `schedbench`'s loaded wake, median, 28-42 us here against Linux's 2-7 us on the same PC (2026-12-09), with K99's EEVDF already in (entry 315) - so the cause is elsewhere: measure each step (the waking CPU's decision, the interrupt to the busy one, its switch) with the tracer; then under TCG and on the real PC, to tell the nested KVM's share from ours |
+| K253 | 2 | **POSIX real-time calls** (the user, 2026-12-09: for later): **second; small.** The kernel has a real-time class since K99 (priorities -20 to -1) but libc still refuses `SCHED_FIFO` and `SCHED_RR` (`libc/src/sched.rs`, whose comment says the kernel lacks them - stale). Map them onto it, within the caller's ceiling, and `sched_get_priority_min`/`max` to match |
+| K254 | 3 | **A faster thread switch** (the user, 2026-12-09: for later): 333-515 ns against Linux's 84-106 (2026-12-09). Save the floating-point and vector state only for threads that used it since (lazily, or by XSAVEOPT's own tracking), and less bookkeeping on the switch's path (entry 124 measured 45 ns of it) |
+| K255 | 3 | **Fast and slow cores** (the user, 2026-12-09: for later): Intel's P- and E-cores (this PC's i7-13620H has both; Thread Director's hints), ARM's big.LITTLE (the device tree's capacities): demanding threads on fast cores, background ones on slow; with K157 and K246 |
+| K256 | 3 | **Hyper-threads, NUMA, CPUs offline** (the user, 2026-12-09: for later): not two busy threads on one core's two threads while a core is idle; memory and threads near each other on machines with several sockets (ACPI's SRAT and SLIT); CPUs taken offline and back while running |
+| K257 | 3 | **Energy-aware placement** (the user, 2026-12-09: for later): with little work, keep it on few cores so the rest sleep deeply (with K157's C-states), measured by K247 |
+| K258 | 3 | **Scale** (the user, 2026-12-09: for later): tested to 20 CPUs today; 64, 128 and more under QEMU - the run queues, the wake-up paths and the shootdowns measured at each size, as `schedbench` does at 1, 2 and 4 |
+| K277 | 3 | **Rust's overflow checks in the kernel's release build** (era-18): on, with their cost measured |
+| K278 | 3 | **Spectre v1 gadgets in the system-call paths** (era-18): found, and fenced or masked |
+| K100 | 3 | **Done for processes (entry 315)**; groups of processes: the scheduler's part on `sched-17`, the capability and spawn on `sched-18`; init's and the shell's groups on `sched-20` |
 | K157 | 3 | CPU idle states and frequency (Era 27): after K13's AML (`_CST`) |
 
 ### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
@@ -136,12 +164,13 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 
 | Item | Wave | Note |
 |---|---|---|
-| K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry 316) - 2 MiB steps, `place=random`; the BIOS loader still puts it at 1 MiB |
+| K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry 316) - 2 MiB steps, `place=random`; the BIOS loader moves it 2 MiB steps up when its place is not free, on `boot-7` |
 | K25 | 2 | ASLR: stack and memory (entry 255); programs' code and data on `boot-3` (entry 316), Rust programs as static PIEs relocated by the kernel, `aslr=off`. Left: the C and C++ programs built position-independent |
 | K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
 | K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry 316) |
 | K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry 316) |
-| K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
+| ~~K107~~ | 3 | ~~Secure Boot and measured boot~~ - **done** (entry 349, `boot-4`: the loader checks the kernel's signature, and measures it into the TPM's PCR 9); this row was left behind, struck 2026-12-09 |
+| K259 | 2 | **Boot in about a second** (the user, 2026-12-09: one item, for later). Last measured in entry 144 (K23, late November): the kernel at 0.50 s and the shell at 3.2-3.3 s under KVM (3.8-3.9 s emulated); never since, never to the desktop, never by UEFI, never on a real PC. Steps: (1) measure again - to the shell and to the desktop, BIOS and UEFI, each service's start on the timeline (a boot chart, as `systemd-analyze`); (2) the kernel's ~24 self-tests on every boot only in test builds, or a quick few; (3) services started in parallel, each once what it needs is up (init's order: the `services` lane's, told to TheJat-WSL); (4) nothing waits on the network - DHCP's 1.5 s in the background; (5) programs started faster (K212's prepared images); (6) the real PC's own time with K1-K4 (K23's other half). The goal: the desktop in about a second under KVM, faster than any full desktop system **2026-12-10, branch `boot-8` (on `boot-5`):** each service on the timeline - init prints when it launched each (`[init] start times`); `boot-timeline.py --chart`/`--svg`/`--save`/`--log`/`--self-test`; the measurements for the night |
 
 ### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
 
@@ -174,6 +203,28 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K83 | 3 | Device power states |
 | K158 | 3 | Suspend and resume (is K18) |
 | K18 | 3 | Suspend to RAM |
+| K217 | 3 | **Graphics cards** (the user, 2026-12-09: for later): Intel's built-in graphics first (documented openly), then AMD; NVIDIA last. Today a real PC gets only the firmware's framebuffer, no acceleration and no mode change. Each a driver program with its device handle, like every other |
+| K218 | 3 | **Wi-Fi** (the user, 2026-12-09: for later): Intel's cards first (iwlwifi's firmware), WPA2/WPA3 with `crypto`'s libraries; the frames handed to the `network` lane's service as from any card (told to TheJat-WSL) |
+| K219 | 3 | **Bluetooth** (the user, 2026-12-09: for later): USB Bluetooth controllers (HCI over USB, after K78), keyboards, mice and headsets |
+| K220 | 3 | **A laptop's own devices** (the user, 2026-12-09: for later): I2C-HID touchpads and touchscreens, the function keys and backlight (ACPI events, after K13), USB webcams (UVC), SD card readers (SDHCI and USB) |
+| K221 | 3 | **The IOMMU everywhere** (the user, 2026-12-09: for later): K27's rest - several Intel units, AMD-Vi, ARM's SMMU - and K80's: every DMA-capable driver through DMA_MAP. Written with K27 and K80, its own item so the gap is counted |
+| K222 | 3 | **A key that dumps the kernel's state**: a key combination, read by the keyboard driver and the kernel, that prints every CPU's state and backtrace and every thread's, even with the desktop frozen (as Linux's SysRq). Debugging on the real PC (the user, 2026-12-09: for later; with K1-K4, when it is needed). Era 22's files (`lastwords.rs`, the log) are `ci`'s: told to TheJat-WSL first |
+| K223 | 3 | **A hardware watchdog**: the PC's (the chipset's TCO, or ACPI's WDAT) and ARM's generic watchdog, fed while the kernel runs; when it stops being fed the machine resets, and where each CPU was is kept in the crash record. A hang (K?-cat-stall) then leaves a record. Debugging on the real PC (the user, 2026-12-09: for later; with K1-K4, when it is needed). Era 22's files (`lastwords.rs`, the log) are `ci`'s: told to TheJat-WSL first |
+| K224 | 3 | **The crash record kept through a power-off**: the last words also written to UEFI variables (as Linux's efi-pstore), read by the next boot into the system log; today's record lives in memory and is lost on a power cycle (entry 164). Debugging on the real PC (the user, 2026-12-09: for later; with K1-K4, when it is needed). Era 22's files (`lastwords.rs`, the log) are `ci`'s: told to TheJat-WSL first |
+| K225 | 3 | **Debugging over the network**: the kernel's messages and the gdb stub (entry 184) over the network card, with no serial port, polled so it works with interrupts off (as Windows' KDNET, Linux's netconsole and kgdboe); after K5/K6 for a real PC's card. The `network` lane's service is not used: the kernel's own minimal path, told to TheJat-WSL. Debugging on the real PC (the user, 2026-12-09: for later; with K1-K4, when it is needed). Era 22's files (`lastwords.rs`, the log) are `ci`'s: told to TheJat-WSL first |
+| K226 | 3 | **USB 3's debug port**: the xHCI Debug Capability, a USB 3 or USB-C cable between two PCs as a serial line - the kernel's messages and the gdb stub on laptops with no serial port (as Linux's `xhci-dbc`). Debugging on the real PC (the user, 2026-12-09: for later; with K1-K4, when it is needed). Era 22's files (`lastwords.rs`, the log) are `ci`'s: told to TheJat-WSL first |
+| K227 | 3 | **System information** (the user, 2026-12-09: for later; about 2-3 days). Today: `uptime`, `mem`, `ps`, `top`, `netinfo`, `disk`, `services`, `log`, and `/proc`'s uptime, meminfo, stat, PID/status, and a cpuinfo of CPU numbers only; `uname` says release 0.6. To add: `/proc/cpuinfo` with each CPU's model, speed, cores and threads, cache (CPUID; the device tree on ARM); `/proc/version` (release, build date, TheTaaJ and TheKernel commits); `/proc/devices` from the kernel's device manager (each PCI and USB device and its driver); commands `sysinfo`, `lsdev` and `df` (free and used space per disk, from the file service); firmware and machine (SMBIOS: maker, model, firmware version); an About page in `settings`. `/proc`'s files (`fileserver/src/proc.rs`, the `proc` service) are TheJat-WSL/files': told to TheJat-WSL first |
+| K237 | 3 | **Volume and mute** (the user, 2026-12-09: for later): **first of the sound items.** Overall and per program, in the audio service (`mixer`); the keys for them (with K220's function keys) and a sound page in `settings` |
+| K238 | 3 | **More file formats** (the user, 2026-12-09: for later): **second.** FLAC, Ogg Vorbis and Opus (open), then MP3 and AAC; decoders of our own or ported, fuzzed like the picture decoders (entry 231); `play` takes them |
+| K239 | 3 | **Less delay** (the user, 2026-12-09: for later): from up to ~100 ms (the mixer's lead, `LEAD_TICKS`) to ~10 ms - the audio service at a real-time priority, woken by the card's interrupt rather than the tick, a smaller lead; measured key to sound, as the desktop's key to screen |
+| K240 | 3 | **More devices** (the user, 2026-12-09: for later): USB audio (class 1 and 2: headsets, microphones, interfaces, after K78), HDMI and DisplayPort audio (HD Audio's digital pins, with K217's cards), Bluetooth audio (after K219); choosing the device, and switching when one is plugged in |
+| K241 | 3 | **Sound on real PCs** (the user, 2026-12-09: for later): HD Audio codecs as wired by each maker (pin setup, amplifiers, per-model fixes, as Linux's quirks); then Intel's audio DSP that most laptops since about 2019 use (Sound Open Firmware), a driver of its own. With K1-K4 |
+| K242 | 3 | **Better sound** (the user, 2026-12-09: for later): 24- and 32-bit samples, surround (5.1, 7.1), the mixer at 48 kHz and the device's own rate; the microphone's echo and noise cancelling; MIDI |
+| K243 | 3 | **Temperature** (the user, 2026-12-09: for later): ACPI's thermal zones (after K13) and the CPU's own sensors (x86's thermal MSRs; the device tree's thermal zones on ARM): fans controlled, the CPU slowed when hot (with K157), a clean shutdown before the critical point, and the temperatures in K227's `sysinfo`. **First of these:** the others save battery, this one keeps a machine safe |
+| K244 | 3 | **The screen off when idle** (the user, 2026-12-09: for later): after some minutes without a key or the pointer, the display blanks and the screen is told to sleep (DPMS, or the GPU's own, K217), and wakes on the first key; with the lock (K125) if asked; the time in `settings` |
+| K245 | 3 | **Hibernate** (the user, 2026-12-09: for later): memory written to disk (through swap, entry 307 - encrypted, entry 313), power off, and the next boot resumes it (the loaders, K132's kernels); after K18's suspend, sharing its device-state saving (K83) |
+| K246 | 3 | **Power profiles** (the user, 2026-12-09: for later): battery saver, balanced, performance - each a choice of CPU speed (K157), deep sleep, screen and device timeouts; switched by hand or when on battery (K17) |
+| K247 | 3 | **Measuring power** (the user, 2026-12-09: for later): the CPU's energy counters (Intel's RAPL, AMD's), the battery's rate (K17), and each program's share by its CPU time and wake-ups, in `top` and `sysinfo` (as powertop) - each power item then says what it saved |
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 
@@ -185,6 +236,24 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
 | K127 | 3 | Accessibility: the screen reader (Era 11's voice) (its first part, entry 229; keys to move and resize, entry 239; programs' content in high contrast, entry 240) |
+| K229 | 3 | **The screen drawn by the GPU** (the user, 2026-12-09: for later): the display composes windows on the GPU - virtio-gpu's 3D (virgl) in QEMU first, then the real cards of K217; the CPU draws only what changed. **First of this list:** the looks, video and high-DPI below need it. Today a full composition is ~0.5 ms on the CPU (entry 147) |
+| K230 | 3 | **OpenGL and Vulkan for programs** (the user, 2026-12-09: for later): Mesa ported (its software renderer first, then virgl and the real cards), each program drawing into its own GPU memory, the display composing it |
+| K231 | 3 | **The looks** (the user, 2026-12-09: for later): themes and a dark mode, transparency, shadows, animations (opening, minimising), smoother text (hinting, subpixel), a wallpaper; after K229 |
+| K232 | 3 | **High-DPI, several monitors, touch** (the user, 2026-12-09: for later): a scale per screen (sharp on 4K), the desktop across two or more monitors, touch screens and gestures (with K220's touchpads) |
+| K233 | 3 | **Working with windows** (the user, 2026-12-09: for later): drag and drop between programs (through the display, on the user's own drag, as the clipboard), virtual desktops, snapping to halves and corners, a search launcher (programs, files, settings) |
+| K234 | 3 | **Typing every language** (the user, 2026-12-09: for later): input methods (IME) for Chinese, Japanese, Korean and the Indian scripts - shown already (entry 243), not yet typed - and more keyboard layouts than US and Dvorak |
+| K235 | 3 | **A web browser** (the user, 2026-12-09: for later): **second, after K229.** A port of an open-source one: a small one first (NetSurf-like: HTML, CSS, no JavaScript), then a modern engine (after K216's shared libraries and K230) |
+| K236 | 3 | **More applications** (the user, 2026-12-09: for later): a video player (codecs; hardware decoding after K217), email, an office suite (a port), and a window for installing programs (with J101's repository) |
+| K266 | 3 | **A prompt of one's own** (the user, 2026-12-09: for later): `PS1` (and `PS2`), with the directory, the time, the last status; set in `/.shrc` |
+| K267 | 3 | **Completion of more than names** (the user, 2026-12-09: for later): options and arguments per program (each program's `help` or a description file saying what it takes), variables, users and services |
+| K268 | 3 | **Colors, highlighting, suggestions** (the user, 2026-12-09: for later): the prompt and `ls` in color, a command highlighted as it is typed (known or not, strings, errors), a suggestion from the history shown greyed after the cursor (as fish and zsh) |
+| K269 | 3 | **VT100 and xterm's control codes** (the user, 2026-12-09: for later): **first of the terminal's.** Cursor movement, erasing parts of the line and screen, scrolling regions, the alternate screen, saving the cursor, 16 and 256 colors and 24-bit color, bold, italic, underline, inverse; `TERM` and a terminfo entry so ported programs know what it speaks; parsed in the `console` crate and tested on the host against xterm's behaviour (vttest's cases). Unlocks vim, less, htop, nano, tmux, compilers' colored errors, and K268's colors |
+| K270 | 3 | **Scrollback** (the user, 2026-12-09: for later): **second.** Thousands of lines kept, Shift+PageUp and the wheel to read them, within the terminal's memory budget; kept through a crash with the rest of the text (init's copy, entry 175) |
+| K271 | 3 | **Tabs and split panes** (the user, 2026-12-09: for later): several shells in one terminal window, switched by keys and by the mouse |
+| K272 | 3 | **Fonts and zoom** (the user, 2026-12-09: for later): a monospace TrueType font for ASCII too (the 5x8 bitmap today), a size chosen and Ctrl+plus/minus, bold and italic faces for K269 |
+| K273 | 3 | **The mouse in the terminal** (the user, 2026-12-09: for later): selecting by dragging (and double-click a word), and xterm's mouse reporting for programs that ask |
+| K274 | 3 | **Search and links** (the user, 2026-12-09: for later): finding text in the output and scrollback; addresses and paths shown as links that open |
+| K275 | 3 | **For app makers: a stable toolkit and a guide** (the user, 2026-12-09: for later): the toolkit's interface (`gui::toolkit`, entries 231, 239) given a version and kept stable as the protocols are (the IDL's versions and ABI check, entries 303-304); a guide - a first app step by step, its manifest, packing and signing it (`pkgtool`), testing it on the host; example apps; later, GTK or Qt ported onto the display (after K216, K230) so existing apps can come |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 
@@ -196,6 +265,7 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | J112 | 3 | Indexes and queries (after J111) |
 | J113 | 3 | Live queries (after J112) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
+| J119 | 3 | Other systems' disks: exFAT first, a service of its own as FAT is; then ext4 and NTFS read-only |
 
 ### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)
 
@@ -204,6 +274,11 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 | Item | Wave | Note |
 |---|---|---|
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
+| J114 | 3 | Snapshots and clones: a commit's root kept, named and read-only - nearly free with copy-on-write. First of this lane's 2026-12-09 items |
+| J116 | 3 | Repair, not only detection: two copies of the metadata, a bad block read from the other and written again |
+| J118 | 3 | Bigger limits and resizing: names up to 255 bytes, the free map past 32 GiB, a volume grown in place |
+| J117 | 3 | Compression, quotas, TRIM: TRIM first (freed blocks told to the disk), then quotas, then compression |
+| J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change |
 
 Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.
 
@@ -216,7 +291,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |
 | J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
 | J57 | 3 | exec without the go-between |
-| J90 | 3 | A shared libc (after `memory`'s J29, K87) |
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)
 
@@ -242,9 +316,7 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 | K166 | 1 | The toolchain for every target |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
 | K168 | 2 | Every Tier 1 test on both Tier 1 CPUs |
-| K205 | 3 | Bigger pages and five levels, booted (after K161, K162) |
 | K206 | 2 | Non-coherent DMA in every driver (after K164) |
-| K207 | 2 | PCI on AArch64: bridges, the ITS, I/O BARs (after K167) |
 | K170 | 3 | LoongArch64 |
 | K171 | 3 | PowerPC64 |
 | K172 | 3 | s390x |

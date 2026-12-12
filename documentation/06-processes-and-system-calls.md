@@ -288,7 +288,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
 
 and ends the same way for every call:
 
-`kernel/kernel64/src/syscall.rs:133-147`
+`kernel/kernel64/src/syscall.rs:140-155`
 ```rust
     // A call that woke a thread more important than this one, here on
     // this CPU (a futex, a channel), has asked this CPU to choose again:
@@ -303,6 +303,7 @@ and ends the same way for every call:
     // kernel's left on the stack to lose.
     process::stop_if_killed();
     arch::disable_interrupts();
+    crate::tracing::point(abi::trace::kind::SYSCALL_END, number);
     abi::encode(result)
 }
 ```
@@ -950,7 +951,7 @@ Why return an error instead of ending the thread right inside the wait? Because 
 
 **Who may kill?** Authority is a right on a handle, so entry 017 added the KILL right. The handle a starter gets back for a new process carries it. There is no "kill by process ID": a number is not authority. The system call is short:
 
-`kernel/kernel64/src/ipc.rs:1011-1018`
+`kernel/kernel64/src/ipc.rs:1060-1067`
 ```rust
 pub fn kill(handle: Handle) -> Result<u64, Error> {
     let target = match me()?.handles.lock().get(handle, Rights(rights::KILL))? {
@@ -1040,7 +1041,7 @@ So:
 1. The parent reads the program's file into a **memory object** (MEMORY_CREATE). The kernel records on that object who made it; chapter 05, section 9, uses that to pass the parent's `nice` to the child (entry 130).
 2. It looks up the service named "init" in its registry. If it was not given one, `posix_spawn` fails with EPERM:
 
-`libc/src/spawn.rs:1033-1037`
+`libc/src/spawn.rs:1055-1059`
 ```rust
     let Ok(init) = services.lookup("init") else {
         close_given(&given);
@@ -1058,7 +1059,7 @@ The shell gives a program the "init" service only on request: `with programs COM
 
 `waitpid` waits on the child's process handle and turns the exit code into a Unix status:
 
-`libc/src/spawn.rs:1267-1278`
+`libc/src/spawn.rs:1288-1299`
 ```rust
 fn status_of(code: i64) -> c_int {
     match code {
@@ -1123,7 +1124,7 @@ Where it stops: two people reading the same paper file both move one bookmark. I
 
 ### How TheTaaJ does it
 
-There are not enough startup handles for one per descriptor (entry 092 counted 8 allowed and 7 used). So all descriptors 3 and up travel on **one** channel, as one message each, flagged by `startup::DESCRIPTORS`. The format is in the ABI crate:
+There are not enough startup handles for one per descriptor (entry 092 counted 8 allowed and 7 used; 16 are allowed since K204, still far fewer than a program's descriptors). So all descriptors 3 and up travel on **one** channel, as one message each, flagged by `startup::DESCRIPTORS`. The format is in the ABI crate:
 
 `kernel/abi/src/lib.rs:946-955`
 ```rust
@@ -1152,7 +1153,7 @@ From entry 092's table, trimmed to the rows about processes:
 |---|---|---|
 | What a child gets | Every descriptor without close-on-exec, as Unix's exec | Only 0–2 plus what file actions name: simpler, but `exec 3<` scripts and every program that hands a pipe by number would not work |
 | How a file at 3+ travels | By name, offset and flags; the child opens it itself | A stream from fs, as for 0–2: a stream goes one way and has no offset, so `lseek` and `<>` would break |
-| How descriptors travel | One channel, one message per descriptor, handles inside | One startup handle per descriptor: the kernel allows 8 startup handles and 7 are used |
+| How descriptors travel | One channel, one message per descriptor, handles inside | One startup handle per descriptor: the kernel allowed 8 startup handles (16 since K204) and 7 are used |
 | The library's own pipes | Close-on-exec, the meant end given by `dup2` | Closing them in each child: there is no fork, so the child cannot close what it never knew it had |
 | `dup` and offsets | Shared (`Rc<RefCell<File>>`), as POSIX says | A copy each: simpler, but `read <&3` twice reads the same line |
 | `exec cmd` | Run `cmd`, wait, exit with its status | Replacing the process: TheTaaJ starts programs fresh and has no exec |

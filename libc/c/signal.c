@@ -35,16 +35,20 @@
  * run in the middle of anything - including a change to them. */
 
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h> /* TCC: __atomic_load_n, __atomic_store_n, __ATOMIC_SEQ_CST */
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/select.h>
 #include <unistd.h>
 
 int __taaj_signal_setup(uint64_t entry, uint64_t caught, uint64_t ignored, uint64_t on_stack);
 int __taaj_signal_self(int signal);
 int __taaj_signal_child(int id, int signal);
+int __taaj_signals_must_wait(void);
 void __taaj_signal_entry(void);
 /* signals.rs and threads.rs: this thread's slot below; refusing the
  * process's signals or not; a futex wait of at most `ns`, and a wake. */
@@ -62,6 +66,10 @@ struct thread_signals {
     sigset_t blocked;  /* its mask */
     sigset_t pending;  /* sent to it while it blocked them */
     sigset_t directed; /* sent to it through the kernel, not yet taken */
+    /* Taken from the kernel while it was where no handler may run
+     * (wake-lost-1: inside libc's descriptor table's lock), not yet
+     * seen to: `__taaj_signal_run_waiting` does, as it leaves. */
+    sigset_t deferred;
     /* Handed off and not taken (`hand_off` gave up): when this thread
      * takes one back from the kernel, it goes to the pending set of
      * slot `retake_to` (-1: the process's) - if it is that one, which
@@ -236,7 +244,7 @@ uint64_t __taaj_signal_blocked(void)
  * the process's and the calling thread's, as Linux keeps them. */
 uint64_t __taaj_signal_kept(void)
 {
-    return load(&pending) | load(&me()->pending);
+    return load(&pending) | load(&me()->pending) | load(&me()->deferred);
 }
 
 /* A program started by an exec (J57, abi::startup::EXEC) learns the mask
@@ -272,6 +280,7 @@ int __taaj_signal_thread_new(void)
         __atomic_store_n(&slot->blocked, mask, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->pending, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->directed, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->deferred, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->retake, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->handled, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->used, 1, __ATOMIC_SEQ_CST);
@@ -471,31 +480,17 @@ static void hand_off(struct thread_signals *self, int signal, int target)
     deliver_pending();
 }
 
-/* Where the entry below brings every signal the kernel delivers:
- * `context` is the abi::signal::Context of the code it interrupted. */
-void __taaj_signal_dispatch(int signal, void *context)
+/* Sees to `signal`, taken from the kernel by this thread - `count`
+ * taken[signal] before it took it; `fresh` 0 if it was deferred, and
+ * taken a while ago. */
+static void route(struct thread_signals *self, int signal, void *context, uint32_t count, int fresh)
 {
-    if (!valid(signal))
-        return;
-    struct thread_signals *self = me();
     sigset_t one = bit(signal);
-    uint32_t count = __atomic_fetch_add(&taken[signal], 1, __ATOMIC_SEQ_CST);
-    __taaj_signal_wake(&taken[signal]);
     int is_blocked = (load(&self->blocked) & one) != 0;
-    /* A fault is this thread's own. One that cannot be handled -
-     * blocked, or meant to end the program - must not return to its
-     * instruction, which would only fault again: it ends the program
-     * now. */
-    if (is_fault(signal)) {
-        if (is_blocked || actions[signal].sa_handler == SIG_DFL)
-            die(signal);
-        deliver(signal, context);
-        return;
-    }
     /* Taken back after a hand-off that gave up (and not someone else's
      * since): pending where it belongs. */
     if (__atomic_fetch_and(&self->retake, ~one, __ATOMIC_SEQ_CST) & one) {
-        if (load32(&self->retake_seen[signal]) == count) {
+        if (fresh && load32(&self->retake_seen[signal]) == count) {
             int to = self->retake_to[signal];
             if (to >= 0)
                 keep_for_thread(to, signal);
@@ -534,6 +529,55 @@ void __taaj_signal_dispatch(int signal, void *context)
         hand_off(self, signal, -1);
     else
         keep_for_process(self, signal);
+}
+
+/* Where the entry below brings every signal the kernel delivers:
+ * `context` is the abi::signal::Context of the code it interrupted. */
+void __taaj_signal_dispatch(int signal, void *context)
+{
+    if (!valid(signal))
+        return;
+    struct thread_signals *self = me();
+    sigset_t one = bit(signal);
+    uint32_t count = __atomic_fetch_add(&taken[signal], 1, __ATOMIC_SEQ_CST);
+    __taaj_signal_wake(&taken[signal]);
+    int is_blocked = (load(&self->blocked) & one) != 0;
+    /* A fault is this thread's own. One that cannot be handled -
+     * blocked, or meant to end the program - must not return to its
+     * instruction, which would only fault again: it ends the program
+     * now. */
+    if (is_fault(signal)) {
+        if (is_blocked || actions[signal].sa_handler == SIG_DFL)
+            die(signal);
+        deliver(signal, context);
+        return;
+    }
+    /* The thread is where no handler may run (libc's descriptor table's
+     * lock held - threads.rs, `signals_wait`): the signal waits, this
+     * thread's, and is seen to when that part ends
+     * (`__taaj_signal_run_waiting`) - run, handed on, or kept pending,
+     * as it would have been now. Run now, a handler calling write()
+     * would wait for a lock its own thread holds, for ever (wake-lost-1:
+     * ctest's hang, TheJat-WSL's mailbox 37); nor may a hand-off's wait
+     * happen there. */
+    if (__taaj_signals_must_wait()) {
+        __atomic_fetch_or(&self->deferred, one, __ATOMIC_SEQ_CST);
+        return;
+    }
+    route(self, signal, context, count, 1);
+}
+
+/* What waited while this thread was where no handler may run, seen to
+ * now that it has left (descriptors.rs, `with`); and what was pending
+ * for it and is not blocked. */
+void __taaj_signal_run_waiting(void)
+{
+    struct thread_signals *self = me();
+    sigset_t waiting = __atomic_exchange_n(&self->deferred, 0, __ATOMIC_SEQ_CST);
+    for (int signal = 1; signal < NSIG; signal++)
+        if (waiting & bit(signal))
+            route(self, signal, 0, 0, 0);
+    deliver_pending();
 }
 
 /* The entry: started by the kernel with the signal in the first
@@ -644,6 +688,94 @@ __asm__(".text\n"
         "    mov x8, #37\n"
         "    .int 0xd4000001\n" /* svc #0 */
         "    .int 0xd4200000\n" /* brk #0 */);
+#elif defined(__riscv)
+/* RISC-V 64 (K169): the kernel enters with a0 the signal and a1 the
+ * context, as the other two. f0-f31 and fcsr are kept around the
+ * handler, as q0-q31 and FPSR/FPCR are on AArch64: the kernel's context
+ * holds no FP registers, and a handler using them would otherwise
+ * change the interrupted code's. If this thread never used FP before
+ * (sstatus.FS off), the first fsd traps and the kernel turns the
+ * registers on, zeroed - one trap, and nothing else changes. 272
+ * bytes: fcsr, the 32 registers, and 8 to keep sp a multiple of 16. */
+__asm__(".text\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, %function\n"
+        "__taaj_signal_entry:\n"
+        "    mv s1, a1\n"              /* the context, across the call (s1 is saved in it) */
+        "    addi sp, sp, -272\n"
+        "    fsd f0, 8(sp)\n"
+        "    fsd f1, 16(sp)\n"
+        "    fsd f2, 24(sp)\n"
+        "    fsd f3, 32(sp)\n"
+        "    fsd f4, 40(sp)\n"
+        "    fsd f5, 48(sp)\n"
+        "    fsd f6, 56(sp)\n"
+        "    fsd f7, 64(sp)\n"
+        "    fsd f8, 72(sp)\n"
+        "    fsd f9, 80(sp)\n"
+        "    fsd f10, 88(sp)\n"
+        "    fsd f11, 96(sp)\n"
+        "    fsd f12, 104(sp)\n"
+        "    fsd f13, 112(sp)\n"
+        "    fsd f14, 120(sp)\n"
+        "    fsd f15, 128(sp)\n"
+        "    fsd f16, 136(sp)\n"
+        "    fsd f17, 144(sp)\n"
+        "    fsd f18, 152(sp)\n"
+        "    fsd f19, 160(sp)\n"
+        "    fsd f20, 168(sp)\n"
+        "    fsd f21, 176(sp)\n"
+        "    fsd f22, 184(sp)\n"
+        "    fsd f23, 192(sp)\n"
+        "    fsd f24, 200(sp)\n"
+        "    fsd f25, 208(sp)\n"
+        "    fsd f26, 216(sp)\n"
+        "    fsd f27, 224(sp)\n"
+        "    fsd f28, 232(sp)\n"
+        "    fsd f29, 240(sp)\n"
+        "    fsd f30, 248(sp)\n"
+        "    fsd f31, 256(sp)\n"
+        "    frcsr t0\n"
+        "    sd t0, 0(sp)\n"
+        "    call __taaj_signal_dispatch\n"
+        "    ld t0, 0(sp)\n"
+        "    fscsr t0\n"
+        "    fld f0, 8(sp)\n"
+        "    fld f1, 16(sp)\n"
+        "    fld f2, 24(sp)\n"
+        "    fld f3, 32(sp)\n"
+        "    fld f4, 40(sp)\n"
+        "    fld f5, 48(sp)\n"
+        "    fld f6, 56(sp)\n"
+        "    fld f7, 64(sp)\n"
+        "    fld f8, 72(sp)\n"
+        "    fld f9, 80(sp)\n"
+        "    fld f10, 88(sp)\n"
+        "    fld f11, 96(sp)\n"
+        "    fld f12, 104(sp)\n"
+        "    fld f13, 112(sp)\n"
+        "    fld f14, 120(sp)\n"
+        "    fld f15, 128(sp)\n"
+        "    fld f16, 136(sp)\n"
+        "    fld f17, 144(sp)\n"
+        "    fld f18, 152(sp)\n"
+        "    fld f19, 160(sp)\n"
+        "    fld f20, 168(sp)\n"
+        "    fld f21, 176(sp)\n"
+        "    fld f22, 184(sp)\n"
+        "    fld f23, 192(sp)\n"
+        "    fld f24, 200(sp)\n"
+        "    fld f25, 208(sp)\n"
+        "    fld f26, 216(sp)\n"
+        "    fld f27, 224(sp)\n"
+        "    fld f28, 232(sp)\n"
+        "    fld f29, 240(sp)\n"
+        "    fld f30, 248(sp)\n"
+        "    fld f31, 256(sp)\n"
+        "    mv a0, s1\n"
+        "    li a7, 37\n"
+        "    ecall\n"
+        "    ebreak\n");
 #else
 #error "signal.c: no signal entry for this CPU"
 #endif
@@ -789,7 +921,7 @@ int sigismember(const sigset_t *set, int signal)
 /* What waits for the calling thread: sent to it, or to the process. */
 int sigpending(sigset_t *set)
 {
-    *set = load(&pending) | load(&me()->pending);
+    *set = load(&pending) | load(&me()->pending) | load(&me()->deferred);
     return 0;
 }
 
@@ -838,6 +970,86 @@ int sigsuspend(const sigset_t *mask)
     sigprocmask(SIG_SETMASK, &was, 0);
     errno = EINTR;
     return -1;
+}
+
+/* ppoll and pselect's part: `mask` set (if not null) as the calling
+ * thread's, and 1 with EINTR if a pending signal it lets through ran its
+ * handler on this thread then - the wait then is not made; else 0, and
+ * `was` the mask to put back. */
+static int mask_for_wait(const sigset_t *mask, sigset_t *was)
+{
+    if (mask == 0)
+        return 0;
+    struct thread_signals *self = me();
+    uint32_t before = load32(&self->handled);
+    sigprocmask(SIG_SETMASK, mask, was);
+    if (load32(&self->handled) != before) {
+        sigprocmask(SIG_SETMASK, was, 0);
+        errno = EINTR;
+        return 1;
+    }
+    return 0;
+}
+
+static void unmask_after_wait(const sigset_t *mask, const sigset_t *was)
+{
+    if (mask == 0)
+        return;
+    int saved = errno;
+    sigprocmask(SIG_SETMASK, was, 0);
+    errno = saved;
+}
+
+/* A timespec as poll's milliseconds, rounded up; -1 for none; -2 for
+ * one that is not a time. */
+static int milliseconds_of(const struct timespec *timeout)
+{
+    if (timeout == 0)
+        return -1;
+    if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
+        return -2;
+    if (timeout->tv_sec > (INT_MAX - 1000) / 1000)
+        return INT_MAX;
+    return (int)(timeout->tv_sec * 1000 + (timeout->tv_nsec + 999999) / 1000000);
+}
+
+int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *timeout, const sigset_t *mask)
+{
+    int milliseconds = milliseconds_of(timeout);
+    if (milliseconds == -2) {
+        errno = EINVAL;
+        return -1;
+    }
+    sigset_t was;
+    if (mask_for_wait(mask, &was))
+        return -1;
+    int ready = poll(fds, n, milliseconds);
+    unmask_after_wait(mask, &was);
+    return ready;
+}
+
+int pselect(int n, fd_set *read, fd_set *write, fd_set *except, const struct timespec *timeout, const sigset_t *mask)
+{
+    struct timeval tv, *limit = 0;
+    if (timeout != 0) {
+        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L) {
+            errno = EINVAL;
+            return -1;
+        }
+        tv.tv_sec = timeout->tv_sec;
+        tv.tv_usec = (timeout->tv_nsec + 999) / 1000;
+        if (tv.tv_usec == 1000000) {
+            tv.tv_sec++;
+            tv.tv_usec = 0;
+        }
+        limit = &tv;
+    }
+    sigset_t was;
+    if (mask_for_wait(mask, &was))
+        return -1;
+    int ready = select(n, read, write, except, limit);
+    unmask_after_wait(mask, &was);
+    return ready;
 }
 
 /* strsignal: each signal's name, in words. */

@@ -369,6 +369,21 @@ pub fn command_header(write: bool, prds: u16, table: u64) -> [u32; 8] {
     header
 }
 
+/// The most one PRD entry moves: its byte count is 22 bits, holding the
+/// count less one.
+pub const PRD_MAX: u32 = 1 << 22;
+
+/// Whether one PRD entry can say a run of `bytes` at `address` (K80: a
+/// client's memory, lent to the HBA through the IOMMU): an even address
+/// and an even count (AHCI 1.3, 4.2.3.3 reserves bit 0 of both), from 2
+/// bytes to `PRD_MAX`. A run it cannot say is copied through the slot
+/// instead (`begin_at` is not used for it). Today's block requests are
+/// at most 128 KiB, page-aligned: neither edge comes up, so this guards
+/// against a later change rather than splitting the run.
+pub const fn prd_can_say(address: u64, bytes: u32) -> bool {
+    address % 2 == 0 && bytes % 2 == 0 && bytes >= 2 && bytes <= PRD_MAX
+}
+
 /// A PRD entry: `bytes` (even, at most 4 MiB) at `physical`. Its own
 /// interrupt bit stays off: the command's end interrupts anyway.
 pub fn prd(physical: u64, bytes: u32) -> [u32; 4] {
@@ -790,15 +805,25 @@ impl<H: Hba> Disk<H> {
     /// done. The slot must be free and below `depth`; the caller checks
     /// the range against `identity.sectors`.
     pub fn begin(&mut self, n: usize, write: bool, sector: u64, count: u32) {
+        let data = self.dma.physical(layout::data(n));
+        self.begin_at(n, write, sector, count, data);
+    }
+
+    /// As `begin`, but the data at `data` in the HBA's addresses: a
+    /// client's memory mapped for it through the IOMMU (K80), one
+    /// unbroken run of `count` sectors - one PRD entry, as the slot's
+    /// buffer is (at most 4 MiB, far more than a transfer).
+    pub fn begin_at(&mut self, n: usize, write: bool, sector: u64, count: u32, data: u64) {
         assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
         let bytes = count * SECTOR as u32;
+        assert!(prd_can_say(data, bytes), "one PRD entry cannot say {bytes} bytes at {data:#x}");
         if self.queued {
-            self.send(n, &queued_fis(write, sector, count, n as u8), bytes, write);
+            self.send(n, &queued_fis(write, sector, count, n as u8), data, bytes, write);
         } else {
             let (read, written, _) = self.identity.commands();
             let fis = command_fis(if write { written } else { read }, sector, count, self.identity.lba48);
-            self.send(n, &fis, bytes, write);
+            self.send(n, &fis, data, bytes, write);
         }
     }
 
@@ -864,7 +889,7 @@ impl<H: Hba> Disk<H> {
     /// Puts a command in slot `n` and issues it: the FIS, a PRD entry
     /// for slot n's buffer if data moves, the header; then PxSACT's bit
     /// for a queued command, and PxCI's.
-    fn send(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool) {
+    fn send(&mut self, n: usize, fis: &[u8; 20], data: u64, bytes: u32, write: bool) {
         let at = |offset| port::register(self.port, offset);
         let table = self.dma.physical(layout::table(n));
         self.dma.zero(layout::table(n), 0x80);
@@ -872,7 +897,7 @@ impl<H: Hba> Disk<H> {
         // A command that moves no data (FLUSH CACHE) has no PRD entry.
         let prds = u16::from(bytes > 0);
         if bytes > 0 {
-            self.dma.write_words(layout::prdt(n), &prd(self.dma.physical(layout::data(n)), bytes));
+            self.dma.write_words(layout::prdt(n), &prd(data, bytes));
         }
         self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, prds, table));
         // Everything above is in memory before the HBA is told: on a CPU
@@ -896,7 +921,8 @@ impl<H: Hba> Disk<H> {
     fn issue(&mut self, command: u8, lba: u64, count: u32, bytes: u32, write: bool) -> Result<(), Failure> {
         assert!(self.in_flight == 0 && self.failing == 0, "a command sent with others in flight");
         let fis = command_fis(command, lba, count, self.identity.lba48 || command == ata::IDENTIFY);
-        self.send(0, &fis, bytes, write);
+        let data = self.dma.physical(layout::data(0));
+        self.send(0, &fis, data, bytes, write);
         loop {
             if let Some((_, result)) = self.poll() {
                 return result;

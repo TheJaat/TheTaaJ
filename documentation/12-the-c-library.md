@@ -306,7 +306,7 @@ TAAJ_LDFLAGS = -static -nostdlib --gc-sections -s -T user/user.ld
 - `TAAJ_STACK_FLAGS`: the stack protector and stack probes (a later section).
 - The linker uses `user/user.ld`, **the same linker script as the Rust programs**, so a C program is laid out exactly as the kernel's loader expects (separate segments for code, constants and data; nothing both writable and executable). `--gc-sections` drops every function nothing reaches, which is why a program carrying "the whole library" stays small.
 
-History: until entry 069 the C flags also had `-mgeneral-regs-only`, because the kernel did not save floating-point registers between threads. `double` arithmetic was compiled into calls to integer-only helper functions ("soft float", `__divdf3` and friends). Since 069 the kernel saves each thread's floating-point state and the flag is gone (the Makefile comment above `TAAJ_CFLAGS` says so). `chello.c`'s comment about soft float is a record of that time.
+History: until entry 069 the C flags also had `-mgeneral-regs-only`, because the kernel did not save floating-point registers between threads. `double` arithmetic was compiled into calls to integer-only helper functions ("soft float", `__divdf3` and friends). Since 069 the kernel saves each thread's floating-point state and the flag is gone (the Makefile comment above `TAAJ_CFLAGS` says so). The library's Rust half stayed soft float until hardfloat-1 (it was built for `x86_64-unknown-none`). It never passed a float across to C: strtod's helpers return the number's bits as an integer, and its maths functions are hidden (`LIBC_RUST_PRIVATE`). Since hardfloat-1 both halves are hard float, built for `targets/x86_64-unknown-none-hardfloat.json` and `aarch64-unknown-none` (chapter 13). `chello.c`'s comment about soft float is a record of that time.
 
 **A complete program.** `chello.c` is the first C program the system ran, and it is still on every test disk. It uses no `printf`, because there was none yet:
 
@@ -1765,7 +1765,7 @@ What the child gets is listed at the top of `spawn.rs`: its arguments and `argv[
 
 A **process ID** here is the parent's own number for a child, counting from 2; the real name of a process is a handle. `waitpid` waits on the child's handle and builds the Unix status:
 
-`libc/src/spawn.rs:1261-1277`
+`libc/src/spawn.rs:1283-1299`
 ```rust
 /// What waitpid says of a child that ended with `code`: its exit code
 /// in the second byte, or the signal that ended it in the first - the
@@ -1788,7 +1788,7 @@ fn status_of(code: i64) -> c_int {
 
 **`exec` without exec.** TheTaaJ has no call that replaces a running program; nothing a program holds (handles, memory) could be carried across one. Since entry 100, `execve` and its family start the new program as a process of its own with everything exec would leave it, wait for it, and end with exactly its exit code:
 
-`libc/src/spawn.rs:1156-1167`
+`libc/src/spawn.rs:1178-1189`
 ```rust
 /// The exec family, as TheTaaJ can do it. A process here is not
 /// replaced by another: there is no such call, and nothing a program
@@ -2804,7 +2804,7 @@ Handing a sentence to the shell's own interpreter and asking only for the list o
 
 glibc and musl start a shell process for every call. TheTaaJ's libc contains a shell (`libc/src/sh.rs`, the one `sh -c` and `system` use; chapter 11), so `wordexp` calls its expansion directly, after a check of the words:
 
-`libc/src/sh_system.rs:499-519`
+`libc/src/sh_system.rs:583-603`
 ```rust
 pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, flags: c_int) -> c_int {
     // SAFETY: the caller's promise.

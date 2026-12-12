@@ -476,6 +476,47 @@ FILE *fopen(const char *path, const char *mode)
     return stream;
 }
 
+FILE *freopen(const char *path, const char *mode, FILE *stream)
+{
+    unsigned flags;
+    int how = parse_mode(mode, &flags);
+    flockfile(stream);
+    /* What waits is sent; its failing does not stop the reopening. */
+    flush_waiting(stream);
+    int reason = 0;
+    if (how < 0)
+        reason = EINVAL;
+    else if (path == NULL)
+        reason = EBADF;
+    if (reason == 0) {
+        int descriptor = open(path, how, 0666);
+        if (descriptor < 0) {
+            reason = errno;
+        } else if (stream->descriptor >= 0 && descriptor != stream->descriptor) {
+            /* Onto the old number, which dup2 closes first. */
+            if (dup2(descriptor, stream->descriptor) < 0)
+                reason = errno;
+            close(descriptor);
+        } else {
+            stream->descriptor = descriptor;
+        }
+    }
+    if (reason != 0) {
+        funlockfile(stream);
+        fclose(stream);
+        errno = reason;
+        return NULL;
+    }
+    /* As a stream just opened: nothing read ahead, nothing pushed back,
+     * no end or failure seen, its buffering decided again. */
+    stream->flags = flags | (stream->flags & ALLOCATED) | ASK_SCREEN;
+    stream->position = 0;
+    stream->filled = 0;
+    stream->pushed = EOF;
+    funlockfile(stream);
+    return stream;
+}
+
 FILE *fdopen(int descriptor, const char *mode)
 {
     unsigned flags;

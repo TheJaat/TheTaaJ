@@ -56,11 +56,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdbremote"
+version = "0.1.0"
+
+[[package]]
 name = "gfx"
 version = "0.1.0"
 dependencies = [
  "console",
 ]
+
+[[package]]
+name = "gl"
+version = "0.1.0"
 
 [[package]]
 name = "gui"
@@ -77,6 +85,10 @@ version = "0.1.0"
 
 [[package]]
 name = "heap"
+version = "0.1.0"
+
+[[package]]
+name = "html"
 version = "0.1.0"
 
 [[package]]
@@ -192,10 +204,13 @@ dependencies = [
  "e1000",
  "fat",
  "fileserver",
+ "gdbremote",
  "gfx",
+ "gl",
  "gui",
  "hda",
  "heap",
+ "html",
  "image",
  "input",
  "keyring",
@@ -212,6 +227,7 @@ dependencies = [
  "syslog",
  "taajfs",
  "tls",
+ "ttf",
  "usb",
  "virtio",
 ]

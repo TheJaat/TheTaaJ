@@ -215,6 +215,11 @@ The cross compiler also builds `libtcc1.a`, TCC's small helper library that the 
 **What the layers underneath had to give.** Entry 069 lists them; the details belong to other chapters:
 
 - The kernel now saves each thread's floating-point registers on every switch: `fxsave64`/`fxrstor64` (512 bytes) on the PC, v0 to v31 plus FPCR and FPSR on AArch64 (see [05-threads-and-scheduling.md](05-threads-and-scheduling.md)).
+- **Since hardfloat-1, the Rust programs are hard float too.** Until then `user/` and libc's Rust half were built for the soft-float bare-metal targets, and every Rust float was a library call; gl-2's 3-D scene drew 20 times slower than on the host.
+  - **x86_64:** Rust has no hard-float bare-metal target, so `targets/x86_64-unknown-none-hardfloat.json` is `x86_64-unknown-none`'s own spec with `+sse,+sse2` and the normal float ABI. core and alloc are built for it from the pinned rustc's source (`-Zbuild-std`, with `RUSTC_BOOTSTRAP=1`: the same 1.100.0, not a nightly).
+  - **AArch64:** the programs use `aarch64-unknown-none`.
+  - **The kernel:** it stays soft float.
+  - **The details:** hardfloat-1's journal entry.
 - The C library grew `setjmp`/`longjmp`, `strtod`, the calendar, `getcwd`, `realpath`, and `%f %e %g` in printf (see [12-the-c-library.md](12-the-c-library.md)).
 - `libc.a` shrank from 12.9 MB to about 208 KB, because a TaajFS file could then hold only about 4 MB and TCC reads the whole archive at every link. Link-time optimisation, `--strip-debug`, removing the `.llvmbc` bitcode sections, and `tools/thin-archive.py` (keep only reachable members of Rust's `compiler_builtins`) did it.
 - The shell gives `tcc` the files service by name, as it does `cp` and `mv`, because a compiler reads sources and writes programs.
@@ -560,7 +565,7 @@ TheTaaJ ported **pdpmake** 2.0.4, a public-domain POSIX make, in `ports/pdpmake`
 
 **`system()` without a shell, then with one.** In entry 078 there was no shell a program could start, so `system()` split the command into words as `sh` does, started the first word with `posix_spawnp`, and refused anything that needed a real shell. Later entries added a small `sh` (entries 081 and 082). Today the C library runs a simple command or pipeline itself and hands anything else to `/sh -c`, as POSIX says:
 
-`libc/src/spawn.rs:1430-1449`
+`libc/src/spawn.rs:1452-1471`
 ```rust
 /// `system(command)`: runs a command and waits for it; its status, as
 /// waitpid gives it.
@@ -584,7 +589,7 @@ TheTaaJ ported **pdpmake** 2.0.4, a public-domain POSIX make, in `ports/pdpmake`
 /// be run.
 ```
 
-`libc/src/spawn.rs:1453-1465`
+`libc/src/spawn.rs:1475-1487`
 ```rust
 #[no_mangle]
 pub unsafe extern "C" fn system(command: *const c_char) -> c_int {

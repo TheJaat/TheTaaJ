@@ -14,12 +14,13 @@
  * Not written for TheTaaJ: this is TCC's runtime library for arm64
  * (ports/tcc/lib/lib-arm64.c), whose notice follows and is kept, as it
  * asks. One function is added at the end: __unordtf2, which clang calls
- * to ask whether either of two numbers is a NaN. On x86_64, long double
+ * to ask whether either of two numbers is a NaN. RISC-V 64's long double
+ * is the same binary128, done in software the same way (K169). On x86_64, long double
  * is the x87 FPU's 80-bit type, which the CPU does itself, and this
  * file compiles to nothing.
  */
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv)
 
 /* TCC's code is kept as it is written, so two of the warnings this
  * library is otherwise built to fail on are off for it: braces left

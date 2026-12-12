@@ -18,6 +18,11 @@
 #define UNLOCK(x) __atomic_store_n((x), 0, __ATOMIC_RELEASE)
 #if defined(__x86_64__)
 #define _taaj_spin_hint() __builtin_ia32_pause()
+#elif defined(__riscv)
+/* Zihintpause's `pause`, written as its word: rv64gc's assembler does
+ * not know the name, and on a core without the extension the word is a
+ * `fence` that orders nothing - a no-op, as the hint is meant to be. */
+#define _taaj_spin_hint() __asm__ volatile(".4byte 0x0100000f")
 #else
 #define _taaj_spin_hint() __asm__ volatile("yield")
 #endif

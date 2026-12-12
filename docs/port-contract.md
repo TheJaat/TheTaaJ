@@ -120,7 +120,7 @@ Where the kernel still says `cfg(target_arch)` outside `arch/`, by file (counts 
 | `libc/c/signal.c` | `__taaj_signal_entry`: saving the floating-point registers around a handler |
 | `libc/c/fp128.c` | AArch64's 128-bit `long double`, which has no instructions (x86_64's is the 80-bit x87 one) |
 | `libc/c/float.c`, `libc/src/system.rs` | `ldexpl`'s formats; `uname`'s machine name |
-| `Makefile` | Per CPU: the Rust target (`x86_64-unknown-none`, `aarch64-unknown-none-softfloat`), `TAAJ_CFLAGS` and `TAAJ_A64_CFLAGS`, the image (an ISO with TheBootloader; a flat `Image`), QEMU's machine and the test parts (`*64-test`; `aarch64-*-test`) |
+| `Makefile` | Per CPU: the Rust targets - the kernel's (`x86_64-unknown-none`, `aarch64-unknown-none-softfloat`: soft float) and the programs' (`USER_TARGET`, `USER_A64_TARGET`: hard float, hardfloat-1; a new CPU's programs want its hard-float target), `TAAJ_CFLAGS` and `TAAJ_A64_CFLAGS`, the image (an ISO with TheBootloader; a flat `Image`), QEMU's machine and the test parts (`*64-test`; `aarch64-*-test`) |
 | `kernel/kernel64/linker.ld`, `linker-aarch64.ld` | The kernel's layout: where it is linked (`KERNEL_WINDOW`), its sections, the boot stack's guard page |
 | The toolchain (`toolchain/`, `tools/build-llvm.py`) | LLVM, Rust's `std` and the C++ library built for the CPU (K166) |
 
@@ -140,3 +140,24 @@ In order; each step has a test, and each test is one the two ports already pass 
 10. **The rest of `test64`**: every part with an AArch64 twin, on the new CPU (K168 makes the list one).
 
 A port is done when `arch/mod.rs` exports the same list for it as for the other two, and section 3 has nothing of its own.
+
+## 6. What the first new port needed: RISC-V 64 (K169)
+
+RISC-V was the first CPU written against this contract rather than before it (`kernel/kernel64/src/arch/riscv64/`, 2026-12-08). Steps 1-5 of the checklist are done there; 6 (programs) is next. What it took, beyond section 1's list:
+
+- **Outside `arch/`**, as section 3 predicted: `main.rs` a third start (`boot_riscv64.rs`, from a device tree, like AArch64's); `programs.rs` an empty list (no `user/` build yet); `paging.rs` `Format::NATIVE` = Sv48; `tlb.rs`, `power.rs` and `ipc.rs` one more case each. `device.rs` and `console.rs` needed nothing.
+- **The device tree reader** learned the RISC-V nodes: the PLIC and which of its contexts is each hart's supervisor mode (through each CPU's `riscv,cpu-intc`), `timebase-frequency`, the ISA extensions (Sstc, Svpbmt), a 16550 serial port, one-cell interrupts, SiFive's test device, the Goldfish clock.
+- **Two shared things were AArch64's and are now anybody's**: the PCI host bridge code (`arch/aarch64/pci.rs` had nothing of AArch64 in it; RISC-V includes it by path), and the frame walk (`symbols::walk`), which learned that a RISC-V frame pointer points 16 bytes above its record.
+- **Not in the contract, found on the way**: the page-table format must know whether the CPU lets an entry say what kind of memory a page is (Svpbmt: without it those bits fault - `paging::set_riscv_memory_kinds`); `fill-symbols.py` must skip RISC-V's local `.L` labels, which its assembler keeps in the symbol table (55,000 of them).
+- **What is RISC-V's own**: one root register for both halves (like x86, unlike AArch64), so no break-before-make; no "translate this address" instruction, so `mmu::cpu_translate` walks the tables itself; `tp` holds the CPU's number in the kernel; the firmware (the SBI) for the timer on CPUs without Sstc, and for switching off.
+- **Step 8, several CPUs (`arch-riscv64-2`)**: what the contract asks (`cpu`, `smp::*`, `stop_other_cpus`, the shootdown) needed one thing the two earlier CPUs did not: RISC-V's `sfence.vma` and `fence.i` reach only their own hart, so `tlb.rs`'s shootdown, `commit_mappings` and `code_written` must reach the others themselves - through the firmware (the SBI's RFENCE), where x86 sends its own interrupt and AArch64's instructions are broadcast. A new port should check which of the three its CPU is. And the boot CPU need not be the first in the tree: RISC-V's firmware picks it by lottery and says which.
+
+## 7. The second new port: LoongArch64 (K170), its first step
+
+LoongArch (`kernel/kernel64/src/arch/loongarch64/`, 2026-12-11, branch `arch-loongarch64`) followed RISC-V's files one by one. Steps 1-5 are written for one CPU, not yet booted; programs, device interrupts and the other CPUs are next. What it took:
+
+- **Outside `arch/`, nothing new**: every place RISC-V had a case of its own was widened to take LoongArch (`tlb.rs`, `power.rs`, `ipc.rs`, `symbols.rs`, `elf.rs`'s machine number), and `programs.rs`'s "AArch64 or RISC-V" became "not x86". The one new cfg is `selftest.rs` leaving out the FP check while no thread has FP registers. A third port should find this section 3's list complete.
+- **The page-table format is the TLB's**: LoongArch's TLB is filled by software, so its entries are whatever the kernel's refill makes of the tables. `paging::Format::LoongArch` stores TLBELO's own bits, with the kernel's (a 2 MiB page, owned) in the bits the TLB ignores; the refill (`entry.rs`) walks paging.rs's tables with loads and masks those bits off. The CPU's walker instructions were not usable: they read an empty entry as a table at address 0.
+- **Two roots, as AArch64's** (PGDL and PGDH by bit 47), so `shares_kernel_root` is false.
+- **No firmware at all**: QEMU starts the kernel itself, and the kernel switches the machine off through the board's registers (its GED), not a firmware call.
+- **Shared by path**: RISC-V's 16550 driver and AArch64's PCI host code.

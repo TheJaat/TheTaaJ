@@ -1,22 +1,43 @@
 [build]
-# The same bare-metal target as the kernel: user programs have no OS
-# library underneath either - only the TheTaaJ system calls, through the
-# `taaj` runtime in src/lib.rs. Like the kernel, no SSE: the kernel does
-# not save FPU state on a switch yet.
-target = "x86_64-unknown-none"
+# Bare metal, as the kernel: user programs have no OS library underneath
+# - only the TheTaaJ system calls, through the `taaj` runtime in
+# src/lib.rs. But hard float (hardfloat-1), unlike the kernel: numbers
+# in the SSE registers, f32 and f64 passed in XMM0-7 as C passes them -
+# the kernel saves those registers for every thread on every switch
+# (arch/x86_64/context.rs; the boot's `[selftest] fpu` proves it). Soft
+# float made every addition a library call: the 3-D demo drew 20-30
+# times slower than the same code on the host (gl-2's journal entry).
+#
+# Rust has no such bare-metal target ready-built: x86_64-unknown-none is
+# soft float, and turning SSE on there "will become a hard error" (rustc
+# 1.100). So the target is ../targets/x86_64-unknown-none-hardfloat.json
+# - x86_64-unknown-none's own spec with "+sse,+sse2" and without its
+# soft-float ABI - and core and alloc are built for it from the pinned
+# toolchain's rust-src (build-std, below). The same rustc as before:
+# these need RUSTC_BOOTSTRAP=1, which the Makefile gives (`make user64`);
+# cargo run here without it says "-Zjson-target-spec".
+target = "../targets/x86_64-unknown-none-hardfloat.json"
+
+[unstable]
+build-std = ["core", "alloc"]
+# memcpy and the like, as x86_64-unknown-none's ready-built library had.
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true
 
 # Position-independent (K25): the kernel puts each program's code and
 # data at a random place and writes its relocations as it loads it
 # (kernel64/src/elf.rs). user.ld still names 4 MiB: where it is with
 # ASLR off.
-[target.x86_64-unknown-none]
+[target.x86_64-unknown-none-hardfloat]
 rustflags = ["-C", "relocation-model=pie"]
 
 # The AArch64 build is asked for by name (the Makefile's user-aarch64):
-#   cargo build --release --target aarch64-unknown-none-softfloat --bin hello ...
-# "softfloat" for the reason above: the kernel leaves the floating
-# point registers switched off, and a program that touched one would
-# be ended for it.
+#   cargo build --release --target aarch64-unknown-none --bin hello ...
+# Hard float (hardfloat-1): Rust's aarch64-unknown-none is, ready-built
+# (core and alloc are still built from source, by [unstable] above - the
+# same for both CPUs). The kernel turns the FP and SIMD registers on
+# for programs and saves them on every switch (arch/aarch64/context.rs).
+# It was aarch64-unknown-none-softfloat, the kernel's own target.
 #
 # max-page-size: some AArch64 systems have 64 KiB pages, so the linker
 # lines every segment up on 64 KiB in the file, to be loadable on all
@@ -25,8 +46,19 @@ rustflags = ["-C", "relocation-model=pie"]
 # pages stay 4 KiB in the file, and TAAJ_SEGMENT_SPACING has user.ld put
 # the segments' addresses 64 KiB apart, at no cost in the file: a kernel
 # with 16 or 64 KiB pages (K205) loads the same programs.
-[target.aarch64-unknown-none-softfloat]
+[target.aarch64-unknown-none]
 # -pie and --no-dynamic-linker: this target's rustc links a static
 # executable even with relocation-model=pie (x86_64-unknown-none links a
 # static PIE by itself), so the linker is asked for one.
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]
+
+# RISC-V 64 (K169), asked for by name (`make user-riscv64`):
+#   cargo build --release --target riscv64gc-unknown-none-elf --bin hello ...
+# Hard float, as on the other two (hardfloat-1): "gc" includes F and D,
+# and the target's ABI is lp64d - doubles passed in fa0-fa7. The kernel
+# keeps each thread's f0-f31 and fcsr (arch/riscv64/context.rs, by
+# sstatus.FS). The link as AArch64's: a static PIE, 4 KiB pages in the
+# file, segments 64 KiB apart (RISC-V has 4 KiB pages only, but the
+# same layout keeps one user.ld rule for every CPU but the PC).
+[target.riscv64gc-unknown-none-elf]
 rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]

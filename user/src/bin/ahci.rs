@@ -87,6 +87,10 @@ struct Sata {
     /// What each slot's command is, for the log if it fails: whether a
     /// write, its first sector, how many.
     flight: [(bool, u64, u32); DEPTH_MAX],
+    /// The device's handle, for clients' memory to be mapped for it
+    /// (K80); None if its DMA does not see the caches - its transfers
+    /// are then copied through the slots, which are kept in step.
+    direct: Option<Handle>,
 }
 
 /// A failed command's block status, said in the log.
@@ -133,6 +137,22 @@ impl Queued for Sata {
         self.flight[slot] = (write, sector, count);
         self.disk.begin(slot, write, sector, count);
         block::OK
+    }
+
+    fn direct(&self) -> Option<Handle> {
+        self.direct
+    }
+
+    /// K80: one PRD entry at the client's memory instead of the slot's.
+    fn start_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, at: u64) -> Option<u8> {
+        // One PRD entry: an even address and count, at most 4 MiB - else
+        // copied through the slot.
+        if !ahci::prd_can_say(at, count.checked_mul(ahci::SECTOR as u32)?) {
+            return None;
+        }
+        self.flight[slot] = (write, sector, count);
+        self.disk.begin_at(slot, write, sector, count, at);
+        Some(block::OK)
     }
 
     fn finished(&mut self) -> Option<(usize, u8)> {
@@ -215,7 +235,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             _ => "polled",
         }
     );
-    Ok(Sata { disk, interrupt, flight: [(false, 0, 0); DEPTH_MAX] })
+    Ok(Sata { disk, interrupt, flight: [(false, 0, 0); DEPTH_MAX], direct: None })
 }
 
 /// "8 at once (NCQ)", or "one at a time": what the log says.
@@ -265,5 +285,6 @@ fn main() -> i64 {
         Ok(sata) => sata,
         Err(code) => return code,
     };
+    sata.direct = taaj::device::coherent(handle).then_some(handle);
     block_service::serve_queued(&mut sata, "ahci", writers, readers)
 }

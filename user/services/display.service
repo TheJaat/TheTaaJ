@@ -12,6 +12,11 @@ grant windows.in receive
 grant term.link.display send receive
 grant wm.reports.tx send
 grant wm.decisions.rx receive
+# The requests it died serving (K148), and right after it its hold
+# (K146, K204): where it leaves each program's window - its channel and
+# pixels - to take back when it is started again.
+grant crashes read write
+grant hold send receive
 serves display screen send delegable
 serves windows windows.out send
 watch display.ping.tx ping 200

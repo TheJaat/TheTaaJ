@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""faults.py - TheTaaJ given faults at random moments, many times (K214).
+
+  faults.py ISO DISK LOG [--runs N] [--seed N] [--lock PATH] [--tfstool PATH]
+            [--kinds a,b,...]
+
+kill64-test, the power tests and fuzz64-test each check moments chosen by
+hand. Here a seeded random choice picks, for each of N boots, one fault
+and the moment it comes, while killcheck writes 300 files (each answered
+write said, "acked"); the moment is once a random number of them (below
+half) are acked, and up to 50 ms more - or, for the disk driver, its Nth
+write, armed before the writes:
+
+  service   a running service killed (`kill PID`) - its name chosen from
+            those `ps` lists, init and the kernel's own aside
+  disk      the disk driver crashed in the middle of its Nth write from
+            now (`disk crash N`, N random)
+  power     the power cut (QEMU killed) at a random moment of the writes;
+            then the disk checked on the host and booted again
+  memory    memory starved: `bigmem big` touches 3 GiB on a 512 MiB machine
+  display   the terminal or the window manager crashed
+            (`display crash terminal|wm`)
+
+A run recovered when, after its fault:
+
+  - the machine still answers: `echo alive-R` runs within 60 s (for the
+    power cut: the disk boots again, to the shell, within 180 s)
+  - no panic, CPU exception or QEMU gone
+  - every file killcheck said was acked is, on the disk image once the
+    machine is off, exactly as written, and `tfstool fsck` finds the
+    volume clean
+
+Each run's seed is SEED+R, so a run that failed is run again alone with
+--seed (SEED+R) --runs 1. A table of the runs goes to LOG.report, with
+the time each took to answer again; exit 0 if every run recovered.
+"""
+import argparse
+import os
+import random
+import subprocess
+import sys
+import time
+
+import taajmachine as tm
+
+KINDS = ["service", "disk", "power", "memory", "display"]
+# Not killed: the kernel's and init's own, and what this harness types
+# through (the keyboard's driver is - its restart is waited for).
+SPARED = {"init", "kernel", "shell", "idle"}
+ANSWER_SECONDS = 60
+
+
+def probe(m, run, result):
+    """Whether the machine answers: the shell itself (`echo`), and a
+    program started from the disk (`ls`: the file service, init and the
+    registry all working)."""
+    out = m.run(f"echo alive-{run}", ANSWER_SECONDS)
+    if f"alive-{run}".encode() not in out:
+        result["problems"].append("echo said nothing")
+    out = m.run("ls", ANSWER_SECONDS)
+    if b'"ls" exited with code 0' not in out:
+        result["problems"].append("ls did not run: " + out[-200:].decode(errors="replace"))
+
+
+def one_run(a, run, base_disk):
+    seed = a.seed + run
+    rng = random.Random(seed)
+    kind = rng.choice(a.kinds)
+    disk = f"{a.log}.{run}.disk"
+    log = f"{a.log}.{run}"
+    # Sparse: the 64 MiB disk is mostly holes.
+    subprocess.run(["cp", "--sparse=always", base_disk, disk], check=True)
+    m = tm.Machine(a.iso, disk, log, lock=a.lock)
+    result = {"run": run, "seed": seed, "kind": kind, "what": "", "answered": None, "problems": []}
+    kset = "f" + "abcdefghij"[run % 10]
+    # Long enough that a fault typed after a random number of acks (below
+    # half) still comes during the writes: 300 files, 2.4 MiB.
+    count = 300
+    try:
+        m.start()
+        if kind == "disk":
+            # Armed before the writes: the driver dies in its Nth write
+            # from now (killcheck's, or logd's), a moment the guest times.
+            n = rng.randrange(1, 400)
+            result["what"] = f"disk crash {n}, armed before the writes"
+            m.run(f"disk crash {n}", 30)
+        # The writer: in the background, so the fault can come during it.
+        m.run(f"with files killcheck write {kset} {count} &", 30)
+        # The fault: once `after` files are acked, and up to 50 ms more -
+        # a random point of the writes (typing the fault's line takes
+        # a moment more; the power cut none).
+        after = rng.randrange(0, count // 2) if kind != "disk" else 0
+        deadline = time.monotonic() + 120
+        while len(tm.acked(m.text())) < after and time.monotonic() < deadline and m.alive():
+            time.sleep(0.01)
+        time.sleep(rng.uniform(0, 0.05))
+        delay = after
+        # A fault after killcheck had ended tests no write: "missed".
+        if b'"killcheck" exited with code' in m.text():
+            result["missed"] = True
+        before = len(m.text())
+        if kind == "service":
+            ps = tm.parse_ps(m.run("ps", 30))
+            names = sorted(n for n in (ps[0] if ps else {}) if n not in SPARED and n not in {"killcheck", "ps"})
+            name = rng.choice(names)
+            pid = rng.choice(ps[0][name])[0]
+            result["what"] = f"kill {name} ({pid}) after {delay} acked"
+            m.run(f"kill {pid}", 30)
+            if name == "kbd":
+                # The keys go through it: wait for the new one.
+                if not m.wait_for(tm.KEYBOARD_READY, 60, since=before):
+                    result["problems"].append("no new keyboard driver")
+        elif kind == "disk":
+            pass  # armed above
+        elif kind == "memory":
+            result["what"] = f"bigmem big after {delay} acked"
+            m.run("bigmem big", 180)
+        elif kind == "display":
+            which = rng.choice(["terminal", "wm"])
+            result["what"] = f"display crash {which} after {delay} acked"
+            m.run(f"display crash {which}", 30)
+        elif kind == "power":
+            result["what"] = f"power cut after {delay} acked"
+            text = m.text()
+            m.cut_power()
+            names = tm.acked(text)
+            result["problems"] += tm.check_image(a.tfstool, disk, names)
+            result["acked"] = len(names)
+            # And it boots again: the volume as the cut left it.
+            again = tm.Machine(a.iso, disk, log + ".again", lock=a.lock)
+            try:
+                again.start()
+                probe(again, run, result)
+                # From QEMU's start (after the lock), to answering.
+                result["answered"] = time.monotonic() - again.started
+                if again.dead():
+                    result["problems"].append("after the reboot: " + again.dead())
+            except tm.Stall as stall:
+                result["problems"].append(f"after the reboot, a stall: {stall}")
+            finally:
+                again.stop()
+            return result
+        began = time.monotonic()
+        probe(m, run, result)
+        result["answered"] = time.monotonic() - began
+        # Let the writer finish (or give up: a failed write is tried again
+        # for 20 s), then switch off.
+        if not m.wait_for(b'"killcheck" exited with code', 90, since=0):
+            result["problems"].append("the writer never ended")
+        if m.dead():
+            result["problems"].append(m.dead())
+        restarts = sum(1 for l in m.text().splitlines() if b"- restarting it" in l)
+        result["restarts"] = restarts
+        if kind == "disk" and b"dying mid-write, as asked" not in m.text():
+            # The Nth write never came: no crash, so nothing was tested.
+            result["missed"] = True
+        if b"could not restart" in m.text():
+            result["problems"].append("init could not restart a service")
+        text = m.text()
+        m.stop()
+        names = tm.acked(text)
+        result["acked"] = len(names)
+        result["problems"] += tm.check_image(a.tfstool, disk, names)
+    except tm.Stall as stall:
+        result["problems"].append(f"stall: {stall}")
+        with open(log + ".cpus", "w") as f:
+            f.write(m.registers() if m.alive() else "(QEMU gone)")
+    except (IndexError, TypeError) as error:
+        result["problems"].append(f"the harness could not do it: {error!r}")
+    finally:
+        m.stop()
+    return result
+
+
+def verdict(r):
+    if r["problems"]:
+        return "NOT RECOVERED: " + "; ".join(r["problems"])
+    return "missed" if r.get("missed") else "recovered"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("iso")
+    parser.add_argument("disk")
+    parser.add_argument("log")
+    parser.add_argument("--runs", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--lock")
+    parser.add_argument("--tfstool", default="tools/tfstool-rs/target/release/tfstool")
+    parser.add_argument("--kinds", default=",".join(KINDS))
+    a = parser.parse_args()
+    a.kinds = a.kinds.split(",")
+
+    results = []
+    for run in range(a.runs):
+        r = one_run(a, run, a.disk)
+        results.append(r)
+        # Space: a run's disk and logs are kept only when it failed.
+        if not r["problems"]:
+            for leftover in (f"{a.log}.{run}.disk", f"{a.log}.{run}", f"{a.log}.{run}.again",
+                             f"{a.log}.{run}.stderr", f"{a.log}.{run}.again.stderr",
+                             f"{a.log}.{run}.qmp", f"{a.log}.{run}.monitor"):
+                if os.path.exists(leftover):
+                    os.remove(leftover)
+        state = verdict(r)
+        print(f"faults: run {run} (seed {r['seed']}): {r['what'] or r['kind']}: {state}", flush=True)
+
+    lines = ["run  seed  fault                                       acked  restarts  answered s  verdict"]
+    for r in results:
+        answered = f"{r['answered']:.1f}" if r["answered"] is not None else "-"
+        lines.append(f"{r['run']:3}  {r['seed']:4}  {(r['what'] or r['kind'])[:42]:42}  {r.get('acked', '-'):>5}  {r.get('restarts', '-'):>8}  {answered:>10}  {verdict(r)}")
+    failed = [r for r in results if r["problems"]]
+    by_kind = {}
+    for r in results:
+        done, bad = by_kind.get(r["kind"], (0, 0))
+        by_kind[r["kind"]] = (done + 1, bad + (1 if r["problems"] else 0))
+    lines.append("by fault: " + ", ".join(f"{k} {n - b}/{n}" for k, (n, b) in sorted(by_kind.items())))
+    missed = [r for r in results if r.get("missed") and not r["problems"]]
+    lines.append(f"faults: {len(results) - len(failed) - len(missed)} of {len(results)} runs recovered"
+                 f", {len(missed)} missed (the fault came after the writes), {len(failed)} not recovered")
+    with open(a.log + ".report", "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

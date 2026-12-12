@@ -1,0 +1,25 @@
+Git 2.56.1, the version control system (https://git-scm.com), by Linus
+Torvalds, Junio C Hamano and git's contributors, under the GNU GPL
+version 2 (COPYING in the release; some parts under other licences, as
+the release's LGPL-2.1 and its files' headers say).
+
+  from     https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
+           sha256 f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+           (as kernel.org's sha256sums.asc beside it says)
+
+Not copied into this repository: the release is 62 MB unpacked, most of
+it tests, documentation and translations. tools/build-git.sh downloads
+it once into host-tools/, checks it, unpacks it into the build
+directory and applies what is here:
+
+  git-taaj.patch   TheTaaJ's change to the release (a diff of the
+                   unpacked tree): run-command.c starts programs with
+                   posix_spawn when NO_FORK is defined - TheTaaJ has no
+                   fork - giving the child's redirections and directory
+                   as file actions, in the order the fork path makes them
+  config.mak       git's Makefile told what TheTaaJ is and has: the
+                   compiler and flags (from TheTaaJ's Makefile), no
+                   curl, OpenSSL, Perl, Python, Tcl/Tk, gettext or Rust,
+                   git's own regex (TRE has no REG_STARTEND), threads
+
+The program is one file, git, with its commands built in.

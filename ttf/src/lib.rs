@@ -9,6 +9,16 @@
 //!   0 to 255 - how much of its square the glyph covers, worked out
 //!   exactly from the area under each edge (the accumulation method of
 //!   Raph Levien's font-rs), so edges are smooth without sampling.
+//!   `rasterise_with` (text-1, K231) draws small sizes better, as `Render`
+//!   says: light hinting (the x-height and the capitals' height put on
+//!   whole pixels, as FreeType's light hinting does - only up and down,
+//!   so the letters keep their shapes and widths), stem darkening (the
+//!   strokes made a little wider at small sizes, as FreeType and macOS
+//!   do: blended in linear light, as `gfx` now does, thin dark strokes
+//!   on a light ground would otherwise fade), and subpixel (LCD)
+//!   rendering - three coverages a pixel, one for each of its red, green
+//!   and blue stripes, FreeType's default filter over them; off unless
+//!   asked for, as it suits only screens with RGB stripes.
 //! - `Fonts`: several fonts, tried in order for each character - the
 //!   first that has it draws it (a fallback); and the glyphs drawn kept,
 //!   so a terminal full of text rasterises each character once a size.
@@ -224,6 +234,12 @@ pub struct Font<'a> {
     /// disk is sized to put it in a cell).
     pub typo_ascender: i16,
     pub typo_descender: i16,
+    /// The tops of 'x', 'o' and 'H' (font units): what light hinting
+    /// puts on whole pixels - the round letters' overshoot fitted, the
+    /// flat tops then rounded (0 if the font has not the letter).
+    pub x_height: f32,
+    pub x_overshoot: f32,
+    pub cap_height: f32,
     /// The layout tables, if it has them (K117's shaping).
     gdef: Option<usize>,
     gsub: Option<usize>,
@@ -262,7 +278,7 @@ impl<'a> Font<'a> {
         let loca_long = i16_at(data, head + 50)? != 0;
         let glyphs = u16_at(data, maxp + 4)?;
         let (cmap, cmap_format) = choose_cmap(data, cmap)?;
-        Some(Font {
+        let mut font = Font {
             data,
             glyf,
             glyf_end: glyf + glyf_length,
@@ -282,7 +298,16 @@ impl<'a> Font<'a> {
             gdef: table(b"GDEF").map(|(at, _)| at),
             gsub: table(b"GSUB").map(|(at, _)| at),
             gpos: table(b"GPOS").map(|(at, _)| at),
-        })
+            x_height: 0.0,
+            x_overshoot: 0.0,
+            cap_height: 0.0,
+        };
+        let top = |c: char| font.glyph(c).and_then(|g| font.outline(g)).and_then(|o| o.contours.iter().flatten().map(|p| p.y).reduce(f32::max)).unwrap_or(0.0);
+        let (x_height, x_overshoot, cap_height) = (top('x'), top('o'), top('H'));
+        font.x_height = x_height;
+        font.x_overshoot = x_overshoot.max(x_height);
+        font.cap_height = cap_height;
+        Some(font)
     }
 
     /// Its layout tables (GDEF, GSUB, GPOS): what shapes text.
@@ -475,6 +500,42 @@ pub struct Glyph {
     pub top: i32,
     pub advance: u32,
     pub coverage: Vec<u8>,
+    /// Subpixel (`Render::subpixel`): three coverages a pixel, red,
+    /// green, blue, left to right - `coverage` is 3 x `width` x `height`.
+    pub subpixel: bool,
+}
+
+/// How a glyph is drawn (text-1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Render {
+    /// The x-height and the capitals' height put on whole pixels.
+    pub hinting: bool,
+    /// Strokes widened at small sizes (`darkening`).
+    pub darken: bool,
+    /// Three coverages a pixel, for an LCD's RGB stripes.
+    pub subpixel: bool,
+}
+
+impl Render {
+    /// The outline as it is: what `rasterise` draws.
+    pub const PLAIN: Render = Render { hinting: false, darken: false, subpixel: false };
+    /// What the desktop draws with: hinted and darkened, no subpixels.
+    pub const DEFAULT: Render = Render { hinting: true, darken: true, subpixel: false };
+}
+
+impl Default for Render {
+    fn default() -> Render {
+        Render::DEFAULT
+    }
+}
+
+/// How much wider strokes are drawn at `size` pixels per em, in pixels:
+/// three tenths of a pixel at 9 and below, falling to nothing at 18 -
+/// about what FreeType's stem darkening adds to a regular weight's
+/// one-pixel stems at these sizes, and less than a bold's.
+pub fn darkening(size: u32) -> f32 {
+    let size = size as f32;
+    ((18.0 - size) / 30.0).clamp(0.0, 0.3)
 }
 
 fn floor(x: f32) -> f32 {
@@ -490,37 +551,202 @@ fn abs(x: f32) -> f32 {
     if x < 0.0 { -x } else { x }
 }
 
-/// `glyph` of `font` drawn `size` pixels per em; None if the size is 0
-/// or past SIZE_MAX, or the glyph's data is broken.
+/// A square root without the standard library (no_std): the float's
+/// exponent halved for a first guess, then Newton's steps - three are
+/// within a float's precision for the lengths of an outline's edges.
+fn sqrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut r = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    for _ in 0..3 {
+        r = 0.5 * (r + x / r);
+    }
+    r
+}
+
+/// `glyph` of `font` drawn `size` pixels per em, the outline as it is
+/// (`Render::PLAIN`); None if the size is 0 or past SIZE_MAX, or the
+/// glyph's data is broken.
 pub fn rasterise(font: &Font, glyph: u16, size: u32) -> Option<Glyph> {
+    rasterise_with(font, glyph, size, Render::PLAIN)
+}
+
+/// Font units up and down to pixels, light hinting's way when asked, as
+/// FreeType's autohinter does it (`af_latin_metrics_scale_dim`): the
+/// small letters' height, with the round ones' overshoot ('o'), fitted
+/// to whole pixels - rounded up from three eighths of a pixel (`(v + 40)
+/// & ~63` in its 64ths: small letters are better a pixel taller than
+/// squashed) - and the glyph scaled up or down by as much; then the flat
+/// tops, the x-height and the capitals' height, each rounded to a pixel's
+/// edge at that scale, what is between them stretched to fit, what is
+/// above the capitals at the glyph's scale. For DejaVu Sans Mono at 9 to
+/// 14 pixels, the heights FreeType gives, every one (text_quality.rs).
+struct Vertical {
+    scale: f32,
+    hinting: bool,
+    x_height: f32,
+    x_pixels: f32,
+    below_x: f32,
+    cap_height: f32,
+    cap_pixels: f32,
+    below_cap: f32,
+}
+
+impl Vertical {
+    fn new(font: &Font, scale: f32, hinting: bool) -> Vertical {
+        let (x_height, cap_height) = (font.x_height, font.cap_height);
+        let usable = x_height > 0.0 && cap_height > x_height;
+        let shoot = font.x_overshoot * scale;
+        // The glyph's own scale once the small letters are fitted.
+        let fitted = if usable { scale * floor(shoot + 0.625).max(1.0) / shoot } else { scale };
+        let x_pixels = floor(x_height * fitted + 0.5).max(1.0);
+        let cap_pixels = floor(cap_height * fitted + 0.5).max(x_pixels + 1.0);
+        Vertical {
+            scale: if hinting && usable { fitted } else { scale },
+            hinting: hinting && usable,
+            x_height,
+            x_pixels,
+            below_x: fitted,
+            cap_height,
+            cap_pixels,
+            below_cap: if usable { (cap_pixels - x_pixels) / (cap_height - x_height) } else { scale },
+        }
+    }
+
+    fn map(&self, y: f32) -> f32 {
+        if !self.hinting {
+            return y * self.scale;
+        }
+        // A flat edge a little off a reference height (a quarter of a
+        // pixel) is taken to be on it, as the autohinter's blue zones
+        // take it: DejaVu's 'z' is 2 units above its 'x'.
+        let fuzz = 0.25 / self.scale;
+        let y = [0.0, self.x_height, self.cap_height].into_iter().find(|r| abs(y - r) <= fuzz).unwrap_or(y);
+        if y <= self.x_height {
+            y * self.below_x
+        } else if y <= self.cap_height {
+            self.x_pixels + (y - self.x_height) * self.below_cap
+        } else {
+            self.cap_pixels + (y - self.cap_height) * self.scale
+        }
+    }
+}
+
+/// The contours (in pixels, y up) made `amount` pixels wider, half on
+/// each side, sideways only (FreeType's `FT_Outline_EmboldenXY` with no
+/// height): each point moved out along its two edges' normals, so a
+/// stroke widens and what light hinting put on whole pixels up and down
+/// stays there.
+fn embolden(contours: &mut [Vec<Point>], amount: f32) {
+    // Which way round the outline goes (its area's sign, y up): outward
+    // is left of the way a clockwise contour goes, right of the other.
+    let mut area = 0.0;
+    for contour in contours.iter() {
+        for (n, p) in contour.iter().enumerate() {
+            let q = &contour[(n + 1) % contour.len()];
+            area += p.x * q.y - q.x * p.y;
+        }
+    }
+    let clockwise = area < 0.0;
+    let half = amount / 2.0;
+    for contour in contours.iter_mut() {
+        let n = contour.len();
+        if n < 3 {
+            continue;
+        }
+        let original = contour.clone();
+        let distinct = |from: usize, step: isize| -> Option<(f32, f32)> {
+            let here = original[from];
+            (1..n).find_map(|k| {
+                let other = original[((from as isize + step * k as isize).rem_euclid(n as isize)) as usize];
+                let (dx, dy) = (here.x - other.x, here.y - other.y);
+                let length = sqrt(dx * dx + dy * dy);
+                (length > 1e-4).then(|| (-step as f32 * dx / length, -step as f32 * dy / length))
+            })
+        };
+        for i in 0..n {
+            let (Some(incoming), Some(outgoing)) = (distinct(i, -1), distinct(i, 1)) else { continue };
+            let outward = |(dx, dy): (f32, f32)| if clockwise { (-dy, dx) } else { (dy, -dx) };
+            let (a, b) = (outward(incoming), outward(outgoing));
+            // The miter: the sum of the normals over 1 + their dot, so a
+            // corner's two sides both move by `half`; a needle-sharp one
+            // is held to twice that.
+            let d = (1.0 + a.0 * b.0 + a.1 * b.1).max(0.5);
+            contour[i].x += (a.0 + b.0) / d * half;
+        }
+    }
+}
+
+/// FreeType's default LCD filter (`FT_LCD_FILTER_DEFAULT`): five taps
+/// over the subpixels, in 256ths - colour fringes softened, the sum one.
+const LCD_FILTER: [u32; 5] = [8, 77, 86, 77, 8];
+
+/// `glyph` of `font` at `size` pixels per em, drawn as `render` says.
+pub fn rasterise_with(font: &Font, glyph: u16, size: u32, render: Render) -> Option<Glyph> {
     if size == 0 || size > SIZE_MAX {
         return None;
     }
     let scale = size as f32 / f32::from(font.units_per_em);
     let outline = font.outline(glyph)?;
     let advance = (f32::from(font.advance(glyph)) * scale + 0.5) as u32;
+    // Into pixels, y up: hinted and widened if asked.
+    let vertical = Vertical::new(font, scale, render.hinting);
+    let mut contours: Vec<Vec<Point>> = outline.contours.iter().map(|c| c.iter().map(|p| Point { x: p.x * scale, y: vertical.map(p.y), on: p.on }).collect()).collect();
+    let amount = if render.darken { darkening(size) } else { 0.0 };
+    if amount > 0.0 {
+        embolden(&mut contours, amount);
+    }
     // The bounds, from the points (a curve stays inside its points).
     let mut bounds: Option<(f32, f32, f32, f32)> = None;
-    for point in outline.contours.iter().flatten() {
-        let (x, y) = (point.x * scale, point.y * scale);
+    for point in contours.iter().flatten() {
+        let (x, y) = (point.x, point.y);
         bounds = Some(match bounds {
             None => (x, y, x, y),
             Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
         });
     }
     let Some((x0, y0, x1, y1)) = bounds else {
-        return Some(Glyph { advance, ..Glyph::default() });
+        return Some(Glyph { advance, subpixel: render.subpixel, ..Glyph::default() });
     };
-    let (left, bottom, right, top) = (floor(x0) as i32, floor(y0) as i32, ceil(x1) as i32, ceil(y1) as i32);
+    // Hinted edges are on whole pixels, give or take a float's error: not
+    // a row of nothing above them (a hundredth of a pixel is nothing).
+    let slack = if render.hinting { 0.01 } else { 0.0 };
+    let (mut left, bottom, mut right, top) = (floor(x0 + slack) as i32, floor(y0 + slack) as i32, ceil(x1 - slack) as i32, ceil(y1 - slack) as i32);
+    if render.subpixel {
+        // The filter spreads each subpixel two to either side: a pixel
+        // more each side holds it.
+        left -= 1;
+        right += 1;
+    }
     let width = (right - left).max(1) as u32;
     let height = (top - bottom).max(1) as u32;
-    let mut raster = Raster::new(width as usize, height as usize);
-    // Font units to the bitmap: y down, from its top-left corner.
-    let place = |p: &Point| (p.x * scale - left as f32, top as f32 - p.y * scale);
-    for contour in &outline.contours {
+    let across = if render.subpixel { 3 } else { 1 };
+    let mut raster = Raster::new(width as usize * across, height as usize);
+    // Pixels to the bitmap: y down, from its top-left corner; three
+    // columns a pixel for subpixels.
+    let place = |p: &Point| ((p.x - left as f32) * across as f32, top as f32 - p.y);
+    for contour in &contours {
         raster.contour(contour, &place);
     }
-    Some(Glyph { width, height, left, top, advance, coverage: raster.coverage() })
+    let mut coverage = raster.coverage();
+    if render.subpixel {
+        let row = width as usize * 3;
+        let mut filtered = vec![0u8; coverage.len()];
+        for (from, to) in coverage.chunks(row).zip(filtered.chunks_mut(row)) {
+            for (i, out) in to.iter_mut().enumerate() {
+                let mut sum = 0;
+                for (k, weight) in LCD_FILTER.iter().enumerate() {
+                    if let Some(&c) = (i + k).checked_sub(2).and_then(|j| from.get(j)) {
+                        sum += weight * u32::from(c);
+                    }
+                }
+                *out = ((sum + 128) >> 8).min(255) as u8;
+            }
+        }
+        coverage = filtered;
+    }
+    Some(Glyph { width, height, left, top, advance, coverage, subpixel: render.subpixel })
 }
 
 /// The area each edge leaves under it, row by row; summed along a row,

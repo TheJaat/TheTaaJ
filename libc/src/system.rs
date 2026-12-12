@@ -443,6 +443,26 @@ pub extern "C" fn getsid(process: c_int) -> c_int {
     }
 }
 
+/// `getpgid(process)`: the process group a process is in - its own, as
+/// for getsid.
+#[no_mangle]
+pub extern "C" fn getpgid(process: c_int) -> c_int {
+    getsid(process)
+}
+
+/// `getpgrp()`: the caller's process group: itself.
+#[no_mangle]
+pub extern "C" fn getpgrp() -> c_int {
+    getpid()
+}
+
+/// `getppid()`: TheTaaJ does not tell a process which program started
+/// it: 0, as Linux says of a parent outside the caller's view.
+#[no_mangle]
+pub extern "C" fn getppid() -> c_int {
+    0
+}
+
 /// `setgroups(count, groups)`: the supplementary groups. TheTaaJ has no
 /// groups (users and their groups come with K108): none is what every
 /// program has, so asking for none succeeds, and any is refused (EPERM).
@@ -485,7 +505,9 @@ pub struct Utsname {
 /// The CPU's name, as `uname -m` says it elsewhere.
 #[cfg(target_arch = "aarch64")]
 const MACHINE: &[u8] = b"aarch64";
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "riscv64")]
+const MACHINE: &[u8] = b"riscv64";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 const MACHINE: &[u8] = b"x86_64";
 
 /// `uname(out)`: what system this is (see sys/utsname.h). LLVM asks it
@@ -520,8 +542,8 @@ pub unsafe extern "C" fn uname(out: *mut Utsname) -> c_int {
 /// sys/resource.h's `struct rlimit`.
 #[repr(C)]
 pub struct Rlimit {
-    current: u64,
-    maximum: u64,
+    pub(crate) current: u64,
+    pub(crate) maximum: u64,
 }
 
 const RLIM_INFINITY: u64 = u64::MAX;

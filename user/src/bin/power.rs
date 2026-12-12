@@ -43,7 +43,9 @@ enum Way {
     /// none (resetting still works); and the power button's event
     /// registers and the SCI's line, if it has one (K15).
     Acpi(acpi::Controls, Result<(u8, u8), &'static str>, Option<(acpi::Events, Handle)>),
-    Psci(Handle),
+    /// The firmware's calls, made by the kernel through the power
+    /// handle: PSCI's (AArch64) or the SBI's (RISC-V) - the name says.
+    Firmware(Handle, &'static str),
 }
 
 /// The ports, through the instructions that reach them (`in`, `out`):
@@ -88,7 +90,8 @@ fn start(described: Handle) -> Result<Way, &'static str> {
         return Err("a description without its handles");
     }
     match info.kind {
-        power::PSCI => Ok(Way::Psci(handles[0])),
+        power::PSCI => Ok(Way::Firmware(handles[0], "PSCI")),
+        power::SBI => Ok(Way::Firmware(handles[0], "SBI")),
         power::ACPI => acpi_start(&info, &handles[..count]),
         _ => Err("a kind of power control this program does not know"),
     }
@@ -181,8 +184,8 @@ fn act(way: &Way, request: u8) -> &'static str {
             taaj::sleep(SAID);
             acpi::reset(&mut Ports, controls)
         }
-        (Way::Psci(handle), power::OFF | power::RESET) => {
-            println!("[power] {} (PSCI)", if request == power::OFF { "switching off" } else { "resetting" });
+        (Way::Firmware(handle, name), power::OFF | power::RESET) => {
+            println!("[power] {} ({name})", if request == power::OFF { "switching off" } else { "resetting" });
             taaj::sleep(SAID);
             match taaj::power(*handle, request) {
                 Ok(()) | Err(_) => "the firmware refused",
@@ -229,7 +232,8 @@ fn main() -> i64 {
                 println!("[power] the power button: armed (PM1 events at {:#x}, the SCI)", events.pm1a);
             }
         }
-        Way::Psci(_) => println!("[power] PSCI: SYSTEM_OFF and SYSTEM_RESET; ready"),
+        Way::Firmware(_, "PSCI") => println!("[power] PSCI: SYSTEM_OFF and SYSTEM_RESET; ready"),
+        Way::Firmware(_, name) => println!("[power] {name}: off and reset; ready"),
     }
     let mut button = match &way {
         Way::Acpi(_, _, Some((events, line))) => Some((*events, *line)),

@@ -83,6 +83,14 @@ request Zoom 17
 request Reader 18
     on: u8
 
+# The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 is desktop-3's display crash test, 20 power-1's Blank.)
+request Theme 21
+    look: u8
+
+# The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
+request Monitors 23
+    count: u8
+
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 reply SizeAnswer
     kind: u8

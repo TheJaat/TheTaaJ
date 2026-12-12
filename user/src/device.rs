@@ -52,11 +52,34 @@ pub fn interrupt_entry(handle: Handle, index: u16) -> Result<Handle, Error> {
 /// Memory object `memory` of this program's (held with WRITE) mapped for
 /// the device (K80), below 2^`bits` in the device's addresses (0: 64
 /// bits): the mapping's handle - closing it takes the memory back - and
-/// the address the device knows it by. NotFound without an IOMMU.
+/// the address the device knows it by. NotFound without an IOMMU. A
+/// handle without WRITE (but READ) is mapped for the device to read
+/// only: see `dma_map_for`.
 pub fn dma_map(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64), Error> {
+    dma_map_for(handle, memory, bits).map(|(mapping, at, _)| (mapping, at))
+}
+
+/// As `dma_map`, and whether the device may write the memory (K221):
+/// false if the handle held only READ.
+pub fn dma_map_for(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64, bool), Error> {
     let mut inout = bits;
     let mapping = device(handle, op::DMA_MAP, memory, &raw mut inout as u64)?;
-    Ok((mapping, inout))
+    Ok((mapping, inout & !1, inout & 1 == 0))
+}
+
+/// A display controller's screens (K232): `pages` pages in one memory
+/// object - one buffer to the CPU - made of runs of contiguous memory,
+/// each written to `runs` as (physical address, bytes); how many. Only a
+/// GPU may (NotFound for others), at most
+/// `abi::device::SCREENS_PAGES_MAX`.
+pub fn dma_pieces(handle: Handle, pages: u64, runs: &mut [(u64, u64); op::PIECES_MAX]) -> Result<(Handle, usize), Error> {
+    let mut words = [0u64; 1 + 2 * op::PIECES_MAX];
+    let memory = device(handle, op::DMA_PIECES, pages, words.as_mut_ptr() as u64)?;
+    let count = (words[0] as usize).min(op::PIECES_MAX);
+    for (n, run) in runs.iter_mut().enumerate().take(count) {
+        *run = (words[1 + 2 * n], words[2 + 2 * n] * crate::page_size());
+    }
+    Ok((memory, count))
 }
 
 /// `pages` pages of contiguous memory for the device to DMA to, and

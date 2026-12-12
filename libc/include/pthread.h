@@ -58,7 +58,7 @@ typedef struct {
 } pthread_cond_t;
 
 typedef struct {
-    int clock; /* pthread_condattr_setclock's: CLOCK_REALTIME (0) or CLOCK_MONOTONIC */
+    int clock; /* pthread_condattr_setclock's: CLOCK_REALTIME (0) or CLOCK_MONOTONIC; 0x100: process-shared (K211) */
 } pthread_condattr_t;
 
 typedef struct {
@@ -130,13 +130,22 @@ int pthread_mutexattr_init(pthread_mutexattr_t *attr);
 int pthread_mutexattr_destroy(pthread_mutexattr_t *attr);
 int pthread_mutexattr_settype(pthread_mutexattr_t *attr, int kind);
 int pthread_mutexattr_gettype(const pthread_mutexattr_t *attr, int *kind);
-/* Robust mutexes (J59), within one program: a thread that ends holding
- * one leaves it to the next locker with EOWNERDEAD, who says it
- * consistent again - or unlocks it, and it is ENOTRECOVERABLE for good. */
+/* Robust mutexes (J59; between programs K211): a thread that ends
+ * holding one - however it ends - leaves it to the next locker with
+ * EOWNERDEAD, who says it consistent again - or unlocks it, and it is
+ * ENOTRECOVERABLE for good. */
 #define PTHREAD_MUTEX_STALLED 0
 #define PTHREAD_MUTEX_ROBUST 1
 int pthread_mutexattr_setrobust(pthread_mutexattr_t *attr, int robust);
 int pthread_mutexattr_getrobust(const pthread_mutexattr_t *attr, int *robust);
+/* PTHREAD_PROCESS_SHARED (K211): a mutex or condition in a memory object
+ * two programs map works between them (the kernel's shared futexes).
+ * A mutex's owner is the kernel's thread number, so a recursive,
+ * error-checking or robust one works between programs too; a robust
+ * one whose owner is killed, faults or execs is marked "owner died" by
+ * the kernel (ROBUST_LIST_SET), and its next locker gets EOWNERDEAD. */
+int pthread_mutexattr_setpshared(pthread_mutexattr_t *attr, int shared);
+int pthread_mutexattr_getpshared(const pthread_mutexattr_t *attr, int *shared);
 int pthread_mutex_consistent(pthread_mutex_t *mutex);
 
 int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr);
@@ -151,6 +160,8 @@ int pthread_condattr_destroy(pthread_condattr_t *attr);
  * (the default) or CLOCK_MONOTONIC (not moved by setting the date). */
 int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock);
 int pthread_condattr_getclock(const pthread_condattr_t *attr, clockid_t *clock);
+int pthread_condattr_setpshared(pthread_condattr_t *attr, int shared);
+int pthread_condattr_getpshared(const pthread_condattr_t *attr, int *shared);
 int pthread_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr);
 int pthread_cond_destroy(pthread_cond_t *cond);
 int pthread_cond_signal(pthread_cond_t *cond);

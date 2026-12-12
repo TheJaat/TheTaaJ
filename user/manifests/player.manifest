@@ -1,0 +1,9 @@
+# player (K236): a media player - its window, the sound card, and the
+# file it plays, which it may not change (as play).
+uses windows
+uses audio
+uses files from files.look
+uses tmp from tmp.look
+uses mnt from mnt.look
+uses dev
+uses proc

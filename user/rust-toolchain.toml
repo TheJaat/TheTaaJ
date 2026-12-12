@@ -7,6 +7,8 @@
 # "stable" would move under it every six weeks. Raised only on purpose,
 # in all three files at once (user/, libc/, kernel/kernel64/).
 channel = "1.100.0"
-targets = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"]
+# hardfloat-1: aarch64-unknown-none (hard float) for the programs; on the
+# PC a target of TheTaaJ's own (../targets/), built from rust-src.
+targets = ["aarch64-unknown-none"]
 profile = "minimal"
-components = ["clippy"]
+components = ["clippy", "rust-src"]

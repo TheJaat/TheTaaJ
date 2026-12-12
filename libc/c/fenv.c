@@ -11,6 +11,9 @@
  * AArch64 has one: FPCR (rounding in bits 22-23, the traps, off) and
  * FPSR (the flags in bits 0-4).
  *
+ * RISC-V has one too: fcsr, the flags in bits 0-4, the rounding mode in
+ * bits 5-7, and no traps to mask.
+ *
  * Nothing traps: every exception stays masked, as at a program's start,
  * so raising one only sets its flag. musl's fenv does the same, and the
  * constants are musl's for each CPU. */
@@ -190,9 +193,70 @@ int fesetenv(const fenv_t *env)
     return 0;
 }
 
+#elif defined(__riscv)
+
+static unsigned long fflags(void)
+{
+    unsigned long value;
+    __asm__ volatile("frflags %0" : "=r"(value));
+    return value;
+}
+
+static void set_fflags(unsigned long value)
+{
+    __asm__ volatile("fsflags %0" : : "r"(value));
+}
+
+int feclearexcept(int excepts)
+{
+    set_fflags(fflags() & ~(unsigned long)(excepts & FE_ALL_EXCEPT));
+    return 0;
+}
+
+int feraiseexcept(int excepts)
+{
+    set_fflags(fflags() | (unsigned long)(excepts & FE_ALL_EXCEPT));
+    return 0;
+}
+
+int fetestexcept(int excepts)
+{
+    return (int)(fflags() & (unsigned long)(excepts & FE_ALL_EXCEPT));
+}
+
+int fegetround(void)
+{
+    unsigned long value;
+    __asm__ volatile("frrm %0" : "=r"(value));
+    return (int)value;
+}
+
+int fesetround(int round)
+{
+    if (round != FE_TONEAREST && round != FE_DOWNWARD && round != FE_UPWARD && round != FE_TOWARDZERO)
+        return -1;
+    __asm__ volatile("fsrm %0" : : "r"((unsigned long)round));
+    return 0;
+}
+
+int fegetenv(fenv_t *env)
+{
+    unsigned long value;
+    __asm__ volatile("frcsr %0" : "=r"(value));
+    env->__fcsr = (unsigned int)value;
+    return 0;
+}
+
+int fesetenv(const fenv_t *env)
+{
+    unsigned long value = env == FE_DFL_ENV ? 0 : env->__fcsr;
+    __asm__ volatile("fscsr %0" : : "r"(value));
+    return 0;
+}
+
 #endif
 
-/* The rest is the same on both, built on the above. */
+/* The rest is the same on every CPU, built on the above. */
 
 int fegetexceptflag(fexcept_t *flags, int excepts)
 {

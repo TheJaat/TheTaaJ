@@ -103,6 +103,12 @@ Read it from top to bottom:
 
 The `// ...` parts save and load the floating-point and vector registers (with `xsave` or `fxsave`) into a block below the stack pointer. Chapter 03 explains why a kernel must save those for user programs.
 
+**Proved at every boot (hardfloat-1).** Every user program is hard float since hardfloat-1, so these registers hold its numbers across every interrupt. `[selftest] fpu` (`selftest/fpu.rs`) checks the save on the machine, not by reading this code:
+- A thread made after another has filled every register must find the reset state.
+- Two threads pinned to one CPU, never yielding, each with its own values in every vector register and its own rounding mode, check them all whenever the other has run in between, at least 8 times each.
+
+Two kernels built without the save each failed one of the two checks on every boot (hardfloat-1's journal entry).
+
 A brand-new thread has never called `switch_context`. So the kernel fakes a stack for it that looks as if it had: six zero "registers" and a return address that points to `thread_trampoline`. The first `ret` lands there. The trampoline clears RBP (so a debugger walking the stack stops here), aligns the stack, and calls `thread_entry`, which runs the thread's code. `ud2` is an instruction that always faults; it is there because `thread_entry` never returns.
 
 `global_asm!` is a Rust macro that puts assembly into the program as it is, outside any function. `{entry}` is replaced by the address of a Rust function given further down in the macro.
@@ -1195,9 +1201,16 @@ pub extern "C" fn nice(increment: c_int) -> c_int {
 
 `SCHED_FIFO` and `SCHED_RR` (the POSIX real-time policies) return EPERM: a program may not make itself real-time. Since entry 315, priorities -20 to -1 do behave as a real-time class (section 12), but only init and those it gives such a priority use them.
 
+**CPUs past 64 (K258, `sched-22`).** SCHED_SET's affinity is one `u64`: CPUs 0 to 63, with all ones meaning every CPU. The kernel itself keeps a `CpuSet` of 256 bits (K102), so a machine of 96 CPUs had CPUs a program could not name. SCHED_AFFINITY (88) takes the set as a buffer instead: bit n of byte i is CPU 8i + n, the same order as a C `cpu_set_t` on a little-endian machine. It reads a buffer of any length, but only its first 32 bytes (`abi::sched::AFFINITY_BYTES`, the kernel's 256 CPUs) and only once, through `copy_from_user`:
+
+- **set:** bits for CPUs that are not there are ignored; a set with none that is gets InvalidArgument (EINVAL), not a thread that can never run again;
+- **get:** the bits for CPUs not there are 0, and a longer buffer's rest is zeroed. A buffer too short for a CPU of the set is refused (EINVAL), never cut: the program would take the thread for kept to fewer CPUs than it is.
+
+The rules are in two host-tested functions, `smp::affinity_from_program` and `affinity_to_program`. A process's own affinity, which its new threads take, is a `CpuSet` too now. The old 64-bit call means what it did. libc's `cpu_set_t` grew to glibc's 1024 CPUs, and `sched_setaffinity`/`sched_getaffinity` pass the whole buffer, whatever size the program gives.
+
 **Inheritance (entry 130).** A program is started by init, so "the parent" is init, which is at -20. The child must not get init's priority. Instead, the program that **asked** for the child is recorded: MEMORY_CREATE notes the maker's priority on the memory object that holds the program file (chapter 06 explains this path). When init starts the program from that object, the kernel applies it, clamped to the child's own ceiling:
 
-`kernel/kernel64/src/ipc.rs:830-838`
+`kernel/kernel64/src/ipc.rs:879-887`
 ```rust
     // A child takes the priority of the one who asked for it - its
     // `nice` (K190, journal entry 130) - the way it takes its memory
@@ -1299,7 +1312,7 @@ From entry 128:
 Entry 128 measured `nanosleep(1 ms)` at 1.025 ms (was 10-20 ms), and a `setitimer` every 5 ms rang 12 times in 60 ms. The boot self-test checks that the tick count does not run ahead when timer interrupts are late (`kernel/kernel64/src/selftest.rs:315`):
 
 ```
-[selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 3 (at least 3)
+[selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 3 (at least 3) in 35 ms
 ```
 
 The thread test (`make thread64-test`) and the C library tests (`make libc-test`) exercise the POSIX timers and `poll` timeouts.
@@ -1337,7 +1350,7 @@ Where it stops: the kernel does not know what the number means. It only compares
 
 The kernel keeps 64 **buckets**. A waiter goes into the bucket chosen by a hash of (process id, address). Since entry 253 (K70) each bucket has its own lock, and each waiter has its own wait queue and an atomic address (so requeue can move it).
 
-`kernel/kernel64/src/futex.rs:74-115` (trimmed)
+`kernel/kernel64/src/futex.rs:74-116` (trimmed)
 ```rust
 pub fn wait(address: u64, expected: u64, deadline: Deadline) -> Result<u64, Error> {
     let expected = u32::try_from(expected).map_err(|_| Error::InvalidArgument)?;
@@ -1358,8 +1371,9 @@ pub fn wait(address: u64, expected: u64, deadline: Deadline) -> Result<u64, Erro
 
     let woken = || !waiter.woken.load(Ordering::Acquire);
     let how = match deadline {
-        Deadline::Tick(at) => threads::wait_any_until(&[&waiter.queue], (at != 0).then_some(at), woken),
-        Deadline::Nanoseconds(at) => threads::wait_any_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
+        // A deadline gone answers at once (portwait-1): no timer set.
+        Deadline::Tick(at) => crate::ipc::wait_until(&[&waiter.queue], (at != 0).then_some(at), woken),
+        Deadline::Nanoseconds(at) => crate::ipc::wait_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
     };
     if how == Waited::Done {
         return Ok(0);
@@ -1413,6 +1427,18 @@ Entry 253 also added:
 
 Entry 314 went further: THREAD_INTERRUPT (67) lets one thread cut short another thread's kernel wait, so `pthread_cancel` works inside a blocking call, with cleanup handlers run. Robust mutexes (a mutex whose holder died is reported to the next locker) came then too.
 
+**Between programs (K211).** `sched-7` met a futex word in shared memory by its memory object and offset (FUTEX_WAIT_SHARED, FUTEX_WAKE_SHARED), so a mutex two programs map works between them. Robust mutexes between programs came with `sched-23`. Within one program, libc marks a robust mutex "owner died" at `pthread_exit`. But a program that is killed, faults or execs runs none of its own code again, so only the kernel can do it.
+
+So each thread tells the kernel where its list of held robust mutexes is: ROBUST_LIST_SET (89), as Linux's `set_robust_list`. As the thread ends, in its own address space before teardown, `futex::release_robust` walks the list (`kernel64::robust::release`). It marks each word whose owner is that thread `OWNER_DIED`, keeping `WAITING`, and wakes one waiter.
+
+The list is the program's memory, so nothing in it is trusted:
+
+- the walk stops after 2048 entries, at an entry met twice, and at the first read that fails;
+- a word is changed only if its owner is the dying thread, by one compare-and-swap;
+- the "pending" slot covers a lock half taken or half let go.
+
+A mutex's owner is now the kernel's thread number (`abi::robust::owner_of`), not a number of the program's own, so the kernel can tell it. An entry names its mutex's word rather than lying inside the mutex, so `pthread_mutex_t` kept its size.
+
 ### Why this way
 
 From entries 095 and 253 (the reasons in the last two rows are inferred from the code comments):
@@ -1426,6 +1452,7 @@ From entries 095 and 253 (the reasons in the last two rows are inferred from the
 | Timed waits | A new call with ns deadlines (253) | Ticks: 10 ms resolution |
 | Two-bucket lock order | Lower-numbered bucket first (inferred) | Any order: two requeues in opposite directions could deadlock |
 | Cancel | Deferred, plus THREAD_INTERRUPT for waits (253, 314) | Asynchronous cancel: a thread could be stopped while holding a lock |
+| Robust mutexes between programs | The kernel walks a list the thread registered, as it ends (K211) | The library alone: a killed program runs none of its code. A list inside the mutex (Linux's): `pthread_mutex_t` would grow, and every program's and Rust's view of it with it |
 
 ### See it work
 
@@ -1521,6 +1548,8 @@ The key line is `more = ns * NICE_0 * many / (weight * 1000)`:
 - Dividing by 1000 turns nanoseconds into microseconds.
 - `NICE_0 / weight` makes the clock run slower for heavy threads. A nice -5 thread (weight 3121) gains about a third of a microsecond of virtual time per real microsecond; a nice 5 thread (weight 335) gains about three.
 - `many` is the group's count of runnable threads (entry 315, K100), capped at 64. A program with 4 busy threads has each thread's clock run 4 times as fast, so the 4 together get one share.
+- A group may sit in another (`Group::within`, sched-17): a group of processes counts its processes that have a runnable thread, and `many` is the product of the counts on the way out (`Group::scale`), capped at 64. Three processes of two busy threads in one group: each thread's clock runs 6 times as fast, and the group gets one share.
+- Groups of processes are capabilities (sched-18). SCHED_GROUP_CREATE (87) makes one inside a group its caller holds, or beside the caller with 0. A program started with `startup::GROUP` and a group handle (the last one handed over) goes in that group - or, through init, with `startup::GROUP` in its run request's `flags` (two bytes since the group moved there: `kind`'s bit 0x08 is K262's STOPPED); without it, the program goes beside its starter, so no program leaves its group by starting another. init and the shell decide who shares a group, not the kernel.
 
 `saturating_mul` multiplies but stops at the largest `u64` instead of wrapping around. When the virtual time passes the current deadline, a new deadline is set one slice on. A woken thread whose deadline is earlier than the running thread's preempts it (`offer_from`, section 6, compares keys). A thread that wakes is **placed** within one slice of the queue's current virtual time (`place`, `sched.rs:803-809`), so a thread that slept a long time cannot come back with a tiny virtual time and take the CPU for seconds.
 
@@ -1579,6 +1608,7 @@ From entries 254 and 315 (several reasons are inferred from the code comments, a
 | Weights | Linux's table, nice 0 = 1024 (315) | A new table: Linux's is well tested and known to users (inferred) |
 | Waking threads | Placed within a slice (315) | Their old virtual time: a long sleeper would take the CPU for long |
 | Fairness between programs | A group's runnable count multiplies virtual time, cap 64 (315, K100) | Per-thread only: more threads, more CPU |
+| Groups of programs | Nested groups, the counts multiplied (sched-17, K100) | A second level of queues (`policy::Groups`): a pick per level at every switch |
 | Budgets | Scheduling contexts as kernel objects (315, K97) | Per-process limits only: a server could not run on its client's budget |
 | Overrun | Owed and paid back (315) | Ignored: a thread would always get a little more than its share |
 | Server time | Charged to the client (315, K98) | Charged to the server: clients could escape their budgets through servers |

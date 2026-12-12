@@ -990,6 +990,28 @@ fn search_path() -> Vec<String> {
     }
 }
 
+/// Where a command - a name with no '/' - would be started from, as
+/// `start` looks for it: the first directory of PATH holding a file of
+/// that name, from the root. For the shell's `command -v`, `type` and
+/// `hash` (J122). None if none does.
+pub(crate) fn find_command(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let directories = search_path();
+    with(|state| {
+        let files: &taaj::files::Files = state.files()?;
+        directories
+            .iter()
+            .map(|directory| match directory.as_str() {
+                "" => files.resolve(name),
+                directory => files.resolve(&alloc::format!("{}/{name}", directory.trim_end_matches('/'))),
+            })
+            .find(|file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))))
+            .map(|file| alloc::format!("/{file}"))
+    })
+}
+
 /// A registry for a program in a tree of its own: this program's names,
 /// each meaning what it means here, but the file services - "files",
 /// "files.look", /tmp's "tmp" and "tmp.look" (J64), /dev's "dev" (J65)
@@ -1054,16 +1076,16 @@ fn ask_init(
         },
     };
     let Standard { input, output, error, screen, rest } = standard;
-    let mut flags = 0u8;
+    let mut flags = 0u16;
     // In the order of their bits: stdout, services, stdin, stderr.
     for (handle, flag) in [(output, STDOUT), (registry, SERVICES), (input, STDIN), (error, STDERR)] {
         if let Some(handle) = handle {
             given.push(handle);
-            flags |= flag as u8;
+            flags |= flag as u16;
         }
     }
     if output.is_some() && screen {
-        flags |= SCREEN as u8;
+        flags |= SCREEN as u16;
     }
     // This program's mounts, each directory's channel shared: the child
     // sees the same names (J62). A mount whose channel can't be copied
@@ -1097,6 +1119,19 @@ fn ask_init(
     } else {
         0
     };
+    // Its group of processes (K100, `flags`' abi::startup::GROUP since
+    // sched-20 - not a `kind` bit, which has none left; MaK-WSL's mailbox
+    // 159): a new one beside this program, in this program's group - so
+    // the program started shares its starter's share (a service's helper
+    // the service's, a job's compilers the job's), as `taaj::start` does.
+    // After the descriptors' handle, before the reply's: init takes it as
+    // the last it passes on. Sent, it is the child's (the send moves it);
+    // not sent, `close_given` closes it with the rest. Without one - no
+    // group could be made - init puts the program among the sessions.
+    if let Ok(group) = taaj::sched_group_create(None) {
+        given.push(group);
+        flags |= abi::startup::GROUP as u16;
+    }
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];
     let Some(length) = abi::arguments::encode(arguments.iter().map(String::as_str), &mut encoded) else {
         close_given(&given);

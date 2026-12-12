@@ -387,6 +387,7 @@ pub extern "C" fn umask(_mask: c_uint) -> c_uint {
 // readdir's kinds (dirent.h).
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
 
 /// dirent.h's `struct dirent`.
 #[repr(C)]
@@ -435,7 +436,12 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
         let mut entries = Vec::from([(String::from("."), DT_DIR), (String::from(".."), DT_DIR)]);
         files
             .list(name, |entry, kind, _size| {
-                entries.push((String::from(entry), if matches!(kind, Kind::Directory) { DT_DIR } else { DT_REG }));
+                let kind = match kind {
+                    Kind::Directory => DT_DIR,
+                    Kind::Symlink => DT_LNK,
+                    Kind::File => DT_REG,
+                };
+                entries.push((String::from(entry), kind));
             })
             .map_err(reason)?;
         Ok((format!("/{}", files.resolve(name)), entries))

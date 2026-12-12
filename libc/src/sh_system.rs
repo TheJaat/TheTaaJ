@@ -25,13 +25,14 @@
 //! (abi::CHANNEL_QUEUE_MAX messages) - a longer one is refused rather
 //! than left waiting for a reader that has not started.
 
-use crate::sh::{Command, Kind, Redirection, Shell, System};
+use crate::sh::{Command, Disposition, Kind, Redirection, Shell, System};
 use crate::spawn::{close_fd, output_flags, reap, start_jobs, Action, Failed, Job, INPUT_FLAGS, READ_WRITE_FLAGS};
 use alloc::ffi::CString;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, CStr};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// TheTaaJ, as the shell sees it.
 struct TheTaaJ {
@@ -43,7 +44,7 @@ struct TheTaaJ {
 fn environment_bytes(environment: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     for entry in environment {
-        out.extend_from_slice(entry.as_bytes());
+        out.extend_from_slice(&crate::sh::text_bytes(entry));
         out.push(0);
     }
     out
@@ -79,7 +80,7 @@ fn why() -> &'static str {
 
 /// `path` opened with `flags`: its descriptor, or why not.
 fn open(path: &str, flags: c_int) -> Result<c_int, String> {
-    let name = CString::new(path).map_err(|_| format!("{path}: a zero byte in the name"))?;
+    let name = CString::new(crate::sh::outside(path)).map_err(|_| format!("{path}: a zero byte in the name"))?;
     // SAFETY: a string ending in a zero byte.
     let fd = unsafe { crate::descriptors::__taaj_open(name.as_ptr(), flags) };
     if fd < 0 {
@@ -99,7 +100,8 @@ fn here_document(text: &str) -> Result<c_int, String> {
     if crate::pipes::private_pipe(&mut ends) != 0 {
         return Err(String::from("no descriptor for a here-document's pipe"));
     }
-    let mut rest = text.as_bytes();
+    let bytes = crate::sh::text_bytes(text);
+    let mut rest = &bytes[..];
     while !rest.is_empty() {
         // SAFETY: the bytes of a live string.
         let wrote = unsafe { crate::descriptors::write(ends[1], rest.as_ptr().cast(), rest.len()) };
@@ -147,11 +149,14 @@ impl TheTaaJ {
         let environment = environment_bytes(&command.environment);
         if let Some(copy) = &command.shell {
             let script = format!("{}{}", copy.functions, copy.script);
-            let mut words: Vec<String> = alloc::vec![String::from("sh"), String::from("-c"), script, copy.zero.clone()];
-            words.extend(command.words.iter().cloned());
+            // The copy's script and words go as text: kept bytes put back
+            // (sh::outside), and kept again when the copy reads them.
+            let mut words: Vec<String> = alloc::vec![String::from("sh"), String::from("-c"), crate::sh::outside(&script), crate::sh::outside(&copy.zero)];
+            words.extend(command.words.iter().map(|word| crate::sh::outside(word)));
             Ok(Job { path: self.myself.clone(), words, actions, environment })
         } else {
-            Ok(Job { path: command.words[0].clone(), words: command.words.clone(), actions, environment })
+            let words: Vec<String> = command.words.iter().map(|word| crate::sh::outside(word)).collect();
+            Ok(Job { path: words[0].clone(), words, actions, environment })
         }
     }
 
@@ -203,6 +208,27 @@ impl TheTaaJ {
     }
 }
 
+/// The signals caught for `trap` and not yet run, a bit each.
+static CAUGHT: AtomicU64 = AtomicU64::new(0);
+
+/// A trapped signal's handler: it only says the signal came.
+extern "C" fn on_signal(signal: c_int) {
+    if (1..64).contains(&signal) {
+        CAUGHT.fetch_or(1 << signal, Ordering::AcqRel);
+    }
+}
+
+/// signal.h's SIG_DFL, SIG_IGN and SIG_ERR.
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+const SIG_ERR: usize = usize::MAX;
+
+extern "C" {
+    /// signal.c's `signal`.
+    #[link_name = "signal"]
+    fn signal_c(signal: c_int, handler: usize) -> usize;
+}
+
 impl System for TheTaaJ {
     /// Each descriptor changed, with a copy of what it was (-1 if it was
     /// not open).
@@ -234,29 +260,92 @@ impl System for TheTaaJ {
     }
 
     fn pipeline(&mut self, commands: &[Command]) -> i32 {
-        let Some((jobs, heres)) = self.jobs(commands) else { return 1 };
+        self.pipeline_statuses(commands).last().copied().unwrap_or(0)
+    }
+
+    /// Each command's status, in order: every one is waited for.
+    fn pipeline_statuses(&mut self, commands: &[Command]) -> Vec<i32> {
+        let Some((jobs, heres)) = self.jobs(commands) else { return alloc::vec![1] };
         let started = start_jobs(&jobs, None, None, "sh");
         heres.into_iter().for_each(|fd| close_fd(Some(fd)));
         match started {
-            Ok(ids) => ids.into_iter().fold(0, |_, id| status_of(reap(id))),
-            Err(Failed::NotStarted(code)) if code == crate::errno::ENOEXEC => 126,
-            Err(Failed::NotStarted(_)) => 127,
+            Ok(ids) => ids.into_iter().map(|id| status_of(reap(id))).collect(),
+            Err(Failed::NotStarted(code)) if code == crate::errno::ENOEXEC => alloc::vec![126],
+            Err(Failed::NotStarted(_)) => alloc::vec![127],
             // Not given the right to start programs, or no descriptor
             // for a pipe: said already.
-            Err(Failed::Refused(_)) => 126,
+            Err(Failed::Refused(_)) => alloc::vec![126],
         }
     }
 
+    /// Through libc's `signal` (signal.c): a caught signal sets its bit
+    /// in CAUGHT, and the shell runs its trap between commands.
+    fn trap_signal(&mut self, signal: c_int, how: Disposition) -> bool {
+        let handler = match how {
+            Disposition::Catch => on_signal as extern "C" fn(c_int) as usize,
+            Disposition::Ignore => SIG_IGN,
+            Disposition::Default => SIG_DFL,
+        };
+        // SAFETY: a signal number and a handler, as signal.c takes them;
+        // on_signal only sets a bit of an atomic.
+        !(1..64).contains(&signal) || unsafe { signal_c(signal, handler) } != SIG_ERR
+    }
+
+    fn caught(&mut self) -> Option<c_int> {
+        let pending = CAUGHT.load(Ordering::Acquire);
+        if pending == 0 {
+            return None;
+        }
+        let signal = pending.trailing_zeros();
+        CAUGHT.fetch_and(!(1 << signal), Ordering::AcqRel);
+        Some(signal as c_int)
+    }
+
+    fn find_program(&mut self, name: &str) -> Option<String> {
+        crate::spawn::find_command(name)
+    }
+
+    fn limit(&mut self, resource: c_int) -> Option<(u64, u64)> {
+        let mut limit = crate::system::Rlimit { current: 0, maximum: 0 };
+        // SAFETY: `limit` is writable.
+        (unsafe { crate::system::getrlimit(resource, &mut limit) } == 0).then_some((limit.current, limit.maximum))
+    }
+
+    fn set_limit(&mut self, resource: c_int, soft: Option<u64>, hard: Option<u64>) -> Result<(), String> {
+        let (now_soft, now_hard) = self.limit(resource).ok_or_else(|| String::from("no such limit"))?;
+        let wanted = crate::system::Rlimit { current: soft.unwrap_or(now_soft), maximum: hard.unwrap_or(now_hard) };
+        // SAFETY: `wanted` is readable.
+        match unsafe { crate::system::setrlimit(resource, &wanted) } {
+            0 => Ok(()),
+            _ => Err(String::from("this limit cannot be raised, or changed, here")),
+        }
+    }
+
+    fn set_umask(&mut self, mask: u32) {
+        crate::status::umask(mask);
+    }
+
+    /// This shell's own time; its children's is not counted here.
+    fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
+        (Some(taaj::process_cpu_ns()), None)
+    }
+
     fn capture(&mut self, command: &Command) -> (String, i32) {
+        let (output, status) = self.capture_bytes(command);
+        (String::from_utf8_lossy(&output).into_owned(), status)
+    }
+
+    /// The bytes the command wrote, every one (sh-fixes-2).
+    fn capture_bytes(&mut self, command: &Command) -> (Vec<u8>, i32) {
         let mut ends = [0; 2];
         if crate::pipes::private_pipe(&mut ends) != 0 {
             self.write(2, "sh: no descriptor for a command substitution's pipe\n");
-            return (String::new(), 126);
+            return (Vec::new(), 126);
         }
         let Some((jobs, heres)) = self.jobs(core::slice::from_ref(command)) else {
             close_fd(Some(ends[0]));
             close_fd(Some(ends[1]));
-            return (String::new(), 1);
+            return (Vec::new(), 1);
         };
         let started = start_jobs(&jobs, None, Some(ends[1]), "sh");
         heres.into_iter().for_each(|fd| close_fd(Some(fd)));
@@ -277,7 +366,7 @@ impl System for TheTaaJ {
             Ok(ids) => ids.into_iter().fold(0, |_, id| status_of(reap(id))),
             Err(_) => 127,
         };
-        (String::from_utf8_lossy(&output).into_owned(), status)
+        (output, status)
     }
 
     fn glob(&mut self, pattern: &str) -> Vec<String> {
@@ -291,7 +380,7 @@ impl System for TheTaaJ {
             fn glob(pattern: *const c_char, flags: c_int, errors: *const u8, found: *mut Glob) -> c_int;
             fn globfree(found: *mut Glob);
         }
-        let Ok(pattern) = CString::new(pattern) else { return Vec::new() };
+        let Ok(pattern) = CString::new(crate::sh::outside(pattern)) else { return Vec::new() };
         let mut found = Glob { count: 0, paths: core::ptr::null_mut(), offsets: 0 };
         // SAFETY: a string ending in a zero byte, and a glob_t of ours.
         let matched = unsafe { glob(pattern.as_ptr(), 0, core::ptr::null(), &mut found) };
@@ -300,7 +389,7 @@ impl System for TheTaaJ {
             for n in 0..found.count {
                 // SAFETY: glob gave `count` strings.
                 let path = unsafe { CStr::from_ptr(*found.paths.add(n)) };
-                out.push(path.to_string_lossy().into_owned());
+                out.push(crate::sh::text_from_bytes(path.to_bytes()));
             }
         }
         if !found.paths.is_null() {
@@ -316,7 +405,7 @@ impl System for TheTaaJ {
             Some(Kind::File { .. }) => return Err(String::from("not a directory")),
             None => return Err(String::from("no such directory")),
         }
-        let name = CString::new(path).map_err(|_| String::from("no such directory"))?;
+        let name = CString::new(crate::sh::outside(path)).map_err(|_| String::from("no such directory"))?;
         // SAFETY: a string ending in a zero byte.
         match unsafe { crate::status::chdir(name.as_ptr()) } {
             0 => Ok(()),
@@ -330,7 +419,7 @@ impl System for TheTaaJ {
     }
 
     fn kind(&mut self, path: &str) -> Option<Kind> {
-        crate::descriptors::with(|state| match state.files()?.stat(path).ok()? {
+        crate::descriptors::with(|state| match state.files()?.stat(&crate::sh::outside(path)).ok()? {
             (taaj::files::Kind::Directory, _) => Some(Kind::Directory),
             (taaj::files::Kind::File, size) => Some(Kind::File { size }),
             (taaj::files::Kind::Symlink, _) => None,
@@ -338,7 +427,13 @@ impl System for TheTaaJ {
     }
 
     fn write(&mut self, fd: u32, text: &str) {
-        let mut rest = text.as_bytes();
+        // A byte the shell kept (sh::text_bytes) goes out as itself.
+        self.write_bytes(fd, &crate::sh::text_bytes(text));
+    }
+
+    /// As they are: `printf '\303'` writes the one byte (sh-fixes-1).
+    fn write_bytes(&mut self, fd: u32, bytes: &[u8]) {
+        let mut rest = bytes;
         while !rest.is_empty() {
             // SAFETY: the bytes of a live string.
             let wrote = unsafe { crate::descriptors::write(fd as c_int, rest.as_ptr().cast(), rest.len()) };
@@ -357,10 +452,10 @@ impl System for TheTaaJ {
             // SAFETY: one byte of our own.
             let got = unsafe { crate::descriptors::read(0, (&mut byte as *mut u8).cast(), 1) };
             if got <= 0 {
-                return (!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned());
+                return (!line.is_empty()).then(|| crate::sh::text_from_bytes(&line));
             }
             if byte == b'\n' {
-                return Some(String::from_utf8_lossy(&line).into_owned());
+                return Some(crate::sh::text_from_bytes(&line));
             }
             line.push(byte);
         }
@@ -384,14 +479,14 @@ extern "C" {
 pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c_int {
     let mut arguments: Vec<String> = (0..argc.max(0) as usize)
         // SAFETY: the caller's promise.
-        .map(|n| unsafe { CStr::from_ptr(*argv.add(n)) }.to_string_lossy().into_owned())
+        .map(|n| crate::sh::text_from_bytes(unsafe { CStr::from_ptr(*argv.add(n)) }.to_bytes()))
         .collect();
     let mut environment = Vec::new();
     // SAFETY: environ is always an array of strings, ending in null.
     unsafe {
         let mut at = environ;
         while let Some(entry) = at.read().as_ref() {
-            environment.push(CStr::from_ptr(entry).to_string_lossy().into_owned());
+            environment.push(crate::sh::text_from_bytes(CStr::from_ptr(entry).to_bytes()));
             at = at.add(1);
         }
     }
@@ -448,13 +543,13 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
         let mut text = Vec::new();
         let read = crate::descriptors::with(|state| {
             let files = state.files().ok_or("this program was not given the files")?;
-            files.read(&file, |piece| text.extend_from_slice(piece)).map_err(|error| error.describe())
+            files.read(&crate::sh::outside(&file), |piece| text.extend_from_slice(piece)).map_err(|error| error.describe())
         });
         if let Err(why) = read {
             system.write(2, &format!("sh: {file}: {why}\n"));
             return 127;
         }
-        (String::from_utf8_lossy(&text).into_owned(), file)
+        (crate::sh::text_from_bytes(&text), file)
     };
     let mut shell = Shell::new(system, &environment, zero, arguments);
     shell.set_errexit(errexit);

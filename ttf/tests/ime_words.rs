@@ -1,0 +1,54 @@
+//! The Devanagari input method's words, shaped (ime-2): what it commits
+//! for the Latin letters typed must be the very characters the shaping
+//! reference has (tests/shaping.txt, HarfBuzz's output for the disk's
+//! Noto Sans Devanagari), and shape to the same glyphs - the conjuncts
+//! formed through its viramas (स्त, न्द, क्ष, त्र), the i sign moved before
+//! its consonant cluster - as HarfBuzz shapes them.
+
+use input::ime::{devanagari, Ime, Method, Outcome, COMMIT_MAX};
+use input::Key;
+use ttf::shape::shape;
+use ttf::Font;
+
+const REFERENCE: &str = include_str!("shaping.txt");
+
+fn reference(word: &str) -> String {
+    REFERENCE
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .find(|f| f[0] == "NotoSansDevanagari-Regular.ttf" && f[1] == word)
+        .map(|f| format!("{}\t{}", f[2], f[3]))
+        .unwrap_or_else(|| panic!("{word} is not in the reference"))
+}
+
+fn typed(latin: &str) -> String {
+    let mut ime = Ime::new(Method::Devanagari);
+    for c in latin.chars() {
+        assert_eq!(ime.key(Key::Char(c)), Outcome::Shown);
+    }
+    assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+    let committed = String::from_utf8(ime.committed().to_vec()).unwrap();
+    committed.strip_suffix(' ').unwrap().to_string()
+}
+
+#[test]
+fn the_methods_words_shape_as_harfbuzz_shapes_them() {
+    let data = std::fs::read(format!("{}/../fonts/disk/NotoSansDevanagari-Regular.ttf", env!("CARGO_MANIFEST_DIR"))).expect("the disk's fonts");
+    let font = Font::parse(&data).unwrap();
+    for (latin, word) in [("namaste", "नमस्ते"), ("hindI", "हिन्दी"), ("kShatriya", "क्षत्रिय")] {
+        let committed = typed(latin);
+        assert_eq!(committed, word, "{latin}");
+        let chars: Vec<char> = committed.chars().collect();
+        let shaped = shape(&font, &chars);
+        let got = format!("{}\t{}", shaped.glyphs.iter().map(|g| format!("{}@{},{}", g.glyph, g.x, g.y)).collect::<Vec<_>>().join(" "), shaped.advance);
+        assert_eq!(got, reference(word), "{latin} ({word}) shaped");
+        // Fewer glyphs than characters: the viramas made conjuncts and
+        // half forms, not visible halants; no glyph is missing (0).
+        assert!(shaped.glyphs.len() < chars.len(), "{word}: {} glyphs for {} characters", shaped.glyphs.len(), chars.len());
+        assert!(shaped.glyphs.iter().all(|g| g.glyph != 0), "{word}: a missing glyph");
+    }
+    // The buffer the method writes into is as big as any commit.
+    let mut out = [0u8; COMMIT_MAX];
+    assert!(devanagari(&"kSh".repeat(8), &mut out) <= COMMIT_MAX);
+}

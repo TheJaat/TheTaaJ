@@ -18,12 +18,16 @@
 //!                                     ^ FS base: `mov rax, fs:0` gives it back
 //!  AArch64 (variant I)   [ TCB: record, 0 ][ padding ][ TLS block ]
 //!                        ^ TPIDR_EL0
+//!  RISC-V (variant I,    [ TCB: record, 0 ][ padding ][ TLS block ]
+//!   no gap)                               ^ tp
 //! ```
 //!
 //! The TCB (thread control block) is two words. On x86_64 its first
 //! word holds its own address, which the x86_64 ABI asks for at FS:0,
 //! and the second the record's; on AArch64 the first holds the record's
-//! (the ABI keeps both for the system). So the running thread finds
+//! (the ABI keeps both for the system); on RISC-V, whose ABI puts the
+//! block itself at tp (aligned as its address is), the TCB is the two
+//! words below tp, the first the record's. So the running thread finds
 //! its record in one or two instructions (`current`). The kernel tells
 //! where the template is (PROGRAM_HEADERS); `tls_area` makes a thread's
 //! area from it. A `pthread_t` is the record's address.
@@ -102,8 +106,11 @@ pub struct Thread {
     errno: c_int,
     /// sigaltstack's stack: base and size; size 0, none.
     signal_stack: (usize, usize),
-    /// A small number, unique among the program's threads: a mutex
-    /// holds its owner's (the main thread is 1).
+    /// What a mutex holds as its owner: the kernel's number for the
+    /// thread, as abi::robust::owner_of makes it fit (K211) - so that the
+    /// kernel, ending a thread, knows the robust mutexes it still holds,
+    /// in this program or shared with others. Set as the thread starts
+    /// (`record_kernel_id`), before it can lock anything.
     id: u32,
     /// 1 while the thread runs; the kernel sets it to 0 at its end.
     running: AtomicU32,
@@ -142,9 +149,14 @@ pub struct Thread {
     /// C++'s thread_local variables: this thread's copy of each, by
     /// index (see `__emutls_get_address`).
     copies: Vec<*mut c_void>,
-    /// The robust mutexes it holds (J59): marked "owner died", and their
-    /// waiters woken, if it ends holding them.
-    robust: Vec<*mut PthreadMutex>,
+    /// The robust mutexes it holds (J59, K211): marked "owner died", and
+    /// a waiter of each woken, if it ends holding them - by this library
+    /// at pthread_exit, or by the kernel however the thread ends (killed,
+    /// faulted, replaced by an exec), which is told where the list is
+    /// (ROBUST_LIST_SET) when the thread first takes a robust mutex.
+    robust: RobustHead,
+    /// Whether `robust` is set up, and the kernel told.
+    robust_on: bool,
     /// malloc's free blocks kept for this thread alone (memory.rs, J88):
     /// taken and given without a lock. Given back at its end.
     cache: heap::pieces::Cache,
@@ -155,6 +167,11 @@ pub struct Thread {
     /// Its slot in signal.c's table of threads' signals - its mask, and
     /// what is pending for it (sigmask-thread-1). 0 for the main thread.
     signal_slot: c_int,
+    /// How deep it is in parts where no signal handler may run on it
+    /// (`signals_wait`): the descriptor table's lock (descriptors.rs).
+    /// A signal that comes then waits in signal.c's `pending` until the
+    /// part is left (wake-lost-1).
+    signals_wait: AtomicU32,
 }
 
 /// locale.h's LC_GLOBAL_LOCALE: ((locale_t)-1).
@@ -181,10 +198,12 @@ impl Thread {
             guard: GUARD_DEFAULT,
             values: [ptr::null_mut(); KEYS_MAX],
             copies: Vec::new(),
-            robust: Vec::new(),
+            robust: RobustHead { first: AtomicU64::new(0), pending: AtomicU64::new(0) },
+            robust_on: false,
             cache: heap::pieces::Cache::new(),
             locale: LC_GLOBAL_LOCALE,
             signal_slot: 0,
+            signals_wait: AtomicU32::new(0),
         }
     }
 }
@@ -195,9 +214,7 @@ struct MainThread(UnsafeCell<Thread>);
 // SAFETY: the record is the main thread's; other threads reach it only
 // through a pthread_t, as they do every other thread's.
 unsafe impl Sync for MainThread {}
-static MAIN: MainThread = MainThread(UnsafeCell::new(Thread::new(1)));
-
-static NEXT_ID: AtomicU32 = AtomicU32::new(2);
+static MAIN: MainThread = MainThread(UnsafeCell::new(Thread::new(0)));
 /// Threads that have not ended, the main thread among them. The last to
 /// call pthread_exit ends the program as `exit(0)` would - with atexit's
 /// functions and stdio's buffers - which the kernel, ending the process
@@ -262,7 +279,8 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // x86_64: the block ends where the TCB begins, the thread pointer;
     // the linker placed each variable at a negative offset from it of
     // the block's size rounded up to its alignment. AArch64: the block
-    // begins after the TCB, at 16 rounded up to its alignment.
+    // begins after the TCB, at 16 rounded up to its alignment. RISC-V:
+    // below.
     let block = t.memory_size.next_multiple_of(t.align);
     #[cfg(target_arch = "x86_64")]
     let (size, tp_offset, block_offset) = {
@@ -282,6 +300,17 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     let (size, tp_offset, block_offset) = {
         let start = TCB + (t.address.wrapping_sub(TCB) & (t.align - 1));
         (start + block, 0, start)
+    };
+    // RISC-V (K169): variant I as well, but with no gap - the thread
+    // pointer is where the block's alignment is counted from, and the
+    // block starts at tp + (its address modulo its alignment), as lld
+    // counts for RISC-V. The TCB goes below tp instead: tp is `align`
+    // into the area (at least 16, so the TCB's two words fit before it),
+    // and the area is aligned to `align`, so tp is too.
+    #[cfg(target_arch = "riscv64")]
+    let (size, tp_offset, block_offset) = {
+        let start = align + (t.address & (t.align - 1));
+        (start + block, align, start)
     };
     (size, align, tp_offset, block_offset)
 }
@@ -327,6 +356,10 @@ fn tls_area(record: *mut Thread) -> Option<(*mut u8, Layout, usize)> {
         }
         #[cfg(target_arch = "aarch64")]
         tp.write(record as usize);
+        // RISC-V: the TCB is the two words below tp; its first says
+        // where the record is.
+        #[cfg(target_arch = "riscv64")]
+        tp.sub(2).write(record as usize);
     }
     Some((area, layout, area as usize + tp_offset))
 }
@@ -363,7 +396,11 @@ pub(crate) fn init() {
 unsafe fn record_kernel_id(thread: *mut Thread) {
     let id = taaj::sched_get(abi::sched::THREAD, 0, abi::sched::THREAD_ID).unwrap_or(0);
     // SAFETY: the caller's promise.
-    unsafe { (*thread).kernel.store(id, Ordering::Release) };
+    unsafe {
+        (*thread).kernel.store(id, Ordering::Release);
+        // A mutex's owner (K211): the kernel's number, never 0.
+        (*thread).id = abi::robust::owner_of(id);
+    }
 }
 
 /// The kernel's number for the thread `pthread`, one of the program's
@@ -417,7 +454,44 @@ pub(crate) fn current() -> *mut Thread {
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags));
         pointer = if tp == 0 { 0 } else { *(tp as *const usize) };
     }
+    // SAFETY: RISC-V's way (K169): tp is 0 or 16 bytes past a live TCB
+    // (`tls_area`), whose first word says where the record is.
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let tp: usize;
+        core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags));
+        pointer = if tp == 0 { 0 } else { *((tp - TCB) as *const usize) };
+    }
     if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+}
+
+/// Signal handlers wait on the running thread until the matching
+/// `signals_go` (wake-lost-1, TheJat-WSL's mailbox 37). For the parts of
+/// the library a handler would need too: a signal is delivered wherever
+/// the thread is - at the end of any system call, or of an interrupt
+/// that came while it ran its own code - so a handler that calls write()
+/// (async-signal-safe: libuv's handler writes to its signal pipe) would
+/// wait for a lock its own thread holds, for ever. ctest did, about once
+/// in 247 children, its only thread in FUTEX_WAIT on the descriptor
+/// table's lock and both CPUs idle.
+pub(crate) fn signals_wait() {
+    // SAFETY: the running thread's own record, alive while it runs.
+    unsafe { (*current()).signals_wait.fetch_add(1, Ordering::SeqCst) };
+}
+
+/// Ends a `signals_wait`; whether the thread is out of every such part
+/// (the caller then delivers what came meanwhile).
+pub(crate) fn signals_go() -> bool {
+    // SAFETY: as above.
+    unsafe { (*current()).signals_wait.fetch_sub(1, Ordering::SeqCst) == 1 }
+}
+
+/// For signal.c's dispatch: whether a signal must wait now, the running
+/// thread in a part where no handler may run (1) or not (0).
+#[no_mangle]
+pub extern "C" fn __taaj_signals_must_wait() -> core::ffi::c_int {
+    // SAFETY: as above.
+    (unsafe { (*current()).signals_wait.load(Ordering::SeqCst) } != 0) as core::ffi::c_int
 }
 
 /// The running thread's malloc cache (memory.rs): its own, so used
@@ -731,7 +805,7 @@ pub unsafe extern "C" fn pthread_create(
         }
         return EAGAIN;
     }
-    let mut record = Box::new(Thread::new(NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+    let mut record = Box::new(Thread::new(0));
     record.signal_slot = slot;
     record.start = start;
     record.argument = argument;
@@ -805,13 +879,12 @@ pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
     }
     run_destructors(thread);
     // Robust mutexes still held (J59): each one's next locker gets it
-    // with EOWNERDEAD; whoever waits is woken to be that one.
-    // SAFETY: the running thread's own list, of mutexes it holds.
-    for mutex in unsafe { core::mem::take(&mut (*thread).robust) } {
-        // SAFETY: a robust mutex this thread holds is live (POSIX: a
-        // mutex is not destroyed while locked).
-        unsafe { (*mutex).owner_died() };
-    }
+    // with EOWNERDEAD; whoever waits is woken to be that one. The list
+    // is left empty, so the kernel's walk at the thread's end (K211)
+    // finds nothing more.
+    // SAFETY: the running thread's own list, of mutexes it holds (POSIX:
+    // a mutex is not destroyed while locked).
+    unsafe { robust_let_all_go(thread) };
     // No more signals for this thread; its slot free (signal.c).
     // SAFETY: a C function of libc's, for the running thread.
     unsafe { __taaj_signal_thread_end() };
@@ -1048,6 +1121,14 @@ const ERRORCHECK: c_int = 2;
 /// In a mutex's kind, with the type: robust (J59,
 /// pthread_mutexattr_setrobust).
 const ROBUST: c_int = 0x80;
+/// In a mutex's kind: PTHREAD_PROCESS_SHARED (K211,
+/// pthread_mutexattr_setpshared) - its waits and wakes are the shared
+/// futex calls, so a mutex in a memory object two programs map works
+/// between them. Owners are thread numbers, which are a program's own:
+/// the kernel's thread numbers (K211), so a recursive, error-checking or
+/// robust one works between programs too - a robust one's owner killed
+/// in another program is found by the kernel's walk of its list.
+const SHARED: c_int = 0x40;
 /// In a mutex's state, with the owner's id: someone may be waiting.
 const WAITING: u32 = 1 << 31;
 /// Robust mutexes' states (J59). OWNER_DEAD: its owner ended holding it,
@@ -1061,6 +1142,116 @@ const NOT_RECOVERABLE: u32 = 1 << 28;
 /// The owner's id, below the flags.
 const OWNER: u32 = NOT_RECOVERABLE - 1;
 
+/// A thread's robust list's head (abi::robust's layout): its first
+/// entry, or itself when empty; and the pending slot.
+#[repr(C)]
+pub struct RobustHead {
+    first: AtomicU64,
+    pending: AtomicU64,
+}
+
+/// An entry: the next one, and its mutex's word (abi::robust). Not in
+/// the mutex, which keeps its size; made as the mutex is taken.
+#[repr(C)]
+struct RobustEntry {
+    next: AtomicU64,
+    word: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<RobustHead>() as u64 == abi::robust::HEAD_BYTES);
+
+/// The running thread's robust list's head, set up - and the kernel
+/// told where it is - the first time.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn robust_head<'a>(thread: *mut Thread) -> &'a RobustHead {
+    // SAFETY: the caller's promise; the record outlives the thread.
+    unsafe {
+        if !(*thread).robust_on {
+            let head = &(*thread).robust;
+            head.first.store(head as *const RobustHead as u64, Ordering::Release);
+            head.pending.store(0, Ordering::Release);
+            // Refused only by a kernel without the call: robust within
+            // the program still, by pthread_exit.
+            let _ = taaj::robust_list_set(head as *const RobustHead as u64);
+            (*thread).robust_on = true;
+        }
+        &(*thread).robust
+    }
+}
+
+/// `mutex`, just taken, onto the front of the thread's list: the entry
+/// made whole before the one store that links it, so that the kernel,
+/// reading the list at any moment, finds it well formed.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn robust_link(thread: *mut Thread, mutex: &PthreadMutex) {
+    // SAFETY: the caller's promise.
+    let head = unsafe { robust_head(thread) };
+    let entry = Box::into_raw(Box::new(RobustEntry {
+        next: AtomicU64::new(head.first.load(Ordering::Relaxed)),
+        word: &mutex.state as *const AtomicU32 as u64,
+    }));
+    head.first.store(entry as u64, Ordering::Release);
+}
+
+/// `mutex` off the thread's list, by one store, and its entry freed.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn robust_unlink(thread: *mut Thread, mutex: &PthreadMutex) {
+    // SAFETY: the caller's promise.
+    let head = unsafe { robust_head(thread) };
+    let end = head as *const RobustHead as u64;
+    let word = &mutex.state as *const AtomicU32 as u64;
+    let mut link = &head.first;
+    loop {
+        let at = link.load(Ordering::Relaxed);
+        if at == end {
+            return; // not on it
+        }
+        let entry = at as *mut RobustEntry;
+        // SAFETY: an entry robust_link made, until freed here.
+        unsafe {
+            if (*entry).word == word {
+                link.store((*entry).next.load(Ordering::Relaxed), Ordering::Release);
+                drop(Box::from_raw(entry));
+                return;
+            }
+            link = &(*entry).next;
+        }
+    }
+}
+
+/// pthread_exit: every robust mutex still held marked "owner died", the
+/// list emptied and its entries freed.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn robust_let_all_go(thread: *mut Thread) {
+    // SAFETY: the caller's promise.
+    if unsafe { !(*thread).robust_on } {
+        return;
+    }
+    // SAFETY: as above.
+    let head = unsafe { &(*thread).robust };
+    let end = head as *const RobustHead as u64;
+    let mut at = head.first.swap(end, Ordering::AcqRel);
+    while at != end {
+        let entry = at as *mut RobustEntry;
+        // SAFETY: an entry robust_link made; its mutex is held by this
+        // thread, so alive (POSIX: not destroyed while locked).
+        unsafe {
+            at = (*entry).next.load(Ordering::Relaxed);
+            let mutex = ((*entry).word - core::mem::offset_of!(PthreadMutex, state) as u64) as *const PthreadMutex;
+            (*mutex).owner_died();
+            drop(Box::from_raw(entry));
+        }
+    }
+}
+
 fn me() -> u32 {
     // SAFETY: the running thread's own record.
     unsafe { (*current()).id }
@@ -1068,7 +1259,29 @@ fn me() -> u32 {
 
 impl PthreadMutex {
     fn kind(&self) -> c_int {
-        self.kind & 0x7F
+        self.kind & 0x3F
+    }
+
+    fn shared(&self) -> bool {
+        self.kind & SHARED != 0
+    }
+
+    /// Sleeps while its state is `expected`: by the shared futex calls
+    /// for a process-shared mutex (K211).
+    fn sleep(&self, expected: u32) {
+        let _ = if self.shared() {
+            taaj::futex_wait_shared(&self.state, expected, 0)
+        } else {
+            taaj::futex_wait(&self.state, expected, 0)
+        };
+    }
+
+    fn wake(&self, count: u32) {
+        if self.shared() {
+            taaj::futex_wake_shared(&self.state, count);
+        } else {
+            taaj::futex_wake(&self.state, count);
+        }
     }
 
     fn robust(&self) -> bool {
@@ -1092,38 +1305,53 @@ impl PthreadMutex {
     /// robust one only - EOWNERDEAD (held now, its last owner died) or
     /// ENOTRECOVERABLE (not held).
     fn acquire(&self, me: u32) -> c_int {
-        if self.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            self.held();
-            return 0;
-        }
-        self.acquire_waited(me)
+        self.robustly(|| {
+            if self.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                self.held();
+                return 0;
+            }
+            self.acquire_waited_now(me)
+        })
     }
 
     /// A robust mutex just taken goes on the running thread's list.
     fn held(&self) {
         if self.robust() {
             // SAFETY: the running thread's own record.
-            unsafe { (*current()).robust.push(self as *const PthreadMutex as *mut PthreadMutex) };
+            unsafe { robust_link(current(), self) };
         }
     }
 
     /// And off it, let go.
     fn let_go(&self) {
         if self.robust() {
-            let me = self as *const PthreadMutex as *mut PthreadMutex;
             // SAFETY: as above.
-            let list = unsafe { &mut (*current()).robust };
-            if let Some(at) = list.iter().rposition(|&m| m == me) {
-                list.swap_remove(at);
-            }
+            unsafe { robust_unlink(current(), self) };
         }
+    }
+
+    /// `work`, a lock or an unlock of a robust mutex, with its word in
+    /// the thread's "pending" slot meanwhile (K211, Linux's
+    /// list_op_pending): a thread ending in the middle - taken and not
+    /// yet on the list, or off it and not yet let go, or let go with its
+    /// waiter not yet woken - is put right by the kernel all the same.
+    fn robustly<R>(&self, work: impl FnOnce() -> R) -> R {
+        if !self.robust() {
+            return work();
+        }
+        // SAFETY: the running thread's own record.
+        let head = unsafe { robust_head(current()) };
+        head.pending.store(&self.state as *const AtomicU32 as u64, Ordering::Release);
+        let result = work();
+        head.pending.store(0, Ordering::Release);
+        result
     }
 
     /// Its owner ended holding it (J59): nobody holds it now, and every
     /// waiter is woken - the first to take it gets EOWNERDEAD.
     fn owner_died(&self) {
         self.state.store(OWNER_DEAD, Ordering::Release);
-        taaj::futex_wake(&self.state, u32::MAX);
+        self.wake(u32::MAX);
     }
 
     /// For a robust mutex (J59), what a lock does with a state that
@@ -1149,6 +1377,11 @@ impl PthreadMutex {
     /// the mark, the release would wake none of them, and they would
     /// sleep for ever.
     fn acquire_waited(&self, me: u32) -> c_int {
+        self.robustly(|| self.acquire_waited_now(me))
+    }
+
+    /// `acquire_waited`, its pending slot set already if robust.
+    fn acquire_waited_now(&self, me: u32) -> c_int {
         loop {
             let state = self.state.load(Ordering::Relaxed);
             if state == 0 {
@@ -1171,21 +1404,25 @@ impl PthreadMutex {
             {
                 continue;
             }
-            let _ = taaj::futex_wait(&self.state, state | WAITING, 0);
+            self.sleep(state | WAITING);
         }
     }
 
     fn release(&self) {
+        self.robustly(|| self.release_now());
+    }
+
+    fn release_now(&self) {
         self.let_go();
         // Let go still inconsistent (J59): broken for good - every
         // waiter is told so.
         if self.state.load(Ordering::Relaxed) & INCONSISTENT != 0 {
             self.state.store(NOT_RECOVERABLE, Ordering::Release);
-            taaj::futex_wake(&self.state, u32::MAX);
+            self.wake(u32::MAX);
             return;
         }
         if self.state.swap(0, Ordering::Release) & WAITING != 0 {
-            taaj::futex_wake(&self.state, 1);
+            self.wake(1);
         }
     }
 
@@ -1226,14 +1463,40 @@ pub unsafe extern "C" fn pthread_mutexattr_settype(attr: *mut MutexAttributes, k
         return EINVAL;
     }
     // SAFETY: the caller's promise.
-    unsafe { (*attr).kind = ((*attr).kind & ROBUST) | kind };
+    unsafe { (*attr).kind = ((*attr).kind & (ROBUST | SHARED)) | kind };
+    0
+}
+
+/// pthread_mutexattr_setpshared (K211): PTHREAD_PROCESS_PRIVATE (0) or
+/// PTHREAD_PROCESS_SHARED (1).
+///
+/// # Safety
+/// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setpshared(attr: *mut MutexAttributes, shared: c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    let attr = unsafe { &mut *attr };
+    match shared {
+        0 => attr.kind &= !SHARED,
+        1 => attr.kind |= SHARED,
+        _ => return EINVAL,
+    }
+    0
+}
+
+/// # Safety
+/// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`; `shared` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getpshared(attr: *const MutexAttributes, shared: *mut c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { *shared = c_int::from((*attr).kind & SHARED != 0) };
     0
 }
 
 /// pthread_mutexattr_setrobust (J59): PTHREAD_MUTEX_STALLED (0) or
-/// PTHREAD_MUTEX_ROBUST (1). Robust within this program: its threads'
-/// mutexes. (Between programs a mutex in shared memory would need the
-/// kernel to know who holds it: not done.)
+/// PTHREAD_MUTEX_ROBUST (1). Robust within this program, and between
+/// programs with PTHREAD_PROCESS_SHARED: the kernel walks a thread's
+/// list as it ends, however it ends (K211).
 ///
 /// # Safety
 /// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`.
@@ -1339,14 +1602,14 @@ pub unsafe extern "C" fn pthread_mutex_trylock(mutex: *mut PthreadMutex) -> c_in
         // SAFETY: the caller's promise, passed on.
         return unsafe { pthread_mutex_lock(mutex as *mut PthreadMutex) };
     }
-    match mutex.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
+    mutex.robustly(|| match mutex.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
         Ok(_) => {
             mutex.held();
             0
         }
         Err(state) if mutex.robust() && state & (OWNER_DEAD | NOT_RECOVERABLE) != 0 => mutex.take_flagged(state, me).unwrap_or(EBUSY),
         Err(_) => EBUSY,
-    }
+    })
 }
 
 /// `pthread_mutex_unlock(mutex)`: EPERM unless the running thread holds
@@ -1388,9 +1651,55 @@ pub struct Condition {
     mutex: AtomicPtr<PthreadMutex>,
 }
 
-/// pthread_condattr_t: the clock alone.
+/// pthread_condattr_t: the clock, and PTHREAD_PROCESS_SHARED as
+/// COND_SHARED (K211) - kept with the clock in a condition too.
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
+const COND_SHARED: c_int = 0x100;
+const CLOCK_BITS: c_int = 0xFF;
+
+impl Condition {
+    fn shared(&self) -> bool {
+        self.clock.load(Ordering::Relaxed) & COND_SHARED as u32 != 0
+    }
+
+    fn wake(&self, count: u32) {
+        if self.shared() {
+            taaj::futex_wake_shared(&self.sequence, count);
+        } else {
+            taaj::futex_wake(&self.sequence, count);
+        }
+    }
+}
+
+/// pthread_condattr_setpshared (K211): a condition two programs share
+/// waits and wakes by the shared futex calls, and a broadcast wakes
+/// every waiter - its mutex's address is the waiter's program's own,
+/// so they are not moved to it (K70's requeue) as within one program.
+///
+/// # Safety
+/// `attr` must point to a condattr from `pthread_condattr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_setpshared(attr: *mut c_int, shared: c_int) -> c_int {
+    if attr.is_null() || !(0..=1).contains(&shared) {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { attr.write((attr.read() & CLOCK_BITS) | if shared == 1 { COND_SHARED } else { 0 }) };
+    0
+}
+
+/// # Safety
+/// `attr` must point to a condattr from `pthread_condattr_init`; `shared` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_getpshared(attr: *const c_int, shared: *mut c_int) -> c_int {
+    if attr.is_null() || shared.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { shared.write(c_int::from(attr.read() & COND_SHARED != 0)) };
+    0
+}
 
 /// # Safety
 /// `attr` must point to writable room for a `pthread_condattr_t`.
@@ -1415,7 +1724,7 @@ pub unsafe extern "C" fn pthread_condattr_setclock(attr: *mut c_int, clock: c_in
         return EINVAL;
     }
     // SAFETY: the caller's promise.
-    unsafe { attr.write(clock) };
+    unsafe { attr.write((attr.read() & COND_SHARED) | clock) };
     0
 }
 
@@ -1428,7 +1737,7 @@ pub unsafe extern "C" fn pthread_condattr_getclock(attr: *const c_int, clock: *m
         return EINVAL;
     }
     // SAFETY: the caller's promise.
-    unsafe { clock.write(attr.read()) };
+    unsafe { clock.write(attr.read() & CLOCK_BITS) };
     0
 }
 
@@ -1442,13 +1751,14 @@ pub extern "C" fn pthread_condattr_destroy(_attr: *mut c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_init(cond: *mut Condition, attr: *const c_int) -> c_int {
     // SAFETY: the caller's promise: null, or a condattr.
-    let clock = if attr.is_null() { CLOCK_REALTIME } else { unsafe { attr.read() } };
+    let given = if attr.is_null() { CLOCK_REALTIME } else { unsafe { attr.read() } };
+    let (clock, shared) = (given & CLOCK_BITS, given & COND_SHARED);
     if clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC {
         return EINVAL;
     }
     // SAFETY: the caller's promise.
     unsafe {
-        cond.write(Condition { sequence: AtomicU32::new(0), clock: AtomicU32::new(clock as u32), mutex: AtomicPtr::new(ptr::null_mut()) })
+        cond.write(Condition { sequence: AtomicU32::new(0), clock: AtomicU32::new((clock | shared) as u32), mutex: AtomicPtr::new(ptr::null_mut()) })
     };
     0
 }
@@ -1465,7 +1775,7 @@ pub unsafe extern "C" fn pthread_cond_signal(cond: *mut Condition) -> c_int {
     // SAFETY: the caller's promise.
     let cond = unsafe { &*cond };
     cond.sequence.fetch_add(1, Ordering::Release);
-    taaj::futex_wake(&cond.sequence, 1);
+    cond.wake(1);
     0
 }
 
@@ -1483,10 +1793,13 @@ pub unsafe extern "C" fn pthread_cond_broadcast(cond: *mut Condition) -> c_int {
     let mutex = cond.mutex.load(Ordering::Acquire);
     // SAFETY: a mutex a waiter of this condition held; POSIX has it
     // live while anyone waits with it.
+    // A shared one wakes them all (K211): the mutex's address is only
+    // the last waiter's program's.
     let moved = !mutex.is_null()
+        && !cond.shared()
         && taaj::futex_requeue(&cond.sequence, 1, u32::MAX, unsafe { &(*mutex).state }, sequence).is_ok();
     if !moved {
-        taaj::futex_wake(&cond.sequence, u32::MAX);
+        cond.wake(u32::MAX);
     }
     0
 }
@@ -1507,7 +1820,11 @@ fn wait(cond: &Condition, mutex: &mut PthreadMutex, deadline: u64) -> c_int {
     let inconsistent = mutex.release_for_wait();
     // Once, not restarted: a cancel cuts it short (J59). For a signal
     // the caller looks again and waits again, as POSIX lets it.
-    let waited = taaj::futex_wait_ns_once(&cond.sequence, sequence, deadline);
+    let waited = if cond.shared() {
+        taaj::futex_wait_shared_once(&cond.sequence, sequence, deadline)
+    } else {
+        taaj::futex_wait_ns_once(&cond.sequence, sequence, deadline)
+    };
     let taken = mutex.acquire_waited(me);
     if inconsistent && taken == 0 {
         mutex.state.fetch_or(INCONSISTENT, Ordering::Relaxed);
@@ -1576,7 +1893,7 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
     // The deadline on the condition's clock, as the monotonic clock's
     // nanoseconds - what the kernel sleeps by.
     // SAFETY: the caller's promise.
-    let boot = if unsafe { (*cond).clock.load(Ordering::Relaxed) } == CLOCK_MONOTONIC as u32 { 0 } else { boot_time() };
+    let boot = if unsafe { (*cond).clock.load(Ordering::Relaxed) } & CLOCK_BITS as u32 == CLOCK_MONOTONIC as u32 { 0 } else { boot_time() };
     // SAFETY: the caller's promise.
     let Some(at) = ns_at(unsafe { &*deadline }, boot) else { return EINVAL };
     if at <= taaj::monotonic_ns() {

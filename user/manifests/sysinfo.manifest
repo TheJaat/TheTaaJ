@@ -1,0 +1,3 @@
+# sysinfo: what the system is and what it runs on (K227) - the system's
+# handle, which can look and not touch, as top's.
+uses system

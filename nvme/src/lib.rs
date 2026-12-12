@@ -787,6 +787,24 @@ impl<B: Bus> Disk<B> {
         layout::DATA + slot * self.slot_stride
     }
 
+    /// The PRP list for `bytes` at `first` (in the controller's
+    /// addresses), held in the list's entries for the pages after the
+    /// DMA memory's `at`: those entries are written with `first`'s pages
+    /// after its own, and their address returned (PRP2). The entries are
+    /// the place's own - a slot's, the scratch's - so only its command
+    /// reads them.
+    fn list_for(&mut self, at: usize, first: u64, bytes: usize) -> u64 {
+        let index = ((at - layout::DATA) / layout::PAGE).min(511);
+        let pages = bytes.div_ceil(layout::PAGE);
+        if pages > 2 {
+            for n in 1..pages.min(512 - index + 1) {
+                let entry = first + (n * layout::PAGE) as u64;
+                self.dma.write_words(layout::PRP_LIST + 8 * (index + n - 1), &[entry as u32, (entry >> 32) as u32]);
+            }
+        }
+        self.dma.physical(layout::PRP_LIST + 8 * index)
+    }
+
     /// How many commands it can have in flight at once (K10).
     pub fn depth(&self) -> usize {
         self.depth
@@ -804,15 +822,25 @@ impl<B: Bus> Disk<B> {
     /// Sends slot `slot`'s transfer (`one_command` must hold) and returns
     /// at once: `poll` says when it is done (K10).
     pub fn begin(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
+        let first = self.dma.physical(self.slot_at(slot));
+        self.begin_at(slot, write, sector, count, first)
+    }
+
+    /// As `begin`, but the data at `data` in the controller's addresses:
+    /// a client's memory mapped for it through the IOMMU (K80), one
+    /// unbroken run, page-aligned. The slot's part of the PRP list is
+    /// written for it - and written back to the slot's own pages by the
+    /// next `begin` - so commands in other slots are not touched.
+    pub fn begin_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, data: u64) -> Result<(), Failure> {
         assert!(slot < self.depth && self.flight[slot].is_none(), "slot {slot} is not free");
         assert!(count >= 1 && self.one_command(sector, count), "not one command: {count} at {sector}");
         self.awake()?;
         let per = u64::from(self.per_block);
         let (lba, blocks) = (sector / per, count / self.per_block);
         let at = self.slot_at(slot);
-        let first = self.dma.physical(at);
-        let list = self.dma.physical(layout::PRP_LIST + 8 * ((at - layout::DATA) / layout::PAGE).min(511));
-        let prps = prps(first, list, blocks as usize * self.namespace.block_size as usize);
+        let bytes = blocks as usize * self.namespace.block_size as usize;
+        let list = self.list_for(at, data, bytes);
+        let prps = prps(data, list, bytes);
         let own = [lba as u32, (lba >> 32) as u32, blocks - 1, 0, 0, 0];
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -988,9 +1016,11 @@ impl<B: Bus> Disk<B> {
             let n = (count - done).min(self.blocks_per_command);
             let at = offset + done as usize * block;
             let first = self.dma.physical(at);
-            // The list entry for the page after `first`'s (the data's
-            // only; `scratch` is one page and needs none).
-            let list = self.dma.physical(layout::PRP_LIST + 8 * ((at - layout::DATA) / layout::PAGE).min(511));
+            // The list entries for the pages after `first`'s, put back
+            // to the DMA memory's own (a slot's last command may have
+            // been on a client's memory, K80); `scratch` is one page and
+            // needs none.
+            let list = self.list_for(at, first, n as usize * block);
             let prps = prps(first, list, n as usize * block);
             let start = lba + u64::from(done);
             let own = [start as u32, (start >> 32) as u32, n - 1, 0, 0, 0];

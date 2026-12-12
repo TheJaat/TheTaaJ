@@ -20,6 +20,7 @@ pub const HEADER: usize = 24;
 
 pub const GET_DISPLAY_INFO: u32 = 0x0100;
 pub const RESOURCE_CREATE_2D: u32 = 0x0101;
+pub const RESOURCE_UNREF: u32 = 0x0102;
 pub const SET_SCANOUT: u32 = 0x0103;
 pub const RESOURCE_FLUSH: u32 = 0x0104;
 pub const TRANSFER_TO_HOST_2D: u32 = 0x0105;
@@ -110,6 +111,58 @@ pub fn attach_backing(out: &mut [u8], id: u32, physical: u64, length: u32) -> Op
     Some(Writer::command(out, RESOURCE_ATTACH_BACKING, None)?.u32(id)?.u32(1)?.u64(physical)?.u32(length)?.u32(0)?.length())
 }
 
+/// RESOURCE_ATTACH_BACKING with several pieces (K232): resource `id`'s
+/// first `length` bytes in `pieces` - runs of physical memory, each
+/// (where it starts, how many bytes), in order - one entry each, as
+/// many as `length` takes. None if they hold less than `length`, or the
+/// command does not fit in `out`.
+pub fn attach_backing_pieces(out: &mut [u8], id: u32, pieces: &[(u64, u64)], length: u64) -> Option<usize> {
+    let mut entries = 0u32;
+    let mut left = length;
+    for &(_, bytes) in pieces {
+        if left == 0 {
+            break;
+        }
+        left = left.saturating_sub(bytes);
+        entries += 1;
+    }
+    if left > 0 {
+        return None;
+    }
+    let mut writer = Writer::command(out, RESOURCE_ATTACH_BACKING, None)?.u32(id)?.u32(entries)?;
+    let mut left = length;
+    for &(physical, bytes) in &pieces[..entries as usize] {
+        let take = bytes.min(left);
+        writer = writer.u64(physical)?.u32(u32::try_from(take).ok()?)?.u32(0)?;
+        left -= take;
+    }
+    Some(writer.length())
+}
+
+/// The monitors (K232): every enabled scanout's size, laid out side by
+/// side from the left in one resource, as many as fit in `room` bytes
+/// (taken in order: the first is the one kept when only one fits).
+/// Each scanout's rectangle of the resource, and the resource's size.
+pub fn side_by_side(scanouts: &[Rect], room: u64) -> Option<([Option<Rect>; SCANOUTS_MAX], u32, u32)> {
+    let mut placed = [None; SCANOUTS_MAX];
+    let (mut width, mut height) = (0u32, 0u32);
+    for (n, s) in scanouts.iter().take(SCANOUTS_MAX).enumerate() {
+        let (w, h) = (width.checked_add(s.width)?, height.max(s.height));
+        if u64::from(w) * u64::from(h) * 4 > room {
+            break;
+        }
+        placed[n] = Some(Rect { x: width, y: 0, width: s.width, height: s.height });
+        (width, height) = (w, h);
+    }
+    (width > 0).then_some((placed, width, height))
+}
+
+/// RESOURCE_UNREF: resource `id` gone, its backing let go (K232: the
+/// screens laid out again).
+pub fn unref(out: &mut [u8], id: u32) -> Option<usize> {
+    Some(Writer::command(out, RESOURCE_UNREF, None)?.u32(id)?.u32(0)?.length())
+}
+
 /// SET_SCANOUT: scanout `scanout` shows `r` of resource `id`.
 pub fn set_scanout(out: &mut [u8], scanout: u32, id: u32, r: Rect) -> Option<usize> {
     Some(Writer::command(out, SET_SCANOUT, None)?.rect(r)?.u32(scanout)?.u32(id)?.length())
@@ -122,10 +175,130 @@ pub fn transfer(out: &mut [u8], id: u32, r: Rect, stride: u32) -> Option<usize> 
     Some(Writer::command(out, TRANSFER_TO_HOST_2D, None)?.rect(r)?.u64(offset)?.u32(id)?.u32(0)?.length())
 }
 
-/// RESOURCE_FLUSH: `r` of resource `id` shown; answered when done
-/// (`fence`).
-pub fn flush(out: &mut [u8], id: u32, r: Rect, fence: u64) -> Option<usize> {
-    Some(Writer::command(out, RESOURCE_FLUSH, Some(fence))?.rect(r)?.u32(id)?.u32(0)?.length())
+/// RESOURCE_FLUSH: `r` of resource `id` shown. Fenced (`Some`), it is
+/// answered only when done: the last flush of a batch is, so the batch
+/// is waited for once - the commands before it are done in order.
+pub fn flush(out: &mut [u8], id: u32, r: Rect, fence: Option<u64>) -> Option<usize> {
+    Some(Writer::command(out, RESOURCE_FLUSH, fence)?.rect(r)?.u32(id)?.u32(0)?.length())
+}
+
+/// The most rectangles a batch holds (gpu-2, K229's first step). Each
+/// is a TRANSFER_TO_HOST_2D and a RESOURCE_FLUSH, two descriptors each:
+/// eight are 32 descriptors, all sent at once and waited for once.
+pub const BATCH_MAX: usize = 8;
+
+impl Rect {
+    /// Its pixels, as u64: a 4K screen's fit in u32, but a sum need not.
+    pub fn area(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    fn right(&self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    fn bottom(&self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    /// Whether `other` lies wholly inside it.
+    pub fn covers(&self, other: &Rect) -> bool {
+        other.x >= self.x && other.y >= self.y && other.right() <= self.right() && other.bottom() <= self.bottom()
+    }
+
+    /// The smallest rectangle holding both.
+    pub fn union(&self, other: &Rect) -> Rect {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Rect { x, y, width: self.right().max(other.right()) - x, height: self.bottom().max(other.bottom()) - y }
+    }
+}
+
+/// The rectangles that changed since the last batch was sent (gpu-2):
+/// apart, not joined into one. A screen whose arrow moved at one corner
+/// and whose clock changed at the other is two small copies to the
+/// host, not the whole screen - the host's copy is what a flush costs.
+/// When more come than it holds, the two whose union wastes the fewest
+/// pixels are joined: what is copied grows as little as it can.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Batch {
+    rects: [Rect; BATCH_MAX],
+    count: usize,
+}
+
+impl Batch {
+    /// `r` added: nothing if it is empty or inside one already there;
+    /// those inside it dropped.
+    pub fn add(&mut self, r: Rect) {
+        if r.is_empty() || self.rects().iter().any(|had| had.covers(&r)) {
+            return;
+        }
+        let mut kept = 0;
+        for i in 0..self.count {
+            if !r.covers(&self.rects[i]) {
+                self.rects[kept] = self.rects[i];
+                kept += 1;
+            }
+        }
+        self.count = kept;
+        // One it overlaps so much that their union costs no more than
+        // the two apart (a dragged window's old and new frames): joined
+        // - kept apart, the overlap would be copied twice (gpu-2's
+        // first measurement: a drag copied 1.96 million pixels where
+        // the union was 0.40 million).
+        if let Some(i) = self.rects().iter().position(|had| had.union(&r).area() <= had.area() + r.area()) {
+            let joined = self.rects[i].union(&r);
+            self.rects.copy_within(i + 1..self.count, i);
+            self.count -= 1;
+            return self.add(joined);
+        }
+        if self.count == BATCH_MAX {
+            // Full: the cheapest pair - counting the new one - joined.
+            let mut all = [Rect::default(); BATCH_MAX + 1];
+            all[..BATCH_MAX].copy_from_slice(&self.rects);
+            all[BATCH_MAX] = r;
+            let waste = |a: &Rect, b: &Rect| a.union(b).area().saturating_sub(a.area() + b.area());
+            let mut best = (0, 1, u64::MAX);
+            for i in 0..all.len() {
+                for j in i + 1..all.len() {
+                    let w = waste(&all[i], &all[j]);
+                    if w < best.2 {
+                        best = (i, j, w);
+                    }
+                }
+            }
+            let (i, j, _) = best;
+            let joined = all[i].union(&all[j]);
+            // The others kept in order, then the joined pair added as
+            // one - which may now cover some of them.
+            self.count = 0;
+            for (n, rect) in all.iter().enumerate() {
+                if n != i && n != j {
+                    self.rects[self.count] = *rect;
+                    self.count += 1;
+                }
+            }
+            return self.add(joined);
+        }
+        self.rects[self.count] = r;
+        self.count += 1;
+    }
+
+    pub fn rects(&self) -> &[Rect] {
+        &self.rects[..self.count]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The pixels it copies.
+    pub fn area(&self) -> u64 {
+        self.rects().iter().map(Rect::area).sum()
+    }
 }
 
 /// An answer's type: OK_NODATA, OK_DISPLAY_INFO or an error. None if it
@@ -172,6 +345,36 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_s_backing_is_a_list_of_pieces() {
+        let mut out = [0u8; 256];
+        // 3 MiB (1024x768) in pieces of 2 MiB and 1.5 MiB: two entries,
+        // the second only as long as needed.
+        let pieces = [(0x10_0000, 2 << 20), (0x80_0000, 3 << 19)];
+        let n = attach_backing_pieces(&mut out, 1, &pieces, 1024 * 768 * 4).unwrap();
+        assert_eq!(n, HEADER + 8 + 2 * 16);
+        assert_eq!((word(&out, 0), word(&out, HEADER), word(&out, HEADER + 4)), (RESOURCE_ATTACH_BACKING, 1, 2));
+        assert_eq!(word(&out, HEADER + 8), 0x10_0000);
+        assert_eq!(word(&out, HEADER + 16), 2 << 20);
+        assert_eq!(word(&out, HEADER + 24), 0x80_0000);
+        assert_eq!(word(&out, HEADER + 32), 1024 * 768 * 4 - (2 << 20));
+        // Too little memory, or too small a page: none.
+        assert_eq!(attach_backing_pieces(&mut out, 1, &pieces[..1], 1024 * 768 * 4), None);
+        assert_eq!(attach_backing_pieces(&mut out[..40], 1, &pieces, 1024 * 768 * 4), None);
+    }
+
+    #[test]
+    fn monitors_are_laid_side_by_side_as_many_as_fit() {
+        let r = |w, h| Rect { x: 0, y: 0, width: w, height: h };
+        let (placed, width, height) = side_by_side(&[r(1024, 768), r(1280, 800)], 16 << 20).unwrap();
+        assert_eq!((width, height), (2304, 800));
+        assert_eq!(placed[1], Some(Rect { x: 1024, y: 0, width: 1280, height: 800 }));
+        // 2 MiB: neither fits - nothing; 4 MiB: the first only.
+        assert!(side_by_side(&[r(1024, 768), r(1280, 800)], 2 << 20).is_none());
+        let (placed, width, _) = side_by_side(&[r(1024, 768), r(1280, 800)], 4 << 20).unwrap();
+        assert_eq!((width, placed[1]), (1024, None));
+    }
+
+    #[test]
     fn commands_are_laid_out_as_the_specification_has_them() {
         let mut out = [0u8; 64];
         assert_eq!(get_display_info(&mut out), Some(24));
@@ -192,8 +395,11 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[40..48].try_into().unwrap()), 2 * 3200 + 40);
         assert_eq!(word(&out, 48), 1);
         // flush: fenced.
-        assert_eq!(flush(&mut out, 1, part, 7), Some(48));
+        assert_eq!(flush(&mut out, 1, part, Some(7)), Some(48));
         assert_eq!((word(&out, 0), word(&out, 4), u64::from_le_bytes(out[8..16].try_into().unwrap())), (0x0104, FLAG_FENCE, 7));
+        // Unfenced: no flag, no fence id - answered at once.
+        assert_eq!(flush(&mut out, 1, part, None), Some(48));
+        assert_eq!((word(&out, 4), u64::from_le_bytes(out[8..16].try_into().unwrap())), (0, 0));
         // Too small a buffer: None.
         assert_eq!(create_2d(&mut out[..30], 1, 2, 3, 4), None);
         assert_eq!(get_display_info(&mut out[..10]), None);
@@ -229,5 +435,71 @@ mod tests {
         // than it - not 1024x768, taller than 700.
         assert_eq!(mode(Some((1100, 700)), &sizes, two_mib), Some((800, 600)));
         assert_eq!(mode(None, &sizes, 1000), None);
+    }
+
+    fn r(x: u32, y: u32, width: u32, height: u32) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    #[test]
+    fn a_batch_keeps_far_apart_changes_apart() {
+        // The arrow at the top left, the clock at the bottom right of an
+        // 800x600 screen: two small copies, not the whole screen.
+        let mut batch = Batch::default();
+        batch.add(r(0, 0, 16, 16));
+        batch.add(r(740, 580, 60, 20));
+        assert_eq!(batch.rects(), &[r(0, 0, 16, 16), r(740, 580, 60, 20)]);
+        assert_eq!(batch.area(), 256 + 1200);
+        assert_eq!(r(0, 0, 16, 16).union(&r(740, 580, 60, 20)).area(), 800 * 600);
+    }
+
+    #[test]
+    fn a_batch_drops_what_is_covered_and_ignores_the_empty() {
+        let mut batch = Batch::default();
+        batch.add(r(10, 10, 5, 5));
+        batch.add(r(0, 0, 100, 100)); // covers the first
+        batch.add(r(20, 20, 10, 10)); // inside the second
+        batch.add(r(500, 0, 0, 30)); // empty
+        assert_eq!(batch.rects(), &[r(0, 0, 100, 100)]);
+    }
+
+    #[test]
+    fn a_batch_joins_rectangles_that_mostly_overlap() {
+        // A window dragged a pixel: its old and new frames, one copy.
+        let mut batch = Batch::default();
+        batch.add(r(100, 100, 300, 200));
+        batch.add(r(101, 100, 300, 200));
+        assert_eq!(batch.rects(), &[r(100, 100, 301, 200)]);
+        // Touching corners only: the union wastes more than it saves.
+        batch.add(r(401, 300, 10, 10));
+        assert_eq!(batch.rects().len(), 2);
+    }
+
+    #[test]
+    fn a_full_batch_joins_the_cheapest_pair() {
+        let mut batch = Batch::default();
+        // Eight squares far apart along a row...
+        for n in 0..BATCH_MAX as u32 {
+            batch.add(r(n * 100, 0, 10, 10));
+        }
+        assert_eq!(batch.rects().len(), BATCH_MAX);
+        // ...and a ninth right beside the fourth: those two are joined,
+        // wasting nothing, and the rest stay as they were.
+        batch.add(r(310, 0, 10, 10));
+        assert_eq!(batch.rects().len(), BATCH_MAX);
+        assert!(batch.rects().contains(&r(300, 0, 20, 10)));
+        assert_eq!(batch.area(), 9 * 100);
+        // Many more, all apart: never more than it holds, and every
+        // change still inside some rectangle.
+        let mut added = Vec::new();
+        for n in 0..40u32 {
+            let one = r((n * 37) % 790, (n * 53) % 590, 10, 10);
+            batch.add(one);
+            added.push(one);
+            assert!(batch.rects().len() <= BATCH_MAX);
+        }
+        for one in added.iter() {
+            assert!(batch.rects().iter().any(|had| had.covers(one)), "{one:?} lost");
+        }
     }
 }

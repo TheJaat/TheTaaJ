@@ -54,9 +54,12 @@ asking. Before merging, if main moved since the test: main's new commits
 touch this item's files, or kernel/abi - test again (rule 15); else
 tools/merge-main.py merges it in. Then tools/merge-item.py, with the
 entry's title and TAAJ_SESSION (say TheJat-WSL/ci) as the README row. A
-branch with more than one unnumbered entry, or one merge-item refuses,
-is left for its session, and the branches stacked on it are not run.
-(entry 139)
+branch merge-item refuses is left for its session, and the branches
+stacked on it are not run (entry 139). A batch - a branch bringing
+several unnumbered entries, main and plan lines merged in order for one
+make test64 - is handled as any branch; it is merged with merge-item.py
+--batch, each entry's title its README row, and its report line names
+its entries.
 
 A part that fails is run once more (make test64-again, only the parts
 that failed) before the branch is called failed: a boot that missed its
@@ -91,6 +94,18 @@ What 2026-12-01 taught it (entry 283), each found costing hours:
     the ignored build);
   - the queue is read again before each branch: one added meanwhile is
     tested in this night.
+
+After every merge step (the base merged in, main merged in again before
+--merge) and in merge-item.py, tools/marker-check.py: no conflict marker
+line left in a tracked file (boot-arch-join, 2026-12-11: a keep-both of
+merge-rows.py's conflict, nested in git's diff3 form, left a stray
+`=======` and `>>>>>>> theirs` in the "Now" rows). For whoever resolves a
+merge by hand, here or by day:
+  - run `git checkout --conflict=diff3 FILE` once, before resolving FILE,
+    never on a FILE already resolved: it writes the conflict again and
+    throws the resolution away (boot-arch-join's Makefile);
+  - a keep-both is both sides' lines without any marker line, then
+    tools/marker-check.py (tools/ready-check.py runs it too).
 
 NIGHT_TEST="make unsafe-check" (say) runs that instead of make test64, to
 try this script itself in minutes - and then nothing is pushed or
@@ -159,7 +174,12 @@ LLVM = os.path.join(HOME, "opt/llvm-18.1.3/env.sh")
 NETWORK_FAILED = re.compile(r"Could not resolve hostname|Temporary failure in name resolution|"
                             r"Connection timed out|Connection reset|Connection refused|"
                             r"Network is unreachable|Connection closed by|kex_exchange_identification|"
-                            r"Could not resolve host|The remote end hung up unexpectedly")
+                            r"Could not resolve host|The remote end hung up unexpectedly|"
+                            # ssh's own words when GitHub drops it (2026-12-09, 00:29: the
+                            # fix-wait's ls-remote ended the night with this, two branches
+                            # untested): "Connection to github.com closed by remote host."
+                            r"Connection to \S+ closed|closed by remote host|Broken pipe|"
+                            r"ssh: connect to host|Operation timed out")
 NETWORK_TRIES, NETWORK_WAIT = 10, 60  # ten minutes before a network failure ends the night
 
 
@@ -340,6 +360,20 @@ def keep_times(before, cwd):
     return kept
 
 
+def markers_left():
+    """What tools/marker-check.py finds in the tree, TheKernel's included:
+    conflict marker lines a merge step left (boot-arch-join's stray
+    `=======` in the "Now" rows, 2026-12-11). Empty if none, or if the
+    tree is older than the check."""
+    if not os.path.exists(os.path.join(TREE, "tools/marker-check.py")):
+        return ""
+    done = run("python3", "tools/marker-check.py", cwd=TREE, check=False)
+    if done.returncode == 0:
+        return ""
+    said = [l for l in (done.stdout + done.stderr).splitlines() if l.strip()]
+    return " / ".join(said[-3:])[:300] or "marker-check failed"
+
+
 def prepare(branch, base_taaj, base_kernel):
     """Checks the branch out with its base merged in. Returns the TheKernel
     commit it uses, or raises with why it could not."""
@@ -413,6 +447,11 @@ def prepare_files(branch, base_taaj, base_kernel):
     merging = run("git", "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0
     if git("diff", "--cached", "--name-only") or merging:
         git("commit", "-q", "--no-edit", "-m", f"Merge {base_taaj[:10]} into {branch} (night test)")
+    # After every merge step: a marker line left in a table or a document
+    # builds and tests like any other, and would be merged in the morning.
+    left = markers_left()
+    if left:
+        raise RuntimeError(f"conflict markers in the merged tree: {left}")
     # The merge may have moved `kernel` (the base's newer one): check out
     # what the result says, not what the branch had - or the programs are
     # built against an older ABI than the kernel's.
@@ -713,9 +752,11 @@ def night_queue(logs, report, lines):
             again = f" (try {attempt})" if attempt > 1 else ""
             print(f"night-test: {branch} on {said}{again}", flush=True)
             log = os.path.join(logs, f"{branch}-{attempt}.log")
+            listed = ""
             try:
                 main_tested = git("rev-parse", "origin/main")
                 kernel = prepare(branch, base_taaj, base_kernel)
+                listed = batch_note() if branch != "main" else ""
                 ready_log = log.removesuffix(".log") + "-ready.log"
                 not_ready = ready_check(ready_log) if branch != "main" else ""
                 if not_ready:
@@ -733,7 +774,7 @@ def night_queue(logs, report, lines):
             if status == 0:
                 tested[branch] = (git("rev-parse", "HEAD"), kernel)
                 note = push(branch)
-                lines.append(f"| {branch} | {said}{again} | **passed**{retried}{note} | {took} | | `{log}` |")
+                lines.append(f"| {branch}{listed} | {said}{again} | **passed**{retried}{note} | {took} | | `{log}` |")
                 write(report, lines)
                 if MERGE and (not STAND_IN or rehearsal()) and fine_base(after, tested):
                     merged, why = merge_now(branch, main_tested)
@@ -769,7 +810,7 @@ def night_queue(logs, report, lines):
                 break
             result = {"does not merge": "**does not merge**", "not ready": "**not ready** (ready-check)",
                       "changed files": "**passed, but the tree changed**"}.get(status, f"**FAILED** ({status})")
-            lines.append(f"| {branch} | {said}{again} | {result}{retried} | {took} | {why} | {f'`{log}`' if log else ''} |")
+            lines.append(f"| {branch}{listed} | {said}{again} | {result}{retried} | {took} | {why} | {f'`{log}`' if log else ''} |")
             write(report, lines)
             waited = time.time()
             if theirs(branch):
@@ -779,7 +820,11 @@ def night_queue(logs, report, lines):
             if not wait_for_fix(branch, now):
                 TOTALS["waiting"] += int(time.time() - waited)
                 stop = f"no fix pushed for {WAIT} min" if WAIT else "failed, no --wait"
-                lines.append(f"| {branch} | | {stop}: the branches after it are not run | | | |")
+                # Only the branches stacked on it (`after=`) are passed over;
+                # the others, on main, are still tested. The report said "the
+                # branches after it are not run" - and the night of 2026-12-08
+                # went on to shell-4b, as it should, after desktop-3's wait.
+                lines.append(f"| {branch} | | {stop}: the branches stacked on it are not run; the others are | | | |")
                 break
             git("fetch", "-q", "origin")
             git("fetch", "-q", "origin", cwd=KERNEL)
@@ -844,6 +889,19 @@ def fine_base(after, tested):
     return not after or tested.get(after) == ("origin/main", "origin/main")
 
 
+def unnumbered():
+    """The unnumbered journal entries in the night tree, by name (slug)."""
+    return sorted(f[len("NN" + "N-"):-3] for f in os.listdir(os.path.join(TREE, "docs/journal"))
+                  if f.startswith("NN" + "N-") and f.endswith(".md"))
+
+
+def batch_note():
+    """For a batch (several entries: main and plan lines merged in order,
+    one make test64 for all), its report line names them."""
+    entries = unnumbered()
+    return f" (batch of {len(entries)}: {', '.join(entries)})" if len(entries) > 1 else ""
+
+
 def merge_now(branch, main_tested):
     """--merge: the passed branch merged, as its session would (the user's
     standing yes, rule 2): main merged in again if it moved - tested again
@@ -865,11 +923,22 @@ def merge_now(branch, main_tested):
         if touched:
             return "retest", ", ".join(touched[:5])
     entries = [f for f in os.listdir(os.path.join(TREE, "docs/journal")) if f.startswith("NN" + "N-")]
-    if len(entries) != 1:
-        return False, f"want one unnumbered entry, found {len(entries)}: merge it by hand"
-    title = open(os.path.join(TREE, "docs/journal", entries[0])).readline().lstrip("# ").strip()
+    if not entries:
+        return False, "no unnumbered entry: merge it by hand"
     session = SESSIONS.get(branch) or os.environ.get("TAAJ_SESSION", f"{MACHINE}/ci")
+    title = open(os.path.join(TREE, "docs/journal", entries[0])).readline().lstrip("# ").strip()
     row = f"{title} ({session}, merged after its night test)"
+    # A batch (several entries): merge-item.py --batch, each entry's row
+    # its own title so, from a row file outside the tree (the tree must
+    # stay clean).
+    command = ["python3", "tools/merge-item.py", row]
+    if len(entries) > 1:
+        rows = os.path.join(os.path.dirname(TREE), f".night-rows-{branch.replace('/', '-')}.txt")
+        with open(rows, "w") as out:
+            for entry in sorted(entries):
+                text = open(os.path.join(TREE, "docs/journal", entry)).readline().lstrip("# ").strip()
+                out.write(f"{entry[len('NN' + 'N-'):-3]}: {text} ({session}, merged after its night test)\n")
+        command = ["python3", "tools/merge-item.py", "--batch", "--row-file", rows]
     kernel_branch = bool(git("ls-remote", "origin", f"refs/heads/{branch}", cwd=KERNEL))
     head = git("rev-parse", "HEAD")
     try:
@@ -885,6 +954,9 @@ def merge_now(branch, main_tested):
                 return False, "main moved and does not merge in by itself: " + done.stdout.strip()[-200:]
             if run("git", "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0:
                 git("commit", "-q", "--no-edit")
+            left = markers_left()
+            if left:
+                return False, f"main merged in again, but conflict markers are left: {left}"
             if not kernel_branch:
                 # main's pointer, which that merge may have moved: checked
                 # out, or merge-item.py finds `kernel` changed and merges
@@ -893,7 +965,7 @@ def merge_now(branch, main_tested):
             if kernel_branch:
                 run("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=KERNEL, check=False)
             run("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", check=False)
-        done = run("python3", "tools/merge-item.py", row, check=False)
+        done = run(*command, check=False)
         said = (done.stdout + done.stderr).strip().splitlines()
         if done.returncode != 0:
             # What it said before its last line is the why (lanes-check's

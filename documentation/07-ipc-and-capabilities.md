@@ -617,7 +617,7 @@ The table has one operation for moving several handles at once, which checks eve
 
 The kernel's `send` puts it together. It copies the bytes in first, takes the locks, does every check, and only then moves handles:
 
-`kernel/kernel64/src/ipc.rs:430-468`
+`kernel/kernel64/src/ipc.rs:457-496`
 ```rust
     // Copy everything in first: user memory is read once, so the process
     // cannot change it while the kernel is looking.
@@ -627,7 +627,22 @@ The kernel's `send` puts it together. It copies the bytes in first, takes the lo
     let process = me()?;
     let mut table = process.handles.lock();
     let end = Arc::clone(table.get(handle, Rights(rights::SEND))?.channel()?);
-    // ...
+    // Its bytes counted against the sender while they wait (K103): a
+    // program cannot fill the kernel's heap with messages nobody reads.
+    // A message's handles are counted where they came from.
+    let charge = account::Charge::take(&process.account, account::Object::MessageBytes, length).ok_or(Error::OutOfMemory)?;
+    // A channel end may not travel where it would close a cycle (K66).
+    let travelling: Vec<Arc<Shared>> = to_move
+        .iter()
+        .filter_map(|&h| match table.get(h, Rights(0)) {
+            Ok(Object::Channel(other)) => Some(Arc::clone(&other.shared)),
+            _ => None,
+        })
+        .collect();
+    let nesting = (!travelling.is_empty()).then(|| NESTING.lock());
+    if travelling.iter().any(|other| reaches(other, &end.shared)) {
+        return Err(Error::InvalidArgument);
+    }
     let mut state = end.shared.state.lock();
     // Every check before anything moves: after this point nothing fails.
     state.can_send(end.end)?;
@@ -639,17 +654,18 @@ The kernel's `send` puts it together. It copies the bytes in first, takes the lo
     drop(state);
     drop(nesting);
     drop(table);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::QUEUED);
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(peer(end.end), priority, answering);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
     Ok(0)
-}
 ```
 
 The skipped lines charge the message's bytes to the sender's account (so a program cannot fill the kernel's heap with messages nobody reads) and run the cycle check of section 9.
 
 The receiving side installs the handles in the receiver's table. It checks first that they fit:
 
-`kernel/kernel64/src/ipc.rs:627-661`
+`kernel/kernel64/src/ipc.rs:676-710`
 ```rust
         let mut table = process.handles.lock();
         let mut state = end.shared.state.lock();
@@ -866,12 +882,18 @@ Where it stops: at a counter, the clerk is right in front of you. In TheTaaJ the
 
 `CHANNEL_CALL` (system call 54) sends a request on an end and waits for the next message at the same end. The handle needs both SEND and RECEIVE. Nine words in memory describe the request, the reply buffers and a deadline:
 
-`kernel/kernel64/src/ipc.rs:516-532`
+`kernel/kernel64/src/ipc.rs:548-570`
 ```rust
 /// call::CHANNEL_CALL (K61): a send, then a receive at the same end.
 pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
-    let words = handles_from_user(request, abi::CALL_REQUEST_WORDS as u64)?;
-    me()?.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?;
+    let words = words_from_user::<{ abi::CALL_REQUEST_WORDS }>(request)?;
+    // Looked up once, for the send and the receive both (K251): its
+    // rights checked for both here. (A handle closed meanwhile by
+    // another thread does not stop the call - as it does not stop a
+    // receive already waiting on it.)
+    let process = me()?;
+    let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::LOOKED_UP);
     // The request carries the caller's priority (K65, K98's first step):
     // the server works at it until it takes its next message. Only a
     // call's: its caller waits for the answer, so the server is working
@@ -879,11 +901,11 @@ pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
     // program that then computes for an hour - and lends nothing. Read
     // here, before any lock is taken: the scheduler has locks of its own.
     let priority = crate::threads::running_priority();
-    send_lending(handle, words[0], words[1], words[2], words[3], priority)?;
+    send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)))?;
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
     // The answer is not a new request: whatever this thread was lent for
     // the one it is serving (a server calling another) it keeps.
-    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false)
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)))
 }
 ```
 
@@ -982,7 +1004,7 @@ Each channel end has a second pair of wait queues, `writable`, beside the reader
 
 A new system call, `OBJECT_WAIT_FOR` (53), is like `object_wait_until` but takes a word per handle saying what to wait for: `wait::READY` (a message, a closed peer, an interrupt) or `wait::WRITABLE`. The kernel decides readiness here:
 
-`kernel/kernel64/src/ipc.rs:1246-1258`
+`kernel/kernel64/src/ipc.rs:1295-1307`
 ```rust
 impl Waitable {
     fn ready(&self) -> bool {
@@ -1092,7 +1114,7 @@ Two things keep it cheap:
 
 The search and the send must be one atomic step. Otherwise two sends could each search, each find no cycle, and close one between them (A's end into B while B's end goes into A). So every send that carries channel ends takes one global lock, `NESTING`:
 
-`kernel/kernel64/src/ipc.rs:442-453`
+`kernel/kernel64/src/ipc.rs:469-480`
 ```rust
     // A channel end may not travel where it would close a cycle (K66).
     let travelling: Vec<Arc<Shared>> = to_move
@@ -1163,7 +1185,7 @@ Where it stops: tables that are not ready cost nothing on the rail, as in the po
 
 A **port** is a kernel object with three system calls: `PORT_CREATE` (56), `PORT_BIND` (57) and `PORT_WAIT` (58). A program binds a channel end to a port under a key (any 64-bit number it chooses), saying what to wait for: a message (`wait::READY`) or room to send (`wait::WRITABLE`). A wait returns ready keys.
 
-`kernel/kernel64/src/ipc.rs:1457-1484`
+`kernel/kernel64/src/ipc.rs:1506-1533`
 ```rust
 // A key, once handed out, sleeps until it is bound again (one-shot): with
 // several threads waiting on one port, one channel is served by one of
@@ -1199,7 +1221,7 @@ struct Binding {
 
 When a channel becomes ready it posts the key, once:
 
-`kernel/kernel64/src/ipc.rs:1486-1498`
+`kernel/kernel64/src/ipc.rs:1535-1547`
 ```rust
 impl Port {
     /// `key`'s channel is ready: queued, if armed and not queued yet.
@@ -1355,17 +1377,16 @@ Where it stops: you can only hand it over if they are at the door at that moment
 
 A thread blocked in `receive` with nothing waiting leaves a note at its end: its process, its buffer, its room (`Waiting`, in `ipc.rs`). A sender whose message has no handles, sending to that end while its inbox is empty, copies straight into that buffer:
 
-`kernel/kernel64/src/ipc.rs:474-510`
+`kernel/kernel64/src/ipc.rs:503-542`
 ```rust
 fn send_direct(
-    handle: Handle,
+    end: &Arc<ChannelEnd>,
     data: u64,
     length: u64,
     priority: Option<i8>,
     client: Option<Arc<kernel64::policy::SchedContext>>,
     answering: bool,
 ) -> Option<Result<u64, Error>> {
-    let end = Arc::clone(me().ok()?.handles.lock().get(handle, Rights(rights::SEND)).ok()?.channel().ok()?);
     let to = peer(end.end);
     // The receiver, claimed: nobody else copies into it meanwhile.
     let (receiver, buffer) = {
@@ -1378,10 +1399,24 @@ fn send_direct(
         (Arc::clone(&waiting.process), waiting.buffer)
     };
     let copied = process::copy_between(&receiver, buffer, data, length);
-    // ...
+    if copied.is_ok() {
+        crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::COPIED);
+    }
+    {
+        let mut state = end.shared.state.lock();
+        if let Some(waiting) = state.waiting[to].as_mut() {
+            waiting.busy = false;
+            if copied.is_ok() {
+                waiting.delivered = Some(length);
+                waiting.priority = priority;
+                waiting.client = client;
+            }
+        }
+    }
     copied.ok()?;
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(to, priority, answering);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
     Some(Ok(0))
 }
 ```
@@ -1430,7 +1465,7 @@ A **memory object** is a set of physical pages behind a handle (chapter [04-memo
 
 The IPC benchmark shows the pattern. It lends a read-only copy of a 1 MiB object to the other program, then for each round writes the whole MiB and sends a one-byte message; the other side sums what it reads and sends the sum back:
 
-`user/src/bin/ipcbench.rs:372-387`
+`user/src/bin/ipcbench.rs:376-391`
 ```rust
     let (memory, base) = shared;
     let lent = taaj::duplicate(memory, abi::rights::READ | abi::rights::TRANSFER);
@@ -1975,6 +2010,25 @@ What happened next, measured with the same test:
 
 The numbers move from run to run and from machine to machine; entry 186 calls them "a baseline, not a constant". Entries 269 and 302 ran each branch three times, or alone on the machine, to tell a change from noise.
 
+#### One round trip taken apart (K251)
+
+K251 asks for IPC "as fast as seL4" and starts by measuring each part of one round trip. The kernel writes a trace event at each step of a message's way. These are events of kind `ipc` (*looked up*, *copied*, *queued*, *woken*, *waiting*) and of kind `return` at every system call's end, added to K139's tracer. `abi::trace::round_trip` takes a `channel_call` apart from those events into 16 steps, each timed from the one it depends on. `trace -c` prints each step's median. `make ipcparts64-test` runs `trace -c` while `ipcbench calls` makes paced calls, on a PC and on AArch64, on 1 and 2 CPUs.
+
+On the PC (KVM, 1 CPU) a round trip was about 5.0 us:
+
+- The two switches between threads took about 1.45 us. That is 29%, the biggest part.
+- Getting the message after each switch, which includes the change of address space, took 0.86 us.
+- Each system call costs 350 ns, and a round trip makes three.
+- The lookup, the copies and the wake-ups took 200-300 ns each.
+
+seL4's figure is about 0.1-0.3 us. The difference is in the scheduler's path and the number of system calls, not in the handle table: looking a call's handle up once instead of three times saved about 1%. So the next steps are a direct switch to the waiting thread (the scheduler's) and a reply-and-receive call.
+
+The fast path must give the same answers as the general one. `ipcbench calls` sends the same requests by `channel_call` and by a send and a receive, and the test requires:
+
+```
+ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals
+```
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -2171,7 +2225,7 @@ pub fn set_startup(count: u64, argument: u64) {
 
 and the kernel notes it per process:
 
-`kernel/kernel64/src/syscall.rs:152-160`
+`kernel/kernel64/src/syscall.rs:160-168`
 ```rust
 fn abi_version(version: u64) -> Result<u64, Error> {
     if version == 0 || version > abi::SYSCALLS_VERSION {

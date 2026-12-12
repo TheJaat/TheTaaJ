@@ -932,6 +932,26 @@ mod tests {
     }
 
     #[test]
+    fn remove_takes_a_symbolic_link_not_what_it_names() {
+        // REMOVE acts on the link itself (protocol::follows_last): one to
+        // a file leaves the file, one to nothing goes too (git's probe at
+        // `git init`, K260), one to a directory leaves the directory.
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "file", b"kept"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "dir", 0, &[]).0, Status::Ok);
+        for (link, target) in [("to-file", "file"), ("to-nothing", "testing"), ("to-dir", "dir")] {
+            assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, link, 0, target.as_bytes()).0, Status::Ok, "{link}");
+        }
+        for link in ["to-file", "to-nothing", "to-dir"] {
+            assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, link, 0, &[]).0, Status::Ok, "{link}");
+            assert_eq!(store.stat(link), Err(Status::NotFound), "{link} is gone");
+        }
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "file"), Ok(b"kept".to_vec()));
+        assert_eq!(store.stat("dir"), Ok((Kind::Directory, 0)));
+    }
+
+    #[test]
     fn open_files_follow_their_file_in_memory() {
         open_files_follow_their_file(&mut RamStore::new());
     }

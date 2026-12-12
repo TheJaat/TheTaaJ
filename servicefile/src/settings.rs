@@ -16,6 +16,24 @@ pub fn valid_value(value: &str) -> bool {
     value.len() <= VALUE_MAX && !value.chars().any(char::is_control)
 }
 
+/// Names whose values may say something private about whoever uses the
+/// machine - the directory a terminal's pane was in
+/// (`terminal.directory.N`) - and so are left out of settingsd's log,
+/// which the console shows and anyone at it reads. The values themselves
+/// are kept, listed and told to watchers as any other's; only the log
+/// line says their length instead.
+pub const PRIVATE_PREFIXES: &[&str] = &["terminal.directory."];
+
+/// The line settingsd logs for a change: `[settings] NAME=VALUE`, or, for
+/// a name under `PRIVATE_PREFIXES`, `[settings] NAME=(N bytes, private)`.
+pub fn log_line(name: &str, value: &str) -> String {
+    if PRIVATE_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
+        alloc::format!("[settings] {name}=({} bytes, private)", value.len())
+    } else {
+        alloc::format!("[settings] {name}={value}")
+    }
+}
+
 /// `name=value`, split, if both are valid.
 pub fn split(text: &str) -> Option<(&str, &str)> {
     let (name, value) = text.split_once('=')?;

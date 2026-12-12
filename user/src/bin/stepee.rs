@@ -23,7 +23,9 @@
 //!  15 ss_word     the word (data): a read watch on it is held back by
 //!                 x86 past the `syscall` (CVE-2018-8897)
 //!
-//! Run by itself it just does all that and exits with 0.
+//! Run by itself it just does all that and exits with 0. On RISC-V,
+//! where the kernel cannot step a program or set its slots, it only
+//! exits with 0.
 
 #![no_std]
 #![no_main]
@@ -187,5 +189,19 @@ stepee_watched:
     .global stepee_ss
 stepee_ss:
     .quad   0
+"#
+);
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    r#"
+    .section .text._start, "ax"
+    .balign 16
+    .global _start
+_start:
+    li      a0, 0
+    li      a7, 0                   // exit(0)
+    ecall
+    unimp
 "#
 );

@@ -1,0 +1,174 @@
+--- a/run-command.c	2026-11-10 04:17:36.000000000 +0000
++++ b/run-command.c	2026-12-09 20:56:42.661001488 +0000
+@@ -10,6 +10,9 @@
+ #include "symlinks.h"
+ #include "thread-utils.h"
+ #include "strbuf.h"
++#ifdef NO_FORK
++#include <spawn.h>
++#endif
+ #include "string-list.h"
+ #include "trace.h"
+ #include "trace2.h"
+@@ -188,13 +191,37 @@
+  * are more complicated (e.g., a search for "foo" should find
+  * "foo.exe").
+  */
++#ifdef NO_FORK
++/*
++ * A program, as TheTaaJ's own search (posix_spawnp) finds one: a file,
++ * not empty. TheTaaJ runs a program whatever its mode - the tools that
++ * put programs on its disks give them 0644 - so the execute bit
++ * is_executable wants would find none. (Hooks keep is_executable.)
++ */
++static int is_program(const char *name)
++{
++	struct stat st;
++
++	return !stat(name, &st) && S_ISREG(st.st_mode) && st.st_size > 0;
++}
++#endif
++
+ static char *locate_in_PATH(const char *file)
+ {
+ 	const char *p = getenv("PATH");
+ 	struct strbuf buf = STRBUF_INIT;
+ 
++#ifdef NO_FORK
++	/*
++	 * TheTaaJ sets no PATH: its C library's posix_spawnp looks in the
++	 * root and then /bin, and so does git, for its own commands too.
++	 */
++	if (!p || !*p)
++		p = "/:/bin";
++#else
+ 	if (!p || !*p)
+ 		return NULL;
++#endif
+ 
+ 	while (1) {
+ 		const char *end = strchrnul(p, ':');
+@@ -208,7 +235,11 @@
+ 		}
+ 		strbuf_addstr(&buf, file);
+ 
++#ifdef NO_FORK
++		if (is_program(buf.buf))
++#else
+ 		if (is_executable(buf.buf))
++#endif
+ 			return strbuf_detach(&buf, NULL);
+ 
+ 		if (!*end)
+@@ -745,7 +776,110 @@
+ 	if (cmd->odb_to_close)
+ 		odb_close(cmd->odb_to_close);
+ 
+-#ifndef GIT_WINDOWS_NATIVE
++#if defined(NO_FORK) && !defined(GIT_WINDOWS_NATIVE)
++{
++	/*
++	 * A system with no fork (TheTaaJ): the child is started from its
++	 * file by posix_spawn, the redirections the fork path makes in the
++	 * child given to it as file actions, in the same order.
++	 */
++	struct strvec argv = STRVEC_INIT;
++	char **childenv;
++	posix_spawn_file_actions_t actions;
++	pid_t pid = -1;
++	int spawn_errno;
++
++	if (prepare_cmd(&argv, cmd) < 0) {
++		failed_errno = errno;
++		cmd->pid = -1;
++		if (!cmd->silent_exec_failure)
++			error_errno("cannot run %s", cmd->args.v[0]);
++		goto end_of_spawn;
++	}
++
++	trace_argv_printf(&argv.v[1], "trace: start_command:");
++
++	childenv = prep_childenv(cmd->env.v);
++	posix_spawn_file_actions_init(&actions);
++
++	if (cmd->no_stdin)
++		posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDWR, 0);
++	else if (need_in) {
++		posix_spawn_file_actions_adddup2(&actions, fdin[0], 0);
++		posix_spawn_file_actions_addclose(&actions, fdin[0]);
++		posix_spawn_file_actions_addclose(&actions, fdin[1]);
++	} else if (cmd->in) {
++		posix_spawn_file_actions_adddup2(&actions, cmd->in, 0);
++		posix_spawn_file_actions_addclose(&actions, cmd->in);
++	}
++
++	if (cmd->no_stderr)
++		posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_RDWR, 0);
++	else if (need_err) {
++		posix_spawn_file_actions_adddup2(&actions, fderr[1], 2);
++		posix_spawn_file_actions_addclose(&actions, fderr[0]);
++		posix_spawn_file_actions_addclose(&actions, fderr[1]);
++	} else if (cmd->err > 1) {
++		posix_spawn_file_actions_adddup2(&actions, cmd->err, 2);
++		posix_spawn_file_actions_addclose(&actions, cmd->err);
++	}
++
++	if (cmd->no_stdout)
++		posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_RDWR, 0);
++	else if (cmd->stdout_to_stderr)
++		posix_spawn_file_actions_adddup2(&actions, 2, 1);
++	else if (need_out) {
++		posix_spawn_file_actions_adddup2(&actions, fdout[1], 1);
++		posix_spawn_file_actions_addclose(&actions, fdout[0]);
++		posix_spawn_file_actions_addclose(&actions, fdout[1]);
++	} else if (cmd->out > 1) {
++		posix_spawn_file_actions_adddup2(&actions, cmd->out, 1);
++		posix_spawn_file_actions_addclose(&actions, cmd->out);
++	}
++
++	if (cmd->close_fd_above_stderr) {
++		long max_fd = sysconf(_SC_OPEN_MAX);
++		int fd;
++		if (max_fd < 0 || max_fd > 4096)
++			max_fd = 4096;
++		for (fd = 3; fd < max_fd; fd++)
++			if (fcntl(fd, F_GETFD) >= 0)
++				posix_spawn_file_actions_addclose(&actions, fd);
++	}
++
++	if (cmd->dir)
++		posix_spawn_file_actions_addchdir_np(&actions, cmd->dir);
++
++	/*
++	 * argv.v[0] is SHELL_PATH: a file that is not a program (ENOEXEC)
++	 * is run by sh, as the fork path does.
++	 */
++	spawn_errno = posix_spawn(&pid, argv.v[1], &actions, NULL,
++				  (char *const *) argv.v + 1, childenv);
++	if (spawn_errno == ENOEXEC)
++		spawn_errno = posix_spawn(&pid, argv.v[0], &actions, NULL,
++					  (char *const *) argv.v, childenv);
++	posix_spawn_file_actions_destroy(&actions);
++
++	if (spawn_errno) {
++		failed_errno = spawn_errno;
++		cmd->pid = -1;
++		errno = spawn_errno;
++		if (!cmd->silent_exec_failure || spawn_errno != ENOENT)
++			error_errno("cannot run %s", cmd->args.v[0]);
++	} else {
++		failed_errno = 0;
++		cmd->pid = pid;
++		if (cmd->clean_on_exit)
++			mark_child_for_cleanup(cmd->pid, cmd);
++	}
++
++	strvec_clear(&argv);
++	free(childenv);
++}
++end_of_spawn:
++
++#elif !defined(GIT_WINDOWS_NATIVE)
+ {
+ 	int notify_pipe[2];
+ 	int null_fd = -1;

@@ -8,6 +8,17 @@
 //! (the one before is dropped) and a new one begins - the oldest lines
 //! go first, and the log of the boots before this one stays.
 //!
+//! The log never takes the last of the disk (logd-space-1; found by
+//! TheJat-WSL's soak, `soak-1`'s Bugs 2: on a 12 MiB disk the two files'
+//! 2 MiB filled it, and every program's writes failed). When a write is
+//! refused because the disk is full, logd gives space back at once:
+//! system.log.1 goes, and from then on the log keeps one file of at most
+//! half of what it held - so the disk is left with room the log no longer
+//! wants, for the programs that need it. The lines that could not be
+//! written are still in the kernel's serial log. (Asking the file service
+//! how much is free - df-1's SPACE request, not in this tree yet - would
+//! let it keep 10% free before any write is refused.)
+//!
 //! Startup handles: 1, the ring (to map, reading only); 2, the file
 //! service. The serial line is not this service's: it has everything
 //! already, whether this runs or not.
@@ -21,7 +32,7 @@ use abi::log::{kind, Next, Reader, Ring};
 use alloc::string::String;
 use alloc::vec::Vec;
 use syslog::{Level, Line, Lines, Source};
-use taaj::files::Files;
+use taaj::files::{FileError, Files, Status};
 use taaj::println;
 
 taaj::program!(main);
@@ -34,6 +45,18 @@ const FILE: &str = "/var/log/system.log";
 const OLDER: &str = "/var/log/system.log.1";
 /// The file's size before it is turned over.
 const FILE_MAX: u64 = 1024 * 1024;
+/// The least the log is cut to on a full disk: below this it keeps
+/// trying at this size rather than shrinking to nothing.
+const FILE_MIN: u64 = 64 * 1024;
+
+/// How much of the disk the log may hold: `FILE_MAX` and an older file,
+/// until the disk is found full; then less (`keep`).
+struct Budget {
+    /// The file's size before it is turned over.
+    limit: u64,
+    /// Whether the older file is kept when the file is turned over.
+    older: bool,
+}
 /// How often the ring is read, in ticks (100 a second).
 const PERIOD: u64 = 5;
 /// What is read is written to the disk once the log has been quiet this
@@ -71,6 +94,7 @@ fn main() -> i64 {
     // The boots in the file, told apart.
     out.push(Line { time: taaj::realtime_ns(), source: "logd".into(), level: Level::Info, text: "--- the system started ---".into() });
     let mut kept_error = false;
+    let mut budget = Budget { limit: FILE_MAX, older: true };
     // Whether the system log has been written once yet: said then, once.
     let mut kept_once = false;
     // Crash reports waiting to be written, each to its own file; and one
@@ -172,7 +196,17 @@ fn main() -> i64 {
             for line in out.drain(..) {
                 text.extend_from_slice(syslog::format(&line).as_bytes());
             }
-            match keep(&files, &text) {
+            let limit = budget.limit;
+            let result = keep(&files, &text, &mut budget);
+            if budget.limit != limit {
+                // Said each time the log shrinks: rare, and the reason a
+                // log is shorter than it was.
+                println!(
+                    "[logd] the disk is full: the system log gave back its older file, and keeps at most {} KiB from now on",
+                    budget.limit / 1024
+                );
+            }
+            match result {
                 Ok(()) => {
                     kept_error = false;
                     // Said once, when the file is first on the disk: the
@@ -212,19 +246,90 @@ fn keep_report(lines: &mut Lines, out: &mut Vec<Line>, reports: &mut Vec<(String
 /// Appends `text` to the file, turning it over first if it is full;
 /// the directory made first if it is not there yet - on a new disk, or
 /// on one that was not there when logd started (fs serves files in
-/// memory until the disk's driver answers).
-fn keep(files: &Files, text: &[u8]) -> Result<(), taaj::files::FileError> {
-    if files.size(FILE).is_ok_and(|size| size + text.len() as u64 > FILE_MAX) {
+/// memory until the disk's driver answers). If the disk is full, space
+/// is given back first (`give_back`) and the text tried once more.
+fn keep(files: &Files, text: &[u8], budget: &mut Budget) -> Result<(), FileError> {
+    // More at once than half the file may hold (a backlog on a log cut
+    // short): its newest lines, which say what is happening now.
+    let tail;
+    let text = if text.len() as u64 > budget.limit / 2 {
+        tail = newest(text, (budget.limit / 2) as usize);
+        &tail[..]
+    } else {
+        text
+    };
+    if files.size(FILE).is_ok_and(|size| size + text.len() as u64 > budget.limit) {
         let _ = files.remove(OLDER);
-        files.rename(FILE, OLDER)?;
+        if budget.older {
+            files.rename(FILE, OLDER)?;
+        } else {
+            files.remove(FILE)?;
+        }
     }
     match files.append(FILE, text) {
         Ok(_) => Ok(()),
+        Err(FileError::Refused(Status::Full)) => {
+            give_back(files, budget);
+            append_what_fits(files, text)
+        }
         Err(_) => {
             for directory in DIRECTORIES {
                 let _ = files.make_directory(directory);
             }
-            files.append(FILE, text).map(|_| ())
+            match files.append(FILE, text) {
+                Err(FileError::Refused(Status::Full)) => {
+                    give_back(files, budget);
+                    append_what_fits(files, text)
+                }
+                other => other.map(|_| ()),
+            }
         }
     }
+}
+
+/// The disk is full: the log gives back space - its older file, and the
+/// current one too if it is over the new limit, half of all it held (at
+/// least `FILE_MIN`). Never more than the log's own files.
+fn give_back(files: &Files, budget: &mut Budget) {
+    let size = |name| files.size(name).unwrap_or(0);
+    let held = size(FILE) + size(OLDER);
+    budget.limit = (held / 2).clamp(FILE_MIN, budget.limit);
+    budget.older = false;
+    let _ = files.remove(OLDER);
+    if size(FILE) > budget.limit {
+        let _ = files.remove(FILE);
+    }
+}
+
+/// After giving space back: the text if it fits now, or else its newest
+/// lines - what the disk still has room for is better spent on what is
+/// happening now than on a backlog.
+fn append_what_fits(files: &Files, text: &[u8]) -> Result<(), FileError> {
+    match files.append(FILE, text) {
+        Err(FileError::Refused(Status::Full)) if text.len() > SMALLEST => files.append(FILE, &newest(text, SMALLEST)).map(|_| ()),
+        other => other.map(|_| ()),
+    }
+}
+
+/// The last resort's size: a few lines.
+const SMALLEST: usize = 4 * 1024;
+
+/// The newest whole lines of `text` within `room` bytes, after a line
+/// saying how much was left out.
+fn newest(text: &[u8], room: usize) -> Vec<u8> {
+    let mut start = text.len().saturating_sub(room);
+    // From the start of a line.
+    while start > 0 && start < text.len() && text[start - 1] != b'\n' {
+        start += 1;
+    }
+    let note = syslog::format(&Line {
+        time: taaj::realtime_ns(),
+        source: "logd".into(),
+        level: Level::Warn,
+        text: alloc::format!("{} bytes of the log left out here: the disk is full", start),
+    });
+    let mut out = Vec::with_capacity(note.len() + text.len() - start);
+    out.extend_from_slice(note.as_bytes());
+    out.extend_from_slice(&text[start..]);
+    out
 }

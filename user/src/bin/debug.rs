@@ -38,6 +38,8 @@ taaj::program!(main);
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_X86_64;
 #[cfg(target_arch = "aarch64")]
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_AARCH64;
+#[cfg(target_arch = "riscv64")]
+const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_RISCV64;
 
 #[cfg(target_arch = "x86_64")]
 const REGISTERS: [&str; 16] = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", ""];
@@ -46,16 +48,25 @@ const REGISTERS: [&str; 31] = [
     "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19", "x20",
     "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
 ];
+// RISC-V (K169): x1 to x31 by their ABI names; x2 is `sp`, shown with pc.
+#[cfg(target_arch = "riscv64")]
+const REGISTERS: [&str; 31] = [
+    "ra", "", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
+    "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+];
 
 /// Starts `name` from the disk through init (taaj::start), with this
-/// program's output as its own; its process handle - with DEBUG, as the
-/// starter's.
+/// program's output and errors as its own (the screen, if they are);
+/// its process handle - with DEBUG, as the starter's.
 fn start(name: &str, arguments: &[String]) -> Result<Handle, String> {
-    let output = taaj::stdout()
-        .and_then(|out| taaj::duplicate(out, abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER).ok())
-        .ok_or("no output to give it")?;
+    // This program's output and errors, and whether they are the screen
+    // (without that, a program printed into nothing: start-stdout-1).
+    let given = taaj::start::Given::inherited();
+    if given.output.is_none() {
+        return Err(String::from("no output to give it"));
+    }
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    taaj::start::start(name, &words, taaj::start::Given { output: Some(output), input: None, no_log: false })
+    taaj::start::start(name, &words, given)
 }
 
 fn number(word: &str) -> Option<u64> {

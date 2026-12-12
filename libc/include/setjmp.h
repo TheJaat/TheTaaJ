@@ -18,9 +18,12 @@ extern "C" {
 #endif
 
 /* What is kept: the registers a call must preserve, and where to go
- * back to - 8 of them on x86_64; 22 on AArch64, which preserves more. */
+ * back to - 8 of them on x86_64; 22 on AArch64, which preserves more;
+ * 26 on RISC-V 64: s0-s11, ra, sp and fs0-fs11. */
 #if defined(__aarch64__)
 typedef long jmp_buf[22];
+#elif defined(__riscv)
+typedef long jmp_buf[26];
 #else
 typedef long jmp_buf[8];
 #endif
