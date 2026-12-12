@@ -48,6 +48,8 @@ fat = { path = "../fat" }
 ext4 = { path = "../ext4" }
 ntfs = { path = "../ntfs" }
 virtio = { path = "../virtio" }
+# QEMU's standard VGA's modes (K217), for `bochs`.
+bochs = { path = "../bochs" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 e1000 = { path = "../e1000" }

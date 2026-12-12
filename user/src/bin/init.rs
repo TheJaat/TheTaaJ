@@ -248,8 +248,9 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 /// The most handles init waits on at once: the kernel's limit.
 const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// Init's own in that wait: its requests, power, init.services,
-/// init.power, the GPU's driver (desktop-8).
-const WATCHED_OWN: usize = 5;
+/// init.power, the GPU's driver (desktop-8), and the screens a display
+/// driver makes (K217).
+const WATCHED_OWN: usize = 6;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -389,6 +390,9 @@ struct Service {
     process: Handle,
     /// Ticks of recent restarts, oldest first.
     restarts: [u64; servicefile::RESTARTS_MAX],
+    /// Stopped by init to start again on a new screen (K217): that end
+    /// is not a failure, and is not counted against its restarts.
+    renewing: bool,
     restart_count: usize,
     given_up: bool,
     /// Not on this machine: its file's `when` lines do not hold.
@@ -950,6 +954,9 @@ fn main() -> i64 {
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // QEMU's standard VGA (K217): its driver changes the screen's mode
+    // when asked, and gives the new screen here.
+    let mut bochs_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
     // The disks besides the system's, in the order found (K12, K76).
@@ -1033,6 +1040,7 @@ fn main() -> i64 {
                                     .map(|(memory, physical, _)| (memory, physical));
                                 usb_controller = Some((info, kept, 2));
                             }
+                            (devices::Kind::Gpu, _) if name == "bochs" => bochs_device = Some((info, kept, 2)),
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((info, kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
@@ -1284,6 +1292,11 @@ fn main() -> i64 {
     // "init.services" (K144): the services listed, stopped and started -
     // a channel apart, which the shell gives the `service` program only.
     let Ok((services_in, services_out)) = keeper.pair("services.in") else { return 2 };
+    // The display driver's (K217): requests for a mode ("screen.mode"),
+    // and the screens it makes, to init.
+    let Ok((bochs_requests_in, bochs_requests_out)) = keeper.pair("bochs.requests") else { return 2 };
+    let Ok((bochs_told_rx, bochs_told_tx)) = keeper.pair("bochs.told") else { return 2 };
+    let bochs_handle = bochs_device.as_ref().map_or(0, |(_, [device, _, _], _)| *device);
     // "init.power" (K28): switching off and resetting, asked - and, if
     // they cannot be done, answered - here alone. The shell keeps it for
     // its own `poweroff` and `reboot`, and gives it to no program.
@@ -1396,7 +1409,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 111] = [
+    let named: [(&str, Handle); 115] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1522,8 +1535,22 @@ fn main() -> i64 {
         ("target.out.2", target_out_2),
         ("target.out.3", target_out_3),
         ("audio.out", audio_out),
+        // QEMU's standard VGA's driver (K217): its device, the mode
+        // requests, and the screens it makes, to init.
+        ("bochs.device", bochs_handle),
+        ("bochs.requests.in", bochs_requests_in),
+        ("bochs.requests.out", bochs_requests_out),
+        ("bochs.told.tx", bochs_told_tx),
     ];
-    let handle = |name: &str| named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle);
+    // The screen, as it is now: the firmware's (or a GPU's) at first;
+    // another when the display driver changes the mode (K217) - then the
+    // display and the terminal are started again on it.
+    let screen_now = core::cell::Cell::new(framebuffer);
+    let fb_memory_now = core::cell::Cell::new(fb_memory);
+    let handle = |name: &str| match name {
+        "fb.memory" => Some(fb_memory_now.get()),
+        _ => named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle),
+    };
 
     // Which program drives the disk: the virtio one, the SATA one or
     // the NVMe one. All speak abi::block, on the same channels; nobody
@@ -1547,6 +1574,8 @@ fn main() -> i64 {
     // and `start ... if` lines ask (servicefile::FACTS).
     let holds = |fact: &str| match fact {
         "framebuffer" => framebuffer.is_some(),
+        // QEMU's standard VGA, as the screen the firmware set up.
+        "bochs" => bochs_device.is_some() && framebuffer.is_some(),
         "serial-terminal" => serial_terminal,
         "terminal" => has_terminal,
         "disk" => disk.is_some(),
@@ -1647,6 +1676,7 @@ fn main() -> i64 {
             names,
             process: 0,
             restarts: [0; servicefile::RESTARTS_MAX],
+            renewing: false,
             restart_count: 0,
             given_up: !present || wrong.is_some(),
             absent: !present,
@@ -1758,7 +1788,7 @@ fn main() -> i64 {
             "term" => Some(term_text_tx),
             _ => None,
         };
-        if let (Some(fb), Some(channel)) = (framebuffer, told) {
+        if let (Some(fb), Some(channel)) = (screen_now.get(), told) {
             let mut info = Vec::with_capacity(1 + FramebufferInfo::SIZE + monitors.len());
             info.push(abi::display::INFO);
             info.extend_from_slice(&fb.to_bytes());
@@ -2003,6 +2033,10 @@ fn main() -> i64 {
             }
             None => usize::MAX,
         };
+        // And the display driver's new screens (K217).
+        count += 1;
+        watched[count] = bochs_told_rx;
+        let screen_index = count;
         // And each service's hold (K146).
         let holds_from = count + 1;
         for (n, service) in services.iter().enumerate() {
@@ -2058,6 +2092,45 @@ fn main() -> i64 {
             }
             continue;
         }
+        if index == screen_index {
+            // A new mode: the screen's new description and memory. The
+            // display and the terminal draw on the old one until they
+            // are started again on this - stopped here, they end, and are
+            // restarted below as any service is, told the new screen.
+            let mut said = [0u8; 64];
+            let mut handles = [0u64; 1];
+            let Ok((n, count)) = taaj::receive(bochs_told_rx, &mut said, &mut handles) else { continue };
+            let screen = said[..n].strip_prefix(b"framebuffer").and_then(FramebufferInfo::from_bytes);
+            match (screen, count) {
+                (Some(fb), 1) => {
+                    let old = fb_memory_now.replace(handles[0]);
+                    screen_now.set(Some(fb));
+                    // A service's grants were looked up once, when it
+                    // was made: the display's "fb.memory" is the old
+                    // screen's handle until it is replaced here. (Found
+                    // by mode64-test: 800x600 fitted in the firmware's
+                    // 3 MiB and worked; 1280x800 wrote past it, and the
+                    // display faulted at every start.) The old handle is
+                    // not closed: an init started again is given the
+                    // firmware's by the kernel's copy.
+                    for service in services.iter_mut() {
+                        for grant in service.grants.iter_mut().filter(|(handle, _)| *handle == old) {
+                            grant.0 = handles[0];
+                        }
+                    }
+                    println!("[init] the screen is now {}x{}: the display and the terminal start again on it", fb.width, fb.height);
+                    for service in services.iter_mut().filter(|s| matches!(s.name, "display" | "term") && !s.given_up && !s.absent) {
+                        service.renewing = taaj::kill(service.process).is_ok();
+                    }
+                }
+                _ => {
+                    for &handle in &handles[..count] {
+                        let _ = taaj::close(handle);
+                    }
+                }
+            }
+            continue;
+        }
         if index == services_index {
             serve_services(&mut services, services_in, &launch, keeper.channel.is_some(), gpu_driver.as_ref().map(|driver| driver.process));
             continue;
@@ -2095,6 +2168,23 @@ fn main() -> i64 {
         let service = &mut services[which[index]];
         let _ = taaj::close(service.process);
 
+        // Stopped for a new screen (K217): started again at once, not
+        // counted - a user trying modes is not a display that crashes.
+        if core::mem::take(&mut service.renewing) {
+            println!("[init] {} stopped for the new screen - starting it again", service.name);
+            match launch(service) {
+                Ok(process) => service.process = process,
+                Err(error) => {
+                    println!("[init] could not restart {}: {error:?}", service.name);
+                    service.given_up = true;
+                    let_go_of_hold(&keeper, service.name);
+                }
+            }
+            if let Some(watch) = service.watch.as_mut() {
+                watch.restarted(taaj::ticks());
+            }
+            continue;
+        }
         // Too many restarts lately?
         let now = taaj::ticks();
         // Its file's policy: so many ends in so many seconds.

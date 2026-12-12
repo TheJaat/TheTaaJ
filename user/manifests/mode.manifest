@@ -1,0 +1,3 @@
+# mode: the screen's modes listed, or one set (K217) - by the display
+# driver that serves "screen.mode" (QEMU's standard VGA's, bochs).
+uses screen.mode

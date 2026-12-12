@@ -850,6 +850,8 @@ DISK_PROGRAMS += say
 DISK_PROGRAMS += install kernels
 # The discard test (J117): the installer's disks, each driver's TRIM.
 DISK_PROGRAMS += discardcheck
+# The screen's mode, where a driver can set it (K217).
+DISK_PROGRAMS += mode
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
@@ -2074,6 +2076,7 @@ kernel64-test:
 	cd hda && cargo test
 	cd usb && cargo test
 	cd devices && cargo test
+	cd bochs && cargo test
 	cd servicefile && cargo test
 	cd protocols && cargo test
 	cd ring && cargo test --release
@@ -3439,6 +3442,14 @@ scrub64-test: iso64 user64 tfstool-rs
 trimdisk64-test: iso64 user64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/trimdisk-test.sh $(ISO64_IMG) $(TRIMDISK64_LOG).disk $(TRIMDISK64_LOG) $(USER_BIN)
 	@echo "trimdisk64-test passed"
+
+# The screen's mode changed (K217): QEMU's standard VGA, its driver
+# bochs, `mode 800x600` and `mode 1280x800`, the screen saved each time.
+MODE64_LOG = $(BUILD_DIR)/mode64.log
+mode64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MODE64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/mode-test.sh $(ISO64_IMG) $(MODE64_LOG).disk $(MODE64_LOG)
+	@echo "mode64-test passed"
 
 aarch64-screen-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -4898,6 +4909,7 @@ TEST64_PARTS = \
 	scrub64-test \
 	longnames64-test \
 	fstools64-test \
+	mode64-test \
 	aarch64-screen-test \
 	gui64-test \
 	aarch64-gui-test \

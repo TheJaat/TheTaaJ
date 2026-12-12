@@ -1,0 +1,8 @@
+[package]
+name = "bochs"
+version = "0.1.0"
+edition = "2021"
+description = "QEMU's standard VGA and bochs-display: modes set through the DISPI registers"
+publish = false
+
+[dependencies]
