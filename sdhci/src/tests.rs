@@ -670,6 +670,31 @@ impl Memory {
         // SAFETY: the vector, all of it, for as long as the test runs.
         unsafe { Dma::new(self.words.as_mut_ptr().cast(), self.physical, self.words.len() * 8) }
     }
+
+    /// The driver's memory, then `client` bytes the sim reaches but the
+    /// driver's `Dma` does not: a client's memory mapped for the
+    /// controller (K80).
+    fn with_client(physical: u64, client: usize) -> Memory {
+        Memory { words: vec![0; (layout::needed(256 * BLOCK) + client) / 8], physical }
+    }
+
+    /// The client's part of the memory, at its controller address.
+    fn client(&mut self) -> (u64, &mut [u8]) {
+        let driver = layout::needed(256 * BLOCK);
+        // SAFETY: the vector's own bytes, borrowed with it.
+        let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast(), self.words.len() * 8) };
+        (self.physical + driver as u64, &mut bytes[driver..])
+    }
+}
+
+/// A controller whose `Dma` is the driver's part of a `with_client`
+/// memory only.
+fn start_with_client(sim: impl FnOnce(&mut Sim), memory: &mut Memory) -> Result<Controller<Sim>, Failure> {
+    let mut simulated = Sim::new(memory);
+    sim(&mut simulated);
+    // SAFETY: the vector's first part, for as long as the test runs.
+    let dma = unsafe { Dma::new(memory.words.as_mut_ptr().cast(), memory.physical, layout::needed(256 * BLOCK)) };
+    Controller::start(simulated, dma, false)
 }
 
 fn data(controller: &mut Controller<Sim>, length: usize) -> &mut [u8] {
@@ -1068,4 +1093,64 @@ fn a_refused_switch_is_a_failure() {
         &mut memory,
     );
     assert!(matches!(failure.err(), Some(Failure::Card { index: mmc::SWITCH, .. })));
+}
+
+#[test]
+fn adma_moves_data_at_a_clients_memory_and_leaves_the_data_buffer_alone() {
+    // 200 blocks (100 KiB) at a 4-byte (not 8-byte) aligned address:
+    // two descriptors, 64 KiB then 36 KiB.
+    let mut memory = Memory::with_client(0x8000_0000, 128 * 1024);
+    let mut controller = start_with_client(|_| {}, &mut memory).unwrap();
+    assert_eq!(controller.transfer, Transfer::Adma);
+    data(&mut controller, 256 * BLOCK).fill(0xEE);
+    let (base, _) = memory.client();
+    let at = base + 4;
+    let written: Vec<u8> = (0..200 * BLOCK).map(|n| (n * 13 + n / BLOCK) as u8).collect();
+    memory.client().1[4..4 + written.len()].copy_from_slice(&written);
+    assert_eq!(controller.transfer_at(true, 500, 200, at), Some(Ok(())));
+    for n in 0..200 {
+        assert_eq!(controller.host().block(500 + n as u64)[..], written[n * BLOCK..(n + 1) * BLOCK], "block {}", 500 + n);
+    }
+    let table: Vec<[u8; 8]> = memory.words[..2].iter().map(|word| word.to_le_bytes()).collect();
+    assert_eq!(table[0][..4], [0x21, 0, 0, 0], "64 KiB (length 0), not the last");
+    assert_eq!(u32::from_le_bytes(table[0][4..].try_into().unwrap()), at as u32);
+    assert_eq!(table[1][..4], [0x23, 0, 0x00, 0x90], "36 KiB, the last");
+    assert_eq!(u32::from_le_bytes(table[1][4..].try_into().unwrap()), at as u32 + 0x1_0000);
+    // Read back into the cleared client memory.
+    memory.client().1.fill(0);
+    assert_eq!(controller.transfer_at(false, 500, 200, at), Some(Ok(())));
+    assert_eq!(memory.client().1[4..4 + written.len()], written[..]);
+    assert!(memory.client().1[..4].iter().all(|&byte| byte == 0), "nothing before the client's address");
+    assert!(data(&mut controller, 256 * BLOCK).iter().all(|&byte| byte == 0xEE), "the data buffer untouched");
+    // A failure is the card's, as through the buffer.
+    controller.host().bad_block = Some(510);
+    assert!(matches!(controller.transfer_at(false, 500, 200, at), Some(Err(_))));
+    controller.host().bad_block = None;
+    assert_eq!(controller.transfer_at(false, 500, 1, at), Some(Ok(())));
+}
+
+#[test]
+fn what_adma_cannot_reach_is_left_to_the_data_buffer() {
+    let mut memory = Memory::with_client(0x8000_0000, 8 * BLOCK);
+    let mut controller = start_with_client(|_| {}, &mut memory).unwrap();
+    let (base, _) = memory.client();
+    let sent = controller.host().log.len();
+    // Off 4-byte edges: the specification keeps an address's low 2 bits 0.
+    assert_eq!(controller.transfer_at(true, 1, 1, base + 2), None);
+    // Past 4 GiB: 32-bit descriptors, and the run must end at 4 GiB at most.
+    assert_eq!(controller.transfer_at(true, 1, 2, 0xFFFF_FE00), None);
+    assert_eq!(controller.transfer_at(true, 1, 1, 0x1_0000_0000), None);
+    assert_eq!(controller.host().log.len(), sent, "nothing sent to the card");
+    // Ending exactly at 4 GiB is still reachable.
+    assert!(adma_reaches(0xFFFF_FE00, BLOCK));
+    assert!(!adma_reaches(0xFFFF_FE00, BLOCK + 4));
+    assert!(!adma_reaches(base, 0) && !adma_reaches(base, 6));
+    assert!(adma_reaches(base + 4, 3 * 0x1_0000));
+    // A controller without ADMA2 moves data through its buffer port: no
+    // address to give it.
+    let mut memory = Memory::with_client(0x8000_0000, 8 * BLOCK);
+    let mut controller = start_with_client(|sim| sim.set32(reg::CAPABILITIES, QEMU_CAPABILITIES & !reg::ADMA2), &mut memory).unwrap();
+    assert_eq!(controller.transfer, Transfer::Pio);
+    let (base, _) = memory.client();
+    assert_eq!(controller.transfer_at(false, 1, 1, base), None);
 }

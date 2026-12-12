@@ -72,6 +72,20 @@ pub trait Device {
     fn discard(&mut self, _first: u64, _count: u32) -> u8 {
         block::UNSUPPORTED
     }
+    /// K80, as `Queued::direct`: the device's handle, for a client's
+    /// memory to be mapped for it instead of copied through the data
+    /// buffer. None (the default): always copied.
+    fn direct(&self) -> Option<Handle> {
+        None
+    }
+    /// As `transfer`, but the data at `at` in the device's addresses - a
+    /// client's memory mapped for it, one unbroken run, page-aligned,
+    /// below 4 GiB - instead of the data buffer; checked against the
+    /// disk already. None if this transfer cannot be done so (nothing
+    /// done): it is then copied through the data buffer.
+    fn transfer_at(&mut self, _write: bool, _sector: u64, _count: u32, _at: u64) -> Option<u8> {
+        None
+    }
 }
 
 /// Checks a DISCARD against the disk and its limits, then does it.
@@ -118,6 +132,30 @@ fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32,
     // process, the driver.
     if !crate::memory_size(lent).is_ok_and(|size| size >= length as u64) {
         return block::BAD_REQUEST;
+    }
+    // Straight on the client's memory (K80), if the device can: checked
+    // against the disk first, as `transfer` does before the copy.
+    if device.direct().is_some() {
+        if let Some(status) = refused(device.sectors(), device.read_only(), write, sector, count) {
+            return status;
+        }
+        match map_direct(device.direct(), write, lent) {
+            Some(Ok((mapping, at))) => {
+                let status = device.transfer_at(write, sector, count, at);
+                // Done: the device reaches the client's pages no more
+                // once the close returns (the kernel flushes the IOMMU),
+                // and only then the answer.
+                let _ = crate::close(mapping);
+                if let Some(status) = status {
+                    if status == block::OK {
+                        direct_works();
+                    }
+                    return status;
+                }
+            }
+            Some(Err(status)) => return status,
+            None => {}
+        }
     }
     // Writable only to fill it; refused if the handle lacks the right.
     let Ok(theirs) = crate::memory_map(lent, !write) else {
@@ -594,29 +632,48 @@ const DIRECT_UNTRIED: u8 = 0;
 const DIRECT_WORKS: u8 = 1;
 const DIRECT_NONE: u8 = 2;
 
+/// The client's memory object `lent` mapped for the device `handle`
+/// (K80): the mapping and its address, Err(status) to refuse the
+/// request, or None to copy instead - no device handle, no IOMMU, or a
+/// handle the kernel will not map. Shared by `serve` (`transfer_many`)
+/// and `serve_queued` (`begin_direct`).
+fn map_direct(handle: Option<Handle>, write: bool, lent: Handle) -> Option<Result<(Handle, u64), u8>> {
+    let handle = handle?;
+    if DIRECT.load(Ordering::Relaxed) == DIRECT_NONE {
+        return None;
+    }
+    // Below 4 GiB: every device's window is (the kernel's iommu.rs).
+    match crate::device::dma_map_for(handle, lent, 32) {
+        // A read into memory lent read-only: refused, as the copy's
+        // writable mapping would be.
+        Ok((mapping, _, false)) if !write => {
+            let _ = crate::close(mapping);
+            Some(Err(block::BAD_REQUEST))
+        }
+        Ok((mapping, at, _)) => Some(Ok((mapping, at))),
+        Err(Error::NotFound) => {
+            DIRECT.store(DIRECT_NONE, Ordering::Relaxed);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Says once that clients' memory goes to the device without copies.
+fn direct_works() {
+    if DIRECT.swap(DIRECT_WORKS, Ordering::Relaxed) == DIRECT_UNTRIED {
+        println!("[block] clients' memory mapped for the device through the IOMMU (K80): no copies");
+    }
+}
+
 /// A READ_MANY or WRITE_MANY started straight on the client's memory
 /// object `lent` (K80): its answer, or None to copy it through the slot
 /// instead - no IOMMU, a handle the kernel will not map, or a transfer
 /// the driver cannot do so. `lent` was checked to hold the transfer.
 fn begin_direct(device: &mut impl Queued, slot: usize, write: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Answer, u8>> {
-    let handle = device.direct()?;
-    if DIRECT.load(Ordering::Relaxed) == DIRECT_NONE {
-        return None;
-    }
-    // Below 4 GiB: every device's window is (the kernel's iommu.rs).
-    let (mapping, at) = match crate::device::dma_map_for(handle, lent, 32) {
-        // A read into memory lent read-only: refused, as the copy's
-        // writable mapping would be.
-        Ok((mapping, _, false)) if !write => {
-            let _ = crate::close(mapping);
-            return Some(Err(block::BAD_REQUEST));
-        }
-        Ok((mapping, at, _)) => (mapping, at),
-        Err(Error::NotFound) => {
-            DIRECT.store(DIRECT_NONE, Ordering::Relaxed);
-            return None;
-        }
-        Err(_) => return None,
+    let (mapping, at) = match map_direct(device.direct(), write, lent)? {
+        Ok(mapped) => mapped,
+        Err(status) => return Some(Err(status)),
     };
     match device.start_at(slot, write, sector, count, at) {
         None => {
@@ -624,9 +681,7 @@ fn begin_direct(device: &mut impl Queued, slot: usize, write: bool, sector: u64,
             None
         }
         Some(block::OK) => {
-            if DIRECT.swap(DIRECT_WORKS, Ordering::Relaxed) == DIRECT_UNTRIED {
-                println!("[block] clients' memory mapped for the device through the IOMMU (K80): no copies");
-            }
+            direct_works();
             Some(Ok(Answer::Mapped(mapping)))
         }
         Some(status) => {
