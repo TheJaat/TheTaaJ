@@ -54,9 +54,9 @@ impl Sealer for Key {
 
 impl Drop for Key {
     fn drop(&mut self) {
-        // SAFETY: a volatile write to our own array: the key not left
-        // in memory once done.
+        // The key not left in memory once done.
         for b in self.0.iter_mut() {
+            // SAFETY: a volatile write to a byte of our own array.
             unsafe { core::ptr::write_volatile(b, 0) };
         }
     }
