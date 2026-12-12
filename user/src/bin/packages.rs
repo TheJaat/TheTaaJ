@@ -172,7 +172,8 @@ fn layer(index: &Index, file: &File) -> Result<Layer, String> {
                 Kind::Symlink
             }
         };
-        files.push(LayerFile { kind, mode: entry.mode, path: entry.path.clone(), offset: entry.offset, size: entry.size });
+        // Its hash, as signed: /system gives it as SIGNED_HASH (K216).
+        files.push(LayerFile { kind, mode: entry.mode, path: entry.path.clone(), offset: entry.offset, size: entry.size, hash: entry.hash });
     }
     Ok(Layer { name: index.header.name.clone(), files })
 }

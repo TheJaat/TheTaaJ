@@ -165,6 +165,91 @@ pub fn decide<'a, A: Ask>(asker: &mut A, file: &[u8], path: &str, reason: &'a mu
     }
 }
 
+// ---- The float ABI (K216 with hardfloat-1) ---------------------------
+//
+// ELF says nothing of how floating-point values are passed: a program
+// built soft float (in general registers) and a library built hard float
+// (in SSE or FP/SIMD registers) link, and then pass each other garbage.
+// So every program linked with libc carries a note saying which it is
+// (`ABI_NOTE`, kept by user.ld in a PT_NOTE of its own), and imaged
+// refuses to link a program with libraries of the other kind. A program
+// with no note was built before the note, or not with libc: refused too,
+// as its ABI is not known.
+
+/// The note's name, with its 0 (ELF's notes are named; ours "TheTaaJ").
+pub const NOTE_NAME: [u8; 8] = *b"TheTaaJ\0";
+/// The note's type: the ABI the program was built for.
+pub const NOTE_ABI: u32 = 1;
+/// In its 4 bytes: set when floating-point values go in the floating-
+/// point registers (SSE2 on x86_64, FP/SIMD on AArch64).
+pub const ABI_HARD_FLOAT: u32 = 1;
+
+/// What this code was built for: its target's own features, so the note
+/// is right on whichever target builds it.
+pub const BUILT_HARD_FLOAT: bool = cfg!(any(target_feature = "sse2", target_feature = "neon"));
+
+/// The note, as it is in the file: name size, description size, type,
+/// the name, the description.
+#[repr(C, align(4))]
+pub struct AbiNote {
+    pub name_size: u32,
+    pub description_size: u32,
+    pub kind: u32,
+    pub name: [u8; 8],
+    pub abi: u32,
+}
+
+/// Every program's: libc's start is in the same object, so it is linked
+/// whenever libc is, and user.ld keeps it (`.note.taaj.abi`).
+#[cfg_attr(not(test), link_section = ".note.taaj.abi")]
+#[used]
+pub static ABI_NOTE: AbiNote = AbiNote {
+    name_size: 8,
+    description_size: 4,
+    kind: NOTE_ABI,
+    name: NOTE_NAME,
+    abi: if BUILT_HARD_FLOAT { ABI_HARD_FLOAT } else { 0 },
+};
+
+/// The float ABI a program's note says it was built for: Some(true) for
+/// hard float, Some(false) for soft, None if it has no such note (or
+/// the file cannot be read). Read from its PT_NOTE segments.
+pub fn hard_float(file: &[u8]) -> Option<bool> {
+    const PT_NOTE: u32 = 4;
+    let u16_at = |at: usize| Some(u16::from_le_bytes(file.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?));
+    let u64_at = |at: usize| Some(u64::from_le_bytes(file.get(at..at + 8)?.try_into().ok()?));
+    if file.get(..4)? != b"\x7fELF" || file.get(4) != Some(&2) || file.get(5) != Some(&1) {
+        return None;
+    }
+    let first = usize::try_from(u64_at(32)?).ok()?;
+    let (size, count) = (usize::from(u16_at(54)?), usize::from(u16_at(56)?));
+    for n in 0..count {
+        let header = first.checked_add(n.checked_mul(size)?)?;
+        if u32_at(header)? != PT_NOTE {
+            continue;
+        }
+        let mut at = usize::try_from(u64_at(header + 8)?).ok()?;
+        let end = at.checked_add(usize::try_from(u64_at(header + 32)?).ok()?)?;
+        // Each note: its three words, its name and its description, each
+        // padded to 4 bytes.
+        while at.checked_add(12)? <= end {
+            let (name_size, description_size, kind) = (u32_at(at)? as usize, u32_at(at + 4)? as usize, u32_at(at + 8)?);
+            let name_at = at + 12;
+            let description_at = name_at.checked_add(name_size.checked_add(3)? & !3)?;
+            let next = description_at.checked_add(description_size.checked_add(3)? & !3)?;
+            if next > end {
+                break;
+            }
+            if kind == NOTE_ABI && file.get(name_at..name_at + name_size)? == NOTE_NAME && description_size == 4 {
+                return Some(u32_at(description_at)? & ABI_HARD_FLOAT != 0);
+            }
+            at = next;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +363,50 @@ mod tests {
         answer.extend_from_slice("x".repeat(300).as_bytes());
         assert_eq!(prepared(&answer), Some((2, &*"x".repeat(REASON_MAX))));
         assert_eq!(prepared(&[1, 0]), None);
+    }
+
+    /// A program with a PT_NOTE holding `notes` (bytes) at the end.
+    fn with_notes(notes: &[u8]) -> Vec<u8> {
+        let mut file = elf(&[(4, notes.len() as u64)]);
+        let at = file.len();
+        file[64 + 8..64 + 16].copy_from_slice(&(at as u64).to_le_bytes());
+        file.extend_from_slice(notes);
+        file
+    }
+
+    fn note(name: &[u8], kind: u32, description: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(description.len() as u32).to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(name);
+        out.resize((out.len() + 3) & !3, 0);
+        out.extend_from_slice(description);
+        out.resize((out.len() + 3) & !3, 0);
+        out
+    }
+
+    #[test]
+    fn the_float_abi_is_read_from_the_note() {
+        assert_eq!(hard_float(&with_notes(&note(b"TheTaaJ\0", NOTE_ABI, &1u32.to_le_bytes()))), Some(true));
+        assert_eq!(hard_float(&with_notes(&note(b"TheTaaJ\0", NOTE_ABI, &0u32.to_le_bytes()))), Some(false));
+        // After another note (a GNU build id), and as the bytes of ABI_NOTE.
+        let mut both = note(b"GNU\0", 3, &[7; 20]);
+        // SAFETY (a test): ABI_NOTE is plain integers, 28 bytes.
+        let ours = unsafe { core::slice::from_raw_parts((&ABI_NOTE as *const AbiNote).cast::<u8>(), core::mem::size_of::<AbiNote>()) };
+        both.extend_from_slice(ours);
+        assert_eq!(hard_float(&with_notes(&both)), Some(BUILT_HARD_FLOAT));
+    }
+
+    #[test]
+    fn no_note_or_another_note_is_not_known() {
+        assert_eq!(hard_float(&elf(&[(1, 100)])), None);
+        assert_eq!(hard_float(&with_notes(&note(b"GNU\0", NOTE_ABI, &1u32.to_le_bytes()))), None);
+        assert_eq!(hard_float(&with_notes(&note(b"TheTaaJ\0", 2, &1u32.to_le_bytes()))), None);
+        // A note running past its segment.
+        let mut cut = note(b"TheTaaJ\0", NOTE_ABI, &1u32.to_le_bytes());
+        cut.truncate(20);
+        assert_eq!(hard_float(&with_notes(&cut)), None);
+        assert_eq!(hard_float(b"not a program"), None);
     }
 }

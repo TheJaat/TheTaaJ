@@ -2,6 +2,10 @@
 # an interpreter or shared libraries is prepared here, ahead of time,
 # into a sealed image init starts as any file. Asked on "imaged" by
 # libc's posix_spawn, for such programs only. It holds nothing else: no
-# files, no other service - it reads only the programs it is handed.
+# files - it reads the programs it is handed, and the shared libraries
+# in /system/lib, the signed packages' (K216, shlib-2): "packages" alone,
+# read-only.
 grant imaged.in receive
+grant names send
+uses packages
 serves imaged imaged.out send

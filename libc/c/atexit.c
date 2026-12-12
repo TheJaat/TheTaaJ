@@ -32,10 +32,28 @@
 /* Where the linker put the arrays. Weak: a program linked without the
  * symbols (by some other linker script) gets null for both ends of an
  * array, which is then empty. */
+#ifdef TAAJ_SHARED
+/* In libc.so (K216, shlib-2) the arrays are the program's, not the
+ * library's: the linker would define these four names in libc.so itself,
+ * as its own empty arrays. The program's start object
+ * (dynamic_start.c, in libc_nonshared.a) says where its own are, and
+ * imaged links this call to it ahead of time. A library's own
+ * constructors are not run (imaged refuses a library that has any). */
+void (**__taaj_program_array(int which))(void);
+#define INIT_START (__taaj_program_array(0))
+#define INIT_END (__taaj_program_array(1))
+#define FINI_START (__taaj_program_array(2))
+#define FINI_END (__taaj_program_array(3))
+#else
 extern void (*__init_array_start[])(void) __attribute__((weak));
 extern void (*__init_array_end[])(void) __attribute__((weak));
 extern void (*__fini_array_start[])(void) __attribute__((weak));
 extern void (*__fini_array_end[])(void) __attribute__((weak));
+#define INIT_START __init_array_start
+#define INIT_END __init_array_end
+#define FINI_START __fini_array_start
+#define FINI_END __fini_array_end
+#endif
 
 /* Which shared object a C++ handler belongs to, so that unloading one
  * could run just its handlers. A TheTaaJ program is one object, all
@@ -91,9 +109,10 @@ int atexit(void (*function)(void))
 
 void __taaj_run_constructors(void)
 {
-    if (__init_array_start == NULL)
+    void (**start)(void) = INIT_START, (**end)(void) = INIT_END;
+    if (start == NULL)
         return;
-    for (void (**f)(void) = __init_array_start; f < __init_array_end; f++)
+    for (void (**f)(void) = start; f < end; f++)
         (*f)();
 }
 
@@ -116,8 +135,9 @@ void __taaj_run_destructors(void)
         else
             h.function(h.argument);
     }
-    if (__fini_array_start == NULL)
+    void (**start)(void) = FINI_START, (**end)(void) = FINI_END;
+    if (start == NULL)
         return;
-    for (void (**f)(void) = __fini_array_end; f > __fini_array_start;)
+    for (void (**f)(void) = end; f > start;)
         (*--f)();
 }

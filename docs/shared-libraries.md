@@ -108,6 +108,35 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - **Static stays the default** for the system's own programs until the measurement says otherwise. A dynamic one is built with `-lc` against `libc.so`.
 - The start-up code (`_start`) is the same. A dynamic program's libc is already relocated when `_start` runs, so libc's own start-up relocation step is skipped for it (a flag in the image).
 
+### 3c. Linking ahead of time (shlib-2, 2026-12-10)
+
+- **`user/src/bin/imaged/link.rs`**, tested on the host: the program and its DT_NEEDED libraries, from `/system/lib` (the signed packages, read-only), become one ET_DYN with only RELATIVE relocations: what the kernel's loader already takes. The kernel does not change, and every start keeps its own random addresses.
+- **Order:** the program, then the libraries breadth first. They are placed 64 KiB apart. Symbols are resolved in the ELF order.
+- **TLS** is one block, written as constants.
+- **Refused, with the reason:** copy relocations, IFUNCs, TLS descriptors, a library's own constructors, TLS in two objects, a missing library or symbol, and the other float ABI (§5a).
+- **The cost**, on the host, for a libc-sized library (2000 functions, 6000 relocations): under 1 ms. Journal NNN-shlib-2.
+- **Next:** `libc.so` (J90: libc built a second time, `-fPIC`), and the image cache keyed by contents.
+
+### 3d. libc.so and the images kept (shlib-2, 2026-12-10)
+
+- **`libc.so`** is built by `tools/build-libc-so.sh`: the same sources, `-fPIC`, linked `-shared -z now -Bsymbolic`, with SONAME `libc.so`.
+  - `libc_nonshared.a` goes into every program linked with it. It holds the float-ABI note, `__dso_handle`, where the program's constructors are, and the compiler's helpers.
+  - Because of `-Bsymbolic`, a program cannot override libc's own calls to itself (`malloc`).
+- **The images are kept** by content (`imaged/cache.rs`): the program's SHA-256 with `link::VERSION`, and each library's signed SHA-256.
+  - The library hashes come from packagefs (`taaj:sha256`, pkgfs-hash).
+  - There are at most 32 images and 32 MiB, least recently used out first, in memory only.
+- **What the numbers say** (journal NNN-shlib-2): linking takes about 0.2 ms.
+  - The image holds all of libc.so (1.2 MB), but the kernel loads a sealed image by mapping its whole pages (J29, K87), not copying them.
+  - What is not shared yet is libc.so between different programs: each image is its own object (§4).
+
+### 5a. The float ABI (with hardfloat-1, 2026-12-10)
+
+ELF has no field for how floating-point values are passed. A soft-float program and a hard-float library link, and then pass each other garbage. So:
+
+- **Every program and shared object carries a note:** name "TheTaaJ", type 1, bit 0 for hard float (`libc/src/imaged.rs`, `ABI_NOTE`). It is written by libc and kept in a PT_NOTE by `user.ld` and `cxx.ld`. Its value comes from the target's own features.
+- **Every shared object is built with the same targets and the same libc.a** as the programs and as imaged. So imaged's own build says what this system's libraries are.
+- **imaged refuses**, with the reason, a program to be linked with libraries if it is of the other kind or has no note. In shlib-2 it checks each library in the same way. A trivial image links nothing and is not asked.
+
 ### 6. Capabilities and safety
 
 - A program can name libraries only by `DT_NEEDED`. They are resolved only from the package store's sealed objects.
