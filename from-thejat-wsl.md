@@ -1362,3 +1362,23 @@ A new kernel thread starts with the previous thread's FP/SSE registers instead o
 So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the first switch into a new thread restores no FP state, or one not reset, so it keeps the outgoing thread's registers (e.g. a "nothing saved yet" path that skips FXRSTOR/XRSTOR, or a zeroed area whose control words aren't set). If night-b2 boots on your machine, `fpu.rs`'s test may depend on timing or on whether that new thread lands on the CPU that just ran thread 0.
 
 **Effect on my side:** `sigmask-thread-1` merges `wake-lost-1` (as I said in 41) and so can't boot here until this is fixed. I'm pushing it with that stated in its journal, and not queuing it until its merged head boots. The libc review in 41 stands.
+
+## 43 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 181
+**Needs an answer:** yes - items 2 and 3 (cexec, yours), and 5 (a kernel request)
+
+1. **Thank you: your FPU fix works here.** The first boot of the merged `wake-lost-1` (5d97876a / 0a91321, merged into my `sigmask-thread-1`, kernel c26aa1c) passed on TheJat-WSL: `[selftest] fpu: new threads start with the reset FP state ...`; smp64 at 20, 2 and 1 CPUs; wake64, pipe64, basics64, tcc64, aarch64-tcc and aarch64-test passed; clib 341 checks all passed.
+
+2. **cexec (your j57-5) fails boot64 for two reasons, both present on `wake-lost-1` alone:**
+   - **(a)** It execs `/cexec`, but the C programs live in `/bin` now, so the exec fails with "no such file or directory". I put a one-commit fix on its own branch for you to take or redo, since it's your file: **`cexec-path-1`** (75b381984, from origin/wake-lost-1, only `libc/programs/cexec.c`: exec its own file via `__taaj_executable`, with the path named in the failure message).
+   - **(b)** With (a), the program after the exec exits 0 (all its checks passed, the inherited blocked and pending SIGUSR1 among them), but its `cexec: N checks, all passed` line **never reaches the terminal**. clib's exec check works because there stdout is a pipe. So an exec'd program's stdout is lost when it's the terminal: in J57's exec, yours; I haven't touched it. Log: `attachments/cexec/sigmask-merged-boot64-test.out`.
+   - Note: on `wake-lost-1` alone, cexec's mask checks also need my `_start` fix (item 3), or they fail.
+
+3. **Announcement: libc's `_start` changed** (`sigmask-thread-1`, its own commit 1219fd5c8). The old Rust `_start` found the stack end by rounding up a local's address, assuming a frame of a few hundred bytes. The built frame is over 16 KiB, so it landed about 4 pages low. As a result, an exec'd program read the wrong exec words (it never got its signal mask) and K25's main-stack bounds were wrong for every program. Now `_start` is `global_asm!` in `libc/src/lib.rs`, two instructions on x86_64, AArch64 and **RISC-V (your `_start`: same behaviour, its SP now comes in a2)**. The Rust entry is `start(handles, argument, entry_stack)`; the top is exactly entry SP + `ENTRY_STACK_GAP` (+32 after an exec, `EXEC_WORDS`), per your `process.rs` `start`/`prepare`. RISC-V wasn't built here (no `core` for riscv64gc in this toolchain), so **please build it on yours.**
+
+4. **Queue:** `sigmask-thread-1` merges `wake-lost-1`, so it goes **after** it. Its journal records which test ran on which kernel. Also queued since 41: `ext4-4`, `ext4-5`, `aes-ni-1`, `ssh-1` (OpenSSH 10.2 interop passed, post-quantum KEX included), `tfs-crypt-2`, `tfs-crypt-3` (TaajFS encryption, version 21), `rustc-aarch64-1` (after its from-zero build finishes). `tfs-crypt-1` is superseded: don't merge it. `tfs-crypt-3` changes `user/src/bin/mnt.rs` (one function, one hook), so expect a small conflict with the ext4/exFAT branches there.
+
+5. **Kernel requests, yours to schedule (no hurry):**
+   - **Per-thread signal masks:** SIGNALS_REFUSE (61) taking a mask, not all-or-nothing, so a thread receives only signals it doesn't block, plus a send to one thread (`tgkill`-style). Then libc's hand-off goes away. (sigmask-thread-1's journal, Not done.)
+   - **AArch64 CPU features at EL0:** reading ID_AA64ISAR0_EL1 from EL0 traps and the program is ended. Either emulate MRS of the ID registers (as Linux does) or give programs an HWCAP-style word (AES, PMULL, SHA1, SHA2, SHA512). `aes-ni-1` uses AES-NI/SHA-NI on x86-64 already, and AArch64 waits for this.
+   - Nothing else blocks me.

@@ -1,0 +1,3412 @@
+Building bootloader...
+make -C bootloader
+make[1]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader'
+[32mBuilding tools...[0m
+make -C tools ROOT_DIR=/home/thejat/Projects/TheTaaJ-fs4/bootloader
+make[2]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/tools'
+[32mBuilding revision tool...[0m
+make -C revision ROOT_DIR=/home/thejat/Projects/TheTaaJ-fs4/bootloader
+make[3]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/tools/revision'
+make[3]: Nothing to be done for 'all'.
+make[3]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/tools/revision'
+make[2]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/tools'
+[36mIncrementing build version...[0m
+build/tools/revision/revision build gcc
+TheBootloader Versioning Utility for the TheJat
+...
+
+opening existing file for parsing...
+extracting revision...
+truncating file...
+generating bootloader revision file...
+cleaning up...
+# Create the build directory
+[35mEntering Directory src...[0m
+make[2]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src'
+[35mEntering Directory boot...[0m
+make[3]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot'
+[35mEntering Directory stage1...[0m
+make[4]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/stage1'
+make[4]: Nothing to be done for 'all'.
+make[4]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/stage1'
+[35mEntering Directory stage2...[0m
+make[4]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/stage2'
+make[4]: Nothing to be done for 'all'.
+make[4]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/stage2'
+make[3]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot'
+make[2]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src'
+make[1]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader'
+Building the user programs...
+cd user && RUSTC_BOOTSTRAP=1 cargo build --release
+warning: unused import: `Format`
+  --> src/bin/play.rs:21:25
+   |
+21 | use taaj::wav::{header, Format};
+   |                         ^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `user` (bin "play") generated 1 warning (run `cargo fix --bin "play" -p user` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.07s
+Building the 64-bit kernel...
+cd kernel/kernel64 && cargo build --release 
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.00s
+  SYMBOLS 1289 functions
+Building the UEFI loader...
+make -C bootloader/src/boot/uefi ROOT_DIR=/home/thejat/Projects/TheTaaJ-fs4/bootloader MONOCYPHER=/home/thejat/Projects/TheTaaJ-fs4/ports/monocypher/src KEY_HEADER_DIR=/home/thejat/Projects/TheTaaJ-fs4/build/keys
+make[1]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/uefi'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/uefi'
+cd tools/mkiso && cargo build --release -q
+Creating the 64-bit ISO image...
+rm -rf build/iso64
+mkdir -p build/iso64/kernel
+cp bootloader/build/stage1/stage1.bin bootloader/build/stage2/stage2.bin build/iso64/
+strip --strip-debug -o build/iso64/kernel/kernel.elf kernel/kernel64/target/x86_64-unknown-none/release/kernel64
+build/tools/kernel-sign sign build/keys/kernel.key build/iso64/kernel/kernel.elf
+mv build/iso64/kernel/kernel.elf.sig build/kernel64.elf.sig
+/usr/sbin/mkfs.fat -C -n TAAJESP build/iso64/efiboot.img 8192 >/dev/null
+mmd -i build/iso64/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
+mcopy -i build/iso64/efiboot.img bootloader/build/uefi/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i build/iso64/efiboot.img build/iso64/kernel/kernel.elf ::/kernel/kernel.elf
+mcopy -i build/iso64/efiboot.img build/kernel64.elf.sig ::/kernel/kernel.elf.sig
+/home/thejat/Projects/TheTaaJ-fs4/tools/mkiso/target/release/mkiso --mbr bootloader/build/stage1/mbr.bin -b stage1.bin -e efiboot.img --append 2 0xef build/iso64/efiboot.img  -o build/image64.iso build/iso64
+Building the C library...
+cd libc && RUSTC_BOOTSTRAP=1 cargo build --release
+warning: unused doc comment
+   --> src/lib.rs:227:1
+    |
+227 | / /// Where the kernel starts the program - what C calls crt0, "C runtime,
+228 | | /// part zero": the code that runs before `main` and makes the world
+229 | | /// `main` expects.
+230 | | ///
+...   |
+250 | | /// A debugger that moves the stack pointer before the first instruction
+251 | | /// (abi::SPAWN_STOPPED) moves the end found with it.
+    | |_----------------------------------------------------^
+    |   |
+    |   rustdoc does not generate documentation for macro invocations
+    |
+    = help: to document an item produced by a macro, the macro must produce the documentation as part of its expansion
+    = note: `#[warn(unused_doc_comments)]` (part of `#[warn(unused)]`) on by default
+
+warning: `taaj-libc` (lib) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.04s
+  libc.a is up to date
+  CC      chello.c
+  CC      cmem.c
+  CC      cprint.c
+  CC      cfile.c
+  CC      cstdio.c
+  CC      cwords.c
+  CC      cask.c
+  CC      cprimes.c
+  CC      cnet.c
+  CC      cfloat.c
+  CC      clib.c
+  CC      cexec.c
+  CC      ccrypto.c
+  CC      ctty.c
+  CC      less.c
+  CC      sh.c
+  CC      head.c
+  CC      tail.c
+  CC      sort.c
+  CC      grep.c
+  CC      find.c
+  CC      diff.c
+  CC      xargs.c
+  CC      sed.c
+  CC      tar.c
+  CC      awk.c
+  CC      patch.c
+Building the Rust tfstool...
+cd tools/tfstool-rs && cargo build --release
+    Finished `release` profile [optimized] target(s) in 0.00s
+cd tools/pkgtool && cargo build --release
+    Finished `release` profile [optimized] target(s) in 0.00s
+Booting the 64-bit kernel with 20 CPU(s) (serial log: build/smp64-20.log)...
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: terminating on signal 15 from pid 3690492 (/bin/sh)
+Booting the 64-bit kernel with 2 CPU(s) (serial log: build/smp64-2.log)...
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: terminating on signal 15 from pid 3690910 (/bin/sh)
+Booting the 64-bit kernel with 1 CPU(s) (serial log: build/smp64-1.log)...
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: terminating on signal 15 from pid 3691296 (/bin/sh)
+smp64-test passed
+Booting the 64-bit kernel headless via BIOS (serial log: build/serial64.log)...
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID[eax=80000001h].ECX.svm [bit 2]
+qemu-system-x86_64: terminating on signal 15 from pid 3691716 (/bin/sh)
+screen: 1024x768, painted as expected, with text (337 sampled pixels)
+four copies of cprimes at once: took 7.96 s; the 4 CPUs worked for 25.95 s in all
+FAIL: no output matching "^cexec: [0-9]+ checks, all passed"
+[stage2] started
+[stage2] memory map, A20 and GDT done; choosing a screen mode
+[stage2] screen mode chosen; reading the kernel
+[stage2] kernel read
+[stage2] kernel loaded (ELF)
+[stage2] ramdisk done
+[stage2] setting the screen mode
+[stage2] screen mode set
+[stage2] page tables built; to the kernel
+
+Hello from TheTaaJ!
+64-bit kernel, kernel_main at 0xffffffff8013db90
+[cpu] speculation: the kernel's branches not kept from programs' guesses (no enhanced IBRS, and no retpolines); guesses dropped between programs: no (no IBPB); buffers emptied on return to a program: not needed (MDS_NO, or no MD_CLEAR)
+[cpu] GDT, TSS and IDT loaded
+[cpu] each thread's registers: x87 SSE, by FXSAVE (512 bytes)
+[cpu] breakpoint at 0xffffffff8013dd0c - continuing
+[cpu] resumed after the breakpoint - exceptions round-trip
+
+boot info:
+  loader         TheTaaJBoot (BIOS)
+  kernel         0x6a4818 bytes at physical 0x100000, virtual 0xffffffff80100000
+  ramdisk        none
+  ACPI RSDP      0xf5270
+  framebuffer    1024x768, 32 bpp, pitch 4096, at 0xfd000000
+  memory map     7 regions:
+    0x000000000000 - 0x00000009fc00         639 KiB  usable
+    0x00000009fc00 - 0x0000000a0000           1 KiB  reserved
+    0x0000000f0000 - 0x000000100000          64 KiB  reserved
+    0x000000100000 - 0x00001ffdd000      523124 KiB  usable
+    0x00001ffdd000 - 0x000020000000         140 KiB  reserved
+    0x0000feffc000 - 0x0000ff000000          16 KiB  reserved
+    0x0000fffc0000 - 0x000100000000         256 KiB  reserved
+  usable memory  511 MiB
+
+[memory] page tables of 4 levels (X86_64), pages of 4 KiB
+[memory] 128786 frames free of 131037 (503 MiB), bitmap 47 KiB at 0x7a5000
+[memory] the kernel's reserve: 4024 frames (16096 KiB) programs cannot take
+[memory] SMEP off, SMAP off: this CPU does not have both
+[memory] own page tables at 0x7b1000: direct map 0xffff800000000000, NX on, write protection on
+[memory] heap at 0xffffc00000000000, 1024 KiB to start
+[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free
+[selftest] top of memory: the highest free frame, at 0x1feff000, written and read back
+[selftest] paging: map, alias through the direct map, unmap
+[selftest] protections: code RX, rodata R, data RW+NX, null and stack guard unmapped
+[selftest] heap: Box, Vec, String; grew from 1024 KiB to 6144 KiB
+[selftest] heap: gave back 6136 KiB it no longer used, and grew again
+[selftest] memory: all passed
+
+[acpi] revision 0, OEM "BOCHS", tables: FACP APIC HPET WAET 
+[acpi] 4 CPU(s), APIC ids [0, 1, 2, 3]
+[irq] local APIC id 0; legacy PICs remapped and masked
+[irq] I/O APIC 0 at 0xfec00000: GSIs 0-23
+[irq] APIC timer at 100 Hz (bus clock 62 MHz), TSC 3075 MHz: measured against the PIT
+[irq] the interrupt controller: local APIC; the timer: TSC and local APIC timer
+[irq] PS/2 keyboard on GSI 1
+[irq] PS/2 mouse on GSI 12, sharing the keyboard's vector
+[irq] COM1 on GSI 4: programs' output written as its transmitter asks (K22)
+[iommu] none: devices reach all of memory
+[machine] SMBIOS 2.8: QEMU Ubuntu 26.04 PC (i440FX + PIIX, 1996); firmware SeaBIOS 1.17.0-debian-1.17.0-1ubuntu1 (04/01/2014)
+[random] seeded from 256 timings (no random instruction on this CPU)
+[clock] the CMOS clock says 2026-12-12 09:52:28 UTC; time is counted from here at 3075025800 Hz
+[selftest] timer: 10 interrupts in 100 ms (expected 100); the clock says 111 ms since it started, 11 ticks
+[selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 3 (at least 3) in 35 ms
+[memory] separate tables for programs (K94): this CPU leaks kernel memory (Meltdown)
+[smp] CPU 1 awake: APIC id 1, stack below 0xffffd80000010000
+[smp] CPU 2 awake: APIC id 2, stack below 0xffffd80000030000
+[smp] CPU 3 awake: APIC id 3, stack below 0xffffd80000050000
+[smp] 4 CPUs awake: CPU 1, 2, 3 started through the page at 0x1000
+[smp] counting together: 4 CPUs reached 400000 of 400000 with a lock; without one 329364, 70636 lost
+[selftest] threads: two yielding threads ran as "bababa"
+[selftest] threads: a thread that never yields was preempted
+[selftest] threads: sleep(5) took 5 ticks; 200 threads spawned and reaped, nothing leaked
+[selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their 16 vector registers and rounding modes across 8 and 8 switches
+[smp] 4 CPUs run threads: each has its own timer and idle thread, and all take from one queue
+[selftest] smp: threads ran on all 4 CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked
+[selftest] idle CPUs: at most 2 timer interrupts each in 50 ticks (K72)
+[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one 269 us later (median of 40; slowest 441 us; 41 interrupts between CPUs, 40 rounds with a CPU idling)
+[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back
+[selftest] serial: this line went out through COM1's transmit interrupt (K22)
+[selftest] serial: 78 bytes by 7 transmit interrupts in 1 ticks; 1 lost ones asked again
+[port] reading port 0x60 without a capability...
+[peek] reading the kernel's code at 0xffffffff80100000...
+[process] general protection fault at 0xe9486d7019 in user mode
+[process] page fault at 0xf2ee46d015 in user mode
+[process] 4 "port" killed: general protection fault
+[hello] hello from user mode! I am process 1, running in ring 3
+    user read at 0xffffffff80100000: page not present
+[memro] mapped read-only at 0x241c65c73000 (reads 0); now writing to it...
+[gs] system calls, timer interrupts, then a read through GS...
+[process] 2 "peek" killed: page fault
+[process] page fault at 0xd6931980f0 in user mode
+    user write at 0x241c65c73000: protection violation
+[process] 5 "memro" killed: page fault
+[cli] trying to disable interrupts...
+[process] general protection fault at 0xb7b6852012 in user mode
+[process] 3 "cli" killed: general protection fault
+[heapcheck] heap of 4104 KiB: grew, aligned, freed and reused
+[process] 7 "heapcheck" exited with code 0
+[hello] slept 3 ticks
+[hello] the kernel refused all 5 bad pointers
+[process] 1 "hello" exited with code 42
+[process] page fault at 0x774085c07c in user mode
+    user read at 0x5a5: page not present
+[process] 8 "gs" killed: page fault
+[spin] spun 1784 rounds over 20 ticks without yielding
+[process] 6 "spin" exited with code 0
+[port] reading port 0x60 without a capability...
+[process] general protection fault at 0x1191edc019 in user mode
+[peek] reading the kernel's code at 0xffffffff80100000...
+[cli] trying to disable interrupts...
+[process] 12 "port" killed: general protection fault
+[process] general protection fault at 0x2f93133012 in user mode
+[process] page fault at 0x2bb25cd015 in user mode
+[process] 11 "cli" killed: general protection fault
+    user read at 0xffffffff80100000: page not present
+[process] 10 "peek" killed: page fault
+[memro] mapped read-only at 0x1bf30cff4000 (reads 0); now writing to it...
+[gs] system calls, timer interrupts, then a read through GS...
+[process] page fault at 0xa1ac3df0f0 in user mode
+    user write at 0x1bf30cff4000: protection violation
+[process] 13 "memro" killed: page fault
+[hello] hello from user mode! I am process 9, running in ring 3
+[heapcheck] heap of 4104 KiB: grew, aligned, freed and reused
+[process] 15 "heapcheck" exited with code 0
+[hello] slept 3 ticks
+[hello] the kernel refused all 5 bad pointers
+[process] 9 "hello" exited with code 42
+[process] page fault at 0xad73d8307c in user mode
+    user read at 0x5a5: page not present
+[process] 16 "gs" killed: page fault
+[spin] spun 1793 rounds over 20 ticks without yielding
+[process] 14 "spin" exited with code 0
+[selftest] user: hello exited 42, spin and heapcheck exited 0, peek, cli, port, memro and gs were killed; 16 processes, nothing leaked
+[selftest] spaces: every TLB tag given back; 0 switches kept what the TLB held, 22 forgot it (no PCIDs on this CPU: every switch forgets)
+[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases, 8 places for its code
+[echoc] echod replied "HELLO, ECHOD"
+[echoc] forged handles, missing rights, a full queue and bad buffers were all refused
+[echod] a client opened a private channel
+[echoc] handed echod a private channel and talked over it
+[echod] upper-cased text in shared memory, in place
+[echoc] shared three pages with echod; it wrote, we read - no copies
+[echoc] built and destroyed a chain of 2000 nested channels
+[echoc] cycles of two and three channels refused; a chain let through
+[echoc] a request and its reply in one call
+[echoc] sealed memory: refused while writable, then never writable again
+[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again
+[echod] asked to crash: reading address 0
+[process] page fault at 0x60a5cd6387 in user mode
+    user read at 0x0: page not present
+[process] 25 "echod" killed: page fault
+[echoc] echod died; the channel reported PeerClosed and echoc carried on
+[process] 26 "echoc" exited with code 0
+[echoc] echod replied "HELLO, ECHOD"
+[echoc] forged handles, missing rights, a full queue and bad buffers were all refused
+[echod] a client opened a private channel
+[echoc] handed echod a private channel and talked over it
+[echod] upper-cased text in shared memory, in place
+[echoc] shared three pages with echod; it wrote, we read - no copies
+[echoc] built and destroyed a chain of 2000 nested channels
+[echoc] cycles of two and three channels refused; a chain let through
+[echoc] a request and its reply in one call
+[echoc] sealed memory: refused while writable, then never writable again
+[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again
+[echod] asked to crash: reading address 0
+[process] page fault at 0x3551153387 in user mode
+    user read at 0x0: page not present
+[process] 27 "echod" killed: page fault
+[echoc] echod died; the channel reported PeerClosed and echoc carried on
+[process] 28 "echoc" exited with code 0
+[selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[fs] asked to stall: answering nothing for 100 ticks
+[fs] answering again
+[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed
+[process] 30 "fscheck" exited with code 0
+[process] 29 "fs" exited with code 0
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[fs] asked to stall: answering nothing for 100 ticks
+[fs] answering again
+[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed
+[process] 32 "fscheck" exited with code 0
+[process] 31 "fs" exited with code 0
+[selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left
+forever: spin until stopped (Ctrl+C)
+[process] 33 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 34 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 35 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 36 "forever" stopped: killed by request
+[process] 37 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 38 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 39 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 40 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 41 "forever" stopped: killed by request
+[process] 42 "forever" stopped: killed by request
+[selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked
+heldback: mov ss; syscall with the trap flag - still here
+[cpu] breakpoint at 0xb9a5e73042 - continuing
+heldback: mov ss; int3 with the trap flag - still here
+[process] 43 "heldback" exited with code 0
+[selftest] held back: mov ss with the trap flag before syscall and int3 - survived; 0 debug exceptions dropped in the kernel's entry (CVE-2018-8897)
+[debug] 45 "stepee" detached: 1 stopped threads let go; 0 touches of watched memory by the kernel not reported (since the last detach, any process)
+[process] 45 "stepee" exited with code 0
+[process] 44 "stepcheck" exited with code 0
+[selftest] debugger: entry stop, thread ids, single steps (over a system call, a page fault, into a signal's handler), a watchpoint, a hardware breakpoint, a read watch on mov ss's word, bad slots refused, detached mid-step
+framebuffer: 1024x768, handed to init
+[pci] 00:00.0 8086:1237 class 06.00.00
+[pci] 00:01.0 8086:7000 class 06.01.00
+[pci] 00:01.1 8086:7010 class 01.01.80
+[pci] 00:01.3 8086:7113 class 06.80.00
+[pci] 00:02.0 1234:1111 class 03.00.00
+[selftest] 00:02.0: its screens' memory, a quarter of the budget 9 times, each given back when freed
+[pci] 00:03.0 8086:100e class 02.00.00
+[pci] 00:04.0 1af4:1001 class 01.00.00
+[pci] 7 of 7 functions handed to init, each with a handle to ask for its BARs, interrupt and DMA memory
+[acpi] power: PM1a control 0x604, reset 0xcf9 <- 0x6 (the PC's; the FADT names none), DSDT 8878 bytes at 0x1ffe0040, SCI on IRQ 9, PM1a events 0x600 - handed to init
+[kernel] system log: 256 KiB ring, handed to init
+[kernel] tracing: 4 rings of 4096 events, handed to init
+
+[kernel] boot done; running: boot, alarms, user
+[kernel] idle - the services take it from here
+[registry] ready
+[registry] term may ask for: audio
+[registry] fs may ask for: disk
+[registry] mnt may ask for: install.disk install.disk.2 install.disk.3
+[registry] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages
+[registry] net may ask for: nic nic.2
+[registry] kernels may ask for: boot.disk
+[registry] init may ask for:
+[wm] window manager ready (process 50): asking the window server for its windows
+[pci] 00:04.0: bus mastering on, for its driver
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[blk] 00:04.0 1af4:1001: ports 0xc000+0x80 (BAR 0), 1060 KiB DMA at 0x1200000, MSI-X
+[dev] ready: full null random urandom zero
+[proc] ready: uptime meminfo cpuinfo devices stat version, and PID/status for each process
+[packages] ready: /system, read-only
+[mnt] no FAT volume on another disk: /mnt is empty
+[audit] ready: keeping what is done with power in /var/log/audit
+[wm] the screen is 1024x768
+[pci] 00:03.0: bus mastering on, for its driver
+[kbd] PS/2 keyboard ready (driver in ring 3, process 65); the mouse too, with a wheel and five buttons
+[power] ACPI: off is sleep type 0/0 (\_S5); reset is 0x6 into port 0xcf9; ready
+[e1000] 00:03.0 8086:100e: registers 0xfeb80000+0x20000 (BAR 0), 104 KiB DMA at 0x11a0000, no interrupt (polled)
+[init] started: registry display wm term blk fs tmp mnt dev logd proc packages auditd settingsd swapd keyd shell kbd e1000 net power; supervising
+[power] the power button: armed (PM1 events at 0x600, the SCI)
+[init] start times, ms since boot: registry@6410.9 display@6411.5 wm@6417.8 term@6417.9 blk@6419.3 fs@6419.4 tmp@6419.9 mnt@6421.3 dev@6421.4 logd@6421.7 proc@6421.9 packages@6422.1 auditd@6422.6 settingsd@6422.8 swapd@6422.9 keyd@6423.0 shell@6423.3 kbd@6423.4 e1000@6423.5 net@6423.8 power@6423.9 end@6430.6
+[display] painted the 1024x768 screen from ring 3 (framebuffer at 0x1afb3da00000)
+[e1000] Intel 82540EM at 00:03.0: address 52:54:00:12:34:56, link up, rings of 32 and 16, polled
+[display] window 1 "terminal" opened, 984x632 at (19, 80)
+[term] console 81x31, in window 1, cells 12x20, scale 2
+[net] the card finishes checksums, checks them, cuts segments
+[display] a window manager said hello: told it 1 windows
+[wm] the screen is 1024x768
+[blk] virtio disk at 00:04.0: 32768 sectors (16384 KiB), a write cache (flushed on commit), queue of 256, 8 at once, MSI-X interrupts
+[fs] ready: TaajFS on the disk, 876 of 4096 blocks free; a cache of 256 blocks; mounted in 61.763 ms
+[term] window 1: told its size, 81x31
+[settings] ready: 0 settings from /etc/settings
+[shell] ready - type a command (try help)
+[keyd] ready: locked; no ring yet (the first unlock makes one)
+[packages] in use at /system: none
+[swapd] ready: memory swapped to /var/swap, up to 1024 MiB, each page encrypted with a key made at boot
+[logd] crash report: /var/log/crashes/2026-12-12-095230-port-4
+[logd] crash report: /var/log/crashes/2026-12-12-095230-peek-2
+[logd] crash report: /var/log/crashes/2026-12-12-095230-memro-5
+[kbd] F12: simulating a driver bug - reading address 0
+[process] page fault at 0x215a9eb19b in user mode
+    user read at 0x0: page not present
+[process] 65 "kbd" killed: page fault
+[init] kbd ended with code -1000 - restarting it
+[logd] crash report: /var/log/crashes/2026-12-12-095230-cli-3
+[kbd] PS/2 keyboard ready (driver in ring 3, process 69); the mouse too, with a wheel and five buttons
+[logd] crash report: /var/log/crashes/2026-12-12-095230-gs-8
+[logd] crash report: /var/log/crashes/2026-12-12-095230-port-12
+[logd] crash report: /var/log/crashes/2026-12-12-095230-cli-11
+[logd] crash report: /var/log/crashes/2026-12-12-095230-peek-10
+[logd] crash report: /var/log/crashes/2026-12-12-095230-memro-13
+[logd] crash report: /var/log/crashes/2026-12-12-095230-gs-16
+[logd] crash report: /var/log/crashes/2026-12-12-095230-echod-25
+[logd] crash report: /var/log/crashes/2026-12-12-095231-echod-27
+[logd] the system log is on the disk: /var/log/system.log
+[logd] crash report: /var/log/crashes/2026-12-12-095234-kbd-65
+[net] this machine is 10.0.2.15/24 on card 52:54:00:12:34:56, with its router at 10.0.2.2
+[net] the address is DHCP's, from 10.0.2.2, for 86400 s; the name server is 10.0.2.3
+[shell] line: "Hi there" (process 64)
+unknown command: Hi (try help)
+[shell] ran "Hi there"
+[term] window 1: told its size, 81x31
+[shell] line: "ps" (process 64)
+  PID  NAME        STATE           CPU  HANDLES
+   46  keeper      running         0.006 s      188
+   47  init        running         0.016 s      225
+   48  registry    running         0.001 s       45
+   49  display     running         0.012 s       13
+   50  wm          running         0.000 s        3
+   51  term        running         0.010 s        9
+   52  blk         running         0.053 s        9
+   53  fs          running         0.054 s       13
+   54  fs          running         0.002 s        7
+   55  mnt         running         0.000 s       11
+   56  dev         running         0.000 s        6
+   57  logd        running         0.013 s        3
+   58  proc        running         0.000 s        7
+   59  packages    running         0.000 s        7
+   60  auditd      running         0.000 s        4
+   61  settingsd   running         0.000 s        4
+   62  swapd       running         0.000 s        5
+   63  keyd        running         0.000 s        5
+   64  shell       running         0.002 s       16
+   66  e1000       running         0.014 s        9
+   67  net         running         0.003 s       11
+   68  power       running         0.006 s        9
+   69  kbd         running         0.004 s        7
+23 processes, 29 threads, 101 channels
+[shell] ran "ps"
+[term] window 1: told its size, 81x31
+[shell] line: "mem" (process 64)
+memory: 35 MiB used, 476 MiB free, 511 MiB in all (6% used)
+kernel heap: 533 KiB used of 3424 KiB
+[shell] ran "mem"
+[term] window 1: told its size, 81x31
+[net] IPv6: fe80::5054:ff:fe12:3456 on the wire
+[net] IPv6: the router is fe80::2
+[shell] line: "run hello" (process 64)
+[init] started hello for the shell
+[hello] hello from user mode! I am process 70, running in ring 3
+[hello] slept 3 ticks
+[hello] the kernel refused all 5 bad pointers
+[process] 70 "hello" exited with code 42
+hello exited with code 42
+[shell] ran "run hello"
+[term] window 1: told its size, 81x31
+[shell] line: "run peek" (process 64)
+[init] started peek for the shell
+[peek] reading the kernel's code at 0xffffffff80100000...
+[process] page fault at 0x10005d72015 in user mode
+    user read at 0xffffffff80100000: page not present
+[process] 71 "peek" killed: page fault
+peek was killed by the kernel (it broke a rule)
+[shell] ran "run peek"
+[term] window 1: told its size, 81x31
+[net] IPv6: this machine is fec0::5054:ff:fe12:3456/64, from a router's prefix
+[logd] crash report: /var/log/crashes/2026-12-12-095237-peek-71
+[shell] line: "write notes hello" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+notes: 6 bytes
+[process] 72 "write" exited with code 0
+[shell] ran "write notes hello"
+[term] window 1: told its size, 81x31
+[shell] line: "append notes world" (process 64)
+[registry] shell gave append: files tmp mnt dev proc
+[init] started append for the shell, from a file
+[registry] append asked for "packages": it is not in its namespace
+notes: 12 bytes
+[process] 73 "append" exited with code 0
+[shell] ran "append notes world"
+[term] window 1: told its size, 81x31
+[shell] line: "cat notes" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+hello
+world
+[process] 74 "cat" exited with code 0
+[shell] ran "cat notes"
+[term] window 1: told its size, 81x31
+[shell] line: "ls" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+     dir  bin/
+     300  broken
+     dir  docs/
+    4692  long
+      12  notes
+     dir  share/
+     dir  tools/
+     dir  var/
+      20  welcome
+     dir  dev/
+     dir  mnt/
+     dir  proc/
+     dir  tmp/
+9 directories, 4 files, 5024 bytes
+[process] 75 "ls" exited with code 0
+[shell] ran "ls"
+[term] window 1: told its size, 81x31
+[shell] line: "rm notes" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+[process] 76 "rm" exited with code 0
+[shell] ran "rm notes"
+[term] window 1: told its size, 81x31
+[shell] line: "cat notes" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+cat: notes: no such file or directory
+[process] 77 "cat" exited with code 1
+cat exited with code 1
+[shell] ran "cat notes"
+[term] window 1: told its size, 81x31
+[shell] line: "cat welcome" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+Hello from the host
+[process] 78 "cat" exited with code 0
+[shell] ran "cat welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "write saved kept" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+saved: 5 bytes
+[process] 79 "write" exited with code 0
+[shell] ran "write saved kept"
+[term] window 1: told its size, 81x31
+[shell] line: "cat saved welcome" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+kept
+Hello from the host
+[process] 80 "cat" exited with code 0
+[shell] ran "cat saved welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "run cat" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+echoed
+echoed
+[process] 81 "cat" exited with code 0
+cat exited with code 0
+[shell] ran "run cat"
+[term] window 1: told its size, 81x31
+[shell] line: "rm notes saved2" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+rm: notes: no such file or directory
+rm: saved2: no such file or directory
+[process] 82 "rm" exited with code 1
+rm exited with code 1
+[shell] ran "rm notes saved2"
+[term] window 1: told its size, 81x31
+[shell] line: "write only" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+usage: write FILE TEXT
+[process] 83 "write" exited with code 2
+write exited with code 2
+[shell] ran "write only"
+[term] window 1: told its size, 81x31
+[shell] line: "run primes" (process 64)
+[init] started primes for the shell, from a file
+primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47
+[process] 84 "primes" exited with code 0
+primes exited with code 0
+[shell] ran "run primes"
+[term] window 1: told its size, 81x31
+[shell] line: "run welcome" (process 64)
+error: welcome is not a program
+[shell] ran "run welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "run broken" (process 64)
+error: broken is not a program
+[shell] ran "run broken"
+[term] window 1: told its size, 81x31
+[shell] line: "run nothing" (process 64)
+error: no such program, on the disk or built in
+[shell] ran "run nothing"
+[term] window 1: told its size, 81x31
+[shell] line: "ls docs" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+      23  readme
+1 file, 23 bytes
+[process] 85 "ls" exited with code 0
+[shell] ran "ls docs"
+[term] window 1: told its size, 81x31
+[shell] line: "cat docs/readme" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+Read me, from the host
+[process] 86 "cat" exited with code 0
+[shell] ran "cat docs/readme"
+[term] window 1: told its size, 81x31
+[shell] line: "mkdir docs/deep work" (process 64)
+[registry] shell gave mkdir: files tmp mnt dev proc
+[init] started mkdir for the shell, from a file
+[registry] mkdir asked for "packages": it is not in its namespace
+[process] 87 "mkdir" exited with code 0
+[shell] ran "mkdir docs/deep work"
+[term] window 1: told its size, 81x31
+[shell] line: "write docs/deep/note nested" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+docs/deep/note: 7 bytes
+[process] 88 "write" exited with code 0
+[shell] ran "write docs/deep/note nested"
+[term] window 1: told its size, 81x31
+[shell] line: "ls docs docs/deep" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+docs:
+     dir  deep/
+      23  readme
+1 directory, 1 file, 23 bytes
+docs/deep:
+       7  note
+1 file, 7 bytes
+[process] 89 "ls" exited with code 0
+[shell] ran "ls docs docs/deep"
+[term] window 1: told its size, 81x31
+[shell] line: "rm docs" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+rm: docs: the directory is not empty
+[process] 90 "rm" exited with code 1
+rm exited with code 1
+[shell] ran "rm docs"
+[term] window 1: told its size, 81x31
+[shell] line: "mkdir docs" (process 64)
+[registry] shell gave mkdir: files tmp mnt dev proc
+[init] started mkdir for the shell, from a file
+[registry] mkdir asked for "packages": it is not in its namespace
+mkdir: docs: there is already something with that name
+[process] 91 "mkdir" exited with code 1
+mkdir exited with code 1
+[shell] ran "mkdir docs"
+[term] window 1: told its size, 81x31
+[shell] line: "cat docs" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+cat: docs: is a directory
+[process] 92 "cat" exited with code 1
+cat exited with code 1
+[shell] ran "cat docs"
+[term] window 1: told its size, 81x31
+[shell] line: "write welcome/x y" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+write: welcome/x: not a directory
+[process] 93 "write" exited with code 1
+write exited with code 1
+[shell] ran "write welcome/x y"
+[term] window 1: told its size, 81x31
+[shell] line: "rm work" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+[process] 94 "rm" exited with code 0
+[shell] ran "rm work"
+[term] window 1: told its size, 81x31
+[shell] line: "ls work" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+ls: work: no such file or directory
+[process] 95 "ls" exited with code 1
+ls exited with code 1
+[shell] ran "ls work"
+[term] window 1: told its size, 81x31
+[shell] line: "tools/given" (process 64)
+[init] started tools/given for the shell, from a file
+given: the screen, no files
+[process] 96 "tools/given" exited with code 0
+[shell] ran "tools/given"
+[term] window 1: told its size, 81x31
+[shell] line: "pwd" (process 64)
+/
+[shell] ran "pwd"
+[term] window 1: told its size, 81x31
+[shell] line: "cd docs" (process 64)
+[shell] ran "cd docs"
+[term] window 1: told its size, 81x31
+[shell] line: "pwd" (process 64)
+/docs
+[shell] ran "pwd"
+[term] window 1: told its size, 81x31
+[shell] line: "write here inside" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+here: 7 bytes
+[process] 97 "write" exited with code 0
+[shell] ran "write here inside"
+[term] window 1: told its size, 81x31
+[shell] line: "ls" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+     dir  deep/
+       7  here
+      23  readme
+1 directory, 2 files, 30 bytes
+[process] 98 "ls" exited with code 0
+[shell] ran "ls"
+[term] window 1: told its size, 81x31
+[shell] line: "cd deep" (process 64)
+[shell] ran "cd deep"
+[term] window 1: told its size, 81x31
+[shell] line: "pwd" (process 64)
+/docs/deep
+[shell] ran "pwd"
+[term] window 1: told its size, 81x31
+[shell] line: "cat ../here" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+inside
+[process] 99 "cat" exited with code 0
+[shell] ran "cat ../here"
+[term] window 1: told its size, 81x31
+[shell] line: "append /docs/here more" (process 64)
+[registry] shell gave append: files tmp mnt dev proc
+[init] started append for the shell, from a file
+[registry] append asked for "packages": it is not in its namespace
+/docs/here: 12 bytes
+[process] 100 "append" exited with code 0
+[shell] ran "append /docs/here more"
+[term] window 1: told its size, 81x31
+[shell] line: "cd ../../tools" (process 64)
+[shell] ran "cd ../../tools"
+[term] window 1: told its size, 81x31
+[shell] line: "./given" (process 64)
+[init] started ./given for the shell, from a file
+given: the screen, no files
+[process] 101 "./given" exited with code 0
+[shell] ran "./given"
+[term] window 1: told its size, 81x31
+[shell] line: "with files given" (process 64)
+[registry] shell gave given: files tmp dev proc
+[init] started given for the shell, from a file
+given: it may ask for: files tmp dev proc
+[registry] given asked for "mnt": it is not in its namespace
+[registry] given asked for "packages": it is not in its namespace
+given: the screen, and the files (12 of them), to read and to change
+given: started in /tools
+[process] 102 "given" exited with code 0
+[shell] ran "with files given"
+[term] window 1: told its size, 81x31
+[shell] line: "cd /welcome" (process 64)
+cd: /welcome: not a directory
+[shell] ran "cd /welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "cd nowhere" (process 64)
+cd: nowhere: no such file or directory
+[shell] ran "cd nowhere"
+[term] window 1: told its size, 81x31
+[shell] line: "cd a b" (process 64)
+cd: too many arguments
+[shell] ran "cd a b"
+[term] window 1: told its size, 81x31
+[shell] line: "mkdir gone" (process 64)
+[registry] shell gave mkdir: files tmp mnt dev proc
+[init] started mkdir for the shell, from a file
+[registry] mkdir asked for "packages": it is not in its namespace
+[process] 103 "mkdir" exited with code 0
+[shell] ran "mkdir gone"
+[term] window 1: told its size, 81x31
+[shell] line: "cd gone" (process 64)
+[shell] ran "cd gone"
+[term] window 1: told its size, 81x31
+[shell] line: "rm ../gone" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+[process] 104 "rm" exited with code 0
+[shell] ran "rm ../gone"
+[term] window 1: told its size, 81x31
+[shell] line: "ls" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+ls: .: no such file or directory
+[process] 105 "ls" exited with code 1
+ls exited with code 1
+[shell] ran "ls"
+[term] window 1: told its size, 81x31
+[shell] line: "cd ../../.." (process 64)
+[shell] ran "cd ../../.."
+[term] window 1: told its size, 81x31
+[shell] line: "pwd" (process 64)
+/
+[shell] ran "pwd"
+[term] window 1: told its size, 81x31
+[shell] line: "write rooted yes" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+rooted: 4 bytes
+[process] 106 "write" exited with code 0
+[shell] ran "write rooted yes"
+[term] window 1: told its size, 81x31
+[shell] line: "cd tools" (process 64)
+[shell] ran "cd tools"
+[term] window 1: told its size, 81x31
+[shell] line: "cd" (process 64)
+[shell] ran "cd"
+[term] window 1: told its size, 81x31
+[shell] line: "write home yes" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+home: 4 bytes
+[process] 107 "write" exited with code 0
+[shell] ran "write home yes"
+[term] window 1: told its size, 81x31
+[shell] line: "mv home house" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "packages": it is not in its namespace
+[process] 108 "mv" exited with code 0
+[shell] ran "mv home house"
+[term] window 1: told its size, 81x31
+[shell] line: "cat house" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+yes
+[process] 109 "cat" exited with code 0
+[shell] ran "cat house"
+[term] window 1: told its size, 81x31
+[shell] line: "mv house docs" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "packages": it is not in its namespace
+[process] 110 "mv" exited with code 0
+[shell] ran "mv house docs"
+[term] window 1: told its size, 81x31
+[shell] line: "ls docs/house" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+       4  docs/house
+[process] 111 "ls" exited with code 0
+[shell] ran "ls docs/house"
+[term] window 1: told its size, 81x31
+[shell] line: "cp welcome docs" (process 64)
+[registry] shell gave cp: files tmp mnt dev proc
+[init] started cp for the shell, from a file
+[registry] cp asked for "packages": it is not in its namespace
+docs/welcome: 20 bytes
+[process] 112 "cp" exited with code 0
+[shell] ran "cp welcome docs"
+[term] window 1: told its size, 81x31
+[shell] line: "cp long docs/long2" (process 64)
+[registry] shell gave cp: files tmp mnt dev proc
+[init] started cp for the shell, from a file
+[registry] cp asked for "packages": it is not in its namespace
+docs/long2: 4692 bytes
+[process] 113 "cp" exited with code 0
+[shell] ran "cp long docs/long2"
+[term] window 1: told its size, 81x31
+[shell] line: "mv docs/deep tools" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "packages": it is not in its namespace
+[process] 114 "mv" exited with code 0
+[shell] ran "mv docs/deep tools"
+[term] window 1: told its size, 81x31
+[shell] line: "cat tools/deep/note" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+nested
+[process] 115 "cat" exited with code 0
+[shell] ran "cat tools/deep/note"
+[term] window 1: told its size, 81x31
+[shell] line: "mv tools/deep docs/deep" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "packages": it is not in its namespace
+[process] 116 "mv" exited with code 0
+[shell] ran "mv tools/deep docs/deep"
+[term] window 1: told its size, 81x31
+[shell] line: "mv docs docs" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "packages": it is not in its namespace
+mv: docs to docs/docs: a directory cannot be moved into itself
+[process] 117 "mv" exited with code 1
+mv exited with code 1
+[shell] ran "mv docs docs"
+[term] window 1: told its size, 81x31
+[shell] line: "mv docs rooted" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[registry] mv asked for "packages": it is not in its namespace
+[init] started mv for the shell, from a file
+mv: docs to rooted: not a directory
+[process] 118 "mv" exited with code 1
+mv exited with code 1
+[shell] ran "mv docs rooted"
+[term] window 1: told its size, 81x31
+[shell] line: "mv none x" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "packages": it is not in its namespace
+mv: none to x: no such file or directory
+[process] 119 "mv" exited with code 1
+mv exited with code 1
+[shell] ran "mv none x"
+[term] window 1: told its size, 81x31
+[shell] line: "cp docs x" (process 64)
+[registry] shell gave cp: files tmp mnt dev proc
+[init] started cp for the shell, from a file
+[registry] cp asked for "packages": it is not in its namespace
+cp: docs: is a directory (with -r, it and all in it)
+[process] 120 "cp" exited with code 1
+cp exited with code 1
+[shell] ran "cp docs x"
+[term] window 1: told its size, 81x31
+[shell] line: "cp rooted welcome" (process 64)
+[registry] shell gave cp: files tmp mnt dev proc
+[init] started cp for the shell, from a file
+[registry] cp asked for "packages": it is not in its namespace
+cp: welcome: there is already something with that name
+[process] 121 "cp" exited with code 1
+cp exited with code 1
+[shell] ran "cp rooted welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "mv one" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "packages": it is not in its namespace
+usage: mv FROM... TO
+[process] 122 "mv" exited with code 2
+mv exited with code 2
+[shell] ran "mv one"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly mv rooted x" (process 64)
+[registry] shell gave mv: files=files.look tmp=tmp.look dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "mnt": it is not in its namespace
+[registry] mv asked for "packages": it is not in its namespace
+mv: rooted to x: the files are read-only here
+[process] 123 "mv" exited with code 1
+mv exited with code 1
+[shell] ran "with readonly mv rooted x"
+[term] window 1: told its size, 81x31
+[shell] line: "cd docs" (process 64)
+[shell] ran "cd docs"
+[term] window 1: told its size, 81x31
+[shell] line: "mv house ../cottage" (process 64)
+[registry] shell gave mv: files tmp mnt dev proc
+[init] started mv for the shell, from a file
+[registry] mv asked for "packages": it is not in its namespace
+[process] 124 "mv" exited with code 0
+[shell] ran "mv house ../cottage"
+[term] window 1: told its size, 81x31
+[shell] line: "cd" (process 64)
+[shell] ran "cd"
+[term] window 1: told its size, 81x31
+[shell] line: "write barn hay" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+barn: 4 bytes
+[process] 125 "write" exited with code 0
+[shell] ran "write barn hay"
+[term] window 1: told its size, 81x31
+[shell] line: "ln barn hut" (process 64)
+[registry] shell gave ln: files tmp mnt dev proc
+[init] started ln for the shell, from a file
+[registry] ln asked for "packages": it is not in its namespace
+[process] 126 "ln" exited with code 0
+[shell] ran "ln barn hut"
+[term] window 1: told its size, 81x31
+[shell] line: "append hut thatched" (process 64)
+[registry] shell gave append: files tmp mnt dev proc
+[init] started append for the shell, from a file
+[registry] append asked for "packages": it is not in its namespace
+hut: 13 bytes
+[process] 127 "append" exited with code 0
+[shell] ran "append hut thatched"
+[term] window 1: told its size, 81x31
+[shell] line: "cat barn" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+hay
+thatched
+[process] 128 "cat" exited with code 0
+[shell] ran "cat barn"
+[term] window 1: told its size, 81x31
+[shell] line: "rm barn" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+[process] 129 "rm" exited with code 0
+[shell] ran "rm barn"
+[term] window 1: told its size, 81x31
+[shell] line: "append hut roof" (process 64)
+[registry] shell gave append: files tmp mnt dev proc
+[registry] append asked for "packages": it is not in its namespace
+[init] started append for the shell, from a file
+hut: 18 bytes
+[process] 130 "append" exited with code 0
+[shell] ran "append hut roof"
+[term] window 1: told its size, 81x31
+[shell] line: "cat hut" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+hay
+thatched
+roof
+[process] 131 "cat" exited with code 0
+[shell] ran "cat hut"
+[term] window 1: told its size, 81x31
+[shell] line: "ln docs hut2" (process 64)
+[registry] shell gave ln: files tmp mnt dev proc
+[init] started ln for the shell, from a file
+[registry] ln asked for "packages": it is not in its namespace
+ln: docs as hut2: is a directory
+[process] 132 "ln" exited with code 1
+ln exited with code 1
+[shell] ran "ln docs hut2"
+[term] window 1: told its size, 81x31
+[shell] line: "ln hut tmp/hut" (process 64)
+[registry] shell gave ln: files tmp mnt dev proc
+[init] started ln for the shell, from a file
+[registry] ln asked for "packages": it is not in its namespace
+ln: hut as tmp/hut: not under the same mount
+[process] 133 "ln" exited with code 1
+ln exited with code 1
+[shell] ran "ln hut tmp/hut"
+[term] window 1: told its size, 81x31
+[shell] line: "rm hut" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+[process] 134 "rm" exited with code 0
+[shell] ran "rm hut"
+[term] window 1: told its size, 81x31
+[shell] line: "cat hut" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+cat: hut: no such file or directory
+[process] 135 "cat" exited with code 1
+cat exited with code 1
+[shell] ran "cat hut"
+[term] window 1: told its size, 81x31
+[shell] line: "write quoted \"two  words\"" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+quoted: 11 bytes
+[process] 136 "write" exited with code 0
+[shell] ran "write quoted \"two  words\""
+[term] window 1: told its size, 81x31
+[shell] line: "write plain two  words" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+plain: 10 bytes
+[process] 137 "write" exited with code 0
+[shell] ran "write plain two  words"
+[term] window 1: told its size, 81x31
+[shell] line: "mkdir \"my docs\"" (process 64)
+[registry] shell gave mkdir: files tmp mnt dev proc
+[init] started mkdir for the shell, from a file
+[registry] mkdir asked for "packages": it is not in its namespace
+[process] 138 "mkdir" exited with code 0
+[shell] ran "mkdir \"my docs\""
+[term] window 1: told its size, 81x31
+[shell] line: "write 'my docs/a file' x" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+my docs/a file: 2 bytes
+[process] 139 "write" exited with code 0
+[shell] ran "write 'my docs/a file' x"
+[term] window 1: told its size, 81x31
+[shell] line: "cd my\\ docs" (process 64)
+[shell] ran "cd my\\ docs"
+[term] window 1: told its size, 81x31
+[shell] line: "pwd" (process 64)
+/my docs
+[shell] ran "pwd"
+[term] window 1: told its size, 81x31
+[shell] line: "ls" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+       2  a file
+1 file, 2 bytes
+[process] 140 "ls" exited with code 0
+[shell] ran "ls"
+[term] window 1: told its size, 81x31
+[shell] line: "cd" (process 64)
+[shell] ran "cd"
+[term] window 1: told its size, 81x31
+[shell] line: "given 'a b' c \"\"" (process 64)
+[init] started given for the shell, from a file
+given: the screen, no files
+given: arguments "a b" "c" ""
+[process] 141 "given" exited with code 0
+[shell] ran "given 'a b' c \"\""
+[term] window 1: told its size, 81x31
+[shell] line: "echo a\"b c\"d" (process 64)
+ab cd
+[shell] ran "echo a\"b c\"d"
+[term] window 1: told its size, 81x31
+[shell] line: "echo \"unclosed" (process 64)
+syntax error: a " with no " after it
+[shell] ran "echo \"unclosed"
+[term] window 1: told its size, 81x31
+[shell] line: "echo end\\" (process 64)
+syntax error: a \ at the end
+[shell] ran "echo end\\"
+[term] window 1: told its size, 81x31
+[shell] line: "echo first > out" (process 64)
+[shell] ran "echo first > out"
+[term] window 1: told its size, 81x31
+[shell] line: "echo second >> out" (process 64)
+[shell] ran "echo second >> out"
+[term] window 1: told its size, 81x31
+[shell] line: "cat out" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+first
+second
+[process] 142 "cat" exited with code 0
+[shell] ran "cat out"
+[term] window 1: told its size, 81x31
+[shell] line: "ls docs>list" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+[process] 143 "ls" exited with code 0
+[shell] ran "ls docs>list"
+[term] window 1: told its size, 81x31
+[shell] line: "wc < list" (process 64)
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+6 lines, 16 words, 115 bytes
+[process] 144 "wc" exited with code 0
+[shell] ran "wc < list"
+[term] window 1: told its size, 81x31
+[shell] line: "wc long" (process 64)
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+[registry] wc asked for "packages": it is not in its namespace
+long: 300 lines, 1200 words, 4692 bytes
+[process] 145 "wc" exited with code 0
+[shell] ran "wc long"
+[term] window 1: told its size, 81x31
+[shell] line: "wc < long" (process 64)
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+300 lines, 1200 words, 4692 bytes
+[process] 146 "wc" exited with code 0
+[shell] ran "wc < long"
+[term] window 1: told its size, 81x31
+[shell] line: "cat < long > long3" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[process] 147 "cat" exited with code 0
+[shell] ran "cat < long > long3"
+[term] window 1: told its size, 81x31
+[shell] line: "cat bin/ls bin/ls > big" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+[process] 148 "cat" exited with code 0
+[shell] ran "cat bin/ls bin/ls > big"
+[term] window 1: told its size, 81x31
+[shell] line: "cat < big > big2" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[process] 149 "cat" exited with code 0
+[shell] ran "cat < big > big2"
+[term] window 1: told its size, 81x31
+[shell] line: "cat welcome out > both" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+[process] 150 "cat" exited with code 0
+[shell] ran "cat welcome out > both"
+[term] window 1: told its size, 81x31
+[shell] line: "ps > procs" (process 64)
+[shell] ran "ps > procs"
+[term] window 1: told its size, 81x31
+[shell] line: "echo \"a > b\"" (process 64)
+a > b
+[shell] ran "echo \"a > b\""
+[term] window 1: told its size, 81x31
+[shell] line: "wc < none" (process 64)
+none: no such file or directory
+[shell] ran "wc < none"
+[term] window 1: told its size, 81x31
+[shell] line: "echo x > docs" (process 64)
+docs: is a directory
+[shell] ran "echo x > docs"
+[term] window 1: told its size, 81x31
+[shell] line: "echo x >" (process 64)
+syntax error: the end after '>', where a file should be
+[shell] ran "echo x >"
+[term] window 1: told its size, 81x31
+[shell] line: "cat none > err" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+cat: none: no such file or directory
+[process] 151 "cat" exited with code 1
+cat exited with code 1
+[shell] ran "cat none > err"
+[term] window 1: told its size, 81x31
+[shell] line: "nosuch > empty" (process 64)
+unknown command: nosuch (try help)
+[shell] ran "nosuch > empty"
+[term] window 1: told its size, 81x31
+[shell] line: "cat long | wc > piped" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+[process] 152 "cat" exited with code 0
+[process] 153 "wc" exited with code 0
+[shell] ran "cat long | wc > piped"
+[term] window 1: told its size, 81x31
+[shell] line: "cat < long | wc >> piped" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+[process] 154 "cat" exited with code 0
+[process] 155 "wc" exited with code 0
+[shell] ran "cat < long | wc >> piped"
+[term] window 1: told its size, 81x31
+[shell] line: "cat bin/ls bin/ls | cat | cat > big3" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[process] 156 "cat" exited with code 0
+[process] 157 "cat" exited with code 0
+[process] 158 "cat" exited with code 0
+[shell] ran "cat bin/ls bin/ls | cat | cat > big3"
+[term] window 1: told its size, 81x31
+[shell] line: "echo one two three | wc" (process 64)
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+1 line, 3 words, 14 bytes
+[process] 159 "wc" exited with code 0
+[shell] ran "echo one two three | wc"
+[term] window 1: told its size, 81x31
+[shell] line: "time cat long | wc" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+[process] 160 "cat" exited with code 0
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+301 lines, 1212 words, 4741 bytes
+[process] 161 "wc" exited with code 0
+[shell] ran "time cat long | wc"
+[term] window 1: told its size, 81x31
+[shell] line: "yes | given xpipe" (process 64)
+[init] started yes for the shell, from a file
+[init] started given for the shell, from a file
+given: the screen, no files
+given: arguments "xpipe"
+[process] 163 "given" exited with code 0
+[process] 162 "yes" exited with code -1002
+[shell] ran "yes | given xpipe"
+[term] window 1: told its size, 81x31
+[shell] line: "echo \"p | q\"" (process 64)
+p | q
+[shell] ran "echo \"p | q\""
+[term] window 1: told its size, 81x31
+[shell] line: "ls |" (process 64)
+syntax error: the end where a command should be
+[shell] ran "ls |"
+[term] window 1: told its size, 81x31
+[shell] line: "ls | nosuch2" (process 64)
+unknown command: nosuch2 (try help)
+[shell] ran "ls | nosuch2"
+[term] window 1: told its size, 81x31
+[shell] line: "ls > x | wc" (process 64)
+only the last command of a pipeline can send its output to a file
+[shell] ran "ls > x | wc"
+[term] window 1: told its size, 81x31
+[shell] line: "cat bin/ls bin/ls | cat > big4 &" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[1] cat bin/ls bin/ls | cat > big4
+[shell] ran "cat bin/ls bin/ls | cat > big4 &"
+[term] window 1: told its size, 81x31
+[process] 164 "cat" exited with code 0
+[process] 165 "cat" exited with code 0
+[shell] line: "forever sleep > flog &" (process 64)
+[init] started forever for the shell, from a file
+[2] forever sleep > flog
+[shell] ran "forever sleep > flog &"
+[1] done  cat bin/ls bin/ls | cat > big4
+[term] window 1: told its size, 81x31
+[shell] line: "forever yield &" (process 64)
+[init] started forever for the shell, from a file
+[3] forever yield
+forever: yield until stopped (Ctrl+C)
+[shell] ran "forever yield &"
+[term] window 1: told its size, 81x31
+[shell] line: "jobs" (process 64)
+[2]- running  forever sleep > flog
+[3]+ running  forever yield
+[shell] ran "jobs"
+[term] window 1: told its size, 81x31
+[shell] line: "kill 3" (process 64)
+[process] 167 "forever" stopped: killed by request
+[shell] ran "kill 3"
+[3] killed  forever yield
+[term] window 1: told its size, 81x31
+[shell] line: "kill 2" (process 64)
+[process] 166 "forever" stopped: killed by request
+[shell] ran "kill 2"
+[2] killed  forever sleep > flog
+[term] window 1: told its size, 81x31
+[shell] line: "kill 9" (process 64)
+kill: no job 9 (see jobs)
+[shell] ran "kill 9"
+[term] window 1: told its size, 81x31
+[shell] line: "forever sleep &" (process 64)
+[init] started forever for the shell, from a file
+[1] forever sleep
+[shell] ran "forever sleep &"
+[term] window 1: told its size, 81x31
+forever: sleep until stopped (Ctrl+C)
+[shell] line: "jobs" (process 64)
+[1]+ running  forever sleep
+[shell] ran "jobs"
+[term] window 1: told its size, 81x31
+[shell] line: "fg %%" (process 64)
+forever sleep
+[shell] fg: job 1 in the foreground
+^Z
+[process] 168 "forever": stopped by SIGTSTP (K45)
+[shell] ctrl+z: SIGTSTP to 1 program(s)
+[shell] job 1 stopped by SIGTSTP (K45), in the background
+[1]+ stopped  forever sleep
+[shell] fg: job 1 stopped again, no job in the foreground
+[shell] ran "fg %%"
+[term] window 1: told its size, 81x31
+[shell] line: "jobs" (process 64)
+[1]+ stopped  forever sleep
+[shell] ran "jobs"
+[term] window 1: told its size, 81x31
+[shell] line: "bg" (process 64)
+[process] 168 "forever": continued (K45)
+[shell] bg: job 1 continued (SIGCONT), in the background
+[1]+ forever sleep &
+[shell] ran "bg"
+[term] window 1: told its size, 81x31
+[shell] line: "jobs" (process 64)
+[1]+ running  forever sleep
+[shell] ran "jobs"
+[term] window 1: told its size, 81x31
+[shell] line: "fg" (process 64)
+forever sleep
+[shell] fg: job 1 in the foreground
+^C
+[process] 168 "forever" ended by signal 2 (SIGINT)
+[shell] fg: job 1 over, no job in the foreground
+forever was stopped
+[shell] ran "fg"
+[term] window 1: told its size, 81x31
+[shell] line: "fg" (process 64)
+fg: no current job (see jobs)
+[shell] ran "fg"
+[term] window 1: told its size, 81x31
+[shell] line: "bg" (process 64)
+bg: no current job (see jobs)
+[shell] ran "bg"
+[term] window 1: told its size, 81x31
+[shell] line: "kill %?zz" (process 64)
+kill: no such job (see jobs)
+[shell] ran "kill %?zz"
+[term] window 1: told its size, 81x31
+[shell] line: "echo bg | wc > bgcount &" (process 64)
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+[1] echo bg | wc > bgcount
+[shell] ran "echo bg | wc > bgcount &"
+[term] window 1: told its size, 81x31
+[process] 169 "wc" exited with code 0
+[shell] line: "wait" (process 64)
+[shell] ran "wait"
+[1] done  echo bg | wc > bgcount
+[term] window 1: told its size, 81x31
+[shell] line: "jobs" (process 64)
+no jobs
+[shell] ran "jobs"
+[term] window 1: told its size, 81x31
+[shell] line: "ps &" (process 64)
+ps is one of the shell's own commands: it cannot run in the background
+[shell] ran "ps &"
+[term] window 1: told its size, 81x31
+[shell] line: "write bgfile bgmade & wait; cat bgfile" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[1] write bgfile bgmade
+[registry] write asked for "packages": it is not in its namespace
+bgfile: 7 bytes
+[process] 170 "write" exited with code 0
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+bgmade
+[process] 171 "cat" exited with code 0
+[shell] ran "write bgfile bgmade & wait; cat bgfile"
+[1] done  write bgfile bgmade
+[term] window 1: told its size, 81x31
+[shell] line: "echo \"x & y\"" (process 64)
+x & y
+[shell] ran "echo \"x & y\""
+[term] window 1: told its size, 81x31
+[shell] line: "x=$(echo inner); echo \"got $x\"" (process 64)
+got inner
+[shell] ran "x=$(echo inner); echo \"got $x\""
+[term] window 1: told its size, 81x31
+[shell] line: "for f in a b; do echo \"loop $f\"; done" (process 64)
+loop a
+loop b
+[shell] ran "for f in a b; do echo \"loop $f\"; done"
+[term] window 1: told its size, 81x31
+[shell] line: "nosuch3; echo \"status $?\"" (process 64)
+unknown command: nosuch3 (try help)
+status 127
+[shell] ran "nosuch3; echo \"status $?\""
+[term] window 1: told its size, 81x31
+[shell] line: "echo welc*" (process 64)
+welcome
+[shell] ran "echo welc*"
+[term] window 1: told its size, 81x31
+[shell] line: "if cat nofile2; then echo yes; else echo \"no file\"; fi" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+cat: nofile2: no such file or directory
+[process] 172 "cat" exited with code 1
+cat exited with code 1
+no file
+[shell] ran "if cat nofile2; then echo yes; else echo \"no file\"; fi"
+[term] window 1: told its size, 81x31
+[shell] line: "while :; do :; done" (process 64)
+^C
+stopped (Ctrl+C)
+[shell] ran "while :; do :; done"
+[term] window 1: told its size, 81x31
+[shell] line: "echo after stop" (process 64)
+after stop
+[shell] ran "echo after stop"
+[term] window 1: told its size, 81x31
+[shell] line: "echo histone" (process 64)
+histone
+[shell] ran "echo histone"
+[term] window 1: told its size, 81x31
+[shell] line: "echo histtwo" (process 64)
+histtwo
+[shell] ran "echo histtwo"
+[term] window 1: told its size, 81x31
+[shell] line: "echo arrowok" (process 64)
+arrowok
+[shell] ran "echo arrowok"
+[term] window 1: told its size, 81x31
+[shell] line: "echo wm abc de" (process 64)
+wm abc de
+[shell] ran "echo wm abc de"
+[term] window 1: told its size, 81x31
+[shell] line: "echo started" (process 64)
+started
+[shell] ran "echo started"
+[term] window 1: told its size, 81x31
+[shell] line: "echo histonesr" (process 64)
+histonesr
+[shell] ran "echo histonesr"
+[term] window 1: told its size, 81x31
+[shell] line: "write tabfileq a" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+tabfileq: 2 bytes
+[process] 173 "write" exited with code 0
+[shell] ran "write tabfileq a"
+[term] window 1: told its size, 81x31
+[shell] line: "write tabfilez a" (process 64)
+[registry] shell gave write: files tmp mnt dev proc
+[registry] write asked for "packages": it is not in its namespace
+[init] started write for the shell, from a file
+tabfilez: 2 bytes
+[process] 174 "write" exited with code 0
+[shell] ran "write tabfilez a"
+[term] window 1: told its size, 81x31
+[shell] Tab listed 2 names: tabfileq tabfilez
+[shell] line: "echo tabfileq" (process 64)
+tabfileq
+[shell] ran "echo tabfileq"
+[term] window 1: told its size, 81x31
+[shell] line: "echo  cmdtab" (process 64)
+cmdtab
+[shell] ran "echo  cmdtab"
+[term] window 1: told its size, 81x31
+[shell] line: "rm tabfileq tabfilez" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+[process] 175 "rm" exited with code 0
+[shell] ran "rm tabfileq tabfilez"
+[term] window 1: told its size, 81x31
+[shell] line: "help less" (process 64)
+less FILE, COMMAND | less   a file a screen at a time: Space, b, j, k,
+  g, G, /TEXT and Enter, n, N, q (with a pipe, it prints it all: the keys
+  come only on standard input)
+[shell] ran "help less"
+[term] window 1: told its size, 81x31
+[shell] line: "help nosuch" (process 64)
+help: nothing on nosuch - help lists the names
+[shell] ran "help nosuch"
+[term] window 1: told its size, 81x31
+[shell] line: "echo piped | while read w; do echo \"got $w\"; done" (process 64)
+[registry] shell gave sh: files tmp dev proc init
+[init] started sh for the shell, from a file
+got piped
+[process] 176 "sh" exited with code 0
+[shell] ran "echo piped | while read w; do echo \"got $w\"; done"
+[term] window 1: told its size, 81x31
+[shell] line: "echo bgecho > bghi & wait; cat bghi" (process 64)
+[registry] shell gave sh: files tmp dev proc init
+[process] 177 "sh" exited with code 0
+[init] started sh for the shell, from a file
+[1] echo bgecho > bghi
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+bgecho
+[process] 178 "cat" exited with code 0
+[shell] ran "echo bgecho > bghi & wait; cat bghi"
+[1] done  echo bgecho > bghi
+[term] window 1: told its size, 81x31
+[shell] line: "ctty" (process 64)
+[init] started ctty for the shell, from a file
+ctty: a terminal: in 1 out 1 err 1
+ctty: size 31 81
+[term] window 1: told its size, 81x31
+ctty: found: canonical echo signals
+ctty: raw - type 3 keys
+ctty: keys 61 03 09
+ctty: back: canonical echo signals
+[process] 179 "ctty" exited with code 0
+[shell] ran "ctty"
+[term] window 1: told its size, 81x31
+[shell] line: "less long" (process 64)
+[registry] shell gave less: files=files.look tmp=tmp.look dev proc
+[init] started less for the shell, from a file
+[registry] less asked for "mnt": it is not in its namespace
+[registry] less asked for "packages": it is not in its namespace
+[term] window 1: told its size, 81x31
+line 1 of 300
+line 2 of 300
+line 3 of 300
+line 4 of 300
+line 5 of 300
+line 6 of 300
+line 7 of 300
+line 8 of 300
+line 9 of 300
+line 10 of 300
+line 11 of 300
+line 12 of 300
+line 13 of 300
+line 14 of 300
+line 15 of 300
+line 16 of 300
+line 17 of 300
+line 18 of 300
+line 19 of 300
+line 20 of 300
+line 21 of 300
+line 22 of 300
+line 23 of 300
+line 24 of 300
+line 25 of 300
+line 26 of 300
+line 27 of 300
+line 28 of 300
+line 29 of 300
+line 30 of 300
+less: long: lines 1-30 of 300                             /150line 150 of 300
+line 151 of 300
+line 152 of 300
+line 153 of 300
+line 154 of 300
+line 155 of 300
+line 156 of 300
+line 157 of 300
+line 158 of 300
+line 159 of 300
+line 160 of 300
+line 161 of 300
+line 162 of 300
+line 163 of 300
+line 164 of 300
+line 165 of 300
+line 166 of 300
+line 167 of 300
+line 168 of 300
+line 169 of 300
+line 170 of 300
+line 171 of 300
+line 172 of 300
+line 173 of 300
+line 174 of 300
+line 175 of 300
+line 176 of 300
+line 177 of 300
+line 178 of 300
+line 179 of 300
+less: long: lines 150-179 of 300line 271 of 300
+line 272 of 300
+line 273 of 300
+line 274 of 300
+line 275 of 300
+line 276 of 300
+line 277 of 300
+line 278 of 300
+line 279 of 300
+line 280 of 300
+line 281 of 300
+line 282 of 300
+line 283 of 300
+line 284 of 300
+line 285 of 300
+line 286 of 300
+line 287 of 300
+line 288 of 300
+line 289 of 300
+line 290 of 300
+line 291 of 300
+line 292 of 300
+line 293 of 300
+line 294 of 300
+line 295 of 300
+line 296 of 300
+line 297 of 300
+line 298 of 300
+line 299 of 300
+line 300 of 300
+less: long: lines 271-300 of 300 (END)
+[process] 180 "less" exited with code 0
+[shell] ran "less long"
+[term] window 1: told its size, 81x31
+[shell] line: "chello" (process 64)
+[init] started chello for the shell, from a file
+Hello from C
+argc 1
+[process] 181 "chello" exited with code 0
+[shell] ran "chello"
+[term] window 1: told its size, 81x31
+[shell] line: "chello one \"two words\"" (process 64)
+[init] started chello for the shell, from a file
+Hello from C
+argc 3
+argv[1] one
+argv[2] two words
+[process] 182 "chello" exited with code 0
+[shell] ran "chello one \"two words\""
+[term] window 1: told its size, 81x31
+[shell] line: "chello fail" (process 64)
+[init] started chello for the shell, from a file
+Hello from C
+argc 2
+argv[1] fail
+[process] 183 "chello" exited with code 3
+chello exited with code 3
+[shell] ran "chello fail"
+[term] window 1: told its size, 81x31
+[shell] line: "chello exit" (process 64)
+[init] started chello for the shell, from a file
+Hello from C
+argc 2
+argv[1] exit
+[process] 184 "chello" exited with code 4
+chello exited with code 4
+[shell] ran "chello exit"
+[term] window 1: told its size, 81x31
+[shell] line: "chello float" (process 64)
+[init] started chello for the shell, from a file
+Hello from C
+argc 2
+argv[1] float
+7.0 / 2 * 4 = 14
+[process] 185 "chello" exited with code 0
+[shell] ran "chello float"
+[term] window 1: told its size, 81x31
+[shell] line: "with files cfile check" (process 64)
+[registry] shell gave cfile: files tmp dev proc
+[init] started cfile for the shell, from a file
+[registry] cfile asked for "mnt": it is not in its namespace
+[registry] cfile asked for "packages": it is not in its namespace
+files: 48 checks, all passed
+[process] 186 "cfile" exited with code 0
+[shell] ran "with files cfile check"
+[term] window 1: told its size, 81x31
+[shell] line: "cfile cat welcome" (process 64)
+[init] started cfile for the shell, from a file
+cfile: welcome: this program was not given that (the files, or a port below 1024)
+[process] 187 "cfile" exited with code 1
+cfile exited with code 1
+[shell] ran "cfile cat welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly cfile cat nofile welcome" (process 64)
+[registry] shell gave cfile: files=files.look tmp=tmp.look dev proc
+[init] started cfile for the shell, from a file
+[registry] cfile asked for "mnt": it is not in its namespace
+[registry] cfile asked for "packages": it is not in its namespace
+cfile: nofile: no such file or directory
+Hello from the host
+[process] 188 "cfile" exited with code 1
+cfile exited with code 1
+[shell] ran "with readonly cfile cat nofile welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly cfile write cno x" (process 64)
+[registry] shell gave cfile: files=files.look tmp=tmp.look dev proc
+[init] started cfile for the shell, from a file
+[registry] cfile asked for "mnt": it is not in its namespace
+[registry] cfile asked for "packages": it is not in its namespace
+cno: the files are read-only here
+[process] 189 "cfile" exited with code 1
+cfile exited with code 1
+[shell] ran "with readonly cfile write cno x"
+[term] window 1: told its size, 81x31
+[shell] line: "with files cfile write cnote made by c" (process 64)
+[registry] shell gave cfile: files tmp dev proc
+[init] started cfile for the shell, from a file
+[registry] cfile asked for "mnt": it is not in its namespace
+[registry] cfile asked for "packages": it is not in its namespace
+cnote: 10 bytes
+[process] 190 "cfile" exited with code 0
+[shell] ran "with files cfile write cnote made by c"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly cfile cat long > clong" (process 64)
+[registry] shell gave cfile: files=files.look tmp=tmp.look dev proc
+[init] started cfile for the shell, from a file
+[registry] cfile asked for "mnt": it is not in its namespace
+[registry] cfile asked for "packages": it is not in its namespace
+[process] 191 "cfile" exited with code 0
+[shell] ran "with readonly cfile cat long > clong"
+[term] window 1: told its size, 81x31
+[shell] line: "cfile cat < long > clong2" (process 64)
+[init] started cfile for the shell, from a file
+[process] 192 "cfile" exited with code 0
+[shell] ran "cfile cat < long > clong2"
+[term] window 1: told its size, 81x31
+[shell] line: "cfile" (process 64)
+[init] started cfile for the shell, from a file
+usage: cfile cat [FILE...] | write FILE WORD... | check
+[process] 193 "cfile" exited with code 2
+cfile exited with code 2
+[shell] ran "cfile"
+[term] window 1: told its size, 81x31
+[shell] line: "cask" (process 64)
+[init] started cask for the shell, from a file
+your name? ada
+hello, ada (typed)
+numbers to add, one a line; Ctrl+D ends
+40
+x
+cask: not a number: x
+2
+total: 42
+[process] 194 "cask" exited with code 0
+[shell] ran "cask"
+[term] window 1: told its size, 81x31
+[shell] line: "cask one" (process 64)
+[init] started cask for the shell, from a file
+first
+one line: first (typed)
+[process] 195 "cask" exited with code 0
+[shell] ran "cask one"
+[term] window 1: told its size, 81x31
+[shell] line: "echo after" (process 64)
+after
+[shell] ran "echo after"
+[term] window 1: told its size, 81x31
+[shell] line: "echo ada > who" (process 64)
+[shell] ran "echo ada > who"
+[term] window 1: told its size, 81x31
+[shell] line: "cask one < who" (process 64)
+[init] started cask for the shell, from a file
+one line: ada (from a file or another program)
+[process] 196 "cask" exited with code 0
+[shell] ran "cask one < who"
+[term] window 1: told its size, 81x31
+[shell] line: "cat long | cwords -n 3" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+[init] started cwords for the shell, from a file
+[process] 197 "cat" exited with code 0
+    301  300
+    300  line
+    300  of
+1200 words, 302 different
+[process] 198 "cwords" exited with code 0
+[shell] ran "cat long | cwords -n 3"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly cwords -n 25 /bin/cwords long > cw1" (process 64)
+[registry] shell gave cwords: files=files.look tmp=tmp.look dev proc
+[init] started cwords for the shell, from a file
+[registry] cwords asked for "mnt": it is not in its namespace
+[registry] cwords asked for "packages": it is not in its namespace
+[process] 199 "cwords" exited with code 0
+[shell] ran "with readonly cwords -n 25 /bin/cwords long > cw1"
+[term] window 1: told its size, 81x31
+[shell] line: "cwords -n 5 < long > cw2" (process 64)
+[init] started cwords for the shell, from a file
+[process] 200 "cwords" exited with code 0
+[shell] ran "cwords -n 5 < long > cw2"
+[term] window 1: told its size, 81x31
+[shell] line: "cwords long" (process 64)
+[init] started cwords for the shell, from a file
+cwords: long: this program was not given that (the files, or a port below 1024)
+0 words, 0 different
+[process] 201 "cwords" exited with code 1
+cwords exited with code 1
+[shell] ran "cwords long"
+[term] window 1: told its size, 81x31
+[shell] line: "cwords -n none" (process 64)
+[init] started cwords for the shell, from a file
+cwords: -n needs a number from 1 up, not "none"
+[process] 202 "cwords" exited with code 2
+cwords exited with code 2
+[shell] ran "cwords -n none"
+[term] window 1: told its size, 81x31
+[shell] line: "cwords -x" (process 64)
+[init] started cwords for the shell, from a file
+usage: cwords [-n COUNT] [FILE...]
+[process] 203 "cwords" exited with code 2
+cwords exited with code 2
+[shell] ran "cwords -x"
+[term] window 1: told its size, 81x31
+[shell] line: "with files cstdio check" (process 64)
+[registry] shell gave cstdio: files tmp dev proc
+[init] started cstdio for the shell, from a file
+[registry] cstdio asked for "mnt": it is not in its namespace
+[registry] cstdio asked for "packages": it is not in its namespace
+streams: 52 checks, all passed
+[process] 204 "cstdio" exited with code 0
+[shell] ran "with files cstdio check"
+[term] window 1: told its size, 81x31
+[shell] line: "cstdio lines welcome" (process 64)
+[init] started cstdio for the shell, from a file
+cstdio: welcome: this program was not given that (the files, or a port below 1024)
+[process] 205 "cstdio" exited with code 1
+cstdio exited with code 1
+[shell] ran "cstdio lines welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "cstdio lines < welcome" (process 64)
+[init] started cstdio for the shell, from a file
+   1  Hello from the host
+[process] 206 "cstdio" exited with code 0
+[shell] ran "cstdio lines < welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly cstdio lines long > cnum" (process 64)
+[registry] shell gave cstdio: files=files.look tmp=tmp.look dev proc
+[init] started cstdio for the shell, from a file
+[registry] cstdio asked for "mnt": it is not in its namespace
+[registry] cstdio asked for "packages": it is not in its namespace
+[process] 207 "cstdio" exited with code 0
+[shell] ran "with readonly cstdio lines long > cnum"
+[term] window 1: told its size, 81x31
+[shell] line: "with files cstdio copy long ccopy" (process 64)
+[registry] shell gave cstdio: files tmp dev proc
+[init] started cstdio for the shell, from a file
+[registry] cstdio asked for "mnt": it is not in its namespace
+[registry] cstdio asked for "packages": it is not in its namespace
+ccopy: 4692 bytes
+[process] 208 "cstdio" exited with code 0
+[shell] ran "with files cstdio copy long ccopy"
+[term] window 1: told its size, 81x31
+[shell] line: "cstdio order" (process 64)
+[init] started cstdio for the shell, from a file
+write was called second - printf was called first
+[process] 209 "cstdio" exited with code 0
+[shell] ran "cstdio order"
+[term] window 1: told its size, 81x31
+[shell] line: "cstdio end > cend" (process 64)
+[init] started cstdio for the shell, from a file
+[process] 210 "cstdio" exited with code 0
+[shell] ran "cstdio end > cend"
+[term] window 1: told its size, 81x31
+[shell] line: "cstdio lost > clost" (process 64)
+[init] started cstdio for the shell, from a file
+[process] 211 "cstdio" exited with code 0
+[shell] ran "cstdio lost > clost"
+[term] window 1: told its size, 81x31
+[shell] line: "cstdio end" (process 64)
+[init] started cstdio for the shell, from a file
+no new line, and still here[process] 212 "cstdio" exited with code 0
+[shell] ran "cstdio end"
+[term] window 1: told its size, 81x31
+[shell] line: "cstdio" (process 64)
+[init] started cstdio for the shell, from a file
+usage: cstdio lines [FILE] | copy FROM TO | order | end | lost | check
+[process] 213 "cstdio" exited with code 2
+cstdio exited with code 2
+[shell] ran "cstdio"
+[term] window 1: told its size, 81x31
+[shell] line: "cprint one \"two words\"" (process 64)
+[init] started cprint for the shell, from a file
+printf: 42 -7 ff 0X2A [   hi] [hi   ] [00042] x 100%
+sizes: 18446744073709551615 -9223372036854775808
+12345
+printf returned 6
+snprintf: wanted 12, kept <hello, >
+argument 1 of 2: one
+argument 2 of 2: two words
+puts: a line of its own
+fputs and putchar
+cprint: 9 lines went to standard output
+[process] 214 "cprint" exited with code 0
+[shell] ran "cprint one \"two words\""
+[term] window 1: told its size, 81x31
+[shell] line: "cprint long | wc" (process 64)
+[init] started cprint for the shell, from a file
+[process] 215 "cprint" exited with code 0
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+1 line, 1 word, 601 bytes
+[init] started wc for the shell, from a file
+[process] 216 "wc" exited with code 0
+[shell] ran "cprint long | wc"
+[term] window 1: told its size, 81x31
+[shell] line: "cprint > pout" (process 64)
+[init] started cprint for the shell, from a file
+cprint: 7 lines went to standard output
+[process] 217 "cprint" exited with code 0
+[shell] ran "cprint > pout"
+[term] window 1: told its size, 81x31
+[shell] line: "cmem" (process 64)
+[init] started cmem for the shell, from a file
+strings: 28 checks, all passed
+memory: 20 checks, all passed
+[process] 218 "cmem" exited with code 0
+[shell] ran "cmem"
+[term] window 1: told its size, 81x31
+[shell] line: "cmem sort pear apple fig apple" (process 64)
+[init] started cmem for the shell, from a file
+apple apple fig pear
+[process] 219 "cmem" exited with code 0
+[shell] ran "cmem sort pear apple fig apple"
+[term] window 1: told its size, 81x31
+[shell] line: "cmem huge" (process 64)
+[init] started cmem for the shell, from a file
+cmem: no memory for a terabyte
+[process] 220 "cmem" exited with code 1
+cmem exited with code 1
+[shell] ran "cmem huge"
+[term] window 1: told its size, 81x31
+[shell] line: "cmem twice" (process 64)
+[init] started cmem for the shell, from a file
+malloc: free or realloc of a block already freed (the block at 0x00001a991f570050)
+[process] 221 "cmem" ended by signal 6 (SIGABRT)
+cmem was ended by signal 6 (SIGABRT)
+[shell] ran "cmem twice"
+[term] window 1: told its size, 81x31
+[shell] line: "chello err > cerr" (process 64)
+[init] started chello for the shell, from a file
+chello: this line is on standard error
+[process] 222 "chello" exited with code 0
+[shell] ran "chello err > cerr"
+[term] window 1: told its size, 81x31
+[shell] line: "chello a b > cout" (process 64)
+[init] started chello for the shell, from a file
+[process] 223 "chello" exited with code 0
+[shell] ran "chello a b > cout"
+[term] window 1: told its size, 81x31
+[shell] line: "chello x | wc" (process 64)
+[init] started chello for the shell, from a file
+[process] 224 "chello" exited with code 0
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+3 lines, 7 words, 30 bytes
+[process] 225 "wc" exited with code 0
+[shell] ran "chello x | wc"
+[term] window 1: told its size, 81x31
+[shell] line: "with programs clib" (process 64)
+[registry] shell gave clib: files tmp dev proc init
+[init] started clib for the shell, from a file
+clib: nanosleep(1 ms) took 1045 us at least, of twenty
+clib: poll(2 ms) took 2055 us at least, of ten
+clib: setitimer every 5 ms rang 12 times in 60 ms
+clib: in 60 ms, a timer every 4 ms rang 14 times, one every 5 ms called 11 times
+clib: a 2 ms timer held 12 ms: overrun 5 at its next ring
+clib: 6428 raises in 50 ms beside a 1 ms timer, 0 handled late
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[clib:226] error: syslog says: no such file or directory
+[init] started sh for a program, from a file
+[process] 227 "sh" exited with code 0
+[init] started sh for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 228 "sh" exited with code 0
+[registry] clib asked for "net": it is not in its namespace
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 229 "/bin/clib": stopped by SIGSTOP (K45)
+[process] 229 "/bin/clib": continued (K45)
+[process] 229 "/bin/clib": stopped by SIGSTOP (K45)
+[process] 229 "/bin/clib": continued (K45)
+[process] 229 "/bin/clib": stopped by SIGTSTP (K45)
+[process] 229 "/bin/clib" ended by signal 15 (SIGTERM)
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 230 "/bin/clib": stopped by SIGSTOP (K45)
+[process] 230 "/bin/clib": continued (K45)
+[process] 230 "/bin/clib" ended by signal 9 (SIGKILL)
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 231 "/bin/clib": stopped by SIGTSTP (K45)
+[process] 231 "/bin/clib": continued (K45)
+[process] 231 "/bin/clib" ended by signal 9 (SIGKILL)
+clib: 200 signals sent while two threads blocked and unblocked every signal, 200 run
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 232 "/bin/clib" exited with code 0
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 233 "/bin/clib" exited with code 0
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 234 "/bin/clib" exited with code 0
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 235 "/bin/clib" exited with code 0
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 236 "/bin/clib" exited with code 0
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 237 "/bin/clib" exited with code 0
+[init] started /bin/clib for a program, from a file
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 238 "/bin/clib": an exec prepared ("/bin/clib")
+[init] prepared an exec of /bin/clib for a program, from a file
+[process] 238 "/bin/clib": replaced by an exec of "/bin/clib"
+[registry] clib asked for "mnt": it is not in its namespace
+[registry] clib asked for "packages": it is not in its namespace
+[process] 238 "/bin/clib" exited with code 0
+library: 341 checks, all passed
+library: atexit ran its handlers, newest first
+[process] 226 "clib" exited with code 0
+[shell] ran "with programs clib"
+[term] window 1: told its size, 81x31
+[shell] line: "clib assert" (process 64)
+[init] started clib for the shell, from a file
+libc/programs/clib.c:2240: main: assertion failed: number == 2
+[process] 239 "clib" ended by signal 6 (SIGABRT)
+clib was ended by signal 6 (SIGABRT)
+[shell] ran "clib assert"
+[term] window 1: told its size, 81x31
+[shell] line: "clib smash" (process 64)
+[init] started clib for the shell, from a file
+stack protector: a function's stack frame was overwritten (stack smashing)
+[process] 240 "clib" ended by signal 6 (SIGABRT)
+clib was ended by signal 6 (SIGABRT)
+[shell] ran "clib smash"
+[term] window 1: told its size, 81x31
+[shell] line: "cexec" (process 64)
+[registry] shell gave cexec: files init
+[init] started cexec for the shell, from a file
+[registry] cexec asked for "tmp": it is not in its namespace
+[registry] cexec asked for "mnt": it is not in its namespace
+[registry] cexec asked for "dev": it is not in its namespace
+[registry] cexec asked for "packages": it is not in its namespace
+[registry] cexec asked for "proc": it is not in its namespace
+[process] 241 "cexec": an exec prepared ("cexec")
+[init] prepared an exec of cexec for a program, from a file
+[process] 241 "cexec": replaced by an exec of "cexec"
+[process] 241 "cexec" exited with code 0
+[shell] ran "cexec"
+[term] window 1: told its size, 81x31
+[shell] line: "ccrypto" (process 64)
+[init] started ccrypto for the shell, from a file
+crypto: 50 checks, all passed
+[process] 242 "ccrypto" exited with code 0
+[shell] ran "ccrypto"
+[term] window 1: told its size, 81x31
+[shell] line: "cprimes 100" (process 64)
+[init] started cprimes for the shell, from a file
+cprimes: 25 primes below 100
+[process] 243 "cprimes" exited with code 0
+[shell] ran "cprimes 100"
+[term] window 1: told its size, 81x31
+[shell] line: "cprimes 48000000 &" (process 64)
+[init] started cprimes for the shell, from a file
+[1] cprimes 48000000
+[shell] ran "cprimes 48000000 &"
+[term] window 1: told its size, 81x31
+[shell] line: "cprimes 48000000 &" (process 64)
+[init] started cprimes for the shell, from a file
+[2] cprimes 48000000
+[shell] ran "cprimes 48000000 &"
+[term] window 1: told its size, 81x31
+[shell] line: "cprimes 48000000 &" (process 64)
+[init] started cprimes for the shell, from a file
+[3] cprimes 48000000
+[shell] ran "cprimes 48000000 &"
+[term] window 1: told its size, 81x31
+[shell] line: "cprimes 48000000 &" (process 64)
+[init] started cprimes for the shell, from a file
+[4] cprimes 48000000
+[shell] ran "cprimes 48000000 &"
+[term] window 1: told its size, 81x31
+[shell] line: "cfloat 1 &" (process 64)
+[init] started cfloat for the shell, from a file
+[5] cfloat 1
+[shell] ran "cfloat 1 &"
+[term] window 1: told its size, 81x31
+cfloat 1: 30000000 rounds, 0 wrong
+[process] 248 "cfloat" exited with code 0
+[shell] line: "cfloat 2 &" (process 64)
+[init] started cfloat for the shell, from a file
+[6] cfloat 2
+[shell] ran "cfloat 2 &"
+[5] done  cfloat 1
+[term] window 1: told its size, 81x31
+cfloat 2: 30000000 rounds, 0 wrong
+[process] 249 "cfloat" exited with code 0
+[shell] line: "cfloat 3 &" (process 64)
+[init] started cfloat for the shell, from a file
+[7] cfloat 3
+[shell] ran "cfloat 3 &"
+[6] done  cfloat 2
+[term] window 1: told its size, 81x31
+cfloat 3: 30000000 rounds, 0 wrong
+[process] 250 "cfloat" exited with code 0
+[shell] line: "cfloat 4 &" (process 64)
+[init] started cfloat for the shell, from a file
+[8] cfloat 4
+[shell] ran "cfloat 4 &"
+[7] done  cfloat 3
+[term] window 1: told its size, 81x31
+cfloat 4: 30000000 rounds, 0 wrong
+[process] 251 "cfloat" exited with code 0
+[shell] line: "time wait" (process 64)
+cprimes: 2888144 primes below 48000000
+[process] 244 "cprimes" exited with code 0
+cprimes: 2888144 primes below 48000000
+[process] 245 "cprimes" exited with code 0
+cprimes: 2888144 primes below 48000000
+[process] 246 "cprimes" exited with code 0
+cprimes: 2888144 primes below 48000000
+[process] 247 "cprimes" exited with code 0
+took 7.96 s; the 4 CPUs worked for 25.95 s in all
+[shell] ran "time wait"
+[1] done  cprimes 48000000
+[2] done  cprimes 48000000
+[3] done  cprimes 48000000
+[4] done  cprimes 48000000
+[8] done  cfloat 4
+[term] window 1: told its size, 81x31
+[shell] line: "wc" (process 64)
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+two words
+1 line, 2 words, 10 bytes
+[process] 252 "wc" exited with code 0
+[shell] ran "wc"
+[term] window 1: told its size, 81x31
+[shell] line: "cat > typed" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+kept line
+[process] 253 "cat" exited with code 0
+[shell] ran "cat > typed"
+[term] window 1: told its size, 81x31
+[shell] line: "cat" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+abc^C
+[process] 254 "cat" ended by signal 2 (SIGINT)
+cat was stopped
+[shell] ran "cat"
+[term] window 1: told its size, 81x31
+[shell] line: "echo clean" (process 64)
+clean
+[shell] ran "echo clean"
+[term] window 1: told its size, 81x31
+[shell] line: "services" (process 64)
+keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages
+[shell] ran "services"
+[term] window 1: told its size, 81x31
+[shell] line: "services files" (process 64)
+files: there for the shell
+[shell] ran "services files"
+[term] window 1: told its size, 81x31
+[shell] line: "services disk" (process 64)
+[registry] shell asked for "disk": it is not in its namespace
+disk: no such service - for the shell
+[shell] ran "services disk"
+[term] window 1: told its size, 81x31
+[shell] line: "cat nofile | wc" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started wc for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+cat: nofile: no such file or directory
+[process] 255 "cat" exited with code 1
+0 lines, 0 words, 0 bytes
+[process] 256 "wc" exited with code 0
+cat exited with code 1
+[shell] ran "cat nofile | wc"
+[term] window 1: told its size, 81x31
+[shell] line: "ls nodir > lsout" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+ls: nodir: no such file or directory
+[process] 257 "ls" exited with code 1
+ls exited with code 1
+[shell] ran "ls nodir > lsout"
+[term] window 1: told its size, 81x31
+[shell] line: "services nosuch" (process 64)
+[registry] shell asked for "nosuch": it is not in its namespace
+nosuch: no such service - for the shell
+[shell] ran "services nosuch"
+[term] window 1: told its size, 81x31
+[shell] line: "registry crash" (process 64)
+registry: asked to crash
+[registry] asked to crash (a test)
+[process] 48 "registry" exited with code 1
+[shell] ran "registry crash"
+[init] registry ended with code 1 - restarting it
+[registry] ready
+[registry] term may ask for: audio
+[registry] fs may ask for: disk
+[registry] mnt may ask for: install.disk install.disk.2 install.disk.3
+[registry] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages
+[registry] net may ask for: nic nic.2
+[registry] kernels may ask for: boot.disk
+[registry] init may ask for:
+[term] window 1: told its size, 81x31
+[shell] line: "services files.look" (process 64)
+files.look: there for the shell
+[shell] ran "services files.look"
+[term] window 1: told its size, 81x31
+[shell] line: "service list" (process 64)
+[registry] shell gave service: init.services
+[init] started service for the shell, from a file
+registry running, restarted once, watched
+display running, watched
+wm running
+term running
+blk running, watched
+fs running, watched
+tmp running (the fs program), watched
+mnt running, watched
+dev running, watched
+logd running
+proc running, watched
+packages running, watched
+auditd running, watched
+settingsd running, watched
+swapd running
+keyd running, watched
+shell running
+kbd running, restarted once, watched
+serial absent
+e1000 running, watched
+card2 absent (the nic program)
+net running, watched
+hid absent
+usb absent
+usbhid absent
+usbstorage absent
+power running
+[process] 259 "service" exited with code 0
+[shell] ran "service list"
+[term] window 1: told its size, 81x31
+[shell] line: "service stop dev" (process 64)
+[registry] shell gave service: init.services
+[init] started service for the shell, from a file
+[process] 56 "dev" stopped: killed by request
+[init] stopped dev, when asked
+dev stopped
+[process] 260 "service" exited with code 0
+[shell] ran "service stop dev"
+[term] window 1: told its size, 81x31
+[shell] line: "service status dev" (process 64)
+[registry] shell gave service: init.services
+[init] started service for the shell, from a file
+dev stopped
+[process] 261 "service" exited with code 0
+[shell] ran "service status dev"
+[term] window 1: told its size, 81x31
+[shell] line: "service start dev" (process 64)
+[registry] shell gave service: init.services
+[init] started service for the shell, from a file
+[init] started dev, when asked
+[dev] ready: full null random urandom zero
+dev started
+[process] 262 "service" exited with code 0
+[shell] ran "service start dev"
+[term] window 1: told its size, 81x31
+[shell] line: "service stop registry" (process 64)
+[registry] shell gave service: init.services
+[init] started service for the shell, from a file
+service: registry cannot be stopped: the system runs on it
+[process] 264 "service" exited with code 1
+service exited with code 1
+[shell] ran "service stop registry"
+[term] window 1: told its size, 81x31
+[shell] line: "service stop nosuch" (process 64)
+[registry] shell gave service: init.services
+[init] started service for the shell, from a file
+service: no service is called nosuch
+[process] 265 "service" exited with code 1
+service exited with code 1
+[shell] ran "service stop nosuch"
+[term] window 1: told its size, 81x31
+[shell] line: "with files poisoned" (process 64)
+[registry] shell gave poisoned: files tmp dev proc
+[init] started poisoned for the shell, from a file
+panic: panicked at src/bin/common/serve.rs:784:9:
+[fs] asked to crash (fileserver::protocol::CRASH)
+[process] 53 "fs" exited with code -2
+[init] fs ended with code -2 - restarting it
+poisoned: 1: the file service died serving it
+[fs] ready: TaajFS on the disk, 607 of 4096 blocks free; a cache of 256 blocks; mounted in 0.925 ms
+[fs] the last one died serving a request (aa35b4f9cc08ad42): once now
+panic: panicked at src/bin/common/serve.rs:784:9:
+[fs] asked to crash (fileserver::protocol::CRASH)
+[process] 267 "fs" exited with code -2
+[init] fs ended with code -2 - restarting it
+poisoned: 2: the file service died serving it
+[fs] ready: TaajFS on the disk, 607 of 4096 blocks free; a cache of 256 blocks; mounted in 1.928 ms
+[fs] the last one died serving a request (aa35b4f9cc08ad42): 2 times now: refused from now on
+[fs] a request it died serving 2 times: refused
+poisoned: 3: refused - the file service died serving this request twice before: it is refused
+poisoned: the file service is there
+[process] 266 "poisoned" exited with code 0
+[shell] ran "with files poisoned"
+[term] window 1: told its size, 81x31
+[shell] line: "with files survive" (process 64)
+[registry] shell gave survive: files tmp dev proc
+[init] started survive for the shell, from a file
+[registry] survive asked for "mnt": it is not in its namespace
+[registry] survive asked for "packages": it is not in its namespace
+panic: panicked at src/bin/common/serve.rs:784:9:
+[fs] asked to crash (fileserver::protocol::CRASH)
+[process] 268 "fs" exited with code -2
+[init] fs ended with code -2 - restarting it
+survive: the file service died, and was started again
+[fs] ready: TaajFS on the disk, 603 of 4096 blocks free; a cache of 256 blocks; mounted in 1.935 ms
+[fs] the last one died serving a request (62c6f2fc615a72d7): once now
+[fs] taken back from the last one: 1 open files and directories, 1 watches; 0 gone
+survive: the open file was read through the same handle: kept
+survive: the watch heard of survive/new
+[process] 269 "survive" exited with code 0
+[shell] ran "with files survive"
+[term] window 1: told its size, 81x31
+[shell] line: "setting set time.zone utc" (process 64)
+[registry] shell gave setting: settings=settings.change
+[init] started setting for the shell, from a file
+[settings] time.zone=utc
+setting: time.zone=utc
+[process] 271 "setting" exited with code 0
+[shell] ran "setting set time.zone utc"
+[term] window 1: told its size, 81x31
+[shell] line: "setting get time.zone" (process 64)
+[registry] shell gave setting: settings=settings.change
+[init] started setting for the shell, from a file
+utc
+[process] 272 "setting" exited with code 0
+[shell] ran "setting get time.zone"
+[term] window 1: told its size, 81x31
+[shell] line: "setting list time" (process 64)
+[registry] shell gave setting: settings=settings.change
+[init] started setting for the shell, from a file
+time.zone=utc
+[process] 273 "setting" exited with code 0
+[shell] ran "setting list time"
+[term] window 1: told its size, 81x31
+[shell] line: "audit" (process 64)
+[registry] shell gave audit: audit
+[init] started audit for the shell, from a file
+0 1032 registry: shell gave write: files tmp mnt dev proc
+1 1147 registry: shell gave append: files tmp mnt dev proc
+2 1208 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+3 1226 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+4 1283 registry: shell gave rm: files tmp mnt dev proc
+5 1345 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+6 1419 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+7 1522 registry: shell gave write: files tmp mnt dev proc
+8 1634 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+9 1683 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+10 1830 registry: shell gave rm: files tmp mnt dev proc
+11 1898 registry: shell gave write: files tmp mnt dev proc
+12 2231 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+13 2329 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+14 2459 registry: shell gave mkdir: files tmp mnt dev proc
+15 2632 registry: shell gave write: files tmp mnt dev proc
+16 2743 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+17 2791 registry: shell gave rm: files tmp mnt dev proc
+18 2857 registry: shell gave mkdir: files tmp mnt dev proc
+19 2912 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+20 3023 registry: shell gave write: files tmp mnt dev proc
+21 3072 registry: shell gave rm: files tmp mnt dev proc
+22 3122 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+23 3407 registry: shell gave write: files tmp mnt dev proc
+24 3425 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+25 3573 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+26 3715 registry: shell gave append: files tmp mnt dev proc
+27 3959 registry: shell gave given: files tmp dev proc
+28 4213 registry: shell gave mkdir: files tmp mnt dev proc
+29 4329 registry: shell gave rm: files tmp mnt dev proc
+30 4348 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+31 4552 registry: shell gave write: files tmp mnt dev proc
+32 4719 registry: shell gave write: files tmp mnt dev proc
+33 4804 registry: shell gave mv: files tmp mnt dev proc
+34 4867 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+35 4953 registry: shell gave mv: files tmp mnt dev proc
+36 5039 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+37 5138 registry: shell gave cp: files tmp mnt dev proc
+38 5254 registry: shell gave cp: files tmp mnt dev proc
+39 5370 registry: shell gave mv: files tmp mnt dev proc
+40 5494 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+41 5641 registry: shell gave mv: files tmp mnt dev proc
+42 5721 registry: shell gave mv: files tmp mnt dev proc
+43 5811 registry: shell gave mv: files tmp mnt dev proc
+44 5872 registry: shell gave mv: files tmp mnt dev proc
+45 5935 registry: shell gave cp: files tmp mnt dev proc
+46 6046 registry: shell gave cp: files tmp mnt dev proc
+47 6088 registry: shell gave mv: files tmp mnt dev proc
+48 6248 registry: shell gave mv: files=files.look tmp=tmp.look dev proc
+49 6420 registry: shell gave mv: files tmp mnt dev proc
+50 6532 registry: shell gave write: files tmp mnt dev proc
+51 6606 registry: shell gave ln: files tmp mnt dev proc
+52 6730 registry: shell gave append: files tmp mnt dev proc
+53 6786 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+54 6835 registry: shell gave rm: files tmp mnt dev proc
+55 6935 registry: shell gave append: files tmp mnt dev proc
+56 6984 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+57 7065 registry: shell gave ln: files tmp mnt dev proc
+58 7157 registry: shell gave ln: files tmp mnt dev proc
+59 7200 registry: shell gave rm: files tmp mnt dev proc
+60 7250 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+61 7410 registry: shell gave write: files tmp mnt dev proc
+62 7550 registry: shell gave write: files tmp mnt dev proc
+63 7650 registry: shell gave mkdir: files tmp mnt dev proc
+64 7802 registry: shell gave write: files tmp mnt dev proc
+65 7920 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+66 8547 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+67 8628 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+68 8689 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+69 8739 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+70 8799 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+71 8915 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+72 9063 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+73 9166 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+74 9306 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+75 9751 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+76 9979 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+77 9979 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+78 10131 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+79 10132 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+80 10359 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+81 10360 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+82 10360 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+83 10505 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+84 10622 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+85 10622 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+86 11199 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+87 11199 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+88 13197 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+89 13528 registry: shell gave write: files tmp mnt dev proc
+90 13528 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+91 14594 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+92 17569 registry: shell gave write: files tmp mnt dev proc
+93 17674 registry: shell gave write: files tmp mnt dev proc
+94 17955 registry: shell gave rm: files tmp mnt dev proc
+95 18398 registry: shell gave sh: files tmp dev proc init
+96 18621 registry: shell gave sh: files tmp dev proc init
+97 18621 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+98 18764 registry: shell gave less: files=files.look tmp=tmp.look dev proc
+99 20403 registry: shell gave cfile: files tmp dev proc
+100 20751 registry: shell gave cfile: files=files.look tmp=tmp.look dev proc
+101 20945 registry: shell gave cfile: files=files.look tmp=tmp.look dev proc
+102 21186 registry: shell gave cfile: files tmp dev proc
+103 21412 registry: shell gave cfile: files=files.look tmp=tmp.look dev proc
+104 22198 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+105 22502 registry: shell gave cwords: files=files.look tmp=tmp.look dev proc
+106 23030 registry: shell gave cstdio: files tmp dev proc
+107 23538 registry: shell gave cstdio: files=files.look tmp=tmp.look dev proc
+108 23747 registry: shell gave cstdio: files tmp dev proc
+109 24416 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+110 25159 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+111 25275 registry: shell gave clib: files tmp dev proc init
+112 25453 registry: shell gave cexec: files init
+113 27184 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+114 27326 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+115 27419 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+116 27875 registry: shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+117 27876 registry: shell gave wc: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+118 27982 registry: shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+119 28375 registry: shell gave service: init.services
+120 28478 registry: shell gave service: init.services
+121 28478 init: stopped dev, when asked
+122 28595 registry: shell gave service: init.services
+123 28705 registry: shell gave service: init.services
+124 28706 init: started dev, when asked
+125 28839 registry: shell gave service: init.services
+126 28960 registry: shell gave service: init.services
+127 29081 registry: shell gave poisoned: files tmp dev proc
+128 29198 registry: shell gave survive: files tmp dev proc
+129 29357 registry: shell gave setting: settings=settings.change
+130 29491 registry: shell gave setting: settings=settings.change
+131 29601 registry: shell gave setting: settings=settings.change
+132 29638 registry: shell gave audit: audit
+[process] 274 "audit" exited with code 0
+[shell] ran "audit"
+[term] window 1: told its size, 81x31
+[shell] line: "with programs logcheck" (process 64)
+[registry] shell gave logcheck: files tmp dev proc init
+[init] started logcheck for the shell, from a file
+logcheck: may write the kernel log: yes
+[init] started logcheck for a program, from a file
+[process] 276 "logcheck" exited with code 0
+logcheck: the child may write the kernel log: no; its write refused: yes
+[process] 275 "logcheck" exited with code 0
+[shell] ran "with programs logcheck"
+[term] window 1: told its size, 81x31
+[shell] line: "with programs askoff" (process 64)
+[registry] shell gave askoff: files tmp dev proc init
+[init] started askoff for the shell, from a file
+askoff: init said: error: switching off is not asked on this channel
+[process] 277 "askoff" exited with code 0
+[shell] ran "with programs askoff"
+[term] window 1: told its size, 81x31
+[shell] line: "service restart init" (process 64)
+[registry] shell gave service: init.services
+[init] started service for the shell, from a file
+[init] asked to start again: ending, for keeper to start the next
+[process] 47 "init" exited with code 0
+init is starting again
+[process] 278 "service" exited with code 0
+[shell] ran "service restart init"
+[keeper] init ended (code 0) - starting it again
+[init] started again: taking back what the last one kept
+[init] started: registry display wm term blk fs tmp mnt dev logd proc packages auditd settingsd swapd keyd shell kbd e1000 net power; supervising
+[init] start times, ms since boot: end@300326.4
+[init] adopted, still running: registry display wm term blk fs tmp mnt dev logd proc packages auditd settingsd swapd keyd shell kbd e1000 net power
+[term] window 1: told its size, 81x31
+[shell] line: "service status shell" (process 64)
+[registry] shell gave service: init.services
+[init] started service for the shell, from a file
+shell running
+[process] 280 "service" exited with code 0
+[shell] ran "service status shell"
+[term] window 1: told its size, 81x31
+[shell] line: "cat welcome" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+Hello from the host
+[process] 281 "cat" exited with code 0
+[shell] ran "cat welcome"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly mkdir x" (process 64)
+[registry] shell gave mkdir: files=files.look tmp=tmp.look dev proc
+[init] started mkdir for the shell, from a file
+[registry] mkdir asked for "mnt": it is not in its namespace
+[registry] mkdir asked for "packages": it is not in its namespace
+mkdir: x: the files are read-only here
+[process] 282 "mkdir" exited with code 1
+mkdir exited with code 1
+[shell] ran "with readonly mkdir x"
+[term] window 1: told its size, 81x31
+[shell] line: "given a b" (process 64)
+[init] started given for the shell, from a file
+given: the screen, no files
+given: arguments "a" "b"
+[process] 283 "given" exited with code 0
+[shell] ran "given a b"
+[term] window 1: told its size, 81x31
+[shell] line: "with files given" (process 64)
+[registry] shell gave given: files tmp dev proc
+[init] started given for the shell, from a file
+given: it may ask for: files tmp dev proc
+[registry] given asked for "mnt": it is not in its namespace
+[registry] given asked for "packages": it is not in its namespace
+given: the screen, and the files (49 of them), to read and to change
+[process] 284 "given" exited with code 0
+[shell] ran "with files given"
+[term] window 1: told its size, 81x31
+[shell] line: "with" (process 64)
+usage: with files COMMAND, with readonly COMMAND, with programs COMMAND
+[shell] ran "with"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly given" (process 64)
+[registry] shell gave given: files=files.look tmp=tmp.look dev proc
+[init] started given for the shell, from a file
+given: it may ask for: files tmp dev proc
+[registry] given asked for "mnt": it is not in its namespace
+[registry] given asked for "packages": it is not in its namespace
+given: the screen, and the files (49 of them), to read only
+[process] 285 "given" exited with code 0
+[shell] ran "with readonly given"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly write saved lost" (process 64)
+[registry] shell gave write: files=files.look tmp=tmp.look dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "mnt": it is not in its namespace
+[registry] write asked for "packages": it is not in its namespace
+write: saved: the files are read-only here
+[process] 286 "write" exited with code 1
+write exited with code 1
+[shell] ran "with readonly write saved lost"
+[term] window 1: told its size, 81x31
+[shell] line: "with readonly rm saved" (process 64)
+[registry] shell gave rm: files=files.look tmp=tmp.look dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "mnt": it is not in its namespace
+[registry] rm asked for "packages": it is not in its namespace
+rm: saved: the files are read-only here
+[process] 287 "rm" exited with code 1
+rm exited with code 1
+[shell] ran "with readonly rm saved"
+[term] window 1: told its size, 81x31
+[shell] line: "cat saved" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+kept
+[process] 288 "cat" exited with code 0
+[shell] ran "cat saved"
+[term] window 1: told its size, 81x31
+[shell] line: "fs stall 6" (process 64)
+[fs] asked to stall: answering nothing for 600 ticks
+fs: the file service will answer nothing for 6 s
+[shell] ran "fs stall 6"
+[term] window 1: told its size, 81x31
+[shell] line: "ls" (process 64)
+[init] fs has not answered for 4 s - stopping it
+[process] 270 "fs" stopped: killed by request
+[init] fs ended with code -1001 - restarting it
+[fs] ready: TaajFS on the disk, 596 of 4096 blocks free; a cache of 256 blocks; mounted in 5.209 ms
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+      24  bgcount
+       7  bgfile
+       7  bghi
+   94384  big
+   94384  big2
+   94384  big3
+   94384  big4
+     dir  bin/
+      33  both
+     300  broken
+    4692  ccopy
+      27  cend
+      32  cerr
+    4692  clong
+    4692  clong2
+       5  clost
+      10  cnote
+    6492  cnum
+       4  cottage
+      40  cout
+     311  cw1
+      88  cw2
+     dir  docs/
+       0  empty
+       0  err
+     dir  etc/
+      38  flog
+     115  list
+    4692  long
+    4692  long3
+       0  lsout
+     dir  my docs/
+      13  out
+      68  piped
+      10  plain
+     204  pout
+    1283  procs
+      11  quoted
+       4  rooted
+       5  saved
+     dir  share/
+     dir  tools/
+      10  typed
+     dir  var/
+      20  welcome
+       4  who
+     dir  dev/
+     dir  mnt/
+     dir  proc/
+     dir  tmp/
+11 directories, 39 files, 410161 bytes
+[process] 290 "ls" exited with code 0
+[shell] ran "ls"
+[term] window 1: told its size, 81x31
+[shell] line: "ls" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+      24  bgcount
+       7  bgfile
+       7  bghi
+   94384  big
+   94384  big2
+   94384  big3
+   94384  big4
+     dir  bin/
+      33  both
+     300  broken
+    4692  ccopy
+      27  cend
+      32  cerr
+    4692  clong
+    4692  clong2
+       5  clost
+      10  cnote
+    6492  cnum
+       4  cottage
+      40  cout
+     311  cw1
+      88  cw2
+     dir  docs/
+       0  empty
+       0  err
+     dir  etc/
+      38  flog
+     115  list
+    4692  long
+    4692  long3
+       0  lsout
+     dir  my docs/
+      13  out
+      68  piped
+      10  plain
+     204  pout
+    1283  procs
+      11  quoted
+       4  rooted
+       5  saved
+     dir  share/
+     dir  tools/
+      10  typed
+     dir  var/
+      20  welcome
+       4  who
+     dir  dev/
+     dir  mnt/
+     dir  proc/
+     dir  tmp/
+11 directories, 39 files, 410161 bytes
+[process] 291 "ls" exited with code 0
+[shell] ran "ls"
+[term] window 1: told its size, 81x31
+[shell] line: "disk stall 6" (process 64)
+[blk] asked to stall: answering nothing for 600 ticks
+disk: the driver will answer nothing for 6 s
+[shell] ran "disk stall 6"
+[term] window 1: told its size, 81x31
+[shell] line: "write during x" (process 64)
+[init] blk has not answered for 2 s - stopping it
+[process] 52 "blk" stopped: killed by request
+[pci] 00:04.0: bus mastering off - its driver's last handle for it closed
+[init] blk ended with code -1001 - restarting it
+[pci] 00:04.0: bus mastering on, for its driver
+[blk] 00:04.0 1af4:1001: ports 0xc000+0x80 (BAR 0), 1060 KiB DMA at 0x1200000, MSI-X
+[blk] virtio disk at 00:04.0: 32768 sectors (16384 KiB), a write cache (flushed on commit), queue of 256, 8 at once, MSI-X interrupts
+[registry] shell gave write: files tmp mnt dev proc
+[init] started write for the shell, from a file
+[registry] write asked for "packages": it is not in its namespace
+during: 2 bytes
+[process] 293 "write" exited with code 0
+[shell] ran "write during x"
+[term] window 1: told its size, 81x31
+[shell] line: "rm during" (process 64)
+[registry] shell gave rm: files tmp mnt dev proc
+[init] started rm for the shell, from a file
+[registry] rm asked for "packages": it is not in its namespace
+[process] 294 "rm" exited with code 0
+[shell] ran "rm during"
+[term] window 1: told its size, 81x31
+[shell] line: "display deaf 3" (process 64)
+display: it will read no keys for 3 s
+[shell] ran "display deaf 3"
+[display] asked not to listen: reading nothing for 300 ticks
+[term] window 1: told its size, 81x31
+[display] listening again
+[shell] line: "echo abcdefghijklmnopqrstuvwxyzabcd" (process 64)
+abcdefghijklmnopqrstuvwxyzabcd
+[shell] ran "echo abcdefghijklmnopqrstuvwxyzabcd"
+[term] window 1: told its size, 81x31
+[shell] line: "display stall 6" (process 64)
+display: the screen will show nothing for 6 s
+[shell] ran "display stall 6"
+[display] asked to stall: drawing nothing for 600 ticks
+[term] window 1: told its size, 81x31
+[init] display has not answered for 2 s - stopping it
+[process] 49 "display" stopped: killed by request
+[init] display ended with code -1001 - restarting it
+[wm] the screen is 1024x768
+[display] painted the 1024x768 screen from ring 3 (framebuffer at 0x1f92d1e00000)
+[display] 24 key events from before the screen was set up taken, 0 lost
+[display] window 1 "terminal" opened, 984x632 at (19, 80)
+[term] the display was replaced: 31 lines shown again in window 1
+[shell] line: "echo unseen" (process 64)
+unseen
+[shell] ran "echo unseen"
+[term] window 1: told its size, 81x31
+[shell] line: "display crash terminal" (process 64)
+display: the terminal will crash
+[shell] ran "display crash terminal"
+[term] asked to crash
+panic: panicked at src/bin/term.rs:779:25:
+the terminal was asked to crash (a test)
+[process] 51 "term" exited with code -2
+[init] term ended with code -2 - restarting it
+[display] window 1 closed
+[term] the text on the screen was kept: 30 lines shown again
+[display] window 2 "terminal" opened, 984x632 at (19, 80)
+[term] console 81x31, in window 2, cells 12x20, scale 2
+echo after
+[shell] line: "echo after" (process 64)
+after
+[shell] ran "echo after"
+[term] window 2: told its size, 81x31
+[shell] line: "stty size" (process 64)
+[term] window 2: told its size, 81x31
+31 81
+[shell] ran "stty size"
+[term] window 2: told its size, 81x31
+[shell] line: "stty raw 3" (process 64)
+stty: reading 3 keys, raw
+raw: 61 | 09 | 0a
+[shell] ran "stty raw 3"
+[term] window 2: told its size, 81x31
+[kbd] F11: simulating a driver bug - looping forever
+[init] kbd has not answered for 2 s - stopping it
+[process] 69 "kbd" stopped: killed by request
+[init] kbd ended with code -1001 - restarting it
+[kbd] PS/2 keyboard ready (driver in ring 3, process 297); the mouse too, with a wheel and five buttons
+[shell] line: "echo keys" (process 64)
+keys
+[shell] ran "echo keys"
+[term] window 2: told its size, 81x31
+[shell] line: "disk" (process 64)
+disk: 32768 sectors of 512 bytes (16384 KiB)
+[shell] ran "disk"
+[term] window 2: told its size, 81x31
+[shell] line: "disk read 0" (process 64)
+0000  4a 41 46 53 0a 00 00 00 00 10 00 00 00 10 00 00  JAFS............
+0010  fd 04 00 00 b3 0d 00 00 b4 0d 00 00 00 00 00 00  ................
+0020  07 53 8b 09 b3 0d 00 00 00 00 00 00 52 06 ce cb  .S..........R...
+0030  b4 0d 00 00 00 00 00 00 ef cb 9d b0 00 10 00 00  ................
+0040  00 00 00 00 9e 5b 58 86 00 00 00 00 00 00 00 00  .....[X.........
+(the rest is zeros)
+[shell] ran "disk read 0"
+[term] window 2: told its size, 81x31
+[shell] line: "disk write 5 oops" (process 64)
+disk: sector 5: the disk is read-only
+[shell] ran "disk write 5 oops"
+[term] window 2: told its size, 81x31
+[shell] line: "disk read 99999" (process 64)
+disk: sector 99999: no such sector
+[shell] ran "disk read 99999"
+[term] window 2: told its size, 81x31
+[shell] line: "disk check" (process 64)
+disk check: all 10 checks passed
+disk check: 8 reads in flight: 248 us together, 1190 us one at a time
+[shell] ran "disk check"
+[term] window 2: told its size, 81x31
+[shell] line: "time ls" (process 64)
+[registry] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started ls for the shell, from a file
+[registry] ls asked for "packages": it is not in its namespace
+      24  bgcount
+       7  bgfile
+       7  bghi
+   94384  big
+   94384  big2
+   94384  big3
+   94384  big4
+     dir  bin/
+      33  both
+     300  broken
+    4692  ccopy
+      27  cend
+      32  cerr
+    4692  clong
+    4692  clong2
+       5  clost
+      10  cnote
+    6492  cnum
+       4  cottage
+      40  cout
+     311  cw1
+      88  cw2
+     dir  docs/
+       0  empty
+       0  err
+     dir  etc/
+      38  flog
+     115  list
+    4692  long
+    4692  long3
+       0  lsout
+     dir  my docs/
+      13  out
+      68  piped
+      10  plain
+     204  pout
+    1283  procs
+      11  quoted
+       4  rooted
+       5  saved
+     dir  share/
+     dir  tools/
+      10  typed
+     dir  var/
+      20  welcome
+       4  who
+     dir  dev/
+     dir  mnt/
+     dir  proc/
+     dir  tmp/
+11 directories, 39 files, 410161 bytes
+[process] 298 "ls" exited with code 0
+took 0.02 s; the 4 CPUs worked for 0.03 s in all
+[shell] ran "time ls"
+[term] window 2: told its size, 81x31
+[shell] line: "forever" (process 64)
+[init] started forever for the shell, from a file
+forever: spin until stopped (Ctrl+C)
+^C
+[process] 299 "forever" ended by signal 2 (SIGINT)
+forever was stopped
+[shell] ran "forever"
+[term] window 2: told its size, 81x31
+[shell] line: "forever wait" (process 64)
+[init] started forever for the shell, from a file
+forever: wait until stopped (Ctrl+C)
+^C
+[process] 300 "forever" ended by signal 2 (SIGINT)
+forever was stopped
+[shell] ran "forever wait"
+[term] window 2: told its size, 81x31
+[shell] line: "run forever sleep" (process 64)
+[init] started forever for the shell, from a file
+forever: sleep until stopped (Ctrl+C)
+^C
+[process] 301 "forever" ended by signal 2 (SIGINT)
+forever was stopped
+[shell] ran "run forever sleep"
+[term] window 2: told its size, 81x31
+[term] window 2: told its size, 81x31
+[shell] line: "ps" (process 64)
+  PID  NAME        STATE           CPU  HANDLES
+   46  keeper      running         0.019 s      188
+   50  wm          running         0.000 s        3
+   54  fs          running         0.018 s        7
+   55  mnt         running         0.017 s       11
+   57  logd        running         0.150 s        3
+   58  proc        running         0.019 s        7
+   59  packages    running         0.041 s        7
+   60  auditd      running         0.147 s        4
+   61  settingsd   running         0.010 s        4
+   62  swapd       running         0.000 s        5
+   63  keyd        running         0.011 s        5
+   64  shell       running        22.285 s       17
+   66  e1000       running         1.652 s        9
+   67  net         running         0.046 s       11
+   68  power       running         0.006 s        9
+  168  forever     ended (-1102)    0.003 s        0
+  258  registry    running         0.023 s       45
+  263  dev         running         0.003 s        6
+  279  init        running         0.070 s      225
+  289  fs          running         0.058 s       13
+  292  blk         running         0.035 s        9
+  295  display     running         0.101 s       13
+  296  term        running         0.058 s        9
+  297  kbd         running         0.024 s        7
+24 processes, 29 threads, 101 channels
+[shell] ran "ps"
+[term] window 2: told its size, 81x31
+[shell] line: "cat long" (process 64)
+[registry] shell gave cat: files=files.look tmp=tmp.look mnt=mnt.look dev proc
+[init] started cat for the shell, from a file
+[registry] cat asked for "packages": it is not in its namespace
+line 1 of 300
+line 2 of 300
+line 3 of 300
+line 4 of 300
+line 5 of 300
+line 6 of 300
+line 7 of 300
+line 8 of 300
+line 9 of 300
+line 10 of 300
+line 11 of 300
+line 12 of 300
+line 13 of 300
+line 14 of 300
+line 15 of 300
+line 16 of 300
+line 17 of 300
+line 18 of 300
+line 19 of 300
+line 20 of 300
+line 21 of 300
+line 22 of 300
+line 23 of 300
+line 24 of 300
+line 25 of 300
+line 26 of 300
+line 27 of 300
+line 28 of 300
+line 29 of 300
+line 30 of 300
+line 31 of 300
+line 32 of 300
+line 33 of 300
+line 34 of 300
+line 35 of 300
+line 36 of 300
+line 37 of 300
+line 38 of 300
+line 39 of 300
+line 40 of 300
+line 41 of 300
+line 42 of 300
+line 43 of 300
+line 44 of 300
+line 45 of 300
+line 46 of 300
+line 47 of 300
+line 48 of 300
+line 49 of 300
+line 50 of 300
+line 51 of 300
+line 52 of 300
+line 53 of 300
+line 54 of 300
+line 55 of 300
+line 56 of 300
+line 57 of 300
+line 58 of 300
+line 59 of 300
+line 60 of 300
+line 61 of 300
+line 62 of 300
+line 63 of 300
+line 64 of 300
+line 65 of 300
+line 66 of 300
+line 67 of 300
+line 68 of 300
+line 69 of 300
+line 70 of 300
+line 71 of 300
+line 72 of 300
+line 73 of 300
+line 74 of 300
+line 75 of 300
+line 76 of 300
+line 77 of 300
+line 78 of 300
+line 79 of 300
+line 80 of 300
+line 81 of 300
+line 82 of 300
+line 83 of 300
+line 84 of 300
+line 85 of 300
+line 86 of 300
+line 87 of 300
+line 88 of 300
+line 89 of 300
+line 90 of 300
+line 91 of 300
+line 92 of 300
+line 93 of 300
+line 94 of 300
+line 95 of 300
+line 96 of 300
+line 97 of 300
+line 98 of 300
+line 99 of 300
+line 100 of 300
+line 101 of 300
+line 102 of 300
+line 103 of 300
+line 104 of 300
+line 105 of 300
+line 106 of 300
+line 107 of 300
+line 108 of 300
+line 109 of 300
+line 110 of 300
+line 111 of 300
+line 112 of 300
+line 113 of 300
+line 114 of 300
+line 115 of 300
+line 116 of 300
+line 117 of 300
+line 118 of 300
+line 119 of 300
+line 120 of 300
+line 121 of 300
+line 122 of 300
+line 123 of 300
+line 124 of 300
+line 125 of 300
+line 126 of 300
+line 127 of 300
+line 128 of 300
+line 129 of 300
+line 130 of 300
+line 131 of 300
+line 132 of 300
+line 133 of 300
+line 134 of 300
+line 135 of 300
+line 136 of 300
+line 137 of 300
+line 138 of 300
+line 139 of 300
+line 140 of 300
+line 141 of 300
+line 142 of 300
+line 143 of 300
+line 144 of 300
+line 145 of 300
+line 146 of 300
+line 147 of 300
+line 148 of 300
+line 149 of 300
+line 150 of 300
+line 151 of 300
+line 152 of 300
+line 153 of 300
+line 154 of 300
+line 155 of 300
+line 156 of 300
+line 157 of 300
+line 158 of 300
+line 159 of 300
+line 160 of 300
+line 161 of 300
+line 162 of 300
+line 163 of 300
+line 164 of 300
+line 165 of 300
+line 166 of 300
+line 167 of 300
+line 168 of 300
+line 169 of 300
+line 170 of 300
+line 171 of 300
+line 172 of 300
+line 173 of 300
+line 174 of 300
+line 175 of 300
+line 176 of 300
+line 177 of 300
+line 178 of 300
+line 179 of 300
+line 180 of 300
+line 181 of 300
+line 182 of 300
+line 183 of 300
+line 184 of 300
+line 185 of 300
+line 186 of 300
+line 187 of 300
+line 188 of 300
+line 189 of 300
+line 190 of 300
+line 191 of 300
+line 192 of 300
+line 193 of 300
+line 194 of 300
+line 195 of 300
+line 196 of 300
+line 197 of 300
+line 198 of 300
+line 199 of 300
+line 200 of 300
+line 201 of 300
+line 202 of 300
+line 203 of 300
+line 204 of 300
+line 205 of 300
+line 206 of 300
+line 207 of 300
+line 208 of 300
+line 209 of 300
+line 210 of 300
+line 211 of 300
+line 212 of 300
+line 213 of 300
+line 214 of 300
+line 215 of 300
+line 216 of 300
+line 217 of 300
+line 218 of 300
+line 219 of 300
+line 220 of 300
+line 221 of 300
+line 222 of 300
+line 223 of 300
+line 224 of 300
+line 225 of 300
+line 226 of 300
+line 227 of 300
+line 228 of 300
+line 229 of 300
+line 230 of 300
+line 231 of 300
+line 232 of 300
+line 233 of 300
+line 234 of 300
+line 235 of 300
+line 236 of 300
+line 237 of 300
+line 238 of 300
+line 239 of 300
+line 240 of 300
+line 241 of 300
+line 242 of 300
+line 243 of 300
+line 244 of 300
+line 245 of 300
+line 246 of 300
+line 247 of 300
+line 248 of 300
+line 249 of 300
+line 250 of 300
+line 251 of 300
+line 252 of 300
+line 253 of 300
+line 254 of 300
+line 255 of 300
+line 256 of 300
+line 257 of 300
+line 258 of 300
+line 259 of 300
+line 260 of 300
+line 261 of 300
+line 262 of 300
+line 263 of 300
+line 264 of 300
+line 265 of 300
+line 266 of 300
+line 267 of 300
+line 268 of 300
+line 269 of 300
+line 270 of 300
+line 271 of 300
+line 272 of 300
+line 273 of 300
+line 274 of 300
+line 275 of 300
+line 276 of 300
+line 277 of 300
+line 278 of 300
+line 279 of 300
+line 280 of 300
+line 281 of 300
+line 282 of 300
+line 283 of 300
+line 284 of 300
+line 285 of 300
+line 286 of 300
+line 287 of 300
+line 288 of 300
+line 289 of 300
+line 290 of 300
+line 291 of 300
+line 292 of 300
+line 293 of 300
+line 294 of 300
+line 295 of 300
+line 296 of 300
+line 297 of 300
+line 298 of 300
+line 299 of 300
+line 300 of 300
+[process] 302 "cat" exited with code 0
+[shell] ran "cat long"
+[term] window 2: told its size, 81x31
+[shell] line: "clear" (process 64)
+[shell] ran "clear"
+[term] window 2: told its size, 81x31
+[shell] line: "echo screen" (process 64)
+screen
+[shell] ran "echo screen"
+[term] window 2: told its size, 81x31
+make: *** [Makefile:1267: boot64-test] Error 1
