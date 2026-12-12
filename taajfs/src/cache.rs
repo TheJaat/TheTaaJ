@@ -314,6 +314,30 @@ mod tests {
         assert_eq!(block, filled(6));
     }
 
+    /// What a scrub (J116) relies on: a copy kept here must not hide a
+    /// block that has gone bad on the disk - but one still to be written
+    /// is what the disk will have.
+    #[test]
+    fn the_medium_is_read_past_a_kept_copy_but_not_past_one_to_be_written() {
+        let mut cache = Cache::new(Counting::new(8), 8);
+        cache.write_block(3, &filled(1)).unwrap();
+        cache.write_block(4, &filled(2)).unwrap();
+        cache.flush().unwrap();
+        // Block 3 goes bad underneath; 4 is written again, not flushed.
+        cache.device.inner.write_block(3, &filled(9)).unwrap();
+        cache.write_block(4, &filled(5)).unwrap();
+        let mut block = empty_block();
+        cache.read_block(3, &mut block).unwrap();
+        assert_eq!(block, filled(1), "an ordinary read gives the kept copy");
+
+        cache.read_medium(3, &mut block).unwrap();
+        assert_eq!(block, filled(9), "the disk's own");
+        cache.read_medium(4, &mut block).unwrap();
+        assert_eq!(block, filled(5), "the one to be written");
+        cache.read_block(3, &mut block).unwrap();
+        assert_eq!(block, filled(9), "the old copy is forgotten");
+    }
+
     #[test]
     fn a_run_of_blocks_is_one_request_for_each_stretch_the_cache_lacks() {
         let mut cache = Cache::new(Counting::new(16), 8);
