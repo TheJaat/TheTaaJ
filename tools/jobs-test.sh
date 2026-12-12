@@ -2,7 +2,7 @@
 # jobs-test.sh - a script's & on TheTaaJ (J84: shell-4b, sh-jobs-2): sh runs
 # tools/jobs-script.sh, typed at the keyboard's shell - 20 background
 # jobs each waited for by number with its own status, $!, wait with no
-# operands, a background pipeline, a job's empty input, jobs, kill %1,
+# operands, a background pipeline, a job's empty input, jobs, kill %N,
 # kill -s KILL, an INT trap with a job there, a Ctrl+C ending a wait
 # (its trap run), jobs ending during their wait (no wake-up lost), the
 # EXIT trap, and no process left behind (/proc).
@@ -71,8 +71,8 @@ has 'jobs: 0 listed after' 'jobs still listed after wait'
 has 'jobs: a background pipeline: 0 \[one two\]' 'the background pipeline'
 has 'jobs: a background job.s input: 0 \[\]' 'a background job read something other than nothing'
 has 'jobs: /proc lists this sh and its running job' '/proc did not list the running job (the check of what is left would mean nothing)'
-has 'jobs: listed: \[1\] Running forever sleep' 'jobs did not list the running job'
-has 'jobs: kill %1: 143' 'kill %1 did not end the job with SIGTERM'
+has 'jobs: listed: \[[0-9]*\] Running forever sleep' 'jobs did not list the running job'
+has 'jobs: kill %N: 143' 'kill %N did not end the job with SIGTERM'
 has 'jobs: kill -s KILL: 137' 'kill -s KILL did not end the job with SIGKILL'
 has 'jobs: INT trapped (1)' 'the INT trap did not run'
 has 'jobs: after INT, the job is Running' 'the job did not run on after the INT trap'

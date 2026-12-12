@@ -79,7 +79,8 @@ line=
 read -r line < input.txt
 echo "jobs: a background job's input: $s [$line]"
 
-# kill %1, kill -s KILL, and jobs.
+# kill %N, kill -s KILL, and jobs. A job's number is jobs' to say: they
+# are not counted from 1 again (shell-4b), so N is read from its line.
 forever sleep &
 f=$!
 count running
@@ -87,9 +88,11 @@ count running
 jobs > jobs.txt
 read -r line < jobs.txt
 echo "jobs: listed: $line"
-kill %1
-wait %1
-echo "jobs: kill %1: $?"
+n=${line%%]*}
+n=${n#[}
+kill %$n
+wait %$n
+echo "jobs: kill %N: $?"
 forever sleep &
 g=$!
 kill -s KILL $g
@@ -115,7 +118,7 @@ echo "jobs: a trapped INT ended wait: $?"
 jobs > jobs.txt
 read -r a b c < jobs.txt
 echo "jobs: after that wait, the job is $b"
-kill %1
+kill %%
 wait
 
 # Jobs that end while wait waits for them: each wait ends when its job
