@@ -2282,6 +2282,14 @@ fn main() -> i64 {
             // on, and its answer passed back (below, on power's channel).
             // `suspend` (suspend-1) too: power does it, and answers when
             // the machine is back.
+            // `battery` (battery-2): power's BATTERY, and its Batteries
+            // passed back as they are.
+            if &asked[..n] == abi::power::ASK_BATTERY {
+                if !services.iter().any(|s| s.name == "power" && !s.given_up) || taaj::send(power_ask, &[abi::power::BATTERY], &[]).is_err() {
+                    let _ = taaj::send(off_in, b"battery: power is not running", &[]);
+                }
+                continue;
+            }
             if asked[..n].starts_with(b"lid") || &asked[..n] == abi::power::ASK_SUSPEND {
                 if !services.iter().any(|s| s.name == "power" && !s.given_up) || taaj::send(power_ask, &asked[..n], &[]).is_err() {
                     let what = if asked[..n].starts_with(b"lid") { &b"lid: power is not running"[..] } else { &b"suspend: power is not running"[..] };
@@ -2370,7 +2378,8 @@ fn main() -> i64 {
             let got = taaj::receive(power_ask, &mut said, &mut []);
             // Its answer to `lid` (lid-1): back to the shell that asked.
             if let Ok((n, _)) = got {
-                if said[..n].starts_with(b"lid") || said[..n].starts_with(b"usage: lid") || said[..n].starts_with(b"suspend") {
+                let batteries = said.first() == Some(&abi::power::BATTERIES) && n > 1;
+                if batteries || said[..n].starts_with(b"lid") || said[..n].starts_with(b"usage: lid") || said[..n].starts_with(b"suspend") {
                     let _ = taaj::send(off_in, &said[..n], &[]);
                     continue;
                 }

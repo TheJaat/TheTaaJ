@@ -185,6 +185,13 @@ fn the_power_messages_are_abis() {
     // init sends the one byte (init.rs: `send(power, &[action])`); power
     // sends the button the same way.
     assert_eq!((power::Off::OP, power::Reset::OP, power::Button::OP), (abi::power::OFF, abi::power::RESET, abi::power::BUTTON));
+    // battery-2: the unasked messages of lid-1 and suspend-1, and the
+    // battery's request and answer.
+    assert_eq!((power::Hibernate::OP, power::Woke::OP, power::Battery::OP, power::Batteries::OP), (abi::power::HIBERNATE, abi::power::WOKE, abi::power::BATTERY, abi::power::BATTERIES));
+    let answer = power::Batteries { source: 2, count: 1, percent: 66, state: 1, rate_mw: 10000, minutes: 180 };
+    let n = answer.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[7, 2, 1, 66, 1, 0x10, 0x27, 0, 0, 180, 0, 0, 0]);
+    assert_eq!(power::Batteries::decode(&out[..n]), Some(answer));
     let n = power::Off.encode(&mut out).unwrap();
     assert_eq!(&out[..n], &[abi::power::OFF]);
     let n = power::Reset.encode(&mut out).unwrap();

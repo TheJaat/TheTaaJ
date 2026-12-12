@@ -168,7 +168,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "lid", "suspend", "history"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "lid", "suspend", "battery", "history"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -258,6 +258,7 @@ const HELP: &[(&str, &str)] = &[
     ("profile", "profile [saver|balanced|performance|auto]  the power profile (K246)\n"),
     ("lid", "lid [nothing|suspend|hibernate|off]  what closing the lid does (K17)\n"),
     ("suspend", "suspend          suspend to RAM (ACPI S3) until woken (K18)\n"),
+    ("battery", "battery          the batteries: charge, state, time left, and the source (K17)\n"),
     ("mem", "mem   the memory: in use, free, the kernel's\n"),
     ("ps", "ps   the processes\n"),
     ("> >> <", "COMMAND > FILE, >> FILE, < FILE   output into FILE, added to it; input from it\n  (with no input given, a program reads what is typed; Ctrl+D ends it)\n"),
@@ -1332,6 +1333,7 @@ impl Shell {
             "profile" => self.profile(rest.trim()),
             "lid" => self.lid(rest.trim()),
             "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
+            "battery" => self.battery(),
             "terminal" => self.open_terminal(),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
@@ -1986,6 +1988,49 @@ impl Shell {
             self.write(&reply[..n]);
             self.write(b"\n");
         }
+    }
+
+    /// `battery` (battery-2): the power service's Batteries (protocol
+    /// power), asked through init, said in a line.
+    fn battery(&self) {
+        let Some(power) = self.power else {
+            return self.write(b"cannot reach init\n");
+        };
+        if taaj::send(power, abi::power::ASK_BATTERY, &[]).is_err() {
+            return self.write(b"cannot reach init\n");
+        }
+        let mut reply = [0u8; 128];
+        let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) else { return };
+        let Some(b) = protocols::power::Batteries::decode(&reply[..n]) else {
+            // Text: why not (power is not running).
+            self.write(&reply[..n]);
+            return self.write(b"\n");
+        };
+        let source = match b.source {
+            1 => "on mains",
+            2 => "on battery",
+            _ => "the power source is not known",
+        };
+        if b.count == 0 {
+            return say!(self, "battery: none in this machine; {source}\n");
+        }
+        let percent = if b.percent == 255 { alloc::string::String::from("charge not known") } else { alloc::format!("{}%", b.percent) };
+        let state = if b.state & 2 != 0 {
+            "charging"
+        } else if b.state & 1 != 0 {
+            if b.state & 4 != 0 { "discharging, critical" } else { "discharging" }
+        } else {
+            "full, or neither charging nor discharging"
+        };
+        let time = match (b.minutes, b.state & 3) {
+            // 0xFFFFFFFF: not known (no rate, or full).
+            (u32::MAX, _) => alloc::string::String::new(),
+            (m, 2) => alloc::format!(", {}:{:02} to full", m / 60, m % 60),
+            (m, _) => alloc::format!(", {}:{:02} left", m / 60, m % 60),
+        };
+        let rate = if b.rate_mw > 0 { alloc::format!(" at {} mW", b.rate_mw) } else { alloc::string::String::new() };
+        let many = if b.count > 1 { alloc::format!(" ({} batteries)", b.count) } else { alloc::string::String::new() };
+        say!(self, "battery: {percent}, {state}{rate}{time}{many}; {source}\n");
     }
 
     /// `lid [ACTION]` (lid-1): what closing the lid does - shown, or set.

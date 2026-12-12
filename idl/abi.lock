@@ -338,3 +338,7 @@ power 2 Reset 2
 power 2 Button 3
 power 2 Failed reply why:text
 power 2 Description reply kind:u8 dsdt:u64 dsdt_length:u32 pm1a_control:u16 pm1b_control:u16 pm1_control_length:u8 smi_command:u16 acpi_enable:u8 reset_port:u16 reset_value:u8 reset_from_fadt:u8 pm1a_event:u16 pm1b_event:u16 pm1_event_length:u8 sci:u16 ssdts:u8 ec_data:u16 ec_command:u16 gpe0_block:u16 gpe0_length:u8 gpe1_block:u16 gpe1_length:u8 gpe1_base:u8
+power 2 Hibernate 4
+power 2 Woke 5
+power 2 Battery 6
+power 2 Batteries 7 source:u8 count:u8 percent:u8 state:u8 rate_mw:u32 minutes:u32
