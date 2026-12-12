@@ -42,6 +42,12 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// libc's run-time symbol reader (shlib-7): its tests here read a real
+/// image with it, as dlsym and dladdr do.
+#[cfg(test)]
+#[path = "../../../../libc/src/symbols.rs"]
+mod symbols;
+
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 pub const EM_X86_64: u16 = 62;
@@ -1283,6 +1289,31 @@ void _start(void) { for (;;) {} }
             let (offset, size) = (own(eh, 8) as usize, own(eh, 32) as usize);
             let there = (object_base + own(eh, 16)) as usize;
             assert_eq!(&memory[there..there + size], &file[offset..offset + size], "{name}'s .eh_frame_hdr in place");
+        }
+        // shlib-7: dlsym's and dladdr's reading, on the loaded image -
+        // each object's .dynsym through its own headers in the table.
+        let object = |n: u64| {
+            let entry = at(16 + 32 * n);
+            symbols::Object { bias: memory.as_ptr() as usize + read(entry + 24) as usize, phdr: memory[at(read(entry + 8))..].as_ptr(), phnum: read(entry + 16) as usize }
+        };
+        let (program_object, library_object) = (object(0), object(1));
+        let in_memory = |address: u64| memory.as_ptr() as usize + address as usize;
+        // SAFETY: both objects are in `memory`, laid out as their headers say.
+        unsafe {
+            let library_tables = library_object.tables().expect("libtest.so's tables");
+            let add = library_tables.lookup(b"lib_add").expect("lib_add in libtest.so");
+            assert_eq!(add.address, in_memory(library_base + symbol(&library, "lib_add")));
+            let program_tables = program_object.tables().expect("the program's tables (--export-dynamic)");
+            assert_eq!(program_tables.lookup(b"lib_add").map(|f| f.address), Err(symbols::Missing::NotFound), "the program only uses it");
+            let from_program = program_tables.lookup(b"from_program").expect("the program's own, exported");
+            assert_eq!(from_program.address, in_memory(symbol(&program, "from_program")));
+            // dladdr: an address in lib_add is libtest.so's, and lib_add.
+            assert!(library_object.contains(add.address + 1) && !program_object.contains(add.address));
+            let near = library_tables.nearest(add.address + 1).expect("a symbol");
+            assert_eq!(core::ffi::CStr::from_ptr(near.name.cast()).to_bytes(), b"lib_add");
+            let mut needed = Vec::new();
+            program_tables.needed(|name| needed.push(name.to_vec()));
+            assert_eq!(needed, [b"libtest.so".to_vec()], "dlopen's dependency order starts here");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

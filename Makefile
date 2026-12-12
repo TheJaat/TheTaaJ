@@ -2321,6 +2321,9 @@ libc-test:
 	$(LIBC_DIR)/target/sh-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/imaged.rs -o $(LIBC_DIR)/target/imaged-test
 	$(LIBC_DIR)/target/imaged-test
+	@# dlsym's and dladdr's reading of the objects' symbol tables (shlib-7).
+	rustc --edition 2021 --test $(LIBC_DIR)/src/symbols.rs -o $(LIBC_DIR)/target/symbols-test
+	$(LIBC_DIR)/target/symbols-test
 	rustc --edition 2021 --test user/src/bin/imaged/plan.rs -o $(LIBC_DIR)/target/imaged-plan-test
 	$(LIBC_DIR)/target/imaged-plan-test
 	@# Linking ahead of time (shlib-2): programs and libraries built by

@@ -10,10 +10,14 @@
  * destructor says so on the kernel's log after main returns. And
  * dl_iterate_phdr reports each object - the program, libtls.so, libc.so -
  * with headers that hold its own code where it is, as an unwinder finds
- * a function's object (shlib-6).
+ * a function's object (shlib-6). And dlopen gives a handle for
+ * libtls.so, which the image holds, and none for a library it does not;
+ * dlsym and dladdr find names and addresses in the objects' own symbol
+ * tables (shlib-7).
  *
  *   dyntls      says "dyntls: thread-locals right", exits 0; or says
  *               which check failed, exits 1 */
+#include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -105,6 +109,20 @@ int main(void)
     check(o.count == 3 && strcmp(o.names[0], "") == 0 && strcmp(o.names[1], "libtls.so") == 0 && strcmp(o.names[2], "libc.so") == 0,
           "dl_iterate_phdr's names are not \"\", libtls.so, libc.so");
     check(o.holder[0] == 0 && o.holder[1] == 1 && o.holder[2] == 2, "dl_iterate_phdr's headers do not hold each object's own code");
+    /* shlib-7: dlopen of an object the image holds, dlsym and dladdr
+     * reading the objects' own symbol tables. */
+    void *tls = dlopen("libtls.so", RTLD_NOW);
+    check(tls != NULL, "dlopen(\"libtls.so\") gave no handle");
+    check(tls && dlsym(tls, "lib_bump") == (void *)&lib_bump, "dlsym(libtls.so, lib_bump) is not lib_bump");
+    check(dlsym(RTLD_DEFAULT, "printf") == (void *)&printf, "dlsym(RTLD_DEFAULT, printf) is not printf");
+    check(dlsym(RTLD_DEFAULT, "no_such_symbol") == NULL && dlerror() != NULL, "dlsym found a name nobody defines");
+    check(dlsym(RTLD_DEFAULT, "lib_value") == NULL && dlerror() != NULL, "dlsym gave a thread-local an address");
+    check(dlopen("libnothere.so", RTLD_NOW) == NULL && dlerror() != NULL, "dlopen of a library not in the image did not fail");
+    Dl_info info;
+    check(dladdr((void *)&lib_bump, &info) && strcmp(info.dli_fname, "libtls.so") == 0 && info.dli_sname && strcmp(info.dli_sname, "lib_bump") == 0
+              && info.dli_saddr == (void *)&lib_bump,
+          "dladdr(lib_bump) is not libtls.so's lib_bump");
+    check(tls && dlclose(tls) == 0, "dlclose of dlopen's handle failed");
     if (wrong) {
         printf("dyntls: WRONG - %s\n", wrong);
         return 1;
