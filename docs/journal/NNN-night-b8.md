@@ -66,6 +66,12 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
 
 ## Bugs
 
+- **`boot64-test`, `boot64-uefi-test` and `aarch64-keys-test` could not have passed on this batch (found by TheJat-WSL, 2026-12-12, before its night test).**
+  - Evidence: "/bin/sh: cannot create ;^got inner...: File name too long", and a stray file in the tree's root.
+  - Cause: shell-8's two patterns in `EXPECT_LANGUAGE` had a `"` in them. The recipes pass `EXPECT="$(TEST_EXPECT)"`, so the quote ended the string, and the shell took the `>` after it as a redirection. The second pattern's `$` would also have reached grep bare, as an end of line.
+  - Fix: `.` in their place, and a comment at the variable.
+  - Proof: the variable passed through the real Makefile and a shell matches both lines as the shell's `println!` writes them. The batch's full test is the first boot.
+- **`unsafe-check` would have stopped here: `term.rs`'s write of SETTINGS had no safety comment of its own** (TheJat-WSL too). Added.
 1. **term-24's shell did not compile with K45's.**
    - Evidence: after the textual merge, `cargo check` of `shell` gave three errors:
      - `watch` takes three arguments: K45 made the wait list `[handle, kind]` pairs, and `shell-13`'s `Source::Bin` watch gave two;
