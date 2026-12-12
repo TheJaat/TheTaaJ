@@ -1,0 +1,6 @@
+# hibernate: an image of memory written to the disk, and checked (K245)
+# - the system's handle with DEBUG for the kernel's snapshot (it reads
+# all of memory: "system" alone does not let it), and the files for
+# var/hibernate (a test disk's only: see the program).
+uses system.debug
+uses files

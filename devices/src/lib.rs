@@ -25,6 +25,7 @@ extern crate alloc;
 /// USB selective suspend's policy, power to the bus (usb-suspend-1).
 pub mod usb_power;
 
+pub mod hibernate;
 pub mod power;
 
 /// What a driver is to the rest of the system: the service it stands
