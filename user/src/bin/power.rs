@@ -36,6 +36,11 @@ use abi::{power, PowerInfo};
 use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
 use taaj::{println, Handle};
 
+// K14's Route: the number init sends (abi::power::ROUTE) is the one
+// idl/power.idl gives (12, after the power stack's 4 to 11). Checked
+// when built, so the two can never drift apart again.
+const _: () = assert!(power::ROUTE == protocols::power::OP_ROUTE);
+
 extern crate alloc;
 
 taaj::program!(main);
