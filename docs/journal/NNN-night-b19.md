@@ -1,0 +1,76 @@
+# The night's batch 19, built (night-b19)
+
+*Journal entry #NNN · MaK-WSL (the night's batch builder), 2026-12-12, the test night. Asked for by the coordinator. On `night-b18` (53d55a82, TheKernel 3653045), which holds batches 1 to 18. This is `docs/merge-plans/order.md`'s batch 19 (branch `night-order`, 70a45efe), the last: shared libraries, `spawn-6`, and the book's quotes. The plan: `spawn-shlib.md` (branch `sched-merge-plan`, 1149809a) lines 9 to 17 and 23, with its D to H and its own-tip rule.*
+
+## Why
+
+The night tests one integration branch per batch: main, then each line in order, then one full `make test64`. Building it now finds what the merge needs while there is time to fix it.
+
+## What was done
+
+Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, with `kernel` pointing at that step's kernel merge. Every conflict was opened once with diff3. After each step: `tools/marker-check.py` and `tools/lanes-check.py`. Each line's own tip was merged, as spawn-shlib.md asks.
+
+**Authors.** No line in this batch has a `TheJat` commit, in TheTaaJ or TheKernel, so nothing was re-authored.
+
+**The lines:**
+
+1. **`shlib-3` to `shlib-7`** (lines 9 to 13): the kernel pointer and rows only. Each step's kernel merge was clean.
+2. **`shlib-8`** (line 14; D, F).
+   - **`abi` (F, not a keep-both):** calls 82 to 84 are at the end of `call`, after `PERF_STATES`. `mod image` comes after Track C's modules and `cpu_state`. Checked with the kernel on four CPUs.
+   - **`syscall.rs`:** both lists.
+   - **`process.rs`:**
+     - `Mapping` has our `Leaving` (K?-long-unmap) and shlib-8's `Image`, then shlib-8's `Placed`.
+     - **`unmap_memory`:** ours walks the region in chunks, marked `Leaving`. shlib-8's refusal to unmap a late image is now an arm of our loop: `Some((range, Mapping::Image(_))) if range.start == start => return Err(Error::AccessDenied)`.
+     - **`load`'s counters:** `let mut own = 0u64;`. Neither side uses `pages_shared` any more.
+     - The maps listing shows both kinds.
+   - **`elf.rs`:** our RISC-V float-ABI check, then shlib-8's "a late image must be movable".
+   - **D's needed change, made here, where `Process::images` came in:** the stub's teardown (`thread_reaped`) takes and drops the record's images after its mappings. A replaced process's stub no longer keeps its program's and libraries' objects until the process ends.
+   - **init's `named`:** 149, counted.
+3. **`shlib-10`, `shlib-9`, `shlib-11`** (lines 15 to 17): rows only.
+   - D's `spawn.rs` and init's start and log, E's reply-then-line, and G's names were already resolved at `spawn-2`, `spawn-3` and `imaged-1` (night-b18).
+   - shlib-11's merge kept them. init's log reads "prepared an exec of" / "started", with "stopped at its entry", after the reply.
+4. **`spawn-6`** (line 23; H).
+   - **`kernel64/Cargo.toml`:** `x2apic` and `zero-ahead`, both.
+   - **The fault path:** `mm::zeroed_program_frame()`, with D's `if !prepaid { process.uncharge_own(1); }`.
+   - **`IdleHere`:** gains `work_ahead`. The idle loop keeps sched-25's hotplug check before `idle_round`, as H asks.
+   - **Chapter 5:** both new sections (P-states, work ahead).
+   - **K212's row in `era-13.md`:** merged a letter at a time against the base.
+5. **`docs-quotes-1`**, last.
+   - One quote merged by its words.
+   - 24 quotes had their line numbers changed on both sides: ours by the later work, docs-quotes-1's for an older tree. Ours is kept in each. Neither side's numbers are right for this tree anyway. One is the `MOUNTS` code block in chapter 10.
+   - order.md says the quotes are fixed once more on `main` afterwards (TheJat-WSL's offer: `docs-quotes-2` with `doc-refix.py` and `doc-check`).
+
+**Rows:** every row both sides changed was merged by its words. `rowaudit.py` remade K212's MaK-WSL/sched row five times (after `shlib-7`, `shlib-8`, `shlib-10`, `shlib-9` and `spawn-6`), each in the same step's commit.
+
+**The startup handles** (night-b1's rule):
+- **`imaged`:** reads 0 (`imaged.in`), 1 (`names`) and 2 (`linker`, shlib's `grant linker none if linker`), in its service file's order. init names `linker`.
+- No other program's reads changed.
+
+**Authors:** every commit in this batch, in TheTaaJ and in TheKernel, is authored and committed by `The-Jat` (checked before the push).
+
+## Bugs
+
+1. **The batch builder's `rows2.py` emptied `docs/who-does-what.md`** when it was run on a step with no conflict in that file. That happened once in night-b17 and once here.
+   - *Evidence:* the file at 0 lines in the working tree, after `docs-quotes-1`'s commit and after `watchdog-1`'s.
+   - *Cause:* with no conflict there are no index stages, so the script read nothing and wrote nothing out.
+   - *Fix:* it now refuses when there is no conflict, and `rowaudit.py` writes only when it remade a row.
+   - *Proof:* both times the commit's own file was whole (checked by line count), and the working file was restored from it. No merge commit of night-b17 to night-b19 has a short `who-does-what.md` (each was checked).
+   - Neither script is in the repository; they are the night builder's.
+
+## Risks
+
+- **24 book quotes keep `main`'s line numbers**, not docs-quotes-1's. They wait for docs-quotes-2.
+- **`unmap_memory`'s late-image refusal sits in our chunked walk.** A late image's region is never marked `Leaving`, so it cannot be half unmapped.
+- **Nothing here is booted.** The night's `make test64` is the test.
+
+## Testing note
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors. The one x86-64 warning is `set_energy_saving`. Also x86-64 with `--features zero-ahead`: the same. Host tests: 615 pass; `abi`: 80.
+- **`user` and `libc`:** `user` was checked for x86-64, AArch64 and RISC-V, and `libc` for x86-64 and AArch64. No errors and no warnings.
+- **Host tests:** `protocols` 45, `devices` 71, `usb` 121.
+- **The rest:** `make idl` (no change), `make idl-check`, `tools/lanes-check.py` and `tools/marker-check.py`.
+- **The night's boot tests** (order.md):
+  - `libc-test`, `imaged64-test`, `aarch64-imaged-test`;
+  - `kernel64-test --features zero-ahead`;
+  - `schedbench64-test KERNEL64_FEATURES=zero-ahead`;
+  - an exec of a program linked against `libc.so` (D's check).
