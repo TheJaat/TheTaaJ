@@ -1237,7 +1237,8 @@ fn handler_ran() -> impl FnMut() -> bool {
     let before = unsafe { __taaj_handlers_run() };
     move || {
         // SAFETY: the same counter, read the same way.
-        unsafe { __taaj_handlers_run() } != before
+        let now = unsafe { __taaj_handlers_run() };
+        now != before
     }
 }
 
