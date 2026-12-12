@@ -1022,18 +1022,3 @@
  }
  
  /// Attempts to `git gc` a repository.
---- a/src/src/workspace/profiles.rs
-+++ b/src/src/workspace/profiles.rs
-@@ -78,6 +78,12 @@
-                 .incremental
-                 .or_else(|| is_ci().then_some(false)),
-         };
-+        // TheTaaJ (ports/cargo): rustc's incremental compilation locks its
-+        // session directory, and TheTaaJ's files keep no locks (ENOLCK) -
-+        // off unless asked for (CARGO_INCREMENTAL, build.incremental), as
-+        // on CI.
-+        #[cfg(target_os = "taaj")]
-+        let incremental = incremental.or(Some(false));
-         let mut profiles = merge_config_profiles(ws, requested_profile)?;
-         let rustc_host = ws.gctx().load_global_rustc(Some(ws))?.host;
- 

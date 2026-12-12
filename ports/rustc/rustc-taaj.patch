@@ -457,10 +457,10 @@ index 197931d..3770c30 100644
  mod imp {
      use crate::ffi::c_char;
 diff --git a/library/std/src/sys/fs/unix.rs b/library/std/src/sys/fs/unix.rs
-index 46d5d33..fee648f 100644
+index 46d5d33..d5df599 100644
 --- a/library/std/src/sys/fs/unix.rs
 +++ b/library/std/src/sys/fs/unix.rs
-@@ -572,6 +572,7 @@ impl FileAttr {
+@@ -572,6 +572,7 @@
          target_os = "horizon",
          target_os = "vita",
          target_os = "hurd",
@@ -468,7 +468,7 @@ index 46d5d33..fee648f 100644
          target_os = "rtems",
          target_os = "nuttx",
      )))]
-@@ -599,6 +600,7 @@ impl FileAttr {
+@@ -599,6 +600,7 @@
      #[cfg(any(
          target_os = "horizon",
          target_os = "hurd",
@@ -476,7 +476,7 @@ index 46d5d33..fee648f 100644
          target_os = "nuttx",
          all(target_os = "vxworks", not(vxworks_lt_25_09))
      ))]
-@@ -612,6 +614,7 @@ impl FileAttr {
+@@ -612,6 +614,7 @@
          target_os = "horizon",
          target_os = "vita",
          target_os = "hurd",
@@ -484,7 +484,7 @@ index 46d5d33..fee648f 100644
          target_os = "rtems",
          target_os = "nuttx",
      )))]
-@@ -639,6 +642,7 @@ impl FileAttr {
+@@ -639,6 +642,7 @@
      #[cfg(any(
          target_os = "horizon",
          target_os = "hurd",
@@ -492,6 +492,46 @@ index 46d5d33..fee648f 100644
          target_os = "nuttx",
          all(target_os = "vxworks", not(vxworks_lt_25_09))
      ))]
+@@ -1334,6 +1338,7 @@
+                 target_os = "aix",
+                 target_os = "android",
+                 target_os = "redox",
++                target_os = "taaj",
+                 target_vendor = "apple",
+             ) => {
+                 cvt(unsafe { libc::flock(self.as_raw_fd(), libc::LOCK_EX) })?;
+@@ -1357,6 +1362,7 @@
+                 target_os = "aix",
+                 target_os = "android",
+                 target_os = "redox",
++                target_os = "taaj",
+                 target_vendor = "apple",
+             ) => {
+                 cvt(unsafe { libc::flock(self.as_raw_fd(), libc::LOCK_SH) })?;
+@@ -1380,6 +1386,7 @@
+                 target_os = "aix",
+                 target_os = "android",
+                 target_os = "redox",
++                target_os = "taaj",
+                 target_vendor = "apple",
+             ) => {
+                 let result =
+@@ -1415,6 +1422,7 @@
+                 target_os = "aix",
+                 target_os = "android",
+                 target_os = "redox",
++                target_os = "taaj",
+                 target_vendor = "apple",
+             ) => {
+                 let result =
+@@ -1450,6 +1458,7 @@
+                 target_os = "aix",
+                 target_os = "android",
+                 target_os = "redox",
++                target_os = "taaj",
+                 target_vendor = "apple",
+             ) => {
+                 cvt(unsafe { libc::flock(self.as_raw_fd(), libc::LOCK_UN) })?;
 diff --git a/library/std/src/sys/io/error/unix.rs b/library/std/src/sys/io/error/unix.rs
 index 5f60abf..4679ed2 100644
 --- a/library/std/src/sys/io/error/unix.rs

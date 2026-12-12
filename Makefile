@@ -3052,7 +3052,8 @@ endif
 # tools/build-cargo.sh says how. It needs that release built (make
 # rustc64, half an hour the first time) and the host's rustup 1.100.0.
 # cargo64-test builds a project with one vendored dependency on TheTaaJ,
-# with TheTaaJ's rustc and lld (make llvm64), runs it and its tests.
+# with TheTaaJ's rustc and lld (make llvm64), runs it and its tests,
+# and builds it again after an edit, incremental (cargo-2).
 .PHONY: cargo64 cargo64-test
 CARGO_DIR     = $(BUILD_DIR)/cargo
 CARGO64_LOG   = $(BUILD_DIR)/cargo64.log
@@ -3068,9 +3069,9 @@ else
 	@echo "FAIL: cargo for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
-cargo64-test: iso64 tfstool-rs cargo64
+cargo64-test: iso64 user64 tfstool-rs cargo64
 	$(call make-test-disk,$(CARGO64_LOG).disk,163840)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
 	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_RELEASE)/stage1/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
