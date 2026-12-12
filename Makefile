@@ -1443,6 +1443,48 @@ endif
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG)
 	@echo "iommu64-test passed"
 
+# Interrupt remapping (K27) for every interrupt, not only the IOMMU
+# test's: the boot test and three CPU counts on a q35 whose VT-d remaps
+# interrupts - the I/O APIC's inputs (keyboard, serial) and every
+# device's MSI through the unit's table - so that ordinary interrupts
+# are shown to still arrive. And none refused.
+INTREMAP64_LOG = $(BUILD_DIR)/intremap64.log
+INTREMAP64_ARGS = -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=off -bios $(OVMF)
+intremap64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@echo "Booting the 64-bit kernel on a q35 with interrupt remapping (serial log: $(INTREMAP64_LOG))..."
+	$(call make-test-disk,$(INTREMAP64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	@DISK=$(INTREMAP64_LOG).disk QEMU_ARGS="$(INTREMAP64_ARGS)" KEYS="$(TEST_KEYS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(INTREMAP64_LOG) 30
+	@DISK=$(INTREMAP64_LOG).disk TFSTOOL=$(TFSTOOL_RS) CWORDS_HOST=$(CWORDS_HOST) CWORDS_TAAJ=$(C_BIN)/cwords CPRIMES_HOST=$(CPRIMES_HOST) CPRIMES_LIMIT=$(CPRIMES_LIMIT) TYPED="$(TEST_TYPED)" EXPECT="$(TEST_EXPECT)" SCREEN_MAX_INK=700 \
+	    $(KERNEL64_DIR)/scripts/check-boot.sh $(INTREMAP64_LOG) UEFI
+	@grep -aq '^\[iommu\] interrupt remapping on: ' $(INTREMAP64_LOG) || { echo "FAIL: interrupt remapping was not switched on (log: $(INTREMAP64_LOG))"; exit 1; }
+	@! grep -aq '\[iommu\] refused' $(INTREMAP64_LOG) || { echo "FAIL: something was refused (log: $(INTREMAP64_LOG))"; exit 1; }
+	@# The disk behind a bridge to conventional PCI (QEMU's pcie-pci-
+	@# bridge): its MSI-X carries the bridge's alias, and its entries
+	@# check the bus range instead (SVT 10) - the disk must still work.
+	@echo "Booting it with the disk behind a PCIe-to-PCI bridge (serial log: $(INTREMAP64_LOG)-bridge.log)..."
+	$(call make-test-disk,$(INTREMAP64_LOG)-bridge.disk,$(BOOT_TEST_DISK_BLOCKS))
+	@# (The disk in QEMU_ARGS, after the bridge: QEMU wants a bus made
+	@# before a device on it, and qemu-boot.sh puts DISK's first.)
+	@QEMU_ARGS="$(INTREMAP64_ARGS) -device pcie-pci-bridge,id=pb -drive file=$(INTREMAP64_LOG)-bridge.disk,format=raw,if=none,id=disk0 -device virtio-blk-pci,bus=pb,drive=disk0" \
+	    KEYS="$(TEST_KEYS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(INTREMAP64_LOG)-bridge.log 30
+	@DISK=$(INTREMAP64_LOG)-bridge.disk TFSTOOL=$(TFSTOOL_RS) CWORDS_HOST=$(CWORDS_HOST) CWORDS_TAAJ=$(C_BIN)/cwords CPRIMES_HOST=$(CPRIMES_HOST) CPRIMES_LIMIT=$(CPRIMES_LIMIT) TYPED="$(TEST_TYPED)" EXPECT="$(TEST_EXPECT)" SCREEN_MAX_INK=700 \
+	    $(KERNEL64_DIR)/scripts/check-boot.sh $(INTREMAP64_LOG)-bridge.log UEFI
+	@grep -aEq '^\[iommu\] [0-9a-f:.]+: behind a bridge to conventional PCI - its interrupts from Buses' $(INTREMAP64_LOG)-bridge.log || { echo "FAIL: the disk behind the bridge was not given its alias (log: $(INTREMAP64_LOG)-bridge.log)"; exit 1; }
+	@grep -aq '^\[iommu\] interrupt remapping on: ' $(INTREMAP64_LOG)-bridge.log || { echo "FAIL: remapping not on with the bridge"; exit 1; }
+	@! grep -aq '\[iommu\] refused' $(INTREMAP64_LOG)-bridge.log || { echo "FAIL: something was refused behind the bridge"; exit 1; }
+	@for cpus in 20 2 1; do \
+	    echo "Booting it with $$cpus CPU(s) (serial log: $(INTREMAP64_LOG)-$$cpus.log)..."; \
+	    SMP=$$cpus QEMU_ARGS="$(INTREMAP64_ARGS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(INTREMAP64_LOG)-$$cpus.log 40; \
+	    SMP=$$cpus SCREEN_MAX_INK=700 $(KERNEL64_DIR)/scripts/check-boot.sh $(INTREMAP64_LOG)-$$cpus.log UEFI > $(INTREMAP64_LOG)-$$cpus.out \
+	        || { tail -5 $(INTREMAP64_LOG)-$$cpus.out; echo "FAIL: with $$cpus CPU(s) (all of it in $(INTREMAP64_LOG)-$$cpus.out)"; exit 1; }; \
+	    grep -aq '^\[iommu\] interrupt remapping on: ' $(INTREMAP64_LOG)-$$cpus.log || { echo "FAIL: $$cpus CPU(s): remapping not on"; exit 1; }; \
+	    ! grep -aq '\[iommu\] refused' $(INTREMAP64_LOG)-$$cpus.log || { echo "FAIL: $$cpus CPU(s): something was refused"; exit 1; }; \
+	done
+	@echo "intremap64-test passed"
+
 # AMD's IOMMU (K221): the same checks on a q35 with QEMU's AMD-Vi, twice
 # at once - the system disk on q35's own SATA controller (ahci), and on
 # a virtio disk (blk) - so that every PC disk driver is seen giving its
@@ -4811,6 +4853,7 @@ TEST64_PARTS = \
 	sdhci64-test \
 	iommu64-test \
 	iommu64-amd-test \
+	intremap64-test \
 	install64-test \
 	ab64-test \
 	audio64-test \
