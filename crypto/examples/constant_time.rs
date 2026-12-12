@@ -37,6 +37,45 @@ extern "C" {
     fn taaj_mlkem_polyvec_ntt(r: *mut [Poly; 3]);
 }
 
+/// mldsa-native's polynomial (mldsa-2): 256 coefficients, aligned to 32;
+/// its vectors of l = 5 and k = 6 of them, and its matrix A, k rows of l.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct Poly32([i32; 256]);
+type VecL = [Poly32; 5];
+type VecK = [Poly32; 6];
+type Matrix = [VecL; 6];
+
+// mldsa-native's own functions under the audited suite's ML-DSA, for
+// timing the secret path of one signing attempt and of key generation
+// (below): in libtaaj_audited.a, named by crypto/c/mldsa_config.h.
+extern "C" {
+    fn taaj_mldsa_polyvec_matrix_expand_eager(a: *mut Matrix, rho: *const u8);
+    fn taaj_mldsa_polyvecl_uniform_gamma1(y: *mut VecL, seed: *const u8, kappa: u16);
+    fn taaj_mldsa_polyvec_matrix_pointwise_montgomery_yvec_eager(w: *mut VecK, a: *mut Matrix, y: *const VecL, scratch: *mut VecL);
+    fn taaj_mldsa_polyvec_matrix_pointwise_montgomery_row_eager(row: *mut Poly32, a: *mut Matrix, v: *const VecL, i: u32);
+    fn taaj_mldsa_polyveck_caddq(v: *mut VecK);
+    fn taaj_mldsa_polyveck_decompose_pack_w1(w1: *mut u8, v0: *mut VecK, scratch: *mut Poly32);
+    fn taaj_mldsa_polyvecl_ntt(v: *mut VecL);
+    fn taaj_mldsa_polyveck_invntt_tomont(v: *mut VecK);
+    fn taaj_mldsa_poly_challenge(c: *mut Poly32, seed: *const u8);
+    fn taaj_mldsa_poly_ntt(a: *mut Poly32);
+    fn taaj_mldsa_poly_pointwise_montgomery(a: *mut Poly32, b: *const Poly32);
+    fn taaj_mldsa_poly_invntt_tomont(a: *mut Poly32);
+    fn taaj_mldsa_poly_add(r: *mut Poly32, b: *const Poly32);
+    fn taaj_mldsa_poly_reduce(a: *mut Poly32);
+    fn taaj_mldsa_poly_chknorm(a: *const Poly32, bound: i32) -> u32;
+    fn taaj_mldsa_poly_power2round(a1: *mut Poly32, a0: *mut Poly32, a: *const Poly32);
+}
+
+/// Polynomials with coefficients in -4..=3 (η = 4 allows -4..=4), from a
+/// secret's SHAKE256 - for s1 and s2, without ExpandS's rejection.
+fn small<const N: usize>(secret: &[u8; 32]) -> [Poly32; N] {
+    let mut bytes = vec![0u8; N * 256];
+    crypto::sha3::shake256(&[secret], &mut bytes);
+    core::array::from_fn(|i| Poly32(core::array::from_fn(|j| i32::from(bytes[i * 256 + j] & 7) - 4)))
+}
+
 /// A cycle count, or nanoseconds.
 #[inline(always)]
 fn now() -> u64 {
@@ -271,6 +310,82 @@ fn main() {
     });
     measure("ML-KEM-768 encapsulate, the randomness m", "audited", budget, |m| {
         core::hint::black_box(Audited::mlkem768_encapsulate(&ek, m)).ok();
+    });
+    // mldsa-native (mldsa-2). Its API signs whole - attempts and all - so
+    // one attempt's secret path is timed in its own functions, as its
+    // signing calls them, in two halves: y from ρ'' to w1 (ExpandMask, A
+    // times y's NTT, Decompose and w1's encoding: what c~ is hashed
+    // from); and from s1 to z = y + c s1 and its norm check, the check's
+    // result kept, not branched on. What follows z's check - the low bits'
+    // and ct0's checks and the hints - mldsa-native branches on, as
+    // public once z is accepted (its sign.c; Round 3's 5.5), so they are
+    // not timed as secret. A from a fixed ρ, c from a fixed c~.
+    let mut matrix = [[Poly32([0; 256]); 5]; 6];
+    // SAFETY (for every call below): each pointer is a value of the
+    // type the C function takes, of the sizes in its declaration
+    // (mldsa_native.h's ML-DSA-65), exclusive where it writes.
+    unsafe { taaj_mldsa_polyvec_matrix_expand_eager(&mut matrix, [1u8; 32].as_ptr()) };
+    measure("ML-DSA-65 sign, an attempt's y to w1: ρ'' (ExpandMask, A y, Decompose)", "audited", budget, |secret| {
+        let rho2: [u8; 64] = core::array::from_fn(|i| secret[i % 32]);
+        let mut y = [Poly32([0; 256]); 5];
+        let mut scratch = [Poly32([0; 256]); 5];
+        let mut w = [Poly32([0; 256]); 6];
+        let mut w1 = [0u8; 6 * 128];
+        let mut poly = Poly32([0; 256]);
+        unsafe {
+            taaj_mldsa_polyvecl_uniform_gamma1(&mut y, rho2.as_ptr(), 0);
+            taaj_mldsa_polyvec_matrix_pointwise_montgomery_yvec_eager(&mut w, &mut matrix, &y, &mut scratch);
+            taaj_mldsa_polyveck_caddq(&mut w);
+            taaj_mldsa_polyveck_decompose_pack_w1(w1.as_mut_ptr(), &mut w, &mut poly);
+        }
+        core::hint::black_box((&w, &w1));
+    });
+    let mut c = Poly32([0; 256]);
+    let mut y = [Poly32([0; 256]); 5];
+    unsafe {
+        taaj_mldsa_poly_challenge(&mut c, [3u8; 48].as_ptr());
+        taaj_mldsa_poly_ntt(&mut c);
+        taaj_mldsa_polyvecl_uniform_gamma1(&mut y, [4u8; 64].as_ptr(), 0);
+    }
+    measure("ML-DSA-65 sign, an attempt's z and its check: s1 (c, y fixed)", "audited", budget, |secret| {
+        let mut s1: VecL = small(secret);
+        let mut invalid = 0;
+        unsafe {
+            taaj_mldsa_polyvecl_ntt(&mut s1);
+            for (s, y) in s1.iter().zip(&y) {
+                let mut z = c;
+                taaj_mldsa_poly_pointwise_montgomery(&mut z, s);
+                taaj_mldsa_poly_invntt_tomont(&mut z);
+                taaj_mldsa_poly_add(&mut z, y);
+                taaj_mldsa_poly_reduce(&mut z);
+                invalid |= taaj_mldsa_poly_chknorm(&z, (1 << 19) - 196);
+            }
+        }
+        core::hint::black_box(invalid);
+    });
+    // Its key generation after ExpandS, as ours above: t = A s1 + s2 and
+    // Power2Round, from s1 and s2 made from the secret, ρ fixed.
+    measure("ML-DSA-65 keypair after ExpandS: s1, s2 (ρ fixed)", "audited", budget, |secret| {
+        let s: [Poly32; 11] = small(secret);
+        let mut s1: VecL = core::array::from_fn(|i| s[i]);
+        let s2: VecK = core::array::from_fn(|i| s[5 + i]);
+        let mut t = [Poly32([0; 256]); 6];
+        let (mut t1, mut t0) = (Poly32([0; 256]), Poly32([0; 256]));
+        unsafe {
+            taaj_mldsa_polyvecl_ntt(&mut s1);
+            for i in 0..6 {
+                taaj_mldsa_polyvec_matrix_pointwise_montgomery_row_eager(&mut t[i], &mut matrix, &s1, i as u32);
+            }
+            taaj_mldsa_polyveck_invntt_tomont(&mut t);
+            for (t, s) in t.iter_mut().zip(&s2) {
+                taaj_mldsa_poly_add(t, s);
+            }
+            taaj_mldsa_polyveck_caddq(&mut t);
+            for t in &t {
+                taaj_mldsa_poly_power2round(&mut t1, &mut t0, t);
+                core::hint::black_box((&t1, &t0));
+            }
+        }
     });
     suite::<Ours>(budget);
     suite::<Audited>(budget);

@@ -26,6 +26,72 @@ aarch64-unknown-none-softfloat 1 mldsa multiply_add
 aarch64-unknown-none-softfloat 6 mldsa ntt
 aarch64-unknown-none-softfloat 12 mldsa sample_eta
 aarch64-unknown-none-softfloat 10 mldsa sign_mu
+aarch64-unknown-none-softfloat 2 mldsa-native asm intt_aarch64_asm
+aarch64-unknown-none-softfloat 1 mldsa-native asm keccak_f1600_x1_scalar_aarch64_asm
+aarch64-unknown-none-softfloat 2 mldsa-native asm keccak_f1600_x4_v8a_scalar_hybrid_aarch64_asm
+aarch64-unknown-none-softfloat 2 mldsa-native asm ntt_aarch64_asm
+aarch64-unknown-none-softfloat 1 mldsa-native asm poly_caddq_aarch64_asm
+aarch64-unknown-none-softfloat 1 mldsa-native asm poly_chknorm_aarch64_asm
+aarch64-unknown-none-softfloat 1 mldsa-native asm poly_decompose_32_aarch64_asm
+aarch64-unknown-none-softfloat 1 mldsa-native asm poly_pointwise_montgomery_aarch64_asm
+aarch64-unknown-none-softfloat 1 mldsa-native asm poly_use_hint_32_aarch64_asm
+aarch64-unknown-none-softfloat 1 mldsa-native asm polyvecl_pointwise_acc_montgomery_l5_aarch64_asm
+aarch64-unknown-none-softfloat 1 mldsa-native asm polyz_unpack_19_aarch64_asm
+aarch64-unknown-none-softfloat 8 mldsa-native asm rej_uniform_eta4_aarch64_asm
+aarch64-unknown-none-softfloat 10 mldsa-native keccakf1600_extract_bytes
+aarch64-unknown-none-softfloat 0 mldsa-native keccakf1600_permute
+aarch64-unknown-none-softfloat 11 mldsa-native keccakf1600_xor_bytes
+aarch64-unknown-none-softfloat 37 mldsa-native keccakf1600x4_extract_bytes
+aarch64-unknown-none-softfloat 0 mldsa-native keccakf1600x4_permute
+aarch64-unknown-none-softfloat 41 mldsa-native keccakf1600x4_xor_bytes
+aarch64-unknown-none-softfloat 11 mldsa-native keypair_internal
+aarch64-unknown-none-softfloat 7 mldsa-native pack_sig_h
+aarch64-unknown-none-softfloat 3 mldsa-native pack_sig_z
+aarch64-unknown-none-softfloat 0 mldsa-native pack_sk_rho_key_tr
+aarch64-unknown-none-softfloat 4 mldsa-native poly_add
+aarch64-unknown-none-softfloat 0 mldsa-native poly_caddq
+aarch64-unknown-none-softfloat 2 mldsa-native poly_chknorm
+aarch64-unknown-none-softfloat 0 mldsa-native poly_decompose
+aarch64-unknown-none-softfloat 0 mldsa-native poly_invntt_tomont
+aarch64-unknown-none-softfloat 0 mldsa-native poly_ntt
+aarch64-unknown-none-softfloat 0 mldsa-native poly_pointwise_montgomery
+aarch64-unknown-none-softfloat 5 mldsa-native poly_power2round
+aarch64-unknown-none-softfloat 1 mldsa-native poly_reduce
+aarch64-unknown-none-softfloat 1 mldsa-native poly_shiftl
+aarch64-unknown-none-softfloat 4 mldsa-native poly_sub
+aarch64-unknown-none-softfloat 56 mldsa-native poly_uniform_eta_4x
+aarch64-unknown-none-softfloat 11 mldsa-native poly_uniform_gamma1
+aarch64-unknown-none-softfloat 0 mldsa-native poly_uniform_gamma1_4x
+aarch64-unknown-none-softfloat 4 mldsa-native polyeta_pack
+aarch64-unknown-none-softfloat 4 mldsa-native polyeta_unpack
+aarch64-unknown-none-softfloat 1 mldsa-native polyt0_pack
+aarch64-unknown-none-softfloat 1 mldsa-native polyt0_unpack
+aarch64-unknown-none-softfloat 0 mldsa-native polyvec_matrix_pointwise_montgomery_row_eager
+aarch64-unknown-none-softfloat 0 mldsa-native polyvec_matrix_pointwise_montgomery_yvec_eager
+aarch64-unknown-none-softfloat 0 mldsa-native polyveck_caddq
+aarch64-unknown-none-softfloat 18 mldsa-native polyveck_decompose_pack_w1
+aarch64-unknown-none-softfloat 0 mldsa-native polyveck_invntt_tomont
+aarch64-unknown-none-softfloat 0 mldsa-native polyveck_ntt
+aarch64-unknown-none-softfloat 24 mldsa-native polyveck_unpack_eta
+aarch64-unknown-none-softfloat 3 mldsa-native polyvecl_chknorm
+aarch64-unknown-none-softfloat 0 mldsa-native polyvecl_ntt
+aarch64-unknown-none-softfloat 0 mldsa-native polyvecl_pointwise_acc_montgomery
+aarch64-unknown-none-softfloat 0 mldsa-native polyvecl_uniform_gamma1
+aarch64-unknown-none-softfloat 20 mldsa-native polyvecl_unpack_eta
+aarch64-unknown-none-softfloat 3 mldsa-native polyw1_pack_32
+aarch64-unknown-none-softfloat 4 mldsa-native polyz_pack
+aarch64-unknown-none-softfloat 25 mldsa-native shake256
+aarch64-unknown-none-softfloat 24 mldsa-native shake256_absorb
+aarch64-unknown-none-softfloat 0 mldsa-native shake256_finalize
+aarch64-unknown-none-softfloat 0 mldsa-native shake256_init
+aarch64-unknown-none-softfloat 0 mldsa-native shake256_release
+aarch64-unknown-none-softfloat 13 mldsa-native shake256_squeeze
+aarch64-unknown-none-softfloat 0 mldsa-native shake256x4_absorb_once
+aarch64-unknown-none-softfloat 0 mldsa-native shake256x4_init
+aarch64-unknown-none-softfloat 0 mldsa-native shake256x4_release
+aarch64-unknown-none-softfloat 10 mldsa-native shake256x4_squeezeblocks
+aarch64-unknown-none-softfloat 26 mldsa-native signature_internal
+aarch64-unknown-none-softfloat 0 mldsa-native unpack_sk
 aarch64-unknown-none-softfloat 1 mlkem cbd
 aarch64-unknown-none-softfloat 1 mlkem compress_poly
 aarch64-unknown-none-softfloat 1 mlkem decapsulate
@@ -137,6 +203,60 @@ x86_64-unknown-none 1 mldsa multiply_add
 x86_64-unknown-none 6 mldsa ntt
 x86_64-unknown-none 13 mldsa sample_eta
 x86_64-unknown-none 16 mldsa sign_mu
+x86_64-unknown-none 13 mldsa-native keccakf1600_extract_bytes
+x86_64-unknown-none 1 mldsa-native keccakf1600_permute
+x86_64-unknown-none 13 mldsa-native keccakf1600_xor_bytes
+x86_64-unknown-none 49 mldsa-native keccakf1600x4_extract_bytes
+x86_64-unknown-none 0 mldsa-native keccakf1600x4_permute
+x86_64-unknown-none 49 mldsa-native keccakf1600x4_xor_bytes
+x86_64-unknown-none 20 mldsa-native keypair_internal
+x86_64-unknown-none 8 mldsa-native pack_sig_h
+x86_64-unknown-none 1 mldsa-native pack_sig_z
+x86_64-unknown-none 0 mldsa-native pack_sk_rho_key_tr
+x86_64-unknown-none 3 mldsa-native poly_add
+x86_64-unknown-none 1 mldsa-native poly_caddq
+x86_64-unknown-none 1 mldsa-native poly_chknorm
+x86_64-unknown-none 1 mldsa-native poly_decompose
+x86_64-unknown-none 9 mldsa-native poly_invntt_tomont
+x86_64-unknown-none 8 mldsa-native poly_ntt
+x86_64-unknown-none 1 mldsa-native poly_pointwise_montgomery
+x86_64-unknown-none 3 mldsa-native poly_power2round
+x86_64-unknown-none 1 mldsa-native poly_reduce
+x86_64-unknown-none 1 mldsa-native poly_shiftl
+x86_64-unknown-none 3 mldsa-native poly_sub
+x86_64-unknown-none 53 mldsa-native poly_uniform_eta_4x
+x86_64-unknown-none 10 mldsa-native poly_uniform_gamma1
+x86_64-unknown-none 5 mldsa-native poly_uniform_gamma1_4x
+x86_64-unknown-none 3 mldsa-native polyeta_pack
+x86_64-unknown-none 1 mldsa-native polyeta_unpack
+x86_64-unknown-none 1 mldsa-native polyt0_pack
+x86_64-unknown-none 1 mldsa-native polyt0_unpack
+x86_64-unknown-none 1 mldsa-native polyvec_matrix_pointwise_montgomery_row_eager
+x86_64-unknown-none 21 mldsa-native polyvec_matrix_pointwise_montgomery_yvec_eager
+x86_64-unknown-none 6 mldsa-native polyveck_caddq
+x86_64-unknown-none 5 mldsa-native polyveck_decompose_pack_w1
+x86_64-unknown-none 10 mldsa-native polyveck_invntt_tomont
+x86_64-unknown-none 9 mldsa-native polyveck_ntt
+x86_64-unknown-none 6 mldsa-native polyveck_unpack_eta
+x86_64-unknown-none 5 mldsa-native polyvecl_chknorm
+x86_64-unknown-none 9 mldsa-native polyvecl_ntt
+x86_64-unknown-none 1 mldsa-native polyvecl_pointwise_acc_montgomery
+x86_64-unknown-none 0 mldsa-native polyvecl_uniform_gamma1
+x86_64-unknown-none 5 mldsa-native polyvecl_unpack_eta
+x86_64-unknown-none 3 mldsa-native polyw1_pack_32
+x86_64-unknown-none 1 mldsa-native polyz_pack
+x86_64-unknown-none 25 mldsa-native shake256
+x86_64-unknown-none 30 mldsa-native shake256_absorb
+x86_64-unknown-none 0 mldsa-native shake256_finalize
+x86_64-unknown-none 0 mldsa-native shake256_init
+x86_64-unknown-none 0 mldsa-native shake256_release
+x86_64-unknown-none 15 mldsa-native shake256_squeeze
+x86_64-unknown-none 0 mldsa-native shake256x4_absorb_once
+x86_64-unknown-none 0 mldsa-native shake256x4_init
+x86_64-unknown-none 0 mldsa-native shake256x4_release
+x86_64-unknown-none 10 mldsa-native shake256x4_squeezeblocks
+x86_64-unknown-none 65 mldsa-native signature_internal
+x86_64-unknown-none 27 mldsa-native unpack_sk
 x86_64-unknown-none 2 mlkem cbd
 x86_64-unknown-none 1 mlkem compress_poly
 x86_64-unknown-none 1 mlkem decapsulate
