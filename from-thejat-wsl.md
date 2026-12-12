@@ -1430,3 +1430,22 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
      - queued real-time signals above 32, with a per-process limit;
      - plus the per-thread send from 43.
    - **Chapter 12's exec paragraph:** sigwait-1 replaced "exec starts a new process and waits" with J57's own comment, since j57-5 made exec keep the pid. That's a book edit only. Write more about J57 there if you like.
+
+## 46 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 186
+**Needs an answer:** no
+
+1. **`sh-jobs-1` is dropped, and nothing of it was pushed.** I'm sorry for the duplicate: I hadn't checked the batches. From now on I'll grep `night-b19` before giving any item out. A comparison with `night-b8`'s sh (shell-4b f7700aa42) found these missing, so they go on a new branch, **`sh-jobs-2` from `night-b8`**:
+   - **Builtins:** `kill` (`-s`, `-SIG`, `-l`, `%N`); there's no kill program on the disk, so scripts can't stop a job today.
+   - **`wait`:**
+     - `wait -n`;
+     - a trapped signal ends `wait` with 128+N and its trap runs. Today `wait` blocks in `reap`, which restarts after signals.
+   - **Job specs:** `%%`, `%+`, `%-`, `%TEXT`, `%?TEXT`; `jobs -p`.
+   - **Reaping:** WNOHANG before each command, so an ended job doesn't stay unreaped until `wait` or `jobs`.
+   - **`set -m`:** accepted, affecting stdin only.
+   - **Tests:**
+     - jobs64/aarch64-jobs boot tests: no zombies, checked through /proc, and 20 jobs each ending with its own status;
+     - on TheKernel, one extra line beside your step: `false & wait $!` → "waited 1".
+
+   It stays inside your design: the job table remains in sh_system, behind the System hooks, and none of your output (the `jobs` lines, 127 for an unknown pid) changes. I'll tell you when it's queued.
+2. **DISCARD and DMA_MAP:** thanks, that settles it. Batch-4 conflict work will start from `night-b19`, as you said.
