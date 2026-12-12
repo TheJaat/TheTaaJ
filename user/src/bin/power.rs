@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
+use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
 use taaj::{println, Handle};
 
 extern crate alloc;
@@ -260,6 +260,26 @@ impl Firmware {
             .collect();
         println!("[power] GPE: {} enabled, by the SCI: {}", list.len(), list.join(", "));
         (gpes, ec_by_sci)
+    }
+
+    /// The firmware's Notifys since the last turn (cpu-notify-1): a
+    /// processor's `_CST` changed (0x81) - read and handed to the kernel
+    /// again; its `_PPC` changed (0x80) - read and said again (handed
+    /// over with P-states' step 2). Everything recorded is taken.
+    fn on_notices(&mut self, system: Option<Handle>) {
+        if self.aml.notified.is_empty() {
+            return;
+        }
+        let cpus = acpi_cstate::processors(&mut self.aml, &mut self.machine);
+        let asked = acpi_notify::take(&mut self.aml.notified, &cpus);
+        if asked.cstates {
+            println!("[power] C-states: the firmware says they changed (Notify 0x81) - read again");
+            say_cstates(self, system);
+        }
+        if asked.pstates {
+            println!("[power] P-states: the firmware says the limit changed (Notify 0x80) - read again");
+            say_pstates(self);
+        }
     }
 
     /// After an SCI (gpe-1): the GPEs that fired, each handled - its
@@ -1317,6 +1337,13 @@ fn main() -> i64 {
     let mut watchers = Watchers(alloc::vec::Vec::new());
     let mut next_look = taaj::ticks();
     loop {
+        // What the firmware's methods notified since the last turn - an
+        // SCI's, an EC query's, a look's, a suspend's (cpu-notify-1):
+        // the processors' changes acted on, the rest dropped, the list
+        // emptied (it used to grow for as long as power ran).
+        if let Some(f) = firmware.as_mut() {
+            f.on_notices(system);
+        }
         // The thermal zones (thermal-1), the batteries and adapters
         // (battery-1), every LOOK_TICKS, between requests and presses.
         let watching = firmware.as_ref().is_some_and(Firmware::watching);
