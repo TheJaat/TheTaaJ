@@ -146,17 +146,30 @@ crt0 is the stage manager before a play. The actor (`main`) walks on stage expec
 
 ### How TheTaaJ does it
 
-TheTaaJ's `_start` is not assembly. It is an ordinary Rust function with the C calling convention, because the kernel enters a program as if calling a function with two arguments: the number of **startup handles** the program was given, and the parent's **startup flags** (chapter 06). On x86_64 those arrive in `rdi` and `rsi`; on AArch64 in `x0` and `x1`.
+The kernel enters a program as if calling a function with two arguments: the number of **startup handles** the program was given, and the parent's **startup flags** (chapter 06). On x86_64 those arrive in `rdi` and `rsi`; on AArch64 in `x0` and `x1`. So almost all of TheTaaJ's crt0 is an ordinary Rust function with the C calling convention, `start`. `_start` itself is two instructions of assembly before it: they add the stack pointer the kernel started the program with as a third argument, and jump to `start` with the stack as the kernel left it, as if `start` had been called:
 
-`libc/src/lib.rs:230-266`
+`libc/src/lib.rs:252-257`
 ```rust
-#[no_mangle]
-pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".globl _start", "_start:", "mov rdx, rsp", "jmp {start}", start = sym start);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".globl _start", "_start:", "mov x2, sp", "b {start}", start = sym start);
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(".globl _start", "_start:", "mv a2, sp", "j {start}", start = sym start);
+```
+
+`start` finds where its stack ends from that pointer. The kernel puts nothing above it but a small gap and, after an exec, two words: the signal mask and the ignored signals of the program before. (Until sigmask-thread-1, `_start` was the Rust function itself and found the end by rounding up the address of one of its own locals, believing its frame to be a few hundred bytes. It was more than 16 KiB, so the end was pages low, and after an exec the mask was read from `_start`'s own bytes.)
+
+`libc/src/lib.rs:268-318`
+```rust
+extern "C" fn start(startup_handles: u64, argument: u64, entry_stack: usize) -> ! {
     // Where the stack ends (K25): no longer abi::stack::TOP, but a
-    // random page below it. This frame is a few hundred bytes under the
-    // top, which the kernel keeps page-aligned.
-    let here = 0u8;
-    threads::stack_top_near(core::ptr::addr_of!(here) as usize);
+    // random page below it - just above the gap, and after an exec the
+    // two words (see `_start`).
+    let above = entry_stack + ENTRY_GAP;
+    let exec = argument & abi::startup::EXEC != 0;
+    let top = if exec { above + abi::startup::EXEC_WORDS as usize } else { above };
+    threads::stack_top_near(top);
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
     threads::init();
@@ -164,6 +177,19 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     // Then the stack protector's guard (stack.rs, K26), before any of
     // C's functions - the program's or libc's own - is running.
     stack::init();
+    // Started by an exec (J57): the program before's signal mask and
+    // ignored signals, which the kernel left at the top of this stack
+    // (abi::startup::EXEC) - taken after the stack protector's guard (signal.c is C) and
+    // before any of the program's code runs.
+    if exec {
+        let words = above as *const u64;
+        // SAFETY: the kernel wrote both words there, just above the
+        // entry gap; 8-aligned (the stack pointer it starts a program
+        // with is 16-aligned less the gap).
+        let (mask, ignored) = unsafe { (words.read_volatile(), words.add(1).read_volatile()) };
+        // SAFETY: a C function of libc's (signal.c), taking two numbers.
+        unsafe { __taaj_signal_inherit(mask, ignored) };
+    }
     // The strings: the name it was started by, then the arguments as
     // the shell divided them - each given the zero byte that ends a C
     // string. (None can have one inside: they travelled here divided by
@@ -191,7 +217,7 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
 
 and, after the environment is turned into `environ`:
 
-`libc/src/lib.rs:285-294`
+`libc/src/lib.rs:337-346`
 ```rust
     // SAFETY: a C function taking and returning nothing; what it calls
     // is the program's own code, compiled to be called exactly here.
@@ -249,7 +275,7 @@ extern "C" {
 
 At the other end, `exit` and `_exit` differ in one thing: whether buffered output is written out.
 
-`libc/src/lib.rs:303-321`
+`libc/src/lib.rs:355-373`
 ```rust
 #[no_mangle]
 pub extern "C" fn exit(code: c_int) -> ! {
@@ -1882,18 +1908,27 @@ A pipe is a **channel** (chapter 07): exactly what a program's standard output a
 //! reach a program here only from itself).
 ```
 
-`write` to a pipe end is three lines; a closed peer becomes `EPIPE`:
+`write` to a pipe end waits for room, unless the end is non-blocking (below); a closed peer becomes `EPIPE`:
 
-`libc/src/pipes.rs:124-130`
+`libc/src/pipes.rs:202-211`
 ```rust
 pub(crate) fn write(end: &WriteEnd, bytes: &[u8]) -> isize {
-    match taaj::write_to_stream(end.0, bytes) {
+    if end.nonblocking.load(Ordering::Relaxed) {
+        return write_now(end, bytes);
+    }
+    match taaj::write_to_stream(end.channel.0, bytes) {
         Ok(()) => bytes.len() as isize,
         Err(Error::PeerClosed) => fail(EPIPE),
         Err(_) => fail(EIO),
     }
 }
 ```
+
+**Non-blocking ends** (pipe-nonblock-1). Event loops such as libuv's set **`O_NONBLOCK`** on their pipes: then a call that would wait fails with `EAGAIN` ("try again") instead, and `poll` says when to try again. The flag lives on the end, so every descriptor `dup` made of it shares it, as POSIX's *open file description* does; `fcntl(F_SETFL)`, `pipe2(fds, O_NONBLOCK)` and `ioctl(FIONBIO)` set it. A channel already answers the two questions without waiting: whether a message is there (`taaj::poll`), and whether a send would find room (`abi::wait::WRITABLE`; a send itself never waits, a full queue is `QueueFull`). So nothing in the kernel changed:
+
+- a read with nothing there: `EAGAIN`; after the last writer closed, 0 as always;
+- a write into a full pipe (`abi::CHANNEL_QUEUE_MAX` messages): `EAGAIN` if nothing fitted, else the bytes that did, a **partial write**. One message holds up to `DATA_MAX` bytes, `fpathconf`'s `_PC_PIPE_BUF`, so a write that size or smaller goes all or none, POSIX's rule for `PIPE_BUF`;
+- `poll` says `POLLOUT` for a write end only while its queue has room, and waits for room with `WRITABLE` (before, it said writable always, and a loop of non-blocking writes would have spun on `EAGAIN`).
 
 (A program whose *standard output's* reader has gone is ended by the runtime, and `waitpid` reports that as SIGPIPE through `abi::NO_READER`, shown in `status_of` above.)
 
@@ -1942,7 +1977,7 @@ A receptionist watching several phone lines at once, picking up whichever rings 
 
 TheTaaJ's kernel knows channels, not descriptors. A pipe's bytes are half in libc (bytes already received from a message, not yet read) and half in the kernel (messages not yet received). Only libc holds both halves, so `poll` is in libc. It asks each descriptor whether it is ready, and if none is, it waits on the channels behind those that could become ready, then asks again:
 
-`libc/src/poll.rs:65-99`
+`libc/src/poll.rs:65-109`
 ```rust
 fn now(fd: c_int) -> Now {
     let readable = |(bytes, ended): (bool, bool)| {
@@ -1961,9 +1996,19 @@ fn now(fd: c_int) -> Now {
         },
         Some(Open::PipeWrite(end)) => {
             // Nothing is sent back on a pipe: a write end that is
-            // "ready" to receive has a closed peer.
-            let closed = matches!(taaj::poll(&[end.0]), Ok(Some(_)));
-            Now { revents: if closed { POLLERR } else { WRITE }, wait_on: None, unknown: false }
+            // "ready" to receive has a closed peer. Otherwise writable
+            // while its queue has room for a message (DATA_MAX bytes,
+            // PIPE_BUF's and more) - else waited for (pipe-nonblock-1:
+            // it said writable always, and a loop of O_NONBLOCK writes
+            // would spin on EAGAIN).
+            let channel = end.channel.0;
+            if matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+                Now { revents: POLLERR, wait_on: None, unknown: false }
+            } else if crate::pipes::writable_now(&end) {
+                Now { revents: WRITE, wait_on: None, unknown: false }
+            } else {
+                Now { revents: 0, wait_on: Some([channel, abi::wait::WRITABLE]), unknown: false }
+            }
         }
         Some(Open::Output | Open::Error) => Now { revents: WRITE, wait_on: None, unknown: false },
         Some(Open::File(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },

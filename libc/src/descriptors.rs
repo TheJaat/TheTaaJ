@@ -224,7 +224,7 @@ impl State {
                     Err(_) => continue, // from_handle's File closed it
                 },
                 (Entry::Read { .. }, Some(handle)) => Open::PipeRead(Arc::new(crate::pipes::Reader::new(handle))),
-                (_, Some(handle)) => Open::PipeWrite(Arc::new(crate::pipes::Channel(handle))),
+                (_, Some(handle)) => Open::PipeWrite(Arc::new(crate::pipes::Writer::new(handle))),
                 (_, None) => continue, // ruled out above
             };
             while self.table.len() <= slot {
@@ -548,7 +548,7 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
     match open {
         Open::Input => read_input(out) as isize,
         Open::Socket(socket) => socket.lock().read(out),
-        Open::PipeRead(end) => end.read(out) as isize,
+        Open::PipeRead(end) => end.read_as_asked(out),
         Open::File(file) => {
             let mut file = file.lock();
             if !file.reads() {
@@ -1202,10 +1202,10 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             (F_GETFL, Open::Input) => O_RDONLY,
             (F_GETFL, Open::Output | Open::Error) => O_WRONLY,
             (F_GETFL, Open::Socket(socket)) => 2 | if socket.lock().nonblocking { O_NONBLOCK } else { 0 }, // O_RDWR
-            // A pipe's ends: one way each. O_NONBLOCK is not kept for
-            // them (pipes.rs: they wait), so it is never said.
-            (F_GETFL, Open::PipeRead(_)) => O_RDONLY,
-            (F_GETFL, Open::PipeWrite(_)) => O_WRONLY,
+            // A pipe's ends: one way each, and O_NONBLOCK kept on the
+            // end, for every descriptor of it (pipes.rs).
+            (F_GETFL, Open::PipeRead(end)) => O_RDONLY | if end.nonblocking.load(Ordering::Relaxed) { O_NONBLOCK } else { 0 },
+            (F_GETFL, Open::PipeWrite(end)) => O_WRONLY | if end.nonblocking.load(Ordering::Relaxed) { O_NONBLOCK } else { 0 },
             (F_SETFL, Open::File(file)) => {
                 let mut file = file.lock();
                 let changeable = O_APPEND | O_NONBLOCK;
@@ -1216,6 +1216,14 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             // rather than wait (K33).
             (F_SETFL, Open::Socket(socket)) => {
                 socket.lock().nonblocking = argument as c_int & O_NONBLOCK != 0;
+                0
+            }
+            (F_SETFL, Open::PipeRead(end)) => {
+                end.nonblocking.store(argument as c_int & O_NONBLOCK != 0, Ordering::Relaxed);
+                0
+            }
+            (F_SETFL, Open::PipeWrite(end)) => {
+                end.nonblocking.store(argument as c_int & O_NONBLOCK != 0, Ordering::Relaxed);
                 0
             }
             (F_SETFL, _) => 0,

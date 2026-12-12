@@ -2226,6 +2226,125 @@ static void thread_masks(void)
     alarm(0);
 }
 
+/* pipe-nonblock-1: O_NONBLOCK on a pipe's ends - kept on the end (dup
+ * shares it), set by pipe2, fcntl and FIONBIO; a read with nothing there
+ * and a write into a full pipe fail with EAGAIN; a write bigger than the
+ * room left is partial; poll says POLLOUT only while there is room, and
+ * a poll waiting for it wakes when a reader makes some. A pipe holds
+ * CHANNEL_QUEUE_MAX messages of up to PIPE_BUF (fpathconf) bytes each. */
+static int nonblock_ends[2];
+
+static void *nonblock_drain_later(void *unused)
+{
+    (void)unused;
+    struct timespec moment = {0, 50 * 1000000L};
+    nanosleep(&moment, NULL);
+    static char one[65536];
+    long piece = fpathconf(nonblock_ends[0], _PC_PIPE_BUF);
+    return (void *)(intptr_t)read(nonblock_ends[0], one, (size_t)piece);
+}
+
+static void pipes_nonblocking(void)
+{
+    static char bytes[3 * 65536], back[65536];
+    memset(bytes, 'p', sizeof bytes);
+    alarm(60); /* a read or write that waits after all ends clib, saying so */
+    int ends[2];
+    char one;
+
+    check(pipe2(ends, O_NONBLOCK) == 0 && (fcntl(ends[0], F_GETFL) & O_NONBLOCK) && (fcntl(ends[1], F_GETFL) & O_NONBLOCK),
+          "pipe2(O_NONBLOCK): both ends say O_NONBLOCK");
+    errno = 0;
+    check(read(ends[0], &one, 1) == -1 && errno == EAGAIN, "a read of an empty O_NONBLOCK pipe: EAGAIN, not a wait");
+    struct pollfd in = {ends[0], POLLIN, 0};
+    check(poll(&in, 1, 0) == 0, "poll: an empty pipe is not readable");
+    check(write(ends[1], "ab", 2) == 2 && read(ends[0], back, sizeof back) == 2 && memcmp(back, "ab", 2) == 0,
+          "an O_NONBLOCK pipe: what is there is read");
+    errno = 0;
+    check(read(ends[0], &one, 1) == -1 && errno == EAGAIN, "and once read, EAGAIN again");
+    close(ends[0]);
+    close(ends[1]);
+
+    /* fcntl and ioctl set it; a dup shares it; clearing it clears it. */
+    check(pipe(ends) == 0 && !(fcntl(ends[0], F_GETFL) & O_NONBLOCK), "pipe: blocking to begin with");
+    int copy = dup(ends[0]);
+    check(fcntl(ends[0], F_SETFL, fcntl(ends[0], F_GETFL) | O_NONBLOCK) == 0 && (fcntl(copy, F_GETFL) & O_NONBLOCK),
+          "fcntl(F_SETFL, O_NONBLOCK) on a pipe: kept, and its dup has it too");
+    errno = 0;
+    check(read(copy, &one, 1) == -1 && errno == EAGAIN, "a read on the dup: EAGAIN");
+    int off = 0, on = 1;
+    check(ioctl(ends[0], FIONBIO, &off) == 0 && !(fcntl(copy, F_GETFL) & O_NONBLOCK),
+          "ioctl(FIONBIO, 0) clears it, for the dup too");
+    check(ioctl(ends[1], FIONBIO, &on) == 0 && (fcntl(ends[1], F_GETFL) & O_NONBLOCK) && (fcntl(ends[1], F_GETFL) & O_ACCMODE) == O_WRONLY,
+          "ioctl(FIONBIO, 1) on the write end: O_NONBLOCK, still write-only");
+    close(copy);
+
+    /* A full pipe: each write of PIPE_BUF bytes is one message, until the
+     * queue is full; then EAGAIN, nothing written. */
+    long piece = fpathconf(ends[1], _PC_PIPE_BUF);
+    int fills = 0;
+    ssize_t put;
+    while (fills < 1000 && (put = write(ends[1], bytes, (size_t)piece)) == piece)
+        fills++;
+    int full_errno = errno;
+    check(put == -1 && full_errno == EAGAIN && fills >= 1 && fills < 1000,
+          "writes into an O_NONBLOCK pipe until it is full: then EAGAIN, not a wait");
+    errno = 0;
+    check(write(ends[1], bytes, 1) == -1 && errno == EAGAIN, "a full pipe: even one byte is EAGAIN");
+    struct pollfd out = {ends[1], POLLOUT, 0};
+    check(poll(&out, 1, 0) == 0, "poll: a full pipe is not writable");
+
+    /* Room for one message: a write of three messages' bytes is partial,
+     * one message of them. */
+    check(read(ends[0], back, (size_t)piece) == piece, "one message read from the full pipe");
+    check(poll(&out, 1, 0) == 1 && (out.revents & POLLOUT), "poll: writable again, with room for one");
+    put = write(ends[1], bytes, 3 * (size_t)piece);
+    check(put == piece, "a write bigger than the room left: partial, what fitted");
+    if (put != piece)
+        printf("clib: the partial write wrote %ld of %ld\n", (long)put, 3 * piece);
+
+    /* A poll waiting for room wakes when another thread reads. */
+    nonblock_ends[0] = ends[0];
+    nonblock_ends[1] = ends[1];
+    pthread_t drainer;
+    long long start = now_ns(CLOCK_MONOTONIC);
+    out.revents = 0;
+    int woke = pthread_create(&drainer, NULL, nonblock_drain_later, NULL) == 0 && poll(&out, 1, 5000) == 1 && (out.revents & POLLOUT);
+    long long waited_ms = (now_ns(CLOCK_MONOTONIC) - start) / 1000000;
+    void *drained = NULL;
+    pthread_join(drainer, &drained);
+    check(woke && waited_ms < 4000 && (intptr_t)drained == piece,
+          "poll for POLLOUT on a full pipe: woken when another thread reads, not at its timeout");
+
+    /* What is left read back - the fills, less the one read, plus the
+     * partial write's, less the drainer's - then EAGAIN; the writer
+     * gone, the end. (FIONBIO above made the read end wait again.) */
+    fcntl(ends[0], F_SETFL, O_NONBLOCK);
+    int drained_all = 1;
+    for (int i = 0; i < fills - 1; i++) {
+        ssize_t got = read(ends[0], back, (size_t)piece);
+        if (got <= 0)
+            drained_all = 0;
+        if (got <= 0)
+            break;
+    }
+    errno = 0;
+    check(drained_all && read(ends[0], &one, 1) == -1 && errno == EAGAIN, "everything written read back, then EAGAIN");
+    close(ends[1]);
+    check(read(ends[0], &one, 1) == 0, "the write end closed: an O_NONBLOCK read says the end (0), not EAGAIN");
+    close(ends[0]);
+
+    /* Nobody reading: EPIPE, as a blocking write says. */
+    check(pipe2(ends, O_NONBLOCK) == 0, "another pipe");
+    close(ends[0]);
+    errno = 0;
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE, "an O_NONBLOCK write with the read end closed: EPIPE");
+    close(ends[1]);
+    errno = 0;
+    check(pipe2(ends, 0x40000000) == -1 && errno == EINVAL, "pipe2 with a flag it does not know: EINVAL");
+    alarm(0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && strcmp(argv[1], "job-child") == 0)
@@ -2259,6 +2378,7 @@ int main(int argc, char **argv)
     for_rust_std();
     job_control();
     thread_masks();
+    pipes_nonblocking();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

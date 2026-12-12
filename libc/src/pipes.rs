@@ -17,12 +17,25 @@
 //!
 //! Writing to a pipe nobody reads fails with EPIPE (no SIGPIPE: signals
 //! reach a program here only from itself).
+//!
+//! **O_NONBLOCK** (pipe-nonblock-1) is kept on the end, so every
+//! descriptor `dup` made of it shares it, as POSIX's open file
+//! description does; `fcntl(F_SETFL)`, `pipe2` and `ioctl(FIONBIO)` set
+//! it. Then nothing waits: a read with nothing there fails with EAGAIN
+//! (`Reader::read_now`); a write finding the channel's queue full
+//! (abi::CHANNEL_QUEUE_MAX messages; a send never waits, QueueFull)
+//! fails with EAGAIN if it wrote nothing, or says how much it wrote. A
+//! write of DATA_MAX bytes or fewer (fpathconf's _PC_PIPE_BUF) is one
+//! message: all of it or none. No kernel change was needed: the channel
+//! says whether a message is there (taaj::poll) and whether a send
+//! would find room (abi::wait::WRITABLE), without waiting.
 
 use crate::descriptors::{fail, with, Open};
-use crate::errno::{EFAULT, EMFILE, EPIPE, EIO, ENFILE};
+use crate::errno::{EAGAIN, EFAULT, EINVAL, EMFILE, EPIPE, EIO, ENFILE};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_int;
+use core::sync::atomic::{AtomicBool, Ordering};
 use taaj::sync::Mutex;
 use taaj::{Error, Handle};
 
@@ -43,6 +56,8 @@ impl Drop for Channel {
 pub(crate) struct Reader {
     pub(crate) channel: Channel,
     held: Mutex<Held>,
+    /// O_NONBLOCK, for every descriptor of this end.
+    pub(crate) nonblocking: AtomicBool,
 }
 
 struct Held {
@@ -53,7 +68,56 @@ struct Held {
 
 impl Reader {
     pub(crate) fn new(channel: Handle) -> Reader {
-        Reader { channel: Channel(channel), held: Mutex::new(Held { bytes: Vec::new(), taken: 0, ended: false }) }
+        Reader {
+            channel: Channel(channel),
+            held: Mutex::new(Held { bytes: Vec::new(), taken: 0, ended: false }),
+            nonblocking: AtomicBool::new(false),
+        }
+    }
+
+    /// A read as `read(2)` makes it: `read`'s, or with O_NONBLOCK
+    /// `read_now`'s - EAGAIN for nothing there yet.
+    pub(crate) fn read_as_asked(&self, out: &mut [u8]) -> isize {
+        if !self.nonblocking.load(Ordering::Relaxed) {
+            return self.read(out) as isize;
+        }
+        match self.read_now(out) {
+            Some(n) => n as isize,
+            None => fail(EAGAIN),
+        }
+    }
+
+    /// As `read`, but never waiting: None if nothing is there now - or
+    /// if another thread is reading this end (it holds the bytes, and
+    /// is waiting for the next message itself).
+    pub(crate) fn read_now(&self, out: &mut [u8]) -> Option<usize> {
+        let mut held = self.held.try_lock()?;
+        loop {
+            if held.taken < held.bytes.len() {
+                let n = out.len().min(held.bytes.len() - held.taken);
+                out[..n].copy_from_slice(&held.bytes[held.taken..held.taken + n]);
+                held.taken += n;
+                return Some(n);
+            }
+            if held.ended {
+                return Some(0);
+            }
+            // A message, or the end, there now: the receive below does
+            // not wait.
+            if !matches!(taaj::poll(&[self.channel.0]), Ok(Some(_))) {
+                return None;
+            }
+            let mut message = [0u8; abi::MESSAGE_MAX as usize];
+            match taaj::receive(self.channel.0, &mut message, &mut []) {
+                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
+                    held.bytes.clear();
+                    held.bytes.extend_from_slice(&message[1..length]);
+                    held.taken = 0;
+                }
+                Ok(_) => {}
+                Err(_) => held.ended = true,
+            }
+        }
     }
 
     /// Up to `out.len()` bytes, waiting until there are some; 0 at the
@@ -115,18 +179,66 @@ impl Reader {
     }
 }
 
+/// The end of a stream that is written: the channel, and O_NONBLOCK.
+pub(crate) struct Writer {
+    pub(crate) channel: Channel,
+    /// O_NONBLOCK, for every descriptor of this end.
+    pub(crate) nonblocking: AtomicBool,
+}
+
+impl Writer {
+    pub(crate) fn new(channel: Handle) -> Writer {
+        Writer { channel: Channel(channel), nonblocking: AtomicBool::new(false) }
+    }
+}
+
 /// A pipe's read end, shared by its descriptors (and threads).
 pub(crate) type ReadEnd = Arc<Reader>;
 /// A pipe's write end, shared by its descriptors.
-pub(crate) type WriteEnd = Arc<Channel>;
+pub(crate) type WriteEnd = Arc<Writer>;
 
-/// Writes `bytes` on a write end, as stream DATA messages.
+/// Writes `bytes` on a write end, as stream DATA messages: waiting for
+/// room, or with O_NONBLOCK `write_now`.
 pub(crate) fn write(end: &WriteEnd, bytes: &[u8]) -> isize {
-    match taaj::write_to_stream(end.0, bytes) {
+    if end.nonblocking.load(Ordering::Relaxed) {
+        return write_now(end, bytes);
+    }
+    match taaj::write_to_stream(end.channel.0, bytes) {
         Ok(()) => bytes.len() as isize,
         Err(Error::PeerClosed) => fail(EPIPE),
         Err(_) => fail(EIO),
     }
+}
+
+/// A write that never waits: a message of up to DATA_MAX bytes at a
+/// time while the queue has room. EAGAIN if not even the first found
+/// room - so DATA_MAX bytes or fewer go all or none (POSIX's PIPE_BUF
+/// rule) - else how many bytes went; a peer gone, EPIPE as for any
+/// write, unless some went first.
+fn write_now(end: &WriteEnd, bytes: &[u8]) -> isize {
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    message[0] = abi::stream::DATA;
+    let mut written = 0;
+    for chunk in bytes.chunks(abi::stream::DATA_MAX) {
+        message[1..=chunk.len()].copy_from_slice(chunk);
+        let code = match taaj::send(end.channel.0, &message[..=chunk.len()], &[]) {
+            Ok(()) => {
+                written += chunk.len();
+                continue;
+            }
+            Err(Error::QueueFull) => EAGAIN,
+            Err(Error::PeerClosed) => EPIPE,
+            Err(_) => EIO,
+        };
+        return if written > 0 { written as isize } else { fail(code) };
+    }
+    written as isize
+}
+
+/// Whether a write on `end` would not wait now: room in the queue, or a
+/// peer gone (which the write then says). Without waiting (poll).
+pub(crate) fn writable_now(end: &WriteEnd) -> bool {
+    matches!(taaj::object_wait_for(&[[end.channel.0, abi::wait::WRITABLE]], Some(0)), Ok(Some(_)))
 }
 
 /// `pipe(fds)`: a new pipe; `fds[0]` reads what `fds[1]` writes. The
@@ -150,7 +262,7 @@ pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
             state.table[read] = None; // closes read_end
             return None;
         };
-        state.table[write] = Some(Open::PipeWrite(Arc::new(Channel(write_end))));
+        state.table[write] = Some(Open::PipeWrite(Arc::new(Writer::new(write_end))));
         Some((read, write))
     });
     match ends {
@@ -170,21 +282,34 @@ pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
 }
 
 /// `pipe2(fds, flags)`: as pipe; with O_CLOEXEC both ends are kept from
-/// the programs this one starts (spawn.rs). O_NONBLOCK is not kept -
-/// the ends wait.
+/// the programs this one starts (spawn.rs); with O_NONBLOCK neither end
+/// waits (above). Any other flag: EINVAL, and no pipe.
 ///
 /// # Safety
 /// As pipe.
 #[no_mangle]
 pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return fail(EINVAL);
+    }
     // SAFETY: the caller's promise.
     let made = unsafe { pipe(fds) };
-    if made == 0 && flags & O_CLOEXEC != 0 {
+    if made == 0 && flags != 0 {
         // SAFETY: pipe wrote both.
         let (read, write) = unsafe { (*fds, *fds.add(1)) };
         with(|state| {
-            state.set_cloexec(read as usize, true);
-            state.set_cloexec(write as usize, true);
+            if flags & O_CLOEXEC != 0 {
+                state.set_cloexec(read as usize, true);
+                state.set_cloexec(write as usize, true);
+            }
+            if flags & O_NONBLOCK != 0 {
+                if let Some(Some(Open::PipeRead(end))) = state.table.get(read as usize) {
+                    end.nonblocking.store(true, Ordering::Relaxed);
+                }
+                if let Some(Some(Open::PipeWrite(end))) = state.table.get(write as usize) {
+                    end.nonblocking.store(true, Ordering::Relaxed);
+                }
+            }
         });
     }
     made
@@ -192,6 +317,8 @@ pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
 
 /// open's O_CLOEXEC (fcntl.h).
 pub(crate) const O_CLOEXEC: c_int = 0o2000000;
+/// O_NONBLOCK (fcntl.h).
+pub(crate) const O_NONBLOCK: c_int = 0o4000;
 
 /// A pipe for this library's own use (the shell's, system's, popen's):
 /// both ends close-on-exec, so that a program started while it is open

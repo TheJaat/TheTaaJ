@@ -683,7 +683,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 Some(Open::Output) => Some(Source::Output),
                 Some(Open::Error) => Some(Source::Error),
                 Some(Open::PipeRead(end)) => Some(Source::Channel { handle: end.channel.0, reads: true }),
-                Some(Open::PipeWrite(end)) => Some(Source::Channel { handle: end.0, reads: false }),
+                Some(Open::PipeWrite(end)) => Some(Source::Channel { handle: end.channel.0, reads: false }),
                 Some(Open::File(shared)) => {
                     let (offset, flags) = {
                         let file = shared.lock();

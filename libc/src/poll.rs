@@ -79,9 +79,19 @@ fn now(fd: c_int) -> Now {
         },
         Some(Open::PipeWrite(end)) => {
             // Nothing is sent back on a pipe: a write end that is
-            // "ready" to receive has a closed peer.
-            let closed = matches!(taaj::poll(&[end.0]), Ok(Some(_)));
-            Now { revents: if closed { POLLERR } else { WRITE }, wait_on: None, unknown: false }
+            // "ready" to receive has a closed peer. Otherwise writable
+            // while its queue has room for a message (DATA_MAX bytes,
+            // PIPE_BUF's and more) - else waited for (pipe-nonblock-1:
+            // it said writable always, and a loop of O_NONBLOCK writes
+            // would spin on EAGAIN).
+            let channel = end.channel.0;
+            if matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+                Now { revents: POLLERR, wait_on: None, unknown: false }
+            } else if crate::pipes::writable_now(&end) {
+                Now { revents: WRITE, wait_on: None, unknown: false }
+            } else {
+                Now { revents: 0, wait_on: Some([channel, abi::wait::WRITABLE]), unknown: false }
+            }
         }
         Some(Open::Output | Open::Error) => Now { revents: WRITE, wait_on: None, unknown: false },
         Some(Open::File(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
