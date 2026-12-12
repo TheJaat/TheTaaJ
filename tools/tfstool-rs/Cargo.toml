@@ -9,3 +9,7 @@ publish = false
 # Only our own: the format and the volume, shared with the file service
 # inside TheTaaJ (they are no_std, so the same code runs in both).
 taajfs = { path = "../../taajfs" }
+# Encrypted volumes (K184): the audited library seals real secrets
+# (K177), and keyd's form wraps the master key.
+crypto = { path = "../../crypto", features = ["audited"] }
+keyring = { path = "../../keyring", features = ["audited"] }

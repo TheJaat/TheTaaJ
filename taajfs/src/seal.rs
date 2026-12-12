@@ -282,10 +282,11 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     }
 
     /// An encrypted volume on `inner`, opened: `unwrap` is asked for the
-    /// master key of each key slot (its key's name, the wrapped key), and
+    /// master key of each key slot (its key's name, the volume id the
+    /// wrapping is bound to, the wrapped key), and
     /// the first it gives opens the volume. The superblock slot used is
     /// the newest whose MAC holds, as the volume picks it.
-    pub fn open(inner: D, mut crypto: C, mut unwrap: impl FnMut(&str, &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]>) -> Result<Sealed<D, C>, OpenError> {
+    pub fn open(inner: D, mut crypto: C, mut unwrap: impl FnMut(&str, &[u8; VOLUME_ID_SIZE], &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]>) -> Result<Sealed<D, C>, OpenError> {
         let mut inner = inner;
         let mut blocks = [empty_block(), empty_block()];
         let mut encrypted = [false; 2];
@@ -314,7 +315,8 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                 }
                 names.push(String::from(name));
                 let wrapped: [u8; WRAPPED_SIZE] = block[at + KEY_NAME_MAX..at + SLOT_SIZE].try_into().expect("72 bytes");
-                if let Some(key) = unwrap(name, &wrapped) {
+                let volume_id: [u8; VOLUME_ID_SIZE] = block[VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].try_into().expect("16 bytes");
+                if let Some(key) = unwrap(name, &volume_id, &wrapped) {
                     master = Some(key);
                     break 'found;
                 }

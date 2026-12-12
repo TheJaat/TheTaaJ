@@ -118,7 +118,7 @@ fn made(crypto: &Test, blocks: u32) -> Volume<Disk> {
 
 /// The volume on `disk`, opened with the test's key and mounted.
 fn mounted(crypto: &Test, disk: MemDevice) -> taajfs::volume::Result<Volume<Disk>> {
-    let sealed = Sealed::open(disk, crypto.clone(), |name, wrapped| (name == KEY_NAME).then(|| unwrap(&WRAPPING, wrapped)).flatten())
+    let sealed = Sealed::open(disk, crypto.clone(), |name, _, wrapped| (name == KEY_NAME).then(|| unwrap(&WRAPPING, wrapped)).flatten())
         .map_err(|e| Error::Corrupt(format!("{e:?}")))?;
     Volume::mount(sealed)
 }
@@ -216,13 +216,13 @@ fn a_wrong_key_is_refused_before_anything_is_read() {
     let crypto = Test::new();
     let disk = disk(filled(&crypto));
     // No key for the slot's name, or the wrong one: WrongKey, naming it.
-    let none = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _| None);
+    let none = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _, _| None);
     assert_eq!(none.err(), Some(OpenError::WrongKey(vec![KEY_NAME.to_string()])));
-    let wrong = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, wrapped| unwrap(&[8; 32], wrapped));
+    let wrong = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _, wrapped| unwrap(&[8; 32], wrapped));
     assert_eq!(wrong.err(), Some(OpenError::WrongKey(vec![KEY_NAME.to_string()])));
     // A master key that is not this volume's (a slot put there from
     // another): no superblock's MAC holds.
-    let other = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _| Some([9; 32]));
+    let other = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _, _| Some([9; 32]));
     assert!(matches!(other.err(), Some(OpenError::Damaged(_))));
     // Without the seal: the volume is refused by its version, or (read
     // raw) its tree is ciphertext.
@@ -231,7 +231,7 @@ fn a_wrong_key_is_refused_before_anything_is_read() {
     // A volume that is not encrypted: told so.
     let mut plain = MemDevice::new(64);
     taajfs::volume::format17(&mut plain, 64).unwrap();
-    assert_eq!(Sealed::open(plain, crypto.clone(), |_, _| None).err(), Some(OpenError::NotEncrypted));
+    assert_eq!(Sealed::open(plain, crypto.clone(), |_, _, _| None).err(), Some(OpenError::NotEncrypted));
 }
 
 trait CloneBlocks {
@@ -296,7 +296,7 @@ fn a_flipped_bit_in_any_block_is_found_or_read_from_a_copy_and_never_read_as_dat
         let expected = read_whole(&crypto, disk.clone_blocks()).unwrap();
         // Which blocks the whole volume's reading reaches.
         let read = Rc::new(RefCell::new(HashSet::new()));
-        let sealed = Sealed::open(Reads { inner: disk.clone_blocks(), read: read.clone() }, crypto.clone(), |_, w| unwrap(&WRAPPING, w)).unwrap();
+        let sealed = Sealed::open(Reads { inner: disk.clone_blocks(), read: read.clone() }, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
         let mut whole = Volume::mount(sealed).unwrap();
         // What the mount reads of the older slot's tree (to keep it for
         // repairs) is not needed to read the volume: not counted.

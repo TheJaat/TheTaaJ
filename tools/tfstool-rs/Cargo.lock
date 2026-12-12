@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "crypto"
+version = "0.1.0"
+
+[[package]]
+name = "keyring"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "taajfs"
 version = "0.1.0"
 
@@ -10,5 +21,7 @@ version = "0.1.0"
 name = "tfstool"
 version = "0.1.0"
 dependencies = [
+ "crypto",
+ "keyring",
  "taajfs",
 ]
