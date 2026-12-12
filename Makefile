@@ -732,7 +732,7 @@ SH1_KEYS = c o m m a n d spc minus v spc l s ret \
            t a b v a r equal 7 ret e c h o spc shift-4 t a b v tab ret \
            t r a p spc apostrophe e c h o spc g o t spc t e r m apostrophe spc shift-t shift-e shift-r shift-m semicolon spc k i l l spc minus shift-t shift-e shift-r shift-m spc shift-4 shift-4 semicolon spc t r u e ret \
            t r a p spc apostrophe e c h o spc g o t spc h u p apostrophe spc shift-h shift-u shift-p semicolon spc k i l l spc minus s spc shift-h shift-u shift-p spc shift-4 shift-4 semicolon spc t r u e ret \
-           t r a p spc apostrophe e c h o spc g o t spc c h l d apostrophe spc shift-c shift-h shift-l shift-d semicolon spc h e l l o spc shift-7 ret \
+           t r a p spc apostrophe e c h o spc g o t spc c h l d apostrophe spc shift-c shift-h shift-l shift-d semicolon spc w c spc w e l c o m e spc shift-7 ret \
            w a i t semicolon spc t r u e semicolon spc t r a p spc minus spc shift-t shift-e shift-r shift-m spc shift-h shift-u shift-p spc shift-c shift-h shift-l shift-d ret \
            shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t equal 1 ret e c h o spc apostrophe q spc q apostrophe spc h l ret e c h o spc a spc shift-backslash spc shift-backslash spc x ctrl-u w r i t e spc b i n slash h l n e w spc x ret see:[shell],/bin,changed r m spc b i n slash h l n e w ret w r i t e spc h l r o o t spc x ret see:[shell],the,root,changed r m spc h l r o o t ret u n s e t spc shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t ret
 # What an option does is drawn beside it on the screen only: the log has

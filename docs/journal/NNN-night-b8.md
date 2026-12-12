@@ -73,6 +73,12 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
   - Fix: `.` in their place, and a comment at the variable.
   - Proof: the variable passed through the real Makefile and a shell matches both lines as the shell's `println!` writes them. The batch's full test is the first boot.
 - **`unsafe-check` would have stopped here: `term.rs`'s write of SETTINGS had no safety comment of its own** (TheJat-WSL too). Added.
+- **`kill -s HUP $$` printed `kill`'s usage, and the CHLD trap's test started no program (both found by TheJat-WSL, booting `night-b19`, 2026-12-12).**
+  - *Evidence:* `boot64-test`: `FAIL: no output matching "^got hup\s*$"`; the log has the usage line for `kill -s HUP $$`, and "unknown command: hello".
+  - *Cause:* in `shell.rs`, one pattern served `kill -NAME TARGET` and `kill -s NAME TARGET`, and its guard wanted a dash on the name in both; with `-s` the name has none, so it never matched. And shell-7's test typed `hello &`: `hello` is a boot module, not a program on the test's disk, so nothing started and no SIGCHLD came.
+  - *Fix:* a pattern for each form, both through `signal_named`. The test types `wc welcome &`.
+  - *Proof:* `cargo check` of `shell`; the boot is written below the batch's merge, or is its test64.
+
 1. **term-24's shell did not compile with K45's.**
    - Evidence: after the textual merge, `cargo check` of `shell` gave three errors:
      - `watch` takes three arguments: K45 made the wait list `[handle, kind]` pairs, and `shell-13`'s `Source::Bin` watch gave two;
