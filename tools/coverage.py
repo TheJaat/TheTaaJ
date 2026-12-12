@@ -41,6 +41,10 @@ OUT = os.path.join(ROOT, "build/coverage")
 CRATES = ["kernel/kernel64", "kernel/abi", "input", "console", "heap", "fileserver", "registry", "taajfs",
           "virtio", "ahci", "nvme", "acpi", "e1000", "usb", "crypto", "net", "wifi", "gdbremote", "tls", "pkg", "keyring", "gfx", "ttf", "image", "gui", "syslog", "script", "devices", "servicefile", "protocols", "ring", "tools/idl", "tools/mkiso", "fat", "ext4", "ntfs"]
 HOST = "x86_64-unknown-linux-gnu"
+# Crates whose tests are built at opt-level 1 under coverage (taajfs-cov-
+# speed-1): the same lines counted (taajfs: 7230 either way, the same
+# per cent), in a third of the CPU. Others as they were.
+OPTIMIZED = {"taajfs"}
 IGNORE = r"(/\.cargo/|/rustc/|/tests\.rs$|/tests/|/build/coverage/)"
 
 
@@ -78,10 +82,15 @@ def measure(crate, rust, profdata, cov):
     raw = os.path.join(OUT, "raw", crate.replace("/", "-"))
     shutil.rmtree(raw, ignore_errors=True)
     os.makedirs(raw)
+    # TAAJ_COVERAGE: a crate's longest tests may run smaller here (the
+    # same lines, fewer rounds: taajfs's `covering()`).
     env = dict(os.environ,
+               TAAJ_COVERAGE="1",
                RUSTFLAGS="-C instrument-coverage",
                CARGO_TARGET_DIR=os.path.join(OUT, "target"),
                LLVM_PROFILE_FILE=os.path.join(raw, "%p-%m.profraw"))
+    if crate in OPTIMIZED:
+        env["CARGO_PROFILE_DEV_OPT_LEVEL"] = "1"
     cargo = ["rustup", "run", rust, "cargo", "test", "--tests", "--target", HOST]
     done = subprocess.run(cargo + ["-q"], cwd=where, env=env, capture_output=True, text=True)
     if done.returncode != 0:

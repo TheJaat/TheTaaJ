@@ -1507,10 +1507,11 @@ mod tests {
         assert_eq!(v.query("d", r#"MAIL:from == "a*" || rating == 2"#).unwrap(), ["again", "e/deep"]);
     }
 
-    #[test]
-    fn volumes_of_every_version_check_clean() {
+    /// Volumes of each of `versions`, populated, checked clean: the
+    /// files and directories each report counts.
+    fn versions_check_clean(versions: &[u32]) -> BTreeMap<u32, (u64, u64)> {
         let mut files = BTreeMap::new();
-        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] {
+        for &version in versions {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();
@@ -1520,12 +1521,25 @@ mod tests {
             assert_eq!(report.in_use, u64::from(used), "version {version}: the blocks in use are the volume's");
             files.insert(version, (report.files, report.directories));
         }
+        files
+    }
+
+    // Every version, in two tests that run side by side (as one, it was
+    // among the longest of taajfs's under coverage).
+    #[test]
+    fn volumes_of_later_versions_check_clean() {
+        let files = versions_check_clean(&[14, 15, 16, 17, 18, 19, 20]);
         // The files counted are the live tree's: a snapshot's are not.
         assert_eq!(files[&15], (files[&14].0 - 1, files[&14].1));
         assert_eq!(files[&17], (files[&16].0 + 1, files[&16].1));
         assert_eq!(files[&18], (files[&17].0 + 1, files[&17].1));
         assert_eq!(files[&19], (files[&18].0 + 1, files[&18].1));
         assert_eq!(files[&20], (files[&19].0 + 1, files[&19].1));
+    }
+
+    #[test]
+    fn volumes_of_earlier_versions_check_clean() {
+        versions_check_clean(&[1, 4, 7, 8, 10, 11, 12, 13]);
         // Made as version 8 straight away, its map past the index's bits.
         let total = (INLINE8_BITS + 500) as u32;
         let mut device = MemDevice::new(total);

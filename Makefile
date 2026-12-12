@@ -3465,11 +3465,11 @@ deskbench64-test: iso64 cprogs64 tfstool-rs
 	@echo "deskbench64-test passed"
 
 gui64-test: iso64 cprogs64 tfstool-rs
-	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: the input method, gldemo and browse
+	@# 24 MiB: the input method, gldemo, browse, clock and calendar
 	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
-	@# go on this disk; the 12 MiB one had about 260 blocks free before
-	@# them (desktop-5's journal entry, bug 1).
-	$(call make-test-disk,$(GUI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
+	@# go on this disk, more than on any other. 16 MiB left 158 blocks
+	@# free of the 160 asked for (night-b5's journal entry).
+	$(call make-test-disk,$(GUI64_LOG).disk,6144,ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
