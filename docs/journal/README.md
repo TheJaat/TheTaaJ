@@ -395,6 +395,121 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 385 | [Ninja on TheTaaJ (ninja-1) (MaK-WSL/night, merged after its night test)](385-ninja-1.md) | written | `a7c00fcd` (TheKernel `141857e`) |
 | 386 | [Git on TheTaaJ: upstream git 2.56.1, built for it, making repositories any git reads (git-1, K260 first step) (MaK-WSL/night, merged after its night test)](386-git-1.md) | written | `f25bea21` (TheKernel `141857e`) |
 | 387 | [The night's batch 3, its test failures fixed (night-b3) (MaK-WSL/night, merged after its night test)](387-night-b3.md) | written | `fa22970e` (TheKernel `141857e`) |
+| 388 | [Where a boot's time goes, again, and the self-tests only when asked for (boot-5, K259 steps 1-2) (MaK-WSL/night, merged after its night test)](388-boot-5.md) | written | `73c59e38` (TheKernel `494834f`) |
+| 389 | [What the system is and runs on: sysinfo, lsdev and an About page (sysinfo-1, K227) (MaK-WSL/night, merged after its night test)](389-sysinfo-1.md) | written | `c9a78e05` (TheKernel `494834f`) |
+| 390 | [The last boot's crash, kept through a power-off: the loader's side (crash-rec-1, K224) (MaK-WSL/night, merged after its night test)](390-crash-rec-1.md) | written | `7e6055d1` (TheKernel `494834f`) |
+| 391 | [A panic's last words, kept by the firmware (crash-words-1) (MaK-WSL/night, merged after its night test)](391-crash-words-1.md) | written | `b8f2421e` (TheKernel `494834f`) |
+| 392 | [Every way the kernel stops leaves its last words in the firmware (crash-words-2, K224) (MaK-WSL/night, merged after its night test)](392-crash-words-2.md) | written | `92f340df` (TheKernel `494834f`) |
+| 393 | [The AArch64 kernel writes its crash record to the firmware too (crash-rec-2, K224) (MaK-WSL/night, merged after its night test)](393-crash-rec-2.md) | written | `dae74720` (TheKernel `494834f`) |
+| 394 | [The debugger's kernel side, 1: stable thread ids, a thread list, start stopped, detach (debug-kernel-1) (MaK-WSL/night, merged after its night test)](394-debug-kernel-1.md) | written | `f762ce9e` (TheKernel `494834f`) |
+| 395 | [Starting a program stopped through init, and the debugger-ends test (debug-init-stopped) (MaK-WSL/night, merged after its night test)](395-debug-init-stopped.md) | written | `655db393` (TheKernel `494834f`) |
+| 396 | [The debugger's kernel side, 2: hardware single-step, breakpoints and watchpoints (debug-kernel-2) (MaK-WSL/night, merged after its night test)](396-debug-kernel-2.md) | written | `e1268760` (TheKernel `494834f`) |
+| 397 | [Exec that keeps the pid, step 1: the rules, host-tested (j57-1) (MaK-WSL/night, merged after its night test)](397-j57-1.md) | written | `52ddbc61` (TheKernel `494834f`) |
+| 398 | [Exec that keeps the pid, step 2: the process record on the rules (j57-2) (MaK-WSL/night, merged after its night test)](398-j57-2.md) | written | `45798549` (TheKernel `494834f`) |
+| 399 | [Exec that keeps the pid, step 3: PROCESS_PREPARE (j57-3) (MaK-WSL/night, merged after its night test)](399-j57-3.md) | written | `54e2fab0` (TheKernel `494834f`) |
+| 400 | [Exec that keeps the pid, step 4: PROCESS_EXEC (j57-4) (MaK-WSL/night, merged after its night test)](400-j57-4.md) | written | `47092928` (TheKernel `494834f`) |
+| 401 | [Exec that keeps the pid, step 5: init, libc and a boot test (j57-5) (MaK-WSL/night, merged after its night test)](401-j57-5.md) | written | `39c2ac55` (TheKernel `494834f`) |
+| 402 | [Exec that keeps the pid, step 6: init can read an exec's request (j57-6) (MaK-WSL/night, merged after its night test)](402-j57-6.md) | written | `7f263498` (TheKernel `494834f`) |
+| 403 | [The debugger and exec, joined (debug-kernel-2-j57) (MaK-WSL/night, merged after its night test)](403-debug-kernel-2-j57.md) | written | `efc6c595` (TheKernel `494834f`) |
+| 404 | [Windows that outlive the display, and 32 of them (desktop-3, K204) (MaK-WSL/night, merged after its night test)](404-desktop-3.md) | written | `7ad996fa` (TheKernel `494834f`) |
+| 405 | [What the GPU is sent: only what changed, in one go (gpu-2, K229's first step) (MaK-WSL/night, merged after its night test)](405-gpu-2.md) | written | `83a967b7` (TheKernel `494834f`) |
+| 406 | [A light theme, snapping, virtual desktops (desktop-4, K231 and K233's first steps) (MaK-WSL/night, merged after its night test)](406-desktop-4.md) | written | `2b1f5e76` (TheKernel `494834f`) |
+| 407 | [German and French keyboards, dead keys; a media player; the browser's design; two screens measured (desktop-5, K234, K236, K235, K232) (MaK-WSL/night, merged after its night test)](407-desktop-5.md) | written | `4bee9c0a` (TheKernel `494834f`) |
+| 408 | [Two monitors on one GPU, a scale each; the screens' memory in pieces (desktop-6, K232) (MaK-WSL/night, merged after its night test)](408-desktop-6.md) | written | `8ca4dee2` (TheKernel `494834f`) |
+| 409 | [Input methods: Chinese typed as pinyin, through a window of its own (ime-1, K234) (MaK-WSL/night, merged after its night test)](409-ime-1.md) | written | `411a3dd4` (TheKernel `494834f`) |
+| 410 | [A software rasteriser with OpenGL ES 2's model, and the paths to a GPU (gl-1, K230) (MaK-WSL/night, merged after its night test)](410-gl-1.md) | written | `ad6dfcd2` (TheKernel `494834f`) |
+| 411 | [HTML read and laid out: `browse`, a reader of local pages (browse-1, K235) (MaK-WSL/night, merged after its night test)](411-browse-1.md) | written | `4b116c9e` (TheKernel `494834f`) |
+| 412 | [desktop-7: the lost "/" and "." found (a test's), a GPU's screens' memory sized by its outputs, and a clock and a calendar (K232, K236) (MaK-WSL/night, merged after its night test)](412-desktop-7.md) | written | `91628abf` (TheKernel `494834f`) |
+| 413 | [desktop-8: a display controller's screens' budget given back when freed, and a GPU driver started again on the same screen (K232) (MaK-WSL/night, merged after its night test)](413-desktop-8.md) | written | `978fa281` (TheKernel `494834f`) |
+| 414 | [A stable toolkit, its lock, and a guide for app makers (toolkit-1) (MaK-WSL/night, merged after its night test)](414-toolkit-1.md) | written | `634af93f` (TheKernel `494834f`) |
+| 415 | [desktop-9: the toolkit's gaps filled - a grid, a large label, attention and notices, a timed wait (toolkit 1.1); clock and calendar on them (K236, K275) (MaK-WSL/night, merged after its night test)](415-desktop-9.md) | written | `812ee234` (TheKernel `494834f`) |
+| 416 | [browse-2: a CSS subset, pictures and forward for TheTaaJ's own reader (K235) (MaK-WSL/night, merged after its night test)](416-browse-2.md) | written | `35ad6a61` (TheKernel `494834f`) |
+| 417 | [ime-2: a second input method - Devanagari by transliteration, its words shaped as HarfBuzz shapes them (K234) (MaK-WSL/night, merged after its night test)](417-ime-2.md) | written | `1db9112c` (TheKernel `494834f`) |
+| 418 | [browse-3: pages from the web, and forms, for TheTaaJ's own reader (K235) (MaK-WSL/night, merged after its night test)](418-browse-3.md) | written | `c9e17de7` (TheKernel `494834f`) |
+| 419 | [text-1: small TrueType text drawn better (K231) (MaK-WSL/night, merged after its night test)](419-text-1.md) | written | `f22ba1df` (TheKernel `494834f`) |
+| 420 | [Programs and GL ES 2's API for the software rasteriser (gl-2, K230) (MaK-WSL/night, merged after its night test)](420-gl-2.md) | written | `0d23c4f3` (TheKernel `494834f`) |
+| 421 | [Hard float for every program (hardfloat-1) (MaK-WSL/night, merged after its night test)](421-hardfloat-1.md) | written | `29d8ca4a` (TheKernel `494834f`) |
+| 422 | [Chapter 15's code quotes brought back to the code (docs-ch15-quotes) (MaK-WSL/night, merged after its night test)](422-docs-ch15-quotes.md) | written | `dd029da1` (TheKernel `494834f`) |
+| 423 | [RISC-V 64: the third architecture, as far as threads (arch-riscv64) (MaK-WSL/night, merged after its night test)](423-arch-riscv64.md) | written | `11e14d96` (TheKernel `494834f`) |
+| 424 | [RISC-V 64: the other harts (arch-riscv64-2) (MaK-WSL/night, merged after its night test)](424-arch-riscv64-2.md) | written | `0a9ffaec` (TheKernel `494834f`) |
+| 425 | [RISC-V 64: a stack for running out, per hart (arch-riscv64-3) (MaK-WSL/night, merged after its night test)](425-arch-riscv64-3.md) | written | `f8d3d67e` (TheKernel `494834f`) |
+| 426 | [RISC-V 64: user mode, the kernel's half (arch-riscv64-4) (MaK-WSL/night, merged after its night test)](426-arch-riscv64-4.md) | written | `8871afac` (TheKernel `494834f`) |
+| 427 | [RISC-V 64: a program's floating-point registers, and the idle loop's halt (arch-riscv64-5) (MaK-WSL/night, merged after its night test)](427-arch-riscv64-5.md) | written | `56f9f3fe` (TheKernel `494834f`) |
+| 428 | [RISC-V 64: the programs and the C library built for it (user-riscv64-1) (MaK-WSL/night, merged after its night test)](428-user-riscv64-1.md) | written | `0da09517` (TheKernel `494834f`) |
+| 429 | [RISC-V 64: the first programs, built into the kernel (user-riscv64-2) (MaK-WSL/night, merged after its night test)](429-user-riscv64-2.md) | written | `53bc4bed` (TheKernel `494834f`) |
+| 430 | [RISC-V 64: the virtio devices, and a disk driven from user mode (rv-devices-1) (MaK-WSL/night, merged after its night test)](430-rv-devices-1.md) | written | `1bd02507` (TheKernel `494834f`) |
+| 431 | [RISC-V 64: init, the serial terminal and the shell (rv-devices-2) (MaK-WSL/night, merged after its night test)](431-rv-devices-2.md) | written | `37aa7705` (TheKernel `494834f`) |
+| 432 | [RISC-V 64, a screen, input and power (rv-screen-1) (MaK-WSL/night, merged after its night test)](432-rv-screen-1.md) | written | `909d5bce` (TheKernel `494834f`) |
+| 433 | [RISC-V 64, a disk of its own programs (rv-disk-1) (MaK-WSL/night, merged after its night test)](433-rv-disk-1.md) | written | `4e54883d` (TheKernel `494834f`) |
+| 434 | [RISC-V 64, the AIA: device messages for PCI (rv-aia-1) (MaK-WSL/night, merged after its night test)](434-rv-aia-1.md) | written | `4adc2335` (TheKernel `494834f`) |
+| 435 | [The IOMMU everywhere: AMD-Vi, ARM's SMMUv3, several VT-d units, and the disk drivers on clients' memory (iommu-2: K221, K80's rest) (MaK-WSL/night, merged after its night test)](435-iommu-2.md) | written | `e78dd7ec` (TheKernel `494834f`) |
+| 436 | [VT-d's scopes followed through bridges: the graphics unit, RMRRs behind root ports (iommu-3: K27/K221's rest for Intel GPUs) (MaK-WSL/night, merged after its night test)](436-iommu-3.md) | written | `0f60212e` (TheKernel `494834f`) |
+| 437 | [iommu-4: what only the superseded branches had - edu on AArch64, the GICv2m line, AHCI's PRD limits (K27, K80) (MaK-WSL/night, merged after its night test)](437-iommu-4.md) | written | `65efb692` (TheKernel `494834f`) |
+| 438 | [RISC-V 64, the IOMMU: each PCI device's DMA and messages confined (rv-iommu-1) (MaK-WSL/night, merged after its night test)](438-rv-iommu-1.md) | written | `ee767b71` (TheKernel `494834f`) |
+| 439 | [RISC-V 64, the IOMMU as a PCI function (rv-iommu-2) (MaK-WSL/night, merged after its night test)](439-rv-iommu-2.md) | written | `d457aca6` (TheKernel `494834f`) |
+| 440 | [RISC-V 64, address-space tags (rv-asid-1) (MaK-WSL/night, merged after its night test)](440-rv-asid-1.md) | written | `3031d2b6` (TheKernel `494834f`) |
+| 441 | [RISC-V 64, a page given to a program fences one hart (rv-fill-fence-1) (MaK-WSL/night, merged after its night test)](441-rv-fill-fence-1.md) | written | `09b42a16` (TheKernel `494834f`) |
+| 442 | [LoongArch64, the first step: exceptions, the TLB refill, the timer, threads (arch-loongarch64) (MaK-WSL/night, merged after its night test)](442-arch-loongarch64.md) | written | `682f389b` (TheKernel `494834f`) |
+| 443 | [The boot lane and Era 28's ports, joined for the night (boot-arch-join) (MaK-WSL/night, merged after its night test)](443-boot-arch-join.md) | written | `3b11e3dd` (TheKernel `494834f`) |
+| 444 | [K45's job control on RISC-V and LoongArch: checked, and the RISC-V test ready (boot-arch-join) (MaK-WSL/night, merged after its night test)](444-k45-rv.md) | written | `f526ac30` (TheKernel `494834f`) |
+| 445 | [K?-blk-stall's close-out: not seen since entry 314 - every stop of `blk` came after the machine stood still (MaK-WSL/night, merged after its night test)](445-blk-stall-2.md) | written | `be45fb30` (TheKernel `494834f`) |
+| 446 | [K?-oom-stall: one `mmap(PROT_NONE)` of 64 GiB walked 16M pages with interrupts off (MaK-WSL/night, merged after its night test)](446-oom-stall-1.md) | written | `b9a4aa33` (TheKernel `494834f`) |
+| 447 | [K?-long-unmap: `munmap` gives up its locks between chunks, its addresses held back meanwhile (MaK-WSL/night, merged after its night test)](447-long-unmap-1.md) | written | `906bbe9f` (TheKernel `494834f`) |
+| 448 | [K?-long-unmap, the rest: `mprotect` and `MADV_DONTNEED` walk in chunks, the part walked marked (MaK-WSL/night, merged after its night test)](448-long-unmap-2.md) | written | `c3651acc` (TheKernel `494834f`) |
+| 449 | [The shell before the network (boot-6, K259 steps 3-4) (MaK-WSL/night, merged after its night test)](449-boot-6.md) | written | `b54d6702` (TheKernel `494834f`) |
+| 450 | [The BIOS loader moves the kernel too (boot-7, K135's BIOS half) (MaK-WSL/night, merged after its night test)](450-boot-7.md) | written | `d18b0985` (TheKernel `494834f`) |
+| 451 | [A boot as a chart: init's start times, and boot-timeline.py's chart, saved boots and self-test (boot-8, K259 step 1) (MaK-WSL/night, merged after its night test)](451-boot-8.md) | written | `2d4ae2ec` (TheKernel `494834f`) |
+| 452 | [sysinfo-1's follow-up: the whole text, two keys listed, and the commit's day (sysinfo-1b, K227) (MaK-WSL/night, merged after its night test)](452-sysinfo-1b.md) | written | `e3ea6f92` (TheKernel `494834f`) |
+| 453 | [The system log never takes the last of the disk (logd-space-1) (MaK-WSL/night, merged after its night test)](453-logd-space-1.md) | written | `9f4ea8ca` (TheKernel `494834f`) |
+| 454 | [The AArch64 timer self-tests held to what a correct kernel prints after a host stall (MaK-WSL/night, merged after its night test)](454-selftest-bounds-1.md) | written | `2affa561` (TheKernel `494834f`) |
+| 455 | [Job control, first part: job specs, `fg`, and Ctrl+Z sent (k45-prep-1) (MaK-WSL/night, merged after its night test)](455-k45-prep-1.md) | written | `399337f8` (TheKernel `494834f`) |
+| 456 | [Job control, the kernel half: a process held stopped (k45-kernel-1) (MaK-WSL/night, merged after its night test)](456-k45-kernel-1.md) | written | `765c6f47` (TheKernel `494834f`) |
+| 457 | [Job control: a wait that never waits - NOHANG (k45-kernel-2) (MaK-WSL/night, merged after its night test)](457-k45-kernel-2.md) | written | `2f60f5e2` (TheKernel `494834f`) |
+| 458 | [Job control, the shell's half: Ctrl+Z, `fg`, `bg` (k45-shell-1) (MaK-WSL/night, merged after its night test)](458-k45-shell-1.md) | written | `85e067a2` (TheKernel `494834f`) |
+| 459 | [What the machine is, as files: /proc/cpuinfo, /proc/devices and /proc/version (sysinfo-2) (MaK-WSL/night, merged after its night test)](459-sysinfo-2.md) | written | `4130f6f6` (TheKernel `494834f`) |
+| 460 | [The host's gdb debugging a program on TheTaaJ (debug-server-1) (MaK-WSL/night, merged after its night test)](460-debug-server-1.md) | written | `685de82a` (TheKernel `494834f`) |
+| 461 | [A program started by debug or debugserver prints where it should (start-stdout-1) (MaK-WSL/night, merged after its night test)](461-start-stdout-1.md) | written | `c7a9e5fb` (TheKernel `494834f`) |
+| 462 | [debugserver on the kernel's new debugging calls (debug-server-2) (MaK-WSL/night, merged after its night test)](462-debug-server-2.md) | written | `bb00ed5a` (TheKernel `494834f`) |
+| 463 | [waitpid reports stopped and continued children (waitpid-events-1, K45) (MaK-WSL/night, merged after its night test)](463-waitpid-events-1.md) | written | `550fdaf5` (TheKernel `494834f`) |
+| 464 | [The night's batch 2, built (night-b2) (MaK-WSL/night, merged after its night test)](464-night-b2.md) | written | `fda8e0f4` (TheKernel `494834f`) |
+| 465 | [ctest's lost child: a signal handler that waited for its own thread's lock, and an end told in the wrong order (wake-lost-1) (MaK-WSL/night, merged after its night test)](465-wake-lost-1.md) | written | `fc3d1004` (TheKernel `c1e2647`) |
+| 466 | [Indexes and queries: files found by their attributes, TaajFS version 11 (query-1) (MaK-WSL/night, merged after its night test)](466-query-1.md) | written | `a2ccea1a` (TheKernel `a5ae96e`) |
+| 467 | [Live queries: a query that stays open (live-1) (MaK-WSL/night, merged after its night test)](467-live-1.md) | written | `8324060e` (TheKernel `a5ae96e`) |
+| 468 | [Queries from C: fs_query.h, fs_index.h and fs_attr.h (query-c-1) (MaK-WSL/night, merged after its night test)](468-query-c-1.md) | written | `b0db95dc` (TheKernel `a5ae96e`) |
+| 469 | [Indexes as B+trees: TaajFS version 12 (index-tree-1) (MaK-WSL/night, merged after its night test)](469-index-tree-1.md) | written | `83c5b438` (TheKernel `a5ae96e`) |
+| 470 | [The names map by directory: TaajFS version 13 (names-tree-1) (MaK-WSL/night, merged after its night test)](470-names-tree-1.md) | written | `6cbd9e79` (TheKernel `a5ae96e`) |
+| 471 | [A file's own name, size and time indexed: TaajFS version 14 (own-index-1) (MaK-WSL/night, merged after its night test)](471-own-index-1.md) | written | `c7bef5a1` (TheKernel `a5ae96e`) |
+| 472 | [Snapshots of a TaajFS volume (snap-1) (MaK-WSL/night, merged after its night test)](472-snap-1.md) | written | `3c5d74d6` (TheKernel `a5ae96e`) |
+| 473 | [A copy of every metadata block, and mending from it (copies-1) (MaK-WSL/night, merged after its night test)](473-copies-1.md) | written | `e4687f18` (TheKernel `a5ae96e`) |
+| 474 | [Names of 255 bytes, a free map of two levels, and resizing (names255-1) (MaK-WSL/night, merged after its night test)](474-names255-1.md) | written | `ebc17ac7` (TheKernel `a5ae96e`) |
+| 475 | [TRIM, quotas per owner, and compressed files (trim-1) (MaK-WSL/night, merged after its night test)](475-trim-1.md) | written | `895c403d` (TheKernel `a5ae96e`) |
+| 476 | [DISCARD in the block protocol: TRIM through virtio-blk, NVMe and AHCI (blk-discard-1, for J117) (MaK-WSL/night, merged after its night test)](476-blk-discard-1.md) | written | `9207bec4` (TheKernel `a5ae96e`) |
+| 477 | [TRIM on TheTaaJ's own disks (trim-2) (MaK-WSL/night, merged after its night test)](477-trim-2.md) | written | `d020d197` (TheKernel `a5ae96e`) |
+| 478 | [Names of 255 bytes for programs: the file protocol's version 2 (names255-2) (MaK-WSL/night, merged after its night test)](478-names255-2.md) | written | `06a2998b` (TheKernel `a5ae96e`) |
+| 479 | [How full a volume is: SPACE, statvfs and df (df-1) (MaK-WSL/night, merged after its night test)](479-df-1.md) | written | `0df49d81` (TheKernel `a5ae96e`) |
+| 480 | [A scrub on TheTaaJ: the file service reads every metadata block with its copy, and mends (copies-2) (MaK-WSL/night, merged after its night test)](480-copies-2.md) | written | `1baaeb88` (TheKernel `a5ae96e`) |
+| 481 | [TRIM, quotas and growth on TheTaaJ (fstools-1) (MaK-WSL/night, merged after its night test)](481-fstools-1.md) | written | `7767761f` (TheKernel `a5ae96e`) |
+| 482 | [Small files in their inodes - TaajFS version 19 (inline-1) (MaK-WSL/night, merged after its night test)](482-inline-1.md) | written | `ec25994d` (TheKernel `a5ae96e`) |
+| 483 | [A TaajFS volume id - version 20 (volid-1) (MaK-WSL/night, merged after its night test)](483-volid-1.md) | written | `8dd74a2c` (TheKernel `a5ae96e`) |
+| 484 | [The scrub's walk in steps (scrub-steps-1) (MaK-WSL/night, merged after its night test)](484-scrub-steps-1.md) | written | `77c6674e` (TheKernel `a5ae96e`) |
+| 485 | [The night's batch 4, built (night-b4) (MaK-WSL/night, merged after its night test)](485-night-b4.md) | written | `52d239e2` (TheKernel `a5ae96e`) |
+| 486 | [exFAT, read only (exfat-1) (MaK-WSL/night, merged after its night test)](486-exfat-1.md) | written | `e91bd4f9` (TheKernel `6774e82`) |
+| 487 | [exFAT at /mnt, read only (exfat-2) (MaK-WSL/night, merged after its night test)](487-exfat-2.md) | written | `9819314f` (TheKernel `6774e82`) |
+| 488 | [exFAT written (exfat-3) (MaK-WSL/night, merged after its night test)](488-exfat-3.md) | written | `8116f373` (TheKernel `6774e82`) |
+| 489 | [ext4, read only (ext4-1) (MaK-WSL/night, merged after its night test)](489-ext4-1.md) | written | `52fa1777` (TheKernel `6774e82`) |
+| 490 | [NTFS, read only (ntfs-1) (MaK-WSL/night, merged after its night test)](490-ntfs-1.md) | written | `19838e74` (TheKernel `6774e82`) |
+| 491 | [Long names on other systems' volumes (longnames-stores-1) (MaK-WSL/night, merged after its night test)](491-longnames-stores-1.md) | written | `7cbadc35` (TheKernel `6774e82`) |
+| 492 | [Small files measured beside Linux's ext4, and TaajFS's block check made four times faster (smallfiles-1) (MaK-WSL/night, merged after its night test)](492-smallfiles-1.md) | written | `b65571a7` (TheKernel `6774e82`) |
+| 493 | [Where a file request's time goes in the file service, and a lookup six times faster (smallfiles-2) (MaK-WSL/night, merged after its night test)](493-smallfiles-2.md) | written | `119f6742` (TheKernel `6774e82`) |
+| 494 | [A file made by OPEN, answered before its commit - built, measured, and left off (smallfiles-3) (MaK-WSL/night, merged after its night test)](494-smallfiles-3.md) | written | `b09379bc` (TheKernel `6774e82`) |
+| 495 | [A closed watch let go when it is closed (watch-sweep-1) (MaK-WSL/night, merged after its night test)](495-watch-sweep-1.md) | written | `c807af5f` (TheKernel `6774e82`) |
+| 496 | [The deferred create's slowdown, bisected to its one commit - and left off (smallfiles-4) (MaK-WSL/night, merged after its night test)](496-smallfiles-4.md) | written | `ccda3524` (TheKernel `6774e82`) |
+| 497 | [A file's whole contents in one request (write-whole-1) (MaK-WSL/night, merged after its night test)](497-write-whole-1.md) | written | `b39db71b` (TheKernel `6774e82`) |
+| 498 | [A big copy in few commits (cp-big-1) (MaK-WSL/night, merged after its night test)](498-cp-big-1.md) | written | `4fb81380` (TheKernel `6774e82`) |
+| 499 | [A big read in few requests (cp-big-2) (MaK-WSL/night, merged after its night test)](499-cp-big-2.md) | written | `649591e9` (TheKernel `6774e82`) |
+| 500 | [C's big reads in few requests (fread-big-1) (MaK-WSL/night, merged after its night test)](500-fread-big-1.md) | written | `47e14d6e` (TheKernel `6774e82`) |
+| 501 | [Every clib run adds up to the same whole (clib-count-1) (MaK-WSL/night, merged after its night test)](501-clib-count-1.md) | written | `541cdba7` (TheKernel `6774e82`) |
+| 502 | [The night's batch 5, built (night-b5) (MaK-WSL/night, merged after its night test)](502-night-b5.md) | written | `54338699` (TheKernel `6774e82`) |
 
 ## How to run what the entries describe
 

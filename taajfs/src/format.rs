@@ -262,7 +262,7 @@ pub fn table_name(number: u32) -> String {
 /// block written is summed, so this is on the path of every read and
 /// write - partition.rs sums a few sectors once, at boot. A byte at a
 /// time through one table, it was most of TaajFS's own time for a small
-/// file (journal entry NNN, smallfiles-1: 25 of a cached lookup's 28 us
+/// file (journal entry 492, smallfiles-1: 25 of a cached lookup's 28 us
 /// on the host); sixteen at a time it is about four times faster (eight
 /// at a time, three), and the same sums.
 pub fn block_check(block: &[u8]) -> u32 {

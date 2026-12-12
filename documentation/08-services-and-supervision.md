@@ -1262,7 +1262,7 @@ A service may have a **hold**: a channel to init on which it leaves copies of it
     }
 ```
 
-The file-service loop (`serve.rs`, shared by fs, tmp, dev and proc) keeps each open file or directory as `node.ID` (its kind, access, whether it was removed, its path) and each watch as `watch.KEY` (and each live query as `live.KEY`, entry NNN). It keeps a node again after a rename or remove, and forgets it when the client closes it. A service started again takes them back:
+The file-service loop (`serve.rs`, shared by fs, tmp, dev and proc) keeps each open file or directory as `node.ID` (its kind, access, whether it was removed, its path) and each watch as `watch.KEY` (and each live query as `live.KEY`, entry 467). It keeps a node again after a rename or remove, and forgets it when the client closes it. A service started again takes them back:
 
 `user/src/bin/common/serve.rs:653-728`
 ```rust

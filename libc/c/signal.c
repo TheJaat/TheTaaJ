@@ -35,6 +35,7 @@
 int __taaj_signal_setup(uint64_t entry, uint64_t caught, uint64_t ignored, uint64_t on_stack);
 int __taaj_signal_self(int signal);
 int __taaj_signal_child(int id, int signal);
+int __taaj_signals_must_wait(void);
 void __taaj_signal_entry(void);
 
 static struct sigaction actions[NSIG];
@@ -244,11 +245,26 @@ void __taaj_signal_dispatch(int signal, void *context)
      * fault again: it ends the program now. */
     if (is_fault(signal) && (is_blocked || actions[signal].sa_handler == SIG_DFL))
         die(signal);
-    if (is_blocked) {
+    /* Or the thread is where no handler may run (libc's descriptor
+     * table's lock held - threads.rs, `signals_wait`): the signal waits,
+     * as a blocked one does, and is delivered when that part ends
+     * (`__taaj_signal_run_waiting`). Run now, a handler calling write()
+     * would wait for a lock its own thread holds, for ever (wake-lost-1:
+     * ctest's hang, TheJat-WSL's mailbox 37). Not a fault: its
+     * instruction would only fault again. */
+    if (is_blocked || (!is_fault(signal) && __taaj_signals_must_wait())) {
         __atomic_fetch_or(&pending, bit(signal), __ATOMIC_SEQ_CST);
         return;
     }
     deliver(signal, context);
+}
+
+/* What waited while the thread was where no handler may run: delivered
+ * now that it has left (descriptors.rs, `with`). */
+void __taaj_signal_run_waiting(void)
+{
+    if (load(&pending) & ~load(&blocked))
+        deliver_pending();
 }
 
 /* The entry: started by the kernel with the signal in the first

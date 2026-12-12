@@ -2689,7 +2689,7 @@ impl Shell {
             Ok(number) => number,
             Err(problem) => return say!(self, "fg: {}\n", lineedit::jobs::describe_for(words.first().copied().unwrap_or(""), problem)),
         };
-        let (text, names) = {
+        let (text, names, processes) = {
             let mut jobs = self.jobs.borrow_mut();
             // Typed at the prompt, so there is none; but never two.
             if jobs.iter().any(|job| job.number == 0) {
@@ -2708,7 +2708,7 @@ impl Shell {
             if stopped {
                 println!("[shell] fg: job {number} continued (SIGCONT)");
             }
-            (job.text.clone(), job.names.clone())
+            (job.text.clone(), job.names.clone(), job.processes.clone())
         };
         tell!(self, "{text}\n");
         println!("[shell] fg: job {number} in the foreground");
@@ -2717,6 +2717,12 @@ impl Shell {
         match attended {
             Ok(Attended::Ended(codes)) => {
                 println!("[shell] fg: job {number} over, no job in the foreground");
+                // The job is gone from the list, and its process handles
+                // were its own: no caller of `wait_for` closes them, as
+                // for a command's, nor `report_jobs`, as for one that
+                // ended in the background. (Not closed, each `fg` left an
+                // ended process behind: night-b2, boot64-test's `ps`.)
+                close_all(processes);
                 for (name, code) in names.iter().zip(codes) {
                     self.report(name, Ok(code), false);
                 }
@@ -2730,7 +2736,7 @@ impl Shell {
                 let mut jobs = self.jobs.borrow_mut();
                 if let Some(at) = jobs.iter().position(|job| job.number == 0) {
                     let job = jobs.remove(at);
-                    close_all(job.output.into_iter().chain(job.feed.map(|feed| feed.to)));
+                    close_all(job.output.into_iter().chain(job.feed.map(|feed| feed.to)).chain(job.processes));
                 }
                 drop(jobs);
                 say!(self, "fg: the wait failed: {:?}\n", result.err().unwrap_or(Error::InvalidArgument));
