@@ -23,7 +23,12 @@
 # Then here, with the key: tfstool reads made.txt and again.txt as
 # written there, and from-taaj.txt on the volume made there; fsck finds
 # both clean; without the key, tfstool refuses them; and none of what was
-# written is on either disk in the clear.
+# written is on either disk in the clear. mnt, with no key in /etc/mnt/key,
+# says so and mounts nothing.
+#
+# A second boot: the key in /etc/mnt/key and `trim` in /etc/mnt/options;
+# mnt mounts the volume at /mnt, TRIM on, and the shell's tools use it -
+# ls, cat, cp, write, mkdir, mv, rm, df, fstrim. Then read back here.
 
 set -u
 ARCH=$1
@@ -68,6 +73,7 @@ said '\[tfscrypt\] mounted: version 21, ' "the volume was not mounted with its k
 said '\[tfscrypt\] hello\.txt: hello from the host, sealed' "hello.txt was not read"
 said '\[tfscrypt\] made here: [0-9]+ blocks, encrypted, read back' "the volume made on TheTaaJ was not read back there"
 said '\[tfscrypt\] every check held' "tfscrypt did not pass"
+said "\[mnt\] install\.disk holds an encrypted TaajFS volume: no key in /etc/mnt/key, not mounted" "mnt did not say it had no key for the encrypted volume"
 grep -aE '\[tfscrypt\] FAILED|KERNEL PANIC|CPU EXCEPTION' "$LOG" && fail "something failed"
 
 # Read back here: with the key, what TheTaaJ wrote; clean.
@@ -88,6 +94,50 @@ done
 for text in 'made and sealed' 'from-taaj'; do
     grep -aqF "$text" "$MADE" && fail "\"$text\" is on the disk made on TheTaaJ in the clear"
 done
-rm -f "$KEY" "$VOLUME" "$MADE" "$LOG.hello" "$LOG.mkfs"
 echo "tfscrypt: an encrypted volume made here, opened on $ARCH with its key (another refused), read and written there; one made there; both read back here, clean, nothing in the clear"
+
+# The second boot (tfs-crypt-3): the same volume mounted at /mnt by mnt,
+# the key in /etc/mnt/key and TRIM asked for in /etc/mnt/options, and
+# used with the ordinary tools.
+"$TFSTOOL" mkdir "$DISK" etc > /dev/null 2>&1
+"$TFSTOOL" mkdir "$DISK" etc/mnt > /dev/null 2>&1
+"$TFSTOOL" put "$DISK" etc/mnt/key "$KEY" > /dev/null || fail "the key could not be put in /etc/mnt/key"
+printf 'trim\n' > "$LOG.options"
+"$TFSTOOL" put "$DISK" etc/mnt/options "$LOG.options" > /dev/null || fail "the options could not be put in /etc/mnt/options"
+keys() {
+    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g' -e 's/\//slash/g'
+}
+KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'cp /mnt/hello.txt /mnt/copy.txt') ret ~ \
+$(keys 'write /mnt/viamnt.txt written through mnt') ret ~ $(keys 'mkdir /mnt/newdir') ret ~ $(keys 'mv /mnt/made.txt /mnt/newdir/moved.txt') ret ~ \
+$(keys 'rm /mnt/again.txt') ret ~ $(keys 'ls /mnt/newdir') ret ~ $(keys 'cat /mnt/viamnt.txt') ret ~ $(keys 'df /mnt') ret ~ $(keys 'fstrim /mnt') ret ~"
+LOG2="$LOG.mnt"
+echo "Booting $ARCH with the encrypted volume mounted by mnt (log: $LOG2)..."
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$VOLUME,format=raw,if=none,id=m0,discard=unmap -device virtio-blk-pci,drive=m0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG2" 120
+else
+    DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$VOLUME,format=raw,if=none,id=m0,discard=unmap -device virtio-blk-pci,drive=m0" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$LOG2" 90
+fi
+said2() {
+    grep -aEq "$1" "$LOG2" || fail "through mnt: $2"
+}
+said2 "\[mnt\] ready: install\.disk's encrypted TaajFS at sectors 0 to [0-9]+, [0-9]+ blocks, TRIM on, at /mnt" "mnt did not mount the encrypted volume, TRIM on"
+said2 ' hello\.txt.?$' "ls /mnt did not list hello.txt"
+said2 '^hello from the host, sealed' "cat did not read hello.txt"
+said2 ' moved\.txt.?$' "ls /mnt/newdir did not list the moved file"
+said2 '^written through mnt' "cat did not read what write wrote"
+said2 '% /mnt.?$' "df did not say /mnt's size"
+said2 'fstrim: /mnt: [0-9]+ blocks discarded' "fstrim did not trim the encrypted volume with TRIM asked for"
+grep -aE 'KERNEL PANIC|CPU EXCEPTION' "$LOG2" && fail "through mnt: something failed"
+[ "$("$TFSTOOL" --key-file "$KEY" get "$VOLUME" copy.txt)" = "hello from the host, sealed" ] || fail "through mnt: cp's copy is not on the volume"
+[ "$("$TFSTOOL" --key-file "$KEY" get "$VOLUME" viamnt.txt)" = "written through mnt" ] || fail "through mnt: viamnt.txt is not on the volume"
+[ "$("$TFSTOOL" --key-file "$KEY" get "$VOLUME" newdir/moved.txt)" = "written by taaj, sealed" ] || fail "through mnt: the moved file is not where mv put it"
+"$TFSTOOL" --key-file "$KEY" get "$VOLUME" again.txt > /dev/null 2>&1 && fail "through mnt: again.txt was not removed"
+"$TFSTOOL" --key-file "$KEY" fsck "$VOLUME" > "$LOG2.fsck" 2>&1 || { cat "$LOG2.fsck"; fail "through mnt: fsck found the volume damaged"; }
+for text in 'written through mnt' 'hello from the host' 'viamnt' 'moved.txt'; do
+    grep -aqF "$text" "$VOLUME" && fail "through mnt: \"$text\" is on the disk in the clear"
+done
+rm -f "$KEY" "$VOLUME" "$MADE" "$LOG.hello" "$LOG.mkfs" "$LOG.options"
+echo "tfscrypt: the encrypted volume mounted at /mnt by mnt with the key in /etc/mnt/key, TRIM on; ls, cat, cp, write, mkdir, mv, rm, df and fstrim on it; read back here, clean, nothing in the clear"
 exit 0

@@ -31,42 +31,13 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use crypto::{Audited, Suite};
 use taaj::disk::{Disk, Region, Window};
 use taaj::println;
-use taajfs::seal::{Crypto, OpenError, Sealed, WRAPPED_SIZE};
+use taaj::sealed::{unwrap, wrap, TaajCrypto};
+use taajfs::seal::{Crypto, OpenError, Sealed};
 use taajfs::Volume;
 
 taaj::program!(main);
-
-/// The audited library, and the kernel's random bytes.
-struct TaajCrypto;
-
-impl Crypto for TaajCrypto {
-    fn seal(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
-        Audited::chacha20poly1305_seal(key, &[0; 12], aad, data)
-    }
-
-    fn open(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
-        Audited::chacha20poly1305_open(key, &[0; 12], aad, data, tag).is_ok()
-    }
-
-    fn blake2b(&mut self, out: &mut [u8], key: &[u8], data: &[u8]) {
-        Audited::blake2b(out, key, data).expect("1 to 64 bytes");
-    }
-
-    fn random(&mut self, out: &mut [u8]) {
-        taaj::random(out).expect("the kernel's random bytes");
-    }
-}
-
-/// The master key a slot wraps, as keyd's seal wraps it (and tfstool's
-/// `sealed::wrap`): bound to the volume id.
-fn unwrap(key: &[u8; 32], volume_id: &[u8; 16], wrapped: &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]> {
-    let aad = [&b"TaajFS master key"[..], volume_id].concat();
-    let master = keyring::open::<Audited>(&keyring::Secret::new(*key), &aad, wrapped).ok()?;
-    master.try_into().ok()
-}
 
 type Device = Sealed<Region, TaajCrypto>;
 
@@ -207,10 +178,7 @@ fn main() -> i64 {
     let mut id = [0u8; 16];
     TaajCrypto.random(&mut master);
     TaajCrypto.random(&mut id);
-    let Ok(wrapped) = keyring::seal::<Audited>(&keyring::Secret::new(key), &[&b"TaajFS master key"[..], &id].concat(), &master, &mut KernelRandom) else {
-        return i64::from(line!());
-    };
-    let Ok(wrapped) = <[u8; WRAPPED_SIZE]>::try_from(wrapped.as_slice()) else { return i64::from(line!()) };
+    let Some(wrapped) = wrap(&key, &id, &master) else { return i64::from(line!()) };
     let mut device = match Sealed::create(region, TaajCrypto, blocks, &master, id, "key-file", &wrapped) {
         Ok(device) => device,
         Err(error) => {
@@ -236,14 +204,4 @@ fn main() -> i64 {
     println!("[tfscrypt] made here: {total} blocks, encrypted, read back");
     println!("[tfscrypt] every check held");
     0
-}
-
-/// keyd's random source, for a seal made here: the kernel's.
-struct KernelRandom;
-
-impl keyring::Random for KernelRandom {
-    fn fill(&mut self, out: &mut [u8]) -> Result<(), keyring::Error> {
-        TaajCrypto.random(out);
-        Ok(())
-    }
 }

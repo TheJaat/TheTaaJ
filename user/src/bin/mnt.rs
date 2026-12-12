@@ -13,9 +13,19 @@
 //!   3, 4  its record of the requests it died serving, and where it
 //!      leaves its clients' channels (K148, K146), as fs's
 //!
+//!   5  the channel to the file service (K184): where the key of an
+//!      encrypted volume is kept
+//!
 //! The first of those disks with a FAT volume is mounted. With none it
 //! serves an empty directory that cannot be changed, so that /mnt is
 //! there and says so.
+//!
+//! An encrypted TaajFS volume (K184, version 21) is mounted too, with
+//! the key in /etc/mnt/key (32 bytes, the key its slot was wrapped
+//! under: `tfstool --key-file`). /etc/mnt/options may say `trim`: then
+//! the blocks it frees are told to a disk that takes discards, which
+//! shows which blocks are free (off by default on an encrypted volume).
+//! Without the key it is not mounted, and mnt says why.
 //!
 //! Started by init as the service "mnt" (user/services/mnt.service), and
 //! mounted at /mnt in the namespace of every program given it
@@ -26,10 +36,16 @@
 
 extern crate alloc;
 
+use alloc::vec::Vec;
+
 use fat::{DeviceError, Sectors};
 use fileserver::protocol::{Kind, Status};
-use fileserver::{FatStore, Store};
-use taaj::disk::{Disk, Window};
+use fileserver::{DiskStore, FatStore, Store};
+use taaj::disk::{Disk, Region, Window};
+use taaj::files::Files;
+use taaj::sealed::{unwrap, TaajCrypto};
+use taajfs::seal::{OpenError, Sealed};
+use taajfs::Cache;
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
 
@@ -157,8 +173,93 @@ impl Store for Nothing {
     }
 }
 
-/// The FAT volume on disk `name`, if there is one.
-fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
+/// A volume mnt serves.
+enum Mounted {
+    Fat(FatStore<DiskSectors>),
+    Sealed(DiskStore<Cache<Sealed<Region, TaajCrypto>>>),
+}
+
+/// Where the key of an encrypted volume is, and its options.
+const KEY_FILE: &str = "etc/mnt/key";
+const OPTIONS_FILE: &str = "etc/mnt/options";
+
+/// The blocks mnt's cache of an encrypted volume holds: 2 MiB.
+const CACHE_BLOCKS: usize = (2 << 20) / taajfs::format::BLOCK_SIZE;
+
+/// The encrypted TaajFS volume (K184) at sectors `start`.. of `disk`,
+/// if there is one and its key is in /etc/mnt/key.
+fn mount_sealed(name: &str, disk: Disk, start: u64, sectors: u64, files: Option<&Files>) -> Option<Mounted> {
+    // Its superblock says it is one (in the clear: no key needed).
+    let mut first = [0u8; SECTOR];
+    let per = (taajfs::format::BLOCK_SIZE / SECTOR) as u64;
+    let encrypted = (0..2u64).any(|slot| {
+        disk.read(start + slot * per, &mut first).is_ok() && {
+            // The superblock is its block's first sector.
+            let mut block = taajfs::format::empty_block();
+            block[..SECTOR].copy_from_slice(&first);
+            taajfs::format::Superblock::block_is_valid(&block)
+                && taajfs::format::Superblock::parse(&block).features() & taajfs::format::FEATURE_ENCRYPTED != 0
+        }
+    });
+    if !encrypted {
+        return None;
+    }
+    let Some(files) = files else {
+        println!("[mnt] {name} holds an encrypted TaajFS volume, and mnt was given no file service to find its key: not mounted");
+        return None;
+    };
+    let mut key = Vec::new();
+    if files.read(KEY_FILE, |piece| key.extend_from_slice(piece)).is_err() {
+        println!("[mnt] {name} holds an encrypted TaajFS volume: no key in /{KEY_FILE}, not mounted");
+        return None;
+    }
+    let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) else {
+        println!("[mnt] /{KEY_FILE} is not a key of 32 bytes: {name}'s encrypted volume not mounted");
+        return None;
+    };
+    let mut options = Vec::new();
+    let _ = files.read(OPTIONS_FILE, |piece| options.extend_from_slice(piece));
+    let trim = options.split(|&b| b == b'\n' || b == b' ' || b == b',').any(|word| word == b"trim");
+    let window = Window::new(abi::block::SECTORS_MAX).ok()?;
+    let mut region = Region::new(disk, window, start, sectors);
+    let discards = region.discard_info().is_some();
+    let mut sealed = match Sealed::open(region, TaajCrypto, |_, id, wrapped| unwrap(&key, id, wrapped)) {
+        Ok(sealed) => sealed,
+        Err(OpenError::WrongKey(names)) => {
+            println!("[mnt] {name}: the key in /{KEY_FILE} opens none of the encrypted volume's key slots ({}): not mounted", names.join(", "));
+            return None;
+        }
+        Err(error) => {
+            println!("[mnt] {name}: the encrypted volume cannot be opened ({error:?}): not mounted");
+            return None;
+        }
+    };
+    sealed.allow_discards(trim);
+    match DiskStore::mount(Cache::new(sealed, CACHE_BLOCKS)) {
+        Ok(mut store) => {
+            store.set_clock(taaj::realtime_ns);
+            let told = trim && discards;
+            if told {
+                store.set_discard(true);
+            }
+            println!(
+                "[mnt] ready: {name}'s encrypted TaajFS at sectors {start} to {}, {} blocks, TRIM {}, at /mnt",
+                start + sectors - 1,
+                store.total_blocks(),
+                if told { "on" } else if trim { "asked for, but the disk takes no discards" } else { "off" }
+            );
+            Some(Mounted::Sealed(store))
+        }
+        Err(error) => {
+            println!("[mnt] {name}: the encrypted volume did not mount: {error}");
+            None
+        }
+    }
+}
+
+/// The FAT volume on disk `name`, if there is one; else an encrypted
+/// TaajFS volume whose key mnt has.
+fn mount(name: &str, disk: Handle, files: Option<&Files>) -> Option<Mounted> {
     let disk = Disk::new(disk);
     let sectors = match disk.info() {
         Ok((sectors, false)) => sectors,
@@ -181,7 +282,12 @@ fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
     } else {
         match taajfs::partition::find_fat(sectors, &mut |lba, out| disk.read(lba, out).is_ok()) {
             Some(found) => found,
-            None => return None,
+            None => {
+                // An encrypted TaajFS volume: the whole disk, or a TaajFS
+                // partition on it.
+                let (first, count) = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).unwrap_or((0, sectors));
+                return mount_sealed(name, disk, first, count, files);
+            }
         }
     };
     let window = match Window::new(abi::block::SECTORS_MAX) {
@@ -206,7 +312,7 @@ fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
                 store.free_bytes() / 1024,
                 store.total_bytes() / 1024
             );
-            Some(store)
+            Some(Mounted::Fat(store))
         }
         Err(error) => {
             println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
@@ -224,13 +330,15 @@ fn main() -> i64 {
     // (Started with no registry - its third handle then its record of
     // the requests it died serving, a page - it has no disks.)
     let registry = taaj::startup_handle(2).filter(|&handle| taaj::memory_size(handle).is_err());
+    // The file service (K184: an encrypted volume's key), the sixth.
+    let files = taaj::startup_handle(5).map(Files::new);
     let mut store = None;
     if let Some(registry) = registry {
         let services = Services::new(registry);
         for name in ["install.disk", "install.disk.2", "install.disk.3"] {
             match services.lookup(name) {
                 Ok(disk) => {
-                    store = mount(name, disk);
+                    store = mount(name, disk, files.as_ref());
                     if store.is_some() {
                         break;
                     }
@@ -241,9 +349,10 @@ fn main() -> i64 {
         }
     }
     match store {
-        Some(mut store) => serve::serve("mnt", &mut store, requests, look),
+        Some(Mounted::Fat(mut store)) => serve::serve("mnt", &mut store, requests, look),
+        Some(Mounted::Sealed(mut store)) => serve::serve("mnt", &mut store, requests, look),
         None => {
-            println!("[mnt] no FAT volume on another disk: /mnt is empty");
+            println!("[mnt] no FAT volume, nor encrypted TaajFS one with its key, on another disk: /mnt is empty");
             serve::serve("mnt", &mut Nothing, requests, look)
         }
     }

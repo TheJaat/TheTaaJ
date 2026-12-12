@@ -27,6 +27,8 @@ pub mod speaker;
 pub mod start;
 pub mod swap;
 pub mod keyring;
+// Encrypted TaajFS volumes (K184): their cryptography and key slots.
+pub mod sealed;
 pub mod sync;
 pub mod pool;
 pub mod thread;

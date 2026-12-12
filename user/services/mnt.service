@@ -9,6 +9,9 @@ grant crashes read write
 # Where it leaves its clients' channels - open files, watches - to
 # take back when it is started again (K146). Right after `crashes`.
 grant hold send receive
+# The file service (K184): the key of an encrypted volume, in
+# /etc/mnt/key, and its options in /etc/mnt/options.
+grant files.out send
 # The other disks, by the names init serves them by (K76): the first
 # with a FAT volume is mounted.
 uses install.disk install.disk.2 install.disk.3
