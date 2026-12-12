@@ -1409,7 +1409,9 @@ impl<B: Bus> Controller<B> {
             return Err("not an OUT endpoint, or endpoint 0");
         }
         let ring = Ring::new(layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_RING, ISOCH_RING_TRBS);
-        s.endpoints = [Some((dci, ring)), None];
+        // Three places since bt-3 (a radio's event, ACL IN and ACL OUT);
+        // a speaker uses the first (night-b17's merge).
+        s.endpoints = [Some((dci, ring)), None, None];
         s.last_dci = s.last_dci.max(dci);
         self.slots[usize::from(slot) - 1] = Some(s);
         self.input_slot_and_ep0(slot, 0b1 | 1 << dci);
