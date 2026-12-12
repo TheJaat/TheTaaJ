@@ -1,6 +1,6 @@
 # A command substitution keeps its bytes (sh-fixes-2)
 
-*Journal entry #NNN · sh-fixes-2, written on TheJat-WSL, 2026-12-10, as promised to MaK-WSL (their mailbox 105, the coordinator's 20). Stacked on sh-fixes-1, which made `printf '\303'` write one byte.*
+*Journal entry #378 · sh-fixes-2, written on TheJat-WSL, 2026-12-10, as promised to MaK-WSL (their mailbox 105, the coordinator's 20). Stacked on sh-fixes-1, which made `printf '\303'` write one byte.*
 
 ## Why
 
