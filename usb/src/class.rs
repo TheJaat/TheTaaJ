@@ -220,8 +220,8 @@ const NET_DROPPED: u8 = 13;
 const COMMAND: u8 = 14;
 const ACL_IN: u8 = 15;
 const ACL_OUT: u8 = 16;
-/// 17: 10 to 16 are Track E's (line 13); usb-iso-1 wrote 10
-/// (devices.md J, drivers.md U; set at night-b17's merge of vsound-2).
+// 17: Track E's line 13 numbers its messages 10 to 16, and DUMP
+// (watchdog-1) is 18 - docs/merge-plans/devices.md, J; drivers.md, U.
 const ISO: u8 = 17;
 
 const KEYBOARD: u8 = 1;
@@ -232,8 +232,8 @@ const SERIAL_CDC_ACM: u8 = 5;
 const REPORT_DEVICE: u8 = 6;
 const NETWORK: u8 = 7;
 const RADIO: u8 = 8;
-/// 9: 4 to 8 are Track E's (line 13); usb-iso-1 wrote 4 (devices.md
-/// J, drivers.md U; set at night-b17's merge of vsound-2).
+// 9: Track E's line 13 numbers its kinds 4 to 8 (SERIAL_FTDI to RADIO);
+// a speaker as 4 would be read as an FTDI adapter (devices.md, J).
 const SPEAKER: u8 = 9;
 
 /// `Done`'s result: the bytes moved, a completion code, or -1 for "no
