@@ -32,6 +32,12 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
 ## Bugs
 
 None found: every line compiled and its host tests passed as merged.
+- **`rustc64-test` failed on another program's line.**
+  - Evidence: night-b5's full test of 2026-12-12: "rustc -vV on TheTaaJ is not the host's: > [net] IPv6: the router is fe80::2". rustc's own seven lines were the host's.
+  - Cause: the check takes every line from rustc's first to its last, and net found its router in between.
+  - Fix: lines that start with a service's name in brackets are left out before the comparison (`rustc-test.sh`); rustc writes none.
+  - Proof: the same comparison on that failed run's log: the same as the host's.
+- **A boot that stops leaves each CPU's registers** (`qemu-boot.sh`, `cpus_now`, in LOG.cpus): `packages64-test`'s boot of that night stopped in the kernel's self-tests and left nothing to find the cause by. Open; night-b8's journal has what is known.
 
 ## Risks
 
