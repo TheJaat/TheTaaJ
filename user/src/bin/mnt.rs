@@ -493,6 +493,7 @@ impl Store for Later<'_> {
         quotas(owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, Status>;
         set_quota(owner: u32, blocks: u64, files: u64) -> Result<(), Status>;
         grow(blocks: Option<u32>) -> Result<(u32, u32), Status>;
+        shrink(blocks: u32) -> Result<(u32, u32), Status>;
         snapshot_take(name: &str) -> Result<(), Status>;
         snapshot_names() -> Result<Vec<String>, Status>;
         snapshot_delete(name: &str) -> Result<(), Status>;

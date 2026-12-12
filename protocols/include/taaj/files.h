@@ -649,7 +649,7 @@ static inline size_t files_quota_set_encode(unsigned char *out, size_t room, con
     return at;
 }
 
-/* The volume `name` is on made bigger, online (fstools-1: growfs): to `number` blocks, or (0) as many as its disk or partition holds. An Answer of the old count and the new (u64 each). Smaller: BadRequest (tfstool's, offline); past the disk: TooBig. Handles: answer. Its length, or 0 if it does not fit. */
+/* The volume `name` is on made bigger, online (fstools-1: growfs): to `number` blocks, or (0) as many as its disk or partition holds. An Answer of the old count and the new (u64 each). Smaller only with `data` [1] (shrink-1: shrinkfs) - what is past the new end moved below it first, Full if it does not fit; smaller without it: BadRequest. Past the disk: TooBig. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_resize_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;

@@ -343,9 +343,13 @@ pub mod protocol {
     pub const QUOTA_SET: u8 = LONG + 39;
     /// The volume made bigger, online (fstools-1: `growfs`): to `number`
     /// blocks, or (0) to as many as its disk or partition holds. Payload:
-    /// the old count and the new (u64 each). Never smaller - that is
-    /// tfstool's, on a volume nothing has mounted: BadRequest.
+    /// the old count and the new (u64 each). Smaller only when `data` is
+    /// RESIZE_SMALLER (shrink-1: `shrinkfs`): what is past the new end
+    /// moved below it, a Full if it does not fit. Smaller without it:
+    /// BadRequest, as before.
     pub const RESIZE: u8 = LONG + 40;
+    /// RESIZE's `data` that lets it make the volume smaller.
+    pub const RESIZE_SMALLER: &[u8] = &[1];
     /// The file's whole contents made `data`, the file made if it is not
     /// there (write-whole-1): TRUNCATE to 0 and WRITE at 0, in one request
     /// - so one commit, where the two were two. Answered as WRITE: the
@@ -1229,6 +1233,12 @@ pub trait Store {
     fn grow(&mut self, _blocks: Option<u32>) -> Result<(u32, u32), Status> {
         Err(Status::NotSupported)
     }
+    /// The volume made smaller, online (RESIZE with RESIZE_SMALLER,
+    /// shrink-1): to `blocks`, what is past them moved below. The old
+    /// count and the new.
+    fn shrink(&mut self, _blocks: u32) -> Result<(u32, u32), Status> {
+        Err(Status::NotSupported)
+    }
     /// The snapshots (SNAPSHOT, snap-3): one taken as `name`.
     /// NotSupported where the store keeps none (all but TaajFS).
     fn snapshot_take(&mut self, _name: &str) -> Result<(), Status> {
@@ -1354,7 +1364,11 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                     0 => None,
                     number => Some(u32::try_from(number).map_err(|_| Status::TooBig)?),
                 };
-                let (old, new) = store.grow(blocks)?;
+                let (old, new) = match (blocks, request.data) {
+                    (Some(blocks), protocol::RESIZE_SMALLER) => store.shrink(blocks)?,
+                    (None, protocol::RESIZE_SMALLER) => return Err(Status::BadRequest),
+                    _ => store.grow(blocks)?,
+                };
                 let mut out = u64::from(old).to_le_bytes().to_vec();
                 out.extend_from_slice(&u64::from(new).to_le_bytes());
                 Ok(out)
@@ -2540,7 +2554,7 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_grows_online_to_its_disk_and_never_shrinks() {
+    fn a_volume_grows_online_to_its_disk_and_shrinks_only_when_asked_to() {
         let mut device = MemDevice::new(1024);
         format_volume(&mut device, 512).unwrap();
         let mut store = DiskStore::mount(device).unwrap();
@@ -2550,7 +2564,7 @@ mod tests {
         let (status, payload) = admin(&mut store, rw, true, protocol::RESIZE, 600, &[]);
         assert_eq!((status, size(&payload)), (Status::Ok, (512, 600)));
         assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 2000, &[]).0, Status::TooBig, "past the disk");
-        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 300, &[]).0, Status::BadRequest, "smaller: tfstool's");
+        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 300, &[]).0, Status::BadRequest, "smaller, not asked to be");
         let (status, payload) = admin(&mut store, rw, true, protocol::RESIZE, 0, &[]);
         assert_eq!((status, size(&payload)), (Status::Ok, (600, 1024)), "to the disk's size");
         assert_eq!(store.total_blocks(), 1024);
@@ -2558,6 +2572,39 @@ mod tests {
         assert_eq!(store.total_blocks(), 1024);
         assert_eq!(ask(&mut store, rw, protocol::READ, "kept", &[]).1, b"through the growth");
         assert_eq!(admin(&mut ram::RamStore::new(), rw, true, protocol::RESIZE, 0, &[]).0, Status::NotSupported);
+        // Smaller (shrink-1), when asked to be: a file past the new end
+        // moved below it.
+        let small = protocol::RESIZE_SMALLER;
+        // 70 files of 8 blocks (a piece in each): the next file is past
+        // block 560.
+        let fill = 70;
+        for i in 0..fill {
+            for block in 0..8u64 {
+                let mut message = [0u8; MESSAGE_MAX];
+                let length = Request { op: WRITE, name: &format!("fill{i}"), number: block * 4096, data: b"a piece" }.encode(&mut message).unwrap();
+                let mut reply = [0u8; MESSAGE_MAX];
+                serve(&mut store, rw, &message[..length], &mut reply);
+                assert_eq!(Status::from_u8(reply[0]), Status::Ok);
+            }
+        }
+        ask(&mut store, rw, WRITE, "high", b"written past block 600");
+        // The last ten kept: 80 blocks.
+        for i in 0..fill - 10 {
+            ask(&mut store, rw, protocol::REMOVE, &format!("fill{i}"), &[]);
+        }
+        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 60, small).0, Status::Full, "does not fit");
+        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 2000, small).0, Status::BadRequest, "not smaller");
+        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 0, small).0, Status::BadRequest, "smaller than what?");
+        assert_eq!(admin(&mut store, Access::ReadOnly, true, protocol::RESIZE, 300, small).0, Status::ReadOnly);
+        let (status, payload) = admin(&mut store, rw, true, protocol::RESIZE, 300, small);
+        assert_eq!((status, size(&payload)), (Status::Ok, (1024, 300)));
+        let mut store = DiskStore::mount(store.into_device()).unwrap();
+        assert_eq!(store.total_blocks(), 300);
+        assert_eq!(ask(&mut store, rw, protocol::READ, "high", &[]).1, b"written past block 600");
+        assert_eq!(ask(&mut store, rw, protocol::READ, "kept", &[]).1, b"through the growth");
+        assert_eq!(admin(&mut ram::RamStore::new(), rw, true, protocol::RESIZE, 10, small).0, Status::NotSupported);
+        let mut device = store.into_device();
+        assert!(taajfs::check::check(&mut device).unwrap().problems.is_empty());
     }
 
     #[test]

@@ -511,6 +511,18 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         Ok((old, new))
     }
 
+    /// Smaller (shrink-1): not bigger, and not while a scrub or a trim
+    /// runs, as `grow`. What does not fit below the new end: Full.
+    fn shrink(&mut self, blocks: u32) -> Result<(u32, u32), Status> {
+        self.not_walking()?;
+        let old = self.volume.superblock().total_blocks;
+        if blocks > old {
+            return Err(Status::BadRequest);
+        }
+        self.volume.resize(blocks).map_err(status)?;
+        Ok((old, blocks))
+    }
+
     // Snapshots and clones (J114, snap-3): the volume's own. What changes
     // which trees there are waits for a scrub or a trim to end, as grow
     // does: each walks the trees as they were when it began.

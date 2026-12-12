@@ -3809,11 +3809,12 @@ impl<D: BlockDevice> Volume<D> {
     /// between, a power cut leaves a sound volume without them, and
     /// `allow_copies` makes them again.
     pub fn resize(&mut self, total: u32) -> Result<()> {
+        self.not_in_clone()?;
         if total == self.sb.total_blocks {
             return Ok(());
         }
         if self.encrypted() {
-            return Err(Error::Encrypted("not resized: its seal tree is after its last block"));
+            return Err(Error::Encrypted("not resized: its seal tree is past its last block, and moving it is not done"));
         }
         if !(8..=MAX_BLOCKS17).contains(&total) {
             return Err(Error::BadSize);
