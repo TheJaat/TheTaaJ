@@ -24,6 +24,7 @@ dependencies = [
  "e1000",
  "hda",
  "nvme",
+ "rtl8168",
  "sdhci",
  "usb",
  "virtio",
@@ -39,6 +40,10 @@ version = "0.1.0"
 
 [[package]]
 name = "nvme"
+version = "0.1.0"
+
+[[package]]
+name = "rtl8168"
 version = "0.1.0"
 
 [[package]]

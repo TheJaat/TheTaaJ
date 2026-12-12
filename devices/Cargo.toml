@@ -12,6 +12,7 @@ ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }
 e1000 = { path = "../e1000" }
+rtl8168 = { path = "../rtl8168" }
 usb = { path = "../usb" }
 hda = { path = "../hda" }
 aml = { path = "../aml" }

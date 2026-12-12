@@ -2223,6 +2223,7 @@ kernel64-test:
 	cd acpi && cargo test
 	cd e1000 && cargo test
 	cd hid && cargo test
+	cd rtl8168 && cargo test
 	cd hda && cargo test
 	cd vsound && cargo test
 	cd usb && cargo test

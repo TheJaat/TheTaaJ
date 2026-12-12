@@ -1,0 +1,8 @@
+[package]
+name = "rtl8168"
+version = "0.1.0"
+edition = "2021"
+description = "Realtek's RTL8111/8168 gigabit Ethernet cards: their registers, descriptor rings, and sending and receiving frames"
+publish = false
+
+[dependencies]

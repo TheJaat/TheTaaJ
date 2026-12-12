@@ -58,6 +58,7 @@ nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }
 bluetooth = { path = "../bluetooth" }
 e1000 = { path = "../e1000" }
+rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }
 vsound = { path = "../vsound" }
 usb = { path = "../usb" }
