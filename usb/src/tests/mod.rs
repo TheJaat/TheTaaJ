@@ -708,3 +708,92 @@ fn a_device_swapped_on_a_hub_port_between_reports_is_a_connection_change() {
     let keyboard = device::attach_below(&mut controller, &attached, 2).expect("the new device attaches");
     assert!(keyboard.functions.iter().any(Option::is_some), "the keyboard, not the audio device");
 }
+
+mod disks {
+    use crate::disks::{choose, look_name, name, Choice, Identity, Names, Publication, NAMES};
+
+    #[test]
+    fn sticks_get_the_lowest_free_name_and_give_it_back_when_pulled_out() {
+        let mut names = Names::new();
+        assert_eq!(names.give(3), Some(0));
+        assert_eq!(name(0), "usb.disk");
+        assert_eq!(look_name(0), "usb.disk.look");
+        assert_eq!(names.give(5), Some(1));
+        assert_eq!(name(1), "usb.disk.2");
+        assert_eq!(names.give(3), Some(0), "the same stick asking again keeps its name");
+        // The first pulled out: its name withdrawn, the second keeps its own.
+        assert_eq!(names.take_back(3), Some(0));
+        assert_eq!(names.of(3), None);
+        assert_eq!(names.of(5), Some(1));
+        assert_eq!(names.take_back(3), None, "gone twice: nothing more to withdraw");
+        // Put back (any slot): the lowest free name again.
+        assert_eq!(names.give(9), Some(0));
+        // Full: no name, and nothing taken from another.
+        for slot in 20..20 + NAMES as u8 - 2 {
+            assert!(names.give(slot).is_some());
+        }
+        assert_eq!(names.give(40), None);
+        assert_eq!(names.of(9), Some(0));
+        // usb started again: every name given up.
+        let mut freed: std::vec::Vec<usize> = names.clear().collect();
+        freed.sort();
+        assert_eq!(freed, (0..NAMES).collect::<std::vec::Vec<_>>());
+        assert_eq!(names, Names::new());
+        assert_eq!(name(NAMES - 1), "usb.disk.7");
+    }
+
+    fn stick(serial: &[u8], port: u8) -> Identity {
+        let mut id = Identity { vendor: 0x46F4, product: 0x0001, serial: [0; 32], serial_length: serial.len() as u8, port, route: 0 };
+        id.serial[..serial.len()].copy_from_slice(serial);
+        id
+    }
+
+    #[test]
+    fn the_system_stick_is_found_by_what_it_is_never_by_order() {
+        let a = stick(b"A1", 1);
+        let b = stick(b"B2", 2);
+        // One stick and nothing known: it.
+        assert_eq!(choose(&[None, Some(a)], None), Choice::Stick(1));
+        // Two and nothing to tell them by: neither - not the first found.
+        assert_eq!(choose(&[Some(a), Some(b)], None), Choice::Ambiguous);
+        // The one wanted, wherever it is found and whatever its order.
+        assert_eq!(choose(&[Some(b), Some(a)], Some(&a)), Choice::Stick(1));
+        assert_eq!(choose(&[Some(a), Some(b)], Some(&a)), Choice::Stick(0));
+        // Put back in another port: still it, by its serial number.
+        assert_eq!(choose(&[Some(b), Some(stick(b"A1", 5))], Some(&a)), Choice::Stick(1));
+        // Gone: nothing - not the other stick.
+        assert_eq!(choose(&[Some(b)], Some(&a)), Choice::Nothing);
+        assert_eq!(choose(&[], None), Choice::Nothing);
+        // Two of one make with one serial number: neither.
+        assert_eq!(choose(&[Some(a), Some(stick(b"A1", 3))], Some(&a)), Choice::Ambiguous);
+        // No serial number: told apart by the place.
+        let (p1, p2) = (stick(b"", 1), stick(b"", 2));
+        assert_eq!(choose(&[Some(p2), Some(p1)], Some(&p1)), Choice::Stick(1));
+        assert!(!p1.same_stick(&p2));
+        assert!(!p1.same_stick(&stick(b"X", 1)), "a serial number and none are not the same stick");
+        let mut other_make = a;
+        other_make.vendor = 0x1234;
+        assert!(!a.same_stick(&other_make));
+    }
+
+    #[test]
+    fn what_usbstorage_tells_init_names_only_its_own() {
+        for message in [Publication::Publish(0), Publication::Publish(NAMES - 1), Publication::Withdraw(3)] {
+            let handles = if matches!(message, Publication::Publish(_)) { 2 } else { 0 };
+            assert_eq!(Publication::decode(&message.encode(), handles), Some(message));
+        }
+        // A number past the names: none - the driver names nothing else.
+        assert_eq!(Publication::decode(&[1, NAMES as u8], 2), None);
+        assert_eq!(Publication::decode(&[2, 200], 0), None);
+        // The wrong handles: a publication without its two channels, a
+        // withdrawal with any.
+        assert_eq!(Publication::decode(&[1, 0], 1), None);
+        assert_eq!(Publication::decode(&[1, 0], 3), None);
+        assert_eq!(Publication::decode(&[2, 0], 1), None);
+        // Not one at all.
+        assert_eq!(Publication::decode(&[], 0), None);
+        assert_eq!(Publication::decode(&[1], 2), None);
+        assert_eq!(Publication::decode(&[1, 0, 0], 2), None);
+        assert_eq!(Publication::decode(&[9, 0], 0), None);
+    }
+}

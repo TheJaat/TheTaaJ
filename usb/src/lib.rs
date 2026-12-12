@@ -49,6 +49,7 @@ pub mod device;
 pub mod net;
 pub mod rndis;
 pub mod serial;
+pub mod disks;
 pub mod storage;
 pub mod uvc;
 pub mod suspend;

@@ -12,6 +12,12 @@ grant hold send receive
 # The other disks, by the names init serves them by (K76): the first
 # with a FAT volume is mounted.
 uses install.disk install.disk.2 install.disk.3
+# USB sticks besides the system's disk (K78, usb-disk-1): usbstorage
+# serves each under the lowest free name, writing and reading only, and
+# the name is withdrawn when the stick is pulled out - so these come and
+# go: a lookup finds the ones in now ("no stick" otherwise).
+uses usb.disk usb.disk.2 usb.disk.3 usb.disk.4 usb.disk.5 usb.disk.6 usb.disk.7
+uses usb.disk.look usb.disk.2.look usb.disk.3.look usb.disk.4.look usb.disk.5.look usb.disk.6.look usb.disk.7.look
 serves mnt mnt.out send delegable
 serves mnt.look mnt.look.out send delegable
 # Watched (K145), as fs is: "what does this channel allow?"

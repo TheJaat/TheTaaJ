@@ -330,3 +330,4 @@ bluetooth 1 Radios 2 &answer
 bluetooth 1 Scan 3 seconds:u8 &answer
 bluetooth 1 Devices 4 &answer
 bluetooth 1 Answer reply status:u8 text:text
+registry 1 Withdraw 7 name:text

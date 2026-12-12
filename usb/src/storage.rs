@@ -188,7 +188,15 @@ pub struct Storage {
     /// them (ASCII, padded with spaces).
     pub vendor: [u8; 8],
     pub product: [u8; 16],
+    /// Its unit serial number (INQUIRY's VPD page 0x80), ASCII, the
+    /// first `serial_length` bytes - none if it has no such page. What
+    /// tells two sticks of one make apart (`disks::Identity`).
+    pub serial: [u8; SERIAL_MAX],
+    pub serial_length: u8,
 }
+
+/// The longest unit serial number kept; a longer one is cut.
+pub const SERIAL_MAX: usize = 32;
 
 /// TEST UNIT READY is asked this many times (with REQUEST SENSE between)
 /// before the device is taken to have no medium.
@@ -206,6 +214,8 @@ impl Storage {
             removable: false,
             vendor: [b' '; 8],
             product: [b' '; 16],
+            serial: [0; SERIAL_MAX],
+            serial_length: 0,
         };
         // INQUIRY: 36 bytes, the standard part.
         let n = s.command(t, &[0x12, 0, 0, 0, 36, 0], Data::In(36)).map_err(|_| "the device would not say what it is")?;
@@ -264,6 +274,20 @@ impl Storage {
         // - a WRITE will say otherwise.
         if s.command(t, &[0x1A, 0, 0x3F, 0, 4, 0], Data::In(4)).is_ok() {
             s.read_only = &t.buffer()[DATA..DATA + 4][2] & 0x80 != 0;
+        }
+
+        // The unit serial number: INQUIRY with EVPD, page 0x80. Many
+        // sticks have one (USB's iSerialNumber, as the SCSI layer says
+        // it); one that refuses is told apart by where it is instead.
+        if let Ok(n) = s.command(t, &[0x12, 1, 0x80, 0, 4 + SERIAL_MAX as u8, 0], Data::In(4 + SERIAL_MAX)) {
+            let answer = &t.buffer()[DATA..DATA + 4 + SERIAL_MAX];
+            if n >= 4 && answer[1] == 0x80 {
+                let length = usize::from(answer[3]).min(SERIAL_MAX).min(n - 4);
+                // Spaces around it are padding, not the number.
+                let text = trim_spaces(&answer[4..4 + length]);
+                s.serial[..text.len()].copy_from_slice(text);
+                s.serial_length = text.len() as u8;
+            }
         }
         Ok(s)
     }
@@ -409,4 +433,12 @@ impl Storage {
             let _ = self.clear_stall(t, dci);
         }
     }
+}
+
+/// `bytes` without the spaces (and NULs) at either end.
+fn trim_spaces(bytes: &[u8]) -> &[u8] {
+    let pad = |b: &u8| *b == b' ' || *b == 0;
+    let start = bytes.iter().position(|b| !pad(b)).unwrap_or(bytes.len());
+    let end = bytes.iter().rposition(|b| !pad(b)).map_or(start, |n| n + 1);
+    &bytes[start..end]
 }

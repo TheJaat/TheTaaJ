@@ -5,6 +5,8 @@
 when usb
 grant usbstorage.link send receive
 grant usbstorage.ping.rx receive
+# The sticks' names, asked of init (K78): it alone registers names.
+grant usbstorage.names send
 grant disk.in receive if usb-disk
 grant disk.look.in receive if usb-disk
 watch disk.look.out block-info 200 if usb-disk

@@ -249,9 +249,9 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 /// The most handles init waits on at once: the kernel's limit.
 const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// Init's own in that wait: its requests, power, init.services,
-/// init.power, the GPU's driver (desktop-8), and the screens a display
-/// driver makes (K217).
-const WATCHED_OWN: usize = 6;
+/// init.power, the GPU's driver (desktop-8), the screens a display
+/// driver makes (K217), and usbstorage's names (K78).
+const WATCHED_OWN: usize = 7;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -549,6 +549,53 @@ impl Keeper {
                 None
             }
         }
+    }
+}
+
+/// Stick `n`'s two names withdrawn from the registry, and forgotten.
+fn withdraw_stick(keeper: &Keeper, admin_tx: Handle, n: usize) {
+    keeper.forget(&published_key(n));
+    let mut message = [0u8; 64];
+    for name in [usb::disks::name(n), usb::disks::look_name(n)] {
+        if let Some(length) = (Admin::Withdraw { name }).encode(&mut message) {
+            let _ = taaj::send(admin_tx, &message[..length], &[]);
+        }
+    }
+}
+
+/// Where keeper holds stick `n`'s two channels while it is named (K78).
+fn published_key(n: usize) -> alloc::string::String {
+    alloc::format!("usb.disk.published.{n}")
+}
+
+/// A request from usbstorage on its names channel (K78,
+/// `usb::disks::Publication`): a stick's two names registered, with the
+/// channels it gave, or withdrawn. The channels are kept in keeper, so
+/// that a registry started again is told them too. Anything else is
+/// dropped, its handles closed: the driver can name nothing else.
+fn stick_names(keeper: &Keeper, tell: &impl Fn(&[u8], Handle, u32) -> Result<(), Error>, admin_tx: Handle, from: Handle) {
+    let mut bytes = [0u8; 8];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let Ok((n, count)) = taaj::receive(from, &mut bytes, &mut handles) else { return };
+    let handles = &handles[..count];
+    let mut message = [0u8; 64];
+    match usb::disks::Publication::decode(&bytes[..n], count) {
+        Some(usb::disks::Publication::Publish(n)) => {
+            keeper.keep(&published_key(n), &[], handles);
+            for (name, &handle) in [usb::disks::name(n), usb::disks::look_name(n)].iter().zip(handles) {
+                if let Some(length) = (Admin::Register { name, rights: SEND }).encode(&mut message) {
+                    if tell(&message[..length], handle, SEND).is_err() {
+                        println!("[init] {name} could not be registered");
+                    }
+                }
+            }
+            println!("[init] {} and {}: usbstorage's", usb::disks::name(n), usb::disks::look_name(n));
+        }
+        Some(usb::disks::Publication::Withdraw(n)) => withdraw_stick(keeper, admin_tx, n),
+        None => println!("[init] usbstorage asked for a name it may not have - dropped"),
+    }
+    for &handle in handles {
+        let _ = taaj::close(handle);
     }
 }
 
@@ -1412,6 +1459,10 @@ fn main() -> i64 {
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
     // power sends, usb receives; both ends kept, so either restarts.
     let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
+    // usbstorage's requests to name a stick (K78, `usb::disks::Publication`):
+    // only init registers names, so the driver asks here, and may name
+    // only usb.disk ... usb.disk.7 and their .look.
+    let Ok((usbstorage_names_tx, usbstorage_names_rx)) = keeper.pair("usbstorage.names.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
         keeper.close_end("net.in", (net_in, net_out), 0);
@@ -1431,7 +1482,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 135] = [
+    let named: [(&str, Handle); 136] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1545,6 +1596,7 @@ fn main() -> i64 {
         ("usbstorage.link", usbstorage_link),
         ("usbstorage.ping.rx", usbstorage_ping_rx),
         ("usbstorage.ping.tx", usbstorage_ping_tx),
+        ("usbstorage.names", usbstorage_names_tx),
         // The terminal's text, for it (K44).
         ("term.text.rx", term_text_rx),
         ("tmp.in", tmp_in),
@@ -1787,6 +1839,15 @@ fn main() -> i64 {
     };
     let launch = |service: &Service| {
         stamp(service.name);
+        // A usbstorage started again names its sticks again: what the
+        // last one named had its channels, now closed - withdrawn (K78).
+        if service.name == "usbstorage" {
+            for n in 0..usb::disks::NAMES {
+                if keeper.take(&published_key(n)).map(|(_, kept)| kept.into_iter().for_each(|handle| { let _ = taaj::close(handle); })).is_some() {
+                    withdraw_stick(&keeper, admin_tx, n);
+                }
+            }
+        }
         // The input devices, before their driver starts: it takes what
         // is waiting and no more. Whatever an earlier one left unread
         // is thrown away first - it would be the same devices twice.
@@ -1882,6 +1943,20 @@ fn main() -> i64 {
                 }
                 let length = Admin::Register { name, rights }.encode(&mut message).ok_or(Error::InvalidArgument)?;
                 tell(&message[..length], handle, rights)?;
+            }
+            // The sticks named now (K78): kept in keeper as usbstorage
+            // gave them, so a new registry - or a new init - finds them.
+            for n in 0..usb::disks::NAMES {
+                let Some((_, kept)) = keeper.take(&published_key(n)) else { continue };
+                if let &[writes, reads] = &kept[..] {
+                    for (name, handle) in [(usb::disks::name(n), writes), (usb::disks::look_name(n), reads)] {
+                        let length = Admin::Register { name, rights: SEND }.encode(&mut message).ok_or(Error::InvalidArgument)?;
+                        tell(&message[..length], handle, SEND)?;
+                    }
+                }
+                for handle in kept {
+                    let _ = taaj::close(handle);
+                }
             }
             for (label, channel, names) in &namespaces {
                 let length = Admin::Namespace { label, names: names.clone() }.encode(&mut message).ok_or(Error::InvalidArgument)?;
@@ -2035,7 +2110,7 @@ fn main() -> i64 {
         // Watch every service still running, and the request channel.
         // Room for all a wait may take (the kernel's limit). Each service
         // is up to three of them - its process, its watchdog's answers,
-        // its hold - and init has four of its own; WATCHED_MAX is checked
+        // its hold - and init has five of its own; WATCHED_MAX is checked
         // against every service file when init is built. (It was 48: keyd, K182,
         // made a machine with USB need 49, and init panicked at every
         // start.)
@@ -2100,6 +2175,10 @@ fn main() -> i64 {
         count += 1;
         watched[count] = bochs_told_rx;
         let screen_index = count;
+        // And usbstorage's names (K78).
+        count += 1;
+        watched[count] = usbstorage_names_rx;
+        let names_index = count;
         // And each service's hold (K146).
         let holds_from = count + 1;
         for (n, service) in services.iter().enumerate() {
@@ -2121,6 +2200,10 @@ fn main() -> i64 {
         };
         if index == processes {
             serve_request(launcher, requests);
+            continue;
+        }
+        if index == names_index {
+            stick_names(&keeper, &tell, admin_tx, usbstorage_names_rx);
             continue;
         }
         if index == off_index {

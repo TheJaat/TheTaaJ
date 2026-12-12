@@ -2,7 +2,7 @@
 
 *Version 1. Written by `tools/idl` from `idl/registry.idl`.*
 
-The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register and Namespace comes with a channel for the answer.
+The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register, Namespace and Withdraw comes with a channel for the answer.
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -81,6 +81,15 @@ A new namespace for a program: its label, then pairs of names - the name for the
 | 1 | names | words |
 
 Handles, in order: answer.
+
+## Withdraw (request 7)
+
+init's: the name means nothing from now on - its service went (a USB stick pulled out). The registry drops its copy of the handle and closes nothing else: what clients were given stays theirs, and closes when the service closes its end. A lookup then finds nothing; the name may be registered again.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 7 |
+| 1 | name | text |
 
 ## Answer (a reply)
 

@@ -56,6 +56,18 @@ fn close_all(handles: &[Handle]) {
 /// is closed: a handle nobody uses must not be left open, or the
 /// channel behind it never looks closed to its other end.
 fn admin(table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
+    // WITHDRAW comes with no handle (K78): the registry's copy of the
+    // name's handle is closed, nothing else - clients keep theirs.
+    if let (Some(Admin::Withdraw { name }), []) = (Admin::decode(message), handles) {
+        match table.withdraw(name) {
+            Some(copy) => {
+                close_all(&[copy]);
+                println!("[registry] {name} withdrawn");
+            }
+            None => println!("[registry] {name} withdrawn, and was not registered"),
+        }
+        return;
+    }
     let (Some(request), &[handle]) = (Admin::decode(message), handles) else {
         println!("[registry] a message from init was not understood");
         return close_all(handles);
@@ -73,6 +85,7 @@ fn admin(table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
             }
             kept
         }
+        Admin::Withdraw { .. } => return close_all(&[handle]), // with a handle: not one
     };
     match kept {
         Ok(None) => {}
