@@ -108,6 +108,8 @@ pub const FACTS: &[&str] = &[
     "power",
     // The kernel's log ring, for logd.
     "log",
+    // The kernel's linker handle, for imaged (shlib-8).
+    "linker",
     // Memory for the screen's text, kept across a terminal's restart.
     "screen-text",
     // A recovery start (K133): the least that works.

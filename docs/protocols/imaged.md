@@ -1,6 +1,6 @@
 # The `imaged` protocol
 
-*Version 1. Written by `tools/idl` from `idl/imaged.idl`.*
+*Version 2. Written by `tools/idl` from `idl/imaged.idl`.*
 
 Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
 
@@ -39,6 +39,33 @@ What Prepare is answered: 0 IMAGE, with the image (a sealed object, started from
 |---|---|---|
 | 0 | status | u32 |
 | 4 | reason | text |
+
+Handles, in order: image.
+
+## Load (request 2)
+
+Version 2 (shlib-8): a library loaded later, for libc's dlopen. Link the library `name` (`length` bytes; a name in /system/lib, never a path) for the asking process, against the images it already has: they come on `images`, a channel of the asker's own, as `count` Image messages, before this request is sent. `flags` bit 0 is RTLD_GLOBAL (the new library's; kept by libc - imaged only says it back), the rest 0. Answered Prepared on `answer`: 0 IMAGE, with the late image - sealed, and marked with the kernel's linker handle, so that PROCESS_MAP_IMAGE maps it; 2 REFUSED, and why (not in /system/lib, a symbol nobody has, thread-locals, already loaded); 3 NOT_NOW (no linker handle, busy). Nothing in the process changes until the asker maps the image.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 2 |
+| 1 | version | u16 |
+| 3 | flags | u16 |
+| 5 | count | u8 |
+| 6 | length | u16 |
+| 8 | name | text |
+
+Handles, in order: answer, images.
+
+## Image (request 3)
+
+One of the asking process's images, for Load, on its `images` channel: `index` its number (k: 0 the start image, then the late ones in the order they were mapped - the kernel's numbering, PROCESS_IMAGE's), `global` 1 if it is in the global scope (the start image always is), and the image itself, read-only (PROCESS_IMAGE's handle).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 3 |
+| 1 | index | u8 |
+| 2 | global | u8 |
 
 Handles, in order: image.
 

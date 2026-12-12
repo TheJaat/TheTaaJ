@@ -15,6 +15,16 @@
 pub const VERSION: u16 = 1;
 /// Prepare's operation number (idl/imaged.idl).
 pub const OP_PREPARE: u8 = 1;
+/// Version 2's (shlib-8): Load, a library for this running process, and
+/// Image, one of its images, sent before it on a channel of its own.
+pub const LOAD_VERSION: u16 = 2;
+pub const OP_LOAD: u8 = 2;
+pub const OP_IMAGE: u8 = 3;
+/// How long dlopen waits for imaged: linking a library is work, and
+/// imaged serves one asker at a time - 10 s, in 10 ms ticks.
+pub const LOAD_PATIENCE_TICKS: u64 = 1000;
+/// The longest library name sent (a name in /system/lib).
+pub const NAME_MAX: usize = 255;
 /// How long libc waits for an answer before starting the program as it
 /// always has: 200 ms, in the kernel's 10 ms ticks.
 pub const PATIENCE_TICKS: u64 = 20;
@@ -83,6 +93,39 @@ pub fn prepare(path: &str, out: &mut [u8]) -> Option<usize> {
     out[5..7].copy_from_slice(&(path.len() as u16).to_le_bytes());
     out[7..].copy_from_slice(path);
     Some(length)
+}
+
+/// Load (idl/imaged.idl, version 2), written into `out`: its length.
+/// None for a name longer than NAME_MAX, or `out` too small. `global` is
+/// RTLD_GLOBAL (flags bit 0); `count` the Image messages sent before.
+pub fn load(name: &[u8], global: bool, count: u8, out: &mut [u8]) -> Option<usize> {
+    if name.len() > NAME_MAX {
+        return None;
+    }
+    let length = 1 + 2 + 2 + 1 + 2 + name.len();
+    let out = out.get_mut(..length)?;
+    out[0] = OP_LOAD;
+    out[1..3].copy_from_slice(&LOAD_VERSION.to_le_bytes());
+    out[3..5].copy_from_slice(&u16::from(global).to_le_bytes());
+    out[5] = count;
+    out[6..8].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    out[8..].copy_from_slice(name);
+    Some(length)
+}
+
+/// Image (idl/imaged.idl, version 2): one of this process's images, its
+/// number and whether it is in the global scope. Three bytes.
+pub fn image(index: u8, global: bool) -> [u8; 3] {
+    [OP_IMAGE, index, u8::from(global)]
+}
+
+/// The name imaged is asked for, from dlopen's: a bare name, or a path
+/// in /system/lib cut to its name (imaged looks there only). None for
+/// any other path - nothing else is ever loaded.
+pub fn library_name(asked: &[u8]) -> Option<&[u8]> {
+    let name = asked.strip_prefix(b"/system/lib/").unwrap_or(asked);
+    let bad = name.is_empty() || name.contains(&b'/') || name.starts_with(b".") || name.len() > NAME_MAX;
+    (!bad).then_some(name)
 }
 
 /// An answer read: its status and reason. None if it is not one.
@@ -408,5 +451,29 @@ mod tests {
         cut.truncate(20);
         assert_eq!(hard_float(&with_notes(&cut)), None);
         assert_eq!(hard_float(b"not a program"), None);
+    }
+
+    #[test]
+    fn a_load_is_laid_out_as_the_protocol_says() {
+        // op 2, version 2, flags 1 (global), 3 images, the name's length,
+        // the name: what protocols' Load::encode writes (idl/abi.lock:
+        // "Load 2 version:u16 flags:u16 count:u8 length:u16 name:text").
+        let mut out = [0u8; 64];
+        let n = load(b"libm.so", true, 3, &mut out).unwrap();
+        assert_eq!(&out[..n], b"\x02\x02\x00\x01\x00\x03\x07\x00libm.so");
+        assert_eq!(load(b"libm.so", false, 1, &mut out).map(|_| out[3]), Some(0));
+        assert_eq!(load(&[b'a'; NAME_MAX + 1], false, 1, &mut out), None);
+        assert_eq!(load(b"libm.so", false, 1, &mut [0u8; 8]), None);
+        assert_eq!(image(4, true), [3, 4, 1]);
+        assert_eq!(image(0, false), [3, 0, 0]);
+    }
+
+    #[test]
+    fn only_names_in_the_system_library_are_asked_for() {
+        assert_eq!(library_name(b"libm.so"), Some(&b"libm.so"[..]));
+        assert_eq!(library_name(b"/system/lib/libm.so"), Some(&b"libm.so"[..]));
+        for refused in [&b"/home/me/libevil.so"[..], b"./libm.so", b"../lib/libm.so", b"", b"/system/lib/", b"/system/lib/sub/libm.so", b".hidden.so"] {
+            assert_eq!(library_name(refused), None, "{:?}", core::str::from_utf8(refused));
+        }
     }
 }

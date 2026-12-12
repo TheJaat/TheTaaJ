@@ -250,11 +250,24 @@ impl<'a> Object<'a> {
     }
 
     fn read(name: &str, file: &'a [u8], machine: Option<u16>, program: bool) -> Result<Object<'a>, String> {
-        if file.len() < 64 || file[..4] != *b"\x7fELF" || file[4] != 2 || file[5] != 1 {
+        let (first, count) = (u64_at(file, 32)?, u16_at(file, 56)?);
+        if u16_at(file, 54)? != 56 || count > 128 {
+            return Err(format!("{name}: its program headers cannot be read"));
+        }
+        let headers = file.get(first as usize..(first + u64::from(count) * 56) as usize).ok_or_else(|| format!("{name}: its program headers cannot be read"))?;
+        Object::read_as(name, file, &file[..64.min(file.len())], headers, machine, program)
+    }
+
+    /// `read`, with the ELF header (`elf`, 64 bytes) and the program
+    /// headers (`headers`, 56 bytes each) given apart from `file`, whose
+    /// offsets they use (shlib-8: an object inside an image, read
+    /// through its own headers with their offsets made the image's).
+    fn read_as(name: &str, file: &'a [u8], elf: &[u8], headers: &[u8], machine: Option<u16>, program: bool) -> Result<Object<'a>, String> {
+        if elf.len() < 64 || elf[..4] != *b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
             return Err(format!("{name}: not a 64-bit little-endian ELF file"));
         }
-        let kind = u16_at(file, 16)?;
-        let this_machine = u16_at(file, 18)?;
+        let kind = u16_at(elf, 16)?;
+        let this_machine = u16_at(elf, 18)?;
         if machine.is_some_and(|m| m != this_machine) || !matches!(this_machine, EM_X86_64 | EM_AARCH64) {
             return Err(format!("{name}: built for another CPU"));
         }
@@ -263,8 +276,7 @@ impl<'a> Object<'a> {
             (false, _) => return Err(format!("{name}: not a shared library")),
             (true, _) => return Err(format!("{name}: not a program")),
         }
-        let (first, size, count) = (u64_at(file, 32)?, u16_at(file, 54)?, u16_at(file, 56)?);
-        if size != 56 || count > 128 {
+        if headers.len() % 56 != 0 || headers.len() > 128 * 56 {
             return Err(format!("{name}: its program headers cannot be read"));
         }
         let mut object = Object {
@@ -285,11 +297,10 @@ impl<'a> Object<'a> {
             base: 0,
         };
         let mut dynamic = None;
-        for n in 0..u64::from(count) {
-            let at = first + n * 56;
-            let header = |field: u64| u64_at(file, at + field);
+        for at in (0..headers.len() as u64).step_by(56) {
+            let header = |field: u64| u64_at(headers, at + field);
             let load = Load {
-                flags: u32_at(file, at + 4)?,
+                flags: u32_at(headers, at + 4)?,
                 offset: header(8)?,
                 address: header(16)?,
                 file_size: header(32)?,
@@ -299,14 +310,14 @@ impl<'a> Object<'a> {
             if load.offset.checked_add(load.file_size).is_none_or(|end| end > file.len() as u64) || load.file_size > load.memory_size {
                 return Err(format!("{name}: a segment past the end of its file"));
             }
-            match u32_at(file, at)? {
+            match u32_at(headers, at)? {
                 PT_LOAD if load.memory_size > 0 => object.loads.push(load),
                 PT_DYNAMIC => dynamic = Some((load.offset, load.file_size)),
                 PT_TLS if load.memory_size > 0 => object.tls = Some(load),
                 PT_GNU_RELRO if load.memory_size > 0 => object.relro = Some((load.address, load.memory_size)),
                 PT_GNU_STACK => {
                     let mut copy = [0u8; 56];
-                    copy.copy_from_slice(&file[at as usize..at as usize + 56]);
+                    copy.copy_from_slice(&headers[at as usize..at as usize + 56]);
                     object.stack = Some(copy);
                 }
                 _ => {}
@@ -1135,6 +1146,521 @@ pub fn link<'a>(
     })
 }
 
+/// "The base of the process's image k, plus the addend" (shlib-8): the
+/// one relocation of a late image the kernel adds another image's
+/// place for, k in the symbol field. abi::image::R_TAAJ_IMAGE_BASE's
+/// value (this file is built alone for its tests, without abi; imaged.rs
+/// checks the two agree).
+pub const R_TAAJ_IMAGE_BASE: u32 = 0x5461_4A01;
+
+/// A symbol found in an image the process already has (shlib-8): which
+/// image (k, the kernel's numbering) and its address as that image was
+/// linked - the kernel adds where the image is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InImage {
+    pub image: u32,
+    pub address: u64,
+}
+
+/// What a running process already holds, for `link_late` to link a
+/// library against (shlib-8). imaged reads it from the process's images
+/// (their PT_TAAJ_OBJECTS tables and each object's symbols); the tests
+/// give it directly.
+pub trait Process {
+    /// Whether a library of this name is already in the process, in any
+    /// image: then it is not linked again.
+    fn has(&self, library: &str) -> bool;
+    /// The global scope: the start image's objects in order, then the
+    /// late images loaded RTLD_GLOBAL in load order - the first that
+    /// defines `symbol`.
+    fn global(&self, symbol: &str) -> Option<InImage>;
+    /// `symbol` in the library `library` the process already has (one
+    /// the new library needs, loaded RTLD_LOCAL before).
+    fn within(&self, library: &str, symbol: &str) -> Option<InImage>;
+}
+
+/// One image a running process has, read for `link_late` (shlib-8):
+/// its number (k), whether it is in the global scope, and its objects -
+/// each read through its own program headers from the image's objects'
+/// table (PT_TAAJ_OBJECTS), their offsets made the image's. The image
+/// comes from the process that asks, so it is read as any untrusted
+/// file is: every offset checked (`Object::read_as`). A lie in it can
+/// only make that process's own library point wrong.
+pub struct Held<'a> {
+    pub image: u32,
+    pub global: bool,
+    objects: Vec<(u64, Object<'a>)>,
+}
+
+impl<'a> Held<'a> {
+    pub fn read(image: u32, global: bool, bytes: &'a [u8]) -> Result<Held<'a>, String> {
+        let what = format!("image {image}");
+        if bytes.len() < 64 || bytes[..4] != *b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 || u16_at(bytes, 54)? != 56 {
+            return Err(format!("{what}: not an image"));
+        }
+        let (first, count) = (u64_at(bytes, 32)?, u64::from(u16_at(bytes, 56)?));
+        if count > 512 {
+            return Err(format!("{what}: too many headers"));
+        }
+        // Its segments' file parts: (address, offset, bytes).
+        let mut loads: Vec<(u64, u64, u64)> = Vec::new();
+        let mut table = None;
+        for n in 0..count {
+            let at = first + n * 56;
+            let (kind, offset, address, file) = (u32_at(bytes, at)?, u64_at(bytes, at + 8)?, u64_at(bytes, at + 16)?, u64_at(bytes, at + 32)?);
+            if offset.checked_add(file).is_none_or(|end| end > bytes.len() as u64) {
+                return Err(format!("{what}: a segment past its end"));
+            }
+            match kind {
+                PT_LOAD => loads.push((address, offset, file)),
+                PT_TAAJ_OBJECTS => table = Some((offset, file)),
+                _ => {}
+            }
+        }
+        // Where `length` bytes at `address` are in the image's file.
+        let in_file = |address: u64, length: u64| -> Option<u64> {
+            loads
+                .iter()
+                .find(|&&(start, _, file)| start <= address && address.checked_add(length).is_some_and(|end| end <= start + file))
+                .map(|&(start, offset, _)| offset + (address - start))
+        };
+        let (at, size) = table.ok_or_else(|| format!("{what}: no table of its objects"))?;
+        let word = |offset: u64| -> Result<u64, String> {
+            if offset.checked_add(8).is_none_or(|end| end > size) {
+                return Err(format!("{what}: its objects' table is cut short"));
+            }
+            u64_at(bytes, at + offset)
+        };
+        let objects_count = word(8)?;
+        if objects_count > LIBRARIES_MAX as u64 + 1 {
+            return Err(format!("{what}: too many objects"));
+        }
+        let mut objects = Vec::new();
+        for n in 0..objects_count {
+            let entry = 16 + 32 * n;
+            let (name_at, headers_at, headers_count, base) = (word(entry)?, word(entry + 8)?, word(entry + 16)?, word(entry + 24)?);
+            if headers_count > 128 || headers_at.checked_add(headers_count * 56).is_none_or(|end| end > size) || name_at >= size {
+                return Err(format!("{what}: its objects' table cannot be read"));
+            }
+            let name_bytes = &bytes[(at + name_at) as usize..(at + size) as usize];
+            let length = name_bytes.iter().position(|&b| b == 0).ok_or_else(|| format!("{what}: a name with no end"))?;
+            let name = core::str::from_utf8(&name_bytes[..length]).map_err(|_| format!("{what}: a name that is not UTF-8"))?;
+            // Its headers, each file part found in the image; a part
+            // that is not there (a note, the interpreter's name) is left
+            // out.
+            let mut headers = bytes[(at + headers_at) as usize..(at + headers_at + headers_count * 56) as usize].to_vec();
+            for h in headers.chunks_exact_mut(56) {
+                let (address, file) = (u64_at(h, 16)?, u64_at(h, 32)?);
+                // Its addresses stay its own, as its dynamic section and
+                // symbols name them; only where their bytes are changes.
+                match base.checked_add(address).and_then(|placed| in_file(placed, file)) {
+                    Some(offset) => h[8..16].copy_from_slice(&offset.to_le_bytes()),
+                    None => h.fill(0),
+                }
+            }
+            let program = image == 0 && n == 0;
+            let mut elf = [0u8; 64];
+            elf.copy_from_slice(&bytes[..64]);
+            if !program {
+                elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+            }
+            let object = Object::read_as(name, bytes, &elf, &headers, None, program)?;
+            objects.push((base, object));
+        }
+        Ok(Held { image, global, objects })
+    }
+
+    /// `symbol`, defined by the first of its objects that has it.
+    fn find(&self, symbol: &str, only: Option<&str>) -> Option<InImage> {
+        for (base, object) in &self.objects {
+            if only.is_some_and(|name| name != object.name) {
+                continue;
+            }
+            // Its symbols' values are its own addresses: plus its base.
+            if let Some(s) = object.symbols.iter().find(|s| s.defined && s.global && !s.tls && s.name == symbol) {
+                return Some(InImage { image: self.image, address: base.wrapping_add(s.value) });
+            }
+        }
+        None
+    }
+
+    /// The names of its objects, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.objects.iter().map(|(_, o)| o.name.as_str())
+    }
+}
+
+/// A process's images, read (`Held`): what `link_late` links against.
+pub struct Images<'a>(pub Vec<Held<'a>>);
+
+impl Process for Images<'_> {
+    fn has(&self, library: &str) -> bool {
+        self.0.iter().any(|held| held.names().any(|name| name == library))
+    }
+    fn global(&self, symbol: &str) -> Option<InImage> {
+        self.0.iter().filter(|held| held.image == 0 || held.global).find_map(|held| held.find(symbol, None))
+    }
+    fn within(&self, library: &str, symbol: &str) -> Option<InImage> {
+        self.0.iter().find_map(|held| held.find(symbol, Some(library)))
+    }
+}
+
+/// The late image `link_late` made: its bytes, and its libraries with
+/// their places in it (the asked one first).
+pub struct LateImage {
+    pub bytes: Vec<u8>,
+    pub libraries: Vec<(String, u64)>,
+    /// Its relocations: RELATIVE ones, and those into other images.
+    pub relative: usize,
+    pub foreign: usize,
+}
+
+/// One entry of a late library's own scope, breadth first from it: a
+/// library linked into this image, or one the process already has.
+enum Scoped {
+    New(usize),
+    Present(String),
+}
+
+/// Links the library `name` for a running process (shlib-8, dlopen):
+/// it, and each library it needs that the process does not have, into
+/// one late image the kernel maps with PROCESS_MAP_IMAGE.
+///
+/// As `link`, with these differences:
+/// - no program: the asked library is first, its new dependencies after
+///   it, breadth first, each placed SPACING after the last from 0;
+/// - a symbol is looked up in the global scope first (the process's),
+///   then in the library's own scope - itself and what it needs,
+///   breadth first, including libraries the process already has
+///   (glibc's order for dlopen);
+/// - a reference into an image the process has becomes "the base of
+///   image k plus its address there" (R_TAAJ_IMAGE_BASE), one into this
+///   image RELATIVE: imaged never knows where anything was put;
+/// - every relocation must be in a writable segment of its library - the
+///   kernel refuses anything else, and this says why first; the
+///   constructor arrays are in a writable segment of their own, under a
+///   PT_GNU_RELRO, so the kernel writes them and then makes them
+///   read-only;
+/// - thread-local storage is refused (shlib-9 adds a static reserve);
+/// - an image is always position-independent, with no entry point.
+pub fn link_late<'a>(
+    name: &str,
+    process: &impl Process,
+    mut find: impl FnMut(&str) -> Option<&'a [u8]>,
+    float_check: impl Fn(&[u8]) -> Option<&'static str>,
+) -> Result<LateImage, String> {
+    if process.has(name) {
+        return Err(format!("{name} is already loaded"));
+    }
+    let file = find(name).ok_or_else(|| format!("{name} is not in /system/lib"))?;
+    if let Some(why) = float_check(file) {
+        return Err(format!("{name}: {why}"));
+    }
+    let first = Object::read(name, file, None, false)?;
+    let machine = u16_at(file, 18)?;
+    // The new libraries, breadth first, each once; and the whole scope.
+    let mut objects = vec![first];
+    let mut scope = vec![Scoped::New(0)];
+    let mut next = 0;
+    while next < objects.len() {
+        let needed = objects[next].needed.clone();
+        for library in needed {
+            if objects.iter().any(|o| o.name == library) || scope.iter().any(|s| matches!(s, Scoped::Present(p) if *p == library)) {
+                continue;
+            }
+            if process.has(&library) {
+                scope.push(Scoped::Present(library));
+                continue;
+            }
+            if objects.len() > LIBRARIES_MAX {
+                return Err(format!("more than {LIBRARIES_MAX} libraries"));
+            }
+            let file = find(&library).ok_or_else(|| format!("its library {library} is not in /system/lib"))?;
+            if let Some(why) = float_check(file) {
+                return Err(format!("its library {library}: {why}"));
+            }
+            objects.push(Object::read(&library, file, Some(machine), false)?);
+            scope.push(Scoped::New(objects.len() - 1));
+        }
+        next += 1;
+    }
+    if let Some(object) = objects.iter().find(|o| o.tls.is_some()) {
+        return Err(format!("{}: thread-locals in a library loaded later: not yet", object.name));
+    }
+    // Places: one after another from 0, SPACING apart, as `link` puts
+    // libraries after a program.
+    let mut cursor: u64 = 0;
+    for object in objects.iter_mut() {
+        let start = object.start() & !(PAGE - 1);
+        let at = cursor.next_multiple_of(SPACING);
+        object.base = at.wrapping_sub(start);
+        cursor = object.base + object.end();
+        if cursor > IMAGE_MAX {
+            return Err("the image would be bigger than a program may be".into());
+        }
+    }
+    // Where a symbol is: the global scope, then the library's own.
+    enum Target {
+        Here(usize, u64),
+        There(InImage),
+    }
+    let lookup = |symbol: &str| -> Option<Target> {
+        if let Some(found) = process.global(symbol) {
+            return Some(Target::There(found));
+        }
+        for entry in &scope {
+            match entry {
+                Scoped::New(o) => {
+                    if let Some(s) = objects[*o].symbols.iter().find(|s| s.defined && s.global && s.name == symbol) {
+                        return Some(Target::Here(*o, s.value));
+                    }
+                }
+                Scoped::Present(library) => {
+                    if let Some(found) = process.within(library, symbol) {
+                        return Some(Target::There(found));
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // The bytes: every segment at a file offset that agrees with its
+    // address within its alignment, after the headers.
+    let loads: usize = objects.iter().map(|o| o.loads.len()).sum();
+    // The loads; a RELRO each; the arrays' load, RELRO and two headers;
+    // the objects' table's load and header; the dynamic's load and header.
+    let headers = loads + objects.len() + 8;
+    let mut offset = (64 + headers as u64 * 56).next_multiple_of(PAGE);
+    let mut placed: Vec<(u64, u64, u64, u64, u32, u64)> = Vec::new();
+    let mut bytes = vec![0u8; offset as usize];
+    for object in &objects {
+        for load in &object.loads {
+            let address = object.base + load.address;
+            let align = load.align.clamp(PAGE, SPACING).next_power_of_two();
+            offset = offset.next_multiple_of(align) + (address & (align - 1));
+            bytes.resize(offset as usize, 0);
+            bytes.extend_from_slice(&object.file[load.offset as usize..(load.offset + load.file_size) as usize]);
+            placed.push((address, offset, load.file_size, load.memory_size, load.flags, load.align.max(1)));
+            offset += load.file_size;
+        }
+    }
+    let file_at = |placed: &[(u64, u64, u64, u64, u32, u64)], address: u64| -> Option<usize> {
+        placed
+            .iter()
+            .find(|&&(start, _, file, _, _, _)| start <= address && address + 8 <= start + file)
+            .map(|&(start, at, _, _, _, _)| (at + address - start) as usize)
+    };
+
+    // The relocations: (place, value) RELATIVE, (place, k, address) into
+    // image k.
+    let mut relative: Vec<(u64, u64)> = Vec::new();
+    let mut foreign: Vec<(u64, u32, u64)> = Vec::new();
+    for (own, object) in objects.iter().enumerate() {
+        for r in &object.relocations {
+            if r.kind == Kind::None {
+                continue;
+            }
+            // Only where the kernel will write: 8 aligned bytes of a
+            // writable segment (elf::parse_late).
+            let writable = object.loads.iter().any(|l| l.flags & 2 != 0 && l.address <= r.offset && r.offset + 8 <= l.address + l.memory_size);
+            if !writable || r.offset % 8 != 0 {
+                return Err(format!("{}: a relocation at {:#x}, outside its writable memory", object.name, r.offset));
+            }
+            let place = object.base + r.offset;
+            let symbol = (r.symbol != 0).then(|| &object.symbols[r.symbol]);
+            match r.kind {
+                Kind::Refused(why) => return Err(format!("{}: {why}", object.name)),
+                Kind::Relative => relative.push((place, object.base.wrapping_add(r.addend))),
+                Kind::Symbol => {
+                    let target = match symbol {
+                        None => Some(Target::Here(own, 0)),
+                        Some(s) if s.tls => return Err(format!("{}: a TLS symbol used as an address", object.name)),
+                        Some(s) if s.defined && !s.global => Some(Target::Here(own, s.value)),
+                        Some(s) => lookup(s.name),
+                    };
+                    match (target, symbol) {
+                        (Some(Target::Here(o, value)), _) => relative.push((place, objects[o].base.wrapping_add(value).wrapping_add(r.addend))),
+                        (Some(Target::There(found)), _) => foreign.push((place, found.image, found.address.wrapping_add(r.addend))),
+                        // A weak symbol nobody defines: 0, written here.
+                        (None, Some(s)) if s.weak => {
+                            let at = file_at(&placed, place).ok_or_else(|| format!("{}: a relocation outside its file's bytes", object.name))?;
+                            bytes[at..at + 8].copy_from_slice(&r.addend.to_le_bytes());
+                        }
+                        (None, Some(s)) => return Err(format!("{} needs the symbol {}, which neither the program nor its libraries have", object.name, s.name)),
+                        (None, None) => return Err(format!("{}: a symbol relocation with no symbol", object.name)),
+                    }
+                }
+                Kind::None => {}
+                Kind::TlsModule | Kind::TlsOffset | Kind::TlsFromThread | Kind::TlsDescriptor => {
+                    return Err(format!("{}: thread-locals in a library loaded later: not yet", object.name));
+                }
+            }
+        }
+    }
+
+    // The constructors and destructors: one array of each, every library
+    // before those that need it, the asked one last - in a writable
+    // segment of its own (the kernel writes their addresses, RELATIVE),
+    // read-only once written (its RELRO).
+    let moved: alloc::collections::BTreeMap<u64, u64> = relative.iter().copied().collect();
+    let into_others: alloc::collections::BTreeSet<u64> = foreign.iter().map(|&(place, _, _)| place).collect();
+    let mut outside = None;
+    let slot = |o: usize, init: bool, n: u64| -> u64 {
+        let object = &objects[o];
+        let (address, _) = if init { object.init_array } else { object.fini_array };
+        let place = object.base + address + n * 8;
+        match moved.get(&place) {
+            Some(&value) => value,
+            None => file_at(&placed, place).map_or(0, |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))),
+        }
+    };
+    for object in &objects {
+        for (address, size) in [object.init_array, object.fini_array] {
+            if (0..size / 8).any(|n| into_others.contains(&(object.base + address + n * 8))) {
+                outside = Some(object.name.clone());
+            }
+        }
+    }
+    if let Some(library) = outside {
+        return Err(format!("{library}: a constructor or destructor in another library"));
+    }
+    let (init, fini) = ordered_arrays(
+        objects.len(),
+        |o| {
+            let object = &objects[o];
+            (object.init.map(|v| object.base + v), object.init_array.1 / 8, object.fini.map(|v| object.base + v), object.fini_array.1 / 8)
+        },
+        slot,
+    );
+    let arrays = cursor.next_multiple_of(SPACING);
+    offset = (bytes.len() as u64).next_multiple_of(PAGE);
+    bytes.resize(offset as usize, 0);
+    // Whole pages: RELRO is kept in whole pages only.
+    let arrays_size = ((init.len() + fini.len()) as u64 * 8).max(8).next_multiple_of(PAGE);
+    let arrays_at = offset;
+    for (n, &value) in init.iter().chain(&fini).enumerate() {
+        relative.push((arrays + n as u64 * 8, value));
+    }
+    bytes.resize((offset + arrays_size) as usize, 0);
+    placed.push((arrays, offset, arrays_size, arrays_size, 6, PAGE));
+    cursor = arrays + arrays_size;
+
+    // The objects' table (shlib-6), as `link` writes it.
+    let table = cursor.next_multiple_of(SPACING);
+    offset = (bytes.len() as u64).next_multiple_of(PAGE);
+    bytes.resize(offset as usize, 0);
+    let table_at = offset;
+    {
+        let entries = 16 + 32 * objects.len() as u64;
+        let mut names = Vec::new();
+        let mut headers_of = Vec::new();
+        let mut places = Vec::new();
+        for object in &objects {
+            let name_at = entries + names.len() as u64;
+            names.extend_from_slice(object.name.as_bytes());
+            names.push(0);
+            let (first, count) = (u64_at(object.file, 32)?, u64::from(u16_at(object.file, 56)?));
+            let own = object.file.get(first as usize..(first + count * 56) as usize).ok_or_else(|| format!("{}: its program headers are past its file", object.name))?;
+            places.push((name_at, headers_of.len() as u64, count, object.base));
+            headers_of.extend_from_slice(own);
+        }
+        let headers_at = (entries + names.len() as u64).next_multiple_of(8);
+        for word in [table, objects.len() as u64] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for &(name_at, at, count, base) in &places {
+            for word in [name_at, headers_at + at, count, base] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&names);
+        bytes.resize((offset + headers_at) as usize, 0);
+        bytes.extend_from_slice(&headers_of);
+    }
+    let table_size = bytes.len() as u64 - table_at;
+    placed.push((table, table_at, table_size, table_size, 4, PAGE));
+    cursor = table + table_size;
+
+    // The kernel's table, and the .dynamic naming it.
+    let dynamic = cursor.next_multiple_of(SPACING);
+    offset = (bytes.len() as u64).next_multiple_of(PAGE);
+    bytes.resize(offset as usize, 0);
+    let dynamic_at = offset;
+    let rela = dynamic + 4 * 16;
+    let rela_size = (relative.len() + foreign.len()) as u64 * 24;
+    for (tag, value) in [(DT_RELA, rela), (DT_RELASZ, rela_size), (DT_RELAENT, 24), (DT_NULL, 0)] {
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let r_relative: u64 = if machine == EM_X86_64 { 8 } else { 1027 };
+    relative.sort_unstable();
+    foreign.sort_unstable();
+    for &(place, value) in &relative {
+        for word in [place, r_relative, value] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    for &(place, image, address) in &foreign {
+        for word in [place, u64::from(image) << 32 | u64::from(R_TAAJ_IMAGE_BASE), address] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let dynamic_size = 4 * 16 + rela_size;
+    placed.push((dynamic, dynamic_at, dynamic_size, dynamic_size, 4, PAGE));
+    if dynamic + dynamic_size > IMAGE_MAX {
+        return Err("the image would be bigger than a program may be".into());
+    }
+
+    // The headers.
+    let header = |kind: u32, flags: u32, offset: u64, address: u64, file: u64, memory: u64, align: u64| {
+        let mut h = [0u8; 56];
+        h[0..4].copy_from_slice(&kind.to_le_bytes());
+        h[4..8].copy_from_slice(&flags.to_le_bytes());
+        for (at, value) in [(8, offset), (16, address), (24, address), (32, file), (40, memory), (48, align)] {
+            h[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        h
+    };
+    let mut list: Vec<[u8; 56]> = placed.iter().map(|&(address, at, file, memory, flags, align)| header(PT_LOAD, flags, at, address, file, memory, align)).collect();
+    for object in &objects {
+        let Some((address, size)) = object.relro else { continue };
+        let address = object.base + address;
+        let at = placed
+            .iter()
+            .find(|&&(start, _, file, memory, _, _)| start <= address && address < start + file.max(memory))
+            .map(|&(start, at, _, _, _, _)| at + address - start)
+            .ok_or_else(|| format!("{}: its RELRO is in no segment", object.name))?;
+        list.push(header(PT_GNU_RELRO, 4, at, address, size, size, 1));
+    }
+    list.push(header(PT_GNU_RELRO, 4, arrays_at, arrays, arrays_size, arrays_size, 1));
+    let (init_bytes, fini_bytes) = (init.len() as u64 * 8, fini.len() as u64 * 8);
+    list.push(header(PT_TAAJ_INIT_ARRAY, 4, arrays_at, arrays, init_bytes, init_bytes, 8));
+    list.push(header(PT_TAAJ_FINI_ARRAY, 4, arrays_at + init_bytes, arrays + init_bytes, fini_bytes, fini_bytes, 8));
+    list.push(header(PT_TAAJ_OBJECTS, 4, table_at, table, table_size, table_size, 8));
+    list.push(header(PT_DYNAMIC, 4, dynamic_at, dynamic, dynamic_size, dynamic_size, 8));
+    debug_assert!(list.len() <= headers);
+    // The ELF header: the asked library's, position-independent, with no
+    // entry and the new table.
+    bytes[..64].copy_from_slice(&file[..64]);
+    bytes[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+    bytes[24..32].copy_from_slice(&0u64.to_le_bytes());
+    bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+    bytes[40..48].copy_from_slice(&0u64.to_le_bytes());
+    bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+    bytes[56..58].copy_from_slice(&(list.len() as u16).to_le_bytes());
+    bytes[58..64].copy_from_slice(&[64, 0, 0, 0, 0, 0]);
+    for (n, h) in list.iter().enumerate() {
+        bytes[64 + n * 56..64 + (n + 1) * 56].copy_from_slice(h);
+    }
+    Ok(LateImage {
+        bytes,
+        libraries: objects.iter().map(|o| (o.name.clone(), o.base)).collect(),
+        relative: relative.len(),
+        foreign: foreign.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1741,5 +2267,217 @@ void _start(void) { for (;;) {} }
         if let Ok(out) = std::env::var("TAAJ_LINK_OUT") {
             std::fs::write(out, &image.bytes).unwrap();
         }
+    }
+
+    // ---- Libraries loaded later (shlib-8) --------------------------------
+
+    const LATE: &str = r#"
+extern int from_program;
+extern int lib_add(int);
+extern int helper(int);
+int late_value = 5;
+int *late_at = &late_value;
+int *program_at = &from_program;
+int (*add_at)(int) = lib_add;
+int (*helper_at)(int) = helper;
+int late_made;
+__attribute__((constructor)) static void late_make(void) { late_made = helper(0); }
+"#;
+    const DEP: &str = "int helper(int x) { return x + 1; }\nstatic volatile int seen;
+int dep_made;
+__attribute__((constructor)) static void dep_make(void) { dep_made = seen + 1; }
+";
+    /// Loaded later still, RTLD_LOCAL's dep.so already there: it needs it.
+    const USES: &str = "extern int helper(int);\nint (*uses_at)(int) = helper;\n";
+    const THREADED: &str = "__thread int t = 3;\nint get(void) { return t; }\n";
+
+    /// The start image of `build`, and the late libraries, for `triple`.
+    fn build_late(name: &str, triple: &str) -> Option<(PathBuf, Vec<u8>, Vec<u8>, Vec<u8>, [Vec<u8>; 4])> {
+        let (dir, program, library, _) = build(name, triple)?;
+        let target = format!("--target={triple}");
+        for (file, source) in [("late.c", LATE), ("dep.c", DEP), ("uses.c", USES), ("threaded.c", THREADED)] {
+            std::fs::write(dir.join(file), source).unwrap();
+            run(&dir, "clang", &[&target, "-O2", "-ffreestanding", "-fno-plt", "-fPIC", "-c", file])?;
+        }
+        run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "dep.so", "dep.o", "-o", "dep.so"])?;
+        run(&dir, "ld.lld", &["-shared", "-z", "now", "-z", "undefs", "-soname", "late.so", "late.o", "dep.so", "-o", "late.so"])?;
+        run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "uses.so", "uses.o", "dep.so", "-o", "uses.so"])?;
+        run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "threaded.so", "threaded.o", "-o", "threaded.so"])?;
+        let read = |file: &str| std::fs::read(dir.join(file)).unwrap();
+        let image = link("/program", &program, |n| (n == "libtest.so").then_some(&library[..]), no_float_check).unwrap().bytes;
+        Some((dir.clone(), program, library, image, [read("late.so"), read("dep.so"), read("uses.so"), read("threaded.so")]))
+    }
+
+    /// What the kernel does with a late image at `base` (process.rs's
+    /// map_image, elf::parse_late): its segments in memory, each
+    /// relocation checked - 8 aligned bytes in a writable segment, k
+    /// below the images given - and written. The memory, from 0.
+    fn map_late(image: &[u8], base: u64, biases: &[u64]) -> Vec<u8> {
+        let count = u16::from_le_bytes([image[56], image[57]]) as usize;
+        let header = |n: usize, at: usize| u64::from_le_bytes(image[64 + n * 56 + at..64 + n * 56 + at + 8].try_into().unwrap());
+        let kind = |n: usize| u32::from_le_bytes(image[64 + n * 56..64 + n * 56 + 4].try_into().unwrap());
+        let flags = |n: usize| u32::from_le_bytes(image[64 + n * 56 + 4..64 + n * 56 + 8].try_into().unwrap());
+        let loads: Vec<usize> = (0..count).filter(|&n| kind(n) == PT_LOAD).collect();
+        assert!(loads.iter().all(|&n| flags(n) & 3 != 3), "W^X");
+        let end = loads.iter().map(|&n| header(n, 16) + header(n, 40)).max().unwrap();
+        let mut memory = vec![0u8; end as usize];
+        for &n in &loads {
+            let (offset, address, size) = (header(n, 8) as usize, header(n, 16) as usize, header(n, 32) as usize);
+            memory[address..address + size].copy_from_slice(&image[offset..offset + size]);
+        }
+        let dynamic = (0..count).find(|&n| kind(n) == PT_DYNAMIC).expect("a PT_DYNAMIC");
+        let at = header(dynamic, 16) as usize;
+        let word = |memory: &[u8], at: usize| u64::from_le_bytes(memory[at..at + 8].try_into().unwrap());
+        let (table, size) = (word(&memory, at + 8) as usize, word(&memory, at + 24) as usize);
+        for r in (table..table + size).step_by(24) {
+            let (place, info, addend) = (word(&memory, r), word(&memory, r + 8), word(&memory, r + 16));
+            assert!(place % 8 == 0 && loads.iter().any(|&n| flags(n) & 2 != 0 && header(n, 16) <= place && place + 8 <= header(n, 16) + header(n, 40)), "{place:#x}: in writable memory");
+            let value = match info as u32 {
+                8 | 1027 => base + addend,
+                R_TAAJ_IMAGE_BASE => biases[(info >> 32) as usize] + addend,
+                other => panic!("a relocation of kind {other}"),
+            };
+            memory[place as usize..place as usize + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        memory
+    }
+
+    /// `name`'s value in a library's own symbols.
+    fn own(file: &[u8], name: &str) -> u64 {
+        let object = Object::read("library", file, None, false).unwrap();
+        object.symbols.iter().find(|s| s.name == name && s.defined).unwrap_or_else(|| panic!("no {name}")).value
+    }
+
+    fn loads_later_on(name: &str, triple: &str) {
+        let Some((dir, program, library, image, [late, dep, uses, threaded])) = build_late(name, triple) else {
+            eprintln!("no clang: {name} not checked");
+            return;
+        };
+        let files = |n: &str| match n {
+            "late.so" => Some(&late[..]),
+            "dep.so" => Some(&dep[..]),
+            "uses.so" => Some(&uses[..]),
+            "threaded.so" => Some(&threaded[..]),
+            "libtest.so" => Some(&library[..]),
+            _ => None,
+        };
+        let start = Images(vec![Held::read(0, false, &image).unwrap()]);
+        let library_base = Held::read(0, false, &image).unwrap().objects[1].0;
+        let made = link_late("late.so", &start, files, no_float_check).unwrap();
+        assert_eq!(made.libraries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["late.so", "dep.so"], "dep.so comes with it");
+        assert_eq!(made.foreign, 2, "from_program and lib_add, in image 0");
+        // Mapped as the kernel maps it, image 0 somewhere, it elsewhere.
+        let (bias0, base) = (0x7_0000_0000u64, 0x20_0000_0000u64);
+        let memory = map_late(&made.bytes, base, &[bias0]);
+        let word = |at: u64| u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap());
+        let (late_base, dep_base) = (made.libraries[0].1, made.libraries[1].1);
+        assert_eq!(word(late_base + own(&late, "program_at")), bias0 + symbol(&program, "from_program"), "into the program");
+        assert_eq!(word(late_base + own(&late, "add_at")), bias0 + library_base + own(&library, "lib_add"), "into a library of the start");
+        assert_eq!(word(late_base + own(&late, "late_at")), base + late_base + own(&late, "late_value"), "its own");
+        assert_eq!(word(late_base + own(&late, "helper_at")), base + dep_base + own(&dep, "helper"), "into a library it brought");
+        // Constructors: dep.so's before late.so's, the array RELRO.
+        let late_image = Held::read(1, false, &made.bytes).unwrap();
+        assert_eq!(late_image.names().collect::<Vec<_>>(), ["late.so", "dep.so"]);
+        let count = u16::from_le_bytes([made.bytes[56], made.bytes[57]]) as usize;
+        let header = |n: usize, at: usize| u64::from_le_bytes(made.bytes[64 + n * 56 + at..64 + n * 56 + at + 8].try_into().unwrap());
+        let kind = |n: usize| u32::from_le_bytes(made.bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap());
+        let init = (0..count).find(|&n| kind(n) == PT_TAAJ_INIT_ARRAY).unwrap();
+        let (array, bytes) = (header(init, 16), header(init, 40));
+        let constructors: Vec<u64> = (0..bytes / 8).map(|n| word(array + n * 8)).collect();
+        assert_eq!(constructors.len(), 2);
+        // (dep.so is placed after late.so: past its base is dep.so's.)
+        assert!(constructors[0] >= base + dep_base, "dep.so's first: {constructors:x?}");
+        assert!(constructors[1] >= base + late_base && constructors[1] < base + dep_base, "late.so's last: {constructors:x?}");
+        assert!((0..count).any(|n| kind(n) == PT_GNU_RELRO && header(n, 16) <= array && array + bytes <= header(n, 16) + header(n, 40)), "the arrays read-only once written");
+        // Then uses.so, RTLD_LOCAL's dep.so already there in image 1:
+        // its helper, from image 1, not linked again.
+        let both = Images(vec![Held::read(0, false, &image).unwrap(), late_image]);
+        let second = link_late("uses.so", &both, files, no_float_check).unwrap();
+        assert_eq!(second.libraries.len(), 1, "dep.so is not linked twice");
+        let bias1 = base;
+        let memory = map_late(&second.bytes, 0x30_0000_0000, &[bias0, bias1]);
+        let at = second.libraries[0].1 + own(&uses, "uses_at");
+        assert_eq!(u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap()), bias1 + dep_base + own(&dep, "helper"));
+        // Refused, with why, and nothing made.
+        let refused = |name: &str, images: &Images, why: &str| match link_late(name, images, files, no_float_check) {
+            Err(error) => assert!(error.contains(why), "{name}: {error}"),
+            Ok(_) => panic!("{name} linked"),
+        };
+        refused("threaded.so", &start, "thread-locals in a library loaded later");
+        refused("libtest.so", &start, "already loaded");
+        refused("dep.so", &both, "already loaded");
+        refused("none.so", &start, "not in /system/lib");
+        // Without the program's symbols, late.so cannot be linked.
+        let no_program = Images(vec![]);
+        refused("late.so", &no_program, "from_program");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_library_loaded_later_points_into_the_images_before_it_on_x86_64() {
+        loads_later_on("late-x86", "x86_64-unknown-none");
+    }
+
+    #[test]
+    fn a_library_loaded_later_points_into_the_images_before_it_on_aarch64() {
+        loads_later_on("late-a64", "aarch64-unknown-none");
+    }
+
+    /// The boot test's own files (imaged-test.sh's dlopentest), when
+    /// TAAJ_C_DIR names a build of them (build/c for x86_64): dlopentest
+    /// linked ahead of time with libc.so, then liblate.so for it later,
+    /// with liblatedep.so; liblatetls.so refused. Without the variable,
+    /// not checked (the files come from `make libc-shared64`).
+    #[test]
+    fn the_boot_tests_late_library_links_against_its_program() {
+        let Ok(dir) = std::env::var("TAAJ_C_DIR") else {
+            eprintln!("TAAJ_C_DIR not set: dlopentest's libraries not checked");
+            return;
+        };
+        let read = |file: &str| std::fs::read(Path::new(&dir).join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let (program, libc) = (read("dynamic/dlopentest"), read("libc.so"));
+        let (late, dep, threaded) = (read("dynamic/liblate.so"), read("dynamic/liblatedep.so"), read("dynamic/liblatetls.so"));
+        let files = |n: &str| match n {
+            "libc.so" => Some(&libc[..]),
+            "liblate.so" => Some(&late[..]),
+            "liblatedep.so" => Some(&dep[..]),
+            "liblatetls.so" => Some(&threaded[..]),
+            _ => None,
+        };
+        let image = link("/dlopentest", &program, files, no_float_check).unwrap().bytes;
+        let start = Images(vec![Held::read(0, false, &image).unwrap()]);
+        let made = link_late("liblate.so", &start, files, no_float_check).unwrap();
+        assert_eq!(made.libraries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["liblate.so", "liblatedep.so"]);
+        assert_eq!(made.foreign, 2, "strcmp in libc.so and dlopentest_value in the program, both image 0");
+        let (bias0, base) = (0x7_0000_0000u64, 0x20_0000_0000u64);
+        let memory = map_late(&made.bytes, base, &[bias0]);
+        let word = |at: u64| u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap());
+        let late_base = made.libraries[0].1;
+        assert_eq!(word(late_base + own(&late, "late_value")), bias0 + own(&program, "dlopentest_value"), "into the program");
+        match link_late("liblatetls.so", &start, files, no_float_check) {
+            Err(error) => assert!(error.contains("thread-locals in a library loaded later"), "{error}"),
+            Ok(_) => panic!("liblatetls.so linked"),
+        }
+    }
+
+    #[test]
+    fn a_damaged_image_is_refused_not_read_wrong() {
+        // Every byte of a real image's header and objects' table changed:
+        // read or refused, never a panic.
+        let Some((dir, _, _, image, _)) = build_late("late-damaged", "x86_64-unknown-none") else { return };
+        let count = u16::from_le_bytes([image[56], image[57]]) as usize;
+        let table = (0..count)
+            .find(|&n| u32::from_le_bytes(image[64 + n * 56..64 + n * 56 + 4].try_into().unwrap()) == PT_TAAJ_OBJECTS)
+            .map(|n| u64::from_le_bytes(image[64 + n * 56 + 8..64 + n * 56 + 16].try_into().unwrap()) as usize)
+            .unwrap();
+        for at in (0..64 + count * 56).chain(table..table + 256) {
+            for value in [0u8, 0xff, 0x80] {
+                let mut bad = image.clone();
+                bad[at] = value;
+                let _ = Held::read(0, false, &bad);
+            }
+        }
+        let _ = Held::read(0, false, &image[..image.len() / 2]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

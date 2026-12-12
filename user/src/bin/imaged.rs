@@ -5,6 +5,14 @@
 //!   0  "imaged"'s requests (receive only)
 //!   1  its registry, on which only "packages" is: /system, read-only,
 //!      where the shared libraries are (`/system/lib`)
+//!   2  the kernel's linker handle, if init had one (shlib-8): what
+//!      marks a library image linked for a running process, which the
+//!      kernel's PROCESS_MAP_IMAGE alone maps - imaged is its only holder
+//!
+//! Since protocol version 2 (shlib-8), also Load: a library for a
+//! running process (dlopen), linked against the images the process
+//! hands over (link.rs's `link_late`), from /system/lib only, sealed
+//! and marked.
 //!
 //! libc's posix_spawn asks it only for a dynamic program: Prepare
 //! (idl/imaged.idl), with the program's sealed file object, read-only,
@@ -43,7 +51,7 @@ mod share;
 use cache::{Cache, Hash};
 use crypto::sha2::Sha256;
 use plan::Plan;
-use protocols::imaged::{Prepare, Prepared, Request, Version, VERSION};
+use protocols::imaged::{Image, Load, Prepare, Prepared, Request, Version, VERSION};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -81,6 +89,10 @@ const IMAGE_RIGHTS: u32 = abi::rights::ALL & !abi::rights::WRITE;
 /// (spawn-5): the gaps between a library's segments, up to its alignment
 /// - 64 KiB on AArch64.
 const ZERO_BYTES: u64 = 64 << 10;
+
+// link.rs is built alone for its tests, without abi: its copy of the
+// relocation's number must be the kernel's.
+const _: () = assert!(link::R_TAAJ_IMAGE_BASE == abi::image::R_TAAJ_IMAGE_BASE);
 
 fn close(handles: &[Handle]) {
     for &handle in handles {
@@ -206,6 +218,9 @@ struct State {
     /// ZERO_BYTES of zeroes, sealed, made at the first image that needs
     /// them (spawn-5).
     zero: Option<Handle>,
+    /// The kernel's linker handle (shlib-8): None if init gave none, and
+    /// then nothing is loaded later.
+    linker: Option<Handle>,
 }
 
 /// /system, where the libraries are; None if init gave none.
@@ -269,6 +284,27 @@ impl System {
             }
         }
         Ok(Library { name: String::from(name), bytes, kept: None, signed })
+    }
+
+    /// Library `name` and the libraries it needs, and theirs, that the
+    /// process does not have (`has`), read from /system/lib: each once,
+    /// in the order first named (shlib-8, Load).
+    fn late_libraries(&mut self, name: &str, has: impl Fn(&str) -> bool) -> Result<Vec<Library>, String> {
+        let mut found: Vec<Library> = Vec::new();
+        let mut wanted = alloc::vec![String::from(name)];
+        while let Some(name) = wanted.first().cloned() {
+            wanted.remove(0);
+            if found.iter().any(|have| have.name == name) || has(&name) {
+                continue;
+            }
+            if found.len() >= link::LIBRARIES_MAX {
+                return Err(alloc::format!("more than {} libraries", link::LIBRARIES_MAX));
+            }
+            let library = self.read_library(&name)?;
+            wanted.extend(link::needed(&library.name, library.bytes(), false)?);
+            found.push(library);
+        }
+        Ok(found)
     }
 
     /// The libraries `bytes` needs, and theirs, read from /system/lib:
@@ -420,7 +456,8 @@ impl State {
 }
 
 fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], state: &mut State) {
-    if request.version != VERSION || request.flags != 0 {
+    // Prepare is the same in versions 1 and 2.
+    if !(1..=VERSION).contains(&request.version) || request.flags != 0 {
         answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
         return;
     }
@@ -479,6 +516,138 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], s
     let _ = taaj::memory_unmap(address);
 }
 
+/// The most images a process has (the kernel's limit).
+const IMAGES_MAX: usize = abi::image::IMAGES_MAX;
+
+/// Answers REFUSED, with `why` cut to the protocol's 256 bytes, and says
+/// so on the log.
+fn refuse(to: Handle, what: &str, why: &str) {
+    println!("[imaged] refused {what}: {why}");
+    let mut cut = why.len().min(REASON_MAX);
+    while !why.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    answer(to, plan::REFUSED, &why[..cut], None);
+}
+
+/// A process's image, mapped read-only for Load; unmapped and closed
+/// when dropped.
+struct Mapped {
+    handle: Handle,
+    at: *const u8,
+    length: usize,
+    index: u8,
+    global: bool,
+}
+
+impl Mapped {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: a read-only mapping of `length` bytes, unmapped only
+        // when this is dropped.
+        unsafe { core::slice::from_raw_parts(self.at, self.length) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        let _ = taaj::memory_unmap(self.at as *mut u8);
+        close(&[self.handle]);
+    }
+}
+
+/// The asker's images, as Load said they come: `count` Image messages
+/// already waiting on `images` (they were sent before the request, so
+/// none is waited for). Each mapped read-only; their numbers distinct.
+fn images_of(images: Handle, count: usize) -> Result<Vec<Mapped>, &'static str> {
+    let mut mapped: Vec<Mapped> = Vec::new();
+    let mut message = [0u8; 16];
+    for _ in 0..count {
+        let mut given = [0 as Handle; HANDLES_MAX];
+        let (n, handles) = taaj::receive_until(images, &mut message, &mut given, taaj::ticks()).map_err(|_| "fewer images than it said")?;
+        let image = match Request::decode(&message[..n]) {
+            Some(Request::Image(image)) if handles == Image::HANDLES => image,
+            _ => {
+                close(&given[..handles]);
+                return Err("something other than its images on its images' channel");
+            }
+        };
+        let handle = given[0];
+        let (Ok(size), Ok(at)) = (taaj::memory_size(handle), taaj::memory_map(handle, false)) else {
+            close(&[handle]);
+            return Err("an image that could not be read");
+        };
+        let entry = Mapped { handle, at, length: size as usize, index: image.index, global: image.global != 0 };
+        if usize::from(image.index) >= IMAGES_MAX || mapped.iter().any(|m| m.index == image.index) {
+            return Err("images numbered wrongly");
+        }
+        mapped.push(entry);
+    }
+    Ok(mapped)
+}
+
+/// Load (shlib-8): the library `request.name` linked for the asker,
+/// against its images, sealed and marked - or why not.
+fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
+    let name = request.name;
+    let what = alloc::format!("loading {name} later");
+    if request.version != 2 || request.flags & !1 != 0 {
+        answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
+        return;
+    }
+    let Some(linker) = state.linker else {
+        answer(to, plan::NOT_NOW, "imaged has no linker handle: no library can be loaded later", None);
+        return;
+    };
+    let count = usize::from(request.count);
+    if count == 0 || count > IMAGES_MAX {
+        return refuse(to, &what, "no images, or more than a process has");
+    }
+    let started = taaj::monotonic_ns();
+    let mapped = match images_of(images, count) {
+        Ok(mapped) => mapped,
+        Err(why) => return refuse(to, &what, why),
+    };
+    let held: Result<Vec<link::Held>, String> = mapped.iter().map(|m| link::Held::read(u32::from(m.index), m.global || m.index == 0, m.bytes())).collect();
+    let held = match held {
+        Ok(held) => link::Images(held),
+        Err(why) => return refuse(to, &what, &why),
+    };
+    let found = match state.system.late_libraries(name, |library| link::Process::has(&held, library)) {
+        Ok(found) => found,
+        Err(why) => return refuse(to, &what, &why),
+    };
+    let image = match link::link_late(name, &held, |library| found.iter().find(|have| have.name == library).map(|have| have.bytes()), plan::float_abi_refusal) {
+        Ok(image) => image,
+        Err(why) => return refuse(to, &what, &why),
+    };
+    // Sealed, then marked: the mark is only ever on what can no longer
+    // change. The asker's handle has no WRITE.
+    let Some(sealed_image) = sealed(&image.bytes, |_| {}) else {
+        answer(to, plan::NOT_NOW, "no memory for the image now", None);
+        return;
+    };
+    if taaj::memory_mark_linked(linker, sealed_image).is_err() {
+        close(&[sealed_image]);
+        answer(to, plan::NOT_NOW, "the kernel would not mark the image", None);
+        return;
+    }
+    let theirs = taaj::duplicate(sealed_image, IMAGE_RIGHTS);
+    close(&[sealed_image]);
+    let Ok(theirs) = theirs else {
+        answer(to, plan::NOT_NOW, "no handle for the image now", None);
+        return;
+    };
+    println!(
+        "[imaged] linked {name} for a running process, against its {count} images, with [{}]: {} bytes, {} relocations ({} into its other images), in {} us",
+        image.libraries.iter().skip(1).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
+        image.bytes.len(),
+        image.relative + image.foreign,
+        image.foreign,
+        (taaj::monotonic_ns() - started) / 1000
+    );
+    answer(to, plan::IMAGE, "", Some(theirs));
+}
+
 fn main() -> i64 {
     let Some(requests) = taaj::startup_handle(0) else {
         println!("[imaged] started without its channel");
@@ -491,7 +660,8 @@ fn main() -> i64 {
         "[imaged] ready: static programs start as they are; dynamic ones are linked ahead of time with /system/lib's libraries{} (K216)",
         if packages.is_some() { "" } else { " - but there is no /system: they are refused" }
     );
-    let mut state = State { system: System { packages, checked: Vec::new() }, images: Cache::new(CACHE_IMAGES, CACHE_BYTES), zero: None };
+    let linker = taaj::startup_handle(2);
+    let mut state = State { system: System { packages, checked: Vec::new() }, images: Cache::new(CACHE_IMAGES, CACHE_BYTES), zero: None, linker };
     // Not dynamic, imaged, refused.
     let mut counts = [0u64; 3];
     let mut message = alloc::vec![0u8; MESSAGE_MAX];
@@ -506,6 +676,7 @@ fn main() -> i64 {
                 let _ = taaj::send(given[0], &out, &[]);
             }
             Some(Request::Prepare(request)) if count == Prepare::HANDLES => prepare(&request, given[0], given[1], &mut counts, &mut state),
+            Some(Request::Load(request)) if count == Load::HANDLES => load(&request, given[0], given[1], &mut state),
             // Not a request of this protocol, or not its handles: what
             // came is let go of, and nothing answered.
             _ => {}

@@ -7,5 +7,9 @@
 # read-only.
 grant imaged.in receive
 grant names send
+# The kernel's linker handle (shlib-8): imaged marks each library image
+# it links for a running process with it, and the kernel maps into a
+# running process nothing else. Only imaged is granted it.
+grant linker none if linker
 uses packages
 serves imaged imaged.out send

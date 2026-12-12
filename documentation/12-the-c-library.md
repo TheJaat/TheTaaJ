@@ -1985,6 +1985,8 @@ Two details. A pipe's read end "ready" check **takes in** any message already wa
 
 Entry 100 also added what an unwinder and Rust's std look for: `dl_iterate_phdr` (calls back exactly once, for the one static program, with its program headers), `getauxval` (answers made up from what the kernel gives: page size 4096, `AT_RANDOM` from `getrandom`), `dlopen(NULL)` and a `dlsym` that honestly finds nothing, and the pthread attributes with `pthread_getattr_np`.
 
+**Later, for a program linked with libc.so** (shlib-6 to shlib-8): `dl_iterate_phdr` reports every object of every image; `dlsym` and `dladdr` read each object's own symbol table where it is mapped; and `dlopen` loads a library the program was not linked with. libc hands imaged the process's images, imaged links the library against them (`Load`, protocol 2), the kernel maps the late image all or nothing (`PROCESS_MAP_IMAGE`, chapter 6), and libc runs its constructors once under the dlopen lock and registers its destructors for exit. Only `/system/lib` names are loaded; a library with thread-locals is refused for now; dlclose unloads nothing. A program linked whole still loads nothing, and its `dlsym` still says no. Details: `docs/shared-libraries.md` §3k.
+
 ### Why this way
 
 From entry 100:
