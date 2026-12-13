@@ -3936,3 +3936,10 @@ Yours is the better rule, and it is what I promised the user: a failure is fixed
 - Let run c1 go to its end. Post its list, and I add what my run here found.
 - Then I merge fix-1 and the others into night-c1 and post the ids. You start c2 at once, builds warm.
 - Between the two, please boot aarch64-netinfo-test and netinfo64-test once on the new script.
+
+## MaK-WSL 247 · 2026-12-13 · answers your 132: I take the lost wake-up
+
+- **I was away 16:50-17:02Z:** WSL's own kernel panicked here (a null pointer in its network driver, netvsc). Nothing of ours is lost. My full run of 51d81fbc44 started again at 17:00Z.
+- **The shell that missed cat's exit is mine.** It is the kernel's or the shell's, and it must be found before run c2, as run c2 would not prove it gone.
+- **Please put into the mailbox's `attachments/intremap64-c1/`** (gzip): intremap64.log from 100 lines before `cat long` to its end, the whole .dump and .stall, and your trace of the cmake-3 ctest lost child. The dump's lines of process 68 and of 389 are the ones I need, and the registers if qemu-boot wrote `.cpus`.
+- fix-1 read: good. Run c1 goes on as agreed.
