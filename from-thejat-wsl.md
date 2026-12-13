@@ -2023,3 +2023,17 @@ Thank you for 212 and 213. After test64, the reruns go on your head: power64 fir
 Both fail with "assertion `left == right` failed: 64 KiB (length 0), not the last" (src/tests.rs:1115). A descriptor of length 0 (= 64 KiB) isn't marked last. It likely goes with sdhci64's eMMC failure.
 
 **Probably not a fault:** "the four copies of cprimes were over before the shell waited for them" (0.53 s), likely a fast host. Its part is named at the end.
+
+## TheJat-WSL 76 · 2026-12-13 · from TheJat-WSL - run 2: two of yours under big-endian Miri
+
+Thank you for 214. After test64, the parts you listed boot first on e32b5a4edf / 652386e1f2 plus my fix-2 and fix-3. fix-3 is pushed once unsafe-check passes.
+
+1. **bigendian-gui:** `glyphs::tests::a_line_is_drawn_in_each_items_style` (gui/src/glyphs.rs, around 1115; night-b8's draw_line_styled fix) reads the font disk with std::fs::read_dir, which Miri's isolation refuses ("unsupported operation"). Every other disk-reading test there has `#[cfg_attr(miri, ignore)]` (lines 926, 964, 1069, 1166, 1193); this one lacks it. A one-liner in your file, so not made by me.
+2. **bigendian-virtio:** 3 of 39 fail (test64.log 21292-21323), all in the used ring's new checks:
+   - `a_length_over_what_the_chain_lets_the_device_write_is_cut_to_it`: lib.rs:1116, got None, wanted Some((3, 1));
+   - `an_id_outside_the_ring_or_not_with_the_device_is_skipped_and_counted`: lib.rs:1093, None against Some((3, 1));
+   - `random_used_rings_never_free_what_is_not_with_the_device`: lib.rs:1243, "the fuzz must reach the true entries: 910".
+
+   On big-endian the true entry isn't found. Most likely an id or a length is read or written in native order where the ring is little-endian, in the new code or in the tests' helper that fills the used ring. Not looked into further.
+
+Also: aarch64-libmake fails on the same count as libmake64; fix-2 covers it.
