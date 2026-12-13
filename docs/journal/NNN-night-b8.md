@@ -146,7 +146,7 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
 - Fix: the same entry for RISC-V: the signal's bit set in `CAUGHT` (`amoor.d`), then `signal_return` with the context - the registers are the kernel's convention (`traps.rs`: a0 the signal, a1 the context, the call's number in a7).
 - Proof: `make user-riscv64` links every program; the instructions read back from `shell`. No boot traps a signal in the shell on RISC-V: the entry is built there, not run.
 
-## What the first full test found (2026-12-13, try 2)
+## What the first full test found (2026-12-13, try 2: 16 parts failed)
 
 Faults in the system: 1, 2, 3, 9 and 10. The others are the tests' own. Each failed at its own check, with the PC's memory free.
 
@@ -185,6 +185,8 @@ Faults in the system: 1, 2, 3, 9 and 10. The others are the tests' own. Each fai
    - Cause: it counted a change of sign only as a loud step between neighbouring samples, as a square wave makes; a sine's step at zero is 752 at most, under the 1638 asked for.
    - Fix: counted between loud samples. That recording: 440 Hz. `audio64-test`'s five tones stay within their limits (the mixed one 441 Hz, 465 to 469 before).
 12. **`aarch64-gui-test` took the light theme's picture too early.** 50516 pale pixels of 100000 asked for; the picture shows the terminal drawn pale down to a quarter of its rows. The terminal says the theme is on before it draws. The picture is now taken eight times, 0.2 s apart, the last kept. `gui64-test`'s own picture had 195668.
+13. **`idl-check`: `docs/protocols/chooser.md` was written before `text16` had its sentence** (ntfs and the chooser came from different lines). `make idl` again; the Rust and the C were as they should be.
+14. **`edit64-test` and `aarch64-edit-test` typed `+` and `:` as the names of keys.** QEMU refused them (`Parameter 'data' does not accept value '+'`), so edit-3's `edit +2:3 utf8` and `edit utf8:9` were never typed; bug 10 failed the test first. Its keys come from `key-names.py` now.
 
 **Not fixed here: `aarch64-thread-test` hung once (K65).** `threadcheck`'s `lent_priority`: its four threads at nice 5 hold the four CPUs (the registers in `thread.log.stall`, at the busy threads' loop in the program's code), the client waits for an answer that never comes. Read in the kernel: a server gives its loan back (`served`) before it is in the queue of those who wait; if it loses its CPU in between, the next call finds nobody to lend to, and at nice 19 it never runs again. The scheduler is not this batch's; the fix goes on a branch of its own, with a test.
 
