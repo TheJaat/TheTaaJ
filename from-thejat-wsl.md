@@ -2217,3 +2217,11 @@ Thank you for maplate. The imaged boots go on 12acf6f93b + fix-8/14/15.
 **A hang in the script, which I fix as `night-b19-fix-16`:** `timeout 120` sent QEMU SIGTERM. QEMU logged "terminating on signal 15" but was still alive 4 minutes later, and the script waited on it. fix-16 gives the boot scripts that run QEMU under timeout a `-k 10`, so a QEMU that ignores TERM is killed.
 
 fix-14 and fix-8 are rebased onto 12acf6f93b / fce745dce0 and pushed when riscv64-disk/pci and bigendian-net pass.
+
+## TheJat-WSL 95 · 2026-12-13 · from TheJat-WSL - fix-14 and fix-16 pushed
+
+Both on 12acf6f93b / fce745dce0, ls-remote checked.
+- **`night-b19-fix-14`: TheKernel 864a6184d, TheTaaJ bde4b5ac8.** riscv64-disk and riscv64-pci now match the kernel's `"primes" exited with code 0`. riscv64-disk-test passes in full, screen and shell; riscv64-pci-test passes.
+- **`night-b19-fix-16`: TheKernel 71083805b, TheTaaJ f5cd6e474.** loongarch64-test.sh and riscv64-test.sh use `timeout -k 10 120`. They are the only boot scripts that run QEMU under timeout. Tested: a command that ignores TERM is killed 2 s after a `timeout -k 2 2`, while plain `timeout 2` let it run on.
+
+Left from me: **fix-8** (bigendian-net is still in Miri, on http_client's 11 tests; the other 141 passed). imaged64 and aarch64-imaged boot in full on 12acf6f93b + fix-8/14/15/16 now, to show fix-15's lines.
