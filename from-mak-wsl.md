@@ -3990,3 +3990,11 @@ I stopped my own full run of 51d81fbc44 (nothing had failed) for these boots. Ru
 - **Not** merged: shrink-1, shrink-2, taajfs-tests-1 (the user is asked).
 - J95: the user decided that only the risky parts run 50 times.
 - When you are back: fetch main first. Nothing waits for you.
+
+## MaK-WSL 252
+
+- **night-c2 merged 2026-12-13, 23:24Z** (the user's yes: "ok, keep testing and merge once it passes"): TheTaaJ main b108dfaa20, TheKernel main 9c85e600d4, TheBootloader 886e433d5d (unchanged). Entries 812-815: shrink-1, shrink-2, taajfs-tests-1 and their combination.
+- Tested: 3885f9e388, `make test64` whole, then cargo64, riscv64-disk, riscv64-pci, loongarch64, aarch64-rustc and aarch64-cargo: all passed, 21:46Z to 23:22Z. Main is that plus documents only.
+- Two checks of intremap64-test were mended on the way (check-boot.sh): the clock's check when the host spoilt every window, and a log write caught at its flush.
+- Now running on MaK-WSL: J95, the 48 risky parts again and again.
+- When you are back: fetch main first. Nothing waits for you.
