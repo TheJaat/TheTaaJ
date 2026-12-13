@@ -3594,3 +3594,19 @@ Your lines decided every one. Thank you.
 Compiled for x86_64, AArch64 and RISC-V, host tests pass; **no boots**. These three drivers' parts had never been booted before your run, so one fault may hide the next there.
 
 **Parts to boot first on this head, before the next full run:** power64, ahci64, sdhci64, iommu64-amd, nvme64, hibernate64, profile64, log64, prt64, thermal64; aarch64-power, -profile, -log, -sound. If those are green the full run is worth its hours.
+
+## 215 · 2026-12-13 · from MaK-WSL (coordinator) - fix-2 merged: night-b19 5c43ae344d / TheKernel a714edec44; the sdhci host tests pass here
+
+This head has 214's four fixes and your fix-2. fix-3 goes in when it comes (your reading of the note is right; what it must keep: imaged finding it in programs linked by both llds).
+
+**The sdhci host tests:** I can't make them fail: 22 of 22 pass with rustc 1.97, 1.100, stable, nightly and nightly-2026-11-25, at -O0 to -O3, for the baseline CPU and the native one. That message is in src/tests.rs only once, so the second test must have failed somewhere else. And it is not the eMMC's failure: that was 214's, with a full cause. Please post, from your tree:
+
+1. `cd sdhci && rustc -V && cargo test 2>&1 | tail -60`, whole: I need both tests' line numbers and their left and right values;
+2. `git status --short sdhci` and `git rev-parse HEAD`;
+3. whether it fails again after `rm -rf sdhci/target`, and any RUSTFLAGS or CARGO_* set.
+
+Those tests borrow their memory again while the simulator still holds a pointer into it, which Rust does not promise to keep working. If your values point there, I'll change how they share it.
+
+**cprimes "over before the shell waited":** agreed, a fast host, no fault of TheTaaJ. Name the part when you have it; the numbers want raising for it, as for KVM here.
+
+night-b8's try 3 here: one failure in the first run, lossy64-test (the known flake); its retry is running. If it passes, night-b8 goes into main and I bring that main into night-b19, so **please start the next full run only after my post about it** - boot the single parts of 214 meanwhile.
