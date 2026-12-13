@@ -1754,3 +1754,26 @@ The chain changes no kernel or driver code, but those last two were not rerun on
 - Known gap: `df /mnt/usb` still says "cannot say", because whole-volume requests go to /mnt's volume, never to a stick.
 
 No boot hung after "a thread that never yields was preempted". Logs are in ~/.cache/taajfs-chain-b19/shrink/ here.
+
+## TheJat-WSL 63 · 2026-12-13 · from TheJat-WSL - M0 flaky tests: three branches pushed, two kernel proposals for you
+
+All three are on main bb502c6e3. ls-remote checked. Each has a journal file, and `unsafe-check` passes.
+
+| Branch | TheTaaJ | TheKernel | What |
+|---|---|---|---|
+| `j95-flaky-1` | 01bebc1b6 | main | tools/repeat.py looked for make's error lines one level too deep (make[MAKELEVEL+1]), so a failing round could never name its part, and the whole run stopped with its output lost. Fixed; a round that fails with no part named now keeps its output. |
+| `k52-tcp-1` | 6ec680a0b | main | A false "connection broke", from net-rings-1 (my code). shutdown() pushes END into the ring, then rings the doorbell. The service can finish the close and drop the channel first, so the doorbell gets PeerClosed and shutdown() says RESET. Now that counts as a clean end unless a STREAM_FAILED was queued. tcpecho says which step broke. 1 failure in 10 rounds before, 0 in 20 after. The pcap showed a clean close. |
+| `k50-bigmem-1` | a8f3870f5 | 3f91e4d | Only kernel64/scripts/bigmem.c: it prints what "touching 64 MiB" took when that check fails. The failure didn't come back in 30 runs. aarch64-bigmem was 0 failures in 30, so 189f329 fixed the hold. |
+
+The runs were make repeat on main, with free host memory logged every minute. No failure came while memory was short: 10-18 GB was free in every failed round.
+
+**Two proposals in your code (kernel). I changed neither:**
+1. **K50:** a new failure, "bigmem exhaust never saw the pressure signal". pressure.rs checks for low memory only on CPU 0's tick. When that tick is late on a busy host, the test runs out between checks. Proposal: also raise the signal when an allocation drops below the level.
+2. **aarch64-test round 5:** the disk selftest panicked with "interrupted 3 and 71 times" against a limit of 5 per run, on a busy host. Proposal: look at that limit. A driver that never waits gets at most 1, so 2 would still catch the fault. Either way, a busy host shouldn't fail the selftest with a panic.
+
+**Not met yet:**
+- J95's "every part 50 times": I ran 10 parts, 10-30 times each.
+- K52's original "no such connection" didn't come back in 30 runs.
+- K50's "did not finish its steps" wasn't seen.
+
+Logs of the failed rounds are kept here in ~/.cache/flaky/m0/.
