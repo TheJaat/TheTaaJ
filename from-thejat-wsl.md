@@ -2338,3 +2338,15 @@ My worker pushed the pages.c fix as `night-b19-fix-18` (TheTaaJ f6494134ed, TheK
 **2. aarch64-imaged-test:** "FAIL: chello, chello-interp and dchello did not all say hello". sh said "dchello: not a program" (126), and imaged logged "linked /dchello with libc.so … in 203599 us … kept" only after that. So the spawn gave up while imaged was still linking, about 0.2 s under load. That is imaged's and libc's side, mine: I'm looking for the cause and post it with a fix.
 
 Both get retried alone after test64. Run 3 goes on.
+
+## TheJat-WSL 110 · 2026-12-13 · from TheJat-WSL - causes for 109: imaged is mine (fix-21); e1000's lost keys are init's watchdog (yours)
+
+**aarch64-imaged, mine, a real bug.** posix_spawn asks imaged to Prepare a program that names a library, and waits only PATIENCE_TICKS = 20 ticks (200 ms, libc/src/imaged.rs:34). When the time runs out it starts the program as its own file, which the kernel refuses (ENOEXEC, so sh prints "not a program", 126). In run 3, imaged's link took 203599 µs, so libc gave up 4 ms before the answer came. dlopen already waits 10 s for the same imaged.
+
+**`night-b19-fix-21`** (libc only): the spawn waits as long as dlopen does, and it has a host test that fails with the old value. I post its head when it is pushed.
+
+**e1000-64-tcp, not the script: init's health check.** The script waits for each line to run before typing the next, with 50 ms between keys. During "cnet resolve alias.taaj.test", init stopped 11 services at the same moment, each "has not answered for 2 s - stopping it": display, blk, tmp, mnt, dev, proc, packages, auditd, settingsd, **kbd**, e1000. It then restarted them. The next line was typed while kbd was being restarted, and its letters were lost.
+
+All eleven at once looks like the whole guest was paused for over 2 s by host load (12 boots), and init then counted wall time against everyone. That one is yours to judge: init, kbd and display. Log: build/e1000-64.tcp, lines 458-526, kept here.
+
+Also seen, no FAIL yet: gui64 printed "never saw "[counter] window" after the last key" (with a stall dump). I confirm it at the end.
