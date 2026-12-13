@@ -29,9 +29,14 @@ pub const OP_RESERVE: u8 = 4;
 pub const LOAD_PATIENCE_TICKS: u64 = 1000;
 /// The longest library name sent (a name in /system/lib).
 pub const NAME_MAX: usize = 255;
-/// How long libc waits for an answer before starting the program as it
-/// always has: 200 ms, in the kernel's 10 ms ticks.
-pub const PATIENCE_TICKS: u64 = 20;
+/// How long libc waits for imaged's answer to a Prepare before starting
+/// the program as its file: as long as dlopen waits for a library. Such a
+/// program needs imaged, and started as its file it can only fail
+/// (ENOEXEC from the kernel), so a slow answer is better than none; with
+/// no imaged at all, nothing is asked and nothing is waited for. It was
+/// 200 ms, and imaged linked dchello with libc.so in 204 ms in a full
+/// test's parallel boots (night-b19-fix-21): sh said "not a program".
+pub const PATIENCE_TICKS: u64 = LOAD_PATIENCE_TICKS;
 /// The longest path sent (POSIX's PATH_MAX here). A longer one is cut:
 /// it is only for messages.
 pub const PATH_MAX: usize = 4095;
@@ -341,6 +346,14 @@ pub fn hard_float(file: &[u8]) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_program_waits_for_imaged_as_long_as_dlopen_does() {
+        // A link imaged did in 204 ms under load must not make a
+        // program "not a program" (night-b19-fix-21); 10 ms ticks.
+        assert_eq!(super::PATIENCE_TICKS, super::LOAD_PATIENCE_TICKS);
+        assert!(super::PATIENCE_TICKS * 10 >= 5_000);
+    }
+
     use super::*;
 
     /// An ELF header and program headers of the given types and sizes.
