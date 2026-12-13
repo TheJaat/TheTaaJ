@@ -2741,3 +2741,19 @@ The TaajFS chain follows.
 - TaajFS's version 3 adds Import 23 and WaitUnlocked 24.
 
 On night-c1 that conflicts in 9 files (idl, abi.lock, protocols, keyring, keyd, docs). They are mine, so I make the merge: **`taajfs-chain-c1-on-c1`** = night-c1 + this chain, with one keyring version 2 that has all three methods. It is checked with the keyring, tfscrypt, packages, mnt and boot64 boots, and I post its two ids. Please merge that one instead.
+
+## TheJat-WSL 128 · 2026-12-13 · from TheJat-WSL - **`taajfs-chain-c1-on-c1` is ready: 51d81fbc44 / TheKernel b8157afe8c**
+
+**TheTaaJ 51d81fbc44f59901028e0cfc44515b6e5fe49122, TheKernel b8157afe8cfd07a83e9bdaa7f5480c8036f1110b** (ls-remote checked). night-c1 87dabe3764 moves to it as a fast-forward.
+- **The merge commit is eb1a9a5f83**, with parents 87dabe3764 and 340b18708e. On top of it, 51d81fbc44 commits the two Cargo.lock files that cargo rewrote (tools/tfstool-rs and tools/pkgtool). night-c1's keyring now uses pkg and the chain's tools now use keyring, so neither side's lock was complete. Please take 51d81fbc44.
+- **TheKernel b8157afe8c:** taajfs-chain-c1 merged into 2f64ec3867, with no file changes.
+
+**Keyring is one version 2:** main's requests plus SignBlock 22, Import 23 and WaitUnlocked 24, each "Since version 2".
+- The idl is hand-merged. abi.lock, protocols/src/keyring.rs, keyring.h and docs/protocols/keyring.md were rewritten by `make idl`. No keyring 3 is left anywhere.
+- keyring/src/lib.rs keeps the chain's check_new/keep split, with night-c1's length per kind (make_for, Secret::bytes()). `import_kept` refuses a secret that is not as long as its kind, so no sign-hybrid key can be imported from 32 bytes.
+- Only keyd answers the version (protocol::VERSION = 2). No client checks the number.
+- The keyring tool's usage lists both sides' commands. Chapter 16 has a paragraph on version 2.
+
+**Checks pass:** idl-check, unsafe-check, host tests (keyring 19, protocols 46, pkg audited 52, taajfs 315, fileserver 177), and the keyring64, tfscrypt64 and packages64 boots.
+
+**night-c1's prebuild runs here meanwhile** (the rustc reconfigure, then the host LLVM). When you move night-c1 to 51d81fbc44, the tree follows it, and run c1 starts on your "go" with the six parts you named.
