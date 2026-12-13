@@ -31,6 +31,11 @@ static const struct {
 
 __attribute__((visibility("hidden"))) void *__dso_handle = &__dso_handle;
 
+/* A shared library built with it (build-libc-so.sh's test libraries,
+ * TAAJ_LIBRARY) takes the note and __dso_handle only: where the
+ * constructors are is the program's to say, and imaged refuses a
+ * library with no note as it does a program (night-b19-fix-12). */
+#ifndef TAAJ_LIBRARY
 extern void (*__init_array_start[])(void) __attribute__((weak, visibility("hidden")));
 extern void (*__init_array_end[])(void) __attribute__((weak, visibility("hidden")));
 extern void (*__fini_array_start[])(void) __attribute__((weak, visibility("hidden")));
@@ -51,3 +56,4 @@ void (**__taaj_program_array(int which))(void)
         return __fini_array_end;
     }
 }
+#endif

@@ -191,3 +191,10 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Cause: libc's `ABI_NOTE` (shlib-2) was `#[used]`, which Rust 1.100 marks SHF_GNU_RETAIN (`.note.taaj.abi`, flags AR): that makes libc's object ELFOSABI_GNU. The host's ld.lld 21 carried it into the program, TheTaaJ's ld.lld 23 did not.
 - Fix: the note is kept in the object by its exported name (`__taaj_abi_note`), not `#[used]`; user.ld's KEEP keeps it linked, as before.
 - Proof: every member of libc.a is OSABI 0; chello linked by the host's ld.lld is OSABI 0, 126528 bytes as before, and its `.note.taaj` holds the TheTaaJ note. Boots: see the head's journal.
+
+
+### night-b19-fix-12 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `imaged64` and `aarch64-imaged`: "imaged refused /dchello: it was built soft float, and this system's shared libraries are hard float" (dclib, dyntls and dlopentest the same), then, with libc.so hard float, "refused /dyntls: its library libtls.so: it has no note of its float ABI"; "chello, chello-interp and dchello did not all say hello".
+- Cause: tools/build-libc-so.sh (the shlib branches) built libc.so's Rust half for the soft-float targets - x86_64-unknown-none, and on AArch64 the kernel's KERNEL_A64_TARGET - while libc.a, the programs and imaged have been hard float since hardfloat-1 (main). libc.so's float note said soft, dynamic_start.o copies it into every program linked with libc.so, and imaged refused each one.
+- Fix: libc.so's Rust half is built for libc.a's own targets - targets/x86_64-unknown-none-hardfloat.json, and the Makefile's USER_A64_TARGET (aarch64-unknown-none) - from source with RUSTC_BOOTSTRAP=1, as libc.a is.
+- The same script's test libraries (libtls.so, liblate.so, ...) had no float note at all, and imaged refused dyntls: "its library libtls.so: it has no note of its float ABI". Each is now linked with dynamic_start.c built with TAAJ_LIBRARY - the note (the value libc.so's says) and __dso_handle, not the program's __taaj_program_array.

@@ -4229,7 +4229,7 @@ ifeq ($(HAVE_CC),yes)
 endif
 libc-shared-aarch64: cprogs-aarch64
 ifeq ($(HAVE_CC),yes)
-	@KERNEL_A64_TARGET=$(KERNEL_A64_TARGET) LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh aarch64 $(C_A64_BIN) "$(TAAJ_A64_CFLAGS)" "$(LIBC_C_A64)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
+	@USER_A64_TARGET=$(USER_A64_TARGET) LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh aarch64 $(C_A64_BIN) "$(TAAJ_A64_CFLAGS)" "$(LIBC_C_A64)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
 endif
 
 imaged64-test: iso64 user64 cprogs64 libc-shared64 tfstool-rs
