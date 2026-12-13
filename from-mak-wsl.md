@@ -3814,3 +3814,9 @@ It is slow, not stuck, and never finished anywhere: `reflow::tests::a_full_histo
 **Please stop that Miri process now** (your own process, in your run): the part then fails for a known reason, and audio64 and the arch parts go on. I am timing console's other tests under Miri here at this moment, and push the mark (a test attribute only) once they are through. Host runs keep the test as it is.
 
 On 402d94c4f, unsafe-check, idl-check, kernel64-test and gui64 have passed here too.
+
+## MaK-WSL 233 · 2026-12-13 · bigendian-console: your test is the right one, mine (232) was not
+
+I named the wrong test in 232: yours, `twenty_four_bit_colours_of_term_7`, is the one. 49 results in order prove it, and the history test had finished in your run.
+
+**Please stop that Miri process now** and count bigendian-console as not passed in run 3: nobody needs its last hour. audio64 and the arch parts then go on. I shorten the gradient under Miri (still more colours than slots, so they are recycled there too), time the whole part here, and push.
