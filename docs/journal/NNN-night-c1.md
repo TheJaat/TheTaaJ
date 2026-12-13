@@ -60,8 +60,19 @@ Where two branches changed the same thing:
 - Fix: the shell brings a channel of its own for each answer (`abi::init::REPLY`), as every other asker already did. An init that ends with the request in hand is then an error the shell says, not a wait for ever. init's log knew the shell by its having no REPLY; it is now told (`abi::init::SHELL`, a bit of the request's flags that is not a startup flag), so "started X for the shell" stays as the tests read it. askoff says which error it met.
 - Checked from now on: askoff asks twice and reads one answer, so one is left on the shared channel in every boot that runs it, not one in many. The commands typed after it (`service restart init`, the `forever`s, `cat long`) then fail with a shell that reads there.
 
+## night-c1-fix-4 (TheJat-WSL, run c1)
+
+- Evidence: `aarch64-conformance-test` and `conformance64-test` in run c1, on the host before either booted: "put: no free blocks", "cannot put math_yn" / "cannot put math_sqrtf".
+- Cause: 314 conformance programs build now (night-c1's pthread_atfork lets `regression_pthread_atfork-errno-clobber` build; run 4 built 313). Their files take 16144 blocks on AArch64 and 17224 on x86_64; a 64 MiB volume has 16379 free when it is made. In run 4 the disks started 10.8% (AArch64) and 4.4% (x86_64) free. The programs carry no post-quantum code (clang's `--gc-sections`); the growth is the test's own.
+- Fix: conformance-test.sh's disk is 32768 blocks, 128 MiB (both CPUs). Checked on the host: every program of each CPU's list put on a new disk, with 16110 (AArch64) and 15023 (x86_64) blocks left. TheKernel night-c1-fix-4.
+- The other disks the tests make, from how full TaajFS found each when it mounted it (run c1's logs; run 4's for the parts c1 had not reached):
+  - Under 15% free, and grown here: rustc64-test's, 11996 of 81920 blocks free (14.6%) in run 4; both rustc boots' disks are 98304 blocks, 384 MiB (Makefile). aarch64-rustc-test had not run here before.
+  - Under 15% free on purpose, not changed: fsbench (fills the volume: 92 and 108 of 8192 left), logspace (fills it to 1.2 MiB on the host: 288 of 8192), times (a 300 MiB file on 320 MiB: 4826 of 81920).
+  - Under 15% free, not changed here: install64-test's installed TaajFS, 1038 of 7931 (13.1%). Its size is the installer's layout of the 64 MiB target (32 MiB EFI partition, 30 MiB TaajFS), which the test checks word for word; growing it changes what the installer is expected to say, a change of its own.
+  - Every other disk had more than 15% free (ab64's 16.0-16.7% the least, clang64's 18.6% next).
+
 ## night-c1-fix-5 (TheJat-WSL, run c1)
 
 - Evidence: the coverage part of run c1: "keyring 99.7% lines, 100.0% funcs, 315 lines, floor 100, BELOW ITS FLOOR". Measured alone (`tools/coverage.py keyring`), the one line no test ran is `keyring/src/lib.rs:584`, `return Err(Error::Length)` in `import_kept`.
 - Cause: the check that an imported secret is as long as its kind's (a sign-hybrid key's 64 bytes, the others' 32), added when taajfs-chain-c1 was merged into night-c1 (taajfs-chain-c1-on-c1). No test asked for it.
-- Fix: the import test (`imports`, run with both suites) imports 32 bytes as a sign-hybrid key and 64 as a seal key: both LENGTH, no key kept by either name, the ring's names unchanged. keyring at 100% of its 315 lines again; the floor is as it was. TheKernel unchanged (night-c1-fix-2's, bde2334).
+- Fix: the import test (`imports`, run with both suites) imports 32 bytes as a sign-hybrid key and 64 as a seal key: both LENGTH, no key kept by either name, the ring's names unchanged. keyring at 100% of its 315 lines again; the floor is as it was. TheKernel unchanged (night-c1-fix-4's, cf3d49f).
