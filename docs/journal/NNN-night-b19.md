@@ -203,3 +203,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `imaged64` and `aarch64-imaged`, once fix-12 let dlopentest's libraries load: "dlopentest: FAILED: RTLD_NEXT from liblate.so did not find liblatedep.so's dep_add".
 - Cause: liblate.c's `late_next` is `return dlsym(RTLD_NEXT, name);`, and clang at -O2 made it a tail call on both CPUs (`jmpq *dlsym@GOT`, `br x2`). dlsym (libc/c/dlfcn.c) knows its caller by `__builtin_return_address(0)`, which was then the program's: RTLD_NEXT searched the objects after the program, and liblate.so, loaded local, has its scope apart.
 - Fix: `late_next` is `__attribute__((disable_tail_calls))`, so dlsym is called from liblate.so. The disassembly has `callq` and `blr` now. RTLD_NEXT itself was right.
+
+### night-b19-fix-16 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `loongarch64-test`'s fault-nx boot hung (MaK's NX question); `timeout 120` sent QEMU its TERM, QEMU wrote "terminating on signal 15" and was still there, asleep, 4 minutes later. timeout waits for its command, so the test - and the run - would have waited forever; it ended only when its QEMU was killed by hand.
+- Cause: loongarch64-test.sh and riscv64-test.sh run QEMU under `timeout 120` with no `-k`. They are the only boot scripts that run QEMU under timeout; the others start it in the background and stop it themselves.
+- Fix: `timeout -k 10 120` in both: a QEMU still there 10 s after the TERM is killed. Shown with a command that ignores TERM (`sh -c 'trap "" TERM; exec sleep 60'`): under `timeout 2` it outlived the timeout and ended only when an outer 15 s KILL came; under `timeout -k 2 2`, killed at 4 s (exit 137).
