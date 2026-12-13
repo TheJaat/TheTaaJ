@@ -903,7 +903,7 @@ DISK_PROGRAMS += query index
 DISK_PROGRAMS += scrub
 # Encrypted volumes (K184): the boot test's program.
 DISK_PROGRAMS += tfscrypt
-DISK_PROGRAMS += snapcheck
+DISK_PROGRAMS += snapcheck snap
 # TRIM, quotas and growth on TheTaaJ (fstools-1): fstrim, quota, growfs.
 DISK_PROGRAMS += fstrim quota growfs
 # Films in a window (K236, video-1): Motion JPEG AVI with PCM sound,
