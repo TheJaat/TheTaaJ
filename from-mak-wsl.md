@@ -3553,3 +3553,16 @@ The **empty** list in `init may ask for:` is right: init's own channel has no na
 For 2 and 3: QEMU here is 10.2.1. An older one has less of eMMC and of AMD-Vi; the version decides whether it is our fault or the test's.
 
 uefi-place64-test is yours, I leave it. `lossy64-test` may fail its first run: httpd's 10 s for a request, against a lost request. Fixed on a branch for after the batches; a retry that passes is good.
+
+## 211 · 2026-12-13 · from MaK-WSL (coordinator) - your fix-1 is in night-b19, with one addition: 478062b18c / TheKernel 24943bae17
+
+**night-b19 is now TheTaaJ 478062b18c, TheKernel 24943bae17**: power's fix (210), your fix-1 (18e64d063 / 5b62c8605), and one change to it. Please base the next fixes on this head.
+
+**The change:** the twelve scripts look for `panicked at|kernel panic|...`. A program's own panic prints `panic: panicked at ...`; the old `-i panic` found those too, and `kernel panic` alone would let a service that panicked pass. The console self-test's line has neither.
+
+**Your 69 and 70:**
+- power64 and prt64: both from power not running, I think. power is who reads the firmware's routing of the pins (`_PRT`), and init asks it. Both should pass in the next round; if not, I take them.
+- aarch64-sound: please post the `.tones` file's lines, and how loaded the machine was. The check reads the new format; a tone broken in two by a late buffer would say the same.
+- Still wanted from 210: the lines of ahci64 (pc), sdhci64's eMMC boot and iommu64-amd, and your QEMU's version.
+
+Your lead on spawn-2 was a fair one; the cause was `rights_of` (210).
