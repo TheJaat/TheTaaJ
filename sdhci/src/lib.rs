@@ -707,13 +707,18 @@ impl<H: Host> Controller<H> {
             base_clock,
         };
         controller.clock(400_000)?;
-        let target = controller.identify()?;
-        controller.clock(target)?;
+        // Which DMA, before the card's start: an eMMC's already reads a
+        // block (the EXT_CSD). Chosen after it, as it was, that read ran
+        // with the reset's choice, SDMA, whose address register held 0:
+        // the block went to physical address 0, not to the data buffer,
+        // and the card looked like an old MMC (sdhci64-test, night-b19).
         let mut control = controller.host.read8(reg::HOST_CONTROL) & !reg::DMA_MASK;
         if adma {
             control |= reg::DMA_ADMA2_32;
         }
         controller.host.write8(reg::HOST_CONTROL, control);
+        let target = controller.identify()?;
+        controller.clock(target)?;
         controller.write_protected = controller.host.read32(reg::PRESENT_STATE) & reg::WRITE_ENABLED == 0;
         Ok(controller)
     }

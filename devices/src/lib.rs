@@ -158,7 +158,7 @@ pub const GPU_ADDED_SIZE: (u32, u32) = (1024, 768);
 /// blk's DMA memory: 9 pages of queue and headers, then 128 KiB for each
 /// of the 8 requests it has in flight at most (K10,
 /// `taaj::block_service::DEPTH_MAX`) - 1 MiB, a little over half of what
-/// one device may have (abi::device::DMA_PAGES_MAX).
+/// may be asked for at once (abi::device::DMA_PAGES_MAX).
 pub const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
 
 /// nvme's DMA memory: room for 8 commands in flight (K10).

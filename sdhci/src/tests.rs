@@ -373,6 +373,7 @@ impl Sim {
                 self.set32(reg::RESPONSE, answer);
                 self.raise(reg::COMMAND_COMPLETE);
                 if mode & reg::MODE_DMA != 0 {
+                    assert_eq!(self.regs[reg::HOST_CONTROL] & reg::DMA_MASK, reg::DMA_ADMA2_32, "the EXT_CSD read before ADMA2 was chosen");
                     return self.adma(false, EXT_CSD_BLOCK, 1);
                 }
                 let buffer = self.block(EXT_CSD_BLOCK);
