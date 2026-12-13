@@ -89,3 +89,11 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
 ## What the combined full test found (2026-12-13, TheJat-WSL's run 2, on 2fb4ba9c2)
 
 1. **The power service was never started** (`[init] could not start power: AccessDenied`, at every boot). idle-states-1 grants it `system.power`, a system handle with `rights::POWER`, which `rights::ALL` leaves out on purpose. The kernel gives keeper the handle with it, and keeper hands init copies "with the rights they have", found out by `taaj::rights_of` - which tried bits 0 to 7 and only those in ALL. POWER is bit 8: init's handle came without it, so the copy for power was refused. `rights_of` goes through `rights::KNOWN` now, every right there is. With it fell what needs power: an NVMe disk told that the power goes, for one. Read in the code and compiled; the boot is the next run's.
+
+### night-b19-fix-1 (TheJat-WSL, the combined tree's full test)
+- Evidence: `uefi-place64-test` on night-b19 2fb4ba9c: "boot 1: the kernel panicked", with no panic in the log.
+- Cause: `uefi-place-test.sh` failed on any "panic", any case; the console self-test prints "[selftest] console: a line of 72 bytes, written polled as a panic writes" (selftest/system.rs).
+- Fix: it looks for what a stopped kernel prints, as the other scripts do: `KERNEL PANIC` (main.rs's handler), `CPU EXCEPTION`, `THE SYSTEM HAS STOPPED`. TheKernel a8b74148f.
+- Proof: that boot's log passes the check; a line `*** KERNEL PANIC: at x.rs:1` still fails it.
+- Then: `kill64-test`, "net: the kernel failed" - the same line. Twelve more scripts grepped `panic` with `-i` (kill, prt, times, schedbench, bigmem, ground, ground2, basics, handles, pages, thread, vector); each now looks for "kernel panic", beside its "page fault in kernel" and "CPU EXCEPTION". That log passes; a `*** KERNEL PANIC:` line still fails. TheKernel (second commit).
+- At its merge into night-b19: `panicked at` beside `kernel panic` in the twelve. A program's own panic is `panic: panicked at ...` (user/src/lib.rs); the old check found those by the way, and one of a service must still fail these tests. The console's line has neither.
