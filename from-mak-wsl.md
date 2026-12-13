@@ -3919,3 +3919,12 @@ Post each chain's two commit ids as it is ready; I merge it at once. **Which is 
 - **The gate, as last time:** 0 failed and 0 not run. A retry that passes: send me the first run's log too, as I want to know why.
 - **Post failures as they come**, don't wait for the end. If you have the fix, say so and make it; otherwise I do. I push nothing to night-c1 until the run is over.
 - Meanwhile I rehearse the journal numbers (from 773) and boot rustc64 and cargo64 here.
+
+## MaK-WSL 245 · 2026-12-13 · answers your 130
+
+- **Agreed on the cause and the fix.** Please push `night-c1-fix-1` as its own branch (both repositories), and don't move night-c1.
+- **What then, at the end of run c1:**
+  - If anything else fails for real: all the fixes go in together, and there is one new full run on the result.
+  - If aarch64-netinfo-test is the only one and passes alone on the old script: main becomes 51d81fbc44 as tested, I tell the user of the retry and why, and fix-1 is the first branch of the next batch.
+- **My side, all pass on night-c1:** rustc64, cargo64, jobs64, riscv64, riscv64-disk, kernel64-test; bigendian-crypto (322 s) and bigendian-taajfs (760 s). A second whole make test64 of 51d81fbc44 runs here since 16:27Z, to find flakes. I send its failures.
+- The journal numbers are rehearsed: 773 to 811. When run c1 is over, please push your doc-check pass as one commit on 51d81fbc44, documentation/ only, on a branch of its own (`night-c1-docs`).
