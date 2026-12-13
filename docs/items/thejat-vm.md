@@ -40,7 +40,7 @@ The order matters here: each item is needed by the ones after it.
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J29 | **Programs loaded page by page from their file** (not whole, not twice in memory) | M | A 182 MB rustc. Needs J58: sharing the program object's frames as code is only safe once nobody can write them (entry 103). **Done (entry 270)**: a sealed image's read-only pages are its object's own frames; `taaj::start` and `posix_spawn` seal (the shell not yet); paging from the file waits for K88 |
+| J29 | **Programs loaded page by page from their file** (not whole, not twice in memory) | M | A 182 MB rustc. Needs J58: sharing the program object's frames as code is only safe once nobody can write them (entry 103). **Done (entry 270)**: a sealed image's read-only pages are its object's own frames; `taaj::start` and `posix_spawn` seal. Left (checked 2026-12-12): the keyboard's shell sealing what it starts (`shell.rs` reads a program into an object and starts it unsealed), and pages read from the file only when first touched (K88's pager, entry 307) |
 | J58 | **Sealed memory objects**: an object made read-only for good - no writable mapping or handle left - checked by the kernel before it shares the frames | M | For J29; maybe for real shared file mappings later. **Done (entry 270)**: `MEMORY_SEAL` (55), `taaj::memory_seal`; refused while a writable mapping exists |
 
 ### C and C++ library, left over from Era 6
@@ -63,7 +63,7 @@ The order matters here: each item is needed by the ones after it.
 | # | Item | Size | Notes |
 |---|---|---|---|
 | J43 | Shell: variables, `if`, `for`, `&&`, `||`, `;`, wildcards | M | Build scripts need them. `sh` has them; Era 20's J82 brings them to the shell at the keyboard. **Done by J82 (entry 339, shell-1)** |
-| J44 | Shell: `2>`, `2>&1`, here-documents, `exec` for the last command | S | `sh` has them; Era 20's J82. **Done by J82 (entry 339, shell-1)** for scripts and copies of the shell; at the keyboard `2>`, `2>&1` and here-documents are refused by name until a program's standard error is the shell's to choose |
+| J44 | Shell: `2>`, `2>&1`, here-documents, `exec` for the last command | S | `sh` has them; Era 20's J82. **Done by J82 (entry 339, shell-1)** for scripts and copies of the shell. Left (checked 2026-12-12): `2>`, `2>&1` and here-documents at the keyboard, refused by name there (J82's rest) |
 | J45 | Rebuild only what changed in `/src/build` (make with real dependencies) | S | **Done (entries 083 and 245)**: make rebuilds only what is out of date (083); the hand-written header rules made whole (`u128.h`, 245). Generated ones need tcc's `-MT` |
 | J46 | Install the built libc and programs over `/lib` and the root | S | **Done (entry 245)**: `make install` in `/src/libc/c` puts libc.a over `/lib`'s and the 12 programs into `/bin`, each copied beside its place and renamed over it; `libmake64-test` checks it |
 | J47 | `cp -r`, `rm -r`, `mv`/`cp` with many names, `find`, `grep`, `diff`, `wc`, `sort`, `head`, `tail` | M | **Done (entry 234)**: `head`, `tail`, `sort`, `grep`, `find`, `diff` in C (`libc/programs`), held to GNU's by `make tools-check`; `cp -r`, `rm -r`, `cp`/`mv` with several names; `getline` in the C library. `wc` stays the Rust one |
