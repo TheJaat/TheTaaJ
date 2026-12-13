@@ -3805,6 +3805,25 @@ mod signals {
         back = const abi::call::SIGNAL_RETURN,
     );
 
+    #[cfg(target_arch = "riscv64")]
+    core::arch::global_asm!(
+        ".global taaj_shell_signal_entry",
+        "taaj_shell_signal_entry:",
+        // a0 the signal, a1 the context; the t registers are free - the
+        // context has every register, and signal_return puts them all
+        // back. The call: its number in a7, the context in a0.
+        "li t0, 1",
+        "sll t0, t0, a0",
+        "lla t1, {caught}",
+        "amoor.d.aqrl zero, t0, (t1)",
+        "mv a0, a1",
+        "li a7, {back}",
+        "ecall",
+        "unimp",
+        caught = sym CAUGHT,
+        back = const abi::call::SIGNAL_RETURN,
+    );
+
     extern "C" {
         fn taaj_shell_signal_entry();
     }

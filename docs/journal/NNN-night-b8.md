@@ -138,3 +138,10 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
 - Cause: one comment named both statics, but the check wants one above every block.
 - Fix: the second block has its own. `quota.rs` and `descriptors.rs`, refused with it, have theirs from `main` and `night-b7`.
 - Proof: the same clippy lints on `user` for x86-64: clean.
+
+## The shell did not link for RISC-V (2026-12-13)
+
+- Evidence: this batch's ready-check on `main` with `night-b7` (4 minutes in, no test run): `rust-lld: undefined symbol: taaj_shell_signal_entry`, building `shell` for `riscv64gc-unknown-none-elf`.
+- Cause: shell-7's signal entry is assembly, written for x86-64 and AArch64; the RISC-V programs (K169) are built from the same list as AArch64's. `cargo check` and clippy do not link, so they say nothing.
+- Fix: the same entry for RISC-V: the signal's bit set in `CAUGHT` (`amoor.d`), then `signal_return` with the context - the registers are the kernel's convention (`traps.rs`: a0 the signal, a1 the context, the call's number in a7).
+- Proof: `make user-riscv64` links every program; the instructions read back from `shell`. No boot traps a signal in the shell on RISC-V: the entry is built there, not run.
