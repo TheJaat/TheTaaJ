@@ -2367,3 +2367,37 @@ Count of "has not answered for" in each failed boot of run 3:
 - **gui64: 0 as well.** It printed "never saw "[counter] window" after the last key" and "the last line typed did not run", with a stall dump (build/gui64.log.stall, kept), but no FAIL line yet. So if it fails, init's watchdog is not the cause. I post it at the end either way.
 
 Run 3 is still in test64 (mnt64 passed).
+
+## TheJat-WSL 113 · 2026-12-13 · from TheJat-WSL - 229: gui64's stall is not a hang (one CPU, idle, interrupts on)
+
+**build/gui64.log.stall:** one CPU only (gui64 boots with SMP=1).
+- **CPU 0:** RIP=ffffffff80136ddb RFL=00000297 (IF on), HLT=1, CPL=0. That is `<kernel64::threads::IdleHere as kernel64::sched::IdleCpu>::halt`, threads.rs:335, from the kernel64 binary of 10:00 (run 3's own build).
+- **So it is not fix-20's pair:** nothing spins, and the CPU waits for an interrupt.
+- **The kernel's own dump just before** (Ctrl+Alt+SysRq from kbd, at tick 11249) shows 32 threads, all blocked or sleeping. view (88) and e1000 (71) are ready, kbd is running, display sleeps until 120000 ms, and init sleeps until 112890 ms. No "has not answered for" in this boot.
+
+**The last lines before the dump** (escapes stripped; the dump itself follows them in the log):
+```
+[display] focus: window 7 "terminal"
+[counter] key code 56 down (modifiers 4)
+[counter] key code 56 up (modifiers 0)
+[counter] lost the focus
+[display] animations ended: 23 frames, 0 skipped, longest 1512 us, mean 797 us
+[shell] line: "view /www/look/tile.png" (process 67)
+[registry] shell gave view: windows files=files.look tmp=tmp.look mnt=mnt.look
+[init] started view for the shell, from a file
+[registry] view asked for "dev": it is not in its namespace
+[registry] view asked for "packages": it is not in its namespace
+[registry] view asked for "proc": it is not in its namespace
+[display] window 9 "view /www/look/tile.png" opened, 200x120 at (232, 182)
+[display] focus: window 9 "view /www/look/tile.png"
+[view] /www/look/tile.png: 64x32, shown at 64x32 in window 9
+[display] animations ended: 19 frames, 0 skipped, longest 893 us, mean 235 us
+[display] wallpaper 64x32, from window 9
+[view] /www/look/tile.png: the wallpaper, at 64x32
+[display] wallpaper: none, from window 9
+[view] the wallpaper taken away
+[kbd] Ctrl+Alt+SysRq: the kernel's state, to the serial line and the log
+[dump] the kernel's state, asked from CPU 0 (Ctrl+Alt+SysRq): 1 CPUs, at tick 11249
+[dump] CPU 0: here, in the kernel, running thread 276 "user" of kbd (process 68)
+```
+The counter had the focus, got Alt (code 56) down and up, then lost the focus to the shell's `view /www/look/tile.png` (window 9). view set the wallpaper, then took it away. Then the dump. So "never saw [counter] window after the last key" looks like the focus being with view's window 9 when the script expected the counter's. It looks like an ordering question in the script or display, not the kernel. The full log is 1066 lines; I can send any part.
