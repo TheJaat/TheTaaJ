@@ -112,3 +112,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `libmake64-test`: "the first make compiled 60 files, not 59 (20 and libm's 39)".
 - Cause: shlib-10 added `libc/c/dlfcn.c`, a 21st C file of libc's own; the test's count stayed at 20.
 - Fix: `libc-make-test.sh` counts 60 (21 and libm's 39). TheKernel ea26b3fd7.
+
+### night-b19-fix-7 (TheJat-WSL, run 2)
+- Evidence: `mnt64-test` and `aarch64-mnt-test`: "whole: df did not say /mnt's size as mnt found it (64511 KiB)"; df printed `/mnt (cannot say)`.
+- Cause: mnt-usb-1's `Mounts` (the store at /mnt with the sticks under it) passed on only the requests that name a path; what is asked of the whole volume took the Store trait's defaults ("not supported").
+- Fix: `Mounts` gives space, scrub, TRIM, quotas and growth to /mnt's own volume, and sync to every mounted volume (as taajfs-chain-b19's f25bf0272 does, there with snapshots too).

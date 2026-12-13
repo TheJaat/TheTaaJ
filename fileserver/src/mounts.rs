@@ -408,6 +408,51 @@ impl<K: Sticks> Store for Mounts<K> {
     fn remove_index(&mut self, name: &str) -> Result<(), Status> {
         self.base.remove_index(name)
     }
+
+    // What is asked of the whole volume - its space (df), a scrub, a
+    // TRIM, quotas, growth - is /mnt's own volume's, as its indexes are:
+    // a stick is not asked (night-b19-fix-7: df /mnt said "cannot say").
+
+    fn space(&mut self) -> Result<crate::protocol::Space, Status> {
+        self.base.space()
+    }
+
+    fn scrub_start(&mut self) -> Result<(), Status> {
+        self.base.scrub_start()
+    }
+
+    fn scrub_step(&mut self, budget: usize) -> Result<Option<[u64; 4]>, Status> {
+        self.base.scrub_step(budget)
+    }
+
+    fn trim_start(&mut self) -> Result<(), Status> {
+        self.base.trim_start()
+    }
+
+    fn trim_step(&mut self, budget: u32) -> Result<Option<u64>, Status> {
+        self.base.trim_step(budget)
+    }
+
+    fn quotas(&mut self, owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, Status> {
+        self.base.quotas(owner)
+    }
+
+    fn set_quota(&mut self, owner: u32, blocks: u64, files: u64) -> Result<(), Status> {
+        self.base.set_quota(owner, blocks, files)
+    }
+
+    fn grow(&mut self, blocks: Option<u32>) -> Result<(u32, u32), Status> {
+        self.base.grow(blocks)
+    }
+
+    /// Every volume's changes on its disk now.
+    fn sync(&mut self) -> Result<(), Status> {
+        let base = self.base.sync();
+        for mounted in self.slots.iter_mut().flatten() {
+            let _ = mounted.volume.sync();
+        }
+        base
+    }
 }
 
 #[cfg(test)]
