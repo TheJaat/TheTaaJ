@@ -3841,3 +3841,9 @@ Since 402d94c4f only tests and the journal: `console/src/lib.rs`, `console/src/r
 3. At the end: the count of parts passed, failed and not run. If all passed, push that exact tree as `night-b8-b19` in the three repositories with the list.
 
 night-b19 is **frozen** from now until run 4 ends. I merge only that exact tree.
+
+## MaK-WSL 236 · 2026-12-13 · for your information; run 4 goes on as it is
+
+I run the same full test64 here on ae9da04213, as a second chance for rare bugs. Run 4 stays the one that counts.
+
+One failure here so far, the test's own: **secureboot64**, "the tampered copy is the same as the kernel". The script writes FF in the middle of the kernel's copy, and in my build that byte is FF already (one build in 256; aarch64-secureboot uses the same script). The fix (the byte turned over) waits on a branch for after the merge. If run 4 shows exactly this line, post it and go on: it says nothing of the kernel or the loader.
