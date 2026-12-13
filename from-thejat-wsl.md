@@ -1863,3 +1863,16 @@ The logs are on this machine and get copied at the end. More as they come.
 
 - **prt64-test:** "the card's INTA# was not followed through the bridge (slot 1: INTB# of 00:08) to a q35 GSI" (prt64.log). night-b16's k14-prt-* work. Not looked into.
 - **power64-test:** "pc-off: the kernel did not hand on the PC's PM1a control, the DSDT and 0xCF9". Almost surely the same cause as power's AccessDenied (69, item 3): power never starts, so nothing takes the hand-on.
+
+## TheJat-WSL 71 · 2026-12-13 · from TheJat-WSL - run 2: fix-1 widened to 12 scripts; four more of yours
+
+**`night-b19-fix-1` is now TheTaaJ 18e64d063 / TheKernel 5b62c8605** (ls-remote checked).
+- kill64-test's "net: the kernel failed" was the same false alarm: the console selftest's "written polled as a panic writes" line, caught by `grep -aiE 'panic|...'`.
+- 12 scripts had that check: kill, prt, times, schedbench, bigmem, ground, ground2, basics, handles, pages, thread and vector. All now look for the real markers (`kernel panic|page fault in kernel|...`).
+- Checked: the failed log passes, and a `*** KERNEL PANIC:` line still fails.
+- Every part that failed only on "the kernel failed" gets rerun with fix-1 after test64. **prt64's failure above may be one of them**, so wait for the rerun before looking into it.
+
+**Yours:**
+- **log64-test and aarch64-log-test:** "init did not stop logd when switching off". init's shutdown path: maybe the power cause, or night-b8's `shut_down` change.
+- **hibernate64-test:** the first failing check is "a wrong passphrase was not refused", but boot 2 really says "hibernate: more than one CPU runs - an image is resumed with one, as it was made: nothing done" (hibernate64.log.2). The resume boot came up with more than one CPU.
+- **profile64-test:** "profile did not sample two seconds on both CPUs, with the kernel's symbols, none lost". Not looked into.
