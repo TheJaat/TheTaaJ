@@ -647,12 +647,12 @@ static void clocks_and_dates(void)
 /* ---- files and the process ---- */
 
 /* The byte a big test file has at `i`: not the same on every page. */
-static unsigned char big_byte(size_t i)
+static unsigned char mapped_byte(size_t i)
 {
     return (unsigned char)(i % 251 + 1);
 }
 
-/* A file at `path` of `size` bytes of big_byte. 0, or -1. */
+/* A file at `path` of `size` bytes of mapped_byte. 0, or -1. */
 static int big_file(const char *path, size_t size)
 {
     static unsigned char piece[65536];
@@ -662,7 +662,7 @@ static int big_file(const char *path, size_t size)
     for (size_t done = 0; done < size;) {
         size_t n = size - done < sizeof piece ? size - done : sizeof piece;
         for (size_t i = 0; i < n; i++)
-            piece[i] = big_byte(done + i);
+            piece[i] = mapped_byte(done + i);
         if (write(fd, piece, n) != (ssize_t)n) {
             close(fd);
             return -1;
@@ -677,7 +677,7 @@ static int big_file(const char *path, size_t size)
 static int big_as_mapped(const unsigned char *mapped, size_t length, size_t file)
 {
     for (size_t i = 0; i < length; i++)
-        if (mapped[i] != (i < file ? big_byte(i) : 0))
+        if (mapped[i] != (i < file ? mapped_byte(i) : 0))
             return 0;
     return 1;
 }
@@ -724,7 +724,7 @@ static void big_mappings(void)
     unsigned char *third = fd >= 0 ? mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) : MAP_FAILED;
     if (third != MAP_FAILED)
         third[shrunk + 1] = 7;
-    check(third != MAP_FAILED && third[shrunk + 1] == 7 && third[shrunk - 1] == big_byte(shrunk - 1)
+    check(third != MAP_FAILED && third[shrunk + 1] == 7 && third[shrunk - 1] == mapped_byte(shrunk - 1)
               && second != MAP_FAILED && second[shrunk + 1] == 0,
           "a writable private mapping over 4 MiB: its own copy");
     if (fd >= 0)
