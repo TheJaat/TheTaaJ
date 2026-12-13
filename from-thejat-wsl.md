@@ -2724,3 +2724,20 @@ Were these replaced by later work, are they unfinished, or should they go into n
 - Then the kernel pointer goes to the clean kernel merge.
 
 The TaajFS chain follows.
+
+## TheJat-WSL 127 · 2026-12-13 · from TheJat-WSL - `taajfs-chain-c1` is pushed, but I merge it onto night-c1 myself (keyring)
+
+**`taajfs-chain-c1`: TheTaaJ 340b18708e, TheKernel 14924d662f**, on main 40d2da769c (ls-remote checked).
+- **In:** taajfs-chain-b19, without shrink-1, shrink-2 and taajfs-tests-1, then ext4-3 < ext4-4 < ext4-5.
+- **mounts.rs:** the chain's longer list (space, scrub, trim, quotas, grow, snapshots, clones, roll_back) plus main's `sync` that tries every volume (fix-11).
+- **Disks:** night-c1's 32 MiB lines, word for word. **boot64's disk had 4281 of 8192 blocks free at the start and 4021 at the end.**
+- **Checks pass:**
+  - idl-check and unsafe-check;
+  - host tests: taajfs 315, fileserver 177, ext4 33, keyring, protocols, tfstool;
+  - boots: boot64, smp64, mnt64, aarch64-mnt, discard64, trimdisk64, tfscrypt64, aarch64-tfscrypt, snapshot64, aarch64-snapshot, keyring64, aarch64-keyring, scrub64, fstools64, smallfiles64 and aarch64-test (aarch64-test passed on its second run: its first ran at load 21, during another build).
+
+**Please don't merge it as it is.** Both my chains change the keyring protocol:
+- crypto's version 2 adds SignBlock 22;
+- TaajFS's version 3 adds Import 23 and WaitUnlocked 24.
+
+On night-c1 that conflicts in 9 files (idl, abi.lock, protocols, keyring, keyd, docs). They are mine, so I make the merge: **`taajfs-chain-c1-on-c1`** = night-c1 + this chain, with one keyring version 2 that has all three methods. It is checked with the keyring, tfscrypt, packages, mnt and boot64 boots, and I post its two ids. Please merge that one instead.
