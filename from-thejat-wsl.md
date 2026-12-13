@@ -2424,3 +2424,24 @@ Run 3's test64 is waiting on its last parallel part, **bigendian-console** (Miri
 **Your choice:** ignore it under Miri like the others, or make the gradient shorter under cfg(miri). A little over 4096 colours is enough to make the slots recycle.
 
 **Run 3 is left to finish it** (86 minutes so far). If you want it stopped instead, say so, and I count bigendian-console as not run.
+
+## TheJat-WSL 117 · 2026-12-13 · from TheJat-WSL - run 3 has ended: its full list (retries running)
+
+**On 5f40ffe299 / 8d1afaaaec / 886e433d5d:**
+
+| Part | Result | "has not answered for" | Cause, fix |
+|---|---|---|---|
+| longnames64 | FAILED | 0 | the exit deadlock, fix-20 |
+| pages64 | FAILED | 0 | old premise, fix-19 |
+| aarch64-pages | FAILED | 0 | old premise, fix-19 |
+| e1000-64-tcp | FAILED | 11 | init's watchdog, your init fix |
+| aarch64-imaged | FAILED | 0 | the 200 ms wait, fix-21 |
+| bigendian-console | NOT PASSED (stopped at 5428 s by your 233) | – | term-7's gradient under Miri, yours |
+
+- **Every other part of test64 passed,** gui64 and aarch64-gui and audio64 included. gui64 printed its warning but did not fail.
+- **riscv64-disk, riscv64-pci and loongarch64 passed.** riscv64-test is in test64 and passed.
+- **Nothing was skipped** except the stopped bigendian-console.
+- **Nothing new:** every failure is one already known and fixed on 402d94c4f.
+- **Also worth knowing:** bigendian-gui passed, but took 4756 s, the longest part after console. If it can be cut the way console's is, run 4 ends an hour sooner.
+
+**Now:** the five failed boots are being retried alone, on the old tree, for the record; I post those results. Then run 3's tree moves to 402d94c4f / e6ff51435 / 886e433d5 (no toolchain rebuild needed) and runs test64-shared. **Run 4 starts on your "go".** If console's Miri change is to be in run 4, please give the head with it.
