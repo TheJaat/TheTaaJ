@@ -235,13 +235,17 @@ HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
 # above, and a SYSTEM_PATH of $(PATH) alone still found 23's clang
 # (llvm-23b's second night run).
 SYSTEM_PATH := $(subst $(HOST_LLVM)/bin:,,$(PATH))
-ifneq ($(wildcard $(HOST_LLVM)/bin/clang),)
+# First on PATH whether it is built yet or not: a directory that is not
+# there is passed over, and a make that builds it (host-llvm, from a
+# fresh checkout) finds it there for what comes after. Put first only
+# once it existed, it was missing for the rest of the make that built it
+# (rustc-aarch64-1's fresh build).
 export PATH := $(HOST_LLVM)/bin:$(SYSTEM_PATH)
-HAVE_HOST_LLVM = yes
-endif
 # Said before a C++ build without it: libc++ 23 with an older clang fails
 # in its first header ("attribute '__visibility__' is not supported").
-need-host-llvm = @[ "$(HAVE_HOST_LLVM)" = yes ] || { echo "LLVM 23 for the host is not built: make host-llvm first (an hour or two; make test64 does it)"; exit 1; }
+# Asked when the recipe runs, not when make starts: in a fresh checkout,
+# host-llvm builds it earlier in the same make.
+need-host-llvm = @[ -x "$(HOST_LLVM)/bin/clang" ] || { echo "LLVM 23 for the host is not built: make host-llvm first (an hour or two; make test64 does it)"; exit 1; }
 KERNEL64_ELF = $(KERNEL64_DIR)/target/x86_64-unknown-none/release/kernel64
 ISO64_DIR    = $(BUILD_DIR)/iso64
 # The kernel's signature (K107) is kept beside the ISO's tree, not in it:
@@ -4136,11 +4140,14 @@ endif
 # tools/build-cargo.sh says how. It needs that release built (make
 # rustc64, half an hour the first time) and the host's rustup 1.100.0.
 # cargo64-test builds a project with one vendored dependency on TheTaaJ,
-# with TheTaaJ's rustc and lld (make llvm64), runs it and its tests.
+# with TheTaaJ's rustc and lld (make llvm64), runs it and its tests,
+# and builds it again after an edit, incremental (cargo-2).
 .PHONY: cargo64 cargo64-test
 CARGO_DIR     = $(BUILD_DIR)/cargo
 CARGO64_LOG   = $(BUILD_DIR)/cargo64.log
 CARGO_RELEASE = host-tools/rustc-1.100.0/build/x86_64-unknown-linux-gnu
+# std for each TheTaaJ, as tools/build-rustc.sh keeps it.
+CARGO_STD     = host-tools/rustc-1.100.0/build/taaj-sysroot
 # rustc for TheTaaJ: x.py's stage 2, or where x.py's cargo left it.
 # lld for TheTaaJ (make llvm64), unless given: CARGO_LLD=path.
 CARGO_LLD    ?= $(LLVM_X86_DIR)/bin/lld
@@ -4152,12 +4159,46 @@ else
 	@echo "FAIL: cargo for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
-cargo64-test: iso64 tfstool-rs cargo64
+cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	$(call make-test-disk,$(CARGO64_LOG).disk,163840)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
-	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_RELEASE)/stage1/lib/rustlib/x86_64-unknown-taaj/lib \
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append STD_STAMP=$(CARGO_STD)/x86_64-unknown-taaj/libstd-stamp \
+	    $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
+	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
+
+# cargo for AArch64 TheTaaJ (rustc-aarch64-1), from the same release, with
+# rustc for AArch64 (make rustc-aarch64) and lld for AArch64 TheTaaJ
+# (make llvm-aarch64). aarch64-cargo-test is cargo64-test there, under
+# TCG: hello with itoa, built, built again after an edit (incremental),
+# its tests run.
+.PHONY: cargo-aarch64 aarch64-cargo-test
+CARGO_A64_DIR   = $(BUILD_DIR)/cargo-aarch64
+CARGO_A64_LOG   = $(BUILD_DIR)/aarch64/cargo.log
+CARGO_A64_LLD  ?= $(LLVM_A64_DIR)/bin/lld
+# Whether the edited build must be faster there (check), or its time is
+# only said (say): see the journal of rustc-aarch64-1.
+CARGO_A64_SPEED ?= check
+cargo-aarch64: cxx-aarch64
+ifeq ($(HAVE_CC),yes)
+	@nice -n 19 tools/build-cargo.sh $(CARGO_A64_DIR) aarch64
+else
+	@echo "FAIL: cargo for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-cargo-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(CARGO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),163840)
+	@ARCH=aarch64 SPEED=$(CARGO_A64_SPEED) TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append \
+	    STD_STAMP=$(CARGO_STD)/aarch64-unknown-taaj/libstd-stamp \
+	    $(KERNEL64_DIR)/scripts/cargo-test.sh $(KERNEL_A64_IMAGE) $(CARGO_A64_LOG).disk $(CARGO_A64_LOG) \
+	    $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib \
+	    $(CARGO_A64_LLD) $(CARGO_A64_DIR)/lib
+	@echo "aarch64-cargo-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cargo boot is not run"
+endif
 
 # make on TheTaaJ: pdpmake builds a program with tcc there, and then
 # only what each change puts out of date (journal entry 078).
@@ -4933,15 +4974,21 @@ TAAJ_A64_CXXFLAGS = $(TAAJ_A64_CXX_BASE) $(TAAJ_STACK_FLAGS) -Wall -Wextra -Werr
 TAAJ_CXX_LDFLAGS     = -static -nostdlib --gc-sections -s --eh-frame-hdr -T user/cxx.ld
 TAAJ_A64_CXX_LDFLAGS = $(TAAJ_CXX_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
 
-$(CXX_X86_DIR)/libc++.a: $(CXX_SOURCES)
+# After the host's LLVM (only after: host-llvm builds it once, and a
+# newer one does not make libc++ again), which compiles it. Without
+# this, a fresh checkout's make -j4 rustc64 started libc++ beside the
+# host's LLVM, before it was there (rustc-aarch64-1).
+$(CXX_X86_DIR)/libc++.a: $(CXX_SOURCES) | host-llvm
 	$(need-host-llvm)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh x86_64 $(CXX_X86_DIR) "$(TAAJ_CXX_BASE)"
 
-$(CXX_A64_DIR)/libc++.a: $(CXX_SOURCES)
+$(CXX_A64_DIR)/libc++.a: $(CXX_SOURCES) | host-llvm
 	$(need-host-llvm)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh aarch64 $(CXX_A64_DIR) "$(TAAJ_A64_CXX_BASE)"
 
-cxx64: libc64
+# host-llvm: cxx64's own programs are compiled with LLVM 23's clang too,
+# and its make of libc++.a runs only once host-llvm is done.
+cxx64: libc64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@$(MAKE) --no-print-directory $(CXX_X86_DIR)/libc++.a
 	@mkdir -p $(CXX_X86_DIR)/bin
@@ -4955,7 +5002,7 @@ else
 	@echo "Clang or lld not found: no C++ (sudo apt install clang lld)"
 endif
 
-cxx-aarch64: cprogs-aarch64
+cxx-aarch64: cprogs-aarch64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@$(MAKE) --no-print-directory $(CXX_A64_DIR)/libc++.a
 	@mkdir -p $(CXX_A64_DIR)/bin
@@ -5123,6 +5170,30 @@ ifeq ($(HAVE_CC),yes)
 	@nice -n 19 tools/build-rustc.sh x86_64
 else
 	@echo "FAIL: rustc for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# rustc for AArch64 TheTaaJ (rustc-aarch64-1): the same release and
+# tree, its std, LLVM and stage 2 for aarch64-unknown-taaj.
+# aarch64-rustc-test runs it there as rustc64-test does, under TCG.
+RUSTC_TAAJ_A64 = host-tools/rustc-1.100.0/build/aarch64-unknown-taaj/stage2/bin/rustc
+RUSTC_A64_LOG  = $(BUILD_DIR)/aarch64/rustc.log
+.PHONY: rustc-aarch64 aarch64-rustc-test
+rustc-aarch64: cprogs-aarch64 cxx-aarch64 host-llvm
+ifeq ($(HAVE_CC),yes)
+	@nice -n 19 tools/build-rustc.sh aarch64
+else
+	@echo "FAIL: rustc for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-rustc-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rustc-aarch64
+ifeq ($(HAVE_A64),yes)
+	@tools/build-rustc.sh check-libs aarch64
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(RUSTC_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),81920)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(KERNEL_A64_IMAGE) $(RUSTC_A64_LOG).disk $(RUSTC_A64_LOG) $(RUSTC_TAAJ_A64)
+	@echo "aarch64-rustc-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 rustc boot is not run"
 endif
 
 rustc64-test: iso64 cprogs64 tfstool-rs rustc64

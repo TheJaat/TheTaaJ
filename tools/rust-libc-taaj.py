@@ -52,7 +52,7 @@ HEADERS = ["sys/types.h", "stdint.h", "stddef.h", "time.h", "signal.h", "pthread
            "netinet/in.h", "netinet/tcp.h", "arpa/inet.h", "poll.h", "dirent.h", "fcntl.h", "sys/stat.h",
            "unistd.h", "errno.h", "sys/wait.h", "netdb.h", "sys/mman.h", "sys/time.h", "sys/resource.h",
            "sys/uio.h", "sys/utsname.h", "pwd.h", "grp.h", "termios.h", "sys/ioctl.h", "sched.h", "limits.h",
-           "stdio.h", "stdlib.h", "string.h", "locale.h", "spawn.h", "dlfcn.h", "sys/statvfs.h", "sys/un.h",
+           "stdio.h", "stdlib.h", "string.h", "locale.h", "spawn.h", "dlfcn.h", "sys/statvfs.h", "sys/un.h", "sys/file.h",
            "net/if.h", "langinfo.h", "sys/select.h", "elf.h", "link.h", "semaphore.h", "utime.h"]
 
 C_TO_RUST = {
