@@ -423,6 +423,11 @@ const RETRY_EVERY: u64 = 10;
 /// again (1 s before its first ping, then this), still ends five times
 /// in a service file's usual 30 s, and init gives up on it.
 const START_PATIENCE: u64 = 500;
+/// How much later than it asked to be woken init may look at the
+/// watchdog before it holds that time against itself, not the services:
+/// a machine that stood still (a virtual one its host gave no time, one
+/// suspended), or init busy with something else.
+const AWAY: u64 = 50;
 
 /// The watchdog's view of one service.
 struct Watch {
@@ -483,6 +488,28 @@ impl Watch {
     /// Ticks the ping now asked may go unanswered.
     fn limit(&self) -> u64 {
         if self.starting { self.patience.max(START_PATIENCE) } else { self.patience }
+    }
+
+    /// Whether it is silent: its time is over, and no answer has come.
+    /// The answers are looked for here, before it is judged: init takes
+    /// one thing at a time, and after two seconds without the CPU the
+    /// answers of every service lay unread while all their times were
+    /// over - eleven healthy services were stopped at once, the
+    /// keyboard's among them (e1000-64-tcp-test, night-b19).
+    fn silent(&mut self, now: u64) -> bool {
+        if self.deadline.is_none_or(|deadline| now < deadline) {
+            return false;
+        }
+        self.answered(now);
+        self.deadline.is_some()
+    }
+
+    /// init was away until now (AWAY): whoever still owes an answer has
+    /// its whole time again - it may have had no CPU either.
+    fn excused(&mut self, now: u64) {
+        if self.deadline.is_some() {
+            self.deadline = Some(now + self.limit());
+        }
     }
 
     /// Takes every answer that has come. Any answer means "alive" - also
@@ -2699,6 +2726,8 @@ fn main() -> i64 {
         start_kernels(launcher, slot, kernels_names_tx);
     }
 
+    // When the watchdog next had something to do, as last reckoned.
+    let mut due = u64::MAX;
     loop {
         // Held drivers whose answers did not come in time (K14): started
         // without their pins.
@@ -2730,12 +2759,19 @@ fn main() -> i64 {
         // too long - its process then ends, and is restarted below like
         // any service that ended.
         let now = taaj::ticks();
+        let away = now.saturating_sub(due);
+        if away > AWAY {
+            println!("[init] looks {away} ticks late at its services: each has its time to answer again");
+        }
         let mut wake = routes.wake();
         for (n, service) in services.iter_mut().enumerate() {
             let (process, name) = (service.process, service.name);
             let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up && process != 0) else { continue };
+            if away > AWAY {
+                watch.excused(now);
+            }
             watch.ask(now);
-            if watch.deadline.is_some_and(|deadline| now >= deadline) {
+            if watch.silent(now) {
                 println!("[init] {name} has not answered for {} s - stopping it", watch.limit() / 100);
                 audit(&alloc::format!("init: {name} did not answer its watchdog: stopped"));
                 let _ = taaj::kill(process);
@@ -2748,6 +2784,7 @@ fn main() -> i64 {
             watched[count] = watch.answers_rx;
             which[count] = n;
         }
+        due = wake;
 
         // And power, which says when the power button is pressed (K15).
         count += 1;
