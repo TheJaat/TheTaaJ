@@ -721,3 +721,73 @@ fn rekey_moves_the_volume_to_a_new_key_and_a_cut_anywhere_leaves_a_key_that_open
     // And the volume id, which binds every seal, is not changed.
     assert!(matches!(v.set_volume_id([9; 16]), Err(Error::Encrypted(_))));
 }
+
+/// Snapshots, writable clones and roll backs (snap-2) on an encrypted
+/// volume: every tree's blocks are the device's, so the seal tree covers
+/// them all - a clone's and a kept tree's read back after a remount,
+/// a cut anywhere in clone, write and roll back leaves the live tree as
+/// before or as after and the volume sound, the seal tree's scrub finds
+/// nothing wrong, and nothing is in the clear.
+#[test]
+fn snapshots_clones_and_roll_backs_on_an_encrypted_volume() {
+    let crypto = Test::new();
+    let start = disk(filled(&crypto));
+    let change = |v: &mut Volume<Disk>| -> taajfs::volume::Result<()> {
+        v.clone_snapshot("before", "trial")?;
+        v.in_clone("trial", |v| {
+            v.put("docs/secret.txt", b"rewritten in the clone, sealed")?;
+            v.put("trial.bin", &pattern(70_000, 5))
+        })?;
+        v.roll_back_keeping("before", Some("undone"))
+    };
+    let before = read_whole(&crypto, start.clone_blocks()).unwrap();
+    let mut whole = start.clone_blocks();
+    whole.writes_left = Some(usize::MAX);
+    let mut v = mounted(&crypto, whole).unwrap();
+    change(&mut v).unwrap();
+    let after = tree(&mut v).unwrap();
+    assert_ne!(before, after, "the roll back changed the live tree");
+    let mut d = disk_of(v);
+    let total = usize::MAX - d.writes_left.take().unwrap();
+    for allowed in 0..total {
+        let cut_disk = cut(&crypto, &start, allowed, &change);
+        let got = read_whole(&crypto, cut_disk.clone_blocks()).unwrap_or_else(|e| panic!("cut after {allowed} of {total}: {e}"));
+        assert!(got == before || got == after, "cut after {allowed} of {total}: neither before nor after");
+        let mut sealed = mounted(&crypto, cut_disk).unwrap().into_device();
+        let report = taajfs::check::check(&mut sealed).unwrap();
+        assert!(report.problems.is_empty(), "cut after {allowed} of {total}: {:?}", report.problems);
+    }
+    // Whole: remounted, each tree as it was left.
+    let mut v = mounted(&crypto, d).unwrap();
+    let secret = v.lookup("docs/secret.txt").unwrap();
+    assert_eq!(v.read_all(&secret).unwrap(), b"the plaintext no disk thief may read");
+    assert!(v.lookup("docs/after.txt").is_err(), "rolled back to before it");
+    let kept = v.snapshot_lookup("undone", "docs/after.txt").unwrap();
+    let mut out = vec![0; kept.size as usize];
+    v.snapshot_read_at(&kept, 0, &mut out).unwrap();
+    assert_eq!(out, b"written after the snapshot");
+    let clone = v
+        .in_clone("trial", |v| {
+            let file = v.lookup("docs/secret.txt")?;
+            let secret = v.read_all(&file)?;
+            let file = v.lookup("trial.bin")?;
+            let bin = v.read_all(&file)?;
+            Ok((secret, bin))
+        })
+        .unwrap();
+    assert_eq!(clone, (b"rewritten in the clone, sealed".to_vec(), pattern(70_000, 5)));
+    // Deleted, the clone's blocks are free, and the volume sound.
+    let free = v.free_blocks();
+    v.delete_clone("trial").unwrap();
+    assert!(v.free_blocks() >= free + 18, "{} {free}", v.free_blocks());
+    let d = disk(v);
+    for text in [&b"rewritten in the clone"[..], b"written after the snapshot", b"the plaintext no disk"] {
+        assert!(!contains(&raw(&d), text), "{} in the clear", String::from_utf8_lossy(text));
+    }
+    let (counts, d) = scrub_seals(&crypto, d);
+    assert_eq!((counts.mended, counts.lost), (0, 0), "{counts:?}");
+    let mut sealed = mounted(&crypto, d).unwrap().into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
+}
