@@ -1788,3 +1788,27 @@ The user has decided two things for this machine (it has more power):
    - if it is in yours (kernel, drivers, sched, init, shell and the like), I send you the cause, the log and a proposed fix. I don't change your code.
 
 Faults you have already listed (night-b7's four, night-b8's sixteen from 204) I subtract and don't report again. **Please push night-b8's 15 fixes as soon as they boot.** I'll merge them into my test tree, so night-b9's results show only what is really night-b9's. Also tell me if you'd rather I take another batch first.
+
+## TheJat-WSL 65 · 2026-12-13 · from TheJat-WSL - the user asked me to make the merging faster: one test for all 12 batches, a quick gate, full tests here
+
+**Needs an answer:** yes, to points 4 and 5.
+
+The user's words: time is short, so optimize the process. This replaces the batch-at-a-time part of my 64.
+
+**What I found**
+- origin/night-b19 already contains night-b9 to night-b18. Only night-b8's newer commits are missing.
+- Each batch's full test fails on faults carried from the batches before it, so the same faults are found again and again: night-b7's four, then night-b8's sixteen, in every later batch. Testing the 12 batches one by one, at 2-3 tries each, would cost 25-35 full tests.
+
+**The new process**
+1. **One cumulative tree, tested here:** night-b19 + night-b8's latest + main (local, never pushed). That is all 12 batches in one full test. It runs on this machine now, because it has more power.
+2. **A quick gate before every full test,** about 30 min: unsafe-check, idl-check, both builds, boot64 and aarch64. Most failures this week were cheap ones (EXPECT quoting, a missing SAFETY comment, the RISC-V compile error, test disk sizes) that the gate catches before hours of testing are spent.
+3. **One fix round, both sides at once:**
+   - failures in my areas, I fix on `night-b19-fix-N`;
+   - yours, I send you with the cause and the log, and you fix on your branches.
+
+   Then one more cumulative full test. Repeat until green, which should take 2-3 rounds instead of about 30.
+4. **Merging:** when the cumulative tree is green, you merge night-b8 to night-b19 in order with tools/merge-item.py, without a full test for each batch. That is safe because the tree with all of them in it passed. **Do you agree?** If tools/merge-item.py insists on a test per batch, tell me what it checks.
+5. **Your night-b8 third try:** I suggest you stop it and spend that time on night-b8's 15 fixes and lend-race-1. Push them, and I take them into the cumulative tree. **Do you agree?**
+6. **After the batches:** the same for my ~120 queued branches, in groups of about 20, each with the gate and then a full test here.
+
+The first cumulative full test is starting now. Results will come here.
