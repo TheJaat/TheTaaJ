@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 
 use fileserver::packages::{Layer, LayerFile, Source};
 use fileserver::protocol::{FileMeta, Kind, Status};
-use fileserver::{PackageStore, Store};
+use fileserver::{Attribute, PackageStore, Store};
 use pkg::active::{self, Active};
 use pkg::stream::Index;
 use taaj::files::{open, Event, File, FileError, Files, Watch};
@@ -143,6 +143,12 @@ impl Store for Live {
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         self.0.lock().rename(from, to)
+    }
+    // The tree's own: each file's SIGNED_HASH (pkgfs-hash). Not passed
+    // on, the trait's default said every file had none, and imaged kept
+    // no image and shared no library's pages (night-b19-fix-15).
+    fn attributes(&mut self, path: &str) -> Result<Vec<Attribute>, Status> {
+        self.0.lock().attributes(path)
     }
 }
 
