@@ -1431,7 +1431,7 @@ boot-timeline: iso64 cprogs64 tfstool-rs
 # the "boot every architecture on every commit" rule from the roadmap.
 # The x86_64 boot tests type the cprimes limit for this machine's
 # accelerator (CPRIMES_LIMIT_X86, above); AArch64's keeps CPRIMES_LIMIT_TCG.
-boot64-test boot64-uefi-test: CPRIMES_LIMIT = $(CPRIMES_LIMIT_X86)
+boot64-test boot64-uefi-test intremap64-test: CPRIMES_LIMIT = $(CPRIMES_LIMIT_X86)
 boot64-test: iso64 cprogs64 tfstool-rs | smp64-test
 	@echo "Booting the 64-bit kernel headless via BIOS (serial log: $(SERIAL64_LOG))..."
 	$(call make-test-disk,$(SERIAL64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))

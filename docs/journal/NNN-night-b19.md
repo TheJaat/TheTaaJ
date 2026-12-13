@@ -113,6 +113,16 @@ The second round (2026-12-13): `iommu64-amd-test`, `aarch64-noncoherent-test`, `
 17. **`power64-test`** pressed the power button as soon as power had armed it, before the shell had started: its SIGTERM found no handler. The press waits for "[shell] ready".
 18. **`gui64-test`**: the shell says "killed" of a job ended by `kill` (night-b8), the test looked for "stopped".
 
+The first full run on MaK-WSL (2026-12-13, 352cf0a57f, KVM; not the run that counts) found five more, all in the tests:
+
+19. **`prt64-test`** never started its machine: "Bus 'br' not found". qemu-boot.sh puts the disk's device before QEMU_ARGS, which had the bridge the disk is behind. The bridge goes with the disk now; QEMU takes both machines.
+20. **`profile64-test`** looked for `threads::idle_loop`; the halt is in `IdleHere::halt` since sched-13 and is not always inlined. Either name.
+21. **`intremap64-test`** typed the emulator's cprimes limit under KVM: the four copies were over in 0.19 s, before the shell waited. It takes KVM's limit, as `boot64-test` does.
+22. **`aarch64-power-test`** (after 15, the reset line is whole) stopped the machine in the middle of the second boot: "/" waits ten seconds for the serial driver. It waits for "[kernel] idle" now, ninety at most.
+23. **`thermal64-test`**'s fifth boot plugs a CPU into socket 3, and QEMU makes "2,maxcpus=4" one socket of four cores: "Invalid CPU socket-id: 3 must be in range 0:0". The sockets are said.
+
+And one with a cause in libc: **`lldb64-test` and `aarch64-lldb-test`** found no symbols. rustc marks a `#[used]` static to be retained (SHF_GNU_RETAIN), which makes the object, and every program with libc's ABI note, "UNIX - GNU" (EI_OSABI 3). lldb takes that for another system than debugserver's and drops the program. Proof: debugserver's packets replayed to lldb 21.1.8, the same file with that byte 0 gives `_start` and the breakpoint. night-b19-fix-3 writes the note without `#[used]`.
+
 Two fixes of their own came in here, as each is of a failure in the batches' full tests: `lend-race-1` (K65, a server that could be forgotten by the scheduler: `aarch64-thread-test`) and `lossy-wait-1` (`lossy64-test`). Their journals have the proofs.
 
 4 to 6 are from days of development with no boots: none of the three had been booted before this run. Their boots are the next run's.
