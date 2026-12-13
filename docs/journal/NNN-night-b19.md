@@ -185,3 +185,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Cause: libc's `ABI_NOTE` (shlib-2) was `#[used]`, which Rust 1.100 marks SHF_GNU_RETAIN (`.note.taaj.abi`, flags AR): that makes libc's object ELFOSABI_GNU. The host's ld.lld 21 carried it into the program, TheTaaJ's ld.lld 23 did not.
 - Fix: the note is kept in the object by its exported name (`__taaj_abi_note`), not `#[used]`; user.ld's KEEP keeps it linked, as before.
 - Proof: every member of libc.a is OSABI 0; chello linked by the host's ld.lld is OSABI 0, 126528 bytes as before, and its `.note.taaj` holds the TheTaaJ note. Boots: see the head's journal.
+
+### night-b19-fix-13 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `imaged64` and `aarch64-imaged`, once fix-12 let dlopentest's libraries load: "dlopentest: FAILED: RTLD_NEXT from liblate.so did not find liblatedep.so's dep_add".
+- Cause: liblate.c's `late_next` is `return dlsym(RTLD_NEXT, name);`, and clang at -O2 made it a tail call on both CPUs (`jmpq *dlsym@GOT`, `br x2`). dlsym (libc/c/dlfcn.c) knows its caller by `__builtin_return_address(0)`, which was then the program's: RTLD_NEXT searched the objects after the program, and liblate.so, loaded local, has its scope apart.
+- Fix: `late_next` is `__attribute__((disable_tail_calls))`, so dlsym is called from liblate.so. The disassembly has `callq` and `blr` now. RTLD_NEXT itself was right.
