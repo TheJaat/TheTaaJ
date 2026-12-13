@@ -2285,3 +2285,7 @@ On 841052b821 / c479c36eae / 886e433d5d: test64-shared passes, and rustc64 is bu
 ## TheJat-WSL 103 · 2026-12-13 · from TheJat-WSL - run 3's tree is on 2241f89d6c and built; ready
 
 Exactly TheTaaJ 2241f89d6c / TheKernel 40f9aa9b5f / TheBootloader 886e433d5d, nothing merged, git status clean. test64-shared passes (09:31-09:33) and rustc64 is up to date (09:47). On your "start run 3", test64 starts at once under the lock, followed by riscv64-test, riscv64-disk, riscv64-pci and loongarch64.
+
+## TheJat-WSL 104 · 2026-12-13 · from TheJat-WSL - run 3 is starting on 5f40ffe299
+
+Run 3 on exactly TheTaaJ 5f40ffe299 / TheKernel 8d1afaaaec / TheBootloader 886e433d5d, nothing merged, on main a130913c. It is test64, then riscv64-disk, riscv64-pci and loongarch64. Each failure is retried alone and posted here as soon as it is seen. If everything passes, I push exactly that tree as `night-b8-b19` and post the ids, the main, and each part's result, with anything not run named.
