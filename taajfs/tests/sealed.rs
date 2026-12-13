@@ -172,6 +172,12 @@ fn raw(disk: &MemDevice) -> Vec<u8> {
     disk.blocks.iter().flat_map(|b| b.iter().copied()).collect()
 }
 
+/// Whether the tests run under `tools/coverage.py` (TAAJ_COVERAGE): the
+/// longest run fewer rounds of the same work there (taajfs-tests-1).
+fn covering() -> bool {
+    std::env::var_os("TAAJ_COVERAGE").is_some()
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -312,11 +318,17 @@ fn a_flipped_bit_in_any_block_is_found_or_read_from_a_copy_and_never_read_as_dat
         reached.retain(|&n| n < 2 || n >= total || sealed.written(n).unwrap());
         let mut kinds = BTreeMap::new();
         let mut found = 0;
+        // Under coverage, a quarter of those besides the superblocks: every
+        // kind is still damaged, many of each.
+        let sample = if covering() { 4 } else { 1 };
         for number in 0..disk.blocks.len() as u32 {
             let live = reached.contains(&number);
             // Every block the reading reaches, the superblocks and the
             // whole seal tree; one in eight of the rest.
-            if !live && number >= 2 && number < total && number % 8 != 0 {
+            if !live && number >= 2 && number < total && number % (8 * sample) != 0 {
+                continue;
+            }
+            if (live || number >= total) && number >= 2 && number % sample != 0 {
                 continue;
             }
             let mut damaged = disk.clone_blocks();
@@ -401,7 +413,9 @@ fn no_block_key_is_used_twice_over_long_runs_remounts_cuts_and_a_cloned_disk() {
     let mut v = made(&crypto, 4096);
     // A long run (over a hundred thousand seals): many commits rewriting the same few blocks (copy on
     // write gives the same addresses out again and again).
-    for round in 0..12_000u32 {
+    // (Under coverage, 2,500 rounds: tens of thousands of seals.)
+    let rounds = if covering() { 2_500 } else { 12_000u32 };
+    for round in 0..rounds {
         v.put(&format!("f{}", round % 7), &pattern(20_000 + (round as usize % 5) * 4096, round as u8)).unwrap();
     }
     let mut disk = disk(v);
@@ -436,7 +450,7 @@ fn no_block_key_is_used_twice_over_long_runs_remounts_cuts_and_a_cloned_disk() {
         d = disk_of(v);
     }
     println!("{} seals, {} keys, {} repeats", crypto.seals.get(), crypto.keys.borrow().len(), crypto.repeats.get());
-    assert!(crypto.seals.get() > 100_000);
+    assert!(crypto.seals.get() > u64::from(rounds) * 8);
     assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
 }
 
@@ -953,4 +967,108 @@ fn an_encrypted_volume_with_copies_or_one_seal_copy_shrinks_too() {
     assert_eq!(v.superblock().total_blocks, 600);
     assert_eq!(v.device().seal_copies().0, 1);
     assert_eq!(tree(&mut v).unwrap().get("one.txt"), Some(&pattern(100_000, 1)));
+}
+
+/// A disk some of whose blocks cannot be read (taajfs-tests-1).
+struct Failing {
+    inner: MemDevice,
+    bad: HashSet<u32>,
+}
+
+impl BlockDevice for Failing {
+    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        if self.bad.contains(&number) {
+            return Err(DeviceError::new("an unreadable sector"));
+        }
+        self.inner.read_block(number, buffer)
+    }
+    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        self.inner.write_block(number, buffer)
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_seal_tree_piece_unreadable_in_one_copy_is_read_from_the_other_and_in_both_is_the_disks_error() {
+    let crypto = Test::new();
+    let start = disk(filled(&crypto));
+    let expected = tree(&mut mounted(&crypto, start.clone_blocks()).unwrap()).unwrap();
+    let places = pieces(&crypto, &start);
+    let open = |bad: HashSet<u32>| {
+        let failing = Failing { inner: start.clone_blocks(), bad };
+        Volume::mount(Sealed::open(failing, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap())
+    };
+    // Every piece's first copy unreadable: all of it read from the second.
+    let mut v = open(places.iter().map(|p| p[0]).collect()).unwrap();
+    assert_eq!(tree(&mut v).unwrap(), expected);
+    // Both copies of every leaf unreadable: what is under them is not
+    // read - an error the disk gave, never other data.
+    let leaves: HashSet<u32> = places.iter().flatten().copied().collect();
+    match open(leaves) {
+        Err(Error::Device(error)) => assert!(error.to_string().contains("unreadable"), "{error}"),
+        Err(other) => panic!("not the disk's error: {other}"),
+        Ok(mut v) => match tree(&mut v) {
+            Err(Error::Device(error)) => assert!(error.to_string().contains("unreadable"), "{error}"),
+            other => panic!("read with its seal tree unreadable: {other:?}"),
+        },
+    }
+}
+
+#[test]
+fn what_the_sealed_device_passes_through_or_refuses() {
+    let crypto = Test::new();
+    let v = made(&crypto, 512);
+    let mut d = disk(v);
+    let total = Sealed::open(d.clone_blocks(), crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap().blocks();
+    // A block never written reads as zeros, whatever the disk holds.
+    let never = total - 1;
+    d.blocks[never as usize] = [0xAB; BLOCK_SIZE];
+    let mut sealed = Sealed::open(d.clone_blocks(), crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    assert!(!sealed.written(never).unwrap());
+    let mut block = [0x11u8; BLOCK_SIZE];
+    sealed.read_block(never, &mut block).unwrap();
+    assert_eq!(block, [0; BLOCK_SIZE]);
+    assert_eq!(sealed.volume_id(), ID);
+    assert_eq!(sealed.cache_counts(), None);
+    // The superblocks: read in a run as one by one, and from the medium.
+    let mut both = vec![0u8; 2 * BLOCK_SIZE];
+    sealed.read_blocks(0, &mut both).unwrap();
+    let (mut a, mut b, mut medium) = ([0u8; BLOCK_SIZE], [0u8; BLOCK_SIZE], [0u8; BLOCK_SIZE]);
+    sealed.read_block(0, &mut a).unwrap();
+    sealed.read_block(1, &mut b).unwrap();
+    sealed.read_medium(0, &mut medium).unwrap();
+    assert_eq!((&both[..BLOCK_SIZE], &both[BLOCK_SIZE..]), (&a[..], &b[..]));
+    assert_eq!(medium, a);
+    // Discards off (the default on an encrypted volume): none reaches
+    // the disk.
+    sealed.discard(10, 4).unwrap();
+    assert!(!sealed.discards());
+    // A key's name that is not one: refused, the slots as they were.
+    assert!(sealed.add_key("", &[0; WRAPPED_SIZE]).is_err());
+    assert!(sealed.add_key("nul\0inside", &[0; WRAPPED_SIZE]).is_err());
+    assert_eq!(sealed.key_names(), vec![KEY_NAME.to_string()]);
+    // A superblock of another size than the seal tree's, unasked:
+    // refused, block 0 as it was; a shrink past the room it has, too.
+    let before = sealed.into_inner().blocks[0];
+    let mut sealed = Sealed::open(d.clone_blocks(), crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let mut whole = taajfs::format::empty_block();
+    sealed.read_block(0, &mut whole).unwrap();
+    let mut sb = taajfs::format::Superblock::parse(&whole);
+    sb.total_blocks = total - 50;
+    let forged = sb.sealed().to_block();
+    assert!(taajfs::format::Superblock::block_is_valid(&forged));
+    assert!(sealed.write_block(0, &forged).is_err());
+    assert!(sealed.shrink_to(sealed.shrink_limit() + 1).is_err());
+    assert!(sealed.shrink_to(7).is_err());
+    assert_eq!(sealed.into_inner().blocks[0], before);
+    // Key slots through a cache, as the file service holds the device.
+    let sealed = Sealed::open(d, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let mut cached = taajfs::Cache::new(sealed, 8);
+    use taajfs::seal::KeySlots;
+    KeySlots::add_key(&mut cached, "second", &[3; WRAPPED_SIZE]).unwrap();
+    assert_eq!(cached.device_mut().key_names(), vec![KEY_NAME.to_string(), "second".to_string()]);
+    KeySlots::remove_key(&mut cached, "second").unwrap();
+    assert_eq!(cached.device_mut().key_names(), vec![KEY_NAME.to_string()]);
 }

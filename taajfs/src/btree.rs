@@ -882,4 +882,75 @@ mod tests {
         bad[0] = b'X';
         assert_eq!(refused(&bad), "not an index tree");
     }
+
+    #[test]
+    fn a_tree_whose_nodes_are_put_together_wrongly_is_refused_and_says_where() {
+        let mut tree = Tree::from_records("rating", INT32, (0..2000).map(|n| (int(n), 1)));
+        let mut file = File::default();
+        file.take(&mut tree);
+        let good = file.bytes();
+        let header = Tree::parse_header(&good[..BLOCK_SIZE]).unwrap();
+        assert!(header.height >= 1, "a tree of inner nodes and leaves");
+        let root = header.root as usize;
+        let block_of = |bytes: &[u8], n: usize| -> Block { bytes[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE].try_into().unwrap() };
+        let node_of = |bytes: &[u8], n: usize| Node::parse(n as u32, &block_of(bytes, n), INT32).unwrap();
+        let Node::Inner { children, keys } = node_of(&good, root) else { panic!("the root is inner") };
+        let refused = |bytes: &[u8]| -> String {
+            let mut whole = Whole(bytes);
+            match Tree::open(&mut whole) {
+                Err(why) => why,
+                Ok(mut tree) => tree.check_all(&mut whole).unwrap_err(),
+            }
+        };
+        // The root written again as `node`.
+        let with_root = |node: Node| {
+            let mut bad = good.clone();
+            bad[root * BLOCK_SIZE..(root + 1) * BLOCK_SIZE].copy_from_slice(&node.to_block());
+            bad
+        };
+        let header_with = |at: usize, bytes: &[u8]| {
+            let mut bad = good.clone();
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            bad
+        };
+        // The header: a name of none; a root of 0.
+        assert_eq!(refused(&header_with(14, &0u16.to_le_bytes())), "its attribute's name is not one");
+        assert!(refused(&header_with(8, &0u32.to_le_bytes())).starts_with("a header that cannot be: root 0"));
+        // A height one more than the tree's: its leaves are not at the
+        // level its inner nodes say.
+        let taller = header_with(12, &(header.height + 1).to_le_bytes());
+        assert!(refused(&taller).contains("is not what its place in the tree says"), "{}", refused(&taller));
+        // The root: no keys; keys out of order; a child twice; a child
+        // past the tree's nodes; the root its own child; two children
+        // swapped (their records outside the bounds the keys set).
+        let mut no_keys = with_root(Node::Inner { children: children.clone(), keys: keys.clone() });
+        no_keys[root * BLOCK_SIZE + 2..root * BLOCK_SIZE + 4].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(refused(&no_keys), format!("inner node {root} has no keys"));
+        let mut swapped_keys = keys.clone();
+        swapped_keys.swap(0, 1);
+        assert_eq!(refused(&with_root(Node::Inner { children: children.clone(), keys: swapped_keys })), format!("node {root}'s keys are out of order"));
+        let mut twice = children.clone();
+        twice[1] = twice[0];
+        assert_eq!(refused(&with_root(Node::Inner { children: twice, keys: keys.clone() })), format!("node {} is reached twice", children[0]));
+        let mut past = children.clone();
+        past[0] = header.nodes + 5;
+        assert!(refused(&with_root(Node::Inner { children: past, keys: keys.clone() })).contains(&format!("a node {}, past the tree's", header.nodes + 5)));
+        let mut itself = children.clone();
+        itself[0] = root as u32;
+        assert!(refused(&with_root(Node::Inner { children: itself, keys: keys.clone() })).contains("reached twice"));
+        let mut crossed = children.clone();
+        crossed.swap(0, 1);
+        let why = refused(&with_root(Node::Inner { children: crossed, keys: keys.clone() }));
+        assert!(why.contains("outside its parent's bounds"), "{why}");
+        // The free list naming a node in the tree.
+        let why = refused(&header_with(28, &children[0].to_le_bytes()));
+        assert!(why.contains(&format!("free node {} is in the tree", children[0])), "{why}");
+        // A node made free while the root still names it.
+        let mut bad = good.clone();
+        let leaf = children[0] as usize;
+        bad[leaf * BLOCK_SIZE..(leaf + 1) * BLOCK_SIZE].copy_from_slice(&Node::Free(0).to_block());
+        assert!(refused(&bad).contains(&format!("node {leaf} is not what its place in the tree says")));
+        assert_eq!(Node::Free(0).bytes(), NODE_HEAD + 4);
+        assert_eq!(tree.len(), 2000);
+    }
 }
