@@ -1050,15 +1050,16 @@ mod tests {
     }
 
 
-    /// A device that lies: it writes the used ring as it pleases.
+    /// A device that lies: it writes the used ring as it pleases. A
+    /// legacy ring, so in the CPU's own byte order (bigendian-virtio).
     fn give_back(memory: &Memory, layout: Layout, id: u32, length: u32) {
         let used = memory.0 as u64 + layout.used as u64;
         // SAFETY: the test's queue memory.
         unsafe {
             let index: u16 = rd(used + 2);
             let entry = used + 4 + 8 * (index % layout.size) as u64;
-            wr(entry, id.to_le());
-            wr(entry + 4, length.to_le());
+            wr(entry, id);
+            wr(entry + 4, length);
             wr(used + 2, index.wrapping_add(1));
         }
     }
