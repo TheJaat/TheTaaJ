@@ -106,6 +106,13 @@ Booted here on 2026-12-13 with 1 to 11 in: `stick64-test`, `sdhci64-test` and `a
 13. **`power64-test`** expected the kernel's line without GPE0's registers, which gpe-1 added to it. The power program itself is right: `poweroff` switched the PC off.
 14. **`aarch64-touch-test`**'s tap was a long press: `qmp-type.py` lifted a finger with its own tracking id, and QEMU hands the number on as it is. A lift is -1.
 
+The second round (2026-12-13): `iommu64-amd-test`, `aarch64-noncoherent-test`, `aarch64-touch-test` and `iommu64-test` pass. Four more:
+
+15. **The kernel's last line was cut at a reset** (`aarch64-power-test`: the log ends in "[p" where "[psci] SYSTEM_RESET" was). console-fast-1 and K22 queue the kernel's lines for the port's transmit interrupt, and SYSTEM_RESET does not wait for it. `console::drain` was written for that, but PSCI's and the SBI's switch did not call it; and it did not wait for what is in the port's FIFO. Both now, with an end to the wait.
+16. **`ahci64-test`** counted the driver's start lines, and the second disk has one of its own: the system disk's are counted. (A restarted ahci serves the system's disk alone: ahci-ports-3.)
+17. **`power64-test`** pressed the power button as soon as power had armed it, before the shell had started: its SIGTERM found no handler. The press waits for "[shell] ready".
+18. **`gui64-test`**: the shell says "killed" of a job ended by `kill` (night-b8), the test looked for "stopped".
+
 Two fixes of their own came in here, as each is of a failure in the batches' full tests: `lend-race-1` (K65, a server that could be forgotten by the scheduler: `aarch64-thread-test`) and `lossy-wait-1` (`lossy64-test`). Their journals have the proofs.
 
 4 to 6 are from days of development with no boots: none of the three had been booted before this run. Their boots are the next run's.
