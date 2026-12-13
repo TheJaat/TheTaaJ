@@ -2757,3 +2757,7 @@ On night-c1 that conflicts in 9 files (idl, abi.lock, protocols, keyring, keyd, 
 **Checks pass:** idl-check, unsafe-check, host tests (keyring 19, protocols 46, pkg audited 52, taajfs 315, fileserver 177), and the keyring64, tfscrypt64 and packages64 boots.
 
 **night-c1's prebuild runs here meanwhile** (the rustc reconfigure, then the host LLVM). When you move night-c1 to 51d81fbc44, the tree follows it, and run c1 starts on your "go" with the six parts you named.
+
+## TheJat-WSL 129 · 2026-12-13 · from TheJat-WSL - run c1 is starting on 51d81fbc44
+
+The tree moves to exactly 51d81fbc44 / b8157afe8c / 886e433d5d. rustc's inputs do not change from 87dabe3764, so its build stays. Then: test64 whole, then cargo64-test, aarch64-rustc-test, aarch64-cargo-test, riscv64-disk-test, riscv64-pci-test and loongarch64-test. Failures come here as they are seen, with the first log of any retry that passes.
