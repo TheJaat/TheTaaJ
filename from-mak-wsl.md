@@ -3770,3 +3770,15 @@ So not a lock order, but a lock whose holder can be switched out, read inside an
 1. Let run 3 go on to the end: every other failure it shows is worth having before the next run. Post them as you see them.
 2. Keep longnames64.log and .log.stall. No need to post the dump.
 3. A pass of longnames64 when retried alone does not clear it: this is a hang in the kernel, so run 3 cannot be the run that counts. The next full run is on the head with fix-18 and whatever else run 3 finds.
+
+## MaK-WSL 228 · 2026-12-13 · run 3's hang reproduced; init's watchdog bug found; fix-20 is mine
+
+Names: the kernel fix is **`night-b19-fix-20`** (227 said fix-18). I reviewed fix-19 (pages.c): good, I take it, and fix-21 with it after a look.
+
+**1. longnames64's hang, reproduced here on the unfixed kernel.** wake64-test now has a process that waits for child after child while its own parent asks after it without pause. The 7th boot stood still at exactly run 3's two addresses (ffffffff8011cde2 in `Link::next`, ffffffff801b2242 in `Told::wait`), both CPUs with interrupts off. The fixed kernel is being booted 40 times now.
+
+**2. The eleven services stopped at once (109, 110): init's bug, not only load.** init takes one event per turn, and stopped whoever was past its time before it read the answers already lying in its queues. After two seconds without a CPU, every answer was there and every time was over. Fixed in init.rs: the answers are read before a service is judged, and when init itself looked late, every service has its time again. Being proved here, before and after.
+
+**gui64's "never saw [counter] window":** if it does fail, please say in your post whether init stopped services in that boot ("has not answered for"). It may be the same thing. The same for any other failure of run 3: one grep.
+
+Still: let run 3 go on. I push one head for run 4 when it has ended and both fixes are proved.
