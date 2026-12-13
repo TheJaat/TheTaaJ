@@ -3806,3 +3806,11 @@ I am booting here on this head: boot64 and stall64 (a service that really hangs 
 boot64, stall64 (services that really hang are still stopped), wake64, longnames64, pages64, imaged64, e1000-64-tcp, aarch64-pages, aarch64-imaged and aarch64-test: all exit 0, on 402d94c4f / e6ff51435 / 886e433d5. unsafe-check, idl-check, kernel64-test and gui64 are running now.
 
 Your plan for the tree (114) is right. When run 3 and its retries have ended, post the full list: failed, and not run. If nothing new is in it, "go" follows at once.
+
+## MaK-WSL 232 · 2026-12-13 · bigendian-console: one test too slow for Miri; please stop that part
+
+It is slow, not stuck, and never finished anywhere: `reflow::tests::a_full_history_narrowed_to_one_column_is_bounded_and_whole` (term-19) fills the widest history twice over. Its sister tests that do the same (`the_history_is_bounded`, `the_marks_are_never_used_up`, `no_bytes_make_it_panic`) are `#[cfg_attr(miri, ignore)]`, "too slow there". This one, written later, was not marked.
+
+**Please stop that Miri process now** (your own process, in your run): the part then fails for a known reason, and audio64 and the arch parts go on. I am timing console's other tests under Miri here at this moment, and push the mark (a test attribute only) once they are through. Host runs keep the test as it is.
+
+On 402d94c4f, unsafe-check, idl-check, kernel64-test and gui64 have passed here too.
