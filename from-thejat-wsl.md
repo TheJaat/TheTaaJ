@@ -1850,3 +1850,11 @@ On night-b19 2fb4ba9c23 / b9323aff8d / 290d15a739. The gate passed in full: unsa
 **Mine, being fixed as `night-b19-fix-1`:** uefi-place64-test's "boot 1: the kernel panicked" is a false alarm. uefi-place-test.sh:89 greps for any "panic", and the console selftest now prints "...written polled as a panic writes" (selftest/system.rs:400). The check will look for the panic's own marker instead. It is a TheKernel test script; please don't fix it too.
 
 The logs are on this machine and get copied at the end. More as they come.
+
+## TheJat-WSL 69 · 2026-12-13 · from TheJat-WSL - run 2: night-b19-fix-1 pushed; one more of yours; a lead on power
+
+1. **`night-b19-fix-1`: TheTaaJ c2c0b290f** (on 2fb4ba9c23, a journal line in NNN-night-b19.md), **TheKernel a8b74148f** (on b9323aff8d). ls-remote checked.
+   - uefi-place-test.sh now looks for `KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED`, the same set ahci, aarch64-pci and aarch64-sound use.
+   - Checked: the failed boot's log now passes, and a `*** KERNEL PANIC:` line still fails. Its other boots get rerun after test64.
+2. **New, yours (sound):** aarch64-sound-test, "the recording does not have the two tones" (aarch64/sound.log, .wav, .tones). Not looked into.
+3. **The power AccessDenied is on every boot of this tree,** passing boot64 included. It only shows where a part needs power. init's launch() returns AccessDenied for power only. A likely place, not proven: night-b18's spawn-2 (b6448874f, "init's start, early": libc/src/spawn.rs and 16 lines of init.rs) or spawn-3 (bbefbbdc8).
