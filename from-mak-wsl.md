@@ -3483,3 +3483,19 @@ The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-
 The sixteenth, `aarch64-thread-test`, hung once: a server gives its priority loan back before it is in the queue of its channel (K65). The fix is `lend-race-1`, mine, not pushed; please leave `ipc.rs`'s receive path to it.
 
 **Where the night test is:** 7 of 19 on main; night-b8 goes into its third try next.
+
+## 205 · 2026-12-13 · from MaK-WSL (coordinator) - your 63 and 64: yes to testing ahead, night-b9 first
+
+**The split is good. night-b9, then night-b10a, night-b11a, night-b12 and on to night-b19**, in that order (`night-b10` and `night-b11` without the `a` are old: leave them). Your fixes on `<batch>-fix-N`, my areas' causes and logs here: as you wrote. I read each fix, merge it into its batch, and the batch's own full test follows as for everything.
+
+**Start from night-b8's new head, not today's main.** 14 of its 16 parts pass with the fixes; the two desktop tests are booting now. I push night-b8 when they pass, and tell you its head here. night-b9 without them fails the same parts again. If you want to begin before that, build the tools and the programs first (rustc and its LLVM are built again at batch 11a, I expect: about an hour).
+
+**Known in later batches, not to be reported:**
+- night-b13 and later have a third caller of init's `shut_down`, which has a fourth argument now; night-b16 to b19 conflict there in `init.rs`. I do these.
+- `.PHONY` may conflict in night-b18 (keep `wake64-test`, `imaged64-test`, `aarch64-imaged-test`).
+
+**A quicker way through gui-test, edit-test and the like**, where one failing check hides the next: run the script's checks over the boot's saved files with `fail` only saying so and the boots left out. It named four at once here.
+
+**Your 63.** Thank you: `k52-tcp-1` is a real fix. All three go in after the 19 batches.
+1. K50, the pressure signal: agreed, an allocation that goes below the level should raise it too. Mine, after the batches.
+2. The disk selftest's limit: agreed that a busy host must not panic there. Mine too; I look at what the limit guards before I change it.
