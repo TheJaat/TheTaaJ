@@ -311,6 +311,12 @@ pub struct Editor {
     /// What Ctrl+R replaces, and with what (edit-1).
     replacing: Vec<char>,
     replacement: Vec<char>,
+    /// Where the replacing began, so it ends there once round the text
+    /// (`next_to_replace`): a row and column, until it has gone on from
+    /// the text's start; then counted from the text's end, as what is
+    /// replaced before the place moves it but not what is after it.
+    replace_from: (usize, usize),
+    replace_round: bool,
     /// Find and replace take a pattern, not text (edit-8): Ctrl+T in
     /// their question turns it on and off. `\1`..`\9` in a replacement
     /// are the groups, `\0` the whole match.
@@ -367,6 +373,8 @@ impl Editor {
             found: Vec::new(),
             replacing: Vec::new(),
             replacement: Vec::new(),
+            replace_from: (0, 0),
+            replace_round: false,
             regex: false,
             too_slow: None,
             steps: pattern::STEPS_DEFAULT,
@@ -892,6 +900,8 @@ impl Editor {
             }
             Prompt::ReplaceWith => {
                 self.replacement = answer.chars().collect();
+                self.replace_from = (self.row, self.column);
+                self.replace_round = false;
                 self.found = self.replacing.clone();
                 self.next_to_replace();
             }
@@ -1077,17 +1087,45 @@ impl Editor {
     }
 
     /// The next match of what is replaced, selected and asked about; or
-    /// none left, said.
+    /// none left, said. Once round the text, no further than where it
+    /// began: `find` goes round for ever, and what was put in may match
+    /// again - "line" finds the "LINE" it was replaced with, in any case
+    /// (edit64-test, night-b8: asked about the one match without end).
     fn next_to_replace(&mut self) {
         let what = self.replacing.clone();
         self.anchor = None;
+        let (row, column) = (self.row, self.column);
         self.find(&what);
         if self.action == Some("found") {
-            self.prompt = Some(Prompt::Confirm);
-            self.set_message("replace? enter: this one, a: all, escape: stop");
-        } else {
-            self.action = Some("nothing more to replace");
+            let found = self.anchor.unwrap_or((self.row, self.column));
+            let from_end = |(row, column): (usize, usize)| (self.lines.len() - row, self.lines[row].len() - column);
+            let mut over = false;
+            if found < (row, column) {
+                // Round to the start: a second time, or at the place it
+                // began or after it, it has been everywhere.
+                over = self.replace_round || found >= self.replace_from;
+                if !self.replace_round {
+                    self.replace_from = from_end(self.replace_from);
+                    self.replace_round = true;
+                }
+            } else if self.replace_round {
+                over = from_end(found) <= self.replace_from;
+            }
+            if !over {
+                self.prompt = Some(Prompt::Confirm);
+                self.set_message("replace? enter: this one, a: all, escape: stop");
+                return;
+            }
+            // Back to where the last was put in, nothing selected.
+            let before = (self.row, self.top, self.left);
+            self.anchor = None;
+            (self.row, self.column) = (row, column);
+            self.wanted = column;
+            self.follow(before);
+            self.damage = Damage::All;
+            self.set_message("nothing more to replace");
         }
+        self.action = Some("nothing more to replace");
     }
 
     /// Every match in the text replaced, from its start, left to right:
@@ -2515,6 +2553,37 @@ mod tests {
         type_bytes(&mut e, b"\n");
         assert_eq!(e.text(), "cat\nbird cat\ncat");
         assert_eq!(e.take_action(), Some("nothing more to replace"));
+    }
+
+    #[test]
+    fn replacing_one_at_a_time_ends_once_round_the_text() {
+        // What was put in matches again (any case), and is not asked
+        // about again: every other match once, from the cursor on and
+        // round to it - replaced on the way, by longer and by shorter.
+        let mut e = editor("a line and a line\nno more\nline");
+        e.go_to_place(1, Some(5));
+        ask_replace(&mut e, "line", "LINES");
+        let mut asked = Vec::new();
+        while e.asking() == Some(Prompt::Confirm) && asked.len() < 10 {
+            asked.push(e.selection().unwrap().0);
+            type_bytes(&mut e, b"\n");
+        }
+        assert_eq!(asked, [(0, 13), (2, 0), (0, 2)]);
+        assert_eq!(e.text(), "a LINES and a LINES\nno more\nLINES");
+        assert_eq!(e.take_action(), Some("nothing more to replace"));
+        assert_eq!((e.selection(), e.cursor()), (None, (0, 7)));
+        // The one match there is, replaced by itself: asked once.
+        let mut e = editor("x line");
+        ask_replace(&mut e, "line", "line");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.asking(), None);
+        assert_eq!(e.text(), "x line");
+        // Shorter, two on the cursor's own line before it.
+        let mut e = editor("ab ab ab");
+        e.go_to_place(1, Some(7));
+        ask_replace(&mut e, "ab", "B");
+        type_bytes(&mut e, b"\n\n\n");
+        assert_eq!((e.asking(), e.text().as_str()), (None, "B B B"));
     }
 
     /// Ctrl+R with Ctrl+T first: a pattern (edit-8).
