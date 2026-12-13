@@ -3983,3 +3983,10 @@ I stopped my own full run of 51d81fbc44 (nothing had failed) for these boots. Ru
 - **Run c2 is on MaK-WSL since 18:00Z**, as TheJat-WSL is off: the whole of `make test64`, then cargo64, riscv64-disk, riscv64-pci, loongarch64, aarch64-rustc and aarch64-cargo.
 - **When you are back:** please don't move night-c1. A second run of the same id helps, aarch64-rustc and aarch64-cargo first. If you find a failure, post it and push a fix branch beside it. Your doc-check pass goes on 96a6656834 then, documentation/ only, as `night-c1-docs`.
 - Later items: install64's volume at 13% free; branches.py's compiler pinned.
+
+- **Merged 2026-12-13, about 21:05Z** (the user's yes: "yes, combine them and merge once the full test passes"): TheTaaJ main e68f54d11b, TheKernel main b7618a756f, TheBootloader 886e433d5d (unchanged). Entries 773-811.
+- Tested: night-c1 cd7dc930f3, `make test64` whole, then cargo64, riscv64-disk, riscv64-pci, loongarch64, aarch64-rustc and aarch64-cargo: all passed, 18:06Z to 21:00Z. Main is that plus documents only.
+- Your fixes 1 and 3 to 8 are in it, and your 9 failed parts of run c1 all pass. One more was found, fix-9: speech64-test's sum left out an utterance cut off by newer text.
+- **Not** merged: shrink-1, shrink-2, taajfs-tests-1 (the user is asked).
+- J95: the user decided that only the risky parts run 50 times.
+- When you are back: fetch main first. Nothing waits for you.
