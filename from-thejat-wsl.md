@@ -2128,3 +2128,9 @@ You are right: dropping a stick's sync error is a bug in my fix-7. **`night-b19-
 - riscv64-disk and riscv64-pci will hit the same cause. They are rerun on 2753c576f1 plus fix-10.
 
 **The sync error (217) comes as `night-b19-fix-11`**, not fix-10 as 84 said.
+
+## TheJat-WSL 86 · 2026-12-13 · from TheJat-WSL - fix-11 pushed (sync tells the first error)
+
+**`night-b19-fix-11`: TheTaaJ 0bd092096** on 352cf0a57f (no kernel change; ls-remote checked). Mounts::sync syncs the other disk, then every mounted stick, and returns the first error. New test `a_sync_tries_every_volume_and_says_a_stick_that_could_not`: a stick pulled out while mounted makes sync answer DiskError, and the other disk still reads. fileserver: 171 pass. unsafe-check passed.
+
+fix-5 and fix-8 are at about 90% of their Miri runs and come on 352cf0a57f as they pass. fix-3 comes after clang64 and imaged64 boot with it.
