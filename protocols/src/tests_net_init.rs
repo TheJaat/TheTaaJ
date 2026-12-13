@@ -281,3 +281,55 @@ fn the_power_asks_are_abi_powers_own() {
     assert_eq!(written(|o| init_power::Ask { text: "reboot" }.encode(o)), abi::power::ASK_RESET);
     assert_eq!(init_power::Ask::decode(abi::power::ASK_OFF), Some(init_power::Ask { text: "power off" }));
 }
+
+#[test]
+fn the_route_requests_and_answers_are_abi_nets_own() {
+    use abi::net as hand;
+    assert_eq!(
+        (net::OP_INTERFACES, net::OP_ROUTES, net::OP_ROUTE_ADD, net::OP_ROUTE_REMOVE, net::OP_GATEWAY_SET),
+        (hand::INTERFACES, hand::ROUTES, hand::ROUTE_ADD, hand::ROUTE_REMOVE, hand::GATEWAY_SET)
+    );
+    assert_eq!(written(|out| net::Interfaces.encode(out)), [hand::INTERFACES]);
+    assert_eq!(written(|out| net::Routes.encode(out)), [hand::ROUTES]);
+    // Net::route_add, Net::route_remove, Net::set_gateway: the bytes as
+    // user/src/net.rs writes them.
+    let add = net::RouteAdd { network: address([172, 16, 0, 0]), prefix: 12, via: address([10, 0, 2, 2]), interface: 1 };
+    assert_eq!(written(|out| add.encode(out)), [hand::ROUTE_ADD, 172, 16, 0, 0, 12, 10, 0, 2, 2, 1]);
+    let remove = net::RouteRemove { network: address([172, 16, 0, 0]), prefix: 12 };
+    assert_eq!(written(|out| remove.encode(out)), [hand::ROUTE_REMOVE, 172, 16, 0, 0, 12]);
+    let gateway = net::GatewaySet { interface: 0, gateway: address([10, 0, 2, 2]) };
+    assert_eq!(written(|out| gateway.encode(out)), [hand::GATEWAY_SET, 0, 10, 0, 2, 2]);
+    // The answers: OK, then the records, abi::net's bytes each.
+    let card = hand::Interface { mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], address: [10, 0, 2, 15], prefix: 24, gateway: [10, 0, 2, 2], mtu: 1500, up: true, frames_in: 7, frames_out: 9 };
+    let mut message = std::vec![hand::OK];
+    message.extend_from_slice(&card.to_bytes());
+    let described = net::InterfacesDescribed::decode(&message).unwrap();
+    assert_eq!(described.status, hand::OK);
+    assert_eq!(hand::Interface::from_bytes(described.interfaces), Some(card));
+    let line = hand::Route { network: [10, 0, 2, 0], prefix: 24, via: [0; 4], interface: 0, kind: hand::ROUTE_NETWORK, origin: hand::ORIGIN_LINK };
+    let mut message = std::vec![hand::OK];
+    message.extend_from_slice(&line.to_bytes());
+    message.extend_from_slice(&hand::Route { kind: hand::ROUTE_DEFAULT, prefix: 0, network: [0; 4], via: [10, 0, 2, 2], interface: 0, origin: hand::ORIGIN_ADMIN }.to_bytes());
+    let routes = net::RoutesDescribed::decode(&message).unwrap();
+    assert_eq!(routes.routes.len(), 2 * hand::Route::SIZE);
+    assert_eq!(hand::Route::from_bytes(&routes.routes[..hand::Route::SIZE]), Some(line));
+    // What is not one: a prefix over 32, a kind unknown, a link neither
+    // up nor down, a record cut short.
+    let mut bad = line.to_bytes();
+    bad[4] = 33;
+    assert_eq!(hand::Route::from_bytes(&bad), None);
+    let mut bad = line.to_bytes();
+    bad[10] = 3;
+    assert_eq!(hand::Route::from_bytes(&bad), None);
+    let mut bad = line.to_bytes();
+    bad[11] = 3;
+    assert_eq!(hand::Route::from_bytes(&bad), None);
+    // "The lease's router again": GATEWAY_FROM_DHCP.
+    let forget = net::GatewaySet { interface: 0, gateway: address(hand::GATEWAY_FROM_DHCP) };
+    assert_eq!(written(|out| forget.encode(out)), [hand::GATEWAY_SET, 0, 255, 255, 255, 255]);
+    let mut bad = card.to_bytes();
+    bad[17] = 2;
+    assert_eq!(hand::Interface::from_bytes(&bad), None);
+    assert_eq!(hand::Interface::from_bytes(&card.to_bytes()[1..]), None);
+    assert_eq!(hand::describe(hand::NO_SUCH_ROUTE), "no route is set for that network");
+}

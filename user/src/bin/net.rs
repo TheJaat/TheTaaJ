@@ -63,7 +63,7 @@ extern crate alloc;
 
 use abi::net::{self as protocol, Info, Ping};
 use net::{dhcp, hotplug, ntp};
-use net::stack::{Config, Hint, Offloads, Received, Rule, Sent, Stack, State6, Wire, TCP_CONNECTIONS};
+use net::stack::{Config, Hint, Offloads, Received, RouteKind, RouteOrigin, RouteRefused, RouteRule, Rule, Sent, Stack, State6, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
 use net::{Ip, Ipv4, Ipv6};
@@ -494,6 +494,9 @@ struct Service {
     /// look again.
     link_up: [bool; CARDS_MAX],
     link_look: u64,
+    /// Frames from each card (K209: `netinfo`'s frames in); the frames
+    /// out are each Nic's own count.
+    frames_in: [u64; CARDS_MAX],
     /// Frames dropped on purpose, in a hundred, each way (K35's test).
     loss: u8,
     /// Its dice.
@@ -820,6 +823,7 @@ impl Service {
                     Ok(None) => break,
                     Err(_) => return None,
                 };
+                self.frames_in[on] += 1;
                 let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
                 let Received::Udp { to_port: dhcp::CLIENT_PORT, payload, .. } = self.stack.receive_on(on, &frame[..length], checked, taaj::ticks() * MS_PER_TICK, &mut wire) else {
                     continue;
@@ -846,6 +850,9 @@ impl Service {
     /// `checked`: the card checked its checksums (K58).
     /// From interface `on`'s card (K57).
     fn frame(&mut self, on: usize, frame: &[u8], checked: bool, card: &mut [Nic], now: u64) {
+        if let Some(count) = self.frames_in.get_mut(on) {
+            *count += 1;
+        }
         if self.lose() {
             return;
         }
@@ -1013,6 +1020,9 @@ impl Service {
                         self.dns = dns;
                     }
                     println!("[net] this machine is {}/{} again{which}, from {}, for {} s", lease.address, lease.prefix, lease.server, lease.seconds);
+                    if self.stack.gateway_origin(on) == RouteOrigin::Admin {
+                        println!("[net] the router an admin set, {}, is kept over the lease's ({})", self.stack.interfaces()[on].gateway, lease.router.unwrap_or(Ipv4::NONE));
+                    }
                 }
                 None => println!("[net] no DHCP server answered: still {}/{}", config.address, config.prefix),
             }
@@ -1682,6 +1692,99 @@ impl Service {
                 }
                 answer(reply, &message);
             }
+            ([protocol::INTERFACES], &[reply]) => {
+                let mut message = alloc::vec![protocol::OK];
+                for (on, config) in self.stack.interfaces().iter().enumerate() {
+                    let interface = protocol::Interface {
+                        mac: config.mac,
+                        address: config.address.0,
+                        prefix: config.prefix,
+                        gateway: config.gateway.0,
+                        mtu: (net::stack::FRAME_MAX - 14) as u16,
+                        up: self.link_up.get(on).copied().unwrap_or(false),
+                        frames_in: self.frames_in.get(on).copied().unwrap_or(0),
+                        frames_out: card.get(on).map_or(0, Nic::sent),
+                    };
+                    message.extend_from_slice(&interface.to_bytes());
+                }
+                answer(reply, &message);
+            }
+            ([protocol::ROUTES], &[reply]) => {
+                let mut message = alloc::vec![protocol::OK];
+                for line in self.stack.table() {
+                    let kind = match line.kind {
+                        RouteKind::Default => protocol::ROUTE_DEFAULT,
+                        RouteKind::Network => protocol::ROUTE_NETWORK,
+                        RouteKind::Set => protocol::ROUTE_SET,
+                    };
+                    let origin = match line.origin {
+                        RouteOrigin::Link => protocol::ORIGIN_LINK,
+                        RouteOrigin::Dhcp => protocol::ORIGIN_DHCP,
+                        RouteOrigin::Admin => protocol::ORIGIN_ADMIN,
+                    };
+                    let route = protocol::Route { network: line.network.0, prefix: line.prefix, via: line.via.0, interface: line.interface as u8, kind, origin };
+                    message.extend_from_slice(&route.to_bytes());
+                }
+                answer(reply, &message);
+            }
+            (&[protocol::ROUTE_ADD, a, b, c, d, prefix, e, f, g, h, interface], &[reply]) => {
+                let route = RouteRule { network: Ipv4([a, b, c, d]), prefix, via: Ipv4([e, f, g, h]), interface: usize::from(interface) };
+                // The right first: nothing is changed for a channel without it.
+                let status = if !admin {
+                    protocol::NOT_ALLOWED
+                } else {
+                    match self.stack.add_route(route) {
+                        Ok(()) => {
+                            let via = if route.via == Ipv4::NONE { alloc::string::String::from("straight") } else { alloc::format!("by way of {}", route.via) };
+                            println!("[net] a route set: {}/{} {via}, out of interface {interface}", route.network, prefix);
+                            protocol::OK
+                        }
+                        Err(RouteRefused::NoRoom) => protocol::NO_ROOM,
+                        Err(_) => protocol::BAD_REQUEST,
+                    }
+                };
+                answer(reply, &[status]);
+            }
+            (&[protocol::ROUTE_REMOVE, a, b, c, d, prefix], &[reply]) => {
+                let network = Ipv4([a, b, c, d]);
+                let status = if !admin {
+                    protocol::NOT_ALLOWED
+                } else if self.stack.remove_route(network, prefix) {
+                    println!("[net] the route to {network}/{prefix} taken away");
+                    protocol::OK
+                } else {
+                    protocol::NO_SUCH_ROUTE
+                };
+                answer(reply, &[status]);
+            }
+            (&[protocol::GATEWAY_SET, interface, a, b, c, d], &[reply]) => {
+                let gateway = Ipv4([a, b, c, d]);
+                let on = usize::from(interface);
+                let status = if !admin {
+                    protocol::NOT_ALLOWED
+                } else if gateway.0 == protocol::GATEWAY_FROM_DHCP {
+                    match self.stack.forget_gateway(on) {
+                        Ok(()) => {
+                            println!("[net] interface {interface}'s router is its lease's again: {}", self.stack.learned_gateway(on));
+                            protocol::OK
+                        }
+                        Err(_) => protocol::BAD_REQUEST,
+                    }
+                } else {
+                    match self.stack.set_gateway(on, gateway) {
+                        Ok(()) if gateway == Ipv4::NONE => {
+                            println!("[net] no router on interface {interface} from now on: no default by way of it");
+                            protocol::OK
+                        }
+                        Ok(()) => {
+                            println!("[net] interface {interface}'s router is {gateway} from now on");
+                            protocol::OK
+                        }
+                        Err(_) => protocol::BAD_REQUEST,
+                    }
+                };
+                answer(reply, &[status]);
+            }
             ([protocol::INFO6], &[reply]) => {
                 let mut message = [0u8; 1 + 32 + protocol::INFO6_ADDRESSES_MAX * protocol::INFO6_ADDRESS];
                 message[0] = protocol::OK;
@@ -1823,6 +1926,7 @@ fn main() -> i64 {
         system: taaj::startup_handle(3),
         time: None,
         link_up: [described.is_some_and(|described| described.link_up), false, false],
+        frames_in: [0; CARDS_MAX],
         loss: 0,
         dice: taaj::ticks() | 1,
         link_look: taaj::ticks() + LINK_LOOK,

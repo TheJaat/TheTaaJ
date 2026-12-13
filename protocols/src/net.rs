@@ -25,6 +25,11 @@ pub const OP_INFO6: u8 = 14;
 pub const OP_RESTART: u8 = 15;
 pub const OP_HOSTS: u8 = 16;
 pub const OP_HOSTS_NAME: u8 = 17;
+pub const OP_INTERFACES: u8 = 18;
+pub const OP_ROUTES: u8 = 19;
+pub const OP_ROUTE_ADD: u8 = 20;
+pub const OP_ROUTE_REMOVE: u8 = 21;
+pub const OP_GATEWAY_SET: u8 = 22;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -604,7 +609,169 @@ impl HostsName {
     }
 }
 
-/// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
+/// The machine's interfaces (K209): answered InterfacesDescribed.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interfaces;
+
+impl Interfaces {
+    pub const OP: u8 = 18;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Interfaces)
+    }
+}
+
+/// The routing table (K209), in the order a lookup prefers its lines: answered RoutesDescribed.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Routes;
+
+impl Routes {
+    pub const OP: u8 = 19;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Routes)
+    }
+}
+
+/// net.admin's (K209): a route to `network`/`prefix` out of interface `interface`, by way of the router `via` (0: straight to the machine), in place of one set for the same network and prefix. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, bits past the prefix, or a router that is not a neighbour on that interface's network), NO_ROOM.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteAdd {
+    pub network: u32,
+    pub prefix: u8,
+    pub via: u32,
+    pub interface: u8,
+}
+
+impl RouteAdd {
+    pub const OP: u8 = 20;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.network)?;
+        put_u8(out, &mut at, self.prefix)?;
+        put_u32(out, &mut at, self.via)?;
+        put_u8(out, &mut at, self.interface)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let network = get_u32(message, &mut at)?;
+        let prefix = get_u8(message, &mut at)?;
+        let via = get_u32(message, &mut at)?;
+        let interface = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(RouteAdd { network, prefix, via, interface })
+    }
+}
+
+/// net.admin's (K209): the route set for `network`/`prefix` taken away. Answered Status: OK, NOT_ALLOWED, NO_SUCH_ROUTE.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteRemove {
+    pub network: u32,
+    pub prefix: u8,
+}
+
+impl RouteRemove {
+    pub const OP: u8 = 21;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.network)?;
+        put_u8(out, &mut at, self.prefix)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let network = get_u32(message, &mut at)?;
+        let prefix = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(RouteRemove { network, prefix })
+    }
+}
+
+/// net.admin's (K209): interface `interface`'s router from now on, the default by way of it; 0: none. An admin's choice, kept over each new lease's; 255.255.255.255 (GATEWAY_FROM_DHCP) lets it go, for the lease's again. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, or not a neighbour there).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewaySet {
+    pub interface: u8,
+    pub gateway: u32,
+}
+
+impl GatewaySet {
+    pub const OP: u8 = 22;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.interface)?;
+        put_u32(out, &mut at, self.gateway)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let interface = get_u8(message, &mut at)?;
+        let gateway = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(GatewaySet { interface, gateway })
+    }
+}
+
+/// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
     pub status: u8,
@@ -874,6 +1041,60 @@ impl<'a> HostsNamed<'a> {
         let status = get_u8(message, &mut at)?;
         let name = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(HostsNamed { status, name })
+    }
+}
+
+/// What Interfaces is answered: OK, then abi::net::Interface::SIZE (34) bytes each - the card's address (6), the IPv4 address (4), its prefix's length, the router (4), the MTU (u16), 1 if the link is up, and the frames in and out (u64 each), counted by the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterfacesDescribed<'a> {
+    pub status: u8,
+    pub interfaces: &'a [u8],
+}
+
+impl<'a> InterfacesDescribed<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.interfaces)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let interfaces = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(InterfacesDescribed { status, interfaces })
+    }
+}
+
+/// What Routes is answered: OK, then abi::net::Route::SIZE (12) bytes each - the network (4), its prefix's length, the router (4, 0 for none), the interface, the kind (abi::net::ROUTE_DEFAULT, ROUTE_NETWORK or ROUTE_SET), and where it came from (ORIGIN_LINK, ORIGIN_DHCP, or ORIGIN_ADMIN: kept over each new lease).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutesDescribed<'a> {
+    pub status: u8,
+    pub routes: &'a [u8],
+}
+
+impl<'a> RoutesDescribed<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.routes)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let routes = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(RoutesDescribed { status, routes })
     }
 }
 
@@ -1393,6 +1614,11 @@ pub enum Request<'a> {
     Restart(Restart),
     Hosts(Hosts<'a>),
     HostsName(HostsName),
+    Interfaces(Interfaces),
+    Routes(Routes),
+    RouteAdd(RouteAdd),
+    RouteRemove(RouteRemove),
+    GatewaySet(GatewaySet),
 }
 
 impl<'a> Request<'a> {
@@ -1417,6 +1643,11 @@ impl<'a> Request<'a> {
             Restart::OP => Restart::decode(message).map(Request::Restart),
             Hosts::OP => Hosts::decode(message).map(Request::Hosts),
             HostsName::OP => HostsName::decode(message).map(Request::HostsName),
+            Interfaces::OP => Interfaces::decode(message).map(Request::Interfaces),
+            Routes::OP => Routes::decode(message).map(Request::Routes),
+            RouteAdd::OP => RouteAdd::decode(message).map(Request::RouteAdd),
+            RouteRemove::OP => RouteRemove::decode(message).map(Request::RouteRemove),
+            GatewaySet::OP => GatewaySet::decode(message).map(Request::GatewaySet),
             _ => None,
         }
     }
@@ -1517,6 +1748,31 @@ mod written_tests {
         assert_eq!(HostsName::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::HostsName(sent)));
         assert_eq!(HostsName::decode(&out[..n + 1]), None);
+        let sent = Interfaces;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Interfaces::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Interfaces(sent)));
+        assert_eq!(Interfaces::decode(&out[..n + 1]), None);
+        let sent = Routes;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Routes::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Routes(sent)));
+        assert_eq!(Routes::decode(&out[..n + 1]), None);
+        let sent = RouteAdd { network: 0x1234_5678, prefix: 7, via: 0x1234_5678, interface: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(RouteAdd::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::RouteAdd(sent)));
+        assert_eq!(RouteAdd::decode(&out[..n + 1]), None);
+        let sent = RouteRemove { network: 0x1234_5678, prefix: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(RouteRemove::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::RouteRemove(sent)));
+        assert_eq!(RouteRemove::decode(&out[..n + 1]), None);
+        let sent = GatewaySet { interface: 7, gateway: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(GatewaySet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::GatewaySet(sent)));
+        assert_eq!(GatewaySet::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));
@@ -1542,6 +1798,12 @@ mod written_tests {
         let sent = HostsNamed { status: 7, name: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(HostsNamed::decode(&out[..n]), Some(sent));
+        let sent = InterfacesDescribed { status: 7, interfaces: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(InterfacesDescribed::decode(&out[..n]), Some(sent));
+        let sent = RoutesDescribed { status: 7, routes: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(RoutesDescribed::decode(&out[..n]), Some(sent));
         let sent = Datagram6 { address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0, port: 0x1234, data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Datagram6::decode(&out[..n]), Some(sent));

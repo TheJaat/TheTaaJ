@@ -344,7 +344,7 @@ Reading an IPv4 header follows the rule "never believe a length": every stated l
 
 The **stack** (`net/src/stack.rs`) is what behaves like a machine. Frames to send go out through a `Wire`:
 
-`net/src/stack.rs:235-270`
+`net/src/stack.rs:285-320`
 ```rust
 pub trait Wire {
     fn send(&mut self, frame: &[u8]);
@@ -369,7 +369,7 @@ The trait has *default methods* (`send_on` has a body, so a type only has to wri
 
 The stack's whole interface takes `now`, a number of milliseconds that is only ever compared:
 
-`net/src/stack.rs:832-1332` (four signatures from it, at lines 832, 1103, 1163 and 1332)
+`net/src/stack.rs:1016-1516` (four signatures from it, at lines 832, 1103, 1163 and 1332)
 ```rust
     pub fn receive<'a>(&mut self, frame: &'a [u8], now: u64, wire: &mut dyn Wire) -> Received<'a> {
     // ...
@@ -384,7 +384,7 @@ The stack's whole interface takes `now`, a number of milliseconds that is only e
 
 **ARP.** The stack answers "who has my address?" to the asker alone, and refuses to believe anyone else claiming its address:
 
-`net/src/stack.rs:893-923`
+`net/src/stack.rs:1077-1107`
 ```rust
     fn receive_arp<'a>(&mut self, payload: &[u8], on: usize, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let Some(packet) = arp::parse(payload) else {
@@ -800,7 +800,7 @@ On a connection's channel, each message starts with one byte saying what it is:
 
 **Back-pressure in both directions.** Neither the network nor the program may make the service keep unlimited bytes. The service only *waits on* a stream's channel while the connection has room for a whole message:
 
-`user/src/bin/net.rs:1539-1563`
+`user/src/bin/net.rs:1549-1573`
 ```rust
     /// What to wait on besides the card and the requests: written to
     /// `handles` and `which`, the count returned. A stream's channel
@@ -836,7 +836,7 @@ The `?` inside the closures is the "try" operator on `Option`: if the value is `
 
 When a program goes away, its channel closes, the service sees an error on receive, and the connection is closed in order by the stack alone:
 
-`user/src/bin/net.rs:1324-1331`
+`user/src/bin/net.rs:1334-1341`
 ```rust
             // The program has gone: what it wrote is still sent, and
             // the connection closed in order - by the stack alone.
@@ -1288,7 +1288,7 @@ DHCP is arriving at a hotel without a room: you shout at the lobby "is there a r
 
 The messages are bytes in `net/src/dhcp.rs` and `net/src/dns.rs`, tested on the host. The network service asks DHCP before its main loop, on each card:
 
-`user/src/bin/net.rs:787-795`
+`user/src/bin/net.rs:790-798`
 ```rust
     fn ask_dhcp(&mut self, card: &mut [Nic], on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
         let mac = self.stack.interfaces().get(on)?.mac;
@@ -1356,7 +1356,7 @@ fn name_at(message: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
 
 The lookup itself is in `taaj::net` (so Rust programs have it too), and libc's `getaddrinfo` (`libc/src/netdb.rs`) calls it. Since dns6-1 it asks for the records of the family wanted - A, AAAA, or both:
 
-`user/src/net.rs:440-445`
+`user/src/net.rs:487-492`
 ```rust
         let kinds: &[u16] = match family {
             Family::V4 => &[dns::TYPE_A],
@@ -1470,7 +1470,7 @@ The keyed-hash ISN is like a cloakroom that numbers its tickets with a secret co
 
 The secret comes from the kernel's random numbers when the service starts (`taaj::random`, chapter [16-security](16-security.md)); without them the service falls back to the clock and the card, and says so:
 
-`user/src/bin/net.rs:1839-1845`
+`user/src/bin/net.rs:1943-1949`
 ```rust
     let mut secret = [0u8; net::stack::SECRET];
     if taaj::random(&mut secret).is_err() {
@@ -1516,7 +1516,7 @@ In C, a *connected* UDP socket's next receive then fails with `ECONNREFUSED`, as
 
 **K56, who may listen where.** The service has a second name, `net.admin`: the same requests on a second channel, but only through it may a program bind or listen below port 1024, or set the filter's rules:
 
-`user/src/bin/net.rs:1756-1761`
+`user/src/bin/net.rs:1859-1864`
 ```rust
 /// Whether a program may bind or listen on port `asked` (K56): any
 /// port above the first 1024 (0 is "any free one", which is), and
@@ -1593,7 +1593,7 @@ Checksum offload is letting the post office weigh and stamp your parcels instead
 
 **K58.** The driver says in its INFO what the card does (`OFFLOAD_CHECKSUM`, `OFFLOAD_CHECKED`, `OFFLOAD_SEGMENT`); the stack is told with `set_offloads`. A frame to send may then carry a `Hint`: where the TCP/UDP header begins, where its checksum goes, and for TSO how much data per frame. The packet carries only the pseudo-header's sum, which the card completes. A wire that cannot do the work gets it done in software, in the `Wire` trait's default method:
 
-`net/src/stack.rs:251-263`
+`net/src/stack.rs:301-313`
 ```rust
     /// A frame with a HINT for the card (K58). Without a card that does
     /// it, the checksum is finished here.
@@ -1706,7 +1706,7 @@ A routing table is a set of signposts at a junction: "Town centre (this district
 
 **K32.** The service asks each card's driver for its link once a second (`LINK_LOOK = 100` ticks) and says what changed:
 
-`user/src/bin/net.rs:1002-1018`
+`user/src/bin/net.rs:1009-1028`
 ```rust
             if !info.link_up {
                 println!("[net] the link is down{which}: nothing reaches the network until it is back");
@@ -1722,6 +1722,9 @@ A routing table is a set of signposts at a junction: "Town centre (this district
                         self.dns = dns;
                     }
                     println!("[net] this machine is {}/{} again{which}, from {}, for {} s", lease.address, lease.prefix, lease.server, lease.seconds);
+                    if self.stack.gateway_origin(on) == RouteOrigin::Admin {
+                        println!("[net] the router an admin set, {}, is kept over the lease's ({})", self.stack.interfaces()[on].gateway, lease.router.unwrap_or(Ipv4::NONE));
+                    }
                 }
                 None => println!("[net] no DHCP server answered: still {}/{}", config.address, config.prefix),
             }
@@ -1731,7 +1734,7 @@ Without an answer the address stays: a cable put back into the same network shou
 
 **K57.** The stack has interfaces (a card each, with address, prefix and router) and a list of routes set. The choice is the longest match; between two equally long, a route set wins over a network, a network over a default, and an earlier interface over a later one:
 
-`net/src/stack.rs:718-743`
+`net/src/stack.rs:924-949`
 ```rust
         // (prefix, rank: 2 set, 1 a network, 0 a default; the route.)
         let mut best: Option<(u8, u8, usize, Ipv4)> = None;
@@ -1784,6 +1787,25 @@ ARP and the packets held while it asks are kept per interface (the same address 
 
 The stack keeps interface numbers stable, so a replaced adapter gets the same interface back, cleared of everything the old one had - its routes, neighbours, held frames and IPv6 (`Stack::reset_interface`). A machine with no other card keeps its first interface empty for the adapter, and `net.service` says `when card usb`: a `when` of several facts holds if any does.
 
+**Routes from a program (K209).** `netinfo` shows each interface (its card, address, router, MTU, link, frames in and out) and the routing table, in the order a lookup prefers its lines, each with where it came from - `link` (an interface's own network), `dhcp` (a lease's router) or `admin`. The `route` program changes the table: `route add NETWORK/PREFIX via ROUTER`, `route del NETWORK/PREFIX`, `route default ROUTER|none|dhcp`. Only the service decides who may: the five requests (`INTERFACES`, `ROUTES`, `ROUTE_ADD`, `ROUTE_REMOVE`, `GATEWAY_SET`) are on every channel, but the three that change something answer `NOT_ALLOWED` unless they came on `net.admin`, which `route`'s manifest asks for (`uses net from net.admin`) and `netinfo`'s does not.
+
+As Linux and the BSDs keep a static route over what a DHCP client installs, an admin's router is kept over each new lease's; the lease's is remembered for when the admin lets theirs go (`route default dhcp`):
+
+`net/src/stack.rs:662-670`
+```rust
+    pub fn set_interface(&mut self, n: usize, mut config: Config) {
+        if let Some(slot) = self.interfaces.get_mut(n) {
+            self.learned_gateways[n] = config.gateway;
+            if let Some(chosen) = self.admin_gateways[n] {
+                config.gateway = chosen;
+            }
+            *slot = config;
+        }
+    }
+```
+
+Routes set are all an admin's (nothing learns routes from DHCP here), and stay until an admin takes them away or their card goes (`reset_interface`); a link that drops and comes back is not a card gone.
+
 ### Why this way
 
 From entry 310:
@@ -1794,17 +1816,21 @@ From entry 310:
 | When it comes back | DHCP asked again, the address kept without an answer | Dropping the address at once: a cable put back into the same network would lose every connection |
 | One stack or one per card | One stack, interfaces in it | A stack per card: a socket would belong to a card, and a reply would go out of whichever card its socket happened to be on |
 | Which route | The longest match, then set, network, default | The first that fits: a default before a network would send a neighbour's packets to a router |
+| Who may change the routes (K209) | The service, by the channel a request came on: `net.admin` | A check in the `route` program: any program could send the same bytes |
+| An admin's router and a new lease (K209) | The admin's kept, the lease's remembered under it, as Linux's `proto static` over `proto dhcp` | The lease's: a link that blinks would undo what an admin set |
 | A card that comes and goes (net-usb-1) | INFO asked without waiting, one question at a time, its answer through the port; the interface number kept and cleared | Asking with `Nic::info` as for the others: the adapter's driver answers nothing until one is plugged in, and the loop would stop each time; removing interfaces: every other interface's number would move |
 
 ### See it work
 
 - `make net64-test` pulls the cable out and puts it back through QEMU's monitor (`set_link`) and requires `[net] the link is down: nothing reaches the network until it is back`, `[net] the link is back: asking DHCP again`, and `[net] no DHCP server answered: still ...`.
 - `make net-usb64-test` boots with QEMU's usb-net as the only card: DHCP and a TCP connection through it, then the adapter pulled out and another put in through QEMU's monitor (`device_del`, `device_add`), and used.
+- `make netinfo64-test` and `make aarch64-netinfo-test` (K209) ping this host's own address, off QEMU's network, while the table changes: answered by way of the default; with `route default none`, `ping: that address is not on this network, and there is no way out of it`; `netinfo route add ...` refused (`only a program given net.admin may do that (a port below 1024, the filter, or the routes)`); with `route add HOST/32 via 10.0.2.2`, answered again; with it taken away, no route. On x86_64 the link is dropped and put back with `route default 10.0.2.3` set, and the log must show `[net] the router an admin set, 10.0.2.3, is kept over the lease's (10.0.2.2)`.
 - `make route64-test` and `make aarch64-route-test` boot with two cards on two networks (`10.0.2.0/24` and `192.168.7.0/24`) and type `ping 10.0.2.2 2` and `ping 192.168.7.2 2`; each router is on one network only, so an answer proves the ping left by the right card. The log must show `[net] and 192.168.7.15/24 on a second card ..., with its router at 192.168.7.2`.
 
 ### Read more
 
 - [310 The link noticed, a web server for more than one at a time, and a routing table](../docs/journal/310-net-5.md)
+- [NNN Routes and interfaces from a program](../docs/journal/NNN-netinfo-1.md)
 
 ## TCP window scale, timestamps, SACK and keepalive
 
@@ -2004,7 +2030,7 @@ The consumer checks everything it reads of the producer's before it touches memo
 
 The card protocol gains `LISTEN_RING` (`abi::nic`, 11): the client (the network service) makes the memory, `RING_MEMORY` bytes holding two rings of `RING_CAPACITY` (256 KiB) each, one each way, and gives it to the driver, which sets a word (`RING_TAKEN`) if it took it. An older driver simply closes the handles, and the client listens with messages as before. The service asks for rings for as long as it takes:
 
-`user/src/bin/net.rs:1763-1773`
+`user/src/bin/net.rs:1866-1876`
 ```rust
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs. Both
@@ -2103,7 +2129,7 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
 
 **Reading.** `take` brings in whatever has come: a record, or, with the ring empty, a message after saying it sleeps. It leaves the flag set when nothing comes, so that `poll`, which waits on the channel next, is woken by the service's doorbell:
 
-`user/src/net.rs:958-975`
+`user/src/net.rs:1005-1022`
 ```rust
     /// Something from the service, if it comes by tick `deadline`: a
     /// record from the ring, or a message - its bytes held, the end or
@@ -2317,7 +2343,7 @@ A hotel changes receptionist mid-shift. The guest list and the room keys stay in
 
 **K59.** Entry 300 (K146) gave services a **hold**: named entries of a few bytes and some handles, kept by init across a service's restarts. The network service now leaves each UDP socket and each listener in it as it is made:
 
-`user/src/bin/net.rs:521-537`
+`user/src/bin/net.rs:524-540`
 ```rust
 /// Socket `socket` left in the hold (K59): under its port, whether it is
 /// IPv6's, and its channel.
@@ -2340,7 +2366,7 @@ fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
 
 A new service takes them all back before its first request. Note how it treats what it reads from the hold as untrusted bytes: the port must parse and not be 0, the data must have exactly the expected shape, the port must still be free; anything else is "gone", and its handles are closed:
 
-`user/src/bin/net.rs:738-753`
+`user/src/bin/net.rs:741-756`
 ```rust
         for (udp, name, (data, handles)) in held {
             let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);

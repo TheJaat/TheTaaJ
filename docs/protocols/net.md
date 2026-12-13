@@ -212,9 +212,67 @@ The name /etc/hosts gives `address` (dns6-1), an IPv4 one as ::ffff:a.b.c.d: the
 
 Handles, in order: answer.
 
+## Interfaces (request 18)
+
+The machine's interfaces (K209): answered InterfacesDescribed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 18 |
+
+Handles, in order: answer.
+
+## Routes (request 19)
+
+The routing table (K209), in the order a lookup prefers its lines: answered RoutesDescribed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 19 |
+
+Handles, in order: answer.
+
+## RouteAdd (request 20)
+
+net.admin's (K209): a route to `network`/`prefix` out of interface `interface`, by way of the router `via` (0: straight to the machine), in place of one set for the same network and prefix. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, bits past the prefix, or a router that is not a neighbour on that interface's network), NO_ROOM.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 20 |
+| 1 | network | u32 |
+| 5 | prefix | u8 |
+| 6 | via | u32 |
+| 10 | interface | u8 |
+
+Handles, in order: answer.
+
+## RouteRemove (request 21)
+
+net.admin's (K209): the route set for `network`/`prefix` taken away. Answered Status: OK, NOT_ALLOWED, NO_SUCH_ROUTE.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 21 |
+| 1 | network | u32 |
+| 5 | prefix | u8 |
+
+Handles, in order: answer.
+
+## GatewaySet (request 22)
+
+net.admin's (K209): interface `interface`'s router from now on, the default by way of it; 0: none. An admin's choice, kept over each new lease's; 255.255.255.255 (GATEWAY_FROM_DHCP) lets it go, for the lease's again. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, or not a neighbour there).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 22 |
+| 1 | interface | u8 |
+| 2 | gateway | u32 |
+
+Handles, in order: answer.
+
 ## Status (a reply)
 
-What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
+What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -302,6 +360,24 @@ HostsName's answer: the name, as text; empty if the file has none for the addres
 |---|---|---|
 | 0 | status | u8 |
 | 1 | name | bytes |
+
+## InterfacesDescribed (a reply)
+
+What Interfaces is answered: OK, then abi::net::Interface::SIZE (34) bytes each - the card's address (6), the IPv4 address (4), its prefix's length, the router (4), the MTU (u16), 1 if the link is up, and the frames in and out (u64 each), counted by the service.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | interfaces | bytes |
+
+## RoutesDescribed (a reply)
+
+What Routes is answered: OK, then abi::net::Route::SIZE (12) bytes each - the network (4), its prefix's length, the router (4, 0 for none), the interface, the kind (abi::net::ROUTE_DEFAULT, ROUTE_NETWORK or ROUTE_SET), and where it came from (ORIGIN_LINK, ORIGIN_DHCP, or ORIGIN_ADMIN: kept over each new lease).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | routes | bytes |
 
 ## Datagram6 (a reply)
 

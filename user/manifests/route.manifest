@@ -1,0 +1,3 @@
+# route: changes the routing table (K209), which the network service
+# allows only on "net.admin" - given here as its "net".
+uses net from net.admin

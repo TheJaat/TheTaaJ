@@ -834,7 +834,7 @@ PACKAGE_VERSION = 0.1.0
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(shell date -u +%Y-%m-%d))
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -1331,6 +1331,7 @@ ifeq ($(HAVE_CLANG),yes)
 # 4.2 MB once swapd sealed its pages with the audited library, K183; and
 # past 4 MiB when the programs became position-independent, K25), and was
 # 7.1 MB of 8 at night-b4, 8.7 MB at night-b19 (TheJat-WSL, 2026-12-12).
+# El Torito counts the image in 512-byte sectors, 16 bits: 32 MiB at most.
 	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 16384 >/dev/null
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
@@ -3392,6 +3393,27 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# The interfaces and the routing table from a program (K209): netinfo
+# shows them, route (net.admin) sets a route a ping then takes, and
+# takes it away; netinfo, given only net, is refused
+# (scripts/netinfo-test.sh).
+NETINFO64_LOG = $(BUILD_DIR)/netinfo64.log
+netinfo64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETINFO64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/netinfo-test.sh x86_64 $(ISO64_IMG) $(NETINFO64_LOG).disk $(NETINFO64_LOG)
+	@echo "netinfo64-test passed"
+
+NETINFO_A64_LOG = $(BUILD_DIR)/aarch64/netinfo.log
+aarch64-netinfo-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(NETINFO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/netinfo-test.sh aarch64 $(KERNEL_A64_IMAGE) $(NETINFO_A64_LOG).disk $(NETINFO_A64_LOG)
+	@echo "aarch64-netinfo-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # TCP over a network that loses frames (K35): 10 in a hundred dropped
 # by the network service, each way, and 1 MiB fetched over HTTP three
 # times (scripts/lossy-test.sh).
@@ -5228,6 +5250,8 @@ TEST64_PARTS = \
 	std64-test \
 	aarch64-std-test \
 	route64-test \
+	netinfo64-test \
+	aarch64-netinfo-test \
 	lossy64-test \
 	aarch64-lossy-test \
 	aarch64-route-test \

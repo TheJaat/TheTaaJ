@@ -192,7 +192,8 @@ with programs make
 
 | Line | What it does |
 |---|---|
-| `netinfo` | This machine's address, and what the network service has counted |
+| `netinfo` | This machine's address, what the network service has counted, each interface and the routing table |
+| `route` | Change the routing table: `route add 172.16.0.0/12 via 10.0.2.2`, `route del 172.16.0.0/12`, `route default 10.0.2.2` (or `none`, or `dhcp` for the lease's) |
 | `ping 10.0.2.2` | Is the gateway there? (`ping ADDRESS COUNT BYTES`) |
 | `httpd` | A web server for the files under `/www` |
 

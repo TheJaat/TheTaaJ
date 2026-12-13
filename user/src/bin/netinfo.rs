@@ -1,12 +1,27 @@
 //! netinfo: who this machine is on its network, and what its network
-//! service has counted - a program on the disk.
+//! service has counted - a program on the disk. Then each interface and
+//! the routing table (K209).
+//!
+//!   netinfo                 all of it
+//!   netinfo route ...       a route changed (common/routes.rs): refused,
+//!                           as netinfo is given "net", not "net.admin" -
+//!                           `route` is the program that may
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use abi::net as protocol;
 use taaj::net::{Ipv4, Ipv6, Net};
 use taaj::{eprintln, println};
+
+// The interfaces and routes, shown and changed (K209).
+#[path = "common/routes.rs"]
+mod routes;
 
 taaj::program!(main);
 
@@ -15,6 +30,16 @@ fn main() -> i64 {
         eprintln!("netinfo: no network for this program");
         return 1;
     };
+    let arguments = taaj::arguments();
+    let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match words[..] {
+        [] => {}
+        ["route", ref rest @ ..] => return routes::change("netinfo", &net, rest),
+        _ => {
+            eprintln!("usage: netinfo [route ...]");
+            return 2;
+        }
+    }
     let info = match net.info() {
         Ok(info) => info,
         Err(error) => {
@@ -75,6 +100,10 @@ fn main() -> i64 {
         if six.dns != [0; 16] {
             println!("dns6     {}", Ipv6(six.dns));
         }
+    }
+    if let Err(why) = routes::show_interfaces(&net).and_then(|()| routes::show_routes(&net)) {
+        eprintln!("netinfo: {why}");
+        return 1;
     }
     0
 }
