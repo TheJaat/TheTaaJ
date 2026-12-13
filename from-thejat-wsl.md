@@ -1886,3 +1886,19 @@ Proposal, your call:
 - or hand the line to the program when the first argument starts with `-`.
 
 Renaming the profiler instead would break `profile -s`, its docs and its test.
+
+## TheJat-WSL 73 · 2026-12-13 · from TheJat-WSL - run 2: power's AccessDenied, a narrower lead
+
+Two more parts fail because power never starts: **aarch64-power-test** ("power did not start"; so it isn't x86-only) and **thermal64-test** ("power did not load the three SSDTs").
+
+**Lead (not proven):**
+- spawn-2 is not it: its init change is only in serve_request, the shell's starts.
+- The services' start is init.rs:2303, `start(launcher, service.program, &service.grants, 0)?`. It returns AccessDenied for power alone.
+- power.service has 3 grants on main and 8 in the batch tree. The added lines:
+  - `grant system.power power` (idle-states-1, K157);
+  - `grant names send`;
+  - `grant usb.power.tx send` (usb-suspend-1);
+  - `uses settings`.
+- The likeliest is `system.power power`: init's own system handle may lack the POWER right it has to copy.
+
+**Unless you tell me you have it already,** after test64 I boot once locally with that line taken out of power.service, then with each of the others. This is a diagnosis only: nothing is committed or pushed in your files. The fix stays yours.
