@@ -203,3 +203,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `imaged64` and `aarch64-imaged`, once fix-12 let dlopentest's libraries load: "dlopentest: FAILED: RTLD_NEXT from liblate.so did not find liblatedep.so's dep_add".
 - Cause: liblate.c's `late_next` is `return dlsym(RTLD_NEXT, name);`, and clang at -O2 made it a tail call on both CPUs (`jmpq *dlsym@GOT`, `br x2`). dlsym (libc/c/dlfcn.c) knows its caller by `__builtin_return_address(0)`, which was then the program's: RTLD_NEXT searched the objects after the program, and liblate.so, loaded local, has its scope apart.
 - Fix: `late_next` is `__attribute__((disable_tail_calls))`, so dlsym is called from liblate.so. The disassembly has `callq` and `blr` now. RTLD_NEXT itself was right.
+
+### night-b19-fix-14 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `riscv64-disk-test`, run here for the first time with qemu-system-riscv64 10.2.1: "shell: missing: primes exited with code 0". primes ran and printed its primes, and the kernel said `[process] 64 "primes" exited with code 0`.
+- Cause: the script (rv-disk-1) waited for and wanted the shell's "primes exited with code 0", but the shell says nothing of a program that exits 0 when it was not asked to (shell.rs `report`, since 2026-11). riscv64-pci-test waited for the same line, 60 s each run, and did not check it.
+- Fix: both scripts wait for the kernel's line, `"primes" exited with code`, and riscv64-disk-test wants `"primes" exited with code 0`. TheKernel 864a6184d (on fce745dce0).
