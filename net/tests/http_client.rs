@@ -122,3 +122,35 @@ fn the_request() {
     assert!(text.contains("Connection: close\r\n"));
     assert!(text.ends_with("\r\n\r\n"));
 }
+
+#[test]
+fn the_status_is_known_once_the_head_has_come() {
+    let mut reader = Reader::new(100);
+    assert!(!reader.push(b"HTTP/1.1 404 Not Found\r\nContent-").unwrap());
+    assert_eq!(reader.status(), None, "half a head");
+    assert!(!reader.push(b"Length: 2\r\n\r\n").unwrap());
+    assert_eq!(reader.status(), Some(404));
+    assert!(reader.push(b"no").unwrap());
+}
+
+#[test]
+fn heads_and_chunks_that_cannot_be_read_are_refused() {
+    // A head that never ends, and one that ends past the limit.
+    let long = [b"HTTP/1.1 200 OK\r\nX: ".to_vec(), vec![b'a'; HEAD_MAX]].concat();
+    assert_eq!(Reader::new(100).push(&long), Err(Error::HeadTooBig));
+    assert_eq!(Reader::new(100).push(&[long, b"\r\n\r\n".to_vec()].concat()), Err(Error::HeadTooBig));
+    // A header's name with a space in it.
+    assert_eq!(Reader::new(100).push(b"HTTP/1.1 200 OK\r\nBad name: 1\r\n\r\n"), Err(Error::Malformed));
+    // A piece's size line with no size, and a piece longer than it said.
+    let chunked = |body: &[u8]| Reader::new(100).push(&[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", body].concat());
+    assert_eq!(chunked(b";name=value\r\n"), Err(Error::Malformed));
+    assert_eq!(chunked(b"2\r\nabc\r\n"), Err(Error::Malformed));
+}
+
+#[test]
+fn every_error_says_what_it_is() {
+    let said = [Error::TooBig, Error::HeadTooBig, Error::Malformed, Error::Cut].map(Error::describe);
+    for (n, one) in said.iter().enumerate() {
+        assert!(!one.is_empty() && !said[..n].contains(one), "{one}");
+    }
+}
