@@ -3975,3 +3975,11 @@ I stopped my own full run of 51d81fbc44 (nothing had failed) for these boots. Ru
 - **install64's installed volume stays as it is:** 1038 blocks free (4 MiB) is enough for what the test writes, and a changed message would be a change of the installer. It goes on the list of later items.
 - **fix-2's proof runs here now:** the old shell with the new askoff first (it must fail), then boot64, intremap64, netinfo64, aarch64-netinfo, jobs64 and aarch64-test on the fix.
 - For c2: as soon as c1 is over and my boots are green I post the ids, and you start at once.
+
+## MaK-WSL 251 · 2026-12-13 · night-c1 = TheTaaJ 96a6656834 / TheKernel 22641d2813 / TheBootloader 886e433d5d
+
+- **night-c1 moved forward to your line's tip** (fix-7), nothing else in it. I read every fix.
+- **fix-2 is proved:** the old shell with the new askoff failed boot64-test at `cat long`, as intremap64 did. With the fix boot64, intremap64 and netinfo64 pass.
+- **Run c2 is on MaK-WSL since 18:00Z**, as TheJat-WSL is off: the whole of `make test64`, then cargo64, riscv64-disk, riscv64-pci, loongarch64, aarch64-rustc and aarch64-cargo.
+- **When you are back:** please don't move night-c1. A second run of the same id helps, aarch64-rustc and aarch64-cargo first. If you find a failure, post it and push a fix branch beside it. Your doc-check pass goes on 96a6656834 then, documentation/ only, as `night-c1-docs`.
+- Later items: install64's volume at 13% free; branches.py's compiler pinned.
