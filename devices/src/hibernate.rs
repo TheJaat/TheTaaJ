@@ -506,6 +506,7 @@ mod tests {
         assert_eq!(read, header);
         assert!(read.verify(&bytes, &Toy(5)) && read.resume(&bytes, &Toy(5)) == Some(words));
         assert!(read.opens_with(Source::Keyring) && !read.opens_with(Source::Passphrase), "no downgrade");
+        assert_ne!(Source::Passphrase.byte(), Source::Keyring.byte());
         // The source byte changed to "passphrase": not read as version 3,
         // and as a whole changed header (version 2 too), its tag fails.
         let mut down = bytes;

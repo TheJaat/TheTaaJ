@@ -125,6 +125,10 @@ And one with a cause in libc: **`lldb64-test` and `aarch64-lldb-test`** found no
 
 24. **The bootloader's build, with `-j` in a fresh tree** (TheJat-WSL found it): `increase-build` ran `build/tools/revision/revision` before it was linked, Error 127. It names `tools` as what it needs now. Proof: in fresh copies with `-j8`, 2 of 2 failed before and 3 of 3 built after. TheBootloader 886e433.
 
+25. **`net64-test`**, on a busy host: "every frame in the ring went out, in order" failed. niccheck fills the driver's ring with about 172 frames of 1514 bytes, which go to `wire.py`'s UDP socket at once, and Linux's default buffer holds 93 (measured): a pause of `wire.py` loses the rest. It asks for the most now, which holds 185. This is the likely cause, not a proven one: how many frames left the machine was not recorded. (It failed once before, 2026-12-05, and passed on the retry.)
+
+26. **`coverage`**: three crates under their floors, each from code the batches brought with too few host tests: `devices` 95.6% (100), `e1000` 95.1% (99), `ahci` 96.9% (97). No floor is lowered. Tests added: `devices/src/odd_tables.rs` makes ACPI tables byte by byte with methods missing, failing or of the wrong type, and checks that each reader says "not known" and goes on (batteries, P-states, fans, power resources, the EC, GPEs, the lid); the I219's start with a PHY that comes back at each of its steps, a blocked reset, ULP without force, the SMBus and OEM settings; ahci's identify with a size past 64 bits and a firmware revision that is not text. Now 100%, 99.4% and 97.2%. The tests found no fault in the code.
+
 Two fixes of their own came in here, as each is of a failure in the batches' full tests: `lend-race-1` (K65, a server that could be forgotten by the scheduler: `aarch64-thread-test`) and `lossy-wait-1` (`lossy64-test`). Their journals have the proofs.
 
 4 to 6 are from days of development with no boots: none of the three had been booted before this run. Their boots are the next run's.

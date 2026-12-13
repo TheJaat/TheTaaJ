@@ -988,6 +988,26 @@ fn identify_answers_are_read_and_checked() {
     let mut data = identify_data(1000, true, "X");
     data[54] = 0x01;
     assert_eq!(answer(data), Err("the disk's name is not text"));
+    // More 4 KiB sectors than 64 bits count in 512-byte ones.
+    let mut data = identify_data(1 << 61, true, "X");
+    data[212..214].copy_from_slice(&(0x4000u16 | 1 << 12).to_le_bytes());
+    data[234..236].copy_from_slice(&2048u16.to_le_bytes());
+    assert_eq!(answer(data), Err("the disk says it has more sectors than can be counted"));
+    // A firmware revision that is not text is as none; the disk is taken.
+    let mut data = identify_data(1000, true, "X");
+    data[46..48].copy_from_slice(b"1A"); // word 23: its first character high
+    assert_eq!(answer(data.clone()).unwrap().firmware(), "A1");
+    data[48] = 0x01;
+    assert_eq!(answer(data).unwrap().firmware(), "");
+}
+
+#[test]
+fn a_disk_needs_its_memory() {
+    let sim = machine(Some(0));
+    let mut memory = vec![0u8; 4096];
+    // SAFETY: the buffer outlives the Dma, which is refused for its size.
+    let small = unsafe { Dma::new(memory.as_mut_ptr(), PHYSICAL, memory.len()) };
+    assert!(matches!(Disk::start(sim, small, true), Err("too little DMA memory")));
 }
 
 /// K8: before power-off, a flush and then STANDBY IMMEDIATE, in that

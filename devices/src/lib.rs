@@ -440,6 +440,9 @@ pub fn options_words(message: &[u8]) -> Option<&str> {
 }
 
 #[cfg(test)]
+mod odd_tables;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

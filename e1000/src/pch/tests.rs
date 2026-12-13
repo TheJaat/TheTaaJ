@@ -34,6 +34,10 @@ struct Pch {
     phy_resets: u32,
     /// LANPHYPC toggles seen (OVERRIDE set, then cleared).
     toggles: u32,
+    /// LANPHYPC's power cycle never said done (CTRL_EXT's LPCD).
+    no_lpcd: bool,
+    /// The ME blocks the PHY once it has been reset this often.
+    blocks_after: Option<u32>,
     global_resets: u32,
     reset_with_flag: bool,
 }
@@ -49,7 +53,10 @@ impl Bus for Pch {
                 value
             }
             reg::FWSM => {
-                let fwsm = self.fwsm.unwrap_or(0x0000_8043);
+                let mut fwsm = self.fwsm.unwrap_or(0x0000_8043);
+                if self.blocks_after.is_some_and(|n| self.phy_resets >= n) {
+                    fwsm &= !mac::FWSM_RSPCIPHY;
+                }
                 if self.time < self.ulp_done_until {
                     fwsm | mac::FWSM_ULP_CFG_DONE
                 } else {
@@ -109,7 +116,9 @@ impl Bus for Pch {
                 if before & mac::CTRL_LANPHYPC_OVERRIDE != 0 && value & mac::CTRL_LANPHYPC_OVERRIDE == 0 {
                     self.toggles += 1;
                     let ext = *self.registers.get(&mac::CTRL_EXT).unwrap_or(&0);
-                    self.registers.insert(mac::CTRL_EXT, ext | mac::CTRL_EXT_LPCD);
+                    if !self.no_lpcd {
+                        self.registers.insert(mac::CTRL_EXT, ext | mac::CTRL_EXT_LPCD);
+                    }
                 }
                 self.registers.insert(register, value);
             }
@@ -308,6 +317,13 @@ struct Mdi {
     /// if `wakes_on_toggle`.
     deaf: bool,
     wakes_on_toggle: bool,
+    /// Deaf until this many LANPHYPC toggles, whatever `deaf` says.
+    deaf_until_toggles: u32,
+    /// Answers only while the MAC forces SMBus (Some(true)), or only
+    /// while it does not (Some(false)).
+    only_smbus: Option<bool>,
+    /// The transactions, by number, that end with an error.
+    fails_at: Vec<usize>,
     transactions: Vec<(u32, u32, Option<u16>)>,
 }
 
@@ -330,7 +346,9 @@ impl Bus for Mdi {
         if self.deaf && self.wakes_on_toggle && self.pch.toggles > 0 {
             self.deaf = false;
         }
-        if self.deaf {
+        let smbus = self.pch.registers.get(&mac::CTRL_EXT).unwrap_or(&0) & mac::CTRL_EXT_FORCE_SMBUS != 0;
+        let deaf = self.deaf || self.pch.toggles < self.deaf_until_toggles || self.only_smbus.is_some_and(|only| only != smbus);
+        if deaf || self.fails_at.contains(&(self.transactions.len() - 1)) {
             self.pch.registers.insert(register, value | mdi::READY | mdi::ERROR);
             return;
         }
@@ -765,4 +783,199 @@ fn the_flush_descriptor_is_linuxs_and_wraps() {
     assert_eq!(&memory[at..at + 8], &(0x1234_5000u64 + crate::layout::TX_RING as u64).to_le_bytes());
     assert_eq!(&memory[at + 8..at + 12], &(0x0200_0000u32 | 512).to_le_bytes());
     assert_eq!(&memory[at + 12..at + 16], &[0; 4]);
+}
+
+fn starting(sim: &mut Mdi, pch: super::Pch, i217: bool) -> Start<'_, Mdi> {
+    Start { bus: sim, pch, phy: Phy::new(pch), notes: Notes::default(), i217 }
+}
+
+#[test]
+fn every_refusal_says_what_and_that_the_card_is_left() {
+    let refusals = [
+        Refusal::Semaphore { fwsm: 0x8043 },
+        Refusal::FlashDescriptor,
+        Refusal::FlashBusy,
+        Refusal::FlashError,
+        Refusal::NoValidBank,
+        Refusal::Checksum(1),
+        Refusal::PhyBlocked,
+        Refusal::PhyUnreachable,
+        Refusal::Address([0; 6]),
+        Refusal::PhyPage(5),
+        Refusal::ChecksumNeverMade(1),
+    ];
+    let mut said: Vec<std::string::String> = refusals.iter().map(|r| std::format!("{r}")).collect();
+    assert!(said.iter().all(|s| s.contains("not driven")), "{said:?}");
+    assert!(said[0].contains("0x00008043") && said[9].contains("page 5"));
+    said.push(std::format!("{}", Refusal::Ulp));
+    said.sort();
+    said.dedup();
+    assert_eq!(said.len(), refusals.len() + 1, "each its own words");
+}
+
+#[test]
+fn an_nvm_word_past_the_image_is_not_read() {
+    let mut pch = nvm(32, 0, MAC);
+    assert_eq!(nvm_word(&mut pch, 2048), Err(Refusal::FlashError));
+    assert_eq!(pch.cycles, 0);
+}
+
+#[test]
+fn a_phy_that_comes_back_is_found_by_the_step_that_brings_it() {
+    // By SMBus: it answers only while the MAC forces it.
+    let mut sim = lan();
+    sim.only_smbus = Some(true);
+    let (result, notes) = start(&mut sim, super::Pch::Spt);
+    assert_eq!((result, notes.ulp_failed), (Ok(()), true));
+    assert_eq!(sim.pch.toggles, 1, "the ULP exit's: none of the start's own");
+    // By the start's own power cycle, the second - one that never says
+    // it is done: waited for in bounded time.
+    let mut sim = lan();
+    sim.deaf_until_toggles = 2;
+    sim.pch.no_lpcd = true;
+    assert_eq!(start(&mut sim, super::Pch::Spt).0, Ok(()));
+    assert_eq!(sim.pch.toggles, 2);
+    assert!(sim.pch.time < 300, "{} ticks", sim.pch.time);
+    // By the power cycle, and out of SMBus: the MAC must follow.
+    let mut sim = lan();
+    sim.deaf_until_toggles = 2;
+    sim.only_smbus = Some(false);
+    assert_eq!(start(&mut sim, super::Pch::Spt).0, Ok(()));
+    assert_eq!(sim.read(mac::CTRL_EXT) & mac::CTRL_EXT_FORCE_SMBUS, 0);
+    assert!(flag_free(&mut sim));
+}
+
+#[test]
+fn a_phy_is_known_by_its_whole_id() {
+    let found = |sim: &mut Mdi, notes: &mut Notes| {
+        let mut flag = acquire(sim).unwrap();
+        Phy::new(super::Pch::Spt).accessible(&mut flag, notes)
+    };
+    // Half an id, and none at all.
+    for missing in [3, 2] {
+        let mut sim = lan();
+        sim.phy.remove(&(2, 0, missing));
+        let mut notes = Notes::default();
+        assert!(!found(&mut sim, &mut notes));
+        assert_eq!(notes.phy_id, 0);
+    }
+    // Another PHY than the one found before.
+    let mut notes = Notes { phy_id: 0x1234_0000, ..Notes::default() };
+    assert!(!found(&mut lan(), &mut notes));
+    assert_eq!(notes.phy_id, 0x1234_0000);
+    // Its SMBus register not read: the MAC's side is still unforced.
+    let mut sim = lan();
+    sim.pch.registers.insert(mac::CTRL_EXT, mac::CTRL_EXT_FORCE_SMBUS);
+    sim.fails_at = vec![2, 3];
+    assert!(found(&mut sim, &mut Notes::default()));
+    assert_eq!(sim.phy[&(1, 769, 23)], 0x0001, "the PHY's side as it was");
+    assert_eq!(sim.read(mac::CTRL_EXT) & mac::CTRL_EXT_FORCE_SMBUS, 0);
+}
+
+#[test]
+fn an_me_that_blocks_the_phys_reset_is_not_an_error_until_after_one() {
+    let mut sim = lan();
+    sim.pch.fwsm = Some(0);
+    let (result, notes) = start(&mut sim, super::Pch::Spt);
+    assert_eq!((result, notes.reset_blocked, sim.pch.phy_resets), (Ok(()), true, 0));
+    // Blocked once the start's reset (the second) is done: refused.
+    let mut sim = lan();
+    sim.pch.blocks_after = Some(2);
+    assert_eq!(start(&mut sim, super::Pch::Spt).0, Err(Refusal::PhyBlocked));
+    assert!(flag_free(&mut sim));
+}
+
+#[test]
+fn ulp_left_without_force_neither_toggles_nor_resets() {
+    let mut sim = lan();
+    assert_eq!(starting(&mut sim, super::Pch::Spt, false).disable_ulp(false), Ok(()));
+    assert_eq!((sim.pch.toggles, sim.pch.phy_resets), (0, 0));
+    assert_eq!(sim.phy[&(1, 779, 16)], (0x1FFE & !phy_reg::ULP_CLEARED) | phy_reg::ULP_START);
+    // The ME's to do: only its ULP request taken back.
+    let mut sim = lan();
+    sim.pch.fwsm = Some(mac::FWSM_RSPCIPHY | mac::FWSM_FW_VALID);
+    sim.pch.registers.insert(mac::H2ME, mac::H2ME_ULP | mac::H2ME_ENFORCE_SETTINGS);
+    assert_eq!(starting(&mut sim, super::Pch::Spt, false).disable_ulp(false), Ok(()));
+    assert_eq!(sim.read(mac::H2ME), mac::H2ME_ENFORCE_SETTINGS);
+    assert!(sim.transactions.is_empty(), "the PHY not touched");
+}
+
+#[test]
+fn a_ring_one_descriptor_frees_is_not_flushed_further() {
+    let mut sim = lan();
+    sim.pch.registers.insert(crate::reg::TDLEN, 128);
+    let mut rings = SimRings { hung: 1, put: Vec::new() };
+    starting(&mut sim, super::Pch::Cnp, true).flush_desc_rings(&mut rings);
+    assert_eq!(rings.put, vec![0]);
+    assert_eq!(sim.read(mac::RXDCTL0), 0, "the receive ring left alone");
+}
+
+#[test]
+fn the_phys_settings_follow_the_machines() {
+    // The SMBus address and, on an I217-type PHY, its frequency.
+    for (i217, freq, bits) in [(false, 3, 0), (true, 0, 0), (true, 1, 0), (true, 3, 2)] {
+        let mut sim = lan();
+        let strap = sim.read(reg::STRAP) & !(mac::STRAP_SMT_FREQ_MASK | mac::STRAP_SMBUS_ADDRESS_MASK);
+        sim.pch.registers.insert(reg::STRAP, strap | freq << mac::STRAP_SMT_FREQ_SHIFT | 0x2A << mac::STRAP_SMBUS_ADDRESS_SHIFT);
+        sim.phy.insert((1, 0, 26), 0);
+        let mut phy = Phy::new(super::Pch::Spt);
+        let mut flag = acquire(&mut sim).unwrap();
+        Start::write_smbus_addr(&mut phy, i217, &mut flag).unwrap();
+        drop(flag);
+        let wanted = 0x2A | phy_reg::HV_SMB_ADDR_PEC_EN | phy_reg::HV_SMB_ADDR_VALID | ((bits & 1) << phy_reg::HV_SMB_ADDR_FREQ_LOW_SHIFT | (bits & 2) << (phy_reg::HV_SMB_ADDR_FREQ_HIGH_SHIFT - 1)) as u16;
+        assert_eq!(sim.phy[&(1, 0, 26)], wanted, "i217 {i217}, frequency {freq}");
+    }
+    // The OEM bits: copied in D0, not otherwise; auto-negotiation not
+    // restarted where the ME blocks the PHY.
+    for (d0, blocked) in [(true, false), (false, false), (true, true)] {
+        let mut sim = lan();
+        sim.pch.registers.insert(mac::FEXTNVM, mac::FEXTNVM_SW_CONFIG_ICH8M);
+        sim.pch.registers.insert(mac::PHY_CTRL, mac::PHY_CTRL_GBE_DISABLE | mac::PHY_CTRL_D0A_LPLU);
+        sim.phy.insert((1, 0, 25), 0);
+        sim.pch.fwsm = Some(if blocked { 0 } else { mac::FWSM_RSPCIPHY });
+        assert_eq!(starting(&mut sim, super::Pch::Spt, false).oem_bits_config(d0), Ok(()));
+        let mut wanted = if d0 { phy_reg::HV_OEM_BITS_GBE_DIS | phy_reg::HV_OEM_BITS_LPLU } else { 0 };
+        if !blocked {
+            wanted |= phy_reg::HV_OEM_BITS_RESTART_AN;
+        }
+        assert_eq!(sim.phy[&(1, 0, 25)], wanted);
+    }
+    // Software configures the PHY, says the NVM, with no region: nothing.
+    let mut sim = lan();
+    sim.pch.registers.insert(mac::FEXTNVM, mac::FEXTNVM_SW_CONFIG_ICH8M);
+    assert_eq!(starting(&mut sim, super::Pch::Spt, false).sw_lcd_config(), Ok(()));
+    assert!(sim.transactions.is_empty());
+}
+
+#[test]
+fn the_hardwares_bits_and_a_phy_reset_seen_are_handled() {
+    // Multiple reads in flight: TARC1's bit 28 off. No I217-type PHY: no
+    // pause time written into it.
+    let mut sim = lan();
+    for (register, value) in [(0, 0x1140u16), (4, 0x01E1), (9, 0x0300), (18, 0x0200), (22, 0)] {
+        sim.phy.insert((2, 0, register), value);
+    }
+    sim.pch.registers.insert(mac::TCTL, mac::TCTL_MULR);
+    sim.pch.registers.insert(mac::TARC1, 1 << 28);
+    sim_address(&mut starting(&mut sim, super::Pch::Spt, false));
+    assert_eq!(sim.read(mac::TARC1) & (1 << 28), 0);
+    assert_eq!(sim.phy.get(&(1, 769, 27)), None);
+    // PHYRA (the PHY reset) is cleared by the one who saw it.
+    let mut sim = lan();
+    sim.pch.registers.insert(mac::STATUS, mac::STATUS_LAN_INIT_DONE | mac::STATUS_PHYRA);
+    assert_eq!(starting(&mut sim, super::Pch::Spt, false).cfg_done(), Ok(()));
+    assert_eq!(sim.read(mac::STATUS) & (mac::STATUS_LAN_INIT_DONE | mac::STATUS_PHYRA), 0);
+    // The flag kept by the ME after the reset: an error, nothing written.
+    let mut sim = lan();
+    sim.pch.me_holds = true;
+    assert!(matches!(starting(&mut sim, super::Pch::Spt, false).post_phy_reset(), Err(Refusal::Semaphore { .. })));
+    assert!(sim.transactions.is_empty());
+}
+
+#[test]
+fn rings_need_their_memory() {
+    let mut memory = std::vec![0u8; crate::layout::NEEDED];
+    // SAFETY: as in `dma`, with a size smaller than the buffer.
+    let small = unsafe { crate::Dma::new(memory.as_mut_ptr(), 0x1234_5000, crate::layout::NEEDED - 1) };
+    assert!(super::rings(lan(), small, MAC).is_err());
 }
