@@ -28,6 +28,12 @@ The three branches were made on the TaajFS chain, before main had batches 8 to 1
    - Fix: the boot line says ", none clean: the PIT's rate is rough" when a length had no clean window, and check-boot.sh holds such a boot to 20% instead of 1000 ppm (the worst seen under load was 8.6%, tsc-3's entry). Every other boot is held to 1000 ppm as before.
    - Proof: the check's lines over the failed boot's line: as it was, refused; with the new words, accepted; 50% out with the new words, refused; 1500 ppm out without them, refused.
 
+3. **`intremap64-test`: "running programs left processes, threads or channels behind".**
+   - Evidence: the second full run (c3 again). The first `ps` had 136 channels and the last 134, so nothing was left behind; the same processes and threads. logd held 4 handles and then 3, fs 16 and then 14, blk 10 and then 9. Two other boots of the same test had 134 channels and 3, 14 and 9 at both.
+   - Cause: the first `ps` found a log write on its way to the disk. check-boot.sh lets that difference through (entry 179), but only with two handles in the disk's driver: the channel to answer on, and the memory lent. A flush lends no memory (`block_service`'s `lent`), so the driver had one.
+   - Fix: the driver may differ by one or by two. Everything else is as strict: logd by one, fs by two, two channels, nobody else.
+   - Proof: the rule over the failed boot's log: let through. Over that log changed, refused each time: the driver with three or none, the shell with one more, logd with none, three channels.
+
 ## How I checked it
 
 - Host: fileserver 178 tests, taajfs 315 and 18, tfstool-rs 16, protocols 46, all pass; `make idl-check`; `cargo check` of shrinkfs, growfs, mnt and fs.
