@@ -198,3 +198,40 @@ fn an_install_finished_after_it_stopped() {
     let record = String::from_utf8(get(&dir, "var/packages/p").unwrap()).unwrap();
     assert!(!record.contains("file old"), "{record}");
 }
+
+/// A repository's index (J101): made from a directory, read back with
+/// the key, the sequence counted on, and every refusal.
+#[test]
+fn a_repository_index() {
+    let dir = scratch("repo");
+    std::fs::create_dir_all(dir.join("r")).unwrap();
+    std::fs::write(dir.join("note"), "hi\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    ok(&dir, &["key", "other"]);
+    ok(&dir, &["pack", "r/base-1.0.0.pkg", "--key", "k.seed", "--name", "base", "--version", "1.0.0", "--file", "share/base=note"]);
+    ok(&dir, &["pack", "r/hello-2.0.0.pkg", "--key", "k.seed", "--name", "hello", "--version", "2.0.0", "--needs", "base:1.0.0", "--file", "share/hello=note"]);
+    let said = ok(&dir, &["repo", "r", "--key", "k.seed", "--name", "test"]);
+    assert!(said.contains("repository test, sequence 1, 2 packages"), "{said}");
+    let bytes = std::fs::read(dir.join("r/index")).unwrap();
+    let key = pkg::PublicKey::from_bytes(&std::fs::read(dir.join("k.pub")).unwrap()).unwrap();
+    let index = pkg::repo::open::<crypto::Audited>(&bytes, std::slice::from_ref(&key), pkg::Policy::RequireHybrid).unwrap();
+    let hello = index.find("hello").unwrap();
+    let package = std::fs::read(dir.join("r/hello-2.0.0.pkg")).unwrap();
+    assert_eq!((hello.size, hello.sha256), (package.len() as u64, crypto::sha2::sha256(&package)));
+    assert_eq!(hello.needs[0].name, "base");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(index.expires > now + 6 * 86400 && index.expires <= now + 7 * 86400 + 60);
+    // The next is one more; or as given.
+    assert!(ok(&dir, &["repo", "r", "--key", "k.seed", "--name", "test", "--expires", "1"]).contains("sequence 2"));
+    assert!(ok(&dir, &["repo", "r", "--key", "k.seed", "--name", "test", "--sequence", "10", "--until", "5"]).contains("sequence 10"));
+    // Another key cannot count on from this one's index; nor another name.
+    refused(&dir, &["repo", "r", "--key", "other.seed", "--name", "test"], "--sequence N");
+    refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "else"], "repository test's");
+    // A package under the wrong file name, or not signed by a key trusted.
+    std::fs::rename(dir.join("r/base-1.0.0.pkg"), dir.join("r/base.pkg")).unwrap();
+    refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "test"], "its file must be base-1.0.0.pkg");
+    std::fs::rename(dir.join("r/base.pkg"), dir.join("r/base-1.0.0.pkg")).unwrap();
+    refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "test", "--trust", "other.pub"], "not trusted");
+    refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "Test"], "a repository's name");
+    refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "test", "--expires", "0"], "days, 1 to 3650");
+}
