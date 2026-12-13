@@ -446,6 +446,10 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.grow(blocks)
     }
 
+    fn shrink(&mut self, blocks: u32) -> Result<(u32, u32), Status> {
+        self.base.shrink(blocks)
+    }
+
     fn snapshot_take(&mut self, name: &str) -> Result<(), Status> {
         self.base.snapshot_take(name)
     }
