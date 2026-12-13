@@ -60,6 +60,40 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
    - Fix: the test expects `NameTooLong`, as WRITE.
    - Proof: `fileserver`'s 145 host tests pass.
 
+- **`coverage` failed in the batch's full test: `ntfs` 14.2% (floor 90), `fileserver` 85.3% (floor 88).**
+  - *Evidence:* `test64`'s `coverage`, 2026-12-12, on MaK-WSL. The same log has `ntfs-check: mkntfs is not installed ... not checked`.
+  - *Cause:* the machine, not the batch. `ntfs`'s tests make volumes with `mkntfs` and fill them through `ntfs-3g`; `fileserver`'s NTFS tests do too. Without those programs the tests skip themselves and pass, and the lines they would run are not counted. The batch was built on TheJat-WSL, which has them.
+  - *Fix:* `ntfs-3g` and `exfatprogs` installed on the machine that tests. Unpacking the package is not enough: without root, `ntfs-3g` mounts only as the installed program, which is setuid root. The floors are left as they are.
+  - *Proof:* with both installed (the user, 2026-12-12), on the same commit's tests: `ntfs` 90.9%, `fileserver` 90.1%, both above their floors.
+- **`uefi-place64-test`: "with no place=random the kernel was not at its linked place, physical 0x100000, but at '0x1900000'".**
+  - *Evidence:* the boot's own log: the kernel is 7470 KiB (0x74b818), so from 0x100000 it ends at 0x84b818, and the memory map has 0x800000-0x808000 as ACPI NVS. The batch before, 7130 KiB, ended 38 KiB below 0x800000.
+  - *Cause:* the test, not the loader. OVMF keeps memory from 0x800000 up, so a kernel of more than 7 MiB cannot be at its linked place there. The loader asks for each place 2 MiB further up and took the first one free, as K135 made it to; the kernel ran from it and passed its self-tests.
+  - *Fix:* `uefi-place-test.sh` reads the memory map the kernel prints. With nothing the firmware keeps in the kernel's way, the kernel must be at its linked place, as before. Otherwise it must say it was moved, and be clear of everything the firmware keeps.
+  - *Proof:* the new check run on five logs: this boot's and night-b4's pass, and three altered ones are refused (moved and not said; put over the firmware's memory; moved with nothing in the way). The boot is in the batch's next test64.
+- **`gui64-test`: "disk-room: build/gui64.log.disk has 158 blocks free of 4096".**
+  - *Evidence:* the message; no other test disk made in that run is near the 160 asked for, but `logspace64`'s, which is filled on purpose.
+  - *Cause:* that disk has five applications and the site on top of every program, and the programs grew with the batch.
+  - *Fix:* 24 MiB for that disk alone.
+  - *Proof:* the rule checks the disk where it is made; the boot is in the batch's next test64.
+
+- **`taajfs` fell to 94.9% under coverage (floor 95) with `taajfs-cov-speed-1`.**
+  - *Evidence:* the batch's third full test, and the same figure measured again by itself. Before, 95.0%.
+  - *Cause:* it stood just above its floor, and the smaller rounds reach a few lines fewer.
+  - *Fix:* two tests of TheJat-WSL's `taajfs-tests-1` (efe48455), unchanged, which merges later: a B-tree whose nodes are put together wrongly, and a names tree damaged under a change, are refused with the reason.
+  - *Proof:* `tools/coverage.py taajfs`: 95.2%.
+
+- **`riscv64-test`'s fault boots were stopped after a second.**
+  - *Evidence:* fault-page, fault-null and fault-stack failed in the batch's second full test, and fault-nx in its retry, each with a log that just stops ("terminating on signal 15"). fault-nx's kernel was built at 18:43:53 and its log ended at 18:43:54, where the test should wait up to 120 s.
+  - *Cause:* the script starts QEMU in the background with its output to the log, and looks in the log at once. The shell empties the file in the child, so the first look can come before that and read the last run's log, which has the line it waits for. It needs an old log, so a first run in a clean tree never shows it.
+  - *Fix:* the old log is removed before QEMU starts, in `riscv64-test.sh`, and in `riscv64-disk-test.sh`, `riscv64-pci-test.sh` and `loongarch64-test.sh`, which wait in the same way. The other scripts that start QEMU themselves did it already.
+  - *Proof:* the start of a background command and the first look at its log, 1000 times with an old log in place, 48 busy loops running beside it: the old way read the old log 167 times, with the log removed first 0; on an idle PC 0 both ways, which is why a test by itself passes. The changed loop boots fault-null, fault-nx and fault-stack four times each, all passed. `riscv64-test` whole is in the batch's next test64.
+
+- **`aarch64-gui-test`: "counter was told Enter came up, but its down went to the terminal (K116)", three times running.**
+  - *Cause and fix:* known: `focus-check-1`, which is in batch 8. The check took any Enter up for the fault, and some waits were met by an older line. Its kernel commit (561d52a, scripts only) is brought forward to this batch, as the test no longer passed on its retry.
+  - *Proof:* `aarch64-gui-test` by itself with it: passed; and in the batch's next test64.
+
+`taajfs-cov-speed-1` (TheJat-WSL) was merged in here, so that the rest of the queue has it. Under coverage only (`TAAJ_COVERAGE`, set by `tools/coverage.py`), taajfs's longest tests run fewer rounds and the crate is built at opt-level 1: 883 s of CPU to 315 s on TheJat-WSL, with its lines still at 95% or more. `cargo test` in `kernel64-test` runs them whole, so every cut is still tested on every night.
+
 ## Risks
 
 - **`serve.rs` is joined by hand from four branches** (smallfiles-2 to -4, watch-sweep-1) on night-b4's scrub, trim and live queries. The tests that cover it: `taajfs`, `scrub`, `trim`, `livecheck`, `watchcheck`, `mnt64-test`, `smallfiles64-test` (not in test64).

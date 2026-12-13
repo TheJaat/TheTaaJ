@@ -381,6 +381,8 @@ impl Edit {
                 log!("{}", self.editor.message());
             }
             self.whole = true;
+            // The next match, if there is one.
+            self.ask_if_asked();
             return;
         }
         match (button, dialog.answer()) {
@@ -394,6 +396,11 @@ impl Edit {
             }
         }
         self.whole = true;
+        // An answer may bring the next question (replace: what, with
+        // what, this one?): asked now. Left to the next key, as it was,
+        // that key was lost - "LINE" typed, "INE" taken (edit64-test,
+        // night-b8).
+        self.ask_if_asked();
     }
 
     /// A key's byte: to the menu bar or the dialog when one is open,

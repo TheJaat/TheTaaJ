@@ -51,7 +51,7 @@ None found yet; the boot tests are the check (below).
 - **Boot tests: for the night** (the user's rule, 2026-12-10: develop by day, test at night): **boot64-test and aarch64-test**, with new lines in `SH1_KEYS` and `EXPECT_SH1`:
   - `trap 'echo got term' TERM; kill -TERM $$; true` prints `got term`;
   - `trap 'echo got hup' HUP; kill -s HUP $$; true` prints `got hup`;
-  - `trap 'echo got chld' CHLD; hello &`, then `wait; true`, prints `got chld`;
+  - `trap 'echo got chld' CHLD; wc welcome &`, then `wait; true`, prints `got chld`;
   - `trap - TERM HUP CHLD` puts them back.
 
 ## Not done
@@ -71,5 +71,5 @@ Copied from this entry's "How I checked it" above, so that `docs/testing-notes.m
 - **Boot tests: for the night** (the user's rule, 2026-12-10: develop by day, test at night): **boot64-test and aarch64-test**, with new lines in `SH1_KEYS` and `EXPECT_SH1`:
   - `trap 'echo got term' TERM; kill -TERM $$; true` prints `got term`;
   - `trap 'echo got hup' HUP; kill -s HUP $$; true` prints `got hup`;
-  - `trap 'echo got chld' CHLD; hello &`, then `wait; true`, prints `got chld`;
+  - `trap 'echo got chld' CHLD; wc welcome &`, then `wait; true`, prints `got chld`;
   - `trap - TERM HUP CHLD` puts them back.

@@ -2790,7 +2790,7 @@ fn main() -> i64 {
             // Power's answers about pins first (K14): shut_down's answer
             // from power must not be one of them.
             routes.settle(power_ask);
-            shut_down(&mut services, action, power_ask);
+            shut_down(&mut services, action, power_ask, (launcher, requests));
         }
         if index >= holds_from {
             let service = &services[which[index]];
@@ -2883,7 +2883,7 @@ fn main() -> i64 {
                 match hibernate_by_keyring(launcher, &handed, b"image") {
                     Some(0) => {
                         println!("[init] the lid asks to hibernate: the image is written - switching off");
-                        shut_down(&mut services, abi::power::OFF, power_ask);
+                        shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
                     }
                     Some(code) => println!("[init] the lid asks to hibernate: hibernate ended with code {code} - no image, staying on"),
                     None => println!("[init] the lid asks to hibernate: hibernate could not be started or did not end in time - staying on"),
@@ -2911,7 +2911,7 @@ fn main() -> i64 {
                 routes.settle(power_ask);
                 // As `poweroff` does, the disk told to finish its writes
                 // first (K8, `devices-storage`).
-                shut_down(&mut services, abi::power::OFF, power_ask);
+                shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
             }
             continue;
         }
@@ -3421,7 +3421,7 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
 /// Stops a running service: ended, its handle closed. Whether it ended
 /// within 2 s of SIGKILL, if it came to that.
 fn stop_service(service: &mut Service) -> bool {
-    let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND);
+    let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND, None);
     let _ = taaj::close(service.process);
     service.given_up = true;
     ended
@@ -3432,8 +3432,28 @@ fn stop_service(service: &mut Service) -> bool {
 /// says which ended it. (The watchdog still kills at once: a service
 /// that does not answer would not run a handler either.) Whether it
 /// ended within 2 s of SIGKILL, if it came to that.
-fn end_gently(process: Handle, name: &str, grace: u64) -> bool {
-    let ended = |ticks: u64| matches!(taaj::object_wait_until(&[process], taaj::ticks() + ticks), Ok(Some(_)));
+///
+/// `runs`, at a shutdown: the launcher and the shell's requests, still
+/// served while the grace lasts. The shell's TERM trap may start a
+/// program (`trap 'write termsaved on-term; exit' TERM`), and that is
+/// asked of init: with init only waiting for the shell, each waited for
+/// the other until SIGKILL, and nothing was saved (power64-test,
+/// night-b8).
+fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Handle)>) -> bool {
+    let ended = |ticks: u64| {
+        let until = taaj::ticks() + ticks;
+        loop {
+            let Some((launcher, requests)) = runs else {
+                return matches!(taaj::object_wait_until(&[process], until), Ok(Some(_)));
+            };
+            // The process first: ended, nothing more is started.
+            match taaj::object_wait_until(&[process, requests], until) {
+                Ok(Some(1)) if taaj::ticks() < until => serve_request(launcher, requests),
+                Ok(Some(0)) => return true,
+                _ => return false,
+            }
+        }
+    };
     let start = taaj::ticks();
     if grace > 0 && taaj::signal_send(process, abi::signal::SIGTERM).is_ok() && ended(grace) {
         println!("[init] {name} ended on SIGTERM, in {} ms", (taaj::ticks() - start) * 1000 / TICKS_PER_SECOND);
@@ -3665,7 +3685,7 @@ const SHUTDOWN_GRACE: u64 = 10;
 // `stop after SECONDS`, 0 to 30, `servicefile::STOP_GRACE_DEFAULT` (3) if
 // it says none - `service.file.stop_grace`.
 
-fn shut_down(services: &mut [Service], action: u8, power: Handle) {
+fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle, Handle)) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     println!("[init] {what}: stopping the services");
     audit(&alloc::format!("init: {what}"));
@@ -3688,7 +3708,7 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle) {
         // Its grace, within what is left of the whole shutdown's (stop-1):
         // none once that is spent, so SIGKILL at once.
         let left = deadline.saturating_sub(taaj::ticks());
-        let ended = end_gently(service.process, service.name, (service.file.stop_grace * TICKS_PER_SECOND).min(left));
+        let ended = end_gently(service.process, service.name, (service.file.stop_grace * TICKS_PER_SECOND).min(left), Some(runs));
         let _ = taaj::close(service.process);
         service.given_up = true; // never restarted: nothing watches any more
         println!(

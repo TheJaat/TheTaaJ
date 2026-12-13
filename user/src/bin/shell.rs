@@ -301,6 +301,9 @@ struct Shell {
     /// goes to whoever reads next: the program, if it asks after all, or
     /// else the shell, as its next commands.
     typed_ahead: RefCell<VecDeque<Vec<u8>>>,
+    /// The hang-up has been acted on (stop-1): what runs from here on is
+    /// the HUP and EXIT traps' own commands, which are not hung up on.
+    hung_up: Cell<bool>,
     /// The directory last told to the terminal (term-18,
     /// display::DIRECTORY): told again only when it changes.
     told_directory: RefCell<Option<String>>,
@@ -1357,13 +1360,9 @@ impl Shell {
             "kill" => match arguments {
                 // A signal (shell-7): `kill -TERM %1`, `kill -s HUP $$`,
                 // `kill -15 2` - to a job's programs, or to this shell.
-                [flag, target] | [_, flag, target] if flag.starts_with('-') && (arguments.len() == 2 || arguments[0] == "-s") => {
-                    let name = if arguments.len() == 3 { flag.as_str() } else { &flag[1..] };
-                    match signals::named(name) {
-                        Some(signal) => self.signal_job(target, signal),
-                        None => say!(self, "kill: {name}: no such signal\n"),
-                    }
-                }
+                // With -s the name is a word of its own, with no dash.
+                [flag, target] if flag.starts_with('-') => self.signal_named(&flag[1..], target),
+                [flag, name, target] if flag == "-s" => self.signal_named(name, target),
                 // A job spec (K45): N, %N, %%, %-, %NAME, %?TEXT.
                 [job] => match self.job_named(job) {
                     Ok(number) => self.kill_job(number),
@@ -3086,10 +3085,13 @@ impl Shell {
                     // terminal is gone (stop-1): the program it was
                     // waiting on gets SIGHUP, as a terminal's hang-up
                     // reaches its foreground process group; the other
-                    // jobs get theirs when the shell ends.
+                    // jobs get theirs when the shell ends. Not what the
+                    // hang-up's traps start: they run because of it, and
+                    // `trap 'notify bye' HUP` had its notify ended here by
+                    // the same hang-up before it said anything (night-b8).
                     Err(_) => {
                         keys = None;
-                        let told = self.hang_up_jobs(&jobs, true);
+                        let told = if self.hung_up.get() { 0 } else { self.hang_up_jobs(&jobs, true) };
                         if told > 0 {
                             println!("[shell] the terminal is gone: SIGHUP to the foreground job ({told} programs)");
                         }
@@ -3493,6 +3495,15 @@ impl Shell {
         }
         let ms = (taaj::ticks() - started) * 1000 / abi::TICKS_PER_SECOND;
         println!("[shell] the session ends: SIGTERM to {told} programs it started, {killed} still running after {ms} ms and killed (process {})", taaj::process_id());
+    }
+
+    /// `kill` with a signal's name or number: sent to `target`'s
+    /// programs, or said that there is no such signal.
+    fn signal_named(&self, name: &str, target: &str) {
+        match signals::named(name) {
+            Some(signal) => self.signal_job(target, signal),
+            None => say!(self, "kill: {name}: no such signal\n"),
+        }
     }
 
     fn signal_job(&self, target: &str, signal: u64) {
@@ -3964,6 +3975,25 @@ mod signals {
         "mov x8, #{back}",
         "svc #0",
         "brk #0",
+        caught = sym CAUGHT,
+        back = const abi::call::SIGNAL_RETURN,
+    );
+
+    #[cfg(target_arch = "riscv64")]
+    core::arch::global_asm!(
+        ".global taaj_shell_signal_entry",
+        "taaj_shell_signal_entry:",
+        // a0 the signal, a1 the context; the t registers are free - the
+        // context has every register, and signal_return puts them all
+        // back. The call: its number in a7, the context in a0.
+        "li t0, 1",
+        "sll t0, t0, a0",
+        "lla t1, {caught}",
+        "amoor.d.aqrl zero, t0, (t1)",
+        "mv a0, a1",
+        "li a7, {back}",
+        "ecall",
+        "unimp",
         caught = sym CAUGHT,
         back = const abi::call::SIGNAL_RETURN,
     );
@@ -4647,6 +4677,7 @@ fn main() -> i64 {
     let shell = Shell {
         keys,
         typed_ahead: RefCell::new(VecDeque::new()),
+        hung_up: Cell::new(false),
         told_directory: RefCell::new(None),
         ran_a_line: Cell::new(false),
         moved_at_start: Cell::new(false),
@@ -4758,6 +4789,7 @@ fn main() -> i64 {
                 // closed. HUP's trap runs, if there is one, and every
                 // job still running gets SIGHUP, as a Unix shell passes
                 // on the hang-up it gets.
+                shell.hung_up.set(true);
                 if signals::trapped(abi::signal::SIGHUP) {
                     signals::mark(abi::signal::SIGHUP);
                     language.run(":");

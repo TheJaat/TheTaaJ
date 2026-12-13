@@ -805,8 +805,9 @@ fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks
 /// their marks laid out by `gui::glyphs::line` - clusters shaped across
 /// their cells, Hebrew and Arabic right to left - each cluster inverted
 /// if any of its cells is selected, and the cursor's line under the
-/// cluster it is on. Each cluster in the colours of its first cell
-/// (K269); the styles are the bitmap font's alone.
+/// cluster it is on. Each cluster in the colours and the style of its
+/// first cell (K269). (Drawn plain until night-b8: term-14's faces were
+/// never asked for, as a row with `é` in it comes here, not to `cell`.)
 #[allow(clippy::too_many_arguments)]
 fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks: &Marks) {
     let (columns, _) = grid.size();
@@ -863,8 +864,15 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         }
     }
     let ink = |item: &gui::glyphs::Item| look(item).0;
+    let attr = |item: &gui::glyphs::Item| grid.shown(view.back, cells[item.start], row).1;
+    // Each item's, by the cell it is drawn at: what the ASCII ones' own
+    // drawing is told is where, not which.
+    let mut attrs: Vec<Attr> = alloc::vec![Attr(0); columns];
+    for item in line.items.iter().filter(|item| item.cell < columns) {
+        attrs[item.cell] = attr(item);
+    }
     if let Some(glyphs) = glyphs(place) {
-        glyphs.draw_line(
+        glyphs.draw_line_styled(
             surface,
             &colours.format,
             &line,
@@ -872,8 +880,18 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
             (place.cell_width as u32, place.cell_height as u32),
             columns,
             &ink,
-            &mut |surface: &mut Surface, x: i32, byte: u8, ink: u32| bitmap(surface, place, x as usize, y0, byte, Attr(0), false, ink),
+            &|item| (attr(item).bold(), attr(item).italic()),
+            &mut |surface: &mut Surface, x: i32, byte: u8, ink: u32| bitmap(surface, place, x as usize, y0, byte, attrs[x as usize / place.cell_width], false, ink),
         );
+    }
+    // The underlines, under every cell of a cluster, as `cell` draws them.
+    for item in line.items.iter().filter(|item| attr(item).underline()) {
+        for column in item.cell..(item.cell + item.cells).min(columns) {
+            match place.face {
+                Face::Bitmap => bitmap(surface, place, x_of(column), y0, b' ', Attr(console::UNDERLINE), false, ink(item)),
+                Face::Vector(_) => lines(surface, place, x_of(column), y0, Attr(console::UNDERLINE), false, ink(item)),
+            }
+        }
     }
     // The cursor: under the cluster of the character in its cell, or in
     // its own cell past the text.
@@ -1104,6 +1122,8 @@ fn main() -> i64 {
     // names, which stay the voice's.
     // SAFETY: NAMES and SETTINGS, main thread only, before `run`.
     let settings = unsafe { *(&raw const NAMES) }.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+    // SAFETY: as above: main thread only, before `run`.
+    // SAFETY: as above.
     unsafe { *(&raw mut SETTINGS) = settings };
     let place = match settings.map(kept_zoom) {
         Some(face) if face != place.face => {

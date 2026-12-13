@@ -678,6 +678,16 @@ mod tests {
         surface.blend(&source, source.bounds(), i32::MAX, i32::MIN, 128, &format);
         surface.blend(&source, Rect::new(-5, -5, 1, 1), 0, 0, 128, &format);
         assert_eq!(surface.get(0, 0), Some(0));
+        // A format whose channels are not bytes (a 16-bit screen): each
+        // pixel as `Format::mix` mixes it, not two channels at a time.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        let white = [0xFFFFu32; 4];
+        let source = Image::new(&white, 2, 2, 2).unwrap();
+        let mut pixels = [0u32; 9];
+        let mut surface = Surface::new(&mut pixels, 3, 3, 3).unwrap();
+        surface.blend(&source, source.bounds(), 1, 1, 128, &rgb565);
+        assert_eq!(surface.get(1, 1), Some((16 << 11) | (32 << 5) | 16));
+        assert_eq!(surface.get(0, 0), Some(0), "outside the source: untouched");
     }
 
     #[test]

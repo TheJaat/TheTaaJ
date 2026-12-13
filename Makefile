@@ -490,7 +490,9 @@ LANGUAGE_KEYS = x equal shift-4 shift-9 e c h o spc i n n e r shift-0 semicolon 
                 u n s e t spc shift-p shift-s 1 ret
 # shell-8: PS1's $VARIABLES and $((...)) expanded at each prompt - once:
 # X holding "$(echo no)" is shown as it is, not run.
-EXPECT_LANGUAGE = \[shell\] the prompt, expanded: "\[inner:5\]> ";\[shell\] the prompt, expanded: "\[\$$\(echo no\):5\]> ";^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$
+# No " in an EXPECT_: the recipes pass EXPECT="$(TEST_EXPECT)", and one would
+# end that string. `.` stands for a quote here, and for a `$` in the text.
+EXPECT_LANGUAGE = \[shell\] the prompt, expanded: .\[inner:5\]> .;\[shell\] the prompt, expanded: .\[.\(echo no\):5\]> .;^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$
 # J83: the line edited at the prompt. Each check's output is its own, as
 # the expectations are looked for anywhere in the log: the line before,
 # taken back with Up and changed ("histtwo"); a letter put in where the
@@ -730,10 +732,18 @@ SH1_KEYS = c o m m a n d spc minus v spc l s ret \
            t a b v a r equal 7 ret e c h o spc shift-4 t a b v tab ret \
            t r a p spc apostrophe e c h o spc g o t spc t e r m apostrophe spc shift-t shift-e shift-r shift-m semicolon spc k i l l spc minus shift-t shift-e shift-r shift-m spc shift-4 shift-4 semicolon spc t r u e ret \
            t r a p spc apostrophe e c h o spc g o t spc h u p apostrophe spc shift-h shift-u shift-p semicolon spc k i l l spc minus s spc shift-h shift-u shift-p spc shift-4 shift-4 semicolon spc t r u e ret \
-           t r a p spc apostrophe e c h o spc g o t spc c h l d apostrophe spc shift-c shift-h shift-l shift-d semicolon spc h e l l o spc shift-7 ret \
+           t r a p spc apostrophe e c h o spc g o t spc c h l d apostrophe spc shift-c shift-h shift-l shift-d semicolon spc w c spc w e l c o m e spc shift-7 ret \
            w a i t semicolon spc t r u e semicolon spc t r a p spc minus spc shift-t shift-e shift-r shift-m spc shift-h shift-u shift-p spc shift-c shift-h shift-l shift-d ret \
            shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t equal 1 ret e c h o spc apostrophe q spc q apostrophe spc h l ret e c h o spc a spc shift-backslash spc shift-backslash spc x ctrl-u w r i t e spc b i n slash h l n e w spc x ret see:[shell],/bin,changed r m spc b i n slash h l n e w ret w r i t e spc h l r o o t spc x ret see:[shell],the,root,changed r m spc h l r o o t ret u n s e t spc shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t ret
-EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] Tab listed 3 names, 3 with what they do: -c -l -w\s*$$;^-c  bytes\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$;^got term\s*$$;^got hup\s*$$;^got chld\s*$$;33m'q q';41m\|;syntax error: '\|' where a command should be;\[shell\] /bin changed \([0-9]+ events\): [0-9]+ commands known;\[shell\] the root changed \([0-9]+ events\): [0-9]+ commands known
+# What an option does is drawn beside it on the screen only: the log has
+# how many names had one ("3 with what they do"), so that is looked for.
+EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] Tab listed 3 names, 3 with what they do: -c -l -w\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$;^got term\s*$$;^got hup\s*$$;^got chld\s*$$;\[shell\] /bin changed \([0-9]+ events\): [0-9]+ commands known;\[shell\] the root changed \([0-9]+ events\): [0-9]+ commands known
+# What the prompt draws as a line is typed (shell-10's yellow, shell-12's
+# red, shell-14's reason) goes to the screen only (`screen_only`): a PC's
+# serial log never has it. On aarch64-keys-test's serial terminal the log
+# is the screen, so it is looked for there alone.
+EXPECT_SH1_DRAWN =
+SH1_DRAWN = 33m'q q';41m\|;syntax error: '\|' where a command should be
 EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 bytes;^ls: nodir: no such file or directory
 # Keys typed while the display lags (K?-lost-key): it reads nothing for
 # 3 s but answers init, and a line of 36 keys is typed meanwhile - 72
@@ -744,7 +754,7 @@ EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 byte
 # terminal the keys go straight to the shell, and the same line runs.
 HELD_KEYS    = d i s p l a y spc d e a f spc 3 ret ~ e c h o spc a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d ret ~
 EXPECT_HELD  = ^abcdefghijklmnopqrstuvwxyzabcd\s*$$
-TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD);$(EXPECT_SH1)$(EXPECT_C)
+TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD);$(EXPECT_SH1);$(EXPECT_SH1_DRAWN)$(EXPECT_C)
 # The disk the boot tests attach: a 4 MiB TaajFS volume made on the host
 # by tfstool, with one file in it for the OS to read. After the boot,
 # check-boot.sh reads back - with tfstool again - the file the OS wrote.
@@ -2963,6 +2973,7 @@ A64_BUSY_KEYS   = f o r e v e r spc shift-7 ret e c h o spc s t i l l spc h e r 
 aarch64-keys-test: CRASHED_DRIVER = serial
 aarch64-keys-test: TERMINAL_KEYS =
 aarch64-keys-test: EXPECT_TERMINAL =
+aarch64-keys-test: EXPECT_SH1_DRAWN = $(SH1_DRAWN)
 aarch64-keys-test: EXPECT_SIZE = ^24 80\s*$$
 aarch64-keys-test: aarch64-test-disk kernel-aarch64
 ifeq ($(HAVE_A64),yes)
@@ -3726,11 +3737,11 @@ deskbench64-test: iso64 cprogs64 tfstool-rs
 	@echo "deskbench64-test passed"
 
 gui64-test: iso64 cprogs64 tfstool-rs
-	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: the input method, gldemo and browse
+	@# 24 MiB: the input method, gldemo, browse, clock and calendar
 	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
-	@# go on this disk; the 12 MiB one had about 260 blocks free before
-	@# them (desktop-5's journal entry, bug 1).
-	$(call make-test-disk,$(GUI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
+	@# go on this disk, more than on any other. 16 MiB left 158 blocks
+	@# free of the 160 asked for (night-b5's journal entry).
+	$(call make-test-disk,$(GUI64_LOG).disk,6144,ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
