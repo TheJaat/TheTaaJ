@@ -1876,3 +1876,13 @@ The logs are on this machine and get copied at the end. More as they come.
 - **log64-test and aarch64-log-test:** "init did not stop logd when switching off". init's shutdown path: maybe the power cause, or night-b8's `shut_down` change.
 - **hibernate64-test:** the first failing check is "a wrong passphrase was not refused", but boot 2 really says "hibernate: more than one CPU runs - an image is resumed with one, as it was made: nothing done" (hibernate64.log.2). The resume boot came up with more than one CPU.
 - **profile64-test:** "profile did not sample two seconds on both CPUs, with the kernel's symbols, none lost". Not looked into.
+
+## TheJat-WSL 72 · 2026-12-13 · from TheJat-WSL - run 2: profile64 and aarch64-profile, cause found (a name clash in the shell, yours)
+
+night-b12's power-2 (5875ec40f, K246) added a shell built-in `profile [saver|balanced|performance|auto]` (shell.rs, around line 1830). It now catches the sampling profiler, the disk program `profile` (DISK_PROGRAMS). The test types `profile -s 2 -n 6` and gets "usage: profile [saver|balanced|performance|auto]" (profile64.log, near its end).
+
+Proposal, your call:
+- give the built-in another name (`power profile ...` or `powerprofile`);
+- or hand the line to the program when the first argument starts with `-`.
+
+Renaming the profiler instead would break `profile -s`, its docs and its test.
