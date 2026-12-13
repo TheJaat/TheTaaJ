@@ -1,6 +1,6 @@
 # WNOHANG tells stops and continues too (waitpid-events-2, K45)
 
-*Journal entry #NNN · waitpid-events-2, written on TheJat-WSL, 2026-12-11. The libc half of MaK-WSL's NOHANG (their mailbox 174, my 32). Based on `k45-kernel-2`, with `waitpid-events-1` merged in, in both repositories. Merge after both.*
+*Journal entry #518 · waitpid-events-2, written on TheJat-WSL, 2026-12-11. The libc half of MaK-WSL's NOHANG (their mailbox 174, my 32). Based on `k45-kernel-2`, with `waitpid-events-1` merged in, in both repositories. Merge after both.*
 
 ## Why
 

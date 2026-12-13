@@ -1,6 +1,6 @@
 # CMake on TheTaaJ (cmake-1)
 
-*Journal entry #NNN · cmake-1, written on TheJat-WSL on the night of 2026-12-09 to 10. K263's second step, in the `ci` lane; stacked on ninja-1 (K263's first) and on python-1, whose `sys/param.h` CMake needed. Repos: TheTaaJ and TheKernel (the boot test).*
+*Journal entry #514 · cmake-1, written on TheJat-WSL on the night of 2026-12-09 to 10. K263's second step, in the `ci` lane; stacked on ninja-1 (K263's first) and on python-1, whose `sys/param.h` CMake needed. Repos: TheTaaJ and TheKernel (the boot test).*
 
 ## Why
 

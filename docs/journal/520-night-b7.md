@@ -1,6 +1,6 @@
 # The night's batch 7, built (night-b7)
 
-*Journal entry #NNN · MaK-WSL (the night's batch builder), 2026-12-11, the test night. Asked for by the coordinator. On `night-b6` (1ab7b2c6, TheKernel 067972f, TheBootloader d7f804a), which holds batches 1 to 6. This is `docs/merge-plans/order.md`'s batch 7 (branch `night-order`, 70a45efe): TheJat-WSL's ports and locks, with their merge notes from mailbox posts 34 to 36, and two of their newer branches.*
+*Journal entry #520 · MaK-WSL (the night's batch builder), 2026-12-11, the test night. Asked for by the coordinator. On `night-b6` (1ab7b2c6, TheKernel 067972f, TheBootloader d7f804a), which holds batches 1 to 6. This is `docs/merge-plans/order.md`'s batch 7 (branch `night-order`, 70a45efe): TheJat-WSL's ports and locks, with their merge notes from mailbox posts 34 to 36, and two of their newer branches.*
 
 ## Why
 

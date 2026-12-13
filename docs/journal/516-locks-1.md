@@ -1,6 +1,6 @@
 # Advisory file locks (locks-1)
 
-*Journal entry #NNN · locks-1, written on TheJat-WSL, 2026-12-10. Stacked on cargo-1, in the `files` and `libc` lanes; for K261 (cargo's biggest gap). Repos: TheTaaJ and TheKernel (tcc-test runs clib with programs).*
+*Journal entry #516 · locks-1, written on TheJat-WSL, 2026-12-10. Stacked on cargo-1, in the `files` and `libc` lanes; for K261 (cargo's biggest gap). Repos: TheTaaJ and TheKernel (tcc-test runs clib with programs).*
 
 ## Why
 

@@ -9782,3 +9782,111 @@ Start: `make run64`
 ## Merged forward (2026-12-12)
 
 `night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b5`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; this batch's test disks are BOOT_TEST_DISK_BLOCKS, which main keeps.
+
+---
+
+## 513 · Python on TheTaaJ: CPython 3.14.4, built in one program
+
+[The entry](journal/513-python-1.md)
+
+- `make python64-test`: "python on TheTaaJ (x86_64) ran: -c, a script whose 26 lines are the host's Python's, the files it wrote, and a traceback with exit code 1".
+- `make aarch64-python-test`: the same on AArch64.
+- On TheTaaJ: `python3 -c "import sys; print(sys.platform)"` says `thetaaj`.
+
+---
+
+## 514 · CMake on TheTaaJ (cmake-1)
+
+[The entry](journal/514-cmake-1.md)
+
+- `make libc-test`: "unix: 340 checks, all the same as the host's or as POSIX says".
+- `make cmake64-test`: "cmake on TheTaaJ (x86_64) configured a project with tcc (TinyCC), ninja built it and it ran; cmake -P and -E too", then "cmake64-test passed".
+
+---
+
+## 515 · cargo on TheTaaJ (cargo-1)
+
+[The entry](journal/515-cargo-1.md)
+
+- `make cargo64` (needs `make rustc64` first, and rustup's 1.100.0): "CARGO .../cargo (33 MB)".
+- `make cargo64-test CARGO_LLD=<lld for TheTaaJ>`: "cargo 1.100.0 on TheTaaJ built hello with itoa from vendor/ (offline), it ran; nothing built again; cargo test passed".
+
+---
+
+## 516 · Advisory file locks (locks-1)
+
+[The entry](journal/516-locks-1.md)
+
+- `cd fileserver && cargo test`: "93 passed".
+- `make tcc64-test`: clib's checks, the two-program ones among them.
+- `make cargo64-test CARGO_LLD=<lld for TheTaaJ>`: "cargo64-test passed", with no "database is locked" in its log.
+
+---
+
+## 517 · Locks: hard links, and EINTR (locks-2)
+
+[The entry](journal/517-locks-2.md)
+
+- `cd fileserver && cargo test`: "96 passed".
+- `make tcc64-test`: clib's checks, the EINTR ones among them.
+
+---
+
+## 518 · WNOHANG tells stops and continues too (waitpid-events-2, K45)
+
+[The entry](journal/518-waitpid-events-2.md)
+
+- `make tcc64-test` and `make aarch64-tcc-test` run clib `with programs`. `job_control`'s `alarm(60)` still guards against a hang.
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, after MaK-WSL's test night released it: tcc64-test and aarch64-tcc-test passed (clib "library: 296 checks, all passed" twice, job control checked), basics64-test passed (33 checks of the clock, signals and fsync), pipe64-test passed (119 checks).
+
+---
+
+## 519 · LLDB debugs TheTaaJ programs (lldb-1)
+
+[The entry](journal/519-lldb-1.md)
+
+- `cd gdbremote && cargo test --release`.
+- `make lldb64-test` and `make aarch64-lldb-test` need lldb on the host: `sudo apt install lldb`, or `LLDB=…/bin/lldb LLDB_LIBRARY_PATH=…/lib` for one unpacked with `dpkg -x`. Without it they fail with that message, as debugserver64-test does without gdb.
+- LOG.lldb is lldb's output, LOG.packets every packet, LOG the machine's.
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, beside MaK-WSL's test night (touched-parts: lldb64, aarch64-lldb, boot64, aarch64; and debugserver64, tcc64 and aarch64-tcc, for the gdb path and the new `_start` in every C program):
+  - lldb64-test and aarch64-lldb-test passed, with lldb 21.1.8;
+  - debugserver64-test passed: the gdb path is unchanged;
+  - aarch64-test "all passed"; tcc64-test and aarch64-tcc-test passed.
+  - boot64-test failed in the 20-CPU boot, at the debugger self-test: stepcheck's "the step flag showed in the registers" and "the watchpoint's stop was not HARDWARE, slot 0 of its kind". debug-server-2, this branch's base, fails there the same way. It is MaK-WSL's debug-kernel-2 stepcheck (the kernel is debug-server-2's, unchanged here) and was reported with debug-server-2.
+
+---
+
+## 520 · The night's batch 7, built (night-b7)
+
+[The entry](journal/520-night-b7.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass. `abi`: 74 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V, with only `play.rs`'s known warning (`Format`).
+- **`libc`:** checked for x86-64, AArch64 and RISC-V.
+- **C:** `clib.c` and `basics.c` pass `clang -fsyntax-only` with TheTaaJ's x86-64 flags (`-Wall -Wextra -Werror`). RISC-V's `_start` assembled alone with clang 18.
+- **Host tests:** `protocols` 41, `fileserver` 154 (locks.rs's among them).
+- **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`; `tools/ready-check.py --full` under the test lock.
+- **The night's boot tests** (order.md): `python64-test`, `aarch64-python-test`, `cargo64-test`, `cmake64-test`, `aarch64-cmake-test`, `tcc64-test`, `aarch64-tcc-test`, `basics64-test`, `boot64-test`, `aarch64-test`; `lldb64-test` and `aarch64-lldb-test` (lldb-1); `libc64-test` (waitpid-events-2); `riscv64-test` (bug 4's `_start`).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b6`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). K263's row in era-25.md, changed on both sides, was merged by its words; this batch's own disks (64 MiB, made by its tests) are not the test disk.
+
+## The first full test (2026-12-12, 23:14): what was the batch's own
+
+1. **`lldb64-test` and `aarch64-lldb-test`: "bt did not show libc's start under main".**
+   - Evidence: lldb's `bt` has `main`, `c::begin`, `__taaj_c_start`, `_start` on x86-64, and `main`, `c::begin` on AArch64. Nothing past `_start`.
+   - Cause: the check wanted `__taaj_c_start` as frame 2 and `_start` as frame 3. night-b2 gave libc's start a function of its own (`c::begin`, for its small frame), after lldb-1 was written.
+   - Fix: `lldb-test.sh` takes either as frame 2, and `_start` as frame 3 or 4; the stack must still end at `_start`, with no frame after it.
+   - Proof: the new checks on both machines' saved output of that night pass; with a frame at 0xc put after `_start` they fail, as they should. Not yet booted again.
+2. **`cmake64`: "mv: cannot stat cmake-4.2.3.tar.gz.part".**
+   - Evidence: `cmake64` and `cmake-aarch64` both said "downloading" in the same second.
+   - Cause: `make -j` runs `build-cmake.sh` for both CPUs at once, and they share the download, the source tree, the host's ninja and the configuration.
+   - Fix: the shared steps under a lock (`flock`) beside the tarball. `build-python.sh` and `build-git.sh` share only their download, the same way: locked too.
+3. **`cmake-aarch64`: "Cannot find appropriate Ninja processor on this system".**
+   - Evidence: `cmake_bootstrap.log` has "Try: /usr/bin/make".
+   - Cause: `make test64` passes `MAKE=/usr/bin/make` in the environment, and CMake's bootstrap takes `MAKE` over the ninja it finds on PATH. Built alone by hand, without `MAKE` there, it worked.
+   - Fix: `build-cmake.sh` gives the bootstrap `MAKE` as its own ninja.
+   - Proof: the bootstrap alone, with `MAKE=/usr/bin/make`: the same error (exit 8); with the ninja: exit 0 and a `build.ninja`.
+
+The others that failed in that try (`aarch64-libmake-test`, `aarch64-mnt-test`, `screen64-test`, `aarch64-ninja-test`, `kill64-test`, `basics64-test`) are selftest panics and unanswered services, most with "CPU 0 had no tick" beside them; the PC was short of memory (another program on it held 12 GB). Their retry says whether any is the batch's.

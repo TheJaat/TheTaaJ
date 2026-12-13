@@ -1,6 +1,6 @@
 # cargo on TheTaaJ (cargo-1)
 
-*Journal entry #NNN · cargo-1, written on TheJat-WSL, 2026-12-10. K261's first step, in the `ci` lane; stacked on cmake-1 (with python-1, git-1 and ninja-1's C library). Repos: TheTaaJ and TheKernel (the boot test, basics.c).*
+*Journal entry #515 · cargo-1, written on TheJat-WSL, 2026-12-10. K261's first step, in the `ci` lane; stacked on cmake-1 (with python-1, git-1 and ninja-1's C library). Repos: TheTaaJ and TheKernel (the boot test, basics.c).*
 
 ## Why
 

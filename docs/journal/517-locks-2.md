@@ -1,6 +1,6 @@
 # Locks: hard links, and EINTR (locks-2)
 
-*Journal entry #NNN · locks-2, written on TheJat-WSL, 2026-12-10. Two items from locks-1's Not done; stacked on locks-1, in the `files` and `libc` lanes.*
+*Journal entry #517 · locks-2, written on TheJat-WSL, 2026-12-10. Two items from locks-1's Not done; stacked on locks-1, in the `files` and `libc` lanes.*
 
 ## Why
 

@@ -1,6 +1,6 @@
 # Python on TheTaaJ: CPython 3.14.4, built in one program
 
-*Journal entry #NNN · K264, first step, in the `ci` lane; a branch (`python-1`) stacked on `git-1` (K260), whose C library additions it needs too. Written on TheJat-WSL, the night of 2026-12-09, the user asleep, at the user's order that every planned item get its next real step.*
+*Journal entry #513 · K264, first step, in the `ci` lane; a branch (`python-1`) stacked on `git-1` (K260), whose C library additions it needs too. Written on TheJat-WSL, the night of 2026-12-09, the user asleep, at the user's order that every planned item get its next real step.*
 
 ## Why
 

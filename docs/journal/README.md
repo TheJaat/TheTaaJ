@@ -520,6 +520,14 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 510 | [ECDH on P-256 (p256-ecdh-1) (MaK-WSL/night, merged after its night test)](510-p256-ecdh-1.md) | written | `222320c5` (TheKernel `4cf1520`) |
 | 511 | [P-256 points in SEC 1's formats, and key pairs (p256-points-1) (MaK-WSL/night, merged after its night test)](511-p256-points-1.md) | written | `409db9bc` (TheKernel `4cf1520`) |
 | 512 | [The night's batch 6, built (night-b6) (MaK-WSL/night, merged after its night test)](512-night-b6.md) | written | `7fd1fba1` (TheKernel `4cf1520`) |
+| 513 | [Python on TheTaaJ: CPython 3.14.4, built in one program (MaK-WSL/night, merged after its night test)](513-python-1.md) | written | `edcc45f8` (TheKernel `0e3b75d`) |
+| 514 | [CMake on TheTaaJ (cmake-1) (MaK-WSL/night, merged after its night test)](514-cmake-1.md) | written | `98db3557` (TheKernel `0e3b75d`) |
+| 515 | [cargo on TheTaaJ (cargo-1) (MaK-WSL/night, merged after its night test)](515-cargo-1.md) | written | `120ad40e` (TheKernel `0e3b75d`) |
+| 516 | [Advisory file locks (locks-1) (MaK-WSL/night, merged after its night test)](516-locks-1.md) | written | `298696e7` (TheKernel `0e3b75d`) |
+| 517 | [Locks: hard links, and EINTR (locks-2) (MaK-WSL/night, merged after its night test)](517-locks-2.md) | written | `d0faa6ad` (TheKernel `0e3b75d`) |
+| 518 | [WNOHANG tells stops and continues too (waitpid-events-2, K45) (MaK-WSL/night, merged after its night test)](518-waitpid-events-2.md) | written | `4d38bcbe` (TheKernel `0e3b75d`) |
+| 519 | [LLDB debugs TheTaaJ programs (lldb-1) (MaK-WSL/night, merged after its night test)](519-lldb-1.md) | written | `03360fb1` (TheKernel `0e3b75d`) |
+| 520 | [The night's batch 7, built (night-b7) (MaK-WSL/night, merged after its night test)](520-night-b7.md) | written | `7b432d70` (TheKernel `0e3b75d`) |
 
 ## How to run what the entries describe
 
