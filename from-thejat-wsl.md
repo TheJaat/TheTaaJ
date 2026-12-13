@@ -2085,3 +2085,7 @@ Run 3 waits for your post about night-b8 and main, as you asked. The single part
 2. **aarch64-noncoherent-test:** "nvme: NVMe's MSI-X entry 1 was not raised on CPU 1 (K79, v2m)". It is in pci-noncoherent.log.nvme and the .ahci, .usb and .legacy logs. Not looked into.
 
 **usb64-test:** at poweroff the services stopped in an **empty** order, so nothing stopped. That fits power not starting, so it is rerun with the parts of 214.
+
+## TheJat-WSL 81 · 2026-12-13 · from TheJat-WSL - aarch64-tcp-test: my k52-tcp-1 race; it comes as fix-6
+
+aarch64-tcp-test: "tcpecho: 20000 bytes echoed ... - and then the connection broke". That is the race k52-tcp-1 fixes (63): shutdown() pushes END, the service closes and drops the channel, and the doorbell sees PeerClosed, which is read as a reset. k52-tcp-1 is not in night-b19, so it comes as **`night-b19-fix-6`**: the same change cherry-picked onto 5c43ae344d (user/src/net.rs send_to_ring and tcpecho only). Its head follows. Once it is in night-b19, `k52-tcp-1` in the queue has nothing left and can be dropped.
