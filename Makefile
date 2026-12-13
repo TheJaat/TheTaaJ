@@ -5319,16 +5319,18 @@ aarch64-rustc-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rustc-
 ifeq ($(HAVE_A64),yes)
 	@tools/build-rustc.sh check-libs aarch64
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(RUSTC_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),81920)
+	$(call make-test-disk-from,$(RUSTC_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),98304)
 	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(KERNEL_A64_IMAGE) $(RUSTC_A64_LOG).disk $(RUSTC_A64_LOG) $(RUSTC_TAAJ_A64)
 	@echo "aarch64-rustc-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 rustc boot is not run"
 endif
 
+# Both rustc boots' disks: 384 MiB (98304 blocks) since night-c1 - at 320
+# MiB rustc64-test's started with 11996 of 81920 blocks free (14.6%).
 rustc64-test: iso64 cprogs64 tfstool-rs rustc64
 	@tools/build-rustc.sh check-libs
-	$(call make-test-disk,$(RUSTC64_LOG).disk,81920)
+	$(call make-test-disk,$(RUSTC64_LOG).disk,98304)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(ISO64_IMG) $(RUSTC64_LOG).disk $(RUSTC64_LOG) $(RUSTC_TAAJ)
 	@echo "rustc64-test passed"
 
