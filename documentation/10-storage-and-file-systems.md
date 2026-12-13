@@ -196,7 +196,7 @@ cd taajfs && cargo test cache
 
 The cache tests check that a second read does not reach the device, that the least recently used block is evicted, that held writes are written in runs at a flush, and a power cut at every request through a small cache (entry 322).
 
-On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of C blocks; mounted in X ms`. C is a thirty-second of the memory the service may use, from 256 blocks (1 MiB) to 4096 (16 MiB): about 3800 on a 512 MiB machine (entry NNN, smallfiles-2, which found that 256 blocks could not hold a thousand files' inodes). The pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`.
+On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of C blocks; mounted in X ms`. C is a thirty-second of the memory the service may use, from 256 blocks (1 MiB) to 4096 (16 MiB): about 3800 on a 512 MiB machine (entry 493, smallfiles-2, which found that 256 blocks could not hold a thousand files' inodes). The pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`.
 
 ### Read more
 
@@ -1832,7 +1832,7 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
         for answer in answers.drain(..) {
 ```
 
-`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only for a group that will commit something of its own (entries NNN, smallfiles-2 and -3): a group of reads has no commit to share, on any store - `/dev` and memory included - and the look is a system call that cost 17 µs under KVM, at every request. With a file `etc/fs-defer` on the store, an OPEN that only made an empty file is answered before its commit, and committed with the next change, the next request on an open file, or 10 to 20 ms later (smallfiles-3). It is off by default: measured, it made a 100-byte file a fifth faster to make, and every later request slower for a reason not yet found. libc's `fsync` asks its file's status, which commits whatever is held first. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
+`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only for a group that will commit something of its own (entries 494, smallfiles-2 and -3): a group of reads has no commit to share, on any store - `/dev` and memory included - and the look is a system call that cost 17 µs under KVM, at every request. With a file `etc/fs-defer` on the store, an OPEN that only made an empty file is answered before its commit, and committed with the next change, the next request on an open file, or 10 to 20 ms later (smallfiles-3). It is off by default: measured, it made a 100-byte file a fifth faster to make, and every later request slower for a reason not yet found. libc's `fsync` asks its file's status, which commits whatever is held first. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 
@@ -2371,7 +2371,7 @@ On the host: `make fatcheck` runs the crate's 16 tests, builds the `fattool` exa
 
 `make mnt64-test` boots the PC twice with a second disk (a FAT32 volume on virtio, then an MBR with a FAT16 partition on NVMe) and types, among others, `ls /mnt`, `cat /mnt/hello.txt`, `write /mnt/made.txt written by taaj`, `mkdir /mnt/made`, `cp /mnt/hello.txt /mnt/made/copy.txt`, `rm /mnt/dir/note.txt`. Afterwards, on the host, `mtype` must find `written by taaj` and `hello from the host`, and `fsck.fat -n` must find both volumes clean (`mnt-test.sh`).
 
-### Since entry NNN: exFAT, read
+### Since entry 486: exFAT, read
 
 Most USB sticks and every SD card over 32 GiB are **exFAT**, not FAT. exFAT keeps the table of links between clusters, and changes nearly everything else:
 - a **bitmap** says which clusters are used;
@@ -2379,7 +2379,7 @@ Most USB sticks and every SD card over 32 GiB are **exFAT**, not FAT. exFAT keep
 - a name is up to 255 UTF-16 units, compared without case through an **up-case table** the volume carries;
 - each directory entry is a **set** of 32-byte entries with a checksum, and a hash of the name to find it fast.
 
-The `fat` crate's `exfat` module (entry NNN, J119's first step) reads it. It checks:
+The `fat` crate's `exfat` module (entry 486, J119's first step) reads it. It checks:
 - the boot region's checksum, falling back to its backup;
 - each set's checksum, and the name's hash;
 - every cluster against the volume and the bitmap.
@@ -2417,7 +2417,7 @@ fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {
 
 `make fatcheck` now also ends with `exfat-check: 67 checks, fsck.exfat and dump.exfat agree` (with exfatprogs installed).
 
-### Since entry NNN: exFAT at /mnt, read only
+### Since entry 487: exFAT at /mnt, read only
 
 `mnt` now serves an exFAT volume too (J119's second step). Three small pieces join the reader to the service:
 - **`ExFatStore`** (`fileserver/src/exfat.rs`), beside `FatStore`. In this step it says it is read-only, so every channel to it is, and an open to write is refused at once. A change asked for anyway is refused with `ReadOnly` (`the files are read-only here`), or with what another store would say first: `NotFound`, `Exists`, `IsDirectory`. Files show as `r--`, directories as `r-x`.
@@ -2428,7 +2428,7 @@ The test disk comes from the same builder as the reader's tests, moved into the 
 
 `make mnt64-test` (and `aarch64-mnt-test`) now ends with `tools/mnt-exfat-test.sh`: two more boots, the volume on a whole disk and in an MBR partition. They type `ls`, `cat` and `wc` (a file whose clusters lie apart, and one with no chain), then `write`, `mkdir` and `rm`, which must each say `the files are read-only here`. Afterwards the disk must be byte for byte as it was made.
 
-### Since entry NNN: exFAT written
+### Since entry 488: exFAT written
 
 The `fat` crate writes exFAT too (`fat/src/exfat/write.rs`, J119's third step), and `mnt` mounts it read-write.
 
@@ -2444,7 +2444,7 @@ The tests cut a run of changes off after each of its writes. `make fatcheck` hol
 
 `make mnt64-test` now writes on `/mnt`. It runs `write`, `mkdir`, `cp` of 78,000 bytes, a `mv` across directories, a rename and an `rm`. Then, on the host, fsck.exfat must find the volume clean, its dirty flag clear, and every file as written. A second boot gives `mnt` a dirty volume, which it must serve read only.
 
-### Since entry NNN: ext4, read
+### Since entry 489: ext4, read
 
 Linux's disks, and many of its sticks, are ext4 (or ext2 and ext3, which it grew from). A crate of its own, `ext4`, reads them, for the same `mnt` (J119):
 - the **superblock**, and the features it says; an incompatible one it does not know is refused by name;
@@ -2475,7 +2475,7 @@ The tests make real unclean volumes with Linux's own `debugfs`: a copy of a volu
 
 `make mnt64-test` boots an unclean volume too and reads the files only its journal holds.
 
-### Since entry NNN: NTFS, read
+### Since entry 490: NTFS, read
 
 Windows' own disks, and the external disks and sticks people carry from it, are NTFS. A crate of its own, `ntfs`, reads them for `mnt`. In NTFS everything is a file, its table of files ($MFT) too, and everything about a file is an **attribute** in its 1 KiB record. The crate reads:
 - **records**, each checked by its update sequence: the last two bytes of every 512 are saved aside and replaced by a number, so a write cut in the middle shows. A torn record is an error naming its byte. A file too big for one record has an **attribute list**, naming the other records its attributes are in;
@@ -2493,12 +2493,12 @@ With this, all four systems J119 names are read: FAT, exFAT, ext4 and NTFS.
 
 - [248 FAT](../docs/journal/248-fat.md)
 - [320 /mnt: a FAT volume on a second disk](../docs/journal/320-files-1.md)
-- Entry NNN, exfat-1: exFAT, read only ([the journal's list](../docs/journal/README.md))
-- Entry NNN, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
-- Entry NNN, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
-- Entry NNN, ext4-1: ext4, read only ([the journal's list](../docs/journal/README.md))
+- Entry 486, exfat-1: exFAT, read only ([the journal's list](../docs/journal/README.md))
+- Entry 487, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
+- Entry 488, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
+- Entry 489, ext4-1: ext4, read only ([the journal's list](../docs/journal/README.md))
 - Entry NNN, ext4-2: an unclean ext4, its journal replayed in memory ([the journal's list](../docs/journal/README.md))
-- Entry NNN, ntfs-1: NTFS, read only ([the journal's list](../docs/journal/README.md))
+- Entry 490, ntfs-1: NTFS, read only ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -2812,7 +2812,7 @@ Through the system:
 - **The file protocol**: ATTRS, ATTR_READ, ATTR_WRITE and ATTR_REMOVE (requests 26 to 29), with the statuses NoAttribute (`ENODATA`) and NotSupported (`ENOTSUP`).
 - **`/tmp`'s memory store** keeps attributes too. /dev, /proc and FAT keep none.
 - **libc**: `getxattr`, `setxattr`, `listxattr` and `removexattr`, each also in its `l` and `f` forms (`sys/xattr.h`).
-- **libc, with types** (entry NNN, `query-c-1`): `fs_write_attr`, `fs_read_attr`, `fs_stat_attr`, `fs_remove_attr` and the attribute directory calls (`fs_attr.h`), after Haiku's - `setxattr` writes bytes and cannot say that they are an int32, which an index needs. The type codes are Haiku's too: `B_INT32_TYPE` is "LONG".
+- **libc, with types** (entry 468, `query-c-1`): `fs_write_attr`, `fs_read_attr`, `fs_stat_attr`, `fs_remove_attr` and the attribute directory calls (`fs_attr.h`), after Haiku's - `setxattr` writes bytes and cannot say that they are an int32, which an index needs. The type codes are Haiku's too: `B_INT32_TYPE` is "LONG".
 - **The `attr` program**.
 - **`cp`** keeps a file's attributes; a move keeps them anyway, being the same file.
 - **On the host**: `tfstool attrs` and `tfstool setattr`.
@@ -2859,7 +2859,7 @@ The index at the back of a book. To find every page that mentions "rivers", you 
 
 ### How TheTaaJ does it
 
-Entry NNN (`query-1`) added version 11:
+Entry 466 (`query-1`) added version 11:
 - **Indexes are files** in a hidden directory of the root, "\x7findexes", one file per indexed attribute: its name, its type, and a record for each file - the value as a sort key and the file's number - in key order. A key is bytes that compare as the values do: a number with its sign bit flipped, big end first; a double's bits turned so negative ones come first; text as its bytes, the first 255 of them.
 - **A file in an index is known by a number**, not a path, so that a rename does not touch the indexes. It is the file's number in the inode table of hard links (section 10.11): a file is given one, with its single name, when it first gets an indexed attribute.
 - **The names map**, a file beside the indexes, says the paths of each numbered file. A query reads it to turn numbers into paths; a rename of a numbered file, or of a directory, updates it.
@@ -2895,11 +2895,11 @@ Through the system:
 - **The file protocol**: QUERY, INDEXES, MKINDEX and RMINDEX (requests 30 to 33), with the statuses BadQuery and NotIndexed. QUERY's answers page, as LIST's do.
 - **The programs** `query` and `index`; **on the host**, `tfstool query`, `mkindex` and `indexes`.
 - **The check** (`tfstool fsck`) compares every index and the names map with the tree, and repair makes them again from it.
-- **libc** (entry NNN, `query-c-1`): `fs_create_index`, `fs_remove_index`, `fs_stat_index` and the index directory (`fs_index.h`); `fs_open_query`, `fs_read_query`, `fs_close_query` and `get_path_for_dirent` (`fs_query.h`). They are Haiku's calls, with one change: Haiku names a volume by its device number, and TheTaaJ asks a directory by its path. A query is a `DIR`, so `readdir` reads it too.
+- **libc** (entry 468, `query-c-1`): `fs_create_index`, `fs_remove_index`, `fs_stat_index` and the index directory (`fs_index.h`); `fs_open_query`, `fs_read_query`, `fs_close_query` and `get_path_for_dirent` (`fs_query.h`). They are Haiku's calls, with one change: Haiku names a volume by its device number, and TheTaaJ asks a directory by its path. A query is a `DIR`, so `readdir` reads it too.
 
 ### Why this way
 
-From entry NNN's table:
+From entry 466's table:
 
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
@@ -2923,7 +2923,7 @@ The test is `make query64-test`, on x86_64 and AArch64; the host asks the disks 
 
 ### Read more
 
-- Entry NNN, query-1: Indexes and queries, TaajFS version 11 ([the journal's list](../docs/journal/README.md))
+- Entry 466, query-1: Indexes and queries, TaajFS version 11 ([the journal's list](../docs/journal/README.md))
 
 ## 10.29 Live queries
 
@@ -2937,12 +2937,12 @@ A saved search that emails you. You search once and get the results, then get a 
 
 ### How TheTaaJ does it
 
-Entry NNN (`live-1`) added the LIVE request (34), built on watches (section 10.23):
+Entry 467 (`live-1`) added the LIVE request (34), built on watches (section 10.23):
 - **The client hands over a channel**, as for a watch, with the query. The service sends ENTERED with each path that matches, then CURRENT: the first answer is complete.
 - **After each commit** whose changes touch the directory - anything at or under it, or a move into or out of it - the service asks the query again and sends the difference: LEFT for paths gone, ENTERED for paths new.
 - **It ends with ENDED** when it cannot be asked any more: its index was removed, or its directory. A full channel loses events and says OVERFLOWED first, as a watch does, so the client asks again.
 - **It survives a restart** of the file service, kept in the hold like a watch, and asked again.
-- **From C** (entry NNN, `query-c-1`): `fs_open_query` with `B_LIVE_QUERY` reads the first answer as a `DIR`, then `fs_read_query_update` gives each change - `B_ENTRY_CREATED` or `B_ENTRY_REMOVED` with a path, `B_QUERY_OVERFLOWED`, `B_QUERY_ENDED`. Haiku sends these as messages to a port instead.
+- **From C** (entry 468, `query-c-1`): `fs_open_query` with `B_LIVE_QUERY` reads the first answer as a `DIR`, then `fs_read_query_update` gives each change - `B_ENTRY_CREATED` or `B_ENTRY_REMOVED` with a path, `B_QUERY_OVERFLOWED`, `B_QUERY_ENDED`. Haiku sends these as messages to a port instead.
 
 `fileserver/src/live.rs:87-96`
 
@@ -2963,7 +2963,7 @@ Changes the service commits together are told as one difference: a value set and
 
 ### Why this way
 
-From entry NNN's table:
+From entry 467's table:
 
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
@@ -2986,7 +2986,7 @@ The test is `make live64-test`, on x86_64 and AArch64: `livecheck` checks each o
 
 ### Read more
 
-- Entry NNN, live-1: Live queries ([the journal's list](../docs/journal/README.md))
+- Entry 467, live-1: Live queries ([the journal's list](../docs/journal/README.md))
 
 ## 10.30 Version 12: indexes as trees
 
@@ -3000,7 +3000,7 @@ A library's card catalogue in drawers. Adding a card means opening one drawer, n
 
 ### How TheTaaJ does it
 
-Entry NNN (`index-tree-1`) added version 12:
+Entry 469 (`index-tree-1`) added version 12:
 - **The tree is the index file's own blocks.** Node 0 is a header (the attribute, its type, the root, the height, the record count, the free list); every other block is a leaf, an inner node or free. A node names others by their block number in the file, so a node that changes is written to a new place on the disk (copy-on-write, as every block) without its parent changing: only the file's pointers to its blocks are written again.
 - **Leaves split when they pass 4 KiB, and are joined or refilled from a neighbour when they fall under a quarter full.** A freed node goes on a free list in the file and is used again before the file grows.
 - **The code is in `taajfs/src/btree.rs`**, which reads nothing itself: the volume gives it nodes, and it hands back the nodes to write. It is tested against Rust's own ordered set with 20,000 random changes.
@@ -3046,7 +3046,7 @@ On a test volume whose index is 38 blocks long, one attribute change writes 48 b
 
 ### Read more
 
-- Entry NNN, index-tree-1: Indexes as B+trees, TaajFS version 12 ([the journal's list](../docs/journal/README.md))
+- Entry 469, index-tree-1: Indexes as B+trees, TaajFS version 12 ([the journal's list](../docs/journal/README.md))
 
 ## 10.31 Version 13: the names map by directory
 
@@ -3060,7 +3060,7 @@ Addresses on letters versus a street directory. If every letter in a filing cabi
 
 ### How TheTaaJ does it
 
-Entry NNN (`names-tree-1`) added version 13. The names map's file is a B+tree (`taajfs/src/names.rs` over `btree.rs`) of four kinds of record:
+Entry 470 (`names-tree-1`) added version 13. The names map's file is a B+tree (`taajfs/src/names.rs` over `btree.rs`) of four kinds of record:
 - **`f` number dir name**: file `number` is called `name` in directory `dir`. A file with two names (a hard link) has two.
 - **`d` dir name → parent**: directory `dir` is called `name` in `parent`, so a path can be built back up to the root (number 1).
 - **`p` parent name → dir**: the same, found from a path going down.
@@ -3110,7 +3110,7 @@ On a test volume, renaming a directory with 300 indexed files under it writes 21
 
 ### Read more
 
-- Entry NNN, names-tree-1: The names map by directory, TaajFS version 13 ([the journal's list](../docs/journal/README.md))
+- Entry 470, names-tree-1: The names map by directory, TaajFS version 13 ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -3126,7 +3126,7 @@ A library catalogue by author only, versus one also by title and by date. The au
 
 ### How TheTaaJ does it
 
-Entry NNN (`own-index-1`) added version 14.
+Entry 471 (`own-index-1`) added version 14.
 - **`make_index` takes `name` (a string), `size` (an int64) and `modified` (a time, in seconds).** Any other type for them is refused. The `index` program picks the type when none is given.
 - **Only regular files are held**: not symbolic links, not directories.
 - **One function gives a file's keys** for any index, an attribute's or a file's own: `Indexed::keys`. Building an index, keeping it and checking it all ask it.
@@ -3174,7 +3174,7 @@ Entry NNN (`own-index-1`) added version 14.
 
 ### Read more
 
-- Entry NNN, own-index-1: A file's own name, size and time indexed, TaajFS version 14 ([the journal's list](../docs/journal/README.md))
+- Entry 471, own-index-1: A file's own name, size and time indexed, TaajFS version 14 ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -3190,7 +3190,7 @@ A photograph of a whiteboard. Taking it costs nothing, and the board can be wipe
 
 ### How TheTaaJ does it
 
-Entry NNN (`snap-1`) added version 15.
+Entry 472 (`snap-1`) added version 15.
 - **A snapshot is a directory entry.** The root has a hidden directory (`SNAPSHOTS_DIR`, its name starting with the DEL byte, as the inode table's and the indexes' do), and each entry in it is a root directory: the live root as it was, less that directory.
 - **Taking one** writes a copy of the root's directory without the snapshots' entry, and the entry. Everything else is shared.
 - **Freeing** is the work. A block is free when neither the live tree nor any snapshot reaches it. An ordinary commit still compares the old tree with the new (entry 080's way, section 10.4) and frees what only the old one reached, except what a snapshot reaches. Those blocks are walked once, and walked again only when a snapshot is taken or deleted, since a snapshot never changes. A commit that takes or deletes one walks the whole new tree instead.
@@ -3234,7 +3234,7 @@ On the host: `tfstool snapshot v.img take before`, change a file, then `tfstool 
 
 ### Read more
 
-- Entry NNN, snap-1: Snapshots of a TaajFS volume, version 15 ([the journal's list](../docs/journal/README.md))
+- Entry 472, snap-1: Snapshots of a TaajFS volume, version 15 ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -3250,7 +3250,7 @@ A spare key kept at a fixed place, say under the third flowerpot. Nobody writes 
 
 ### How TheTaaJ does it
 
-Entry NNN (`copies-1`) added version 16.
+Entry 473 (`copies-1`) added version 16.
 - **The copy of block `n` is at `copy_of(n)`,** half the data area further on. Nothing records it. The pointer to `n` carries `n`'s CRC32 (section 10.10), and a block at the copy's place is believed only if it has that sum.
 - **Every metadata block is written with its copy**, to a pair of blocks found free together. Every walk that counts a metadata block for the free map counts its copy, so a copy is used exactly while its block is.
 - **A read that fails its check reads the copy.**
@@ -3286,11 +3286,11 @@ Entry NNN (`copies-1`) added version 16.
 
 ### The scrub, on TheTaaJ
 
-A read falls back to the copy, but the bad block stays bad until something writes it again. **A scrub** reads every metadata block with its copy and writes the bad one of a pair again from the good one, while the volume is in use. Entry NNN (`copies-2`) added it to the file service, as the file protocol's SCRUB request, and a `scrub` program to ask for it.
+A read falls back to the copy, but the bad block stays bad until something writes it again. **A scrub** reads every metadata block with its copy and writes the bad one of a pair again from the good one, while the volume is in use. Entry 480 (`copies-2`) added it to the file service, as the file protocol's SCRUB request, and a `scrub` program to ask for it.
 - **The list:** the walk that builds the free map, run on a bitmap of its own, records every block it marks as metadata, with the check its pointer carries. Only those are on the list: a data block has no copy, and what lies at its "copy's" place belongs to another file.
 - **The reads go past the cache to the disk** (`read_medium`): a block cached before the disk went bad would look good.
 - **In steps:** 32 pairs at a time, whenever no request is waiting, and after every group of requests, so other programs are never kept waiting long.
-- **No walk at the start** (entry NNN, `scrub-steps-1`): the walk itself goes in steps, a stack of what is left to visit and two bits a block (done, finished), with no list of every block. On a volume of 50,000 files the start took 4.2 seconds before, longer than init's watchdog allows, and the longest step 4.4 seconds; now the start takes microseconds and the longest step about 8 ms.
+- **No walk at the start** (entry 484, `scrub-steps-1`): the walk itself goes in steps, a stack of what is left to visit and two bits a block (done, finished), with no list of every block. On a volume of 50,000 files the start took 4.2 seconds before, longer than init's watchdog allows, and the longest step 4.4 seconds; now the start takes microseconds and the longest step about 8 ms.
 - **A commit between steps:** it tells the scrub what it freed and what it wrote, which it works out for its free map anyway. The scrub clears the freed blocks' marks, takes the written ones as done (written with their copies), and starts again at the new root, passing over finished subtrees. Every pointer it follows is read in the tree as it is now, so a mend never writes old bytes to a block given out again.
 
 | Decision | Chosen | Rejected, and why |
@@ -3306,9 +3306,9 @@ On TheTaaJ, on a disk with copies, type `scrub`: it says how many metadata block
 
 ### Read more
 
-- Entry NNN, copies-1: A copy of every metadata block, and mending from it, version 16 ([the journal's list](../docs/journal/README.md))
-- Entry NNN, copies-2: A scrub on TheTaaJ ([the journal's list](../docs/journal/README.md))
-- Entry NNN, scrub-steps-1: the scrub's walk in steps ([the journal's list](../docs/journal/README.md))
+- Entry 473, copies-1: A copy of every metadata block, and mending from it, version 16 ([the journal's list](../docs/journal/README.md))
+- Entry 480, copies-2: A scrub on TheTaaJ ([the journal's list](../docs/journal/README.md))
+- Entry 484, scrub-steps-1: the scrub's walk in steps ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -3327,13 +3327,13 @@ A notebook's index: one page of entries is enough for a thin notebook. A thick o
 
 ### How TheTaaJ does it
 
-Entry NNN (`names255-1`) added version 17.
+Entry 474 (`names255-1`) added version 17.
 - **Names of up to 255 bytes.** An entry of a version-8 directory block takes up to five 64-byte slots: 40 bytes of name in the first, then 60 in each slot after. A name of up to 64 bytes is written byte for byte as before, so only a longer name raises the volume.
-- **Programs reach them** since entry NNN (`names255-2`): the file protocol's version 2 sends a path's length in two bytes, takes names of 255 bytes (`COMPONENT_MAX`) and paths of 4095 (`NAME_MAX`, one less than C's `PATH_MAX`, 4 KiB). libc's `NAME_MAX`, `PATH_MAX` and `pathconf` are read from those constants. Version 2's requests are numbered from 65, so a program built for version 1 is answered `OldProtocol` and its request is never misread.
+- **Programs reach them** since entry 478 (`names255-2`): the file protocol's version 2 sends a path's length in two bytes, takes names of 255 bytes (`COMPONENT_MAX`) and paths of 4095 (`NAME_MAX`, one less than C's `PATH_MAX`, 4 KiB). libc's `NAME_MAX`, `PATH_MAX` and `pathconf` are read from those constants. Version 2's requests are numbered from 65, so a program built for version 1 is answered `OldProtocol` and its request is never misread.
 - **A free map of two levels.** A map of more chunks than its index names (past about 32 GiB) has the magic "JAM9". Each pointer in its index names a group block of 341 chunk pointers. That reaches about 10.6 TiB. A commit writes again only the groups whose chunks moved.
 - **A features word.** Version 16 meant "every metadata block has a copy" (section 10.34). From 17 on, copies are a bit in the superblock's spare word, so a volume can have long names without paying for copies.
 - **`Volume::resize`** changes the block count in one commit, the tree unchanged. Growing needs the device to have the blocks. Shrinking needs every block past the new end free; otherwise it fails with how many are in use, changing nothing. Copies are placed by the volume's size (`copy_of`), so a volume with them has them dropped, resized, and made again at their new places.
-- **Growing while mounted** (entry NNN, `fstools-1`): the file protocol's RESIZE (104) and the program `growfs` make the volume as big as its disk or partition, or a number of blocks given, while programs use it. Never smaller: shrinking is `tfstool shrink`'s, on a volume nothing has mounted. A volume with copies has them dropped and made again, as `Volume::resize` does offline; the service refuses while a scrub or a trim runs, whose places would move.
+- **Growing while mounted** (entry 481, `fstools-1`): the file protocol's RESIZE (104) and the program `growfs` make the volume as big as its disk or partition, or a number of blocks given, while programs use it. Never smaller: shrinking is `tfstool shrink`'s, on a volume nothing has mounted. A volume with copies has them dropped and made again, as `Volume::resize` does offline; the service refuses while a scrub or a trim runs, whose places would move.
 
 `taajfs/src/format.rs:980-990`
 
@@ -3366,8 +3366,8 @@ On the host: `tfstool put v.img "$(printf 'L%.0s' {1..255})" file` raises the vo
 
 ### Read more
 
-- Entry NNN, names255-1: Names of 255 bytes, a free map of two levels, and resizing, version 17 ([the journal's list](../docs/journal/README.md))
-- Entry NNN, names255-2: the file protocol's version 2, names of 255 bytes for programs ([the journal's list](../docs/journal/README.md))
+- Entry 474, names255-1: Names of 255 bytes, a free map of two levels, and resizing, version 17 ([the journal's list](../docs/journal/README.md))
+- Entry 478, names255-2: the file protocol's version 2, names of 255 bytes for programs ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -3386,9 +3386,9 @@ A library returns shelves to the building only after the new catalogue is printe
 
 ### How TheTaaJ does it
 
-Entry NNN (`trim-1`) added version 18.
-- **Discards, a commit late.** A commit writes its new tree into one superblock slot; the other slot still names the tree before. That older tree is what a check falls back to, so its blocks must stay readable. So the blocks a commit frees are discarded at the next commit, and only those still free then. They are told in runs, one request per run. `BlockDevice::discard` does nothing unless a device says otherwise; the host tool punches holes in the image. On TheTaaJ (entry NNN, `trim-2`) the file service asks its disk once, at mount, whether it takes the block protocol's DISCARD, and sends each range rounded inward to the disk's unit and split at its largest count. A disk that answers Unsupported is asked for none again.
-- **On TheTaaJ** (entry NNN, `fstools-1`): `fstrim` asks the file service's TRIM (101), done in steps between other requests, as a scrub is. A commit between two steps changes which tree the other slot holds, so the next step walks it again first. The whole-volume pass also keeps the other slot's free map, which a mount of that slot reads. A disk that takes no discards answers NotSupported: no count of blocks nothing was told of. `quota` reads and sets quotas through QUOTA_GET (102) and QUOTA_SET (103), and libc's `quotactl` (Q_GETQUOTA, Q_SETQUOTA) does the same for C programs. All four requests are answered only on the root channel that may change files: ReadOnly on one for reading, NotPermitted on an opened file's.
+Entry 475 (`trim-1`) added version 18.
+- **Discards, a commit late.** A commit writes its new tree into one superblock slot; the other slot still names the tree before. That older tree is what a check falls back to, so its blocks must stay readable. So the blocks a commit frees are discarded at the next commit, and only those still free then. They are told in runs, one request per run. `BlockDevice::discard` does nothing unless a device says otherwise; the host tool punches holes in the image. On TheTaaJ (entry 477, `trim-2`) the file service asks its disk once, at mount, whether it takes the block protocol's DISCARD, and sends each range rounded inward to the disk's unit and split at its largest count. A disk that answers Unsupported is asked for none again.
+- **On TheTaaJ** (entry 481, `fstools-1`): `fstrim` asks the file service's TRIM (101), done in steps between other requests, as a scrub is. A commit between two steps changes which tree the other slot holds, so the next step walks it again first. The whole-volume pass also keeps the other slot's free map, which a mount of that slot reads. A disk that takes no discards answers NotSupported: no count of blocks nothing was told of. `quota` reads and sets quotas through QUOTA_GET (102) and QUOTA_SET (103), and libc's `quotactl` (Q_GETQUOTA, Q_SETQUOTA) does the same for C programs. All four requests are answered only on the root channel that may change files: ReadOnly on one for reading, NotPermitted on an opened file's.
 - **A whole-volume pass** (`Volume::trim`, `tfstool trim`, like Linux's `fstrim`) tells every free block, except those the other slot's tree reaches.
 - **Quotas in a hidden file.** `\x7fquotas` in the root, beside the inode table and the snapshots, holds each owner's limits and use. A feature bit in the superblock says the volume keeps them.
 - **Counted at each commit.** What a change does to each owner is found from the two trees' difference, the way the free map is kept: only the directories whose blocks differ are read. A directory moved whole is no change. A change that takes an owner past a limit is refused, and nothing is written. Shrinking and deleting are always allowed, and so is a roll back to a snapshot.
@@ -3422,9 +3422,9 @@ At TheTaaJ's shell: `quota set 0 1 0`, then any write is refused, "over the disk
 
 ### Read more
 
-- Entry NNN, trim-1: TRIM, quotas per owner and compressed files, version 18 ([the journal's list](../docs/journal/README.md))
-- Entry NNN, trim-2: TRIM on TheTaaJ's own disks, through the block protocol's DISCARD ([the journal's list](../docs/journal/README.md))
-- Entry NNN, fstools-1: TRIM, quotas and growth on TheTaaJ - fstrim, quota, growfs, quotactl ([the journal's list](../docs/journal/README.md))
+- Entry 475, trim-1: TRIM, quotas per owner and compressed files, version 18 ([the journal's list](../docs/journal/README.md))
+- Entry 477, trim-2: TRIM on TheTaaJ's own disks, through the block protocol's DISCARD ([the journal's list](../docs/journal/README.md))
+- Entry 481, fstools-1: TRIM, quotas and growth on TheTaaJ - fstrim, quota, growfs, quotactl ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -3440,7 +3440,7 @@ The gauge on a fuel tank. It tells you nothing about any one trip, only how much
 
 ### How TheTaaJ does it
 
-Entry NNN (`df-1`, K227) added the file protocol's request 35, **SPACE** (99 since the protocol's version 2, entry NNN `names255-2`). It goes to the volume a path is on, as STAT does. Its answer is the block size, the blocks, the free blocks and those a program may have, the longest name, and a read-only flag. Each store says what it knows:
+Entry 481 (`df-1`, K227) added the file protocol's request 35, **SPACE** (99 since the protocol's version 2, entry 481 `names255-2`). It goes to the volume a path is on, as STAT does. Its answer is the block size, the blocks, the free blocks and those a program may have, the longest name, and a read-only flag. Each store says what it knows:
 - **TaajFS:** the superblock's blocks and the free map's count. Every free block is a program's to have, since a commit that would not fit is refused (Full) and leaves the volume as it was.
 - **FAT:** its clusters and the free ones, which FSInfo says or the table is counted for.
 - **Files in memory, `/proc`, `/dev`, `/system`:** cannot say, and answer NotSupported rather than make a number up.
@@ -3478,7 +3478,7 @@ At TheTaaJ's shell: `df`, `df -h`, `df /mnt /tmp` (with a FAT volume on a second
 
 ### Read more
 
-- Entry NNN, df-1: How full a volume is, SPACE, statvfs and df ([the journal's list](../docs/journal/README.md))
+- Entry 479, df-1: How full a volume is, SPACE, statvfs and df ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -3494,7 +3494,7 @@ A small note pinned to the front of a folder, instead of filed inside it: one th
 
 ### How TheTaaJ does it
 
-Entry NNN (`inline-1`) added version 19.
+Entry 482 (`inline-1`) added version 19.
 - **How much fits:** a version-8 inode is one 4 KiB block whose header takes 80 bytes. Pointers to the data blocks go after it, or a symbolic link's target. A file kept in its inode needs no pointers, so the rest, **4016 bytes**, holds its bytes.
 - **When:** every change that leaves a file that small stores it in its inode: a write, a whole file put, a cut. One that grows it past 4016 bytes writes its bytes out to a block first. A big file cut small moves back in.
 - **The mark:** the inode's depth says `INLINE_DEPTH`, which no other inode has. A feature bit says the volume keeps such files, in both superblock slots before the first one is written. Code of version 18 would read an inline file as holes, so it refuses the volume by its version.
@@ -3530,7 +3530,7 @@ After a boot test has written small files, its disk is version 19 and `tfstool d
 
 ### Read more
 
-- Entry NNN, inline-1: small files in their inodes, version 19 ([the journal's list](../docs/journal/README.md))
+- Entry 482, inline-1: small files in their inodes, version 19 ([the journal's list](../docs/journal/README.md))
 
 ---
 
@@ -3546,7 +3546,7 @@ A serial number engraved on a book rather than written on the shelf it stands on
 
 ### How TheTaaJ does it
 
-Entry NNN (`volid-1`) added version 20.
+Entry 483 (`volid-1`) added version 20.
 - **Where:** in the superblock, right after version 8's extension: 16 bytes at byte 72, then a CRC32 of the 88 bytes before it at byte 88. Feature bit 16 says it is there. A slot whose id is not what was written is not trusted, as any damaged superblock.
 - **Made:** `tfstool mkfs` gives a new volume a random id. `--volume-id` sets one, and `--no-volume-id` gives none, for a version-1 image the C tool can read. The file service gives a volume without an id one at its first change, from the kernel's random source. A volume only mounted or only read keeps its version.
 - **Kept:** every commit carries it over, so it survives a resize, copies, snapshots, a roll back and repair. `tfstool clone-id` gives a copied image a new one, so two copies can be told apart.
@@ -3577,7 +3577,7 @@ pub const SUPER20_SIZE: usize = VOLUME_ID_AT + VOLUME_ID_SIZE + 4;
 
 ### Read more
 
-- Entry NNN, volid-1: a volume id, version 20 ([the journal's list](../docs/journal/README.md))
+- Entry 483, volid-1: a volume id, version 20 ([the journal's list](../docs/journal/README.md))
 
 ---
 

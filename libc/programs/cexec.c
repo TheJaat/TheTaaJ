@@ -123,7 +123,7 @@ int main(int argc, char **argv)
     snprintf(words[4], sizeof words[4], "%d", failed);
     char *again[] = {"cexec", "after", words[0], words[1], words[2], words[3], words[4], NULL};
     fflush(stdout); /* what is buffered would go with this program */
-    execv("/cexec", again);
+    execv("/bin/cexec", again); /* where the disk keeps programs */
     printf("cexec: the exec of itself failed: %s\n", strerror(errno));
     return 1;
 }

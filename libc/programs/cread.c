@@ -1,5 +1,5 @@
 /* cread - reads a file whole, the two ways a C program reads a big file
- * (fread-big-1, journal entry NNN): built for cpbig64-test alone.
+ * (fread-big-1, journal entry 500): built for cpbig64-test alone.
  *
  *   cread fread FILE   one fread of the whole file into a buffer as big:
  *                      past the stream's buffer, straight into the caller's

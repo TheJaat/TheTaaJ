@@ -1424,8 +1424,8 @@ TheTaaJ (`make run64`), from entry 279's testing note:
 ### Read more
 
 - [279 DHCP, DNS, and the network measured](../docs/journal/279-net-2.md)
-- Entry NNN, hosts-1: `/etc/hosts` and `localhost` before DNS ([the journal's list](../docs/journal/README.md))
-- Entry NNN, dns6-1: IPv6's addresses (AAAA), names of addresses (PTR, getnameinfo), DNS over TCP ([the journal's list](../docs/journal/README.md))
+- Entry 504, hosts-1: `/etc/hosts` and `localhost` before DNS ([the journal's list](../docs/journal/README.md))
+- Entry 505, dns6-1: IPv6's addresses (AAAA), names of addresses (PTR, getnameinfo), DNS over TCP ([the journal's list](../docs/journal/README.md))
 
 ## Random initial sequence numbers, IP fragments and ICMP errors, and who may listen where
 
@@ -2180,7 +2180,7 @@ The other way, `send_out` takes the program's records while the connection has r
 
 ### Read more
 
-- Entry NNN, net-rings-1: a stream's bytes through shared rings ([the journal's list](../docs/journal/README.md))
+- Entry 503, net-rings-1: a stream's bytes through shared rings ([the journal's list](../docs/journal/README.md))
 
 ## IPv6
 

@@ -132,7 +132,11 @@ def unsafe():
     done = subprocess.run(["make", "--no-print-directory", "unsafe-check"], cwd=ROOT, capture_output=True, text=True)
     if done.returncode != 0:
         said = [l for l in (done.stdout + done.stderr).splitlines() if l.strip()]
-        problems.append("unsafe-check: " + " / ".join(said[-6:]))
+        # The lines naming an error first, then the end: night-b2's third
+        # try (2026-12-12) kept only the last six, "1 error generated" and
+        # a build script's panic - the compiler's own message was lost.
+        errors = [l.strip() for l in said if "error:" in l or "error[" in l][:4]
+        problems.append("unsafe-check: " + " / ".join(errors + said[-6:]))
 
 
 entry()

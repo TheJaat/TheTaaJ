@@ -416,6 +416,27 @@ mod tests {
     }
 
     #[test]
+    fn a_labels_large_text_is_centred_and_cut_to_what_fits() {
+        let t = theme();
+        let scale = 2 * TEXT_SCALE;
+        let cell = (GLYPH_WIDTH + 1) * scale;
+        let (w, h) = (5 * cell, text_height() * 2 + 10);
+        // Which columns have text's colour in them, for `text`.
+        let columns = |text: &[u8]| -> Vec<u32> {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+            Label { rect: Rect::new(0, 0, w, h) }.draw_large(&mut surface, text, scale, &t);
+            assert_eq!(surface.get(0, 0), Some(t.panel), "on the panel's colour");
+            (0..w).filter(|&x| (0..h).any(|y| surface.get(x as i32, y as i32) == Some(t.text))).collect()
+        };
+        // One letter: in the middle cell of the five, nowhere else.
+        let one = columns(b"H");
+        assert!(!one.is_empty() && one.iter().all(|&x| (2 * cell..3 * cell).contains(&x)), "{one:?}");
+        // Nine: the five that fit.
+        assert_eq!(columns(b"HHHHHHHHH"), columns(b"HHHHH"));
+    }
+
+    #[test]
     fn a_frame_is_drawn_round_the_content_and_not_on_it() {
         let mut d = Desktop::new(400, 300);
         let (id, _) = d.open(b"hi", 100, 50, true, Some((10, 20))).unwrap();
