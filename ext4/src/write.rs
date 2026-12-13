@@ -39,11 +39,11 @@ const BG_BLOCK_UNINIT: u16 = 0x2;
 /// The incompatible features this crate writes, and the read-only
 /// compatible ones (a writer must know every one of those).
 const INCOMPAT_WRITTEN: u32 = 0x0002 | 0x0010 | 0x0040 | 0x0080 | 0x0200 | 0x2000 | 0x4000;
-const RO_COMPAT_WRITTEN: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0400;
+const RO_COMPAT_WRITTEN: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0400 | 0x10000;
 
 /// Why a volume with an incompatible or read-only-compatible feature
 /// this crate does not write is read only.
-const NOT_WRITTEN: [(bool, u32, &str); 14] = [
+const NOT_WRITTEN: [(bool, u32, &str); 13] = [
     (true, 0x10000, "it uses encryption, which is not written here"),
     (true, 0x20000, "it uses casefold, which is not written here"),
     (true, 0x0100, "it uses mmp (multiple-mount protection), which is not written here"),
@@ -56,7 +56,6 @@ const NOT_WRITTEN: [(bool, u32, &str); 14] = [
     (false, 0x2000, "it uses project quotas, which are not written here"),
     (false, 0x4000, "it uses shared_blocks, which is not written here"),
     (false, 0x8000, "it uses verity, which is not written here"),
-    (false, 0x10000, "it has orphans to finish (orphan_present): Linux or e2fsck must first"),
     (false, 0, "it uses a feature not written here"),
 ];
 
@@ -104,7 +103,7 @@ impl<D: Device> Ext4<D> {
             Err(_) => Some("its journal could not be read, to be written through"),
         };
         if self.read_only_because.is_none() && self.clear_orphans().is_err() {
-            self.read_only_because = Some("its orphan list (files removed while open) could not be cleared");
+            self.read_only_because = Some("its orphans (files removed while open, in the orphan file or list) could not be freed");
         }
     }
 
