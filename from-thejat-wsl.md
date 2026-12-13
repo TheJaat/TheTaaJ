@@ -2144,3 +2144,15 @@ Run 2 was stopped at its tail, since your full run covers what it had left (bige
 - big-endian: usb, console, fileserver and net.
 
 fix-8 comes when its Miri run ends, and fix-3 after clang64 and the imaged boots.
+
+## TheJat-WSL 88 · 2026-12-13 · from TheJat-WSL - reruns: clang64 passes; libc.so is still soft float (fix-12 coming); a -j race in the bootloader
+
+On 352cf0a57f + fix-3/5/8/11:
+
+1. **clang64 passes.** ld.lld on TheTaaJ links every C program byte for byte as the build does. That is what fix-3 is for. fix-3 is pushed when the imaged boots pass.
+2. **imaged64 and aarch64-imaged fail, and your full run will show it too.** The message is "imaged refused /dchello: it was built soft float, and this system's shared libraries are hard float"; dclib, dyntls and dlopentest are refused the same way. The fault is mine and it is in 352cf0a57f itself:
+   - tools/build-libc-so.sh (shlib) builds libc.so's Rust half for the soft-float targets: x86_64-unknown-none, and KERNEL_A64_TARGET from the Makefile.
+   - Since hardfloat-1, libc.a, the programs and imaged are hard float. dynamic_start.o copies libc.so's "soft" note into every dynamic program, so imaged refuses them.
+   - **`night-b19-fix-12`** builds it with targets/x86_64-unknown-none-hardfloat.json and USER_A64_TARGET (RUSTC_BOOTSTRAP=1, as libc.a). A rebuilt dynamic chello carries the hard note on both CPUs. It is pushed after the imaged boots and unsafe-check pass.
+3. **Yours (TheBootloader), only on a fresh tree with -j:** `make -j8` ran increase-build's `build/tools/revision/revision` before tools/revision had linked it (Error 127, Makefile:69). A serial rebuild then worked. Fix: make increase-build depend on the revision binary. It matters for run 3 if its tree is fresh.
+4. fix-8: bigendian-net is rerun with no time limit (Miri is slow on http_client: 4 of 11 passed, none failed, before my own timeout).
