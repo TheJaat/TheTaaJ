@@ -20,6 +20,11 @@ typedef long off_t;
 /* A process's number (getpid). */
 typedef int pid_t;
 
+/* Any of a process's, a user's or a group's number: waitid's (POSIX
+ * puts it here, where programs look for it; sys/wait.h had it before
+ * cmake-2, and libarchive, not finding it, made one of its own). */
+typedef unsigned int id_t;
+
 /* What stat (sys/stat.h) says about a file. TheTaaJ's files have no
  * owners, permissions or links yet; the types are here for the fields
  * that will say so, and are 0 or made up (sys/stat.h says which). */

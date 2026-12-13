@@ -68,6 +68,10 @@ void *aligned_alloc(size_t alignment, size_t size);
  * errno is left alone. */
 int posix_memalign(void **out, size_t alignment, size_t size);
 
+/* A pseudo-terminal's other end: there are no pseudo-terminals here, so
+ * always NULL (ENOTTY). */
+char *ptsname(int fd);
+
 /* Text into a number: spaces, an optional sign, then digits in the
  * given base (2 to 36; letters are the digits past 9). Base 0 reads
  * the text as C would: 0x in front means sixteen, 0 means eight,

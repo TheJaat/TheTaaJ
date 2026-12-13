@@ -160,7 +160,10 @@ modtime(struct name *np)
 		np->n_tim.tv_sec = artime(name, member);
 		np->n_tim.tv_nsec = 0;
 	} else if (stat(name, &info) < 0) {
-		if (errno != ENOENT)
+		// TheTaaJ (cmake-3): "a/b" where a is a file is not there
+		// either (ENOTDIR) - CMake's Makefiles name such targets
+		// ("cmTC_1234/fast") after a program of the same name is made.
+		if (errno != ENOENT && errno != ENOTDIR)
 			error("can't open %s: %s", name, strerror(errno));
 		np->n_tim.tv_sec = 0;
 		np->n_tim.tv_nsec = 0;

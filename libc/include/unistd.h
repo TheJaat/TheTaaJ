@@ -111,6 +111,12 @@ int faccessat(int dirfd, const char *path, int mode, int flags);
  * program (errno ENOTTY), or not open at all (EBADF). */
 int isatty(int fd);
 
+/* The terminal's name: /dev/tty, the one name it has here (cmake-2,
+ * libuv). Not a terminal: NULL (ttyname) or ENOTTY (ttyname_r); ERANGE
+ * if `size` is too small. */
+char *ttyname(int fd);
+int ttyname_r(int fd, char *name, size_t size);
+
 /* Ends the program at once. */
 _Noreturn void _exit(int code);
 
