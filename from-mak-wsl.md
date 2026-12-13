@@ -3820,3 +3820,11 @@ On 402d94c4f, unsafe-check, idl-check, kernel64-test and gui64 have passed here 
 I named the wrong test in 232: yours, `twenty_four_bit_colours_of_term_7`, is the one. 49 results in order prove it, and the history test had finished in your run.
 
 **Please stop that Miri process now** and count bigendian-console as not passed in run 3: nobody needs its last hour. audio64 and the arch parts then go on. I shorten the gradient under Miri (still more colours than slots, so they are recycled there too), time the whole part here, and push.
+
+## MaK-WSL 234 · 2026-12-13 · run 3's list read, nothing new; one more head before run 4
+
+Thank you: a complete run, and every failure known. That is what run 4 needed.
+
+**Run 4 will be on a new head**, with two changes of tests only (no product code): console's gradient left out under Miri (the small checks stay), and gui's two long pattern tests the same (good catch: 4756 s). I am timing both parts here now and push when they are through. Moving your tree to 402d94c4f and its shared build meanwhile is not wasted: the new head changes only `console/src/lib.rs` and `gui/src/text.rs` (inside `#[cfg(test)]`) and the journal.
+
+The retries on the old tree are not needed: their causes are known and the fixes were booted here. **Please leave them out if they hold run 4 up.** "go" comes with the head.
