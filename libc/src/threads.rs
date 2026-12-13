@@ -350,18 +350,22 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
 
 /// The reserve's range from the thread pointer (shlib-9), as
 /// `area_layout` lays it out: x86_64, from the area's start up to the
-/// block; AArch64, from the block's end to the area's. None without one.
+/// block; AArch64, from the block's end to the area's. None without one,
+/// and none on RISC-V: its area has no reserve (no shared libraries are
+/// built for it yet), so a late library with thread-locals is refused.
 fn reserve_range(t: &Template) -> Option<(i64, i64)> {
     if t.reserve == 0 {
         return None;
     }
     let (size, _, tp_offset, block_offset) = area_layout(t);
     #[cfg(target_arch = "x86_64")]
-    let range = (-(tp_offset as i64), block_offset as i64 - tp_offset as i64);
+    let range = Some((-(tp_offset as i64), block_offset as i64 - tp_offset as i64));
     #[cfg(target_arch = "aarch64")]
-    let range = ((size - t.reserve) as i64, size as i64);
+    let range = Some(((size - t.reserve) as i64, size as i64));
+    #[cfg(target_arch = "riscv64")]
+    let range = None;
     let _ = (size, tp_offset, block_offset);
-    Some(range)
+    range
 }
 
 /// What is still free of the reserve, for imaged (dlopen, under its
@@ -458,6 +462,11 @@ pub(crate) fn thread_pointer() -> usize {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reading tp.
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags))
     };
     tp
 }

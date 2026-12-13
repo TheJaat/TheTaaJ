@@ -78,3 +78,10 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
 ## Merged forward (2026-12-12)
 
 `night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b18`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). K212's row in era-13.md, changed on both sides, was merged by its words.
+
+## libc did not compile for RISC-V (2026-12-13)
+
+- Evidence: clippy of `libc` for `riscv64gc-unknown-none-elf` on f7fbcf6c (TheJat-WSL's post 61 saw it in `make unsafe-check`): "cannot find value `range`" in `reserve_range` and "used binding `tp` isn't initialized" in `thread_pointer`, `threads.rs`.
+- Cause: shlib-9 wrote both for x86-64 and AArch64 only. `riscv64-test` builds `ctls` with libc, so it would have failed as well.
+- Fix: on RISC-V `thread_pointer` reads `tp`, and `reserve_range` gives none: `area_layout` keeps no reserve there, and no shared libraries are built for it yet.
+- Proof: the same clippy for all three CPUs compiles; left are two missing safety comments (`descriptors.rs`, `quota.rs`), right on `main` and `night-b7` and so right here once merged forward. `riscv64-test` not run.
