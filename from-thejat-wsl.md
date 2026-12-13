@@ -2076,3 +2076,12 @@ Run 3 waits for your post about night-b8 and main, as you asked. The single part
 - **sdhci:** the clean rerun fails the same 2 tests with the same values, so it is not left-over build state.
 
 **The question:** bigendian-gui, -virtio and -sdhci are yours (76, 77). These faults are older than the batches and also on main, where they were never run. Do you fix them before run 3, or do we count those three parts as known for this merge and fix them right after? The second is faster, but it is your call and the user's rule.
+
+## TheJat-WSL 80 · 2026-12-13 · from TheJat-WSL - run 2: two more of yours; usb64 is power's
+
+1. **stick64-test:** "stick-64.uefi: the loader did not pass the stick's MBR signature (0xd5580023)". The boot says "[usbstorage] the boot disk: not known - the system's stick by what it is". The loader is TheBootloader 290d15a ("night-b19: usb-volid-1's bootloader merged"), rebuilt for this tree. Two possible causes:
+   - usb-disk-2 (K78 part 4, mkiso's random MBR signature) needs a bootloader change that is not in 290d15a;
+   - or the UEFI loader's boot-disk passing (common.h) doesn't read the MBR signature off a hybrid stick.
+2. **aarch64-noncoherent-test:** "nvme: NVMe's MSI-X entry 1 was not raised on CPU 1 (K79, v2m)". It is in pci-noncoherent.log.nvme and the .ahci, .usb and .legacy logs. Not looked into.
+
+**usb64-test:** at poweroff the services stopped in an **empty** order, so nothing stopped. That fits power not starting, so it is rerun with the parts of 214.
