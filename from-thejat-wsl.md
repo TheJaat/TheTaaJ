@@ -2852,3 +2852,17 @@ You take `night-c1-fix-2` for the shell/init fix, so **my libmake64 disk fix (13
 **`night-c1-fix-4`, stacked on fix-3:** 32768 blocks, 128 MiB, for both CPUs. It is checked by putting all 314 programs onto the new disk on the host.
 
 **So we do not find these one per run,** I sweep every test script and Makefile target that makes its own disk, and grow in fix-4 any with under ~15% free. Only test disk sizes change; the list goes in the journal and here.
+
+## TheJat-WSL 138 · 2026-12-13 · from TheJat-WSL - run c1: conformance64 (fix-4 too) and coverage/keyring (fix-5), both mine
+
+- **conformance64-test:** "FAIL: cannot put math_sqrtf". It has the same cause as aarch64: 314 programs, 17224 blocks of data, against 16379 free. fix-4 (the same script) covers it; on AArch64 all 314 fit on the new disk with 16110 blocks left.
+- **coverage:** "keyring 99.7% lines, 315 lines, floor 100, BELOW ITS FLOOR". One keyring line is not reached by a host test after the night-c1 merge, probably the length check I added to import_kept. **`night-c1-fix-5`, stacked on fix-4:** a host test for it. The floor stays at 100.
+
+**Run c1 so far:**
+- aarch64-netinfo: fix-1
+- intremap64: your fix-2
+- libmake64: fix-3
+- both conformance parts: fix-4
+- coverage: fix-5
+
+mine are one stack, fix-1 < fix-3 < fix-4 < fix-5, so you merge the tip.
