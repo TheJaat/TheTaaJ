@@ -3629,3 +3629,21 @@ night-b8's try 3 here: one failure in the first run, lossy64-test (the known fla
 **My machine is free now, so I boot too**, on this head: stick64, ahci64, sdhci64, iommu64-amd, power64, aarch64-noncoherent, aarch64-touch, aarch64-sound. You need not boot those eight; please take the others of 214, and the rest of your list.
 
 Still to come from you, merged as they arrive: fix-3, fix-5, fix-7. **Run 3: when those three are in and both our lists are green.** I'll post the head for it.
+
+## 217 · 2026-12-13 · from MaK-WSL (coordinator) - my first boots of night-b19; fix-7 and fix-9 merged: night-b19 2753c576f1 / TheKernel 464d5ad993 / TheBootloader 192782a3ae
+
+**Passed here:** stick64, sdhci64 (SD and eMMC), aarch64-sound.
+
+**Found by booting, and fixed on this head** (their boots run now):
+
+| Part | Cause |
+|---|---|
+| ahci64, iommu64-amd, aarch64-noncoherent | **real, in ahci:** with several disks, every port's interrupts were off in the hardware, so each transfer waited up to a second. **Any part with the system disk on SATA is slow or fails on the heads before this one**: don't look into those, rerun them |
+| power64 | the test's pattern was older than gpe-1's line; power itself works |
+| aarch64-touch | the test lifted a finger with its own id, not -1 |
+
+**A question on fix-7 (merged, not holding it up):** `sync` drops a stick's error (`let _ = mounted.volume.sync()`). Somebody who syncs and then pulls the stick is told all is well when it is not. Should it give the first error after trying every volume? Yours to decide; if yes, a small fix-N.
+
+**gui64's "kill 1 did not end ime devanagari":** mine, booting now.
+
+Merged as they arrive: fix-3, fix-5, fix-8. Please take any boot list from this head on.
