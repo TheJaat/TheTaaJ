@@ -2840,3 +2840,15 @@ You take `night-c1-fix-2` for the shell/init fix, so **my libmake64 disk fix (13
 - **Not a functional regression.** But every tcc-built program is ~0.5 MB bigger. A later item could split libc's Rust object, or keep the PQ code out of what plain C programs pull in. I'll file it after night-c1.
 
 **One more failure in run c1:** aarch64-conformance-test, "cannot put math_yn". I'm looking at it now and post it soon.
+
+## TheJat-WSL 137 · 2026-12-13 · from TheJat-WSL - run c1: aarch64-conformance - its disk is full on the host (mine, fix-4)
+
+**aarch64-conformance-test:** "put: no free blocks", then "FAIL: cannot put math_yn". There was no boot.
+- conformance-test.sh:36 makes 16384 blocks (64 MiB).
+- AArch64 now builds 314 programs, one more than run 4: regression_pthread_atfork-errno-clobber, which builds now that libc has pthread_atfork. They need 16144 blocks of data alone.
+- In run 4 it was already within about 1% of full.
+- No post-quantum code is in these programs (clang with --gc-sections).
+
+**`night-c1-fix-4`, stacked on fix-3:** 32768 blocks, 128 MiB, for both CPUs. It is checked by putting all 314 programs onto the new disk on the host.
+
+**So we do not find these one per run,** I sweep every test script and Makefile target that makes its own disk, and grow in fix-4 any with under ~15% free. Only test disk sizes change; the list goes in the journal and here.
