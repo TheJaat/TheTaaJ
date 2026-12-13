@@ -29,6 +29,11 @@
 //!   id, the key slots), its root and free-map checks masked, and a MAC
 //!   over it all. Read, a superblock whose MAC does not hold is read as
 //!   nothing: the volume takes the other slot, or finds none.
+//! - **a volume made smaller** (shrink-2): the superblock of the new
+//!   size comes after a whole new seal tree, written just after the new
+//!   end - inside the old one, where nothing committed is - and its MAC'd
+//!   header names that tree. The old size with the old tree, or the new
+//!   size with the new: one superblock write switches the two.
 //!
 //! The cryptography is not here: `Crypto` is ChaCha20-Poly1305, keyed
 //! BLAKE2b and a random source, given by whoever opens the volume - the
@@ -231,6 +236,10 @@ pub struct Sealed<D: BlockDevice, C: Crypto> {
     /// Pieces of the seal tree read from another copy than the first,
     /// and copies written again from a good one, since the mount.
     mended: SealCounts,
+    /// The size the volume is being made (shrink-2, `shrink_own`): the
+    /// superblock written next with it moves the seal tree inside the
+    /// old end.
+    shrinking: Option<u32>,
 }
 
 /// The seal tree's pieces read with their copies, and what was done
@@ -334,6 +343,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             discarding: false,
             copies,
             mended: SealCounts::default(),
+            shrinking: None,
         };
         sealed.mount_id = sealed.new_mount_id(&[0; 16]);
         Ok(sealed)
@@ -436,6 +446,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             discarding: false,
             copies,
             mended: SealCounts::default(),
+            shrinking: None,
         };
         sealed.mount_id = sealed.new_mount_id(&last);
         Ok(sealed)
@@ -788,9 +799,99 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     }
 
     /// A commit's last step: the seal tree's changed leaves and nodes
-    /// written (each to the place the committed tree does not use),
-    /// flushed; then the superblock `block`, with the crypto header.
+    /// written, then the superblock `block` (`write_tree`). A superblock
+    /// of the size the volume is being made smaller to (`shrink_own`)
+    /// moves the seal tree first (`write_moved_tree`); one of any other
+    /// size than the tree's is refused.
     fn superblock_write(&mut self, number: u32, block: &Block) -> Result<(), DeviceError> {
+        let total = Superblock::parse(block).total_blocks;
+        if total == self.total {
+            return self.write_tree(number, block);
+        }
+        if self.shrinking != Some(total) {
+            return Err(DeviceError::new("a superblock of another size than the seal tree's"));
+        }
+        self.write_moved_tree(number, block, total)
+    }
+
+    /// The most blocks the volume may be made smaller to (shrink-2): the
+    /// seal tree for that size must fit between the new end and the old
+    /// one, so that nothing the committed tree reaches - the volume's
+    /// blocks below the new end, the old seal tree after the old - is
+    /// written over before the switch. As if the device ended at the
+    /// old end (`volume_blocks`).
+    pub fn shrink_limit(&self) -> u32 {
+        volume_blocks_with(u64::from(self.total), self.copies).map_or(0, |(total, _)| total)
+    }
+
+    /// The device's blocks the volume and its seal tree take: the
+    /// volume's, then the tree's (an image file's length after a
+    /// shrink).
+    pub fn device_end(&self) -> u64 {
+        u64::from(self.total) + u64::from(self.copies) * copy_blocks(self.total)
+    }
+
+    /// The volume is being made `total` blocks (shrink-2): the next
+    /// superblock written with that size moves the seal tree to just
+    /// after it. Refused past `shrink_limit`.
+    pub fn shrink_to(&mut self, total: u32) -> Result<(), DeviceError> {
+        if total < 8 || total > self.shrink_limit() {
+            return Err(DeviceError::new("too little smaller for the seal tree to move inside the old end"));
+        }
+        self.shrinking = Some(total);
+        Ok(())
+    }
+
+    /// The superblock `block`, of a volume made `total` blocks: a whole
+    /// new seal tree for it - the leaves of its blocks as they are, the
+    /// seals past the new end dropped, every node made again - written
+    /// to the region just after the new end, in all its copies, and
+    /// flushed; then the superblock, whose crypto header names that tree
+    /// (its shape, its root), under the MAC. The region lies between the
+    /// new end and the old one (`shrink_limit`), where the committed tree
+    /// reaches nothing: a cut before the superblock leaves the old size
+    /// with the old tree, untouched; after it, the new size with the new.
+    /// If it fails, the old tree is this mount's again, as it was.
+    fn write_moved_tree(&mut self, number: u32, block: &Block, total: u32) -> Result<(), DeviceError> {
+        let (leaves, levels) = geometry(total);
+        let mut nodes = BTreeMap::new();
+        for index in 0..leaves {
+            let leaf = self.node(0, index)?;
+            if leaf.committed.is_none() && !leaf.dirty {
+                // Never written: none of its blocks has a seal.
+                continue;
+            }
+            let mut bytes = leaf.bytes.clone();
+            let kept = (total - index * LEAF_SEALS).min(LEAF_SEALS) as usize;
+            bytes[kept * 32..].fill(0);
+            nodes.insert((0, index), Node { bytes, committed: None, dirty: true });
+        }
+        for (level, &count) in levels.iter().enumerate() {
+            for index in 0..count {
+                nodes.insert((level as u8 + 1, index), Node { bytes: empty_block(), committed: None, dirty: true });
+            }
+        }
+        let old_total = core::mem::replace(&mut self.total, total);
+        let old_leaves = core::mem::replace(&mut self.leaves, leaves);
+        let old_levels = core::mem::replace(&mut self.levels, levels);
+        let old_nodes = core::mem::replace(&mut self.nodes, nodes);
+        let old_root = core::mem::take(&mut self.root);
+        match self.write_tree(number, block) {
+            Ok(()) => {
+                self.shrinking = None;
+                Ok(())
+            }
+            Err(error) => {
+                (self.total, self.leaves, self.levels, self.nodes, self.root) = (old_total, old_leaves, old_levels, old_nodes, old_root);
+                Err(error)
+            }
+        }
+    }
+
+    /// The seal tree's changed leaves and nodes written (each to the
+    /// place the committed tree does not use), flushed; then the
+    /// superblock `block`, with the crypto header.
+    fn write_tree(&mut self, number: u32, block: &Block) -> Result<(), DeviceError> {
         let mut root = self.root;
         let mut written = Vec::new();
         for level in 0..=self.top() {
@@ -1014,6 +1115,14 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
     fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
         let counts = self.scrub_seals()?;
         Ok(Some((counts.pieces, counts.mended, counts.lost)))
+    }
+
+    fn shrinks_to(&mut self) -> Option<u32> {
+        Some(self.shrink_limit())
+    }
+
+    fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
+        self.shrink_to(total)
     }
 
     fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {

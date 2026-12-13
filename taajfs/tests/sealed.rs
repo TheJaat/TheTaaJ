@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use crypto::{Ours, Suite};
 use taajfs::device::{BlockDevice, DeviceError, MemDevice};
-use taajfs::format::{Attribute, Block, BLOCK_SIZE, FEATURE_ENCRYPTED, TYPE_DIR, TYPE_SYMLINK, VERSION_ENCRYPTED};
+use taajfs::format::{Attribute, Block, BLOCK_SIZE, FEATURE_COPIES, FEATURE_ENCRYPTED, TYPE_DIR, TYPE_SYMLINK, VERSION_ENCRYPTED};
 use taajfs::seal::{volume_blocks, Crypto, OpenError, Sealed, WRAPPED_SIZE};
 use taajfs::{format_encrypted, Error, Volume};
 
@@ -444,7 +444,7 @@ fn no_block_key_is_used_twice_over_long_runs_remounts_cuts_and_a_cloned_disk() {
 fn what_an_encrypted_volume_does_not_do_it_says() {
     let crypto = Test::new();
     let mut v = made(&crypto, 512);
-    assert!(matches!(v.resize(400), Err(Error::Encrypted(_))));
+    assert!(matches!(v.resize(600), Err(Error::Encrypted(_))), "grown");
     assert!(matches!(v.trim(), Err(Error::Encrypted(_))));
     assert_ne!(v.superblock().features() & FEATURE_ENCRYPTED, 0);
     // With TRIM asked for, it runs.
@@ -790,4 +790,167 @@ fn snapshots_clones_and_roll_backs_on_an_encrypted_volume() {
     let report = taajfs::check::check(&mut sealed).unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
+}
+
+/// An encrypted volume with blocks in use near its end (`filled`, then
+/// a file written after a filler that is removed): what a shrink must
+/// move, its seal tree after.
+fn high(crypto: &Test) -> MemDevice {
+    let mut v = filled(crypto);
+    v.put("filler.bin", &pattern(4_500_000, 5)).unwrap();
+    v.put("docs/high.bin", &pattern(200_000, 6)).unwrap();
+    v.delete("filler.bin").unwrap();
+    disk(v)
+}
+
+/// The volume's size, as the superblock the mount took says.
+fn size_of(crypto: &Test, disk: &MemDevice) -> u32 {
+    mounted(crypto, disk.clone_blocks()).unwrap().superblock().total_blocks
+}
+
+#[test]
+fn an_encrypted_volume_shrinks_its_seal_tree_moved_inside_the_old_end() {
+    let crypto = Test::new();
+    let start = high(&crypto);
+    let before = read_whole(&crypto, start.clone_blocks()).unwrap();
+    let mut v = mounted(&crypto, start.clone_blocks()).unwrap();
+    let old = v.superblock().total_blocks;
+    let most = v.device().shrink_limit();
+    assert!(most < old && most > old - 100, "the seal tree's room: {most} of {old}");
+    // Too little smaller: refused, and nothing changed; nor grown.
+    assert!(matches!(v.resize(most + 1), Err(Error::SealRoom(m)) if m == most));
+    assert!(matches!(v.resize(old + 10), Err(Error::Encrypted(_))));
+    assert_eq!(v.superblock().total_blocks, old);
+    // Over blocks in use: they are moved, then the tree.
+    let target = 1200;
+    v.resize(target).unwrap();
+    assert_eq!(v.superblock().total_blocks, target);
+    assert_eq!(v.device().blocks(), target);
+    assert!(v.device().device_end() <= u64::from(old), "the new tree inside the old end");
+    v.put("docs/after-shrink.txt", b"written at the new size").unwrap();
+    let d = disk(v);
+    // Remounted: the new size, the same files, a fsck clean.
+    assert_eq!(size_of(&crypto, &d), target);
+    let mut got = read_whole(&crypto, d.clone_blocks()).unwrap();
+    assert_eq!(got.remove("docs/after-shrink.txt").as_deref(), Some(&b"written at the new size"[..]));
+    assert_eq!(got, before);
+    let mut sealed = mounted(&crypto, d.clone_blocks()).unwrap().into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // The seal tree's pieces all after the new end, in both copies,
+    // and every one whole (a scrub mends none, loses none).
+    for places in pieces(&crypto, &d) {
+        assert!(places.iter().all(|&p| p >= target && u64::from(p) < u64::from(old)), "{places:?}");
+    }
+    let (counts, d) = scrub_seals(&crypto, d);
+    assert!(counts.pieces > 0);
+    assert_eq!((counts.mended, counts.lost), (0, 0));
+    // A wrong key is still refused, before anything is read.
+    assert_eq!(opens_with(&crypto, &d, &[9; 32]), None);
+    assert!(matches!(
+        Sealed::open(d.clone_blocks(), crypto.clone(), |_, _, w| unwrap(&[9; 32], w)),
+        Err(OpenError::WrongKey(_))
+    ));
+    // Smaller again, from the new size: the tree moves once more.
+    let mut v = mounted(&crypto, d).unwrap();
+    let again = v.device().shrink_limit() - 50;
+    v.resize(again).unwrap();
+    let d = disk(v);
+    assert_eq!(size_of(&crypto, &d), again);
+    let mut got = read_whole(&crypto, d).unwrap();
+    got.remove("docs/after-shrink.txt");
+    assert_eq!(got, before);
+    assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
+}
+
+#[test]
+fn a_cut_at_every_write_of_an_encrypted_shrink_leaves_the_old_size_or_the_new() {
+    let crypto = Test::new();
+    let start = high(&crypto);
+    let before = read_whole(&crypto, start.clone_blocks()).unwrap();
+    let old = size_of(&crypto, &start);
+    let target = 1200;
+    let shrink: &dyn Fn(&mut Volume<Disk>) -> taajfs::volume::Result<()> = &|v| v.resize(target);
+    let mut whole = start.clone_blocks();
+    whole.writes_left = Some(usize::MAX);
+    let mut v = mounted(&crypto, whole).unwrap();
+    shrink(&mut v).unwrap();
+    let mut d = disk_of(v);
+    let total = usize::MAX - d.writes_left.take().unwrap();
+    let mut sizes = BTreeMap::new();
+    for allowed in 0..=total {
+        let d = cut(&crypto, &start, allowed, shrink);
+        let size = size_of(&crypto, &d);
+        assert!(size == old || size == target, "cut after {allowed} of {total}: {size} blocks");
+        *sizes.entry(size).or_insert(0) += 1;
+        let got = read_whole(&crypto, d.clone_blocks()).unwrap_or_else(|e| panic!("cut after {allowed} of {total}: {e}"));
+        assert_eq!(got, before, "cut after {allowed} of {total}");
+        // Every few cuts, and around the switch, the volume cut is
+        // written on, shrunk again (or still), and found sound.
+        if allowed % 16 == 0 || allowed + 3 >= total {
+            let mut v = mounted(&crypto, d).unwrap();
+            v.put("after-the-cut.txt", b"written on").unwrap();
+            v.resize(target).unwrap();
+            let mut sealed = v.into_device();
+            let report = taajfs::check::check(&mut sealed).unwrap();
+            assert!(report.problems.is_empty(), "cut after {allowed}: {:?}", report.problems);
+            let mut v = Volume::mount(sealed).unwrap();
+            assert_eq!(v.superblock().total_blocks, target);
+            assert_eq!(tree(&mut v).unwrap().get("after-the-cut.txt").map(Vec::as_slice), Some(&b"written on"[..]));
+        }
+    }
+    println!("an encrypted shrink: {total} writes, each cut: {sizes:?}");
+    assert!(sizes.get(&old).is_some() && sizes.get(&target).is_some());
+    assert!(total > 50, "blocks past the new end moved, then the seal tree: {total} writes");
+    assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
+}
+
+#[test]
+fn an_encrypted_volume_with_copies_or_one_seal_copy_shrinks_too() {
+    let crypto = Test::new();
+    // Metadata copies (version 16): dropped, the volume shrunk, made
+    // again at their new places.
+    let mut v = mounted(&crypto, high(&crypto)).unwrap();
+    v.allow_copies().unwrap();
+    let before = tree(&mut v).unwrap();
+    v.resize(1500).unwrap();
+    let d = disk(v);
+    let mut v = mounted(&crypto, d).unwrap();
+    assert_eq!(v.superblock().total_blocks, 1500);
+    assert_ne!(v.superblock().features() & FEATURE_COPIES, 0);
+    assert_eq!(tree(&mut v).unwrap(), before);
+    let mut sealed = v.into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let d_after = sealed.into_inner();
+    // Through a cache, as the file service mounts it: shrunk again, the
+    // writes held in the cache before the superblock that switches.
+    let sealed = Sealed::open(d_after, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let mut v = Volume::mount(taajfs::Cache::new(sealed, 64)).unwrap();
+    v.put("through-the-cache.txt", b"held, then sealed").unwrap();
+    v.resize(1300).unwrap();
+    v.put("after.txt", b"after the second shrink").unwrap();
+    let d = v.into_device().into_device().into_inner();
+    let mut v = mounted(&crypto, d).unwrap();
+    assert_eq!(v.superblock().total_blocks, 1300);
+    let got = tree(&mut v).unwrap();
+    assert_eq!(got.get("through-the-cache.txt").map(Vec::as_slice), Some(&b"held, then sealed"[..]));
+    assert_eq!(got.get("docs/high.bin"), before.get("docs/high.bin"));
+    let report = taajfs::check::check(&mut v.into_device()).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // A seal tree of one copy (crypto version 1) stays one.
+    let mut c = crypto.clone();
+    let mut master = [0u8; 32];
+    c.random(&mut master);
+    let wrapped = wrap(&mut c, &WRAPPING, &master);
+    let mut sealed = Sealed::create_with_copies(MemDevice::new(1024), c, 1024, &master, ID, KEY_NAME, &wrapped, 1).unwrap();
+    let total = sealed.blocks();
+    format_encrypted(&mut sealed, total, ID).unwrap();
+    let mut v = Volume::mount(sealed).unwrap();
+    v.put("one.txt", &pattern(100_000, 1)).unwrap();
+    v.resize(600).unwrap();
+    let mut v = mounted(&crypto, disk(v)).unwrap();
+    assert_eq!(v.superblock().total_blocks, 600);
+    assert_eq!(v.device().seal_copies().0, 1);
+    assert_eq!(tree(&mut v).unwrap().get("one.txt"), Some(&pattern(100_000, 1)));
 }

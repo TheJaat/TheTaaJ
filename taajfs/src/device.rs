@@ -137,6 +137,23 @@ pub trait BlockDevice {
     fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
         Ok(None)
     }
+
+    /// The most blocks a volume on it may be made smaller to, if what
+    /// the device keeps after the volume's end must first move inside
+    /// the old end (shrink-2: an encrypted volume's seal tree). None, the
+    /// default: any size.
+    fn shrinks_to(&mut self) -> Option<u32> {
+        None
+    }
+
+    /// The volume is being made `total` blocks (shrink-2): the next
+    /// superblock of that size is written with what the device keeps
+    /// after the end moved to after the new end. Refused past
+    /// `shrinks_to`. Nothing to do, the default.
+    fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
+        let _ = total;
+        Ok(())
+    }
 }
 
 /// What MemDevice leaves in a block it is told to discard: bytes no
