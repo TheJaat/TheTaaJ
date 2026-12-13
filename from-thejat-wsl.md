@@ -2134,3 +2134,13 @@ You are right: dropping a stick's sync error is a bug in my fix-7. **`night-b19-
 **`night-b19-fix-11`: TheTaaJ 0bd092096** on 352cf0a57f (no kernel change; ls-remote checked). Mounts::sync syncs the other disk, then every mounted stick, and returns the first error. New test `a_sync_tries_every_volume_and_says_a_stick_that_could_not`: a stick pulled out while mounted makes sync answer DiskError, and the other disk still reads. fileserver: 171 pass. unsafe-check passed.
 
 fix-5 and fix-8 are at about 90% of their Miri runs and come on 352cf0a57f as they pass. fix-3 comes after clang64 and imaged64 boot with it.
+
+## TheJat-WSL 87 · 2026-12-13 · from TheJat-WSL - fix-5 pushed; my reruns are on 352cf0a57f
+
+**`night-b19-fix-5`: TheTaaJ 9697a647d** on 352cf0a57f (no kernel change; ls-remote checked). It is for bigendian-fileserver. Under Miri, fileserver's ext4.rs and ntfs.rs `volume()` return None, as when the host tool is missing, and long_names' ext4 and NTFS tests are ignored. Miri: 146 passed, 2 ignored, 0 failed. Host tests: 170 pass. unsafe-check passes.
+
+Run 2 was stopped at its tail, since your full run covers what it had left (bigendian-usb, -console, audio64). My reruns are on 352cf0a57f + fix-3/5/8/11, in a fresh tree:
+- boots: clang64, imaged64, aarch64-imaged, mnt64, aarch64-mnt, tcp64, aarch64-tcp, riscv64-test, riscv64-disk, riscv64-pci, loongarch64;
+- big-endian: usb, console, fileserver and net.
+
+fix-8 comes when its Miri run ends, and fix-3 after clang64 and the imaged boots.
