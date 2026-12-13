@@ -253,7 +253,7 @@ Every way a process can end - exit, fault, kill - goes through one function, `en
 
 **One writer, many destinations.** Every kernel message goes through one function, the console's `write_str`. Implementing the standard `Write` trait (a **trait** is Rust's name for an interface: a set of methods a type promises to have) is all it takes to get `{}` formatting for free. The last words were added there, so every existing message - panic, exception, register dump - reaches the new places without being written twice:
 
-`kernel/kernel64/src/console.rs:114-133`
+`kernel/kernel64/src/console.rs:133-152`
 ```rust
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> fmt::Result {
@@ -384,7 +384,7 @@ pub fn read(area: &[u8]) -> Option<(u64, &[u8])> {
 
 **Writing at the stop** needs no lock, because a lock may never be released at that moment. `console.rs` calls this instead of the log ring once `STOPPING` is set:
 
-`kernel/kernel64/src/logtap.rs:93-101`
+`kernel/kernel64/src/logtap.rs:163-171`
 ```rust
 /// What the kernel says while it stops (console.rs calls this instead
 /// of `piece` then): into the crash record. No locks.
@@ -878,7 +878,7 @@ pub fn point(kind: u16, value: u64) {
 
 **Writing a slot**, sequence last:
 
-`kernel/abi/src/trace.rs:232-247`
+`kernel/abi/src/trace.rs:243-258`
 ```rust
     /// Writes event `number` of `cpu` (the kernel's: each number once,
     /// from its own counter). Does nothing for a CPU past the last.
@@ -902,7 +902,7 @@ pub fn point(kind: u16, value: u64) {
 
 **Reading**, and a bug the night tests found (entry 345):
 
-`kernel/abi/src/trace.rs:284-305`
+`kernel/abi/src/trace.rs:295-316`
 ```rust
     pub fn read(&self, from: &mut [u64], mut each: impl FnMut(Event)) -> u64 {
         let mut lost = 0;
@@ -996,7 +996,7 @@ The sample is tracing's seventh event kind, written from the timer interrupt's f
 
 **Weighting.** Entry 169's first version counted samples: `forever` had 24% though it kept one CPU of two busy. A sleeping CPU is woken by one-shot timers for its sleeps as well as by the 100 Hz tick, so idle was sampled more often. Each sample now stands for the time since its CPU's last sample:
 
-`user/src/bin/profile.rs:110-116`
+`user/src/bin/profile.rs:112-118`
 ```rust
             samples += 1;
             // The time since this CPU's last sample - a tick (10 ms) for
@@ -1106,7 +1106,7 @@ The block `let number = { ... };` is a Rust idiom: the lock guard `state` lives 
 
 **Breakpoints.** On a PC, a program could not execute `int3` at all before: every gate of the interrupt table allowed only ring 0, so a program's `int3` was a general protection fault. The breakpoint's gate now allows ring 3:
 
-`kernel/kernel64/src/arch/x86_64/idt.rs:312-316`
+`kernel/kernel64/src/arch/x86_64/idt.rs:458-462`
 ```rust
     // A program may take the breakpoint (`int3`) itself - a debugger's
     // breakpoint is one in its code (K142): its gate allows ring 3 (DPL
@@ -1207,7 +1207,7 @@ pub fn wait_at_boot() {
 
 The kernel stops itself with its own `int3`. The exception handler hands kernel breakpoints and single steps to the stub while gdb is attached:
 
-`kernel/kernel64/src/arch/x86_64/idt.rs:488-494`
+`kernel/kernel64/src/arch/x86_64/idt.rs:663-669`
 ```rust
     // The gdb stub (K198): the kernel's own breakpoints and steps are
     // gdb's while it is attached.
@@ -1267,7 +1267,7 @@ Counting the cutlery in a restaurant before and after a party. If a fork is miss
 
 The boot tests type `ps` before running any program and again after the last, and fail if processes, threads or channels differ. About one `aarch64-keys-test` in ten failed with two channels more. Entry 173 made the test print both `ps` tables when that happens; the next night, the tables showed the shape every time (entry 179): `logd` one handle more, `fs` two, the disk driver two, two channels - a system-log write in flight, because typing `ps` is itself something new for the log. `check-boot.sh` now recognises exactly that shape and nothing else:
 
-`kernel/kernel64/scripts/check-boot.sh:334-355`
+`kernel/kernel64/scripts/check-boot.sh:381-402`
 ```sh
     in_flight=$(tr -d '\r' < "$LOG" | awk '
         /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }

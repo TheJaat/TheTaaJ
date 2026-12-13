@@ -62,7 +62,7 @@ The overall picture, today:
 
 Most of the logic of each driver is not even in the program. It is in a **crate** (a Rust library) beside it: `virtio/`, `ahci/`, `nvme/`, `e1000/`, `usb/`, `hda/`, `acpi/`. Each crate is written against a small **trait** that stands for "the hardware", and is tested on the host computer against a simulated device. A *trait* in Rust is a set of method signatures that a type promises to provide; code written against a trait works with any type that implements it. Here is the AHCI one:
 
-`ahci/src/lib.rs:490-500`
+`ahci/src/lib.rs:863-873`
 ```rust
 /// The controller as the driver reaches it: its registers (offsets into
 /// ABAR), and a way to wait.
@@ -139,7 +139,7 @@ Where it stops being accurate: in a hotel the guest cannot move rooms. A PCI dev
 
 **Configuration space as a trait.** All PCI logic is in `kernel/kernel64/src/pci.rs`, which is part of the kernel's library crate (`kernel64::pci`), so it runs in host tests against a simulated bus. Only the port access is real hardware code (`arch/x86_64/pci.rs`, ports `0xCF8`/`0xCFC`; on AArch64 the ECAM).
 
-`kernel/kernel64/src/pci.rs:50-62`
+`kernel/kernel64/src/pci.rs:56-68`
 ```rust
 /// Reads and writes of configuration space, in aligned 32-bit words.
 pub trait ConfigSpace {
@@ -160,7 +160,7 @@ pub trait ConfigSpace {
 
 **The scan** is brute force: every bus, every device slot, and the functions of each.
 
-`kernel/kernel64/src/pci.rs:94-132`
+`kernel/kernel64/src/pci.rs:104-142`
 ```rust
 /// Every function on every bus. Brute force - 256 buses x 32 devices -
 /// rather than following bridges: simpler, and still only a few thousand
@@ -207,7 +207,7 @@ pub fn scan_buses(config: &mut impl ConfigSpace, buses: core::ops::RangeInclusiv
 
 **Sizing a BAR**, with decoding switched off so the device never answers at the all-ones address:
 
-`kernel/kernel64/src/pci.rs:152-207`
+`kernel/kernel64/src/pci.rs:162-217`
 ```rust
 /// BAR `index` (0-5) of an ordinary device (header type 0): None if it
 /// is unused. A 64-bit memory BAR takes two slots; `index` must be the
@@ -254,7 +254,7 @@ The kernel sizes every BAR **once, at boot**, before any driver runs (`kernel/ke
 
 **Capabilities** are a list the *device* supplies, so the kernel walks it with a bound:
 
-`kernel/kernel64/src/pci.rs:507-522`
+`kernel/kernel64/src/pci.rs:571-586`
 ```rust
 /// The capability list: (id, offset) of each. At most 48 entries - the
 /// most 192 bytes of capabilities can hold - so a corrupt list that
@@ -276,7 +276,7 @@ pub fn capabilities(config: &mut impl ConfigSpace, address: Address) -> Vec<(u8,
 
 **Without a bus: virtio-mmio on AArch64.** Entry 058 found that QEMU's tree lists 32 virtio places at `0xa000000`-`0xa004000`, 0x200 bytes each, always. The kernel maps the whole stretch once and asks each place what it is. The question is in the `virtio` crate, written to take *a way to read a register* instead of an address:
 
-`virtio/src/lib.rs:157-174`
+`virtio/src/lib.rs:159-176`
 ```rust
     /// Reads what is at one place, through `read` (a register offset in,
     /// its value out). The order matters: nothing but the magic number
@@ -426,7 +426,7 @@ Rust notes: `?` after an expression that returns a `Result` means "if this is an
 
 **The BAR, cut short of the MSI-X table.** One subtle rule protects the whole of memory. An MSI-X table entry (section 4) is "write this value to this address". A driver that could edit the table could make its device write *anywhere*. NVMe and xHCI controllers often put the table inside the same BAR as their registers. So the kernel hands out the BAR only up to the first MSI-X structure in it, in whole pages:
 
-`kernel/kernel64/src/devices.rs:174-200`
+`kernel/kernel64/src/devices.rs:371-397`
 ```rust
         Bar::Memory { base, mut size, .. } => {
             if base == 0 || size > BAR_MAX {
@@ -461,7 +461,7 @@ Rust notes: `?` after an expression that returns a `Result` means "if this is an
 
 **The driver's side** is one helper that every PCI driver calls. It tries the interrupt kinds the driver prefers, in order, then the BAR, then bus mastering, and logs what it got:
 
-`user/src/device.rs:145-176`
+`user/src/device.rs:242-273`
 ```rust
 /// A PCI driver's start: the first of `kinds` of interrupt the device
 /// has (none, if it has none of them: the driver polls), then BAR `n` -
@@ -507,7 +507,7 @@ The log line it prints looks like this (from entry 171):
 
 **One interrupt per device, for good.** A device keeps the lines it was given across driver restarts. Entry 171's bug 2 shows why the error code matters: `ahci` tries MSI-X, then MSI. On QEMU it gets MSI. A restarted `ahci` asked for MSI-X again, the kernel said `InvalidArgument` (it already had MSI), and that stopped the trying. The kernel now answers `NotFound`, "this device has no interrupt of that kind", which is true from then on, and the driver goes on to MSI:
 
-`kernel/kernel64/src/device.rs:134-152`
+`kernel/kernel64/src/device.rs:210-228`
 ```rust
     /// The device's interrupt `index` of `kind`: the one it has, or a
     /// new one from `make` if it has none yet.
@@ -584,7 +584,7 @@ Where it stops being accurate: a text message can be sent to any phone number. A
 
 **An interrupt is a counter that a driver waits on.** The kernel's handler for a device does almost nothing: it counts and wakes the waiting driver.
 
-`kernel/kernel64/src/interrupts.rs:110-197`
+`kernel/kernel64/src/interrupts.rs:120-207`
 ```rust
 /// A device's interrupt, as a kernel object a driver holds a handle to.
 ///
@@ -694,7 +694,7 @@ Three Rust features at once here:
 
 The address and data come from one formula on the PC:
 
-`kernel/kernel64/src/pci.rs:626-631`
+`kernel/kernel64/src/pci.rs:791-796`
 ```rust
 /// The message that raises `vector` on the CPU whose local APIC id is
 /// `apic`: an address in the APIC's 0xFEE window naming the CPU, and
@@ -725,7 +725,7 @@ device raises the line
 
 The kernel cannot acknowledge the device: it knows nothing about virtio. What it can do without knowing the device is **switch the line off at the interrupt controller**, and switch it on again when the driver comes back to wait:
 
-`kernel/kernel64/src/arch/aarch64/mod.rs:401-410`
+`kernel/kernel64/src/arch/aarch64/mod.rs:468-477`
 ```rust
         } else if gic::has_shared(id) && {
             // A device's. Off first, then counted: its driver is a
@@ -868,7 +868,7 @@ Notes:
 
 **Volatile and fences in the drivers.** The virtio queue publishes a request only after everything it names is in memory:
 
-`virtio/src/lib.rs:608-627`
+`virtio/src/lib.rs:736-755`
 ```rust
         // Into the available ring - and only then make it visible by
         // moving the index: the device may look the moment it moves.
@@ -894,7 +894,7 @@ Notes:
 
 **Non-coherent devices on AArch64.** First (K164) the virtio queue learned to call a "sync" function around each request, as above: `dc cvac` (clean: write the line back) before the device reads, `dc civac` (clean and invalidate) around its writing. That works because each virtio ring entry belongs wholly to one side for a whole request. The other drivers' structures share cache lines between what the CPU writes and what the device writes, so entry 346 (K206) took another way: the kernel maps their DMA memory **uncached**.
 
-`kernel/kernel64/src/device.rs:184-218`
+`kernel/kernel64/src/device.rs:326-360`
 ```rust
 /// DMA memory for a device that does not see the CPUs' caches (K206):
 /// every mapping of it - its driver's, and any other process's it is
@@ -1266,7 +1266,7 @@ Where it stops being accurate: in a restaurant the kitchen and the waiter see th
 
 **The queue** is in the `virtio` crate, pure logic over a pointer to the queue's memory. Free descriptors form a linked list through their own `next` fields, so the queue needs no memory beyond the ring itself. The layout of a legacy queue:
 
-`virtio/src/lib.rs:424-436`
+`virtio/src/lib.rs:481-493`
 ```rust
 impl Layout {
     /// Descriptors, then the available ring, then - on the next page -
@@ -1330,7 +1330,7 @@ A Rust `enum` can carry data in each variant: `Ports(u16)` holds a port number, 
 
 **The modern interface** (entry 180, K81) is set up by one function for both PCI and mmio, `virtio::modern::start`, written against a `Transport` trait. First the structures are found in the capability list; like the kernel's list walk, it stops after 48 entries so a list "in a circle" ends:
 
-`virtio/src/modern.rs:99-139`
+`virtio/src/modern.rs:182-222`
 ```rust
 pub fn structures(read: impl Fn(u8) -> u8) -> Result<Structures, Missing> {
     // The status register's "capabilities list" bit, then the pointer
@@ -1372,7 +1372,7 @@ In `blk`, the `read` closure is `taaj::device::config_read` on the device handle
 
 Then the handshake, with the features read back to check the device accepted them:
 
-`virtio/src/modern.rs:383-431`
+`virtio/src/modern.rs:474-522`
 ```rust
 pub fn start(transport: &mut impl Transport, wanted: u64, queues: &[Wanted], given: &mut [Given]) -> Result<u64, &'static str> {
     transport.set_status(0); // reset: forget any old queue
@@ -1475,7 +1475,7 @@ Where it stops being accurate: post office counters do not reorder your forms. W
 
 **One protocol, many drivers.** Every disk driver (`blk`, `ahci`, `nvme`, and `usbstorage` for sticks) serves the same protocol, `abi::block`, on two channels: one that may write (the file service's) and one that may only read (the shell's). The request loop is shared code, `taaj::block_service`; a driver only implements how sectors move:
 
-`user/src/block_service.rs:30-60`
+`user/src/block_service.rs:32-62`
 ```rust
 /// A disk, as a driver drives it.
 pub trait Device {
@@ -1563,7 +1563,7 @@ Each slot has its own 128 KiB data buffer in the DMA memory (the device needs ph
 
 NCQ came in entry 288 (K9). A queued command is READ or WRITE FPDMA QUEUED, with the slot number as its **tag**:
 
-`ahci/src/lib.rs:336-358`
+`ahci/src/lib.rs:394-416`
 ```rust
 /// The command FIS of a queued read or write (NCQ): the count in the
 /// features register (0 means 65536), the slot's tag in the count
@@ -1662,7 +1662,7 @@ The `look` helper clears the port's interrupt status *before* looking at PxCI an
 
 **NVMe** (entry 085). The kernel hands BAR 0 cut short at the MSI-X table (section 3). The crate makes the queues, reads IDENTIFY, splits each request into commands no bigger than the controller's limit (**MDTS**, the maximum data transfer size), and points each command into one PRP list that is written once at start. Several commands in flight (K10, entry 287) and several queues (K79, entry 317) followed. `poll` looks at each completion queue in turn, starting after the last one that answered:
 
-`nvme/src/lib.rs:833-874`
+`nvme/src/lib.rs:1202-1243`
 ```rust
     /// A slot whose command has finished, and how (K10); None if none
     /// has yet. A command past COMMAND_WAIT, or a controller that says it
@@ -1712,7 +1712,7 @@ The `look` helper clears the port's interrupt status *before* looking at PxCI an
 
 **4 KiB blocks** (entry 262, K8). Many SSDs are formatted with 4096-byte blocks, but everything above the driver counts 512-byte sectors. The NVMe driver now serves such a namespace in sectors: a read reads the whole blocks and moves the sectors asked for to the buffer's start; a write that starts or ends inside a block first reads that block into a `scratch` page and fills in the bytes it was not asked to write (a *read-modify-write*):
 
-`nvme/src/lib.rs:937-979`
+`nvme/src/lib.rs:1312-1354`
 ```rust
     pub fn transfer_in(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
@@ -1843,7 +1843,7 @@ Where it stops being accurate: the pigeonholes are shared at the level of cache 
 
 **The Intel e1000** (entry 087) is the card QEMU, VirtualBox and VMware give by default (82540EM), plus the 82574L. The `e1000` crate holds the registers, descriptors and `Card<B: Bus>`; the client side is `taaj::nic_service`, shared by `nic` and `e1000` as `block_service` is shared by the disk drivers. Receiving walks the ring from `rx_next` while DD is set, reads the rest of the descriptor only after the fence, and gives each descriptor back by clearing DD and writing RDT:
 
-`e1000/src/lib.rs:432-473`
+`e1000/src/lib.rs:504-545`
 ```rust
     pub fn receive(&mut self, mut pass: impl FnMut(Option<&[u8]>, bool)) -> usize {
         let mut taken = 0;
@@ -1974,7 +1974,7 @@ Where it stops being accurate: in a real office a lost receipt is noticed. Entry
 
 Reading the event ring is the mirror image: an event is new while its cycle bit equals the driver's expected cycle; after reading, the driver tells the controller how far it has read (ERDP):
 
-`usb/src/xhci.rs:771-788`
+`usb/src/xhci.rs:853-870`
 ```rust
     fn take_event(&mut self) -> Option<Event> {
         let at = layout::EVENT_RING + 16 * self.event_index;
@@ -2000,7 +2000,7 @@ Starting the controller (entry 088): take it from the firmware through the "USB 
 
 **Descriptors are untrusted input.** A device writes them, so they are read carefully. The fuzzer found that a configuration whose total length was under 6 made the driver read past its buffer and panic, again at every restart while the device stayed plugged in (K197, entry 260). The fix refuses it:
 
-`usb/src/descriptor.rs:211-224`
+`usb/src/descriptor.rs:282-295`
 ```rust
 /// Walks a configuration and everything under it. A descriptor whose
 /// length is 0 or runs past the end ends the walk - a device's mistake
@@ -2068,7 +2068,7 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
 
 **Hubs** (entries 260, 261): a hub is configured and its ports powered; each device behind it is enumerated with a **route string** in its slot context (a 4-bit hub port number per tier), and through the hub's **transaction translator** when it is a slow device behind a high-speed hub. The log names a place as root port then hub ports, printed from the route:
 
-`usb/src/class.rs:273-288`
+`usb/src/class.rs:666-681`
 ```rust
 /// Where a device is, for the log: its root port, then the hub port at
 /// each tier below it - "13" on the root port, "13.2" behind a hub.
@@ -2105,7 +2105,7 @@ Implementing the `Display` trait is how a Rust type says how `{}` in a format st
 
 They speak `usb::class` messages: `Hello`/`Welcome` with a nonce (a class driver drops everything meant for its previous life), `Attached`/`Detached`, `Report` (a keyboard's report, to `usbhid`), and from `usbstorage` `Bulk`, `ClearStall` and `Reset`. The bus driver checks every bulk request against what it handed out:
 
-`usb/src/class.rs:290-295`
+`usb/src/class.rs:683-688`
 ```rust
 /// Whether a stick's request asks only for what its class driver was
 /// given: one of its bulk endpoints, inside its buffer. The bus checks
@@ -2184,7 +2184,7 @@ pub enum Match {
 }
 ```
 
-`devices/src/lib.rs:136-158`
+`devices/src/lib.rs:175-197`
 ```rust
 /// The drivers, the more particular first.
 pub const DRIVERS: &[Driver] = &[
@@ -2215,7 +2215,7 @@ pub const DRIVERS: &[Driver] = &[
 
 How many of a kind are driven is `Kind::most()`: four inputs, one plus three disks, two cards (for two networks), one of everything else. `Taken` counts as devices are found:
 
-`devices/src/lib.rs:250-259`
+`devices/src/lib.rs:318-327`
 ```rust
     /// Takes one device of `kind`: its number among those of its kind
     /// (0 for the first), or None if there are as many as are driven.
@@ -2278,7 +2278,7 @@ Where it stops being accurate: buckets do not keep a "how much is still owed" co
 
 The `hda` crate (entry 265) is in the shape of `e1000` and `nvme`: written against a `Bus` trait, tested on the host against a simulated controller and codec. One verb at a time through the immediate registers, with a time limit so that a codec that never answers is an error, not a hang:
 
-`hda/src/lib.rs:298-314`
+`hda/src/lib.rs:344-360`
 ```rust
     /// Sends one command through the immediate interface and returns
     /// the codec's answer.
@@ -2592,7 +2592,7 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle) {
 
 `.rev()` iterates the services backwards. The disk drivers answer SHUT_DOWN differently: `blk` and `usbstorage` flush (the default in `block_service::Device`); `nvme` flushes, sets CC.SHN to "normal shutdown" and waits up to 10 s for CSTS.SHST to say "done"; `ahci` sends FLUSH CACHE then STANDBY IMMEDIATE:
 
-`nvme/src/lib.rs:1033-1047`
+`nvme/src/lib.rs:1438-1452`
 ```rust
     /// Before the power goes (K8): a flush, then CC.SHN "normal
     /// shutdown", and a wait until CSTS.SHST says it is done - the
@@ -2662,7 +2662,7 @@ Where it stops being accurate: a till does not keep half a transaction. A disk c
 
 **Dying on purpose** (entry 160, K82). Two test requests in the shared driver code: `abi::block::CRASH N` (`disk crash N` in the shell: die in the Nth write from now) and, since entry 174, `CRASH_AT` (`disk crash at SECTOR`: die in the next write that covers that sector, whoever's). The driver writes half of a WRITE_MANY's sectors, then faults on purpose, so the kernel kills it as it would a buggy one (exit code -1000):
 
-`user/src/block_service.rs:194-218`
+`user/src/block_service.rs:273-297`
 ```rust
 /// The write the driver dies in: the first half of a WRITE_MANY's
 /// sectors written (none of a one-sector WRITE), then the driver faults
@@ -2753,7 +2753,7 @@ Where it stops being accurate: a date's order is a convention between people. A 
 
 Entry 232 (K163) read every native-order access in the kernel, the crates and the drivers, then ran every crate's tests **as a big-endian CPU** under Miri, Rust's interpreter: `cargo +nightly miri test --target s390x-unknown-linux-gnu`. Before the fixes, 12 of nvme's 14 tests and 21 of usb's 25 failed there. Now every field goes through `to_le`/`from_le` (on a little-endian CPU both compile to nothing), and the virtio queue knows which interface it serves:
 
-`virtio/src/lib.rs:548-561`
+`virtio/src/lib.rs:670-683`
 ```rust
     // Volatile: the device reads and writes this memory behind the
     // compiler's back.
@@ -2773,7 +2773,7 @@ Entry 232 (K163) read every native-order access in the kernel, the crates and th
 
 `Queue::new` is for a legacy device (CPU order), `Queue::modern` for a modern one (little-endian). The block request header follows the device too:
 
-`virtio/src/lib.rs:229-239`
+`virtio/src/lib.rs:243-253`
 ```rust
     /// The header, in the device's byte order: little-endian for one
     /// that speaks the modern interface, the CPU's own for a legacy one

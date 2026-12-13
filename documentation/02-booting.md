@@ -104,7 +104,7 @@ Entry 005 put the two PC paths side by side:
 
 `make boot64-test` and `make boot64-uefi-test` boot the image headless and check the log. `kernel/kernel64/scripts/check-boot.sh` line 120 fails the test unless that line names the expected method:
 
-`kernel/kernel64/scripts/check-boot.sh:120`
+`kernel/kernel64/scripts/check-boot.sh:167`
 ```sh
     grep -qE "loader +TheTaaJBoot.*\($METHOD\)" "$LOG" || fail "not booted via $METHOD"
 ```
@@ -203,7 +203,7 @@ The last three lines are a C trick for a compile-time check. An array cannot hav
 
 The kernel has its own copy in Rust, in `kernel/kernel64/src/bootinfo.rs`. `#[repr(C)]` on the struct tells Rust to use C's layout rules. Then a block of checks runs inside the compiler:
 
-`kernel/kernel64/src/bootinfo.rs:224-245`
+`kernel/kernel64/src/bootinfo.rs:507-528`
 ```rust
 const _: () = {
     use core::mem::offset_of;
@@ -1369,7 +1369,7 @@ Entry 090 gives the stick's layout:
 
 The El Torito catalog, as bytes:
 
-`tools/mkiso/src/lib.rs:438-476`
+`tools/mkiso/src/lib.rs:458-496`
 ```rust
 /// El Torito's catalog: the validation entry, the BIOS entry (default),
 /// and a UEFI section if there is an EFI image. (at, 512-byte sectors).
@@ -1619,7 +1619,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
 
 `BootInfo::from_physical` checks the structure before trusting it:
 
-`kernel/kernel64/src/bootinfo.rs:150-170`
+`kernel/kernel64/src/bootinfo.rs:263-283`
 ```rust
     pub unsafe fn from_physical(address: u64) -> Result<&'static BootInfo, BootInfoError> {
         if address == 0 {

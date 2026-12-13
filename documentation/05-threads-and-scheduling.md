@@ -36,7 +36,7 @@ The analogy stops being accurate in one way. A real worker remembers what they w
 
 The states are an enum in the policy:
 
-`kernel/kernel64/src/sched.rs:116-127`
+`kernel/kernel64/src/sched.rs:115-126`
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -177,7 +177,7 @@ It stops being accurate here: a real customer notices the timer. A thread does n
 
 The tick runs 100 times a second, so one tick is 10 ms. The slice is two ticks:
 
-`kernel/kernel64/src/sched.rs:128-135`
+`kernel/kernel64/src/sched.rs:127-134`
 ```rust
 /// How many ticks a thread may run before others get a turn.
 pub const SLICE: u64 = 2;
@@ -214,7 +214,7 @@ Rust notes: `if let Some(policy) = try_policy()` runs the block only if `try_pol
 
 The policy does not switch threads by itself. If the slice is used up and somebody is waiting, it sets a flag for this CPU: "choose again". The actual switch happens at the **end** of the interrupt, after the interrupt controller has been told the interrupt is done (the EOI, see chapter 03). Every interrupt ends in `interrupt_done`, which calls this:
 
-`kernel/kernel64/src/threads.rs:1154-1161`
+`kernel/kernel64/src/threads.rs:1653-1660`
 ```rust
 pub fn preempt_if_needed() {
     let were_enabled = arch::disable_interrupts();
@@ -230,7 +230,7 @@ pub fn preempt_if_needed() {
 
 The host test shows round-robin in order and the idle thread never queued:
 
-`kernel/kernel64/src/sched.rs:1774-1783`
+`kernel/kernel64/src/sched.rs:2296-2305`
 ```rust
     #[test]
     fn round_robin_in_order_and_idle_never_queued() {
@@ -356,7 +356,7 @@ Rust notes:
 
 The common simple case has a shorter name. Its `#[must_use]` attribute makes the compiler warn if the caller ignores the result:
 
-`kernel/kernel64/src/threads.rs:1204-1207`
+`kernel/kernel64/src/threads.rs:1703-1706`
 ```rust
     #[must_use = "a wait can be cut short: check before relying on the condition"]
     pub fn wait_while(&self, condition: impl FnMut() -> bool) -> bool {
@@ -366,7 +366,7 @@ The common simple case has a shorter name. Its `#[must_use]` attribute makes the
 
 Waking is `wake_all`. Notice that it does **not** empty the queue. Each waiter removes itself when it leaves (the `queue.remove(me)` above). Section 4 explains why that matters.
 
-`kernel/kernel64/src/threads.rs:1234-1245`
+`kernel/kernel64/src/threads.rs:1745-1756`
 ```rust
     pub fn wake_all(&self) {
         let waiters = self.waiters.lock();
@@ -495,7 +495,7 @@ Rust notes:
 
 **Rule 2** is the wait of section 3. Its other half is in the policy: a thread that was woken before it even left its CPU just stays there:
 
-`kernel/kernel64/src/sched.rs:1263-1287` (trimmed)
+`kernel/kernel64/src/sched.rs:1642-1666` (trimmed)
 ```rust
     fn make_runnable(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize, sync: bool) {
         // ...
@@ -626,7 +626,7 @@ Rust notes: this is an **iterator chain**. `(0..count)` produces 0, 1, 2, ... Ea
 
 To find "the most important" fast, each queue keeps a 64-bit **occupied mask**: bit *n* set if level *n* has anyone waiting. The lowest set bit is the most important level, found with one instruction:
 
-`kernel/kernel64/src/sched.rs:374-386`
+`kernel/kernel64/src/sched.rs:397-409`
 ```rust
     fn best_for(&self, cpu: usize, bound: u64) -> Option<(usize, usize)> {
         let max = level_of_key(bound);
@@ -654,7 +654,7 @@ To find "the most important" fast, each queue keeps a 64-bit **occupied mask**: 
 - **The `leaving` flag** of rule 1 replaced holding the lock across the switch.
 - **A lock order.** Deadlock happens when CPU A holds lock 1 and wants lock 2 while CPU B holds lock 2 and wants lock 1. TheTaaJ's order: first a thread's settings lock, then CPU locks in numeric order. When a CPU holding its own lock needs a **lower**-numbered one, it only tries, 64 times:
 
-`kernel/kernel64/src/sched.rs:1557-1573`
+`kernel/kernel64/src/sched.rs:2069-2085`
 ```rust
 
     /// CPU `other`'s lock, taken while `held`'s is held: waited for if
@@ -744,7 +744,7 @@ pub const RESCHEDULE_VECTOR: u8 = 0xF0;
 
 Its handler does nothing special. It ends like any interrupt, and `interrupt_done` calls `preempt_if_needed` (section 2):
 
-`kernel/kernel64/src/arch/x86_64/platform.rs:319-323`
+`kernel/kernel64/src/arch/x86_64/platform.rs:403-407`
 ```rust
         RESCHEDULE_VECTOR => {
             interrupts::poked();
@@ -823,7 +823,7 @@ Entry 047 measured the gain. A thread woken by a busy CPU ran on an idle one aft
 
 **Entry 252 (K72): idle CPUs stop ticking.** When a CPU other than CPU 0 goes idle, it stops its periodic tick and arms the timer only for the next sleeper due:
 
-`kernel/kernel64/src/threads.rs:252-262`
+`kernel/kernel64/src/threads.rs:412-422`
 ```rust
 fn stop_ticks_while_idle() {
     let cpu = arch::cpu();
@@ -971,7 +971,7 @@ It stops being accurate in how they end: in TheTaaJ, if any one person calls `ex
 
 The calls, from the ABI crate (`kernel/abi/src/lib.rs`): THREAD_CREATE is 26, THREAD_EXIT 27, THREAD_POINTER 28, FUTEX_WAIT 29, FUTEX_WAKE 30. A process may have at most 64 threads:
 
-`kernel/abi/src/lib.rs:846-850`
+`kernel/abi/src/lib.rs:1380-1384`
 ```rust
 /// The most threads one process may have at once (THREAD_CREATE says
 /// `OutOfMemory` past it). Each has a kernel stack of 60 KiB, which
@@ -1209,7 +1209,7 @@ It stops being accurate with strict priorities: in a hospital, the sprained ankl
 
 The priority type is a small integer:
 
-`kernel/kernel64/src/sched.rs:137-141`
+`kernel/kernel64/src/sched.rs:136-140`
 ```rust
 /// Priorities: lower is more important, as with `nice`.
 pub type Priority = i8;
@@ -1252,7 +1252,7 @@ Rust note: `match` must cover every possible value. The `Default => return` arm 
 
 **libc.** `nice`, `setpriority`, `getpriority`, `sched_setaffinity`, and `pthread_setaffinity_np` are built on these calls. Here is `nice`:
 
-`libc/src/sched.rs:89-96`
+`libc/src/sched.rs:98-105`
 ```rust
 pub extern "C" fn nice(increment: c_int) -> c_int {
     let Ok(level) = taaj::sched_get(abi::sched::PROCESS, 0, abi::sched::PRIORITY) else { return fail(EPERM) };
@@ -1277,7 +1277,7 @@ The rules are in two host-tested functions, `smp::affinity_from_program` and `af
 
 **Inheritance (entry 130).** A program is started by init, so "the parent" is init, which is at -20. The child must not get init's priority. Instead, the program that **asked** for the child is recorded: MEMORY_CREATE notes the maker's priority on the memory object that holds the program file (chapter 06 explains this path). When init starts the program from that object, the kernel applies it, clamped to the child's own ceiling:
 
-`kernel/kernel64/src/ipc.rs:879-887`
+`kernel/kernel64/src/ipc.rs:1008-1016`
 ```rust
     // A child takes the priority of the one who asked for it - its
     // `nice` (K190, journal entry 130) - the way it takes its memory
@@ -1647,7 +1647,7 @@ The `owed` field is worth noticing. The kernel only checks the budget at ticks a
 
 `charge` (section 8) charges the context. A thread whose budget is spent stops at the next return to user mode and sleeps until the refill:
 
-`kernel/kernel64/src/threads.rs:359-369`
+`kernel/kernel64/src/threads.rs:569-579`
 ```rust
 pub fn throttle_if_spent() {
     let were_enabled = arch::disable_interrupts();
@@ -1720,7 +1720,7 @@ It stops being accurate in the hand-back: the kernel gives the badge back automa
 
 **Entry 308 (K65).** Each thread has its own priority and an optional **lent** one. It runs at the more important of the two (`running(settings.own, settings.lent)`, used at `sched.rs:879-884`). A call's request carries the caller's priority (`ipc.rs`: `let priority = crate::threads::running_priority(); send_lending(...)`). The policy's `lend` sets it:
 
-`kernel/kernel64/src/sched.rs:906-920`
+`kernel/kernel64/src/sched.rs:1183-1197`
 ```rust
     pub fn lend(&self, id: ThreadId, sender: Option<Priority>, cpu: usize) -> bool {
         let Some(rec) = self.rec(id).filter(|rec| !rec.idle) else { return false };
@@ -1743,7 +1743,7 @@ A loan is only kept if it is more important (lower) than the thread's own priori
 
 The first version lent when the server **received** the request. Bug 1 of entry 308: that is too late. A low-priority server that never gets the CPU never receives anything. So now the loan is given **when the server is woken** by the message, with `wake_all_lending`:
 
-`kernel/kernel64/src/threads.rs:1253-1273`
+`kernel/kernel64/src/threads.rs:1765-1785`
 ```rust
     pub fn wake_all_lending(&self, priority: Option<i8>) {
         let Some(priority) = priority else { return self.wake_all() };
@@ -1824,7 +1824,7 @@ It stops being accurate under fair scheduling: there the "line" is ordered by de
 
 The fix is in how far the yielding thread may "stay". `pick_next_as` computes a **bound**: the key a waiting thread must beat to take the CPU.
 
-`kernel/kernel64/src/sched.rs:1401-1411`
+`kernel/kernel64/src/sched.rs:1780-1790`
 ```rust
 
     /// `pick_next` for a thread that yields: it goes to the back of its
@@ -1841,7 +1841,7 @@ The fix is in how far the yielding thread may "stay". `pick_next_as` computes a 
 
 and inside `pick_next_as`:
 
-`kernel/kernel64/src/sched.rs:1430-1435`
+`kernel/kernel64/src/sched.rs:1812-1817`
 ```rust
         let bound = match (may_stay && !from.idle, yielding) {
             (false, _) => ANYONE,
@@ -1964,7 +1964,7 @@ It stops being accurate in one way: a paused player is still, but a stopped prog
 
 The decision is made where every signal's is, in `exec::decide` (`kernel/kernel64/src/exec.rs:337`). It has a new answer, `Decision::Stop`, for a signal in `abi::signal::STOPPED_BY_DEFAULT` that the program neither catches, ignores nor blocks:
 
-`kernel/kernel64/src/exec.rs:337-349`
+`kernel/kernel64/src/exec.rs:360-372`
 ```rust
 pub fn decide(bit: u64, caught: u64, ignored: u64, held: u64, ignored_by_default: u64, stopping: u64) -> Decision {
     if ignored & bit != 0 {

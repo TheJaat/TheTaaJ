@@ -30,7 +30,7 @@ Where it stops: the understudy does not remember what the first actor said a min
 
 init's own source describes its job:
 
-`user/src/bin/init.rs:72-99`
+`user/src/bin/init.rs:73-100`
 ```rust
 //! init builds the system from these: it wires the services together
 //! with channels and starts each one with only the handles it needs, and
@@ -152,7 +152,7 @@ Entry 10 has no decision table; these rows are from its text.
 
 On TheTaaJ (`make run64`), with the terminal log beside the QEMU window. **F12** makes the PS/2 keyboard driver read address 0 on purpose:
 
-`user/src/bin/kbd.rs:304-314`
+`user/src/bin/kbd.rs:324-334`
 ```rust
             if event.pressed && event.key == Key::Function(12) {
                 println!("[kbd] F12: simulating a driver bug - reading address 0");
@@ -205,7 +205,7 @@ Where it stops: a swimmer pulled out can explain. A killed service cannot; and a
 
 **The ping is an ordinary request.** For the file service it is "what does this channel allow?" (the `ACCESS` request), sent on its read-only channel; for the disk driver, "what disk is this?" (`INFO`). Neither service knows it is being watched.
 
-`user/src/bin/init.rs:195-196`
+`user/src/bin/init.rs:385-386`
 ```rust
 /// The file service's ping: "what does this channel allow?"
 const FILES_PING: [u8; 11] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -213,7 +213,7 @@ const FILES_PING: [u8; 11] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0,
 
 **init's state per watched service:**
 
-`user/src/bin/init.rs:274-299`
+`user/src/bin/init.rs:432-457`
 ```rust
 /// The watchdog's view of one service.
 struct Watch {
@@ -245,7 +245,7 @@ struct Watch {
 
 **Asking.** A ping that cannot be sent because the queue is full is retried; the clock runs anyway, so a queue that stays full for the whole patience counts as silence:
 
-`user/src/bin/init.rs:309-328`
+`user/src/bin/init.rs:467-486`
 ```rust
     /// Sends a ping, if one is due. The time limit starts with the first
     /// attempt, sent or not: a ping that cannot be sent - the queue is
@@ -373,7 +373,7 @@ Where it stops: a guard could press the button and go back to sleep. A service l
 
 The convention is one constant in the ABI and one library function:
 
-`kernel/abi/src/lib.rs:1796-1801`
+`kernel/abi/src/lib.rs:2786-2791`
 ```rust
 /// A ping: the one message a service's ping channel carries - this
 /// byte, and one handle, a channel to answer on. The answer is one
@@ -412,7 +412,7 @@ pub fn answer_pings(pings: Handle) -> bool {
 
 The display answers at the top of each turn of its loop, before it waits:
 
-`user/src/bin/display.rs:1874-1879`
+`user/src/bin/display.rs:3530-3535`
 ```rust
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -530,7 +530,7 @@ Entry 25 lists three things that make this safe: every field is a plain integer,
             }
 ```
 
-`kernel/kernel64/src/process.rs:1684-1705`
+`kernel/kernel64/src/process.rs:2795-2816`
 ```rust
 /// init has ended, and the system ends with it - here, in one place,
 /// with the reason.
@@ -704,7 +704,7 @@ The files are **built into init** by `user/build.rs`, which writes them into a t
 
 The crate is host-tested at 100% coverage, and its tests read the very files init is built with. Among the checks: every file parses; every file is started and every start names a file; only the shell's screen and the file channels may be delegable; everything the shell uses is served by someone; and the order is right:
 
-`servicefile/src/tests.rs:194-200`
+`servicefile/src/tests.rs:211-217`
 ```rust
     // A PC with a disk, a card and a screen: the disk's driver before
     // the file service, the shell before the keyboard, power last.
@@ -780,7 +780,7 @@ The program looks the name up, and fails cleanly if it was not given it:
 
 A service is in one of four states:
 
-`user/src/bin/init.rs:2513-2520`
+`user/src/bin/init.rs:3510-3517`
 ```rust
 fn state(service: &Service) -> &'static str {
     match service {
@@ -796,7 +796,7 @@ fn state(service: &Service) -> &'static str {
 
 Some services cannot be stopped: the registry (everything finds the others through it), the shell (everything runs under it), and power (it is what switches off, `stop never`):
 
-`user/src/bin/init.rs:2615-2630`
+`user/src/bin/init.rs:3663-3678`
 ```rust
         (Some(op @ (STOP | START | RESTART)), Some(at)) => {
             let service = &mut services[at];
@@ -953,7 +953,7 @@ uses proc
 
 `uses files from files.look` gives the program the registry's "files.look" under the name "files": the files, to read only. The parser is small:
 
-`servicefile/src/lib.rs:458-469`
+`servicefile/src/lib.rs:490-501`
 ```rust
 pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut uses = Vec::new();
@@ -1011,7 +1011,7 @@ Where it stops: a building's switch is physical. Here the "key" is a registry na
 
 Before entry 298, switching off was asked on "init", init's request channel. The shell gives "init" to programs run `with programs`, and to `debug`. Any of them could switch the machine off. Now it is asked on "init.power":
 
-`user/services/init.conf:53-55`
+`user/services/init.conf:71-73`
 ```
 # Switching off and resetting (K28): the shell keeps it for its own
 # `poweroff` and `reboot`, and gives it to no program.
@@ -1020,7 +1020,7 @@ serves init.power off.out send receive
 
 On "init", the same request is refused, with a word saying where to ask (not ignored: a program would wait for an answer that never comes):
 
-`user/src/bin/init.rs:2175-2183`
+`user/src/bin/init.rs:3147-3155`
 ```rust
     // Switching off, or resetting, is not asked here (K28): every program
     // the shell gives "init" could. It is asked on "init.power", which
@@ -1141,7 +1141,7 @@ Its main loop is the whole supervisor, in thirty lines:
 
 **What init keeps with keeper.** On keeper's channel (protocol `abi::keeper`: KEEP, TAKE, LIST, FORGET; a name, a few bytes, handles), init keeps everything a new init must find: every channel it makes (taken back if kept, else made and kept), memory (the screen's text, each service's crash record, each service's registry channel), each device's DMA memory with its physical address and size, and each service's process. keeper's side of KEEP:
 
-`user/src/bin/keeper.rs:198-216`
+`user/src/bin/keeper.rs:199-217`
 ```rust
 /// One request from init: KEEP or TAKE (abi::keeper).
 fn serve(channel: Handle, kept: &mut Vec<Entry>) {
@@ -1166,7 +1166,7 @@ fn serve(channel: Handle, kept: &mut Vec<Entry>) {
 
 **An init started again** finds the mark the first one left, takes everything back, and adopts every service whose process is still running:
 
-`user/src/bin/init.rs:918-925`
+`user/src/bin/init.rs:1295-1302`
 ```rust
     let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT) };
     // An init ran before this one: its services are adopted, not started.
@@ -1301,7 +1301,7 @@ A node whose file is gone is not restored: its channel closes and the client is 
 
 When init gives up on a service, it lets go of its hold, so clients find their channels closed instead of waiting for a service that will never come:
 
-`user/src/bin/init.rs:2427-2436`
+`user/src/bin/init.rs:3424-3433`
 ```rust
 /// What a service left in its hold (K146), let go once it will not be
 /// started again (given up on): its clients find their channels closed
@@ -1413,7 +1413,7 @@ watch audit.look.out ping 200
 
 init records: a service stopped or started when asked, init started again and what it adopted, switching off or resetting, a service its watchdog stopped, a service it gave up on (the `audit(...)` calls in the init snippets of sections 1, 2 and 7). The registry records every set of names it gives a program:
 
-`user/src/bin/registry.rs:139-145`
+`user/src/bin/registry.rs:152-158`
 ```rust
                     // And the audit log (K113): who was given what.
                     let audit = AUDIT.load(core::sync::atomic::Ordering::Relaxed);
@@ -1472,7 +1472,7 @@ Where it stops: on a ship, the right is known by face. Here it is a bit in the k
 
 `DEBUG_WRITE` is refused unless the process may log:
 
-`kernel/kernel64/src/syscall.rs:170-179`
+`kernel/kernel64/src/syscall.rs:204-213`
 ```rust
 fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {
     // Behind a right (K111): whoever was not given it cannot fill the

@@ -154,7 +154,7 @@ Where it stops: a clerk could refuse to read a form written in pencil. The kerne
 
 At boot, each CPU programs the three registers:
 
-`kernel/kernel64/src/arch/x86_64/syscall.rs:324-334`
+`kernel/kernel64/src/arch/x86_64/syscall.rs:353-363`
 ```rust
 pub unsafe fn init() {
     write_msr(EFER, read_msr(EFER) | EFER_SCE);
@@ -288,7 +288,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
 
 and ends the same way for every call:
 
-`kernel/kernel64/src/syscall.rs:140-155`
+`kernel/kernel64/src/syscall.rs:174-189`
 ```rust
     // A call that woke a thread more important than this one, here on
     // this CPU (a futex, a channel), has asked this CPU to choose again:
@@ -392,7 +392,7 @@ The call numbers are constants in a module `call`: for example `EXIT = 0`, `YIEL
 
 The errors are an enum with fixed numbers:
 
-`kernel/abi/src/lib.rs:1477-1511` (trimmed)
+`kernel/abi/src/lib.rs:2296-2330` (trimmed)
 ```rust
 pub enum Error {
     /// No system call has that number.
@@ -418,7 +418,7 @@ pub enum Error {
 
 and two small functions pack and unpack a result:
 
-`kernel/abi/src/lib.rs:1537-1554`
+`kernel/abi/src/lib.rs:2362-2379`
 ```rust
 /// Packs a result into RAX.
 pub fn encode(result: Result<u64, Error>) -> u64 {
@@ -538,7 +538,7 @@ The parser is `elf.rs`. It only parses and checks; `process.rs` copies and maps.
 
 The lowest address is a constant, `pub const LOWEST_ADDRESS: u64 = 0x1_0000;` (`elf.rs:48`), which is 64 KiB. Here is the W^X check, inside the loop over segments:
 
-`kernel/kernel64/src/elf.rs:336-344`
+`kernel/kernel64/src/elf.rs:520-528`
 ```rust
         let segment_align = u64_at(h, 48).max(1);
         if !segment_align.is_power_of_two() || segment_align > ALIGN_MAX {
@@ -664,7 +664,7 @@ Rust note: `into_iter().enumerate()` walks the list and gives each item with its
 
 **The argument is a set of flags.** Each flag says "one more handle is present", and the handles come in the order of the flags' bits. Entry 016 began with three flags (STDOUT, ARGUMENTS, FILES). Today the set is larger: STDOUT, ARGUMENTS, SERVICES (the channel to the registry, which replaced FILES), DIRECTORY, STDIN, STDERR, KEYBOARD and SCREEN (two flags that bring no handle), DESCRIPTORS (section 9) and LOG. Two of them, verbatim:
 
-`kernel/abi/src/lib.rs:865-881` (trimmed)
+`kernel/abi/src/lib.rs:1402-1418` (trimmed)
 ```rust
 pub mod startup {
     /// Standard output: a channel to send what the program prints on,
@@ -679,7 +679,7 @@ pub mod startup {
 
 Finding the handle of a flag is a count of the handle-bringing bits **below** it:
 
-`kernel/abi/src/lib.rs:938-944`
+`kernel/abi/src/lib.rs:1501-1507`
 ```rust
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has
@@ -698,7 +698,7 @@ Why flags and not a fixed layout ("handle 1 is always standard output")? Entry 0
 
 **The program's side.** Every Rust program for TheTaaJ ends with `taaj::program!(main);`. The macro writes `_start`:
 
-`user/src/lib.rs:1884-1892` (trimmed)
+`user/src/lib.rs:1887-1895` (trimmed)
 ```rust
 #[macro_export]
 macro_rules! program {
@@ -713,7 +713,7 @@ macro_rules! program {
 
 and `set_startup` stores the two values, then states the ABI version (section 3):
 
-`user/src/lib.rs:1747-1764`
+`user/src/lib.rs:1750-1767`
 ```rust
 pub fn set_startup(count: u64, argument: u64) {
     STARTUP_HANDLES.store(count, Ordering::Relaxed);
@@ -905,7 +905,7 @@ Where it stops: a surgeon may decide the next safe point is in an hour. A thread
 
 There are exactly two places where a thread is about to return to user mode and holds nothing of the kernel's: **the end of a system call**, and **the end of an interrupt that arrived in user mode**. Both check a flag. The first is the end of `dispatch` (section 2: `process::stop_if_killed()`). The second is in the interrupt handler:
 
-`kernel/kernel64/src/arch/x86_64/idt.rs:470-477`
+`kernel/kernel64/src/arch/x86_64/idt.rs:639-646`
 ```rust
         super::platform::handle_interrupt(vector as u8);
         // About to return to user mode - possibly long after the
@@ -978,7 +978,7 @@ Why return an error instead of ending the thread right inside the wait? Because 
 
 **Who may kill?** Authority is a right on a handle, so entry 017 added the KILL right. The handle a starter gets back for a new process carries it. There is no "kill by process ID": a number is not authority. The system call is short:
 
-`kernel/kernel64/src/ipc.rs:1060-1067`
+`kernel/kernel64/src/ipc.rs:1296-1303`
 ```rust
 pub fn kill(handle: Handle) -> Result<u64, Error> {
     let target = match me()?.handles.lock().get(handle, Rights(rights::KILL))? {
@@ -1068,7 +1068,7 @@ So:
 1. The parent reads the program's file into a **memory object** (MEMORY_CREATE). The kernel records on that object who made it; chapter 05, section 9, uses that to pass the parent's `nice` to the child (entry 130).
 2. It looks up the service named "init" in its registry. If it was not given one, `posix_spawn` fails with EPERM:
 
-`libc/src/spawn.rs:1055-1059`
+`libc/src/spawn.rs:1259-1263`
 ```rust
     let Ok(init) = services.lookup("init") else {
         close_given(&given);
@@ -1086,7 +1086,7 @@ The shell gives a program the "init" service only on request: `with programs COM
 
 `waitpid` waits on the child's process handle and turns the exit code into a Unix status:
 
-`libc/src/spawn.rs:1288-1299`
+`libc/src/spawn.rs:1556-1567`
 ```rust
 fn status_of(code: i64) -> c_int {
     match code {
@@ -1153,7 +1153,7 @@ Where it stops: two people reading the same paper file both move one bookmark. I
 
 There are not enough startup handles for one per descriptor (entry 092 counted 8 allowed and 7 used; 16 are allowed since K204, still far fewer than a program's descriptors). So all descriptors 3 and up travel on **one** channel, as one message each, flagged by `startup::DESCRIPTORS`. The format is in the ABI crate:
 
-`kernel/abi/src/lib.rs:946-955`
+`kernel/abi/src/lib.rs:1509-1518`
 ```rust
 /// A program's descriptors beyond 0, 1 and 2, as its parent hands them
 /// down (startup::DESCRIPTORS): one message per descriptor, on a
@@ -1356,7 +1356,7 @@ It travels as 8 words. `cpu_ns` came with entry 114; `handles` was already count
 
 **CPU time (entry 114)** is counted exactly at every switch and tick (chapter 05, section 8). A program asks for its own with the CLOCK call and clock `PROCESS_CPU` (2). The kernel adds the time the current thread has run since its last switch, so the answer is exact to the moment:
 
-`kernel/kernel64/src/threads.rs:412-424`
+`kernel/kernel64/src/threads.rs:623-635`
 ```rust
 pub fn process_cpu_ns() -> Option<u64> {
     let were_enabled = arch::disable_interrupts();
@@ -1377,7 +1377,7 @@ C's `clock()` and `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)` use it.
 
 **ps** is a shell command. It prints one line per process:
 
-`user/src/bin/shell.rs:1438-1455` (trimmed)
+`user/src/bin/shell.rs:1917-1934` (trimmed)
 ```rust
         self.write(b"  PID  NAME        STATE           CPU  HANDLES\n");
         for entry in &entries[..total.min(entries.len())] {

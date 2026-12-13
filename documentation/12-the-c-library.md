@@ -1243,7 +1243,7 @@ The table starts with 0, 1 and 2 as ordinary entries, which is why `write(1, ...
 
 `lseek` shows best that the offset is just a number someone has to hold:
 
-`libc/src/descriptors.rs:828-857`
+`libc/src/descriptors.rs:858-887`
 ```rust
 pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
     let file = match with(|state| state.entry(fd)) {
