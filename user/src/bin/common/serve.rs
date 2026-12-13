@@ -1348,7 +1348,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     if let Some(length) = fileserver::serve_admin(store, access, root, &message[..n], reply) {
         if message[0] == protocol::RESIZE && reply[0] == Status::Ok as u8 {
             let (old, new) = (protocol::number(&reply[1..]).unwrap_or(0), protocol::number(&reply[9..]).unwrap_or(0));
-            println!("[{name}] the volume grown: {old} -> {new} blocks");
+            let how = if new < old { "shrunk" } else { "grown" };
+            println!("[{name}] the volume {how}: {old} -> {new} blocks");
         }
         // A roll back (snap-3) changed every file at once, behind the
         // changes the MAP cache follows: every copy it keeps forgotten.

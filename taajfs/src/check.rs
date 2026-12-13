@@ -1738,6 +1738,115 @@ mod tests {
         assert_eq!(v.free_blocks(), free);
     }
 
+    /// Version 7's blocks carry no checks: damage is what a block says,
+    /// forged here as a bad disk or a bad writer would leave it.
+    fn forge_inode(device: &mut MemDevice, number: u32, change: impl FnOnce(&mut Inode)) {
+        let mut inode = inode_at(device, number);
+        change(&mut inode);
+        device.blocks[number as usize] = inode.to_block();
+    }
+
+    #[test]
+    fn what_a_file_s_inode_or_entry_says_wrongly_is_found_and_only_it_removed() {
+        let mut v = populated(7);
+        for name in ["not-inode", "shared-inode", "too-long", "outside", "shares-data", "kind"] {
+            v.put(name, &pattern(2 * BLOCK_SIZE, name.len() as u8)).unwrap();
+        }
+        let total = v.superblock().total_blocks;
+        let root = v.superblock().root_dir;
+        let inode = |v: &mut Volume<MemDevice>, name: &str| v.lookup(name).unwrap().inode;
+        let small = inode(&mut v, "small");
+        let (too_long, outside, shares) = (inode(&mut v, "too-long"), inode(&mut v, "outside"), inode(&mut v, "shares-data"));
+        let free = v.free_blocks();
+        let mut device = v.into_device();
+        // An entry naming a block that is not an inode (a free one, never
+        // written); one naming another file's inode; one of a kind
+        // version 7 does not hold (a symbolic link).
+        let mut dir = DirBlock::parse(&device.blocks[root as usize]);
+        for entry in dir.entries.iter_mut() {
+            match entry.name_lossy().as_str() {
+                "not-inode" => entry.inode = total - 3,
+                "shared-inode" => entry.inode = small,
+                "kind" => entry.kind = TYPE_SYMLINK,
+                _ => {}
+            }
+        }
+        device.blocks[root as usize] = dir.to_block();
+        // Inodes: a size past its blocks; a block past the volume; a block
+        // that is small's.
+        forge_inode(&mut device, too_long, |i| i.size = 40 * BLOCK_SIZE as u64);
+        forge_inode(&mut device, outside, |i| i.blocks[1] = total + 7);
+        let small_data = inode_at(&device, small).blocks[0];
+        forge_inode(&mut device, shares, |i| i.blocks[0] = small_data);
+        let report = checked(&mut device);
+        let said = |path: &str, what: &str| report.problems.iter().any(|p| p.path == path && p.kind == Kind::Damaged && p.what.contains(what));
+        assert!(said("not-inode", "is not an inode"), "{:?}", report.problems);
+        assert!(said("shared-inode", "another name's too"), "{:?}", report.problems);
+        assert!(said("too-long", "is past its 2 blocks"), "{:?}", report.problems);
+        assert!(said("outside", &format!("a data block, {}, is outside the volume", total + 7)), "{:?}", report.problems);
+        assert!(said("shares-data", "is another file's too") || said("small", "is another file's too"), "{:?}", report.problems);
+        assert!(said("kind", "a kind this volume does not hold"), "{:?}", report.problems);
+        // Repaired: what was wrong removed, nothing else; clean.
+        let (mut v, done) = repaired(device);
+        for gone in ["not-inode", "shared-inode", "too-long", "outside", "kind"] {
+            assert!(v.lookup(gone).is_err(), "{gone}: {done:?}");
+        }
+        assert_eq!(read(&mut v, "d/e/deep"), b"deep");
+        assert_eq!(read(&mut v, "d/big").len(), (TIMED_BLOCKS + 400) * BLOCK_SIZE);
+        assert_eq!(v.list_in("h").unwrap().len(), 400);
+        assert!(v.free_blocks() > free, "the removed files' blocks free again");
+    }
+
+    #[test]
+    fn a_free_map_index_that_is_not_one_is_found_and_made_again() {
+        // Version 7: the map's blocks carry no checks; what they say is
+        // read as it is.
+        let v = populated(7);
+        let sb = *v.superblock();
+        let free = v.free_blocks();
+        let good = v.into_device();
+        let index = sb.free_map() as usize;
+        let cases: [(&str, &dyn Fn(&mut MemDevice)); 3] = [
+            ("is not a free map's index", &|d: &mut MemDevice| d.blocks[index][..4].fill(0)),
+            ("chunks; a volume this size has", &|d: &mut MemDevice| d.blocks[index][4] ^= 0x10),
+            ("is outside the volume", &|d: &mut MemDevice| {
+                let live = if Superblock::parse(&d.blocks[1]).generation > Superblock::parse(&d.blocks[0]).generation { 1 } else { 0 };
+                let mut sb = Superblock::parse(&d.blocks[live]);
+                sb.reserved[0] = sb.total_blocks + 3;
+                d.blocks[live] = sb.sealed().to_block();
+            }),
+        ];
+        for (what, damage) in cases {
+            let mut device = MemDevice { blocks: good.blocks.clone(), writes_left: None };
+            damage(&mut device);
+            let report = checked(&mut device);
+            assert_eq!(found(&report), [("-".into(), Kind::Map)], "{what}: {:?}", report.problems);
+            assert!(report.problems[0].what.contains(what), "{what}: {:?}", report.problems);
+            let (mut v, done) = repaired(device);
+            assert!(done.iter().any(|line| line.contains("free map")), "{what}: {done:?}");
+            assert_eq!(v.free_blocks(), free, "{what}");
+            assert_eq!(read(&mut v, "small"), pattern(3 * BLOCK_SIZE + 9, 1), "{what}");
+        }
+    }
+
+    #[test]
+    fn either_slot_alone_is_the_live_one() {
+        let mut v = populated(7);
+        v.put("newest", b"in the newest tree").unwrap();
+        let good = v.into_device();
+        let generations = [0, 1].map(|s| Superblock::parse(&good.blocks[s]).generation);
+        for dead in [0usize, 1] {
+            let mut device = MemDevice { blocks: good.blocks.clone(), writes_left: None };
+            device.blocks[dead] = empty_block();
+            let (slots, live) = super::slots(&mut device).unwrap();
+            assert_eq!(live, 1 - dead);
+            assert!(slots[dead].sb.is_none());
+            assert_eq!(slots[live].sb.unwrap().generation, generations[live]);
+            let report = checked(&mut device);
+            assert!(report.is_clean(), "slot {dead} empty: {:?}", report.problems);
+        }
+    }
+
     #[test]
     fn a_size_the_directory_has_wrong_is_the_inodes_again() {
         let v = populated(4);

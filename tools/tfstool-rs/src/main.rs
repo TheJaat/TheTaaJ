@@ -29,7 +29,8 @@
 //!                                             master key wrapped under the new key, the old slot retired (K184)
 //!   tfstool compress <image> <name>           the file compressed: its clusters LZ4 where that saves a block (J117)
 //!   tfstool quota <image> [<owner> <blocks> <files>]  each owner's limits and use; or one's limits set, 0 none (J117)
-//!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
+//!   tfstool shrink <image> <blocks>           the same, smaller: what is past the end moved below it;
+//!                                             an encrypted one's seal tree after it (--key-file, shrink-2)
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
 //!   tfstool snapshot <image> list                 the snapshots' names
 //!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
@@ -89,7 +90,8 @@ usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an enc
        tfstool compress <image> <name>     the file compressed, now and as it is written
        tfstool quota <image> [<owner> <blocks> <files>]
                                            each owner's limits and use; or one owner's limits set (0: none)
-       tfstool shrink <image> <blocks>     the volume made smaller, over free blocks
+       tfstool shrink <image> <blocks>     the volume made smaller, what is past the end moved
+                                           (encrypted: with --key-file; its seal tree moves too)
        tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
        tfstool snapshot <image> list
        tfstool snapshot <image> ls <snapshot> [dir]
@@ -781,13 +783,21 @@ fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str) ->
 fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
     let command = if grow { "grow" } else { "shrink" };
     let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
-    let (mut device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    let (device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
     if partition.is_some() {
         return Err(format!("{command}: {image} holds the volume in a partition; only a whole image is resized"));
     }
+    // An encrypted volume (shrink-2): smaller only, with its key - its
+    // seal tree moves to just after the new end.
     if encrypted(image) {
-        return Err(format!("{command}: not done on an encrypted volume: its seal tree is after its last block"));
+        if grow {
+            return Err(format!("{command}: not done on an encrypted volume: its seal tree is after its last block"));
+        }
+        if key().is_none() {
+            return Err(format!("{command}: {image} is encrypted: give its key (tfstool --key-file FILE ...)"));
+        }
     }
+    let mut device = Disk::open(device, key().as_ref())?;
     let report = taajfs::check::check(&mut device).map_err(|e| format!("{command}: {e}"))?;
     if !report.is_clean() {
         return Err(format!("{command}: the volume has problems: `tfstool fsck {image} --repair` first"));
@@ -813,7 +823,9 @@ fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
         return Err(format!("{command}: {error}"));
     }
     if !grow {
-        set_length(blocks)?;
+        // An encrypted volume's image keeps its seal tree, after the end.
+        let end = v.device_mut().sealed().map_or(u64::from(blocks), |s| s.device_end());
+        File::options().write(true).open(image).and_then(|f| f.set_len(end * BLOCK_SIZE as u64)).map_err(|e| format!("{command}: {e}"))?;
     }
     println!("{command}: {old} -> {blocks} blocks; version {}; {} free", v.superblock().version, v.free_blocks());
     Ok(ExitCode::SUCCESS)
@@ -902,6 +914,76 @@ mod tests {
         run(&["snapshot", &image.0, "clones"]).unwrap();
         run(&["snapshot", &image.0, "delete-clone", "c"]).unwrap();
         run(&["fsck", &image.0]).unwrap();
+    }
+
+    #[test]
+    fn a_shrink_moves_what_is_past_the_new_end_and_the_image_follows() {
+        let (image, file) = (super::tests::image("shrink"), super::tests::image("shrink-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "2048"]).unwrap();
+        // A file low, one after it, the low one deleted: the second is
+        // past where the volume will end.
+        fs::write(&file.0, vec![1u8; 1200 * BLOCK_SIZE]).unwrap();
+        run(&["put", &image.0, "low", &file.0]).unwrap();
+        let high: Vec<u8> = (0..200 * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+        fs::write(&file.0, &high).unwrap();
+        run(&["put", &image.0, "high", &file.0]).unwrap();
+        run(&["snapshot", &image.0, "take", "s"]).unwrap();
+        run(&["rm", &image.0, "low"]).unwrap();
+        // Not past what it holds: refused, the image as it was.
+        assert!(run(&["shrink", &image.0, "100"]).is_err());
+        assert_eq!(fs::metadata(&image.0).unwrap().len(), 2048 * BLOCK_SIZE as u64);
+        // The snapshot keeps "low": too big for 1000 blocks.
+        assert!(run(&["shrink", &image.0, "1000"]).is_err());
+        run(&["snapshot", &image.0, "delete", "s"]).unwrap();
+        run(&["shrink", &image.0, "1000"]).unwrap();
+        assert_eq!(fs::metadata(&image.0).unwrap().len(), 1000 * BLOCK_SIZE as u64);
+        let mut v = open(&image.0).unwrap();
+        let high_file = v.lookup("high").unwrap();
+        assert_eq!(v.read_all(&high_file).unwrap(), high);
+        drop(v);
+        run(&["fsck", &image.0]).unwrap();
+    }
+
+    #[test]
+    fn an_encrypted_volume_shrinks_with_its_key_and_its_image_keeps_the_seal_tree() {
+        let (image, file, key) = (super::tests::image("shrink-crypt"), super::tests::image("shrink-crypt-file"), super::tests::image("shrink-crypt-key"));
+        fs::write(&key.0, [0x5a; 32]).unwrap();
+        KEY.with(|k| k.set(None));
+        let with_key = |args: &[&str]| {
+            let mut all = vec!["--key-file", key.0.as_str()];
+            all.extend_from_slice(args);
+            let result = run(&all);
+            KEY.with(|k| k.set(None));
+            result
+        };
+        with_key(&["mkfs", &image.0, "2048", "--encrypt"]).unwrap();
+        fs::write(&file.0, vec![1u8; 1200 * BLOCK_SIZE]).unwrap();
+        with_key(&["put", &image.0, "low", &file.0]).unwrap();
+        let high: Vec<u8> = (0..200 * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+        fs::write(&file.0, &high).unwrap();
+        with_key(&["put", &image.0, "high", &file.0]).unwrap();
+        with_key(&["rm", &image.0, "low"]).unwrap();
+        // Without the key, or grown: refused.
+        assert!(run(&["shrink", &image.0, "1000"]).unwrap_err().contains("give its key"));
+        assert!(with_key(&["grow", &image.0, "4000"]).is_err());
+        // Too little smaller for the seal tree to move: refused.
+        assert!(with_key(&["shrink", &image.0, "1975"]).unwrap_err().contains("seal tree"));
+        assert_eq!(fs::metadata(&image.0).unwrap().len(), 2048 * BLOCK_SIZE as u64);
+        with_key(&["shrink", &image.0, "1000"]).unwrap();
+        let length = fs::metadata(&image.0).unwrap().len() / BLOCK_SIZE as u64;
+        assert!(length > 1000 && length < 1100, "the volume and its seal tree: {length} blocks");
+        KEY.with(|k| k.set(Some([0x5a; 32])));
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().total_blocks, 1000);
+        let high_file = v.lookup("high").unwrap();
+        assert_eq!(v.read_all(&high_file).unwrap(), high);
+        drop(v);
+        KEY.with(|k| k.set(None));
+        with_key(&["fsck", &image.0]).unwrap();
+        // A wrong key opens nothing.
+        fs::write(&key.0, [0x5b; 32]).unwrap();
+        assert!(with_key(&["ls", &image.0]).is_err());
     }
 
     #[test]

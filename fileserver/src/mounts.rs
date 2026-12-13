@@ -410,7 +410,7 @@ impl<K: Sticks> Store for Mounts<K> {
     }
 
     // What is asked of the whole volume - its space (df), a scrub, a
-    // TRIM, quotas, growth, snapshots - is /mnt's own volume's, as its
+    // TRIM, quotas, its size, snapshots - is /mnt's own volume's, as its
     // indexes are: a stick is not asked (night-b19-fix-7: df /mnt said
     // "cannot say"; taajfs-chain-b19: df and fstrim on an encrypted volume
     // at /mnt).
@@ -445,6 +445,12 @@ impl<K: Sticks> Store for Mounts<K> {
 
     fn grow(&mut self, blocks: Option<u32>) -> Result<(u32, u32), Status> {
         self.base.grow(blocks)
+    }
+
+    /// Smaller too (shrink-1): without this `shrinkfs /mnt` would be told
+    /// NotSupported, whatever is at /mnt (night-c2).
+    fn shrink(&mut self, blocks: u32) -> Result<(u32, u32), Status> {
+        self.base.shrink(blocks)
     }
 
     fn snapshot_take(&mut self, name: &str) -> Result<(), Status> {
@@ -615,6 +621,25 @@ mod tests {
         world.borrow_mut().in_slot[0] = None;
         assert_eq!(m.sync(), Err(Status::DiskError));
         assert_eq!(read(&mut m, "hello.txt"), Ok(b"the other disk".to_vec()));
+    }
+
+    /// `growfs /mnt` and `shrinkfs /mnt` reach /mnt's own volume, a stick
+    /// beside it or not (night-c2: the shrink did not).
+    #[test]
+    fn a_resize_is_the_volume_at_mnt_s_own() {
+        let mut device = taajfs::MemDevice::new(1024);
+        taajfs::format_volume(&mut device, 512).unwrap();
+        let world = Rc::new(RefCell::new(World::default()));
+        let mut m = Mounts::new(Box::new(crate::DiskStore::mount(device).unwrap()), TestSticks(world.clone()));
+        world.borrow_mut().in_slot[0] = Some(vec![("a", b"on the stick")]);
+        assert_eq!(read(&mut m, "usb/a"), Ok(b"on the stick".to_vec()));
+        m.write("kept", 0, b"through both").unwrap();
+        assert_eq!(m.grow(None), Ok((512, 1024)));
+        assert_eq!(m.shrink(300), Ok((1024, 300)));
+        assert_eq!(m.shrink(2000), Err(Status::BadRequest), "not smaller");
+        assert_eq!(read(&mut m, "kept"), Ok(b"through both".to_vec()));
+        // A volume of another kind keeps no size of its own.
+        assert_eq!(setup().0.shrink(300), Err(Status::NotSupported));
     }
 
     #[test]

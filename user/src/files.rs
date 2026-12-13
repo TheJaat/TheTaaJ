@@ -840,10 +840,20 @@ impl Files {
     /// The volume `path` is on made bigger (fstools-1: `growfs`): to
     /// `blocks`, or to what its disk holds. The old count and the new.
     pub fn grow(&self, path: &str, blocks: Option<u32>, patience: u64) -> Result<(u64, u64), FileError> {
+        self.resize(path, blocks.map_or(0, u64::from), &[], patience)
+    }
+
+    /// The volume `path` is on made smaller, online (shrink-1): to
+    /// `blocks`, what is past them moved below. The old count and the new.
+    /// Full if what it holds does not fit.
+    pub fn shrink(&self, path: &str, blocks: u32, patience: u64) -> Result<(u64, u64), FileError> {
+        self.resize(path, u64::from(blocks), protocol::RESIZE_SMALLER, patience)
+    }
+
+    fn resize(&self, path: &str, number: u64, data: &[u8], patience: u64) -> Result<(u64, u64), FileError> {
         let (channel, sent, _) = self.route(path);
         let mut reply = [0u8; MESSAGE_MAX];
-        let number = blocks.map_or(0, u64::from);
-        let n = exchange(channel, patience, Request::new(protocol::RESIZE, &sent, number), &[], &mut reply)?;
+        let n = exchange(channel, patience, Request { op: protocol::RESIZE, name: &sent, number, data }, &[], &mut reply)?;
         let payload = &reply[1..=n];
         match (protocol::number(payload), payload.get(8..).and_then(protocol::number)) {
             (Some(old), Some(new)) => Ok((old, new)),

@@ -45,7 +45,7 @@ fn status(error: Error) -> Status {
         Error::IsDirectory => Status::IsDirectory,
         Error::NotEmpty => Status::NotEmpty,
         Error::IntoItself => Status::IntoItself,
-        Error::BadSize => Status::BadRequest,
+        Error::BadSize | Error::SealRoom(_) => Status::BadRequest,
         // A request that reached a symbolic link (J77) where it wanted
         // what the link points to: the client follows it (`find_link`).
         // READLINK of something that is not one: EINVAL.
@@ -520,6 +520,18 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
         self.volume.resize(new).map_err(status)?;
         Ok((old, new))
+    }
+
+    /// Smaller (shrink-1): not bigger, and not while a scrub or a trim
+    /// runs, as `grow`. What does not fit below the new end: Full.
+    fn shrink(&mut self, blocks: u32) -> Result<(u32, u32), Status> {
+        self.not_walking()?;
+        let old = self.volume.superblock().total_blocks;
+        if blocks > old {
+            return Err(Status::BadRequest);
+        }
+        self.volume.resize(blocks).map_err(status)?;
+        Ok((old, blocks))
     }
 
     // Snapshots and clones (J114, snap-3): the volume's own. What changes
