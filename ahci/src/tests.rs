@@ -1004,9 +1004,11 @@ fn identify_answers_are_read_and_checked() {
 #[test]
 fn a_disk_needs_its_memory() {
     let sim = machine(Some(0));
-    let mut memory = vec![0u8; 4096];
+    // Words, not bytes: a Dma's memory is aligned to 8, which a Vec<u8>
+    // is only by luck (not in Miri: bigendian-ahci).
+    let mut memory = vec![0u64; 512];
     // SAFETY: the buffer outlives the Dma, which is refused for its size.
-    let small = unsafe { Dma::new(memory.as_mut_ptr(), PHYSICAL, memory.len()) };
+    let small = unsafe { Dma::new(memory.as_mut_ptr().cast(), PHYSICAL, 4096) };
     assert!(matches!(Disk::start(sim, small, true), Err("too little DMA memory")));
 }
 
