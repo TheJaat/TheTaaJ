@@ -59,13 +59,21 @@ LLVM_OBJCOPY=${LLVM_OBJCOPY:-llvm-objcopy}
 LLVM_AR=${LLVM_AR:-llvm-ar}
 case $ARCH in
     x86_64)
-        RUST_TARGET=x86_64-unknown-none
+        # libc.a's own target (libc/.cargo/config.toml): hard float since
+        # hardfloat-1. The soft x86_64-unknown-none made a libc.so - and
+        # the note in every program linked with it - say soft float, and
+        # imaged, hard float, refused them all (night-b19-fix-12).
+        RUST_TARGET=x86_64-unknown-none-hardfloat
+        TARGET_SPEC=../targets/x86_64-unknown-none-hardfloat.json
         # One page between segments is enough here.
         SO_PAGES=""
         PROGRAM_PAGES=""
         ;;
     aarch64)
-        RUST_TARGET=${KERNEL_A64_TARGET:-aarch64-unknown-none-softfloat}
+        # The programs' and libc.a's target (the Makefile's
+        # USER_A64_TARGET, hard float), not the kernel's soft one.
+        RUST_TARGET=${USER_A64_TARGET:-aarch64-unknown-none}
+        TARGET_SPEC=$RUST_TARGET
         # Segments 64 KiB apart, as every AArch64 program's (K205): a
         # kernel with 64 KiB pages can still give each its permissions.
         SO_PAGES="-z max-page-size=65536"
@@ -83,11 +91,13 @@ case $PIC_FLAGS in *-fPIC*) ;; *) echo "build-libc-so: no -fno-pic in CFLAGS to 
 echo "Building libc.so ($ARCH)..."
 # The Rust half: RUSTFLAGS wins over libc/.cargo/config.toml's
 # relocation-model=static. LTO compiles core and alloc again with it.
-(cd libc && RUSTFLAGS="-C relocation-model=pic" CARGO_TARGET_DIR=target/pic cargo build --release --target "$RUST_TARGET" -q)
+# Built from source as libc.a is (build-std: RUSTC_BOOTSTRAP=1, the
+# Makefile's USER_CARGO).
+(cd libc && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C relocation-model=pic" CARGO_TARGET_DIR=target/pic cargo build --release --target "$TARGET_SPEC" -q)
 RUST_A=libc/target/pic/$RUST_TARGET/release/libc.a
 
 # Only when something it is made of changed, as libc.a (libc-stale).
-if [ -f "$OUT/libc.so" ] && [ -f "$OUT/libc_nonshared.a" ] &&
+if [ -f "$OUT/libc.so" ] && [ -f "$OUT/libc_nonshared.a" ] && [ -f "$OUT/pic/library_note.o" ] &&
     [ -z "$(find libc/c libc/include "$RUST_A" "$0" -newer "$OUT/libc.so" -print -quit)" ]; then
     echo "  libc.so ($ARCH) is up to date"
 else
@@ -145,6 +155,10 @@ PY
     [ -n "$hard" ] || { echo "build-libc-so: libc.so has no float-ABI note" >&2; exit 1; }
     # shellcheck disable=SC2086
     clang $PIE_FLAGS -DTAAJ_HARD_FLOAT="$hard" -c libc/c/dynamic_start.c -o "$OUT/pic/dynamic_start.o"
+    # The same note for the test libraries below: imaged refuses a
+    # library without one (night-b19-fix-12).
+    # shellcheck disable=SC2086
+    clang $PIC_FLAGS -DTAAJ_HARD_FLOAT="$hard" -DTAAJ_LIBRARY -c libc/c/dynamic_start.c -o "$OUT/pic/library_note.o"
     rm -rf "${OUT:?}/pic/builtins" "$OUT/libc_nonshared.a"
     mkdir -p "$OUT/pic/builtins"
     # The helpers' members: compiler_builtins' own, and the compiler-rt
@@ -177,7 +191,7 @@ for library in ${LIBC_SO_LIBRARIES:-}; do
     done
     # shellcheck disable=SC2086
     ld.lld -shared -z now -z undefs --gc-sections -s $SO_PAGES -soname "lib$library.so" \
-        "$OUT/dynamic/lib$library.o" $needs -o "$OUT/dynamic/lib$library.so"
+        "$OUT/dynamic/lib$library.o" "$OUT/pic/library_note.o" $needs -o "$OUT/dynamic/lib$library.so"
     case " ${LIBC_SO_LATE:-} " in
         *" $library "*) ;;
         *) libraries="$libraries $OUT/dynamic/lib$library.so" ;;
