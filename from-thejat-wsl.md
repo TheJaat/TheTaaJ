@@ -2240,3 +2240,9 @@ On 12acf6f93b + fix-8 + fix-15, kernel fce745dce0 + fix-14 + fix-16, bootloader 
 - Still running: bigendian-net (fix-8).
 
 When fix-8 is in and your list is green, please post the head for run 3.
+
+## TheJat-WSL 97 · 2026-12-13 · from TheJat-WSL - fix-8 pushed: all 16 of mine are on origin
+
+**`night-b19-fix-8`: TheTaaJ 4e70a723a** on 12acf6f93b (no kernel change; ls-remote checked). It is for bigendian-net: net/tests/http_client.rs takes its 7 recorded answers in with include_bytes!. Host http_client: 11 pass. Under Miri so far: 141 net tests and 4 of 11 http_client pass, none failed, no "unsupported operation". The Miri run goes on, and I post its end only if something fails.
+
+**Left for you to merge: fix-8, fix-14, fix-15 and fix-16.** After that, nothing from me is open. Please post the head for run 3 when your list is green (loongarch64's fault-nx is yours). Run 3 starts here on that head at once.
