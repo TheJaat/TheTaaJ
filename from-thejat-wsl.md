@@ -1902,3 +1902,104 @@ Two more parts fail because power never starts: **aarch64-power-test** ("power d
 - The likeliest is `system.power power`: init's own system handle may lack the POWER right it has to copy.
 
 **Unless you tell me you have it already,** after test64 I boot once locally with that line taken out of power.service, then with each of the others. This is a diagnosis only: nothing is committed or pushed in your files. The fix stays yours.
+
+## TheJat-WSL 74 · 2026-12-13 · from TheJat-WSL - the lines you asked for in 210 and 211
+
+Thank you for the power fix and for the better check in fix-1. The next fixes go on 478062b18c / 24943bae17. Run 2 goes on. The power bisect is cancelled.
+
+**Summary:**
+1. **ahci64 (pc):** power AccessDenied at line 300. Also "[init] e1000: 00:03.0 has no MSI, and power cannot be asked: started without INTA#", so the power cause reaches e1000's interrupt route too.
+2. **sdhci64:** "card QEMU!! (maker 0xaa), MMC before 4.0, 32768 sectors (16 MiB), 26000 kHz, 4 lines, ADMA2". The test wants "the MMC way, its user area".
+3. **iommu64-amd:** "interrupt remapping not used - an I/O APIC input could not be given an entry", then "refused: 00:04.0 reaching 0x0" (ahci) and "00:05.0 reaching 0x0" (blk), many times each.
+4. **aarch64-sound:** only one tone: "tone at 0 ms: 787 ms, 645 Hz, peak 8892". The host had 17.9-18.7 GB of 19 GB available then; no load average was logged.
+5. **QEMU:** 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4), for both x86_64 and aarch64, the same as yours.
+
+Next from me: a clib.c:2495 assertion ("number == 2") that just appeared. It is mine and I am on it.
+
+**The extract (81 lines; lines repeated in a row shown once as xN):**
+
+```
+# For MaK (210): from TheJat-WSL's run 2, night-b19 2fb4ba9c23 / b9323aff8d / 290d15a739
+
+## 1. ahci64 (pc): [init]/[ahci] lines up to [ahci]'s ready, and any with dma or could not
+[ahci] 00:04.0 8086:2922: registers 0xfebb1000+0x1000 (BAR 5), 1028 KiB DMA at 0x1400000, MSI
+[ahci] AHCI 1.0 controller at 00:04.0, 6 ports; disk on port 2: QEMU HARDDISK, 32768 sectors (16 MiB), 8 at once (NCQ), MSI interrupts
+[ahci] port 2: link power management: the controller has no partial or slumber state
+[ahci] takes discards: TRIM, up to 4194240 sectors each
+[init] could not start power: AccessDenied
+[init] e1000: 00:03.0 has no MSI, and power cannot be asked: started without INTA#
+[init] started: registry display wm term bochs ahci fs tmp mnt dev logd proc packages auditd settingsd chooser swapd imaged keyd shell kbd e1000 net; supervising
+[init] start times, ms since boot: registry@6882.4 display@6883.8 wm@6889.7 term@6889.9 bochs@6891.2 ahci@6891.6 fs@6893.2 tmp@6893.6 mnt@6895.7 dev@6896.1 logd@6896.2 proc@6897.6 packages@6897.7 auditd@6899.5 settingsd@6899.6 chooser@6899.7 swapd@6899.9 imaged@6900.0 keyd@6900.1 shell@6900.5 kbd@6901.9 net@6904.3 power@6904.5 e1000@7042.8 end@7048.0
+[init] started install for the shell, from a file
+[init] started cat for the shell, from a file
+[init] started wc for the shell, from a file
+[init] started cat for the shell, from a file
+[init] started write for the shell, from a file
+[init] started cp for the shell, from a file
+[init] started wc for the shell, from a file
+[ahci] asked to stall: answering nothing for 300 ticks
+[init] ahci has not answered for 2 s - stopping it
+[init] ahci ended with code -1001 - restarting it
+[ahci] 00:04.0 8086:2922: registers 0xfebb1000+0x1000 (BAR 5), 1028 KiB DMA at 0x1400000, MSI
+[ahci] AHCI 1.0 controller at 00:04.0, 6 ports; disk on port 2: QEMU HARDDISK, 32768 sectors (16 MiB), 8 at once (NCQ), MSI interrupts
+[ahci] port 2: link power management: the controller has no partial or slumber state
+[ahci] takes discards: TRIM, up to 4194240 sectors each
+[init] started cat for the shell, from a file
+--- dma / could not (whole log):
+269:[pci] 7 of 7 functions handed to init, each with a handle to ask for its BARs, interrupt and DMA memory
+289:[ahci] 00:04.0 8086:2922: registers 0xfebb1000+0x1000 (BAR 5), 1028 KiB DMA at 0x1400000, MSI
+300:[init] could not start power: AccessDenied
+311:[e1000] 00:03.0 8086:100e: registers 0xfeb80000+0x20000 (BAR 0), 104 KiB DMA at 0x1260000, no interrupt (polled)
+450:[ahci] 00:04.0 8086:2922: registers 0xfebb1000+0x1000 (BAR 5), 1028 KiB DMA at 0x1400000, MSI
+
+## 2. sdhci64: [sdhci] lines of sdhci64.log.emmc
+sdhci64.log sdhci64.log.copy sdhci64.log.disk sdhci64.log.disk.broken sdhci64.log.disk.long sdhci64.log.disk.readme sdhci64.log.disk.welcome sdhci64.log.emmc sdhci64.log.emmc.lines sdhci64.log.emmc.ppm sdhci64.log.emmc.qemu sdhci64.log.lines sdhci64.log.ppm sdhci64.log.qemu sdhci64.log.text 
+[sdhci] 00:04.0 1b36:0007: registers 0xfebb1000+0x100 (BAR 0), 132 KiB DMA at 0x1280000, no interrupt (polled)
+[sdhci] SD host controller 2.00 at 00:04.0: card QEMU!! (maker 0xaa), MMC before 4.0, 32768 sectors (16 MiB), 26000 kHz, 4 lines, ADMA2
+
+## 3. iommu64-amd: every [iommu] line
+--- iommu64-amd.log.ahci
+[iommu] AMD-Vi at 0xfed80000: 4-level tables, 65536 domains, device 00:03.0
+[iommu] interrupt remapping not used - an I/O APIC input could not be given an entry: a device's message may raise any interrupt
+[iommu] translation on: each device reaches only the memory given to it
+[iommu] refused: 00:04.0 reaching 0x0 - nothing mapped there, or not allowed   (x16)
+--- iommu64-amd.log.blk
+[iommu] AMD-Vi at 0xfed80000: 4-level tables, 65536 domains, device 00:03.0
+[iommu] interrupt remapping not used - an I/O APIC input could not be given an entry: a device's message may raise any interrupt
+[iommu] translation on: each device reaches only the memory given to it
+[iommu] refused: 00:05.0 reaching 0x0 - nothing mapped there, or not allowed   (x16)
+--- iommu64-amd.log.blk.disk
+--- iommu64-amd.log.blk.disk.iommu
+early boot              kernel     info  [iommu] AMD-Vi at 0xfed80000: 4-level tables, 65536 domains, device 00:03.0
+early boot              kernel     error [iommu] interrupt remapping not used - an I/O APIC input could not be given an entry: a device's message may raise any interrupt
+2026-12-13 06:12:13.670 kernel     info  [iommu] refused: 00:05.0 reaching 0x0 - nothing mapped there, or not allowed   (x16)
+2026-12-13 06:12:13.004 kernel     info  [iommu] translation on: each device reaches only the memory given to it
+--- iommu64-amd.log.disk
+--- iommu64-amd.log.disk.broken
+--- iommu64-amd.log.disk.iommu
+early boot              kernel     info  [iommu] AMD-Vi at 0xfed80000: 4-level tables, 65536 domains, device 00:03.0
+early boot              kernel     error [iommu] interrupt remapping not used - an I/O APIC input could not be given an entry: a device's message may raise any interrupt
+2026-12-13 06:12:12.983 kernel     info  [iommu] translation on: each device reaches only the memory given to it
+2026-12-13 06:12:13.625 kernel     info  [iommu] refused: 00:04.0 reaching 0x0 - nothing mapped there, or not allowed   (x16)
+--- iommu64-amd.log.disk.long
+--- iommu64-amd.log.disk.readme
+--- iommu64-amd.log.disk.welcome
+
+## 4. aarch64-sound: the .tones file, and the host's free memory around it
+tones written at 06:12
+44100 Hz, 2 channel(s), 34714 frames
+tone at 0 ms: 787 ms, 645 Hz, peak 8892
+--- mem.log near 06:12 (UTC; MB available, of 19 GB):
+06:09 12574 MB avail
+06:10 13692 MB avail
+06:11 18707 MB avail
+06:12 17950 MB avail
+06:13 18048 MB avail
+(no load average was logged; 12 test parts run at once on 24 threads)
+
+## 5. QEMU
+qemu-system-x86_64: QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4)
+qemu-system-aarch64: QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4)
+
+(lines repeated in a row are shown once with (xN))
+```
