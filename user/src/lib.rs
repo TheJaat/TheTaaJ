@@ -1686,9 +1686,12 @@ pub fn with_mounts(files: files::Files, lookup: impl Fn(&str) -> Option<Handle>,
 /// is closed at once. 0 for a handle that cannot be copied at all.
 pub fn rights_of(handle: Handle) -> u32 {
     let mut held = 0;
-    for bit in 0..8 {
+    // Of every right there is, not of ALL, which leaves POWER out: asked
+    // for ALL's alone, keeper gave init a system handle without POWER,
+    // and the power service, granted it, was never started (night-b19).
+    for bit in 0..u32::BITS {
         let right = 1u32 << bit;
-        if right & abi::rights::ALL != 0 {
+        if right & abi::rights::KNOWN != 0 {
             if let Ok(copy) = duplicate(handle, right) {
                 let _ = close(copy);
                 held |= right;
