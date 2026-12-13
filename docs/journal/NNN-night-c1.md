@@ -102,3 +102,9 @@ Where two branches changed the same thing:
   - `signature_internal` (AArch64): the same vector loop inlined there (`cmp x12, #128`).
   - None depends on secret data: each is a loop counter against a constant, a public length, or the vectoriser's overlap check.
 - Fix: those six counts raised in branches.txt to LLVM 23's; the 25 that are lower under LLVM 23 keep clang 21's. Each count is now the larger of the two compilers', so crypto-ct-test passes with either (both run here). branches.py says so, and that `--update` with one clang must keep the other's larger counts. TheKernel unchanged (night-c1-fix-8's, 22641d2).
+
+## night-c1-fix-9 (MaK-WSL, run c2)
+
+- Evidence: `speech64-test` in run c2 (night-c1 96a6656834), its first failure: "the recording does not hold the voice". The voice was there: 6040 ms recorded, 4000 ms voiced, median pitch 116 Hz, and the card had 0 underruns.
+- Cause: the test added up what `say` and the screen reader said *whole* (1531 + 2120 + 1122 = 4773 ms) and allowed the recording a quarter more or less. The reader had also begun an utterance that newer text cut off ("[speaker] cut off by newer text"), as it should. It was heard for about 1.3 s, and recorded, and nobody says how long it was. When the keys come a little later, more of it is heard: here 27% over.
+- Fix: the recording is compared with what the card played, which the audio driver counts ("[audio] played N bytes", at the rate its "playing" line says), within a fifth; and the card must have played all that was said whole. Over the recordings kept here: the failed run 6040 of 6234 ms played (-3%); two older passing runs 4320 of 4773 (-9%), where played and said whole are the same to the millisecond. A tenth, the limit first tried, would have been too near those. A recording cut to 2520 ms, and a log with no "played" line, still fail.

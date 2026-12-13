@@ -36,7 +36,7 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 | Side | Items |
 |---|---|
 | Merging | the 19 night batches, then the queue (`~/.cache/taaj-night/queue` on TheJat-WSL, ~120 branches), in its order; K209 (`netinfo-1`) is one of them |
-| Flaky tests | J95, K50, K52 |
+| Flaky tests | J95, K50, K52. Each *risky* part 50 times, not every part (the user, 2026-12-13): those that ever failed now and then, and those whose result hangs on time. The three green nights cover the rest |
 | Rows to check and mark truthfully | every row with "Done" in it that isn't marked wholly done - about 100 (MaK-WSL's count, 196). Those named in later milestones too: J29, J58, J67, J68, J78, J79, J82, J84, J86, J88, J103, J106, J108, J109, J111-J113, J120-J123, K15, K47, K51, K59, K69, K70, K85-K94, K97-K99, K102, K107, K110, K113, K143-K150, K156, K161-K165, K167, K183, K186, K191, K192, K199-K201, K204, K205, K207, K210. Each row is read against its journal entries: if it is done, it is marked done and leaves its later milestone; if a part is left, the row says what, and that part stays where it is |
 
 **The user's manual test:**
