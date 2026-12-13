@@ -528,6 +528,88 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 518 | [WNOHANG tells stops and continues too (waitpid-events-2, K45) (MaK-WSL/night, merged after its night test)](518-waitpid-events-2.md) | written | `4d38bcbe` (TheKernel `0e3b75d`) |
 | 519 | [LLDB debugs TheTaaJ programs (lldb-1) (MaK-WSL/night, merged after its night test)](519-lldb-1.md) | written | `03360fb1` (TheKernel `0e3b75d`) |
 | 520 | [The night's batch 7, built (night-b7) (MaK-WSL/night, merged after its night test)](520-night-b7.md) | written | `7b432d70` (TheKernel `0e3b75d`) |
+| 521 | [The terminal speaks xterm: control codes, colours, the history (term-1) (MaK-WSL/night, merged after its night test)](521-term-1.md) | written | `c66d7f9b` (TheKernel `e7a1f6f`) |
+| 522 | [A prompt of one's own, and a shell in colour (shell-5) (MaK-WSL/night, merged after its night test)](522-shell-5.md) | written | `b6cb8906` (TheKernel `e7a1f6f`) |
+| 523 | [The terminal zooms, finds and follows links (term-2) (MaK-WSL/night, merged after its night test)](523-term-2.md) | written | `83054461` (TheKernel `e7a1f6f`) |
+| 524 | [The terminal's tabs, panes and mouse (term-3) (MaK-WSL/night, merged after its night test)](524-term-3.md) | written | `bc7f1f09` (TheKernel `e7a1f6f`) |
+| 525 | [The terminal follows the theme, keeps every pane through a crash, and splits again (term-4) (MaK-WSL/night, merged after its night test)](525-term-4.md) | written | `ca1d7274` (TheKernel `e7a1f6f`) |
+| 526 | [`exit` closes a pane whose shell opened other panes (term-5) (MaK-WSL/night, merged after its night test)](526-term-5.md) | written | `ef11f6dc` (TheKernel `e7a1f6f`) |
+| 527 | [The gui test waits for what comes after its keys, not for what came before (focus-check-1) (MaK-WSL/night, merged after its night test)](527-focus-check-1.md) | written | `948f5878` (TheKernel `e7a1f6f`) |
+| 528 | [Completion beyond names, and sh-1's language at the keyboard (shell-6) (MaK-WSL/night, merged after its night test)](528-shell-6.md) | written | `a8c61cfc` (TheKernel `e7a1f6f`) |
+| 529 | [`trap` at the keyboard on the kernel's signals (shell-7) (MaK-WSL/night, merged after its night test)](529-shell-7.md) | written | `6f8c024d` (TheKernel `e7a1f6f`) |
+| 530 | [Init stops with SIGTERM before SIGKILL; a closed terminal is a hang-up (stop-1) (MaK-WSL/night, merged after its night test)](530-stop-1.md) | written | `1fc304bd` (TheKernel `e7a1f6f`) |
+| 531 | [The terminal answers reports, and has the application modes (term-6) (MaK-WSL/night, merged after its night test)](531-term-6.md) | written | `0e50be8c` (TheKernel `e7a1f6f`) |
+| 532 | [At the session's end, SIGTERM reaches what the shell started (stop-2) (MaK-WSL/night, merged after its night test)](532-stop-2.md) | written | `28c37c92` (TheKernel `e7a1f6f`) |
+| 533 | [24-bit colour, exact (term-7) (MaK-WSL/night, merged after its night test)](533-term-7.md) | written | `3e1b963f` (TheKernel `e7a1f6f`) |
+| 534 | [The keys move between panes by the keyboard (term-9) (MaK-WSL/night, merged after its night test)](534-term-9.md) | written | `0a469b19` (TheKernel `e7a1f6f`) |
+| 535 | [Every match of the search highlighted (term-10) (MaK-WSL/night, merged after its night test)](535-term-10.md) | written | `869945da` (TheKernel `e7a1f6f`) |
+| 536 | [`$VARIABLES` in PS1 (shell-8) (MaK-WSL/night, merged after its night test)](536-shell-8.md) | written | `b6db46f6` (TheKernel `e7a1f6f`) |
+| 537 | [desktop-10: window shadows (K231) (MaK-WSL/night, merged after its night test)](537-desktop-10.md) | written | `18908c84` (TheKernel `e7a1f6f`) |
+| 538 | [desktop-11: pointer moves for windows that ask (any-motion, hover) (MaK-WSL/night, merged after its night test)](538-desktop-11.md) | written | `25fa2bbe` (TheKernel `e7a1f6f`) |
+| 539 | [Hover moves for 1003, and links under the pointer (term-8) (MaK-WSL/night, merged after its night test)](539-term-8.md) | written | `ae1ba043` (TheKernel `e7a1f6f`) |
+| 540 | [A split's halves resized, by keys and by dragging (term-11) (MaK-WSL/night, merged after its night test)](540-term-11.md) | written | `5ac744af` (TheKernel `e7a1f6f`) |
+| 541 | [Tab says what options do; subcommands have their own arguments (shell-9) (MaK-WSL/night, merged after its night test)](541-shell-9.md) | written | `455a23b5` (TheKernel `e7a1f6f`) |
+| 542 | [The highlighting reads quotes (shell-10) (MaK-WSL/night, merged after its night test)](542-shell-10.md) | written | `c6f1ab21` (TheKernel `e7a1f6f`) |
+| 543 | [Tab inside quotes, and names put in inert (shell-11) (MaK-WSL/night, merged after its night test)](543-shell-11.md) | written | `e6cb8a3b` (TheKernel `e7a1f6f`) |
+| 544 | [The keypad's Enter and slash in the application's form (term-12) (MaK-WSL/night, merged after its night test)](544-term-12.md) | written | `66fedf64` (TheKernel `e7a1f6f`) |
+| 545 | [Syntax errors marked as the line is typed (shell-12) (MaK-WSL/night, merged after its night test)](545-shell-12.md) | written | `ed2547c8` (TheKernel `e7a1f6f`) |
+| 546 | [Installed packages, subcommands' notes, and /bin watched (shell-13) (MaK-WSL/night, merged after its night test)](546-shell-13.md) | written | `feb11b66` (TheKernel `e7a1f6f`) |
+| 547 | [Why a line is wrong, shown before Enter (shell-14) (MaK-WSL/night, merged after its night test)](547-shell-14.md) | written | `dfd5d72c` (TheKernel `e7a1f6f`) |
+| 548 | [The terminal's zoom kept for the next start (term-13) (MaK-WSL/night, merged after its night test)](548-term-13.md) | written | `49f268b8` (TheKernel `e7a1f6f`) |
+| 549 | [The terminal's own bold and italic faces (term-14) (MaK-WSL/night, merged after its night test)](549-term-14.md) | written | `dba3a47e` (TheKernel `e7a1f6f`) |
+| 550 | [The terminal's tabs and panes kept for the next start (term-15) (MaK-WSL/night, merged after its night test)](550-term-15.md) | written | `d8b83723` (TheKernel `e7a1f6f`) |
+| 551 | [The root watched too, for programs put there (shell-15) (MaK-WSL/night, merged after its night test)](551-shell-15.md) | written | `bad45418` (TheKernel `e7a1f6f`) |
+| 552 | [The voice's settings: rate, pitch and volume (voice-1) (MaK-WSL/night, merged after its night test)](552-voice-1.md) | written | `343bb258` (TheKernel `e7a1f6f`) |
+| 553 | [Find and replace in the editor (edit-1) (MaK-WSL/night, merged after its night test)](553-edit-1.md) | written | `cd3eea84` (TheKernel `e7a1f6f`) |
+| 554 | [Smart case in the editor's find and replace (edit-2) (MaK-WSL/night, merged after its night test)](554-edit-2.md) | written | `999ec1d6` (TheKernel `e7a1f6f`) |
+| 555 | [The editor opened at a place, and Ctrl+click on `file:line` (edit-3) (MaK-WSL/night, merged after its night test)](555-edit-3.md) | written | `0a01e917` (TheKernel `e7a1f6f`) |
+| 556 | [Bracketed paste at the shell's prompt (term-16) (MaK-WSL/night, merged after its night test)](556-term-16.md) | written | `67aa9048` (TheKernel `e7a1f6f`) |
+| 557 | [Titles and the clipboard from programs: OSC 0, 2 and 52 (term-17) (MaK-WSL/night, merged after its night test)](557-term-17.md) | written | `f6d99f10` (TheKernel `e7a1f6f`) |
+| 558 | [A new tab or pane starts where its shell was (shell-16) (MaK-WSL/night, merged after its night test)](558-shell-16.md) | written | `4356a6b8` (TheKernel `e7a1f6f`) |
+| 559 | [Indentation in the editor (edit-4) (MaK-WSL/night, merged after its night test)](559-edit-4.md) | written | `dc00a622` (TheKernel `e7a1f6f`) |
+| 560 | [Home to the text, Backspace a stop (edit-5) (MaK-WSL/night, merged after its night test)](560-edit-5.md) | written | `30e2a6e5` (TheKernel `e7a1f6f`) |
+| 561 | [The `history` command (shell-17) (MaK-WSL/night, merged after its night test)](561-shell-17.md) | written | `489c0626` (TheKernel `e7a1f6f`) |
+| 562 | [The kept layout keeps each pane's directory (term-18) (MaK-WSL/night, merged after its night test)](562-term-18.md) | written | `11689299` (TheKernel `e7a1f6f`) |
+| 563 | [Words for edit's keys (edit-6) (MaK-WSL/night, merged after its night test)](563-edit-6.md) | written | `08ad6577` (TheKernel `e7a1f6f`) |
+| 564 | [One rule for words, in edit and at the shell's prompt (lineedit-words) (MaK-WSL/night, merged after its night test)](564-lineedit-words.md) | written | `8d803414` (TheKernel `e7a1f6f`) |
+| 565 | [Lines moved and copied with Alt (edit-7) (MaK-WSL/night, merged after its night test)](565-edit-7.md) | written | `ae30ef3d` (TheKernel `e7a1f6f`) |
+| 566 | [The text wrapped again when the terminal's width changes (term-19) (MaK-WSL/night, merged after its night test)](566-term-19.md) | written | `92baa7d6` (TheKernel `e7a1f6f`) |
+| 567 | [A kept layout's first pane starts in its directory too (term-20) (MaK-WSL/night, merged after its night test)](567-term-20.md) | written | `41733a6b` (TheKernel `e7a1f6f`) |
+| 568 | [The main screen wrapped again after a full-screen program (term-21) (MaK-WSL/night, merged after its night test)](568-term-21.md) | written | `182f9e00` (TheKernel `e7a1f6f`) |
+| 569 | [Programs may ask the terminal's colours (term-22) (MaK-WSL/night, merged after its night test)](569-term-22.md) | written | `36460086` (TheKernel `e7a1f6f`) |
+| 570 | [A program may say where it is (term-23, OSC 7) (MaK-WSL/night, merged after its night test)](570-term-23.md) | written | `0df4c4f7` (TheKernel `e7a1f6f`) |
+| 571 | [Links a program writes (term-24, OSC 8) (MaK-WSL/night, merged after its night test)](571-term-24.md) | written | `c173fbbe` (TheKernel `e7a1f6f`) |
+| 572 | [Find and replace with patterns, in linear time (edit-8) (MaK-WSL/night, merged after its night test)](572-edit-8.md) | written | `56ad10b4` (TheKernel `e7a1f6f`) |
+| 573 | [Patterns: a work budget, and Unicode (edit-9) (MaK-WSL/night, merged after its night test)](573-edit-9.md) | written | `674aef5c` (TheKernel `e7a1f6f`) |
+| 574 | [SH1_KEYS without mailbox 83's workaround (sh1-keys-1) (MaK-WSL/night, merged after its night test)](574-sh1-keys-1.md) | written | `3f529a86` (TheKernel `e7a1f6f`) |
+| 575 | [term-18's boot check sees a directory as private (term-18-private) (MaK-WSL/night, merged after its night test)](575-term-18-private.md) | written | `10b5eba1` (TheKernel `e7a1f6f`) |
+| 576 | [desktop-12: the panel menu's search (K233's search launcher) (MaK-WSL/night, merged after its night test)](576-desktop-12.md) | written | `9184c546` (TheKernel `e7a1f6f`) |
+| 577 | [search-1: files and settings found by name (K233's search launcher, its second part) (MaK-WSL/night, merged after its night test)](577-search-1.md) | written | `d513a8f6` (TheKernel `e7a1f6f`) |
+| 578 | [desktop-13: a wallpaper (K231) (MaK-WSL/night, merged after its night test)](578-desktop-13.md) | written | `e998f742` (TheKernel `e7a1f6f`) |
+| 579 | [browse-plan-1: browse's next steps, planned (K235) (MaK-WSL/night, merged after its night test)](579-browse-plan-1.md) | written | `3d6db39b` (TheKernel `e7a1f6f`) |
+| 580 | [desktop-14: drag and drop (K233) (MaK-WSL/night, merged after its night test)](580-desktop-14.md) | written | `56f24985` (TheKernel `e7a1f6f`) |
+| 581 | [desktop-15: the Super key, and snapping by keys (K233) (MaK-WSL/night, merged after its night test)](581-desktop-15.md) | written | `b7f44f06` (TheKernel `e7a1f6f`) |
+| 582 | [desktop-16: what a display restart lost - the wallpaper, and the windows' desktops (K231, K233) (MaK-WSL/night, merged after its night test)](582-desktop-16.md) | written | `2e4a6364` (TheKernel `e7a1f6f`) |
+| 583 | [desktop-17: translucent windows (K231) (MaK-WSL/night, merged after its night test)](583-desktop-17.md) | written | `2f3224b5` (TheKernel `e7a1f6f`) |
+| 584 | [desktop-18: window animations, and reduce motion (K231) (MaK-WSL/night, merged after its night test)](584-desktop-18.md) | written | `dc3c8102` (TheKernel `e7a1f6f`) |
+| 585 | [desktop-19: the display's own state survives its restart, and kept windows draw again (K204's rest) (MaK-WSL/night, merged after its night test)](585-desktop-19.md) | written | `c2d2d29c` (TheKernel `e7a1f6f`) |
+| 586 | [ime-3: Korean typed on the two-set layout (K234) (MaK-WSL/night, merged after its night test)](586-ime-3.md) | written | `92dbce76` (TheKernel `e7a1f6f`) |
+| 587 | [ime-4: Japanese kana typed in romaji (K234) (MaK-WSL/night, merged after its night test)](587-ime-4.md) | written | `16a1358c` (TheKernel `e7a1f6f`) |
+| 588 | [touch-1: a touchscreen's gestures (K232) (MaK-WSL/night, merged after its night test)](588-touch-1.md) | written | `3e66f26d` (TheKernel `e7a1f6f`) |
+| 589 | [reader-queue-1: the display's own words first (K127) (MaK-WSL/night, merged after its night test)](589-reader-queue-1.md) | written | `25f23237` (TheKernel `e7a1f6f`) |
+| 590 | [The terminal says a window's own text after the display's (reader-queue-term-1) (MaK-WSL/night, merged after its night test)](590-reader-queue-term-1.md) | written | `f55a7058` (TheKernel `e7a1f6f`) |
+| 591 | [layouts-1: UK, Spanish and Italian keyboards (K234) (MaK-WSL/night, merged after its night test)](591-layouts-1.md) | written | `1eee4cdb` (TheKernel `e7a1f6f`) |
+| 592 | [video-1: films in a window (K236) (MaK-WSL/night, merged after its night test)](592-video-1.md) | written | `6a07a283` (TheKernel `e7a1f6f`) |
+| 593 | [paint-1: a drawing program (K236) (MaK-WSL/night, merged after its night test)](593-paint-1.md) | written | `1475eb7f` (TheKernel `e7a1f6f`) |
+| 594 | [NNN - chooser-1: a file chooser for every application (K279) (MaK-WSL/night, merged after its night test)](594-chooser-1.md) | written | `902b6fc2` (TheKernel `e7a1f6f`) |
+| 595 | [chooser-edit-1: the editor on the file chooser (K279's rest, for `edit`) (MaK-WSL/night, merged after its night test)](595-chooser-edit-1.md) | written | `aaeb9a2b` (TheKernel `e7a1f6f`) |
+| 596 | [The next stall leaves evidence (cat-stall-1, K?-cat-stall) (MaK-WSL/night, merged after its night test)](596-cat-stall-1.md) | written | `1ac11470` (TheKernel `e7a1f6f`) |
+| 597 | [AArch64's typed boots leave evidence too (cat-stall-2, K?-cat-stall) (MaK-WSL/night, merged after its night test)](597-cat-stall-2.md) | written | `86e56b62` (TheKernel `e7a1f6f`) |
+| 598 | [A typed line no longer lost when its program ends first (cat-stall-3, K?-cat-stall) (MaK-WSL/night, merged after its night test)](598-cat-stall-3.md) | written | `8a32e0d8` (TheKernel `e7a1f6f`) |
+| 599 | [The shell's wildcards and cd reach into /mnt (shell-glob-1) (MaK-WSL/night, merged after its night test)](599-shell-glob-1.md) | written | `a05bb369` (TheKernel `e7a1f6f`) |
+| 600 | [Jobs in scripts, as at the keyboard (shell-4b, J84) (MaK-WSL/night, merged after its night test)](600-shell-4.md) | written | `28758ecc` (TheKernel `e7a1f6f`) |
+| 601 | [The shell at the keyboard writes and captures bytes (shell-bytes-1) (MaK-WSL/night, merged after its night test)](601-shell-bytes-1.md) | written | `047b515b` (TheKernel `e7a1f6f`) |
+| 602 | [The night's batch 8, built (night-b8) (MaK-WSL/night, merged after its night test)](602-night-b8.md) | written | `3625171b` (TheKernel `e7a1f6f`) |
 
 ## How to run what the entries describe
 

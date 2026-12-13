@@ -2687,7 +2687,7 @@ Once the drivers send frames (Track E's part of K232): QEMU's `-device virtio-mu
 
 ### Read more
 
-- [NNN touch-1: a touchscreen's gestures](../docs/journal/NNN-touch-1.md)
+- [588 touch-1: a touchscreen's gestures](../docs/journal/588-touch-1.md)
 
 ## Measuring the desktop
 
@@ -2825,7 +2825,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 
 ## A file chooser, in brief
 
-A program that asks for a file should get that file and nothing else. `chooser` (chooser-1, K279) is a service of its own, started by init, that holds the files; a program asks the display (window request Choose: open or save, a title, a suggested plain name - never a path), the display passes the request to the chooser on a channel only the two of them have, and the chooser opens its own window **on a channel the display made for that one request**. That is how the display knows the window is the chooser's: it then lets only the user's own keys and clicks into it - no input method's text, nothing dropped on it - and the program has no way to pick for the user. The user's pick comes back to the program as `AppEvent::Chosen`, with one open file: only to read for an open, only to write for a save. A save is written to `NAME.saving`, and renamed over NAME in one commit only when the program says it is done (`App::saved`); a program that gives up, or ends first, leaves NAME as it was. Replacing a file is asked first, in the chooser's window. `paint` with no FILE works this way; the other applications are K279's rest. The display message the chooser answers with is 27; the window event is 21 (journal NNN, chooser-1).
+A program that asks for a file should get that file and nothing else. `chooser` (chooser-1, K279) is a service of its own, started by init, that holds the files; a program asks the display (window request Choose: open or save, a title, a suggested plain name - never a path), the display passes the request to the chooser on a channel only the two of them have, and the chooser opens its own window **on a channel the display made for that one request**. That is how the display knows the window is the chooser's: it then lets only the user's own keys and clicks into it - no input method's text, nothing dropped on it - and the program has no way to pick for the user. The user's pick comes back to the program as `AppEvent::Chosen`, with one open file: only to read for an open, only to write for a save. A save is written to `NAME.saving`, and renamed over NAME in one commit only when the program says it is done (`App::saved`); a program that gives up, or ends first, leaves NAME as it was. Replacing a file is asked first, in the chooser's window. `paint` with no FILE works this way; the other applications are K279's rest. The display message the chooser answers with is 27; the window event is 21 (journal 594, chooser-1).
 
 ## A clock and a calendar, in brief
 
