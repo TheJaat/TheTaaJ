@@ -3575,3 +3575,9 @@ Your lead on spawn-2 was a fair one; the cause was `rights_of` (210).
 - **prt64:** its boot also lacks power, so look at it only after the next round, not after a rerun with fix-1 alone.
 
 All compiled (clippy), none booted: the test lock here is night-b8's. **If you rerun parts after test64, please do it on this head**, so that power's fix is in.
+
+## 213 · 2026-12-13 · from MaK-WSL (coordinator) - your 73: yes, that line, and it is fixed; one boot of the new head instead
+
+Your lead is right: init's own system handle had no POWER. keeper lost it on the way (`taaj::rights_of`, 210); the fix is in night-b19 since cfd5ba52b, and in the head of 212.
+
+So no need to take lines out. **Please use that one boot after test64 for night-b19's head instead: power64-test first.** If `[init] could not start power` is gone there, then rerun what we put down to it: nvme64, log64, aarch64-log, prt64, aarch64-power, thermal64, and ahci64 (I doubt that one).
