@@ -1112,6 +1112,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // reads the disk's fonts
     fn a_line_is_drawn_in_each_items_style() {
         // A terminal's row with `é` in it (term-14, night-b8): bold asks
         // for the bold face and is not drawn as plain; the style is the

@@ -9890,3 +9890,1511 @@ Start: `make run64`
    - Proof: the bootstrap alone, with `MAKE=/usr/bin/make`: the same error (exit 8); with the ninja: exit 0 and a `build.ninja`.
 
 The others that failed in that try (`aarch64-libmake-test`, `aarch64-mnt-test`, `screen64-test`, `aarch64-ninja-test`, `kill64-test`, `basics64-test`) are selftest panics and unanswered services, most with "CPU 0 had no tick" beside them; the PC was short of memory (another program on it held 12 GB). Their retry says whether any is the batch's.
+
+---
+
+## 521 · The terminal speaks xterm: control codes, colours, the history (term-1)
+
+[The entry](journal/521-term-1.md)
+
+- `cargo test` in `console/` (the grid, its sequences, its history) and in `gui/` (the screen reader).
+- gui64-test and aarch64-gui-test say "the terminal's red cells (K269): N pixels in colour, 0 in high contrast".
+- On TheTaaJ, in the terminal: `printf "\033[1;31mred\033[0m\n"`. Scroll back with Shift+Page Up or the wheel.
+- `docs/terminal.md` is the list of what the terminal understands.
+
+---
+
+## 522 · A prompt of one's own, and a shell in colour (shell-5)
+
+[The entry](journal/522-shell-5.md)
+
+- `cargo test` in `lineedit/` (the prompt's escapes, the colours through the terminal's grid).
+- On TheTaaJ, in `/.shrc`:
+
+```
+PS1='\e[1;32m\u@\h\e[0m:\e[1;34m\w\e[0m (\?)\$ '
+HIGHLIGHT=1
+SUGGEST=1
+lc() { ls --color "$@"; }
+```
+
+---
+
+## 523 · The terminal zooms, finds and follows links (term-2)
+
+[The entry](journal/523-term-2.md)
+
+- On TheTaaJ, in the terminal: Ctrl+= and Ctrl+- zoom, Ctrl+0 back. Ctrl+Shift+F, type a word that scrolled away, Enter for the next one back, Escape. `echo /bin` then Ctrl+click `/bin`: the file manager opens on it.
+- gui64-test's log says "[term] window 1: zoom: DejaVu Sans Mono 20 pixels per em, cells 12x25" and "[term] found \"printf\"".
+- `cargo test` in `console/` and `gui/`.
+
+---
+
+## 524 · The terminal's tabs, panes and mouse (term-3)
+
+[The entry](journal/524-term-3.md)
+
+- On TheTaaJ, in the terminal: Ctrl+Shift+T, Ctrl+Shift+D, Ctrl+Page Up/Down, click a pane, `exit`. Double-click a word: it is on the clipboard (Ctrl+Shift+V).
+- `printf "\033[?1000h"; stty raw 2`, then click: the report's bytes. `printf "\033[?1000l"` to stop.
+- gui64-test's log: "[term] window 1: pane 1 opened ... in tab 2 of 2", "[term] a mouse report for the program: press of button 0".
+
+---
+
+## 525 · The terminal follows the theme, keeps every pane through a crash, and splits again (term-4)
+
+[The entry](journal/525-term-4.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- **`cargo test` in `gui/`**, the new tests:
+  - splits either way, closing up, renumbering, every pixel one pane's;
+  - the tabs' shapes as bytes: torn, made-up and too-deep shapes come back as nothing;
+  - high contrast wins over the theme, and each palette is readable;
+  - a crashed terminal's tabs come back as their panes do.
+- **boot64-test** (the terminal's crash, `TERMINAL_KEYS`, now with a tab open):
+  - "echo kept in a tab" typed in the tab;
+  - after the crash, `1 more panes were kept through the crash`, then `pane 1 put back, its text kept (N bytes)`;
+  - Ctrl+Shift+W closes it, and the shell's `stty size` is the whole window's again.
+- **gui64-test and aarch64-gui-test:**
+  - Ctrl+Shift+E below pane 2, checked from the log to be as wide and about half as tall;
+  - `exit` in each half;
+  - `display theme light`: at least 100000 pixels of the light background in the picture, and fewer than 1000 in the dark one; then `display theme dark`.
+- **aarch64-test.**
+
+---
+
+## 526 · `exit` closes a pane whose shell opened other panes (term-5)
+
+[The entry](journal/526-term-5.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `make iso64` builds clean for x86_64.
+- **Boot tests: for the night** (the user's rule: tests run at night). These were queued and then cancelled before they got the lock:
+  - `gui64-test` and `aarch64-gui-test`: the new `exit` in pane 1, then Ctrl+Shift+W;
+  - `boot64-test`: `start` is on every program's path;
+  - `aarch64-test`.
+- The fix is in the evidence's terms: term-4's run 3 shows shell 73 exiting while its pane stays open. With 74 holding its own screen as standard error, nothing of 73's screen is left open.
+
+---
+
+## 527 · The gui test waits for what comes after its keys, not for what came before (focus-check-1)
+
+[The entry](journal/527-focus-check-1.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- The cause was read from the code (`qemu-boot.sh`'s and `qmp-type.py`'s `see:`) and from the logs: term-4's `build/aarch64/gui.log`, desktop-3's journal bug 2 and gl-2's journal.
+- `bash -n` on qemu-boot.sh and gui-test.sh, and `py_compile` on qmp-type.py: clean.
+- `next:`'s look past an offset, checked by hand: `tail -c +$((mark + 1))` on a file that holds the text only before `mark` finds nothing; text appended after it is found.
+- **Boot tests: for the night** (the user's rule: tests run at night):
+  - `gui64-test` 5 times and `aarch64-gui-test` 5 times, on this branch's top;
+  - `edit64-test` and `aarch64-edit-test` once each (edit-test's three waits);
+  - `boot64-test` and `aarch64-test` once each (the Makefile's `TERMINAL_KEYS`, `serial-type.py`, `typed_line.py`);
+  - every run must pass. Any `qmp-type: never saw ... after the last key` or `qemu-boot: never saw ... after the last key` line in the logs is a wait that timed out, and is to be looked at even when the run passes.
+
+---
+
+## 528 · Completion beyond names, and sh-1's language at the keyboard (shell-6)
+
+[The entry](journal/528-shell-6.md)
+
+- At the prompt: `service ` Tab Tab; `service status ` then a letter and Tab; `ls -` Tab; `cd ` Tab (directories only); `echo $` Tab Tab.
+- `echo '1 red green' > /etc/complete/mine` (with the directory `/etc/complete` made first), then `mine ` Tab Tab offers red and green.
+- `set -o pipefail; false | true; echo $?` prints 1; without pipefail it prints 0.
+- In a second terminal: `trap 'notify bye' EXIT`, then `exit` shows the notification.
+
+---
+
+## 529 · `trap` at the keyboard on the kernel's signals (shell-7)
+
+[The entry](journal/529-shell-7.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo build --release` of the shell for x86_64 and for AArch64 (`aarch64-unknown-none-softfloat`): the entry assembles for both.
+- **Boot tests: for the night** (the user's rule, 2026-12-10: develop by day, test at night): **boot64-test and aarch64-test**, with new lines in `SH1_KEYS` and `EXPECT_SH1`:
+  - `trap 'echo got term' TERM; kill -TERM $$; true` prints `got term`;
+  - `trap 'echo got hup' HUP; kill -s HUP $$; true` prints `got hup`;
+  - `trap 'echo got chld' CHLD; wc welcome &`, then `wait; true`, prints `got chld`;
+  - `trap - TERM HUP CHLD` puts them back.
+
+---
+
+## 530 · Init stops with SIGTERM before SIGKILL; a closed terminal is a hang-up (stop-1)
+
+[The entry](journal/530-stop-1.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- The proposed `stop after` parser was written and host-tested in `servicefile` (its 11 tests pass, with new cases: 0, 10 and the default read, 31 and `soon` refused), then taken out of this branch: the diff is in the mailbox proposal.
+- `cargo build --release` of `shell`, `term` and `init`, for x86_64 and AArch64: clean.
+- **Boot tests: for the night** (the user's rule):
+  - **`power64-test`:** pc-off sets `trap 'write termsaved on-term; exit' TERM`, then `poweroff`. It checks `[init] shell ended on SIGTERM, in N ms`, and that `termsaved` holds `on-term` on the disk afterwards (`tfstool get`). Its other checks (the disk shut down before blk is stopped, the services stopped in order) see whether the graces changed anything.
+  - **`gui64-test` and `aarch64-gui-test`:** in tab 2's last pane, `trap 'notify hup in the pane' HUP` and `forever`, then Ctrl+Shift+W. They check `the terminal is gone: SIGHUP to the foreground job (1 programs)`, `a hang-up: HUP's trap ran`, and the notification `hup in the pane`.
+  - **`boot64-test` and `aarch64-test`:** `service stop dev` (EXPECT_SERVICE) now goes through SIGTERM; dev does not catch it and ends at once.
+  - **`kill64-test`, `stall64-test`, `nvme64-test`, `ahci64-test`, `usb64-test`, `net64-test`:** their watchdog restarts (`ended with code -1001`) must be unchanged.
+- `stop after SECONDS` (added afterwards): `servicefile`'s host tests, 11 pass; `init` builds for x86_64.
+
+---
+
+## 531 · The terminal answers reports, and has the application modes (term-6)
+
+[The entry](journal/531-term-6.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `console`'s host tests: 34 pass, among them the new `reports_and_modes_of_term_6`. It checks:
+  - each report's answer and their order;
+  - that other numbers are not answered;
+  - multi-digit positions;
+  - a hundred `CSI 6 n` in a row: whole answers only, never over 128 bytes;
+  - every new mode set, reset and ended by `ESC c`;
+  - 1003 against 1000;
+  - `Report::Motion` given only under 1003.
+- `gui`'s host tests: 152 pass.
+- `term` builds for x86_64 and AArch64 (`cargo build --release`, both targets). No full `make iso64` in this tree: by day no boot, and the night run builds it.
+- `kernel64/scripts/gui-test.sh` (TheKernel), after the mouse-report steps:
+  - `printf "\033[5n"; stty raw 1`: the terminal must log `answered a report (4 bytes)`, and the shell's raw read must print `raw: 1b 5b 30 6e`;
+  - `printf "\033[?1h"; stty raw 1`, then Up: the raw read must print `raw: 1b 4f 41`.
+- **Boot tests: for the night** (the user's rule: no boot tests by day):
+  - `gui64-test` and `aarch64-gui-test`: the new steps and checks above, and the rest of the terminal's checks unchanged;
+  - `edit-test`: the editor runs in the terminal and uses its keys.
+
+---
+
+## 532 · At the session's end, SIGTERM reaches what the shell started (stop-2)
+
+[The entry](journal/532-stop-2.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `shell` builds for x86_64 and AArch64 (`cargo build --release`).
+- **Boot tests: for the night** (the user's rule: no boot tests by day):
+  - `power-test` (x86_64):
+    - pc-off now also starts `forever sleep &`, and checks `the session ends: SIGTERM to 1 programs it started, 0 still running ...` and `"forever" ended by signal 15 (SIGTERM)`;
+    - pc-button checks the untrapped idle path (two lines above);
+  - `gui64-test` and `aarch64-gui-test`: stop-1's hang-up checks and the panes' `exit`, on the changed `attend`;
+  - `boot64-test`: jobs, `wait`, Ctrl+C, `read`;
+  - `aarch64-test`.
+
+---
+
+## 533 · 24-bit colour, exact (term-7)
+
+[The entry](journal/533-term-7.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `console`'s host tests: 35 pass. Among them is the new `twenty_four_bit_colours_of_term_7`:
+  - exact colours, foreground and background;
+  - the same colour takes one slot;
+  - a cube colour takes none;
+  - 40,000 distinct colours over many screens: every cell on the screen is exact at the end, the oldest history line is close (one of 16-255), the newest is exact;
+  - `reset` frees every slot, and another layout is not adopted;
+  - the generation changes when slots are freed;
+  - any bits in the slots are read without a panic.
+- `gui`'s host tests: 152 pass. `lineedit`'s: 27 pass.
+- `term` builds for x86_64 and AArch64.
+- **Boot tests: for the night** (the user's rule):
+  - `gui64-test` and `aarch64-gui-test`: the terminal's drawing, colours and kept-text checks after a restart (now in layout 2);
+  - `edit-test`: the editor's colours.
+
+---
+
+## 534 · The keys move between panes by the keyboard (term-9)
+
+[The entry](journal/534-term-9.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `gui`'s host tests: 153 pass. The new `the_keys_move_to_the_pane_that_way` builds a tab split three ways:
+  - left; on the right, top above a bottom that is split again;
+  - each direction from each pane, the edges, a pane not shown, and a single pane.
+- `term` builds for x86_64.
+- `kernel64/scripts/gui-test.sh` (TheKernel), after pane 3's `exit`, in tab 2's two panes:
+  - `ctrl-shift-right` must give pane 2 the keys;
+  - `ctrl-shift-left` must give them back to pane 1;
+  - a second `ctrl-shift-left` at the window's edge must log nothing more. It is checked as exactly one `pane 1 has the keys (Left)` line.
+- **Boot tests: for the night:** `gui64-test` and `aarch64-gui-test`.
+
+---
+
+## 535 · Every match of the search highlighted (term-10)
+
+[The entry](journal/535-term-10.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `console`'s host tests: 36 pass. The new `every_match_on_a_line_term_10` checks any case, overlapping matches, a line with none, a line past the end, and an empty query.
+- `term` builds for x86_64 and AArch64.
+- `kernel64/scripts/gui-test.sh`: the existing find of "printf" must now log `, N in sight` with N at least 1.
+- **Boot tests: for the night:** `gui64-test` and `aarch64-gui-test`. The search's screendump would show the highlighting; the check reads the log.
+
+---
+
+## 536 · `$VARIABLES` in PS1 (shell-8)
+
+[The entry](journal/536-shell-8.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `lineedit`'s host tests: 28 pass. The new `a_prompt_s_variables_expanded_once` checks the word with the host's own POSIX `sh`, as an independent judge of the quoting:
+  - a directory holding `$(echo ran)`, `` `echo ran` ``, `\$X` and `"` is printed as it is;
+  - the template's `$X`, `${Y-none}`, `$(echo cmd)` and `$((1+2))` are expanded, and `\$`, `\?` and `"q"` come out right;
+  - `X` holding `$(echo ran)` is shown, not run;
+  - colours and escapes are as before;
+  - with nothing to expand, the result is the same as `expand_prompt`'s.
+- `shell` builds for x86_64 and AArch64.
+- **Boot tests: for the night:** `boot64-test` and `aarch64-test`. `LANGUAGE_KEYS` now types:
+  - `PS1='[$x:$((2+3))]> '`, which must log the prompt `[inner:5]> ` (`x` is the language test's `$(echo inner)`);
+  - `x='$(echo no)'`, which must log `[$(echo no):5]> `, not run;
+  - `unset PS1`.
+  These are two new `EXPECT_LANGUAGE` patterns.
+
+---
+
+## 537 · desktop-10: window shadows (K231)
+
+[The entry](journal/537-desktop-10.md)
+
+- **Host:**
+  - `cd gui && cargo test`: 151 + 4 passed, including the updated damage tests: opening damages `outer()` (100, 50, 210 x 132 for a 200 x 100 window); a drag damages the old and the new place with their shadows; a click damages the raised window's `outer()`; closing damages the closed one's frame and shadow.
+  - `make user64 user-aarch64`: built, no warnings.
+  - `make unsafe-check`: passed.
+- **For the night:**
+  - `gui64-test`, `aarch64-gui-test` and the other tests that take a picture of the screen: `screen-test`, `deskbench-test`, `edit-test`, `languages-test`.
+  - **`gui-test`'s two desktop pixels**, checked by exact colour (320,228 "where counter was" and 100,90 "where the terminal was"), are now guarded rather than left to chance (TheKernel `f5ae4d9`).
+    - **Why they are clear:** a shadow falls only right of and below its frame. At the picture the only window is the terminal, last moved to (519, 330), so both points lie left of every frame and shadow.
+    - **The guard:** before the colours are checked, the test reads the log up to the display's crash and requires that every other window has closed, and that the terminal's last place keeps both points left of or above it. Otherwise it fails saying so, not with a colour that is wrong for another reason.
+    - **Proof:** the guard passes on two earlier `gui64` logs (TheTaaJ-night, TheTaaJ-sched). It refuses each log changed in one way: with window 5 never closed, and with the terminal moved to (90, 80).
+  - The pointer check is safe: the arrow is drawn last, in exact colours, and shadows only darken, so they make no stray white.
+
+---
+
+## 538 · desktop-11: pointer moves for windows that ask (any-motion, hover)
+
+[The entry](journal/538-desktop-11.md)
+
+- **Host:**
+  - `cd gui && cargo test`: 153 + 4 passed. New tests:
+    - `moves_with_no_button_go_only_to_windows_that_asked` (the desktop): nobody asked, then asked, frame and other window and desktop, the grab's press-drag-release through `deliver`, a button held from outside, the open menu, turned off;
+    - `a_window_that_asked_is_sent_moves_with_no_button` (the manager);
+    - the kept state holding `motion` beside `minimised`;
+    - `Motion` and `Hover` in the round trips of every report and decision;
+    - `Request::Motion` encoded and decoded, 2 and an empty one refused.
+  - `cd protocols && cargo test`: 41 passed, including the cross test with `Motion`.
+  - `make idl-check`: passed.
+  - `make user64 user-aarch64` (no warnings) and `make unsafe-check`: passed.
+- **For the night:** `gui64-test` and `aarch64-gui-test` (the pointer, the grab, the wm's crash and the display's restart), and Track B's terminal tests once `term` asks for motion. No boot test yet sends `Motion`. The first one should come with term's side: `printf '\e[?1003h'` in a pane, then a mouse move with no button, checking the program reads a motion report.
+
+---
+
+## 539 · Hover moves for 1003, and links under the pointer (term-8)
+
+[The entry](journal/539-term-8.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `gui`'s host tests: 166 pass (with desktop-11's). `console`'s: 36 pass.
+- With `RUSTC_BOOTSTRAP=1`, as the Makefile builds them: all user programs for x86_64; `term`, `display` and `wm` for AArch64.
+- `idl check`: the protocols are what `idl/` says.
+- `gui-test.sh`: `printf "\033[?1003h"; stty raw 1` must log `every move of the pointer asked for`; a pointer move with no button must reach the shell as `raw: 1b 5b 4d 43`; `printf "\033[?1003l"` must log `no longer asked for`.
+- **Boot tests: for the night:** `gui64-test`, `aarch64-gui-test`, `boot64-test`, `aarch64-test`.
+
+---
+
+## 540 · A split's halves resized, by keys and by dragging (term-11)
+
+[The entry](journal/540-term-11.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `gui`'s host tests: 169 pass. Three are new:
+  - `a_splits_line_moves_and_every_pane_keeps_its_least`:
+    - `split_of` for a pane in each half and either way;
+    - a quarter share;
+    - drags past both ends, kept to 8 columns (`pane` gives exactly `PANE_COLUMNS_MIN`) with nothing lost to rounding;
+    - a stored 99% held to two rows;
+    - nested splits leaving room for both inner panes;
+    - a part too small to move in;
+    - a split that does not exist.
+  - `a_moved_split_is_kept_as_bytes_and_an_even_one_as_before`: the old form unchanged, the new form read back, and shares of 0 and 100 and a missing share refused.
+  - `a_line_is_grabbed_near_it`.
+- `term` builds for x86_64 and AArch64.
+- `kernel64/scripts/gui-test.sh` (TheKernel), after term-9's steps, in tab 2 (pane 1 beside pane 2):
+  - `alt-shift-right` and `alt-shift-left` must each log `split 0 moved to` once;
+  - Left must put the line back at the even split's size;
+  - `alt-shift-up` finds no line across pane 1 and must log nothing (the count is exactly 2).
+- **Boot tests: for the night:** `gui64-test` and `aarch64-gui-test`.
+
+---
+
+## 541 · Tab says what options do; subcommands have their own arguments (shell-9)
+
+[The entry](journal/541-shell-9.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `lineedit`'s host tests: 31 pass. Three are new:
+  - `subcommands_have_their_own_arguments_and_options_say_what_they_do`:
+    - `pkg add` gives files and `pkg remove` gives services (in the test's description);
+    - a word that is not a subcommand keeps the program's rules;
+    - a subcommand's option is offered after it only;
+    - notes are sorted and given only for options that match;
+    - lines that said nothing before still say nothing;
+    - at most 64 subcommands.
+  - `tab_lists_options_with_what_they_do` (the editor, on a 40-column screen):
+    - the notes line up;
+    - a long note is cut at the edge, and no row passes 40 columns;
+    - a word without a note stands alone;
+    - with no notes, the list is rows as before;
+    - an escape in a note never reaches the screen.
+  - `the_ported_programs_descriptions_read`: every line of the five files is read, and every option has a note.
+- `shell` builds for x86_64 and AArch64. `make -n run-disk` puts the five files.
+- Boot keys (`SH1_KEYS`, in `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`): `wc -` with Tab twice must log `Tab listed 3 names, 3 with what they do: -c -l -w`, and the screen must show the row `-c  bytes`.
+- **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`.
+
+---
+
+## 542 · The highlighting reads quotes (shell-10)
+
+[The entry](journal/542-shell-10.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `lineedit`'s host tests: 33 pass. Two are new, read through `console::Grid`, the terminal's own parser:
+  - `quotes_are_read_as_the_language_reads_them`:
+    - quoted names (`'ls'`, `e"ch"o`) green;
+    - strings yellow;
+    - `'x;y'` one string;
+    - a quoted `if` red, with the word after it plain;
+    - `$cmd`, `"$c"` and `` `w` `` plain;
+    - an open quote's mark magenta, in an argument and in a command's name;
+    - `\;` not an operator;
+    - `X="a b" ls`;
+    - `'X=1' ls`;
+    - a comment.
+  - `a_closed_string_is_sent_whole_in_its_colour`: typed key by key, the closing quote redraws the string from its opening quote as `ESC[33m'a b'`. This is what the boot test looks for.
+- The shell builds for x86_64 (only `lineedit` changed).
+- Boot keys (`SH1_KEYS`, at their end, in `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`):
+  - `HIGHLIGHT=1`, then `echo 'q q' hl`, then `unset HIGHLIGHT`;
+  - the log must hold `33m'q q'`.
+- **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`.
+
+---
+
+## 543 · Tab inside quotes, and names put in inert (shell-11)
+
+[The entry](journal/543-shell-11.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `lineedit`'s host tests: 36 pass. Three are new:
+  - `a_name_tab_puts_in_is_inert_whatever_it_holds`:
+    - twelve names: `$(rm x)`, `a'b`, `a"b`, `` `touch y` ``, `a;touch z`, `a b`, `*`, `a\b`, `#c`, `~d`, `x=1` and `a&b|c>d`;
+    - each completed after nothing, after `'`, after `"`, and after its first character typed by hand (when that is a letter);
+    - each line read by the host's `sh` (`printf '%s|'`, the environment cleared, in an empty directory) must give the name whole, and the directory must stay empty;
+    - also: `'x` → `'x'\''y'`, `"a` with `$`, backquote, `"` and `\` escaped, a plain name as before, `'my fi` → `'my file' `, a common part put in closed and the next Tab going on, `"$HO` → `"$HOME" `, `${P` → `${PS1} `.
+  - `a_name_with_a_control_character_is_never_completed`: names with a newline or an escape are not put in and not listed. With another name beside them, that one is completed.
+  - `the_context_reads_quotes`: quoted blanks, `;` and `<`; a quoted program's name; `$` in "..." and in '...'.
+- The shell builds for x86_64.
+- **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`. They type Tab after `service st`, `$tabv` and `wc -`, and their results must be as before. No new boot keys: a file with a special name on the test disk would need a disk change for one check, and the rule is the host's `sh`'s, tested here.
+
+---
+
+## 544 · The keypad's Enter and slash in the application's form (term-12)
+
+[The entry](journal/544-term-12.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `input`'s host tests: the new `the_keypads_enter_and_slash_have_codes_of_their_own` passes, and so do the 93 others.
+- `term` builds for x86_64.
+- `kernel64/scripts/gui-test.sh` (TheKernel), after term-6's `ESC O A` step: `printf "\033="; stty raw 1`, then `kp_enter`. The shell's raw read must log `raw: 1b 4f 4d`. Then `printf "\033>"` puts the keypad back.
+- **Boot tests: for the night:** `gui64-test` and `aarch64-gui-test`.
+
+---
+
+## 545 · Syntax errors marked as the line is typed (shell-12)
+
+[The entry](journal/545-shell-12.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `lineedit`'s host tests: 40 in the library (4 new) and 3 in the new `tests/with_sh.rs`. That file runs `first_error` with sh-1's own parser: `libc/src/sh.rs` read by `#[path]`, unchanged, as `make libc-test` builds it on its own. sh.rs's own 58 tests run there as well.
+  - `the_word_where_it_goes_wrong` and `its_cost_is_bounded`, with a small made-up language: the word found, operators, bytes not characters; at most 12 verdicts for 400 words, 1 for a right line, 0 for one over `CHECK_MAX`.
+  - `what_ends_too_soon`.
+  - `a_syntax_error_is_shown_on_red_and_checked_once_a_line`, through `console::Grid`:
+    - the second `|` of `ls | | wc` is on red, and the first is not;
+    - moving the cursor asks the checker nothing;
+    - mended, nothing is red.
+  - `the_shells_own_errors_are_found_where_they_are`:
+    - `echo a | | wc` gives the second `|`;
+    - `echo a; fi; echo b` gives `fi`;
+    - `ls )` gives `)`;
+    - `echo >` gives `>`;
+    - `if true` and `echo 'open` are unfinished, not errors;
+    - nothing is run (the empty directory above).
+  - `a_long_line_costs_little`: on a 2041-byte line wrong at its end, 11 parses, 4.5 ms in a release build and 34 ms in a debug build.
+  - `what_the_boot_test_looks_for`: typed key by key, the second `|` is sent as `ESC[41m|`.
+- The shell builds for x86_64.
+- Boot keys (`SH1_KEYS`, with shell-10's `HIGHLIGHT=1`, in `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`): `echo a | | x` is typed, then dropped with Ctrl+U. The log must hold `41m|`.
+- **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`.
+
+---
+
+## 546 · Installed packages, subcommands' notes, and /bin watched (shell-13)
+
+[The entry](journal/546-shell-13.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `lineedit`'s host tests: 42 in the library (2 new) and 61 in `tests/with_sh.rs`:
+  - `packages_and_words_notes`:
+    - `pkg remove` offers the installed packages, as many as are typed;
+    - `pkg ` lists the three subcommands with their notes, and only the words offered get notes;
+    - a source that cannot know the packages offers nothing;
+    - `WORD ::` with no text says nothing, and a later line wins.
+  - `a_program_put_in_bin_while_typing_turns_its_name_green`:
+    - with 2000 commands, a list without the typed name leaves it red, and one with it turns it green, the line otherwise as it was;
+    - the same list again writes nothing;
+    - measured: 285 µs (debug) and 145 µs (release) to take 2001 commands and redraw, paid only when `/bin` changed.
+- The shell builds for x86_64.
+- Boot keys (`SH1_KEYS`, with `HIGHLIGHT=1`, in `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`):
+  - `write bin/hlnew x`, then a wait until the log says `[shell] /bin changed (N events): M commands known` (an EXPECT pattern too);
+  - `rm bin/hlnew`, then `unset HIGHLIGHT`, which closes the watch;
+  - one more `write`/`rm` in `/bin`, so that the file service drops the closed watch (the workaround, until mailbox 83's fix). The second `ps` must count the same channels as the first.
+  - `bin/hlnew` is removed both times: the test leaves `/bin` as it found it.
+- **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`.
+
+---
+
+## 547 · Why a line is wrong, shown before Enter (shell-14)
+
+[The entry](journal/547-shell-14.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `lineedit`'s host tests: 43 in the library (1 new) and 62 in `tests/with_sh.rs` (1 new):
+  - `why_the_line_is_wrong_is_greyed_after_it`:
+    - `ls | |` shows `  syntax error: '|' where a command should be` after it, grey, with the cursor at the line's end;
+    - Right takes nothing;
+    - moving back hides it, and mending the line hides it;
+    - on a 20-column grid it is cut to the row.
+  - `the_reason_is_sh_s_own`: sh-1 says `syntax error: '|' where a command should be` for `echo a | | x`.
+  - shell-12's tests updated for the reason after the line.
+- The shell builds for x86_64.
+- Boot expectations (`EXPECT_SH1`, in `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`): after shell-12's `echo a | | x`, the log must hold `syntax error: '|' where a command should be`. The line is dropped with Ctrl+U, not run, so that text can only be the hint's.
+- **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`.
+
+---
+
+## 548 · The terminal's zoom kept for the next start (term-13)
+
+[The entry](journal/548-term-13.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 170 (1 new), `a_kept_zoom_is_read_whatever_the_file_holds`:
+  - `bitmap`, 10, 13, 20, 48 kept;
+  - 0, 9, 49 and a 23-digit number clamped;
+  - eleven bad values refused (empty, blank, signs, units, hex, case, a fraction, an escape sequence, non-ASCII);
+  - every face written reads back as itself;
+  - every kept or clamped size makes a place of 1 to 160 x 1 to 60 cells.
+- The write's whole-or-nothing rests on TaajFS's host tests, which are not changed here:
+  - `a_rename_replaces_what_unix_lets_it` (a file over a file in one commit: "the name was never missing");
+  - `a_power_cut_at_any_write_leaves_old_or_new_state` and `a_power_cut_during_a_move_leaves_it_in_one_place`.
+  - settingsd's own sequence (write, check, rename, remove on failure) runs only on TheTaaJ, so it has no host test; tonight's gui-test checks it.
+- term and settingsd build for x86_64 and AArch64.
+- Boot checks added to `gui-test.sh` (TheKernel):
+  - after Ctrl+=, `[settings] terminal.zoom=20`;
+  - after Ctrl+0, `[settings] terminal.zoom=bitmap`;
+  - no `[settings] could not write`.
+- **Boot tests: for the night:** `gui64-test` and `aarch64-gui-test`. `boot64-test` too, which sets `time.zone` through the new `save`.
+
+---
+
+## 549 · The terminal's own bold and italic faces (term-14)
+
+[The entry](journal/549-term-14.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 173 (3 new):
+  - `bold_and_italic_come_from_their_own_faces_once_loaded`:
+    - drawn made-up first, with the face wanted and nothing read;
+    - `load_styles` loads it: **0.3 ms for the bold face on the host** (a debug build, parse and reads of 4000 bytes at a time);
+    - the H then differs from the made-up bold;
+    - the oblique `l` leans;
+    - no style face is ever a fallback.
+  - `a_style_face_missing_or_damaged_leaves_the_made_up_style`: six cases, each still drawing exactly the made-up bold, logging, and not asked for again:
+    - missing; empty;
+    - cut to a third;
+    - its table directory scrambled;
+    - not a font;
+    - another font (Thai, no `M`).
+  - `without_files_no_style_face_is_wanted`.
+- `put-fonts.sh` on a fresh 4096-block TaajFS image (host `tfstool`): 14 fonts and both licences; fsck clean; 1208 blocks used. The languages disk keeps room for its programs (2888 of 4096 free).
+- term and edit build for x86_64 and AArch64.
+- Boot checks added to `languages-test.sh` (TheKernel):
+  - `printf` bold, bold italic and italic text beyond ASCII;
+  - each of the three faces is loaded once from `/fonts`;
+  - the terminal says how long the load took. The test prints the line, for the measure on TheTaaJ.
+- **Boot tests: for the night:** `languages64-test` and `aarch64-languages-test`.
+
+---
+
+## 550 · The terminal's tabs and panes kept for the next start (term-15)
+
+[The entry](journal/550-term-15.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 174 (1 new), `a_kept_layout_is_read_whatever_the_file_holds`:
+  - a split with moved shares, plus a second tab, written and read back as it was;
+  - one pane;
+  - `1:5000,5001` and `1:5000,4250015002` pinned (what gui-test looks for and puts on the disk);
+  - too long for a setting: not kept;
+  - fewer panes allowed than it names: refused;
+  - 16 bad values refused (empty, no tab shown, a negative or huge number, odd or non-hex, a lone pane 1, an escape sequence, a NUL);
+  - 2304 generated byte strings: each taken or refused without a panic, and whatever is taken names its panes once each.
+- term builds for x86_64 and AArch64.
+- Boot check added to `gui-test.sh` (TheKernel): after Ctrl+Shift+T, the log has `[settings] terminal.layout=1:5000,5001`.
+- **The layout put back: a third boot of gui64-test on the same disk** (x86_64, as its second; the pattern of Track C's `lid-setting-1` in thermal-test). Before it, from the host (`tfstool`):
+  - `/etc/settings` must hold the first boot's last layout, `terminal.layout=0:5000`. The terminal ends with one pane, so this is its own write, whole on the disk;
+  - no `/etc/settings.new` is left behind (term-13's write);
+  - the value is then made `1:5000,4250015002`: two tabs, the second panes 1 and 2 side by side, shown. The host test pins that text.
+- The third boot must then:
+  - say `the layout kept in the settings has 3 panes in 2 tabs` and `the kept layout put back: 3 panes in 2 tabs`;
+  - run `echo restored` in a restored pane's shell;
+  - refuse nothing;
+  - leave the value unchanged on the disk.
+- **Boot tests: for the night:** `gui64-test` (three boots) and `aarch64-gui-test`.
+
+---
+
+## 551 · The root watched too, for programs put there (shell-15)
+
+[The entry](journal/551-shell-15.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `lineedit/`: 44 in the library (1 new) and 62 in `with_sh.rs`. The new one is `only_names_coming_or_going_change_the_commands`:
+  - made, renamed (also from a hidden name to a shown one) and lost events count;
+  - bytes changed, `.sh_history`, hidden to hidden, and the directory itself do not.
+- The shell builds for x86_64 and AArch64.
+- Boot keys (`SH1_KEYS`, in `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`), after shell-13's:
+  - `write hlroot x`; the log must say `[shell] the root changed (N events): M commands known`;
+  - `rm hlroot`;
+  - after `unset HIGHLIGHT`, the workaround's `write hlroot x; rm hlroot` too.
+- **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`.
+
+---
+
+## 552 · The voice's settings: rate, pitch and volume (voice-1)
+
+[The entry](journal/552-voice-1.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test --release` in `speech/`: 19 (2 new):
+  - `the_voice_takes_its_settings_whatever_they_hold`: kept, trimmed, clamped (1000, a 23-digit number, 1); seven bad values refused and changing nothing (a sign, a word, a fraction, hex, `+3`, an escape sequence, Arabic-Indic digits); unknown names ignored; empty is the default again; the defaults within their ranges.
+  - `the_voice_cannot_be_set_silent`: volume 0 is clamped to 20, and "Hello world" at the floor peaks at 5241 against 20969 at the default (more than an eighth, and over 1000).
+- `say`, `term` (whose voice it is) and `display` build for x86_64, and say and term for AArch64.
+- Boot check added to `speech-test.sh` (TheKernel). Before `display reader on`: `setting set speech.volume 1000` and `setting set speech.pitch fast`. The reader's voice, reading them as it starts, must log `speech.volume="1000" is past its range: 100` and `speech.pitch="fast" is not a whole number: left as it was`. Both keep the recording's measures true: louder, and the default pitch.
+- **Boot tests: for the night:** `speech64-test`.
+
+---
+
+## 553 · Find and replace in the editor (edit-1)
+
+[The entry](journal/553-edit-1.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 177 (3 new) and the toolkit lock's 4:
+  - `replace_asks_at_each_match_and_all_replaces_the_rest`: the dialogs' order; Enter replaces and selects the next; `a` replaces the other two ("replaced 2"); Ctrl+Z undoes all of them at once, then the first; Escape stops with nothing changed; an empty replacement takes the match out; "nothing more to replace".
+  - `a_replacement_holding_what_it_replaces_ends`: "a" with "aa" over `a b a\naa` gives `aa b aa\naaaa` (4) and ends; one at a time it asks once more at most; an empty search is refused and nothing is asked.
+  - `replace_matches_within_lines_and_whole_clusters`: no match across a line's end; 日本 → にほん, ú → u; `e` is not found in `cafe\u{301}` but is in `fe`; `e\u{301}` → é; find skips the e of a combining é.
+- `edit` builds for x86_64 and AArch64.
+- Boot check added to `edit-test.sh` (TheKernel), in window 5 after the menu's go to line (line 2): Ctrl+R, `line`, `LINE`, then Enter at the match. It checks `asked in a dialog: replace this one`, `replace: This` and `nothing more to replace`, and that utf8 on the disk has `second LINE`. The byte count is the same (65).
+- **Boot tests: for the night:** `edit64-test` (x86_64 and AArch64).
+
+---
+
+## 554 · Smart case in the editor's find and replace (edit-2)
+
+[The entry](journal/554-edit-2.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 178 (1 new), and the toolkit lock's 4. `smart_case_lowercase_finds_any_case_a_capital_exactly`:
+  - "taaj" replaces all three of TaaJ/taaj/TAAJ, and "TaaJ" replaces only itself;
+  - Cyrillic and Greek in any case, through replace-all and one at a time;
+  - "ß" finds ẞ;
+  - "i" replaced with I over `İzmir` leaves the İ;
+  - **a replace over `İ1 ẞ2 i\u{307}3 ß4`**: ß→ss (both), i+U+0307→I (not the İ), 1→- (the İ before it whole), s2→nothing. The text after each is exact, with no letter cut;
+  - find in lower case finds WORD, but still not the e of an e+U+0301.
+- `edit` builds for x86_64.
+- Boot check added to `edit-test.sh` (TheKernel): after edit-1's replace puts in LINE, Ctrl+F `line` must log `found: cursor at line 2, column 32`. That match exists only through smart case.
+- **Boot tests: for the night:** `edit64-test` (x86_64 and AArch64).
+
+---
+
+## 555 · The editor opened at a place, and Ctrl+click on `file:line` (edit-3)
+
+[The entry](journal/555-edit-3.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 180 (2 new), and the toolkit lock's 4:
+  - `places_after_names_and_going_to_them`: `/src/main.rs:12:5`, `notes:7`, `a:b:3` (a colon in the name), `a:x:3:4`. Eight non-places (`notes:`, `:12`, `a:1x`, a sign, a space, Arabic-Indic digits...). A 23-digit line is usize::MAX. `+12`, `+12:5`, and seven bad `+` forms. go_to_place clamps to the last line's end, takes 0 as 1, and moves from an accent back to its e.
+  - `a_clicked_path_opens_with_its_place_as_separate_arguments`:
+    - a file, a file with `:12:5` and `:12`;
+    - a file whose own name ends in `:3` (itself);
+    - a picture and a directory with a place (opened without it);
+    - a missing one, with the lookup's error;
+    - **`/x;rm -rf $(echo y)`, alone and with `:2`: one argument, exactly that text**;
+    - `/a;b` missing;
+    - **five control characters (a newline, before or after the place, ESC, CR, U+0085): refused, with a lookup that panics if called**;
+    - **nine paths not starting with '/' (`-x:3`, `-x`, `--help`, `+3`, `+3:1`, `./a.c:3`, `a.c:3`, empty, `~/a`): refused, not looked up**; every argument before the path is `+` and digits; link_at finds no path in `-x:3` or `./a.c:3`;
+    - link_at keeps `/src/a.rs:12:5` in `error at /src/a.rs:12:5: no`.
+- `edit` and `shell` build for x86_64 and AArch64.
+- Boot check added to `edit-test.sh` (TheKernel): after `cat utf8`, `edit +2:3 utf8` must log `opened at line 2, column 3`, and `edit utf8:9` must log `opened at line 3, column 1` (clamped). edit now ends cleanly six times, not four.
+- **Boot tests: for the night:** `edit64-test` (x86_64 and AArch64). No boot test Ctrl+clicks a path yet (K274's never did); the decision is host-tested.
+
+---
+
+## 556 · Bracketed paste at the shell's prompt (term-16)
+
+[The entry](journal/556-term-16.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `input/`: 96 (2 new):
+  - `a_paste_cannot_end_its_own_brackets`: `safe ESC[201~ \n rm -rf x ESC[200~` pasted gives no ESC at all, just `safe[201~\nrm -rf x[200~`. MODE_PASTE counts only outside the canonical mode.
+  - `a_bracketed_paste_keeps_its_marks_in_order_and_always_ends`: as in Bugs 1. The cut paste ends with `ESC[202~` under MODE_PASTE and with `ESC[201~` without it (DECSET 2004's reader); the canonical mode has no marks, lines as before.
+- `cargo test` in `lineedit/`: 47 (3 new) and 62 with sh:
+  - `a_bracketed_paste_is_put_in_the_line_and_not_run`: `echo ` then a paste of `one\r\ntwo\tthree\n`. Nothing is run; the line is `echo one\ntwo\tthree\n`, shown `echo one↵two⇥three↵` with the cursor at cell 19. Backspace and Enter run `echo one\ntwo\tthree`, which is in the session's history but not in `to_save`. After it, Enter is Enter.
+  - `a_cut_paste_is_said_and_needs_a_second_enter`:
+    - `rm ` + a paste ended by `ESC[202~`: the note is on the screen and the line is drawn again under it; the first Enter runs nothing and says so; the second runs `rm /tmp/a-long-na`; the next line takes one Enter;
+    - a paste of LINE_MAX + 50 bytes: the line is LINE_MAX, the note appears once, and two Enters are needed;
+    - a whole paste takes one Enter; Ctrl+C drops the note.
+  - `a_paste_cannot_act_as_keys`: Ctrl+U, Left, Alt+B and Ctrl+C inside a paste do nothing (`keep abcde`). A paste with no end is ended by Ctrl+C and the next `begin`. An end with no start is nothing.
+- `shell`, `term` and `serial` build for x86_64, and shell and term for AArch64.
+- Boot check added to `gui-test.sh` (TheKernel): the existing paste at the prompt (`echo ` + Ctrl+Shift+V, K41) must now log `[term] window 1: the paste bracketed`, which shows the shell's MODE_PASTE reached term. `[shell] line: "echo clicks: 2"` still holds.
+- **Boot tests: for the night:** `gui64-test` (and `aarch64-gui-test`), `boot64-test` (the serial console takes the new bit).
+
+---
+
+## 557 · Titles and the clipboard from programs: OSC 0, 2 and 52 (term-17)
+
+[The entry](journal/557-term-17.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `console/`: 38 (2 new), the no-panic fuzz test among them (its state bound now includes the OSC states):
+  - `titles_are_kept_cleaned_and_never_shown`:
+    - BEL and ST endings, the string fed a byte at a time, and the screen still showing only the text around it;
+    - `x\u{202E}gpj.exe` with isolates, RLM, U+0085 and a backspace becomes `xgpj.exey`;
+    - invalid UTF-8, and every bidi control listed, taken out;
+    - 5000 wide characters give a 64-character title;
+    - CAN, OSC 1 and OSC 4 do nothing;
+    - an ESC that is not ST drops the string.
+  - `a_clipboard_request_is_kept_for_the_terminal_to_decide`:
+    - `hello world`, and `newline\nrm -rf ~` as its exact bytes;
+    - `?` is a Query;
+    - seven bad base64 forms are Bad, and unpadded is taken;
+    - a string past OSC_MAX, and one just past the decoded limit, are TooLong;
+    - a request is dropped by a reset.
+- `cargo test` in `gui/`: 181 (1 new) and the toolkit lock's 4. `the_clipboard_is_written_only_when_allowed_and_tabs_show_titles`:
+  - only `allow` (trimmed) allows; none, empty, `yes`, `Allow`, `allow,always`, `1` and `deny` do not;
+  - the labels with no title, split, a long title cut, a blank title, wide characters, and the width kept.
+- `term` and `display` build for x86_64, and term for AArch64. term's const check that a grid fits in the kept memory passes.
+- Boot check added to `gui-test.sh` (TheKernel), in the third, x86 boot (two tabs, so a bar). A file `osc` holds OSC 2 `osc` + U+202E + ` title` and OSC 52 `aGVsbG8=`. `cat osc` must log:
+  - the title `"osc title"`, cleaned;
+  - `asked to set the clipboard (5 bytes): refused`.
+
+  Then `setting set terminal.clipboard-write allow` and `cat osc` again must log `set the clipboard: 5 bytes`.
+- **Boot tests: for the night:** `gui64-test`.
+
+---
+
+## 558 · A new tab or pane starts where its shell was (shell-16)
+
+[The entry](journal/558-shell-16.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `shell` builds for x86_64 and AArch64 (the taaj library with it). The parts are the existing `path::resolve` and `chdir`; nothing new is pure enough to host-test apart from them.
+- Boot check added to `gui-test.sh` (TheKernel), in the tabs steps: tab two's shell runs `cd /bin`, then Ctrl+Shift+D splits it. The new pane's shell must log `[shell] started in /bin`. The steps after it run programs by name, which the directory does not change.
+- **Boot tests: for the night:** `gui64-test` (the tab steps are in its first boot; `aarch64-gui-test` too, if it runs them).
+
+---
+
+## 559 · Indentation in the editor (edit-4)
+
+[The entry](journal/559-edit-4.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 183 (2 new), and the toolkit lock's 4:
+  - `enter_keeps_the_indentation`:
+    - four spaces kept, and a tab kept as a tab;
+    - Enter inside the indentation keeps only what is before the cursor;
+    - no indentation gives a plain new line;
+    - one Ctrl+Z takes the line and its indentation back.
+  - `tab_and_shift_tab_move_lines_a_stop`:
+    - Tab over three lines, one of them empty: the empty one is left, and the selection moves;
+    - one undo and one redo, with the cursor back where it was;
+    - Shift+Tab over a tab, 2 spaces and 6 spaces (4 go), and its undo;
+    - Shift+Tab with no selection works on the cursor's line, and records nothing on a line with nothing to take;
+    - a selection ending at a line's start leaves that line be.
+- `edit` builds for x86_64.
+- Boot check added to `edit-test.sh` (TheKernel), in edit-3's `edit utf8:9` window: Ctrl+A, Tab and Shift+Tab must log `indented` and `outdented`, then two Ctrl+Q quit unsaved.
+- **Boot tests: for the night:** `edit64-test` (x86_64 and AArch64).
+
+---
+
+## 560 · Home to the text, Backspace a stop (edit-5)
+
+[The entry](journal/560-edit-5.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 184 (1 new), and the toolkit lock's 4. `home_goes_to_the_text_then_the_start_and_backspace_takes_a_stop`:
+  - Home on an indented line goes to the text, then the start, then back; Shift+Home selects to the text;
+  - no indentation goes to the start; a tab counts as indentation;
+  - Backspace takes 6 spaces to 4 and 4 to 0, and one undo puts a stop back;
+  - after text, or after a tab, it takes one character.
+- The existing tests that press Home on lines with no indentation pass unchanged. edit-test's lines have no indentation either, so its steps are unchanged.
+- **Boot tests: for the night:** `edit64-test` (unchanged steps, run for the new keys' sake).
+
+---
+
+## 561 · The `history` command (shell-17)
+
+[The entry](journal/561-shell-17.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test --lib` in `lineedit/`: 48 (1 new), `history_lists_numbers_finds_and_clears`. It checks:
+  - the arguments: none, a number, a number too big (the whole history), `-c`, two words as one text, `--` before `-c` and before a number, an unknown option refused, a lone `-` as text;
+  - the listing: four lines numbered 1-4, the pasted two-line entry shown as `a↵b`, the last 2, the last 0, those holding `c`;
+  - an escape sequence and a C1 control shown as `?`;
+  - after the clear: nothing listed, Up finds nothing, nothing left to save.
+- `shell` built for x86_64 and AArch64, with no warnings.
+- **A boot check, written now and run on the next test night:** `power-test.sh`'s pc-off machine (the one booted with a kept test disk) does four things first:
+  - it writes `/.sh_history` holding `typed-by-mistake`, as an earlier session would have left it;
+  - it types `history -c`;
+  - then the existing steps run, ending in `poweroff`;
+  - afterwards the script checks that the shell said `history: forgotten, and the file removed`, and that the `.sh_history` read from the disk holds neither `typed-by-mistake` nor `history -c`.
+
+  The existing check that `write saved before-off` is in the history still holds: the line was typed after the clear. (`bash -n` passes; not booted tonight.)
+- **Boot tests: for the night:** `power-test` (the new check above), `shell64-test`.
+
+---
+
+## 562 · The kept layout keeps each pane's directory (term-18)
+
+[The entry](journal/562-term-18.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test --lib directory` in TheKernel's `abi/`: `a_pane_carries_a_directory_only_if_it_is_a_clean_absolute_path`. It checks:
+  - a bare PANE, and one with a directory holding a space;
+  - refused: a relative path, a newline, an escape sequence, a C1 control, bytes that are not UTF-8;
+  - another mark is not a PANE;
+  - exactly 240 bytes taken and 241 refused;
+  - a Greek path taken.
+- `cargo test` in `gui/`: 185 (1 new), `each_panes_directory_has_a_setting_of_its_own`. The name stays within 64 bytes, under `terminal.`.
+- `make idl-check`: the generated code matches `idl/`, no released layout changed, and the C headers compile. `abi.lock` gains `display 1 Directory 25 path:bytes`.
+- `term` and `shell` built for x86_64 and AArch64, with no warnings.
+- **Boot checks, written now and run on the next test night:** in `gui-test.sh`:
+  - **first boot:** after shell-16's `cd /bin` in tab two, settingsd must say `terminal.directory.1=/bin`;
+  - **third boot:** the settings are given directories `/bin` and `/etc` for panes 1 and 2, and a stale pane 3 (`/nowhere`, outside the layout, not read).
+    - The terminal must say "a new shell asked for each, 2 in the directory kept".
+    - The shells must say "started in /bin" and "started in /etc".
+    - No "directory asked for a new pane is not one".
+
+  `bash -n` passes; not booted tonight.
+- **Boot tests: for the night:** `gui-test` (above), `shell64-test`.
+
+---
+
+## 563 · Words for edit's keys (edit-6)
+
+[The entry](journal/563-edit-6.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 186 (1 new), and the toolkit lock's 4. `control_moves_and_deletes_by_words` checks:
+  - **moves:** through `let x_1 = foo(bar);` stop by stop; past the end to the next line and back; a word selected with Shift;
+  - **deletes:** Ctrl+Backspace twice and Ctrl+Delete once, then undone one by one;
+  - **line ends:** Ctrl+Backspace at a line's start joins the lines;
+  - **accents:** a decomposed `café` and a Greek word with a combining accent each move and delete as one word;
+  - **Delete in spaces:** 6 → 2 → 0 spaces; from column 1, three to the stop; after text, one character.
+- `edit` built for x86_64, with no warnings.
+- **Boot tests: for the night:** `edit64-test`. Its steps are unchanged: they hold no Control with arrows or Backspace.
+
+---
+
+## 564 · One rule for words, in edit and at the shell's prompt (lineedit-words)
+
+[The entry](journal/564-lineedit-words.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- **`script`:** `cargo test` 16 (2 new).
+  - `words_are_runs_of_one_class_between_blanks`: every stop forward and back in `let x_1 = foo(bar);` and `cp /bin/old.txt  new`; blanks only; an empty line; places past the end.
+  - `a_cluster_is_never_cut`: a decomposed `café`, a Greek word with an accent, a Devanagari conjunct with a vowel sign, a lone mark.
+- **`lineedit`:** `cargo test` 49 (1 new, 1 rewritten), and `with_sh`'s 62.
+  - `ctrl_and_alt_with_the_arrows_move_by_words`: the shared rule's stops through a path, with Ctrl and Alt.
+  - `words_are_deleted_by_the_same_rule_as_edit`:
+    - ESC DEL and ESC BS take `txt`, `.`, `my_file`;
+    - Ctrl+W takes back to the blank;
+    - Ctrl+Delete and Alt+D take forward;
+    - an accent goes with its letter;
+    - nothing happens at the ends.
+- **`input`:** `cargo test` 97 (1 new). `terminal_bytes` sends ESC BS and ESC [ 3 ; 5 ~ / 3 ; 3 ~ with Ctrl or Alt, and the plain keys as before. `ctrl_w_and_ctrl_backspace_rub_out_a_word` checks the discipline; `é` is rubbed out whole and an empty line is left alone.
+- **`gui`:** `cargo test` 186, edit-6's tests unchanged against the shared helper, and the decoder's new case.
+- `shell`, `edit`, `term`, `kbd`, `hid`, `usbhid` built for x86_64, and `shell`, `edit`, `term` for AArch64, with no warnings.
+- **Boot check, written now and run on the next test night:**
+  - the Makefile's `EDIT_KEYS` types `echo wd xyz`, then Ctrl+Backspace, `k xyz q`, Ctrl+Left twice and Ctrl+Delete;
+  - `EXPECT_EDIT` wants `wd k q`;
+  - `typed_line.py` knows `ctrl-backspace` and `ctrl-delete`.
+- **Boot tests: for the night:** the shell's edit-keys test (`EDIT_KEYS`), `edit64-test`, `gui-test`.
+
+---
+
+## 565 · Lines moved and copied with Alt (edit-7)
+
+[The entry](journal/565-edit-7.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `gui/`: 187 (1 new), and the toolkit lock's 4. `alt_moves_and_duplicates_lines` checks:
+  - **one line:** moved down, to the end and no further; undo and redo, with the cursor;
+  - **two selected lines:** moved up to the top and no further, the selection kept;
+  - a selection ending at a line's start;
+  - **copies:** with Down and with Up, one undo each; two selected lines copied with the copy selected;
+  - **a one-line file:** moves do nothing and leave it unmodified.
+- `edit` built for x86_64, with no warnings.
+- **Boot tests: for the night:** `edit64-test` (its steps are unchanged; no Alt arrows).
+
+---
+
+## 566 · The text wrapped again when the terminal's width changes (term-19)
+
+[The entry](journal/566-term-19.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `cargo test` in `console/`: 44 (6 new in `reflow::tests`, 2 rewritten):
+  - **`narrowing_and_widening_keep_every_line_whole`:** 60 lines of 3-130 characters and a prompt, through 33, 7, 120, 12, 80, 79 and 81 columns. Every logical line is the same text each time, the cursor is still 8 cells into the prompt's line, and typing goes on there.
+  - **`the_cursor_stays_on_its_character`:** the cursor on the second row of a wrapped line, through five sizes.
+  - **`a_wide_character_never_parts_and_marks_stay`:** 中 and 文 at a 3-column edge, é with its combining accent kept, and joined again at 10.
+  - **`a_selection_kept_by_spots_stays_on_its_characters`:** three points (on screen, in the history, below) found on the same characters after four resizes.
+  - **`a_full_history_narrowed_to_one_column_is_bounded_and_whole`:** 1200 lines of 319 cells narrowed to one column, then widened. The history stays sound and within bounds, and the newest line comes back whole.
+  - **`the_alternate_screen_is_cut_not_wrapped_and_erasing_ends_a_wrap`.**
+  - **`cost::reflow_cost`** (ignored, run by hand): the times above.
+- `gfx` 17, `gui` 187 + 4, `lineedit` 49 + 62, `speech` 19: unchanged.
+- `term` built for x86_64 and AArch64, with no warnings.
+- **Boot check, written now and run on the next test night:** `gui-test`'s second terminal, dragged to 39x15, must log `now 39x15, its text wrapped again`. `bash -n` passes.
+- **Boot tests: for the night:** `gui-test`, `boot64-test`'s terminal.
+
+---
+
+## 567 · A kept layout's first pane starts in its directory too (term-20)
+
+[The entry](journal/567-term-20.md)
+
+- `cargo test` in `input/`: 98, `no_typing_or_paste_can_make_a_mark` new.
+- `cargo test` in `kernel/abi`: `directory_tests`, with START_IN's four cases.
+- `cargo test` in `lineedit/`: 49 + 62, as before.
+- `shell` and `term` built for x86_64 and AArch64, with no warnings.
+- **Boot check, written now and run on the next test night** (`gui-test`'s third boot):
+  - `terminal.directory.0=/docs` is added to the kept settings;
+  - the log must say `the first pane's shell told its kept directory` and `[shell] started in /docs, the terminal's kept directory`.
+- Boot tests: for the night (`gui-test`, `boot64-test`).
+
+---
+
+## 568 · The main screen wrapped again after a full-screen program (term-21)
+
+[The entry](journal/568-term-21.md)
+
+- `cargo test` in `console/`: 45 (1 ignored, the cost measurement). New: `the_main_screen_is_wrapped_again_when_it_comes_back`:
+  - the main screen at 20 columns with a 26-character line and a prompt;
+  - the alternate screen shown, resized to 8x4 and to 11x6, written on;
+  - back: every logical line whole, the long line wrapped at 11, the cursor after `$ `, and typing goes on there;
+  - set aside again and widened to 40: joined again.
+  - The test fails if `leave_alternate` only takes the new size (checked).
+- `term` built for x86_64 and AArch64, with no warnings.
+- **No boot test exercises it:** no program on the test disks uses the alternate screen. The host test is the proof. Boot tests: for the night (`gui-test`, unchanged behaviour otherwise).
+
+---
+
+## 569 · Programs may ask the terminal's colours (term-22)
+
+[The entry](journal/569-term-22.md)
+
+- `cargo test` in `console/`: 46 (1 ignored). New: `colours_asked_are_told_in_a_fixed_form_only`:
+  - nothing answered before the terminal says its colours;
+  - OSC 11 and 10, BEL- and ST-terminated, answered exactly;
+  - OSC 4 with `001` and `9` answered as 1 and 9;
+  - these get no answer: a set, `?;ESC[31mrm -rf /`, `?rm -rf /`, `?x`, an index `1x`, 256, an empty index, OSC 12;
+  - six palette queries: every byte answered is of the fixed form;
+  - a changed theme is answered as it is now.
+- `term` built for x86_64 and AArch64, with no warnings.
+- Boot tests: for the night (`gui-test`; no program on the disks asks yet).
+
+---
+
+## 570 · A program may say where it is (term-23, OSC 7)
+
+[The entry](journal/570-term-23.md)
+
+- `cargo test` in `console/`: 47 (1 ignored). New: `a_program_s_directory_is_taken_only_as_this_machine_s_path`:
+  - `file:///home/a%20b` gives `/home/a b`, taken once;
+  - `file://localhost/etc` with ST;
+  - nothing from another host, from no `file://`, from no path, from a cut or bad escape, from `%00`, or from one too long;
+  - `%0A` decodes, for the terminal's check to refuse.
+- `term` built for x86_64 and AArch64, with no warnings.
+- **Boot check, written now and run on the next test night** (`gui-test`'s third boot): `cat osc7`, a file saying `file:///docs` and then another machine's directory. The keys wait for the terminal's log line (`see:` reads the log, not the screen).
+  - The log must say `program said its directory (5 bytes)`.
+  - It must not say a directory was refused: another host's never reaches the check.
+- Boot tests: for the night (`gui-test`).
+
+---
+
+## 571 · Links a program writes (term-24, OSC 8)
+
+[The entry](journal/571-term-24.md)
+
+- `cargo test` in `console/`: 50 (1 ignored). New tests:
+  - `links_are_kept_with_their_cells_and_shown_underlined`;
+  - `a_link_s_address_is_cleaned_cut_and_then_never_whole`;
+  - `a_forgotten_link_s_cells_are_plain_never_another_s`.
+- `cargo test` in `gui/`: 189. New tests:
+  - `only_a_path_is_a_link_to_open`;
+  - `a_link_opens_on_the_second_ctrl_click_only`.
+- `term` built for x86_64 and AArch64, with no warnings. `KEPT_MARGIN`'s check fails the build when the margin is set beyond the room (checked with 400 KiB).
+- **Boot check, run on the next test night** (`gui-test`'s third boot): `cat osc8`, a link with `file:///docs/hidden-address`, then `cat osc7`, whose log line it waits for. The log must never hold `hidden-address`.
+- **Not boot-tested:** the Ctrl+click and the bar. gui-test has no Ctrl+click on a pane's text; the host tests are the proof.
+- Boot tests: for the night.
+
+---
+
+## 572 · Find and replace with patterns, in linear time (edit-8)
+
+[The entry](journal/572-edit-8.md)
+
+- `cargo test` in `pattern/`: 11 pass (replace-all one pass: 1 MB, 100k matches, and `a|a.*b` on 1 MB of a's, both linear (edit-9: counted in steps); pathological patterns on 100k characters finish within seconds; linear scaling; 130,000 short patterns refused or run). `cargo test` in `gui/`: 195 pass. Fuzzed 120 s: no crash, no timeout. Boot tests: for the night.
+
+---
+
+## 573 · Patterns: a work budget, and Unicode (edit-9)
+
+[The entry](journal/573-edit-9.md)
+
+- `cargo test` in `script/`: 19 pass (properties, sorted tables). `cargo test` in `pattern/`: 14 pass, with no wall-clock limits: work is counted in steps, so a loaded night machine cannot flake them (the work budget: `a.*b|a` on 100k a's stops TooSlow; Unicode classes and `\p{..}`). `cargo test` in `gui/`: 197 pass, 193 + 4 (Replace All too slow leaves the text and undo untouched; scripts by property). Fuzzed 180 s with non-ASCII input: no crash, no timeout. Boot tests: for the night.
+
+---
+
+## 574 · SH1_KEYS without mailbox 83's workaround (sh1-keys-1)
+
+[The entry](journal/574-sh1-keys-1.md)
+
+- The merge of `watch-sweep-1` into `shell-17`: clean in TheTaaJ, clean in TheKernel.
+- `EXPECT_SH1` looked for nothing that the removed line made.
+- Boot tests: for the night (`boot64-test`, `aarch64-test`: the SH1 steps and their `ps` counts).
+
+---
+
+## 575 · term-18's boot check sees a directory as private (term-18-private)
+
+[The entry](journal/575-term-18-private.md)
+
+- `bash -n gui-test.sh`.
+- The pattern was read against `servicefile::settings::log_line`'s format on `settings-private-1`: `[settings] {name}=({len} bytes, private)`.
+- The merge of `settings-private-1` into `term-18` was clean.
+- Boot tests: for the night (`gui-test`).
+
+---
+
+## 576 · desktop-12: the panel menu's search (K233's search launcher)
+
+[The entry](journal/576-desktop-12.md)
+
+- **Host:**
+  - `cd gui && cargo test`: 160 + 4 passed, including 7 new launcher tests:
+    - the whole list in order with nothing typed;
+    - the four ranks in order, ties in the menu's order;
+    - a word inside a name;
+    - case;
+    - what is typed and what is not (a first digit, a leading space, full at 24, Backspace);
+    - Up and Down going round, typing choosing the first row again;
+    - a row giving its program, and an empty row giving none.
+  - `make user64` and `make unsafe-check` (AArch64 too, with clippy): passed.
+- **For the night:** `gui64-test` and `aarch64-gui-test` gain a step after Ctrl+Escape: typing "fm", Backspace twice, "zz", Backspace twice, Down, Escape.
+  - Three log lines are required: "fm" finds fileman alone; "zz" finds nothing; Down chooses counter in the full list.
+  - Nothing is started there: one more window would change the numbers later checks rely on.
+  - **Enter starting what was found** is the boot's last step, after every check that counts windows by number: Ctrl+Escape, "calc", Enter. It requires the search line (`"calc": calc - chosen calc`), `[display] menu: start calc, asked of the terminal's shell`, and `[calc] window N open`. calc is started nowhere earlier in that boot, so these lines are new when the step looks for them: a `see` takes any earlier line, and the drivers have no wait for the next line only.
+  - **To change at the merge:** Track B's `focus-check-1` adds `next:` to every key sender (it matches only text after the last key sent) and switches the `see:` waits that could match a stale line. This branch doesn't contain it. Once it is merged, these last-step waits (`see:calc,-,chosen,calc`, `see:menu:,start,calc`, `see:[calc],window`) and the menu search step's become `next:`. Both branches change `gui-test.sh`, so the merge night will show the conflict there.
+  - The click on the menu's second row (counter, nothing typed) goes through the same row-to-program lookup.
+
+---
+
+## 577 · search-1: files and settings found by name (K233's search launcher, its second part)
+
+[The entry](journal/577-search-1.md)
+
+- **Host:**
+  - `cd gui && cargo test launcher`: 10 passed, including 3 new tests:
+    - a walk of a made-up disk: nearest first, `/dev` not gone into, and stopping by count and by depth both said;
+    - files found by their own names: "pics" finds the directory, not what is in it, and ".txt" finds both, nearest first;
+    - what opens what: a directory, PNG and JPEG (any case), WAV, HTML, a text, `/.png`, and `Makefile`.
+  - `make user64`: `search` builds.
+- **For the night:** no boot step. `search` is a big program (about 0.5 MB), so it is in `APP_PROGRAMS` (desktop-5's rule), on the full disk but on no test disk: the test disks' free space stays as it was. A boot step belongs on a test that puts it on its disk. If one does, its place is after every check that counts windows by number, since it opens a window: `search readme`, Enter, then `[search] opened ... with edit`, waited for with `next:` (focus-check-1's).
+
+---
+
+## 578 · desktop-13: a wallpaper (K231)
+
+[The entry](journal/578-desktop-13.md)
+
+- **Host:**
+  - `cd gui && cargo test`: 167 + 4 passed, including `gui::wallpaper`'s 4 tests (the same proportions show all of it; a wider picture loses its sides and a taller one its top and foot; nothing to show; each desk pixel reads inside what is shown), and the protocol's round trips with `Wallpaper` (1920 x 1080, and 0 x 0), with one side 0 or past SIZE_MAX refused both ways.
+  - `make idl` (the generated `protocols/src/window.rs`, `window.h` and `docs/protocols/window.md`), `make idl-check`: passed.
+  - `cd protocols && cargo test`: 41 passed, `window_requests_are_gui_s` with its 18 cases among them.
+  - `make user64` and `make unsafe-check` (which builds the AArch64 programs too): passed. The display's new `unsafe` read has its SAFETY comment.
+  - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
+- **For the night:** gui-test's very last step, x86_64 only (the picture, `/www/look/tile.png`, is the web site's, which only that disk has):
+  - Alt+Tab to the terminal (by number, round from calc), `view /www/look/tile.png`, then `w`, then `W` (view's key that takes the wallpaper away, added for this: `search` is not on the test disk).
+  - Two screendumps of each state, since the frame may follow its log line. The best pair counts.
+  - **Required:** `[display] wallpaper 64x32, from window N` and `[display] wallpaper: none, from window N`; at least 100000 desk pixels below the band changed by the wallpaper; at most 30000 still changed after it is taken away (a window drawn late changes at most view's 200x120).
+  - The waits are for lines only this step makes (view runs nowhere before it). Once `focus-check-1` is merged they become `next:`.
+  - The check itself was tried on the host on made-up 1024x768 pictures: a wallpaper drawn and then taken away passes; one never drawn, and one never taken away, each fail.
+
+---
+
+## 579 · browse-plan-1: browse's next steps, planned (K235)
+
+[The entry](journal/579-browse-plan-1.md)
+
+- `python3 tools/lanes-check.py`: passed. No code changed, so there are no tests to run.
+
+---
+
+## 580 · desktop-14: drag and drop (K233)
+
+[The entry](journal/580-desktop-14.md)
+
+- **Host:**
+  - `cd gui && cargo test`: 172 + 4 passed, including `gui::drag`'s 5 tests (two for bug 2) (a shaky click stays a click; the label is the first line, cut and drawable; the label stays on the screen; a control character is never dragged; a drop is a paste's message) and the protocol's round trips with `Drag(1)` and `Drag(CLIPBOARD_MAX)`, with 0 and past CLIPBOARD_MAX refused both ways.
+  - `make idl`, `make idl-check`: passed.
+  - `cd protocols && cargo test`: 41 passed, `window_requests_are_gui_s` with its 20 cases.
+  - `make unsafe-check`: passed. It builds the x86_64 and AArch64 programs. The display's new `unsafe` (reading the label from the mapping) has its SAFETY comment.
+  - `tools/lanes-check.py` passed. `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
+- **For the night:** by hand, or in a step once the drivers can aim at a logged place: `fileman /www`, a row dragged onto the terminal, then `[display] dropped ... on window 1` and the path at the prompt.
+
+---
+
+## 581 · desktop-15: the Super key, and snapping by keys (K233)
+
+[The entry](journal/581-desktop-15.md)
+
+- **Host:**
+  - `cd input && cargo test`: 93 passed.
+  - `cd gui && cargo test`: 171 + 4 passed.
+  - `make idl`, `make idl-check`: passed.
+  - `make unsafe-check`, which builds the x86_64 and AArch64 programs: passed.
+  - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
+- **For a night test:** the step in Limits.
+
+---
+
+## 582 · desktop-16: what a display restart lost - the wallpaper, and the windows' desktops (K231, K233)
+
+[The entry](journal/582-desktop-16.md)
+
+- **Host:**
+  - `cd gui && cargo test`: 173 + 4 passed. `a_kept_window_reads_back_as_it_was` now also checks the desk: written, read back with minimised and motion beside it, and an older display's bytes reading as the first desk.
+  - `make unsafe-check`, which builds the x86_64 and AArch64 programs: passed.
+  - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
+- **For a night test:** gui-test's display-crash step (K204) could check both:
+  - set a wallpaper before the crash, then require `[display] wallpaper ... kept across the restart` after it;
+  - send counter to desktop 2 (Ctrl+Alt+Shift+Right) before the crash, then require its window to be kept on desktop 2.
+
+  It isn't added tonight (development only). It would also move the wallpaper step from the end of the boot to before the crash, so the window-number and pixel checks need a look then.
+
+---
+
+## 583 · desktop-17: translucent windows (K231)
+
+[The entry](journal/583-desktop-17.md)
+
+- **Host:**
+  - `cd gfx && cargo test`: 19 passed, with `mixing_bytes_two_at_a_time_is_mix_for_every_value` (and `cargo test --release mixing`: every value) and `a_blend_mixes_by_alpha_and_cuts_as_a_copy_does` (half over black is 0x80 each; 0 leaves it, 255 copies; off every edge only what lands is mixed, nothing panics).
+  - `cd gui && cargo test`: 174 + 4 passed, with `opacity_comes_in_steps_and_never_below_the_least` (every value of 0 to 255) and `a_kept_window_reads_back_as_it_was` (the opacity in byte 13's top bits, the desk and minimised kept beside it; the same step changes nothing).
+  - `cd protocols && cargo test`: 41 passed; `window_requests_are_gui_s` has two Opacity cases.
+  - `make idl` and `make idl-check`, `make user64`, `make unsafe-check` (x86_64 and AArch64 programs): passed.
+  - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
+- **For a night test:** gui-test could open `search` over `view`'s wallpaper and take a screendump: the search window's content pixels should differ from a solid draw by the picture behind (a few per cent of each channel at 247). Not added tonight (development only).
+
+---
+
+## 584 · desktop-18: window animations, and reduce motion (K231)
+
+[The entry](journal/584-desktop-18.md)
+
+- **Host:**
+  - `cd gui && cargo test`: 181 + 4 passed, with `gui::animation`'s 7:
+    - a kept reduce motion read whatever the file holds: `on`, `off`, a hand-edited line; 16 bad values refused (empty, case, `yes`, `1`, an escape sequence, a NUL, a byte-order mark, non-ASCII...); every value written reads back; a watched change taken only for exactly this name; the name valid for settingsd;
+    - the curve: 0 to ONE, never going back;
+    - an outline from the frame to the button, its bands inside it;
+    - what is drawn depends only on the time (a frame 120 ms in is 120 ms's, whatever came before);
+    - a frame draws over the last outline, and an ending shows the window;
+    - skipped frames counted;
+    - a second animation replaces the first, and never more than 8.
+  - `cd protocols && cargo test`: 41 passed. `cd kernel/abi && cargo test`: 62 passed.
+  - `cd gui && cargo test --test settings_retry`: 1 passed, `a_lost_settingsd_is_looked_for_again_doubling_from_2_s_to_60` (gaps 2, 4, 8, 16, 32, 60, 60, 60 s; due once each; back to 2 s after an answer; no wrap at the end of time).
+  - `display.service` parsed by `servicefile::service` (a scratch program): `names` is its 11th grant, startup handle 10, as the display reads it; `uses settings.change`.
+  - `make idl` and `make idl-check`, `make user64`, `make unsafe-check` (x86_64 and AArch64 programs): passed.
+  - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
+- **For a night test:** gui-test's minimise step could require `[display] animations ended: ... frames` after it, and then, after "reduce motion on" through `search`, that a minimise logs none. After `setting set desktop.reduce-motion on` and a display crash (K204), the display should log `asked settingsd`, then `reduce motion on`, and a minimise no animation. Then `service restart settingsd` (or killing it) should log `settingsd went - looking again in 2 s` and, 2 s later, `asked again`; a `setting set desktop.reduce-motion off` after that must still reach the display. A screendump 50 ms after opening a window over the wallpaper would show its content part mixed. Not added tonight (development only).
+
+---
+
+## 585 · desktop-19: the display's own state survives its restart, and kept windows draw again (K204's rest)
+
+[The entry](journal/585-desktop-19.md)
+
+- `cd gui && cargo test`: 182 + 1 + 4 (the session kept and read back, `Redraw` there and back).
+- **For the night: `make gui64-test` and `make aarch64-gui-test`.** The crash step turns high contrast on, crashes the display, and turns it off. Look for:
+  - `[display] session kept across the restart: contrast 1, light 0, reader 0, zoom 1, acceleration 0, desktop 1` (acceleration 1 on AArch64);
+  - then `[counter] high contrast on`, `[counter] asked to draw again` and `[counter] high contrast off`.
+- The focus is put on the terminal (window 7) by two Alt+Tabs before `display contrast off` is typed. If that ever fails, the test says so: "the terminal did not get the focus after the restart..." or "...is not 7".
+- By hand: `make run64`, then `display contrast on`, `counter &`, Alt+Tab back, `display crash`. The desktop comes back in high contrast, with counter's window drawn in it.
+
+---
+
+## 586 · ime-3: Korean typed on the two-set layout (K234)
+
+[The entry](journal/586-ime-3.md)
+
+- **Host:**
+  - `cd input && cargo test`: 101 passed.
+    - `input::hangul`'s 6: words as a Korean keyboard types them (안녕하세요, 한국어, 감사합니다, 사랑해, 완료, 의자, 귀엽다, 쌍, 예굿); finals moving on to a vowel (가바, 갈가, 읽어, 없어, 업서); lone jamo; the tables Unicode's (가 and 힣 at the ends, every key a jamo of the tables); where each syllable begins; any keys at all bounded and never panicking.
+    - `a_key_that_is_no_text_commits_then_passes_in_every_method`: Left, Right, Up, Down, Home, End, Tab, Page Up and Down, Delete, Insert, F5 and an unknown key, in pinyin, Devanagari and Hangul - passed alone with nothing composed, committed and passed with something composed; Shift, Control, Alt and Caps Lock commit nothing; Escape gives up in pinyin and Devanagari and commits in Hangul. Pinyin's own test now checks a sign is still held and Up commits.
+    - `ime`'s new `hangul_commits_each_syllable_as_it_is_finished`: 안 committed at the second ㄴ, 가 at the vowel that takes its final, a sentence with a space and a full stop as the window gets it, Enter, Backspace a jamo, Escape, bounded keys.
+  - `cd ttf && cargo test --test ime_words`: 2 passed. The new `the_hangul_methods_words_are_in_the_disks_font` types a sentence ("안녕하세요. 한국어로 씁니다! 감사합니다") and checks each syllable, and each jamo the layout types, is in `fonts/disk/NotoSansCJK-Regular.ttf`.
+  - `make user64` and `make unsafe-check` (x86_64 and AArch64): passed. `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
+- **For a night test:** gui-test's ime step could start `ime hangul`, turn it on with Ctrl+Space over the terminal, type "dkssud" and space, and require the terminal to show 안녕; then "rk" and Left, and require 가 before the cursor's move (the `committed "가" before a key that is no text` line) (a screendump, or the display's `[display] the input method typed "안"` lines). Not added tonight (development only).
+
+---
+
+## 587 · ime-4: Japanese kana typed in romaji (K234)
+
+[The entry](journal/587-ime-4.md)
+
+- **Host:**
+  - `cd input && cargo test`: 108 passed.
+    - `input::kana`'s 5: words as a Japanese input method types them (こんにちは both ways, ありがとう, とうきょう, にほんご, かんじ, おんな, きって, まっちゃ, ざっし, しんぶん, らーめん, ふじさん, the Kunrei spellings, っ by xtsu and ltu); an n at the end waiting until finished (かn, かん, かny, かにゃ); katakana (コーヒー, コンピューター, ヴ); capitals and bounded output; every table spelling letters and every kana kana, none twice.
+    - `a_windows_key_bytes_are_read_as_the_key_they_are`: every key `terminal_bytes` sends bytes for reads back as itself (19, with ü and €); the other terminals' spellings; Ctrl and Alt with the arrows, Alt+B and Ctrl+K are keys that are no text; F1-F12 read back as themselves, and `ESC [ 16 ~` (no key) as no text; empty, broken UTF-8 and two characters never text.
+    - `kana_is_shown_as_typed_and_committed_in_hiragana_or_katakana` (with F7 and Ctrl+K committing katakana, and both passing with nothing composed), and the kana method in `a_key_that_is_no_text_commits_then_passes_in_every_method` (13 keys) and its Escape case.
+  - `cd ttf && cargo test --test ime_words`: 3 passed. The new `the_kana_methods_words_are_in_the_disks_font` types a sentence and コーヒー and checks every character, and every hiragana and katakana the method can type, is in the disk's CJK font.
+  - `make user64` and `make unsafe-check` (x86_64 and AArch64): passed. `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
+- **For a night test:** gui-test's ime step could start `ime kana`, turn it on over the terminal, type "konnichiha" and space, and require こんにちは in the terminal; then "ko-hi-" and Ctrl+K, "tesuto" and F7, for コーヒー and テスト; then "ka" and Left, for か before the cursor's move. Not added tonight (development only).
+
+---
+
+## 588 · touch-1: a touchscreen's gestures (K232)
+
+[The entry](journal/588-touch-1.md)
+
+- Host:
+  - `abi`: `a_touch_message_goes_there_and_back` (63 tests);
+  - `input`: `touch::fingers_come_move_and_go_as_frames` and `a_slot_past_the_kept_ones_and_strange_values_harm_nothing` (110);
+  - `gui`: `tests/gesture.rs`, 7 recordings (tap, drag, long press, a long press seen only at the next frame, scrolling both ways, two fingers at once, a second finger in a drag, other thresholds) (181 + 8, with `on_desktop` at full HD and 4K);
+  - `protocols` (41), `make idl idl-check user64 unsafe-check`.
+- **For a night test, after Track E's change:** boot with `-device virtio-multitouch-pci` and send touches with QMP's `input-send-event` (`mtt` events: begin, update, end, slot, tracking id, x, y). A tap on a window's button must log `[display] left button at`. Held 700 ms, it must log `right button`. Two fingers moved over the terminal must scroll it.
+
+---
+
+## 589 · reader-queue-1: the display's own words first (K127)
+
+[The entry](journal/589-reader-queue-1.md)
+
+- Host: `gui/tests/speaker_queue.rs` (3: the cut-off rule, the order and dropping, the kind byte); `gui::protocol`'s event test (`SpeakAfter` there and back, never empty, never past SAY_MAX); gui 181 + every test file; protocols 41; `make idl idl-check user64 unsafe-check`.
+- **For a night test, with Track B's arm:** `speech64-test` with the reader on and a window that says its line on focus (`edit`). The speaker must log `said:` for the display's "Window: ..." before the window's line, with no `cut off by newer text` between them.
+
+---
+
+## 590 · The terminal says a window's own text after the display's (reader-queue-term-1)
+
+[The entry](journal/590-reader-queue-term-1.md)
+
+- `cargo test` in `gui/`: 182. New: `a_window_s_text_is_said_after_the_display_s_words` (Speak, SpeakAfter, empty and bad text; through the protocol and back).
+- `term` built for x86_64 and AArch64, with no warnings.
+- Merge-tested with `voice-1`: the code merges clean and `term` builds.
+- Boot tests: for the night, with reader-queue-1's `speech64-test`.
+
+---
+
+## 591 · layouts-1: UK, Spanish and Italian keyboards (K234)
+
+[The entry](journal/591-layouts-1.md)
+
+- Host:
+  - `input`, 114 tests, 4 new: `the_uk_layout_has_its_pound_hash_and_backslash`, `spanish_has_its_letters_and_dead_accents` (´a, `e, ¨u, Caps on ñ ç, AltGr's signs, the dead ~ then n), `italian_has_its_accented_letters_and_altgr_signs`, and `every_layout_has_a_name_it_is_found_by_and_whole_tables`;
+  - `make user64 unsafe-check`.
+- **For a night test:** gui-test's layout step could switch to `es` and type `´` `a` and `ñ`, then require `á` and `ñ` at the shell's echo. Not added tonight (development only).
+
+---
+
+## 592 · video-1: films in a window (K236)
+
+[The entry](journal/592-video-1.md)
+
+- **Host:**
+  - `image`, 20 tests, 7 of them the AVI reader's:
+    - a film read and its frames decoded;
+    - `rec` lists, and the index finding each frame;
+    - silent films and files without an index;
+    - a file cut short;
+    - every limit (4K and one pixel more, top-down, 120 and 121 frames a second, rates of 0, H264, four bad sounds, nine streams);
+    - sizes reaching past their lists, a frame over FRAME_MAX, an index entry outside `movi`, an `idx1` reaching past the file;
+    - every prefix and every byte changed in the first 600, never a panic;
+  - and the JPEG decoder's new test, fractional sampling refused (bug 1).
+  - `make user64 unsafe-check`, lanes-check.
+- **Fuzzing** (`tools/fuzz.sh run 600 avi jpeg`, `FUZZ_JOBS=2`, twice): the first run found bug 1 in both targets (9 and 7 crashes, one cause). After the fix: `avi` 600 s, coverage 3041, corpus 1030, no crash; `jpeg` 600 s, coverage 2423, corpus 671, no crash.
+- **For the night test: `video64-test`** (new, in `TEST64_PARTS`; written, not booted - development only). It builds `build/test-clip.avi` with `make test-clip`, puts it and `video` on a 16 MiB test disk, boots a PC with QEMU's Intel HD Audio card recording to a WAV file, and types `video test-clip.avi &`. `kernel/kernel64/scripts/video-test.sh` then requires:
+  - `[video] test-clip.avi: 160x120, 10.0 frames a second, sound 22050 Hz 1 channel(s)` and `playing from 0 ms`, and no `no sound card`;
+  - `played to the end: N frames shown, M passed over` with N at least 1 and N + M = 30, the clip's frames (under KVM N should be near 30; under TCG on a busy night, fewer);
+  - in the recording (`wav-tones.py`), 440 Hz within 5% for at least 2.4 s of the film's 3 s, its pieces added up;
+  - no failure from the driver, and no kernel panic.
+
+---
+
+## 593 · paint-1: a drawing program (K236)
+
+[The entry](journal/593-paint-1.md)
+
+- **Host:**
+  - `image`, 24 tests (4 new):
+    - `deflate`: what is written inflates to what was given - empty, one byte, repeats, one run of 1000 (distance 1, lengths of 258), 100000 bytes of few symbols, and every length from 3 to 258; and a flat 2.3 MB is made smaller than 1%;
+    - `png`: random pictures of 1x1, 1x9, 9x1, 37x29, 64x64 and 300x7, opaque and not, three seeds each, decode to the same picture, with colour type 2 or 6 as they should; every test PNG of the crate decoded, encoded and decoded again, the same; a painted 1024x768 is under 40 KB, and 512x512 of noise is split into several IDAT chunks and still decodes.
+  - `gui`, 187 tests, 6 of them the canvas's: the limits (1920x1200 and one row more, 0, 4097 a side, wrong pixel counts); a stroke with a 60-pixel jump has no gap and undo takes it back exactly; the brush is round and clipped at the edges, off the canvas paints nothing and adds no step, a radius of 1000 is 32; undo in order, and past 64 steps the oldest go (the 10 oldest dots stay after undoing all); two 9.2 MB clears keep only one step within 16 MiB; saving clears "changed" and undo sets it again.
+  - The test's own PNG reader (Python's zlib and the five filters, in `paint-test.sh`) was run on the host against a 640x400 picture `png::encode` wrote: it read it exactly.
+  - `make user64 unsafe-check`, lanes-check.
+- **Fuzzing** (`tools/fuzz.sh run 600 png_encode png`, `FUZZ_JOBS=2`): `png_encode` 600 s, coverage 310, corpus 489, no crash and no difference; `png` 600 s, coverage 542, corpus 249, no crash.
+- **For the night test: `paint64-test`** (new, in `TEST64_PARTS`; written, not booted - development only). It puts `paint` on a 16 MiB test disk (`make-test-disk`'s third argument), boots, types `display accel 0` (so the mouse lands to the pixel), then `paint pic.png &`, and with the PS/2 mouse:
+  - drags a stroke from (450, 380) to (580, 380) in black, then one from (450, 420) to (580, 420) in red (key 3) - inside a 640x400 canvas wherever its window is put;
+  - Ctrl+Z, Ctrl+S, Escape; then `paint pic.png &` again and Escape.
+  - The log must say: `pic.png: 640x400 (new)`; the display's `left button at (450, 380)` and `(450, 420)`; `undone`; `saved pic.png: N bytes`; `pic.png: 640x400 (opened)`; `closed: 1 strokes kept for undo` and `closed: 0 strokes kept for undo`; and no kernel panic.
+  - Then `pic.png` is taken off the disk and read on the host with Python's zlib (not TheTaaJ's decoder, which would agree with its own encoder): every CRC right, 640x400 RGB, only black and white in it (the red stroke undone), and a black run of 120 pixels or more (the first stroke, 130 across). No `pic.png.saving` may be left.
+
+---
+
+## 594 · 594 - chooser-1: a file chooser for every application (K279)
+
+[The entry](journal/594-chooser-1.md)
+
+- Host: `fileserver` save 3 (links, mode and attributes, failures);
+  `gui` 212 (`gui::chooser` 8: plain names, joins, messages both
+  ways, the browser's keys, the replace question, the type-ahead, the
+  save's ending; the window protocol's Choose, Done and Chosen and their
+  refusals), `protocols` 43 (the generated encoders against gui's),
+  `abi` 63, `servicefile` 11; `make idl idl-check`, `make user64
+  unsafe-check` (the kernel linted with the chooser built in), lanes-check.
+- Boot (written, not booted - by the night run): `chooser64-test` in
+  test64 (`kernel/kernel64/scripts/chooser-test.sh`). paint saves a new
+  picture through the chooser; a second save is asked before replacing,
+  `n` and Escape cancel it, `y` replaces it; Ctrl+O opens it again by
+  typing its name; `choosecheck twice` is refused a second request and
+  never sends a path; `choosecheck abandon` is given a file, writes to it
+  and ends - the chooser removes `picture.png.saving`. The disk is then
+  read on the host: picture.png is the 641x400 PNG saved in step 2, and no
+  `.saving` is left.
+
+---
+
+## 595 · chooser-edit-1: the editor on the file chooser (K279's rest, for `edit`)
+
+[The entry](journal/595-chooser-edit-1.md)
+
+- **Host:** nothing new to test on the host; the editing is `gui::text`'s, unchanged. `edit` builds on both architectures.
+- **For the night: `make chooser64-test`.** Look for:
+  - `[edit] a new text, no file: files through the chooser only`;
+  - `[chooser] choice 7: /untitled.txt saved`;
+  - `[edit] saved untitled.txt through the chooser: 13 bytes, 1 lines`;
+  - `[edit] unsaved changes: ctrl+o again to drop them`;
+  - `[edit] opened untitled.txt through the chooser: 1 lines, 13 bytes`.
+
+  Then untitled.txt on the disk holds `hello chooser`.
+- `make edit64-test` and `languages64-test` should pass unchanged (the save's log line is the same; their menu checks are on Search, or after the menu closes). Their saves now go through `fileserver::save`. note and languages are plain files, so a follow, a mode copy and a rename replace the old in-place write.
+- By hand: `make run64`, `edit &`, type, Ctrl+S, Enter in the chooser; Ctrl+O, pick it again.
+
+---
+
+## 596 · The next stall leaves evidence (cat-stall-1, K?-cat-stall)
+
+[The entry](journal/596-cat-stall-1.md)
+
+- `make boot64-test`: passes as before. A boot whose last typed line does not run now also leaves `build/serial64.log.stall` ("== info registers -a", "== info pic", "== info irq", "== info lapic (CPU N)"), and qemu-boot says "more on the stall in ...".
+
+---
+
+## 597 · AArch64's typed boots leave evidence too (cat-stall-2, K?-cat-stall)
+
+[The entry](journal/597-cat-stall-2.md)
+
+- `make aarch64-keys-test`: passes as before. A boot whose last typed line does not run now also says "serial-type: the last line typed did not run" and leaves `LOG.cpus` and `LOG.stall` beside its log.
+
+---
+
+## 598 · A typed line no longer lost when its program ends first (cat-stall-3, K?-cat-stall)
+
+[The entry](journal/598-cat-stall-3.md)
+
+- `cargo test` in `lineedit/`: 21, 3 new in `typed::tests`:
+  - one piece each time it asks, nothing when not asked;
+  - Ctrl+D ends the input, and the rest is kept;
+  - a failed send keeps every line, in order.
+- `shell` built for x86_64 and AArch64, with no warnings.
+- Boot tests: for the night (`boot64-test`, which types `cat long` and the next line).
+
+---
+
+## 599 · The shell's wildcards and cd reach into /mnt (shell-glob-1)
+
+[The entry](journal/599-shell-glob-1.md)
+
+- `shell` and `ls` built for x86_64 and AArch64, with no warnings.
+- Every book quote of the two changed files was compared with the file, by script: all match.
+- `sh -n mnt-test.sh`.
+- **Boot check, written now and run on the next test night** (`mnt64-test`, `aarch64-mnt-test`, both FAT disks):
+  - `echo /mnt/h*` must print `/mnt/hello.txt`;
+  - `cd /mnt/made; echo in c*; cd /` must print `in copy.txt`.
+- Boot tests: for the night (also `boot64-test`: its registry lines, since the shell now sends one List at start).
+
+---
+
+## 600 · Jobs in scripts, as at the keyboard (shell-4b, J84)
+
+[The entry](journal/600-shell-4.md)
+
+- `rustc --edition 2021 --test libc/src/sh.rs -o sh-test && ./sh-test` (as `make libc-test` runs it): 49 tests, among them `wait_jobs_and_the_last_jobs_number_are_the_systems` and `background_lists_are_started_and_not_waited_for`.
+- `make boot64-test` (and the AArch64 and UEFI boots, which type the same keys where the disk has `/bin/sh`) types:
+
+      sh -c 'echo a > j1 & j=$!; false & wait $j; echo waited $?; wait $!; echo bgstatus $?; wait 99999; echo unknown $?; wait; jobs; echo jobs $(cat j1)'
+
+  and expects `waited 0`, `bgstatus 1`, `unknown 127` and `jobs a`, each at the start of a line. `jobs` printed nothing: every job had been waited for.
+
+---
+
+## 601 · The shell at the keyboard writes and captures bytes (shell-bytes-1)
+
+[The entry](journal/601-shell-bytes-1.md)
+
+- `shell` built for x86_64 and AArch64, with no warnings.
+- Boot tests: for the night.
+
+---
+
+## 602 · The night's batch 8, built (night-b8)
+
+[The entry](journal/602-night-b8.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass. `abi`: 77 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V: no errors, no warnings.
+- **`libc`:** checked for x86-64, AArch64 and RISC-V. `rustc --test libc/src/sh.rs`: 61 pass (K's `REGULAR`).
+- **Host tests:** `console` 50, `fileserver` 157, `gfx` 19, `gui` 255 (with `toolkit_api`), `image` 24, `input` 120, `lineedit` 126, `pattern` 14, `protocols` 43, `script` 19, `servicefile` 13, `speech` 19, `ttf` 24.
+- **Scripts:** `bash -n` on `gui-test.sh`, `mnt-test.sh`, `pipe-test.sh` and `tools/fuzz.sh`.
+- **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`. `ready-check --full` is not run here: the runner runs it before the batch's test64 (the coordinator's word).
+- **The night's boot tests** (`terminal-shell.md`'s table):
+  - `gui64-test` and `aarch64-gui-test` (the terminal, and desktop-19's crash step with B's `next:` waits);
+  - `aarch64-keys-test`, `edit64-test` (with F's `edit +LINE FILE` and `FILE:LINE`), `shell64-test`, `speech64-test`;
+  - `chooser64-test` (step 6: `edit` with no FILE), `languages64-test`;
+  - `pipe64-test` (`background`), `mnt64-test` and `aarch64-mnt-test` (the wildcards, and our `df`);
+  - `boot64-test` (`EXPECT_JOBS`, `EXPECT_C`'s four lines), `aarch64-test`.
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b7`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; this batch's test disks are BOOT_TEST_DISK_BLOCKS, which main keeps.
+
+## A safety comment missing (2026-12-13)
+
+- Evidence: `make unsafe-check` on `night-b19` (TheJat-WSL's post 61) refuses `term.rs`'s write of `SETTINGS`: "unsafe block missing a safety comment". The line is term-13's, in this batch first.
+- Cause: one comment named both statics, but the check wants one above every block.
+- Fix: the second block has its own. `quota.rs` and `descriptors.rs`, refused with it, have theirs from `main` and `night-b7`.
+- Proof: the same clippy lints on `user` for x86-64: clean.
+
+## The shell did not link for RISC-V (2026-12-13)
+
+- Evidence: this batch's ready-check on `main` with `night-b7` (3 minutes in, no test run): `rust-lld: undefined symbol: taaj_shell_signal_entry`, building `shell` for `riscv64gc-unknown-none-elf`.
+- Cause: shell-7's signal entry is assembly, written for x86-64 and AArch64; the RISC-V programs (K169) are built from the same list as AArch64's. `cargo check` and clippy do not link, so they say nothing.
+- Fix: the same entry for RISC-V: the signal's bit set in `CAUGHT` (`amoor.d`), then `signal_return` with the context - the registers are the kernel's convention (`traps.rs`: a0 the signal, a1 the context, the call's number in a7).
+- Proof: `make user-riscv64` links every program; the instructions read back from `shell`. No boot traps a signal in the shell on RISC-V: the entry is built there, not run.
+
+## What the first full test found (2026-12-13, try 2: 16 parts failed)
+
+Faults in the system: 1, 2, 3, 9 and 10. The others are the tests' own. Each failed at its own check, with the PC's memory free.
+
+1. **settingsd kept the channel of a watcher that had ended (a leak).**
+   - Evidence: `boot64-test` and `boot64-uefi-test`, the same in both: "running programs left processes, threads or channels behind": 104 channels at the first `ps`, 105 at the last; `settingsd` 5 handles, then 6, and no other program differs.
+   - Cause: a watcher's channel was let go of only when a change of what it watched could not be sent to it. The display watches `desktop.reduce-motion` (desktop-18), which the test never changes; the test ends the display, the new one watches too, and the old one's channel stayed. Any program that watches and ends did the same.
+   - Fix: settingsd's wait takes the watchers' channels too, and closes one whose other end has gone. At most `WAIT_HANDLES_MAX` in one wait; the rest go at a change, as before. A handle that cannot be waited on is refused at `Watch`, as it would end the wait for every client.
+2. **init did not start a program for the shell while it waited for the shell's end.**
+   - Evidence: `power64-test`, pc-off: `[registry] shell gave write`, then nothing for 3 s, `[init] shell needed SIGKILL`; no `termsaved` on the disk.
+   - Cause: the shell's TERM trap runs `write`, and programs are started by init, which at a shutdown only waited for the shell: each waited for the other. stop-1 and stop-2 were not booted before this batch.
+   - Fix: `end_gently`, at a shutdown, serves the shell's requests while the grace lasts. The process is looked at first: once it has ended, nothing more is started. `stop_service` (one service stopped) is as it was. From `night-b13` on `shut_down` has a third caller, which needs the new argument when main is merged into it.
+3. **A closed terminal's HUP trap had its own program hung up on.**
+   - Evidence: `gui64-test`: the HUP trap's `notify` ended before its notification was shown.
+   - Cause: with the terminal gone, `attend` sends SIGHUP to every job each time it finds it gone, so also while the trap's own command ran.
+   - Fix: `hung_up`: once the hang-up has been dealt with, what the trap starts is left alone.
+4. **gfx's `blend` was not tested on a format whose channels are not bytes.**
+   - Evidence: `coverage`: `gfx` below its floor of 100% (desktop-17's `else`, two lines).
+   - Fix: a blend on 5-6-5, against the value worked out by hand. Proof: 626 lines, none uncovered.
+5. **`chooser64-test` counted 6 file choosers; its steps open 8** (chooser-edit-1's `edit` with no FILE came after the count was written). The count is 8.
+6. **`gui64-test` typed the wallpaper's command into the counter.** After the display's crash the terminal is window 7, and one Alt+Tab reaches window 6. Two now.
+7. **`usb64-test` took poweroff for a crash.** It refused any `[init] usb ended`, and since stop-1 init says `ended on SIGTERM` of every service it stops. It looks for `ended with code`, as a crash says. The other scripts with such a check do not switch off.
+8. **`debug64-test`, every step passed, failed on an NMI the boot script sent.**
+   - Evidence: `forever` exits with code 0 and the shell runs on, then `CPU EXCEPTION 2: non-maskable interrupt`, the CPU idle; `qemu-boot: the last line typed did not run`.
+   - Cause: the last line, `x 0 1`, is typed to `debug`, not to the shell, so the shell never says it ran it. The script took that for a stall - harmless while it only read the registers; `cpus_now` also sends an NMI, which this kernel reports as a crash. The bug section above says none that passed ends that way: this one does, by the other way into the same function.
+   - Fix: no stall if the shell has run a line since the last Enter. Of the logs since 2026-12-12 18:00, this test's alone ends so.
+9. **The terminal drew a row with any character beyond ASCII without its styles.**
+   - Evidence: `languages64-test` and `aarch64-languages-test`: "term did not load DejaVuSansMono-Bold.ttf", nothing in 90 s; in the last picture the three `é` (bold, bold italic, italic) are the same plain letter, pixel for pixel.
+   - Cause: such a row is drawn by `draw_row`, which laid the styles aside since K269 ("the bitmap font's alone"). term-14 marked the faces wanted in `cell`, where only ASCII rows go: in the bitmap face its fonts could never be asked for. Underlines were lost there too.
+   - Fix: `Glyphs::draw_line_styled`, a style per item; `draw_row` gives each item's, the ASCII ones' too, and draws the underlines. Host test: a line of two `é`, the second bold.
+10. **The editor's second question came only at the next key, which was lost.**
+   - Evidence: `edit64-test`: Ctrl+R, "line", then "LINE" typed: `the dialog answered: INE`; the question "replace this one" never came.
+   - Cause: `answered` gave the editor the answer but did not look whether it now asks something else; only the next key's `feed` did, and took that key. edit-1 as written: not the merge's, and not booted before.
+   - Fix: `answered` asks at once, after a text and after Replace.
+11. **`video64-test` measured the film's sound as 0 Hz.**
+   - Evidence: the recording is 440 Hz, 12000 high, 3000 ms; `wav-tones.py` says 0 Hz.
+   - Cause: it counted a change of sign only as a loud step between neighbouring samples, as a square wave makes; a sine's step at zero is 752 at most, under the 1638 asked for.
+   - Fix: counted between loud samples. That recording: 440 Hz. `audio64-test`'s five tones stay within their limits (the mixed one 441 Hz, 465 to 469 before).
+12. **`aarch64-gui-test` took the light theme's picture too early.** 50516 pale pixels of 100000 asked for; the picture shows the terminal drawn pale down to a quarter of its rows. The terminal says the theme is on before it draws. The picture is now taken eight times, 0.2 s apart, the last kept. `gui64-test`'s own picture had 195668.
+13. **`idl-check`: `docs/protocols/chooser.md` was written before `text16` had its sentence** (ntfs and the chooser came from different lines). `make idl` again; the Rust and the C were as they should be.
+14. **`edit64-test` and `aarch64-edit-test` typed `+` and `:` as the names of keys.** QEMU refused them (`Parameter 'data' does not accept value '+'`), so edit-3's `edit +2:3 utf8` and `edit utf8:9` were never typed; bug 10 failed the test first. Its keys come from `key-names.py` now.
+15. **Replacing one match at a time never ended if what was put in matches again.**
+   - Evidence: `edit64-test`, booted with bug 10's fix: "line" replaced with "LINE", then `asked in a dialog: replace this one` at the same place, again after each answer.
+   - Cause: `find` goes round the text, and a search in small letters takes any case: it found the "LINE" it had put in. edit-1's tests replaced with words that do not match.
+   - Fix: `next_to_replace` goes round once, to where it began (counted from the text's end after the turn, as what is replaced before that place moves it). Host test: three matches from the middle, longer and shorter; one replaced by itself.
+16. **`gui-test.sh` looked for `has the keys (Right)` with the brackets bare**, a group to `grep -E`, so a line that was there did not match. Escaped. Found in the retry of try 2, which got past fault 3 by its timing.
+17. **`gui-test.sh` counted window 6 as open at the picture**: the counter for the crash is started right after it, and stays. The check reads the log up to that start now. With 16 and 17, every check of the first two boots passes over the saved files of one run (the script's checks alone, none stopping at the first failure).
+18. **`aarch64-gui-test` looked in the log for what the shell writes to its window** (`raw: 1b 5b 30 6e` and three more, term-6, -8 and -12). On AArch64 the log is itself a screen, and `tell` writes to one place. The PC's boot checks the four; the AArch64 one no longer looks.
+19. **`gui-test.sh`'s third boot typed `cat osc8` in the wrong directory**: the pane with the keys is one the terminal puts back in `/bin` (term-18, as it should), and the files are in `/`: "osc8: no such file or directory". Typed by their whole names now.
+20. **`gui-test.sh` took `cat`'s own output for the terminal logging a link's address** (term-24): the PC's log has what a program writes, as it is. Only the terminal's and the display's own lines are looked at now.
+
+**Not fixed here: `aarch64-thread-test` hung once (K65).** `threadcheck`'s `lent_priority`: its four threads at nice 5 hold the four CPUs (the registers in `thread.log.stall`, at the busy threads' loop in the program's code), the client waits for an answer that never comes. Read in the kernel: a server gives its loan back (`served`) before it is in the queue of those who wait; if it loses its CPU in between, the next call finds nobody to lend to, and at nice 19 it never runs again. The scheduler is not this batch's; the fix goes on a branch of its own, with a test.
+
+**Proof.** Booted with the fixes, each part alone under the test lock, on this batch with main merged in (2026-12-13, 04:17Z to 05:31Z): `idl-check`, `debug64-test`, `power64-test`, `usb64-test`, `edit64-test`, `languages64-test`, `video64-test`, `audio64-test`, `chooser64-test`, `boot64-test`, `boot64-uefi-test`, `coverage`, `gui64-test`, `aarch64-languages-test`, `aarch64-gui-test` and `aarch64-edit-test` pass. In `boot64-test` the first and the last `ps` count the same channels. The whole `make test64` is the batch's third try.
+
+**For the next batch of this kind:** one fault hid the next in three of these tests. Their checks run over the saved files of a boot with none stopping at the first failure (`fail` only saying so, the boots left out) named four more at once, with no boot.
+
+**Not fixed here: OSC 52 never sets the clipboard (term-17).** With `terminal.clipboard-write=allow` the terminal says "program set the clipboard: 5 bytes" and shows its notice, and the display refuses the copy in the next line: "offered a copy nobody asked for". Since K120 the display takes a copy only from a window it has asked (`copied`, `copy_asked`), and the terminal hears nothing back. It fails closed: nothing reaches the clipboard that should not. `gui-test.sh` looks at the terminal's line alone, so it passes. To be decided: how the display knows that the user allowed it (it can read the setting itself), an answer to the terminal, and a test that pastes the five bytes.

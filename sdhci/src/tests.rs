@@ -793,8 +793,9 @@ fn reads_and_writes_go_through_the_adma_table_64_kib_a_descriptor() {
     assert_eq!(data(&mut controller, 256 * BLOCK), &written[..]);
     // Two descriptors: 64 KiB (length 0), then 64 KiB, the last.
     let table = &memory.words[..2];
-    assert_eq!(table[0].to_le_bytes()[..4], [0x21, 0, 0, 0]);
-    assert_eq!(table[1].to_le_bytes()[..4], [0x23, 0, 0, 0]);
+    // (As bytes in memory, whatever the CPU's order: bigendian-sdhci.)
+    assert_eq!(table[0].to_ne_bytes()[..4], [0x21, 0, 0, 0]);
+    assert_eq!(table[1].to_ne_bytes()[..4], [0x23, 0, 0, 0]);
     // One block: CMD17 and CMD24, no auto CMD12.
     controller.write(5, 1).unwrap();
     controller.read(5, 1).unwrap();
@@ -1112,7 +1113,7 @@ fn adma_moves_data_at_a_clients_memory_and_leaves_the_data_buffer_alone() {
     for n in 0..200 {
         assert_eq!(controller.host().block(500 + n as u64)[..], written[n * BLOCK..(n + 1) * BLOCK], "block {}", 500 + n);
     }
-    let table: Vec<[u8; 8]> = memory.words[..2].iter().map(|word| word.to_le_bytes()).collect();
+    let table: Vec<[u8; 8]> = memory.words[..2].iter().map(|word| word.to_ne_bytes()).collect(); // as in memory
     assert_eq!(table[0][..4], [0x21, 0, 0, 0], "64 KiB (length 0), not the last");
     assert_eq!(u32::from_le_bytes(table[0][4..].try_into().unwrap()), at as u32);
     assert_eq!(table[1][..4], [0x23, 0, 0x00, 0x90], "36 KiB, the last");
