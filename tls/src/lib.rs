@@ -7,7 +7,10 @@
 //!
 //! What it speaks:
 //!
-//!   - **key exchange**: X25519, the one group it offers and accepts;
+//!   - **key exchange**: X25519 and P-256 (secp256r1, tls-4). A client
+//!     offers both, X25519 first, with a share of X25519's only; a
+//!     HelloRetryRequest for P-256 is answered with a P-256 share. A
+//!     server takes either, X25519's share first;
 //!   - **cipher suites**: TLS_AES_128_GCM_SHA256 and
 //!     TLS_CHACHA20_POLY1305_SHA256, in that order;
 //!   - **certificates**: the server's chain checked up to a trust anchor
@@ -18,8 +21,9 @@
 //!     one sent before 2^24 records under a key), NewSessionTicket taken
 //!     and passed over, close_notify.
 //!
-//! What it does not: pre-shared keys, resumption and 0-RTT; answering a
-//! HelloRetryRequest; client certificates (asked for, it sends none, as
+//! What it does not: pre-shared keys, resumption and 0-RTT; sending a
+//! HelloRetryRequest (a server answers only a share it was sent); client
+//! certificates (asked for, it sends none, as
 //! the standard allows); a server with an RSA or ECDSA key of its own;
 //! record padding. Each, met, ends the connection with an alert that says so.
 //!
@@ -70,10 +74,18 @@ const SIGNATURE_ALGORITHMS: u16 = 13;
 const PRE_SHARED_KEY: u16 = 41;
 const SUPPORTED_VERSIONS: u16 = 43;
 const KEY_SHARE: u16 = 51;
+const COOKIE: u16 = 44;
 
 const TLS13: u16 = 0x0304;
 const LEGACY_VERSION: u16 = 0x0303;
 const X25519: u16 = 0x001D;
+const SECP256R1: u16 = 0x0017;
+/// The groups a client offers, in its order of preference, and a server
+/// takes (4.2.7).
+const GROUPS: [u16; 2] = [X25519, SECP256R1];
+/// The handshake message that stands for the first ClientHello in the
+/// transcript after a HelloRetryRequest (4.4.1).
+const MESSAGE_HASH: u8 = 254;
 const ED25519: u16 = 0x0807;
 // The other signature schemes (4.2.3): ECDSA on a curve with its hash,
 // RSA-PSS with an rsaEncryption key, and PKCS #1 v1.5 - for certificates
@@ -114,8 +126,10 @@ pub const RECORD_MAX: usize = 1 << 14;
 /// fits many times over.
 pub const MESSAGE_MAX: usize = 1 << 16;
 /// How many random bytes a client needs (its random, its session id,
-/// its X25519 secret) and a server (its random and its secret).
-pub const CLIENT_RANDOM: usize = 96;
+/// its X25519 secret, and the seed of a P-256 secret should a
+/// HelloRetryRequest ask for one) and a server (its random, and the seed
+/// of its secret in either group).
+pub const CLIENT_RANDOM: usize = 128;
 pub const SERVER_RANDOM: usize = 64;
 
 /// Alerts (6): what went wrong, as the standard names it. In TLS 1.3
@@ -243,6 +257,8 @@ impl ServerKey {
 enum State {
     // A client's.
     WaitServerHello,
+    /// After a HelloRetryRequest: the second ClientHello sent.
+    WaitSecondServerHello,
     WaitEncryptedExtensions,
     WaitCertificateOrRequest,
     WaitCertificate,
@@ -262,6 +278,16 @@ struct ClientSide {
     trust: Trust,
     now: i64,
     secret: [u8; 32],
+    /// Its random, for a second ClientHello (4.1.2: the same).
+    random: [u8; 32],
+    /// The seed of a P-256 secret (`p256_keypair`), until one is made or
+    /// the server has chosen X25519.
+    p256_seed: [u8; 32],
+    /// The P-256 secret, made for a HelloRetryRequest that asked for it.
+    p256: Option<crypto::p256::SecretKey>,
+    /// The HelloRetryRequest's cipher suite and group, once there was one
+    /// (only one may come, 4.1.4).
+    retry: Option<(u16, u16)>,
     session_id: Vec<u8>,
     /// The server's key, once its chain is checked.
     key: Option<x509::PublicKey>,
@@ -296,7 +322,10 @@ enum Side {
 impl Drop for Side {
     fn drop(&mut self) {
         match self {
-            Side::Client(client) => keys::wipe(&mut client.secret),
+            Side::Client(client) => {
+                keys::wipe(&mut client.secret);
+                keys::wipe(&mut client.p256_seed);
+            }
             Side::Server(server) => {
                 server.key.wipe();
                 keys::wipe(&mut server.secret);
@@ -351,6 +380,48 @@ fn verify_content(role: &[u8], transcript_hash: &[u8; HASH]) -> Vec<u8> {
     content
 }
 
+/// A key share of ours: X25519's public key, or P-256's point x || y,
+/// sent uncompressed (4.2.8.2).
+enum Share {
+    X25519([u8; 32]),
+    P256([u8; 64]),
+}
+
+impl Share {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Share::X25519(public) => {
+                w.u16(X25519);
+                w.vector(2, |w| w.bytes(public));
+            }
+            Share::P256(public) => {
+                w.u16(SECP256R1);
+                w.vector(2, |w| {
+                    w.u8(4);
+                    w.bytes(public);
+                });
+            }
+        }
+    }
+}
+
+/// A P-256 key pair (`crypto::p256::keypair`) from 32 random bytes: its
+/// draws are SHA-256(seed || n), n = 0, 1, ..., so that a draw out of
+/// range (about once in 2^32) is followed by another. None only if 32 in
+/// a row are refused.
+fn p256_keypair<S: Suite>(seed: &[u8; 32]) -> Option<(crypto::p256::SecretKey, [u8; 64])> {
+    let mut n = 0u8;
+    crypto::p256::keypair(&mut || {
+        let mut input = [0u8; 33];
+        input[..32].copy_from_slice(seed);
+        input[32] = n;
+        n = n.wrapping_add(1);
+        let draw = S::sha256(&input);
+        keys::wipe(&mut input);
+        draw
+    })
+}
+
 /// A handshake message: its type, its length (3) and `body`.
 fn message(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + body.len());
@@ -392,19 +463,23 @@ impl<S: Suite> Connection<S> {
             return None;
         }
         let mut random = config.random;
-        let secret: [u8; 32] = random[64..].try_into().ok()?;
         let side = ClientSide {
             name: String::from(name),
             trust: config.trust,
             now: config.now,
-            secret,
+            secret: random[64..96].try_into().ok()?,
+            random: random[..32].try_into().ok()?,
+            p256_seed: random[96..].try_into().ok()?,
+            p256: None,
+            retry: None,
             session_id: random[32..64].to_vec(),
             key: None,
             requested: None,
             offered: OFFERED.to_vec(),
         };
+        let share = Share::X25519(S::x25519_public(&side.secret));
         let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
-        let hello = connection.client_hello(&random[..32].try_into().ok()?);
+        let hello = connection.client_hello(&share, None);
         keys::wipe(&mut random);
         connection.transcript.extend_from_slice(&hello);
         connection.plain_record(HANDSHAKE, &hello);
@@ -711,7 +786,7 @@ impl<S: Suite> Connection<S> {
         let kind = whole[0];
         let body = &whole[4..];
         match (self.state, kind) {
-            (State::WaitServerHello, SERVER_HELLO) => self.server_hello(whole).map(|()| true),
+            (State::WaitServerHello | State::WaitSecondServerHello, SERVER_HELLO) => self.server_hello(whole).map(|()| true),
             (State::WaitEncryptedExtensions, ENCRYPTED_EXTENSIONS) => {
                 let mut reader = Reader::new(body);
                 let extensions = codec::extensions(&mut reader)?;
@@ -818,11 +893,14 @@ impl<S: Suite> Connection<S> {
 
     // The client's side.
 
-    fn client_hello(&self, random: &[u8; 32]) -> Vec<u8> {
+    /// A ClientHello with `share`: the first (X25519's), or the second,
+    /// after a HelloRetryRequest - the same but for the share asked for
+    /// and the cookie, if it sent one (4.1.2).
+    fn client_hello(&self, share: &Share, cookie: Option<&[u8]>) -> Vec<u8> {
         let Side::Client(client) = &self.side else { return Vec::new() };
         let mut w = Writer::new();
         w.u16(LEGACY_VERSION);
-        w.bytes(random);
+        w.bytes(&client.random);
         w.vector(1, |w| w.bytes(&client.session_id));
         w.vector(2, |w| {
             for cipher in Cipher::ALL {
@@ -830,7 +908,6 @@ impl<S: Suite> Connection<S> {
             }
         });
         w.vector(1, |w| w.u8(0));
-        let public = S::x25519_public(&client.secret);
         w.vector(2, |w| {
             // server_name: a DNS name only, never an address (RFC 6066, 3).
             if !client.name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -843,7 +920,13 @@ impl<S: Suite> Connection<S> {
                 });
             }
             w.u16(SUPPORTED_GROUPS);
-            w.vector(2, |w| w.vector(2, |w| w.u16(X25519)));
+            w.vector(2, |w| {
+                w.vector(2, |w| {
+                    for group in GROUPS {
+                        w.u16(group);
+                    }
+                })
+            });
             w.u16(SIGNATURE_ALGORITHMS);
             w.vector(2, |w| {
                 w.vector(2, |w| {
@@ -855,27 +938,18 @@ impl<S: Suite> Connection<S> {
             w.u16(SUPPORTED_VERSIONS);
             w.vector(2, |w| w.vector(1, |w| w.u16(TLS13)));
             w.u16(KEY_SHARE);
-            w.vector(2, |w| {
-                w.vector(2, |w| {
-                    w.u16(X25519);
-                    w.vector(2, |w| w.bytes(&public));
-                })
-            });
+            w.vector(2, |w| w.vector(2, |w| share.write(w)));
+            if let Some(cookie) = cookie {
+                w.u16(COOKIE);
+                w.vector(2, |w| w.vector(2, |w| w.bytes(cookie)));
+            }
         });
         message(CLIENT_HELLO, &w.bytes)
     }
 
+    /// A ServerHello, or a HelloRetryRequest (a ServerHello with
+    /// RETRY_RANDOM).
     fn server_hello(&mut self, whole: &[u8]) -> Result<(), Alert> {
-        let Side::Client(client) = &mut self.side else { return Err(Alert::InternalError) };
-        let our_session_id = core::mem::take(&mut client.session_id);
-        let mut secret = client.secret;
-        keys::wipe(&mut client.secret);
-        let result = self.server_hello_with(whole, &our_session_id, &secret);
-        keys::wipe(&mut secret);
-        result
-    }
-
-    fn server_hello_with(&mut self, whole: &[u8], our_session_id: &[u8], secret: &[u8; 32]) -> Result<(), Alert> {
         let mut reader = Reader::new(&whole[4..]);
         if reader.u16()? != LEGACY_VERSION {
             return Err(Alert::ProtocolVersion);
@@ -890,37 +964,111 @@ impl<S: Suite> Connection<S> {
         if version.map(|&(_, data)| data) != Some(&[0x03, 0x04][..]) {
             return Err(Alert::ProtocolVersion);
         }
-        if random == RETRY_RANDOM {
-            // A HelloRetryRequest: X25519 was offered with its share, so
-            // only a cookie could be asked for - not answered here.
-            return Err(Alert::HandshakeFailure);
-        }
-        if session_id != our_session_id || compression != 0 {
+        let Side::Client(client) = &mut self.side else { return Err(Alert::InternalError) };
+        if session_id != client.session_id.as_slice() || compression != 0 {
             return Err(Alert::IllegalParameter);
         }
-        self.cipher = Cipher::from_code(cipher).ok_or(Alert::IllegalParameter)?;
+        let suite = Cipher::from_code(cipher).ok_or(Alert::IllegalParameter)?;
+        if random == RETRY_RANDOM {
+            return self.hello_retry(whole, cipher, &extensions);
+        }
+        // After a HelloRetryRequest: its cipher suite, and a share of the
+        // group it asked for (4.1.4).
+        if client.retry.is_some_and(|(asked, _)| asked != cipher) {
+            return Err(Alert::IllegalParameter);
+        }
+        let group = client.retry.map_or(X25519, |(_, group)| group);
         let mut public = None;
         for &(kind, data) in &extensions {
             match kind {
                 SUPPORTED_VERSIONS => {}
                 KEY_SHARE => {
                     let mut share = Reader::new(data);
-                    if share.u16()? != X25519 {
+                    if share.u16()? != group {
                         return Err(Alert::IllegalParameter);
                     }
-                    let key: [u8; 32] = share.vec16()?.rest().try_into().map_err(|_| Alert::IllegalParameter)?;
+                    public = Some(share.vec16()?.rest());
                     share.end()?;
-                    public = Some(key);
                 }
                 // Not offered (pre_shared_key among them): not to be sent.
                 _ => return Err(Alert::UnsupportedExtension),
             }
         }
         let public = public.ok_or(Alert::MissingExtension)?;
-        let shared = S::x25519_shared(secret, &public).map_err(|_| Alert::IllegalParameter)?;
+        let shared = if group == X25519 {
+            let public: [u8; 32] = public.try_into().map_err(|_| Alert::IllegalParameter)?;
+            S::x25519_shared(&client.secret, &public).map_err(|_| Alert::IllegalParameter)?
+        } else {
+            // 65 bytes, 04 || x || y, only (4.2.8.2); the shared secret is
+            // x (7.4.2).
+            let public: &[u8; 65] = public.try_into().map_err(|_| Alert::IllegalParameter)?;
+            let secret = client.p256.as_ref().ok_or(Alert::InternalError)?;
+            S::p256_ecdh_uncompressed(secret.as_bytes(), public).map_err(|_| Alert::IllegalParameter)?
+        };
+        keys::wipe(&mut client.secret);
+        keys::wipe(&mut client.p256_seed);
+        client.p256 = None;
+        client.session_id = Vec::new();
+        self.cipher = suite;
         self.transcript.extend_from_slice(whole);
         self.handshake_keys(shared);
         self.state = State::WaitEncryptedExtensions;
+        Ok(())
+    }
+
+    /// A HelloRetryRequest (4.1.4): the server wants a share of another
+    /// group, or a cookie back, or both. Answered with a second
+    /// ClientHello. Refused: a second one; one asking for a group not
+    /// offered or the one already shared; one that would change nothing.
+    fn hello_retry(&mut self, whole: &[u8], cipher: u16, extensions: &[(u16, &[u8])]) -> Result<(), Alert> {
+        let Side::Client(client) = &mut self.side else { return Err(Alert::InternalError) };
+        if client.retry.is_some() {
+            return Err(Alert::UnexpectedMessage);
+        }
+        let (mut asked, mut cookie) = (None, None);
+        for &(kind, data) in extensions {
+            let mut reader = Reader::new(data);
+            match kind {
+                // 0x0304, checked above.
+                SUPPORTED_VERSIONS => {
+                    reader.u16()?;
+                }
+                // The selected group alone, no share (4.2.8).
+                KEY_SHARE => asked = Some(reader.u16()?),
+                COOKIE => {
+                    let value = reader.vec16()?.rest();
+                    if value.is_empty() {
+                        return Err(Alert::DecodeError);
+                    }
+                    cookie = Some(value.to_vec());
+                }
+                _ => return Err(Alert::UnsupportedExtension),
+            }
+            reader.end()?;
+        }
+        if asked.is_some_and(|group| !GROUPS.contains(&group) || group == X25519) || (asked.is_none() && cookie.is_none()) {
+            return Err(Alert::IllegalParameter);
+        }
+        let group = asked.unwrap_or(X25519);
+        client.retry = Some((cipher, group));
+        let share = if group == SECP256R1 {
+            let (secret, public) = p256_keypair::<S>(&client.p256_seed).ok_or(Alert::InternalError)?;
+            keys::wipe(&mut client.p256_seed);
+            client.p256 = Some(secret);
+            Share::P256(public)
+        } else {
+            Share::X25519(S::x25519_public(&client.secret))
+        };
+        // The transcript: the first ClientHello becomes the hash of it
+        // (4.4.1), then the HelloRetryRequest.
+        let first = self.transcript_hash();
+        self.transcript = message(MESSAGE_HASH, &first);
+        self.transcript.extend_from_slice(whole);
+        let hello = self.client_hello(&share, cookie.as_deref());
+        // legacy_record_version 0x0303 from here (5.1).
+        self.state = State::WaitSecondServerHello;
+        self.transcript.extend_from_slice(&hello);
+        self.plain_record(HANDSHAKE, &hello);
         Ok(())
     }
 
@@ -1079,31 +1227,43 @@ impl<S: Suite> Connection<S> {
         if !list16(find(SIGNATURE_ALGORITHMS))?.contains(&server.key.scheme()) {
             return Err(Alert::HandshakeFailure);
         }
-        if !list16(find(SUPPORTED_GROUPS))?.contains(&X25519) {
+        let supported = list16(find(SUPPORTED_GROUPS))?;
+        if !supported.iter().any(|group| GROUPS.contains(group)) {
             return Err(Alert::HandshakeFailure);
         }
         let mut shares = Reader::new(find(KEY_SHARE).ok_or(Alert::MissingExtension)?);
         let mut list = shares.vec16()?;
         shares.end()?;
-        let (mut groups, mut public) = (Vec::new(), None);
+        let (mut groups, mut x25519, mut p256) = (Vec::new(), None, None);
         while !list.is_empty() {
             let group = list.u16()?;
             let key = list.vec16()?.rest();
-            if groups.contains(&group) {
+            // One share a group, and only of groups it says it supports
+            // (4.2.8).
+            if groups.contains(&group) || !supported.contains(&group) {
                 return Err(Alert::IllegalParameter);
             }
             groups.push(group);
-            if group == X25519 {
-                public = Some(<[u8; 32]>::try_from(key).map_err(|_| Alert::IllegalParameter)?);
+            match group {
+                X25519 => x25519 = Some(<[u8; 32]>::try_from(key).map_err(|_| Alert::IllegalParameter)?),
+                SECP256R1 => p256 = Some(<[u8; 65]>::try_from(key).map_err(|_| Alert::IllegalParameter)?),
+                _ => {}
             }
         }
-        // X25519 supported but no share of it: a HelloRetryRequest would
-        // ask for one - not sent here.
-        let public = public.ok_or(Alert::HandshakeFailure)?;
         let session_id = session_id.to_vec();
         let Side::Server(server) = &mut self.side else { return Err(Alert::InternalError) };
-        let shared = S::x25519_shared(&server.secret, &public).map_err(|_| Alert::IllegalParameter)?;
-        let our_public = S::x25519_public(&server.secret);
+        // X25519's share if it came, else P-256's. A group supported with
+        // no share: a HelloRetryRequest would ask for one - not sent here.
+        let (shared, our_share) = if let Some(public) = x25519 {
+            let shared = S::x25519_shared(&server.secret, &public).map_err(|_| Alert::IllegalParameter)?;
+            (shared, Share::X25519(S::x25519_public(&server.secret)))
+        } else if let Some(public) = p256 {
+            let (secret, ours) = p256_keypair::<S>(&server.secret).ok_or(Alert::InternalError)?;
+            let shared = S::p256_ecdh_uncompressed(secret.as_bytes(), &public).map_err(|_| Alert::IllegalParameter)?;
+            (shared, Share::P256(ours))
+        } else {
+            return Err(Alert::HandshakeFailure);
+        };
         keys::wipe(&mut server.secret);
         let random = server.random;
         self.transcript.extend_from_slice(whole);
@@ -1119,10 +1279,7 @@ impl<S: Suite> Connection<S> {
             w.u16(SUPPORTED_VERSIONS);
             w.vector(2, |w| w.u16(TLS13));
             w.u16(KEY_SHARE);
-            w.vector(2, |w| {
-                w.u16(X25519);
-                w.vector(2, |w| w.bytes(&our_public));
-            });
+            w.vector(2, |w| our_share.write(w));
         });
         let hello = message(SERVER_HELLO, &w.bytes);
         self.transcript.extend_from_slice(&hello);

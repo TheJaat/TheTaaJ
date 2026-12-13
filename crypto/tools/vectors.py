@@ -364,6 +364,7 @@ def ecdh(directory):
     write("wycheproof-ecdh-p256-sec1.txt", lines)
 
 
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--signing":
         os.makedirs(OUT, exist_ok=True)

@@ -751,3 +751,28 @@ fn p256_keypair() {
     .is_none());
     assert_eq!(tries, 32);
 }
+
+/// `Suite::p256_ecdh_uncompressed` (tls-4), each suite: Wycheproof's
+/// uncompressed points as `ecdh` has them; any prefix but 04 refused.
+fn p256_ecdh_uncompressed_cases<S: Suite>() {
+    let mut count = 0;
+    for fields in lines(include_str!("vectors/wycheproof-ecdh-p256-sec1.txt")) {
+        let Ok(peer) = <[u8; 65]>::try_from(hex(fields[1]).as_slice()) else { continue };
+        let secret = array::<32>(&hex(fields[0])).unwrap();
+        let got = S::p256_ecdh_uncompressed(&secret, &peer).ok().map(|z| z.to_vec());
+        match fields[3] {
+            "valid" => assert_eq!(got, Some(hex(fields[2])), "{}: {}", S::NAME, fields[1]),
+            _ => assert_eq!(got, None, "{}: {}", S::NAME, fields[1]),
+        }
+        let mut other = peer;
+        other[0] = 2;
+        assert_eq!(S::p256_ecdh_uncompressed(&secret, &other), Err(Error::BadKey));
+        count += 1;
+    }
+    assert_eq!(count, 346, "330 valid, 16 off the curve");
+}
+
+#[test]
+fn p256_ecdh_uncompressed_as_tls_has_it() {
+    for_each_suite!(p256_ecdh_uncompressed_cases);
+}

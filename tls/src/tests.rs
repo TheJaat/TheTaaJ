@@ -32,7 +32,7 @@ impl<S: Suite> Connection<S> {
         reader.vec16().unwrap();
         reader.vec8().unwrap();
         let offered = codec::extensions(&mut reader).unwrap().into_iter().map(|(kind, _)| kind).collect();
-        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, session_id, key: None, requested: None, offered };
+        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, random: [0; 32], p256_seed: [0; 32], p256: None, retry: None, session_id, key: None, requested: None, offered };
         let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
         connection.transcript.extend_from_slice(hello);
         connection
@@ -708,4 +708,186 @@ fn key_files_are_read_strictly() {
         }
         assert!(keyfile::read(&[&file[..], &[0]].concat()).is_err(), "{name} with a byte after");
     }
+}
+
+/// A ServerHello record (or a HelloRetryRequest, with RETRY_RANDOM) for a
+/// client made by `new_client` with `salt`: its session id echoed, the
+/// cipher suite and the extensions given, TLS 1.3's supported_versions
+/// first.
+fn server_hello_record(salt: u8, random: &[u8; 32], cipher: u16, extensions: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u16(LEGACY_VERSION);
+    w.bytes(random);
+    w.vector(1, |w| w.bytes(&[salt; 32]));
+    w.u16(cipher);
+    w.u8(0);
+    w.vector(2, |w| {
+        w.u16(SUPPORTED_VERSIONS);
+        w.vector(2, |w| w.u16(TLS13));
+        for (kind, data) in extensions {
+            w.u16(*kind);
+            w.vector(2, |w| w.bytes(data));
+        }
+    });
+    let hello = message(SERVER_HELLO, &w.bytes);
+    let mut record = alloc::vec![HANDSHAKE, 3, 3];
+    record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hello);
+    record
+}
+
+/// key_share as a HelloRetryRequest has it: the group alone.
+fn selected(group: u16) -> (u16, Vec<u8>) {
+    (KEY_SHARE, group.to_be_bytes().to_vec())
+}
+
+/// key_share as a ServerHello has it: the group and its share.
+fn share(group: u16, key: &[u8]) -> (u16, Vec<u8>) {
+    let mut w = Writer::new();
+    w.u16(group);
+    w.vector(2, |w| w.bytes(key));
+    (KEY_SHARE, w.bytes)
+}
+
+const AES128: u16 = 0x1301;
+
+/// HelloRetryRequests a client must refuse (tls-4, RFC 8446 4.1.4), and
+/// the second ClientHello it sends for one it takes.
+#[test]
+fn hello_retry_requests() {
+    let retry = |extensions: &[(u16, Vec<u8>)]| {
+        let mut client = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 3);
+        client.take_output();
+        let result = client.receive(&server_hello_record(3, &RETRY_RANDOM, AES128, extensions));
+        (client, result)
+    };
+    let refused = |extensions: &[(u16, Vec<u8>)]| retry(extensions).1;
+    // A group not offered (secp384r1); the one already shared; nothing
+    // to change.
+    assert_eq!(refused(&[selected(0x0018)]), Err(Error::Sent(Alert::IllegalParameter)));
+    assert_eq!(refused(&[selected(X25519)]), Err(Error::Sent(Alert::IllegalParameter)));
+    assert_eq!(refused(&[]), Err(Error::Sent(Alert::IllegalParameter)));
+    // An extension not offered; an empty cookie; a key_share with more
+    // than the group.
+    assert_eq!(refused(&[selected(SECP256R1), (SERVER_NAME, Vec::new())]), Err(Error::Sent(Alert::UnsupportedExtension)));
+    assert_eq!(refused(&[(COOKIE, alloc::vec![0, 0])]), Err(Error::Sent(Alert::DecodeError)));
+    assert_eq!(refused(&[(KEY_SHARE, alloc::vec![0, 0x17, 0])]), Err(Error::Sent(Alert::DecodeError)));
+
+    // One taken: P-256 asked for, with a cookie.
+    let (mut client, result) = retry(&[selected(SECP256R1), (COOKIE, alloc::vec![0, 3, 7, 8, 9])]);
+    assert_eq!(result, Ok(()));
+    let second = client.take_output();
+    assert_eq!(&second[..3], &[HANDSHAKE, 3, 3], "legacy_record_version 0x0303 after a retry (5.1)");
+    let hello = &second[5..];
+    let first = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 3).take_output();
+    assert_eq!(hello[6..6 + 32], first[11..11 + 32], "the same random");
+    let find = |pattern: &[u8]| hello.windows(pattern.len()).position(|window| window == pattern);
+    assert!(find(&[0x00, 0x0A, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1D, 0x00, 0x17]).is_some(), "x25519 then secp256r1 offered");
+    let at = find(&[0x00, 0x33, 0x00, 0x47, 0x00, 0x45, 0x00, 0x17, 0x00, 0x41, 0x04]).expect("one share, P-256's, 65 bytes uncompressed");
+    assert!(find(&[0x00, 0x2C, 0x00, 0x05, 0x00, 0x03, 7, 8, 9]).is_some(), "the cookie back");
+    // The share is the point of the client's own P-256 secret.
+    let point: [u8; 64] = hello[at + 11..at + 75].try_into().unwrap();
+    let Side::Client(side) = &client.side else { unreachable!() };
+    let secret = side.p256.as_ref().unwrap();
+    assert_eq!(Ours::p256_mul(&crypto::p256::EcPoint::generator().to_bytes().unwrap(), secret.as_bytes()), Ok(point));
+    assert_eq!(side.p256_seed, [0; 32], "the seed wiped once used");
+    // The transcript: message_hash of the first ClientHello, the retry,
+    // the second ClientHello (4.4.1).
+    let first_hello = &first[5..];
+    let mut expected = message(MESSAGE_HASH, &Ours::sha256(first_hello));
+    expected.extend_from_slice(&server_hello_record(3, &RETRY_RANDOM, AES128, &[selected(SECP256R1), (COOKIE, alloc::vec![0, 3, 7, 8, 9])])[5..]);
+    expected.extend_from_slice(hello);
+    assert_eq!(client.transcript, expected);
+
+    // A second HelloRetryRequest: refused.
+    assert_eq!(client.receive(&server_hello_record(3, &RETRY_RANDOM, AES128, &[selected(SECP256R1)])), Err(Error::Sent(Alert::UnexpectedMessage)));
+
+    // ServerHellos after a retry that are refused: the other group, the
+    // other cipher suite, a point off the curve, x || y without 04, a
+    // compressed point.
+    let after = |cipher: u16, key_share: (u16, Vec<u8>)| {
+        let (mut client, _) = retry(&[selected(SECP256R1)]);
+        client.take_output();
+        client.receive(&server_hello_record(3, &[9; 32], cipher, &[key_share]))
+    };
+    let g = crypto::p256::EcPoint::generator();
+    let good = g.to_uncompressed().unwrap();
+    let mut off = good;
+    off[64] ^= 1;
+    assert_eq!(after(AES128, share(X25519, &[9; 32])), Err(Error::Sent(Alert::IllegalParameter)), "X25519, not the group asked for");
+    assert_eq!(after(0x1303, share(SECP256R1, &good)), Err(Error::Sent(Alert::IllegalParameter)), "not the retry's cipher suite");
+    assert_eq!(after(AES128, share(SECP256R1, &off)), Err(Error::Sent(Alert::IllegalParameter)), "off the curve");
+    assert_eq!(after(AES128, share(SECP256R1, &good[1..])), Err(Error::Sent(Alert::IllegalParameter)), "no 04");
+    assert_eq!(after(AES128, share(SECP256R1, &g.to_compressed().unwrap())), Err(Error::Sent(Alert::IllegalParameter)), "compressed");
+    // And without any retry, a P-256 share: not the group shared.
+    let mut client = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 3);
+    client.take_output();
+    assert_eq!(client.receive(&server_hello_record(3, &[9; 32], AES128, &[share(SECP256R1, &good)])), Err(Error::Sent(Alert::IllegalParameter)));
+}
+
+/// Our client and our server over P-256 (tls-4): a ClientHello with only
+/// P-256's share, as a client that was asked for it sends; the server
+/// takes it; and the shares it must refuse.
+fn p256_conversation<S: Suite>() {
+    let hello_with = |share: Share, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut client = new_client::<S>("taaj.test", Trust::Anchors(anchors()), NOW, 4);
+        client.take_output();
+        let hello = client.client_hello(&share, None);
+        client.transcript = hello.clone();
+        // As if after a retry: it waits for the ServerHello with P-256.
+        if let Side::Client(side) = &mut client.side {
+            let (secret, _) = p256_keypair::<S>(&side.p256_seed).unwrap();
+            side.p256 = Some(secret);
+            side.retry = Some((AES128, SECP256R1));
+        }
+        let mut record = alloc::vec![HANDSHAKE, 3, 1];
+        record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hello);
+        edit(&mut record);
+        (client, record)
+    };
+    let public = |client: &Connection<S>| {
+        let Side::Client(side) = &client.side else { unreachable!() };
+        let point = S::p256_mul(&crypto::p256::EcPoint::generator().to_bytes().unwrap(), side.p256.as_ref().unwrap().as_bytes()).unwrap();
+        Share::P256(point)
+    };
+    let (probe, _) = hello_with(Share::X25519([0; 32]), &|_| {});
+    let (mut client, record) = hello_with(public(&probe), &|_| {});
+    let mut server = new_server::<S>(&["leaf", "intermediate"], "leaf");
+    server.receive(&record).unwrap();
+    client.receive(&server.take_output()).unwrap();
+    assert!(client.is_connected(), "connected over P-256");
+    client.write(b"over P-256").unwrap();
+    server.receive(&client.take_output()).unwrap();
+    let mut got = [0u8; 10];
+    assert_eq!(server.read(&mut got), 10);
+    assert_eq!(&got, b"over P-256");
+
+    let refused = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let (probe, _) = hello_with(Share::X25519([0; 32]), &|_| {});
+        let (_, record) = hello_with(public(&probe), edit);
+        new_server::<S>(&["leaf", "intermediate"], "leaf").receive(&record)
+    };
+    let find = |record: &[u8], pattern: &[u8]| record.windows(pattern.len()).position(|window| window == pattern).unwrap();
+    // The point changed (off the curve); its prefix changed.
+    assert_eq!(refused(&|r| { let at = find(r, &[0x00, 0x17, 0x00, 0x41, 0x04]); r[at + 68] ^= 1; }), Err(Error::Sent(Alert::IllegalParameter)));
+    assert_eq!(refused(&|r| { let at = find(r, &[0x00, 0x17, 0x00, 0x41, 0x04]); r[at + 4] = 2; }), Err(Error::Sent(Alert::IllegalParameter)));
+    // secp256r1 not in supported_groups, but a share of it.
+    assert_eq!(refused(&|r| { let at = find(r, &[0x00, 0x1D, 0x00, 0x17]); r[at + 3] = 0x18; }), Err(Error::Sent(Alert::IllegalParameter)));
+    // No group of ours supported at all.
+    assert_eq!(
+        refused(&|r| {
+            let at = find(r, &[0x00, 0x1D, 0x00, 0x17]);
+            r[at + 1] = 0x1E;
+            r[at + 3] = 0x18;
+        }),
+        Err(Error::Sent(Alert::HandshakeFailure))
+    );
+}
+
+#[test]
+fn a_client_and_a_server_over_p256() {
+    p256_conversation::<Ours>();
+    #[cfg(feature = "audited")]
+    p256_conversation::<crypto::Audited>();
 }

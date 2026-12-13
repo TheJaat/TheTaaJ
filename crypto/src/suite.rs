@@ -68,6 +68,16 @@ pub trait Suite {
     /// point x || y. BadKey for a point not on the curve, a secret not in 1
     /// to n - 1, or an identity product.
     fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error>;
+    /// `p256_ecdh` with the peer's point in SEC 1's uncompressed form,
+    /// `04 || x || y` - TLS 1.3's P-256 key share (RFC 8446, 4.2.8.2),
+    /// which allows no other. BadKey for any other prefix (tls-4).
+    fn p256_ecdh_uncompressed(secret: &[u8; 32], peer: &[u8; 65]) -> Result<[u8; 32], Error> {
+        let (prefix, point) = peer.split_first().ok_or(Error::BadKey)?;
+        if *prefix != 4 {
+            return Err(Error::BadKey);
+        }
+        Self::p256_ecdh(secret, point.try_into().map_err(|_| Error::BadKey)?)
+    }
     /// BadKey for an all-zero result.
     fn x25519_shared(secret: &[u8; 32], their_public: &[u8; 32]) -> Result<[u8; 32], Error> {
         let shared = Self::x25519(secret, their_public);
@@ -154,6 +164,9 @@ impl Suite for Ours {
     }
     fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error> {
         crate::p256::ecdh(secret, peer).ok_or(Error::BadKey)
+    }
+    fn p256_ecdh_uncompressed(secret: &[u8; 32], peer: &[u8; 65]) -> Result<[u8; 32], Error> {
+        crate::p256::ecdh_uncompressed(secret, peer).ok_or(Error::BadKey)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         crate::ed25519::public(seed)
