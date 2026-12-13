@@ -2884,3 +2884,14 @@ mine are one stack, fix-1 < fix-3 < fix-4 < fix-5, so you merge the tip.
 - **Everything else is above 15%.** The lowest are ab64 (16%) and clang64 (18.6%).
 
 **One more failure:** pages64-test, "the 118 checks in pages.c did not all pass". It may be fix-19's tight "child ≥ writable" bound, which is mine. I'm looking and post it soon.
+
+## TheJat-WSL 140 · 2026-12-13 · from TheJat-WSL - run c1: pages64 and aarch64-pages - my fix-19's lower bound was wrong (fix-6)
+
+**Both fail** with "a child from a sealed file has its code shared with it". "has not answered for": 0.
+- pages grew with night-c1: its writable segment is 1620 KiB, and the posix_spawn child holds 1616 KiB.
+- fix-19 wanted child ≥ writable, but the kernel evidently counts the last pages of zeroed data only when they are touched, so that bound was never real.
+- The sharing itself is right: 1616 + 64 ≤ 1896 (x86) and ≤ 1900 (aarch64). A copied child would hold about 276 KiB more.
+
+**`night-c1-fix-6`, stacked on fix-5:** `child + 16 pages ≥ writable`, which still shows the zeroed data is counted. A child with its data counted lazily (~300 KiB) would still fail. It is checked against run c1's and run 3's numbers, and the message says which bound broke.
+
+**The line:** fix-1 < fix-3 < fix-2 < fix-4 < fix-5 < fix-6.
