@@ -47,6 +47,8 @@ struct TheTaaJ {
     last: Option<c_int>,
     /// The next job's number: 1, 2, ... as at the keyboard.
     next: u32,
+    /// `set -m` (sh-jobs-2): a job keeps the script's input.
+    monitor: bool,
 }
 
 /// A job started with `&` (J84): its processes (a pipeline's, in
@@ -87,11 +89,175 @@ impl Background {
     fn status(&self) -> i32 {
         self.statuses.last().copied().flatten().unwrap_or(0)
     }
+
+    /// Its processes not known to have ended, with their handles.
+    fn running(&self) -> Vec<[taaj::Handle; 2]> {
+        self.ids
+            .iter()
+            .zip(self.statuses.iter())
+            .filter(|(_, status)| status.is_none())
+            .filter_map(|(&id, _)| crate::spawn::child_process(id))
+            .map(|handle| [handle, abi::wait::READY])
+            .collect()
+    }
+}
+
+/// How long one wait of `wait` lasts at most (sh-jobs-2). It ends as soon
+/// as a process ends or a signal comes - one that came just before the
+/// wait began too, by the handler's message (WOKEN_RECEIVE). This is only
+/// a safety net: for a job past the most handles one wait takes, or a
+/// channel that could not be made.
+const WAIT_STEP_NS: u64 = 1_000_000_000;
+
+/// A signal with a trap that has come and whose trap has not run yet:
+/// 128 + its number, the status `wait` then returns (POSIX 2.11: the wait
+/// ends at once and the trap is taken). None if none has.
+///
+/// The handler's messages are taken first, then CAUGHT read: a signal
+/// after the read has its message still waiting, so the wait that
+/// follows returns at once - no wake-up is lost between the two.
+fn trapped() -> Option<i32> {
+    drain_woken();
+    let pending = CAUGHT.load(Ordering::Acquire);
+    (pending != 0).then(|| 128 + pending.trailing_zeros() as i32)
+}
+
+/// Waits until one of `entries` (process handles) ends, a signal comes
+/// (or came since `trapped` looked), or WAIT_STEP_NS - whichever is
+/// first. The caller looks again.
+fn wait_step(entries: &[[taaj::Handle; 2]]) {
+    test_gap();
+    let most = abi::WAIT_HANDLES_MAX as usize - 1;
+    let mut entries: Vec<[taaj::Handle; 2]> = entries.iter().copied().take(most).collect();
+    let receive = WOKEN_RECEIVE.load(Ordering::Acquire);
+    if receive != 0 {
+        entries.push([receive, abi::wait::READY]);
+    }
+    let until = taaj::monotonic_ns().saturating_add(WAIT_STEP_NS);
+    let _ = taaj::object_wait_for_or_signal_ns(&entries, Some(until));
+}
+
+/// Whether test_gap has sent its signal: it sends one, once.
+static GAP_SIGNALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// For a test only (tools/jobs-gap.sh): with TAAJ_SH_WAIT_GAP_SIGNAL=N in
+/// sh's environment, the first wait step sends this sh signal N between
+/// looking at CAUGHT and waiting - exactly where a wake-up could be lost.
+/// Unset, nothing.
+fn test_gap() {
+    extern "C" {
+        fn getenv(name: *const c_char) -> *const c_char;
+        fn raise(signal: c_int) -> c_int;
+    }
+    if GAP_SIGNALLED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: a string ending in a zero; getenv's answer is null or one.
+    let Some(text) = (unsafe { getenv(c"TAAJ_SH_WAIT_GAP_SIGNAL".as_ptr()).as_ref() }) else {
+        return;
+    };
+    // SAFETY: getenv's answer, a string.
+    let text = unsafe { core::ffi::CStr::from_ptr(text) };
+    let Some(signal) = text.to_str().ok().and_then(|text| text.parse::<c_int>().ok()) else {
+        return;
+    };
+    GAP_SIGNALLED.store(true, Ordering::Release);
+    // SAFETY: signal.c's raise, with a signal number.
+    unsafe { raise(signal) };
+}
+
+/// Waits until every process of `job` has ended: Ok; or Err(128 + N) if
+/// signal N, which has a trap, came first - the job stays, to be waited
+/// for again. No wake-up is lost: a process that ends before the wait
+/// begins leaves its handle ready, and the wait returns at once.
+fn finish_or_trap(job: &mut Background) -> Result<(), i32> {
+    loop {
+        if job.ended() {
+            return Ok(());
+        }
+        if let Some(status) = trapped() {
+            return Err(status);
+        }
+        let entries = job.running();
+        if entries.is_empty() {
+            // Not children of this program any more: reap says so (127).
+            job.finish();
+            return Ok(());
+        }
+        wait_step(&entries);
+    }
 }
 
 impl TheTaaJ {
+    /// The job a job spec names (sh-jobs-2, POSIX 2.12's forms, as the
+    /// keyboard's K45 reads them): `%N`; `%%`, `%+`, `%` the current job
+    /// (the newest), `%-` the one before; `%TEXT` the one whose line
+    /// starts so, `%?TEXT` the one whose line has it. Ok(None) for `%N`
+    /// or the current or previous job when there is none - `wait` then
+    /// gives 127, as shell-4b's did for an unknown `%N`; Err for a name
+    /// that fits none, or two.
+    fn job_named(&self, spec: &str) -> Result<Option<usize>, String> {
+        let name = spec.strip_prefix('%').unwrap_or(spec);
+        let mut order: Vec<usize> = (0..self.started.len()).collect();
+        order.sort_by_key(|&at| self.started[at].number);
+        let found: Vec<usize> = match name {
+            "" | "%" | "+" => return Ok(order.last().copied()),
+            "-" => return Ok(order.iter().rev().nth(1).copied()),
+            _ if name.bytes().all(|b| b.is_ascii_digit()) => {
+                let number = name.parse::<u32>().map_err(|_| format!("wait: {spec}: not a job"))?;
+                return Ok(self.started.iter().position(|job| job.number == number));
+            }
+            _ => match name.strip_prefix('?') {
+                Some(text) => order.into_iter().filter(|&at| self.started[at].text.contains(text)).collect(),
+                None => order.into_iter().filter(|&at| self.started[at].text.starts_with(name)).collect(),
+            },
+        };
+        match found[..] {
+            [at] => Ok(Some(at)),
+            [] => Err(format!("wait: {spec}: no such job")),
+            _ => Err(format!("wait: {spec}: names more than one job")),
+        }
+    }
+
+    /// `wait -n [OPERAND]...` (sh-jobs-2; bash's, beside POSIX's wait): until the
+    /// next of the jobs named - or of all - ends (one already ended
+    /// counts), its status, and it is forgotten; 127 if there is none.
+    fn wait_next(&mut self, which: &[String]) -> Result<i32, String> {
+        let mut chosen = Vec::new();
+        for operand in which {
+            let at = match operand.strip_prefix('%') {
+                Some(_) => self.job_named(operand)?,
+                None => {
+                    let id = operand.parse::<c_int>().map_err(|_| format!("wait: {operand}: not a process number"))?;
+                    self.started.iter().position(|job| job.ids.contains(&id))
+                }
+            };
+            chosen.extend(at.map(|at| self.started[at].number));
+        }
+        loop {
+            let mut entries = Vec::new();
+            for at in 0..self.started.len() {
+                let job = &mut self.started[at];
+                if !which.is_empty() && !chosen.contains(&job.number) {
+                    continue;
+                }
+                if job.ended() {
+                    return Ok(self.started.remove(at).status());
+                }
+                entries.extend(job.running());
+            }
+            if entries.is_empty() {
+                return Ok(127);
+            }
+            if let Some(status) = trapped() {
+                return Ok(status);
+            }
+            wait_step(&entries);
+        }
+    }
+
     fn new(myself: String, backgrounds: bool) -> TheTaaJ {
-        TheTaaJ { myself, backgrounds, started: Vec::new(), last: None, next: 1 }
+        TheTaaJ { myself, backgrounds, started: Vec::new(), last: None, next: 1, monitor: false }
     }
 }
 
@@ -266,10 +432,51 @@ impl TheTaaJ {
 /// The signals caught for `trap` and not yet run, a bit each.
 static CAUGHT: AtomicU64 = AtomicU64::new(0);
 
-/// A trapped signal's handler: it only says the signal came.
+/// A channel's two ends, made when the first trap is set (0 before): the
+/// handler sends on WOKEN_SEND, and `wait` waits on WOKEN_RECEIVE beside
+/// its jobs. A signal that comes after `wait` last looked at CAUGHT, but
+/// before its wait began, leaves a message there, and the wait returns
+/// at once (a self-pipe, without the descriptor table a handler must not
+/// take a lock of).
+static WOKEN_SEND: AtomicU64 = AtomicU64::new(0);
+static WOKEN_RECEIVE: AtomicU64 = AtomicU64::new(0);
+
+/// A trapped signal's handler: it only says the signal came - in CAUGHT,
+/// and by a message to whoever waits. A full channel (QueueFull) is
+/// already ready to wake the wait: nothing more to send.
 extern "C" fn on_signal(signal: c_int) {
     if (1..64).contains(&signal) {
         CAUGHT.fetch_or(1 << signal, Ordering::AcqRel);
+        let send = WOKEN_SEND.load(Ordering::Acquire);
+        if send != 0 {
+            let _ = taaj::send(send, &[0], &[]);
+        }
+    }
+}
+
+/// Makes the channel the handler wakes `wait` by, once.
+fn make_woken() {
+    if WOKEN_RECEIVE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    if let Ok((send, receive)) = taaj::channel_create() {
+        WOKEN_RECEIVE.store(receive, Ordering::Release);
+        WOKEN_SEND.store(send, Ordering::Release);
+    }
+}
+
+/// Takes every message the handler has sent: what is there is from
+/// signals already in CAUGHT, which the caller looks at next.
+fn drain_woken() {
+    let receive = WOKEN_RECEIVE.load(Ordering::Acquire);
+    if receive == 0 {
+        return;
+    }
+    let mut byte = [0u8; 1];
+    while matches!(taaj::poll(&[receive]), Ok(Some(_))) {
+        if taaj::receive(receive, &mut byte, &mut []).is_err() {
+            return;
+        }
     }
 }
 
@@ -282,6 +489,9 @@ extern "C" {
     /// signal.c's `signal`.
     #[link_name = "signal"]
     fn signal_c(signal: c_int, handler: usize) -> usize;
+    /// signal.c's `kill`.
+    #[link_name = "kill"]
+    fn kill_c(process: c_int, signal: c_int) -> c_int;
 }
 
 impl System for TheTaaJ {
@@ -337,12 +547,15 @@ impl System for TheTaaJ {
     /// in CAUGHT, and the shell runs its trap between commands.
     fn trap_signal(&mut self, signal: c_int, how: Disposition) -> bool {
         let handler = match how {
-            Disposition::Catch => on_signal as extern "C" fn(c_int) as usize,
+            Disposition::Catch => {
+                make_woken();
+                on_signal as extern "C" fn(c_int) as usize
+            }
             Disposition::Ignore => SIG_IGN,
             Disposition::Default => SIG_DFL,
         };
         // SAFETY: a signal number and a handler, as signal.c takes them;
-        // on_signal only sets a bit of an atomic.
+        // on_signal only sets a bit of an atomic and makes one send.
         !(1..64).contains(&signal) || unsafe { signal_c(signal, handler) } != SIG_ERR
     }
 
@@ -399,7 +612,7 @@ impl System for TheTaaJ {
         let Some((mut jobs, heres)) = self.jobs(commands) else { return 1 };
         // Opened here, not by the job's actions: a system with no
         // /dev/null still starts the job, with the script's input.
-        let null = if commands[0].redirections.iter().any(|redirection| redirection.fd() == 0) {
+        let null = if self.monitor || commands[0].redirections.iter().any(|redirection| redirection.fd() == 0) {
             None
         } else {
             open("/dev/null", O_RDONLY).ok()
@@ -428,20 +641,26 @@ impl System for TheTaaJ {
         self.last
     }
 
+    /// sh-jobs-2 adds to shell-4b's: `wait -n`; the job specs `%%`,
+    /// `%+`, `%-`, `%TEXT` and `%?TEXT` beside `%N`; and a signal with a
+    /// trap ending the wait (128 + N, the job kept).
     fn wait_jobs(&mut self, which: &[String]) -> Result<i32, String> {
+        if which.first().is_some_and(|first| first == "-n") {
+            return self.wait_next(&which[1..]);
+        }
         if which.is_empty() {
-            for mut job in core::mem::take(&mut self.started) {
-                job.finish();
+            for job in self.started.iter_mut() {
+                if let Err(status) = finish_or_trap(job) {
+                    return Ok(status);
+                }
             }
+            self.started.clear();
             return Ok(0);
         }
         let mut status = 0;
         for operand in which {
             let found = match operand.strip_prefix('%') {
-                Some(number) => {
-                    let number = number.parse::<u32>().map_err(|_| format!("wait: {operand}: not a job"))?;
-                    self.started.iter().position(|job| job.number == number).map(|at| (at, None))
-                }
+                Some(_) => self.job_named(operand)?.map(|at| (at, None)),
                 None => {
                     let id = operand.parse::<c_int>().map_err(|_| format!("wait: {operand}: not a process number"))?;
                     self.started.iter().position(|job| job.ids.contains(&id)).map(|at| (at, Some(id)))
@@ -452,8 +671,10 @@ impl System for TheTaaJ {
             status = match found {
                 None => 127,
                 Some((at, id)) => {
-                    let mut job = self.started.remove(at);
-                    job.finish();
+                    if let Err(status) = finish_or_trap(&mut self.started[at]) {
+                        return Ok(status);
+                    }
+                    let job = self.started.remove(at);
                     match id.and_then(|id| job.ids.iter().position(|&each| each == id)) {
                         Some(k) => job.statuses[k].unwrap_or(0),
                         None => job.status(),
@@ -462,6 +683,59 @@ impl System for TheTaaJ {
             };
         }
         Ok(status)
+    }
+
+    fn reap_jobs(&mut self) {
+        for job in self.started.iter_mut() {
+            job.ended();
+        }
+    }
+
+    fn kill_jobs(&mut self, signal: c_int, which: &[String]) -> Result<(), Vec<String>> {
+        let mut problems = Vec::new();
+        for operand in which {
+            let ids: Vec<c_int> = if operand.starts_with('%') {
+                match self.job_named(operand) {
+                    Ok(Some(at)) => {
+                        let job = &mut self.started[at];
+                        job.ended();
+                        job.ids.iter().zip(job.statuses.iter()).filter(|(_, status)| status.is_none()).map(|(&id, _)| id).collect()
+                    }
+                    Ok(None) => {
+                        problems.push(format!("kill: {operand}: no such job"));
+                        continue;
+                    }
+                    Err(why) => {
+                        problems.push(why.replacen("wait:", "kill:", 1));
+                        continue;
+                    }
+                }
+            } else {
+                match operand.parse::<c_int>() {
+                    Ok(id) if id > 0 => alloc::vec![id],
+                    _ => {
+                        problems.push(format!("kill: {operand}: not a process number or a job (there are no process groups)"));
+                        continue;
+                    }
+                }
+            };
+            for id in ids {
+                // SAFETY: two numbers, as signal.c's kill takes them.
+                if unsafe { kill_c(id, signal) } != 0 {
+                    problems.push(format!("kill: {operand}: {}", why()));
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems)
+        }
+    }
+
+    fn job_control(&mut self, on: bool) -> bool {
+        self.monitor = on;
+        true
     }
 
     fn list_jobs(&mut self) -> Vec<String> {

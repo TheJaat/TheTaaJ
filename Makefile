@@ -11,7 +11,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test \
         llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
@@ -4267,6 +4267,25 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"
 endif
 
+# A script's & and its jobs (J84: shell-4b, sh-jobs-2): sh runs
+# tools/jobs-script.sh - 20 background jobs waited for by number, wait,
+# jobs, kill %1, a Ctrl+C ending a wait, jobs ending during their wait,
+# nothing left behind (tools/jobs-test.sh).
+JOBS64_LOG   = $(BUILD_DIR)/jobs64.log
+JOBS_A64_LOG = $(BUILD_DIR)/aarch64/jobs.log
+jobs64-test: iso64 user64 cprogs64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh CAT=$(USER_BIN)/cat FOREVER=$(USER_BIN)/forever tools/jobs-test.sh x86_64 $(ISO64_IMG) $(JOBS64_LOG).disk $(JOBS64_LOG)
+	@echo "jobs64-test passed"
+
+aarch64-jobs-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh CAT=$(A64_USER_BIN)/cat FOREVER=$(A64_USER_BIN)/forever tools/jobs-test.sh aarch64 $(KERNEL_A64_IMAGE) $(JOBS_A64_LOG).disk $(JOBS_A64_LOG)
+	@echo "aarch64-jobs-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 jobs boot is not run"
+endif
+
 # Threads in a program (journal entry 095): threads.c (next to the test
 # script) checks pthreads on 4 CPUs, and that a program ends whichever
 # of its threads ends it. Its _Thread_local variable is a real one
@@ -5294,6 +5313,8 @@ TEST64_PARTS = \
 	aarch64-pipe-test \
 	imaged64-test \
 	aarch64-imaged-test \
+	jobs64-test \
+	aarch64-jobs-test \
 	thread64-test \
 	schedbench64-test \
 	ipcbench64-test \

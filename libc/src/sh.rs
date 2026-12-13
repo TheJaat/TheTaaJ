@@ -190,6 +190,25 @@ pub trait System {
     fn list_jobs(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Notes each job started with `&` that has ended, without waiting
+    /// (sh-jobs-2): asked before each command, so that an ended job is
+    /// reaped then, its status kept for `wait` and `jobs`.
+    fn reap_jobs(&mut self) {}
+    /// The `kill` builtin's operands (sh-jobs-2): each a process number,
+    /// or a job (`%N`, `%%`, `%+`, `%-`, `%TEXT`, `%?TEXT`) - every
+    /// process of it that has not ended - sent `signal`. What could not
+    /// be done, each said as a line, if anything.
+    fn kill_jobs(&mut self, signal: i32, which: &[String]) -> Result<(), Vec<String>> {
+        let _ = (signal, which);
+        Err(alloc::vec![String::from("kill: no jobs in this shell")])
+    }
+    /// `set -m` (sh-jobs-2): whether this system takes it. For a script's
+    /// shell it means only that a job started with `&` keeps the
+    /// script's input instead of /dev/null (POSIX 2.11).
+    fn job_control(&mut self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
     /// A script's text, for `.` and `source`.
     fn read_file(&mut self, path: &str) -> Result<String, String> {
         let _ = path;
@@ -2339,6 +2358,8 @@ pub struct Shell<S: System> {
     aborted: bool,
     /// How many `.` and `source` scripts are running inside each other.
     dots: u32,
+    /// `set -m`, if the system took it (sh-jobs-2).
+    monitor: bool,
 }
 
 /// The most `.` and `source` scripts running inside each other: deep
@@ -2364,9 +2385,9 @@ const SPECIAL: [&str; 18] = [
 /// only the copy's.)
 // `wait` and `jobs` (J84): regular builtins, so that the keyboard's
 // shell's own commands of those names come first (`System::owns`).
-const REGULAR: [&str; 18] = [
+const REGULAR: [&str; 19] = [
     ":", "true", "false", "echo", "printf", "pwd", "test", "[", "alias", "unalias", "getopts", "command", "type", "umask", "ulimit", "hash",
-    "wait", "jobs",
+    "wait", "jobs", "kill",
 ];
 /// The reserved words, as `type` and `command -v` name them.
 const KEYWORDS: [&str; 16] = ["if", "then", "else", "elif", "fi", "while", "until", "for", "do", "done", "case", "esac", "in", "{", "}", "!"];
@@ -2665,6 +2686,7 @@ impl<S: System> Shell<S> {
             interactive: false,
             aborted: false,
             dots: 0,
+            monitor: false,
             aliases: Vec::new(),
             aliases_changed: false,
             traps: Vec::new(),
@@ -2863,6 +2885,7 @@ impl<S: System> Shell<S> {
     /// One list - and then the traps of the signals that came while it
     /// ran (J120), as a shell runs them: between commands.
     fn run_one(&mut self, list: &AndOr) {
+        self.system.reap_jobs();
         match &list.background {
             Some(text) => self.run_background(list, text),
             None => self.run_and_or(list),
@@ -3499,7 +3522,13 @@ impl<S: System> Shell<S> {
             "#" => Some(self.arguments.len().to_string()),
             "$" => Some(self.system.pid().to_string()),
             "!" => Some(self.system.last_background().map(|pid| pid.to_string()).unwrap_or_default()),
-            "-" => Some([(self.errexit, 'e'), (self.nounset, 'u'), (self.xtrace, 'x')].iter().filter(|(on, _)| *on).map(|(_, c)| *c).collect()),
+            "-" => Some(
+                [(self.errexit, 'e'), (self.monitor, 'm'), (self.nounset, 'u'), (self.xtrace, 'x')]
+                    .iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, c)| *c)
+                    .collect(),
+            ),
             "0" => Some(self.zero.clone()),
             "@" | "*" => Some(self.arguments.join(" ")),
             _ if name.bytes().all(|b| b.is_ascii_digit()) => {
@@ -3841,6 +3870,7 @@ impl<S: System> Shell<S> {
                     2
                 }
             },
+            "kill" => self.kill(arguments),
             "jobs" => {
                 for line in self.system.list_jobs() {
                     self.system.write(1, &format!("{line}\n"));
@@ -4121,6 +4151,7 @@ impl<S: System> Shell<S> {
                     "nounset" => self.nounset = on,
                     "xtrace" => self.xtrace = on,
                     "pipefail" => self.pipefail = on,
+                    "monitor" if self.system.job_control(on) => self.monitor = on,
                     other => {
                         self.complain(&format!("set: -o {other}: not an option this shell has"));
                         return 2;
@@ -4134,6 +4165,7 @@ impl<S: System> Shell<S> {
                     'e' => self.errexit = on,
                     'x' => self.xtrace = on,
                     'u' => self.nounset = on,
+                    'm' if self.system.job_control(on) => self.monitor = on,
                     _ => {
                         self.complain(&format!("set: -{option}: not an option this shell has"));
                         return 2;
@@ -4636,6 +4668,69 @@ impl<S: System> Shell<S> {
     /// used, as POSIX lays it out (user, then system time). Time not
     /// counted apart as the system's is said under user; time the
     /// system does not count at all, as 0.
+    /// `kill [-s SIGNAL | -SIGNAL] PID|%JOB...`, `kill -l [STATUS]`
+    /// (sh-jobs-2, POSIX's kill): SIGTERM if no signal is named; the
+    /// system finds each operand (`kill_jobs`). 1 if one could not be
+    /// sent, 2 for a usage error.
+    fn kill(&mut self, arguments: &[String]) -> i32 {
+        let mut rest = arguments;
+        if rest.first().is_some_and(|a| a == "-l") {
+            let names: Vec<String> = match rest.get(1) {
+                Some(status) => {
+                    let number = status.parse::<i32>().ok().map(|n| if n > 128 { n - 128 } else { n });
+                    match number.filter(|&n| n > 0 && SIGNALS.iter().any(|&(_, known)| known == n)) {
+                        Some(n) => alloc::vec![signal_name(n)],
+                        None => {
+                            self.complain(&format!("kill: {status}: not a signal"));
+                            return 1;
+                        }
+                    }
+                }
+                None => SIGNALS.iter().filter(|&&(_, n)| n != 0).map(|&(name, _)| String::from(name)).collect(),
+            };
+            self.system.write(1, &format!("{}\n", names.join(" ")));
+            return 0;
+        }
+        let mut signal = 15;
+        match rest.first().map(String::as_str) {
+            Some("-s") => {
+                match rest.get(1).and_then(|name| signal_named(name)).filter(|&n| n != 0 || rest[1] == "0") {
+                    Some(found) => signal = found,
+                    None => {
+                        self.complain("kill: -s needs a signal's name");
+                        return 2;
+                    }
+                }
+                rest = &rest[2..];
+            }
+            Some("--") => rest = &rest[1..],
+            Some(option) if option.len() > 1 && option.starts_with('-') => {
+                match signal_named(&option[1..]).filter(|&n| n != 0 || option == "-0") {
+                    Some(found) => signal = found,
+                    None => {
+                        self.complain(&format!("kill: {option}: not a signal"));
+                        return 2;
+                    }
+                }
+                rest = &rest[1..];
+            }
+            _ => {}
+        }
+        if rest.is_empty() {
+            self.complain("usage: kill [-s SIGNAL | -SIGNAL] PID|%JOB..., kill -l [STATUS]");
+            return 2;
+        }
+        match self.system.kill_jobs(signal, rest) {
+            Ok(()) => 0,
+            Err(problems) => {
+                for problem in problems {
+                    self.complain(&problem);
+                }
+                1
+            }
+        }
+    }
+
     fn times(&mut self) -> i32 {
         let (own, children) = self.system.cpu_times();
         let clock = |ns: u64| {
@@ -4861,6 +4956,8 @@ mod tests {
     /// answers from what the test gave it.
     #[derive(Default)]
     struct Pretend {
+        /// sh-jobs-2: how many times `reap_jobs` was asked.
+        reaps: usize,
         ran: Vec<Command>,
         /// What a program exits with, by name (0 if not given).
         statuses: BTreeMap<String, i32>,
@@ -5110,6 +5207,27 @@ mod tests {
 
         fn list_jobs(&mut self) -> Vec<String> {
             self.started.iter().enumerate().map(|(n, (_, text))| format!("[{}] Done {text}", n + 1)).collect()
+        }
+
+        fn reap_jobs(&mut self) {
+            self.reaps += 1;
+        }
+
+        /// `%9` is no job.
+        fn kill_jobs(&mut self, signal: i32, which: &[String]) -> Result<(), Vec<String>> {
+            if !self.backgrounds {
+                return Err(vec![String::from("kill: no jobs in this shell")]);
+            }
+            self.asked.push(format!("kill {signal} {}", which.join(" ")));
+            match which.iter().find(|w| *w == "%9") {
+                Some(_) => Err(vec![String::from("kill: %9: no such job")]),
+                None => Ok(()),
+            }
+        }
+
+        fn job_control(&mut self, on: bool) -> bool {
+            self.asked.push(format!("monitor {on}"));
+            self.backgrounds
         }
 
         fn read_file(&mut self, path: &str) -> Result<String, String> {
@@ -6026,6 +6144,42 @@ mod tests {
         let mut sh = shell();
         assert_eq!(sh.run("wait"), 2);
         assert!(sh.system.err.contains("wait: no jobs in this shell"), "{}", sh.system.err);
+    }
+
+    #[test]
+    fn kill_names_a_signal_and_the_system_finds_the_jobs() {
+        // sh-jobs-2: kill's options here, its operands the system's.
+        let mut sh = shell();
+        sh.system.backgrounds = true;
+        sh.run("kill %1; kill -s KILL 7 %2; kill -INT %?x; kill -9 %%; kill -0 5; kill %9; echo $?; kill -l 143; kill -l");
+        let asked: Vec<&String> = sh.system.asked.iter().filter(|a| a.starts_with("kill")).collect();
+        assert_eq!(asked, ["kill 15 %1", "kill 9 7 %2", "kill 2 %?x", "kill 9 %%", "kill 0 5", "kill 15 %9"]);
+        assert!(sh.system.out.starts_with("1\nTERM\nHUP INT QUIT"), "{}", sh.system.out);
+        assert_eq!(sh.system.err, "sh: kill: %9: no such job\n");
+        // Usage errors are 2, and nothing is sent.
+        let mut sh = shell();
+        sh.system.backgrounds = true;
+        sh.run("kill; echo $?; kill -NOPE 3; echo $?; kill -s; echo $?");
+        assert_eq!(sh.system.out, "2\n2\n2\n");
+        assert!(!sh.system.asked.iter().any(|a| a.starts_with("kill")));
+        // A system with no jobs says so.
+        let mut sh = shell();
+        assert_eq!(sh.run("kill %1"), 1);
+        assert_eq!(sh.system.err, "sh: kill: no jobs in this shell\n");
+    }
+
+    #[test]
+    fn jobs_are_reaped_before_each_command_and_set_m_is_the_systems() {
+        let mut sh = shell();
+        sh.system.backgrounds = true;
+        sh.run("a & b; set -m; echo $-; set +m; echo \"[$-]\"");
+        assert_eq!(sh.system.reaps, 6, "one before each of the six lists");
+        assert!(sh.system.asked.contains(&String::from("monitor true")));
+        assert_eq!(sh.system.out, "m\n[]\n");
+        // One that does not take it (the keyboard's): refused, as before.
+        let mut sh = shell();
+        assert_eq!(sh.run("set -m"), 2);
+        assert_eq!(sh.system.err, "sh: set: -m: not an option this shell has\n");
     }
 
     #[test]
