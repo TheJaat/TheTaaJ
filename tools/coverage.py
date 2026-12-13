@@ -39,7 +39,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLOOR = os.path.join(ROOT, "tools/coverage-floor")
 OUT = os.path.join(ROOT, "build/coverage")
 CRATES = ["kernel/kernel64", "kernel/abi", "input", "console", "heap", "hid", "fileserver", "registry", "taajfs",
-          "virtio", "ahci", "nvme", "sdhci", "acpi", "aml", "e1000", "usb", "bluetooth", "crypto", "net", "wifi", "gdbremote", "tls", "pkg", "keyring", "gfx", "ttf", "image", "gui", "syslog", "script", "devices", "servicefile", "protocols", "ring", "tools/idl", "tools/mkiso", "fat", "ext4", "ntfs"]
+          "virtio", "ahci", "nvme", "sdhci", "acpi", "aml", "e1000", "usb", "bluetooth", "crypto", "net", "wifi", "gdbremote", "tls", "ssh", "pkg", "keyring", "gfx", "ttf", "image", "gui", "syslog", "script", "devices", "servicefile", "protocols", "ring", "tools/idl", "tools/mkiso", "fat", "ext4", "ntfs"]
 HOST = "x86_64-unknown-linux-gnu"
 # Crates whose tests are built at opt-level 1 under coverage (taajfs-cov-
 # speed-1): the same lines counted (taajfs: 7230 either way, the same

@@ -219,6 +219,13 @@ name = "speech"
 version = "0.1.0"
 
 [[package]]
+name = "ssh"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "syslog"
 version = "0.1.0"
 
@@ -286,6 +293,7 @@ dependencies = [
  "sdhci",
  "servicefile",
  "speech",
+ "ssh",
  "syslog",
  "taajfs",
  "tls",

@@ -1,0 +1,334 @@
+//! The key exchange (RFC 4253 sections 7 and 8, as RFC 8731 and
+//! draft-ietf-sshm-mlkem-hybrid-kex use it): each side's KEXINIT lists
+//! what it speaks, the client's first choice the server also has is
+//! taken, the client sends its ephemeral key, the server its own and its
+//! host key's signature on the exchange hash H; both make the shared
+//! secret K, and the keys from K and H.
+//!
+//!   - **mlkem768x25519-sha256** (OpenSSH 9.9's default): the client's
+//!     key is an ML-KEM-768 encapsulation key and an X25519 key,
+//!     `ek || x25519`; the server's reply its ciphertext and X25519 key,
+//!     `ct || x25519`. K is SHA-256(K_mlkem || K_x25519), sent in the
+//!     hash and the keys' derivation as a string;
+//!   - **curve25519-sha256** (RFC 8731; and its older name
+//!     curve25519-sha256@libssh.org): X25519 alone, K the 32 bytes of
+//!     its result as a number, an mpint. A result of zero is refused.
+//!
+//! And **strict key exchange** (OpenSSH 9.6, against the "Terrapin"
+//! prefix truncation, CVE-2023-48795): the client names
+//! kex-strict-c-v00@openssh.com among its methods; when the server names
+//! kex-strict-s-v00@openssh.com, the first key exchange takes no other
+//! message than its own (else the connection ends), and each side's
+//! sequence number goes back to 0 after its NEWKEYS.
+
+use alloc::vec::Vec;
+
+use crypto::mlkem::{DecapsulationKey, CT, EK};
+use crypto::{ct, Suite};
+
+use crate::wire::{self, Reader};
+use crate::Error;
+
+pub const KEXINIT: u8 = 20;
+pub const NEWKEYS: u8 = 21;
+pub const KEX_ECDH_INIT: u8 = 30;
+pub const KEX_ECDH_REPLY: u8 = 31;
+
+pub const MLKEM768X25519: &str = "mlkem768x25519-sha256";
+pub const CURVE25519: &str = "curve25519-sha256";
+pub const CURVE25519_LIBSSH: &str = "curve25519-sha256@libssh.org";
+pub const STRICT_CLIENT: &str = "kex-strict-c-v00@openssh.com";
+pub const STRICT_SERVER: &str = "kex-strict-s-v00@openssh.com";
+pub const CHACHA: &str = "chacha20-poly1305@openssh.com";
+pub const GCM: &str = "aes256-gcm@openssh.com";
+
+/// In order of preference.
+const KEX_METHODS: &str = "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org";
+const HOST_KEYS: &str = "ssh-ed25519";
+const CIPHERS: &str = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com";
+/// Never used: both ciphers are AEAD, which have no separate MAC (RFC
+/// 5647 5.1; OpenSSH chooses none). Named only so that a server which
+/// insists on agreeing on one finds one.
+const MACS: &str = "hmac-sha2-256-etm@openssh.com";
+
+/// What the two sides agreed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Negotiated {
+    pub method: Method,
+    /// Client to server, and server to client.
+    pub out: Cipher,
+    pub into: Cipher,
+    pub strict: bool,
+    /// The server sent a guess of its first key exchange packet after
+    /// its KEXINIT, and guessed wrong: the next packet is passed over
+    /// (7). (Never, from OpenSSH: in these methods the client speaks
+    /// first.)
+    pub skip_guess: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    MlKem768X25519,
+    Curve25519,
+}
+
+impl Method {
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::MlKem768X25519 => MLKEM768X25519,
+            Method::Curve25519 => CURVE25519,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cipher {
+    ChaCha,
+    Gcm,
+}
+
+impl Cipher {
+    pub fn name(self) -> &'static str {
+        match self {
+            Cipher::ChaCha => CHACHA,
+            Cipher::Gcm => GCM,
+        }
+    }
+
+    /// Bytes of key, and of IV, the cipher takes from the exchange.
+    pub fn key_length(self) -> usize {
+        match self {
+            Cipher::ChaCha => 64,
+            Cipher::Gcm => 32,
+        }
+    }
+
+    pub fn iv_length(self) -> usize {
+        match self {
+            Cipher::ChaCha => 0,
+            Cipher::Gcm => 12,
+        }
+    }
+}
+
+/// Our KEXINIT's payload, with its 16 random bytes.
+pub fn kexinit(cookie: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::byte(&mut out, KEXINIT);
+    out.extend_from_slice(cookie);
+    let mut methods = Vec::from(KEX_METHODS.as_bytes());
+    methods.push(b',');
+    methods.extend_from_slice(STRICT_CLIENT.as_bytes());
+    wire::string(&mut out, &methods);
+    wire::string(&mut out, HOST_KEYS.as_bytes());
+    for list in [CIPHERS, CIPHERS, MACS, MACS, "none", "none", "", ""] {
+        wire::string(&mut out, list.as_bytes());
+    }
+    wire::boolean(&mut out, false);
+    wire::u32(&mut out, 0);
+    out
+}
+
+/// The server's KEXINIT against ours. NoCommon names what the two
+/// have no method of in common.
+pub fn negotiate(theirs: &[u8]) -> Result<Negotiated, Error> {
+    let mut r = Reader::new(theirs);
+    if r.byte()? != KEXINIT {
+        return Err(Error::Malformed);
+    }
+    r.bytes(16)?;
+    let methods = r.names()?;
+    let host_keys = r.names()?;
+    let ciphers_out = r.names()?;
+    let ciphers_in = r.names()?;
+    let _macs_out = r.names()?;
+    let _macs_in = r.names()?;
+    let compression_out = r.names()?;
+    let compression_in = r.names()?;
+    let _languages_out = r.names()?;
+    let _languages_in = r.names()?;
+    let follows = r.boolean()?;
+    let _reserved = r.u32()?;
+    r.end()?;
+
+    let method = match wire::choose(KEX_METHODS, methods).ok_or(Error::NoCommon("key exchange method"))? {
+        MLKEM768X25519 => Method::MlKem768X25519,
+        _ => Method::Curve25519,
+    };
+    let host_key = wire::choose(HOST_KEYS, host_keys).ok_or(Error::NoCommon("host key type (this ssh knows ssh-ed25519 only)"))?;
+    let cipher = |list| match wire::choose(CIPHERS, list) {
+        Some(CHACHA) => Ok(Cipher::ChaCha),
+        Some(_) => Ok(Cipher::Gcm),
+        None => Err(Error::NoCommon("cipher")),
+    };
+    let (out, into) = (cipher(ciphers_out)?, cipher(ciphers_in)?);
+    for list in [compression_out, compression_in] {
+        wire::choose("none", list).ok_or(Error::NoCommon("compression (this ssh compresses nothing)"))?;
+    }
+    // A guess is right only if it is both lists' first.
+    fn first(list: &str) -> &str {
+        list.split(',').next().unwrap_or("")
+    }
+    let guessed = first(methods) == method.name() || (method == Method::Curve25519 && first(methods) == CURVE25519_LIBSSH);
+    let skip_guess = follows && !(guessed && first(host_keys) == host_key);
+    let strict = methods.split(',').any(|name| name == STRICT_SERVER);
+    Ok(Negotiated { method, out, into, strict, skip_guess })
+}
+
+/// The client's half of the exchange, until the server's reply.
+pub enum Ephemeral {
+    Curve { secret: [u8; 32], public: [u8; 32] },
+    Hybrid { decapsulation: alloc::boxed::Box<DecapsulationKey>, encapsulation: alloc::boxed::Box<[u8; EK]>, secret: [u8; 32], public: [u8; 32] },
+}
+
+impl Drop for Ephemeral {
+    fn drop(&mut self) {
+        match self {
+            Ephemeral::Curve { secret, .. } | Ephemeral::Hybrid { secret, .. } => ct::wipe(secret),
+        }
+    }
+}
+
+impl Ephemeral {
+    /// From 32 random bytes (X25519), and 64 more for ML-KEM.
+    pub fn new<S: Suite>(method: Method, x25519: [u8; 32], mlkem: &[u8; 64]) -> Ephemeral {
+        let public = S::x25519_public(&x25519);
+        match method {
+            Method::Curve25519 => Ephemeral::Curve { secret: x25519, public },
+            Method::MlKem768X25519 => {
+                let (decapsulation, encapsulation) = S::mlkem768_keypair(mlkem);
+                Ephemeral::Hybrid { decapsulation: alloc::boxed::Box::new(decapsulation), encapsulation: alloc::boxed::Box::new(encapsulation), secret: x25519, public }
+            }
+        }
+    }
+
+    /// Q_C: what KEX_ECDH_INIT sends.
+    pub fn share(&self) -> Vec<u8> {
+        match self {
+            Ephemeral::Curve { public, .. } => public.to_vec(),
+            Ephemeral::Hybrid { encapsulation, public, .. } => {
+                let mut out = encapsulation.to_vec();
+                out.extend_from_slice(public);
+                out
+            }
+        }
+    }
+
+    /// K, encoded as the hash takes it, from the server's Q_S. BadShare
+    /// for a share of the wrong length, or an X25519 key that makes the
+    /// all-zero secret.
+    pub fn shared<S: Suite>(&self, theirs: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        match self {
+            Ephemeral::Curve { secret, .. } => {
+                let theirs: &[u8; 32] = theirs.try_into().map_err(|_| Error::BadShare)?;
+                let mut k = S::x25519_shared(secret, theirs).map_err(|_| Error::BadShare)?;
+                wire::mpint(&mut out, &k);
+                ct::wipe(&mut k);
+            }
+            Ephemeral::Hybrid { decapsulation, secret, .. } => {
+                if theirs.len() != CT + 32 {
+                    return Err(Error::BadShare);
+                }
+                let (ciphertext, x25519) = theirs.split_at(CT);
+                let ciphertext: &[u8; CT] = ciphertext.try_into().expect("CT bytes");
+                let x25519: &[u8; 32] = x25519.try_into().expect("32 bytes");
+                let mut both = [0u8; 64];
+                both[32..].copy_from_slice(&S::x25519_shared(secret, x25519).map_err(|_| Error::BadShare)?);
+                both[..32].copy_from_slice(&S::mlkem768_decapsulate(decapsulation, ciphertext));
+                let mut k = S::sha256(&both);
+                ct::wipe(&mut both);
+                wire::string(&mut out, &k);
+                ct::wipe(&mut k);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The exchange hash H (8; RFC 8731 3.1): of the two versions (without
+/// their CR LF), the two KEXINIT payloads, the server's host key blob,
+/// the two shares, and K as encoded.
+#[allow(clippy::too_many_arguments)]
+pub fn exchange_hash<S: Suite>(client_version: &[u8], server_version: &[u8], client_init: &[u8], server_init: &[u8], host_key: &[u8], client_share: &[u8], server_share: &[u8], k: &[u8]) -> [u8; 32] {
+    let mut data = Vec::new();
+    for field in [client_version, server_version, client_init, server_init, host_key, client_share, server_share] {
+        wire::string(&mut data, field);
+    }
+    data.extend_from_slice(k);
+    let hash = S::sha256(&data);
+    ct::wipe(&mut data);
+    hash
+}
+
+/// One key (7.2): HASH(K || H || letter || session_id), then as long as
+/// more is needed, HASH(K || H || all so far) after it.
+pub fn derive<S: Suite>(k: &[u8], h: &[u8; 32], letter: u8, session_id: &[u8; 32], out: &mut [u8]) {
+    let mut material = Vec::new();
+    let mut input = Vec::new();
+    input.extend_from_slice(k);
+    input.extend_from_slice(h);
+    input.push(letter);
+    input.extend_from_slice(session_id);
+    while material.len() < out.len() {
+        let mut digest = S::sha256(&input);
+        material.extend_from_slice(&digest);
+        ct::wipe(&mut digest);
+        ct::wipe(&mut input);
+        input.clear();
+        input.extend_from_slice(k);
+        input.extend_from_slice(h);
+        input.extend_from_slice(&material);
+    }
+    out.copy_from_slice(&material[..out.len()]);
+    ct::wipe(&mut material);
+    ct::wipe(&mut input);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server_init(methods: &str, ciphers: &str, follows: bool) -> Vec<u8> {
+        let mut out = alloc::vec![KEXINIT];
+        out.extend_from_slice(&[0; 16]);
+        for list in [methods, "rsa-sha2-512,ssh-ed25519", ciphers, ciphers, "hmac-sha2-256", "hmac-sha2-256", "none,zlib@openssh.com", "none", "", ""] {
+            wire::string(&mut out, list.as_bytes());
+        }
+        wire::boolean(&mut out, follows);
+        wire::u32(&mut out, 0);
+        out
+    }
+
+    #[test]
+    fn the_clients_order_wins() {
+        let n = negotiate(&server_init("curve25519-sha256,mlkem768x25519-sha256,kex-strict-s-v00@openssh.com", "aes256-gcm@openssh.com,chacha20-poly1305@openssh.com", false)).unwrap();
+        assert_eq!(n, Negotiated { method: Method::MlKem768X25519, out: Cipher::ChaCha, into: Cipher::ChaCha, strict: true, skip_guess: false });
+        let n = negotiate(&server_init("curve25519-sha256@libssh.org", "aes256-gcm@openssh.com", false)).unwrap();
+        assert_eq!(n, Negotiated { method: Method::Curve25519, out: Cipher::Gcm, into: Cipher::Gcm, strict: false, skip_guess: false });
+        // A guess of the wrong method, and of the right one.
+        assert!(negotiate(&server_init("diffie-hellman-group14-sha256,curve25519-sha256", CHACHA, true)).unwrap().skip_guess);
+        assert!(negotiate(&server_init("ecdh-sha2-nistp256", CHACHA, false)) == Err(Error::NoCommon("key exchange method")));
+        assert!(negotiate(&server_init(CURVE25519, "aes128-ctr", false)) == Err(Error::NoCommon("cipher")));
+    }
+
+    #[test]
+    fn a_kexinit_cut_short_or_with_more_is_malformed() {
+        let whole = server_init(CURVE25519, CHACHA, false);
+        for cut in 0..whole.len() {
+            assert_eq!(negotiate(&whole[..cut]), Err(Error::Malformed), "cut at {cut}");
+        }
+        let mut longer = whole.clone();
+        longer.push(0);
+        assert_eq!(negotiate(&longer), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn ours_parses_as_theirs_would() {
+        let ours = kexinit(&[5; 16]);
+        // Our own KEXINIT, read as a server's: we agree with ourselves,
+        // without strictness (we name the client's marker, not the server's).
+        let n = negotiate(&ours).unwrap();
+        assert_eq!((n.method, n.out, n.strict), (Method::MlKem768X25519, Cipher::ChaCha, false));
+    }
+}

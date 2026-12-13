@@ -1,0 +1,13 @@
+[package]
+name = "ssh"
+version = "0.1.0"
+edition = "2021"
+description = "SSH 2 (K185, ssh-1): the client's transport (RFC 4253), public-key authentication (RFC 4252) and one session channel running a command (RFC 4254); bytes in and bytes out, no machine needed - tested on the host, against OpenSSH's sshd where there is one"
+publish = false
+
+[features]
+# The audited libraries (K177) as the suite, as well as ours, in tests.
+audited = ["crypto/audited"]
+
+[dependencies]
+crypto = { path = "../crypto" }

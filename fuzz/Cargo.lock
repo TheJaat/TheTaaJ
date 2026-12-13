@@ -57,6 +57,7 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "bluetooth",
+ "crypto",
  "fileserver",
  "flac",
  "hid",
@@ -64,6 +65,7 @@ dependencies = [
  "kernel64",
  "net",
  "pattern",
+ "ssh",
  "taajfs",
  "usb",
  "wav",
@@ -112,6 +114,13 @@ dependencies = [
 [[package]]
 name = "script"
 version = "0.1.0"
+
+[[package]]
+name = "ssh"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "taajfs"

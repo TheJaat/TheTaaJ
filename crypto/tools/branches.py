@@ -61,6 +61,7 @@ FUNCTIONS = {
     "Poly1305::update": "Poly13056update",
     "Poly1305::finish": "Poly13056finish",
     "chacha20::block_into": "10block_into",
+    "chacha20::xor_djb": "8chacha207xor_djb",
     "argon2::compress": "6argon28compress",
     "p256 EcPoint::multiply": "EcPoint8multiply",
     "p256 EcPoint::add": "EcPoint3add",

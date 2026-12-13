@@ -36,6 +36,12 @@ pub trait Suite {
     fn chacha20poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16];
     /// Forged, and `data` as it came, if the tag is wrong.
     fn chacha20poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error>;
+    /// Bernstein's ChaCha20 (8-byte nonce, 64-bit block counter), the
+    /// stream xored into `data` from block `counter` on; SSH's
+    /// chacha20-poly1305@openssh.com is built from it and `poly1305`.
+    fn chacha20_djb_xor(key: &[u8; 32], nonce: &[u8; 8], counter: u64, data: &mut [u8]);
+    /// Poly1305 (RFC 8439 2.5) of `data` under a one-time key.
+    fn poly1305(key: &[u8; 32], data: &[u8]) -> [u8; 16];
     /// A 16-, 24- or 32-byte key and a nonce of any length but 0.
     fn aes_gcm_seal(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], Error>;
     fn aes_gcm_open(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error>;
@@ -166,6 +172,12 @@ impl Suite for Ours {
     }
     fn chacha20poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error> {
         crate::chacha20poly1305::open(key, nonce, aad, data, tag)
+    }
+    fn chacha20_djb_xor(key: &[u8; 32], nonce: &[u8; 8], counter: u64, data: &mut [u8]) {
+        crate::chacha20::xor_djb(key, nonce, counter, data)
+    }
+    fn poly1305(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
+        crate::poly1305::poly1305(key, data)
     }
     fn aes_gcm_seal(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], Error> {
         crate::gcm::AesGcm::new(key)?.seal(nonce, aad, data)

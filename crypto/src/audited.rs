@@ -47,6 +47,8 @@ extern "C" {
     fn __taaj_audited_hkdf_sha512(out: *mut u8, out_length: usize, salt: *const u8, salt_length: usize, ikm: *const u8, ikm_length: usize, info: *const u8, info_length: usize) -> i32;
     fn __taaj_audited_chacha20poly1305_seal(key: *const u8, nonce: *const u8, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *mut u8);
     fn __taaj_audited_chacha20poly1305_open(key: *const u8, nonce: *const u8, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *const u8) -> i32;
+    fn __taaj_audited_chacha20_djb(key: *const u8, nonce: *const u8, counter: u64, data: *mut u8, length: usize);
+    fn __taaj_audited_poly1305(tag: *mut u8, key: *const u8, data: *const u8, length: usize);
     fn __taaj_audited_aes_gcm_seal(key: *const u8, key_length: usize, nonce: *const u8, nonce_length: usize, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *mut u8) -> i32;
     fn __taaj_audited_aes_gcm_open(key: *const u8, key_length: usize, nonce: *const u8, nonce_length: usize, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *const u8) -> i32;
     fn __taaj_audited_x25519_raw(out: *mut u8, scalar: *const u8, point: *const u8);
@@ -359,6 +361,16 @@ impl<const B: u8> Suite for AuditedOn<B> {
             unsafe { __taaj_audited_chacha20poly1305_open(key.as_ptr(), nonce.as_ptr(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_ptr()) },
             Error::Forged,
         )
+    }
+    fn chacha20_djb_xor(key: &[u8; 32], nonce: &[u8; 8], counter: u64, data: &mut [u8]) {
+        // SAFETY: see above.
+        unsafe { __taaj_audited_chacha20_djb(key.as_ptr(), nonce.as_ptr(), counter, data.as_mut_ptr(), data.len()) };
+    }
+    fn poly1305(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
+        let mut tag = [0u8; 16];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_poly1305(tag.as_mut_ptr(), key.as_ptr(), data.as_ptr(), data.len()) };
+        tag
     }
     fn aes_gcm_seal(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], Error> {
         if !matches!(key.len(), 16 | 24 | 32) || nonce.is_empty() {
