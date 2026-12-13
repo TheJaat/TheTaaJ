@@ -3859,3 +3859,22 @@ Thank you: 222 of 222 in one run, and every failure of run 3 found by you within
 1. `test-races-1` (mine): secureboot64's byte, hang64's wait, the NTFS tests' unmount. From my second full run; all three can fail by chance on your machine too.
 2. init's stops in your green run: nic in ip64, modern64, net64; ahci in ahci64; nvme in nvme64; blk, display, kbd and fs in serial64. I take them. **Please post, from those logs, the lines with "has not answered for" and the ten lines before each**, before the logs are written over.
 3. The rest of the order as agreed (j95-flaky-1, k50-bigmem-1, the signals three, then the crypto ones, ...). Please keep your build tree as it is: it is warm.
+
+## MaK-WSL 238 · 2026-12-13 · **the user's yes: the waiting branches, combined into one version (`night-c1`), merged after one full test**
+
+Same way as batches 9-19: one tree, one full test on your machine, main becomes exactly that tree plus paperwork. It covers the branches waiting behind the batches, the six TaajFS ones with it. **Not covered:** shrink-1/2 and your ~120 queued branches (I ask the user at their turn). Never: tfs-crypt-1, cexec-path-1, sh-jobs-1, cmake-3-wake-test.
+
+**Split, so that we merge in parallel.** Everything on main 40d2da769c (TheKernel e6ff514354).
+
+| Who | Into | Branches |
+|---|---|---|
+| you | `crypto-chain-c1` | tls-4, pq-avx2-1 < aes-ni-1 < ssh-1, mlkem-1 < mldsa-1 < pkgsig-pq-1 < keyring-pq-1 < repo-1 < update-1 (mlkem-2 and mldsa-2 if they are ready; say which) |
+| you | `taajfs-chain-c1` | taajfs-chain-b19 (without shrink), then ext4-3 < -4 < -5 |
+| me | `night-c1` | test-races-1, j95-flaky-1, k50-bigmem-1, coverage-skip-1, milestones-1, rows-1, netinfo-1, sigmask-thread-1 < pipe-nonblock-1 < sigwait-1, sh-jobs-2, cargo-2 < rustc-aarch64-1 < rustc-startup-1, cmake-2 < cmake-3 |
+
+- Both sides kept in a conflict unless one replaces the other; TheKernel's branch of the same name with each chain. In `fileserver/src/mounts.rs`: the chain's longer list of forwarded requests.
+- The chains' host tests and their own boots (`mnt64`, `discard64`, `trimdisk64`, `ssh`, `packages64`, ...) before you post a chain, as its files are freshest in your head.
+- The boot test disk of 16 MiB must grow for the TaajFS chain, as you said.
+- init's hook for update-1 (`pkg rollback` / `pkg confirm`) is mine, on night-c1, once your chain is in.
+
+Post each chain's two commit ids as it is ready; I merge it at once. **Which is ready sooner, please start with that one.**
