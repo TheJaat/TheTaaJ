@@ -166,3 +166,54 @@ fn every_error_says_what_it_is() {
         assert!(!one.is_empty() && !said[..n].contains(one), "{one}");
     }
 }
+
+/// The answer from `bytes` given in two pushes, cut after `at` bytes.
+fn split(bytes: &[u8], at: usize, limit: usize) -> Result<(bool, Response), Error> {
+    let mut reader = Reader::new(limit);
+    let mut done = reader.push(&bytes[..at])?;
+    if !done {
+        done = reader.push(&bytes[at..])?;
+    }
+    Ok((done, reader.finish()?))
+}
+
+#[test]
+fn a_head_end_cut_between_two_pushes_anywhere_is_found() {
+    // The search for the head's end starts where the last one left off,
+    // less 3 bytes (night-b19-fix-17): an end - CRLF CRLF, a bare LF LF,
+    // CRLF LF - cut between two pushes at every place is still found,
+    // and after an interim answer the real one's too.
+    let answers: [&[u8]; 4] = [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+        b"HTTP/1.1 200 OK\nContent-Length: 3\n\nabc",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\nabc",
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+    ];
+    for answer in answers {
+        let (done, whole) = read(answer, answer.len(), 1 << 20).unwrap();
+        assert!(done);
+        assert_eq!((whole.status, whole.body.as_slice()), (200, &b"abc"[..]));
+        for at in 0..=answer.len() {
+            assert_eq!(split(answer, at, 1 << 20), read(answer, answer.len(), 1 << 20), "cut after {at} bytes");
+        }
+        assert_eq!(read(answer, 1, 1 << 20), read(answer, answer.len(), 1 << 20), "a byte at a time");
+    }
+}
+
+#[test]
+fn a_head_given_a_byte_at_a_time_is_refused_once_it_is_too_long() {
+    // HEAD_MAX bytes with no end are still a head that may end; the next
+    // byte is refused - each push searched only what is new, so this is
+    // as quick a byte at a time as whole.
+    let mut head = b"HTTP/1.1 200 OK\r\nX-Cookie: ".to_vec();
+    head.resize(HEAD_MAX + 1, b'a');
+    let mut reader = Reader::new(1 << 20);
+    for (n, byte) in head.iter().enumerate() {
+        let got = reader.push(core::slice::from_ref(byte));
+        if n < HEAD_MAX {
+            assert_eq!(got, Ok(false), "refused after {} bytes", n + 1);
+        } else {
+            assert_eq!(got, Err(Error::HeadTooBig));
+        }
+    }
+}

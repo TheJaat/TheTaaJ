@@ -111,6 +111,12 @@ pub struct Reader {
     /// Bytes not yet read: the head while it is coming, then the body's
     /// raw bytes while chunks are being taken out of them.
     pending: Vec<u8>,
+    /// While the head is coming: how much of `pending` has been searched
+    /// for its end and has none. The next search starts 3 bytes before
+    /// it - an end split between pushes is still found - so a head that
+    /// comes a byte at a time is searched once, not once per byte
+    /// (night-b19-fix-17: 16 KiB that way took hours under Miri).
+    searched: usize,
     head: Option<(u16, Vec<(String, String)>, Framing)>,
     body: Vec<u8>,
     chunk: Chunk,
@@ -119,7 +125,7 @@ pub struct Reader {
 impl Reader {
     /// A reader that refuses a body longer than `limit` bytes.
     pub fn new(limit: usize) -> Reader {
-        Reader { limit, pending: Vec::new(), head: None, body: Vec::new(), chunk: Chunk::Size }
+        Reader { limit, pending: Vec::new(), searched: 0, head: None, body: Vec::new(), chunk: Chunk::Size }
     }
 
     /// The status, once the head has come.
@@ -134,12 +140,16 @@ impl Reader {
         while self.head.is_none() {
             // The head's end: an empty line, CRLF or a bare LF (RFC 9112,
             // 2.2 lets a reader take either) - whichever comes first.
-            let crlf = find(&self.pending, b"\r\n\r\n").map(|e| e + 4);
-            let lf = find(&self.pending, b"\n\n").map(|e| e + 2);
+            // Searched from where the last search left off, less the
+            // 3 bytes an end split between pushes can have before it.
+            let from = self.searched.saturating_sub(3);
+            let crlf = find(&self.pending[from..], b"\r\n\r\n").map(|e| from + e + 4);
+            let lf = find(&self.pending[from..], b"\n\n").map(|e| from + e + 2);
             let Some(end) = [crlf, lf].into_iter().flatten().min() else {
                 if self.pending.len() > HEAD_MAX {
                     return Err(Error::HeadTooBig);
                 }
+                self.searched = self.pending.len();
                 return Ok(false);
             };
             if end > HEAD_MAX {
@@ -147,6 +157,9 @@ impl Reader {
             }
             let head = read_head(&self.pending[..end])?;
             self.pending.drain(..end);
+            // What follows - the body, or the real answer after an
+            // interim one - has not been searched.
+            self.searched = 0;
             // An interim answer: the real one follows.
             if (100..200).contains(&head.0) {
                 continue;
