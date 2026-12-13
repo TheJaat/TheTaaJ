@@ -148,8 +148,21 @@ impl Service {
 
     fn run(mut self, look: Handle, change: Handle) -> i64 {
         loop {
-            let Ok(index) = taaj::object_wait(&[look, change]) else { return 2 };
-            let channel = if index == 0 { look } else { change };
+            // The watchers' channels too: one is ready when its watcher has
+            // gone (nobody sends on them), and is closed at once. Kept until
+            // the next change of what it watched, as it was, each program
+            // that watched and ended left a channel here - a display started
+            // again did (night-b8: boot64-test's count of channels). As many
+            // as one wait takes; the rest go at a change, as before.
+            let mut waiting: Vec<Handle> = alloc::vec![look, change];
+            waiting.extend(self.watchers.iter().map(|&(_, watcher)| watcher).take(abi::WAIT_HANDLES_MAX as usize - 2));
+            let Ok(index) = taaj::object_wait(&waiting) else { return 2 };
+            if index >= 2 {
+                let (_, gone) = self.watchers.remove(index - 2);
+                let _ = taaj::close(gone);
+                continue;
+            }
+            let channel = waiting[index];
             let mut message = [0u8; MESSAGE_MAX];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return 0 };
@@ -193,9 +206,16 @@ impl Service {
                     reply.push(b'\n');
                 }
             }
+            // Only what can be waited on is kept: `run` waits on every
+            // watcher, and one bad handle would end that wait for all.
             Some(settings::Request::Watch(settings::Watch { prefix })) if count >= 2 => {
-                watchers.push((String::from(prefix), handles[1]));
-                reply.push(OK);
+                if taaj::poll(&handles[1..2]).is_ok() {
+                    watchers.push((String::from(prefix), handles[1]));
+                    reply.push(OK);
+                } else {
+                    let _ = taaj::close(handles[1]);
+                    reply.push(REFUSED);
+                }
             }
             Some(settings::Request::Set(settings::Set { text })) if channel == change => match split(text).map(|(name, value)| (name, value, table.set(name, value))) {
                 Some((name, value, Ok(changed))) => {
