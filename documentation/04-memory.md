@@ -138,7 +138,7 @@ Rust notes. `<U, R, I>` are **generic parameters**; the `where` clause says what
 
 **Memory in two goes** (entry 053). Before the kernel has its own page tables it can only touch the part of memory the boot tables reach: `mmu::early_reach()`, the first 4 GiB on a PC, the one GiB the kernel was loaded in on AArch64. The bitmap and every new page table must be written in that time. So `mm::init` hands memory to the allocator in two goes: what is in reach first, the tables built from it, then the rest.
 
-`kernel/kernel64/src/mm.rs:372-376`
+`kernel/kernel64/src/mm.rs:506-510`
 ```rust
     // The first go: only the memory in reach.
     for range in usable().filter_map(|r| inside(&r, &reach)) {
@@ -147,7 +147,7 @@ Rust notes. `<U, R, I>` are **generic parameters**; the `where` clause says what
     reserve_occupied(&mut frames);
 ```
 
-`kernel/kernel64/src/mm.rs:421-434`
+`kernel/kernel64/src/mm.rs:555-568`
 ```rust
     // The second go: the tables are built, so the memory out of reach
     // can join. Then everything occupied is marked again - a region
@@ -317,7 +317,7 @@ This chapter speaks of 4 KiB pages and 2 MiB big pages, the default everywhere.
 
 **Each CPU's frames** (K69, entry 271). A page fault in a program takes a frame from its own CPU's store of up to 16, and refills 16 at a time under one take of the allocator's lock:
 
-`kernel/kernel64/src/mm.rs:138-160`
+`kernel/kernel64/src/mm.rs:146-168`
 ```rust
 /// A frame for a program's page (K69), not zeroed: from this CPU's own,
 /// filled from the allocator when they run out. None rather than a
@@ -440,7 +440,7 @@ The offset is 0 while the boot tables map memory at its own address, and `DIRECT
 
 **The kernel's own terms for flags.** Callers never see a CPU's bits. They ask in `Flags`, whose numbers happen to be x86_64's:
 
-`kernel/kernel64/src/paging.rs:57-86`
+`kernel/kernel64/src/paging.rs:58-87`
 ```rust
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Flags(u64);
@@ -478,7 +478,7 @@ impl Flags {
 
 A `Format` turns `Flags` into each CPU's entry. On AArch64 several bits have the opposite sense (a READ_ONLY bit instead of a WRITABLE one), and execute permission is split between the kernel and user mode:
 
-`kernel/kernel64/src/paging.rs:417-426`
+`kernel/kernel64/src/paging.rs:482-491`
 ```rust
                 // Execution is allowed to at most one side: a page the
                 // kernel may run is never runnable by programs, and the
@@ -496,7 +496,7 @@ The same `Format` also knows the shape of the tree: four levels, five with x86's
 
 **The walk.** `translate` walks the tables the way the CPU would. It is used by the kernel and by every host test:
 
-`kernel/kernel64/src/paging.rs:920-949`
+`kernel/kernel64/src/paging.rs:1077-1106`
 ```rust
     /// Walks the tables the way the CPU would.
     pub fn translate(&self, virt: VirtAddr) -> Option<Translation> {
@@ -532,7 +532,7 @@ The same `Format` also knows the shape of the tree: four levels, five with x86's
 
 Level numbering in the code: level 1 is always the last (4 KiB pages), level 2 the one with 2 MiB pages, the root is `levels()`. `self.table(frame)` turns a physical table address into a slice through the offset, inside an `unsafe` block:
 
-`kernel/kernel64/src/paging.rs:748-756`
+`kernel/kernel64/src/paging.rs:867-875`
 ```rust
     /// The table at physical address `frame`.
     #[allow(clippy::mut_from_ref)] // the tables live outside `self`
@@ -549,7 +549,7 @@ Rust notes. **`unsafe`** marks code whose correctness the compiler cannot check,
 
 **Mapping.** `map` walks down, creating missing tables as it goes, and refuses to overwrite:
 
-`kernel/kernel64/src/paging.rs:793-833`
+`kernel/kernel64/src/paging.rs:912-952`
 ```rust
     pub fn map(
         &mut self,
@@ -600,7 +600,7 @@ Rust notes. `Result<(), MapError>` is either `Ok(())` (success, nothing to retur
 
 **One kernel half, shared.** Every process's tree has the same upper half: `new_user` copies the kernel's top-level entries once, and `fill_kernel_slots` makes sure the kernel never adds a new top-level entry later, so the copies never go stale. On AArch64 there is nothing to copy: TTBR1 holds the kernel's tree, TTBR0 the process's.
 
-`kernel/kernel64/src/paging.rs:640-657`
+`kernel/kernel64/src/paging.rs:759-776`
 ```rust
     pub unsafe fn new_user(
         frames: &mut impl FrameSource,
@@ -624,7 +624,7 @@ Rust notes. `Result<(), MapError>` is either `Ok(())` (success, nothing to retur
 
 Tearing down frees every table of the lower half and every `OWNED` frame below it, and nothing else:
 
-`kernel/kernel64/src/paging.rs:711-732`
+`kernel/kernel64/src/paging.rs:830-851`
 ```rust
     fn free_table(&self, frame: PhysAddr, level: u32, frames: &mut impl FrameSource) {
         let table = self.table(frame);
@@ -794,7 +794,7 @@ Four conditions, each a `return false`: the window lies wholly inside one reserv
 
 **Splitting.** `munmap`, `madvise(MADV_DONTNEED)` and `mprotect` on part of a big page split it first: a new last-level table of 512 entries with the same frames and flags is written and swapped in. Every address translates as before, so no flush is needed:
 
-`kernel/kernel64/src/paging.rs:881-901`
+`kernel/kernel64/src/paging.rs:1000-1020`
 ```rust
     /// Splits the 2 MiB page `virt` is in, if it is one, into 512 pages
     /// of 4 KiB: the same frames, the same flags (K91). True if it was.
@@ -823,7 +823,7 @@ Each of the 512 small pages keeps the `OWNED` flag, so tearing down still frees 
 
 **For memory objects** (K93, entry 272). A memory object (section 6) of 2 MiB or more is made from buddy blocks 512 frames at a time, and mapped on a 2 MiB boundary. Where a run of 512 side-by-side frames lands on a boundary, it becomes one big page:
 
-`kernel/kernel64/src/process.rs:513-531`
+`kernel/kernel64/src/process.rs:775-793`
 ```rust
             // 512 frames side by side, on a 2 MiB boundary: one big page
             // (K93), so a 3 GiB object is 1536 entries, not 786432.
@@ -945,7 +945,7 @@ Rust notes. `*mut FreeBlock` is a **raw pointer**: like a C pointer, with no lif
 
 **The kernel's heap** lives at `0xFFFF_C000_0000_0000`, starts at 1 MiB, and grows by mapping fresh frames at its end, at least 1 MiB at a time, up to 256 MiB (`HEAP_INITIAL`, `HEAP_GROWTH`, `HEAP_MAX`). It is registered as Rust's allocator:
 
-`kernel/kernel64/src/mm.rs:534-537`
+`kernel/kernel64/src/mm.rs:668-671`
 ```rust
 /// What `alloc` - Box, Vec, String, ... - uses for memory.
 #[global_allocator]
@@ -973,7 +973,7 @@ pub fn class_size(class: usize) -> usize {
 
 Each CPU keeps up to 16 free blocks per class. A small `alloc` takes from its own CPU's stack under that CPU's lock only; when empty, it takes 8 from the heap at once under the heap's lock:
 
-`kernel/kernel64/src/mm.rs:545-575`
+`kernel/kernel64/src/mm.rs:679-709`
 ```rust
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // Small: from this CPU's own blocks (K200), filled from the heap
@@ -1012,7 +1012,7 @@ A small `dealloc` keeps the block on its CPU's stack; when that is full, half go
 
 **The heap gives back** (K85, entry 268). When a free block at the heap's end reaches 2 MiB, `dealloc` only sets a flag: it runs with the heap locked and often with interrupts off, and unmapping needs every CPU. On the way out of the next system call, `trim_heap` gives every CPU's kept blocks back first (one kept block at the heap's end would hold the whole tail), takes the tail out of the free list, unmaps it 64 pages at a time, tells every CPU to forget them, and frees the frames:
 
-`kernel/kernel64/src/mm.rs:647-666`
+`kernel/kernel64/src/mm.rs:781-800`
 ```rust
 pub fn trim_heap() -> usize {
     if !TRIM_WANTED.swap(false, Ordering::Relaxed) {
@@ -1142,7 +1142,7 @@ Making a plain object takes its frames 2 MiB at a time while it can (for big pag
         object.frames.try_reserve_exact(pages as usize).ok()?;
 ```
 
-`kernel/kernel64/src/memory_object.rs:249-267`
+`kernel/kernel64/src/memory_object.rs:274-292`
 ```rust
         mm::with_frames(|frames| {
             // 2 MiB at a time while it can (K93): 512 frames side by side,
@@ -1176,7 +1176,7 @@ Under host load the gap reached 2970 ms and a service missed its 2-second watchd
 
 Rust notes. `Vec::try_reserve_exact` asks for room and returns an error instead of panicking when the kernel heap has none; `.ok()?` turns that error into `None` and returns it. `frames.allocate_for_program()?` inside the closure does the same: the closure returns `Option<()>`, and the outer `?` after `with_frames(...)` passes a failure on. If the object is half made when that happens, it is dropped, and its `Drop` gives back what it had:
 
-`kernel/kernel64/src/memory_object.rs:468-478`
+`kernel/kernel64/src/memory_object.rs:632-642`
 ```rust
         if let Some(account) = &self.account {
             account.uncharge(self.frames.len() as u64);
@@ -1295,7 +1295,7 @@ Rust notes. This is an **enum that carries data**: each variant can hold differe
 
 **Permissions.** The handle's rights decide: a handle with only `READ` can only be mapped read-only. Shared memory is never executable:
 
-`kernel/kernel64/src/process.rs:453-477`
+`kernel/kernel64/src/process.rs:715-739`
 ```rust
 pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
@@ -1494,7 +1494,7 @@ A hotel that reserves a whole corridor for a conference but only makes up a room
 
 `MEMORY_RESERVE` (call 31, entry 096) records a region in the mapping area as `Mapping::Reserved` and maps nothing:
 
-`kernel/kernel64/src/process.rs:645-658`
+`kernel/kernel64/src/process.rs:927-940`
 ```rust
 pub fn reserve_memory(size: u64, writable: u64) -> Result<u64, Error> {
     let writable = match writable {
@@ -1514,7 +1514,7 @@ pub fn reserve_memory(size: u64, writable: u64) -> Result<u64, Error> {
 
 **The fault.** On x86, the page fault handler passes a user-mode fault that is "not present" (or a write to a present page, for copy-on-write) to `fault_in`; instruction fetches are never filled:
 
-`kernel/kernel64/src/arch/x86_64/idt.rs:513-529`
+`kernel/kernel64/src/arch/x86_64/idt.rs:718-734`
 ```rust
         // Or a write to a page that is there but read-only: a program's
         // page still shared with its file, copied now (K87).
@@ -1682,7 +1682,7 @@ A fault on an untouched page asks `Protections::at`; a page with no access is ne
 
 **`PROT_NONE` on a touched page** is the clever part. Unmapping it would lose the bytes, and `mprotect(PROT_NONE)` followed by `mprotect(PROT_READ|PROT_WRITE)` must give them back. So the page stays mapped *without `USER`*: present for the kernel, refused to the program by the CPU, and refused by every system call because `with_user_pages` has always demanded `USER`:
 
-`kernel/kernel64/src/process.rs:660-673`
+`kernel/kernel64/src/process.rs:942-955`
 ```rust
 /// The flags of a touched page of reserved memory with `access`. A
 /// page with no access keeps its frame, mapped for the kernel only:
@@ -1731,7 +1731,7 @@ In libc, `madvise(MADV_DONTNEED)` is `MEMORY_DISCARD`, and `munmap` of part of a
 
 **The unmap race** (entry 102). Until then a system call found the physical pages of a user buffer under the process's locks, let the locks go, then copied. In between, another thread could unmap the buffer, its frames be given to someone else, and the copy land in memory no longer the program's. `with_user_pages` now runs the copy as a closure *while* the locks are held:
 
-`kernel/kernel64/src/process.rs:1970-1984`
+`kernel/kernel64/src/process.rs:3197-3211`
 ```rust
 /// `with_user_pages`' work, with the process's locks held.
 fn user_pages_locked<R>(process: &Arc<Process>, pointer: u64, end: u64, write: bool, shoot: &mut bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Error> {
@@ -1834,7 +1834,7 @@ Only the CPUs whose active root is this process's tables are interrupted. Each f
 
 Rust notes. `AtomicBool` and friends are values that several CPUs may read and write at once without a lock. `Ordering::SeqCst` is the strongest **memory ordering**: all CPUs agree on one order of these operations. `#[cfg(target_arch = "x86_64")] mod x86 { ... }` compiles that module only for x86; on AArch64 `shootdown` is an empty function, because `mmu::flush` already broadcast:
 
-`kernel/kernel64/src/arch/aarch64/mmu.rs:400-406`
+`kernel/kernel64/src/arch/aarch64/mmu.rs:406-412`
 ```rust
 pub fn flush(virt: u64) {
     // SAFETY: only discards remembered translations. The instruction
@@ -1869,7 +1869,7 @@ pub fn enter(cpu: usize, space: &Space) -> (u16, bool) {
 
 The switch loads the tables with the tag, and with bit 63 of CR3 set ("keep what is remembered") unless `forget`:
 
-`kernel/kernel64/src/arch/x86_64/mmu.rs:276-278`
+`kernel/kernel64/src/arch/x86_64/mmu.rs:285-287`
 ```rust
 pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, user_root: u64) {
     let value = if tags_on() { root | u64::from(tag) | if forget { 0 } else { CR3_KEEP } } else { root };
@@ -1921,7 +1921,7 @@ Working on a printed copy of a shared document and typing your changes back into
 
 Entry 103 chose **copy and write back**, in libc. A shared, writable mapping is reserved memory with the file read in, plus a record of where it came from and a `dup` of the descriptor (so a program may close its descriptor right after `mmap`, as Unix programs often do). It is written back at three moments: `msync`, `munmap` (the part being unmapped, before its memory is discarded) and normal exit (an `atexit` handler registered once with `pthread_once`). Write-back never makes the file longer:
 
-`libc/c/mmap.c:77-93`
+`libc/c/mmap.c:78-94`
 ```c
 /* Writes `length` bytes of shared mapping `m` from `from` back to its
  * file - only what came from the file: a mapping never makes the file
@@ -2029,7 +2029,7 @@ Rust notes. `compare_exchange(expected, new, ...)` writes `new` only if the valu
 
 The process holds an `Arc` of the object while it lives (`image` in `Process`), so the frames are not freed under it. `taaj::start` and libc's `posix_spawn` seal the image once the file service has filled it (the service unmaps its writable mapping before replying, so the seal is not refused):
 
-`user/src/start.rs:53-58`
+`user/src/start.rs:78-83`
 ```rust
         Ok(size) if size > 0 && size <= abi::PROGRAM_IMAGE_MAX => match crate::memory_create(size) {
             Ok(image) if files.read_into(&path, image) == Ok(size) => {
@@ -2093,7 +2093,7 @@ A class sharing one textbook on a table. Anyone may read it. The first student w
 
 **Program data** (K87, entry 272). At load, a page of a *writable* segment of a sealed image is shared too, read-only, when all of it is the file's bytes. The process records these ranges (`cow` in `Process`):
 
-`kernel/kernel64/src/process.rs:1330-1340`
+`kernel/kernel64/src/process.rs:1771-1781`
 ```rust
                 // A writable page is shared read-only until it is written
                 // (K87): then it gets a copy of its own.
@@ -2112,7 +2112,7 @@ A class sharing one textbook on a table. Anyone may read it. The first student w
 
 **The fault.** A write to a present, read-only page used to be fatal. Since K87 the handlers pass it to `fault_in`, which asks `copy_on_write` first:
 
-`kernel/kernel64/src/process.rs:821-853`
+`kernel/kernel64/src/process.rs:1162-1194`
 ```rust
 fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
     // The mappings' lock is held through the copy, so that the mapping
@@ -2155,7 +2155,7 @@ Rust notes. `matches!(value, pattern)` is a macro that returns `true` if the val
 
 **The kernel's own writes.** A `read()` into a COW page must copy it first. The kernel's copies run with the process's locks held, so a fault inside them cannot be handled; instead `with_user_pages` runs `copy_on_write` over every page it will write *before* taking any lock:
 
-`kernel/kernel64/src/process.rs:1943-1951`
+`kernel/kernel64/src/process.rs:3170-3178`
 ```rust
     // Pages still the sealed file's get their own copies first (K87),
     // before the locks are taken below.
@@ -2170,7 +2170,7 @@ Rust notes. `matches!(value, pattern)` is a macro that returns `true` if the val
 
 **libc's `MAP_PRIVATE`.** `mmap` of a regular file with `MAP_PRIVATE` reads the file once into a new memory object, seals it, and maps it private (or read-only without `PROT_WRITE`). A second private mapping of the same file at the same place, unchanged since (same device, inode, size and modification time), shares the first's object. Since entry 322 libc first asks the file service for a shared copy (section 21) and only falls back to this.
 
-`libc/c/mmap.c:154-160`
+`libc/c/mmap.c:155-161`
 ```c
     for (size_t i = 0; i < mapping_count; i++) {
         struct mapping *o = &mappings[i];
@@ -2224,7 +2224,7 @@ A blank form on a stand in a post office: everyone may look at the one sample. O
 
 The frame is made at boot and never freed:
 
-`kernel/kernel64/src/mm.rs:467-471`
+`kernel/kernel64/src/mm.rs:601-605`
 ```rust
     // The shared zero page (K92): one frame of zeros, never freed.
     let zero = frames.allocate().expect("no frame for the zero page");
@@ -2307,7 +2307,7 @@ A bank that used to let customers wait in the back office, trusting the "staff o
 
 On the PC (K94, entry 274), each process may have a **shadow root**: a second top-level table with the same lower half as its real table (kept in step by `map`, section 3) and, above, a "kernel part" mapping only the entry code (a section of its own, `.text.user_entry`), the IDT, each CPU's GDT and TSS, each CPU's block (which holds the entry stack an interrupt from user mode arrives on), and each CPU's double-fault and NMI stacks:
 
-`kernel/kernel64/src/paging.rs:659-672`
+`kernel/kernel64/src/paging.rs:778-791`
 ```rust
     /// Gives these tables a root for user mode (K94): the lower half as
     /// `root` has it, kept so; the upper half `kernel_part`'s - the few
@@ -2405,7 +2405,7 @@ A hotel that gives each guest a random room number instead of always putting the
 
 Entry 255 randomised two things per process (K25), from the kernel's random generator (`random::number`):
 
-`kernel/kernel64/src/process.rs:1502-1516`
+`kernel/kernel64/src/process.rs:2176-2190`
 ```rust
 /// Where a new process's stack ends, and its mapping area searched
 /// from a random base (K25). Page-aligned, as libc's `_start` relies on
@@ -2536,7 +2536,7 @@ The **default limit** is the memory free at boot less a sixteenth, at least 16 M
 
 And every system call that allocates in the kernel is refused at one gate, when half the reserve is gone, before it has taken anything:
 
-`kernel/kernel64/src/syscall.rs:23-30`
+`kernel/kernel64/src/syscall.rs:35-42`
 ```rust
     // A call that allocates in the kernel is refused here, before it has
     // taken anything, when the kernel's reserve is half gone (K85): one
@@ -2550,7 +2550,7 @@ And every system call that allocates in the kernel is refused at one gate, when 
 
 **Ending a program.** A program whose page fault finds no room is ended with the reason in the log:
 
-`kernel/kernel64/src/process.rs:961-972`
+`kernel/kernel64/src/process.rs:1308-1319`
 ```rust
 pub fn out_of_memory(fault: Fault) -> ! {
     match fault {
@@ -2661,7 +2661,7 @@ A library that keeps only part of its collection on the shelves and the rest in 
 
 **Paged objects** (K88, entry 307). `memory_paged(size, channel, key, flags)` (call 65) makes an object with no pages. Its maker, the pager, holds the other end of `channel`. Each page is in one of four states:
 
-`kernel/kernel64/src/memory_object.rs:38-49`
+`kernel/kernel64/src/memory_object.rs:46-57`
 ```rust
 /// A page of a paged object (K88).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2679,7 +2679,7 @@ pub enum Page {
 
 A touch of a missing page faults. `paged_fault` looks under the object's page lock; if the page is there, it maps it there and then, so an eviction cannot start between the look and the mapping. If not, it asks the pager once (`FILL` with the key and offset) and waits:
 
-`kernel/kernel64/src/process.rs:935-956`
+`kernel/kernel64/src/process.rs:1282-1303`
 ```rust
         // Not there: the pager asked, and a wait until the page comes -
         // or an eviction ends, or the page goes missing again, when it
@@ -2951,7 +2951,7 @@ Bounds: 16 MiB and 64 copies; the least recently given goes first; a copy that g
 
 **libc** (`mmap.c`, `__taaj_file_map`) asks for MAP first for every private mapping of a file, and maps the answer read-only, or copy-on-write if writable (section 14), so a written page becomes the writer's own:
 
-`libc/c/mmap.c:174-183`
+`libc/c/mmap.c:175-184`
 ```c
     unsigned long long given, given_bytes;
     if (__taaj_file_map(fd, offset, rounded, &given, &given_bytes) == 0) {

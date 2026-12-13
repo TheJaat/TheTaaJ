@@ -142,7 +142,7 @@ Exceptions on AArch64 also differ from x86. x86 has a table of 256 *addresses* (
 
 `exception_common` saves the rest of the 31 registers and calls the Rust function `exception(vector, &mut frame)`. The syndrome is decoded by `kernel64::aarch64::Syndrome`, which says at which table level a page walk gave up:
 
-`kernel/kernel64/src/aarch64.rs:265-274`
+`kernel/kernel64/src/aarch64.rs:270-279`
 ```rust
         let status = (self.0 & 0x3F) as u8;
         let level = status & 0b11;
@@ -268,7 +268,7 @@ QEMU's UEFI firmware for `virt` describes the machine with ACPI by default and t
 
 Entry 294 brought the PC's boot menu to this loader. If the partition has `\kernel\menu.cfg`, the loader lists it (number keys, Enter, a timeout, "e" to edit). A kernel on AArch64 gets no boot-information block, so the chosen command line goes where every AArch64 kernel looks: the device tree's `/chosen` node, property `bootargs`. The loader rewrites the tree's structure block token by token to put `bootargs` first in `/chosen` (or makes a `/chosen` if there is none). The kernel reads it in `Machine::read`:
 
-`kernel/kernel64/src/devicetree.rs:842-846`
+`kernel/kernel64/src/devicetree.rs:1110-1114`
 ```rust
         machine.serial = Machine::find_serial(tree);
         if let Some(line) = tree.find("/chosen").and_then(|chosen| chosen.text("bootargs")) {
@@ -376,7 +376,7 @@ fn number(bytes: &[u8], offset: usize) -> Option<u32> {
 
 `Machine::read(&tree)` makes one pass and fills a fixed-size summary: memory (nodes with `device_type = "memory"`), CPUs, the PL011 that `/chosen` names, its clock through a phandle, the GIC (`arm,gic-v3`, or `arm,cortex-a15-gic` and relatives for version 2), the timer's interrupts, PSCI's method, the virtio places, the PCI host bridge, reserved memory from both the header list and `/reserved-memory`. Nodes with `status = "disabled"` are not used. The firmware method, for example:
 
-`kernel/kernel64/src/devicetree.rs:813-819`
+`kernel/kernel64/src/devicetree.rs:1018-1024`
 ```rust
             if node.is_compatible("arm,psci") || node.is_compatible("arm,psci-0.2") || node.is_compatible("arm,psci-1.0") {
                 machine.firmware_call = match node.text("method") {
@@ -389,7 +389,7 @@ fn number(bytes: &[u8], offset: usize) -> Option<u32> {
 
 The tree is read before the first character is printed, because it says where the serial port is:
 
-`kernel/kernel64/src/main.rs:300-310`
+`kernel/kernel64/src/main.rs:384-394`
 ```rust
     // The device tree first, and silently: it says where the serial
     // port is, so nothing can be said until it has been read.
@@ -507,7 +507,7 @@ pub enum Format {
 
 An `enum` in Rust is a type whose value is one of a list of variants. In entry 052 it had two (`X86_64`, `AArch64`); entry 306 added the RISC-V shapes and LA57 (later sections). The AArch64 half of `leaf_entry` is where the bit table becomes code:
 
-`kernel/kernel64/src/paging.rs:392-431`
+`kernel/kernel64/src/paging.rs:457-496`
 ```rust
             Format::AArch64 => {
                 let user = flags.contains(Flags::USER);
@@ -608,7 +608,7 @@ pub unsafe fn install_kernel_tables(root: u64, _no_execute: bool) {
 
 The kernel then checks its tables against the CPU, with `at`:
 
-`kernel/kernel64/src/arch/aarch64/mmu.rs:378-395`
+`kernel/kernel64/src/arch/aarch64/mmu.rs:384-401`
 ```rust
 pub fn cpu_translate(virt: u64, write: bool) -> Option<u64> {
     let result: u64;
@@ -960,7 +960,7 @@ For stack overflow, every kernel stack is a 64 KiB slot starting at a multiple o
 
 The second and third lines swap `x0` and `sp` without a spare register, by adding and subtracting; the two after the test undo it. Entry 055 notes Linux does the same in the same place. If bits 13 to 15 are all zero (the guard page or the one above it), the frame goes on a 12 KiB stack kept for this. The mask is computed from the page size:
 
-`kernel/kernel64/src/arch/aarch64/vectors.rs:323-330`
+`kernel/kernel64/src/arch/aarch64/vectors.rs:324-331`
 ```rust
 pub const OVERFLOW_MARGIN: u64 = {
     let two_pages = 2 * PAGE_SIZE;
@@ -1227,7 +1227,7 @@ Calling the building's security desk to unlock a door, instead of picking the lo
 
 The part with no instruction (numbers, what answers mean, which CPUs to ask for) is in `kernel64::psci`, host-tested:
 
-`kernel/kernel64/src/psci.rs:54-65`
+`kernel/kernel64/src/psci.rs:66-77`
 ```rust
 pub fn cpu_on_result(answer: u64) -> Result<(), Refusal> {
     match i64::from(answer as u32 as i32) {
@@ -1247,7 +1247,7 @@ pub fn cpu_on_result(answer: u64) -> Result<(), Refusal> {
 
 The call:
 
-`kernel/kernel64/src/arch/aarch64/smp.rs:125-145`
+`kernel/kernel64/src/arch/aarch64/smp.rs:162-182`
 ```rust
 pub(super) unsafe fn firmware(call: FirmwareCall, function: u64, first: u64, second: u64, third: u64) -> u64 {
     let answer: u64;
@@ -1276,7 +1276,7 @@ pub(super) unsafe fn firmware(call: FirmwareCall, function: u64, first: u64, sec
 
 What the new CPU must be told is one block of memory, filled by the boot CPU from its own registers:
 
-`kernel/kernel64/src/arch/aarch64/smp.rs:48-65`
+`kernel/kernel64/src/arch/aarch64/smp.rs:85-102`
 ```rust
 #[repr(C)]
 struct Start {
@@ -1328,7 +1328,7 @@ The new CPU starts at `secondary_start` with the MMU off. It borrows the boot CP
 
 From then on, "which CPU am I?" is one instruction:
 
-`kernel/kernel64/src/arch/aarch64/mod.rs:147-152`
+`kernel/kernel64/src/arch/aarch64/mod.rs:187-192`
 ```rust
 pub fn cpu() -> usize {
     let number: u64;
@@ -1418,7 +1418,7 @@ A wall of numbered sockets. The building plan says where every socket is, but to
 
 The identification is in the `virtio` crate and takes *a way to read a register* instead of an address, so it can be tested with an array on the host:
 
-`virtio/src/lib.rs:157-174`
+`virtio/src/lib.rs:159-176`
 ```rust
     /// Reads what is at one place, through `read` (a register offset in,
     /// its value out). The order matters: nothing but the magic number
@@ -1456,7 +1456,7 @@ The identification is in the `virtio` crate and takes *a way to read a register*
 
 The device tree gives each place's interrupt as three cells (kind, number within the kind, flags), converted to the GIC's own numbering:
 
-`kernel/kernel64/src/devicetree.rs:606-609`
+`kernel/kernel64/src/devicetree.rs:612-615`
 ```rust
 pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> Option<(u32, bool)> {
     let (base, count) = if kind == 1 { (16, 16) } else { (32, 1020 - 32) };
@@ -1479,7 +1479,7 @@ Entry 059 then handed a disk to a driver program, `blk`, the same driver as on t
 
 (diagram from entry 059). The "on again" is inside the wait itself, so a driver cannot forget it:
 
-`kernel/kernel64/src/interrupts.rs:142-151`
+`kernel/kernel64/src/interrupts.rs:152-161`
 ```rust
     /// Fired and not yet waited for? Asked by whoever is about to
     /// wait for the line, among other things (`object_wait`) - so if
@@ -1493,7 +1493,7 @@ Entry 059 then handed a disk to a driver program, `blk`, the same driver as on t
     }
 ```
 
-`kernel/kernel64/src/interrupts.rs:161-166`
+`kernel/kernel64/src/interrupts.rs:171-176`
 ```rust
     fn rearm(&self) {
         let source = self.source.load(Ordering::Relaxed);
@@ -1567,7 +1567,7 @@ A letterbox in a door: everything goes in and out through one slot. Writing to t
 
 The kernel's driver is short:
 
-`kernel/kernel64/src/arch/aarch64/pl011.rs:38-49`
+`kernel/kernel64/src/arch/aarch64/pl011.rs:53-64`
 ```rust
 fn read(register: usize) -> u32 {
     let base = BASE.load(Ordering::Relaxed);
@@ -1583,7 +1583,7 @@ fn write(register: usize, value: u32) {
 }
 ```
 
-`kernel/kernel64/src/arch/aarch64/pl011.rs:81-86`
+`kernel/kernel64/src/arch/aarch64/pl011.rs:98-103`
 ```rust
 fn write_byte(byte: u8) {
     while read(FLAGS) & TRANSMIT_FULL != 0 {
@@ -1749,7 +1749,7 @@ Moving into an unfurnished office building where nobody has numbered the floors 
 
 The bus comes from the device tree's `pci-host-ecam-generic` node (entry 306, item K167). The ECAM offset is one function:
 
-`kernel/kernel64/src/pci.rs:223-225`
+`kernel/kernel64/src/pci.rs:233-235`
 ```rust
 pub fn ecam_offset(address: Address, first_bus: u8, offset: u16) -> u64 {
     u64::from(address.bus - first_bus) << 20 | u64::from(address.device & 0x1F) << 15 | u64::from(address.function & 7) << 12 | u64::from(offset & 0xFFF)
@@ -1814,7 +1814,7 @@ That is why the `InterruptController::message` method takes a `requester` argume
 
 DMA coherence came in two steps. Entry 306 (K164) added `dma_sync`, a system call through one `arch::dma_sync` per CPU, and made the virtio queue sync itself:
 
-`kernel/kernel64/src/arch/aarch64/mod.rs:308-329`
+`kernel/kernel64/src/arch/aarch64/mod.rs:366-387`
 ```rust
 pub fn dma_sync(virt: u64, length: u64, to_device: bool) {
     let ctr: u64;
@@ -1948,7 +1948,7 @@ Writing the date 2026-12-07 as "07122026" in one country and "20261207" in anoth
 
 Entry 232 (K163) looked for every native-order read in the kernel, `abi`, the crates, the drivers and libc. The device tree was already read big-endian on purpose (`from_be_bytes` in the device tree section). What was wrong was all in drivers' shared memory: virtio's modern rings, the block request header, NVMe's and xHCI's structures. The virtio queue now knows which order its device uses (a legacy virtio device uses the guest's own order; a modern one is little-endian). Its accessors:
 
-`virtio/src/lib.rs:551-561`
+`virtio/src/lib.rs:673-683`
 ```rust
     fn write16(&mut self, offset: usize, value: u16) {
         let value = if self.little_endian { value.to_le() } else { value };
@@ -2048,7 +2048,7 @@ A library catalogue: more levels is adding a "wing" above "floor, shelf, box"; b
 
 Entry 306 (K162) taught `Format` every shape; entry 350 (K205) booted them. The shape is computed, not written out:
 
-`kernel/kernel64/src/paging.rs:258-266`
+`kernel/kernel64/src/paging.rs:318-326`
 ```rust
     /// How many levels the tree has: the root is level `levels()`, the
     /// last (pages) level 1. As many as the address's bits above the page
@@ -2061,7 +2061,7 @@ Entry 306 (K162) taught `Format` every shape; entry 350 (K205) booted them. The 
     }
 ```
 
-`kernel/kernel64/src/paging.rs:279-287`
+`kernel/kernel64/src/paging.rs:339-347`
 ```rust
     /// How many bits of the address each level takes: a table is one
     /// page of 8-byte entries, so 9 with 4 KiB pages (512 entries) - every
@@ -2111,7 +2111,7 @@ Programs ask the page size at run time since entry 306 (K161): system call 63 `p
 
 Five levels on the PC are switched on by the loaders (CR4.LA57 can change only with paging off; the UEFI loader briefly leaves long mode to do it). The kernel follows what it finds:
 
-`kernel/kernel64/src/mm.rs:383-390`
+`kernel/kernel64/src/mm.rs:517-524`
 ```rust
     // The shape the loader started the CPU on (K205): with five levels
     // (LA57) CR3 is the root of a five-level tree, and so must be every

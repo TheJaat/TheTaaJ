@@ -59,7 +59,7 @@ The trait also has `read_blocks`, `write_blocks` and `write_runs`, which move ru
 
 **The block protocol.** The disk driver is a separate program (chapter 09). The file service talks to it over a channel, in 512-byte sectors. A channel message is small, so the first protocol carried one sector per message. Entry 018 measured the cost: a 33 KB program took about 800 round trips to the device. The fix was to stop sending data in messages:
 
-`kernel/abi/src/lib.rs:2430-2442`
+`kernel/abi/src/lib.rs:3684-3696`
 
 ```rust
     /// Payload: the first sector (u64 LE) and how many (u32 LE, 1 to
@@ -280,7 +280,7 @@ Today there are five stores: `RamStore` (files in memory), `DiskStore` (a TaajFS
 
 **Never formatting.** `fs` asks the registry for `disk`, finds the volume, and mounts it. If there is no volume, it serves files from memory and says so. It never formats a disk: "a disk with something else on it is not this service's to erase" (the comment at the top of `fs.rs`). Volumes are made on the host with `tfstool`.
 
-`user/src/bin/fs.rs:129-148`
+`user/src/bin/fs.rs:176-195`
 
 ```rust
     let found = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
@@ -1448,7 +1448,7 @@ It works on the **text alone**. That is correct only because, at the time, TheTa
 
 **The shell** keeps one string and has `cd` and `pwd`. The check is one question to the service, "is that a directory?", over the read-only channel:
 
-`user/src/bin/shell.rs:852-865`
+`user/src/bin/shell.rs:1114-1127`
 
 ```rust
     fn chdir(&self, argument: &str) -> Result<(), String> {
@@ -2195,7 +2195,7 @@ A `match` arm can carry a **guard** (`if (self.random)(out)`): `Random` is answe
 
 **`/bin` (entry 187).** Programs moved from the root into `/bin` on the run disks and the shared test disk. Nothing in TheTaaJ changed for it: the shell's search and libc's `exec` already looked in `/` and then `/bin` (entries 100, 101):
 
-`user/src/bin/shell.rs:1778-1788`
+`user/src/bin/shell.rs:2360-2370`
 
 ```rust
     fn program_path(&self, name: &str) -> String {
@@ -2390,7 +2390,7 @@ The `fat` crate's `exfat` module (entry 486, J119's first step) reads it. It che
 
 What is wrong is an error saying what. The tests' volumes come from a builder that shares no code with the reader, and `fsck.exfat` checks them. Volumes `mkfs.exfat` makes are read too, and they found the one bug the builder could not, because the builder and the reader made the same assumption:
 
-`fat/src/exfat/mod.rs:877-900`
+`fat/src/exfat/mod.rs:882-905`
 
 ```rust
 fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {

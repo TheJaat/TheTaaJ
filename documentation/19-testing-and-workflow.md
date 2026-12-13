@@ -69,7 +69,7 @@ The kernel's line needs `--lib` (only the library: the binary is the bare-metal 
 
 A typical test, from the trace rings of chapter [18](18-observability-and-debugging.md). It recreates, on the host, the exact moment a bug happened in the kernel: an interrupt's event finished before the event it interrupted.
 
-`kernel/abi/src/trace.rs:558-580`
+`kernel/abi/src/trace.rs:586-608`
 ```rust
     #[test]
     fn an_event_being_written_is_read_next_time_not_lost() {
@@ -184,7 +184,7 @@ So the boot types `forever spin &`, Enter, waits until that line ran; `top -n 2`
 
 **Waiting for the right line** (entry 109). The shell writes `[shell] ran "TEXT"` for each line it runs. A first version of `~` counted those lines: one more than before Enter meant "it ran". Under emulation the shell falls behind the typing, and the "ran" of the line *before* arrived after the next Enter - so the typer went on too early. `typed_line.py` now works out, from the keys, the exact text the shell will log (taking the display's keyboard layout into account), and `has_run` waits for that line:
 
-`kernel/kernel64/scripts/qemu-boot.sh:231-250`
+`kernel/kernel64/scripts/qemu-boot.sh:293-312`
 ```sh
         has_run() {
             ticks=$1
@@ -212,7 +212,7 @@ So the boot types `forever spin &`, Enter, waits until that line ran; `top -n 2`
 
 **When the boot is done**, and the silence limit (entry 105):
 
-`kernel/kernel64/scripts/qemu-boot.sh:170-192`
+`kernel/kernel64/scripts/qemu-boot.sh:231-253`
 ```sh
 wait_for() {
     pattern=$1
@@ -867,7 +867,7 @@ A hospital's rule that every prescription of a controlled drug carries the docto
 
 `make unsafe-check` runs `tools/unsafe-check.sh`, which lints every crate, for both CPUs where it matters, with only those two lints, as errors:
 
-`tools/unsafe-check.sh:23-35`
+`tools/unsafe-check.sh:26-38`
 ```sh
 RUST=$(sed -n 's/^channel = "\(.*\)"/\1/p' kernel/kernel64/rust-toolchain.toml)
 LINTS="-A clippy::all -D clippy::undocumented_unsafe_blocks -D clippy::missing_safety_doc"
@@ -1052,7 +1052,7 @@ For each branch, in its own tree (../TheTaaJ-night, made the first time):
 
 **A machine that slept** (entries 326, 329). A laptop or a Windows host may sleep during a run, and every boot in it then times out as if flaky. The runner compares the wall clock with the monotonic clock: the wall clock jumps over a sleep, the monotonic one does not.
 
-`tools/night-test.py:441-447`
+`tools/night-test.py:480-486`
 ```python
 # A run whose wall clock moved this many seconds more than its monotonic
 # one slept: the clocks part by milliseconds when nothing does.
@@ -1067,7 +1067,7 @@ LAST_SLEPT = [0.0]
 
 **Not rebuilding what did not change** (entry 283). Checking a branch out and merging `main` rewrites files twice, the second time with the same content but a new modification time. `make` and the LLVM build saw the new time and rebuilt everything that depended on it: on 2026-12-01 about 4 of the day's 14.6 hours went to compiling LLVM again. Now a file whose content is what it was keeps its old time:
 
-`tools/night-test.py:319-335`
+`tools/night-test.py:339-355`
 ```python
 def keep_times(before, cwd):
     """Each file whose content is what it was in `before` gets its time
@@ -1156,7 +1156,7 @@ A branch's journal entry is written with a placeholder in the file name and titl
 
 **Code from elsewhere is never numbered** (entry 348). LLVM's source happens to use the placeholder's three letters as a field name. When a port's patch file was "numbered" at merge, the patch no longer applied and a test failed on `main`. The script now skips such files:
 
-`tools/merge-item.py:86-94`
+`tools/merge-item.py:111-119`
 ```python
 # Code from elsewhere is never numbered: LLVM names a field with the
 # placeholder's three letters (utils/TableGen/X86ModRMFilters.h), and
@@ -1345,7 +1345,7 @@ Checking that you have your passport, tickets and visa before going to the airpo
 
 **`tools/ready-check.py`** (entry 283) checks: the journal entry's sections (including `## Testing note`), `lanes-check`, that every part named in the Makefile's lists exists in order, and that every `Cargo.lock` is in step with its `Cargo.toml`. `--full` adds `make unsafe-check`. It ends:
 
-`tools/ready-check.py:109-113`
+`tools/ready-check.py:150-154`
 ```python
 for problem in problems:
     print(f"ready-check: {problem}")

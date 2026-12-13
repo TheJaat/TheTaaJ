@@ -42,7 +42,7 @@ A framebuffer is a wall of light bulbs wired to a grid of switches on a table: f
 
 The bootloader asks the firmware for a 32-bit mode (BIOS VBE or UEFI GOP, see [chapter 02](02-booting.md)) and gives the kernel a description. Since entry 011 the kernel no longer draws: it wraps the framebuffer in a device memory object, and sends init the description and the handle. init starts `display`, which maps it and draws from ring 3. The description travels as this structure in the kernel's ABI crate:
 
-`kernel/abi/src/lib.rs:1812-1823`
+`kernel/abi/src/lib.rs:2802-2813`
 
 ```rust
 pub struct FramebufferInfo {
@@ -120,7 +120,7 @@ impl Format {
 
 Next, the surface that is drawn on. `Surface<'a>` holds a *borrowed* slice of pixels:
 
-`gfx/src/lib.rs:225-266`
+`gfx/src/lib.rs:234-275`
 
 ```rust
 /// Pixels to draw on.
@@ -155,7 +155,7 @@ pub struct Surface<'a> {
 
 In `display`, the framebuffer itself becomes a `Surface`. The pitch is in bytes; the stride is in pixels:
 
-`user/src/bin/display.rs:246-255`
+`user/src/bin/display.rs:271-280`
 
 ```rust
     /// The framebuffer as a surface.
@@ -172,7 +172,7 @@ In `display`, the framebuffer itself becomes a `Surface`. The pitch is in bytes;
 
 `unsafe` marks code whose safety the compiler cannot check: here, building a slice from a raw pointer returned by `memory_map`. The `// SAFETY:` comment says why it is sound. Before this, `main` refuses a framebuffer that is not 32 bits a pixel, or whose pitch is not a multiple of 4, or is smaller than the width:
 
-`user/src/bin/display.rs:1750-1753`
+`user/src/bin/display.rs:3351-3354`
 
 ```rust
     if fb.bpp != 32 || fb.width == 0 || fb.height == 0 || fb.pitch % 4 != 0 || fb.pitch / 4 < fb.width {
@@ -183,7 +183,7 @@ In `display`, the framebuffer itself becomes a `Surface`. The pitch is in bytes;
 
 **The font.** Text needs glyphs. TheTaaJ's own font is 5 x 8 pixels for printable ASCII, drawn with `#` and `.` in `console/src/font.txt`. It is turned into bits at compile time by a `const fn`, a function the compiler runs while building:
 
-`console/src/lib.rs:22-61`
+`console/src/lib.rs:25-64`
 
 ```rust
 pub mod font {
@@ -366,7 +366,7 @@ Until gpu-2 a fifth rectangle joined all five into one that held them all: an ar
 
 **Batching.** The server's main loop waits until something is ready, then takes everything already waiting, up to `BATCH` (64) messages, before drawing once. `taaj::poll` is a wait with a deadline of zero: "is any of these ready now?" (entry 019 added `object_wait_until` for this):
 
-`user/src/bin/display.rs:194-196`
+`user/src/bin/display.rs:203-205`
 
 ```rust
 /// Most messages taken in before the screen is brought up to date: a
@@ -478,7 +478,7 @@ impl Mouse {
 
 **The arrow** is a 12 x 19 picture in `gfx` (black outline, white inside), drawn with save-under:
 
-`gfx/src/lib.rs:506-539`
+`gfx/src/lib.rs:554-587`
 
 ```rust
     /// Draws it with its tip at (x, y), first saving what it covers.
@@ -585,7 +585,7 @@ Acceleration is like a car's gearbox in reverse: gentle pressure on the pedal mo
 
 The wheel goes to the program whose window's *content is under the pointer*, not the window with the keys, so a window behind can be scrolled without clicking it first:
 
-`user/src/bin/display.rs:1133-1144`
+`user/src/bin/display.rs:1947-1958`
 
 ```rust
     /// The wheel turned (K46): told to the program whose window's content
@@ -606,7 +606,7 @@ The wheel goes to the program whose window's *content is under the pointer*, not
 
 **Acceleration (entry 227)** is `input::pointer::Acceleration`:
 
-`input/src/pointer.rs:298-346`
+`input/src/pointer.rs:305-353`
 
 ```rust
 impl Acceleration {
@@ -802,7 +802,7 @@ A window server is a newspaper's layout desk. Each reporter (program) writes the
 
 The server maps the memory read-only. Because the kernel enforces rights on handles, "the server only reads" is a fact about the mapping, not a promise in the code. The worst a program can do by writing while the server reads is a torn frame:
 
-`user/src/bin/display.rs:400-407`
+`user/src/bin/display.rs:573-580`
 
 ```rust
     fn image(&self) -> Image<'_> {
@@ -847,7 +847,7 @@ After that, everything travels on the window's own channel (`gui::protocol`): th
 
 (`hidden()` since desktop-4's virtual desktops: minimised, or on another desktop.)
 
-`gui/src/desktop.rs:288-310`
+`gui/src/desktop.rs:422-444`
 
 ```rust
     /// Which part of the window (x, y) is on, if any - none of a
@@ -992,7 +992,7 @@ The window server is the stage crew, the window manager the director. The crew m
 
 Entry 210 split the decisions out. `gui::desktop::Desktop` already made every decision as pure logic, so there are now two copies of it: the manager's decides, the server's is a copy it draws. The protocol between them is `gui::wm`: the server sends `Report`s (a window `Opened`, `Existing`, `Closed`, `Focused`, `Sized`; the `Pointer`; a `Reset`; a `Shortcut` key) and the manager answers `Decision`s (`Place`, `Raise`, `Focus`, `Deliver`, `Close`, `Moved`, `Minimise`, `Restore`, `Resize`, `Menu`, `Launch`, `KeyMode`). The manager finds its decisions by running `Desktop::pointer` and comparing the stack before and after:
 
-`gui/src/wm.rs:249-278`
+`gui/src/wm.rs:266-295`
 
 ```rust
             Report::Pointer { x, y, buttons } => {
@@ -1147,7 +1147,7 @@ Resizing is like asking a painter for the same picture on a bigger canvas: the g
 
 **Minimise and the task bar (entry 213).** A minimised window is not drawn and not under the pointer (`part` returns `None` for it, as seen above). The task bar sits in the band at the top of the screen, a button for every window in the order they opened. A press on a button follows three rules:
 
-`gui/src/desktop.rs:974-989`
+`gui/src/desktop.rs:1151-1166`
 
 ```rust
         // The task bar (K40), in the band, which no window covers (K125).
@@ -1201,7 +1201,7 @@ A minimised window comes back on top with the focus; the window on top with the 
 
 **Moving and resizing by keys (entry 239).** Alt+F7 starts moving the window with the keys, Alt+F8 resizing it. The manager keeps the mode (`KeyMode`: which window, which way, where it began) and tells the server `KeyMode { on: true }`; while it is on, the server gives the manager the arrows, Enter, keypad Enter and Escape, and no other key reaches a window. Each arrow is a 16-pixel step. Ending the mode:
 
-`gui/src/wm.rs:426-446`
+`gui/src/wm.rs:466-486`
 
 ```rust
             Shortcut::EndKeys(done) => {
@@ -1273,7 +1273,7 @@ The trusted path is the emergency button in a lift: whatever the display panel s
 
 **Notifications.** A program sends `NOTIFY` and a line of UTF-8 on the windows channel, with or without a window of its own; the `notify` program does just that. The display shows each for five seconds (`NOTICE_TICKS`, 500 ticks), at most three, the oldest going first:
 
-`user/src/bin/display.rs:945-957`
+`user/src/bin/display.rs:1397-1409`
 
 ```rust
     /// A notification (K126): shown at the top right, over everything,
@@ -1587,7 +1587,7 @@ The display waits for messages *or* the next repeat, with the deadline wait from
 
 **In a program**, `edit` uses both kinds of event: the bytes for text, and `KeyCode` for Shift (selection) and for Escape, whose byte alone would start an arrow's escape sequence:
 
-`user/src/bin/edit.rs:577-601`
+`user/src/bin/edit.rs:895-919`
 
 ```rust
             // The keys themselves (K42): the modifiers, for Shift's
@@ -1711,7 +1711,7 @@ Entry 177 found that the lost Enter in `make test64` was most likely this: the d
 
 **Keys typed while the display is replaced (entry 202).** init keeps both ends of the display's channel, so a new display takes over the old one's queue. The display used to read until its `INFO` message (the framebuffer's description) and drop everything before it. Now key messages before `INFO` are kept, up to 128:
 
-`user/src/bin/display.rs:2096-2112`
+`user/src/bin/display.rs:3825-3841`
 
 ```rust
 impl EarlyKeys {
@@ -1735,7 +1735,7 @@ impl EarlyKeys {
 
 `if let [abi::display::KEY, low, high, down] = *message` is a slice pattern: it matches only a 4-byte message whose first byte is `KEY`, and names the other three. Once the screen is set up, the kept keys are taken in the order typed, through the layout, modifiers and repeat, as if they had just come:
 
-`user/src/bin/display.rs:1842-1850`
+`user/src/bin/display.rs:3492-3500`
 
 ```rust
     // The keys typed while there was no display, in the order typed:
@@ -1788,7 +1788,7 @@ The clipboard is a cloakroom: you hand in a coat (copy) and get it back at anoth
 
 The clipboard is the window server's (entry 178). It sees every key, so it is the one place that can tell the user's Ctrl+Shift+C from a program's wish. Ctrl+Shift+C, Ctrl+Shift+X and Ctrl+Shift+V are never passed to a window, neither their key codes nor their bytes (Ctrl+C's byte 0x03 would interrupt the shell's program):
 
-`user/src/bin/display.rs:703-718`
+`user/src/bin/display.rs:1065-1080`
 
 ```rust
         // Copy and paste (K120): Ctrl+Shift+C, Ctrl+Shift+X (cut, J49)
@@ -1811,7 +1811,7 @@ The clipboard is the window server's (entry 178). It sees every key, so it is th
 
 Copy: the display sends the window with the focus `Event::Copy` (or `Event::Cut`) and remembers that it asked. The program answers `Request::Copied(length)` with a memory object holding the text, made by `Window::copy`:
 
-`user/src/window.rs:288-305`
+`user/src/window.rs:295-312`
 
 ```rust
     pub fn copy(&self, text: &[u8]) -> Result<(), Error> {
@@ -1838,7 +1838,7 @@ The `(|| { ... })()` is a closure called at once: it lets `?` work inside it whi
 
 The display keeps it only if that window was the one asked, and only once; anything else is closed:
 
-`user/src/bin/display.rs:1099-1120`
+`user/src/bin/display.rs:1913-1934`
 
 ```rust
     fn copied(&mut self, id: Id, length: u32, handles: &[Handle]) {
@@ -2250,7 +2250,7 @@ The undo list is a ledger of every change with how to reverse it: "wrote 'hello'
 
 **Keys from bytes.** `gui::text::Keys` is a small state machine: `ESC [` sequences become arrows and page keys, and UTF-8 lead bytes collect their continuation bytes:
 
-`gui/src/text.rs:131-171`
+`gui/src/text.rs:142-182`
 
 ```rust
     fn ground(&mut self, byte: u8) -> Option<Key> {
@@ -2300,7 +2300,7 @@ The undo list is a ledger of every change with how to reverse it: "wrote 'hello'
 
 **Undo and redo (entry 228).** Every change goes through two primitives, put text in and take text out, each recorded as a `Change`:
 
-`gui/src/text.rs:206-220`
+`gui/src/text.rs:216-230`
 
 ```rust
 /// One change to the text, kept to be undone (J49): text put in at
@@ -2322,7 +2322,7 @@ struct Change {
 
 A letter typed right after another, where it ended, joins the last change, so Ctrl+Z takes back a word; a space ends a word:
 
-`gui/src/text.rs:865-881`
+`gui/src/text.rs:1292-1308`
 
 ```rust
     fn type_char(&mut self, c: char, typing: bool) {
@@ -2346,7 +2346,7 @@ A letter typed right after another, where it ended, joins the last change, so Ct
 
 Undo pops changes, applying each backwards, and continues while a change was marked `with_previous` (a selection typed over is two changes undone as one):
 
-`gui/src/text.rs:925-942`
+`gui/src/text.rs:1479-1496`
 
 ```rust
     fn undo_one(&mut self) {
@@ -2524,7 +2524,7 @@ The result was checked against HarfBuzz 15 for 150 words across the scripts (`tt
 
 `gui::glyphs::line` lays out a line for drawing: Arabic joined, clusters found, levels computed and the clusters reordered, brackets mirrored at odd levels. Most text takes a short way: if every character is below U+0300, each is one cell, unchanged:
 
-`gui/src/glyphs.rs:159-208`
+`gui/src/glyphs.rs:192-241`
 
 ```rust
 /// `text` laid out (see `Line`): its clusters, Arabic joined, in the

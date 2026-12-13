@@ -148,7 +148,7 @@ A handle value packs two numbers into 64 bits: a **generation** in the high 32 b
 
 When a slot is freed, its generation goes up by one:
 
-`kernel/kernel64/src/cap.rs:125-135`
+`kernel/kernel64/src/cap.rs:150-160`
 ```rust
     /// Removes `handle` from the table, returning what it held. The
     /// handle - and any copy of its number - is dead from now on.
@@ -180,7 +180,7 @@ A diagram of one process's table after handle 2 was closed and its slot reused:
 
 The host test that pins this down:
 
-`kernel/kernel64/src/cap.rs:228-239`
+`kernel/kernel64/src/cap.rs:317-328`
 ```rust
     #[test]
     fn a_closed_handle_stays_dead_when_its_slot_is_reused() {
@@ -270,7 +270,7 @@ pub mod rights {
 
 Every use checks the rights the operation needs:
 
-`kernel/kernel64/src/cap.rs:108-117`
+`kernel/kernel64/src/cap.rs:133-142`
 ```rust
     /// The object behind `handle`, if the handle has every right in
     /// `needed`.
@@ -286,7 +286,7 @@ Every use checks the rights the operation needs:
 
 And duplication can only narrow:
 
-`kernel/kernel64/src/cap.rs:175-187`
+`kernel/kernel64/src/cap.rs:211-223`
 ```rust
 impl<T: Clone> CapTable<T> {
     /// A second handle to the same object, with `rights`. The original
@@ -443,7 +443,7 @@ Look at the return type of `send`: on failure it gives the message *back* inside
 
 The limits are in the ABI crate, shared by the kernel and every program:
 
-`kernel/abi/src/lib.rs:1424-1438`
+`kernel/abi/src/lib.rs:2159-2173`
 ```rust
 /// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).
 /// A file read, a stream's piece, a pipe's write go in one message of up
@@ -480,7 +480,7 @@ Sends to a closed end fail with `PeerClosed`. A receiver first gets every messag
 
 The kernel wraps this plain `Channel` in a `Shared` struct with a lock and **wait queues** (lists of threads sleeping until something happens):
 
-`kernel/kernel64/src/ipc.rs:255-267`
+`kernel/kernel64/src/ipc.rs:273-285`
 ```rust
 fn channel_with(account: Option<Arc<Account>>, room: usize) -> (Object, Object) {
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -499,7 +499,7 @@ fn channel_with(account: Option<Arc<Account>>, room: usize) -> (Object, Object) 
 
 `|n| ...` is a **closure**: a small unnamed function that can use variables around it (here `shared`). Each end is its own `Arc<ChannelEnd>`, and both point at one `Arc<Shared>`. When every handle to an end is gone, Rust runs that end's `Drop` code (the `Drop` trait is Rust's destructor):
 
-`kernel/kernel64/src/ipc.rs:320-335`
+`kernel/kernel64/src/ipc.rs:338-353`
 ```rust
 impl Drop for ChannelEnd {
     fn drop(&mut self) {
@@ -589,7 +589,7 @@ Where it stops: a real envelope can be opened in transit. A message in a channel
 
 The table has one operation for moving several handles at once, which checks everything before it removes anything:
 
-`kernel/kernel64/src/cap.rs:137-156`
+`kernel/kernel64/src/cap.rs:162-181`
 ```rust
     /// Removes several handles at once - all of them, or none if any
     /// fails a check. Each needs `needed`, may appear only once, and must
@@ -617,7 +617,7 @@ The table has one operation for moving several handles at once, which checks eve
 
 The kernel's `send` puts it together. It copies the bytes in first, takes the locks, does every check, and only then moves handles:
 
-`kernel/kernel64/src/ipc.rs:457-496`
+`kernel/kernel64/src/ipc.rs:475-514`
 ```rust
     // Copy everything in first: user memory is read once, so the process
     // cannot change it while the kernel is looking.
@@ -665,7 +665,7 @@ The skipped lines charge the message's bytes to the sender's account (so a progr
 
 The receiving side installs the handles in the receiver's table. It checks first that they fit:
 
-`kernel/kernel64/src/ipc.rs:676-710`
+`kernel/kernel64/src/ipc.rs:710-744`
 ```rust
         let mut table = process.handles.lock();
         let mut state = end.shared.state.lock();
@@ -710,7 +710,7 @@ A message that does not fit the receiver's buffer **stays queued**: `BufferTooSm
 
 **The 2000-deep chain.** Because a message can carry a channel end, and that channel's inbox can hold a message carrying another channel end, objects can nest without limit. Rust frees nested values by recursion: dropping the outer drops the inner, which drops the next. Entry 9 built a chain 2000 deep and dropped it: the 64 KiB kernel stack overflowed, and the guard page caught it. Any program could have crashed the kernel by building such a chain and exiting. The fix destroys messages from a work list instead of recursively:
 
-`kernel/kernel64/src/ipc.rs:341-371`
+`kernel/kernel64/src/ipc.rs:359-389`
 ```rust
 /// Destroys messages - iteratively, not recursively.
 ///
@@ -882,7 +882,7 @@ Where it stops: at a counter, the clerk is right in front of you. In TheTaaJ the
 
 `CHANNEL_CALL` (system call 54) sends a request on an end and waits for the next message at the same end. The handle needs both SEND and RECEIVE. Nine words in memory describe the request, the reply buffers and a deadline:
 
-`kernel/kernel64/src/ipc.rs:548-570`
+`kernel/kernel64/src/ipc.rs:566-588`
 ```rust
 /// call::CHANNEL_CALL (K61): a send, then a receive at the same end.
 pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
@@ -942,7 +942,7 @@ pub fn call(
 
 What the measurements said (entry 269): on its own, the call is *as fast as* a send and a receive. One system call fewer saves little next to two context switches. On two CPUs, most of the 21 us of a round trip was waking a thread on the other CPU. Entry 269 left "switch straight to the server on the caller's CPU" to the scheduler's lane. Entry 314 later did it: a call's request, and the server's answer, each wake their thread onto the waker's CPU (a "sync" wake-up). After that, a `channel_call` between two programs on 2 CPUs cost what it costs on 1 (about 7-9 us under that machine's KVM). You can see the hook in the kernel: a message sent by a thread serving a call wakes its reader "answering":
 
-`kernel/kernel64/src/ipc.rs:171-188`
+`kernel/kernel64/src/ipc.rs:189-206`
 ```rust
     /// `readable_now` for a message sent by a thread serving a call
     /// (K199): most likely the answer its caller waits for, woken onto
@@ -1076,7 +1076,7 @@ Where it stops: real lockboxes are rare and few. Here a program can make thousan
 
 TheTaaJ chose the rule. Before a channel end travels, the kernel follows what that end's channel holds: the ends waiting in its inboxes, the channels those belong to, and what they hold. If the channel the end is being sent on is among them, the send would close a cycle, and it is refused with `InvalidArgument`:
 
-`kernel/kernel64/src/ipc.rs:289-313`
+`kernel/kernel64/src/ipc.rs:307-331`
 ```rust
 /// Whether a channel holding an end of `from` would be in a cycle with
 /// `to`: whether `to` is `from`, or among the channels whose ends `from`
@@ -1114,7 +1114,7 @@ Two things keep it cheap:
 
 The search and the send must be one atomic step. Otherwise two sends could each search, each find no cycle, and close one between them (A's end into B while B's end goes into A). So every send that carries channel ends takes one global lock, `NESTING`:
 
-`kernel/kernel64/src/ipc.rs:469-480`
+`kernel/kernel64/src/ipc.rs:487-498`
 ```rust
     // A channel end may not travel where it would close a cycle (K66).
     let travelling: Vec<Arc<Shared>> = to_move
@@ -1185,7 +1185,7 @@ Where it stops: tables that are not ready cost nothing on the rail, as in the po
 
 A **port** is a kernel object with three system calls: `PORT_CREATE` (56), `PORT_BIND` (57) and `PORT_WAIT` (58). A program binds a channel end to a port under a key (any 64-bit number it chooses), saying what to wait for: a message (`wait::READY`) or room to send (`wait::WRITABLE`). A wait returns ready keys.
 
-`kernel/kernel64/src/ipc.rs:1506-1533`
+`kernel/kernel64/src/ipc.rs:2501-2528`
 ```rust
 // A key, once handed out, sleeps until it is bound again (one-shot): with
 // several threads waiting on one port, one channel is served by one of
@@ -1221,7 +1221,7 @@ struct Binding {
 
 When a channel becomes ready it posts the key, once:
 
-`kernel/kernel64/src/ipc.rs:1535-1547`
+`kernel/kernel64/src/ipc.rs:2530-2542`
 ```rust
 impl Port {
     /// `key`'s channel is ready: queued, if armed and not queued yet.
@@ -1377,7 +1377,7 @@ Where it stops: you can only hand it over if they are at the door at that moment
 
 A thread blocked in `receive` with nothing waiting leaves a note at its end: its process, its buffer, its room (`Waiting`, in `ipc.rs`). A sender whose message has no handles, sending to that end while its inbox is empty, copies straight into that buffer:
 
-`kernel/kernel64/src/ipc.rs:503-542`
+`kernel/kernel64/src/ipc.rs:521-560`
 ```rust
 fn send_direct(
     end: &Arc<ChannelEnd>,
@@ -1548,7 +1548,7 @@ The shell's channel has many names; the file service's has one. When the shell a
 
 The logic is a host-tested crate, `registry/`, generic over the handle type `H`. The lookup:
 
-`registry/src/table.rs:148-158`
+`registry/src/table.rs:158-168`
 ```rust
     /// The service `name`, as seen from the namespace at `index`: its
     /// handle, and the rights a copy is to carry.
@@ -1581,7 +1581,7 @@ pub enum Miss {
 
 The registry program answers a lookup with a fresh copy of the service's handle, with the rights init said, plus TRANSFER so it can leave:
 
-`user/src/bin/registry.rs:94-113`
+`user/src/bin/registry.rs:107-126`
 ```rust
         Some(Request::Lookup(name)) => {
             let found = table.lookup(index, name).map_err(|miss| match miss {
@@ -1607,7 +1607,7 @@ The registry program answers a lookup with a fresh copy of the service's handle,
 
 Names are deliberately dull, because they are compared byte for byte and shown to the user:
 
-`registry/src/protocol.rs:52-61`
+`registry/src/protocol.rs:64-73`
 ```rust
 /// Most bytes in a name.
 pub const NAME_MAX: usize = 32;
@@ -1625,7 +1625,7 @@ pub fn valid_name(name: &str) -> bool {
 
 **An ordering that matters.** The registry drains everything init has said before it answers any client, and init sends every service before any namespace. So by the time the registry knows a client's channel exists, it knows everything that client may find:
 
-`user/src/bin/registry.rs:185-195`
+`user/src/bin/registry.rs:198-208`
 ```rust
     loop {
         // What init has said comes first, all of it: a client must not
@@ -1715,7 +1715,7 @@ Where it stops: a child can still dial a number by hand. A TheTaaJ program canno
 
 A client may send the registry a `NARROW` request: "make me a namespace; in it there shall be a name `new`, and it shall mean what `old` means in mine". The registry makes a channel, keeps the receiving end (and from then on answers it like any client's), and returns the sending end. The asker passes it to the program it starts.
 
-`registry/src/table.rs:117-140`
+`registry/src/table.rs:127-150`
 ```rust
     /// Adds a namespace made from the one at `index`: each of `names`
     /// is a name it is to have, and the name in the namespace at
@@ -1745,7 +1745,7 @@ A client may send the registry a `NARROW` request: "make me a namespace; in it t
 
 That `find` in the asker's own names is the whole security argument. The host test:
 
-`registry/src/table.rs:293-293`
+`registry/src/table.rs:303-303`
 ```rust
         assert_eq!(table.narrow(0, "sneak", &[("disk", "disk")], 300), Err(300));
 ```
@@ -1779,7 +1779,7 @@ uses proc
 
 The shell turns a manifest into (program's name, shell's name) pairs:
 
-`user/src/bin/shell.rs:140-150`
+`user/src/bin/shell.rs:155-165`
 ```rust
 // What each program on the disk is given when run by name (K105): its
 // manifest, `user/manifests/NAME.manifest`, built in - MANIFESTS, each
@@ -2207,7 +2207,7 @@ Where it stops: a textbook's old edition is still on the shelf. A TheTaaJ servic
 
 **The system calls' version.** `abi::SYSCALLS_VERSION` is 1. Every program states it as it starts, in start code that Rust and C programs share:
 
-`user/src/lib.rs:1746-1764`
+`user/src/lib.rs:1749-1767`
 ```rust
 #[doc(hidden)]
 pub fn set_startup(count: u64, argument: u64) {
@@ -2225,7 +2225,7 @@ pub fn set_startup(count: u64, argument: u64) {
 
 and the kernel notes it per process:
 
-`kernel/kernel64/src/syscall.rs:160-168`
+`kernel/kernel64/src/syscall.rs:194-202`
 ```rust
 fn abi_version(version: u64) -> Result<u64, Error> {
     if version == 0 || version > abi::SYSCALLS_VERSION {

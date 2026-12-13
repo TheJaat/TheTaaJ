@@ -180,7 +180,7 @@ Porting TCC is like moving a cook into a new kitchen. The recipes (the compiler)
 
 **An upstream bug, fixed.** TCC borrowed bit 31 of a section's flags as its private mark `SHF_PRIVATE`. ELF already uses that bit for `SHF_EXCLUDE`, which Rust's objects carry on their `.llvmbc` section (embedded LLVM bitcode). Loaded, such a section became one of TCC's private sections, and every symbol in it looked undefined: on AArch64, 38 errors of `unresolved reference to '$d'`. TCC now skips those sections, as ELF says a linker should:
 
-`ports/tcc/tccelf.c:3367-3375`
+`ports/tcc/tccelf.c:3373-3381`
 ```c
         /* TheTaaJ: and sections marked SHF_EXCLUDE, which are not to be
            linked at all (Rust's objects carry their LLVM bitcode in one,
@@ -589,7 +589,7 @@ TheTaaJ ported **pdpmake** 2.0.4, a public-domain POSIX make, in `ports/pdpmake`
 /// be run.
 ```
 
-`libc/src/spawn.rs:1475-1487`
+`libc/src/spawn.rs:1849-1861`
 ```rust
 #[no_mangle]
 pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
@@ -778,7 +778,7 @@ TheTaaJ uses LLVM's own three runtimes, imported into `ports/llvm` as upstream r
 
 **Where the unwind tables are.** On Linux, libunwind asks the dynamic loader where each module's tables are (`dl_iterate_phdr`). TheTaaJ's programs are static and there is no dynamic loader, so libunwind is built `_LIBUNWIND_IS_BAREMETAL` and reads the tables between symbols that a linker script defines. C programs use `user/user.ld`, which throws the tables away; C++ programs use `user/cxx.ld`, which keeps them:
 
-`user/cxx.ld:56-83`
+`user/cxx.ld:62-89`
 ```
     /* The constructors and destructors (libc/c/atexit.c calls them):
      * arrays of pointers to functions, which nothing writes once the
@@ -1137,7 +1137,7 @@ The driver is a head chef who reads the order ("one program from x.c") and hands
 
 **A program knows its name and its file.** Until entry 075 a C program's `argv[0]` was the placeholder word `program`, and LLVM's `getMainExecutable` returned nothing. Now the shell tells init the program's file as a path from the root, init passes it on the program's arguments channel, and the C library keeps it:
 
-`libc/src/lib.rs:203-211`
+`libc/src/lib.rs:205-213`
 ```rust
 /// The program's own file - "/clang" - or null: what a program on Linux
 /// learns from /proc/self/exe. LLVM's sys::fs::getMainExecutable asks
@@ -1158,7 +1158,7 @@ The resource directory is a configuration value, `CLANG_RESOURCE_DIR=lib/clang/2
 
 **lld (entry 076)** is LLVM's linker. Only its ELF linker was imported (`include/`, `Common/`, `ELF/`, `tools/lld`). It runs as `/ld.lld`, chosen by its name, which works because `argv[0]` is now the real name. On AArch64, lld pulls in LLVM's `Memory::protectMappedMemory`, which calls `__clear_cache`, a compiler-runtime function that makes freshly written machine code safe to run. TheTaaJ never lets a program make memory executable, so it is a no-op with the reason written beside it:
 
-`libc/c/mmap.c:495-506`
+`libc/c/mmap.c:517-528`
 ```c
 /* __clear_cache(start, end): makes code just written to memory safe to
  * run - on AArch64 the instruction cache must be told. Normally the
@@ -1780,7 +1780,7 @@ rustc finds its **sysroot** (the directory holding `lib/rustlib/...`) from the l
 - **A remapped path.** rustc records a remapped path as remapped and hashes it so. The host remapped its paths to `/src/taajfs` and TheTaaJ did not. Now both do (on TheTaaJ the remap is `/src/taajfs=/src/taajfs`, which changes nothing but the recording).
 - **LLVM's version and commit.** In each bitcode module's symbol table, LLVM writes its version and commit. The release's is `23.1.5-rust-1.100.0-stable` and rust-lang/llvm-project's commit, which the source tarball does not record. LLVM's CMake had found TheTaaJ's own git checkout around the unpacked tree. Both builds are now told the release's values:
 
-`tools/build-rustc.sh:74-81`
+`tools/build-rustc.sh:97-104`
 ```sh
 # The commit of rust-lang/llvm-project that is the release's src/llvm-project
 # (rust-lang/rust 1.100.0's submodule; the release's tarball does not say
@@ -1794,7 +1794,7 @@ LLVM_VERSION_SUFFIX=-rust-$VERSION-stable
 
   and in `bootstrap.toml`:
 
-`ports/rustc/bootstrap.toml:26-30`
+`ports/rustc/bootstrap.toml:27-31`
 ```toml
 # The fork's commit, as the release's LLVM was built from a checkout of
 # it: LLVM writes it into what it makes (tools/build-rustc.sh says why).
@@ -1889,7 +1889,7 @@ The project's merge script, `tools/merge-item.py`, gives a branch its journal nu
 
 The fix restored the two files from LLVM 23.1.5's source, removed the `X86ModRMFilters.h` part from `llvm-taaj.patch` (it now changes four files: `ConvertUTF.h`, `ExponentialBackoff.h`, `ConvertUTFWrapper.cpp` and `Unix/Path.inc`), and made the merge script leave upstream code alone:
 
-`tools/merge-item.py:86-94`
+`tools/merge-item.py:111-119`
 ```python
 # Code from elsewhere is never numbered: LLVM names a field with the
 # placeholder's three letters (utils/TableGen/X86ModRMFilters.h), and

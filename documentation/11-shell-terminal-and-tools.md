@@ -44,7 +44,7 @@ A .###. #...# #...# ##### #...# #...# #...# .....
 
 The file is turned into bits by a `const fn`, a function that the Rust compiler itself can run while compiling:
 
-`console/src/lib.rs:27-61`
+`console/src/lib.rs:30-64`
 ```rust
     const SOURCE: &[u8] = include_bytes!("font.txt");
     const LINE: usize = 2 + 8 * (WIDTH + 1); // "c " + 8 rows of 5 and a separator
@@ -94,7 +94,7 @@ This font covers printable ASCII only. Since entries 117 and 228 (see [chapter 1
 
 **The grid reports damage through a callback.** The grid's main operation takes one byte and a closure to call for each change:
 
-`console/src/lib.rs:79-86`
+`console/src/lib.rs:83-90`
 ```rust
 /// What a write changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,7 +344,7 @@ Before journal entry 30, TheTaaJ had drifted into the Windows design by accident
 
 **The list travels with a zero after each argument.** This is in `abi`, the crate of agreements between the kernel and programs:
 
-`kernel/abi/src/lib.rs:1150-1160`
+`kernel/abi/src/lib.rs:1807-1817`
 ```rust
     /// The arguments in `bytes`, in order. Bytes after the last zero -
     /// an argument that was cut off - are not one.
@@ -495,7 +495,7 @@ Standard output is a mail slot in the program's door. The program pushes its let
 
 Entry 31 made the three streams **channels** a program is handed at start. A channel carries messages, not a stream, so there is an agreement for carrying one on the other, in `abi`:
 
-`kernel/abi/src/lib.rs:1085-1091`
+`kernel/abi/src/lib.rs:1648-1654`
 ```rust
 pub mod stream {
     /// The same byte as display::TEXT: text for the screen is a stream.
@@ -547,7 +547,7 @@ Three cases, chosen by `match`: the screen (shown, and copied to the debug log s
 
 The third was chosen. So redirection is the one way the shell changes files itself, on the user's word, and a program that was granted no files still has none. In the shell, the far end of a redirected stream is described by two small enums:
 
-`user/src/bin/shell.rs:468-487`
+`user/src/bin/shell.rs:588-607`
 ```rust
 /// Where the output of what the shell runs goes, when not to the user.
 #[derive(Clone)]
@@ -663,7 +663,7 @@ The shell is **not in the path**: the bytes go from `cat` to `wc` directly. And 
 
 In `run_pipeline`, each program's input is the previous one's channel, and each but the last gets a new channel as its output:
 
-`user/src/bin/shell.rs:968-990`
+`user/src/bin/shell.rs:1231-1253`
 ```rust
             let stdin = match carried.take() {
                 Some(previous) => Ok(Some(previous)),
@@ -1277,7 +1277,7 @@ Two dialects of one language: a phrase that works at home should work at the off
 
 Until entry 339 the keyboard's shell had its own parser: words, quotes, `<`, `>`, `>>`, `|` and a final `&`, nothing more. `sh -c` had the whole language. Entry 339 made the keyboard's shell include `libc/src/sh.rs` directly as a module:
 
-`user/src/bin/shell.rs:121-123`
+`user/src/bin/shell.rs:128-130`
 ```rust
 #[path = "../../../libc/src/sh.rs"]
 #[allow(dead_code)]
@@ -1442,7 +1442,7 @@ Until journal entry 175 the window server (`display`) drew the console inside it
 
 **The text outlives the terminal.** `init` keeps a block of memory for the grid (256 KiB) and lends it to each new `term`. The `Grid` struct is `#[repr(C)]` (laid out as C would, so its bytes in shared memory have a fixed shape) and holds plain integers, so whatever bytes a new terminal finds there are a value it can check (`adopt`). A new terminal after a crash says `[term] the text on the screen was kept: 30 lines shown again`. init also keeps both ends of the terminal's channel, so text sent while a terminal is being replaced waits for the new one. A compile-time assertion checks the grid fits:
 
-`user/src/bin/term.rs:76-77`
+`user/src/bin/term.rs:81-82`
 ```rust
 // The kept grid must fit in the memory init keeps for it.
 const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_SIZE);
@@ -1495,7 +1495,7 @@ const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_
 
 **The size question** carries its own answer channel. The asker creates a channel, sends `SIZE` with the sending end attached as a handle, and waits on the receiving end (the shell waits one second, `stty size`; C's `ioctl(TIOCGWINSZ)` does the same, section 12). The answer is five bytes:
 
-`kernel/abi/src/lib.rs:1650-1654`
+`kernel/abi/src/lib.rs:2480-2484`
 ```rust
     /// A terminal's answer to SIZE.
     pub fn size_answer(columns: u16, rows: u16) -> [u8; SIZE_ANSWER] {
@@ -1606,7 +1606,7 @@ That second rule came from a bug. The first version showed every key at once, as
 
 **Canonical and raw.** In canonical mode, Backspace or DEL remove the last *character* (all its UTF-8 bytes), Ctrl+U the whole line; Enter sends the line with its `\n`; Ctrl+D on an empty line sends 0x04 alone (the end of the input), in a line sends the half line. In raw mode each key is sent as it comes:
 
-`input/src/discipline.rs:205-225`
+`input/src/discipline.rs:239-259`
 ```rust
     fn take(&mut self, key: &[u8], echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
         let echoing = self.mode & ECHO != 0;
@@ -1637,7 +1637,7 @@ After every foreground job the shell sends `MODE_DEFAULT` again: a program that 
 
 **Keys typed before the greeting (entry 266).** A terminal that replaces one that crashed must start "as if asked", because its shell is already waiting and will not ask again. But a *first* terminal that did so showed keys typed very early ahead of the shell's greeting. The GUI test, which selects the first 7 cells of the first row expecting `Welcome`, once found `countWe` there: the test had typed `counter` as soon as the log said the shell was ready, and under load `term` took the keys before the greeting. The fix is a second constructor:
 
-`input/src/discipline.rs:118-120`
+`input/src/discipline.rs:135-137`
 ```rust
     pub const fn not_asked() -> Self {
         Discipline { waited: false, ..Self::new() }
@@ -1784,7 +1784,7 @@ A second telephone line with its own receptionist. Calls on one line do not bloc
 
 Since `term` is a program (entry 175) and edits its own line (entry 203), another terminal is another `term` and another `shell`. Journal entry 207 added the shell command `terminal`:
 
-`user/src/bin/shell.rs:1270-1288`
+`user/src/bin/shell.rs:1605-1623`
 ```rust
     fn open_terminal(&self) {
         let (Ok((keys_out, keys_in)), Ok((screen_out, screen_in))) = (taaj::channel_create(), taaj::channel_create()) else {

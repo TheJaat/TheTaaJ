@@ -105,7 +105,7 @@ The layers are listed at the top of the crate:
 
 Each layer reads one small number and picks who is next: the EtherType picks ARP, IPv4 or IPv6; the IP protocol number picks ICMP, UDP or TCP; the port picks the program. The stack's `receive_on` is the first of those decisions:
 
-`net/src/stack.rs:875-881`
+`net/src/stack.rs:1081-1087`
 ```rust
         let received = match ethernet::parse(frame) {
             Some(frame) if frame.kind == ethernet::TYPE_ARP => self.receive_arp(frame.payload, on, now, wire),
@@ -190,7 +190,7 @@ A **trait** in Rust is a list of functions a type promises to have, like an inte
 
 The e1000's receive loop shows the descriptor ring and the "DD" (descriptor done) bit the card sets:
 
-`e1000/src/lib.rs:432-473`
+`e1000/src/lib.rs:504-545`
 ```rust
     pub fn receive(&mut self, mut pass: impl FnMut(Option<&[u8]>, bool)) -> usize {
         let mut taken = 0;
@@ -369,7 +369,7 @@ The trait has *default methods* (`send_on` has a body, so a type only has to wri
 
 The stack's whole interface takes `now`, a number of milliseconds that is only ever compared:
 
-`net/src/stack.rs:1016-1516` (four signatures from it, at lines 832, 1103, 1163 and 1332)
+`net/src/stack.rs:1067-1567` (four signatures from it, at lines 832, 1103, 1163 and 1332)
 ```rust
     pub fn receive<'a>(&mut self, frame: &'a [u8], now: u64, wire: &mut dyn Wire) -> Received<'a> {
     // ...
@@ -384,7 +384,7 @@ The stack's whole interface takes `now`, a number of milliseconds that is only e
 
 **ARP.** The stack answers "who has my address?" to the asker alone, and refuses to believe anyone else claiming its address:
 
-`net/src/stack.rs:1077-1107`
+`net/src/stack.rs:1099-1129`
 ```rust
     fn receive_arp<'a>(&mut self, payload: &[u8], on: usize, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let Some(packet) = arp::parse(payload) else {
@@ -442,7 +442,7 @@ pub const ARP_KEEP_MS: u64 = 60_000;
 
 **Ping.** A ping sent to everyone is not answered, because if every machine answered, one forged packet would make a whole network shout at one address:
 
-`net/src/stack.rs:957-966`
+`net/src/stack.rs:1163-1172`
 ```rust
                 match message.kind {
                     // A ping to everyone is not answered: a way to make
@@ -781,7 +781,7 @@ The service is `user/src/bin/net.rs`. It owns the card's frames of three kinds (
 
 On a connection's channel, each message starts with one byte saying what it is:
 
-`kernel/abi/src/lib.rs:4031-4043`
+`kernel/abi/src/lib.rs:4919-4931`
 ```rust
     /// `[STREAM_DATA, bytes...]`: the next bytes of the stream. From a
     /// program: to be sent. To a program: what arrived.
@@ -904,7 +904,7 @@ The server is a librarian behind a counter. A request slip says which shelf and 
 
 Everything about HTTP that can be decided without a connection or a disk is in `net/src/http.rs`, sans-I/O like TCP: `head_length`, `parse`, `path`, `content_type`, `response_head`. The request **borrows** from the bytes it was read from:
 
-`net/src/http.rs:100-112`
+`net/src/http.rs:102-114`
 ```rust
 /// A request, read: its parts point into the bytes it was read from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -923,7 +923,7 @@ pub struct Request<'a> {
 
 Parsing allocates nothing; the compiler checks that no `Request` outlives its buffer. `parse` returns `Result<Request<'_>, Status>`: the error *is* the status to answer with.
 
-`net/src/http.rs:157-181`
+`net/src/http.rs:159-183`
 ```rust
 pub fn parse(head: &[u8]) -> Result<Request<'_>, Status> {
     // Only ASCII is allowed in a head; anything else is no request.
@@ -956,7 +956,7 @@ The `?` after `map_err(...)` converts the UTF-8 error into a `Status` and return
 
 The path check, with decoding first:
 
-`net/src/http.rs:221-252`
+`net/src/http.rs:223-254`
 ```rust
 pub fn path(target: &str) -> Result<String, Status> {
     // The absolute form ("http://host/path") is allowed by HTTP/1.1, and
@@ -1053,7 +1053,7 @@ fn finish(stream: &mut TcpStream) {
 
 Rust notes: `Arc` is a reference-counted pointer that several threads may share; `Arc::clone` makes another handle to the same value, not a copy of it. `AtomicUsize` is a number threads can change safely without a lock. `move ||` makes the closure take ownership of `stream` and the `Arc`s, so the new thread owns them. The keep-alive rule itself:
 
-`net/src/http.rs:118-121`
+`net/src/http.rs:120-123`
 ```rust
     pub fn keep_alive(&self) -> bool {
         let said = |word: &str| self.header("connection").is_some_and(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case(word)));
@@ -1138,7 +1138,7 @@ Non-blocking calls are like checking a row of letterboxes without standing in fr
 
 **Loopback** is a route of its own inside the stack (entry 278, K33). A frame for this machine is not given to the card but queued and received back as if it came from the card:
 
-`net/src/stack.rs:1037-1051`
+`net/src/stack.rs:1243-1257`
 ```rust
         let next_hop = match route {
             // To this machine itself (K33): not to the card, but back in.
@@ -1159,7 +1159,7 @@ Non-blocking calls are like checking a row of letterboxes without standing in fr
 
 A packet to `127.x` comes *from* `127.0.0.1`, so the answer goes to the address that was asked and TCP recognises its replies:
 
-`net/src/stack.rs:668-679`
+`net/src/stack.rs:874-885`
 ```rust
     fn source_for4(&self, to: Ipv4) -> Ipv4 {
         if to.0[0] == 127 {
@@ -1444,7 +1444,7 @@ The keyed-hash ISN is like a cloakroom that numbers its tickets with a secret co
 
 **K29.** The first number is a BLAKE2s (from the `crypto` crate, see [16-security](16-security.md)) keyed with a 32-byte secret, of the two addresses and ports, plus the clock in four-microsecond steps:
 
-`net/src/stack.rs:1417-1436`
+`net/src/stack.rs:1623-1642`
 ```rust
     fn first_number(&self, local_port: u16, remote: Ip, remote_port: u16, now: u64) -> u32 {
         // The two addresses, of either kind, then the two ports.
@@ -1470,7 +1470,7 @@ The keyed-hash ISN is like a cloakroom that numbers its tickets with a secret co
 
 The secret comes from the kernel's random numbers when the service starts (`taaj::random`, chapter [16-security](16-security.md)); without them the service falls back to the clock and the card, and says so:
 
-`user/src/bin/net.rs:1943-1949`
+`user/src/bin/net.rs:1946-1952`
 ```rust
     let mut secret = [0u8; net::stack::SECRET];
     if taaj::random(&mut secret).is_err() {
@@ -1483,7 +1483,7 @@ The secret comes from the kernel's random numbers when the service starts (`taaj
 
 **K34, fragments.** The stack keeps the pieces of up to 4 packets at once, each up to 16 KiB plus a UDP header, for 30 s. A complete packet goes back in through the loopback queue as if it came in one frame. Pieces that overlap drop the whole packet:
 
-`net/src/stack.rs:1271-1279`
+`net/src/stack.rs:1477-1485`
 ```rust
         let blocks = header.offset / 8..end.div_ceil(8);
         let wrong = end > WHOLE_MAX
@@ -1614,7 +1614,7 @@ A TCP connection may then send one segment of up to 16 KiB (`SEGMENT_MAX`) withi
 
 The e1000 family uses context and extended data descriptors for this; it reports a received frame as checked only when the card looked at both sums and found no error. A frame the card calls wrong is *not* dropped, only passed on unchecked, because QEMU's 82574L calls some right ones wrong:
 
-`e1000/src/lib.rs:446-453`
+`e1000/src/lib.rs:518-525`
 ```rust
             // Checked: the card looked at both sums (it did not say to
             // ignore it), and found no error in either. A sum it found

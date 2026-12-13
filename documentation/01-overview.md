@@ -361,7 +361,7 @@ Services behind channels are like departments in a company that only communicate
 
 The kernel provides **channels**. A channel has two ends; each end is a handle. Sending on one end queues a message at the other. A message carries up to 16 KiB of bytes and up to 8 handles (it was 1 KiB until item K63 raised it). An end holds at most 32 waiting messages, so a sender cannot grow kernel memory without limit:
 
-`kernel/abi/src/lib.rs:1424-1438`
+`kernel/abi/src/lib.rs:2159-2173`
 ```rust
 /// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).
 /// A file read, a stream's piece, a pipe's write go in one message of up
@@ -382,7 +382,7 @@ pub const CHANNEL_QUEUE_MAX: usize = 32;
 
 The basic system calls are few:
 
-`kernel/abi/src/lib.rs:65-86`
+`kernel/abi/src/lib.rs:71-92`
 ```rust
     /// channel_create(out: *mut [u64; 2]) - a new channel; writes the
     /// handles of its two ends, each with all rights.
@@ -470,7 +470,7 @@ Rust notes for this snippet:
 
 **Naming: the registry.** Every process starts with very few handles. A service's own resources (its interrupt, ports, the channel its requests arrive on) come from init at start. Everything it uses of other services it asks the **registry** for, by name. init gives each client its own channel to the registry on which only the names meant for that client exist:
 
-`user/src/bin/init.rs:56-70`
+`user/src/bin/init.rs:57-71`
 ```rust
 //! What a service works *on* - an interrupt line, ports, the
 //! framebuffer's memory, the channel its requests arrive on - init
@@ -491,7 +491,7 @@ Rust notes for this snippet:
 
 **Supervision: init.** init is the first process. It starts the services in the order `init.conf` gives, keeps the originals of every handle, and restarts a service that ends with fresh copies of the same handles, so its clients keep their channels. For `fs` and the disk driver it also runs a watchdog that kills a service that stops answering. A service that crashes more than 5 times in 30 seconds is given up on.
 
-`user/src/bin/init.rs:77-82`
+`user/src/bin/init.rs:78-83`
 ```rust
 //! Then it watches. When a service ends - crashes, most likely - init
 //! starts it again with fresh copies of the same handles. It keeps the
@@ -592,7 +592,7 @@ The kernel's interface is the `abi` crate (sections 3 and 4). Rust programs in `
 
 `fork` is refused on purpose:
 
-`libc/src/system.rs:376-382`
+`libc/src/system.rs:469-475`
 ```rust
 /// `fork()`: copying a running program is not how TheTaaJ starts
 /// programs: a new one is started from its file, as a new process
@@ -974,7 +974,7 @@ Rust notes: `if let code @ 1.. = decoder.code()` binds `code` only when the valu
 
 **3. The shell decides what `cat` is.** `cat` is not one of the shell's own commands, so it is a program on the disk. The shell builds the program's set of services: its manifest says `files from files.look` (section 3), and the registry makes a new channel on which only those names exist:
 
-`user/src/bin/shell.rs:1969-1982`
+`user/src/bin/shell.rs:2575-2588`
 ```rust
         // The registry makes a channel on which only those names exist,
         // and the program gets it. With no names there is nothing to

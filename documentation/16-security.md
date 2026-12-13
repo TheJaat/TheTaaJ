@@ -208,7 +208,7 @@ Rust notes for this snippet:
 
 One detail needed care: the AC flag belongs to the program too. A program can set it, and with AC set, SMAP is off for the kernel. The `syscall` instruction clears it by its flag mask, but interrupts and exceptions do not, so the common handler clears it first:
 
-`kernel/kernel64/src/arch/x86_64/idt.rs:454-461`
+`kernel/kernel64/src/arch/x86_64/idt.rs:623-630`
 
 ```rust
 extern "C" fn exception_handler(frame: &mut InterruptFrame) {
@@ -225,7 +225,7 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
 
 AArch64 does the same with PAN. It also clears a bit called SPAN in SCTLR_EL1, so that every exception taken into the kernel sets PAN again; a program cannot leave it off:
 
-`kernel/kernel64/src/arch/aarch64/mmu.rs:519-534`
+`kernel/kernel64/src/arch/aarch64/mmu.rs:525-540`
 
 ```rust
 pub unsafe fn enable_pan() -> bool {
@@ -483,7 +483,7 @@ There are four random things, added in two steps (entries 255 and 316):
 
 The first two:
 
-`kernel/kernel64/src/process.rs:1488-1516`
+`kernel/kernel64/src/process.rs:2162-2190`
 
 ```rust
 /// Where a movable program's first page goes: a random multiple of its
@@ -939,7 +939,7 @@ The parent then checks what the children cannot see from inside: the memory is a
 
 A number the child does not hold must name nothing, whichever way it is asked:
 
-`user/src/bin/escape.rs:219-245`
+`user/src/bin/escape.rs:224-250`
 
 ```rust
     fn not_a_handle(&mut self, value: u64) {
@@ -1011,7 +1011,7 @@ What makes this hold is the handle table's three rules:
 
 Memory comes zeroed, and can never be made executable:
 
-`kernel/abi/src/lib.rs:105-112`
+`kernel/abi/src/lib.rs:111-118`
 
 ```rust
     /// memory_create(size) - a new memory object of `size` bytes (rounded
@@ -2016,7 +2016,7 @@ A building's key register at the front desk, where only the desk clerk writes, a
 
 Init never waits for the log:
 
-`user/src/bin/init.rs:2189-2198`
+`user/src/bin/init.rs:3496-3505`
 
 ```rust
 /// Says what init did with its power to the audit log (K113). Never
@@ -2120,7 +2120,7 @@ The public address system in a station. Staff can announce; a passenger cannot w
 
 The system call `DEBUG_WRITE` is refused unless the process was given the right when it started:
 
-`kernel/kernel64/src/syscall.rs:170-179`
+`kernel/kernel64/src/syscall.rs:204-213`
 
 ```rust
 fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {
@@ -2206,7 +2206,7 @@ Chapter 09 explains the hardware. In short:
 
 - **Bus mastering follows the driver** (entry 172). It is on exactly while a `BusMaster` object is alive, one shared by every handle a driver holds. When the last handle closes, however the driver ended, Rust's `Drop` switches DMA off:
 
-`kernel/kernel64/src/device.rs:64-85`
+`kernel/kernel64/src/device.rs:103-124`
 
 ```rust
 /// While one of these is alive - a driver's handle to it, or a copy -
