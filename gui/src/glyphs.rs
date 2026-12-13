@@ -684,6 +684,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn subpixels_are_drawn_with_a_colour_of_their_own_at_the_edges() {
+        let colours = |glyphs: &mut Glyphs| -> Vec<u32> {
+            let mut pixels = vec![0u32; 12 * 20];
+            let mut surface = Surface::new(&mut pixels, 12, 20, 12).unwrap();
+            glyphs.draw_cluster(&mut surface, &Format::XRGB8888, &['é'], 0, 0, 12, 20, 0xFFFFFF);
+            pixels.iter().copied().filter(|p| ((p >> 16) & 0xFF) != (p & 0xFF)).collect()
+        };
+        let mut glyphs = Glyphs::new(2).unwrap();
+        assert!(!glyphs.has_files());
+        assert_eq!(glyphs.render(), Render::DEFAULT);
+        assert!(colours(&mut glyphs).is_empty(), "white on black in greys");
+        let lcd = Render { subpixel: true, ..Render::DEFAULT };
+        glyphs.set_render(lcd);
+        assert_eq!(glyphs.render(), lcd);
+        assert!(!colours(&mut glyphs).is_empty(), "drawn again: red and blue differ at an edge");
+        glyphs.set_render(Render::DEFAULT);
+        assert!(colours(&mut glyphs).is_empty(), "and back");
+    }
+
+    #[test]
+    fn a_glyph_is_cut_to_the_columns_asked_for() {
+        // Three columns by two rows, each column its own coverage.
+        for (subpixel, across) in [(false, 1), (true, 3)] {
+            let row: Vec<u8> = [255u8, 0, 255].iter().flat_map(|&c| vec![c; across]).collect();
+            let image = Glyph { width: 3, left: 0, top: 0, coverage: [row.clone(), row].concat(), subpixel, ..Default::default() };
+            let cut = |columns: (i32, i32)| -> Vec<u32> {
+                let mut pixels = vec![0u32; 4 * 2];
+                let mut surface = Surface::new(&mut pixels, 4, 2, 4).unwrap();
+                clipped(&mut surface, &Format::XRGB8888, 1, 0, &image, columns, 0xFFFFFF);
+                assert_eq!(pixels[..4], pixels[4..], "both rows alike");
+                pixels[..4].to_vec()
+            };
+            assert_eq!(cut((0, 4)), [0, 0xFFFFFF, 0, 0xFFFFFF]);
+            assert_eq!(cut((2, 4)), [0, 0, 0, 0xFFFFFF], "its first column cut off");
+            assert_eq!(cut((0, 3)), [0, 0xFFFFFF, 0, 0], "its last");
+            assert_eq!(cut((4, 4)), [0; 4], "nothing left of it");
+        }
+    }
+
+    #[test]
     // Reads fonts/disk: not under Miri, whose isolation has no files.
     #[cfg_attr(miri, ignore)]
     fn a_disk_that_does_not_answer_is_asked_again_later() {

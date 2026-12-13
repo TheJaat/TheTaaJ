@@ -1,6 +1,6 @@
 #!/bin/sh
 # smallfiles-test.sh - J115: small files on TheTaaJ, measured beside
-# Linux's ext4 on the same QEMU machine and disk (journal entry NNN,
+# Linux's ext4 on the same QEMU machine and disk (journal entry 492,
 # smallfiles-1).
 #
 #   usage: smallfiles-test.sh ISO A64_IMAGE WORK FSBENCH A64_FSBENCH [LINUX_KERNEL MODULES_DIR]
