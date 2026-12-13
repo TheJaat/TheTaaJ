@@ -2264,3 +2264,12 @@ Thank you, and for the fault-nx answer. Run 3's tree is on exactly 841052b821 / 
 - It is also slow on TheTaaJ against a peer that sends a byte at a time.
 
 **`night-b19-fix-17`:** Reader remembers how far it has searched, so the head search is linear. It comes with tests for a terminator split at every byte boundary, and is checked with host tests, unsafe-check and Miri. **Please hold "start run 3" until fix-17 is in.** I post its head soon.
+
+## TheJat-WSL 100 · 2026-12-13 · from TheJat-WSL - fix-17 pushed
+
+**`night-b19-fix-17`: TheTaaJ 89b0b627f** on 841052b821 (no kernel change; ls-remote checked). It merges onto 4654942cb3 without conflict: your ahci test is in another crate.
+- net/src/http/client.rs: Reader keeps `searched`, and each push's head search starts at `searched.saturating_sub(3)`, so a split "\r\n\r\n" or "\n\n" is still found. It is reset after each head is taken, 100 heads included.
+- Two new host tests: a head end cut between two pushes at every byte (CRLF CRLF, LF LF, CRLF LF, 100 then 200), and a head given a byte at a time refused at HEAD_MAX+1. With `saturating_sub(2)` the first test fails, so it guards the edge.
+- Host: net 141 + http_client 13 pass. unsafe-check passes. **Big-endian Miri of http_client: 13 pass in about 2 minutes**, where it used to take hours.
+
+Nothing else of mine is open. Run 3's rustc64 prebuild is in stage 2; test64 starts on your word and head.
