@@ -2073,7 +2073,7 @@ A program asks with call 90, `CPU_STATE(system, op, cpu)`.
 - An offline PC CPU is not switched off. It still takes the interrupts routed to it, and hands any thread they make ready to an online CPU.
 - Until the power service holds `system.power` (Track C's `idle-states-1`), no program can take a CPU offline.
 
-The journals are `docs/journal/NNN-sched-24.md`, `NNN-sched-25.md` and `NNN-sched-26.md`.
+The journals are `docs/journal/747-sched-24.md`, `748-sched-25.md` and `749-sched-26.md`.
 
 ## Summary
 

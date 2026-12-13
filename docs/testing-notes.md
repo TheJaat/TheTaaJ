@@ -8597,7 +8597,7 @@ Item rows (on `spawn-1`) to get "Built on branch toolkit-1": **K275** (its first
 
 ---
 
-## 415 · desktop-9: the toolkit's gaps filled - a grid, a large label, attention and notices, a timed wait (toolkit 1.1); clock and calendar on them (K236, K275)
+## 415 · desktop-9: the toolkit's gaps filled - a grid, a large label, attention and notices, a timed wait (toolkit 1.2); clock and calendar on them (K236, K275)
 
 [The entry](journal/415-desktop-9.md)
 
@@ -11398,3 +11398,2382 @@ Faults in the system: 1, 2, 3, 9 and 10. The others are the tests' own. Each fai
 **For the next batch of this kind:** one fault hid the next in three of these tests. Their checks run over the saved files of a boot with none stopping at the first failure (`fail` only saying so, the boots left out) named four more at once, with no boot.
 
 **Not fixed here: OSC 52 never sets the clipboard (term-17).** With `terminal.clipboard-write=allow` the terminal says "program set the clipboard: 5 bytes" and shows its notice, and the display refuses the copy in the next line: "offered a copy nobody asked for". Since K120 the display takes a copy only from a window it has asked (`copied`, `copy_asked`), and the terminal hears nothing back. It fails closed: nothing reaches the clipboard that should not. `gui-test.sh` looks at the terminal's line alone, so it passes. To be decided: how the display knows that the user allowed it (it can read the setting itself), an answer to the terminal, and a test that pastes the five bytes.
+
+---
+
+## 603 · 603 - chooser-view-1: `view` through the file chooser (K279's rest)
+
+[The entry](journal/603-chooser-view-1.md)
+
+- Host: nothing new to test on the host - `view`'s change is the window
+  and the chooser's answer (gui::chooser and the protocol are chooser-1's
+  tests). `make user64 unsafe-check`, lanes-check.
+- Boot (written, for the night run): `chooser-view64-test`.
+- **For whoever merges with `chooser-edit-1`:** both branches change
+  K279's row in `docs/items/era-19.md`, its line in `docs/lanes.md`, and
+  chapter 15's "A file chooser, in brief" - keep both branches' words.
+
+---
+
+## 604 · 604 - chooser-media-1: `player` and `video` through the file chooser (K279's rest)
+
+[The entry](journal/604-chooser-media-1.md)
+
+- Host: `fileserver` 90 (the new any-offset test with them),
+  `make user64 unsafe-check`, lanes-check.
+- Boot (written, for the night run): `chooser-media64-test` in test64
+  (`chooser-media-test.sh`, a PC with the HD Audio card): `player`, then
+  `tone.wav` picked in the chooser - read and played to the end;
+  `video`, `test-clip.avi` picked - its headers read and all 30 frames
+  gone through (shown or passed over) through the chooser's handle; a
+  third request cancelled ends `video`. The sound is not measured here:
+  `audio64-test` and `video64-test` measure `player FILE` and `video
+  FILE`.
+- **For whoever merges with `chooser-edit-1`:** K279's row, its lanes
+  line and chapter 15's "A file chooser, in brief" are changed on both
+  sides - keep both.
+
+---
+
+## 605 · ime-5: several input methods in one ime, switched by F8 (K234)
+
+[The entry](journal/605-ime-5.md)
+
+- **Host:** `cd input && cargo test --target x86_64-unknown-linux-gnu`: 118 tests pass. Four are new:
+  - `methods_are_named_in_order_once_and_pinyin_with_none`;
+  - `f8_turns_through_the_methods_and_back_to_the_first` (with F8's bytes as `terminal_bytes` sends them);
+  - `a_switch_commits_what_is_composed_and_starts_the_next_method_empty`: every method to every method, plus nothing composed;
+  - `after_a_switch_the_new_method_types_as_it_does_alone`: 가, F8, か, and back to Hangul's 한; pinyin's candidates after Devanagari.
+- **`user`:** `cargo check --release --bin ime`, for x86-64 and AArch64: clean.
+- **`gui-test.sh`:** `bash -n` passes.
+- **For the night:** `make gui64-test`. Its ime part ends with `echo 가か` from the two methods, one after the other.
+
+---
+
+## 606 · ime-6: kanji for the Japanese method - a small dictionary, offered as numbered candidates (K234)
+
+[The entry](journal/606-ime-6.md)
+
+- **Host:**
+  - `cd input && cargo test --target x86_64-unknown-linux-gnu`: 123 tests pass.
+    - New: `kanji`'s 3; `kana_offers_the_kanji_of_the_whole_reading_and_a_digit_commits_one` (日本, the third of かみ, a digit past the words, no word, space, a last n); `devanagari_and_hangul_show_no_pinyin_candidates`.
+  - `cd ttf && cargo test --target x86_64-unknown-linux-gnu --test ime_words`: 4 pass. New: `the_kanji_dictionarys_words_are_in_the_disks_font`. Every reading and every word of the dictionary is in `fonts/disk/NotoSansCJK-Regular.ttf`, and a sentence typed with the method gives 私は日本語を勉強しています。.
+- **`user`:** `cargo check --release --bin ime` for x86-64 and AArch64: clean.
+- **`gui-test.sh`:** `bash -n` passes.
+- **For the night:** `make gui64-test`: its ime part ends with `echo 가か日本`.
+
+---
+
+## 607 · The theme in the settings window (theme-1, K231)
+
+[The entry](journal/607-theme-1.md)
+
+Start: `make run64`, then the desktop's menu, `settings`.
+
+| Type | You should see |
+|---|---|
+| Click "light" in the Theme row | the frames, the panel and the desktop turn pale; the settings window too; its status line says `Theme: light` |
+| Click "dark" | back to the dark theme |
+| High contrast "on", then "off" | high contrast wins while on; off, the theme chosen before comes back |
+
+---
+
+## 608 · settings-layouts-1: every keyboard layout in the settings window (K234)
+
+[The entry](journal/608-settings-layouts-1.md)
+
+- `make user64` builds it. The boot tests that open the settings window (edit-test's `Enter` on "Pointer speed 0") press only the first button, which has not moved.
+- **For a night test:** with layouts-1 merged, Tab to "es" and Enter. The display must log `[display] keyboard layout: es`.
+
+---
+
+## 609 · touch-2: hid sends a virtio touchscreen's fingers to the display, and the touchscreen boot test (K232)
+
+[The entry](journal/609-touch-2.md)
+
+Host tests, done: `virtio` 32 (5 new `kind()` cases), `cargo check --bins` for both CPUs. Boot test, for the next night: `make aarch64-touch-test` (a tap, a long press, two-finger scroll and a drag on QEMU's virtio-multitouch-device).
+
+---
+
+## 610 · The night's batch 9, built (night-b9)
+
+[The entry](journal/610-night-b9.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass. `abi`: 77 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V: no errors, no warnings.
+- **`libc`:** checked for x86-64, AArch64 and RISC-V.
+- **Host tests:** `fileserver` 158, `gfx` 19, `gui` 255 (with `toolkit_api`, A), `image` 24, `input` 129 (ime-5's methods, ime-6's kanji), `protocols` 43, `ttf` 25 (ime-6's words in the CJK font), `virtio` 32.
+- **The rest:** `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`. `ready-check --full` is not run here: the runner runs it before the batch's test64 (the coordinator's word).
+- **The night's boot tests** (`desktop.md`'s table):
+  - `browse64-test`, `video64-test`, `paint64-test`, `chooser64-test`, `chooser-view64-test`, `chooser-media64-test`;
+  - `gui64-test` and `aarch64-gui-test` (`clock`, `calendar`, ime-5's and ime-6's steps), `screen64-test`;
+  - `edit64-test` (the settings window, `greet`), `languages64-test`, `aarch64-touch-test` (touch-2).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b8`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
+
+---
+
+## 611 · Which display controller, and what the firmware left it (gfx-intel-1: K217's first step)
+
+[The entry](journal/611-gfx-intel-1.md)
+
+`make kernel64-test` runs the new host tests; `boot64-test`'s log has the `[gpu]` line (nothing checks it: it is information).
+
+---
+
+## 612 · The screen's mode changed: QEMU's standard VGA (gfx-bochs-1: K217's first modesetting driver)
+
+[The entry](journal/612-gfx-bochs-1.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests: `bochs` (3: the firmware's mode read and another set, off first and on last; sizes refused with nothing written; a device that is not DISPI, an old one that does not say its memory, one that ignores the writes; `parse_size`); `devices` (5, the VGA and bochs-display now driven, two GPUs taken); `servicefile` (11).
+- `cargo check --release` of `init`, `bochs`, `mode` for x86-64 and AArch64: clean.
+- Boot: `make mode64-test` (new; KVM, under the test lock), run four times to find bugs 3-5 below. On the last run every log check passed:
+  - `[bochs] QEMU's VGA, 16 MiB: the firmware's 1024x768 kept until another is asked`;
+  - the modes listed, the current first: `1024x768 640x480 800x600 1280x720 1280x800 1280x1024 1600x900 1920x1080 2560x1440`;
+  - `[bochs] the screen is now 800x600`, init's line, `[init] display stopped for the new screen - starting it again`, `[display] painted the 800x600 screen`;
+  - the same for 1280x800, larger than the firmware's screen;
+  - `801x600: refused`;
+  - the shell answering after it all.
+  The saved screens are 800x600 and 1280x800, with 85 colours each. That run then failed only at the screens' check (bug 5). The fixed check passes on that run's two pictures. A fifth run, with the see: texts made exact and the check fixed, passed: `mode: 1024x768 at boot, then 800x600, then 1280x800; 801x600 refused` and `mode64-test passed`. Then `make boot64-test screen64-test` passed, with the driver now started on every standard-VGA boot.
+
+---
+
+## 613 · The first Wi-Fi card's driver: which chip, its firmware, and how its frames reach `wifi` (wifi-card-1: K218's driver half, design only)
+
+[The entry](journal/613-wifi-card-1.md)
+
+Nothing to test: a design note.
+
+---
+
+## 614 · An AML interpreter: the firmware's tables read into a namespace, its methods run with a budget (acpi-aml-1)
+
+[The entry](journal/614-acpi-aml-1.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests (13), each built with a small AML assembler in the tests:
+  - loading names, scopes, devices and methods;
+  - loops, branches, calls and arguments;
+  - runaway firmware stopped by the budget and the depth;
+  - fields through the host, with each update rule and access width;
+  - PCI configuration regions addressed as their device;
+  - buffers, packages, references and conversions;
+  - `_OSI`;
+  - devices reported and absent ones skipped;
+  - resource templates of a PCI root and the ISA devices;
+  - bad tables refused, with what came before kept;
+  - QEMU's two DSDTs;
+  - names printed and paths walked.
+- `make` was not needed: no boot uses the crate yet.
+- **No real PC's tables.** This machine has no `iasl`, and ACPICA's test tables are ASL source under Intel's dual licence (BSD or GPL-2.0, with their own terms), so I did not copy them in tonight. QEMU's are generated by GPL code and are only test input.
+
+---
+
+## 615 · The clock's rate: stated where the platform states it, measured well where it does not (tsc-1)
+
+[The entry](journal/615-tsc-1.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests (`kernel64` library, `tscrate`, 4):
+  - the old single window: ~300 ppm high with 3 µs lost to the ports, over 1000 ppm with a little delay, as soak-1 saw;
+  - the new method with windows delayed by up to 1 ms: within 1 ppm, and under 60 ppm when every window was delayed a little;
+  - the APIC timer measured against a known TSC;
+  - CPUID 0x15 read for Raptor Lake (38.4 MHz × 76 = 2918.4 MHz) and for Skylake (leaf 0x16).
+- `cargo check --release` of the kernel: clean.
+- **soak-1's own measure, before and after** (`make soak64 SOAK_MINUTES=3`, KVM, this PC: an i7-13620H whose TSC the host states as 2918.400 MHz). Both runs used soak-1 with the kernel merged locally for the second; that merge was not pushed.
+
+  | | rate at boot | vs the host's TSC | drift column (63 s, 123 s, 181 s) |
+  |---|---|---|---|
+  | before (soak-1) | 2920185200 Hz | +612 ppm | -569, -599, -611 |
+  | after (tsc-1) | 2918654870 Hz | +87 ppm | -59, -92, -82 |
+
+  The error is seven times smaller, and the drift column follows the rate as soak-1 found. This KVM does not pass CPUID 0x15 to the guest under the repository's `-cpu`, so the PIT path was the one used. Where a source states the rate it is exact.
+- Boot: `make boot64-test smp64-test` (KVM, under the test lock) passed, with the new check. The three boots measured 2918534071, 2918812667 and 2918852267 Hz: +46, +141 and +155 ppm from the host's 2918.4 MHz. Before this change, soak-1 measured 270 ppm high at best.
+
+---
+
+## 616 · The clock's rate: kvmclock's scale under KVM, refined against the CMOS clock elsewhere (tsc-2)
+
+[The entry](journal/616-tsc-2.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests: `kvmclock_rate` (this PC's 2918.4 MHz scale, a slow TSC, nonsense scales, offered only by KVM with the bit) and `rate_from_cmos_edges`. Together with tsc-1's tests, the `tscrate` and `hypervisor` tests (9) pass.
+- **soak-1's measure** (`make soak64 SOAK_MINUTES=3`, KVM, this PC, host TSC 2918.400 MHz). Each run used soak-1 with this kernel merged locally; the merge was not pushed. "Refined" is the same run with QEMU given `-cpu qemu64,kvmclock=off` by a wrapper for the run only, so that the PIT path and its refinement were used.
+
+  | | rate | vs the host's TSC | drift column (64 s, 124 s, 182 s) |
+  |---|---|---|---|
+  | before tsc-1 | 2920185200 Hz | +612 ppm | -569, -599, -611 |
+  | tsc-1 | 2918654870 Hz | +87 ppm | -59, -92, -82 |
+  | tsc-2, kvmclock | 2918400000 Hz | 0 ppm | +49, -30, -19 |
+  | tsc-2, refined (PIT -35 ppm) | 2918382284 Hz | -6 ppm | +78, +7, +25 |
+
+  The rate is now exact under KVM, and within 10 ppm where it is refined. The drift column no longer follows the rate: it moves by ±50-80 ppm around zero from sample to sample. That is the soak's own resolution (the guest's time is read through the shell), not the clock's.
+- Boots: `make boot64-test smp64-test` (KVM) passed, with `TSC 2918400000 Hz: stated by KVM (kvmclock's scale) ...; the PIT measured ... (+70 ppm)`.
+- TCG (The-Jat's way): `make boot64-test TAAJ_ACCEL=tcg` (which runs `smp64-test` first) passed after bugs 2-4 below. Under TCG there is no kvmclock, so the PIT path and the refiner run: `[clock] the TSC's rate refined against the CMOS clock over 5 s: 2918387177 Hz, to within 1 ppm; the PIT's was +35 ppm`. One edge was retried, so the span was 5 s.
+- KVM again after those fixes: `make boot64-test` (with `smp64-test`) passed.
+- The soak runs above were taken before the thread was moved and kept (bugs 2 and 3). Those changes do not touch the measurement.
+
+---
+
+## 617 · The PIT's windows that a stopped vCPU spoilt, seen and set aside (tsc-3)
+
+[The entry](journal/617-tsc-3.md)
+
+Copied from this entry's "Boot tests: for the night" above, so that `docs/testing-notes.md` has it:
+
+The user's rule for the day (2026-12-04): develop only, tests at night. Done before the rule was given, on this branch's state *before* the longest-gap rule:
+
+- `make boot64-test smp64-test` (KVM): passed.
+- `make boot64-test TAAJ_ACCEL=tcg`: passed. Under TCG, 2 to 8 long windows of 8 came clean. The CMOS clock refined the rate from +300 ppm to 2918398033 Hz.
+
+For the night, on this branch as pushed:
+
+1. `make boot64-test smp64-test` and `make boot64-test TAAJ_ACCEL=tcg`. These are the first boots with the longest-gap rule.
+2. **The under-load remeasure:** `tools/boot-timeline.py build/image64.iso --accel kvm --until "[irq] the interrupt controller"`, 10 boots, with one busy loop per host CPU at nice 19. Wanted: every boot's PIT within ±500 ppm of kvmclock, and the "kept" counts. The longest-gap rule should bring tsc-3's +918 down. If it does not, the rule is wrong: set it aside and write why.
+3. The same 10 boots on a quiet host, for the spread.
+
+Host tests: `tscrate` and `hypervisor`, 10, passed. The kernel builds.
+
+---
+
+## 618 · Kernel lines no longer wait for the serial port (console-fast-1)
+
+[The entry](journal/618-console-fast-1.md)
+
+Copied from this entry's "How I checked it" and "Tests" above, so that `docs/testing-notes.md` has it:
+
+KVM, this PC, three boots each, `tools/boot-timeline.py build/image64.iso --accel kvm`, under the test lock. The "before" numbers come from the same selftest with the fix set aside.
+
+| | a kernel line, on its own | behind 2 KiB queued | polled (72 bytes) | boot to `[shell] ready` |
+|---|---|---|---|---|
+| before | 917, 886, 897 µs | 847, 880, 871 µs | 1024, 1021, 1061 µs | 6.25, 6.17, 6.26 s |
+| after | 0, 21, 44 µs | 0, 0, 0 µs | 710, 963, 1273 µs | 6.22, 6.23, 6.25 s |
+
+Notes on the numbers:
+
+- **The caller's cost** fell from ~0.9 ms to under 50 µs. The remaining tens of µs are waits for the console lock while the interrupt, on another CPU, fills the FIFO (up to 16 `out`s).
+- **Behind a queue**, a line costs its caller nothing. The first measurement, with interrupts left on, saw 24 ms once: the polled flush of the queue.
+- **Boot time is unchanged.** The bytes still cost the same once written; they are written by the interrupt instead of the caller.
+- **The polled path** is noisy and about as before: one status read per FIFO instead of per byte did not show.
+- Regression tests: see "Tests" below.
+
+- KVM, under the test lock: `make boot64-test smp64-test fault64-test crash64-test log64-test` passed. `crash64-test` is the panic's last words, found in the next boot's log. `fault64-test` is every fault's report on the serial port and the screen.
+- TCG, as The-Jat runs: `make boot64-test TAAJ_ACCEL=tcg` passed.
+
+---
+
+## 619 · USB 3's debug port: the xHCI Debug Capability, host-tested (dbc-1: K226's first part)
+
+[The entry](journal/619-dbc-1.md)
+
+`usb`'s host tests (`kernel64-test`) include `tests/dbc.rs`; there is no boot test for the DbC.
+
+---
+
+## 620 · The SD card reader: SDHCI, and an SD card as a disk (devices-sd-1: K220's first part)
+
+[The entry](journal/620-devices-sd-1.md)
+
+`sdhci64-test`: one BIOS PC with `-device sdhci-pci -device sd-card`, a 4096-block (16 MiB) test disk - QEMU refuses a card whose size is not a power of two.
+
+---
+
+## 621 · devices-sd-2: eMMC behind the SD host controller (K220)
+
+[The entry](journal/621-devices-sd-2.md)
+
+Host tests, done: `sdhci` 20 (8 new), `cargo check --bins` for both CPUs. Boot test, for the next night: `make sdhci64-test` (the SD card boot as before, then the eMMC boot).
+
+---
+
+## 622 · The night's batch 10, built (night-b10)
+
+[The entry](journal/622-night-b10.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 503 pass. `abi`: 77 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V: no errors, no warnings (init's `named` of 115 among them).
+- **`libc`:** checked for x86-64, AArch64 and RISC-V.
+- **Host tests:**
+  - `aml` 13 pass. One warning, acpi-aml-1's own unused import in its tests.
+  - `bochs` 3, `devices` 5, `sdhci` 20, `servicefile` 13.
+  - `usb` 43 pass. Its two warnings are in test code from 2026-11-25 and -27, not this batch's.
+- **The rest:** `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`. `ready-check --full` is not run here: the runner runs it before the batch's test64 (the coordinator's word).
+- **The night's boot tests** (order.md):
+  - `boot64-test` (the `[gpu]` line, the TSC's rate), `mode64-test` (new), `screen64-test`, `gui64-test`;
+  - `discard64-test`, `smp64-test` (under KVM and TCG for the TSC);
+  - `fault64-test`, `crash64-test`, `log64-test` (console-fast-1);
+  - `kernel64-test` (`aml`, `dbc`), `usb64-test`, `sdhci64-test`.
+
+---
+
+## 623 · VT-d interrupt remapping, per unit: a device raises only its own interrupts (K27)
+
+[The entry](journal/623-vtd-ir-2.md)
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night", so that `docs/testing-notes.md` has it. The day's rule: develop only, tests at night - no boot of this branch has run.
+
+Host tests and builds, done:
+
+- `cargo test --lib --target x86_64-unknown-linux-gnu` in `kernel/kernel64`: 360 passed (several fake units: assignment, all-or-none refusals, the switch rolled back; the DMAR's I/O APIC scope and flag, IRTE with SVT 01 and 10, remappable MSI and RTE, queue descriptors, interrupt faults, the bridge alias walk).
+- `cargo check --release` of the kernel for x86_64 and AArch64: no errors, no warnings.
+- `bash -n` on `iommu-test.sh`.
+
+For the night, on this branch as pushed:
+
+1. `make iommu64-test`: the remapping line on the VT-d runs; everything as before; no interrupt refused.
+2. `make iommu64-amd-test`: unchanged.
+3. `make intremap64-test` (new): boot64-uefi's checks, the bridge boot (SVT 10), 20, 2 and 1 CPUs; nothing refused.
+4. `make boot64-test`, `smp64-test`: unchanged.
+
+---
+
+## 624 · AMD-Vi interrupt remapping (K27)
+
+[The entry](journal/624-amdvi-ir-1.md)
+
+Host tests and builds, done: `cargo test --lib` in `kernel/kernel64`, 362 passed (2 new: the IVHD's I/O APIC entries; the DTE word, IRTE, message, invalidation command, the interrupt fault and the source's ID); `cargo check --release` of the kernel for x86_64 and AArch64, clean; `bash -n` on `iommu-test.sh`; QEMU starts with `amd-iommu,intremap=on` and `kernel-irqchip=split` (TCG and KVM).
+
+For the night, on this branch as pushed:
+
+1. `make iommu64-amd-test`: the "tables set up; not confirmed" line, no "remapping on"; everything as before; no interrupt refused.
+2. `make iommu64-test`, `intremap64-test`: as on `vtd-ir-2`.
+3. `make boot64-test`, `smp64-test`: unchanged.
+
+---
+
+## 625 · The SD card's ADMA2 at the client's memory (sdhci-k80-1)
+
+[The entry](journal/625-sdhci-k80-1.md)
+
+The night's tests, after this branch is merged (after `devices-sd-2` and `iommu-4`):
+
+- `iommu64-test`, its new SD boot (`build/iommu64.log.sdhci`):
+  - `[sdhci] SD host controller 2.00 at ...: card ..., ADMA2`;
+  - `[block] clients' memory mapped for the device through the IOMMU (K80): no copies`;
+  - `disk check`, `wc long` and the copy written and read back;
+  - edu's checks, and no refused DMA but edu's.
+- `sdhci64-test`: no IOMMU there, so `serve` copies as before; the SD and eMMC boots pass unchanged.
+
+QEMU's SD controller has ADMA2 and no 64-bit ADMA, so the PIO fallback and the address limits are host-tested only.
+
+---
+
+## 626 · Bluetooth's HCI over USB: commands, events, a controller started, devices found (bt-1: K219's first step)
+
+[The entry](journal/626-bt-1.md)
+
+`bluetooth`'s host tests are part of `kernel64-test`; there is no boot test.
+
+---
+
+## 627 · Bluetooth radios driven: usbbt, the usb bus handing them over, L2CAP's basics (bt-2: K219's second step)
+
+[The entry](journal/627-bt-2.md)
+
+`usbbt` starts on every machine with a USB controller and waits; with no radio it says nothing. No boot test drives a radio (QEMU has none).
+
+---
+
+## 628 · Touchpads over I2C and webcams, read on the host (devices-input-1: the rest of K220)
+
+[The entry](journal/628-devices-input-1.md)
+
+Host tests only: `make kernel64-test` runs `hid`'s and `usb`'s. No boot test can see any of it (QEMU has none of these devices). Merge note: `bt-1` adds `bluetooth` on the same lines of `BIGENDIAN_WHOLE` and `tools/coverage.py` - whichever merges second takes both names.
+
+---
+
+## 629 · usbserial-1: USB serial adapters, a class driver of their own (K78's classes)
+
+[The entry](journal/629-usbserial-1.md)
+
+Host tests, done: `cargo test` in `usb`, 47 passed; `servicefile` 11; `cargo check --release --bins` for both CPUs; the kernel's `cargo check` for both. Boot test, for the next night: `make usb64-test` (the PC boot's adapter, `$LOG.usbserial`). Not run: development only on 2026-12-10.
+
+---
+
+## 630 · usb-hid-report-1: USB HID devices beyond the boot protocol - tablets, touchscreens, report-protocol mice (K78's classes)
+
+[The entry](journal/630-usb-hid-report-1.md)
+
+Host tests, done: `hid` 10, `usb` 52, the fuzz target 120 s with no crash, `cargo check --bins` for both CPUs. Boot test, for the next night: `make usb64-test` (q35's tablet behind the hub, the PC's smart card reader).
+
+---
+
+## 631 · USB selective suspend, step 1: the bus suspends root ports whose device nobody drives, when power's policy allows (usb-suspend-1: K83)
+
+[The entry](journal/631-usb-suspend-1.md)
+
+If a device that should work is reported `suspended`, it was not driven. Look for its `not driven` line just before. Unplugging and plugging it back wakes it.
+
+---
+
+## 632 · USB selective suspend behind hubs (hub-suspend-1: K83)
+
+[The entry](journal/632-hub-suspend-1.md)
+
+A resume reported by the hub makes the device idle again, and it is suspended again after the policy's idle time. A device that wakes and stays awake without the hub saying so stays marked as suspended until it is unplugged; that is harmless, because nothing drives it.
+
+---
+
+## 633 · usbnet-1: USB network adapters (CDC-ECM), served as a network card
+
+[The entry](journal/633-usbnet-1.md)
+
+Host tests, done: `usb` 70 (12 new for usbnet-1, two of them fuzzing), `cargo check --bins` for both CPUs, the kernel's check for both. Boot test, for the next night: `make usb64-test`, q35's usb-net behind the hub (port 2.3), handed to usbnet and served as nic.usb.
+
+---
+
+## 634 · usbnet-2: phone tethering over USB - CDC-NCM, its blocks checked whole
+
+[The entry](journal/634-usbnet-2.md)
+
+Host tests, done: `usb` 81 (11 new NCM tests, fuzzing included), the class protocol's, `fuzz/usb_net` for 120 s, `cargo check --bins` for both CPUs. Boot test, for the next night: `make usb64-test` (usb-net still taken as ECM; no QEMU NCM device).
+
+---
+
+## 635 · usbnet-3: RNDIS, the last choice, on an allow-list
+
+[The entry](journal/635-usbnet-3.md)
+
+Host tests, done: `usb` 92 (11 new RNDIS tests, fuzzing included), the class protocol's, `fuzz/usb_net` for 120 s with RNDIS cases, `cargo check --bins` for both CPUs. Boot test, for the next night: `make usb64-test` (usb-net still ECM; RNDIS is never spoken to while ECM is offered).
+
+---
+
+## 636 · bt-3: Bluetooth split in two - usbbt the transport, btd the host; ACL data over USB
+
+[The entry](journal/636-bt-3.md)
+
+- `usbbt` and `btd` start on every machine with a USB controller and wait. With no radio (QEMU has none), they say nothing.
+- Night check: `usb64-test` and `stick64-test`. init's log should name `usbbt` and `btd` among the started services; both should answer pings for the whole test and stop in order at `poweroff`. This also boots usb's description message with two links (usbnet's and usbbt's).
+- AArch64: `btd` and `usbbt` are in its program table too. Its USB tests (`aarch64-usb-test` where run) should show the same.
+- If `[usbbt] no link to btd` appears, init's service files are older than the program.
+
+---
+
+## 637 · bt-4: L2CAP's state machines in btd, the host's defaults, the `bluetooth` protocol and `bt`
+
+[The entry](journal/637-bt-4.md)
+
+- `btd` now takes requests on "bluetooth". With no radio (QEMU has none), `bt radios` and `bt scan` say "no Bluetooth radio is plugged in", and `bt list` says "no devices found". This is a quick check that btd answers, on any machine with a USB controller: run them in the shell during `usb64-test` or by hand.
+- Night check: `usb64-test` and `stick64-test`. init's log should name `btd` among the started services, answering pings throughout and stopping in order at `poweroff`. A `bt` in the shell should answer within a second.
+- `[btd] started without "bluetooth"` means init and the service files are older than the program.
+
+---
+
+## 638 · bt-sdp-1: SDP read strictly - a classic HID device's record, and a fuzz target
+
+[The entry](journal/638-bt-sdp-1.md)
+
+- Host-only: `cd bluetooth && cargo test` and `tools/fuzz.sh run 60 bt_sdp`. No boot test changes. Nothing on the system uses `bluetooth::sdp` yet.
+
+---
+
+## 639 · bt-adv-1: what a search finds - bounded, discoverable only, names safe to show, kinds named
+
+[The entry](journal/639-bt-adv-1.md)
+
+- Host-only: `cd bluetooth && cargo test` and `tools/fuzz.sh run 60 bt_adv`.
+- On a machine with a radio, `bt scan` lists devices as `ADDRESS LE|LE random|classic RSSI dBm "NAME" (KIND)`. A name with odd characters shows `?` in their place.
+
+---
+
+## 640 · usb-disk-1: sticks besides the system disk, served as disks of their own (K78's rest)
+
+[The entry](journal/640-usb-disk-1.md)
+
+Host tests and builds, done: `cargo test` in `registry` 25 passed (2 new: Withdraw), `protocols` 41, `servicefile` 11; `idl check`; `cargo test` in `usb`, 40 passed (part 6: 1 new); `cargo check --release --bins` for both CPUs (new: the names table, including a stick pulled out and put back; the system stick by identity; the unit serial number read); `cargo check --release --bin usbstorage` for x86_64 and AArch64, clean; `bash -n` on `usb-test.sh`.
+
+For the next night test, on this branch as pushed:
+
+1. `make usb64-test`: two sticks named, neither the system's; the sole stick the system's and not named; the `hotstick` boot - named, pulled out and withdrawn, named again, nothing stopped.
+2. `make stick64-test`: as before.
+
+---
+
+## 641 · usb-touch-1: USB touchscreens, their fingers to the display as Touch frames (K232)
+
+[The entry](journal/641-usb-touch-1.md)
+
+Host tests, done: `hid` 13 (3 new; the fuzz loop covers the touchscreen reader and `Frames`), `cargo check --bins` for both CPUs. Boot test, for the next night: `make usb64-test`, to see that the tablet is still `positions from` (unchanged path). QEMU has no USB touchscreen.
+
+---
+
+## 642 · usb-disk-2: the system's stick by what is written on it - the boot disk's identity in BootInfo (K78, part 4)
+
+[The entry](journal/642-usb-disk-2.md)
+
+Host tests, done: stage 2's (286 checks), mkiso's (13), usb's (41), servicefile's (11); the builds above.
+
+For the next night test, on this branch as pushed, after `crash-rec-2` and `usb-disk-1`:
+
+1. `make stick64-test`: on both the BIOS and the UEFI boots from the stick, `boot disk MBR signature 0x...` is the stick image's own signature; usbstorage logs the same; and the stick is the system's disk "as it bears the boot disk's identity".
+2. `make usb64-test`: unchanged from `usb-disk-1`. Its machines boot from a CD, so the boot disk is not known and the identity rule is used.
+3. `make stage2-test`: the boot disk checks with the real ISO.
+4. Every boot test, since BootInfo grew (200 bytes) and init has one more kept page and named handle.
+5. The AArch64 UEFI boots (`aarch64-uefi-test`, `aarch64-menu-test`): unchanged. Their ESP is a FAT file system on the whole virtio disk, with no partition table, so the firmware's path has no hard drive node and no `taaj,boot-disk` is put. No test boots AArch64 from a partitioned disk yet. What a later test night needs to cover it:
+   - **The image:** a GPT disk, its ESP a partition of it, with a random disk GUID (`sgdisk -n 1:2048:+8M -t 1:ef00 -G`, or mkiso's hybrid with the ESP appended, which gives an MBR signature). The ESP holds today's files: `EFI/BOOT/BOOTAA64.EFI`, `kernel/Image` and its `.sig`. It is attached as today's whole-disk ESP is (`virtio-blk-pci`), or as a `usb-storage` stick on QEMU's `qemu-xhci` to exercise usbstorage's choice.
+   - **The checks:** the loader's AAVMF path then ends in a hard-drive node with signature type 2. The kernel logs `boot disk GPT disk <the GUID's bytes>`, which the test reads back from the image's GPT header (bytes 568-583 of the disk: LBA 1, offset 56). As a stick, usbstorage logs the same identity and "the system's disk (it bears the boot disk's identity)".
+   - **Where:** a third boot in `aarch64-uefi-test.sh`, or a `stick-test.sh` variant for AArch64. Both are boot-lane files of this machine.
+
+---
+
+## 643 · usb-volid-1: the system's stick known by its TaajFS volume id (K78)
+
+[The entry](journal/643-usb-volid-1.md)
+
+Host tests, done: stage 2's (325 checks), the kernel's `bootinfo`, `usb`'s 45, and `volume-id.py` by hand. Boot tests, for the night:
+- `make stick64-test`: until `volid-1` merges, the stick has no id and is chosen by its MBR signature as before. After it, the BIOS machine is chosen by the volume id.
+- `make usb64-test`: the record's new bytes; usbstorage's choice with no id.
+
+---
+
+## 644 · USB sticks at /mnt as they come and go (mnt-usb-1)
+
+[The entry](journal/644-mnt-usb-1.md)
+
+- Automated: `make mntusb64-test` (a USB stick shown under `/mnt`, read and written, pulled out, another put in), and `cd fileserver && cargo test mounts`.
+- By hand: `make run64` with a FAT stick (`-device usb-storage`), then `ls /mnt` and `cat` a file under `/mnt/usb`; pull the stick, and the same `cat` says "nothing in the drive".
+
+---
+
+## 645 · FAT's names are one name in any case, past ASCII too (fat-case-1)
+
+[The entry](journal/645-fat-case-1.md)
+
+- `cd fat && cargo test`, `cd fileserver && cargo test`.
+- `make fatcheck`: the "names in other letters" step needs mtools with UTF-8 names (any recent one).
+- To write the table again: the commands in `tools/upcase-table.py`'s header (mkntfs and ntfscat, from ntfs-3g).
+
+---
+
+## 646 · An unclean ext4, read through its journal in memory (ext4-2)
+
+[The entry](journal/646-ext4-2.md)
+
+- `cd ext4 && cargo test`: the unclean-volume tests need e2fsprogs 1.43 or later (debugfs's `jo`/`jw`); without, they say so and pass.
+- `make ext4check`: the unclean step is skipped with a line if debugfs lacks `jo`.
+- `make mnt64-test` (and `aarch64-mnt-test`): the second ext4 boot, "an unclean ext4".
+
+---
+
+## 647 · Two blockers for TheJat-WSL's net-usb-1 and the usb batch (usbnet-fix-1)
+
+[The entry](journal/647-usbnet-fix-1.md)
+
+Boots, under the test lock (`flock /tmp/taaj-test64.lock nice -19`), one at a time, during the test night of 2026-12-11:
+
+- **`usb64-test` on this branch: passed**, where `usbnet-1` failed. The adapter's stream (`build/usb-64.usbserial`):
+  - starts with "[usbserial] TheTaaJ's system log follows";
+  - then has the whole boot log from the kernel's first selftest line on, 16,253 bytes, with no `[lost` note;
+  - includes usb's "[usb] port 15: a serial adapter (0403:6001, full speed) - to usbserial".
+- **`net-usb64-test NET_USB_ONLY=yes`: passed.** This ran in a throwaway tree: TheJat-WSL's `net-usb-1` (5a3a21828, TheKernel 7cad20f) with this branch merged in. The only conflicts were the who-does-what rows and the kernel pointer; the kernel merged cleanly.
+  - The adapter alone: "[net] no network card's driver: waiting for a USB adapter (nic.usb)", then 10.0.2.15 by DHCP, then TCP; after a swap, 10.0.2.16 and TCP again.
+  - Beside a virtio card: net on the card as before.
+  - So `NET_USB_ONLY=yes` can become that test's default once both are merged (TheJat-WSL's call).
+
+The night, after merging (under `net-usb-1`, on `usbnet-1`): `usb64-test`, `net-usb64-test` (both runs), and the boots that start net with a card or without one (`boot64-test`, `net64-test`), which should be unchanged.
+
+---
+
+## 648 · A USB network adapter that comes and goes (net-usb-1)
+
+[The entry](journal/648-net-usb-1.md)
+
+Start: `make run64 RUN_NET="-device qemu-xhci,id=nx -netdev user,id=u0 -device usb-net,bus=nx.0,netdev=u0"` - a USB adapter in place of the card.
+
+| Type | You should see |
+|---|---|
+| (the boot log, the adapter the only card) | `[net] no network card's driver: waiting for a USB adapter (nic.usb)`, then `[net] a USB adapter 52:54:...`, `[net] the USB adapter 52:54:... is 10.0.2.15/24, ...` |
+| `cnet send 10.0.2.2 PORT hello` (with a host listening) | the line back |
+
+---
+
+## 649 · Short names past ASCII in code page 437 (fat-short-1)
+
+[The entry](journal/649-fat-short-1.md)
+
+- `cd fat && cargo test`: `the_code_page_is_python_s_cp437` needs python3, or says so and passes.
+- `make fatcheck`: the 437 step writes its own `MTOOLSRC` (`default_codepage=437`); mtools' default, 850, would show other characters for some bytes.
+
+---
+
+## 650 · NTFS written: files changed, grown, cut, made and removed (ntfs-2)
+
+[The entry](journal/650-ntfs-2.md)
+
+- `cd ntfs && cargo test` and `cd fileserver && cargo test`: need mkntfs, ntfs-3g, ntfsinfo, ntfsfix and FUSE (`/dev/fuse`, no root); without them each test says so and passes.
+- `make mnt64-test` (and `aarch64-mnt-test`): the NTFS step now writes, and checks the disk with ntfsfix and ntfs-3g afterwards.
+
+---
+
+## 651 · NTFS directories as B+ trees: splits, merges, directories, renames (ntfs-3)
+
+[The entry](journal/651-ntfs-3.md)
+
+- `cd ntfs && cargo test`: needs mkntfs, ntfs-3g, ntfsinfo, ntfsfix and FUSE; without them each test says so and passes. `tests/tree.rs` takes about a minute (the cut test mounts each cut volume in ntfs-3g).
+- `make mnt64-test` (and `aarch64-mnt-test`): the NTFS step makes, moves and removes directories and files, and checks the disk after with ntfsfix and ntfs-3g.
+
+---
+
+## 652 · NTFS names one at a time, trees that shrink, big directories (ntfs-4)
+
+[The entry](journal/652-ntfs-4.md)
+
+- **`cd ntfs && cargo test`:** needs mkntfs, ntfs-3g, ntfsinfo, ntfsfix and FUSE; without them each test says so and passes. `tests/tree.rs` takes about 2 minutes. The cut tests mount every cut volume in ntfs-3g, and the big directory's cuts each copy a 32 MiB image.
+- **`make mnt64-test`** (and `aarch64-mnt-test`): the NTFS step also removes a hard link and renames a file by its DOS name. The host checks link counts with `stat -c %h` on the ntfs-3g mount.
+
+---
+
+## 653 · The night's batch 11, built (night-b11)
+
+[The entry](journal/653-night-b11.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 519 pass. `abi`: 77 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V: no errors, no warnings (init's `named` of 137 and `WATCHED_OWN` 7 among them).
+- **`libc`:** checked for x86-64, AArch64 and RISC-V: no errors, no warnings.
+- **IDL:** `make idl`, then `make idl-check` passes.
+- **Host tests:**
+  - `usb` 110, `bluetooth` 46, `hid` 13, `input` 129, `virtio` 32, `registry` 25;
+  - `fat` 50, `ext4` 13, `ntfs` 17, `fileserver` 166, `protocols` 44;
+  - `devices` 6, `sdhci` 22, `servicefile` 14, `net` 149.
+  - Warnings: `usb`'s two are in test code from 2026-11-25 and -27, as on night-b10. `net`'s one is net-usb-1's own (`let mut answer` in `stack.rs`'s tests, a `mut` not needed), left as it is.
+- **The rest:** `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`. `ready-check --full` is not run here: the runner runs it before the batch's test64 (the coordinator's word).
+- **The night's boot tests** (order.md):
+  - `usb64-test` (the two sticks named, the lone stick as the system's disk, the serial, tablet and network adapters, a stick pulled out, 16 MiB sticks);
+  - `boot64-test`, `boot64-uefi-test` (the boot disk and volume id from both loaders), `smp64-test` (the interrupt remapping);
+  - `net64-test` (net-usb-1's cards coming and going), `files64-test`, the file system tests (FAT, ext4, NTFS), `sdhci64-test`, `kernel64-test`.
+
+---
+
+## 654 · The screen off when idle; the CPU's temperature (power-1: K244, K243)
+
+[The entry](journal/654-power-1.md)
+
+No test asserts the blanking yet (see above). `temp` prints `temp: no temperature sensor ...` in QEMU and under KVM, and the kernel logs `[thermal] no temperature sensor this kernel can read (CPUID leaf 6, Intel only)` at boot on x86_64. The display logs `[display] the screen goes off after 10 minutes without a key or the pointer` at start. Host tests: `gui`'s `idle`, `kernel64`'s `thermal`.
+
+---
+
+## 655 · Power profiles and measuring power (power-2: K246, K247)
+
+[The entry](journal/655-power-2.md)
+
+`top64-test` now also checks `energy` and `profile`. Under QEMU and KVM the energy line always says "no energy counters: a virtual machine" (the CPUID hypervisor bit): RAPL is only measured on real hardware - there, `energy` gives watts and `top` the package's line.
+
+---
+
+## 656 · Hibernation's first step: an image of memory written, sealed and checked on the next boot (power-3: K245)
+
+[The entry](journal/656-power-3.md)
+
+`hibernate64-test`: two boots, about two minutes; it writes as much as the machine uses (about 34 MiB) to its own 256 MiB test disk in `build/`. `hibernate` refuses any disk without `hibernate-test` on it.
+
+---
+
+## 657 · Hibernation resumes (power-4: K245's second half)
+
+[The entry](journal/657-power-4.md)
+
+`hibernate64-test` is now four boots, about five minutes under KVM. Boot 3 waits for `hibernate: resumed` (`see~~`), then types into the resumed shell.
+
+---
+
+## 658 · After a resume, the drivers start again (power-5: K245)
+
+[The entry](journal/658-power-5.md)
+
+`hibernate64-test` boot 3 also writes and reads a file after the resume (about 10 s more), and boot 4 reads it.
+
+---
+
+## 659 · The firmware's thermal zones (thermal-1: K243)
+
+[The entry](journal/659-thermal-1.md)
+
+`thermal64-test` (new, in `TEST64_PARTS` after `aarch64-top-test`): two short BIOS boots with a fake SSDT through `-acpitable`. It needs `python3` on the host (already needed by other tools). The ENERGY_INFO answer grew to 9 words, so `sysinfo`, `top` and `profile` were rechecked (see above).
+
+---
+
+## 660 · The battery and the AC adapter (battery-1: K17, K246)
+
+[The entry](journal/660-battery-1.md)
+
+`thermal64-test` has a third boot (about 30 s more), on a fake battery.
+
+---
+
+## 661 · The embedded controller (ec-1)
+
+[The entry](journal/661-ec-1.md)
+
+- `thermal64-test` has a fourth boot (about 30 s), with an EC declared and none there.
+- The host tests of `devices` cover the protocol on a simulated EC (8 tests with the AML one).
+
+---
+
+## 662 · General-purpose events by the SCI (gpe-1)
+
+[The entry](journal/662-gpe-1.md)
+
+`thermal64-test` gains boot 5, about 30 s, with `SMP=2,maxcpus=4` and `SLOTS=2`.
+
+---
+
+## 663 · The lid switch (lid-1: K17's rest)
+
+[The entry](journal/663-lid-1.md)
+
+`thermal64-test` gains boot 6, about 70 s: the lid closes after about a minute, so `lid off` can be typed before it does.
+
+---
+
+## 664 · Suspend to RAM: ACPI S3 (suspend-1: K18)
+
+[The entry](journal/664-suspend-1.md)
+
+**Boot tests: for the night:**
+
+1. `make suspend64-test` (new), with 2 boots, both SMP=1, `-global PIIX4_PM.disable_s3=0`:
+   - **boot 1:** the shell's `suspend`; woken by `system_wakeup`. After the wake it checks that the shell answers, that `uptime` has gone on by at least the time asleep, that a file written before can be read, that a new file can be written and read, and that `ping 10.0.2.2` answers;
+   - **boot 2:** a lid that closes after 10 readings, with the default setting (suspend). The close suspends the machine, the wake brings it back, and the shell answers.
+2. `make thermal64-test`: boot 6's new text.
+3. `make power64-test`, `make boot64-test`.
+4. `make aarch64-power-test`: read `[psci] SYSTEM_SUSPEND: ...` in its log for the AArch64 answer.
+
+**Risks to look at first tonight:**
+
+- whether `-no-reboot` lets QEMU's wake through. QEMU's wake resets the machine without a reset request, so I expect it does;
+- whether the restarted display driver draws, since S3 resets the VGA's mode registers. If it does not, the bochs VBE registers will need putting back (next step).
+
+---
+
+## 665 · Suspend with every CPU: the others parked and started again (suspend-2: K18)
+
+[The entry](journal/665-suspend-2.md)
+
+**Boot tests: for the night:**
+
+1. `make suspend64-test`, now 3 boots:
+   - boots 1 and 2 as in suspend-1, with one CPU;
+   - **boot 3, with 4 CPUs:** `suspend`, then `system_wakeup`. It checks:
+     - `[acpi] suspend: 3 of 3 other CPUs parked and started again`;
+     - `uptime` reports 4 CPUs and has gone on by at least the time asleep;
+     - `threadcheck` passes, with its threads on every CPU;
+     - a file is written and read;
+     - `ping 10.0.2.2` answers.
+2. Also `make hibernate64-test`, because `hibernate_save`'s registers changed; plus `make smp64-test`, `make thread64-test` and `make power64-test`.
+
+---
+
+## 666 · Device power states (devpower-1: K83)
+
+[The entry](journal/666-devpower-1.md)
+
+**Boot tests: for the night:**
+
+1. `make audio64-test`. It now waits for the driver's idle line first. Then it checks one of two outcomes: the card went to D3hot and the first beep woke it (both changes logged by the kernel), or it has no power management. Everything after that plays as before, byte for byte. Whether QEMU's `intel-hda` has the capability is one of the things the log will show.
+2. `make suspend64-test` (S3 now puts the endpoints in D3hot), `make hibernate64-test`, `make power64-test`.
+
+---
+
+## 667 · Devices' ACPI power and wake around S3 (devpower-2: K83 with K18)
+
+[The entry](journal/667-devpower-2.md)
+
+**Boot tests: for the night:** `make suspend64-test`. Boot 1 now carries the device-power SSDT and checks:
+- `[power] ACPI: 2 devices with power methods or a wake GPE; waking from S3 by GPE [d, e]`;
+- `before the sleep, 2 device power methods run`;
+- `2 of 2 wake GPEs enabled`;
+- `after the wake, 2 device power methods run`.
+
+---
+
+## 668 · The shell's `battery`: the BATTERY request on power's protocol (battery-2: K17)
+
+[The entry](journal/668-battery-2.md)
+
+**Boot tests: for the night:** `make thermal64-test`. Boot 3, with a fake battery at 30000 of 45000 mWh discharging at 10000 mW and its adapter out, now types `battery` and checks `battery: 66%, discharging at 10000 mW, 3:00 left; on battery`.
+
+---
+
+## 669 · Power events for any program that asks (power-events-1: K159)
+
+[The entry](journal/669-power-events-1.md)
+
+If a boot's `powerwatch` line is missing:
+- `powerwatch: no power.watch` means the shell was not given the name (look at `shell.service`'s `uses`, and the registry's list).
+- `powerwatch: the power service closed the watch` means power restarted.
+- No line at all on boot 3 means the batteries were never read: look for `[power] battery \_SB_.BAT0:` first.
+
+---
+
+## 670 · Programs waited for before a suspend, with a time limit (suspend-3: K158's other half)
+
+[The entry](journal/670-suspend-3.md)
+
+If suspend64-test's boot 1 fails at "power did not wait for the program that held", look for `[power] a watcher added`. If it is missing, `powerwatch` did not get `power.watch` (power-events-1's shell.service line). If boot 3's 2 s message is missing but the machine slept, power did not see the HOLD: read_holds runs only when a suspend comes, so the HOLD must be sent before it.
+
+---
+
+## 671 · The lid's action as a setting that lasts (lid-setting-1: K159's leftover)
+
+[The entry](journal/671-lid-setting-1.md)
+
+If `thermal64-test`'s boot 6 fails with "power did not read power.lid at its start", look for `[power] lid: no settings service` (the lookup failed: check power's handle 3 and the registry's `names.power`). Also look for `[init] power.service: ... not started` (the service file). If boot 7 fails but boot 6 passed, `/etc/settings` was not written before the switch-off: look for `[settings] could not write /etc/settings`.
+
+---
+
+## 672 · The power button's action as a setting, and settingsd watched again after a restart (power-setting-2)
+
+[The entry](journal/672-power-setting-2.md)
+
+If `thermal64-test`'s boot 5 fails at "power did not watch the restarted settingsd", look for `[power] settingsd has gone`. If that line is missing, power never saw the channel close: check that a closed peer wakes `object_wait_until` on a channel. If it is there but "is back" is not, the lookup of `settings` failed after the restart: check the registry's log. If the press with "nothing" switched the machine off, the change of `power.button` came after the press: the `see:` before it waits for power's own line, so look at the order in the log.
+
+---
+
+## 673 · The night's batch 12, built (night-b12)
+
+[The entry](journal/673-night-b12.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings (after bug 5's fix). The host tests: 538 pass. `abi`: 77 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V: no errors, no warnings (init's `named` of 139, `WATCHED_OWN` 8).
+- **`libc`:** checked for x86-64, AArch64 and RISC-V.
+- **IDL:** `make idl`, then `make idl-check` passes.
+- **Host tests:** `devices` 50, `gui` 260, `servicefile` 14, `protocols` 44, `fileserver` 166.
+- **The rest:** `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`. `ready-check --full` is not run here: the runner runs it before the batch's test64 (the coordinator's word).
+- **The night's boot tests** (order.md and devices.md's table):
+  - `thermal64-test`, `suspend64-test`, `power64-test`, `hibernate64-test`;
+  - `screen64-test` (the screen off and on: K232's several scanouts, step 1), `top64-test`, `aarch64-power-test`, `audio64-test` (the card in D3hot);
+  - `boot64-test`, `smp64-test`, and the RISC-V and LoongArch boots (bug 5).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b11a`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
+
+---
+
+## 674 · The processors' idle states read from the firmware (cst-1: K157's first step)
+
+[The entry](journal/674-cst-1.md)
+
+If `thermal64-test`'s boot 3 fails at "the processor's _CST was not read", look for `[power] C-states of \_SB_.CPX0: _CST could not be read (...)`. If the error is about a buffer in a package, the AML interpreter's package parsing is the cause; the host test has the same table. If the count line is missing, QEMU's DSDT had no processors in its namespace on that machine type: the check expects q35's ACPI0007 devices.
+
+---
+
+## 675 · The kernel takes the CPUs' idle states from the power service (idle-states-1: K157 step 2, our half)
+
+[The entry](journal/675-idle-states-1.md)
+
+Under TCG the table is always refused: there is no MONITOR. Under KVM it depends on the host's CPUID, and a host without ARAT or an invariant TSC refuses C2. Read the `[idle]` line first, then power's. If power says "no POWER right", `power.service` still has `grant system none`: the servicefile word and that line belong together.
+
+---
+
+## 676 · The processors' P-states read and said (pss-1: K157's P-states, first step)
+
+[The entry](journal/676-pss-1.md)
+
+If `thermal64-test` fails only on the P-state line, look at what power said for `\_SB_.CPX0`. "could not be read (_PPC: ...)" means the interpreter failed on the `_PPC` method. That is the one new AML feature used here; the host test covers it with the same table. If the C-state lines fail as well, the table didn't load: check `fake-ssdt.py --cst 1 --pss 1`'s output.
+
+---
+
+## 677 · The firmware's processor Notifys acted on, and the Notify list no longer grows (cpu-notify-1: K157)
+
+[The entry](journal/677-cpu-notify-1.md)
+
+If a boot shows `C-states: the firmware says they changed` repeating, the firmware is notifying in a loop. power acts on each one, and gpe-1's storm guard disables a GPE that fires too often. Look at which GPE or `_Qxx` ran before the line.
+
+---
+
+## 678 · P-states handed to the kernel: PERF_STATES, its checks, and power's side (pss-2: K157)
+
+[The entry](journal/678-pss-2.md)
+
+In QEMU, `[perf] a table refused: this CPU's speed is not set through IA32_PERF_CTL here` is expected, followed by power's `P-states: not handed over - the kernel cannot set this CPU's speed`. On a real Intel PC with HWP, expect `the CPU chooses its own speed (HWP) - _PSS not used`. Without HWP, expect `[perf] every CPU: ...`. Any other refusal there means the firmware's table disagrees with the CPU: the line names the entry.
+
+---
+
+## 679 · Device op POWER made 9 (devices-ops-renumber-power)
+
+[The entry](journal/679-devices-ops-renumber-power.md)
+
+- `audio64-test` (the card in D3hot and back) and `suspend64-test` must pass as before.
+- An `InvalidArgument` from `device::power` means the kernel and `user` were built from different `abi`s.
+
+---
+
+## 680 · The hibernate key from the keyring: the image's version 3, and the lid's keyring run (hibernate-key-1: K245)
+
+[The entry](journal/680-hibernate-key-1.md)
+
+`hibernate check PASSPHRASE` on a keyring image says `sealed with the keyring's key, not a passphrase - it opens only after login`. That is expected, not a failure.
+
+On the lid, `[init] the lid asks to hibernate: hibernate ended with code 1 - no image, staying on` with `hibernate: no key for the image: the keyring is locked` before it is the right answer while the ring is locked: nobody has logged in.
+
+---
+
+## 681 · keyd: the hibernation image's key on a channel of its own (keyd-hibernate-1: K245)
+
+[The entry](journal/681-keyd-hibernate-1.md)
+
+`[keyd] ready` is said as before. A keyd without handle 3 (an older keyd.service) answers no Hibernate at all, and `hibernate image --keyring` then fails to get a key: the lid suspends instead.
+
+---
+
+## 682 · USB selective suspend, power's side: the policy sent to the bus (power-usb-1: K83)
+
+[The entry](journal/682-power-usb-1.md)
+
+The `USB selective suspend` line is said once per power start. A bus that never says `selective suspend: devices nobody drives` did not get the policy: check `usb.service`'s `grant usb.power.rx receive`, which waits for TheJat-WSL's yes (mailbox 123).
+
+---
+
+## 683 · The file service holds a suspend until its data is safe (fs-suspend-1)
+
+[The entry](journal/683-fs-suspend-1.md)
+
+- `cd fileserver && cargo test power`.
+- `make fs-suspend64-test`: fs's three lines, power's holders line, and, once the kernel resumes, the file read back after the wake.
+
+---
+
+## 684 · The night's batch 13, built (night-b13)
+
+[The entry](journal/684-night-b13.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings (after bug 3's fix). The host tests: 549 pass. `abi`: 77 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V: no errors, no warnings (init's `named` 141; `fs` with `POWER` 6).
+- **`libc`:** checked for x86-64, AArch64 and RISC-V.
+- **IDL:** `make idl-check` passes.
+- **Host tests:** `devices` 64, `servicefile` 15, `protocols` 44 (with `tests_keyring.rs`'s `Hibernate` arm), `fileserver` 169, `keyring` 15.
+- **The rest:** `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`. `ready-check --full` is not run here: the runner runs it before the batch's test64 (the coordinator's word).
+- **The night's boot tests** (order.md):
+  - `thermal64-test` under KVM and TCG; `hibernate64-test` (`--keyring`); `usb64-test`;
+  - `fs-suspend64-test`, `suspend64-test`, `smallfiles64-test`, `scrub64-test` (step 10's wait);
+  - the RISC-V and LoongArch boots (bug 3).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b12`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
+
+---
+
+## 685 · A call's switches taken apart: the scheduler entered, the next thread chosen, its address space loaded; 2 KiB less written per choice (sched-11, K254 with K251)
+
+[The entry](journal/685-sched-11.md)
+
+- `make ipcparts64-test`: "ipcparts64-test passed". In `build/ipcparts64.log.summary`, each switch has three rows: "-> the scheduler entered", "-> its thread chosen", and "-> its address space loaded".
+- `make trace64-test`: passed; `trace -c` counts `chosen` events.
+
+---
+
+## 686 · A wait that need not wait answers at once, inside the scheduler's own wait (sched-12, K254 with TheJat-WSL's portwait-1)
+
+[The entry](journal/686-sched-12.md)
+
+- `make schedbench64-test`: "schedbench64-test passed". In the table, the row "a sleep already over: median/99%" reads about 1-2 µs under KVM, not about 20.
+
+---
+
+## 687 · An idle CPU never halts claimed (sched-13, K?-cpu2-idle)
+
+[The entry](journal/687-sched-13.md)
+
+- `make aarch64-test`: the four `smp4` boots and `smp8`/`smp20` pass ("threads ran on all N CPUs at once").
+- `kernel/kernel64/scripts/smp4-repeat.sh IMAGE OUT 20`, before (`sched-12`) and after: the summary line "smp4-repeat: 20 boots: P passed, F with a CPU that ran no spinner (C CPUs in all), ...". After the fix, F should be 0.
+
+---
+
+## 688 · POSIX's real-time calls, and where a loaded wake-up's time goes (sched-8, K253, K252)
+
+[The entry](journal/688-sched-8.md)
+
+- `make schedbench64-test` (1, 2 and 4 CPUs): `schedbench: wake split, N busy: same CPU median N us, ...; other CPU median N us, ...; other CPU, none busy: median N us, ...` (skipped on one CPU), and `schedbench: realtime: FIFO and RR 1..99, EPERM above the ceiling, EINVAL out of range, SCHED_OTHER kept (K253)`; a table row "busy wake to the same CPU/another/another idle: median".
+- `cd kernel/abi && cargo test`: `posix_realtime_priorities_map_onto_the_class`, `each_kernel_priority_reads_back_as_a_number_that_sets_it`.
+- `make boot64-test`: `clib`'s "library: N checks, all passed" still includes SCHED_FIFO's EPERM and SCHED_OTHER read back.
+
+---
+
+## 689 · Where a thread switch's time goes (K254), and hyper-threads seen by the scheduler (K256's first step)
+
+[The entry](journal/689-sched-9.md)
+
+- `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu sched::` (in `kernel64-test`): `a_woken_thread_takes_a_whole_idle_core_before_a_busy_cores_sibling` and `without_hyper_threads_a_woken_thread_still_goes_back_where_it_ran`.
+- `QEMU_ARGS="-smp 4,sockets=1,cores=2,threads=2" SCHEDBENCH_CPUS=4 SCHEDBENCH_CORES=2 make schedbench64-test`: the log says `[smp] topology: 4 CPUs on 2 cores`, and the test checks it.
+- K254's table: `TAAJ_CPU=qemu64,+pcid` (or `host`, `host,-xsave`) `SCHEDBENCH_CPUS="1 2" make schedbench64-test` under KVM.
+
+---
+
+## 690 · Where CPUs sit: AArch64's cores, NUMA nodes from the SRAT, hybrid CPUs seen; the SMP self-test's patience (sched-10, K255/K256's next steps, K258 measured)
+
+[The entry](journal/690-sched-10.md)
+
+Copied from this entry's "How it was checked" above, so that `docs/testing-notes.md` has it:
+
+Under the lock, on this branch. The first three passed before the machine restarted at ~23:32 UTC (their logs, in `/tmp`, were lost); the rest ran after it.
+
+- **`make kernel64-test`** passed, with the scheduler's 66 tests (3 new: NUMA, energy saving; the hyper-thread two from `sched-9`) and `topology`'s 4.
+- **`make smp64-test`** passed.
+- **`make schedbench64-test`** (1, 2, 4 CPUs) passed.
+- **Hyper-threads:** `QEMU_ARGS="-smp 4,sockets=1,cores=2,threads=2" SCHEDBENCH_CPUS=4 SCHEDBENCH_CORES=2` passed. Yield 361 ns, busy wake to the same CPU/another/another idle 5/33/95 us.
+- **NUMA**, a new check (`SCHEDBENCH_NODES`), two nodes of 256 MiB with CPUs 0-1 and 2-3, passed. The kernel said `[smp] NUMA: 2 nodes, 4 of 4 CPUs placed (0 MiB on node 0, 255 MiB on node 0, 256 MiB on node 1)`. Yield 373 ns; wake-to-run 52/130/185 us.
+- **16 CPUs** (`SCHEDBENCH_CPUS=16`, K258) passed:
+  - yield 362 ns; hand-off 9868 ns;
+  - wake-to-run 55/123/137 us;
+  - arithmetic speed-up 3.96x on 4 threads and 5.01x on 8. The host was running other tests at the time;
+  - four busy programs got 1997-1999 ms each of 2 s;
+  - a wake with every CPU busy: median 22 us, worst 816 us.
+- **`make aarch64-test`** passed, every boot. No self-test said it was slow.
+
+---
+
+## 691 · K228 step 0 can start: the tap device is ready on TheJat-WSL (a note in the work list)
+
+[The entry](journal/691-k228-step0-note.md)
+
+Documentation only: no tests. When step 0 runs, it runs at night on TheJat-WSL (QEMU with `-netdev tap,ifname=taaj0`, beside a Linux guest on the same card).
+
+---
+
+## 692 · The idle loop enters the power service's idle states (idle-loop-1, K157 step 2, the scheduler's half)
+
+[The entry](journal/692-idle-loop-1.md)
+
+Host tests in the day (boot tests run at night):
+- `cargo test --lib` (kernel64, the host's triple): 375 passed, 5 of them new.
+  - `idle::a_read_during_a_write_returns_none`.
+  - `idle::try_read_never_sees_a_torn_table`: 200,000 reads against a writer alternating two tables.
+  - `idle::the_deepest_state_that_fits_is_chosen`: a timer due now, a time shorter than C1's residency, the boundaries of C2 and C3, no timer, the latency cap, no table, and CPU 0's 10 ms.
+  - `sched::a_request_just_after_the_arming_is_seen`: a model whose `arm` sets `reschedule` as another CPU would. The CPU chooses again and never halts.
+  - `sched::reschedule_has_a_cache_line_of_its_own`.
+
+  `an_idle_cpu_never_halts_claimed` (sched-13) still passes.
+- `cargo check` of the kernel for x86_64 and AArch64: clean, apart from sched-13's own `set_energy_saving` warning.
+
+**Boot tests for the night:**
+- `thermal64-test` (Track C's boot 3, its fake `_CST` with C1 halt and C2 mwait 0x10) under KVM with `-cpu host`, once power sends the table (`idle-states-1`'s missing grant).
+- `smp64-test`, `smp4-repeat.sh`, `protect64-test` (wake-ups between CPUs) and `schedbench64-test`: under TCG there is no MONITOR, so no table is taken and the idle loop halts as before. Under KVM `-cpu host`, with the table, mwait wake-ups.
+- `aarch64-test`, `aarch64-smp-test`: unchanged (`wfi`).
+
+---
+
+## 693 · K252's loaded wake: the x2APIC when asked for, to compare at night (sched-14)
+
+[The entry](journal/693-sched-14.md)
+
+Host tests in the day (boot tests run at night):
+- `cargo test --lib` (kernel64, the host's triple): 376 passed, 1 of them new. `smp::the_x2apic_when_asked_for_or_forced` covers the default (unchanged), asked for, the firmware's choice, a big id, asked for with no x2APIC (TCG), and big ids without one.
+- `cargo check` of the kernel: x86_64 plain and `--features x2apic`, and AArch64. Clean, apart from sched-13's own `set_energy_saving` warning.
+
+**Boot tests for the night:**
+- `schedbench64-test`, plain and with `KERNEL64_FEATURES=x2apic`, under KVM: the loaded wake.
+- `smp64-test` (2, 4 and 20 CPUs) and `protect64-test`, with `KERNEL64_FEATURES=x2apic`: wake-ups, TLB shootdowns and IPIs in x2APIC mode. The boot log must say `[apic] x2APIC mode: asked for`.
+- Under TCG (`TAAJ_ACCEL=tcg`) with the feature: `[apic] xAPIC mode: apic=x2apic asked for, and this CPU has none`, and every test as before.
+- The plain `boot64-test`, `smp64-test` and `aarch64-test`: unchanged (the xAPIC), with the new `[apic] xAPIC mode` line in the log.
+
+---
+
+## 694 · The idle states' counters, through ENERGY_INFO's longer reply (idle-stats-1: K157)
+
+[The entry](journal/694-idle-stats-1.md)
+
+If `top64-test` fails on the idle line, read what `energy` said. "this kernel does not count its idle states" means the kernel didn't see `IDLE_ASK`: look at `ipc::energy_info`'s first-word read. A list of states means a table was handed over, which can't happen yet without `system.power`. If `energy` failed altogether, check ENERGY_INFO's return value: it is now the word count, and `abi::decode` takes any non-negative count as success.
+
+---
+
+## 695 · Each CPU's speed chosen from its load (perf-loop-1, K157's P-states, step 2: the scheduler's half)
+
+[The entry](journal/695-perf-loop-1.md)
+
+Host tests in the day (boot tests run at night):
+- `cargo test --lib` (kernel64, the host's triple): 371 passed, 8 of them new, in `perf::governor`:
+  - `a_periodic_waker_never_holds_the_boost`: an INTERACTIVE thread woken every 10 ms for a second, 0.5 ms of work each time, under saver.
+    - Only its first wake-up boosts, there are at most 3 writes, and at most 20 ms of the second is spent above the slowest speed.
+    - A 50 ms period is inside the guard too, and each wake-up restarts it.
+    - A key press after a quiet spell boosts; the same thread again at once does not; another thread is its own.
+    - Two threads sharing a slot give a boost too many, never one too few.
+  - `the_target_is_a_quarter_over_what_was_used_at_the_speed_it_ran`: idle, fully busy at the slowest (one step up), half busy, fully busy, 80 % and 81 % at turbo, an unknown current entry, and a share over 1024.
+  - `the_limit_and_the_policies_bound_the_choice`: `_PPC`, a limit past the end, performance, saver's middle (two entries and one), no table, and each profile's policy.
+  - `the_window_is_ten_to_a_hundred_milliseconds`, with `share`'s edges.
+  - `one_change_per_window_and_only_when_it_changes`: the climb from 800 MHz to turbo, no write when nothing changed, and the rows per CPU.
+  - `a_table_being_written_changes_nothing`: None leaves the window to the next look.
+  - `the_boost_goes_to_the_fastest_allowed_for_one_window`: at once, to `_PPC`'s entry and not turbo, held for the window, then the rule; saver's boost goes to saver's fastest.
+  - `a_new_table_starts_again_and_none_stops`: Notify 0x80's lower limit, a boost on a new table, and a table taken away (once).
+
+  Track C's `perf::tests` (6) still pass.
+- `cargo check --release` of the kernel, x86_64 and AArch64: clean.
+- `cargo check --release --bin init` (user): clean.
+
+**Boot tests for the night:**
+- QEMU and KVM have no EIST (and under KVM, a hypervisor), so no table is taken and the governor does nothing past `due`. Every boot should be as before. Run `thermal64-test`, `smp64-test`, `schedbench64-test` and `audio64-test` (the interactive boost path, never taken without a table).
+- `aarch64-test`, `aarch64-smp-test`: unchanged.
+- The real test is a real Intel PC without HWP (K1). `energy` should show time at several speeds, with the speed climbing under `cprimes` and falling back when idle.
+
+---
+
+## 696 · sysinfo shows power (sysinfo-power: K246, K247 with K227)
+
+[The entry](journal/696-sysinfo-power.md)
+
+`sysinfo64-test` and `aarch64-sysinfo-test` now also look for the Power line.
+
+---
+
+## 697 · The night's batch 14, built (night-b14)
+
+[The entry](journal/697-night-b14.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors. One warning on x86-64, the expected `set_energy_saving`. The host tests: 573 pass. `abi`: 79 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V: no errors, no warnings.
+- **`libc`:** checked for x86-64, AArch64 and RISC-V.
+- **Host tests:** `devices` 66.
+- **The rest:** `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`. `ready-check --full` is not run here: the runner runs it before the batch's test64 (the coordinator's word).
+- **The night's boot tests** (order.md): `schedbench64-test` (plain, and `KERNEL64_FEATURES=x2apic` under KVM), `smp64-test` (2, 4 and 20 CPUs), `smp4-repeat.sh IMAGE OUT 20`, `aarch64-test` (`smp4`, `smp8`, `smp20`), `trace64-test`, `ipcparts64-test`, `top64-test`, `sysinfo64-test`; the RISC-V and LoongArch boots (bug 1).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b13`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
+
+---
+
+## 698 · Every disk on an AHCI controller found, and each started on its own port (ahci-ports-1: K9's "more than one disk", step 1)
+
+[The entry](journal/698-ahci-ports-1.md)
+
+If a boot with a SATA disk fails after this branch, look at `[ahci] ... disk on port N`. If N moved, `start`'s choice changed: it must still be the first port that said it holds a disk, and the probing must run only when none said so. Rerun `cd ahci && cargo test`.
+
+---
+
+## 699 · The ahci driver serves every disk on its controller (ahci-ports-2: K9's "more than one disk", step 2)
+
+[The entry](journal/699-ahci-ports-2.md)
+
+If a machine with one SATA disk fails after this branch, check that init gave no extras: `startup_handle(5)` must be None. The path is then exactly the old one. With extras, the driver says `[ahci] N disks on the controller (ports [...]); M more channels from init`.
+
+---
+
+## 700 · init offers the installer's free names to a SATA system disk's controller (ahci-ports-3: K9's "more than one disk", step 3)
+
+[The entry](journal/700-ahci-ports-3.md)
+
+If `ahci64-test` fails on its old checks (disk check, the stall), the several-disk path is at fault: the doorbell, or a thread. Look for `[ahci] the disk on port N is no longer served`, and for a disk check that hangs about 1 s per command (a lost doorbell: only the one-second look then finds the completions). If only the new lines fail, look at init's offer line and ahci's ports line first.
+
+---
+
+## 701 · NVMe disks go to their idle power states by themselves (nvme-apst-1: K83's first device, APST)
+
+[The entry](journal/701-nvme-apst-1.md)
+
+If `nvme64-test` fails only on the APST line, look at the driver's log: if it shows a table or "refused" under QEMU, either QEMU started offering APSTA (a newer QEMU) or IDENTIFY's bytes 263/265 were read wrong. If the disk check fails right after the start, the SET FEATURES for APST was sent and the controller was left in a bad state: QEMU should answer "invalid field" to an unknown feature, so look at `enable_apst`'s APSTA check first.
+
+---
+
+## 702 · SATA links sleep when idle, as Linux's laptop default (ahci-alpm-1: K83's second device, ALPM)
+
+[The entry](journal/702-ahci-alpm-1.md)
+
+If `ahci64-test` fails only on the new LPM line, look at what the driver said instead. "neither HIPM nor DIPM" or "on" under QEMU would mean QEMU's CAP gained PSC/SSC (a newer QEMU), so the expected line must change. If disk checks fail after the start, look for a SET FEATURES (0xEF) refused or hung: under QEMU none should be sent, because the plan is off.
+
+---
+
+## 703 · Machine-keyed disk quirks: the machine's SMBIOS names reach the drivers, and Linux's remaining APST and LPM quirks (dmi-quirks-1: K83)
+
+[The entry](journal/703-dmi-quirks-1.md)
+
+If a real machine's quirk does not hold, run `sysinfo`: its board and machine lines are what the drivers compare, exactly. A firmware that pads with spaces is handled. One that writes a different case is not, as in Linux.
+
+---
+
+## 704 · AHCI: NCQ's error log - only the failed command fails, the others are sent again (ahci-ncq-log-1: K9)
+
+[The entry](journal/704-ahci-ncq-log-1.md)
+
+The log is read only on a disk's own refusal of a queued command. QEMU never produces one, so the host tests are the only check until real hardware does. A disk that names a wrong tag can never make the driver send a command it did not have in flight, or fail one that had finished.
+
+---
+
+## 705 · AHCI: 4Kn disks - sectors of 4096 bytes behind the block protocol's 512 (ahci-4kn-1: K9)
+
+[The entry](journal/705-ahci-4kn-1.md)
+
+A 4Kn disk on QEMU's AHCI cannot be made. When one is at hand, check its startup line (`4096-byte sectors`, 7 deep) and that an MBR written at sector 0 (one 512-byte sector: a read-back-and-write) leaves the rest of the disk's first sector as it was.
+
+---
+
+## 706 · Track C's 4Kn AHCI with Track E's TRIM and IOMMU (ahci-4kn-iommu)
+
+[The entry](journal/706-ahci-4kn-iommu.md)
+
+The night's tests, after this branch is merged in `ahci-4kn-1`'s place (`devices.md` line 29):
+
+- `ahci64-test`, `discard64-test` (AHCI's TRIM, the image read back).
+- `iommu64-test`: `[block] clients' memory mapped for the device through the IOMMU (K80): no copies` on the AHCI disk.
+- `nvme64-test`: APST's lines, and the discard line.
+
+QEMU gives no 4Kn SATA disk, so the 4Kn paths are host-tested only. On a 512-byte disk, every transfer takes `begin_at` when the IOMMU is in use, as before.
+
+---
+
+## 707 · A queued begin_at resent at the client's memory, host-tested (ahci-4kn-iommu-resend)
+
+[The entry](journal/707-ahci-4kn-iommu-resend.md)
+
+- `cargo test` in `ahci/`. The test needs the sim's `hold_queued`, `fail_next` and NCQ log (`ncq_error`).
+- If the test fails on the resent PRD list, `queue(n)` rebuilt a command from the slot's buffer. A client's data would then be lost, or the slot's stale bytes written to the disk.
+
+---
+
+## 708 · The night's batch 15, built (night-b15)
+
+[The entry](journal/708-night-b15.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors. The one warning is x86-64's `threads::set_energy_saving` never being used, which sched.md expects. Host tests: 573 pass; `abi`: 79 pass.
+- **`user` and `libc`:** `user` checked for x86-64, AArch64 and RISC-V; `libc` for x86-64, AArch64 and RISC-V. No errors, no warnings.
+- **Host tests:** `ahci` 51, `nvme` 34, `devices` 68. The three and four test-only warnings in `ahci` and `nvme` are the ones devices.md lists.
+- **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py` and `tools/journal-check.py` pass. `ready-check --full` is not run here, because the runner runs it.
+- **The night's boot tests** (order.md): `ahci64-test` (a disk per port, the installer's names, link power), `nvme64-test` (APST, and the N60z quirk), `suspend64-test`, `sysinfo64-test`.
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b14`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). TheKernel's `ahci-test.sh` conflicted: this batch's q35 line had "32768 sectors (16 MiB)" written in, where `main` works the size out; its `$SECTORS` and `$MIB` are used. The second disk is the test's own, 48 MiB, made by it, so its numbers stay.
+
+---
+
+## 709 · PCI interrupt routing from `_PRT`, step 1: worked out by power, applied by the kernel (K14)
+
+[The entry](journal/709-k14-prt-1.md)
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night" above, so that `docs/testing-notes.md` has it. The user's rule for the day (2026-12-04): develop only, tests at night - no boot of this branch has run yet.
+
+Host tests and builds, done:
+
+- `cd aml && cargo test`: 16 passed (3 new). `cd kernel/abi && cargo test --lib`: 63 passed (1 new).
+- `make iso64` (the PC's kernel, power, everything) and `make kernel-aarch64`: built, no warnings.
+- `make idl-check`: passed.
+
+For the night, on this branch as pushed:
+
+1. `make boot64-test` and `make thermal64-test` (Track C's power service at boot). Wanted: power's new line, `[power] ACPI: \_SB_.PCI0 (bus 0) routes 128 PCI pins to GSIs 16-23 (_PRT)`, and nothing else changed.
+2. `make aarch64-test`: no change wanted (the `virt` board's power service is PSCI's).
+
+No boot can use the route yet: that is step 2.
+
+---
+
+## 710 · PCI interrupt routing from `_PRT`, step 2: init asks power, tells the kernel (K14)
+
+[The entry](journal/710-k14-prt-2.md)
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night" above, so that `docs/testing-notes.md` has it. The user's rule for the day (2026-12-04): develop only, tests at night - no boot of this branch has run yet.
+
+Host tests and builds, done:
+
+- `make user64` and `make user-aarch64`: built, no warnings.
+- `make kernel64-test`: every crate it reached passed (aml's 16, abi's 63, the kernel's 344, ...), then it stopped at `fileserver`'s tests: `missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (`fileserver/src/proc.rs:262`). Not this branch's: TheKernel's power-2 (b88e152) added the field, and `ec-1`'s superproject, which this is on, has not updated that test yet. Told to the coordinator.
+
+For the night, on this branch as pushed:
+
+1. `make boot64-test`, `make ahci64-test`, `make usb64-test`, `make nvme64-test`: no `[init] ... has no MSI` line wanted, and nothing else changed.
+2. The e1000 tests (`e1000-64-82540em-test`, `-82574l-test`, `-ip-test`, `-tcp-test`): if QEMU's 82540EM has no MSI, the card's driver now starts after power, with `[init] card: 00:0N.0 has no MSI: INTA# arrives at GSI 1N`, then the kernel's `[pci] ...: pin INTA# wired to GSI 1N (level, active low)` when e1000 asks for WIRED, and the card working on that line. Watch that `net` copes with its card's driver starting a second or two later.
+3. `make power64-test`, and a press while a route is owed (on an e1000 machine, if QEMU's 82540EM has no MSI): it must switch off as before.
+4. `make ahci64-test` with two disks (the installer's other disk held, if its controller had no MSI - QEMU's ICH9 has MSI, so no change wanted).
+
+---
+
+## 711 · Wired pins behind PCI bridges, and the disk drivers on their pins (k14-prt-3, K14)
+
+[The entry](journal/711-k14-prt-3.md)
+
+- `make prt64-test` (needs OVMF and clang). Its log is `build/prt64.log` (`.clean`, `.out`).
+- Look for:
+  - `[init] card: XX:01.0 has no MSI: INTA# arrives at GSI N, through 1 bridge as INTB# of 00:08`;
+  - the same for the disk's driver at XX:02.0, as INTC#;
+  - `[e1000] ...: ..., its pin, wired`.
+- **If the init lines name no bridge,** the kernel's `PIN_AT_ROOT` found none above the bus. Check `bridge_above`: the bridge's secondary bus (config 0x19).
+- **If they say "power did not say in time",** power's `_PRT` has no entry for the root slot and pin: the swizzle reached the wrong slot.
+
+---
+
+## 712 · A modern virtio disk on its pin, through its ISR structure (blk-pin-1, K14)
+
+[The entry](journal/712-blk-pin-1.md)
+
+- `make prt64-test` boots twice. The second boot's log is `build/prt64.log.modern` (`.clean`, `.out`).
+- Look for:
+  - `[init] disk...: XX:03.0 has no MSI: INTA# arrives at GSI N, through 1 bridge as INTD# of 00:08`;
+  - `[blk] virtio disk at XX:03.0, the modern interface: ..., its pin's interrupts (wired)`.
+- **If blk says `not on its pin: <why>`,** the capability's ISR is outside what was mapped. The reason names which check failed.
+- **If the boot hangs at the disk's first read with no such line,** the pin is not being let down. Check that `interrupt_seen` reads the ISR, and that the line's GSI is the one init was told.
+
+---
+
+## 713 · The virtio GPU ready for its pin, and the ISR's "not ours" (gpu-pin-1, K14)
+
+[The entry](journal/713-gpu-pin-1.md)
+
+- `make screen64-test`: the GPU boot (`build/screen64.log.gpu`) should say `[gpu] virtio GPU at ...: a 800x600 screen, MSI-X interrupts`, as before.
+- If it says `not on its pin`, the device came up without MSI-X. Look at QEMU's `virtio-gpu-pci` options.
+
+---
+
+## 714 · The GPU's pin routed after it starts (gpu-pin-2, K14)
+
+[The entry](journal/714-gpu-pin-2.md)
+
+- `make prt64-test`. The second boot's log is `build/prt64.log.modern`.
+- Look for, in order:
+  - `[gpu] virtio GPU at XX:04.0: ..., polled`;
+  - `[init] gpu: XX:04.0 has no MSI: INTA# arrives at GSI N, through 1 bridge as INTA# of 00:08`;
+  - `[gpu] on its pin now`;
+  - `[gpu] a flush on its pin shown`;
+  - `[shell] ran "echo pin"`.
+- **If init's line is missing,** check that the GPU started before power and that `wired_only_pin` saw no MSI or MSI-X.
+- **If the driver says "not routed within 60 s",** power answered late or not at all: look for init's `has no MSI, and ...` line.
+- **If it is on its pin but no flush is shown,** the ISR is not being read down. Check `take_pin` and the read in `command`.
+
+---
+
+## 715 · Device op numbers made unique: ROUTE 10, PIN_AT_ROOT 11 (devices-ops-renumber)
+
+[The entry](journal/715-devices-ops-renumber.md)
+
+- No boot changes. `prt64-test` and `power64-test` must pass as before: they reach the ops only through their names.
+- If a K14 boot says `the kernel refused ...'s route: InvalidArgument`, the kernel and `user` were built from different `abi` versions. Rebuild both.
+
+---
+
+## 716 · power's route answers read before its kinds (k14-route-first, K14)
+
+[The entry](journal/716-k14-route-first.md)
+
+- `prt64-test` must pass as before: its routes are GSIs 16 to 23.
+- If a held driver on real hardware is started "without INTx#" at the 10 s deadline while power did answer, check `routes.owed()` and the message's length.
+
+---
+
+## 717 · power's Route made 12 (k14-power-route-12, K14)
+
+[The entry](journal/717-k14-power-route-12.md)
+
+- `prt64-test` must route as before.
+- If init's routes are never answered after the merge, power was built with an old `abi`: the question's first byte must be 12.
+
+---
+
+## 718 · usb-pin-1: the xHCI on its pin when it has no MSI (K14)
+
+[The entry](journal/718-usb-pin-1.md)
+
+- `make prt64-test` (OVMF and clang). Its log is `build/prt64.log`.
+- Look for:
+  - `[init] usb: 01:03.0 has no MSI: INTA# arrives at GSI N, through 1 bridge as INTD# of 00:08`;
+  - `[usb] xHCI 1.0 controller at 01:03.0: ..., its pin's interrupts (wired)`;
+  - `[usbhid] port 1: keys from 0627:0001`.
+- **If usb says `polled`,** `WIRED` was refused: look for `[init] usb ... started without INTA#`.
+- **If the keyboard never comes but usb took its pin,** the line is stuck. Look at `interrupt_seen` first.
+- `usb64-test` (MSI-X under QEMU) should not change.
+
+---
+
+## 719 · The network cards' rings on MSI-X vectors of their own (k79-nic-msix-1)
+
+[The entry](journal/719-k79-nic-msix-1.md)
+
+- **route64-test's log** now has, on x86_64:
+  - `[nic] virtio network card at ...: ..., MSI-X interrupts, receive on entry 0 and transmit on entry 1 (each entry's line on CPU (entry, round the CPUs))`;
+  - `[e1000] Intel 82574L at ...: ..., MSI-X interrupts`, then `[e1000] MSI-X: receive on entry 0, transmit on entry 1, the link and the rest on entry 2, ...`;
+  - the kernel's `[pci] 00:0X.0: MSI-X entry 1, a line of its own, message to 0xfee01000` (one per card) and `... entry 2 ... 0xfee02000`.
+- **"the card refused a second MSI-X entry"** in any log means that card fell back to one entry. It still works, but the check fails for it.
+- **A test with fewer than 3 CPUs** places entries round the CPUs there are: with 2, entry 2 goes to `0xfee00000`.
+
+---
+
+## 720 · The modern virtio network card on its pin (nic-pin-1, K14 step 7)
+
+[The entry](journal/720-nic-pin-1.md)
+
+- `prt64-test`'s second boot must show `[nic] virtio network card at ..:05.0, the modern interface: ..., its pin's interrupts (wired)` and `[net] this machine is ...`.
+- `[nic] not on its pin: ... - polled` names why the ISR couldn't be read; the card then works polled.
+- If DHCP fails while nic says it is on its pin, look for a pin that stays up, in the kernel's line statistics. That would mean the ISR read did not happen.
+
+---
+
+## 721 · The night's batch 16, built (night-b16)
+
+[The entry](journal/721-night-b16.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors. The one x86-64 warning is `set_energy_saving`, which sched.md expects. Host tests: 575 pass; `abi`: 80.
+- **`user` and `libc`:** `user` checked for x86-64, AArch64 and RISC-V; `libc` for x86-64, AArch64 and RISC-V. No errors and no warnings.
+- **Host tests:**
+
+  | Crate | Tests |
+  |---|---|
+  | `aml` | 16 (`_PRT`'s routing) |
+  | `devices` | 71 |
+  | `e1000` | 20 |
+  | `usb` | 111 |
+  | `virtio` | 35 |
+  | `protocols` | 44 |
+
+- **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py` and `tools/journal-check.py`.
+- **The night's boot tests** (order.md):
+  - `prt64-test`: both boots, with the nic on its pin;
+  - `thermal64-test`, `power64-test`, `route64-test`;
+  - `intremap64-test` together with `prt64-test`;
+  - `usb64-test`, `screen64-test`;
+  - the RISC-V and LoongArch boots (bug 1).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b15`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
+
+---
+
+## 722 · Volume and mute; FLAC files played (sound-2: K237, K238's first part)
+
+[The entry](journal/722-sound-2.md)
+
+`audio64-test` now also plays a FLAC file (flac/testdata/tone24.flac) and checks it in the recording, and plays the WAV file at `volume 70` (0.49 of the first peak, within 5 points) and muted (no tone, its bytes still sent). The driver's byte counts are `88200 52920 44096 529200 88200 52920 44096 44096`. `mixed-tones.py` checks the longest tone, not the last. `make host-test` runs the `flac` crate's tests; `tools/fuzz.sh` has a `flac` target. To remake the FLAC test files: `python3 tools/flac-fixtures.py flac/testdata` (needs libsndfile with FLAC).
+
+---
+
+## 723 · Less delay for sound: the card's interrupt paces it (sound-3: K239)
+
+[The entry](journal/723-sound-3.md)
+
+`audio64-test` now also checks the delay: the driver says at each drain `ahead of the card A to B ms, C on average; lead L ms, U underrun(s)`; every one of its eight must be said, none may average past 100 ms (the old lead), and at least one must average 30 ms or less. Under KVM here every one is 17 ms with no underrun. Under TCG, on a loaded machine, the lead may grow (10 ms per underrun, a short gap each): the test allows that, and says the averages.
+
+---
+
+## 724 · A USB speaker: isochronous transfers, and its class driver feeding the audio service (usb-iso-1: K240)
+
+[The entry](journal/724-usb-iso-1.md)
+
+`usbaudio64-test` (new, in test64 after audio64-test): one machine, about a minute. It needs QEMU's `usb-audio` device and its `wav` audiodev (both in Ubuntu's `qemu-system-x86`). A failure names what was missing; the recording is `build/usbaudio64.log.wav` and its tones `build/usbaudio64.log.tones`. Under TCG a loaded host may show underruns (the lead then grows, as on the HD Audio card); the test fails only past 100 ms ahead on average, a refused batch, or a tone missing.
+
+---
+
+## 725 · The mixer at 48 kHz, a windowed-sinc resampler, 24-bit and multichannel sound, and the codec quirk table (sound-4: K242, K241)
+
+[The entry](journal/725-sound-4.md)
+
+`audio64-test` and `usbaudio64-test` now expect the 48 kHz byte counts. A failure in "the driver played N bytes" with numbers near 44.1 kHz's (88200, 52920, 44096) means an old `mixer` in the image. The frequency-response test is the resampler's check; it takes about 2 s in a debug build (`cargo test` in `hda/`), 0.2 s in release.
+
+---
+
+## 726 · WAV files of every common encoding: 8-bit, float, A-law and mu-law (sound-5: K48's rest)
+
+[The entry](journal/726-sound-5.md)
+
+`audio64-test` now plays ten sounds. A failure listing eight byte counts ("... 47996 47996") means the image's `play` refused the mu-law and float files: look for `play: tone-mu.wav: ...` in the log. "only PCM of 16, 24 or 32 bits" there means an old `play`. A failure in the tones with only six found means the same. `wav`'s host tests take well under a second.
+
+---
+
+## 727 · Dither when the mixer cuts 24 bits to 16 (sound-6)
+
+[The entry](journal/727-sound-6.md)
+
+If `audio64-test` fails only on a tone's peak, by a step or two, that is the dither, and the check's margin is too tight. With 8192-step tones it should never happen. `dither_keeps_a_sound_under_one_step_and_adds_no_tone` measures with floats on the host, in about 0.1 s.
+
+---
+
+## 728 · Recording at 24 bits (sound-7)
+
+[The entry](journal/728-sound-7.md)
+
+If `audio64-test` fails at "record did not fall back to 16 bits on a 16-bit card", look for `record: the sound card cannot play that rate or that many channels`. That means the driver refused the 16-bit retry too, or an old `record` that does not know BITS printed its usage. The second `[audio] recording:` line (`22050 Hz, 1 channel(s), 16-bit`) shows the retry reached the driver.
+
+---
+
+## 729 · The WAV reader fuzzed (sound-8)
+
+[The entry](journal/729-sound-8.md)
+
+`tools/fuzz.sh run 60 wav` should end `crashes 0`. A failed check is a crash too, with its input in `build/fuzz/crashes/wav/`:
+- "a longer prefix changed the format": `wav::header` read past a chunk it had not all been given;
+- "converted to the wrong length": a new encoding whose `sent_bits` and `convert` disagree.
+
+---
+
+## 730 · Sound through virtio-snd: AArch64's voice (vsound-1)
+
+[The entry](journal/730-vsound-1.md)
+
+- `make aarch64-sound-test` writes these logs:
+  - `build/aarch64/sound.log`: `[vsound] virtio sound: 2 stream(s), 0 jack(s) (0 plugged in); out: stream 0, 16 and 32-bit` (QEMU's defaults), `[vsound] playing: ...`, `beep: 440 Hz for 500 ms, played`, and `[vsound] played N bytes (N ms), 0 underrun(s), 0 message(s) from the device dropped`;
+  - `build/aarch64/sound.log.wav`: QEMU's recording; play it on the host to hear the two tones;
+  - `build/aarch64/sound.log.tones`: what `wav-tones.py` found.
+- If it fails with "vsound did not find the device's output stream", look for `[vsound] the device would not start: ...` in the log. "the legacy interface" there means `force-legacy=false` was lost from the QEMU line.
+- By hand: `make run-aarch64 RUN_A64="-global virtio-mmio.force-legacy=false -audiodev pa,id=snd0 -device virtio-sound-device,audiodev=snd0"` (PulseAudio, which WSLg has), then `beep` or `say Hello`.
+
+---
+
+## 731 · virtio queues: what the device gives back, checked (virtio-used-1)
+
+[The entry](journal/731-virtio-used-1.md)
+
+Two new log lines, both seen only with a device that lies: `[<driver>] the device gave back on its <queue> queue what it was not given ... (said once)`, and `[<driver>] the device broke its <queue> queue ...: ending, to be started afresh` (exit code 9, then init's restart). A normal boot shows neither; if a night log has one, the device or the hypervisor lied.
+
+---
+
+## 732 · vsound acts on what its queues found (vsound-2)
+
+[The entry](journal/732-vsound-2.md)
+
+- The two lines from virtio-used-1, now from vsound too. A normal boot shows neither.
+
+---
+
+## 733 · usb-iso-1's numbers made unique: ISO 17, SPEAKER 9 (usb-numbers-1)
+
+[The entry](journal/733-usb-numbers-1.md)
+
+- `usbaudio64-test` must pass as before.
+- A USB speaker named as a serial adapter in `usb`'s log means a mixed build: rebuild `usb` and `usbaudio` together.
+
+---
+
+## 734 · Ctrl+Alt+SysRq: the kernel's state on the serial line (debug-1: K222; K224 asked of TheJat-WSL)
+
+[The entry](journal/734-debug-1.md)
+
+`sysrq64-test`: 4 CPUs, Ctrl+Alt+SysRq on the PS/2 keyboard; every CPU must answer the dump's NMI and be reported, the threads listed (`kbd`'s running, the shell's, the idle threads), and the system must go on (`== end ==` after it). Under KVM and TCG alike: the NMI does not depend on timing, only the wait for the answers (about 50 million spins) does.
+
+---
+
+## 735 · The watchdog: a hung kernel found, recorded and reset (watchdog-1: K223, K222's rest)
+
+[The entry](journal/735-watchdog-1.md)
+
+`make hang64-test` (new, in `test64` after `crash64-test`): builds the `fault-hang` kernel, boots it on q35 with two CPUs (`-global ICH9-LPC.noreboot=off -action reboot=reset`), and checks: the TCO armed; CPU 1 hung; `*** KERNEL HUNG` once; the record saying where CPU 1 was (`hang_here`) and CPU 0; the reset left to the hardware (the kernel did not reset it); the second boot finding the record and going on; `log -s crash` showing the hang and the hung CPU's place. About 30 s of boots.
+
+`make sysrq64-test` now boots three machines at once: the PS/2 keyboard (as before), a USB keyboard on qemu-xhci (`[usbhid] ... asked of usb`, one dump, `usb` listed as running, the system going on), and - where QEMU has AArch64 - `virt` with a virtio keyboard (`[hid] Ctrl+Alt+SysRq`, one dump for 2 CPUs).
+
+Every boot on q35 now has the TCO armed: a kernel that stops (a panic, a hang) there is reset 24 s later - with `-no-reboot`, QEMU quits.
+
+---
+
+## 736 · watchdog-1's USB message made unique: DUMP 18 (usb-numbers-2)
+
+[The entry](journal/736-usb-numbers-2.md)
+
+- `sysrq64-test` (its USB keyboard half) must pass as before.
+
+---
+
+## 737 · Intel's I219, step 1: which one, the ME's semaphore, the NVM read only (i219-1: K5)
+
+[The entry](journal/737-i219-1.md)
+
+New log lines, only on a machine with an I219 (QEMU has none, so no test looks for them):
+- `[i219] Intel <model> (<family>) at bb:dd.f: address ..., PHY 0x..., link up|down, rings of 32 and 16, MSI interrupts|polled`;
+- the refusals, each naming its rule: `[i219] Intel <model> at bb:dd.f: <why> - not driven`;
+- Linux's warnings, in Linux's words.
+
+The e1000 boots' lines don't change.
+
+---
+
+## 738 · Realtek RTL8111/8168: the crate (rtl8168-1: K6) - step 1 of 2
+
+[The entry](journal/738-rtl8168-1.md)
+
+When a PC with an RTL8111/8168 is at hand, the driver's start-up line names its XID. Refused revisions say why.
+
+---
+
+## 739 · A packet for an outside security review (security-1: K250, MaK-WSL's part)
+
+[The entry](journal/739-security-1.md)
+
+No code: nothing to boot. `python3 tools/ready-check.py` for the journal's form.
+
+---
+
+## 740 · The installer: not built, and why
+
+[The entry](journal/740-devices-install.md)
+
+Nothing to test: nothing was built here. The installer that came later has `make install64-test`.
+
+---
+
+## 741 · AArch64's message interrupts spread over the CPUs (k79-a64-spread-1)
+
+[The entry](journal/741-k79-a64-spread-1.md)
+
+- Every AArch64 log has a line for each message interrupt a driver takes: `[irq] message interrupt 80 (v2m), entry 0: raised on CPU 0`.
+- `aarch64-pci-test`'s NVMe log (`build/aarch64/pci.log.nvme`) shows entries 0 to 3 on CPUs 0 to 3.
+- A line raised on CPU 0 for an entry above 0 means that CPU wasn't started (or wasn't taking interrupts) when the driver asked.
+
+---
+
+## 742 · The ITS's LPIs spread over the CPUs (k79-a64-its-1, K79-its)
+
+[The entry](journal/742-k79-a64-its-1.md)
+
+- On a GICv3 (`aarch64-its-test`, `build/aarch64/pci-its.log.nvme`, or as the Makefile names it), each MSI-X entry's line says `[irq] message interrupt 8192 (ITS), entry 0: raised on CPU 0`, then 8193 on CPU 1, and so on.
+- `[irq] ITS: CPU n takes no LPIs (why)` means that CPU's redistributor or collection couldn't be set up. Its devices' messages still work, on the boot CPU.
+- `[irq] ITS: CPU 16 and those after it have no collection ...`, once, on a machine of more than 16 CPUs: their MSI-X entries' messages go to the boot CPU. That is expected, not a fault. Raise `its::COLLECTIONS` (at most 32) if it matters.
+- `[irq] ITS: events not moved: (why)` means the ITS refused a MOVI or SYNC when a CPU left or came back.
+
+---
+
+## 743 · AArch64's log by the PL011's transmit interrupt (k22-a64-tx-1, K22)
+
+[The entry](journal/743-k22-a64-tx-1.md)
+
+- In an AArch64 boot log, `[serial] the port's interrupt 33 is the kernel's: its transmit half writes programs' output (K22)` means the line was taken. After it, `[selftest] serial: N bytes by M transmit interrupts in T ticks; A lost ones asked again`.
+- **If AArch64 typing stops responding:** check that IMSC's receive bits come back on. Every wait on the serial driver's line goes through `controller.rearm` → `pl011::receive_interrupt(true)`.
+- **If output stalls:** the tick's `ask_again` toggles the transmit half when the queue is empty and no interrupt came; the "lost ones asked again" count shows it.
+- To see whether this change is the cause: the polled path is untouched, so a kernel built without the `take_console_line` call behaves as before.
+
+---
+
+## 744 · Drivers killed at random points, and two at once (k82-kill-2, K82)
+
+[The entry](journal/744-k82-kill-2.md)
+
+- `kill64-test` prints set d's crash point and seed first. If a disk fails only in set d, run it again with that seed: `KILL_SEED=S make kill64-test`.
+- **If a disk fails with "did not die mid-write 4 times"** and set d's N is near 24, killcheck wrote fewer than N times in that set. Lower the range (`RANDOM_N` in kill-test.sh), don't raise the count.
+- **The "both" PC's log** is `build/kill64.log.both` (`.clean`, `.got1`, `.got2`, `.curl1`, `.curl2`, `.dump`). Its result line is `both: blk killed mid-write and nic mid-send in the same run, both restarted; ...`.
+
+---
+
+## 745 · A race hunt over the kill points (k82-hunt-1, K82)
+
+[The entry](journal/745-k82-hunt-1.md)
+
+- To run: `tools/kill-hunt.sh 20` (20 seeds), or `SEEDS="1234 999" tools/kill-hunt.sh` to repeat two. Results are in `~/scratch-taaj/kill-hunt/summary.txt`.
+- A failing seed's logs are in `seed-S/`. `KILL_SEED=S make kill64-test` repeats it as one ordinary run.
+- **"not run - the test lock was not free within an hour"** means something else held `/tmp/taaj-test64.lock` the whole hour, a night test say. The hunt stops there and runs no round without the lock.
+
+---
+
+## 746 · The night's batch 17, built (night-b17)
+
+[The entry](journal/746-night-b17.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors. The one x86-64 warning is `set_energy_saving`. Host tests: 586 pass; `abi`: 80.
+- **`user` and `libc`:** `user` was checked for x86-64, AArch64 and RISC-V, and `libc` for x86-64 and AArch64. No errors and no warnings.
+- **Host tests:**
+
+  | Crate | Tests |
+  |---|---|
+  | `usb` | 121 |
+  | `devices` | 71 |
+  | `e1000` | 38 |
+  | `rtl8168` | 9 |
+  | `hda` | 37 |
+  | `wav` | 8 |
+  | `flac` | 7 |
+  | `virtio` | 40 |
+  | `protocols` | 44 |
+  | `aml` | 16 |
+
+- **The rest:** `make idl` (no change), `make idl-check`, `tools/lanes-check.py` and `tools/marker-check.py`.
+- **The night's boot tests** (order.md):
+  - `audio64-test`, `usbaudio64-test`, `aarch64-sound-test`;
+  - `sysrq64-test`, `hang64-test`, `crash64-test`;
+  - `aarch64-pci-test`, `aarch64-its-test`;
+  - `kill64-test`, and the serial-heavy AArch64 boots (`aarch64-test`, `-edit-`, `-keys-`, `-log-`, `-menu-`, `-stall-`, `-trace-`, `-uefi-test`);
+  - the RISC-V and LoongArch boots (bugs 1, 4 and 6).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b16`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
+
+---
+
+## 747 · CPUs taken offline and back while running (sched-24, K256's third part)
+
+[The entry](journal/747-sched-24.md)
+
+Host, in the day:
+- `cargo test --lib` (kernel64), the six new `sched::tests`:
+  - `an_offline_cpu_runs_nothing_and_its_threads_run_elsewhere`: eight threads on four CPUs, CPU 2 offline: its queue moved, it was asked, it ran nothing in 20 rounds, all eight ran on the others; back, it ran again;
+  - `offline_is_refused_for_cpu_0_a_pinned_thread_and_twice`: CPU 0, no such CPU, pinned (and nothing changed), widened then allowed, twice, the last CPU of a thread's two refused, `bring_online` of CPU 0 and twice;
+  - `a_thread_kept_to_offline_cpus_only_is_kept_runnable`: an affinity set, and a thread made, naming only an offline CPU;
+  - `a_thread_woken_after_its_cpu_left_is_queued_elsewhere`: not into the offline CPU's queue, no poke to it;
+  - `a_cpu_going_offline_between_choice_and_push_gets_nothing`: the race hook `chosen`;
+  - `offline_and_back_while_threads_are_made_ready_on_every_cpu`: four real threads choosing, blocking and waking while CPUs 1-3 go offline and back 300 times; no thread lost, consistent. Passed 200 times in a row; the `sched::` suite 50 times.
+- `make kernel64-test`: passed, 1579 tests (the kernel library 343). The six offline tests again 100 times on the final code: all passed.
+- `cargo build --release` (x86-64) and `cargo check --target aarch64-unknown-none`: no warnings. Clippy: nothing new on the lines changed.
+
+**Boot tests for the night:**
+- `smp64-test` and every x86-64 boot with several CPUs (`check-boot.sh`): `[selftest] CPU n taken offline and back (K256)`.
+- `aarch64-test`'s boots with 2 and 4 CPUs, and `aarch64-its-test` (GICv3): the same line. The interrupts' moves are Track C's lines, `[irq] ...` (look for none saying a line was lost).
+- Under KVM and TCG (`TAAJ_ACCEL=tcg`): the 50 ticks offline and the 200-tick wait to come back are by the tick, not by speed.
+
+---
+
+## 748 · An offline CPU switched off by the firmware, and started again (sched-25, K256's rest on AArch64)
+
+[The entry](journal/748-sched-25.md)
+
+Host, in the day:
+- `cargo test --lib` (kernel64):
+  - `psci::tests::answers_of_cpu_off_affinity_info_and_on_again`;
+  - `hotplug::tests::a_cpu_goes_off_and_comes_back_one_step_at_a_time`;
+  - `hotplug::tests::a_refusal_leaves_it_idling_and_answering`;
+  - `hotplug::tests::a_shootdown_waits_for_no_cpu_that_is_off`;
+  - `sched-24`'s six offline tests, again.
+- `make kernel64-test`: passed, 1583 tests (the kernel library 347).
+- `cargo build --release` (x86-64) and `cargo check --target aarch64-unknown-none`: no warnings. Clippy on both: nothing new on the lines changed; the two in `tlb.rs` were there before.
+
+**Boot tests for the night:**
+- `aarch64-test` (2 and 4 CPUs, GICv2) and `aarch64-its-test` (GICv3 and the ITS):
+  - `[selftest] CPU n taken offline and back (K256): switched off by the firmware (PSCI CPU_OFF) and started again`;
+  - `[smp] CPU n awake again (K256)`;
+  - and no `[irq] ITS: CPU n takes no LPIs` after it.
+- `smp64-test` and every x86-64 boot with several CPUs: `... (K256): idling offline (not switched off here)`.
+- Under KVM and TCG on x86. AArch64 is always emulated here.
+
+---
+
+## 749 · CPUs offline and back for programs: CPU_STATE (90) behind the power right, and `cpus` (sched-26, K256)
+
+[The entry](journal/749-sched-26.md)
+
+Host, in the day:
+- `cargo test --lib` (kernel64):
+  - `hotplug::tests::a_programs_request_is_checked_before_anything_is_tried`;
+  - `cap::tests::the_power_right_is_not_in_all_and_no_copy_adds_it`;
+  - and `sched-24`'s and `sched-25`'s tests again.
+- `make kernel64-test`: passed, 1585 tests (the kernel library 349). Both kernels build with no warnings. Clippy (kernel, both CPUs; `cpus`): nothing new on the lines changed.
+- `cpus` built for x86-64 and AArch64.
+- The trial merge with `origin/idle-states-1`'s kernel: clean, and it checks for both CPUs.
+
+**Boot tests for the night** (to type at the shell of any boot with several CPUs, e.g. `boot64-test`'s, or by hand):
+- `cpus`: `N CPUs, N online` and a line per CPU.
+- `cpus off 1`: the power-right refusal above, and nothing changed (`cpus` again: all online).
+- `cpus off 0`, `cpus on 1`, `cpus off 99`: the same refusal (the right is checked first). These refusals reach the checks behind it only from a program with `system.power`, which is the power service after `idle-states-1`.
+- The test disks: `cpus` is a new file on them; `tools/disk-room.sh` will say if any is short of room.
+
+---
+
+## 750 · Shared libraries and prepared images: the design, and imaged's protocol (shlib-1, K216, J90)
+
+[The entry](journal/750-shlib-1.md)
+
+shlib-1 changes no program, so there is nothing to boot.
+- `make idl-check`: every protocol is what idl/ says, no released layout changed under its version, and the C headers compile. Passed on 2026-12-10.
+- `tools/lanes-check.py`: passed.
+
+**Boot tests: none.** The protocol is first spoken in `imaged-1`, whose tests are `imaged64-test` and `aarch64-imaged-test`.
+
+---
+
+## 751 · Inside a program's start: libc's and init's steps timed (spawn-2, K212 step 2's first part)
+
+[The entry](journal/751-spawn-2.md)
+
+- On TheTaaJ, from `sh`: `export TAAJ_SPAWN_TIMES=1`, then any command - a `spawn times: ...` line on stderr per start, and `[init] spawn times: ...` in the log. Without the variable, nothing.
+- `make boot64-test` passes with this branch: every start there runs without the variable.
+
+---
+
+## 752 · libc asks imaged for programs linked against shared libraries (spawn-3, K216's first code)
+
+[The entry](journal/752-spawn-3.md)
+
+Copied from this entry's "How it was checked" above, so that `docs/testing-notes.md` has it:
+
+Under the lock, on this branch:
+- `make libc-test` passed, with `imaged-test`'s 5 tests;
+- `make tcc64-test` passed;
+- `make libmake64-test` passed;
+- `make boot64-test` passed, both before and after init's line was moved. Its two "panicked at serve.rs:784" lines are K148's file-service crash test, as expected.
+
+The byte-for-byte comparison is in J90's table above: every C program built with this branch's changes stashed, then again with them, compared with `cmp`.
+
+---
+
+## 753 · The first imaged: "not dynamic" answered, a trivial image prepared and started, the rest refused with a reason (imaged-1, K216)
+
+[The entry](journal/753-imaged-1.md)
+
+- `make imaged64-test` and `make aarch64-imaged-test`: "imaged64-test passed", "aarch64-imaged-test passed".
+- The log has, after `== asked ==`:
+  - `imagedask: chello: not dynamic`;
+  - `imagedask: chello-interp: an image of N bytes, sealed`;
+  - `imagedask: chello-pie: refused: a position-independent program ...`.
+- After `== spawned ==`:
+  - `[imaged] prepared /chello-interp`, then "Hello from C" and `interp 0`;
+  - `posix_spawn: imaged refused /chello-pie: ...`, then `pie 126`.
+
+---
+
+## 754 · Linking ahead of time: imaged links a program with its libraries from /system/lib into one static image; every program says its float ABI, and imaged refuses the other kind (shlib-2, K216 with hardfloat-1)
+
+[The entry](journal/754-shlib-2.md)
+
+- `make libc-test`: imaged-test 7 passed, imaged-plan-test 12 passed.
+- `readelf -n build/c/chello`: a note from "TheTaaJ" of 4 bytes, 0 on soft-float targets, 1 on hard-float ones.
+- `make imaged64-test`: "imaged64-test passed". After `== spawned ==` the log has:
+  - `[imaged] linked /dynhello with libdyn.so ahead of time: N bytes, M relocations for the kernel, in T us`;
+  - `dynhello: 42 from libdyn.so`, `dyn 0`;
+  - `posix_spawn: imaged refused /dynmissing: its library libmissing.so is not in /system/lib`.
+  
+  - `[imaged] linked /dchello with libc.so ahead of time: ..., kept`, and `dchello 0`.
+  
+  After `== dclib ==` it has clib's own summary line.
+  
+  The `imaged-test:` lines at the end are libc's spawn times and imaged's `/dchello from its kept image` lines: the journal's numbers for TheTaaJ.
+
+---
+
+## 755 · Every file in /system says its signed SHA-256 (pkgfs-hash, K216 with J99)
+
+[The entry](journal/755-pkgfs-hash.md)
+
+- `cd fileserver && cargo test --release`: 87 passed. Among them `every_file_says_its_signed_hash`:
+  - a file's attribute is its hash;
+  - a directory, a link and a missing name have none;
+  - setting one is refused.
+- `cargo check --bin packages`: clean.
+
+**Boot tests: for the night**:
+- `packages64-test` (/system as before);
+- `imaged64-test` and `aarch64-imaged-test`, with `shlib-2`, where imaged keeps and takes images by these hashes.
+
+---
+
+## 756 · A program's .bss is charged at load but filled when first touched, not zeroed at every start; a start's page plan in one place, tested on the host (spawn-4, K212)
+
+[The entry](journal/756-spawn-4.md)
+
+Host tests in the day (boot tests run at night):
+- `cargo test --lib` (kernel64, the host's triple), `elf::`: 22 passed, 6 of them new:
+  - code is the file's own pages;
+  - a segment starting inside a page shares the file's page, and one whose offset does not agree is copied;
+  - .bss is left for the first touch;
+  - a page with relocations is a copy, even in .bss;
+  - read-only memory past the file is never left for later;
+  - **.bss over the limit is refused at load:** with room for the pages filled at load and the seven left, it is taken; one page short, it is refused and nothing is charged for the .bss.
+
+  `start_cost` (ignored) is the measurement above:
+  ```
+  TAAJ_ELF_FILES="build/c/chello ..." cargo test --lib --target x86_64-unknown-linux-gnu elf::tests::start_cost -- --ignored --nocapture
+  ```
+- `cargo check` of the kernel for x86_64 and AArch64: clean.
+
+**Boot tests: for the night**, on this branch:
+- **`imaged64-test` and `aarch64-imaged-test`:** the `imaged-test:` lines of the `timed` part, libc's `spawn times:` for chello and dchello twice each. Compare them with the same lines from `shlib-2`'s run (before).
+- **Every program's .bss is now filled when first touched:**
+  - `boot64-test` and `aarch64-test` (their self-tests and C programs);
+  - `pages64-test` and `aarch64-pages-test`, `bigmem64-test` and `aarch64-bigmem-test` (they count `memory_used` around their own steps: unchanged, since .bss is charged at load);
+  - `threads64-test`, `cxx64-test`, `clang64-test`.
+- **The debugger** reading and writing untouched .bss: `debug64-test`, `gdb64-test`.
+
+---
+
+## 757 · libc.so's pages shared between different programs: an image composed of several sealed objects (spawn-5, K212)
+
+[The entry](journal/757-spawn-5.md)
+
+Host tests in the day (boot tests run at night):
+- `imaged-share-test` (`make libc-test`, new): 7 tests.
+  - A library's unchanged pages are its own, and a changed one is the image's.
+  - A page at a segment's edge is shared only if all its bytes are the library's.
+  - Offsets that disagree within a page share nothing.
+  - A library without a sealed copy is never shared.
+  - The last page is compared padded with zeroes.
+  - A segment that points out of its file shares nothing and does not panic.
+  - Runs join neighbours, number the image's own pages, and stop zero runs at the zero object's length.
+  - `sharing_of_these` (ignored) is the measurement above. The other tests in the run are link.rs's own (`imaged-link-test`, 4 passed, with the new layout).
+- `cargo test --lib` (kernel64, the host's triple), `cap::`: 9 passed. One is new: `a_composed_object_has_no_right_a_source_lacks_and_never_write`. It checks that the result has every right but WRITE from full handles; that a source without TRANSFER gives a result without it; that READ alone gives READ alone; and that a source without READ is refused.
+- `cargo check` of the kernel (x86_64 and AArch64) and of imaged (both): clean.
+
+**Boot tests for the night**, before (spawn-4) and after:
+- `imaged64-test` and `aarch64-imaged-test`. These check:
+  - dchello's and dclib's images say "N of M pages the libraries' own" with N > 0;
+  - dclib's checks equal clib's;
+  - the kept image is taken twice;
+  - the spawn times (`TAAJ_SPAWN_TIMES`, static against dynamic).
+- `boot64-test`, `boot64-uefi-test` and `aarch64-test`: the memory self-test now runs `composed` at every boot.
+- `pages64-test` and `aarch64-pages-test`, `bigmem64-test` and `aarch64-bigmem-test`: unchanged memory counts.
+
+---
+
+## 758 · The night's batch 18, built (night-b18)
+
+[The entry](journal/758-night-b18.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors. The one x86-64 warning is `set_energy_saving`. Host tests: 605 pass; `abi`: 80.
+- **`user` and `libc`:** `user` was checked for x86-64, AArch64 and RISC-V, and `libc` for x86-64 and AArch64. No errors and no warnings.
+- **Host tests:** `protocols` 45, `devices` 71, `usb` 121.
+- **The rest:** `make idl`, `make idl-check`, `tools/lanes-check.py` and `tools/marker-check.py`.
+- **The night's boot tests** (order.md):
+  - `smp64-test`; `aarch64-test` with 2 and 4 CPUs; `aarch64-its-test`;
+  - `cpus` at a shell;
+  - `imaged64-test`, `aarch64-imaged-test`, `libc-test`, `kernel64-test`, `boot64-test`;
+  - the RISC-V and LoongArch boots (bug 1).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b17`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
+
+---
+
+## 759 · Thread-locals in several objects linked into one block, and TLS descriptors (shlib-3, K216 step 4)
+
+[The entry](journal/759-shlib-3.md)
+
+Host tests in the day (boot tests run at night):
+- `imaged-link-test` (`make libc-test`): 9 passed, 5 of them new:
+  - `x86_64s_block_ends_with_the_programs_part_at_the_thread_pointer`: three parts, their offsets, the block's size, the program 16 below the thread pointer as lld said, and each part's bytes in the template;
+  - `aarch64s_block_starts_with_the_programs_part_where_its_address_put_it`: bug 1's numbers, and each library on its alignment in memory;
+  - `libraries_alone_share_a_block_and_nonsense_is_refused`;
+  - `thread_locals_of_several_objects_make_one_block_on_x86_64` and `..._on_aarch64`. clang and ld.lld build a program and two libraries, each with an initialised `__thread`: initial-exec on x86_64 (R_X86_64_TPOFF64), the default descriptors on AArch64 (R_AARCH64_TLSDESC). After linking:
+    - there is one PT_TLS;
+    - a thread's block is made from it as libc makes it;
+    - every GOT word or descriptor imaged wrote leads to its own variable's initial value (7, 0, 9);
+    - each descriptor's first word is the resolver, where it was loaded.
+- `cargo check` of libc (x86_64 and AArch64): clean.
+
+**Boot tests for the night:**
+- `imaged64-test` and `aarch64-imaged-test`: the images are linked by "imaged-link 3". These boots also run the new **`dyntls`** (`libc/programs/dyntls.c`), linked with **`libtls.so`** (`libc/programs/libtls.c`) and libc.so.
+  - `tools/build-libc-so.sh` builds the test libraries named in `LIBC_SO_LIBRARIES` (the Makefile sets `tls`), and links each program with them `--as-needed`, so dchello and dclib still name only libc.so.
+  - libtls.so is built the way a library is: x86_64's general dynamic model (DTPMOD64 and DTPOFF64, calls to `__tls_get_addr`) and AArch64's descriptors. dyntls's own reference into it is initial-exec (TPOFF64).
+  - dyntls checks:
+    - both thread-locals' initial values, and the library's `.tbss`;
+    - the library's address of its thread-local against the program's;
+    - its code changing it;
+    - a new thread starting from the initial values, and its changes staying its own.
+  - The test wants "dyntls: thread-locals right", and "[imaged] linked /dyntls with libtls.so, libc.so".
+  - On the host, `make libc-shared64 libc-shared-aarch64` builds with this branch.
+    - libc.so exports `__tls_get_addr` and `__taaj_tlsdesc_static` on both CPUs (`readelf --dyn-syms`).
+    - dyntls needs libtls.so and libc.so, and chello still only libc.so (`--as-needed`).
+    - imaged's linker links dyntls with both (`link_these`): on x86_64, 1.19 MB and 732 relocations for the kernel, 0.15 ms; on AArch64, 1.67 MB and 1024 relocations, 0.19 ms.
+    - Linking against a libc.so built before this branch fails, as it should, on the missing `__tls_get_addr`.
+- `ground64-test` and `aarch64-ground-test`: thread-locals in static programs, whose layout is libc's and unchanged.
+- `thread64-test` and `aarch64-thread-test`.
+
+---
+
+## 760 · Every library's constructors and destructors run, in the image's order (shlib-4, K216 step 2)
+
+[The entry](journal/760-shlib-4.md)
+
+Host tests in the day (boot tests run at night):
+- `imaged-link-test` (`make libc-test`): 12 passed, 3 of them new:
+  - `libraries_construct_before_whoever_needs_them_and_destruct_after`: the order, with DT_INIT and DT_FINI first in each object, and "none" entries left out;
+  - `every_objects_constructors_in_one_array_on_x86_64` and `..._on_aarch64`: clang and ld.lld build a program needing liba.so, which needs libb.so (`-init` and `-fini`). The image's init array is `b_init, b_ctor, a_ctor, p_ctor` and its fini array `b_fini, b_dtor, a_dtor, p_dtor`, by name (`llvm-nm`).
+- `atexit.c` compiles both ways (static and `TAAJ_SHARED`) for both CPUs.
+- **The new libtls.so and dyntls,** built by hand with the Makefile's flags against the libc.so built for shlib-3:
+  - dyntls has no copy relocation;
+  - imaged's linker links it with libtls.so and libc.so on both CPUs: 737 relocations for the kernel on x86_64, 1029 on AArch64.
+
+**Boot tests for the night:**
+- `imaged64-test` and `aarch64-imaged-test`. dyntls now also checks that libtls.so's constructor ran before its own. The test wants "libtls: its destructor ran", written after main returned.
+- `boot64-test` and `aarch64-test`: static programs' constructors, through libc.a, unchanged.
+
+---
+
+## 761 · RELRO: a library's GOT and constant pointers read-only once relocated (shlib-5, K216 step 2)
+
+[The entry](journal/761-shlib-5.md)
+
+Host tests in the day (boot tests run at night):
+- `cargo test --lib` (kernel64, the host's triple), `elf::`: 23 passed, 1 new. `relro_is_read_only_in_whole_pages_and_moves_with_the_image` checks:
+  - the inward rounding, with libc.so's own numbers;
+  - a RELRO inside one page, which makes nothing read-only;
+  - an overflowing range, which is refused;
+  - the range moved by `place`.
+- `imaged-link-test`: 12 passed. `a_program_and_its_library_become_one_image_on_*` now also checks that the library's RELRO is in the image, moved, with its offset agreeing with its address.
+- `cargo check` of the kernel, x86_64 and AArch64: clean.
+
+**Boot tests for the night:**
+- `imaged64-test` and `aarch64-imaged-test`: dchello, dclib and dyntls run with libc.so's RELRO read-only. Their outputs are unchanged, so nothing writes there.
+- `boot64-test` and `aarch64-test`: static programs, which have no RELRO, unchanged.
+
+---
+
+## 762 · dl_iterate_phdr once per object: an unwinder finds a library's code (shlib-6, K216 step 4)
+
+[The entry](journal/762-shlib-6.md)
+
+Host tests in the day (boot tests run at night):
+- `imaged-link-test`: 12 passed. `a_program_and_its_library_become_one_image_on_x86_64` and `..._on_aarch64` now build their library and program with unwinding tables and `--eh-frame-hdr`, link them, load the image as the kernel does, and read the objects' table as libc does. They check:
+  - its linked address;
+  - two objects;
+  - their names and bases;
+  - each object's every header;
+  - each one's `.eh_frame_hdr` found at `dlpi_addr + p_vaddr`, byte for byte as in its file.
+- libc: `cargo check` for x86_64 and AArch64. dyntls compiles for both with `-Wall`.
+- **libc.so rebuilt, done** (2026-12-10, 18:53-18:54, in the sweep worktree at this branch's tip 9780cfb31, `make libc-shared64 libc-shared-aarch64` under a sweep lock; log `libc-so-shlib6.log`): libc.so with the new `dl_iterate_phdr` built for both CPUs (1120304 bytes x86_64, 1153568 AArch64), and dyntls linked against it on both (it needs libtls.so and libc.so). No errors, no warnings. Whether dyntls's `dl_iterate_phdr` checks pass is for the night's `imaged64-test`.
+
+**Boot tests for the night:**
+- `imaged64-test` and `aarch64-imaged-test`: dyntls now also checks `dl_iterate_phdr`. It wants three objects, named "", "libtls.so" and "libc.so", and each object's loaded segments must hold its own code (`main`, `lib_bump`, `printf`), as an unwinder finds a function's object. Otherwise it says WRONG, and the test's "thread-locals right" check fails.
+- `boot64-test`, `aarch64-test`: static programs' `dl_iterate_phdr`, one object, unchanged (C++ exceptions in `cxx64-test`).
+
+---
+
+## 763 · dlsym, dladdr, and dlopen of what the image holds (shlib-7, K216 step 5's first half)
+
+[The entry](journal/763-shlib-7.md)
+
+Host tests in the day (boot tests run at night):
+- `symbols-test` (`make libc-test` now builds and runs it): 5 tests.
+  - `names_are_found_through_either_hash_table`: a built object, with each hash table kind. It checks a function, a variable, a weak definition, a symbol hidden by its version, a thread-local, an undefined symbol, a near-miss name, the empty name, and DT_NEEDED.
+  - `an_address_finds_its_symbol_and_object`: inside a symbol, at its start, between two symbols, past every symbol, before the first, and the object's segments.
+  - `hashes_are_the_abi_s`: GNU's and System V's hash of "" and "printf", the ABI documents' values.
+  - `dlopen_names_an_object_by_its_name_or_its_last_part`.
+  - `a_real_library_from_ld_lld`: a library built by this host's clang and ld.lld, its segments laid out at their addresses. Each exported function and variable is found through lld's GNU hash table, a static function is not exported, and each address leads back to its name.
+- imaged's `link.rs` test (`imaged-link-test`, 17 passed, with the symbols tests included through `#[path]`): `a_program_and_its_library_become_one_image` on x86_64 and AArch64 now reads the loaded image as dlsym does.
+  - `lib_add` is found in libtest.so where the image put it.
+  - The program's own exported `from_program` is found, and `lib_add` is not (the program only uses it).
+  - An address in `lib_add` is libtest.so's and is named `lib_add`.
+  - The program needs libtest.so first.
+- `cargo check --release` of libc, x86_64 and AArch64: clean. `cargo check --release --bin imaged`: clean.
+- `dyntls.c`: `clang -fsyntax-only -Wall -Wextra` for both CPUs, against libc's headers: clean.
+
+**Boot tests for the night:**
+- `make libc-shared64 libc-shared-aarch64`: libc.so with the new functions, and dyntls linked against it.
+- `imaged64-test` (and its AArch64 boot): `dyntls: thread-locals right` with the shlib-7 checks in it.
+
+---
+
+## 764 · Loading a library later: dlopen over imaged's Load and the kernel's map (shlib-8, K216 step 5's second half)
+
+[The entry](journal/764-shlib-8.md)
+
+Host tests in the day (boot tests run at night):
+- `loaded-test` (`make libc-test` now builds and runs it): 4 tests.
+  - `the_lock_excludes_other_threads_and_lets_its_holder_in_again`: 8 threads, each taking the lock twice (a constructor's dlopen inside a dlopen) 5,000 times and counting under it. No update is lost; the holder still holds it after the inner leave; leaving a lock not held changes nothing.
+  - `flags_as_posix_and_glibc_take_them`: NOW, LAZY, both, GLOBAL, NOLOAD with NODELETE, none, GLOBAL alone, DEEPBIND, and -1.
+  - `a_failed_map_leaves_the_records_as_they_were`: a failed map records nothing and frees its slot; promotion keeps load order; when the records are full, the map is never attempted.
+  - `the_record_is_reserved_before_the_map`: during the map, a second load is refused (busy). After the record is written, a constructor's dlopen may load another.
+- `symbols-test`: 5 passed, unchanged.
+- `cargo check --release` of libc, x86_64 and AArch64: clean.
+- `dyntls.c`: `clang -fsyntax-only -Wall -Wextra` for both CPUs: clean.
+
+The kernel's half:
+- `cargo test --lib` (kernel64, the host's triple): 344 passed, 1 ignored. There are 3 new tests in `elf`:
+  - `a_late_image_points_into_the_images_before_it`: RELATIVE plus base of 0 and base of 1, placed and resolved.
+  - `a_late_images_relocations_are_all_checked_before_anything`: k at or past the count, k with no images, k = u32::MAX; for both kinds, in the constants, in code, across a line, past the end, and at u64::MAX - 3; a start still allowed RELATIVE in its constants; the new kind refused at a start; a fixed late image; no entry needed; W^X.
+  - `resolving_with_fewer_images_changes_nothing`.
+- `abi`: 62 passed.
+- `cargo check --release`, x86_64 and AArch64: clean.
+
+The user half:
+- `make libc-test`: exit 0, all passed (with `loaded-test`, `symbols-test`, and `imaged-test`'s 9: Load's message, Image's, and `library_name`).
+- `link.rs` (`rustc --test`): 21 passed, 2 ignored. New: `a_library_loaded_later_points_into_the_images_before_it_on_x86_64` and `_on_aarch64`, `a_damaged_image_is_refused_not_read_wrong`, and `the_boot_tests_late_library_links_against_its_program` - run with `TAAJ_C_DIR=build/c` and `build/c-aarch64` on the real `dlopentest`, `libc.so`, `liblate.so`, `liblatedep.so` and `liblatetls.so`: passed for both CPUs (this test found the Bug above).
+- `make libc-shared64 user64 libc-shared-aarch64 user-aarch64`: built.
+- `sh -n imaged-test.sh`: clean.
+
+**Boot tests for the night:**
+- `imaged64-test` and `aarch64-imaged-test`: dyntls with the shlib-7 and shlib-8 checks; `dlopentest` ("dlopentest: loaded later right", liblate's destructor at exit); `maplate` ("every try refused"); imaged's version is now 2;
+- every boot test that starts programs, since spawn now keeps each program's sealed file in its image list and init grants imaged the linker: `boot64-test`, `spawn64-test`, `services64-test`.
+
+---
+
+## 765 · dlsym(RTLD_NEXT): the next definition after the caller's object (shlib-10, K216)
+
+[The entry](journal/765-shlib-10.md)
+
+Host, in the day:
+- `make libc-test`: exit 0.
+- `cargo check --release` of libc for x86_64 and AArch64: clean.
+- `make libc-shared64 libc-shared-aarch64`: built. libc.so exports `dlsym` (the C front) and `__taaj_dlsym`.
+- `link.rs` (`rustc --test`): 21 passed, 2 ignored. Its check on the real files (`TAAJ_C_DIR=build/c` and `build/c-aarch64`) passed for both CPUs.
+- `dlfcn.c` compiled with clang and with the cross tcc for both CPUs.
+
+**Boot tests for the night:**
+- `imaged64-test` and `aarch64-imaged-test`: "dlopentest: loaded later right", now with the RTLD_NEXT checks;
+- `libmake64-test` and `aarch64-libmake-test`: libc.a built by make on TheTaaJ with `dlfcn.o`, compared with the host's tcc;
+- `tcc64-test`: the self-hosted libc.a has `dlsym` again (it was in the Rust half before).
+
+---
+
+## 766 · Thread-locals in a library loaded later: a static reserve in every thread (shlib-9, K216)
+
+[The entry](journal/766-shlib-9.md)
+
+Host, in the day:
+- `link.rs` (`rustc --test`): 23 passed, 2 ignored. New: `a_late_librarys_thread_locals_go_in_the_reserve_on_x86_64` and `_on_aarch64` (place, direction, alignment, the template's values, every initial-exec relocation's value; refused with no reserve, too small a reserve, a 128-byte alignment). `the_boot_tests_late_library_links_against_its_program` now also links the real `liblatetls.so` with a reserve, for both CPUs (`TAAJ_C_DIR=build/c`, `build/c-aarch64`).
+- `make libc-test`: exit 0 (with `imaged`'s message test of Reserve).
+- `cargo check --release` of libc and the user programs, both CPUs: clean. `make idl-check`: clean.
+- `make libc-shared64 libc-shared-aarch64`: built.
+
+**Boot tests for the night:**
+- `imaged64-test` and `aarch64-imaged-test`: imaged speaks version 3; "[imaged] linked liblatetls.so for a running process"; "dlopentest: liblatetls.so's thread-locals right in 3 threads"; and the rest of dlopentest as before;
+- every test that starts threads in a program imaged linked (the area's layout changed): `dyntls` (in imaged-test), `thread64-test` and `aarch64-thread-test` (static programs: no reserve, layout unchanged - a check that nothing moved), `schedbench64-test` (thread start times before and after).
+
+---
+
+## 767 · libc.so exports its own memcpy, memmove, memset, memcmp, bcmp and strlen (shlib-11)
+
+[The entry](journal/767-shlib-11.md)
+
+Host, in the day:
+- `libc/c/mem_test.c`, built as `make libc-test` builds it: "mem-test: memcpy, memmove, memset, memcmp, bcmp, strlen as the host's, every alignment".
+- `make libc-shared64` and `make libc-shared-aarch64`: both built. libc.so exports all six (`llvm-nm -D`: the build's own check passed on both CPUs), and `liblate.so` asks for `memcpy` and `strlen` (`U` in its dynamic symbols). libc.so's `memcpy` calls nothing (disassembled): `-fno-builtin` kept the loops loops.
+
+**Boot tests for the night:**
+- `imaged64-test` and `aarch64-imaged-test`: dlopentest's liblate.so links against libc.so's memcpy and strlen, and `late_copy` copies; the rest of dlopentest as before.
+- `make libc-test` (in `kernel64-test`): the mem test above.
+
+---
+
+## 768 · Frames zeroed ahead by idle CPUs (spawn-6, K212 step 4's rest)
+
+[The entry](journal/768-spawn-6.md)
+
+Host tests in the day (boot tests run at night):
+- `cargo test --lib` (kernel64, the host's triple), built both ways (plain, and `--features zero-ahead`): 379 passed each, 4 of them new. After the give-back fix: 381, with 2 more new (`every_pooled_frame_is_handed_out_when_memory_runs_out`: three CPUs' full pools and an allocator at its reserve, all 12 frames handed out to one CPU, none twice, and a fresh frame taken before another CPU's pool; `short_of_frames_every_pool_goes_back`: the threshold, a busy pool skipped then given back). `cargo check --release` x86_64 and AArch64, both ways: clean, apart from the base's own `set_energy_saving` warning. `memory::ahead::off_by_default` checks that the plain build's pool holds none and never zeroes.
+  - `memory::ahead::a_pool_gives_back_what_it_was_given`.
+  - `memory::ahead::zeroing_ahead_stops_when_memory_is_short`: at the margin, below the reserve, with no overflow, and when the pool is full.
+  - `sched::work_ahead_yields_to_a_woken_thread_at_once`: work ahead runs with interrupts on. A request that comes during step 3 is taken right after it, and the rest is done after.
+- `cargo check` of the kernel, x86_64 and AArch64, both ways: clean, apart from sched-13's own `set_energy_saving` warning.
+- The cost of zeroing (above): a `memset` timing on the host, a scratch program, not kept.
+
+**Boot tests for the night:**
+- `boot64-test` and `aarch64-test`: the self-tests' leak checks (`processes leaked frames`, `IPC leaked frames`) with the pools counted, and the heap test. Their logs carry the new `zeroed ahead` line: the numbers to read.
+- `schedbench64-test`, plain and with `KERNEL64_FEATURES=zero-ahead`: spawn times both ways. This decides whether it is turned on.
+- `smp64-test`, `aarch64-smp-test`, `protect64-test`: wake-ups with work ahead in the idle loop.
+- `swap64-test` and `aarch64-swap-test` (memory short, reclaim and swap): the pools stop filling below the margin.
+
+---
+
+## 769 · The book's quotes, in step with main again (docs-quotes-1)
+
+[The entry](journal/769-docs-quotes-1.md)
+
+- `python3 ~/src/doc-check.py .`: "0 problems".
+
+---
+
+## 770 · The night's batch 19, built (night-b19)
+
+[The entry](journal/770-night-b19.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors. The one x86-64 warning is `set_energy_saving`. Also x86-64 with `--features zero-ahead`: the same. Host tests: 615 pass; `abi`: 80.
+- **`user` and `libc`:** `user` was checked for x86-64, AArch64 and RISC-V, and `libc` for x86-64 and AArch64. No errors and no warnings.
+- **Host tests:** `protocols` 45, `devices` 71, `usb` 121.
+- **The rest:** `make idl` (no change), `make idl-check`, `tools/lanes-check.py` and `tools/marker-check.py`.
+- **The night's boot tests** (order.md):
+  - `libc-test`, `imaged64-test`, `aarch64-imaged-test`;
+  - `kernel64-test --features zero-ahead`;
+  - `schedbench64-test KERNEL64_FEATURES=zero-ahead`;
+  - an exec of a program linked against `libc.so` (D's check).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b18`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). K212's row in era-13.md, changed on both sides, was merged by its words.
+
+## libc did not compile for RISC-V (2026-12-13)
+
+- Evidence: clippy of `libc` for `riscv64gc-unknown-none-elf` on f7fbcf6c (TheJat-WSL's post 61 saw it in `make unsafe-check`): "cannot find value `range`" in `reserve_range` and "used binding `tp` isn't initialized" in `thread_pointer`, `threads.rs`.
+- Cause: shlib-9 wrote both for x86-64 and AArch64 only. `riscv64-test` builds `ctls` with libc, so it would have failed as well.
+- Fix: on RISC-V `thread_pointer` reads `tp`, and `reserve_range` gives none: `area_layout` keeps no reserve there, and no shared libraries are built for it yet.
+- Proof: the same clippy for all three CPUs compiles; left are two missing safety comments (`descriptors.rs`, `quota.rs`), right on `main` and `night-b7` and so right here once merged forward. `riscv64-test` not run.
+
+## What the combined full test found (2026-12-13, TheJat-WSL's run 2, on 2fb4ba9c2)
+
+1. **The power service was never started** (`[init] could not start power: AccessDenied`, at every boot). idle-states-1 grants it `system.power`, a system handle with `rights::POWER`, which `rights::ALL` leaves out on purpose. The kernel gives keeper the handle with it, and keeper hands init copies "with the rights they have", found out by `taaj::rights_of` - which tried bits 0 to 7 and only those in ALL. POWER is bit 8: init's handle came without it, so the copy for power was refused. `rights_of` goes through `rights::KNOWN` now, every right there is. With it fell what needs power: an NVMe disk told that the power goes, for one. Read in the code and compiled; the boot is the next run's.
+2. **`profile -s 2` did not profile** (`profile64-test`, `aarch64-profile-test`; the cause found by TheJat-WSL). power-2 gave the shell a command of its own, `profile`, the power profile (K246), over the sampling profiler on the disk (K140). With an option (`profile -...`) it is the program now, also in a pipeline and with `&` (`own_name`, `profiler` in shell.rs): a power profile's name never begins with a `-`. `profile` alone stays the power profile's.
+3. **`hibernate64-test`: "a wrong passphrase was not refused"** - it was. hibernate-key-1 changed what is said ("the key is not the image's (a wrong passphrase, or another ring), ..."), and the test looked for the old words, in two places. "more than one CPU runs", also in that log, is another check's and expected.
+4. **An eMMC's first read went to physical address 0** (`sdhci64-test`: "MMC before 4.0"). devices-sd-2's start reads the EXT_CSD while it identifies the card; which DMA the controller uses was chosen only after that. The read ran with the reset's choice, SDMA, whose address register held 0: 512 bytes written to the machine's first page, the data buffer still zeros, and so revision 0. Behind an IOMMU it would have been refused. *Seen:* QEMU's eMMC driven by hand over `-qtest` with no guest (PIO) has revision 5 and 52 MHz, so the card was not it. *Fix:* ADMA2 chosen before `identify`. *Proof:* the simulator now asks for ADMA2 at that read: 5 of its tests fail with the old order, all 22 pass with the new one.
+5. **A SATA system disk's further disks were offered no memory** (`ahci64-test`: "init did not offer install.disk to ahci"). ahci-ports-3 asks for 257 pages a disk, and the kernel gave one device 512 in all: 514 were too many, and the offer fell away without a word. `DMA_PAGES_MAX` (512) is now what may be asked for at once, as it must be in one piece, and `DMA_DEVICE_PAGES_MAX` (2048, 8 MiB) what a device may have in all. The system disk's and three more are 1028.
+6. **AMD-Vi: no entries for the I/O APIC** (`iommu64-amd-test`: "an I/O APIC input could not be given an entry"). `interrupt_entry` looked for the I/O APIC's ID among the unit's devices. *Seen:* the IVRS read out of QEMU the same way (fw_cfg): each PCI function by itself, and the I/O APIC, 00:14.0, only in its special entry. *Fix:* its unit is the one whose IVHD names it.
+7. **`aarch64-sound-test` measured one tone, 787 ms at 645 Hz**: 440 Hz for 500 ms and 1000 Hz for 300 ms with nothing between them. QEMU records while a stream runs, and on a fast host that leaves no 10 ms of silence. `wav-tones.py` takes `apart`, which cuts a run where its pitch changes; only this test asks for it (audio64 mixes sounds on purpose). *Proof:* 12 recordings made for it, sines and squares, with gaps of 0, 5 and 50 ms; the four recordings of audio64 and video64 give the same lines as before.
+8. **Three crates' tests failed as a big-endian CPU** (`bigendian-sdhci`, `-virtio`, `-gui`; TheJat-WSL's run, messages 75 to 77: this machine has no Miri, so its full tests skip them). The drivers are right; the tests were not. sdhci's read the ADMA2 table out of `u64` words with `to_le_bytes`, which are its bytes in memory only on a little-endian CPU (`to_ne_bytes` now). virtio's lying device wrote a *legacy* used ring little-endian; a legacy ring is in the CPU's own order. gui's `a_line_is_drawn_in_each_items_style` reads the disk's fonts, which Miri refuses: left to the host's run, as the others there. *Proof:* with a Miri kept apart (`RUSTUP_HOME`), bigendian-sdhci 22 of 22, bigendian-virtio 39 of 39.
+9. **A stick booted by UEFI named neither itself nor its volume** (`stick64-test`: "the loader did not pass the stick's MBR signature"). usb-disk-2 and usb-volid-1 looked for the "hard drive" node in the loader's device path. *Seen:* a probe of forty lines, booted by OVMF from a hybrid stick: its path is ACPI, PCI, USB, a **CD-ROM** node (the firmware finds the El Torito image first), and in that a hard drive node of its own with no signature, the boot image's FAT taken for an MBR. So the signature was none, and the disk's path was cut at the second node, which leaves the boot image and not the disk. *Fix* (TheBootloader 192782a): the first media node decides, either kind; where it has no identity, the whole disk's first two sectors are read, as the BIOS loader does; only with 512-byte blocks, so a CD still has none. *Proof:* 346 host checks, OVMF's own path among them; the probe with the new code gives the stick's signature and its volume id, and for the same image as a CD, neither.
+10. **`aarch64-noncoherent-test`: NVMe's interrupt 1 not raised on CPU 1.** The test gives QEMU a device tree without the bridge's "dma-coherent", written out from a machine of one CPU, and k79-a64-spread-1 gave the NVMe boot four: the kernel started the CPUs its tree names. Now a tree for each number of CPUs.
+11. **`bigendian-aml`** timed firmware that loops for ever (under 5 s), and Miri is a thousand times slower: the result is checked there, not the time.
+
+Booted here on 2026-12-13 with 1 to 11 in: `stick64-test`, `sdhci64-test` and `aarch64-sound-test` pass. The others came further and met the next fault:
+
+12. **ahci with several disks had no interrupts at all** (`ahci64-test` and `iommu64-amd-test`: "fs has not answered for 4 s"; `aarch64-noncoherent-test`: a mount of 1 to 5 s). ahci-ports-2's `several` starts each disk with no line of its own, since the line is the ringing thread's. `start` gave that same "none" to the crate, which then switches the port's interrupts off (PxIE = 0). No doorbell ever rang: each transfer ended at `serve_queued`'s look once a second, or when the next request came. The start line said "MSI interrupts" all the same. Any PC whose system disk is on SATA would have had it, once init offered ahci the extra channels (5). *Fix:* `start` is told that the line is rung for it, and the port raises it; the line says "polled" when it is.
+13. **`power64-test`** expected the kernel's line without GPE0's registers, which gpe-1 added to it. The power program itself is right: `poweroff` switched the PC off.
+14. **`aarch64-touch-test`**'s tap was a long press: `qmp-type.py` lifted a finger with its own tracking id, and QEMU hands the number on as it is. A lift is -1.
+
+The second round (2026-12-13): `iommu64-amd-test`, `aarch64-noncoherent-test`, `aarch64-touch-test` and `iommu64-test` pass. Four more:
+
+15. **The kernel's last line was cut at a reset** (`aarch64-power-test`: the log ends in "[p" where "[psci] SYSTEM_RESET" was). console-fast-1 and K22 queue the kernel's lines for the port's transmit interrupt, and SYSTEM_RESET does not wait for it. `console::drain` was written for that, but PSCI's and the SBI's switch did not call it; and it did not wait for what is in the port's FIFO. Both now, with an end to the wait.
+16. **`ahci64-test`** counted the driver's start lines, and the second disk has one of its own: the system disk's are counted. (A restarted ahci serves the system's disk alone: ahci-ports-3.)
+17. **`power64-test`** pressed the power button as soon as power had armed it, before the shell had started: its SIGTERM found no handler. The press waits for "[shell] ready".
+18. **`gui64-test`**: the shell says "killed" of a job ended by `kill` (night-b8), the test looked for "stopped".
+
+The first full run on MaK-WSL (2026-12-13, 352cf0a57f, KVM; not the run that counts) found five more, all in the tests:
+
+19. **`prt64-test`** never started its machine: "Bus 'br' not found". qemu-boot.sh puts the disk's device before QEMU_ARGS, which had the bridge the disk is behind. The bridge goes with the disk now; QEMU takes both machines.
+20. **`profile64-test`** looked for `threads::idle_loop`; the halt is in `IdleHere::halt` since sched-13 and is not always inlined. Either name.
+21. **`intremap64-test`** typed the emulator's cprimes limit under KVM: the four copies were over in 0.19 s, before the shell waited. It takes KVM's limit, as `boot64-test` does.
+22. **`aarch64-power-test`** (after 15, the reset line is whole) stopped the machine in the middle of the second boot: "/" waits ten seconds for the serial driver. It waits for "[kernel] idle" now, ninety at most.
+23. **`thermal64-test`**'s fifth boot plugs a CPU into socket 3, and QEMU makes "2,maxcpus=4" one socket of four cores: "Invalid CPU socket-id: 3 must be in range 0:0". The sockets are said.
+
+And one with a cause in libc: **`lldb64-test` and `aarch64-lldb-test`** found no symbols. rustc marks a `#[used]` static to be retained (SHF_GNU_RETAIN), which makes the object, and every program with libc's ABI note, "UNIX - GNU" (EI_OSABI 3). lldb takes that for another system than debugserver's and drops the program. Proof: debugserver's packets replayed to lldb 21.1.8, the same file with that byte 0 gives `_start` and the breakpoint. night-b19-fix-3 writes the note without `#[used]`.
+
+24. **The bootloader's build, with `-j` in a fresh tree** (TheJat-WSL found it): `increase-build` ran `build/tools/revision/revision` before it was linked, Error 127. It names `tools` as what it needs now. Proof: in fresh copies with `-j8`, 2 of 2 failed before and 3 of 3 built after. TheBootloader 886e433.
+
+25. **`net64-test`**, on a busy host: "every frame in the ring went out, in order" failed. niccheck fills the driver's ring with about 172 frames of 1514 bytes, which go to `wire.py`'s UDP socket at once, and Linux's default buffer holds 93 (measured): a pause of `wire.py` loses the rest. It asks for the most now, which holds 185. This is the likely cause, not a proven one: how many frames left the machine was not recorded. (It failed once before, 2026-12-05, and passed on the retry.)
+
+26. **`coverage`**: three crates under their floors, each from code the batches brought with too few host tests: `devices` 95.6% (100), `e1000` 95.1% (99), `ahci` 96.9% (97). No floor is lowered. Tests added: `devices/src/odd_tables.rs` makes ACPI tables byte by byte with methods missing, failing or of the wrong type, and checks that each reader says "not known" and goes on (batteries, P-states, fans, power resources, the EC, GPEs, the lid); the I219's start with a PHY that comes back at each of its steps, a blocked reset, ULP without force, the SMBus and OEM settings; ahci's identify with a size past 64 bits and a firmware revision that is not text. Now 100%, 99.4% and 97.2%. The tests found no fault in the code.
+
+27. **Programs started from the shell had no image of their own** (TheJat-WSL found it: `imaged64-test` and `aarch64-imaged-test` stop at maplate, "no handle to its own image (NotFound)"). libc's posix_spawn and `taaj::start` seal a program's file once it is read (J58, 2026-11-30); the shell's `program_image` never did, so the kernel copied such a program's pages instead of using the file's, and kept no object for PROCESS_IMAGE. No merge lost it. It seals now.
+
+28. **`loongarch64-test`'s fault-nx hung** (TheJat-WSL's run, and a log of 2026-12-12 here): "[test] executing data..." and nothing after it, and a QEMU that took no notice of a TERM. The page tables are right. QEMU 10.2 loops (its source read at tag v10.2.0, `target/loongarch/tcg/tcg_cpu.c`): before it delivers "page not executable" it reads the refused instruction for CSR.BADI, from the page it may not be fetched from, and is refused again. QEMU's master has moved that fault to the ones that skip the read. The test now has QEMU log its exceptions, through a pipe that keeps the first refusal, and takes that as the proof when its address is the one the kernel printed for its data. It then says that the kernel's own report is not tested, and it is not, until a later QEMU is installed. A QEMU still there 10 s after the TERM is killed (fix-16's `timeout -k` did not cover these boots). *Proof:* all seven boots passed here on QEMU 10.2.1; the refusal at 0xffffffff802cec80, the data's address.
+
+29. **`bigendian-ahci` failed in a test item 26 added**, `a_disk_needs_its_memory`: it gave the driver a `Vec<u8>` as its memory, which is aligned to 8 bytes only by luck; the host's allocator aligned it, Miri's did not, and `Dma::new` refuses that, as it should. Found by running the new tests big-endian here before the full test (e1000's 48 pass; ahci's other 47 passed, 4 not run in Miri as before). The test uses words now. `bigendian-devices` does not exist: that crate is not among the big-endian ones.
+
+30. **init kept an ended driver for as long as it ran** (`intremap64-test`, once item 21 let it get that far: "running programs left processes, threads or channels behind"). The two process tables say what: the first `ps` has one process more, `ahci`, "ended (5)", and init two handles more. No program left anything. On a q35 init starts the SATA driver for the machine's own controller, "for the installer" (K12); it finds no disk and ends. init never closed its handle to the process, so the record stayed until the test restarted init, between the two counts. `kernels good` and the test device's driver were started the same way. All three close it now (`start_unwatched`), and so do the two sound programs; what still runs goes on running, as these drivers already do when init is started again. A second boot showed the processes equal and one channel more at the first `ps` (135, 134): the sending end of that driver's read-only channel, which init kept open and nobody used. It is closed now, and so is the one of each further disk offered to a SATA driver; the disk drivers serve the channel that is left (`block_service`'s PeerClosed).
+31. **`thermal64-test`'s lid boots had never run to their end**, and had three faults. Boot 6 expected a machine that cannot suspend; QEMU's has an S3, and suspend-1 made it one that can, the same day. It was stopped 24 s after its start, and the lid closes after about a minute: it waits for the switching off now. Its last saved setting was `power.lid=sleep`, no action, so boot 7 could not have started with `nothing`: that is set again first.
+
+32. **An empty SATA controller was made the system's disk** (`intremap64-test`'s second boot, which had never run before: item 19's kind of argument error, then items 21 and 30, stopped it earlier). init takes the first disk controller the kernel lists. That boot's disk is behind a bridge, on bus 1; the q35's own SATA controller, with a CD drive only, is on bus 0 and came first. init gave its driver five starts, gave up, and the system ran with its files in memory, the disk with TaajFS on it being "for the installer". A PC with an NVMe disk and nothing on its SATA ports is the same machine. init now asks a SATA controller that came first whether it has a disk at all, when there is another controller to take instead: from its ports' status and signature registers, read only (`ahci::no_disk`, a host test); a port that cannot be told counts as a disk, and the order stays as it was. The choice is kept with keeper, so an init started again chooses the same. *Not covered:* two controllers that both have disks are still taken in the order found, not by which disk was booted from.
+
+33. **`audio64-test`** waited for `record`'s old refusal, "1 to 60000 ms, one or two channels"; since sound-7 it ends ", 16 or 24 bits". The part runs by itself after all the others, and the full run here was stopped before it: every other part but `rustc64-test` had its turn. Then the recording's last three tones were at half the first's peak: they are played after `volume 70` and `volume unmute`, which goes back to 70%, and sound-5 and K236 compare them with the full volume. `volume 100` is typed before them now.
+
+34. **Two CPUs waited for each other for ever as a process ended** (run 3: `longnames64-test`, "the commands did not all run"; TheJat-WSL named the two places from the stall dump). A kernel bug, in main since j57 and wake-lost-1 met there; nothing of these batches'.
+   - Evidence: both CPUs with interrupts off. CPU 0 in `Link::next` (exec.rs), from `send_signal` in `end_current`: an ending child sending its SIGCHLD, waiting for the lock of its parent's forward. CPU 1 in `Told::wait` (ends.rs): a waiter that has found the child's code and waits for its signals to be sent.
+   - Cause: the forward's lock was a plain SpinLock, taken with interrupts on. A thread was switched out by the timer while it held it; its CPU then ran the waiter, whose condition is looked at with interrupts off (`wait_any_until_ns`), so the holder never ran again. `ends.rs` asks that nothing in an end waits; this lock did.
+   - Fix: the forward is only held with nothing able to take the CPU (`exec::Record::quietly`, which the kernel's Process does with interrupts off; required of every record, so that it cannot be forgotten). The other locks an end's signals take are IrqLocks; the scheduler's budget lock, the other plain one near, is only taken with interrupts off, as its comment says.
+   - Proof: `wake64-test` has a new half, a process that waits for 1000 children one after the other while its own parent asks after it without pause (`wakestress watched`). On the kernel as it was it hung in the 7th boot, after 500 children, at the same two addresses as run 3's. With the fix: 40 boots of it (40000 children), none hung. Host test `the_forward_is_only_held_quietly`; the kernel's 619 host tests pass.
+   - In the new test itself: its waiting process first had wakestress's own SIGCHLD handler, which writes a byte to a pipe nobody reads there; after about 100 children the pipe was full and the handler slept in its write. It has a handler that counts now.
+
+35. **init stopped eleven healthy services at once** (run 3: `e1000-64-tcp-test`; TheJat-WSL found it): display, blk, tmp, mnt, dev, proc, packages, auditd, settingsd, kbd and e1000, each "has not answered for 2 s", in the same moment. The keys typed while kbd was started again were lost ("cnt resolnowhere.taaj.test"), and the test failed on its typing.
+   - Cause: init takes one event each time round its loop, and stopped whoever was past its time at the top of it - before it had read the answers. A machine that stood still for two seconds right after the pings (twelve boots on one host) woke with every answer in init's queues and every time over.
+   - Fix: a service past its time is judged only after its answers are looked for (`Watch::silent`); and when init looks more than half a second later than it meant to, whoever still owes an answer has its whole time again, and init says so (`Watch::excused`): the service had no CPU either. A service that does hang is stopped as before: init is not late then.
+   - Proof: init kept away for 2.5 s right after it had asked 13 services (a probe, not committed). As it was, it stopped twelve of them at once, the same eleven and the registry, and `wake64-test` failed behind it. With the fix it says "looks 248 ticks late at its services", stops nobody, and the test passes; a second time away, just under the half second that counts as late, is met by the answers being read first.
+
+36. **`bigendian-console` never ended** (run 3: 86 minutes at 100% CPU and stopped; run 2 the same; TheJat-WSL found the test). `twenty_four_bit_colours_of_term_7` (term-7) writes 40000 different colours; the host does it in under a second, Miri in more than an hour. Its kind (19200 marked characters, a million bytes, thousands of lines) is left out under Miri; this one was not marked. It is two tests now: exact colours, slots, reset and adopting run under Miri too, and the gradient that needs more colours than there are slots (`more_colours_than_slots_of_term_7`) runs on the host only. term-19's `a_full_history_narrowed_to_one_column_is_bounded_and_whole`, which fills the widest history and wraps it twice, is left out there too, as its sister `the_history_is_bounded` is. Nothing in them depends on the byte order. Proof: the part ends in under 4 minutes (46 pass, 6 left out); on the host all 51 pass, as before
+
+37. **`bigendian-gui` took 79 minutes** (4756 s in run 3, most of the full test's last hour; TheJat-WSL's count). Two of edit-9's tests run a pattern for millions of steps, `a_pathological_pattern_on_a_long_line_ends` and `a_replace_all_too_slow_changes_nothing`: left out under Miri, as above. The part takes 7 minutes now (258 tests pass, 8 left out); what is left is mostly the paint history's and the toolkit's.
+
+Two fixes of their own came in here, as each is of a failure in the batches' full tests: `lend-race-1` (K65, a server that could be forgotten by the scheduler: `aarch64-thread-test`) and `lossy-wait-1` (`lossy64-test`). Their journals have the proofs.
+
+4 to 6 are from days of development with no boots: none of the three had been booted before this run. Their boots are the next run's.
+
+Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `power64-test`, `log64-test` and `aarch64-log-test` (init refuses to switch off without power, so it stops nobody), `prt64-test` (power reads the firmware's `_PRT`).
+
+### night-b19-fix-1 (TheJat-WSL, the combined tree's full test)
+- Evidence: `uefi-place64-test` on night-b19 2fb4ba9c: "boot 1: the kernel panicked", with no panic in the log.
+- Cause: `uefi-place-test.sh` failed on any "panic", any case; the console self-test prints "[selftest] console: a line of 72 bytes, written polled as a panic writes" (selftest/system.rs).
+- Fix: it looks for what a stopped kernel prints, as the other scripts do: `KERNEL PANIC` (main.rs's handler), `CPU EXCEPTION`, `THE SYSTEM HAS STOPPED`. TheKernel a8b74148f.
+- Proof: that boot's log passes the check; a line `*** KERNEL PANIC: at x.rs:1` still fails it.
+- Then: `kill64-test`, "net: the kernel failed" - the same line. Twelve more scripts grepped `panic` with `-i` (kill, prt, times, schedbench, bigmem, ground, ground2, basics, handles, pages, thread, vector); each now looks for "kernel panic", beside its "page fault in kernel" and "CPU EXCEPTION". That log passes; a `*** KERNEL PANIC:` line still fails. TheKernel (second commit).
+- At its merge into night-b19: `panicked at` beside `kernel panic` in the twelve. A program's own panic is `panic: panicked at ...` (user/src/lib.rs); the old check found those by the way, and one of a service must still fail these tests. The console's line has neither.
+
+### night-b19-fix-2 (TheJat-WSL, run 2)
+- Evidence: `libmake64-test`: "the first make compiled 60 files, not 59 (20 and libm's 39)".
+- Cause: shlib-10 added `libc/c/dlfcn.c`, a 21st C file of libc's own; the test's count stayed at 20.
+- Fix: `libc-make-test.sh` counts 60 (21 and libm's 39). TheKernel ea26b3fd7.
+
+### night-b19-fix-4 (TheJat-WSL, run 2)
+- Evidence: `coverage`: `tools/mkiso` 86.3% of lines, under its floor of 88.
+- Cause: usb-disk-2 (K78) added `--disk-id` and a random disk signature in `main.rs`, which has no tests.
+- Fix: `number`, `disk_id` and `random_id` moved into mkiso's library, with two tests (the numbers and ids the command line takes; random ids never 0 and not all the same). main.rs only calls them.
+- Proof: `tools/coverage.py tools/mkiso`: 88.1%, at its floor.
+
+
+### night-b19-fix-6 (TheJat-WSL, run 2): k52-tcp-1's fix
+- Evidence: `aarch64-tcp-test`: "a connection broke", from `tcpecho: 20000 bytes echoed to 10.0.2.2:41536 - and then the connection broke`.
+- Cause (k52-tcp-1, K52, found on main): since net-rings-1, `TcpStream::shutdown` puts the end in the ring and then rings the doorbell; the service reads rings without it, so it can send the FIN, see it ACKed, close and drop the channel first. The doorbell then gets PeerClosed, and `closed()` answers RESET because the end was set.
+- Fix (k52-tcp-1's 6ec680a0b, the same code): `net.rs`'s `send_to_ring` takes PeerClosed after the end as a clean end unless the service said STREAM_FAILED first; `tcpecho` says which step broke and why.
+- k52-tcp-1 in the queue is the same change on main; once this is in night-b19, it is not needed.
+### night-b19-fix-7 (TheJat-WSL, run 2)
+- Evidence: `mnt64-test` and `aarch64-mnt-test`: "whole: df did not say /mnt's size as mnt found it (64511 KiB)"; df printed `/mnt (cannot say)`.
+- Cause: mnt-usb-1's `Mounts` (the store at /mnt with the sticks under it) passed on only the requests that name a path; what is asked of the whole volume took the Store trait's defaults ("not supported").
+- Fix: `Mounts` gives space, scrub, TRIM, quotas and growth to /mnt's own volume, and sync to every mounted volume (as taajfs-chain-b19's f25bf0272 does, there with snapshots too).
+
+### night-b19-fix-9 (TheJat-WSL, run 2)
+- Evidence: `imaged64-test` and `aarch64-imaged-test`: "cannot build dynlink/'s program and library"; its make.log: `pkgtool: build/c/libc.so: No such file or directory`, while build/c/libc.so was there.
+- Cause: the Makefile gives `C_DIR=$(C_BIN)`, a relative `build/c`; imaged-test.sh makes the library's package inside `$WORK`, where that path leads nowhere.
+- Fix: imaged-test.sh makes C_DIR absolute where it reads it. TheKernel fff53ffdc.
+
+### night-b19-fix-10 (TheJat-WSL, run 2)
+- Evidence: `riscv64-test`, now really run here (qemu-system-riscv64 10.2.1): every boot panics in the kernel's user self-test, `("ctls", Some(256))` where 0 was wanted; ctls said "[ctls] FAILED (256)".
+- Cause: 256 is ctls's offset check (its thread-local template linked 32 bytes past 64). ctls's `_Alignas(64)` thread-local is never written, so clang 21 at -O2 took it for a constant and left it out: the template's alignment was 4 (PT_TLS p_align 0x4), and its address modulo 4 is not 32.
+- Fix: the variable is `volatile`. The object's .tdata is 64-aligned again, with `aligned` at 0x40.
+### night-b19-fix-11 (TheJat-WSL; MaK-WSL's review of fix-7)
+- Evidence: MaK-WSL saw that fix-7's `Mounts::sync` threw a stick's error away (`let _ = mounted.volume.sync()`).
+- Cause: a sync that ended with a stick pulled out before its changes were on it still answered Ok.
+- Fix: every volume is synced, the other disk first, and the first error answers for all. New test `a_sync_tries_every_volume_and_says_a_stick_that_could_not`; the test stick answers sync as it does other requests.
+
+### night-b19-fix-5 (TheJat-WSL, run 2)
+- Evidence: `bigendian-fileserver`: "unsupported operation: `statx` not available when isolation is enabled", in `ext4::tests` (ext4.rs's `volume()`, looking for the host's mkfs.ext4).
+- Cause: the ext4 and NTFS stores' tests (ext4-1, ntfs-1, longnames-stores-1) make their volumes with the host's tools; Miri, which runs the crate's tests as s390x, cannot look at the host or start a program. It was so on main too, where the part had not been run with Miri.
+- Fix: their `volume()` gives None under Miri, as when the tool is not installed, and `long_names`' ext4 and NTFS tests are ignored under Miri. Every other test still runs there.
+
+### night-b19-fix-3 (TheJat-WSL, run 2)
+- Evidence: `clang64-test`: "bin/chello2, made by clang and ld.lld on TheTaaJ, is not the build's chello". One byte apart: e_ident[EI_OSABI], 3 (GNU) in the build's, 0 in TheTaaJ's.
+- Cause: libc's `ABI_NOTE` (shlib-2) was `#[used]`, which Rust 1.100 marks SHF_GNU_RETAIN (`.note.taaj.abi`, flags AR): that makes libc's object ELFOSABI_GNU. The host's ld.lld 21 carried it into the program, TheTaaJ's ld.lld 23 did not.
+- Fix: the note is kept in the object by its exported name (`__taaj_abi_note`), not `#[used]`; user.ld's KEEP keeps it linked, as before.
+- Proof: every member of libc.a is OSABI 0; chello linked by the host's ld.lld is OSABI 0, 126528 bytes as before, and its `.note.taaj` holds the TheTaaJ note. Boots: see the head's journal.
+
+
+### night-b19-fix-12 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `imaged64` and `aarch64-imaged`: "imaged refused /dchello: it was built soft float, and this system's shared libraries are hard float" (dclib, dyntls and dlopentest the same), then, with libc.so hard float, "refused /dyntls: its library libtls.so: it has no note of its float ABI"; "chello, chello-interp and dchello did not all say hello".
+- Cause: tools/build-libc-so.sh (the shlib branches) built libc.so's Rust half for the soft-float targets - x86_64-unknown-none, and on AArch64 the kernel's KERNEL_A64_TARGET - while libc.a, the programs and imaged have been hard float since hardfloat-1 (main). libc.so's float note said soft, dynamic_start.o copies it into every program linked with libc.so, and imaged refused each one.
+- Fix: libc.so's Rust half is built for libc.a's own targets - targets/x86_64-unknown-none-hardfloat.json, and the Makefile's USER_A64_TARGET (aarch64-unknown-none) - from source with RUSTC_BOOTSTRAP=1, as libc.a is.
+- The same script's test libraries (libtls.so, liblate.so, ...) had no float note at all, and imaged refused dyntls: "its library libtls.so: it has no note of its float ABI". Each is now linked with dynamic_start.c built with TAAJ_LIBRARY - the note (the value libc.so's says) and __dso_handle, not the program's __taaj_program_array.
+
+### night-b19-fix-13 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `imaged64` and `aarch64-imaged`, once fix-12 let dlopentest's libraries load: "dlopentest: FAILED: RTLD_NEXT from liblate.so did not find liblatedep.so's dep_add".
+- Cause: liblate.c's `late_next` is `return dlsym(RTLD_NEXT, name);`, and clang at -O2 made it a tail call on both CPUs (`jmpq *dlsym@GOT`, `br x2`). dlsym (libc/c/dlfcn.c) knows its caller by `__builtin_return_address(0)`, which was then the program's: RTLD_NEXT searched the objects after the program, and liblate.so, loaded local, has its scope apart.
+- Fix: `late_next` is `__attribute__((disable_tail_calls))`, so dlsym is called from liblate.so. The disassembly has `callq` and `blr` now. RTLD_NEXT itself was right.
+
+### night-b19-fix-15 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `imaged64` and `aarch64-imaged` (checked by hand past maplate's failure): imaged never said spawn-5's "N of M pages the libraries' own" nor cache.rs's ", kept" / "from its kept image".
+- Cause: both need each library's signed SHA-256, which imaged reads as the attribute `taaj:sha256` from /system. pkgfs-hash gave PackageStore that attribute, but the packages program serves the tree through `Live`, which passed on every Store method but `attributes`: the trait's default answered "none" for every file, so imaged checked nothing against a hash, kept no image and composed none from libc.so's pages.
+- Fix: `Live` passes `attributes` on to the tree.
+
+### night-b19-fix-14 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `riscv64-disk-test`, run here for the first time with qemu-system-riscv64 10.2.1: "shell: missing: primes exited with code 0". primes ran and printed its primes, and the kernel said `[process] 64 "primes" exited with code 0`.
+- Cause: the script (rv-disk-1) waited for and wanted the shell's "primes exited with code 0", but the shell says nothing of a program that exits 0 when it was not asked to (shell.rs `report`, since 2026-11). riscv64-pci-test waited for the same line, 60 s each run, and did not check it.
+- Fix: both scripts wait for the kernel's line, `"primes" exited with code`, and riscv64-disk-test wants `"primes" exited with code 0`. TheKernel 864a6184d (on fce745dce0).
+
+### night-b19-fix-16 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `loongarch64-test`'s fault-nx boot hung (MaK's NX question); `timeout 120` sent QEMU its TERM, QEMU wrote "terminating on signal 15" and was still there, asleep, 4 minutes later. timeout waits for its command, so the test - and the run - would have waited forever; it ended only when its QEMU was killed by hand.
+- Cause: loongarch64-test.sh and riscv64-test.sh run QEMU under `timeout 120` with no `-k`. They are the only boot scripts that run QEMU under timeout; the others start it in the background and stop it themselves.
+- Fix: `timeout -k 10 120` in both: a QEMU still there 10 s after the TERM is killed. Shown with a command that ignores TERM (`sh -c 'trap "" TERM; exec sleep 60'`): under `timeout 2` it outlived the timeout and ended only when an outer 15 s KILL came; under `timeout -k 2 2`, killed at 4 s (exit 137).
+
+### night-b19-fix-8 (TheJat-WSL, run 2)
+- Evidence: `bigendian-net`: "unsupported operation: `open` not available when isolation is enabled", in `net/tests/http_client.rs`.
+- Cause: the HTTP client's tests read their recorded answers (`tests/responses/*.http`) from the disk at their run; Miri, which runs them as s390x, cannot open a file. It was so on main too, where the part had not been run with Miri.
+- Fix: the seven recorded answers are taken in with `include_bytes!` when the test is built. The tests are the same, and they run under Miri now.
+
+### night-b19-fix-17 (TheJat-WSL, run 3's prebuild)
+- Evidence: `bigendian-net` with fix-8, twice: the 141 unit tests and 4 of http_client's 11 passed, then Miri ran one test for an hour and more with nothing new (`limits`), at 100% CPU - stopped by hand; run 3 would have waited as long.
+- Cause: `Reader::push` searched all of `pending` for the head's end ("\r\n\r\n" or "\n\n") at every push. `limits` gives a head of HEAD_MAX + 1 = 16385 bytes a byte at a time (both()), so about 16385²/2 comparisons for each pattern: under a second on the host, hours under Miri. A peer sending a byte at a time would cost TheTaaJ the same work.
+- Fix: the Reader remembers how much of `pending` it has searched and found no end in, and starts the next search 3 bytes before that (an end cut between two pushes, of either kind, is still found); after a head is taken off, what follows is searched from its start. Two new tests: an end - CRLF CRLF, LF LF, CRLF LF, and after an interim 100 - cut between two pushes at every place, and a byte at a time; and HEAD_MAX bytes given a byte at a time still waiting, the next refused. With the search restarting 2 bytes before instead of 3, the first fails ("cut after 37 bytes").
+
+### night-b19-fix-19 (TheJat-WSL, run 3)
+- Evidence: `pages64-test` and `aarch64-pages-test`, both CPUs, the same each time: "1 of 118 checks failed", "a child from a sealed file has its code shared with it". The child held 1612 KiB (x86) / 1608 KiB (AArch64) at the start of main, and so did the parent.
+- Cause: the check (J29) compared the child started by posix_spawn, which seals the program file, with the parent started by the shell, which did not. The shell seals now too, so the parent shares its code as well and the two hold the same: the premise was out of date, not the sharing.
+- Fix: the child is measured against its own program headers (dl_iterate_phdr) instead of the parent. It must hold at least its writable pages (so they are counted when it starts and the comparison means something) and at least 16 pages under a copy of every loaded segment. Checked by hand with run 3's numbers and the new build's headers: x86 1600 KiB writable, 268 KiB code and constants, the child's 1612 + 64 <= 1868; AArch64 1600 and 272, 1608 + 64 <= 1872. A child with its code copied would hold 268 KiB more and fail. TheKernel night-b19-fix-19 (on 8d1afaaaec).
+
+### night-b19-fix-21 (TheJat-WSL, run 3)
+- Evidence: `aarch64-imaged-test` in run 3: "chello, chello-interp and dchello did not all say hello". sh said "dchello: not a program" (126), and only after it imaged said "linked /dchello with libc.so ahead of time: ... in 203599 us ... kept". The same link took 42593 us in the reruns.
+- Cause: posix_spawn asks imaged to Prepare a program linked against libc.so and waited PATIENCE_TICKS for the answer: 20 ticks, 200 ms. With twelve boots at once the first link took 204 ms, so libc gave up and started the program as its file, which the kernel refuses (it needs libc.so): ENOEXEC, "not a program". dlopen waits 10 s (LOAD_PATIENCE_TICKS) for the same imaged.
+- Fix: PATIENCE_TICKS is LOAD_PATIENCE_TICKS. Started as its file, a program that needs imaged can only fail, so waiting longer costs nothing it would have had; with no imaged nothing is asked or waited for, as before. A host test wants the two the same and at least 5 s; with the old 20 it fails.
+
+---
+
+## 771 · A server between two requests, lent nothing, that never ran again (lend-race-1)
+
+[The entry](journal/771-lend-race-1.md)
+
+```
+make thread64-test aarch64-thread-test
+```
+
+The log has `threadcheck: N calls one after the other to a server at nice 19, every one answered`.
+
+---
+
+## 772 · The lossy network test took httpd's patience for a TCP fault (lossy-wait-1)
+
+[The entry](journal/772-lossy-wait-1.md)
+
+```
+make lossy64-test aarch64-lossy-test
+```
+
+Says `host: 3 of 3 fetches whole, N asked again`.

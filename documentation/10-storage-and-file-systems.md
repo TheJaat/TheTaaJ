@@ -2458,7 +2458,7 @@ A volume whose journal needs recovery was refused at first: what its blocks hold
 
 The tests make volumes with Linux's own `mkfs.ext4 -d` (no root needed) in seven shapes: ext4 as mkfs makes it, without checksums or 64bit, with inline data, with meta_bg and TEA's hash, with the legacy hash, ext3, and ext2. They read each back against the tree it was made from, and flip random bytes in small ones, which must give errors, never a panic. `make ext4check` runs them and `tools/ext4-check.sh`. `make mnt64-test` then boots a volume in a Linux partition (MBR type 0x83) and reads it at `/mnt`.
 
-### Since entry NNN: ext4 pulled out, read through its journal
+### Since entry 646: ext4 pulled out, read through its journal
 
 A Linux disk pulled out without unmounting is the common case for a stick, and its last changes may be only in its **journal** (jbd2): transactions, each a list of blocks with their new bytes, ended by a commit block. Linux writes them home at its next mount; until then the superblock says `needs_recovery`.
 
@@ -2497,7 +2497,7 @@ With this, all four systems J119 names are read: FAT, exFAT, ext4 and NTFS.
 - Entry 487, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
 - Entry 488, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
 - Entry 489, ext4-1: ext4, read only ([the journal's list](../docs/journal/README.md))
-- Entry NNN, ext4-2: an unclean ext4, its journal replayed in memory ([the journal's list](../docs/journal/README.md))
+- Entry 646, ext4-2: an unclean ext4, its journal replayed in memory ([the journal's list](../docs/journal/README.md))
 - Entry 490, ntfs-1: NTFS, read only ([the journal's list](../docs/journal/README.md))
 
 ---

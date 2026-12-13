@@ -601,7 +601,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 591 | [layouts-1: UK, Spanish and Italian keyboards (K234) (MaK-WSL/night, merged after its night test)](591-layouts-1.md) | written | `1eee4cdb` (TheKernel `e7a1f6f`) |
 | 592 | [video-1: films in a window (K236) (MaK-WSL/night, merged after its night test)](592-video-1.md) | written | `6a07a283` (TheKernel `e7a1f6f`) |
 | 593 | [paint-1: a drawing program (K236) (MaK-WSL/night, merged after its night test)](593-paint-1.md) | written | `1475eb7f` (TheKernel `e7a1f6f`) |
-| 594 | [NNN - chooser-1: a file chooser for every application (K279) (MaK-WSL/night, merged after its night test)](594-chooser-1.md) | written | `902b6fc2` (TheKernel `e7a1f6f`) |
+| 594 | [chooser-1: a file chooser for every application (K279) (MaK-WSL/night, merged after its night test)](594-chooser-1.md) | written | `902b6fc2` (TheKernel `e7a1f6f`) |
 | 595 | [chooser-edit-1: the editor on the file chooser (K279's rest, for `edit`) (MaK-WSL/night, merged after its night test)](595-chooser-edit-1.md) | written | `aaeb9a2b` (TheKernel `e7a1f6f`) |
 | 596 | [The next stall leaves evidence (cat-stall-1, K?-cat-stall) (MaK-WSL/night, merged after its night test)](596-cat-stall-1.md) | written | `1ac11470` (TheKernel `e7a1f6f`) |
 | 597 | [AArch64's typed boots leave evidence too (cat-stall-2, K?-cat-stall) (MaK-WSL/night, merged after its night test)](597-cat-stall-2.md) | written | `86e56b62` (TheKernel `e7a1f6f`) |
@@ -610,6 +610,176 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 600 | [Jobs in scripts, as at the keyboard (shell-4b, J84) (MaK-WSL/night, merged after its night test)](600-shell-4.md) | written | `28758ecc` (TheKernel `e7a1f6f`) |
 | 601 | [The shell at the keyboard writes and captures bytes (shell-bytes-1) (MaK-WSL/night, merged after its night test)](601-shell-bytes-1.md) | written | `047b515b` (TheKernel `e7a1f6f`) |
 | 602 | [The night's batch 8, built (night-b8) (MaK-WSL/night, merged after its night test)](602-night-b8.md) | written | `3625171b` (TheKernel `e7a1f6f`) |
+| 603 | [chooser-view-1: `view` through the file chooser (K279's rest)](603-chooser-view-1.md) | written | `66c35d1d` (TheKernel `8d1afaa`) |
+| 604 | [chooser-media-1: `player` and `video` through the file chooser (K279's rest)](604-chooser-media-1.md) | written | `9390085e` (TheKernel `8d1afaa`) |
+| 605 | [ime-5: several input methods in one ime, switched by F8 (K234)](605-ime-5.md) | written | `61f22170` (TheKernel `8d1afaa`) |
+| 606 | [ime-6: kanji for the Japanese method - a small dictionary, offered as numbered candidates (K234)](606-ime-6.md) | written | `805219a3` (TheKernel `8d1afaa`) |
+| 607 | [The theme in the settings window (theme-1, K231)](607-theme-1.md) | written | `243c89e0` (TheKernel `8d1afaa`) |
+| 608 | [settings-layouts-1: every keyboard layout in the settings window (K234)](608-settings-layouts-1.md) | written | `d615f95f` (TheKernel `8d1afaa`) |
+| 609 | [touch-2: hid sends a virtio touchscreen's fingers to the display, and the touchscreen boot test (K232)](609-touch-2.md) | written | `5f2c6064` (TheKernel `8d1afaa`) |
+| 610 | [The night's batch 9, built (night-b9)](610-night-b9.md) | written | `e8e9371f` (TheKernel `8d1afaa`) |
+| 611 | [Which display controller, and what the firmware left it (gfx-intel-1: K217's first step)](611-gfx-intel-1.md) | written | `9c55f75b` (TheKernel `8d1afaa`) |
+| 612 | [The screen's mode changed: QEMU's standard VGA (gfx-bochs-1: K217's first modesetting driver)](612-gfx-bochs-1.md) | written | `8468f197` (TheKernel `8d1afaa`) |
+| 613 | [The first Wi-Fi card's driver: which chip, its firmware, and how its frames reach `wifi` (wifi-card-1: K218's driver half, design only)](613-wifi-card-1.md) | written | `330c31a0` (TheKernel `8d1afaa`) |
+| 614 | [An AML interpreter: the firmware's tables read into a namespace, its methods run with a budget (acpi-aml-1)](614-acpi-aml-1.md) | written | `d1a892f0` (TheKernel `8d1afaa`) |
+| 615 | [The clock's rate: stated where the platform states it, measured well where it does not (tsc-1)](615-tsc-1.md) | written | `a4f9873d` (TheKernel `8d1afaa`) |
+| 616 | [The clock's rate: kvmclock's scale under KVM, refined against the CMOS clock elsewhere (tsc-2)](616-tsc-2.md) | written | `1f315383` (TheKernel `8d1afaa`) |
+| 617 | [The PIT's windows that a stopped vCPU spoilt, seen and set aside (tsc-3)](617-tsc-3.md) | written | `a1c64125` (TheKernel `8d1afaa`) |
+| 618 | [Kernel lines no longer wait for the serial port (console-fast-1)](618-console-fast-1.md) | written | `3b6b7546` (TheKernel `8d1afaa`) |
+| 619 | [USB 3's debug port: the xHCI Debug Capability, host-tested (dbc-1: K226's first part)](619-dbc-1.md) | written | `52b2feee` (TheKernel `8d1afaa`) |
+| 620 | [The SD card reader: SDHCI, and an SD card as a disk (devices-sd-1: K220's first part)](620-devices-sd-1.md) | written | `e6fe9591` (TheKernel `8d1afaa`) |
+| 621 | [devices-sd-2: eMMC behind the SD host controller (K220)](621-devices-sd-2.md) | written | `81b73076` (TheKernel `8d1afaa`) |
+| 622 | [The night's batch 10, built (night-b10)](622-night-b10.md) | written | `d3e4168e` (TheKernel `8d1afaa`) |
+| 623 | [VT-d interrupt remapping, per unit: a device raises only its own interrupts (K27)](623-vtd-ir-2.md) | written | `3a9d3b70` (TheKernel `8d1afaa`) |
+| 624 | [AMD-Vi interrupt remapping (K27)](624-amdvi-ir-1.md) | written | `04460ba3` (TheKernel `8d1afaa`) |
+| 625 | [The SD card's ADMA2 at the client's memory (sdhci-k80-1)](625-sdhci-k80-1.md) | written | `e770270c` (TheKernel `8d1afaa`) |
+| 626 | [Bluetooth's HCI over USB: commands, events, a controller started, devices found (bt-1: K219's first step)](626-bt-1.md) | written | `6a76c601` (TheKernel `8d1afaa`) |
+| 627 | [Bluetooth radios driven: usbbt, the usb bus handing them over, L2CAP's basics (bt-2: K219's second step)](627-bt-2.md) | written | `7a8f73bd` (TheKernel `8d1afaa`) |
+| 628 | [Touchpads over I2C and webcams, read on the host (devices-input-1: the rest of K220)](628-devices-input-1.md) | written | `bb7cc79b` (TheKernel `8d1afaa`) |
+| 629 | [usbserial-1: USB serial adapters, a class driver of their own (K78's classes)](629-usbserial-1.md) | written | `a0e3fd4d` (TheKernel `8d1afaa`) |
+| 630 | [usb-hid-report-1: USB HID devices beyond the boot protocol - tablets, touchscreens, report-protocol mice (K78's classes)](630-usb-hid-report-1.md) | written | `476863d0` (TheKernel `8d1afaa`) |
+| 631 | [USB selective suspend, step 1: the bus suspends root ports whose device nobody drives, when power's policy allows (usb-suspend-1: K83)](631-usb-suspend-1.md) | written | `e7023e8a` (TheKernel `8d1afaa`) |
+| 632 | [USB selective suspend behind hubs (hub-suspend-1: K83)](632-hub-suspend-1.md) | written | `86f73fae` (TheKernel `8d1afaa`) |
+| 633 | [usbnet-1: USB network adapters (CDC-ECM), served as a network card](633-usbnet-1.md) | written | `836f5254` (TheKernel `8d1afaa`) |
+| 634 | [usbnet-2: phone tethering over USB - CDC-NCM, its blocks checked whole](634-usbnet-2.md) | written | `077d8981` (TheKernel `8d1afaa`) |
+| 635 | [usbnet-3: RNDIS, the last choice, on an allow-list](635-usbnet-3.md) | written | `a30ba6fd` (TheKernel `8d1afaa`) |
+| 636 | [bt-3: Bluetooth split in two - usbbt the transport, btd the host; ACL data over USB](636-bt-3.md) | written | `be26687a` (TheKernel `8d1afaa`) |
+| 637 | [bt-4: L2CAP's state machines in btd, the host's defaults, the `bluetooth` protocol and `bt`](637-bt-4.md) | written | `1ba6ae0c` (TheKernel `8d1afaa`) |
+| 638 | [bt-sdp-1: SDP read strictly - a classic HID device's record, and a fuzz target](638-bt-sdp-1.md) | written | `58bdf7b5` (TheKernel `8d1afaa`) |
+| 639 | [bt-adv-1: what a search finds - bounded, discoverable only, names safe to show, kinds named](639-bt-adv-1.md) | written | `4ddbb01c` (TheKernel `8d1afaa`) |
+| 640 | [usb-disk-1: sticks besides the system disk, served as disks of their own (K78's rest)](640-usb-disk-1.md) | written | `3873d39d` (TheKernel `8d1afaa`) |
+| 641 | [usb-touch-1: USB touchscreens, their fingers to the display as Touch frames (K232)](641-usb-touch-1.md) | written | `ff0104df` (TheKernel `8d1afaa`) |
+| 642 | [usb-disk-2: the system's stick by what is written on it - the boot disk's identity in BootInfo (K78, part 4)](642-usb-disk-2.md) | written | `3eac0268` (TheKernel `8d1afaa`) |
+| 643 | [usb-volid-1: the system's stick known by its TaajFS volume id (K78)](643-usb-volid-1.md) | written | `4fbbc4ad` (TheKernel `8d1afaa`) |
+| 644 | [USB sticks at /mnt as they come and go (mnt-usb-1)](644-mnt-usb-1.md) | written | `7be5e100` (TheKernel `8d1afaa`) |
+| 645 | [FAT's names are one name in any case, past ASCII too (fat-case-1)](645-fat-case-1.md) | written | `cac0ffd0` (TheKernel `8d1afaa`) |
+| 646 | [An unclean ext4, read through its journal in memory (ext4-2)](646-ext4-2.md) | written | `6aba2c9f` (TheKernel `8d1afaa`) |
+| 647 | [Two blockers for TheJat-WSL's net-usb-1 and the usb batch (usbnet-fix-1)](647-usbnet-fix-1.md) | written | `adc65546` (TheKernel `8d1afaa`) |
+| 648 | [A USB network adapter that comes and goes (net-usb-1)](648-net-usb-1.md) | written | `7ce23a75` (TheKernel `8d1afaa`) |
+| 649 | [Short names past ASCII in code page 437 (fat-short-1)](649-fat-short-1.md) | written | `56b52892` (TheKernel `8d1afaa`) |
+| 650 | [NTFS written: files changed, grown, cut, made and removed (ntfs-2)](650-ntfs-2.md) | written | `81649bec` (TheKernel `8d1afaa`) |
+| 651 | [NTFS directories as B+ trees: splits, merges, directories, renames (ntfs-3)](651-ntfs-3.md) | written | `962ee782` (TheKernel `8d1afaa`) |
+| 652 | [NTFS names one at a time, trees that shrink, big directories (ntfs-4)](652-ntfs-4.md) | written | `92c18632` (TheKernel `8d1afaa`) |
+| 653 | [The night's batch 11, built (night-b11)](653-night-b11.md) | written | `ca379c4c` (TheKernel `8d1afaa`) |
+| 654 | [The screen off when idle; the CPU's temperature (power-1: K244, K243)](654-power-1.md) | written | `aad8a7cb` (TheKernel `8d1afaa`) |
+| 655 | [Power profiles and measuring power (power-2: K246, K247)](655-power-2.md) | written | `5875ec40` (TheKernel `8d1afaa`) |
+| 656 | [Hibernation's first step: an image of memory written, sealed and checked on the next boot (power-3: K245)](656-power-3.md) | written | `0936ef1b` (TheKernel `8d1afaa`) |
+| 657 | [Hibernation resumes (power-4: K245's second half)](657-power-4.md) | written | `c9e2e6c6` (TheKernel `8d1afaa`) |
+| 658 | [After a resume, the drivers start again (power-5: K245)](658-power-5.md) | written | `76a05b40` (TheKernel `8d1afaa`) |
+| 659 | [The firmware's thermal zones (thermal-1: K243)](659-thermal-1.md) | written | `d69a09f5` (TheKernel `8d1afaa`) |
+| 660 | [The battery and the AC adapter (battery-1: K17, K246)](660-battery-1.md) | written | `c68e7ec9` (TheKernel `8d1afaa`) |
+| 661 | [The embedded controller (ec-1)](661-ec-1.md) | written | `503dec4f` (TheKernel `8d1afaa`) |
+| 662 | [General-purpose events by the SCI (gpe-1)](662-gpe-1.md) | written | `263a5a77` (TheKernel `8d1afaa`) |
+| 663 | [The lid switch (lid-1: K17's rest)](663-lid-1.md) | written | `f5a0949e` (TheKernel `8d1afaa`) |
+| 664 | [Suspend to RAM: ACPI S3 (suspend-1: K18)](664-suspend-1.md) | written | `b1429dae` (TheKernel `8d1afaa`) |
+| 665 | [Suspend with every CPU: the others parked and started again (suspend-2: K18)](665-suspend-2.md) | written | `728e714a` (TheKernel `8d1afaa`) |
+| 666 | [Device power states (devpower-1: K83)](666-devpower-1.md) | written | `f6bb7912` (TheKernel `8d1afaa`) |
+| 667 | [Devices' ACPI power and wake around S3 (devpower-2: K83 with K18)](667-devpower-2.md) | written | `b07f1b4c` (TheKernel `8d1afaa`) |
+| 668 | [The shell's `battery`: the BATTERY request on power's protocol (battery-2: K17)](668-battery-2.md) | written | `c34059ff` (TheKernel `8d1afaa`) |
+| 669 | [Power events for any program that asks (power-events-1: K159)](669-power-events-1.md) | written | `f0c4ed72` (TheKernel `8d1afaa`) |
+| 670 | [Programs waited for before a suspend, with a time limit (suspend-3: K158's other half)](670-suspend-3.md) | written | `9fcf737a` (TheKernel `8d1afaa`) |
+| 671 | [The lid's action as a setting that lasts (lid-setting-1: K159's leftover)](671-lid-setting-1.md) | written | `1fa4aa5c` (TheKernel `8d1afaa`) |
+| 672 | [The power button's action as a setting, and settingsd watched again after a restart (power-setting-2)](672-power-setting-2.md) | written | `eeb7cf37` (TheKernel `8d1afaa`) |
+| 673 | [The night's batch 12, built (night-b12)](673-night-b12.md) | written | `89c5d5b7` (TheKernel `8d1afaa`) |
+| 674 | [The processors' idle states read from the firmware (cst-1: K157's first step)](674-cst-1.md) | written | `13ac029e` (TheKernel `8d1afaa`) |
+| 675 | [The kernel takes the CPUs' idle states from the power service (idle-states-1: K157 step 2, our half)](675-idle-states-1.md) | written | `83a4f60b` (TheKernel `8d1afaa`) |
+| 676 | [The processors' P-states read and said (pss-1: K157's P-states, first step)](676-pss-1.md) | written | `5e9f95c3` (TheKernel `8d1afaa`) |
+| 677 | [The firmware's processor Notifys acted on, and the Notify list no longer grows (cpu-notify-1: K157)](677-cpu-notify-1.md) | written | `12582f04` (TheKernel `8d1afaa`) |
+| 678 | [P-states handed to the kernel: PERF_STATES, its checks, and power's side (pss-2: K157)](678-pss-2.md) | written | `e4dc3865` (TheKernel `8d1afaa`) |
+| 679 | [Device op POWER made 9 (devices-ops-renumber-power)](679-devices-ops-renumber-power.md) | written | `663ebbcd` (TheKernel `8d1afaa`) |
+| 680 | [The hibernate key from the keyring: the image's version 3, and the lid's keyring run (hibernate-key-1: K245)](680-hibernate-key-1.md) | written | `fe6110b7` (TheKernel `8d1afaa`) |
+| 681 | [keyd: the hibernation image's key on a channel of its own (keyd-hibernate-1: K245)](681-keyd-hibernate-1.md) | written | `19bb03d9` (TheKernel `8d1afaa`) |
+| 682 | [USB selective suspend, power's side: the policy sent to the bus (power-usb-1: K83)](682-power-usb-1.md) | written | `47364584` (TheKernel `8d1afaa`) |
+| 683 | [The file service holds a suspend until its data is safe (fs-suspend-1)](683-fs-suspend-1.md) | written | `0463709e` (TheKernel `8d1afaa`) |
+| 684 | [The night's batch 13, built (night-b13)](684-night-b13.md) | written | `e4dd1714` (TheKernel `8d1afaa`) |
+| 685 | [A call's switches taken apart: the scheduler entered, the next thread chosen, its address space loaded; 2 KiB less written per choice (sched-11, K254 with K251)](685-sched-11.md) | written | `7c7e65a9` (TheKernel `8d1afaa`) |
+| 686 | [A wait that need not wait answers at once, inside the scheduler's own wait (sched-12, K254 with TheJat-WSL's portwait-1)](686-sched-12.md) | written | `6aaf0439` (TheKernel `8d1afaa`) |
+| 687 | [An idle CPU never halts claimed (sched-13, K?-cpu2-idle)](687-sched-13.md) | written | `5a76c314` (TheKernel `8d1afaa`) |
+| 688 | [POSIX's real-time calls, and where a loaded wake-up's time goes (sched-8, K253, K252)](688-sched-8.md) | written | `e8a5b125` (TheKernel `8d1afaa`) |
+| 689 | [Where a thread switch's time goes (K254), and hyper-threads seen by the scheduler (K256's first step)](689-sched-9.md) | written | `2117bd6c` (TheKernel `8d1afaa`) |
+| 690 | [Where CPUs sit: AArch64's cores, NUMA nodes from the SRAT, hybrid CPUs seen; the SMP self-test's patience (sched-10, K255/K256's next steps, K258 measured)](690-sched-10.md) | written | `9a8467f8` (TheKernel `8d1afaa`) |
+| 691 | [K228 step 0 can start: the tap device is ready on TheJat-WSL (a note in the work list)](691-k228-step0-note.md) | written | `9e706fb1` (TheKernel `8d1afaa`) |
+| 692 | [The idle loop enters the power service's idle states (idle-loop-1, K157 step 2, the scheduler's half)](692-idle-loop-1.md) | written | `af550a78` (TheKernel `8d1afaa`) |
+| 693 | [K252's loaded wake: the x2APIC when asked for, to compare at night (sched-14)](693-sched-14.md) | written | `bc9ba98f` (TheKernel `8d1afaa`) |
+| 694 | [The idle states' counters, through ENERGY_INFO's longer reply (idle-stats-1: K157)](694-idle-stats-1.md) | written | `62de265a` (TheKernel `8d1afaa`) |
+| 695 | [Each CPU's speed chosen from its load (perf-loop-1, K157's P-states, step 2: the scheduler's half)](695-perf-loop-1.md) | written | `33930eaf` (TheKernel `8d1afaa`) |
+| 696 | [sysinfo shows power (sysinfo-power: K246, K247 with K227)](696-sysinfo-power.md) | written | `8ce3b7a1` (TheKernel `8d1afaa`) |
+| 697 | [The night's batch 14, built (night-b14)](697-night-b14.md) | written | `455b5f5a` (TheKernel `8d1afaa`) |
+| 698 | [Every disk on an AHCI controller found, and each started on its own port (ahci-ports-1: K9's "more than one disk", step 1)](698-ahci-ports-1.md) | written | `e8de5d92` (TheKernel `8d1afaa`) |
+| 699 | [The ahci driver serves every disk on its controller (ahci-ports-2: K9's "more than one disk", step 2)](699-ahci-ports-2.md) | written | `9c4463f7` (TheKernel `8d1afaa`) |
+| 700 | [init offers the installer's free names to a SATA system disk's controller (ahci-ports-3: K9's "more than one disk", step 3)](700-ahci-ports-3.md) | written | `7b150ff6` (TheKernel `8d1afaa`) |
+| 701 | [NVMe disks go to their idle power states by themselves (nvme-apst-1: K83's first device, APST)](701-nvme-apst-1.md) | written | `81d06631` (TheKernel `8d1afaa`) |
+| 702 | [SATA links sleep when idle, as Linux's laptop default (ahci-alpm-1: K83's second device, ALPM)](702-ahci-alpm-1.md) | written | `5e6c466c` (TheKernel `8d1afaa`) |
+| 703 | [Machine-keyed disk quirks: the machine's SMBIOS names reach the drivers, and Linux's remaining APST and LPM quirks (dmi-quirks-1: K83)](703-dmi-quirks-1.md) | written | `1af99863` (TheKernel `8d1afaa`) |
+| 704 | [AHCI: NCQ's error log - only the failed command fails, the others are sent again (ahci-ncq-log-1: K9)](704-ahci-ncq-log-1.md) | written | `fb3c9f60` (TheKernel `8d1afaa`) |
+| 705 | [AHCI: 4Kn disks - sectors of 4096 bytes behind the block protocol's 512 (ahci-4kn-1: K9)](705-ahci-4kn-1.md) | written | `62ed605c` (TheKernel `8d1afaa`) |
+| 706 | [Track C's 4Kn AHCI with Track E's TRIM and IOMMU (ahci-4kn-iommu)](706-ahci-4kn-iommu.md) | written | `11f456e6` (TheKernel `8d1afaa`) |
+| 707 | [A queued begin_at resent at the client's memory, host-tested (ahci-4kn-iommu-resend)](707-ahci-4kn-iommu-resend.md) | written | `951d2bb3` (TheKernel `8d1afaa`) |
+| 708 | [The night's batch 15, built (night-b15)](708-night-b15.md) | written | `8c4dd792` (TheKernel `8d1afaa`) |
+| 709 | [PCI interrupt routing from `_PRT`, step 1: worked out by power, applied by the kernel (K14)](709-k14-prt-1.md) | written | `6d234f09` (TheKernel `8d1afaa`) |
+| 710 | [PCI interrupt routing from `_PRT`, step 2: init asks power, tells the kernel (K14)](710-k14-prt-2.md) | written | `070b64a5` (TheKernel `8d1afaa`) |
+| 711 | [Wired pins behind PCI bridges, and the disk drivers on their pins (k14-prt-3, K14)](711-k14-prt-3.md) | written | `cae87e07` (TheKernel `8d1afaa`) |
+| 712 | [A modern virtio disk on its pin, through its ISR structure (blk-pin-1, K14)](712-blk-pin-1.md) | written | `86888d16` (TheKernel `8d1afaa`) |
+| 713 | [The virtio GPU ready for its pin, and the ISR's "not ours" (gpu-pin-1, K14)](713-gpu-pin-1.md) | written | `a8a7478f` (TheKernel `8d1afaa`) |
+| 714 | [The GPU's pin routed after it starts (gpu-pin-2, K14)](714-gpu-pin-2.md) | written | `d65b2896` (TheKernel `8d1afaa`) |
+| 715 | [Device op numbers made unique: ROUTE 10, PIN_AT_ROOT 11 (devices-ops-renumber)](715-devices-ops-renumber.md) | written | `93c31196` (TheKernel `8d1afaa`) |
+| 716 | [power's route answers read before its kinds (k14-route-first, K14)](716-k14-route-first.md) | written | `93fff52a` (TheKernel `8d1afaa`) |
+| 717 | [power's Route made 12 (k14-power-route-12, K14)](717-k14-power-route-12.md) | written | `d4e356fb` (TheKernel `8d1afaa`) |
+| 718 | [usb-pin-1: the xHCI on its pin when it has no MSI (K14)](718-usb-pin-1.md) | written | `82b8a3ea` (TheKernel `8d1afaa`) |
+| 719 | [The network cards' rings on MSI-X vectors of their own (k79-nic-msix-1)](719-k79-nic-msix-1.md) | written | `04f57691` (TheKernel `8d1afaa`) |
+| 720 | [The modern virtio network card on its pin (nic-pin-1, K14 step 7)](720-nic-pin-1.md) | written | `689ab33b` (TheKernel `8d1afaa`) |
+| 721 | [The night's batch 16, built (night-b16)](721-night-b16.md) | written | `7a41c3ad` (TheKernel `8d1afaa`) |
+| 722 | [Volume and mute; FLAC files played (sound-2: K237, K238's first part)](722-sound-2.md) | written | `8330b259` (TheKernel `8d1afaa`) |
+| 723 | [Less delay for sound: the card's interrupt paces it (sound-3: K239)](723-sound-3.md) | written | `5944d491` (TheKernel `8d1afaa`) |
+| 724 | [A USB speaker: isochronous transfers, and its class driver feeding the audio service (usb-iso-1: K240)](724-usb-iso-1.md) | written | `4e77871c` (TheKernel `8d1afaa`) |
+| 725 | [The mixer at 48 kHz, a windowed-sinc resampler, 24-bit and multichannel sound, and the codec quirk table (sound-4: K242, K241)](725-sound-4.md) | written | `cfcacd09` (TheKernel `8d1afaa`) |
+| 726 | [WAV files of every common encoding: 8-bit, float, A-law and mu-law (sound-5: K48's rest)](726-sound-5.md) | written | `9d8bbd12` (TheKernel `8d1afaa`) |
+| 727 | [Dither when the mixer cuts 24 bits to 16 (sound-6)](727-sound-6.md) | written | `e7420b03` (TheKernel `8d1afaa`) |
+| 728 | [Recording at 24 bits (sound-7)](728-sound-7.md) | written | `e5a787c0` (TheKernel `8d1afaa`) |
+| 729 | [The WAV reader fuzzed (sound-8)](729-sound-8.md) | written | `de561b14` (TheKernel `8d1afaa`) |
+| 730 | [Sound through virtio-snd: AArch64's voice (vsound-1)](730-vsound-1.md) | written | `c0eb6c37` (TheKernel `8d1afaa`) |
+| 731 | [virtio queues: what the device gives back, checked (virtio-used-1)](731-virtio-used-1.md) | written | `7de68689` (TheKernel `8d1afaa`) |
+| 732 | [vsound acts on what its queues found (vsound-2)](732-vsound-2.md) | written | `afb450d6` (TheKernel `8d1afaa`) |
+| 733 | [usb-iso-1's numbers made unique: ISO 17, SPEAKER 9 (usb-numbers-1)](733-usb-numbers-1.md) | written | `963e8009` (TheKernel `8d1afaa`) |
+| 734 | [Ctrl+Alt+SysRq: the kernel's state on the serial line (debug-1: K222; K224 asked of TheJat-WSL)](734-debug-1.md) | written | `270da41b` (TheKernel `8d1afaa`) |
+| 735 | [The watchdog: a hung kernel found, recorded and reset (watchdog-1: K223, K222's rest)](735-watchdog-1.md) | written | `88ef56e8` (TheKernel `8d1afaa`) |
+| 736 | [watchdog-1's USB message made unique: DUMP 18 (usb-numbers-2)](736-usb-numbers-2.md) | written | `c6059457` (TheKernel `8d1afaa`) |
+| 737 | [Intel's I219, step 1: which one, the ME's semaphore, the NVM read only (i219-1: K5)](737-i219-1.md) | written | `14c5689f` (TheKernel `8d1afaa`) |
+| 738 | [Realtek RTL8111/8168: the crate (rtl8168-1: K6) - step 1 of 2](738-rtl8168-1.md) | written | `9c54da28` (TheKernel `8d1afaa`) |
+| 739 | [A packet for an outside security review (security-1: K250, MaK-WSL's part)](739-security-1.md) | written | `8c04bd40` (TheKernel `8d1afaa`) |
+| 740 | [The installer: not built, and why](740-devices-install.md) | written | `2ac09a36` (TheKernel `8d1afaa`) |
+| 741 | [AArch64's message interrupts spread over the CPUs (k79-a64-spread-1)](741-k79-a64-spread-1.md) | written | `9618305e` (TheKernel `8d1afaa`) |
+| 742 | [The ITS's LPIs spread over the CPUs (k79-a64-its-1, K79-its)](742-k79-a64-its-1.md) | written | `ceb1fcd7` (TheKernel `8d1afaa`) |
+| 743 | [AArch64's log by the PL011's transmit interrupt (k22-a64-tx-1, K22)](743-k22-a64-tx-1.md) | written | `387a75b6` (TheKernel `8d1afaa`) |
+| 744 | [Drivers killed at random points, and two at once (k82-kill-2, K82)](744-k82-kill-2.md) | written | `ac5ccef8` (TheKernel `8d1afaa`) |
+| 745 | [A race hunt over the kill points (k82-hunt-1, K82)](745-k82-hunt-1.md) | written | `800980b0` (TheKernel `8d1afaa`) |
+| 746 | [The night's batch 17, built (night-b17)](746-night-b17.md) | written | `9f6140ac` (TheKernel `8d1afaa`) |
+| 747 | [CPUs taken offline and back while running (sched-24, K256's third part)](747-sched-24.md) | written | `fe532417` (TheKernel `8d1afaa`) |
+| 748 | [An offline CPU switched off by the firmware, and started again (sched-25, K256's rest on AArch64)](748-sched-25.md) | written | `15285307` (TheKernel `8d1afaa`) |
+| 749 | [CPUs offline and back for programs: CPU_STATE (90) behind the power right, and `cpus` (sched-26, K256)](749-sched-26.md) | written | `53e64470` (TheKernel `8d1afaa`) |
+| 750 | [Shared libraries and prepared images: the design, and imaged's protocol (shlib-1, K216, J90)](750-shlib-1.md) | written | `729a4baf` (TheKernel `8d1afaa`) |
+| 751 | [Inside a program's start: libc's and init's steps timed (spawn-2, K212 step 2's first part)](751-spawn-2.md) | written | `08eaf2f7` (TheKernel `8d1afaa`) |
+| 752 | [libc asks imaged for programs linked against shared libraries (spawn-3, K216's first code)](752-spawn-3.md) | written | `86a284e9` (TheKernel `8d1afaa`) |
+| 753 | [The first imaged: "not dynamic" answered, a trivial image prepared and started, the rest refused with a reason (imaged-1, K216)](753-imaged-1.md) | written | `9f127dc7` (TheKernel `8d1afaa`) |
+| 754 | [Linking ahead of time: imaged links a program with its libraries from /system/lib into one static image; every program says its float ABI, and imaged refuses the other kind (shlib-2, K216 with hardfloat-1)](754-shlib-2.md) | written | `75d62798` (TheKernel `8d1afaa`) |
+| 755 | [Every file in /system says its signed SHA-256 (pkgfs-hash, K216 with J99)](755-pkgfs-hash.md) | written | `a303f6d8` (TheKernel `8d1afaa`) |
+| 756 | [A program's .bss is charged at load but filled when first touched, not zeroed at every start; a start's page plan in one place, tested on the host (spawn-4, K212)](756-spawn-4.md) | written | `20df07c8` (TheKernel `8d1afaa`) |
+| 757 | [libc.so's pages shared between different programs: an image composed of several sealed objects (spawn-5, K212)](757-spawn-5.md) | written | `b2ad37c8` (TheKernel `8d1afaa`) |
+| 758 | [The night's batch 18, built (night-b18)](758-night-b18.md) | written | `53d55a82` (TheKernel `8d1afaa`) |
+| 759 | [Thread-locals in several objects linked into one block, and TLS descriptors (shlib-3, K216 step 4)](759-shlib-3.md) | written | `ddc12457` (TheKernel `8d1afaa`) |
+| 760 | [Every library's constructors and destructors run, in the image's order (shlib-4, K216 step 2)](760-shlib-4.md) | written | `0c859fc9` (TheKernel `8d1afaa`) |
+| 761 | [RELRO: a library's GOT and constant pointers read-only once relocated (shlib-5, K216 step 2)](761-shlib-5.md) | written | `85ccab47` (TheKernel `8d1afaa`) |
+| 762 | [dl_iterate_phdr once per object: an unwinder finds a library's code (shlib-6, K216 step 4)](762-shlib-6.md) | written | `0c2783f7` (TheKernel `8d1afaa`) |
+| 763 | [dlsym, dladdr, and dlopen of what the image holds (shlib-7, K216 step 5's first half)](763-shlib-7.md) | written | `8c9273bb` (TheKernel `8d1afaa`) |
+| 764 | [Loading a library later: dlopen over imaged's Load and the kernel's map (shlib-8, K216 step 5's second half)](764-shlib-8.md) | written | `cbb94191` (TheKernel `8d1afaa`) |
+| 765 | [dlsym(RTLD_NEXT): the next definition after the caller's object (shlib-10, K216)](765-shlib-10.md) | written | `5cf5b7a2` (TheKernel `8d1afaa`) |
+| 766 | [Thread-locals in a library loaded later: a static reserve in every thread (shlib-9, K216)](766-shlib-9.md) | written | `f35868c8` (TheKernel `8d1afaa`) |
+| 767 | [libc.so exports its own memcpy, memmove, memset, memcmp, bcmp and strlen (shlib-11)](767-shlib-11.md) | written | `1f31a3a5` (TheKernel `8d1afaa`) |
+| 768 | [Frames zeroed ahead by idle CPUs (spawn-6, K212 step 4's rest)](768-spawn-6.md) | written | `d96dde14` (TheKernel `8d1afaa`) |
+| 769 | [The book's quotes, in step with main again (docs-quotes-1)](769-docs-quotes-1.md) | written | `935f28c5` (TheKernel `8d1afaa`) |
+| 770 | [The night's batch 19, built (night-b19)](770-night-b19.md) | written | `af33c45b` (TheKernel `8d1afaa`) |
+| 771 | [A server between two requests, lent nothing, that never ran again (lend-race-1)](771-lend-race-1.md) | written | `cba9d9ed` (TheKernel `8d1afaa`) |
+| 772 | [The lossy network test took httpd's patience for a TCP fault (lossy-wait-1)](772-lossy-wait-1.md) | written | `5f40ffe2` (TheKernel `8d1afaa`) |
 
 ## How to run what the entries describe
 

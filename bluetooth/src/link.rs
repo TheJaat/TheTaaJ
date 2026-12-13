@@ -7,7 +7,7 @@
 //! Bluetooth that reads what a remote device says (L2CAP, pairing, the
 //! profiles) is the host's, in `btd`: a program that holds no hardware,
 //! so a parser's bug there costs no USB device, and a key never reaches
-//! the transport (K219's design, `docs/journal/NNN-bt-3.md`).
+//! the transport (K219's design, `docs/journal/636-bt-3.md`).
 //!
 //! Messages, either way on one channel:
 //!
