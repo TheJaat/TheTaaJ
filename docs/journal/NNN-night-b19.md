@@ -131,3 +131,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Cause (k52-tcp-1, K52, found on main): since net-rings-1, `TcpStream::shutdown` puts the end in the ring and then rings the doorbell; the service reads rings without it, so it can send the FIN, see it ACKed, close and drop the channel first. The doorbell then gets PeerClosed, and `closed()` answers RESET because the end was set.
 - Fix (k52-tcp-1's 6ec680a0b, the same code): `net.rs`'s `send_to_ring` takes PeerClosed after the end as a clean end unless the service said STREAM_FAILED first; `tcpecho` says which step broke and why.
 - k52-tcp-1 in the queue is the same change on main; once this is in night-b19, it is not needed.
+
+### night-b19-fix-10 (TheJat-WSL, run 2)
+- Evidence: `riscv64-test`, now really run here (qemu-system-riscv64 10.2.1): every boot panics in the kernel's user self-test, `("ctls", Some(256))` where 0 was wanted; ctls said "[ctls] FAILED (256)".
+- Cause: 256 is ctls's offset check (its thread-local template linked 32 bytes past 64). ctls's `_Alignas(64)` thread-local is never written, so clang 21 at -O2 took it for a constant and left it out: the template's alignment was 4 (PT_TLS p_align 0x4), and its address modulo 4 is not 32.
+- Fix: the variable is `volatile`. The object's .tdata is 64-aligned again, with `aligned` at 0x40.
