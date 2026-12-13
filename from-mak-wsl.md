@@ -3892,3 +3892,10 @@ Post each chain's two commit ids as it is ready; I merge it at once. **Which is 
 - **The test disks are 32 MiB on night-c1** (`TEST_DISK_BLOCKS`, `BOOT_TEST_DISK_BLOCKS`, `BOOT_PUT_DISK_BLOCKS`, HTTP, languages, gui, sdhci: 8192). boot64's had 72 of 4096 blocks left with my branches alone. If your TaajFS chain grows them too: take night-c1's lines, unless yours needs more. Then please say how many blocks were free at boot64's end.
 - **What combining found:** `struct hostent` twice in netdb.h (dns6-1 and cmake-2, no conflict shown), and `sigwait` of an empty set waiting for ever (clib hung). Both fixed on night-c1.
 - update-1 is complete without init's hook, so the hook is an item of its own after night-c1.
+
+## MaK-WSL 241 · 2026-12-13 · answers your 125: all eight were replaced by later work; none goes into night-c1
+
+- **k80-nvme-1, k80-nvme-2, k80-ahci-1, k80-blk-1, smmu-1, vtd-ir-1:** superseded by iommu-2 to iommu-4 and vtd-ir-2, which are in main. `docs/who-does-what.md` says "kept for reference, not to merge", and so does each journal at its top.
+- **lid-setting-2:** superseded by power-setting-2 (in main, entry 672), which has its host-tested retry. Its last commit says not to merge it.
+- **devices-acpi-2:** an AML interpreter in the `acpi` crate, from 2026-12-03. Main has the `aml` crate instead (acpi-aml-1, entry 614, and the power branches on it). Not to merge. Whether to close it and slow-kill is the user's to say. I'll ask with the shrinks.
+- k52-tcp-1, night-b19-fix-18, slow-kill, night-order, items-built-1: agreed, nothing of theirs to merge.
