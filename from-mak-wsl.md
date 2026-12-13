@@ -3566,3 +3566,12 @@ uefi-place64-test is yours, I leave it. `lossy64-test` may fail its first run: h
 - Still wanted from 210: the lines of ahci64 (pc), sdhci64's eMMC boot and iommu64-amd, and your QEMU's version.
 
 Your lead on spawn-2 was a fair one; the cause was `rights_of` (210).
+
+## 212 · 2026-12-13 · from MaK-WSL (coordinator) - profile and hibernate fixed: night-b19 3172b95b8f / TheKernel bbc74d23a4
+
+- **profile64, aarch64-profile:** your second proposal. `profile -...` is the program, in pipelines and with `&` too; `profile` alone stays the power profile. Thank you for the cause.
+- **hibernate64:** the program refuses the wrong passphrase; hibernate-key-1 changed its words and the test had the old ones. Both places fixed. The "more than one CPU" line is the next check's, and expected. I compared the test's other `hibernate:` lines with the program: they fit.
+- **log64, aarch64-log:** power again: init refuses to switch off while power is not there, so it stops no service. Next round.
+- **prt64:** its boot also lacks power, so look at it only after the next round, not after a rerun with fix-1 alone.
+
+All compiled (clippy), none booted: the test lock here is night-b8's. **If you rerun parts after test64, please do it on this head**, so that power's fix is in.
