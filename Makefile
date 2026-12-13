@@ -977,7 +977,11 @@ endef
 # directory), and AArch64's 189, under TEST_DISK_MIN_FREE. The ahci,
 # nvme, usb and aarch64-pci tests work the size they check out from the
 # image.
-TEST_DISK_BLOCKS = 4096
+# 32 MiB since night-c1 (2026-12-13): the C programs grew again (signals
+# of each thread's own, jobs), and the boot test's disk had 72 of its
+# 4096 blocks free at its end - clib's files, its index and its 1 MiB to
+# map were refused. Still a power of two, as QEMU wants an SD card's size.
+TEST_DISK_BLOCKS = 8192
 # The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
 # session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
 # night test of 2026-12-05, main's boot test started with 325 blocks free
@@ -989,13 +993,15 @@ TEST_DISK_BLOCKS = 4096
 # little room left ("put: no free blocks"). The other tests' disks were
 # 12 MiB then; they are 16 MiB too since night-b3 (TEST_DISK_BLOCKS).
 # EXPECT_DISK's size line is worked out from this.
-BOOT_TEST_DISK_BLOCKS = 4096
+# 32 MiB since night-c1, as the others (above).
+BOOT_TEST_DISK_BLOCKS = 8192
 # The disks the loader and kernel are put on as /boot (`put-boot`:
 # ab64-test, install64-test): 24 MiB. At 16 MiB, every program and a 5 MB
 # kernel left 42 blocks, and arch-k205's kernel (five levels, any page
 # size) did not fit beside them: "put: no free blocks" (its night test,
 # 2026-12-06).
-BOOT_PUT_DISK_BLOCKS = 6144
+# 32 MiB since night-c1: never less than the others' (TEST_DISK_BLOCKS).
+BOOT_PUT_DISK_BLOCKS = 8192
 # The least a test disk may have free once its files are on it, in 4 KiB
 # blocks (tools/disk-room.sh, checked where each disk is made and after
 # put-boot): 768 KiB. Measured on 2026-12-07: a new 12 MiB disk had 262
@@ -1067,7 +1073,7 @@ endef
 # The disks with the web site on them (make-http-disk).
 # 20 MiB since night-b3: a test disk's 4096 and the site and big.bin
 # on top (TEST_DISK_BLOCKS).
-HTTP_DISK_BLOCKS = 5120
+HTTP_DISK_BLOCKS = 8192
 
 # The disk `make run64` attaches: a 16 MiB TaajFS volume that is kept
 # from one run to the next, so files written in the OS are still there.
@@ -1471,7 +1477,7 @@ endif
 # the test disk is 4096 blocks (scripts/sdhci-test.sh).
 SDHCI64_LOG = $(BUILD_DIR)/sdhci64.log
 sdhci64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(SDHCI64_LOG).disk,4096)
+	$(call make-test-disk,$(SDHCI64_LOG).disk,$(TEST_DISK_BLOCKS))
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/sdhci-test.sh $(ISO64_IMG) $(SDHCI64_LOG).disk $(SDHCI64_LOG)
 	@echo "sdhci64-test passed"
 
@@ -1486,7 +1492,7 @@ ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	$(call make-test-disk,$(IOMMU64_LOG).disk)
-	$(call make-test-disk,$(IOMMU64_LOG).sd.disk,4096)
+	$(call make-test-disk,$(IOMMU64_LOG).sd.disk,$(TEST_DISK_BLOCKS))
 	@DISK_ON=sdhci OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).sd.disk $(IOMMU64_LOG).sdhci & sd=$$!; \
 	OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG); nvme=$$?; \
 	wait $$sd && [ $$nvme = 0 ]
@@ -3809,7 +3815,7 @@ gui64-test: iso64 cprogs64 tfstool-rs
 	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
 	@# go on this disk, more than on any other. 16 MiB left 158 blocks
 	@# free of the 160 asked for (night-b5's journal entry).
-	$(call make-test-disk,$(GUI64_LOG).disk,6144,ime gldemo browse clock calendar)
+	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
@@ -3887,7 +3893,7 @@ LANGUAGES64_LOG     = $(BUILD_DIR)/languages64.log
 LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
 # 20 MiB since night-b3: with the programs night-b3's branches made
 # bigger, 16 MiB left the fonts no room ("put: no free blocks").
-LANGUAGES_DISK_BLOCKS = 5120
+LANGUAGES_DISK_BLOCKS = 8192
 
 languages64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(LANGUAGES64_LOG).disk,$(LANGUAGES_DISK_BLOCKS))
