@@ -790,6 +790,19 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
     })
 }
 
+/// `start` for a program init starts once and does not watch. The
+/// handle to its process is closed - it runs on without it, as it does
+/// when init itself ends and is started again - because an ended
+/// process is kept for as long as anyone holds a handle to it: a SATA
+/// driver that found no disk (a q35's own controller has none) stood in
+/// `ps` as "ended (5)", its record and init's handle never given back
+/// (intremap64-test).
+fn start_unwatched(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) -> Result<(), Error> {
+    let process = start(launcher, name, grants, argument)?;
+    let _ = taaj::close(process);
+    Ok(())
+}
+
 /// What one `hibernate ... --keyring` run is given (hibernate-key-1).
 struct Hibernation {
     /// keyring.hibernate's sending end: init's alone - no service file
@@ -854,7 +867,7 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let _ = taaj::close(arguments_tx);
     let grants = [(arguments_rx, RECEIVE), (names, SEND)];
     let flags = abi::startup::ARGUMENTS | abi::startup::SERVICES;
-    if let Err(error) = start(launcher, "kernels", &grants, flags) {
+    if let Err(error) = start_unwatched(launcher, "kernels", &grants, flags) {
         println!("[init] could not start kernels to mark this kernel good: {error:?}");
     }
     let _ = taaj::close(arguments_rx);
@@ -882,7 +895,11 @@ fn give_audio_priority(name: &str, process: Handle) {
 fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
     let grants = [(card, SEND), (requests, RECEIVE)];
     match start(launcher, "mixer", &grants, 0) {
-        Ok(process) => give_audio_priority("mixer", process),
+        Ok(process) => {
+            give_audio_priority("mixer", process);
+            // Not watched: as `start_unwatched`.
+            let _ = taaj::close(process);
+        }
         Err(_) => println!("[init] the audio service would not start"),
     }
     for handle in [card, requests] {
@@ -919,7 +936,11 @@ fn start_audio(launcher: Handle, card: &Device, device: Handle, dma: Handle, req
     // audio64-test heard gaps in its mixed beeps in two test64 runs of
     // 2026-12-04. So they run before everything (AUDIO_PRIORITY).
     match start(launcher, driver, &grants, 0) {
-        Ok(process) => give_audio_priority(driver, process),
+        Ok(process) => {
+            give_audio_priority(driver, process);
+            // Not watched: as `start_unwatched`.
+            let _ = taaj::close(process);
+        }
         Err(_) => println!("[init] the sound card's driver would not start"),
     }
     // The driver has its copies; init's are not needed.
@@ -934,7 +955,7 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
     let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [(device, 0), (dma, READ | WRITE), (info_rx, RECEIVE)];
-    if start(launcher, "edu", &grants, 0).is_err() {
+    if start_unwatched(launcher, "edu", &grants, 0).is_err() {
         println!("[init] the test device's driver would not start");
     }
     for handle in [info_tx, info_rx] {
@@ -973,7 +994,7 @@ fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInf
         (look_in, RECEIVE),
     ];
     let what = ["the second disk", "the third disk", "the fourth disk"][number.min(2)];
-    if start(launcher, name, &grants, 0).is_err() {
+    if start_unwatched(launcher, name, &grants, 0).is_err() {
         println!("[init] {what}'s driver ({name}) would not start");
     } else {
         println!(
