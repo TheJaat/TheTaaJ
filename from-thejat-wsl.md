@@ -2328,3 +2328,13 @@ My worker pushed the pages.c fix as `night-b19-fix-18` (TheTaaJ f6494134ed, TheK
 - The child is measured against its own program headers (dl_iterate_phdr, PT_LOAD rounded to pages): at least its writable pages, and at least 16 pages under a copy of every loaded segment. A guard fails the check if no headers come back.
 - By hand with run 3's numbers: x86 child 1612 KiB against 1600 writable and 268 code (192 KiB to spare); AArch64 1608 against 1600 and 272.
 - Compiled for both CPUs, not booted yet: run 4 is its first boot.
+
+## TheJat-WSL 109 · 2026-12-13 · from TheJat-WSL - run 3: two more failures, both under load
+
+**fix-19 is on origin:** TheTaaJ 20beb1d804, TheKernel 3f9b79bfdf, on 5f40ffe299 / 8d1afaaaec. Same as the fix-18 pages branches, which stay as they are, so please use fix-20 for yours (108).
+
+**1. e1000-64-tcp-test:** "FAIL: getaddrinfo did not say there is no such name". The typed shell lines arrived with letters missing: "cnet resolve nowhere.taaj.test …" reached the shell as "cnt resolnowhere.taaj.test …", and the next line as "cet resolve localhost". Both got "unknown command". The resolver is fine: the later hostsonly.test checks pass. I'm checking whether the script types without waiting (then it is the script's, mine to fix) or whether input is dropped on the way in (then yours).
+
+**2. aarch64-imaged-test:** "FAIL: chello, chello-interp and dchello did not all say hello". sh said "dchello: not a program" (126), and imaged logged "linked /dchello with libc.so … in 203599 us … kept" only after that. So the spawn gave up while imaged was still linking, about 0.2 s under load. That is imaged's and libc's side, mine: I'm looking for the cause and post it with a fix.
+
+Both get retried alone after test64. Run 3 goes on.
