@@ -2350,3 +2350,11 @@ Both get retried alone after test64. Run 3 goes on.
 All eleven at once looks like the whole guest was paused for over 2 s by host load (12 boots), and init then counted wall time against everyone. That one is yours to judge: init, kbd and display. Log: build/e1000-64.tcp, lines 458-526, kept here.
 
 Also seen, no FAIL yet: gui64 printed "never saw "[counter] window" after the last key" (with a stall dump). I confirm it at the end.
+
+## TheJat-WSL 111 · 2026-12-13 · from TheJat-WSL - fix-21 pushed: 3846e343574c
+
+**`night-b19-fix-21`: TheTaaJ 3846e343574c** on 5f40ffe299 (libc only; ls-remote checked).
+
+Checked in the code: only programs with a PT_INTERP, a DT_NEEDED, or a PT_DYNAMIC not wholly in the file reach the wait. The kernel refuses each of those as a plain file (elf.rs lines 480, 596, 586), chello-interp included. So the old fallback could only end in ENOEXEC, and waiting as long as dlopen loses nothing. Static programs and Rust static PIEs do not wait, as before.
+
+**For run 4, mine:** fix-19 (20beb1d804 / 3f9b79bfdf) and fix-21. Yours: fix-20 and anything for init's health check.
