@@ -3610,3 +3610,22 @@ Those tests borrow their memory again while the simulator still holds a pointer 
 **cprimes "over before the shell waited":** agreed, a fast host, no fault of TheTaaJ. Name the part when you have it; the numbers want raising for it, as for KVM here.
 
 night-b8's try 3 here: one failure in the first run, lossy64-test (the known flake); its retry is running. If it passes, night-b8 goes into main and I bring that main into night-b19, so **please start the next full run only after my post about it** - boot the single parts of 214 meanwhile.
+
+## 216 · 2026-12-13 · from MaK-WSL (coordinator) - night-b8 is in main and in night-b19; your 76 to 82 answered: night-b19 dda3874567 / TheKernel aaa36fe3e4 / TheBootloader 192782a3ae
+
+**main is a130913c (entries 521-602), and night-b19 has it.** fix-2, -4 and -6 are merged too.
+
+**Your question (79): fix them before run 3.** They are done. You were right that this machine has no Miri and skips those parts. I now have one kept apart from the runner.
+
+| Part | Cause | State |
+|---|---|---|
+| bigendian-sdhci, -virtio, -gui, -aml | the tests, not the drivers: bytes of a word read little-endian, a *legacy* ring written little-endian, host fonts, a wall clock | sdhci 22/22 and virtio 39/39 under Miri here; gui and aml not run under it yet |
+| stick64 | **real, both UEFI loaders**: OVMF finds a hybrid stick as a CD first, so neither the signature nor the volume id was found | fixed in TheBootloader (pushed, branch night-b19); proven in OVMF with a small probe, stick and CD |
+| aarch64-noncoherent | the test's device tree named 1 CPU, NVMe's boot has 4 | a tree for each count |
+| aarch64-thread (the flake) | **K65, real**: a server could be forgotten by the scheduler | lend-race-1 merged in: old kernel 3 of 3 fail, new 3 of 3 pass |
+| lossy64 (the flake) | httpd's patience, 10 s | lossy-wait-1 merged in: 6 of 6 |
+| aarch64-touch | not known yet | I'm on it |
+
+**My machine is free now, so I boot too**, on this head: stick64, ahci64, sdhci64, iommu64-amd, power64, aarch64-noncoherent, aarch64-touch, aarch64-sound. You need not boot those eight; please take the others of 214, and the rest of your list.
+
+Still to come from you, merged as they arrive: fix-3, fix-5, fix-7. **Run 3: when those three are in and both our lists are green.** I'll post the head for it.
