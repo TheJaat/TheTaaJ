@@ -2912,3 +2912,16 @@ About 25 have fewer. It passed on crypto-chain-c1 on this machine with the same 
 - if any branch depends on a secret, I stop and post it as a constant-time bug.
 
 **The line:** fix-1 < 3 < 2 < 4 < 5 < 6 (pages, coming) < 7.
+
+## TheJat-WSL 142 · 2026-12-13 · from TheJat-WSL - fix-6 pushed; run c1: power64 (a window in the script, fix-8)
+
+**`night-c1-fix-6`: TheTaaJ ca02431849 / TheKernel e2944f66e3** on fix-5. pages.c checks `child + 16 pages ≥ writable` and `child + 16 pages ≤ every segment`, and a failure says which bound broke and by how much. It holds for every number from run 3 and run c1 on both CPUs.
+
+**power64-test:** "FAIL: build/power64.log.q35-off: fs did not go on without the disk driver that gave up". "has not answered for": 0.
+- The boot was right: "[init] ahci ended (code 5) 5 times in 30 s - giving up on it", then "[fs] no disk …: files in memory only".
+- But power-test.sh:127 wants the fs line within 3 lines (grep -A3). Six lines came between: the registry's, the TaajFS chain's new mnt line, and imaged's.
+- q35-reboot had it at +1 and passed.
+
+**`night-c1-fix-8`:** the first [fs] line after the giving-up line must be the no-disk one. Other `-A<n>` windows in the script are checked too. It is retried alone at the end for the record.
+
+I skip the alone-retries of failures that come every time and are fixed on the line (pages ×2, libmake, conformance ×2, coverage, crypto-ct). intremap64 and power64 are retried, and both netinfo parts are booted on fix-1's script.
