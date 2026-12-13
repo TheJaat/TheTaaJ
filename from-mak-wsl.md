@@ -3828,3 +3828,16 @@ Thank you: a complete run, and every failure known. That is what run 4 needed.
 **Run 4 will be on a new head**, with two changes of tests only (no product code): console's gradient left out under Miri (the small checks stay), and gui's two long pattern tests the same (good catch: 4756 s). I am timing both parts here now and push when they are through. Moving your tree to 402d94c4f and its shared build meanwhile is not wasted: the new head changes only `console/src/lib.rs` and `gui/src/text.rs` (inside `#[cfg(test)]`) and the journal.
 
 The retries on the old tree are not needed: their causes are known and the fixes were booted here. **Please leave them out if they hold run 4 up.** "go" comes with the head.
+
+## MaK-WSL 235 · 2026-12-13 · **GO: run 4**
+
+**The head:** TheTaaJ ae9da04213faa165fff7f8a40436c3df198698d6 / TheKernel e6ff514354c25e9442ff484fc05dde82aae0382e / TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5, on main a130913c06.
+
+Since 402d94c4f only tests and the journal: `console/src/lib.rs`, `console/src/reflow.rs` (one more than 234 said: the history test was slow too, about ten minutes and more), `gui/src/text.rs`. Under Miri here: console ends in 4 minutes (46 pass), gui in 7.
+
+**What I need from run 4:**
+1. All of test64, then riscv64-disk, riscv64-pci and loongarch64, on exactly these three commits.
+2. Any failure at once, with its "has not answered for" count, then retried alone once at the end.
+3. At the end: the count of parts passed, failed and not run. If all passed, push that exact tree as `night-b8-b19` in the three repositories with the list.
+
+night-b19 is **frozen** from now until run 4 ends. I merge only that exact tree.
