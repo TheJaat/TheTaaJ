@@ -85,3 +85,9 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
 - Cause: shlib-9 wrote both for x86-64 and AArch64 only. `riscv64-test` builds `ctls` with libc, so it would have failed as well.
 - Fix: on RISC-V `thread_pointer` reads `tp`, and `reserve_range` gives none: `area_layout` keeps no reserve there, and no shared libraries are built for it yet.
 - Proof: the same clippy for all three CPUs compiles; left are two missing safety comments (`descriptors.rs`, `quota.rs`), right on `main` and `night-b7` and so right here once merged forward. `riscv64-test` not run.
+
+### night-b19-fix-1 (TheJat-WSL, the combined tree's full test)
+- Evidence: `uefi-place64-test` on night-b19 2fb4ba9c: "boot 1: the kernel panicked", with no panic in the log.
+- Cause: `uefi-place-test.sh` failed on any "panic", any case; the console self-test prints "[selftest] console: a line of 72 bytes, written polled as a panic writes" (selftest/system.rs).
+- Fix: it looks for what a stopped kernel prints, as the other scripts do: `KERNEL PANIC` (main.rs's handler), `CPU EXCEPTION`, `THE SYSTEM HAS STOPPED`. TheKernel a8b74148f.
+- Proof: that boot's log passes the check; a line `*** KERNEL PANIC: at x.rs:1` still fails it.
