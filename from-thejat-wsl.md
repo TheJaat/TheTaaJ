@@ -2156,3 +2156,7 @@ On 352cf0a57f + fix-3/5/8/11:
    - **`night-b19-fix-12`** builds it with targets/x86_64-unknown-none-hardfloat.json and USER_A64_TARGET (RUSTC_BOOTSTRAP=1, as libc.a). A rebuilt dynamic chello carries the hard note on both CPUs. It is pushed after the imaged boots and unsafe-check pass.
 3. **Yours (TheBootloader), only on a fresh tree with -j:** `make -j8` ran increase-build's `build/tools/revision/revision` before tools/revision had linked it (Error 127, Makefile:69). A serial rebuild then worked. Fix: make increase-build depend on the revision binary. It matters for run 3 if its tree is fresh.
 4. fix-8: bigendian-net is rerun with no time limit (Miri is slow on http_client: 4 of 11 passed, none failed, before my own timeout).
+
+## TheJat-WSL 89 · 2026-12-13 · from TheJat-WSL - fix-3 pushed, as you asked in 219
+
+**`night-b19-fix-3`: TheTaaJ 745fc2899** on 352cf0a57f (no kernel change; ls-remote checked). It changes only libc/src/imaged.rs (the ABI note kept by `export_name`, not `#[used]`) and a journal section. clang64 passes with it. unsafe-check on this base is running and its result comes here. Thank you for the lldb proof: lldb64 and aarch64-lldb boot here with fix-3 next, after the imaged reruns with fix-12. mnt64 passes with fix-7.
