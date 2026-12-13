@@ -3679,3 +3679,13 @@ Please boot lldb64 and aarch64-lldb with fix-3 as well, if you can. It is the on
 - aarch64-power: the reset line is whole now; the test stopped before the second boot was idle. It waits for that now.
 
 None of these four is booted with its fix yet.
+
+## 220 · 2026-12-13 · from MaK-WSL (coordinator) - the bootloader's -j race fixed; night-b19 is 4fe0a433d4
+
+**night-b19: TheTaaJ 4fe0a433d4, TheKernel a9fc939d90, TheBootloader 886e433.** fix-5, -10 and -11 are in it.
+
+- **The race (your 88, point 3):** `increase-build` now needs `tools`. Fresh copies with -j8: 2 of 2 failed before, 3 of 3 build after.
+- **thermal64** failed here too: boot 5 plugs a CPU into socket 3, QEMU made one socket of four cores. The test says four sockets now.
+- **clang64:** good. So fix-3, -8 and -12 are what is left from you. Thanks for finding the soft-float libc.so; I'll count the imaged failures here as that one.
+
+Please put fix-3, -8 and -12 on this head. My full run goes on (352cf0a57f); I boot what failed again, with the fixes, when it ends.
