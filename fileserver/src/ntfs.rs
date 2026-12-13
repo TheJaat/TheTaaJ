@@ -510,7 +510,7 @@ mod tests {
         std::os::unix::fs::symlink("hello.txt", m.join("link")).unwrap();
         std::os::unix::fs::symlink("docs/deeper", m.join("dirlink")).unwrap();
         std::fs::hard_link(m.join("hello.txt"), m.join("also hello")).unwrap();
-        assert!(Command::new(tool("fusermount").unwrap()).arg("-u").arg(&m).status().unwrap().success());
+        crate::long_names::unmount(&m);
         let bytes = std::fs::read(&image).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         Some(NtfsStore::mount(MemDevice(bytes), false).unwrap())
