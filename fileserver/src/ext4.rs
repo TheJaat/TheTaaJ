@@ -278,6 +278,10 @@ mod tests {
     /// A volume mkfs.ext4 makes from a small tree; None (and said) if
     /// e2fsprogs is not here.
     fn volume() -> Option<Ext4Store<MemDevice>> {
+        // Miri (bigendian-fileserver) cannot look at the host or start its tools.
+        if cfg!(miri) {
+            return None;
+        }
         let mkfs = ["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"].into_iter().find(|p| Path::new(p).exists());
         let Some(mkfs) = mkfs else {
             std::eprintln!("mkfs.ext4 is not installed: not tested");

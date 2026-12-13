@@ -162,3 +162,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: MaK-WSL saw that fix-7's `Mounts::sync` threw a stick's error away (`let _ = mounted.volume.sync()`).
 - Cause: a sync that ended with a stick pulled out before its changes were on it still answered Ok.
 - Fix: every volume is synced, the other disk first, and the first error answers for all. New test `a_sync_tries_every_volume_and_says_a_stick_that_could_not`; the test stick answers sync as it does other requests.
+
+### night-b19-fix-5 (TheJat-WSL, run 2)
+- Evidence: `bigendian-fileserver`: "unsupported operation: `statx` not available when isolation is enabled", in `ext4::tests` (ext4.rs's `volume()`, looking for the host's mkfs.ext4).
+- Cause: the ext4 and NTFS stores' tests (ext4-1, ntfs-1, longnames-stores-1) make their volumes with the host's tools; Miri, which runs the crate's tests as s390x, cannot look at the host or start a program. It was so on main too, where the part had not been run with Miri.
+- Fix: their `volume()` gives None under Miri, as when the tool is not installed, and `long_names`' ext4 and NTFS tests are ignored under Miri. Every other test still runs there.
