@@ -985,8 +985,12 @@ TEST_DISK_BLOCKS = 4096
 # already holds every program, and with shell-3's the x86 one had too
 # little room left ("put: no free blocks"). The other tests' disks were
 # 12 MiB then; they are 16 MiB too since night-b3 (TEST_DISK_BLOCKS).
-# EXPECT_DISK's size line is worked out from this.
-BOOT_TEST_DISK_BLOCKS = 4096
+# EXPECT_DISK's size line is worked out from this. 20 MiB since
+# crypto-chain-c1 (2026-12-13): ML-KEM and ML-DSA, ours and the audited
+# builds (portable and AVX2), made ccrypto, keyd, pkg and tlsget 1.4 MiB
+# bigger between them, and boot64's disk started with 326 blocks free;
+# clib's big-read files then FAILED, as at 12 MiB on 2026-12-05.
+BOOT_TEST_DISK_BLOCKS = 5120
 # The disks the loader and kernel are put on as /boot (`put-boot`:
 # ab64-test, install64-test): 24 MiB. At 16 MiB, every program and a 5 MB
 # kernel left 42 blocks, and arch-k205's kernel (five levels, any page
@@ -1767,8 +1771,10 @@ swap64-test: iso64 cprogs64 tfstool-rs
 KEYRING64_LOG = $(BUILD_DIR)/keyring64.log
 KEYRING_A64_LOG = $(BUILD_DIR)/aarch64/keyring.log
 keyring64-test: iso64 cprogs64 tfstool-rs
-	@# 4096 blocks: its second boot puts pkg and a package on it (keyring-pq-1).
-	$(call make-test-disk,$(KEYRING64_LOG).disk,4096)
+	@# BOOT_PUT_DISK_BLOCKS (24 MiB): its second boot puts pkg and a package
+	@# on it (keyring-pq-1). At 4096 blocks, on main of 2026-12-13, 116 were
+	@# left free of the 192 the script asks (crypto-chain-c1).
+	$(call make-test-disk,$(KEYRING64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
 	@PKG=$(USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
 	@echo "keyring64-test passed"
 
@@ -3359,7 +3365,7 @@ endif
 aarch64-keyring-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),4096)
+	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_PUT_DISK_BLOCKS))
 	@PKG=$(A64_USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYRING_A64_LOG).disk $(KEYRING_A64_LOG)
 	@echo "aarch64-keyring-test passed"
 else
