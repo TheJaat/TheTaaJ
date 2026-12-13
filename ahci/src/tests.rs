@@ -1877,3 +1877,36 @@ fn a_begin_at_transfer_sent_again_after_a_queued_error_uses_the_clients_memory()
         }
     }
 }
+
+/// init asks this before it makes a SATA controller the system's disk: a
+/// PC's own controller often has none, and comes first.
+#[test]
+fn a_controller_with_no_disk_is_told_by_reading_alone() {
+    let ask = |implemented: u32, ports: &[(u32, u32)]| {
+        no_disk(|at| match at {
+            hba::PI => implemented,
+            _ => {
+                let n = (0..32).find(|&n| (port::register(n, 0)..port::register(n + 1, 0)).contains(&at)).unwrap();
+                let (ssts, sig) = ports.get(n).copied().unwrap_or((0, port::SIG_NONE));
+                match at - port::register(n, 0) {
+                    port::SSTS => ssts,
+                    port::SIG => sig,
+                    other => panic!("read {other:#x}"),
+                }
+            }
+        })
+    };
+    const UP: u32 = 0x113;
+    const ASLEEP: u32 = 0x613;
+    let cd = (UP, port::SIG_ATAPI);
+    let disk = (UP, port::SIG_ATA);
+    let none = (0, port::SIG_NONE);
+    assert!(ask(0x3F, &[]), "six empty ports");
+    assert!(ask(0x3F, &[none, none, cd]), "only a CD drive: a q35's own");
+    assert!(ask(1, &[(UP, port::SIG_PM)]), "a port multiplier is not driven");
+    assert!(!ask(0x3F, &[cd, none, disk]), "a disk on port 2");
+    assert!(ask(0x3, &[cd, none, disk]), "port 2 is not the controller's");
+    assert!(!ask(0x3F, &[(UP, port::SIG_NONE)]), "not told yet: it may be a disk");
+    assert!(!ask(0x3F, &[(ASLEEP, port::SIG_ATA)]), "a link asleep may be a disk's");
+    assert!(!ask(1 << 31, &[&[none; 31][..], &[disk]].concat()), "the last port");
+}

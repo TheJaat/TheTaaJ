@@ -502,6 +502,23 @@ pub fn attached(ssts: u32, sig: u32) -> Attached {
     }
 }
 
+/// Whether a controller has no disk: nothing on any port, or only what
+/// this driver does not drive (a CD drive, a port multiplier). Only
+/// reads registers (`read`, by offset), so it can be asked before any
+/// driver has the controller. A port it cannot be sure of - its link
+/// asleep, or its signature not yet told (no firmware set it up) - may
+/// have one.
+pub fn no_disk(read: impl Fn(usize) -> u32) -> bool {
+    let implemented = read(hba::PI);
+    (0..32).filter(|n| implemented & (1 << n) != 0).all(|n| {
+        match attached(read(port::register(n, port::SSTS)), read(port::register(n, port::SIG))) {
+            Attached::Nothing | Attached::Optical => true,
+            Attached::Other(sig) => sig != port::SIG_NONE,
+            Attached::Disk | Attached::Asleep => false,
+        }
+    })
+}
+
 /// What a disk said about itself, in answer to IDENTIFY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {

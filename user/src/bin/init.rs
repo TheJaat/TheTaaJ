@@ -703,6 +703,33 @@ impl Keeper {
     }
 }
 
+/// Whether the SATA controller `device` certainly has no disk: read from
+/// its registers, as its driver will (`ahci::no_disk`), and let go of
+/// again. False when that cannot be asked.
+fn sata_without_disk(device: Handle) -> bool {
+    let Ok((registers, bar)) = taaj::device::bar(device, 5) else { return false };
+    let offset = (bar.base % taaj::page_size()) as usize;
+    let size = bar.size as usize;
+    let fits = !bar.io && size >= ahci::port::register(0, 0) && taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
+    let mut none = false;
+    if fits {
+        if let Ok(page) = taaj::memory_map(registers, false) {
+            none = ahci::no_disk(|at| {
+                if at + 4 > size {
+                    // Not in its registers: a port that cannot be there.
+                    return 0;
+                }
+                // SAFETY: inside the mapping (checked above and here),
+                // aligned; a register read by the CPU's one access.
+                unsafe { page.add(offset + at).cast::<u32>().read_volatile() }
+            });
+            let _ = taaj::memory_unmap(page);
+        }
+    }
+    let _ = taaj::close(registers);
+    none
+}
+
 /// Stick `n`'s two names withdrawn from the registry, and forgotten.
 fn withdraw_stick(keeper: &Keeper, admin_tx: Handle, n: usize) {
     keeper.forget(&published_key(n));
@@ -1471,6 +1498,37 @@ fn main() -> i64 {
         }
     }
     let _ = taaj::close(devices);
+    // The system's disk is the first found - but not a SATA controller
+    // with no disk on it, when another controller has one. A PC's own
+    // SATA controller is there whether anything is plugged into it or
+    // not, on bus 0, before an NVMe disk's behind its bridge: the system
+    // then had no disk at all, files in memory only (intremap64-test's
+    // second boot). The two change places. What was chosen is kept: an
+    // init started again must choose the same, its driver still running.
+    const SYSTEM_DISK: &str = "disk.system";
+    if let Some((Device::Pci(info), kept, count)) = disk {
+        let is_sata = |info: &PciDeviceInfo| (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS);
+        if is_sata(&info) && target_disks.iter().any(Option::is_some) {
+            let chosen = match keeper.take(SYSTEM_DISK) {
+                Some((data, _)) => data.first().copied().unwrap_or(0),
+                None if !sata_without_disk(kept[0]) => 0,
+                None => (1..)
+                    .zip(&target_disks)
+                    .find(|(_, other)| other.as_ref().is_some_and(|(_, info, kept)| !is_sata(info) || !sata_without_disk(kept[0])))
+                    .map_or(0, |(number, _)| number),
+            };
+            keeper.keep(SYSTEM_DISK, &[chosen], &[]);
+            if let Some(other) = usize::from(chosen).checked_sub(1).and_then(|n| target_disks.get_mut(n)) {
+                if let Some((name, its_info, its_kept)) = other.replace(("ahci", info, kept)) {
+                    println!(
+                        "[init] no disk on the SATA controller {:02x}:{:02x}.{}: the system's disk is {name}'s, {:02x}:{:02x}.{}",
+                        info.bus, info.device, info.function, its_info.bus, its_info.device, its_info.function
+                    );
+                    disk = Some((Device::Pci(its_info), its_kept, count));
+                }
+            }
+        }
+    }
     // The command line's words (K132, K133).
     let line = core::str::from_utf8(&command_line[..command_line_len]).unwrap_or("");
     // The machine's SMBIOS names (dmi-quirks-1, from Track D's
