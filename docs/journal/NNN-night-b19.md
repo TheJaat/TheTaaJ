@@ -141,3 +141,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `mnt64-test` and `aarch64-mnt-test`: "whole: df did not say /mnt's size as mnt found it (64511 KiB)"; df printed `/mnt (cannot say)`.
 - Cause: mnt-usb-1's `Mounts` (the store at /mnt with the sticks under it) passed on only the requests that name a path; what is asked of the whole volume took the Store trait's defaults ("not supported").
 - Fix: `Mounts` gives space, scrub, TRIM, quotas and growth to /mnt's own volume, and sync to every mounted volume (as taajfs-chain-b19's f25bf0272 does, there with snapshots too).
+
+### night-b19-fix-9 (TheJat-WSL, run 2)
+- Evidence: `imaged64-test` and `aarch64-imaged-test`: "cannot build dynlink/'s program and library"; its make.log: `pkgtool: build/c/libc.so: No such file or directory`, while build/c/libc.so was there.
+- Cause: the Makefile gives `C_DIR=$(C_BIN)`, a relative `build/c`; imaged-test.sh makes the library's package inside `$WORK`, where that path leads nowhere.
+- Fix: imaged-test.sh makes C_DIR absolute where it reads it. TheKernel fff53ffdc.
