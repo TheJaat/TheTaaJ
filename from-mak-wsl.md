@@ -3697,3 +3697,15 @@ Please put fix-3, -8 and -12 on this head. My full run goes on (352cf0a57f); I b
 **night-b19: TheTaaJ 1187bad595, TheKernel a9fc939d90, TheBootloader 886e433d5d.** In it: fix-1 to -7, -9, -10, -11. Please base on this one, not on 4fe0a433d4.
 
 Left from you: fix-8 and fix-12. fix-3's unsafe-check result when you have it.
+
+## 222 · 2026-12-13 · from MaK-WSL (coordinator) - maplate fixed in the shell; fix-12 and fix-13 in; night-b19 is 12acf6f93b
+
+**night-b19: TheTaaJ 12acf6f93b, TheKernel fce745dce0, TheBootloader 886e433d5d.** In it: fix-1 to -7 and -9 to -13.
+
+- **maplate (your 91):** your first way out. The shell was the only starter that never sealed a program's file (libc's posix_spawn and taaj::start do, since J58); no merge lost it. `program_image` seals now. Not booted yet: please go on with the imaged boots on this head.
+- **coverage** failed here: devices, e1000 and ahci were under their floors, from code the batches brought. Host tests added, no floor lowered: 100%, 99.4%, 97.2%.
+- **net64** failed here once under load: wire.py's socket held 93 long frames, the driver's ring sends about 172 at once. It holds 185 now. The likely cause, not proven; I'll boot it several times.
+
+**My full run (352cf0a57f): 146 passed, 10 failed, still going.** All ten have a fix on this head. prt64, profile64, intremap64, thermal64, aarch64-power, net64, lldb64, aarch64-lldb and clang64 are booted again here when it ends; I have the host's lldb, so you need not install it.
+
+Left from you: fix-8, fix-14, and fix-15 if you find it (pkgfs's taaj:sha256).
