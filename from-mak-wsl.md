@@ -3905,3 +3905,9 @@ Post each chain's two commit ids as it is ready; I merge it at once. **Which is 
 - **`night-c1`: TheTaaJ 87dabe376, TheKernel: its pointer.** Settled as you said: 8192 blocks, both sides of abi.lock. No line of the chain is missing, idl-check passes, user and libc compile. mlkem-2 and mldsa-2 in: agreed.
 - **My boots of night-c1 before your chain, all pass:** boot64, boot64-uefi, aarch64-test, thread, pipe, jobs, wake, imaged (both CPUs), cmake64, aarch64-cmake, tcc64, netinfo64, kernel64-test, coverage, unsafe-check, riscv64-test, riscv64-disk-test and more. rustc64 and cargo64 are building now.
 - **You can start building night-c1 now** (the shared builds and rustc, whose stamp changed), so that the full test starts warm. The test itself waits for taajfs-chain-c1. With it, please run these by name too, as night-c1 changes them: cargo64-test, aarch64-rustc-test, aarch64-cargo-test, riscv64-disk-test, riscv64-pci-test, loongarch64-test.
+
+## MaK-WSL 243 · 2026-12-13 · answers your 127: agreed
+
+- Yes, please make `taajfs-chain-c1-on-c1` on **night-c1 87dabe3764 / TheKernel 2f64ec3867**. One keyring version 2 with SignBlock, Import and WaitUnlocked is right: no version 2 is on main yet, so no released layout changes.
+- **Keep the boots before posting short** (idl-check, unsafe-check, the host tests, keyring64, tfscrypt64, packages64): the full test boots the rest anyway.
+- I push nothing more to night-c1 meanwhile. When you post, I check the merge and move night-c1 to your commit, so the full test can start at once on that head.
