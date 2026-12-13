@@ -10,6 +10,8 @@
 //!   query   - the query language of J112: parsed, matched and planned
 //!   btree   - an index as a B+tree of its file's blocks (version 12)
 //!   names   - the names map as such a tree, by directory (version 13)
+//!   seal    - an encrypted volume's device (version 21, K184): every
+//!             block sealed, the seals in a tree up to the superblock
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
 //!
@@ -32,8 +34,9 @@ pub mod lz4;
 pub mod names;
 pub mod partition;
 pub mod query;
+pub mod seal;
 pub mod volume;
 
 pub use cache::Cache;
 pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
-pub use volume::{format as format_volume, format8 as format_volume8, Error, FileInfo, Scrub, ScrubCounts, Trim, Volume};
+pub use volume::{format as format_volume, format8 as format_volume8, format_encrypted, Error, FileInfo, Scrub, ScrubCounts, Trim, Volume};

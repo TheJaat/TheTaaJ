@@ -1,0 +1,155 @@
+//! Encrypted volumes on the host (K184): the key file, the master key
+//! wrapped and unwrapped with it, and the cryptography a sealed volume
+//! is given - the audited library's (K177: real secrets).
+//!
+//! A key file is 32 random bytes: the key a key slot names. On TheTaaJ
+//! that key is keyd's, and the slot's wrapped master key is what keyd's
+//! seal makes (`keyring::seal`: a nonce of 24, ChaCha20-Poly1305 under a
+//! key made from it, the tag); here the same form, made with the key
+//! file's key. So a volume made here opens on TheTaaJ with the same key.
+
+use std::fs::File;
+use std::io::Read;
+
+use crypto::{Audited, Suite};
+use keyring::Secret;
+use taajfs::device::{BlockDevice, DeviceError};
+use taajfs::format::Block;
+use taajfs::seal::{Crypto, OpenError, Sealed, WRAPPED_SIZE};
+
+use crate::device::FileDevice;
+
+/// What a wrapped master key is bound to, with the volume id.
+const WRAP_AAD: &[u8] = b"TaajFS master key";
+
+/// The key slot's name for a key from a key file.
+pub const KEY_FILE_SLOT: &str = "key-file";
+
+/// The audited library, and the host's random bytes.
+pub struct HostCrypto;
+
+impl Crypto for HostCrypto {
+    fn seal(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        Audited::chacha20poly1305_seal(key, &[0; 12], aad, data)
+    }
+
+    fn open(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
+        Audited::chacha20poly1305_open(key, &[0; 12], aad, data, tag).is_ok()
+    }
+
+    fn blake2b(&mut self, out: &mut [u8], key: &[u8], data: &[u8]) {
+        Audited::blake2b(out, key, data).expect("1 to 64 bytes");
+    }
+
+    fn random(&mut self, out: &mut [u8]) {
+        File::open("/dev/urandom").and_then(|mut f| f.read_exact(out)).expect("the host's random bytes");
+    }
+}
+
+struct Urandom;
+
+impl keyring::Random for Urandom {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), keyring::Error> {
+        HostCrypto.random(out);
+        Ok(())
+    }
+}
+
+fn aad(volume_id: &[u8; 16]) -> Vec<u8> {
+    [WRAP_AAD, volume_id].concat()
+}
+
+/// The key in a key file: exactly 32 bytes.
+pub fn read_key_file(path: &str) -> Result<[u8; 32], String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read the key file {path}: {e}"))?;
+    bytes.try_into().map_err(|b: Vec<u8>| format!("the key file {path} holds {} bytes; a key is 32 (head -c 32 /dev/urandom)", b.len()))
+}
+
+/// `master` wrapped under `key` for the volume `volume_id`: keyd's form.
+pub fn wrap(key: &[u8; 32], volume_id: &[u8; 16], master: &[u8; 32]) -> [u8; WRAPPED_SIZE] {
+    let sealed = keyring::seal::<Audited>(&Secret::new(*key), &aad(volume_id), master, &mut Urandom).expect("32 bytes is in range");
+    sealed.try_into().expect("24 + 32 + 16 bytes")
+}
+
+/// The master key a slot wraps, if `key` is its key.
+pub fn unwrap(key: &[u8; 32], volume_id: &[u8; 16], wrapped: &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]> {
+    let master = keyring::open::<Audited>(&Secret::new(*key), &aad(volume_id), wrapped).ok()?;
+    master.try_into().ok()
+}
+
+/// The disk a command works on: the image, or the image opened with the
+/// key of an encrypted volume on it.
+pub enum Disk {
+    Plain(FileDevice),
+    Sealed(Box<Sealed<FileDevice, HostCrypto>>),
+}
+
+impl Disk {
+    /// The volume on `device`: sealed if it is encrypted, given `key`.
+    pub fn open(device: FileDevice, key: Option<&[u8; 32]>) -> Result<Disk, String> {
+        let Some(key) = key else {
+            // Without a key: as it is - an encrypted one is then told by
+            // its version and features, which a mount refuses no further.
+            return Ok(Disk::Plain(device));
+        };
+        match Sealed::open(device, HostCrypto, |_, id, wrapped| unwrap(key, id, wrapped)) {
+            Ok(sealed) => Ok(Disk::Sealed(Box::new(sealed))),
+            Err(OpenError::NotEncrypted) => Err("--key-file given, but the volume is not encrypted".to_string()),
+            Err(OpenError::WrongKey(names)) => Err(format!("the key file's key opens none of the volume's key slots ({})", names.join(", "))),
+            Err(OpenError::Damaged(why)) => Err(format!("the encrypted volume is damaged: {why}")),
+            Err(OpenError::Device(e)) => Err(format!("cannot read the volume: {e}")),
+        }
+    }
+
+    pub fn sealed(&mut self) -> Option<&mut Sealed<FileDevice, HostCrypto>> {
+        match self {
+            Disk::Plain(_) => None,
+            Disk::Sealed(s) => Some(s),
+        }
+    }
+}
+
+macro_rules! each {
+    ($self:ident, $d:ident => $e:expr) => {
+        match $self {
+            Disk::Plain($d) => $e,
+            Disk::Sealed($d) => $e,
+        }
+    };
+}
+
+impl BlockDevice for Disk {
+    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        each!(self, d => d.read_block(number, buffer))
+    }
+    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        each!(self, d => d.write_block(number, buffer))
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        each!(self, d => d.flush())
+    }
+    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        each!(self, d => d.read_blocks(first, buffer))
+    }
+    fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), DeviceError> {
+        each!(self, d => d.write_blocks(first, buffer))
+    }
+    fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
+        each!(self, d => d.write_runs(runs))
+    }
+    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        each!(self, d => d.discard(first, count))
+    }
+    fn discards(&mut self) -> bool {
+        each!(self, d => d.discards())
+    }
+    fn blocks(&mut self) -> Option<u32> {
+        match self {
+            Disk::Plain(d) => d.blocks(),
+            Disk::Sealed(d) => BlockDevice::blocks(&mut **d),
+        }
+    }
+    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        each!(self, d => d.read_medium(number, buffer))
+    }
+}

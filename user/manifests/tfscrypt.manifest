@@ -1,0 +1,6 @@
+# tfscrypt: the encrypted-volume test (K184) - the second disk, which
+# holds the volume made on the host, the third, blank, to make one on,
+# and the key file it reads.
+uses install.disk
+uses install.disk.2
+uses files from files.look
