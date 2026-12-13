@@ -31,6 +31,9 @@ Where two branches changed the same thing:
    - Evidence: `boot64-test`'s disk had 4024 of 4096 blocks in use at its end; clib's index, its 1 MiB file to map and its big file were refused.
    - Cause: every C program carries libc, which grew with these branches.
    - Fix: the test disks are 32 MiB (`TEST_DISK_BLOCKS` and the others that were under it).
+5. **`kernel64-test`: the host's test of inet.c did not link** ("undefined reference to taaj___errno_location").
+   - Cause: cmake-2 put net/if.h's functions, which set errno, in inet.c; dns6-1's test of that file had no errno to give.
+   - Fix: the test has one, as the library's other host tests do, and checks the two lookups' ENXIO. Their names are in `host_names`, so the host's own are not replaced.
 
 ## Testing note
 

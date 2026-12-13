@@ -18,6 +18,7 @@
 #define _DEFAULT_SOURCE
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netdb.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,6 +44,17 @@ int taaj_getnameinfo(const struct sockaddr *address, socklen_t length, char *hos
 static int checks, failures;
 
 #define TAAJ_EAI_AGAIN -3
+
+/* errno.h's errno is (*__errno_location()): this one here. */
+static int taaj_errno;
+int *taaj___errno_location(void)
+{
+    return &taaj_errno;
+}
+
+/* net/if.h's (cmake-2): no interface has a name here. */
+unsigned int taaj_if_nametoindex(const char *name);
+char *taaj_if_indextoname(unsigned int index, char *name);
 
 /* What libc's Rust side does on TheTaaJ (dns6-1: /etc/hosts, then a
  * name server), made up here: 10.0.2.99 is taaj.test, ::1 localhost,
@@ -127,6 +139,10 @@ int main(void)
             check(taaj_inet_addr(texts[n]) == INADDR_NONE, "inet_addr of no address", texts[n]);
     }
     check(taaj_inet_pton(99, "10.0.2.2", small) == -1, "inet_pton of a family not known", "");
+    taaj_errno = 0;
+    check(taaj_if_nametoindex("lo") == 0 && taaj_errno == ENXIO, "if_nametoindex: no such interface", "lo");
+    taaj_errno = 0;
+    check(taaj_if_indextoname(1, small) == NULL && taaj_errno == ENXIO, "if_indextoname: no such interface", "1");
 
     /* IPv6: every pattern of zero and non-zero groups (256), each with
      * a few values - where "::" goes, and what is written - and the

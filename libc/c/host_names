@@ -110,3 +110,7 @@ ferror_unlocked taaj_ferror_unlocked
 clearerr_unlocked taaj_clearerr_unlocked
 getline taaj_getline
 getdelim taaj_getdelim
+if_nametoindex taaj_if_nametoindex
+if_indextoname taaj_if_indextoname
+if_nameindex taaj_if_nameindex
+if_freenameindex taaj_if_freenameindex
