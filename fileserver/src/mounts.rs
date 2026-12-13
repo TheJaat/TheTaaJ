@@ -445,13 +445,17 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.grow(blocks)
     }
 
-    /// Every volume's changes on its disk now.
+    /// Every volume's changes on its disk now: each is tried, and the
+    /// first that could not answers for all - a stick pulled out before
+    /// its changes were on it is not "all well" (night-b19-fix-11).
     fn sync(&mut self) -> Result<(), Status> {
-        let base = self.base.sync();
+        let mut first = self.base.sync().err();
         for mounted in self.slots.iter_mut().flatten() {
-            let _ = mounted.volume.sync();
+            if let Err(status) = mounted.volume.sync() {
+                first.get_or_insert(status);
+            }
         }
-        base
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -523,6 +527,9 @@ mod tests {
         fn commit_held(&mut self) -> Result<(), Status> {
             if self.gone() { Err(Status::DiskError) } else { Ok(()) }
         }
+        fn sync(&mut self) -> Result<(), Status> {
+            if self.gone() { Err(Status::DiskError) } else { Ok(()) }
+        }
     }
 
     impl Sticks for TestSticks {
@@ -565,6 +572,19 @@ mod tests {
         let mut out = [0u8; 64];
         let n = m.read(path, 0, &mut out)?;
         Ok(out[..n].to_vec())
+    }
+
+    #[test]
+    fn a_sync_tries_every_volume_and_says_a_stick_that_could_not() {
+        let (mut m, world) = setup();
+        world.borrow_mut().in_slot[0] = Some(vec![("a", b"on the stick")]);
+        assert_eq!(read(&mut m, "usb/a"), Ok(b"on the stick".to_vec()));
+        assert_eq!(m.sync(), Ok(()), "the other disk and the stick, both there");
+        // Pulled out with the stick still mounted: its sync fails, and so
+        // does the whole - the other disk is still synced first.
+        world.borrow_mut().in_slot[0] = None;
+        assert_eq!(m.sync(), Err(Status::DiskError));
+        assert_eq!(read(&mut m, "hello.txt"), Ok(b"the other disk".to_vec()));
     }
 
     #[test]

@@ -158,3 +158,7 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `riscv64-test`, now really run here (qemu-system-riscv64 10.2.1): every boot panics in the kernel's user self-test, `("ctls", Some(256))` where 0 was wanted; ctls said "[ctls] FAILED (256)".
 - Cause: 256 is ctls's offset check (its thread-local template linked 32 bytes past 64). ctls's `_Alignas(64)` thread-local is never written, so clang 21 at -O2 took it for a constant and left it out: the template's alignment was 4 (PT_TLS p_align 0x4), and its address modulo 4 is not 32.
 - Fix: the variable is `volatile`. The object's .tdata is 64-aligned again, with `aligned` at 0x40.
+### night-b19-fix-11 (TheJat-WSL; MaK-WSL's review of fix-7)
+- Evidence: MaK-WSL saw that fix-7's `Mounts::sync` threw a stick's error away (`let _ = mounted.volume.sync()`).
+- Cause: a sync that ended with a stick pulled out before its changes were on it still answered Ok.
+- Fix: every volume is synced, the other disk first, and the first error answers for all. New test `a_sync_tries_every_volume_and_says_a_stick_that_could_not`; the test stick answers sync as it does other requests.
