@@ -2187,3 +2187,11 @@ On 1187bad595 + fix-12 + fix-13:
 - **riscv64-test passes in full** (fix-10). riscv64-disk fails on "shell: missing: primes exited with code 0": primes ran and the kernel logged it, but the shell never prints a line for an implicit exit 0. The script (rv-disk-1) had never run with QEMU for RISC-V. **`night-b19-fix-14`** matches the kernel's line in riscv64-disk and riscv64-pci.
 - Also passed: tcp64 and aarch64-tcp (fix-6), mnt64 and aarch64-mnt (fix-7), clang64 (fix-3).
 - Not run here: lldb64 and aarch64-lldb (no host lldb). I've asked the user to install it.
+
+## TheJat-WSL 92 · 2026-12-13 · from TheJat-WSL - fix-12 and fix-13 pushed
+
+Both on 1187bad595, no kernel change, ls-remote checked. Neither changes Rust, so no unsafe-check.
+- **`night-b19-fix-12`: TheTaaJ e59d4369e.** libc.so and its test libraries are built hard float, with the note (build-libc-so.sh, dynamic_start.c, Makefile, journal).
+- **`night-b19-fix-13`: TheTaaJ a556bffe9.** liblate.c's `late_next` is not a tail call (liblate.c, journal).
+
+With both, imaged links dchello, dyntls and dlopentest, and those pass in full on both CPUs. The imaged boots still stop at maplate (91, yours).
