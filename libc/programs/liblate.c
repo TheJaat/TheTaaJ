@@ -50,7 +50,12 @@ int late_add(int x)
 }
 
 /* dlsym(RTLD_NEXT, "dep_add") from here (shlib-10): loaded local, the
- * next definition after liblate.so in its own scope is liblatedep.so's. */
+ * next definition after liblate.so in its own scope is liblatedep.so's.
+ * Never a tail call: dlsym knows its caller by its return address, and
+ * -O2 made this a jump to dlsym - the return address the program's, and
+ * RTLD_NEXT searched after the program, where liblate.so's scope is not
+ * (night-b19-fix-12's reruns, both CPUs). A real wrapper calls it too. */
+__attribute__((disable_tail_calls))
 void *late_next(const char *name)
 {
     return dlsym((void *)-1l, name);
