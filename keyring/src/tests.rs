@@ -400,6 +400,13 @@ fn imports<S: Suite>() {
     ring.import_kept::<S>("volume", Kind::Seal, &outside, &mut disk, &mut random).unwrap();
     assert_eq!(ring.import_kept::<S>("volume", Kind::Seal, &key(1), &mut disk, &mut random), Err(Error::Exists));
     assert_eq!(ring.import_kept::<S>("Bad/Name", Kind::Seal, &outside, &mut disk, &mut random), Err(Error::BadName));
+    // A secret not as long as its kind's (night-c1-fix-5): 32 bytes are
+    // no sign-hybrid key (64), and 64 are no seal key (32) - refused,
+    // and nothing kept.
+    assert_eq!(ring.import_kept::<S>("hybrid", Kind::SignHybrid, &outside, &mut disk, &mut random), Err(Error::Length));
+    let long = make_for(Kind::SignHybrid, &mut random).unwrap();
+    assert_eq!(ring.import_kept::<S>("long", Kind::Seal, &long, &mut disk, &mut random), Err(Error::Length));
+    assert_eq!(ring.open_kept::<S>("hybrid", &mut disk).map(|_| ()), Err(Error::NoSuch));
     assert_eq!(ring.names(&mut disk).unwrap(), ["volume"]);
     // Not on the disk in the clear.
     assert!(!disk.files.values().any(|file| file.windows(32).any(|w| w == outside.bytes())));
