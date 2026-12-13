@@ -65,7 +65,7 @@ Tested on this branch's base, origin/rustc-aarch64-1. origin/main was not merged
 | rustc64-test | passed: taajfs in **1.52 s** (2.51 s before, rustc-aarch64-1), the host's rlib byte for byte; an empty crate in 0.40 s |
 | cargo64-test | passed: incremental **6.41 s**, in full **10.75 s** (9.78 s and 12.59 s in rustc-aarch64-1's fresh build) |
 | aarch64-rustc-test | passed: taajfs in **15.96 s** (20.33 s and 21.48 s before), byte for byte; an empty crate in 3.78 s |
-| aarch64-cargo-test | passed: incremental 37.1 s (43.54 s before), in full 154 s (112 s before; TCG on a busy host - not judged) |
+| aarch64-cargo-test | passed: incremental 37.1 s (43.54 s before), in full 154 s (112 s before) on a busy host. Run again on a quiet host, 3 times each way, same tree (2026-12-13): with the fix in full 97, 97, 98 s, incremental 29.49-29.67 s; with the old mmap.c in full 108, 108, 109 s, incremental 42.54-50.47 s. Medians: 97 s against 108 s, 29.57 s against 42.95 s - the 154 s was the host |
 | boot64-test (clib's new checks) | passed |
 | pages64-test, bigmem64-test, aarch64-test | passed |
 | `make unsafe-check` | passed |
@@ -82,7 +82,6 @@ So `expand_crate` went from about 1.5 s (cargo-2) to 0.25 s, and the time outsid
 ## Not done
 
 - **A like-for-like "before" for cargo:** the same probe on the same crate with the old mmap.c. It was running when the session's usage ran out. build/ in TheTaaJ-ninja holds that half-run's old-libc rustc and tools: rebuild (`make rustc64 llvm64 cargo64`) before anything else.
-- **AArch64's cargo in full:** 154 s against 112 s, on a host busy with other boots. Not looked into.
 - **The rest of the floor**, about 0.2 s per run, is loading the 178 MB program. Prepared images (K212 step 3) are MaK-WSL's. Stripping rustc for the disk would save about 0.04 s.
 - **link takes about 2 s** in hello's builds, and is now the largest fixed part. Not taken apart.
 - **mmap of a file shared, or from an offset other than 0,** still reads with read or pread.
