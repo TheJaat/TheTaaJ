@@ -190,32 +190,47 @@ fn hashed_directories_take_names_and_split_their_leaves() {
 }
 
 #[test]
-fn a_linear_directory_grows_by_blocks() {
+fn a_directory_past_one_block_is_hashed_as_linux_does() {
     if !have_tools() {
         return;
     }
-    let d = scratch("n-linear");
-    let mut v = Ext4::mount(MemDevice(make(&d, &["-b", "1024"], 32, &fill))).unwrap();
-    let mut m = model();
-    let sub = v.make_directory(ROOT, b"many", 0o755).unwrap();
-    m.insert("many".into(), dir(2));
-    for i in 0..300 {
-        v.create(sub, format!("file {i}").as_bytes(), 0o644).unwrap();
-        m.insert(format!("many/file {i}"), file(1, b""));
-    }
-    assert!(v.stat(sub).unwrap().size > 4096);
-    assert_eq!(v.directory_hash(sub).unwrap(), None);
-    for i in 0..300 {
-        if i % 2 == 0 {
+    // With dir_index, a directory that outgrows its one block is made
+    // hashed (ext4-4); without it, it grows by blocks, linear.
+    for (name, args, hashed) in [("default", &[][..], true), ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit"][..], true), ("no-dir_index", &["-O", "^dir_index"][..], false)] {
+        let d = scratch(&format!("n-linear-{name}"));
+        let image = make(&d, args, 32, &fill);
+        features(&d, name, &image);
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        let mut m = model();
+        let sub = v.make_directory(ROOT, b"many", 0o755).unwrap();
+        m.insert("many".into(), dir(2));
+        for i in 0..600 {
+            v.create(sub, format!("file {i}").as_bytes(), 0o644).unwrap();
+            m.insert(format!("many/file {i}"), file(1, b""));
+            if i == 10 {
+                assert_eq!(v.directory_hash(sub).unwrap(), None, "{name}: one block, linear");
+            }
+        }
+        assert!(v.stat(sub).unwrap().size > 4096);
+        assert_eq!(v.directory_hash(sub).unwrap().is_some(), hashed, "{name}");
+        for i in (0..600).step_by(2) {
             v.unlink(sub, format!("file {i}").as_bytes()).unwrap();
             m.remove(&format!("many/file {i}"));
         }
+        for i in (1..600).step_by(2) {
+            v.lookup(&format!("many/file {i}")).unwrap();
+        }
+        let image = v.into_device().0;
+        let (clean, said) = fsck(&d, &image);
+        assert!(clean, "{name}: e2fsck -fn: {said}");
+        if hashed {
+            let htree = debugfs(&d, &image, "htree many\n");
+            assert!(htree.contains("Root node dump") && !htree.contains("rror"), "{name}: {htree}");
+        }
+        assert_eq!(theirs(&d, &image), m, "{name}");
+        assert_eq!(ours_tree(image), m, "{name}: ours");
+        fs::remove_dir_all(&d).unwrap();
     }
-    let image = v.into_device().0;
-    let (clean, said) = fsck(&d, &image);
-    assert!(clean, "e2fsck -fn: {said}");
-    assert_eq!(theirs(&d, &image), m);
-    fs::remove_dir_all(&d).unwrap();
 }
 
 #[test]
@@ -270,6 +285,8 @@ type Op = fn(&mut Ext4<Cut>) -> Result<(), Error>;
 
 /// The filler name that splits a leaf (see the cut test).
 static SPLITTER: AtomicUsize = AtomicUsize::new(0);
+/// The name that makes a linear directory hashed.
+static FLATTENER: AtomicUsize = AtomicUsize::new(0);
 
 /// `op` cut after each of its writes: each cut volume, replayed by
 /// ext4-2 and by e2fsck -fy (then clean by e2fsck -fn), holds the tree as
@@ -324,12 +341,30 @@ fn a_cut_at_any_write_of_a_name_change_leaves_it_whole_or_not_at_all() {
             k += 1;
         }
         SPLITTER.store(k, Ordering::Relaxed);
+        // And the name that makes docs/deep (one block, linear) hashed.
+        let deep = v.lookup("docs/deep").unwrap();
+        let mut f = 0;
+        loop {
+            v.create(deep, format!("flat {f}").as_bytes(), 0o644).unwrap();
+            if v.directory_hash(deep).unwrap().is_some() {
+                break;
+            }
+            f += 1;
+        }
+        FLATTENER.store(f, Ordering::Relaxed);
         let mut v = Ext4::mount(MemDevice(start)).unwrap();
         for k in 0..k {
             v.create(big, format!("filler {k}").as_bytes(), 0o644).unwrap();
         }
+        for f in 0..f {
+            v.create(deep, format!("flat {f}").as_bytes(), 0o644).unwrap();
+        }
         let image = v.into_device().0;
-        let cases: [(&str, Op); 8] = [
+        let cases: [(&str, Op); 9] = [
+            ("a directory made hashed", |v| {
+                let deep = v.lookup("docs/deep")?;
+                v.create(deep, format!("flat {}", FLATTENER.load(Ordering::Relaxed)).as_bytes(), 0o644).map(drop)
+            }),
             ("a file made", |v| v.create(ROOT, b"made", 0o644).map(drop)),
             ("a directory made", |v| v.make_directory(ROOT, b"made", 0o755).map(drop)),
             ("a file removed", |v| v.unlink(ROOT, b"b.bin")),
@@ -353,6 +388,208 @@ fn a_cut_at_any_write_of_a_name_change_leaves_it_whole_or_not_at_all() {
         ];
         for (what, op) in cases {
             cut_everywhere(&d, &format!("{name}: {what}"), &image, op);
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// A long name: few to a leaf, so the index fills soon.
+fn long_name(i: usize) -> Vec<u8> {
+    format!("{i:06} {}", "long name, so that few fit in a leaf ".repeat(6)).into_bytes()
+}
+
+/// How many blocks directory `number` has.
+fn blocks_of(v: &mut Ext4<MemDevice>, number: u32) -> u64 {
+    v.stat(number).unwrap().size / v.block_size()
+}
+
+#[test]
+fn a_big_directory_gets_a_second_index_level_and_splits_its_index_blocks() {
+    if !have_tools() {
+        return;
+    }
+    for (name, args) in [("default", &["-N", "12000"][..]), ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit", "-N", "12000"][..])] {
+        let d = scratch(&format!("n-levels-{name}"));
+        let image = make(&d, args, 48, &fill);
+        features(&d, name, &image);
+        let started = std::time::Instant::now();
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        let mut m = model();
+        let huge = v.make_directory(ROOT, b"huge", 0o755).unwrap();
+        m.insert("huge".into(), dir(2));
+        // Made hashed past its first block; a level more when its root
+        // is full (each create that grows it by two blocks - a leaf and
+        // an index block - split an index block or added a level).
+        let mut index_changes = 0;
+        let mut i = 0;
+        while index_changes < 2 {
+            let before = blocks_of(&mut v, huge);
+            v.create(huge, &long_name(i), 0o644).unwrap_or_else(|e| panic!("{name}: name {i}: {e}"));
+            m.insert(format!("huge/{}", String::from_utf8(long_name(i)).unwrap()), file(1, b""));
+            if blocks_of(&mut v, huge) == before + 2 {
+                index_changes += 1;
+            }
+            i += 1;
+            assert!(i < 11_000, "{name}: no second level by 11000 names");
+        }
+        println!("{name}: {i} names, {} blocks, in {:?}", blocks_of(&mut v, huge), started.elapsed());
+        // Every name found through the index, some taken out.
+        for k in (0..i).step_by(7) {
+            v.unlink(huge, &long_name(k)).unwrap();
+            m.remove(&format!("huge/{}", String::from_utf8(long_name(k)).unwrap()));
+        }
+        for k in (1..i).step_by(7) {
+            assert!(v.lookup(&format!("huge/{}", String::from_utf8(long_name(k)).unwrap())).is_ok(), "{name}: name {k}");
+        }
+        let image = v.into_device().0;
+        let (clean, said) = fsck(&d, &image);
+        assert!(clean, "{name}: e2fsck -fn: {said}");
+        // debugfs's own walk of the index: a level under the root, and
+        // the root leading to two index blocks (one was split).
+        let htree = debugfs(&d, &image, "htree huge\n");
+        assert!(htree.contains("Indirect levels: 1"), "{name}: {}", &htree[..htree.len().min(600)]);
+        let root_entries = htree.lines().find(|l| l.starts_with("Number of entries (count):")).unwrap();
+        assert!(root_entries.ends_with(" 2"), "{name}: {root_entries}");
+        assert_eq!(theirs(&d, &image), m, "{name}: debugfs");
+        assert_eq!(ours_tree(image), m, "{name}: ours");
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[test]
+fn large_dir_gives_a_third_level_and_without_it_a_full_index_says_so() {
+    if !have_tools() {
+        return;
+    }
+    // 1 KiB blocks: a root of 123 entries over blocks of 126, so a third
+    // level (large_dir) comes at some 15,500 leaves - three long names
+    // to a leaf, fewer once split.
+    for (name, args) in [("large_dir", &["-b", "1024", "-O", "large_dir", "-N", "50000"][..]), ("no-large_dir", &["-b", "1024", "-N", "50000"][..])] {
+        let d = scratch(&format!("n-largedir-{name}"));
+        let image = make(&d, args, 72, &fill);
+        features(&d, name, &image);
+        let started = std::time::Instant::now();
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        let huge = v.make_directory(ROOT, b"huge", 0o755).unwrap();
+        let mut i = 0;
+        let outcome = loop {
+            match v.create(huge, &long_name(i), 0o644) {
+                Ok(_) => {}
+                Err(error) => break Err(error),
+            }
+            i += 1;
+            if v.directory_levels(huge).unwrap() == Some(2) {
+                break Ok(());
+            }
+            assert!(i < 48_000, "{name}: neither a third level nor Full by 48000 names");
+        };
+        println!("{name}: {i} names, {} blocks, {outcome:?}, in {:?}", blocks_of(&mut v, huge), started.elapsed());
+        if name == "large_dir" {
+            assert_eq!(outcome, Ok(()));
+        } else {
+            assert_eq!(outcome, Err(Error::Full), "{name}: Linux's \"Directory index full\"");
+            assert_eq!(v.directory_levels(huge).unwrap(), Some(1));
+        }
+        // A few more taken out and put back; every name there.
+        for k in (0..i).step_by(1000) {
+            v.unlink(huge, &long_name(k)).unwrap();
+        }
+        // The counts kept in memory are the volume's (a create refused
+        // Full gives back what it had taken).
+        let counts = (v.free_blocks(), v.free_inodes());
+        let image = v.into_device().0;
+        let again = Ext4::mount(MemDevice(image.clone())).unwrap();
+        assert_eq!(counts, (again.free_blocks(), again.free_inodes()), "{name}: free counts");
+        let (clean, said) = fsck(&d, &image);
+        assert!(clean, "{name}: e2fsck -fn: {said}");
+        let listed = names(&d, &image, "huge");
+        let mut want: Vec<String> = (0..i).filter(|k| k % 1000 != 0).map(|k| String::from_utf8(long_name(k)).unwrap()).collect();
+        want.sort();
+        assert_eq!(listed.len(), want.len(), "{name}: debugfs's count");
+        assert!(listed == want, "{name}: debugfs's names");
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        for k in (1..i).step_by(997) {
+            assert!(v.lookup(&format!("huge/{}", String::from_utf8(long_name(k)).unwrap())).is_ok(), "{name}: name {k}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// The names in `huge` as ours lists them, sorted.
+fn ours_names(image: Vec<u8>) -> Vec<String> {
+    let mut v = Ext4::mount(MemDevice(image)).unwrap();
+    let huge = v.lookup("huge").unwrap();
+    let mut names: Vec<String> = v.list(huge).unwrap().into_iter().map(|e| e.name).collect();
+    names.sort();
+    names
+}
+
+/// Which name's create adds a level, and which splits an index block
+/// (see the cut test below).
+static LEVEL_ADDER: AtomicUsize = AtomicUsize::new(0);
+static NODE_SPLITTER: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn a_cut_at_any_write_of_an_index_change_loses_no_name() {
+    if !have_tools() {
+        return;
+    }
+    for (name, args) in [("default", &["-N", "12000"][..]), ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit", "-N", "12000"][..])] {
+        let d = scratch(&format!("n-levels-cut-{name}"));
+        let start = make(&d, args, 48, &fill);
+        // The first create that grows huge by two blocks adds a level; the
+        // second splits the index block under the root.
+        let mut v = Ext4::mount(MemDevice(start.clone())).unwrap();
+        let huge = v.make_directory(ROOT, b"huge", 0o755).unwrap();
+        let mut found = Vec::new();
+        let mut i = 0;
+        while found.len() < 2 {
+            let before = blocks_of(&mut v, huge);
+            v.create(huge, &long_name(i), 0o644).unwrap();
+            if blocks_of(&mut v, huge) == before + 2 {
+                found.push(i);
+            }
+            i += 1;
+        }
+        LEVEL_ADDER.store(found[0], Ordering::Relaxed);
+        NODE_SPLITTER.store(found[1], Ordering::Relaxed);
+        for (what, upto, op) in [
+            ("a level more", found[0], (|v| {
+                let huge = v.lookup("huge")?;
+                v.create(huge, &long_name(LEVEL_ADDER.load(Ordering::Relaxed)), 0o644).map(drop)
+            }) as Op),
+            ("an index block split", found[1], |v| {
+                let huge = v.lookup("huge")?;
+                v.create(huge, &long_name(NODE_SPLITTER.load(Ordering::Relaxed)), 0o644).map(drop)
+            }),
+        ] {
+            let mut v = Ext4::mount(MemDevice(start.clone())).unwrap();
+            let huge = v.make_directory(ROOT, b"huge", 0o755).unwrap();
+            for k in 0..upto {
+                v.create(huge, &long_name(k), 0o644).unwrap();
+            }
+            let image = v.into_device().0;
+            let mut whole = Ext4::mount(Cut { bytes: image.clone(), allowed: usize::MAX, writes: 0 }).unwrap();
+            op(&mut whole).unwrap();
+            let after = whole.into_device();
+            let total = after.writes;
+            let before = ours_names(image.clone());
+            let after = ours_names(after.bytes);
+            assert_eq!(after.len(), before.len() + 1, "{name}: {what}");
+            for allowed in 0..total {
+                let mut v = Ext4::mount(Cut { bytes: image.clone(), allowed, writes: 0 }).unwrap();
+                let _ = op(&mut v);
+                let cut = v.into_device().bytes;
+                let replayed = ours_names(cut.clone());
+                assert!(replayed == before || replayed == after, "{name}: {what}, cut after {allowed} of {total}: ext4-2's replay is neither before nor after");
+                let (fixed, code, said) = fsck_fix(&d, &cut);
+                assert!(code <= 1, "{name}: {what}, cut after {allowed} of {total}: e2fsck -fy exit {code}: {said}");
+                let (clean, said) = fsck(&d, &fixed);
+                assert!(clean, "{name}: {what}, cut after {allowed} of {total}: e2fsck -fn after -fy: {said}");
+                let theirs = names(&d, &fixed, "huge");
+                assert!(theirs == before || theirs == after, "{name}: {what}, cut after {allowed} of {total}: e2fsck's replay is neither before nor after");
+            }
+            println!("{name}: {what}: {total} writes, each cut");
         }
         fs::remove_dir_all(&d).unwrap();
     }

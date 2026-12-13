@@ -103,6 +103,9 @@ impl<D: Device> Ext4<D> {
             Ok(why) => why,
             Err(_) => Some("its journal could not be read, to be written through"),
         };
+        if self.read_only_because.is_none() && self.clear_orphans().is_err() {
+            self.read_only_because = Some("its orphan list (files removed while open) could not be cleared");
+        }
     }
 
     fn why_read_only(&mut self) -> Result<Option<&'static str>, Error> {

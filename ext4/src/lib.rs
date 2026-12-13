@@ -52,8 +52,9 @@ mod write;
 mod extent;
 mod change;
 mod names;
+mod attrs;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -362,6 +363,9 @@ pub struct Ext4<D: Device> {
     /// The incompatible features at mount, before a replay's: for why it
     /// is read only.
     mounted_recovering: bool,
+    /// Files removed while open, kept on the orphan list (ext4-4): their
+    /// inodes, read though they have no links.
+    orphans: BTreeSet<u32>,
 }
 
 impl<D: Device> Ext4<D> {
@@ -536,6 +540,7 @@ impl<D: Device> Ext4<D> {
             clock: None,
             written_at: u32_at(&sb, 0x30),
             mounted_recovering: false,
+            orphans: BTreeSet::new(),
         };
         Ok(volume)
     }
@@ -888,7 +893,7 @@ impl<D: Device> Ext4<D> {
                 return Err(Error::Checksum("an inode", block));
             }
         }
-        if u16_at(&inode.raw, 0x1A) == 0 {
+        if u16_at(&inode.raw, 0x1A) == 0 && !self.orphans.contains(&number) {
             return Err(Error::Corrupt("a directory names an inode with no links: a free one"));
         }
         Ok(inode)

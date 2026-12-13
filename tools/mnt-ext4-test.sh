@@ -39,6 +39,9 @@
 #   rm /mnt/empty                        removed
 #   ls /mnt/newdir                       moved.txt
 #   ls /mnt                              made.txt, gone.txt not there
+#   ln -s hello.txt /mnt/newlink         a fast symbolic link (ext4-4)
+#   cat /mnt/newlink                     followed
+#   ln /mnt/renamed.txt /mnt/hard        a hard link
 #
 # Then here: e2fsck -fn finds the volume clean, and debugfs reads it as
 # TheTaaJ left it. And a second boot, of an unclean volume (ext4-2): read
@@ -73,7 +76,8 @@ $(keys 'cat /mnt/longlink') ret ~ $(keys "cat /mnt/$(printf 'p%.0s' $(seq 100))"
 $(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'cat /mnt/made.txt') ret ~ $(keys 'write /mnt/gone.txt to go') ret ~ \
 $(keys 'rm /mnt/gone.txt') ret ~ $(keys 'write /mnt/many/added by taaj') ret ~ $(keys 'rm /mnt/many/n1500') ret ~ \
 $(keys 'mkdir /mnt/newdir') ret ~ $(keys 'mv /mnt/made.txt /mnt/newdir/moved.txt') ret ~ $(keys 'mv /mnt/big.txt /mnt/renamed.txt') ret ~ \
-$(keys 'mkdir /mnt/empty') ret ~ $(keys 'rm /mnt/empty') ret ~ $(keys 'ls /mnt/newdir') ret ~ $(keys 'ls /mnt') ret ~"
+$(keys 'mkdir /mnt/empty') ret ~ $(keys 'rm /mnt/empty') ret ~ $(keys 'ls /mnt/newdir') ret ~ $(keys 'ls /mnt') ret ~ \
+$(keys 'ln -s hello.txt /mnt/newlink') ret ~ $(keys 'cat /mnt/newlink') ret ~ $(keys 'ln /mnt/renamed.txt /mnt/hard') ret ~"
 
 TREE=$LOG.tree
 rm -rf "$TREE"
@@ -145,6 +149,8 @@ said '/mnt/many/added: 8 bytes' "write did not write a name into the hashed dire
 grep -aEq '^(rm: /mnt/gone|rm: /mnt/many|mkdir: /mnt/newdir: |mv: |rm: /mnt/empty)' "$log" && fail "ext4: rm, mkdir or mv failed"
 grep -aEq ' gone\.txt.?$' "$log" && fail "ext4: ls still lists gone.txt"
 said ' moved\.txt.?$' "ls /mnt/newdir did not list the moved file"
+grep -aEq '^ln: ' "$log" && fail "ext4: ln failed"
+[ "$(grep -ac '^hello from the host' "$log")" -ge 3 ] || fail "ext4: cat did not follow the new link"
 # Here: the volume taken out of the disk, clean by e2fsck, read by
 # debugfs as TheTaaJ left it.
 cmp -s "$file" "$file.before" && fail "ext4: nothing was written"
@@ -165,9 +171,12 @@ look() {
         look "stat $gone" 2>&1 | grep -q '^Inode:' && exit 1
     done
     [ "$(look 'ls -p many' | grep -c '^/[1-9]')" = 3002 ]
+    look 'stat newlink' | grep -q 'Fast link dest: "hello.txt"'
+    look 'stat hard' | grep -q 'Links: 2'
+    [ "$(look 'cat hard' | wc -l)" = 3000 ]
 ) || fail "ext4: debugfs does not read what TheTaaJ wrote"
 rm -f "$file" "$file.before" "$LOG.mkfs" "$LOG.fsck" "$VOLUME"
-echo "mnt-ext4: read and written through a Linux partition - a hashed directory, a deep tree, fast and slow links; a file made, written, moved, removed; a name added to and taken from a hashed directory; a directory made and removed; e2fsck and debugfs agree"
+echo "mnt-ext4: read and written through a Linux partition - a hashed directory, a deep tree, fast and slow links; a file made, written, moved, removed; a name added to and taken from a hashed directory; a directory made and removed; a symbolic link and a hard link made; e2fsck and debugfs agree"
 
 # 2. Unclean (ext4-2): a volume Linux did not unmount, its last changes
 # in its journal only - made by debugfs: a copy changed in place, the

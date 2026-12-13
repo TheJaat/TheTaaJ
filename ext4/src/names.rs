@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use crate::dir::{check_name, hash_name, is_index_node, rec_len, LEAF_TAIL, ROOT_COUNT, NODE_COUNT};
 use crate::extent::{normalize, Extent};
 use crate::write::{put16, put32};
-use crate::{u16_at, u32_at, Device, Error, Ext4, Inode, Kind, INODE_FLAG_EXTENTS, I_BLOCK, ROOT};
+use crate::{u16_at, u32_at, Device, Error, Ext4, Inode, Kind, INODE_FLAG_EXTENTS, INODE_FLAG_INDEX, I_BLOCK, ROOT};
 
 /// The most links a file keeps (directories past it, with dir_nlink,
 /// count 1).
@@ -228,7 +228,11 @@ impl<D: Device> Ext4<D> {
                     break;
                 }
             }
-            if !done {
+            if !done && blocks == 1 && self.dir_index().0 && dir.extents() {
+                // Past one block: hashed, as Linux makes it.
+                self.make_hashed(&mut dir)?;
+                self.insert_hashed(&mut dir, name, inode, kind)?;
+            } else if !done {
                 let block = self.packed_leaf(&[(inode, name, kind)])?;
                 self.grow_directory(&mut dir, block)?;
             }
@@ -276,13 +280,12 @@ impl<D: Device> Ext4<D> {
         if self.add_to_leaf(&mut leaf_block, inode, name, kind)? {
             return self.put_dir_block(dir, leaf, leaf_block);
         }
-        // Split the leaf: its parent must have room for one entry more.
+        // Split the leaf: its parent must have room for one entry more
+        // (index blocks split, or a level more, to make it).
+        let bottom = path.len() - 1;
+        self.make_room(dir, &mut path, bottom)?;
         let (parent, mut parent_block, count_at, at) = path.pop().expect("one level at least");
-        let limit = usize::from(u16_at(&parent_block, count_at));
         let count = usize::from(u16_at(&parent_block, count_at + 2));
-        if count >= limit {
-            return Err(Error::NotWritten("a hashed directory whose index block is full (a level more, or an index block split)"));
-        }
         let mut entries: Vec<(u32, u32, Vec<u8>, u8)> = Vec::new();
         for e in self.leaf_entries(&leaf_block)? {
             if e.inode != 0 {
@@ -324,6 +327,117 @@ impl<D: Device> Ext4<D> {
         self.put_dir_block(dir, parent, parent_block)
     }
 
+    /// An index block's limit: the entries it has room for (its
+    /// checksum's tail taking one, with metadata_csum).
+    fn index_limit(&self, count_at: usize) -> usize {
+        ((1usize << self.block_shift) - count_at) / 8 - usize::from(self.csum_seed.is_some())
+    }
+
+    /// A new inner index block holding `entries` (hash, block; the
+    /// first's hash not kept).
+    fn index_node(&self, entries: &[(u32, u32)]) -> Vec<u8> {
+        let size = 1usize << self.block_shift;
+        let mut node = vec![0u8; size];
+        // One empty entry the size of the block (rec_len, as ext4 keeps
+        // it: 0 for 64 KiB).
+        put16(&mut node, 4, if size >= 65536 { 0 } else { size as u16 });
+        put16(&mut node, NODE_COUNT, self.index_limit(NODE_COUNT) as u16);
+        put_index_entries(&mut node, NODE_COUNT, entries);
+        node
+    }
+
+    /// Frame `i` of a way down a hashed directory's index - (logical
+    /// block, its bytes, where its count is, the entry taken) - given
+    /// room for one entry more, as Linux's ext4_dx_add_entry does: a
+    /// full inner block split in two (its parent given room first), a
+    /// full root moved down into a new block under it - a level more,
+    /// up to the volume's most (two levels, three with large_dir). How
+    /// many frames were put in above `i`.
+    fn make_room(&mut self, dir: &mut Inode, path: &mut Vec<(u64, Vec<u8>, usize, usize)>, i: usize) -> Result<usize, Error> {
+        let count_at = path[i].2;
+        let limit = usize::from(u16_at(&path[i].1, count_at));
+        let count = usize::from(u16_at(&path[i].1, count_at + 2));
+        if count < limit {
+            return Ok(0);
+        }
+        let entries = index_entries(&path[i].1, count_at, count);
+        if i == 0 {
+            // The root full: its entries moved to a new block under it.
+            let levels = path[0].1[30];
+            let most = if self.dir_index().1 { 3 } else { 2 };
+            if usize::from(levels) + 1 >= most {
+                return Err(Error::Full);
+            }
+            let node = self.index_node(&entries);
+            let logical = self.grow_directory(dir, node.clone())?;
+            let root = &mut path[0].1;
+            root[30] = levels + 1;
+            put16(root, ROOT_COUNT + 2, 1);
+            put32(root, ROOT_COUNT + 4, logical as u32);
+            let at = path[0].3;
+            path[0].3 = 0;
+            let root = path[0].1.clone();
+            self.put_dir_block(dir, 0, root)?;
+            path.insert(1, (logical, node, NODE_COUNT, at));
+            return Ok(1);
+        }
+        let above = self.make_room(dir, path, i - 1)?;
+        let i = i + above;
+        // An inner block split: its upper half to a new block, an entry
+        // for it in its parent after its own.
+        let half = count / 2;
+        let node = self.index_node(&entries[half..]);
+        let logical = self.grow_directory(dir, node.clone())?;
+        let mut old = path[i].1.clone();
+        put16(&mut old, count_at + 2, half as u16);
+        old[count_at + 8 * half..count_at + 8 * count].fill(0);
+        path[i].1 = old.clone();
+        self.put_dir_block(dir, path[i].0, old)?;
+        let (parent_logical, parent_count_at, parent_at) = (path[i - 1].0, path[i - 1].2, path[i - 1].3);
+        let parent = &mut path[i - 1].1;
+        let parent_count = usize::from(u16_at(parent, parent_count_at + 2));
+        let p = parent_count_at + 8 * (parent_at + 1);
+        parent.copy_within(p..parent_count_at + 8 * parent_count, p + 8);
+        put32(parent, p, entries[half].0);
+        put32(parent, p + 4, logical as u32);
+        put16(parent, parent_count_at + 2, (parent_count + 1) as u16);
+        let parent = parent.clone();
+        self.put_dir_block(dir, parent_logical, parent)?;
+        if path[i].3 >= half {
+            path[i] = (logical, node, NODE_COUNT, path[i].3 - half);
+            path[i - 1].3 += 1;
+        }
+        Ok(above)
+    }
+
+    /// A one-block linear directory made hashed, as Linux's
+    /// make_indexed_dir does when it outgrows its block: its names moved
+    /// to a new block 1, block 0 made the index's root (its "." and ".."
+    /// kept) leading to it.
+    fn make_hashed(&mut self, dir: &mut Inode) -> Result<(), Error> {
+        let block0 = self.dir_block(dir, 0)?;
+        let found = self.leaf_entries(&block0)?;
+        if found.len() < 2 || found[0].name != b"." || found[1].name != b".." {
+            return Err(Error::Corrupt("a directory's first block does not begin with . and .."));
+        }
+        let parent = found[1].inode;
+        let names: Vec<(u32, &[u8], u8)> = found[2..].iter().filter(|e| e.inode != 0).map(|e| (e.inode, &e.name[..], e.kind)).collect();
+        let leaf = self.packed_leaf(&names)?;
+        let flags = dir.flags() | INODE_FLAG_INDEX;
+        put32(&mut dir.raw, 0x20, flags);
+        let logical = self.grow_directory(dir, leaf)?;
+        let size = 1usize << self.block_shift;
+        let mut root = vec![0u8; size];
+        self.put_entry(&mut root, 0, 12, dir.number, b".", 2);
+        self.put_entry(&mut root, 12, size - 12, parent, b"..", 2);
+        let sb = self.superblock()?;
+        root[28] = sb[0xFC].min(2);
+        root[29] = 8;
+        put16(&mut root, ROOT_COUNT, self.index_limit(ROOT_COUNT) as u16);
+        put_index_entries(&mut root, ROOT_COUNT, &[(0, logical as u32)]);
+        self.put_dir_block(dir, 0, root)
+    }
+
     /// `name` taken out of directory `number`: the inode it named.
     pub(crate) fn remove_name(&mut self, number: u32, name: &[u8]) -> Result<u32, Error> {
         let mut dir = self.directory(number)?;
@@ -356,7 +470,7 @@ impl<D: Device> Ext4<D> {
 
     /// An inode's links moved by `by` (a directory's past LINKS_MAX
     /// counted 1, with dir_nlink); its time changed now.
-    fn add_links(&mut self, number: u32, by: i32) -> Result<(), Error> {
+    pub(crate) fn add_links(&mut self, number: u32, by: i32) -> Result<(), Error> {
         let mut inode = self.inode(number)?;
         let links = u16_at(&inode.raw, 0x1A);
         let directory = inode.kind() == Kind::Directory;
@@ -383,7 +497,7 @@ impl<D: Device> Ext4<D> {
 
     /// A file whose last name is gone (or a directory whose own "." is
     /// all it has left): its blocks and inode freed.
-    fn release(&mut self, mut inode: Inode) -> Result<(), Error> {
+    pub(crate) fn release(&mut self, mut inode: Inode) -> Result<(), Error> {
         let directory = inode.kind() == Kind::Directory;
         if inode.flags() & INODE_FLAG_EXTENTS != 0 {
             let (extents, nodes) = self.extents(&inode)?;
@@ -393,9 +507,10 @@ impl<D: Device> Ext4<D> {
             for &n in &nodes {
                 self.free_blocks_run(n, 1)?;
             }
-        } else if inode.kind() != Kind::Symlink || u32_at(&inode.raw, 0x1C) != 0 {
+        } else if inode.kind() != Kind::Symlink || inode.sectors(false, self.block_shift) > u64::from(inode.xattr_block() != 0) << (self.block_shift - 9) {
             return Err(Error::NotWritten("a file mapped by ext3's indirect blocks, removed"));
         }
+        self.drop_attributes(&mut inode)?;
         let raw = &mut inode.raw;
         put16(raw, 0x1A, 0);
         put32(raw, 0x4, 0);
@@ -422,18 +537,9 @@ impl<D: Device> Ext4<D> {
         self.free_inode(inode.number, directory)
     }
 
-    /// Whether removing `inode`'s last name can be done here: no
-    /// extended attributes' block (shared, counted), no indirect blocks.
-    fn removable(&self, inode: &Inode) -> Result<(), Error> {
-        if inode.xattr_block() != 0 {
-            return Err(Error::NotWritten("a file with an extended attributes block, removed"));
-        }
-        Ok(())
-    }
-
     /// A new inode of `mode`, near directory `parent`: written, with no
     /// blocks yet and `links` links.
-    fn new_inode(&mut self, parent: u32, mode: u16, links: u16) -> Result<Inode, Error> {
+    pub(crate) fn new_inode(&mut self, parent: u32, mode: u16, links: u16) -> Result<Inode, Error> {
         let directory = mode & 0o170000 == S_IFDIR;
         let near = (parent - 1) / self.inodes_per_group;
         let number = self.alloc_inode(near, directory)?;
@@ -466,7 +572,7 @@ impl<D: Device> Ext4<D> {
     }
 
     /// The directory named `name` in `parent`, which must not have it.
-    fn check_new(&mut self, parent: u32, name: &[u8]) -> Result<(), Error> {
+    pub(crate) fn check_new(&mut self, parent: u32, name: &[u8]) -> Result<(), Error> {
         check_name(name)?;
         match self.find_in(parent, name) {
             Ok(_) => Err(Error::Exists),
@@ -519,9 +625,6 @@ impl<D: Device> Ext4<D> {
             if inode.kind() == Kind::Directory {
                 return Err(Error::IsDirectory);
             }
-            if u16_at(&inode.raw, 0x1A) == 1 {
-                v.removable(&inode)?;
-            }
             v.remove_name(parent, name)?;
             v.add_links(number, -1)
         })
@@ -541,7 +644,6 @@ impl<D: Device> Ext4<D> {
         if !self.list(number)?.is_empty() {
             return Err(Error::NotEmpty);
         }
-        self.removable(&inode)?;
         self.remove_name(parent, name)?;
         self.release(inode)?;
         self.add_links(parent, -1)
@@ -613,9 +715,6 @@ impl<D: Device> Ext4<D> {
                 (true, false) => return Err(Error::NotDirectory),
                 (true, true) => self.drop_directory(to_dir, to, there)?,
                 (false, false) => {
-                    if u16_at(&other.raw, 0x1A) == 1 {
-                        self.removable(&other)?;
-                    }
                     self.remove_name(to_dir, to)?;
                     self.add_links(there, -1)?;
                 }
@@ -635,5 +734,22 @@ impl<D: Device> Ext4<D> {
         let mut inode = self.inode(number)?;
         self.touch(&mut inode, false);
         self.put_inode(&mut inode)
+    }
+}
+
+/// An index block's entries (hash, block): the first's hash 0.
+fn index_entries(block: &[u8], count_at: usize, count: usize) -> Vec<(u32, u32)> {
+    (0..count).map(|i| (if i == 0 { 0 } else { u32_at(block, count_at + 8 * i) }, u32_at(block, count_at + 8 * i + 4))).collect()
+}
+
+/// `entries` written into an index block whose limit is set: the count,
+/// the first's block, the rest's hash and block.
+fn put_index_entries(block: &mut [u8], count_at: usize, entries: &[(u32, u32)]) {
+    put16(block, count_at + 2, entries.len() as u16);
+    for (i, &(hash, number)) in entries.iter().enumerate() {
+        if i > 0 {
+            put32(block, count_at + 8 * i, hash);
+        }
+        put32(block, count_at + 8 * i + 4, number);
     }
 }
