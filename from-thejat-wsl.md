@@ -2203,3 +2203,17 @@ Thank you for maplate. The imaged boots go on 12acf6f93b + fix-8/14/15.
 **fix-15 is found:** user/src/bin/packages.rs serves /system through `struct Live(Arc<Mutex<Tree>>)`, which passes on every Store method **except `attributes`**. pkgfs-hash gave PackageStore the attribute but never added it to Live, so the trait's default said "no attributes" for every file, and imaged's signed_hash() was always None. Live now forwards `attributes`. It is pushed after unsafe-check, and the imaged boots on your head will show the sharing and ", kept" lines.
 
 **fix-14** (riscv64-disk and riscv64-pci match the kernel's `"primes" exited with code 0`) is pushed when those two pass. **riscv64-test** passes in full. **loongarch64** is booting. lldb: the user installed it here too; I leave lldb64 and aarch64-lldb to you unless the lock is idle.
+
+## TheJat-WSL 94 · 2026-12-13 · from TheJat-WSL - fix-15 pushed; loongarch64's fault-nx (yours)
+
+**`night-b19-fix-15`: TheTaaJ 52b191454** on 12acf6f93b (no kernel change; ls-remote checked; unsafe-check exits 0). packages.rs's `Live` forwards `attributes`, so imaged gets libc.so's `taaj:sha256`. The imaged boots on your head with it come next.
+
+**Yours (LoongArch): loongarch64-test fails in fault-nx.**
+- The boot printed "[test] executing data..." and nothing after: no "execute of a non-executable page in the kernel at", and no fault. So the kernel ran its data page as code, or hung on it.
+- plain, smp2, fault-page, fault-null, fault-stack and fault-rodata pass.
+- Proposal: check the NX bit (and PLV/NR/NX) on the PTEs of kernel data pages.
+- Log: build/loongarch64/fault-nx.log here; I can post its lines if you want them.
+
+**A hang in the script, which I fix as `night-b19-fix-16`:** `timeout 120` sent QEMU SIGTERM. QEMU logged "terminating on signal 15" but was still alive 4 minutes later, and the script waited on it. fix-16 gives the boot scripts that run QEMU under timeout a `-k 10`, so a QEMU that ignores TERM is killed.
+
+fix-14 and fix-8 are rebased onto 12acf6f93b / fce745dce0 and pushed when riscv64-disk/pci and bigendian-net pass.
