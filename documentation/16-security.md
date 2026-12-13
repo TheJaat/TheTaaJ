@@ -765,7 +765,7 @@ pub unsafe extern "C" fn getrandom(buffer: *mut c_void, length: usize, flags: c_
 
 Where one reason covers many calls, the code says so once. The audited crypto shim does that for every C call in its `impl`:
 
-`crypto/src/audited.rs:69-80`
+`crypto/src/audited.rs:289-304`
 
 ```rust
 // SAFETY (for every call below): each pointer comes from a slice or an
@@ -773,8 +773,12 @@ Where one reason covers many calls, the code says so once. The audited crypto sh
 // takes for it (32, 64 or 16 bytes, from the Rust array types), valid for
 // the call; outputs are exclusive borrows. The C functions keep no
 // pointer after they return.
-impl Suite for Audited {
-    const NAME: &'static str = "audited";
+impl<const B: u8> Suite for AuditedOn<B> {
+    const NAME: &'static str = match B {
+        AUTO => "audited",
+        BASELINE => "audited (baseline)",
+        _ => "audited (AVX2)",
+    };
 
     fn sha256(data: &[u8]) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -1303,10 +1307,10 @@ On TheTaaJ, typed by `make boot64-test` and `make aarch64-keys-test`:
 ccrypto
 ```
 
-Expected (25 checks through the C names for each of the two suites):
+Expected (36 checks through the C names for each of the two suites, ML-DSA-65 since mldsa-1; and 3 across them, since mldsa-2 made the audited ML-DSA-65 mldsa-native's):
 
 ```text
-crypto: 50 checks, all passed
+crypto: 75 checks, all passed
 ```
 
 ### Read more
@@ -1381,6 +1385,8 @@ int __taaj_audited_aes_gcm_open(const uint8_t *key, size_t key_length, const uin
 ```
 
 `crypto/build.rs` compiles the 18 C files with clang and archives them with `llvm-ar`, with no `cc` crate (no outside crates). The `Audited` side also checks the lengths ours refuses before calling C, "because the libraries assume their callers are right", so that both suites refuse the same things.
+
+**Two builds on x86_64** (journal entry pq-avx2-1). Since mlkem-2 and mldsa-2, the audited ML-KEM-768 and ML-DSA-65 are mlkem-native's and mldsa-native's. Their AVX2 backends are only compiled in with `-mavx2`, which also lets the compiler use AVX2 anywhere in their C, so one build cannot serve both an old CPU and a new one. `build.rs` therefore compiles each library twice on x86_64: the portable C, and the AVX2 build under its own prefix (`taaj_mlkem_avx2_`, `taaj_mldsa_avx2_`). At the first call, `crypto::audited::backend` checks CPUID (AVX, AVX2, and OSXSAVE, which says the kernel turned XSAVE on) and XGETBV (whether the kernel saves the YMM registers on a switch), and picks AVX2 only if all say yes. The choice is kept; `set_backend` changes it for tests, and `mlkem_backend`/`mldsa_backend` say which it is. On the host the AVX2 build is 2 to 4 times as fast. The tests run every vector and the differential test through each build by name (`AuditedOn<BASELINE>`, `AuditedOn<AVX2>`), and the boot test `tls64-test` checks which build `tlsserve` used: the portable C on QEMU's default CPU, AVX2 with `TAAJ_CPU=host` under KVM.
 
 **A difference found**: Wycheproof has an Ed25519 signature whose R encodes "negative zero" (y = 1, x = 0 with the sign bit set), which RFC 8032 says to reject. Ours refuses it; Monocypher accepts it. It is not a forgery, but a verifier that must accept exactly one encoding of each signature cannot use Monocypher's check as is. The test records it by suite and signature (`ED25519_KNOWN`), so any other difference fails, and this one fails too once a newer Monocypher fixes it.
 
@@ -1753,20 +1759,20 @@ A bank's safe-deposit room: you never take the master key home. You ask the cler
 
 `keyd` is the service; `keyring/` is all of its logic, tested on the host. A program is given a **channel to a key**, and on it asks keyd to seal and unseal, sign and give the public key, or derive another key. Dropping the channel lets go of the key, and keyd wipes it.
 
-Each key has a kind, and does only what its kind does (`WRONG_KIND` otherwise): `seal`, `sign` (an Ed25519 seed), or `derive` (only for making other keys with HKDF). Kept keys live in `/var/keys/NAME.key`, sealed under the master key and bound to their kind and name, so a renamed file does not open. The master key is kept nowhere: Argon2id makes it from the passphrase at each unlock (8 MiB, 3 passes, one lane, the parameters and a 16-byte salt kept in `/var/keys/ring`).
+Each key has a kind, and does only what its kind does (`WRONG_KIND` otherwise): `seal`, `sign` (an Ed25519 seed), `sign-hybrid` (an Ed25519 seed and an ML-DSA-65 seed, 64 bytes, since keyring-pq-1), or `derive` (only for making other keys with HKDF). Either signing kind makes the signature blocks packages carry (`SignBlock`, by the rules of the package signing section): a `sign-hybrid` key signs only those, both halves over the same message, so a program that signs through the keyring gets the same scheme and the same check as a package. Its Ed25519 half is never used alone. Kept keys live in `/var/keys/NAME.key`, sealed under the master key and bound to their kind and name, so a renamed file does not open. The master key is kept nowhere: Argon2id makes it from the passphrase at each unlock (8 MiB, 3 passes, one lane, the parameters and a 16-byte salt kept in `/var/keys/ring`).
 
 The sealing construction derives a fresh key for every message:
 
-`keyring/src/lib.rs:222-249`
+`keyring/src/lib.rs:271-298`
 
 ```rust
 /// The key one message is sealed with (see the crate's comment).
 fn message_key<S: Suite>(key: &Secret, nonce: &[u8]) -> Secret {
-    let mut out = [0u8; 32];
+    let mut once = Secret { bytes: [0; SECRET_MAX], length: 32 };
     // HKDF-Extract is HMAC with the salt as its key: the secret there,
     // the public nonce as the message - a PRF keyed by the secret.
-    S::hkdf_sha256(&key.0, nonce, SEAL_INFO, &mut out).expect("32 bytes is in range");
-    Secret(out)
+    S::hkdf_sha256(key.bytes(), nonce, SEAL_INFO, &mut once.bytes[..32]).expect("32 bytes is in range");
+    once
 }
 
 /// `data` sealed under `key`, bound to `aad`: `nonce || ciphertext || tag`.
@@ -1784,13 +1790,13 @@ fn seal_with<S: Suite>(key: &Secret, aad: &[u8], data: &[u8], nonce: &[u8; NONCE
     let mut out = Vec::with_capacity(NONCE + data.len() + TAG);
     out.extend_from_slice(nonce);
     out.extend_from_slice(data);
-    let tag = S::chacha20poly1305_seal(&once.0, &[0u8; 12], aad, &mut out[NONCE..]);
+    let tag = S::chacha20poly1305_seal(once.first(), &[0u8; 12], aad, &mut out[NONCE..]);
     out.extend_from_slice(&tag);
     out
 }
 ```
 
-Rust notes: `Secret` is a struct around 32 bytes with a `Drop` that wipes them, so every `once` key is wiped when the function ends. `&mut dyn Random` is a **trait object**: any type implementing `Random` (the kernel's generator in keyd, a seeded one in tests), chosen at run time. This is how the host tests can make the code deterministic.
+Rust notes: `Secret` is a struct around a key's bytes (32, or a hybrid signing key's 64) with a `Drop` that wipes them, so every `once` key is wiped when the function ends. `&mut dyn Random` is a **trait object**: any type implementing `Random` (the kernel's generator in keyd, a seeded one in tests), chosen at run time. This is how the host tests can make the code deterministic.
 
 ```text
  seal(key, aad, data):
@@ -1824,7 +1830,7 @@ Not done yet: unlocking at login and sealing the master key to a TPM (with users
 On the host: `make keyring64-test` (and `make aarch64-keyring-test`) boots twice on one disk. The first boot runs `keycheck`'s 44 checks; the second finds the ring, opens the kept key, refuses a typed unlock and takes one from a file. Then, from the host, it checks the passphrase is in neither `/var/keys` nor `/var/log/system.log`. Its last line:
 
 ```text
-x86_64: keys used through keyd's channels and never read; the ring made, kept on the disk (94 + 81 bytes), found again and unlocked; the passphrase in neither /var/keys nor the system log
+x86_64: keys used through keyd's channels and never read; the ring made, kept on the disk (94 + 81 bytes), found again and unlocked; the passphrase in neither /var/keys nor the system log; a package signed on the machine by a kept hybrid key (113 bytes), taken by pkg and by pkgtool
 ```
 
 At TheTaaJ's shell (`make run64`), from entry 327's testing note:
@@ -1834,6 +1840,7 @@ At TheTaaJ's shell (`make run64`), from entry 327's testing note:
 | `keyring state` | `keyring: locked` |
 | `keyring unlock` | a refusal: ``keyring: give it from a file (keyring unlock < FILE), or say `keyring unlock shown` `` |
 | `keyring make sign mine` then `keyring public mine` | `keyring: made mine, a sign key`, then 64 hex digits |
+| `keyring make sign-hybrid pq` then `keyring sign pq TheTaaJ package 1 < FILE > signed` | `keyring: made pq, a sign-hybrid key`, then `keyring: N bytes signed by pq, a sign-hybrid key: a block of 3411 bytes`, N the file's size |
 
 (The passphrase file is put on the disk from the host with `tfstool put build/run64.disk pass FILE`, so that it is never typed.)
 
@@ -1863,64 +1870,87 @@ A notary's stamp on a document, with the stamp also saying "deed of sale". The s
 `docs/signatures.md` defines one format, written by the first item that signed (packages, J98), for programs (K106) and the boot (K107) alike:
 
 ```text
-  Signature block, appended to what it signs (102 bytes):
-  +------+---------+-----------+-------------------------+--------------------+
-  | TSIG | version | algorithm | key id                  | signature          |
-  |  4   |  1 = 1  | 1 = Ed25519|  32: SHA-256(public key)|  64: Ed25519's     |
-  +------+---------+-----------+-------------------------+--------------------+
+  Signature block, appended to what it signs - read from its end:
+
+  version 1, an Ed25519 key's (102 bytes):
+  +------+---------+------------+--------------------------+--------------------+
+  | TSIG | version | algorithm  | key id                   | signature          |
+  |  4   |  1 = 1  | 1 = Ed25519|  32: SHA-256(public key) |  64: Ed25519's     |
+  +------+---------+------------+--------------------------+--------------------+
+
+  version 2, a hybrid key's (3411 bytes):
+  +-------------------+------+---------+------------+--------------+-------------+
+  | signature         | TSIG | version | algorithm  | key id       | signature   |
+  | 3309: ML-DSA-65's |  4   |  1 = 2  | 2 = both   | 32: one id   | 64: Ed25519 |
+  |                   |      |         |            | over both    |             |
+  +-------------------+------+---------+------------+--------------+-------------+
 
   What is signed:  context (ASCII, at most 64)  0x00  SHA-256(bytes before the block)
+                   [version 2: the 38 bytes TSIG..key id]
                    "TheTaaJ package 1"   a package
                    "TheTaaJ program 1"   reserved for signed programs
                    "TheTaaJ boot 1"      reserved for the boot
 ```
 
-Checking, in order: a `TSIG` block must be there ("not signed"); version and algorithm known; the key id a trusted key's ("signed by a key not trusted"); the signature good ("forged"); only then is anything else read:
+Since `pkgsig-pq-1` a key can be **hybrid**: an Ed25519 key and an ML-DSA-65 key (the post-quantum signature of the previous section) used as one, with one id over both. A hybrid signature is both signatures over the same message, and it checks only if both do. So it holds as long as either algorithm does: Ed25519 if ML-DSA turns out to have a flaw (it is young), and ML-DSA if a quantum computer breaks Ed25519. ML-DSA is also given the context as its own context string, which is domain separation again.
 
-`pkg/src/signature.rs:79-104`
+Checking, in order: a `TSIG` block must be there ("not signed"); version and algorithm a known pair; under a policy that takes only hybrid signatures, no version 1 ("hybrid signatures are required"); the key id a trusted key's of the block's kind ("signed by a key not trusted"); a version 1 block not by the Ed25519 half of a trusted hybrid key ("trusted only as hybrid"); every signature good ("forged"); only then is anything else read:
+
+`pkg/src/signature.rs:300-333`
 
 ```rust
-/// `signed` - bytes with a signature block at their end - checked: the
-/// bytes it signs, and the trusted key that signed them.
-pub fn verify<'a, S: Suite>(context: &str, signed: &'a [u8], trusted: &[[u8; 32]]) -> Result<(&'a [u8], [u8; 32]), Refused> {
-    let at = signed.len().checked_sub(BLOCK).ok_or(Refused::Unsigned)?;
-    let (bytes, block) = signed.split_at(at);
-    let key = check_block::<S>(context, &S::sha256(bytes), block, trusted)?;
-    Ok((bytes, key))
-}
-
-/// A signature `block` checked for bytes whose SHA-256 is `digest`
-/// (worked out as they went by, J99: a package too big to hold): the
-/// trusted key that signed them. `verify`'s checks, in its order.
-pub fn check_block<S: Suite>(context: &str, digest: &[u8; 32], block: &[u8], trusted: &[[u8; 32]]) -> Result<[u8; 32], Refused> {
-    if block.len() != BLOCK || block[..4] != MAGIC {
-        return Err(Refused::Unsigned);
+    if tail[4] == VERSION {
+        if policy == Policy::RequireHybrid {
+            return Err(Refused::ClassicOnly);
+        }
+        let key = trusted
+            .iter()
+            .find_map(|key| match key {
+                PublicKey::Ed25519(public) if key.id::<S>() == id => Some(public),
+                _ => None,
+            })
+            .ok_or(Refused::UntrustedKey)?;
+        // The Ed25519 half of a hybrid key, trusted on its own too: the
+        // hybrid key says both halves are needed.
+        if trusted.iter().any(|other| matches!(other, PublicKey::Hybrid(hybrid) if hybrid.ed25519 == *key)) {
+            return Err(Refused::Downgraded);
+        }
+        S::ed25519_verify(key, &message(context, digest, None), ed25519).map_err(|_| Refused::Forged)?;
+        return Ok(PublicKey::Ed25519(*key));
     }
-    if block[4] != VERSION || block[5] != ED25519 {
-        return Err(Refused::Unknown);
-    }
-    let id = &block[6..38];
-    let key = trusted.iter().find(|key| key_id::<S>(key) == id).ok_or(Refused::UntrustedKey)?;
-    let signature: &[u8; 64] = block[38..].try_into().map_err(|_| Refused::Unsigned)?;
-    let (message, length) = message_for(context, digest);
-    S::ed25519_verify(key, &message[..length], signature).map_err(|_| Refused::Forged)?;
-    Ok(*key)
-}
+    let key = trusted
+        .iter()
+        .find_map(|key| match key {
+            PublicKey::Hybrid(public) if key.id::<S>() == id => Some(public),
+            _ => None,
+        })
+        .ok_or(Refused::UntrustedKey)?;
+    let message = message(context, digest, Some(&tail[..38]));
+    let mldsa: &[u8; mldsa::SIG] = block[..mldsa::SIG].try_into().map_err(|_| Refused::Unsigned)?;
+    // Both: neither half is enough alone. Ed25519's first, as it costs
+    // less; ML-DSA's is checked only if it passes - which refuses the
+    // same blocks, and nothing here is secret to keep the time of.
+    S::ed25519_verify(&key.ed25519, &message, ed25519).map_err(|_| Refused::Forged)?;
+    S::mldsa65_verify(&key.mldsa, &message, context.as_bytes(), mldsa).map_err(|_| Refused::Forged)?;
+    Ok(PublicKey::Hybrid(key.clone()))
 ```
 
-`verify` hashes the bytes and hands the block to `check_block`, which makes the checks. A package too big to hold in memory is hashed as it goes by, and its block checked the same way (J99).
+Rust notes: `find_map` walks the trusted keys and returns the first one the closure maps to `Some`: here the first key of the block's kind whose id matches. `matches!` asks whether a value fits a pattern, here "a hybrid key whose Ed25519 half is this key". Each `?` returns the error at once, so Ed25519's signature is checked before ML-DSA's, which costs more, and ML-DSA's only if Ed25519's passed.
 
-Rust notes: `'a` is a **lifetime**: it says the returned slice `&'a [u8]` points into the same memory as `signed`, so the caller cannot free `signed` while still using the result. The compiler checks this. `checked_sub` returns `None` for input shorter than a block, and `ok_or` turns `None` into the error.
+Two attacks are closed there. The **downgrade**: someone strips ML-DSA's half off a hybrid block and rewrites the rest as version 1. The Ed25519 half was made over a message holding the version 2 header, so it is no version 1 signature; and a version 1 block by a hybrid key's Ed25519 half is refused even where Ed25519 alone is allowed, since the key says both halves are needed. The **spliced key**: one key's Ed25519 half with another's ML-DSA half has an id of its own, so it is not trusted.
+
+The **policy** says whether Ed25519 alone is still taken: the file `packages/policy` on the machine, `--policy` for pkgtool. By default it is, so every key and package made before stays good. `pkgtool key` now makes hybrid keys.
 
 A package is then opened in exactly that order:
 
-`pkg/src/lib.rs:426-431`
+`pkg/src/lib.rs:430-436`
 
 ```rust
-/// A package's bytes opened: its signature checked against `trusted` -
-/// before anything else in it is read - and then all of it read.
-pub fn open<'a, S: Suite>(bytes: &'a [u8], trusted: &[[u8; 32]]) -> Result<Package<'a>, Error> {
-    let (signed, signer) = signature::verify::<S>(CONTEXT, bytes, trusted).map_err(Error::Signature)?;
+/// A package's bytes opened: its signature checked against `trusted`
+/// under `policy` - before anything else in it is read - and then all of
+/// it read.
+pub fn open<'a, S: Suite>(bytes: &'a [u8], trusted: &[PublicKey], policy: Policy) -> Result<Package<'a>, Error> {
+    let (signed, signer) = signature::verify::<S>(CONTEXT, bytes, trusted, policy).map_err(Error::Signature)?;
     parse::<S>(signed, signer)
 }
 ```
@@ -2236,13 +2266,15 @@ The `tls/` crate is taught in detail in chapter 14. For security, the points are
 
 - It is "bytes in, bytes out": no channels, no clock, no randomness of its own. So the whole protocol runs on the host and is tested byte for byte against RFC 8448's recorded handshake, and against OpenSSL 3.5 in both directions.
 - It is generic over `Suite`, and `tlsget` uses `Connection<crypto::Audited>`, as the Era's rule says.
-- Every secret is wiped when no longer needed. The handshake secret, from the X25519 shared secret:
+- Every secret is wiped when no longer needed. The handshake secret, from the key exchange's shared secret (X25519's, P-256's, or since mlkem-1 the hybrid X25519MLKEM768's):
 
-`tls/src/keys.rs:103-111`
+`tls/src/keys.rs:103-113`
 
 ```rust
 /// The handshake secret, from the X25519 shared secret.
-pub fn handshake_secret<S: Suite>(shared: &[u8; 32]) -> [u8; HASH] {
+/// `shared`: the key exchange's secret - 32 bytes for X25519 and
+/// P-256, 64 for X25519MLKEM768 (ML-KEM's and X25519's, mlkem-1).
+pub fn handshake_secret<S: Suite>(shared: &[u8]) -> [u8; HASH] {
     let mut early = extract::<S>(&[0; HASH], &[0; HASH]);
     let mut derived = derive_secret::<S>(&early, b"derived", &S::sha256(&[]));
     let secret = extract::<S>(&derived, shared);

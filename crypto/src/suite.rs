@@ -92,6 +92,43 @@ pub trait Suite {
     /// libraries say Forged for both (Monocypher's check says only no).
     fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), Error>;
     fn argon2id(params: Params, password: &[u8], salt: &[u8], secret: &[u8], ad: &[u8], out: &mut [u8]) -> Result<(), Error>;
+    /// ML-KEM-768 (FIPS 203, mlkem-1): a key pair from 64 random bytes.
+    /// Ours in both suites: neither audited library has ML-KEM. TLS
+    /// uses it only beside X25519 (X25519MLKEM768), whose secret the
+    /// audited suite still makes - the hybrid is as strong as the
+    /// stronger of the two.
+    fn mlkem768_keypair(seed: &[u8; 64]) -> (crate::mlkem::DecapsulationKey, [u8; crate::mlkem::EK]) {
+        crate::mlkem::keypair(seed)
+    }
+    /// The shared secret and the ciphertext for `ek`, from 32 random
+    /// bytes; BadKey if `ek` fails FIPS 203's check.
+    fn mlkem768_encapsulate(ek: &[u8; crate::mlkem::EK], random: &[u8; 32]) -> Result<([u8; 32], [u8; crate::mlkem::CT]), Error> {
+        crate::mlkem::encapsulate(ek, random).ok_or(Error::BadKey)
+    }
+    /// The shared secret in `ciphertext`; for one that was not made for
+    /// this key, the implicit rejection's (never an error).
+    fn mlkem768_decapsulate(dk: &crate::mlkem::DecapsulationKey, ciphertext: &[u8; crate::mlkem::CT]) -> [u8; 32] {
+        crate::mlkem::decapsulate(dk, ciphertext)
+    }
+    /// ML-DSA-65 (FIPS 204, mldsa-1): a signing key and its public key
+    /// from 32 random bytes (ξ).
+    fn mldsa65_keypair(seed: &[u8; 32]) -> (crate::mldsa::SigningKey, [u8; crate::mldsa::PK]) {
+        crate::mldsa::keypair(seed)
+    }
+    /// `message` signed in `context` (at most 255 bytes, else Length).
+    /// `random` is FIPS 204's rnd: 32 random bytes for the hedged
+    /// signature, zeros for the deterministic one.
+    fn mldsa65_sign(key: &crate::mldsa::SigningKey, message: &[u8], context: &[u8], random: &[u8; 32]) -> Result<[u8; crate::mldsa::SIG], Error> {
+        crate::mldsa::sign(key, message, context, random).ok_or(Error::Length)
+    }
+    /// Forged unless `signature` is `public`'s, on `message` in `context`.
+    fn mldsa65_verify(public: &[u8; crate::mldsa::PK], message: &[u8], context: &[u8], signature: &[u8; crate::mldsa::SIG]) -> Result<(), Error> {
+        if crate::mldsa::verify(public, message, context, signature) {
+            Ok(())
+        } else {
+            Err(Error::Forged)
+        }
+    }
 }
 
 /// This crate's own (K176).

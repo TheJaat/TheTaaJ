@@ -32,7 +32,7 @@ impl<S: Suite> Connection<S> {
         reader.vec16().unwrap();
         reader.vec8().unwrap();
         let offered = codec::extensions(&mut reader).unwrap().into_iter().map(|(kind, _)| kind).collect();
-        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, random: [0; 32], p256_seed: [0; 32], p256: None, retry: None, session_id, key: None, requested: None, offered };
+        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, random: [0; 32], p256_seed: [0; 32], p256: None, mlkem: None, sent: alloc::vec![X25519], retry: None, session_id, key: None, requested: None, offered };
         let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
         connection.transcript.extend_from_slice(hello);
         connection
@@ -347,8 +347,44 @@ fn client_hellos_a_server_refuses() {
     assert_eq!(hello(&|r| { let at = find(r, &[0x00, 0x0D, 0x00, 0x14, 0x00, 0x12, 0x08, 0x07]); r[at + 7] = 0x04; }), Err(Error::Sent(Alert::HandshakeFailure)));
     // A compression method besides none.
     assert_eq!(hello(&|r| { let at = find(r, &[0x13, 0x03, 0x01, 0x00]); r[at + 3] = 1; }), Err(Error::Sent(Alert::IllegalParameter)));
-    // The key share an all-zero point: X25519 of it is all zeros.
-    assert_eq!(hello(&|r| { let at = find(r, &[0x00, 0x1D, 0x00, 0x20]); for b in &mut r[at + 4..at + 36] { *b = 0; } }), Err(Error::Sent(Alert::IllegalParameter)));
+    // The key share an all-zero point: X25519 of it is all zeros - in
+    // X25519's share alone, and in the hybrid's, which the server takes
+    // first (mlkem-1).
+    let zero_x25519 = |r: &mut Vec<u8>| {
+        let at = find(r, &[0x11, 0xEC, 0x04, 0xC0]) + 4 + crypto::mlkem::EK;
+        for b in &mut r[at..at + 32] {
+            *b = 0;
+        }
+    };
+    assert_eq!(hello(&zero_x25519), Err(Error::Sent(Alert::IllegalParameter)));
+    let without_hybrid = |r: &mut Vec<u8>| {
+        // The hybrid's group renamed to one the server knows nothing of,
+        // in both lists.
+        let at = find(r, &[0x11, 0xEC, 0x04, 0xC0]);
+        r[at + 1] = 0xED;
+        let at = find(r, &[0x00, 0x0A, 0x00, 0x08, 0x00, 0x06, 0x11, 0xEC]);
+        r[at + 7] = 0xED;
+    };
+    assert_eq!(hello(&without_hybrid), Ok(()), "X25519's share then");
+    assert_eq!(
+        hello(&|r| {
+            without_hybrid(r);
+            let at = find(r, &[0x00, 0x1D, 0x00, 0x20]);
+            for b in &mut r[at + 4..at + 36] {
+                *b = 0;
+            }
+        }),
+        Err(Error::Sent(Alert::IllegalParameter))
+    );
+    // The encapsulation key's first coefficient 4095: ML-KEM's check.
+    assert_eq!(
+        hello(&|r| {
+            let at = find(r, &[0x11, 0xEC, 0x04, 0xC0]) + 4;
+            r[at] = 0xFF;
+            r[at + 1] |= 0x0F;
+        }),
+        Err(Error::Sent(Alert::IllegalParameter))
+    );
 }
 
 /// Each kind of leaf a client must refuse, refused by `Anchors::check`
@@ -766,6 +802,7 @@ fn hello_retry_requests() {
     // to change.
     assert_eq!(refused(&[selected(0x0018)]), Err(Error::Sent(Alert::IllegalParameter)));
     assert_eq!(refused(&[selected(X25519)]), Err(Error::Sent(Alert::IllegalParameter)));
+    assert_eq!(refused(&[selected(X25519MLKEM768)]), Err(Error::Sent(Alert::IllegalParameter)), "the hybrid, shared already");
     assert_eq!(refused(&[]), Err(Error::Sent(Alert::IllegalParameter)));
     // An extension not offered; an empty cookie; a key_share with more
     // than the group.
@@ -782,7 +819,7 @@ fn hello_retry_requests() {
     let first = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 3).take_output();
     assert_eq!(hello[6..6 + 32], first[11..11 + 32], "the same random");
     let find = |pattern: &[u8]| hello.windows(pattern.len()).position(|window| window == pattern);
-    assert!(find(&[0x00, 0x0A, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1D, 0x00, 0x17]).is_some(), "x25519 then secp256r1 offered");
+    assert!(find(&[0x00, 0x0A, 0x00, 0x08, 0x00, 0x06, 0x11, 0xEC, 0x00, 0x1D, 0x00, 0x17]).is_some(), "the hybrid, x25519, secp256r1 offered");
     let at = find(&[0x00, 0x33, 0x00, 0x47, 0x00, 0x45, 0x00, 0x17, 0x00, 0x41, 0x04]).expect("one share, P-256's, 65 bytes uncompressed");
     assert!(find(&[0x00, 0x2C, 0x00, 0x05, 0x00, 0x03, 7, 8, 9]).is_some(), "the cookie back");
     // The share is the point of the client's own P-256 secret.
@@ -791,6 +828,7 @@ fn hello_retry_requests() {
     let secret = side.p256.as_ref().unwrap();
     assert_eq!(Ours::p256_mul(&crypto::p256::EcPoint::generator().to_bytes().unwrap(), secret.as_bytes()), Ok(point));
     assert_eq!(side.p256_seed, [0; 32], "the seed wiped once used");
+    assert!(side.mlkem.is_none(), "ML-KEM's key dropped once P-256 was asked for");
     // The transcript: message_hash of the first ClientHello, the retry,
     // the second ClientHello (4.4.1).
     let first_hello = &first[5..];
@@ -832,13 +870,14 @@ fn p256_conversation<S: Suite>() {
     let hello_with = |share: Share, edit: &dyn Fn(&mut Vec<u8>)| {
         let mut client = new_client::<S>("taaj.test", Trust::Anchors(anchors()), NOW, 4);
         client.take_output();
-        let hello = client.client_hello(&share, None);
+        let hello = client.client_hello(&[share], None);
         client.transcript = hello.clone();
         // As if after a retry: it waits for the ServerHello with P-256.
         if let Side::Client(side) = &mut client.side {
             let (secret, _) = p256_keypair::<S>(&side.p256_seed).unwrap();
             side.p256 = Some(secret);
-            side.retry = Some((AES128, SECP256R1));
+            side.retry = Some(AES128);
+            side.sent = alloc::vec![SECP256R1];
         }
         let mut record = alloc::vec![HANDSHAKE, 3, 1];
         record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
@@ -877,9 +916,10 @@ fn p256_conversation<S: Suite>() {
     // No group of ours supported at all.
     assert_eq!(
         refused(&|r| {
-            let at = find(r, &[0x00, 0x1D, 0x00, 0x17]);
-            r[at + 1] = 0x1E;
-            r[at + 3] = 0x18;
+            let at = find(r, &[0x11, 0xEC, 0x00, 0x1D, 0x00, 0x17]);
+            r[at + 1] = 0xED;
+            r[at + 3] = 0x1E;
+            r[at + 5] = 0x18;
         }),
         Err(Error::Sent(Alert::HandshakeFailure))
     );
@@ -890,4 +930,59 @@ fn a_client_and_a_server_over_p256() {
     p256_conversation::<Ours>();
     #[cfg(feature = "audited")]
     p256_conversation::<crypto::Audited>();
+}
+
+/// X25519MLKEM768 between our client and server (mlkem-1): chosen over
+/// X25519 when both are shared; the server's share ML-KEM's ciphertext
+/// then X25519's key; and what a client must refuse.
+fn hybrid_conversation<S: Suite>() {
+    let mut client = new_client::<S>("taaj.test", Trust::Anchors(anchors()), NOW, 12);
+    let mut server = new_server::<S>(&["leaf", "intermediate"], "leaf");
+    let hello = client.take_output();
+    assert!(hello.len() > 5 + crypto::mlkem::EK + 32, "ClientHello {} bytes, in one record", hello.len());
+    assert!(hello.len() < 5 + (1 << 14));
+    server.receive(&hello).unwrap();
+    let answer = server.take_output();
+    let find = |record: &[u8], pattern: &[u8]| record.windows(pattern.len()).position(|window| window == pattern);
+    // key_share: the extension (0033), 1124 bytes, the group, 1120.
+    let at = find(&answer, &[0x00, 0x33, 0x04, 0x64, 0x11, 0xEC, 0x04, 0x60]).expect("the hybrid chosen, its share 1088 + 32 bytes");
+    client.receive(&answer).unwrap();
+    assert!(client.is_connected());
+    client.write(b"post-quantum").unwrap();
+    server.receive(&client.take_output()).unwrap();
+    let mut got = [0u8; 12];
+    assert_eq!(server.read(&mut got), 12);
+    assert_eq!(&got, b"post-quantum");
+
+    // A ciphertext changed: the client's secret is the implicit
+    // rejection's, so the server's protected flight does not open.
+    let hello_length = 5 + usize::from(u16::from_be_bytes([answer[3], answer[4]]));
+    for (offset, flip) in [(8, 1u8), (8 + 500, 0x80), (8 + crypto::mlkem::CT - 1, 1)] {
+        let mut client = new_client::<S>("taaj.test", Trust::Anchors(anchors()), NOW, 12);
+        client.take_output();
+        let mut changed = answer.clone();
+        changed[at + offset] ^= flip;
+        assert_eq!(client.receive(&changed[..hello_length]), Ok(()), "the ServerHello itself is taken");
+        assert_eq!(client.receive(&changed[hello_length..]), Err(Error::Sent(Alert::BadRecordMac)), "byte {offset}");
+    }
+    // The X25519 part all zeros; the share a byte short.
+    let mut client = new_client::<S>("taaj.test", Trust::Anchors(anchors()), NOW, 12);
+    client.take_output();
+    let mut changed = answer[..hello_length].to_vec();
+    for b in &mut changed[at + 8 + crypto::mlkem::CT..at + 8 + crypto::mlkem::CT + 32] {
+        *b = 0;
+    }
+    assert_eq!(client.receive(&changed), Err(Error::Sent(Alert::IllegalParameter)));
+    let ciphertext = &answer[at + 8..at + 8 + crypto::mlkem::CT];
+    let short = server_hello_record(12, &[9; 32], AES128, &[share(X25519MLKEM768, &ciphertext[1..])]);
+    let mut client = new_client::<S>("taaj.test", Trust::Anchors(anchors()), NOW, 12);
+    client.take_output();
+    assert_eq!(client.receive(&short), Err(Error::Sent(Alert::IllegalParameter)));
+}
+
+#[test]
+fn a_client_and_a_server_over_x25519mlkem768() {
+    hybrid_conversation::<Ours>();
+    #[cfg(feature = "audited")]
+    hybrid_conversation::<crypto::Audited>();
 }

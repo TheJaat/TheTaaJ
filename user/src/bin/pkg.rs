@@ -16,7 +16,9 @@
 //! The packages a new list names are on the disk before it; files only
 //! the old list named are removed after.
 //!
-//! The keys trusted are the files in /packages/trusted. The service
+//! The keys trusted are the files in /packages/trusted - Ed25519 keys or
+//! hybrid ones (Ed25519 and ML-DSA-65, pkgsig-pq-1) - and the policy,
+//! whether Ed25519 alone is taken, is /packages/policy's. The service
 //! checks each package again before it shows it: `pkg` only refuses
 //! early, and says why.
 
@@ -134,7 +136,7 @@ fn list(files: &Files) -> Result<(), String> {
 
 fn add(files: &Files, paths: &[String]) -> Result<(), String> {
     let keys = packagefile::trusted(files, "/");
-    if keys.is_empty() {
+    if keys.keys.is_empty() {
         return Err(alloc::format!("no keys trusted in /{}: nothing can be added", active::TRUSTED));
     }
     // Each checked, before anything is written.

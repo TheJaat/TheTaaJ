@@ -21,41 +21,49 @@ fn files() -> Vec<Entry<'static>> {
     ]
 }
 
-fn public() -> [u8; 32] {
-    Ours::ed25519_public(&SEED)
+const CLASSIC: Policy = Policy::AcceptClassic;
+
+/// The key these tests sign with: Ed25519 alone, as before pkgsig-pq-1
+/// (the hybrid ones are below, and stream.rs's tests sign with one).
+fn signer() -> Signer {
+    Signer::from_seed::<Ours>(&SEED).unwrap()
+}
+
+fn public() -> PublicKey {
+    signer().public::<Ours>()
 }
 
 #[test]
 fn made_and_read_back() {
-    let bytes = build::<Ours>(&header(), "uses net\n", &files(), &SEED).unwrap();
-    let package = open::<Ours>(&bytes, &[public()]).unwrap();
+    let bytes = build::<Ours>(&header(), "uses net\n", &files(), &signer(), &[0; 32]).unwrap();
+    let package = open::<Ours>(&bytes, &[public()], CLASSIC).unwrap();
     assert_eq!(package.header, header());
     assert_eq!(package.manifest, "uses net\n");
     assert_eq!(package.files, files());
     assert_eq!(package.signer, public());
-    let empty = build::<Ours>(&Header { needs: Vec::new(), summary: String::new(), ..header() }, "", &[], &SEED).unwrap();
-    assert!(open::<Ours>(&empty, &[public()]).unwrap().files.is_empty());
+    let empty = build::<Ours>(&Header { needs: Vec::new(), summary: String::new(), ..header() }, "", &[], &signer(), &[0; 32]).unwrap();
+    assert!(open::<Ours>(&empty, &[public()], CLASSIC).unwrap().files.is_empty());
 }
 
 #[cfg(feature = "audited")]
 #[test]
 fn either_suite_reads_the_others() {
-    let bytes = build::<Ours>(&header(), "", &files(), &SEED).unwrap();
-    assert!(open::<crypto::Audited>(&bytes, &[public()]).is_ok());
-    let bytes = build::<crypto::Audited>(&header(), "", &files(), &SEED).unwrap();
-    assert!(open::<Ours>(&bytes, &[public()]).is_ok());
+    let bytes = build::<Ours>(&header(), "", &files(), &signer(), &[0; 32]).unwrap();
+    assert!(open::<crypto::Audited>(&bytes, &[public()], CLASSIC).is_ok());
+    let bytes = build::<crypto::Audited>(&header(), "", &files(), &signer(), &[0; 32]).unwrap();
+    assert!(open::<Ours>(&bytes, &[public()], CLASSIC).is_ok());
 }
 
 #[test]
 fn every_byte_changed_is_refused() {
-    let bytes = build::<Ours>(&header(), "uses net\n", &files(), &SEED).unwrap();
+    let bytes = build::<Ours>(&header(), "uses net\n", &files(), &signer(), &[0; 32]).unwrap();
     for at in 0..bytes.len() {
         let mut changed = bytes.clone();
         changed[at] ^= 0x20;
-        assert!(open::<Ours>(&changed, &[public()]).is_err(), "byte {at}");
+        assert!(open::<Ours>(&changed, &[public()], CLASSIC).is_err(), "byte {at}");
     }
-    assert_eq!(open::<Ours>(&bytes, &[Ours::ed25519_public(&[4; 32])]), Err(Error::Signature(signature::Refused::UntrustedKey)));
-    assert_eq!(open::<Ours>(&bytes[..bytes.len() - 1], &[public()]), Err(Error::Signature(signature::Refused::Unsigned)));
+    assert_eq!(open::<Ours>(&bytes, &[PublicKey::Ed25519(Ours::ed25519_public(&[4; 32]))], CLASSIC), Err(Error::Signature(signature::Refused::UntrustedKey)));
+    assert_eq!(open::<Ours>(&bytes[..bytes.len() - 1], &[public()], CLASSIC), Err(Error::Signature(signature::Refused::Unsigned)));
 }
 
 /// The signed bytes of a package with this header text, manifest and
@@ -84,7 +92,7 @@ fn raw(header: &str, manifest: &[u8], table: &[Row], data: &[u8]) -> Vec<u8> {
 }
 
 fn read(bytes: &[u8]) -> Result<Package<'_>, Error> {
-    parse::<Ours>(bytes, [0; 32])
+    parse::<Ours>(bytes, PublicKey::Ed25519([0; 32]))
 }
 
 const GOOD: &str = "package a\nversion 1.0.0\n";
@@ -178,13 +186,13 @@ fn paths_that_clash() {
 #[test]
 fn what_build_will_not_make() {
     let dir_with_bytes = [Entry { kind: Kind::Directory, mode: 0o755, path: "d", bytes: b"x" }];
-    assert_eq!(build::<Ours>(&header(), "", &dir_with_bytes, &SEED), Err(Error::Entry));
+    assert_eq!(build::<Ours>(&header(), "", &dir_with_bytes, &signer(), &[0; 32]), Err(Error::Entry));
     let bad_name = Header { name: String::from("Hello"), ..header() };
-    assert!(build::<Ours>(&bad_name, "", &[], &SEED).is_err());
+    assert!(build::<Ours>(&bad_name, "", &[], &signer(), &[0; 32]).is_err());
     let long = "p".repeat(PATH_MAX + 1);
     let long_path = [Entry { kind: Kind::File, mode: 0, path: &long, bytes: b"" }];
-    assert_eq!(build::<Ours>(&header(), "", &long_path, &SEED), Err(Error::Entry));
-    assert_eq!(build::<Ours>(&header(), &"m".repeat(MANIFEST_MAX + 1), &[], &SEED), Err(Error::TooBig));
+    assert_eq!(build::<Ours>(&header(), "", &long_path, &signer(), &[0; 32]), Err(Error::Entry));
+    assert_eq!(build::<Ours>(&header(), &"m".repeat(MANIFEST_MAX + 1), &[], &signer(), &[0; 32]), Err(Error::TooBig));
 }
 
 #[test]
@@ -231,8 +239,106 @@ fn packagefs_directory_is_kept_out() {
 
 #[test]
 fn a_header_peeked() {
-    let bytes = build::<Ours>(&header(), "", &files(), &SEED).unwrap();
+    let bytes = build::<Ours>(&header(), "", &files(), &signer(), &[0; 32]).unwrap();
     assert_eq!(peek_header(&bytes[..200]), Ok(header()));
     assert_eq!(peek_header(b"TAAJPKG0"), Err(Error::NotAPackage));
     assert_eq!(peek_header(&bytes[..12]), Err(Error::Truncated));
+}
+
+// ---- hybrid signatures (pkgsig-pq-1) ----
+
+/// A hybrid key from a seed of `byte`s: its Ed25519 half's seed is 32 of
+/// them.
+fn hybrid(byte: u8) -> Signer {
+    Signer::from_seed::<Ours>(&[byte; signature::SEED_HYBRID]).unwrap()
+}
+
+#[test]
+fn a_hybrid_package() {
+    let key = hybrid(6);
+    let public = key.public::<Ours>();
+    let bytes = build::<Ours>(&header(), "uses net\n", &files(), &key, &[1; 32]).unwrap();
+    for policy in [Policy::AcceptClassic, Policy::RequireHybrid] {
+        let package = open::<Ours>(&bytes, &[public.clone()], policy).unwrap();
+        assert_eq!((package.header, package.files, package.signer), (header(), files(), public.clone()));
+    }
+    // Either half of its signature wrong: refused.
+    let block = bytes.len() - signature::BLOCK_HYBRID;
+    for at in [block, block + 2000, bytes.len() - 64, bytes.len() - 1] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 0x04;
+        assert_eq!(open::<Ours>(&changed, &[public.clone()], CLASSIC), Err(Error::Signature(signature::Refused::Forged)), "byte {at}");
+    }
+    // Not by another hybrid key, nor by its own Ed25519 half as a key.
+    let half = PublicKey::Ed25519(Ours::ed25519_public(&[6; 32]));
+    assert_eq!(open::<Ours>(&bytes, &[hybrid(7).public::<Ours>(), half], CLASSIC), Err(Error::Signature(signature::Refused::UntrustedKey)));
+}
+
+#[cfg(feature = "audited")]
+#[test]
+fn either_suite_reads_the_others_hybrid() {
+    let public = hybrid(6).public::<Ours>();
+    let bytes = build::<Ours>(&header(), "", &files(), &hybrid(6), &[1; 32]).unwrap();
+    assert!(open::<crypto::Audited>(&bytes, &[public.clone()], Policy::RequireHybrid).is_ok());
+    let audited = Signer::from_seed::<crypto::Audited>(&[6; 64]).unwrap();
+    let bytes = build::<crypto::Audited>(&header(), "", &files(), &audited, &[1; 32]).unwrap();
+    assert!(open::<Ours>(&bytes, &[public], Policy::RequireHybrid).is_ok());
+}
+
+#[test]
+fn a_classic_package_under_each_policy() {
+    let bytes = build::<Ours>(&header(), "", &files(), &signer(), &[0; 32]).unwrap();
+    assert!(open::<Ours>(&bytes, &[public()], Policy::AcceptClassic).is_ok());
+    assert_eq!(open::<Ours>(&bytes, &[public()], Policy::RequireHybrid), Err(Error::Signature(signature::Refused::ClassicOnly)));
+    assert_eq!(
+        alloc::format!("{}", Error::Signature(signature::Refused::ClassicOnly)),
+        "signed with Ed25519 alone, and hybrid signatures are required"
+    );
+}
+
+#[test]
+fn a_hybrid_package_downgraded_is_refused() {
+    let key = hybrid(6);
+    let public = key.public::<Ours>();
+    let half = PublicKey::Ed25519(Ours::ed25519_public(&[6; 32]));
+    let bytes = build::<Ours>(&header(), "", &files(), &key, &[1; 32]).unwrap();
+    let unsigned = &bytes[..bytes.len() - signature::BLOCK_HYBRID];
+    // Its ML-DSA half stripped, the rest made a version 1 block.
+    let mut stripped = unsigned.to_vec();
+    let mut tail = bytes[bytes.len() - signature::BLOCK..].to_vec();
+    tail[4] = signature::VERSION;
+    tail[5] = signature::ED25519;
+    tail[6..38].copy_from_slice(&half.id::<Ours>());
+    stripped.extend_from_slice(&tail);
+    // Signed afresh with the Ed25519 half alone: what someone who could
+    // forge Ed25519 - or had stolen that half - would make.
+    let mut resigned = unsigned.to_vec();
+    resigned.extend_from_slice(&signature::sign::<Ours>(CONTEXT, unsigned, &Signer::from_seed::<Ours>(&[6; 32]).unwrap(), &[0; 32]));
+    let refused = |bytes: &[u8], trusted: &[PublicKey]| open::<Ours>(bytes, trusted, CLASSIC).err();
+    let refusal = |why| Some(Error::Signature(why));
+    for down in [&stripped, &resigned] {
+        // Even under the policy that takes Ed25519 alone: the key trusted
+        // is hybrid.
+        assert_eq!(refused(down, &[public.clone()]), refusal(signature::Refused::UntrustedKey));
+        assert_eq!(refused(down, &[public.clone(), half.clone()]), refusal(signature::Refused::Downgraded));
+        assert_eq!(open::<Ours>(down, &[public.clone()], Policy::RequireHybrid).err(), refusal(signature::Refused::ClassicOnly));
+    }
+    // The half trusted alone, the hybrid key not: the stripped half was
+    // made over a version 2 message, and is no version 1 signature.
+    assert_eq!(refused(&stripped, &[half.clone()]), refusal(signature::Refused::Forged));
+    assert_eq!(
+        alloc::format!("{}", Error::Signature(signature::Refused::Downgraded)),
+        "signed with Ed25519 alone by a key trusted only as hybrid"
+    );
+}
+
+#[test]
+fn the_policy_file() {
+    assert_eq!(active::policy(None), Policy::AcceptClassic);
+    assert_eq!(active::policy(Some(b"classic\n")), Policy::AcceptClassic);
+    assert_eq!(active::policy(Some(b"hybrid\n")), Policy::RequireHybrid);
+    // Not understood: not loosened.
+    for text in [&b""[..], b"Classic", b"classic hybrid", b"none"] {
+        assert_eq!(active::policy(Some(text)), Policy::RequireHybrid, "{text:?}");
+    }
 }

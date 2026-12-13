@@ -77,7 +77,13 @@ fn serve(stream: &mut TcpStream, config: ServerConfig) -> Result<(), String> {
 }
 
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    let command = taaj::command_line();
+    // TAAJ_PQ_BACKEND=portable (pq-avx2-1): ML-KEM by the portable build
+    // even where AVX2 is usable - to compare, or to test.
+    if command.environment.iter().any(|word| word == "TAAJ_PQ_BACKEND=portable") {
+        let _ = crypto::audited::set_backend(crypto::audited::Backend::Baseline);
+    }
+    let arguments = command.arguments;
     let usage = "usage: tlsserve PORT COUNT KEY CERTIFICATE...";
     let (Some(port), Some(count), Some(key), chain) = (
         arguments.first().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p != 0),
@@ -133,6 +139,9 @@ fn main() -> i64 {
         }
     };
     println!("tlsserve: listening on port {port}");
+    // Which build of mlkem-native its X25519MLKEM768 runs on (pq-avx2-1):
+    // chosen now, by CPUID and XCR0, and the same for every connection.
+    println!("tlsserve: ML-KEM-768 by {}", crypto::audited::mlkem_backend());
     let mut served = 0;
     while served < count {
         let mut stream = match listener.accept_until(u64::MAX) {
