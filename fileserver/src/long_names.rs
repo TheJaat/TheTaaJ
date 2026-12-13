@@ -151,8 +151,22 @@ fn ntfs_long_names() {
     assert!(Command::new(tool("mkntfs").unwrap()).args(["-F", "-Q", "-q"]).arg(&image).status().unwrap().success());
     assert!(Command::new(tool("ntfs-3g").unwrap()).arg(&image).arg(&m).status().unwrap().success());
     put_names(&m);
-    assert!(Command::new(tool("fusermount").unwrap()).arg("-u").arg(&m).status().unwrap().success());
+    unmount(&m);
     let bytes = std::fs::read(&image).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     read(&mut NtfsStore::mount(ntfs::MemDevice(bytes), false).unwrap(), "NTFS");
+}
+
+/// Unmounts what ntfs-3g mounted at `m`. Tried for five seconds: on a busy
+/// host something may still look at the new mount (a desktop's indexer),
+/// and it is "busy" for a moment (night-b19's second full run).
+pub(crate) fn unmount(m: &std::path::Path) {
+    let tool = ["/usr/sbin", "/sbin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join("fusermount")).find(|p| p.exists()).unwrap();
+    for _ in 0..50 {
+        if std::process::Command::new(&tool).arg("-u").arg(m).status().unwrap().success() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("fusermount -u {}: still busy", m.display());
 }

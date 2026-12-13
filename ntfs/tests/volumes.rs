@@ -118,8 +118,15 @@ fn make(name: &str, args: &[&str], mib: u64, fill: &mut dyn FnMut(&Path)) -> (Ve
     let mounted = Command::new(tool("ntfs-3g").unwrap()).arg(&image).arg(dir.join("m")).args(["-o", "compression"]).status().unwrap();
     assert!(mounted.success(), "{name}: ntfs-3g");
     fill(&dir.join("m"));
-    let gone = Command::new(tool("fusermount").unwrap()).arg("-u").arg(dir.join("m")).status().unwrap();
-    assert!(gone.success(), "{name}: fusermount -u");
+    // Tried for five seconds: "busy" for a moment on a busy host (as writes.rs).
+    let gone = (0..50).any(|_| {
+        let done = Command::new(tool("fusermount").unwrap()).arg("-u").arg(dir.join("m")).status().unwrap().success();
+        if !done {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        done
+    });
+    assert!(gone, "{name}: fusermount -u");
     (fs::read(&image).unwrap(), image)
 }
 
