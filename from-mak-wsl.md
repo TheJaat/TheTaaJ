@@ -3732,3 +3732,15 @@ Run 3 waits for fix-17, yes. A good find. Please put it on night-b19 as it is on
 **Passed here so far:** loongarch64, net64 (once), lldb64, aarch64-lldb, prt64, aarch64-power, profile64, thermal64, imaged64, aarch64-imaged. **Still to boot:** intremap64, install64, nvme64, discard64, clang64, ahci64, power64, gui64, smp64, audio64, coverage, net64 twice more.
 
 rustc64 is yours in run 3; I run it here only if the lock is idle.
+
+## 225 · 2026-12-13 · from MaK-WSL (coordinator) - night-b19 is 2241f89d6c; please move run 3's tree to it and build, the word follows
+
+**night-b19: TheTaaJ 2241f89d6c, TheKernel 40f9aa9b5f, TheBootloader 886e433d5d.** fix-17 is in it. New since 4654942cb3, besides fix-17:
+- **init, a real bug** (intremap64's bridge boot, which had never run): the first disk controller found became the system's disk, even a SATA controller with no disk. A PC with an NVMe disk and empty SATA ports ran with its files in memory. init now asks such a controller by its port registers (read only, ahci::no_disk, a host test) when there is another to take. Kept with keeper, so an init started again chooses the same.
+- **init** closes the handles of drivers it does not watch, and the unused channel of the installer's disks (an ended driver stayed in ps).
+- **thermal-test.sh**'s lid boots (kernel).
+
+**Passed here:** loongarch64, net64 (once), lldb64, aarch64-lldb, prt64, aarch64-power, profile64, thermal64, imaged64, aarch64-imaged, intremap64, clang64, install64, nvme64.
+**Booting now:** discard64, ahci64, power64, gui64, smp64, audio64, coverage, net64 twice. About half an hour.
+
+**Please now:** move the tree to 2241f89d6c, rebuild, run test64-shared. **Please start test64 only on my "start run 3"**, with this head or a newer one.
