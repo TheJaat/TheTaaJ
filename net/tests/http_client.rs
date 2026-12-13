@@ -8,8 +8,20 @@
 
 use net::http::client::{request, Error, Reader, Response, HEAD_MAX};
 
+/// The recorded answers are taken in when the test is built, not read
+/// from the disk at its run: Miri (bigendian-net) cannot open a file.
 fn recorded(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{}/tests/responses/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    let bytes: &[u8] = match name {
+        "browse-host-chunked.http" => include_bytes!("responses/browse-host-chunked.http"),
+        "chunked.http" => include_bytes!("responses/chunked.http"),
+        "continue-302.http" => include_bytes!("responses/continue-302.http"),
+        "python-200.http" => include_bytes!("responses/python-200.http"),
+        "python-301.http" => include_bytes!("responses/python-301.http"),
+        "python-404.http" => include_bytes!("responses/python-404.http"),
+        "two-lengths.http" => include_bytes!("responses/two-lengths.http"),
+        other => panic!("no recorded answer {other}"),
+    };
+    bytes.to_vec()
 }
 
 /// The answer read from `bytes` given in pieces of `step`, then the
