@@ -100,6 +100,12 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
 10. **`aarch64-noncoherent-test`: NVMe's interrupt 1 not raised on CPU 1.** The test gives QEMU a device tree without the bridge's "dma-coherent", written out from a machine of one CPU, and k79-a64-spread-1 gave the NVMe boot four: the kernel started the CPUs its tree names. Now a tree for each number of CPUs.
 11. **`bigendian-aml`** timed firmware that loops for ever (under 5 s), and Miri is a thousand times slower: the result is checked there, not the time.
 
+Booted here on 2026-12-13 with 1 to 11 in: `stick64-test`, `sdhci64-test` and `aarch64-sound-test` pass. The others came further and met the next fault:
+
+12. **ahci with several disks had no interrupts at all** (`ahci64-test` and `iommu64-amd-test`: "fs has not answered for 4 s"; `aarch64-noncoherent-test`: a mount of 1 to 5 s). ahci-ports-2's `several` starts each disk with no line of its own, since the line is the ringing thread's. `start` gave that same "none" to the crate, which then switches the port's interrupts off (PxIE = 0). No doorbell ever rang: each transfer ended at `serve_queued`'s look once a second, or when the next request came. The start line said "MSI interrupts" all the same. Any PC whose system disk is on SATA would have had it, once init offered ahci the extra channels (5). *Fix:* `start` is told that the line is rung for it, and the port raises it; the line says "polled" when it is.
+13. **`power64-test`** expected the kernel's line without GPE0's registers, which gpe-1 added to it. The power program itself is right: `poweroff` switched the PC off.
+14. **`aarch64-touch-test`**'s tap was a long press: `qmp-type.py` lifted a finger with its own tracking id, and QEMU hands the number on as it is. A lift is -1.
+
 Two fixes of their own came in here, as each is of a failure in the batches' full tests: `lend-race-1` (K65, a server that could be forgotten by the scheduler: `aarch64-thread-test`) and `lossy-wait-1` (`lossy64-test`). Their journals have the proofs.
 
 4 to 6 are from days of development with no boots: none of the three had been booted before this run. Their boots are the next run's.

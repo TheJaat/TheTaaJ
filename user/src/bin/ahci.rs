@@ -372,9 +372,15 @@ fn start_lpm(disk: &mut ahci::Disk<Registers>, hba_vendor: u16) {
     }
 }
 
-fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interrupt: Option<Handle>, port: Option<usize>) -> Result<Sata, i64> {
+fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interrupt: Option<Handle>, rung: bool, port: Option<usize>) -> Result<Sata, i64> {
+    // `rung`: the line is another thread's, which rings this disk's
+    // doorbell (`several`). The disk does not wait on the line itself,
+    // but its port must raise it all the same: switched off (as it was,
+    // ahci64-test on night-b19), nothing rang, and every transfer ended
+    // only at `serve_queued`'s look once a second.
+    let interrupts = interrupt.is_some() || rung;
     let hba = Registers { base, size, interrupt };
-    let disk = ahci::Disk::start_on(hba, dma, interrupt.is_some(), port).map_err(|why| {
+    let disk = ahci::Disk::start_on(hba, dma, interrupts, port).map_err(|why| {
         println!("[ahci] the controller would not start: {why}");
         5
     })?;
@@ -397,11 +403,11 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
         // A 4Kn disk (ahci-4kn-1) says so; 512-byte ones as before.
         Logical(disk.logical()),
         Depth(disk.queued(), disk.depth().min(DEPTH_MAX)),
-        match (info.msix, info.msi, interrupt.is_some()) {
+        match (info.msix, info.msi, interrupts) {
+            (_, _, false) => "polled",
             (true, ..) => "MSI-X interrupts",
             (_, true, _) => "MSI interrupts",
-            (.., true) => "its pin's interrupts (wired)",
-            _ => "polled",
+            _ => "its pin's interrupts (wired)",
         }
     );
     let mut disk = disk;
@@ -517,7 +523,7 @@ fn main() -> i64 {
     // device, one handle.
     let direct = taaj::device::coherent(handle).then_some(handle);
     if extras.is_empty() {
-        let mut sata = match start(&info, mapped, first, interrupt, None) {
+        let mut sata = match start(&info, mapped, first, interrupt, false, None) {
             Ok(sata) => sata,
             Err(code) => return code,
         };
@@ -547,16 +553,16 @@ fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt
         return 5;
     };
     // Every disk polls when it waits itself (IDENTIFY, a flush): the line
-    // is the ringing thread's alone.
+    // is the ringing thread's alone. Its port raises it all the same.
     let mut disks = alloc::vec::Vec::new();
-    match start(info, mapped, first, None, Some(port)) {
+    match start(info, mapped, first, None, interrupt.is_some(), Some(port)) {
         Ok(sata) => disks.push((sata, channels)),
         Err(code) => return code,
     }
     for (n, &(dma, physical, writers, readers)) in extras.iter().enumerate() {
         let started = ports.get(n + 1).copied().ok_or(0).and_then(|port| {
             let dma = dma_of(dma, physical, None)?;
-            start(info, mapped, dma, None, Some(port))
+            start(info, mapped, dma, None, interrupt.is_some(), Some(port))
         });
         match started {
             Ok(sata) => disks.push((sata, (writers, readers))),
