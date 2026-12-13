@@ -77,3 +77,22 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
 ## Merged forward (2026-12-12)
 
 `night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b6`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). K263's row in era-25.md, changed on both sides, was merged by its words; this batch's own disks (64 MiB, made by its tests) are not the test disk.
+
+## The first full test (2026-12-12, 23:14): what was the batch's own
+
+1. **`lldb64-test` and `aarch64-lldb-test`: "bt did not show libc's start under main".**
+   - Evidence: lldb's `bt` has `main`, `c::begin`, `__taaj_c_start`, `_start` on x86-64, and `main`, `c::begin` on AArch64. Nothing past `_start`.
+   - Cause: the check wanted `__taaj_c_start` as frame 2 and `_start` as frame 3. night-b2 gave libc's start a function of its own (`c::begin`, for its small frame), after lldb-1 was written.
+   - Fix: `lldb-test.sh` takes either as frame 2, and `_start` as frame 3 or 4; the stack must still end at `_start`, with no frame after it.
+   - Proof: the new checks on both machines' saved output of that night pass; with a frame at 0xc put after `_start` they fail, as they should. Not yet booted again.
+2. **`cmake64`: "mv: cannot stat cmake-4.2.3.tar.gz.part".**
+   - Evidence: `cmake64` and `cmake-aarch64` both said "downloading" in the same second.
+   - Cause: `make -j` runs `build-cmake.sh` for both CPUs at once, and they share the download, the source tree, the host's ninja and the configuration.
+   - Fix: the shared steps under a lock (`flock`) beside the tarball. `build-python.sh` and `build-git.sh` share only their download, the same way: locked too.
+3. **`cmake-aarch64`: "Cannot find appropriate Ninja processor on this system".**
+   - Evidence: `cmake_bootstrap.log` has "Try: /usr/bin/make".
+   - Cause: `make test64` passes `MAKE=/usr/bin/make` in the environment, and CMake's bootstrap takes `MAKE` over the ninja it finds on PATH. Built alone by hand, without `MAKE` there, it worked.
+   - Fix: `build-cmake.sh` gives the bootstrap `MAKE` as its own ninja.
+   - Proof: the bootstrap alone, with `MAKE=/usr/bin/make`: the same error (exit 8); with the ninja: exit 0 and a `build.ninja`.
+
+The others that failed in that try (`aarch64-libmake-test`, `aarch64-mnt-test`, `screen64-test`, `aarch64-ninja-test`, `kill64-test`, `basics64-test`) are selftest panics and unanswered services, most with "CPU 0 had no tick" beside them; the PC was short of memory (another program on it held 12 GB). Their retry says whether any is the batch's.

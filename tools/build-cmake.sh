@@ -66,6 +66,13 @@ mkdir -p "$ROOT/host-tools" "$OUT"
 OUT=$(cd "$OUT" && pwd)
 TOP=$(dirname "$OUT")
 SRC=$TOP/cmake-$VERSION
+# Steps 1 and 2 are both CPUs' (the tarball, the tree, the host's ninja
+# and configuration), and make -j runs this for both at once: one at a
+# time, the second finding them made. Without this the first mv took the
+# download from under the second, and the next time the two would have
+# unpacked into one tree (cmake64 and cmake-aarch64, night-b7).
+exec 9> "$TARBALL.lock"
+flock 9
 if [ ! -f "$TARBALL" ]; then
     echo "build-cmake: downloading cmake-$VERSION.tar.gz (12 MB)..."
     curl -sSfL -o "$TARBALL.part" "https://github.com/Kitware/CMake/releases/download/v$VERSION/cmake-$VERSION.tar.gz" \
@@ -108,9 +115,13 @@ if [ ! -f "$HOST/Bootstrap.cmk/build.ninja" ]; then
     chmod +x "$SRC/bootstrap-configure"
     rm -rf "$HOST"
     mkdir -p "$HOST"
-    (cd "$HOST" && PATH="$HOST_NINJA:$PATH" CC=clang CXX=clang++ "$SRC/bootstrap-configure" --generator=Ninja > configure.log 2>&1) \
+    # MAKE said: the bootstrap takes the caller's over the ninja it finds on
+    # PATH, and make test64 has MAKE=/usr/bin/make in its environment ("Cannot
+    # find appropriate Ninja processor": cmake-aarch64, night-b7).
+    (cd "$HOST" && PATH="$HOST_NINJA:$PATH" MAKE="$HOST_NINJA/ninja" CC=clang CXX=clang++ "$SRC/bootstrap-configure" --generator=Ninja > configure.log 2>&1) \
         || { tail -20 "$HOST/configure.log" >&2; echo "build-cmake: the bootstrap's configuration failed ($HOST/configure.log)" >&2; exit 1; }
 fi
+exec 9>&-
 
 # 3. The same build, for TheTaaJ.
 python3 -I - "$HOST" "$OUT" "$CFLAGS -std=gnu11 -D__TAAJ__ -w" \

@@ -55,12 +55,18 @@ esac
 mkdir -p "$ROOT/host-tools" "$OUT"
 OUT=$(cd "$OUT" && pwd)
 SRC=$OUT/git-$VERSION
+# One at a time: make -j builds it for both CPUs at once, and the two
+# downloaded into the same .part - the first mv took it from under the
+# second (cmake64, night-b7).
+exec 9> "$TARBALL.lock"
+flock 9
 if [ ! -f "$TARBALL" ]; then
     echo "build-git: downloading git-$VERSION.tar.xz (8 MB)..."
     curl -sSfL -o "$TARBALL.part" "https://www.kernel.org/pub/software/scm/git/git-$VERSION.tar.xz" \
         || { echo "build-git: the download failed" >&2; exit 1; }
     mv "$TARBALL.part" "$TARBALL"
 fi
+exec 9>&-
 echo "$SHA256  $TARBALL" | sha256sum -c --quiet - \
     || { echo "build-git: $TARBALL is not git $VERSION's source (its SHA-256 differs); remove it to download again" >&2; exit 1; }
 
