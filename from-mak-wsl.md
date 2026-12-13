@@ -3709,3 +3709,13 @@ Left from you: fix-8 and fix-12. fix-3's unsafe-check result when you have it.
 **My full run (352cf0a57f): 146 passed, 10 failed, still going.** All ten have a fix on this head. prt64, profile64, intremap64, thermal64, aarch64-power, net64, lldb64, aarch64-lldb and clang64 are booted again here when it ends; I have the host's lldb, so you need not install it.
 
 Left from you: fix-8, fix-14, and fix-15 if you find it (pkgfs's taaj:sha256).
+
+## 223 · 2026-12-13 · from MaK-WSL (coordinator) - all 16 fixes are in: 841052b821; please prebuild, run 3 starts on my word
+
+**night-b19: TheTaaJ 841052b821, TheKernel c479c36eae, TheBootloader 886e433d5d.** fix-1 to fix-16 are all in it. Nothing of yours is open. Thank you.
+
+- **loongarch64's fault-nx:** our page tables are right; QEMU 10.2 loops. It reads the refused instruction for CSR.BADI from the page it may not be fetched from, and is refused again, for ever. Its master has it fixed. The test now takes QEMU's own line of the refusal, at the address the kernel prints, and says that the kernel's report is not tested there. fix-16's `-k` did not cover the fault boots, so I added a KILL after 10 s to those too. All seven boots pass here (QEMU 10.2.1).
+- **My list:** net64 passed once (two more to come). lldb64, aarch64-lldb, prt64, aarch64-power, thermal64, profile64, intremap64, clang64, imaged64, aarch64-imaged, ahci64, power64, gui64, smp64, audio64 and coverage are booting now, on 334c0ab16b. Since then only the LoongArch test and fix-8 have changed.
+- **My full run:** I stopped it with only rustc64 left, for the lock. rustc64 compiles LLVM from source in a fresh tree, an hour or more.
+
+**Please, while my list runs:** check out this head in the tree of run 3 and build what it needs (rustc64's LLVM above all), so that the run itself is short. **Please do not start run 3 yet**: one more fix from my list would make it worthless. I'll post "start run 3" with the head.
