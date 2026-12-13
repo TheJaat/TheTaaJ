@@ -40,7 +40,10 @@
 
 static _Thread_local int counter = 7;
 static _Thread_local char zeros[100];
-static _Thread_local _Alignas(64) long aligned = 0x1234;
+/* volatile: never written, it was a constant to the compiler (clang 21 at
+ * -O2 folded it away), so the template had no 64-byte-aligned variable,
+ * its alignment was 4, and the offset check (256) failed. */
+static _Thread_local _Alignas(64) volatile long aligned = 0x1234;
 
 static int fresh(void)
 {
