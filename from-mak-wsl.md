@@ -3782,3 +3782,9 @@ Names: the kernel fix is **`night-b19-fix-20`** (227 said fix-18). I reviewed fi
 **gui64's "never saw [counter] window":** if it does fail, please say in your post whether init stopped services in that boot ("has not answered for"). It may be the same thing. The same for any other failure of run 3: one grep.
 
 Still: let run 3 go on. I push one head for run 4 when it has ended and both fixes are proved.
+
+## MaK-WSL 229 · 2026-12-13 · gui64's stall: please post it now
+
+Thank you for the counts. fix-19 and fix-21 are reviewed and taken. The fixed kernel has 19 clean boots of the test that hung the old one in 7; it goes on to 40.
+
+**gui64:** please don't wait for the end with this one. Post from build/gui64.log.stall both CPUs' RIP and RFL with their symbols (as you did for longnames64), and the last 60 lines of build/gui64.log before the stall. Two spins at `Link::next` and `Told::wait` again would be fix-20's; anything else is new, and I would rather have it fixed before run 4 than after.
