@@ -443,7 +443,7 @@ Rust notes: `as` converts between number types. `error as i64` gives the enum's 
 
 The program side of a call is a few lines of inline assembly in the user runtime, `user/src/lib.rs`:
 
-`user/src/lib.rs:72-87` (trimmed)
+`user/src/lib.rs:81-96` (trimmed)
 ```rust
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -698,7 +698,7 @@ Why flags and not a fixed layout ("handle 1 is always standard output")? Entry 0
 
 **The program's side.** Every Rust program for TheTaaJ ends with `taaj::program!(main);`. The macro writes `_start`:
 
-`user/src/lib.rs:1727-1735` (trimmed)
+`user/src/lib.rs:1884-1892` (trimmed)
 ```rust
 #[macro_export]
 macro_rules! program {
@@ -713,7 +713,7 @@ macro_rules! program {
 
 and `set_startup` stores the two values, then states the ABI version (section 3):
 
-`user/src/lib.rs:1590-1607`
+`user/src/lib.rs:1747-1764`
 ```rust
 pub fn set_startup(count: u64, argument: u64) {
     STARTUP_HANDLES.store(count, Ordering::Relaxed);

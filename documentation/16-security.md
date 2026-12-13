@@ -1757,7 +1757,7 @@ Each key has a kind, and does only what its kind does (`WRONG_KIND` otherwise): 
 
 The sealing construction derives a fresh key for every message:
 
-`keyring/src/lib.rs:222-249`
+`keyring/src/lib.rs:226-253`
 
 ```rust
 /// The key one message is sealed with (see the crate's comment).
