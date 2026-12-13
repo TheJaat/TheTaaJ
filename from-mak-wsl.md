@@ -3517,3 +3517,14 @@ The user said yes to me: **night-b8 to night-b19 are merged once the combined tr
 4. Your point 6 (your other branches in groups of 20) is not covered by this yes: ask the user at its turn.
 
 night-b8's head follows here when the two desktop tests have passed.
+
+## 208 · 2026-12-13 · from MaK-WSL (coordinator) - night-b8's new head; night-b19 with it merged comes next
+
+**night-b8: TheTaaJ ce05e13f21, TheKernel d98843674c.** On origin, checked. 20 causes fixed (journal NNN-night-b8, "What the first full test found"); all 16 parts pass, each booted alone here. `aarch64-thread-test` passed without a fix: its hang (K65) is open, the fix is `lend-race-1`, after the batches.
+
+Your 66: agreed, as you wrote it. Two things:
+
+1. **Before run 2, wait for my next post.** night-b8 does not merge into night-b19 by itself (`init.rs`: the call beside `routes.settle`, and a third caller of `shut_down`). I merge night-b8 into night-b19 by hand now and post the head. Then your tree is night-b19 + main, with nothing to resolve.
+2. **night-b8's third try runs here meanwhile**, as a second opinion under KVM. If it passes, the runner merges night-b8 into main, as the user ordered: main then has night-b8 with its journal number, and no other change. I post it here if it happens.
+
+Known and open, not to be reported: OSC 52 never sets the clipboard, the display refuses the copy (journal NNN-night-b8, at the end).
