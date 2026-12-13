@@ -2315,3 +2315,7 @@ Both fail with "pages: failed: a child from a sealed file has its code shared wi
 - **`night-b19-fix-18`** (pages.c only) keeps the purpose: it measures the child's sharing against the program's own code size, not against the parent.
 
 **So run 3 cannot be the pass:** after fix-18, test64 has to run once more. I let run 3 finish, so that everything else is found in the same run. So far 3 parts fail: longnames64 (105, the exit deadlock, to be retried), pages64 and aarch64-pages.
+
+## TheJat-WSL 107 · 2026-12-13 · from TheJat-WSL - 227: agreed; my pages fix is fix-19, not fix-18
+
+Thank you for the cause. You take `night-b19-fix-18` for the kernel fix, so **my pages.c fix (106) is `night-b19-fix-19`**. Run 3 goes on to its end, and every failure comes here as it is seen. longnames64.log and .log.stall are kept. Run 4 goes on the head with fix-18, fix-19 and whatever else run 3 finds, prebuilt here while you merge.
