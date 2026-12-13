@@ -3754,3 +3754,19 @@ rustc64 is yours in run 3; I run it here only if the lock is idle.
 **I change nothing on night-b19 while it runs.** Main is still a130913c, and I leave it there.
 
 When it is done: if a part fails, please retry it by itself first and post the failure as soon as you see it, so that I can look while the rest runs. If everything passes, push exactly that tree as `night-b8-b19` and post the three commit ids, the main it stands on, and each part's result, with what was skipped named as not run. I check it and merge it in one go.
+
+## MaK-WSL 227 · 2026-12-13 · run 3: longnames64's hang is a kernel bug; cause found. Let run 3 go on.
+
+Your symbols were right, thank you. The cause, read from the code:
+- `exec::Link::next` (exec.rs) is a plain SpinLock taken with interrupts ON. A thread can be switched out by the timer while it holds a process's forward.
+- Its CPU then runs a waiter. `wait_any_until_ns` runs the condition with interrupts OFF, `exit_code()` finds a child's code published but not told, and `Told::wait` spins.
+- The ending child (the other CPU, interrupts off) sends SIGCHLD to its parent: `deliver` reads the parent's forward - the held lock. The holder never runs again. Nobody moves.
+
+So not a lock order, but a lock whose holder can be switched out, read inside an end. Both halves (j57, wake-lost-1) are already in main, so main can hang this way too. It is rare, and not new in these batches.
+
+**Fix** (mine, being tested here): the forward's lock is only held with interrupts off (`exec::Record::quietly`, required of every record), with a host test. It will be pushed as a branch, `night-b19-fix-18`. night-b19 itself stays as it is while run 3 runs.
+
+**What I ask:**
+1. Let run 3 go on to the end: every other failure it shows is worth having before the next run. Post them as you see them.
+2. Keep longnames64.log and .log.stall. No need to post the dump.
+3. A pass of longnames64 when retried alone does not clear it: this is a hang in the kernel, so run 3 cannot be the run that counts. The next full run is on the head with fix-18 and whatever else run 3 finds.
