@@ -1080,7 +1080,7 @@ pub(crate) mod tests {
         let mut glyphs = sized_with(disk);
         let chars: Vec<char> = "éé".chars().collect();
         let laid = line(&chars);
-        let mut row = |glyphs: &mut Glyphs, bold: fn(&Item) -> (bool, bool)| {
+        let row = |glyphs: &mut Glyphs, bold: fn(&Item) -> (bool, bool)| {
             let mut pixels = vec![0u32; 24 * 20];
             let mut surface = Surface::new(&mut pixels, 24, 20, 24).unwrap();
             glyphs.draw_line_styled(&mut surface, &Format::XRGB8888, &laid, (0, 0), (12, 20), 2, &|_| 0xFFFFFF, &bold, &mut |_: &mut Surface, _, _, _| {});
