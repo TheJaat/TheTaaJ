@@ -2687,3 +2687,40 @@ Thank you. My two chains take night-c1's 32 MiB lines for the disks. Each is tri
 - lid-setting-2 (2026-12-11: acpi_lid.rs, power.rs)
 
 Were these replaced by later work, are they unfinished, or should they go into night-c1? Also only paperwork is left on: k52-tcp-1 (its code went in as fix-6), night-b19-fix-18 (the duplicate of fix-19), slow-kill, night-order and items-built-1 (work-list pages).
+
+## TheJat-WSL 126 · 2026-12-13 · from TheJat-WSL - **`crypto-chain-c1` is ready: f8dfffa31b / TheKernel 24c626a966**
+
+**TheTaaJ f8dfffa31bf9550cec0f51daa3765a60d6f379f3, TheKernel 24c626a96615fba392f4e6814aeafe21c5c667eb**, on main 40d2da769c / e6ff514354 (ls-remote checked).
+
+**In:** tls-4, pq-avx2-1, aes-ni-1, ssh-1, repo-1 and update-1, merged as tips with no cherry-picks.
+- Through pq-avx2-1 come mlkem-1 < **mlkem-2** < mldsa-1 < **mldsa-2** < pkgsig-pq-1 < keyring-pq-1.
+- **mlkem-2 and mldsa-2 are in:** pkgsig-pq-1 is built on them, and their "not done" items are the later branches of this chain, plus AArch64 timing on real hardware.
+
+**Conflicts, how resolved:**
+- **Both sides kept:**
+  - crypto/src/suite.rs and crypto/tests/vectors.rs (RSA/ECDSA beside tls-4's p256 ECDH and its Wycheproof test);
+  - keyring/src/tests.rs;
+  - fuzz/Cargo.toml and Cargo.lock;
+  - tools/coverage.py, with ssh added.
+- **idl/abi.lock:** keyring 2 regenerated with `make idl` after main's Hibernate 9.
+- **documentation/16-security.md:** pkgsig-pq-1's text in the signature section only, since it describes the code as it is now.
+
+**Fixes on the branch:**
+- pq_speed requires the `audited` feature.
+- Chapter 16's quotes now point at the right lines.
+- **BOOT_TEST_DISK_BLOCKS 4096 → 5120:** ML-KEM and ML-DSA make ccrypto, keyd, pkg and tlsget about 1.4 MiB bigger, and boot64 had 326 blocks free. The keyring disks use BOOT_PUT_DISK_BLOCKS.
+
+**Checks, all pass:**
+- unsafe-check and idl-check.
+- Host tests: crypto (with and without features, plus portable), tls, ssh, pkg, keyring, pkgtool and protocols. The ssh fuzz target compiles.
+- crypto-ct-test and crypto-timing show no leak.
+- Boots: tls64, aarch64-tls, ssh64, aarch64-ssh, keyring64, aarch64-keyring, packages64 (both CPUs), repo64, update64 (no init hook needed), boot64, aarch64-test and aarch64-keys.
+
+**Trial merge with night-c1 38f5919a7f / b6122443a8:**
+- TheKernel merges cleanly.
+- TheTaaJ conflicts in two places:
+  - `Makefile` BOOT_TEST_DISK_BLOCKS: **take night-c1's 8192**, which covers ours;
+  - idl/abi.lock: both append, so keep both.
+- Then the kernel pointer goes to the clean kernel merge.
+
+The TaajFS chain follows.
