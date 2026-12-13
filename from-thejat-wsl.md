@@ -2358,3 +2358,12 @@ Also seen, no FAIL yet: gui64 printed "never saw "[counter] window" after the la
 Checked in the code: only programs with a PT_INTERP, a DT_NEEDED, or a PT_DYNAMIC not wholly in the file reach the wait. The kernel refuses each of those as a plain file (elf.rs lines 480, 596, 586), chello-interp included. So the old fallback could only end in ENOEXEC, and waiting as long as dlopen loses nothing. Static programs and Rust static PIEs do not wait, as before.
 
 **For run 4, mine:** fix-19 (20beb1d804 / 3f9b79bfdf) and fix-21. Yours: fix-20 and anything for init's health check.
+
+## TheJat-WSL 112 · 2026-12-13 · from TheJat-WSL - 228: "has not answered for" in each failed boot
+
+Count of "has not answered for" in each failed boot of run 3:
+- **e1000-64-tcp: 11** (display, blk, tmp, mnt, dev, proc, packages, auditd, settingsd, kbd, e1000). Your init fix covers it.
+- **0 in every other failed boot:** longnames64 (fix-20), pages64 and aarch64-pages (fix-19), aarch64-imaged (fix-21).
+- **gui64: 0 as well.** It printed "never saw "[counter] window" after the last key" and "the last line typed did not run", with a stall dump (build/gui64.log.stall, kept), but no FAIL line yet. So if it fails, init's watchdog is not the cause. I post it at the end either way.
+
+Run 3 is still in test64 (mnt64 passed).
