@@ -1005,12 +1005,14 @@ fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInf
             devices::target_name(number)
         );
     }
-    // The driver has its copies. `look_out` stays open, so that the
-    // driver's read-only channel is not closed under it.
-    for handle in [info_tx, info_rx, requests, look_in] {
+    // The driver has its copies. `look_out` too: nobody reads this disk
+    // by the read-only channel. The driver finds it closed and serves
+    // the other (`block_service`), as it does when init is started
+    // again. Kept open, it stayed for as long as init ran, the driver
+    // ended or not (intremap64-test).
+    for handle in [info_tx, info_rx, requests, look_in, look_out] {
         let _ = taaj::close(handle);
     }
-    let _ = look_out;
 }
 
 /// The GPU's driver, watched (desktop-8): what a driver started again
@@ -1531,8 +1533,8 @@ fn main() -> i64 {
     // The other disks' drivers (K12; several since K76), each started
     // once and not watched: only the installer uses them, by the names
     // "install.disk", "install.disk.2", "install.disk.3", and nothing on
-    // them is the system's. Their read-only channels are kept in the
-    // driver, unused. A missing disk: its channel is closed, and the
+    // them is the system's. Their read-only channels are closed from the
+    // start, unused. A missing disk: its channel is closed, and the
     // installer is told at once.
     let mut target_outs = [0; devices::TARGETS];
     // A system disk on SATA (ahci-ports-3, K9): the controller may hold
@@ -1581,9 +1583,8 @@ fn main() -> i64 {
                 });
                 match (dma, taaj::channel_create()) {
                     (Some((memory, physical, _)), Ok((look_in, look_out))) => {
-                        // look_out stays open, as start_target's: the
-                        // driver's read-only channel is not closed under it.
-                        let _ = look_out;
+                        // Not used, as start_target's.
+                        let _ = taaj::close(look_out);
                         ahci_extras.push((physical, memory, target_in, look_in));
                         keeper.keep(kept, &[1], &[target_out]);
                         println!("[init] \"{}\" offered to ahci, for a further disk on its controller", devices::target_name(number));
