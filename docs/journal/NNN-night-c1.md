@@ -39,3 +39,9 @@ Where two branches changed the same thing:
 
 - `make test64` (the whole of it). For the bugs above: `make boot64-test imaged64-test`.
 - init's stops of services in passing boots were looked into too (seven boots' logs, TheJat-WSL): each comes right after the test's own order to stall, so init's limits are not too strict.
+
+## night-c1-fix-1 (TheJat-WSL, run c1)
+
+- Evidence: `aarch64-netinfo-test` in run c1: "the defaults shown were not the lease's, the admin's, the lease's: dhcp 10.0.2.2|route default none|admin 10.0.2.3|dhcp 10.0.2.2|". The table had shown the three defaults it should, and the service had said each change; init stopped nothing.
+- Cause: the kernel wrote "[net] IPv6: ... on the wire" just after the prompt ("taaj:/bin> [net] IPv6: ..."), so the echo of the next typed line, "route default none", landed alone on its line. netinfo-test.sh read the defaults with `^route +default ` and the table's order with `^route +`, and a typed route command matches both.
+- Fix: both read only table lines, which always say how their network is reached: `^route +[^ ]+ +(by way of|straight on) `. The script's other matches either want a whole table line (`... on 0, admin$`) or a program's answer (`route: `, `ping: `), which no typed command gives. Checked over run c1's failed aarch64 log (new: dhcp 10.0.2.2|admin 10.0.2.3|dhcp 10.0.2.2|, the echo left out) and its passing x86_64 one (the same, the table's eight lines either way). TheKernel night-c1-fix-1 (on b8157afe8c).
