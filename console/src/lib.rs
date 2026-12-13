@@ -3043,6 +3043,20 @@ mod tests {
         write(&mut g, "\x1b[0;38;2;95;135;175mc");
         assert_eq!(rgb(&g, 2, 0).0, Colour::Index(67));
         assert_eq!(g.direct.iter().filter(|&&w| w != 0).count(), 2);
+        // A reset grid has no slots; one of another layout is not adopted.
+        g.reset(80, 24);
+        assert!(g.direct.iter().all(|&w| w == 0));
+        assert!(g.adopt(80, 24));
+        g.layout = 1;
+        assert!(!g.adopt(80, 24), "another layout is not taken for this one");
+        // Any word in a slot is a colour.
+        g.direct = [u32::MAX; DIRECT_COLOURS];
+        let _ = (g.foreground(Attr(DIRECT | 5)), g.background(Attr(u32::MAX)));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // 40000 colours: more than an hour there (night-b19, run 3)
+    fn more_colours_than_slots_of_term_7() {
         // A gradient over many screens: every colour exact while it is in
         // sight - slots of colours scrolled away and gone from the history
         // are freed and taken again.
@@ -3068,13 +3082,10 @@ mod tests {
         assert!(oldest >= 400);
         assert!(matches!(g.foreground(Attr(g.history.cell(oldest, 0).1)), Colour::Index(16..=255)), "the oldest history line kept close");
         assert!(matches!(g.foreground(Attr(g.history.cell(1, 79).1)), Colour::Rgb(..)), "the newest kept exactly");
-        // A reset grid has no slots; a grid of another layout is not
-        // adopted.
+        // A reset grid has no slots.
         g.reset(80, 24);
         assert!(g.direct.iter().all(|&w| w == 0));
         assert!(g.adopt(80, 24));
-        g.layout = 1;
-        assert!(!g.adopt(80, 24), "another layout is not taken for this one");
         // The slots change, and the terminal is told to draw again.
         let mut g = Grid::new(10, 2);
         let before = g.colours_generation();
@@ -3082,9 +3093,6 @@ mod tests {
             write(&mut g, &format!("\x1b[2J\x1b[3J\x1b[38;2;{};{};{}mx", n >> 8, n & 255, 1));
         }
         assert_ne!(g.colours_generation(), before);
-        // Any word in a slot is a colour.
-        g.direct = [u32::MAX; DIRECT_COLOURS];
-        let _ = (g.foreground(Attr(DIRECT | 5)), g.background(Attr(u32::MAX)));
     }
 
     #[test]

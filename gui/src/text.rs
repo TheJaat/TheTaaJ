@@ -2664,6 +2664,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // a pattern's steps over 20000 characters: too slow there
     fn a_pathological_pattern_on_a_long_line_ends() {
         let line = "a".repeat(20_000);
         let mut e = editor(&line);
@@ -2694,6 +2695,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // millions of a pattern's steps: too slow there
     fn a_replace_all_too_slow_changes_nothing() {
         // edit-9: `a.*b|a` on a long line of a's - each match's first
         // choice runs on to the line's end - is quadratic over the line;

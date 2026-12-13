@@ -699,6 +699,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // the widest history filled and wrapped twice: too slow there
     fn a_full_history_narrowed_to_one_column_is_bounded_and_whole() {
         let mut g = grid(MAX_COLUMNS, 50);
         let long: String = (0..MAX_COLUMNS - 1).map(|k| char::from(b'a' + (k % 26) as u8)).collect();
