@@ -122,7 +122,7 @@ fn read(store: &mut impl Store, what: &str) {
 #[test]
 fn ext4_long_names() {
     let Some(mkfs) = tool("mkfs.ext4") else {
-        std::eprintln!("mkfs.ext4 is not installed: not tested");
+        std::eprintln!("skipped: mkfs.ext4 is not here (sudo apt install e2fsprogs): not tested");
         return;
     };
     let dir = scratch("ext4");
@@ -138,7 +138,7 @@ fn ext4_long_names() {
 #[test]
 fn ntfs_long_names() {
     if ["mkntfs", "ntfs-3g", "fusermount"].iter().any(|t| tool(t).is_none()) || !Path::new("/dev/fuse").exists() {
-        std::eprintln!("mkntfs, ntfs-3g or FUSE is not here: not tested");
+        std::eprintln!("skipped: mkntfs, ntfs-3g or FUSE is not here (sudo apt install ntfs-3g fuse3): not tested");
         return;
     }
     let dir = scratch("ntfs");

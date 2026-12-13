@@ -280,7 +280,7 @@ mod tests {
     fn volume() -> Option<Ext4Store<MemDevice>> {
         let mkfs = ["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"].into_iter().find(|p| Path::new(p).exists());
         let Some(mkfs) = mkfs else {
-            std::eprintln!("mkfs.ext4 is not installed: not tested");
+            std::eprintln!("skipped: mkfs.ext4 is not here (sudo apt install e2fsprogs): not tested");
             return None;
         };
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(alloc::format!("target/ext4-store-{}-{:?}", std::process::id(), std::thread::current().id()));

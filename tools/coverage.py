@@ -23,6 +23,13 @@ percent, rounded down. A crate under its floor fails: a change that
 adds code without tests, or removes tests, shows. The floor only rises
 (--raise); lowering it is done by hand, in a commit that says why.
 
+A test that cannot run here says so on stderr, in one wording:
+`skipped: <tool> is not here (sudo apt install <package>)`. The tests
+run with `--nocapture` so those lines are seen; each crate's, repeats
+removed, is printed under its line, and the crate counts as failed: its
+number would otherwise look like the code's, without the tests that
+need the tool.
+
 Its own build directory (build/coverage), so the normal builds are not
 rebuilt after it. Not part of make test64: a second build of every
 crate, about 3 minutes.
@@ -73,7 +80,7 @@ def floors():
 
 
 def measure(crate, rust, profdata, cov):
-    """(lines covered %, functions covered %, lines), or raises."""
+    """(lines covered %, functions covered %, lines, skip lines), or raises."""
     where = os.path.join(ROOT, crate)
     raw = os.path.join(OUT, "raw", crate.replace("/", "-"))
     shutil.rmtree(raw, ignore_errors=True)
@@ -83,10 +90,11 @@ def measure(crate, rust, profdata, cov):
                CARGO_TARGET_DIR=os.path.join(OUT, "target"),
                LLVM_PROFILE_FILE=os.path.join(raw, "%p-%m.profraw"))
     cargo = ["rustup", "run", rust, "cargo", "test", "--tests", "--target", HOST]
-    done = subprocess.run(cargo + ["-q"], cwd=where, env=env, capture_output=True, text=True)
+    done = subprocess.run(cargo + ["-q", "--", "--nocapture"], cwd=where, env=env, capture_output=True, text=True)
     if done.returncode != 0:
         tail = (done.stdout + done.stderr).strip().splitlines()[-6:]
         raise RuntimeError("its tests failed:\n    " + "\n    ".join(tail))
+    skips = list(dict.fromkeys(re.findall(r"^skipped: .*$", done.stdout + done.stderr, re.M)))
     listed = subprocess.run(cargo + ["--no-run", "--message-format=json"], cwd=where, env=env,
                             capture_output=True, text=True, check=True).stdout
     programs = [m["executable"] for m in map(json.loads, listed.splitlines())
@@ -101,7 +109,7 @@ def measure(crate, rust, profdata, cov):
     report = subprocess.run([cov, "export", "-format=lcov", "-instr-profile", merged,
                              f"-ignore-filename-regex={IGNORE}"] + objects + [os.path.join(where, "src")],
                             capture_output=True, text=True, check=True).stdout
-    return count(report)
+    return count(report) + (skips,)
 
 
 def test_lines(path):
@@ -181,7 +189,7 @@ def main():
     for crate in crates:
         start = time.time()
         try:
-            lines, functions, count = measure(crate, rust, profdata, cov)
+            lines, functions, count, skips = measure(crate, rust, profdata, cov)
         except (RuntimeError, subprocess.CalledProcessError) as why:
             print(f"{crate:<16} FAILED: {why}")
             failed = True
@@ -194,6 +202,9 @@ def main():
             failed = True
         print(f"{crate:<16} {lines:6.1f}% {functions:6.1f}% {count:8}  {least if least is not None else '-':>5}  "
               f"{int(time.time() - start):7}{mark}", flush=True)
+        for skip in skips:
+            print(f"{'':<16} its tests {skip}")
+        failed = failed or bool(skips)
     if raising:
         for crate, lines in measured.items():
             floor[crate] = max(floor.get(crate, 0), int(lines))
@@ -206,7 +217,7 @@ def main():
                     out.write(f"{crate} {floor[crate]}\n")
         print(f"coverage: floor written to {os.path.relpath(FLOOR, ROOT)}")
     if failed:
-        print("coverage: FAILED - a crate's tests failed, or it fell below its floor")
+        print("coverage: FAILED - a crate's tests failed or were skipped, or it fell below its floor")
         sys.exit(1)
     print("coverage: every crate at or above its floor")
 

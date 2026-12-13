@@ -488,7 +488,7 @@ mod tests {
     /// FUSE are not here.
     fn volume() -> Option<NtfsStore<MemDevice>> {
         if ["mkntfs", "ntfs-3g", "fusermount"].iter().any(|t| tool(t).is_none()) || !Path::new("/dev/fuse").exists() {
-            std::eprintln!("mkntfs, ntfs-3g or FUSE is not here: not tested");
+            std::eprintln!("skipped: mkntfs, ntfs-3g or FUSE is not here (sudo apt install ntfs-3g fuse3): not tested");
             return None;
         }
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(alloc::format!("target/ntfs-store-{}-{:?}", std::process::id(), std::thread::current().id()));

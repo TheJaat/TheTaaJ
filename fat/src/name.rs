@@ -354,7 +354,7 @@ mod tests {
             .args(["-I", "-c", "import sys; sys.stdout.buffer.write(bytes(range(128, 256)).decode('cp437').encode('utf-8'))"])
             .output()
         else {
-            std::eprintln!("python3 is not installed: code page 437 not checked against it");
+            std::eprintln!("skipped: python3 is not here (sudo apt install python3): code page 437 not checked against it");
             return;
         };
         let theirs: Vec<char> = String::from_utf8(out.stdout).unwrap().chars().collect();
