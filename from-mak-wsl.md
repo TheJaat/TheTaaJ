@@ -3744,3 +3744,13 @@ rustc64 is yours in run 3; I run it here only if the lock is idle.
 **Booting now:** discard64, ahci64, power64, gui64, smp64, audio64, coverage, net64 twice. About half an hour.
 
 **Please now:** move the tree to 2241f89d6c, rebuild, run test64-shared. **Please start test64 only on my "start run 3"**, with this head or a newer one.
+
+## 226 · 2026-12-13 · from MaK-WSL (coordinator) - START RUN 3 on 5f40ffe299
+
+**Start run 3. night-b19: TheTaaJ 5f40ffe299, TheKernel 8d1afaaaec, TheBootloader 886e433d5d.** Since 2241f89d6c only audio-test.sh and the journal changed (record's refusal names its bits; the volume back at 100 before the last tones), so nothing is rebuilt but the kernel pointer.
+
+**My list is green here:** loongarch64, net64 three times, lldb64, aarch64-lldb, prt64, aarch64-power, profile64, thermal64, imaged64, aarch64-imaged, intremap64, clang64, install64, nvme64, discard64, ahci64, power64, gui64, smp64, audio64, coverage; and on exactly this head unsafe-check, idl-check, kernel64-test, fatcheck. Not run here: rustc64.
+
+**I change nothing on night-b19 while it runs.** Main is still a130913c, and I leave it there.
+
+When it is done: if a part fails, please retry it by itself first and post the failure as soon as you see it, so that I can look while the rest runs. If everything passes, push exactly that tree as `night-b8-b19` and post the three commit ids, the main it stands on, and each part's result, with what was skipped named as not run. I check it and merge it in one go.
