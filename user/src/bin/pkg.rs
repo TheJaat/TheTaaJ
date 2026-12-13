@@ -12,6 +12,15 @@
 //!                         it the one kept is used
 //!   pkg fetch NAME...     from the index taken: each fetched, with what
 //!                         it needs and is not in use, then added
+//!   pkg rollback          the set an update replaced, back in use (J102)
+//!   pkg confirm           that set let go, and its packages removed:
+//!                         the new set has run
+//!
+//! An update keeps the set it replaced - /packages/active.previous, and
+//! every package it names - until `pkg confirm`; `pkg rollback` puts it
+//! back. Each is one RENAME on the disk, so a crash leaves one set or
+//! the other in use (pkg::switch). An update made while a set is kept
+//! keeps that one: the last set confirmed.
 //!
 //! A SOURCE is `https://HOST[:PORT]/PATH` - the server's certificate
 //! under one in /packages/anchors - or a directory, a USB stick's say
@@ -28,8 +37,8 @@
 //! here - one package or several, added, replaced or removed - is one
 //! new list put in the old one's place, a RENAME over it, which the
 //! disk makes in one step. A crash leaves the old set or the new one.
-//! The packages a new list names are on the disk before it; files only
-//! the old list named are removed after.
+//! The packages a new list names are on the disk before it; files no
+//! list names - in use, or kept - are removed after.
 //!
 //! The keys trusted are the files in /packages/trusted - Ed25519 keys or
 //! hybrid ones (Ed25519 and ML-DSA-65, pkgsig-pq-1) - and the policy,
@@ -49,6 +58,7 @@ use fileserver::protocol::{self, Status};
 use pkg::active::{self, Active};
 use pkg::fetch::{Download, Source};
 use pkg::repo::{self, Index, Listed, Seen};
+use pkg::switch::{self, Disk};
 use pkg::{Header, Version};
 use taaj::files::{open, FileError, Files};
 use taaj::{eprintln, println};
@@ -63,7 +73,7 @@ mod https;
 
 taaj::program!(main);
 
-const USAGE: &str = "usage: pkg list | pkg add FILE... | pkg remove NAME... | pkg update [SOURCE] | pkg fetch NAME...";
+const USAGE: &str = "usage: pkg list | pkg add FILE... | pkg remove NAME... | pkg update [SOURCE] | pkg fetch NAME... | pkg rollback | pkg confirm";
 
 /// A path from the disk's root, whatever this program's directory.
 fn at_root(path: &str) -> String {
@@ -91,11 +101,49 @@ fn peek(files: &Files, name: &str, version: Version) -> Result<Header, String> {
     pkg::peek_header(&front).map_err(|error| alloc::format!("{path}: {error}"))
 }
 
-/// `list` put in use: written beside the list, then in its place.
-fn put_in_use(files: &Files, list: &Active) -> Result<(), String> {
-    let new = at_root(active::LIST_NEW);
-    files.write(&new, list.text().as_bytes()).map_err(|error| alloc::format!("{new}: {}", error.describe()))?;
-    files.rename(&new, &at_root(active::LIST)).map_err(|error| alloc::format!("/{}: {}", active::LIST, error.describe()))
+/// The disk, as pkg::switch sees it.
+struct OnDisk<'a>(&'a Files);
+
+impl Disk for OnDisk<'_> {
+    fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let mut bytes = Vec::new();
+        match self.0.read(&at_root(path), |piece| bytes.extend_from_slice(piece)) {
+            Ok(_) => Ok(Some(bytes)),
+            Err(FileError::Refused(Status::NotFound)) => Ok(None),
+            Err(error) => Err(alloc::format!("/{path}: {}", error.describe())),
+        }
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.0.write(&at_root(path), bytes).map(|_| ()).map_err(|error| alloc::format!("/{path}: {}", error.describe()))
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        self.0.rename(&at_root(from), &at_root(to)).map_err(|error| alloc::format!("/{to}: {}", error.describe()))
+    }
+    fn remove(&mut self, path: &str) -> Result<(), String> {
+        self.0.remove(&at_root(path)).map_err(|error| alloc::format!("/{path}: {}", error.describe()))
+    }
+    fn files(&mut self, directory: &str) -> Result<Vec<String>, String> {
+        let mut names = Vec::new();
+        self.0
+            .list(&at_root(directory), |name, kind, _| {
+                if kind == fileserver::protocol::Kind::File {
+                    names.push(String::from(name));
+                }
+            })
+            .map_err(|error| alloc::format!("/{directory}: {}", error.describe()))?;
+        Ok(names)
+    }
+}
+
+/// `list` put in use (pkg::switch): with `keep`, an update, the set it
+/// replaces kept. Then the package files no list names are removed.
+fn put_in_use(files: &Files, list: &Active, keep: bool) -> Result<(), String> {
+    switch::switch(&mut OnDisk(files), list, keep)?;
+    // In use now: a clean-up that fails is said, and left for the next.
+    if let Err(why) = switch::collect(&mut OnDisk(files)) {
+        eprintln!("pkg: in use, but the old packages are not removed: {why}");
+    }
+    Ok(())
 }
 
 /// Whether every package of `list` would have what it needs: `added`
@@ -142,6 +190,11 @@ fn copy(files: &Files, from: &str, to: &str) -> Result<(), String> {
 
 fn list(files: &Files) -> Result<(), String> {
     let list = read_list(files)?;
+    match switch::read(&mut OnDisk(files), switch::PREVIOUS) {
+        Ok(Some(kept)) => println!("pkg: kept until pkg confirm (pkg rollback goes back to it): {}", names(&kept)),
+        Ok(None) => {}
+        Err(why) => println!("pkg: {why}"),
+    }
     if list.packages.is_empty() {
         println!("no packages in use");
     }
@@ -157,7 +210,7 @@ fn list(files: &Files) -> Result<(), String> {
 
 /// Each of `paths` checked and put in use; with `listed`, each must
 /// also be the package its entry (the same place in `listed`) says.
-fn add(files: &Files, paths: &[String], listed: Option<&[Listed]>) -> Result<(), String> {
+fn add(files: &Files, paths: &[String], listed: Option<&[Listed]>, keep: bool) -> Result<(), String> {
     let keys = packagefile::trusted(files, "/");
     if keys.keys.is_empty() {
         return Err(alloc::format!("no keys trusted in /{}: nothing can be added", active::TRUSTED));
@@ -197,13 +250,7 @@ fn add(files: &Files, paths: &[String], listed: Option<&[Listed]>) -> Result<(),
         copy(files, path, &part)?;
         files.rename(&part, &to).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
     }
-    put_in_use(files, &list)?;
-    // Only then are the versions replaced let go.
-    for (name, old, new) in &replaced {
-        if old != new {
-            let _ = files.remove(&at_root(&active::file(name, *old)));
-        }
-    }
+    put_in_use(files, &list, keep)?;
     for (_, header) in &added {
         match replaced.iter().find(|(name, ..)| *name == header.name) {
             Some((_, old, _)) if *old != header.version => println!("pkg: {} {} in use, in place of {old}", header.name, header.version),
@@ -222,9 +269,8 @@ fn remove(files: &Files, names: &[String]) -> Result<(), String> {
         gone.push((name.clone(), version));
     }
     needs_met(files, &list, &[])?;
-    put_in_use(files, &list)?;
+    put_in_use(files, &list, false)?;
     for (name, version) in &gone {
-        let _ = files.remove(&at_root(&active::file(name, *version)));
         println!("pkg: {name} {version} no longer in use");
     }
     Ok(())
@@ -444,7 +490,7 @@ fn with_needs(index: &Index, list: &Active, names: &[String]) -> Result<Vec<List
 
 /// `wanted` fetched from `source` into /tmp, each checked, then added
 /// as one change; the copies in /tmp removed however it ends.
-fn fetch_and_add(files: &Files, source: &Source, wanted: &[Listed]) -> Result<(), String> {
+fn fetch_and_add(files: &Files, source: &Source, wanted: &[Listed], keep: bool) -> Result<(), String> {
     let mut paths: Vec<String> = Vec::new();
     let mut done = Ok(());
     for listed in wanted {
@@ -457,7 +503,7 @@ fn fetch_and_add(files: &Files, source: &Source, wanted: &[Listed]) -> Result<()
         println!("pkg: {} {} fetched, {} bytes, its SHA-256 the index's", listed.name, listed.version, listed.size);
     }
     if done.is_ok() {
-        done = add(files, &paths, Some(wanted));
+        done = add(files, &paths, Some(wanted), keep);
     }
     for path in &paths {
         let _ = files.remove(path);
@@ -479,14 +525,47 @@ fn update(files: &Files, given: Option<&String>) -> Result<(), String> {
         println!("pkg: nothing in use has a newer version there");
         return Ok(());
     }
-    fetch_and_add(files, &source, &with_needs(&index, &list, &newer)?)
+    fetch_and_add(files, &source, &with_needs(&index, &list, &newer)?, true)?;
+    if let Ok(Some(kept)) = switch::read(&mut OnDisk(files), switch::PREVIOUS) {
+        println!("pkg: the set before is kept ({}): pkg confirm once this one has run, pkg rollback to go back", names(&kept));
+    }
+    Ok(())
 }
 
 fn fetch(files: &Files, names: &[String]) -> Result<(), String> {
     let source = source(files, None)?;
     let index = kept(files)?;
     let list = read_list(files)?;
-    fetch_and_add(files, &source, &with_needs(&index, &list, names)?)
+    fetch_and_add(files, &source, &with_needs(&index, &list, names)?, false)
+}
+
+/// A set as one line: "base 1.0.0, hello 2.0.0", or "nothing".
+fn names(list: &Active) -> String {
+    if list.packages.is_empty() {
+        return String::from("nothing");
+    }
+    let each: Vec<String> = list.packages.iter().map(|(name, version)| alloc::format!("{name} {version}")).collect();
+    each.join(", ")
+}
+
+fn rollback(files: &Files) -> Result<(), String> {
+    let back = switch::rollback(&mut OnDisk(files))?;
+    println!("pkg: back to the set before the update: {}", names(&back));
+    if let Err(why) = switch::collect(&mut OnDisk(files)) {
+        eprintln!("pkg: the update's packages are not removed: {why}");
+    }
+    Ok(())
+}
+
+fn confirm(files: &Files) -> Result<(), String> {
+    match switch::confirm(&mut OnDisk(files))? {
+        None => println!("pkg: no set is kept: nothing to confirm"),
+        Some(kept) => {
+            let removed = switch::collect(&mut OnDisk(files))?;
+            println!("pkg: confirmed; the set before ({}) let go, {} package files removed", names(&kept), removed.len());
+        }
+    }
+    Ok(())
 }
 
 fn main() -> i64 {
@@ -497,7 +576,9 @@ fn main() -> i64 {
     };
     let done = match arguments.split_first() {
         Some((command, rest)) if command == "list" && rest.is_empty() => list(&files),
-        Some((command, rest)) if command == "add" && !rest.is_empty() => add(&files, rest, None),
+        Some((command, rest)) if command == "add" && !rest.is_empty() => add(&files, rest, None, false),
+        Some((command, rest)) if command == "rollback" && rest.is_empty() => rollback(&files),
+        Some((command, rest)) if command == "confirm" && rest.is_empty() => confirm(&files),
         Some((command, rest)) if command == "update" && rest.len() <= 1 => update(&files, rest.first()),
         Some((command, rest)) if command == "fetch" && !rest.is_empty() => fetch(&files, rest),
         Some((command, rest)) if command == "remove" && !rest.is_empty() => remove(&files, rest),

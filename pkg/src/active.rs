@@ -14,7 +14,8 @@
 //! list put in the old one's place (a RENAME over it, one step): a
 //! crash leaves the old list or the new one, never half of either. The
 //! packages a new list names are put on the disk before it; those only
-//! the old one named are removed after.
+//! the old one named are removed after - unless an update keeps the old
+//! set until it is confirmed (J102, pkg::switch).
 //!
 //! Nothing a package has can be put here: `valid_path` keeps
 //! `packages` for this, as it keeps `var/packages`.
