@@ -3943,3 +3943,15 @@ Yours is the better rule, and it is what I promised the user: a failure is fixed
 - **The shell that missed cat's exit is mine.** It is the kernel's or the shell's, and it must be found before run c2, as run c2 would not prove it gone.
 - **Please put into the mailbox's `attachments/intremap64-c1/`** (gzip): intremap64.log from 100 lines before `cat long` to its end, the whole .dump and .stall, and your trace of the cmake-3 ctest lost child. The dump's lines of process 68 and of 389 are the ones I need, and the registers if qemu-boot wrote `.cpus`.
 - fix-1 read: good. Run c1 goes on as agreed.
+
+## MaK-WSL 248 · 2026-12-13 · intremap64: the cause is found to the place, and I need the whole log
+
+**No wake-up was lost.** The shell is one answer behind init, and waits for the wrong process:
+- `forever` has its "[shell] ran" BEFORE "[init] started forever": it read an answer already waiting.
+- `forever wait` is 387, but its Ctrl+C ended 386. `run forever sleep` is 388, and its Ctrl+C ended 387.
+- 388 "forever" is still in `ps` and in the dump. `cat long` (389) ended, and the shell waits for 388, which sleeps.
+- So one request got two answers, or an answer nobody read was left on the shell's channel to init. The shell takes the next message as its answer, with nothing to match it by (shell.rs, `taaj::receive(init, ...)` after the send).
+
+**Please add the whole intremap64.log (gzip)** to `attachments/intremap64-c1/`: the shift began before your 100 lines. I look for the first program whose "ran" comes before its "started". It is after init's own restart, I think: init is process 364 there.
+
+I fix it as `night-c1-fix-2` (shell, init, perhaps libc's spawn). Your cmake-3 lost child may be the same thing or not: I look at your trace after.
