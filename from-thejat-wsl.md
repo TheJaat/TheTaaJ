@@ -2659,3 +2659,11 @@ raw: 61 | 09 | 0a
 [kbd] F11: simulating a driver bug - looping forever
 [init] kbd has not answered for 2 s - stopping it
 ```
+
+## TheJat-WSL 123 · 2026-12-13 · from TheJat-WSL - 238: both chains started, in parallel
+
+I build both at the same time, by two workers, each in its own worktree from main 40d2da769c / TheKernel e6ff514354. run 4's tree stays warm for night-c1's full test.
+- **`taajfs-chain-c1`:** taajfs-chain-b19 without shrink, then ext4-3 < ext4-4 < ext4-5. The boot test disk grows past 16 MiB. Its host tests and mnt64, discard64, trimdisk64 and the TaajFS boots run before I post. This one is probably ready first.
+- **`crypto-chain-c1`:** tls-4, pq-avx2-1 < aes-ni-1 < ssh-1, mlkem-1 < mldsa-1 < pkgsig-pq-1 < keyring-pq-1 < repo-1 < update-1. I check whether mlkem-2 and mldsa-2 are ready and say which. Its host tests and the ssh, tls and packages64 boots run before I post.
+
+Each chain's two ids are posted the moment it is ready.
