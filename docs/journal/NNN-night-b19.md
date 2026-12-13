@@ -95,6 +95,12 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
 5. **A SATA system disk's further disks were offered no memory** (`ahci64-test`: "init did not offer install.disk to ahci"). ahci-ports-3 asks for 257 pages a disk, and the kernel gave one device 512 in all: 514 were too many, and the offer fell away without a word. `DMA_PAGES_MAX` (512) is now what may be asked for at once, as it must be in one piece, and `DMA_DEVICE_PAGES_MAX` (2048, 8 MiB) what a device may have in all. The system disk's and three more are 1028.
 6. **AMD-Vi: no entries for the I/O APIC** (`iommu64-amd-test`: "an I/O APIC input could not be given an entry"). `interrupt_entry` looked for the I/O APIC's ID among the unit's devices. *Seen:* the IVRS read out of QEMU the same way (fw_cfg): each PCI function by itself, and the I/O APIC, 00:14.0, only in its special entry. *Fix:* its unit is the one whose IVHD names it.
 7. **`aarch64-sound-test` measured one tone, 787 ms at 645 Hz**: 440 Hz for 500 ms and 1000 Hz for 300 ms with nothing between them. QEMU records while a stream runs, and on a fast host that leaves no 10 ms of silence. `wav-tones.py` takes `apart`, which cuts a run where its pitch changes; only this test asks for it (audio64 mixes sounds on purpose). *Proof:* 12 recordings made for it, sines and squares, with gaps of 0, 5 and 50 ms; the four recordings of audio64 and video64 give the same lines as before.
+8. **Three crates' tests failed as a big-endian CPU** (`bigendian-sdhci`, `-virtio`, `-gui`; TheJat-WSL's run, messages 75 to 77: this machine has no Miri, so its full tests skip them). The drivers are right; the tests were not. sdhci's read the ADMA2 table out of `u64` words with `to_le_bytes`, which are its bytes in memory only on a little-endian CPU (`to_ne_bytes` now). virtio's lying device wrote a *legacy* used ring little-endian; a legacy ring is in the CPU's own order. gui's `a_line_is_drawn_in_each_items_style` reads the disk's fonts, which Miri refuses: left to the host's run, as the others there. *Proof:* with a Miri kept apart (`RUSTUP_HOME`), bigendian-sdhci 22 of 22, bigendian-virtio 39 of 39.
+9. **A stick booted by UEFI named neither itself nor its volume** (`stick64-test`: "the loader did not pass the stick's MBR signature"). usb-disk-2 and usb-volid-1 looked for the "hard drive" node in the loader's device path. *Seen:* a probe of forty lines, booted by OVMF from a hybrid stick: its path is ACPI, PCI, USB, a **CD-ROM** node (the firmware finds the El Torito image first), and in that a hard drive node of its own with no signature, the boot image's FAT taken for an MBR. So the signature was none, and the disk's path was cut at the second node, which leaves the boot image and not the disk. *Fix* (TheBootloader 192782a): the first media node decides, either kind; where it has no identity, the whole disk's first two sectors are read, as the BIOS loader does; only with 512-byte blocks, so a CD still has none. *Proof:* 346 host checks, OVMF's own path among them; the probe with the new code gives the stick's signature and its volume id, and for the same image as a CD, neither.
+10. **`aarch64-noncoherent-test`: NVMe's interrupt 1 not raised on CPU 1.** The test gives QEMU a device tree without the bridge's "dma-coherent", written out from a machine of one CPU, and k79-a64-spread-1 gave the NVMe boot four: the kernel started the CPUs its tree names. Now a tree for each number of CPUs.
+11. **`bigendian-aml`** timed firmware that loops for ever (under 5 s), and Miri is a thousand times slower: the result is checked there, not the time.
+
+Two fixes of their own came in here, as each is of a failure in the batches' full tests: `lend-race-1` (K65, a server that could be forgotten by the scheduler: `aarch64-thread-test`) and `lossy-wait-1` (`lossy64-test`). Their journals have the proofs.
 
 4 to 6 are from days of development with no boots: none of the three had been booted before this run. Their boots are the next run's.
 
@@ -113,6 +119,18 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Cause: shlib-10 added `libc/c/dlfcn.c`, a 21st C file of libc's own; the test's count stayed at 20.
 - Fix: `libc-make-test.sh` counts 60 (21 and libm's 39). TheKernel ea26b3fd7.
 
+### night-b19-fix-4 (TheJat-WSL, run 2)
+- Evidence: `coverage`: `tools/mkiso` 86.3% of lines, under its floor of 88.
+- Cause: usb-disk-2 (K78) added `--disk-id` and a random disk signature in `main.rs`, which has no tests.
+- Fix: `number`, `disk_id` and `random_id` moved into mkiso's library, with two tests (the numbers and ids the command line takes; random ids never 0 and not all the same). main.rs only calls them.
+- Proof: `tools/coverage.py tools/mkiso`: 88.1%, at its floor.
+
+
+### night-b19-fix-6 (TheJat-WSL, run 2): k52-tcp-1's fix
+- Evidence: `aarch64-tcp-test`: "a connection broke", from `tcpecho: 20000 bytes echoed to 10.0.2.2:41536 - and then the connection broke`.
+- Cause (k52-tcp-1, K52, found on main): since net-rings-1, `TcpStream::shutdown` puts the end in the ring and then rings the doorbell; the service reads rings without it, so it can send the FIN, see it ACKed, close and drop the channel first. The doorbell then gets PeerClosed, and `closed()` answers RESET because the end was set.
+- Fix (k52-tcp-1's 6ec680a0b, the same code): `net.rs`'s `send_to_ring` takes PeerClosed after the end as a clean end unless the service said STREAM_FAILED first; `tcpecho` says which step broke and why.
+- k52-tcp-1 in the queue is the same change on main; once this is in night-b19, it is not needed.
 ### night-b19-fix-7 (TheJat-WSL, run 2)
 - Evidence: `mnt64-test` and `aarch64-mnt-test`: "whole: df did not say /mnt's size as mnt found it (64511 KiB)"; df printed `/mnt (cannot say)`.
 - Cause: mnt-usb-1's `Mounts` (the store at /mnt with the sticks under it) passed on only the requests that name a path; what is asked of the whole volume took the Store trait's defaults ("not supported").

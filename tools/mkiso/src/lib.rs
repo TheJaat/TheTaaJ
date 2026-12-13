@@ -783,5 +783,30 @@ pub fn read_file(image: &[u8], descriptors: u64, base: u64, path: &str) -> Optio
     image.get(start..start + size as usize).map(<[u8]>::to_vec)
 }
 
+/// A number as the command line gives it: decimal, or hex after 0x.
+pub fn number(text: &str) -> Option<u64> {
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// --disk-id's number: 32 bits, and not 0 (0 is "no signature").
+pub fn disk_id(text: &str) -> Option<u32> {
+    number(text).and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0)
+}
+
+/// A random disk signature, never 0: the system's random bytes, or
+/// where there are none, the time and the process mixed.
+pub fn random_id() -> u32 {
+    use std::io::Read;
+    let mut bytes = [0u8; 4];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok() && bytes != [0; 4] {
+        return u32::from_le_bytes(bytes);
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    signature_of(&[nanos.to_le_bytes().as_slice(), &std::process::id().to_le_bytes()].concat())
+}
+
 #[cfg(test)]
 mod tests;

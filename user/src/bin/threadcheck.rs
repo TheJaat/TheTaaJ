@@ -565,6 +565,20 @@ fn lent_priority() {
         let answered = taaj::call(client, b"D", &[], &mut reply, &mut [], Some(taaj::ticks() + 50));
         assert!(answered.is_ok() && reply[0] == b'D', "a call to a waiting server was not answered in 500 ms: not lent its client's priority");
     }
+    // And many, one after the other (lend-race-1): between an answer and
+    // the next request the server gives its loan back, and a tick may
+    // take its CPU for a busy thread just then. It must be where the next
+    // call finds it, to be lent to: given back too early, about one such
+    // moment in many was never answered. With a deadline, so a lost one
+    // is said here, not waited for until the test's end.
+    let started = taaj::monotonic_ns();
+    let mut many = 0;
+    while taaj::monotonic_ns() - started < 1_500_000_000 {
+        let answered = taaj::call(client, b"M", &[], &mut reply, &mut [], Some(taaj::ticks() + 200));
+        assert!(answered.is_ok() && reply[0] == b'M', "call {many} of many was not answered in 2 s: its server, between two requests, was lent nothing");
+        many += 1;
+    }
+    println!("threadcheck: {many} calls one after the other to a server at nice 19, every one answered");
     taaj::call(client, b"Q", &[], &mut reply, &mut [], None).expect("the server's last answer");
     stop.store(true, Ordering::Relaxed);
     server.join();

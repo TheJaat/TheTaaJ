@@ -263,7 +263,8 @@ fn runaway_firmware_is_stopped_not_waited_for() {
     let mut other = Interpreter::new();
     assert_eq!(other.load(&dsdt(&[name("FRST", int(1)), while_(int(1), &[])]), &mut m), Err(Error::Budget));
     assert!(other.get("\\FRST").is_some(), "what came before stays loaded");
-    assert!(started.elapsed().as_secs() < 5, "bounded: {:?}", started.elapsed());
+    // The time is a CPU's: Miri is a thousand times slower (bigendian-aml).
+    assert!(cfg!(miri) || started.elapsed().as_secs() < 5, "bounded: {:?}", started.elapsed());
 }
 
 #[test]

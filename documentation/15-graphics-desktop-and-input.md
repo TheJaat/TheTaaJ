@@ -2695,7 +2695,7 @@ Once the drivers send frames (Track E's part of K232): QEMU's `-device virtio-mu
 
 ### Read more
 
-- [NNN touch-1: a touchscreen's gestures](../docs/journal/NNN-touch-1.md)
+- [588 touch-1: a touchscreen's gestures](../docs/journal/588-touch-1.md)
 
 ## Measuring the desktop
 
