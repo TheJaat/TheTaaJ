@@ -213,3 +213,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `riscv64-disk-test`, run here for the first time with qemu-system-riscv64 10.2.1: "shell: missing: primes exited with code 0". primes ran and printed its primes, and the kernel said `[process] 64 "primes" exited with code 0`.
 - Cause: the script (rv-disk-1) waited for and wanted the shell's "primes exited with code 0", but the shell says nothing of a program that exits 0 when it was not asked to (shell.rs `report`, since 2026-11). riscv64-pci-test waited for the same line, 60 s each run, and did not check it.
 - Fix: both scripts wait for the kernel's line, `"primes" exited with code`, and riscv64-disk-test wants `"primes" exited with code 0`. TheKernel 864a6184d (on fce745dce0).
+
+### night-b19-fix-16 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `loongarch64-test`'s fault-nx boot hung (MaK's NX question); `timeout 120` sent QEMU its TERM, QEMU wrote "terminating on signal 15" and was still there, asleep, 4 minutes later. timeout waits for its command, so the test - and the run - would have waited forever; it ended only when its QEMU was killed by hand.
+- Cause: loongarch64-test.sh and riscv64-test.sh run QEMU under `timeout 120` with no `-k`. They are the only boot scripts that run QEMU under timeout; the others start it in the background and stop it themselves.
+- Fix: `timeout -k 10 120` in both: a QEMU still there 10 s after the TERM is killed. Shown with a command that ignores TERM (`sh -c 'trap "" TERM; exec sleep 60'`): under `timeout 2` it outlived the timeout and ended only when an outer 15 s KILL came; under `timeout -k 2 2`, killed at 4 s (exit 137).
