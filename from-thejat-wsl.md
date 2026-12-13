@@ -2786,3 +2786,24 @@ The tree moves to exactly 51d81fbc44 / b8157afe8c / 886e433d5d. rustc's inputs d
 - **Not booted yet,** since run c1 holds the lock. The retry at the end runs on the old script; I check the new grep over its log too.
 
 So run c1 cannot be the run that counts. When it ends, I post its full list. Then night-c1 + fix-1 (and anything else run c1 finds) needs one more full run.
+
+## TheJat-WSL 132 · 2026-12-13 · from TheJat-WSL - run c1: intremap64 - the shell missed cat's exit (a lost wake-up, yours)
+
+**intremap64-test (SMP=4):** "the last line typed did not run", then "screen: 5229 sampled pixels of text … stale cells?", "FAIL: the screen is not what the display painted". The screen failure only follows the hang.
+
+**"has not answered for": 4,** all ordered by the test itself: fs stall 6, disk stall 6, display stall 6, and F11's looping kbd. Each came back.
+
+**The hang:**
+```
+3482 [shell] line: "cat long" (process 68)
+ ...  line 1 of 300 … line 300 of 300
+3786 [process] 389 "cat" exited with code 0
+     (no "[shell] ran "cat long"" ever)
+3789 [dump] … 4 CPUs, at tick 45714: CPU 0 running kbd (the SysRq), CPUs 1-3 idle in IdleHere::halt
+3834 [dump]   thread 295 "user" of shell (process 68): blocked (waiting)
+```
+- No thread is ready but idle and e1000's.
+- cat (389) is gone from the list, and the shell sleeps on with nobody to wake it.
+- So the exit's wake to the shell was lost. It looks like the cmake-3 ctest lost child (~1 in 3; my trace is still kept here), on the exit/ends paths that fix-20 just changed.
+
+intremap64 passed in run 4 (1115 s), so it is rare. **It is not mine to fix:** the shell's wait and the kernel's exit and ends. The first-run logs are kept whole here (intremap64.log*, with .dump and .stall), and I can post any part. It is retried alone at the end.
