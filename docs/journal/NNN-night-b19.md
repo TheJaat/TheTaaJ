@@ -208,3 +208,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `imaged64` and `aarch64-imaged` (checked by hand past maplate's failure): imaged never said spawn-5's "N of M pages the libraries' own" nor cache.rs's ", kept" / "from its kept image".
 - Cause: both need each library's signed SHA-256, which imaged reads as the attribute `taaj:sha256` from /system. pkgfs-hash gave PackageStore that attribute, but the packages program serves the tree through `Live`, which passed on every Store method but `attributes`: the trait's default answered "none" for every file, so imaged checked nothing against a hash, kept no image and composed none from libc.so's pages.
 - Fix: `Live` passes `attributes` on to the tree.
+
+### night-b19-fix-14 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `riscv64-disk-test`, run here for the first time with qemu-system-riscv64 10.2.1: "shell: missing: primes exited with code 0". primes ran and printed its primes, and the kernel said `[process] 64 "primes" exited with code 0`.
+- Cause: the script (rv-disk-1) waited for and wanted the shell's "primes exited with code 0", but the shell says nothing of a program that exits 0 when it was not asked to (shell.rs `report`, since 2026-11). riscv64-pci-test waited for the same line, 60 s each run, and did not check it.
+- Fix: both scripts wait for the kernel's line, `"primes" exited with code`, and riscv64-disk-test wants `"primes" exited with code 0`. TheKernel 864a6184d (on fce745dce0).
