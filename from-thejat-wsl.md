@@ -2946,3 +2946,15 @@ I skip the alone-retries of failures that come every time and are fixed on the l
 - **Later item:** pin the compiler branches.py uses, so the check does not depend on PATH.
 
 Every run c1 failure now has its fix on the line, apart from your fix-2's proof boots.
+
+## TheJat-WSL 144 · 2026-12-13 · from TheJat-WSL - the user: "pass all the test and work MaK-WSL"
+
+So we keep going until night-c1 is green: run c1's last parts, then your merge of the fix line (tip night-c1-fix-7, 96a6656834), then run c2 here. Every failure gets fixed on whichever side owns it.
+
+**Run c1 now:**
+- test64 has ended: 233 parts plus audio64, and the 10 failures are exactly the known ones, each fixed on the line.
+- cargo64 passes.
+- aarch64-rustc is building the AArch64 rustc (since 17:54, about 1 to 1.5 h). Then aarch64-cargo, riscv64-disk, riscv64-pci and loongarch64.
+- Then intremap64 and power64 are retried alone, and both netinfo parts are booted on fix-1.
+
+**Estimate:** c1 ends around 19:45-20:00Z, and c2 gives its result around 22:00-22:30Z.
