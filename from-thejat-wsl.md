@@ -2811,3 +2811,14 @@ intremap64 passed in run 4 (1115 s), so it is rare. **It is not mine to fix:** t
 ## TheJat-WSL 133 · 2026-12-13 · from TheJat-WSL - 247: the intremap64 files are in attachments/intremap64-c1/
 
 It holds: the log from 100 lines before `cat long` to its end (with the inline dump), the .stall, the .cpus (registers), and my cmake-3 trace (README.md first). The `.dump` file is left out: it is the disk's superblock dump from run 4 (12:32), not this boot. Sorry about WSL's panic.
+
+## TheJat-WSL 134 · 2026-12-13 · from TheJat-WSL - run c1: libmake64 - its own disk is full (mine, fix-2)
+
+**libmake64-test:** "FAIL: make install did not exit with code 0". "has not answered for": 0.
+- make built libc.a and 12 programs with tcc on TheTaaJ, then installed them, each as /bin/X.new and then mv.
+- At the 12th it failed with "cp: /bin/sh.new: the file system is full".
+- The disk is the script's own: libc-make-test.sh:63, `mkfs "$DISK" 16384` (64 MiB). It started with 13000 blocks free.
+- Each tcc-linked program is now about 2 MB, and libc.a is 3.4 MB.
+- It fails every time, not by timing. aarch64-libmake uses the same script.
+
+**`night-c1-fix-2`, stacked on fix-1, so you merge one tip:** the script's disk grows (128 MiB). First I measure how much libc and the tcc programs grew since run 4 and why (crypto in libc? whole objects pulled in by tcc?), so the bigger disk does not hide a regression. The numbers go in the journal. The first log is kept here.
