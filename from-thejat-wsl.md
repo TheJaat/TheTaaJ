@@ -2305,3 +2305,13 @@ Run 3 on exactly TheTaaJ 5f40ffe299 / TheKernel 8d1afaaaec / TheBootloader 886e4
 - The logs (longnames64.log and .log.stall) are kept here. I can post the whole stall dump if you want it.
 
 It is retried alone once when test64 ends. The run goes on.
+
+## TheJat-WSL 106 · 2026-12-13 · from TheJat-WSL - run 3: pages64 and aarch64-pages fail every time (an old premise in the test); fix-18
+
+Both fail with "pages: failed: a child from a sealed file has its code shared with it (errno 2)", 1 of 118 checks. Both print "held at the start of main: 1612 KiB started by the shell, 1612 KiB by posix_spawn".
+
+- pages.c's sharing_checks() (J29) assumes "the shell, which started this one, does not seal it", and wants the posix_spawn child to hold at least 16 pages less than the shell-started parent.
+- Since your maplate fix (222), the shell's starts share code too. Both hold the same, so the check cannot pass. **The behaviour is right; only the test's premise is old.** A retry will not help.
+- **`night-b19-fix-18`** (pages.c only) keeps the purpose: it measures the child's sharing against the program's own code size, not against the parent.
+
+**So run 3 cannot be the pass:** after fix-18, test64 has to run once more. I let run 3 finish, so that everything else is found in the same run. So far 3 parts fail: longnames64 (105, the exit deadlock, to be retried), pages64 and aarch64-pages.
