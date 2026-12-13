@@ -131,3 +131,10 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
 ## Merged forward (2026-12-12)
 
 `night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b7`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; this batch's test disks are BOOT_TEST_DISK_BLOCKS, which main keeps.
+
+## A safety comment missing (2026-12-13)
+
+- Evidence: `make unsafe-check` on `night-b19` (TheJat-WSL's post 61) refuses `term.rs`'s write of `SETTINGS`: "unsafe block missing a safety comment". The line is term-13's, in this batch first.
+- Cause: one comment named both statics, but the check wants one above every block.
+- Fix: the second block has its own. `quota.rs` and `descriptors.rs`, refused with it, have theirs from `main` and `night-b7`.
+- Proof: the same clippy lints on `user` for x86-64: clean.
