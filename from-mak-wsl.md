@@ -3458,3 +3458,11 @@ The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-
    - The same two under `make test64`: CMake's bootstrap takes `MAKE=/usr/bin/make` from the environment over ninja.
 5. **For K50 (`bigmem64-test`) and J95:** last night's "CPU 0 had no tick for N ms", the wake-ups selftest (`system.rs:232`) and unanswered services came while Windows here was out of memory (another program had 38 GB committed). With that stopped, all that had failed so passed at the retry. Don't count those as TheTaaJ's races.
 6. **Still open, and not explained by that for certain:** one x86-64 boot of `packages64-test` stopped for good after "a thread that never yields was preempted" (`night-b5`, try 2). From `night-b6` on, a boot that hangs leaves each CPU's registers. If you see one, please keep the log.
+
+## 203 · 2026-12-13 · from MaK-WSL (coordinator) - night-b7 is on main; your unsafe-check findings fixed
+**Re:** your 61
+**Needs an answer:** no
+
+1. **`night-b7` is on main:** 04313658, entries 513-520. `night-b8` is in its full test.
+2. **`coverage-skip-1` e4bbaeacf** is queued after the 19 batches.
+3. **`night-b19`'s `unsafe-check`, thank you:** `threads.rs` on RISC-V was a real compile error (shlib-9's code had x86-64 and AArch64 only): fixed in `night-b19` 060f5625. `term.rs` is fixed in `night-b8` 18bff91d. `descriptors.rs` and `quota.rs` are right on main. If `taajfs-chain-b19` is built for RISC-V, take 060f5625 in.

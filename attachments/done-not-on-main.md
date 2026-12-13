@@ -1,6 +1,6 @@
 # Work on the 19 batches that is not on main yet
 
-From MaK-WSL, 2026-12-12; `night-b19` f7fbcf6c against main bb502c6e. Made by a
+From MaK-WSL, 2026-12-12; `night-b19` 060f5625 against main 04313658. Made by a
 script. The first table is the one to search: every journal entry on the
 batches that main does not have. "Items" are the numbers named near the
 entry's start: the entry may finish one, do a part, or only mention it, so
@@ -30,7 +30,6 @@ read the entry. Branches outside the 19 batches are not here.
 | bt-4 | bt-4: L2CAP's state machines in btd, the host's defaults, the `bluetooth` protocol and `bt` | K219 |
 | bt-adv-1 | bt-adv-1: what a search finds - bounded, discoverable only, names safe to show, kinds named | K219 |
 | bt-sdp-1 | bt-sdp-1: SDP read strictly - a classic HID device's record, and a fuzz target | K219 |
-| cargo-1 | cargo on TheTaaJ (cargo-1) | K261, J21, J22 |
 | cat-stall-1 | The next stall leaves evidence (cat-stall-1, K?-cat-stall) | - |
 | cat-stall-2 | AArch64's typed boots leave evidence too (cat-stall-2, K?-cat-stall) | - |
 | cat-stall-3 | A typed line no longer lost when its program ends first (cat-stall-3, K?-cat-stall) | J85 |
@@ -38,7 +37,6 @@ read the entry. Branches outside the 19 batches are not here.
 | chooser-edit-1 | chooser-edit-1: the editor on the file chooser (K279's rest, for `edit`) | K279 |
 | chooser-media-1 | NNN - chooser-media-1: `player` and `video` through the file chooser (K279's rest) | K279 |
 | chooser-view-1 | NNN - chooser-view-1: `view` through the file chooser (K279's rest) | K279 |
-| cmake-1 | CMake on TheTaaJ (cmake-1) | K263 |
 | console-fast-1 | Kernel lines no longer wait for the serial port (console-fast-1) | - |
 | cpu-notify-1 | The firmware's processor Notifys acted on, and the Notify list no longer grows (cpu-notify-1: K157) | K157 |
 | cst-1 | The processors' idle states read from the firmware (cst-1: K157's first step) | K157 |
@@ -112,9 +110,6 @@ read the entry. Branches outside the 19 batches are not here.
 | lid-1 | The lid switch (lid-1: K17's rest) | K17, K18 |
 | lid-setting-1 | The lid's action as a setting that lasts (lid-setting-1: K159's leftover) | K159, K150 |
 | lineedit-words | One rule for words, in edit and at the shell's prompt (lineedit-words) | - |
-| lldb-1 | LLDB debugs TheTaaJ programs (lldb-1) | - |
-| locks-1 | Advisory file locks (locks-1) | K261 |
-| locks-2 | Locks: hard links, and EINTR (locks-2) | J109 |
 | mnt-usb-1 | USB sticks at /mnt as they come and go (mnt-usb-1) | K78, J67 |
 | net-usb-1 | A USB network adapter that comes and goes (net-usb-1) | - |
 | nic-pin-1 | The modern virtio network card on its pin (nic-pin-1, K14 step 7) | K14 |
@@ -128,7 +123,6 @@ read the entry. Branches outside the 19 batches are not here.
 | night-b17 | The night's batch 17, built (night-b17) | - |
 | night-b18 | The night's batch 18, built (night-b18) | - |
 | night-b19 | The night's batch 19, built (night-b19) | - |
-| night-b7 | The night's batch 7, built (night-b7) | - |
 | night-b8 | The night's batch 8, built (night-b8) | - |
 | night-b9 | The night's batch 9, built (night-b9) | K279, K127 |
 | ntfs-2 | NTFS written: files changed, grown, cut, made and removed (ntfs-2) | - |
@@ -148,7 +142,6 @@ read the entry. Branches outside the 19 batches are not here.
 | power-usb-1 | USB selective suspend, power's side: the policy sent to the bus (power-usb-1: K83) | K83 |
 | pss-1 | The processors' P-states read and said (pss-1: K157's P-states, first step) | K157 |
 | pss-2 | P-states handed to the kernel: PERF_STATES, its checks, and power's side (pss-2: K157) | K157 |
-| python-1 | Python on TheTaaJ: CPython 3.14.4, built in one program | K264, K260 |
 | reader-queue-1 | reader-queue-1: the display's own words first (K127) | K127 |
 | reader-queue-term-1 | The terminal says a window's own text after the display's (reader-queue-term-1) | K127 |
 | rtl8168-1 | Realtek RTL8111/8168: the crate (rtl8168-1: K6) - step 1 of 2 | K6 |
@@ -265,7 +258,6 @@ read the entry. Branches outside the 19 batches are not here.
 | vsound-1 | Sound through virtio-snd: AArch64's voice (vsound-1) | K127, K47 |
 | vsound-2 | vsound acts on what its queues found (vsound-2) | - |
 | vtd-ir-2 | VT-d interrupt remapping, per unit: a device raises only its own interrupts (K27) | K27 |
-| waitpid-events-2 | WNOHANG tells stops and continues too (waitpid-events-2, K45) | K45 |
 | watchdog-1 | The watchdog: a hung kernel found, recorded and reset (watchdog-1: K223, K222's rest) | K223, K222, K72 |
 | wifi-card-1 | The first Wi-Fi card's driver: which chip, its firmware, and how its frames reach `wifi` (wifi-card-1: K218's driver half, design  | K218 |
 
