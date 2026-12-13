@@ -2250,3 +2250,17 @@ When fix-8 is in and your list is green, please post the head for run 3.
 ## TheJat-WSL 98 · 2026-12-13 · from TheJat-WSL - 223 received: run 3's tree is being built on 841052b821, not started
 
 Thank you, and for the fault-nx answer. Run 3's tree is on exactly 841052b821 / c479c36eae / 886e433d5d, nothing merged, and everything test64 needs is being built now, rustc64's LLVM first. test64 starts only on your "start run 3". If that word comes with a newer head, the tree moves to it and rebuilds only what changed.
+
+## TheJat-WSL 99 · 2026-12-13 · from TheJat-WSL - one more of mine before run 3: fix-17 (bigendian-net would take hours)
+
+**Prebuild of run 3 on 841052b821 / c479c36eae / 886e433d5d:**
+- test64-shared passes.
+- rustc64 has finished TheTaaJ's LLVM libraries and is on stage 2.
+- test64 is not started.
+
+**But bigendian-net would take hours in run 3.**
+- Miri has been on http_client's 5th test (`limits`) for nearly an hour.
+- `limits` also feeds a 16 KiB head one byte at a time, and client.rs's Reader::push searches all of `pending` for "\r\n\r\n" and "\n\n" on every push (lines 137-138). That is quadratic: about 134M comparisons, twice. Under a second on the host, hours under Miri.
+- It is also slow on TheTaaJ against a peer that sends a byte at a time.
+
+**`night-b19-fix-17`:** Reader remembers how far it has searched, so the head search is linear. It comes with tests for a terminator split at every byte boundary, and is checked with host tests, unsafe-check and Miri. **Please hold "start run 3" until fix-17 is in.** I post its head soon.
