@@ -22,6 +22,7 @@ net 97
 gdbremote 96
 wifi 97
 tls 96
+ssh 97
 pkg 99
 keyring 100
 gfx 100

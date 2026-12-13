@@ -14,7 +14,8 @@
 //! list put in the old one's place (a RENAME over it, one step): a
 //! crash leaves the old list or the new one, never half of either. The
 //! packages a new list names are put on the disk before it; those only
-//! the old one named are removed after.
+//! the old one named are removed after - unless an update keeps the old
+//! set until it is confirmed (J102, pkg::switch).
 //!
 //! Nothing a package has can be put here: `valid_path` keeps
 //! `packages` for this, as it keeps `var/packages`.
@@ -30,9 +31,22 @@ pub const DIRECTORY: &str = "packages";
 /// the list's place.
 pub const LIST: &str = "packages/active";
 pub const LIST_NEW: &str = "packages/active.new";
-/// The keys trusted: each a 32-byte public key (docs/signatures.md),
-/// any name ending ".pub".
+/// The keys trusted: each a public key (docs/signatures.md) - Ed25519's
+/// 32 bytes, or a hybrid key's 1984 - any name ending ".pub".
 pub const TRUSTED: &str = "packages/trusted";
+/// Which signatures are taken (pkgsig-pq-1): a file holding "hybrid"
+/// takes only hybrid ones; "classic", or no file, takes Ed25519 alone
+/// too (from keys trusted as Ed25519 alone). Anything else takes only
+/// hybrid: a policy not understood is not loosened.
+pub const POLICY: &str = "packages/policy";
+
+/// The policy a POLICY file's `text` says.
+pub fn policy(text: Option<&[u8]>) -> crate::Policy {
+    match text.map(|text| text.trim_ascii()) {
+        None | Some(b"classic") => crate::Policy::AcceptClassic,
+        Some(_) => crate::Policy::RequireHybrid,
+    }
+}
 /// The most packages in use at once.
 pub const IN_USE_MAX: usize = 1024;
 

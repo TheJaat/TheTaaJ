@@ -3,11 +3,13 @@
  * standards' examples and checked against the answers OpenSSL gives for
  * them (crypto/tests/vectors/rfc.txt, host-argon2id.txt). The host tests
  * check every case; this checks that the library works where it runs -
- * compiled for x86_64 and AArch64, no_std, inside libc.a. Twice: ours
- * (taaj_*), then the audited libraries beside it (taaj_audited_*,
- * Monocypher and BearSSL, K177), through the same table of functions.
+ * compiled for x86_64 and AArch64, no_std, inside libc.a. Three times:
+ * ours (taaj_*) on the CPU's own instructions where it has them (K181),
+ * ours on the portable code, then the audited libraries beside it
+ * (taaj_audited_*, Monocypher and BearSSL, K177), through the same table
+ * of functions.
  *
- *   ccrypto      "crypto: N checks, all passed" */
+ *   ccrypto      "crypto: ours runs on WHAT", "crypto: N checks, all passed" */
 
 #include <stdio.h>
 #include <string.h>
@@ -37,10 +39,15 @@ struct suite {
     void (*ed25519_sign)(uint8_t signature[64], const uint8_t seed[32], const uint8_t *message, size_t length);
     int (*ed25519_verify)(const uint8_t signature[64], const uint8_t public_key[32], const uint8_t *message, size_t length);
     int (*argon2id)(uint8_t *out, size_t out_length, const uint8_t *password, size_t password_length, const uint8_t *salt, size_t salt_length, uint32_t passes, uint32_t memory_kib, uint32_t lanes);
+    void (*mldsa65_keypair)(uint8_t public_key[TAAJ_MLDSA65_PUBLIC], uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t seed[32]);
+    int (*mldsa65_sign)(uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t *message, size_t length,
+                        const uint8_t *context, size_t context_length, const uint8_t random[32]);
+    int (*mldsa65_verify)(const uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t public_key[TAAJ_MLDSA65_PUBLIC], const uint8_t *message, size_t length,
+                          const uint8_t *context, size_t context_length);
 };
 
-static const struct suite OURS = {"ours", taaj_sha256, taaj_sha512, taaj_blake2b, taaj_blake2s, taaj_hmac_sha256, taaj_hmac_sha512, taaj_hkdf_sha256, taaj_hkdf_sha512, taaj_chacha20poly1305_seal, taaj_chacha20poly1305_open, taaj_aes_gcm_seal, taaj_aes_gcm_open, taaj_x25519_public, taaj_x25519, taaj_ed25519_public, taaj_ed25519_sign, taaj_ed25519_verify, taaj_argon2id};
-static const struct suite AUDITED = {"audited", taaj_audited_sha256, taaj_audited_sha512, taaj_audited_blake2b, taaj_audited_blake2s, taaj_audited_hmac_sha256, taaj_audited_hmac_sha512, taaj_audited_hkdf_sha256, taaj_audited_hkdf_sha512, taaj_audited_chacha20poly1305_seal, taaj_audited_chacha20poly1305_open, taaj_audited_aes_gcm_seal, taaj_audited_aes_gcm_open, taaj_audited_x25519_public, taaj_audited_x25519, taaj_audited_ed25519_public, taaj_audited_ed25519_sign, taaj_audited_ed25519_verify, taaj_audited_argon2id};
+static const struct suite OURS = {"ours", taaj_sha256, taaj_sha512, taaj_blake2b, taaj_blake2s, taaj_hmac_sha256, taaj_hmac_sha512, taaj_hkdf_sha256, taaj_hkdf_sha512, taaj_chacha20poly1305_seal, taaj_chacha20poly1305_open, taaj_aes_gcm_seal, taaj_aes_gcm_open, taaj_x25519_public, taaj_x25519, taaj_ed25519_public, taaj_ed25519_sign, taaj_ed25519_verify, taaj_argon2id, taaj_mldsa65_keypair, taaj_mldsa65_sign, taaj_mldsa65_verify};
+static const struct suite AUDITED = {"audited", taaj_audited_sha256, taaj_audited_sha512, taaj_audited_blake2b, taaj_audited_blake2s, taaj_audited_hmac_sha256, taaj_audited_hmac_sha512, taaj_audited_hkdf_sha256, taaj_audited_hkdf_sha512, taaj_audited_chacha20poly1305_seal, taaj_audited_chacha20poly1305_open, taaj_audited_aes_gcm_seal, taaj_audited_aes_gcm_open, taaj_audited_x25519_public, taaj_audited_x25519, taaj_audited_ed25519_public, taaj_audited_ed25519_sign, taaj_audited_ed25519_verify, taaj_audited_argon2id, taaj_audited_mldsa65_keypair, taaj_audited_mldsa65_sign, taaj_audited_mldsa65_verify};
 
 /* The suite being checked. */
 static const struct suite *S;
@@ -162,6 +169,53 @@ static void curves(void)
     check(S->ed25519_verify(signature, public_key, (const uint8_t *)"x", 1) == -1, "but not for another message");
 }
 
+/* ML-DSA-65 (mldsa-1): Wycheproof's signing cases from the seed of 42s
+ * (mldsa_65_sign_seed_test), deterministic: the signatures' SHA-256. */
+static uint8_t mldsa_public[TAAJ_MLDSA65_PUBLIC], mldsa_secret[TAAJ_MLDSA65_SECRET], mldsa_signature[TAAJ_MLDSA65_SIGNATURE];
+
+static void post_quantum(void)
+{
+    uint8_t seed[32], zeros[32] = {0}, random[32], digest[32];
+    const uint8_t *message = (const uint8_t *)"Hello world", *context = (const uint8_t *)"Context";
+    memset(seed, 0x2a, sizeof seed);
+    S->mldsa65_keypair(mldsa_public, mldsa_secret, seed);
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, NULL, 0, zeros) == 0, "ML-DSA-65 signs");
+    S->sha256(mldsa_signature, sizeof mldsa_signature, digest);
+    check(is(digest, 32, "39fbbb0d97a52c79844213b325af823a7f16a174e00a5b3daeb3e6e6d1c89681"), "its deterministic signature (Wycheproof)");
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, context, 7, zeros) == 0, "and in a context");
+    S->sha256(mldsa_signature, sizeof mldsa_signature, digest);
+    check(is(digest, 32, "c32dd9c1fdb53c049ebb75d98604d27593e32f5da2b1201c9289692de6ebea2e"), "that signature too (Wycheproof)");
+    check(S->mldsa65_verify(mldsa_signature, mldsa_public, message, 11, context, 7) == 0, "which verifies");
+    check(S->mldsa65_verify(mldsa_signature, mldsa_public, message, 11, NULL, 0) == -1, "but not without its context");
+    check(S->mldsa65_verify(mldsa_signature, mldsa_public, (const uint8_t *)"Hello World", 11, context, 7) == -1, "nor for another message");
+    mldsa_signature[1000] ^= 4;
+    check(S->mldsa65_verify(mldsa_signature, mldsa_public, message, 11, context, 7) == -1, "nor changed");
+    memset(random, 7, sizeof random);
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, context, 7, random) == 0
+              && S->mldsa65_verify(mldsa_signature, mldsa_public, message, 11, context, 7) == 0, "a hedged signature verifies");
+    uint8_t long_context[256] = {0};
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, long_context, 256, zeros) == -1, "a context of 256 bytes is refused");
+    mldsa_secret[128] = 0xff;
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, NULL, 0, zeros) == -1, "and a secret key that is none");
+}
+
+/* ML-DSA-65 across the suites (mldsa-2): ours and mldsa-native sign
+ * alike from the same seed and rnd, and each verifies the other's. */
+static void across(void)
+{
+    static uint8_t public_key[TAAJ_MLDSA65_PUBLIC], secret[TAAJ_MLDSA65_SECRET], ours[TAAJ_MLDSA65_SIGNATURE], audited[TAAJ_MLDSA65_SIGNATURE];
+    uint8_t seed[32], random[32];
+    const uint8_t *message = (const uint8_t *)"a package", *context = (const uint8_t *)"taaj-pkg";
+    memset(seed, 0x2a, sizeof seed);
+    memset(random, 7, sizeof random);
+    taaj_mldsa65_keypair(public_key, secret, seed);
+    check(taaj_mldsa65_sign(ours, secret, message, 9, context, 8, random) == 0
+              && taaj_audited_mldsa65_sign(audited, secret, message, 9, context, 8, random) == 0
+              && memcmp(ours, audited, sizeof ours) == 0, "ML-DSA-65: ours and mldsa-native sign alike");
+    check(taaj_audited_mldsa65_verify(ours, public_key, message, 9, context, 8) == 0, "mldsa-native verifies ours");
+    check(taaj_mldsa65_verify(audited, public_key, message, 9, context, 8) == 0, "and ours mldsa-native's");
+}
+
 static void passwords(void)
 {
     uint8_t password[64], salt[16], tag[32];
@@ -176,14 +230,22 @@ static void passwords(void)
 
 int main(void)
 {
-    const struct suite *suites[] = {&OURS, &AUDITED};
-    for (int i = 0; i < 2; i++) {
+    /* Ours twice (K181): on what the CPU offers - its AES, GHASH and
+     * SHA instructions, where it has them - and then on the portable
+     * code, forced; the same checks both times. Then the audited. */
+    printf("crypto: ours runs on %s\n", taaj_crypto_engine());
+    const struct suite *suites[] = {&OURS, &OURS, &AUDITED};
+    for (int i = 0; i < 3; i++) {
         S = suites[i];
+        taaj_crypto_portable(i == 1);
         hashes();
         aeads();
         curves();
+        post_quantum();
         passwords();
     }
+    taaj_crypto_portable(0);
+    across();
     if (failures == 0)
         printf("crypto: %d checks, all passed\n", checks);
     else

@@ -13,6 +13,16 @@ use crypto::argon2::Params;
 use crypto::sha2::{sha256, sha512, Sha256, Sha512};
 use crypto::{Error, Ours, Suite};
 
+/// TAAJ_CRYPTO_HW=portable: the portable code, not the CPU's
+/// instructions (K181, crate::hw) - so that `make` runs these tests both
+/// ways. Called first by every test.
+fn knob() {
+    if std::env::var("TAAJ_CRYPTO_HW").as_deref() == Ok("portable") {
+        crypto::hw::set_portable(true);
+        assert_eq!(crypto::hw::features(), crypto::hw::Features::default());
+    }
+}
+
 fn hex(field: &str) -> Vec<u8> {
     if field == "-" {
         return Vec::new();
@@ -34,6 +44,26 @@ macro_rules! for_each_suite {
         $test::<Ours>();
         #[cfg(feature = "audited")]
         $test::<crypto::Audited>();
+    };
+}
+
+/// ML-KEM's and ML-DSA's: ours, and each build of mlkem-native and
+/// mldsa-native this CPU can run (pq-avx2-1) - the baseline, and on
+/// x86_64 with AVX2 the AVX2 build - each named, whichever `Audited`
+/// would choose.
+macro_rules! for_each_pq_build {
+    ($test:ident) => {
+        $test::<Ours>();
+        #[cfg(feature = "audited")]
+        {
+            use crypto::audited::{avx2_usable, AuditedOn, AVX2, BASELINE};
+            $test::<AuditedOn<BASELINE>>();
+            if avx2_usable() {
+                $test::<AuditedOn<AVX2>>();
+            } else {
+                eprintln!("{}: no AVX2 here, its build not run", stringify!($test));
+            }
+        }
     };
 }
 
@@ -144,6 +174,7 @@ fn standards<S: Suite>() {
 
 #[test]
 fn the_standards_examples() {
+    knob();
     for_each_suite!(standards);
 }
 
@@ -164,6 +195,7 @@ fn openssl<S: Suite>() {
 
 #[test]
 fn openssl_agrees() {
+    knob();
     for_each_suite!(openssl);
 }
 
@@ -190,6 +222,7 @@ fn hmac<S: Suite>() {
 
 #[test]
 fn wycheproof_hmac() {
+    knob();
     for_each_suite!(hmac);
 }
 
@@ -212,6 +245,7 @@ fn hkdf<S: Suite>() {
 
 #[test]
 fn wycheproof_hkdf() {
+    knob();
     for_each_suite!(hkdf);
 }
 
@@ -253,6 +287,7 @@ fn aeads<S: Suite>() {
 
 #[test]
 fn wycheproof_aeads() {
+    knob();
     for_each_suite!(aeads);
 }
 
@@ -277,6 +312,7 @@ fn x25519<S: Suite>() {
 
 #[test]
 fn wycheproof_x25519() {
+    knob();
     for_each_suite!(x25519);
 }
 
@@ -318,11 +354,13 @@ fn ed25519<S: Suite>() {
 
 #[test]
 fn wycheproof_ed25519() {
+    knob();
     for_each_suite!(ed25519);
 }
 
 #[test]
 fn pieces_at_a_time_are_the_same() {
+    knob();
     let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
     for split in [0, 1, 63, 64, 65, 127, 128, 129, 500] {
         let mut a = Sha256::new();
@@ -375,6 +413,7 @@ fn refusals<S: Suite>() {
 
 #[test]
 fn both_refuse_the_same() {
+    knob();
     for_each_suite!(refusals);
 }
 
@@ -428,6 +467,7 @@ fn rsa_pss<S: Suite>() {
 
 #[test]
 fn wycheproof_signatures() {
+    knob();
     for_each_suite!(ecdsa_p256);
     for_each_suite!(ecdsa_p384);
     for_each_suite!(rsa_pkcs1);
@@ -488,6 +528,7 @@ fn openssl_signatures<S: Suite>() {
 
 #[test]
 fn openssl_signatures_check() {
+    knob();
     for_each_suite!(openssl_signatures);
 }
 
@@ -541,6 +582,7 @@ fn ecdsa_p256_signing<S: Suite>() {
 
 #[test]
 fn ecdsa_p256_signs_exactly() {
+    knob();
     for_each_suite!(ecdsa_p256_signing);
 }
 
@@ -599,6 +641,7 @@ fn p256_ecdh<S: Suite>() {
 
 #[test]
 fn p256_ecdh_as_the_standards_have_it() {
+    knob();
     for_each_suite!(p256_ecdh);
 }
 
@@ -608,6 +651,7 @@ fn p256_ecdh_as_the_standards_have_it() {
 /// `ecdh_uncompressed` too.
 #[test]
 fn p256_sec1_points_as_wycheproof_has_them() {
+    knob();
     use crypto::p256::{ecdh, ecdh_uncompressed, EcPoint};
     let mut results = Vec::new();
     let mut compressed = 0;
@@ -635,6 +679,7 @@ fn p256_sec1_points_as_wycheproof_has_them() {
 /// refusals.
 #[test]
 fn p256_sec1_round_trips_and_refusals() {
+    knob();
     use crypto::p256::{ecdh_uncompressed, EcPoint};
     let mut count = 0;
     for fields in lines(include_str!("vectors/nist-ecdh-p256.txt")) {
@@ -712,6 +757,7 @@ fn p256_sec1_round_trips_and_refusals() {
 /// never gives a key is given up on after 32 draws.
 #[test]
 fn p256_keypair() {
+    knob();
     use crypto::p256::{ecdh, keypair, EcPoint};
     let n = array::<32>(&hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")).unwrap();
     let good = array::<32>(&hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")).unwrap();
@@ -750,4 +796,360 @@ fn p256_keypair() {
     })
     .is_none());
     assert_eq!(tries, 32);
+}
+
+/// `Suite::p256_ecdh_uncompressed` (tls-4), each suite: Wycheproof's
+/// uncompressed points as `ecdh` has them; any prefix but 04 refused.
+fn p256_ecdh_uncompressed_cases<S: Suite>() {
+    let mut count = 0;
+    for fields in lines(include_str!("vectors/wycheproof-ecdh-p256-sec1.txt")) {
+        let Ok(peer) = <[u8; 65]>::try_from(hex(fields[1]).as_slice()) else { continue };
+        let secret = array::<32>(&hex(fields[0])).unwrap();
+        let got = S::p256_ecdh_uncompressed(&secret, &peer).ok().map(|z| z.to_vec());
+        match fields[3] {
+            "valid" => assert_eq!(got, Some(hex(fields[2])), "{}: {}", S::NAME, fields[1]),
+            _ => assert_eq!(got, None, "{}: {}", S::NAME, fields[1]),
+        }
+        let mut other = peer;
+        other[0] = 2;
+        assert_eq!(S::p256_ecdh_uncompressed(&secret, &other), Err(Error::BadKey));
+        count += 1;
+    }
+    assert_eq!(count, 346, "330 valid, 16 off the curve");
+}
+
+#[test]
+fn p256_ecdh_uncompressed_as_tls_has_it() {
+    knob();
+    for_each_suite!(p256_ecdh_uncompressed_cases);
+}
+
+/// A field that is the bytes, or "#" and their SHA-256 (vectors.py
+/// hashes long outputs that are not inputs).
+fn same(field: &str, bytes: &[u8]) -> bool {
+    match field.strip_prefix('#') {
+        Some(digest) => hex(digest) == sha256(bytes),
+        None => hex(field) == bytes,
+    }
+}
+
+/// The 64-byte seed of `Suite::mlkem768_keypair`: d, then z.
+fn seed(d: &str, z: &str) -> [u8; 64] {
+    array(&[hex(d), hex(z)].concat()).unwrap()
+}
+
+/// ML-KEM-768 (mlkem-1), NIST's ACVP cases, each suite (mlkem-2: ours,
+/// and mlkem-native): KeyGen from d and z; Encaps from ek and m; Decaps -
+/// a valid ciphertext's key, and a modified one's implicit rejection key;
+/// the input checks of ek (each suite's encapsulation refuses it) and of
+/// dk (`DecapsulationKey::from_bytes`, the one check both use).
+fn mlkem768_nist<S: Suite>() {
+    use crypto::mlkem::{self, DecapsulationKey};
+    for fields in lines(include_str!("vectors/nist-mlkem768-keygen.txt")) {
+        let (dk, ek) = S::mlkem768_keypair(&seed(fields[0], fields[1]));
+        assert_eq!(ek.to_vec(), hex(fields[2]), "{}", S::NAME);
+        assert_eq!(dk.as_bytes().to_vec(), hex(fields[3]), "{}", S::NAME);
+    }
+    for fields in lines(include_str!("vectors/nist-mlkem768-encaps.txt")) {
+        let (k, c) = S::mlkem768_encapsulate(&array(&hex(fields[0])).unwrap(), &array(&hex(fields[1])).unwrap()).unwrap();
+        assert_eq!(c.to_vec(), hex(fields[2]), "{}", S::NAME);
+        assert_eq!(k.to_vec(), hex(fields[3]), "{}", S::NAME);
+    }
+    let mut rejected = 0;
+    for fields in lines(include_str!("vectors/nist-mlkem768-decaps.txt")) {
+        let dk = DecapsulationKey::from_bytes(&array(&hex(fields[0])).unwrap()).unwrap();
+        assert_eq!(S::mlkem768_decapsulate(&dk, &array(&hex(fields[1])).unwrap()).to_vec(), hex(fields[2]), "{}: {}", S::NAME, fields[3]);
+        rejected += usize::from(fields[3] == "rejected");
+    }
+    assert_eq!(rejected, 5);
+    for fields in lines(include_str!("vectors/nist-mlkem768-checks.txt")) {
+        let passed = match fields[0] {
+            "ek" => {
+                let ek = array(&hex(fields[1])).unwrap();
+                let by_suite = S::mlkem768_encapsulate(&ek, &[1; 32]).is_ok();
+                assert_eq!(by_suite, mlkem::check_encapsulation_key(&ek));
+                by_suite
+            }
+            _ => DecapsulationKey::from_bytes(&array(&hex(fields[1])).unwrap()).is_some(),
+        };
+        assert_eq!(passed, fields[2] == "valid", "{}: {} check", S::NAME, fields[0]);
+    }
+}
+
+#[test]
+fn mlkem768_nist_each_suite() {
+    knob();
+    for_each_pq_build!(mlkem768_nist);
+}
+
+/// Wycheproof's ML-KEM-768 cases, each suite: decapsulation from a seed
+/// (random and bit-flipped ciphertexts among them, which must give the
+/// implicit rejection key; and lengths that are wrong, which our
+/// fixed-size arrays cannot even be given); encapsulation (keys with a
+/// coefficient of q or more refused); key generation; and decapsulation
+/// keys whose embedded hash or key is wrong, or that would pass a
+/// comparison that skipped c1's or c2's last byte.
+fn mlkem768_wycheproof<S: Suite>() {
+    use crypto::mlkem::{self, DecapsulationKey};
+    let mut counts = [0usize; 4];
+    for fields in lines(include_str!("vectors/wycheproof-mlkem768.txt")) {
+        let (seed, c) = (hex(fields[0]), hex(fields[2]));
+        let (Some(seed), Some(c)) = (array::<64>(&seed), array::<{ mlkem::CT }>(&c)) else {
+            assert_eq!(fields[4], "invalid", "a length mlkem cannot take, called valid");
+            counts[0] += 1;
+            continue;
+        };
+        let (dk, ek) = S::mlkem768_keypair(&seed);
+        assert!(same(fields[1], &ek), "{}", S::NAME);
+        assert_eq!(S::mlkem768_decapsulate(&dk, &c).to_vec(), hex(fields[3]), "{}", S::NAME);
+        assert_eq!(fields[4], "valid");
+        counts[1] += 1;
+    }
+    assert_eq!(counts[..2], [40, 161]);
+    for fields in lines(include_str!("vectors/wycheproof-mlkem768-encaps.txt")) {
+        let got = array(&hex(fields[1])).and_then(|ek| S::mlkem768_encapsulate(&ek, &array(&hex(fields[0])).unwrap()).ok());
+        match fields[4] {
+            "valid" => {
+                let (k, c) = got.unwrap();
+                assert!(same(fields[2], &c), "{}", S::NAME);
+                assert_eq!(k.to_vec(), hex(fields[3]), "{}", S::NAME);
+                counts[2] += 1;
+            }
+            _ => assert!(got.is_none(), "{}", S::NAME),
+        }
+    }
+    assert_eq!(counts[2], 133);
+    for fields in lines(include_str!("vectors/wycheproof-mlkem768-keygen.txt")) {
+        let (dk, ek) = S::mlkem768_keypair(&array(&hex(fields[0])).unwrap());
+        assert!(same(fields[1], &ek) && same(fields[2], dk.as_bytes()), "{}", S::NAME);
+    }
+    for fields in lines(include_str!("vectors/wycheproof-mlkem768-decaps.txt")) {
+        let dk = array(&hex(fields[0])).and_then(|dk| DecapsulationKey::from_bytes(&dk));
+        let c = array::<{ mlkem::CT }>(&hex(fields[1]));
+        match (dk, c, fields[3]) {
+            (Some(dk), Some(c), "valid") => assert_eq!(S::mlkem768_decapsulate(&dk, &c).to_vec(), hex(fields[2]), "{}", S::NAME),
+            (dk, c, result) => {
+                assert_eq!(result, "invalid");
+                assert!(dk.is_none() || c.is_none());
+                counts[3] += 1;
+            }
+        }
+    }
+    assert_eq!(counts[3], 6);
+}
+
+#[test]
+fn mlkem768_wycheproof_each_suite() {
+    knob();
+    for_each_pq_build!(mlkem768_wycheproof);
+}
+
+/// SHA-3 and SHAKE against hashlib, at lengths around every rate.
+#[test]
+fn sha3_and_shake() {
+    knob();
+    use crypto::sha3;
+    for fields in lines(include_str!("vectors/host-sha3.txt")) {
+        let message = hex(fields[0]);
+        assert_eq!(sha3::sha3_256(&[&message]).to_vec(), hex(fields[1]));
+        assert_eq!(sha3::sha3_512(&[&message]).to_vec(), hex(fields[2]));
+        let mut out = [0u8; 300];
+        sha3::shake128(&[&message], &mut out);
+        assert_eq!(out.to_vec(), hex(fields[3]));
+        sha3::shake256(&[&message], &mut out);
+        assert_eq!(out.to_vec(), hex(fields[4]));
+    }
+}
+
+/// ML-KEM-768 through `Suite`, each suite (ours in both): NIST's
+/// encapsulations, and each one decapsulated by a key pair's round trip.
+fn mlkem768_through_the_suite<S: Suite>() {
+    for fields in lines(include_str!("vectors/nist-mlkem768-encaps.txt")) {
+        let ek = array(&hex(fields[0])).unwrap();
+        let (k, c) = S::mlkem768_encapsulate(&ek, &array(&hex(fields[1])).unwrap()).unwrap();
+        assert_eq!((k.to_vec(), c.to_vec()), (hex(fields[3]), hex(fields[2])));
+    }
+    let (dk, ek) = S::mlkem768_keypair(&[3; 64]);
+    let (k, c) = S::mlkem768_encapsulate(&ek, &[4; 32]).unwrap();
+    assert_eq!(S::mlkem768_decapsulate(&dk, &c), k);
+    assert_eq!(S::mlkem768_encapsulate(&[0xFF; 1184], &[4; 32]), Err(Error::BadKey));
+}
+
+#[test]
+fn mlkem768_each_suite() {
+    knob();
+    for_each_pq_build!(mlkem768_through_the_suite);
+}
+
+/// HashML-DSA's function, by vectors.py's name for it.
+fn prehash(name: &str) -> crypto::mldsa::PreHash {
+    use crypto::mldsa::PreHash::*;
+    match name {
+        "sha224" => Sha224,
+        "sha256" => Sha256,
+        "sha384" => Sha384,
+        "sha512" => Sha512,
+        "sha512_224" => Sha512_224,
+        "sha512_256" => Sha512_256,
+        "sha3_224" => Sha3_224,
+        "sha3_256" => Sha3_256,
+        "sha3_384" => Sha3_384,
+        "sha3_512" => Sha3_512,
+        "shake128" => Shake128,
+        "shake256" => Shake256,
+        _ => panic!("no hash {name}"),
+    }
+}
+
+/// A vector's signing (mldsa-1): KIND DATA CONTEXT - pure (the suite's
+/// own ML-DSA.Sign), prehash:HASH (HashML-DSA on a digest), internal
+/// (Sign_internal on M') or mu (on μ). None: refused.
+fn mldsa_sign<S: Suite>(key: &crypto::mldsa::SigningKey, kind: &str, data: &str, context: &str, rnd: &[u8; 32]) -> Option<[u8; crypto::mldsa::SIG]> {
+    use crypto::mldsa;
+    match kind {
+        "pure" => S::mldsa65_sign(key, &hex(data), &hex(context), rnd).ok(),
+        "internal" => Some(mldsa::sign_internal(key, &hex(data), rnd)),
+        "mu" => Some(mldsa::sign_mu(key, &array(&hex(data)).unwrap(), rnd)),
+        _ => mldsa::sign_prehashed(key, prehash(kind.strip_prefix("prehash:").unwrap()), &hex(data), &hex(context), rnd),
+    }
+}
+
+fn mldsa_verify<S: Suite>(public: &[u8; crypto::mldsa::PK], kind: &str, data: &str, context: &str, signature: &[u8; crypto::mldsa::SIG]) -> bool {
+    use crypto::mldsa;
+    match kind {
+        "pure" => S::mldsa65_verify(public, &hex(data), &hex(context), signature).is_ok(),
+        "internal" => mldsa::verify_internal(public, &hex(data), signature),
+        "mu" => mldsa::verify_mu(public, &array(&hex(data)).unwrap(), signature),
+        _ => mldsa::verify_prehashed(public, prehash(kind.strip_prefix("prehash:").unwrap()), &hex(data), &hex(context), signature),
+    }
+}
+
+/// ML-DSA-65 (mldsa-1), NIST's ACVP cases, each suite: KeyGen from ξ;
+/// SigGen, deterministic and hedged, through each interface (the
+/// external one with contexts, HashML-DSA with its twelve functions,
+/// the internal one on M' and on μ); SigVer, with signatures whose z,
+/// hints or commitment were changed, and changed messages.
+fn mldsa65_nist<S: Suite>() {
+    use crypto::mldsa::{SigningKey, SIG};
+    for fields in lines(include_str!("vectors/nist-mldsa65-keygen.txt")) {
+        let (key, public) = S::mldsa65_keypair(&array(&hex(fields[0])).unwrap());
+        assert!(same(fields[1], &public) && same(fields[2], key.as_bytes()), "{}: keygen {}", S::NAME, fields[0]);
+    }
+    let mut kinds = std::collections::BTreeMap::new();
+    for fields in lines(include_str!("vectors/nist-mldsa65-sign.txt")) {
+        let key = SigningKey::from_bytes(&array(&hex(fields[0])).unwrap()).unwrap();
+        let rnd = array(&hex(fields[4])).unwrap_or([0; 32]);
+        let signature = mldsa_sign::<S>(&key, fields[1], fields[2], fields[3], &rnd).unwrap();
+        assert!(same(fields[5], &signature), "{}: sign {} {}", S::NAME, fields[1], &fields[2][..fields[2].len().min(16)]);
+        *kinds.entry(fields[1].split(':').next().unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), [("internal", 30), ("mu", 30), ("prehash", 30), ("pure", 30)]);
+    let mut results = [0; 2];
+    for fields in lines(include_str!("vectors/nist-mldsa65-verify.txt")) {
+        let signature: [u8; SIG] = array(&hex(fields[4])).unwrap();
+        let ok = mldsa_verify::<S>(&array(&hex(fields[0])).unwrap(), fields[1], fields[2], fields[3], &signature);
+        assert_eq!(ok, fields[5] == "valid", "{}: verify {}", S::NAME, fields[1]);
+        results[usize::from(ok)] += 1;
+    }
+    assert_eq!(results, [48, 12]);
+}
+
+#[test]
+fn mldsa65_nist_each_suite() {
+    knob();
+    for_each_pq_build!(mldsa65_nist);
+}
+
+/// Wycheproof's ML-DSA-65 cases, each suite. Signing, from a signing key
+/// or from a seed: contexts (empty, long, 255 bytes, and one too long,
+/// refused), NIST's rejection-case and rejection-count cases on μ, keys
+/// of the wrong length, and keys whose s1 or s2 is out of range (refused
+/// by `SigningKey::from_bytes`). Verifying: z at and past its bound,
+/// hint encodings out of order or too many, changed signatures, wrong
+/// lengths of key or signature, and public keys of zeros.
+fn mldsa65_wycheproof<S: Suite>() {
+    use crypto::mldsa::{SigningKey, PK, SIG, SK};
+    let (mut key, mut counts) = (None, [0usize; 4]);
+    for fields in lines(include_str!("vectors/wycheproof-mldsa65-sign.txt")) {
+        if fields[0] == "key" {
+            let bytes = hex(fields[2]);
+            key = match fields[1] {
+                "sk" => array::<SK>(&bytes).map(|sk| SigningKey::from_bytes(&sk)),
+                _ => array::<32>(&bytes).map(|seed| Some(S::mldsa65_keypair(&seed).0)),
+            };
+            continue;
+        }
+        let rnd = array(&hex(fields[3])).unwrap_or([0; 32]);
+        let signature = match &key {
+            Some(Some(key)) => mldsa_sign::<S>(key, fields[0], fields[1], fields[2], &rnd),
+            _ => None,
+        };
+        match fields[5] {
+            "valid" => {
+                assert!(same(fields[4], &signature.expect("a valid case signs")), "{}: sign {}", S::NAME, fields[1]);
+                counts[0] += 1;
+            }
+            _ => {
+                assert!(signature.is_none(), "{}: an invalid case signed", S::NAME);
+                counts[1] += 1;
+            }
+        }
+    }
+    let mut public = None;
+    for fields in lines(include_str!("vectors/wycheproof-mldsa65-verify.txt")) {
+        if fields[0] == "key" {
+            public = array::<PK>(&hex(fields[2]));
+            continue;
+        }
+        let ok = match (&public, array::<SIG>(&hex(fields[3]))) {
+            (Some(public), Some(signature)) => mldsa_verify::<S>(public, fields[0], fields[1], fields[2], &signature),
+            _ => false,
+        };
+        assert_eq!(ok, fields[4] == "valid", "{}: verify {}", S::NAME, &fields[3][..32.min(fields[3].len())]);
+        counts[2 + usize::from(ok)] += 1;
+    }
+    assert_eq!(counts, [174, 9, 131, 79]);
+}
+
+#[test]
+fn mldsa65_wycheproof_each_suite() {
+    knob();
+    for_each_pq_build!(mldsa65_wycheproof);
+}
+
+/// Each suite's ML-DSA-65 refuses what it must (mldsa-1): a flipped bit
+/// anywhere in the signature, the public key or the message, and a
+/// wrong context.
+fn mldsa65_mutations<S: Suite>() {
+    use crypto::mldsa::{PK, SIG};
+    let (key, public) = S::mldsa65_keypair(&[42; 32]);
+    let message = b"a package, signed".to_vec();
+    let signature = S::mldsa65_sign(&key, &message, b"taaj-pkg", &[7; 32]).unwrap();
+    assert_eq!(S::mldsa65_verify(&public, &message, b"taaj-pkg", &signature), Ok(()));
+    assert_eq!(S::mldsa65_verify(&public, &message, b"taaj-pkh", &signature), Err(Error::Forged));
+    assert_eq!(S::mldsa65_verify(&public, &message, b"", &signature), Err(Error::Forged));
+    assert_eq!(S::mldsa65_sign(&key, &message, &[0; 256], &[7; 32]), Err(Error::Length));
+    // Every byte of the signature (a bit of each), every 7th of the
+    // public key, every bit of the message.
+    for i in 0..SIG {
+        let mut changed = signature;
+        changed[i] ^= 1 << (i % 8);
+        assert!(S::mldsa65_verify(&public, &message, b"taaj-pkg", &changed).is_err(), "{}: signature byte {i}", S::NAME);
+    }
+    for i in (0..PK).step_by(7) {
+        let mut changed = public;
+        changed[i] ^= 1 << (i % 8);
+        assert!(S::mldsa65_verify(&changed, &message, b"taaj-pkg", &signature).is_err(), "{}: public key byte {i}", S::NAME);
+    }
+    for bit in 0..8 * message.len() {
+        let mut changed = message.clone();
+        changed[bit / 8] ^= 1 << (bit % 8);
+        assert!(S::mldsa65_verify(&public, &changed, b"taaj-pkg", &signature).is_err(), "{}: message bit {bit}", S::NAME);
+    }
+}
+
+#[test]
+fn mldsa65_mutations_each_suite() {
+    knob();
+    for_each_pq_build!(mldsa65_mutations);
 }

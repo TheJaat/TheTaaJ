@@ -1,0 +1,217 @@
+//! The CPU's own instructions (K181, aes-ni-1) against the portable
+//! code: the same answers, for random keys, messages of every length
+//! from 0 to past several blocks, pieces fed at random places, and
+//! buffers that start at every offset (unaligned). No crate from outside:
+//! the random inputs are a SplitMix64 from a seed (CRYPTO_SEED to run
+//! one again), as in differential.rs.
+//!
+//! Its own test binary: `hw::set_portable` changes the whole process,
+//! so its tests take turns (`LOCK`).
+
+use std::sync::Mutex;
+
+use crypto::aes::Aes;
+use crypto::gcm::AesGcm;
+use crypto::hw::{features, offered, set_portable, Features};
+use crypto::sha2::{Sha256, Sha512};
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+fn seed() -> u64 {
+    let seed = std::env::var("CRYPTO_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(181)
+    });
+    eprintln!("CRYPTO_SEED={seed}");
+    seed
+}
+
+/// `f` once with the portable code and once with the CPU's, its
+/// answers compared. Skipped (said) where the CPU has none of it.
+fn both<T: PartialEq + std::fmt::Debug>(what: &str, has: impl Fn(Features) -> bool, mut f: impl FnMut() -> T) -> bool {
+    if !has(offered()) {
+        eprintln!("{what}: this CPU has no instructions for it; only the portable code ran");
+        return false;
+    }
+    set_portable(true);
+    assert!(!has(features()));
+    let portable = f();
+    set_portable(false);
+    assert!(has(features()));
+    let hardware = f();
+    assert_eq!(portable, hardware, "{what}: the CPU's instructions and the portable code differ");
+    true
+}
+
+/// What /proc/cpuinfo says (Linux lists a flag when it can be used).
+fn cpuinfo(flag: &str) -> bool {
+    std::fs::read_to_string("/proc/cpuinfo").map(|info| info.lines().any(|line| line.starts_with("flags") && line.split_whitespace().any(|f| f == flag))).unwrap_or(false)
+}
+
+#[test]
+fn the_cpu_is_asked_and_the_knob_works() {
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let offered = offered();
+    eprintln!("offered here: {offered:?} ({})", offered.describe());
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(offered.aes, cpuinfo("aes"));
+        assert_eq!(offered.clmul, cpuinfo("pclmulqdq"));
+        assert_eq!(offered.sha256, cpuinfo("sha_ni"));
+        // (Linux 6.6's /proc/cpuinfo has no flag for SHA512 yet: asked
+        // of CPUID itself in the tests below.)
+    } else {
+        assert_eq!(offered, Features::default());
+    }
+    set_portable(true);
+    assert_eq!(features(), Features::default());
+    assert_eq!(features().describe(), "portable");
+    set_portable(false);
+    assert_eq!(features(), offered);
+}
+
+#[test]
+fn aes_blocks_agree() {
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Random(seed());
+    for _ in 0..300 {
+        let size = [16, 24, 32][r.below(3)];
+        let key = r.bytes(size);
+        let count = r.below(13);
+        let blocks: Vec<[u8; 16]> = (0..count).map(|_| r.bytes(16).try_into().unwrap()).collect();
+        both("AES", |f| f.aes, || {
+            let aes = Aes::new(&key).unwrap();
+            let mut many = blocks.clone();
+            aes.encrypt_blocks(&mut many);
+            let mut one_by_one = blocks.clone();
+            for block in &mut one_by_one {
+                aes.encrypt(block);
+            }
+            assert_eq!(many, one_by_one);
+            let mut back = many.clone();
+            for block in &mut back {
+                aes.decrypt(block);
+            }
+            assert_eq!(back, blocks);
+            many
+        });
+    }
+}
+
+#[test]
+fn aes_gcm_agrees_at_every_length_and_offset() {
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Random(seed());
+    for round in 0..400 {
+        let size = [16, 24, 32][r.below(3)];
+        let key = r.bytes(size);
+        let nonce_length = if r.below(8) == 0 { 1 + r.below(40) } else { 12 };
+        let nonce = r.bytes(nonce_length);
+        let aad_length = r.below(70);
+        let aad = r.bytes(aad_length);
+        let length = if round < 300 { round } else { r.below(5000) };
+        let offset = r.below(16);
+        let mut buffer = r.bytes(offset + length);
+        let plain = buffer[offset..].to_vec();
+        let flip = r.below(4) == 0 && length > 0;
+        let at = r.below(length.max(1));
+        both("AES-GCM", |f| f.aes && f.clmul, || {
+            let gcm = AesGcm::new(&key).unwrap();
+            let mut data = buffer.clone();
+            let tag = gcm.seal(&nonce, &aad, &mut data[offset..]).unwrap();
+            let sealed = data[offset..].to_vec();
+            if flip {
+                data[offset + at] ^= 1;
+                assert!(gcm.open(&nonce, &aad, &mut data[offset..], &tag).is_err());
+            } else {
+                gcm.open(&nonce, &aad, &mut data[offset..], &tag).unwrap();
+                assert_eq!(data[offset..], plain[..]);
+            }
+            (sealed, tag)
+        });
+        buffer[offset..].copy_from_slice(&plain);
+    }
+}
+
+#[test]
+fn sha2_agrees_in_pieces() {
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Random(seed());
+    for round in 0..400 {
+        let length = if round < 300 { round } else { r.below(10_000) };
+        let offset = r.below(16);
+        let buffer = r.bytes(offset + length);
+        let message = &buffer[offset..];
+        let cuts: Vec<usize> = {
+            let mut cuts: Vec<usize> = (0..r.below(4)).map(|_| r.below(length + 1)).collect();
+            cuts.sort();
+            cuts
+        };
+        let pieces = |message: &[u8], mut update: Box<dyn FnMut(&[u8]) + '_>| {
+            let mut last = 0;
+            for &cut in &cuts {
+                update(&message[last..cut]);
+                last = cut;
+            }
+            update(&message[last..]);
+        };
+        both("SHA-256", |f| f.sha256, || {
+            let mut hash = Sha256::new();
+            pieces(message, Box::new(|piece| hash.update(piece)));
+            let whole = crypto::sha2::sha256(message);
+            assert_eq!(hash.finish(), whole);
+            whole
+        });
+        both("SHA-512", |f| f.sha512, || {
+            let mut hash = Sha512::new();
+            pieces(message, Box::new(|piece| hash.update(piece)));
+            let whole = crypto::sha2::sha512(message);
+            assert_eq!(hash.finish(), whole);
+            (whole, crypto::sha2::sha384(message))
+        });
+    }
+}
+
+/// What uses AES or the hashes inside the crate: CCM, CMAC, the key
+/// wrap, HMAC, HKDF and PBKDF2 give the same either way.
+#[test]
+fn what_is_built_on_them_agrees() {
+    let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Random(seed());
+    for _ in 0..50 {
+        let key = r.bytes(16);
+        let data_length = r.below(300);
+        let data = r.bytes(data_length);
+        let kek: [u8; 16] = r.bytes(16).try_into().unwrap();
+        let wrapped_length = 8 * (2 + r.below(4));
+        let wrapped_key = r.bytes(wrapped_length);
+        both("CMAC, the key wrap, HMAC, HKDF", |f| f.aes && f.sha256, || {
+            let cmac = crypto::cmac::cmac(&Aes::new(&key).unwrap(), &data);
+            let kek = Aes::new(&kek).unwrap();
+            let mut wrapped = vec![0u8; wrapped_key.len() + 8];
+            crypto::keywrap::wrap(&kek, &wrapped_key, &mut wrapped).unwrap();
+            let mut unwrapped = vec![0u8; wrapped_key.len()];
+            crypto::keywrap::unwrap(&kek, &wrapped, &mut unwrapped).unwrap();
+            assert_eq!(unwrapped, wrapped_key);
+            let hmac = crypto::hmac::hmac_sha256(&key, &data);
+            let hmac512 = crypto::hmac::hmac_sha512(&key, &data);
+            (cmac, wrapped, unwrapped, hmac, hmac512)
+        });
+    }
+}

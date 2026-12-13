@@ -101,7 +101,9 @@ pub fn derive_secret<S: Suite>(secret: &[u8; HASH], label: &[u8], transcript_has
 }
 
 /// The handshake secret, from the X25519 shared secret.
-pub fn handshake_secret<S: Suite>(shared: &[u8; 32]) -> [u8; HASH] {
+/// `shared`: the key exchange's secret - 32 bytes for X25519 and
+/// P-256, 64 for X25519MLKEM768 (ML-KEM's and X25519's, mlkem-1).
+pub fn handshake_secret<S: Suite>(shared: &[u8]) -> [u8; HASH] {
     let mut early = extract::<S>(&[0; HASH], &[0; HASH]);
     let mut derived = derive_secret::<S>(&early, b"derived", &S::sha256(&[]));
     let secret = extract::<S>(&derived, shared);

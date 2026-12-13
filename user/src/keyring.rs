@@ -8,7 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-pub use keyring::{Kind, AAD_MAX, CONTEXT_MAX, DATA_MAX, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA};
+pub use keyring::{Kind, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA};
 use protocols::keyring as protocol;
 
 use crate::{Error, Handle};
@@ -277,12 +277,27 @@ impl Key {
         bytes.as_slice().try_into().map_err(|_| KeyError::Refused(LENGTH, String::new()))
     }
 
-    /// Its Ed25519 public key.
+    /// Its Ed25519 public key (a `Sign` key's).
     pub fn public(&self) -> Result<[u8; 32], KeyError> {
+        let bytes = self.public_key()?;
+        bytes.as_slice().try_into().map_err(|_| KeyError::Refused(LENGTH, String::new()))
+    }
+
+    /// Its public key as its `.pub` file holds it (docs/signatures.md):
+    /// 32 bytes for a `Sign` key, 1984 for a `SignHybrid` one.
+    pub fn public_key(&self) -> Result<Vec<u8>, KeyError> {
         let mut message = [0u8; 4];
         let length = protocol::Public.encode(&mut message).unwrap_or(1);
-        let bytes = self.bytes(&message[..length])?;
-        bytes.as_slice().try_into().map_err(|_| KeyError::Refused(LENGTH, String::new()))
+        self.bytes(&message[..length])
+    }
+
+    /// The signature block (docs/signatures.md) of `context` over bytes
+    /// whose SHA-256 is `digest`: version 1 by a `Sign` key, version 2
+    /// by a `SignHybrid` one (keyring-pq-1). What pkg checks.
+    pub fn sign_block(&self, context: &str, digest: &[u8; DIGEST]) -> Result<Vec<u8>, KeyError> {
+        let mut message = [0u8; 2 + 255 + DIGEST];
+        let length = protocol::SignBlock { context, digest }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        self.bytes(&message[..length])
     }
 
     /// The key of `kind` derived from this one for `context`.

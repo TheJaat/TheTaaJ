@@ -51,6 +51,20 @@ void taaj_ed25519_public(uint8_t public_key[32], const uint8_t seed[32]);
 void taaj_ed25519_sign(uint8_t signature[64], const uint8_t seed[32], const uint8_t *message, size_t length);
 int taaj_ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32], const uint8_t *message, size_t length);
 
+/* Post-quantum signatures (FIPS 204, mldsa-1): ML-DSA-65. A key pair
+ * from 32 random bytes; a signature of a message in a context of at
+ * most 255 bytes (-1 beyond, or for a secret key that is not one), with
+ * 32 random bytes (the hedged signature) or 32 zeros (the deterministic
+ * one); verify is 0 for a good signature, -1 otherwise. */
+#define TAAJ_MLDSA65_PUBLIC 1952
+#define TAAJ_MLDSA65_SECRET 4032
+#define TAAJ_MLDSA65_SIGNATURE 3309
+void taaj_mldsa65_keypair(uint8_t public_key[TAAJ_MLDSA65_PUBLIC], uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t seed[32]);
+int taaj_mldsa65_sign(uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t *message, size_t length,
+                      const uint8_t *context, size_t context_length, const uint8_t random[32]);
+int taaj_mldsa65_verify(const uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t public_key[TAAJ_MLDSA65_PUBLIC], const uint8_t *message, size_t length,
+                        const uint8_t *context, size_t context_length);
+
 /* Passwords (RFC 9106): Argon2id, a tag of at least 4 bytes, a salt of at
  * least 8, at least 8 KiB of memory per lane. */
 int taaj_argon2id(uint8_t *out, size_t out_length, const uint8_t *password, size_t password_length, const uint8_t *salt, size_t salt_length, uint32_t passes, uint32_t memory_kib, uint32_t lanes);
@@ -81,11 +95,23 @@ void taaj_audited_ed25519_public(uint8_t public_key[32], const uint8_t seed[32])
 void taaj_audited_ed25519_sign(uint8_t signature[64], const uint8_t seed[32], const uint8_t *message, size_t length);
 int taaj_audited_ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32], const uint8_t *message, size_t length);
 int taaj_audited_argon2id(uint8_t *out, size_t out_length, const uint8_t *password, size_t password_length, const uint8_t *salt, size_t salt_length, uint32_t passes, uint32_t memory_kib, uint32_t lanes);
+/* ML-DSA-65: mldsa-native (mldsa-2). */
+void taaj_audited_mldsa65_keypair(uint8_t public_key[TAAJ_MLDSA65_PUBLIC], uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t seed[32]);
+int taaj_audited_mldsa65_sign(uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t *message, size_t length,
+                              const uint8_t *context, size_t context_length, const uint8_t random[32]);
+int taaj_audited_mldsa65_verify(const uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t public_key[TAAJ_MLDSA65_PUBLIC], const uint8_t *message,
+                                size_t length, const uint8_t *context, size_t context_length);
 
 /* Comparing secrets in a time that does not depend on where they differ
  * (1 if equal), and wiping them so the compiler cannot skip it. */
 int taaj_equal(const uint8_t *a, const uint8_t *b, size_t length);
 void taaj_wipe(uint8_t *secret, size_t length);
+
+/* The CPU's own instructions (K181): what ours runs on - "portable", or
+ * e.g. "AES-NI and PCLMULQDQ, SHA-NI, SHA512" - and the knob: nonzero
+ * for the portable code from now on, 0 for the CPU's again. */
+const char *taaj_crypto_engine(void);
+void taaj_crypto_portable(int portable);
 
 #ifdef __cplusplus
 }

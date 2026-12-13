@@ -6,7 +6,8 @@ description = "TheTaaJ's keys (K182): what keyd keeps and does - keys a program 
 publish = false
 
 [features]
-audited = ["crypto/audited"]
+audited = ["crypto/audited", "pkg/audited"]
 
 [dependencies]
 crypto = { path = "../crypto" }
+pkg = { path = "../pkg" }

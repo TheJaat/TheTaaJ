@@ -9,7 +9,7 @@
 
 use crate::Hash;
 
-const K256: [u32; 64] = [
+pub(crate) const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -23,7 +23,7 @@ const K256: [u32; 64] = [
 /// SHA-256's starting state; BLAKE2s starts from it too.
 pub(crate) const H256: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
-const K512: [u64; 80] = [
+pub(crate) const K512: [u64; 80] = [
     0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
     0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
     0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
@@ -141,6 +141,11 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 fn compress256(state: &mut [u32; 8], block: &[u8; 64]) {
+    // SHA-NI where the CPU has it (K181, crate::hw).
+    #[cfg(target_arch = "x86_64")]
+    if crate::hw::sha256() {
+        return crate::hw::sha256_compress(state, block);
+    }
     let mut w = [0u32; 64];
     for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
         *word = u32::from_be_bytes(bytes.try_into().expect("four bytes"));
@@ -218,6 +223,11 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
 }
 
 fn compress512(state: &mut [u64; 8], block: &[u8; 128]) {
+    // The SHA512 instructions where the CPU has them (K181, crate::hw).
+    #[cfg(target_arch = "x86_64")]
+    if crate::hw::sha512() {
+        return crate::hw::sha512_compress(state, block);
+    }
     let mut w = [0u64; 80];
     for (word, bytes) in w.iter_mut().zip(block.chunks_exact(8)) {
         *word = u64::from_be_bytes(bytes.try_into().expect("eight bytes"));

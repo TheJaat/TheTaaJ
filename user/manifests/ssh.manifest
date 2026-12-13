@@ -1,0 +1,4 @@
+# ssh (ssh-1): the network, its key and known_hosts from the files -
+# which it writes too: accept-new adds a host's key to known_hosts.
+uses net
+uses files

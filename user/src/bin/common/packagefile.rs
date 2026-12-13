@@ -6,11 +6,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crypto::Audited;
-use fileserver::protocol::{Kind, READ_MAX};
+use fileserver::protocol::{Kind, Status, READ_MAX};
 use pkg::active;
-use pkg::signature::BLOCK;
+use pkg::signature::{Policy, PublicKey, BLOCK, BLOCK_MAX};
 use pkg::stream::{Check, Index};
-use taaj::files::{File, Files};
+use taaj::files::{File, FileError, Files};
 
 /// Exactly `out.len()` bytes of `file` from `offset`.
 pub fn read_exactly(file: &File, offset: u64, out: &mut [u8]) -> Result<(), String> {
@@ -25,10 +25,22 @@ pub fn read_exactly(file: &File, offset: u64, out: &mut [u8]) -> Result<(), Stri
     Ok(())
 }
 
-/// The package in `file`, `size` bytes, checked against `trusted`: all
-/// of it read once, a piece at a time, never all held (pkg::stream).
-pub fn check(file: &File, size: u64, trusted: &[[u8; 32]]) -> Result<Index, String> {
-    let mut check = Check::new(size).map_err(|error| alloc::format!("{error}"))?;
+/// What packages are checked against: the keys trusted, and which
+/// signatures are taken (pkgsig-pq-1).
+pub struct Trust {
+    pub keys: Vec<PublicKey>,
+    pub policy: Policy,
+}
+
+/// The package in `file`, `size` bytes, checked against `trust`: its
+/// last bytes first, which say how long its signature block is; then
+/// all of it read once, a piece at a time, never all held (pkg::stream).
+pub fn check(file: &File, size: u64, trust: &Trust) -> Result<Index, String> {
+    let mut tail = [0u8; BLOCK];
+    if size >= BLOCK as u64 {
+        read_exactly(file, size - BLOCK as u64, &mut tail)?;
+    }
+    let mut check = Check::new(size, &tail).map_err(|error| alloc::format!("{error}"))?;
     let mut piece = alloc::vec![0u8; READ_MAX];
     while check.seen() < check.signed() {
         let want = usize::try_from(check.signed() - check.seen()).map_or(READ_MAX, |left| left.min(READ_MAX));
@@ -38,18 +50,22 @@ pub fn check(file: &File, size: u64, trusted: &[[u8; 32]]) -> Result<Index, Stri
         }
         check.update(&piece[..n]);
     }
-    let mut block = [0u8; BLOCK];
-    read_exactly(file, check.signed(), &mut block)?;
-    check.finish::<Audited>(&block, trusted).map_err(|error| alloc::format!("{error}"))
+    let mut block = [0u8; BLOCK_MAX];
+    let block = &mut block[..(size - check.signed()) as usize];
+    read_exactly(file, check.signed(), block)?;
+    check.finish::<Audited>(block, &trust.keys, trust.policy).map_err(|error| alloc::format!("{error}"))
 }
 
-/// The keys trusted: each 32-byte file in `packages/trusted` whose name
-/// ends ".pub". `root` is "" or "/": how `files` names the disk's root.
-pub fn trusted(files: &Files, root: &str) -> Vec<[u8; 32]> {
+/// The keys trusted - each file in `packages/trusted` whose name ends
+/// ".pub" and that is a public key of either kind - and the policy in
+/// `packages/policy`. `root` is "" or "/": how `files` names the disk's
+/// root.
+pub fn trusted(files: &Files, root: &str) -> Trust {
     let directory = alloc::format!("{root}{}", active::TRUSTED);
     let mut names = Vec::new();
     let _ = files.list(&directory, |name, kind, size| {
-        if kind == Kind::File && size == 32 && name.ends_with(".pub") {
+        let length = usize::try_from(size).unwrap_or(0);
+        if kind == Kind::File && [pkg::signature::PUBLIC, pkg::signature::PUBLIC_HYBRID].contains(&length) && name.ends_with(".pub") {
             names.push(String::from(name));
         }
     });
@@ -57,10 +73,18 @@ pub fn trusted(files: &Files, root: &str) -> Vec<[u8; 32]> {
     for name in names {
         let mut key = Vec::new();
         if files.read(&alloc::format!("{directory}/{name}"), |bytes| key.extend_from_slice(bytes)).is_ok() {
-            if let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) {
+            if let Some(key) = PublicKey::from_bytes(&key) {
                 keys.push(key);
             }
         }
     }
-    keys
+    let mut text = Vec::new();
+    // No file: the default. A file that cannot be read: as one not
+    // understood - only hybrid - not loosened by a failure.
+    let policy = match files.read(&alloc::format!("{root}{}", active::POLICY), |bytes| text.extend_from_slice(bytes)) {
+        Ok(_) => active::policy(Some(&text)),
+        Err(FileError::Refused(Status::NotFound)) => active::policy(None),
+        Err(_) => Policy::RequireHybrid,
+    };
+    Trust { keys, policy }
 }

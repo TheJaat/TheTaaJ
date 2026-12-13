@@ -287,6 +287,67 @@ macro_rules! c_names {
                 // SAFETY: the caller's promise.
                 status(unsafe { S::argon2id(params, input(password, password_length), input(salt, salt_length), &[], &[], output(out, out_length)) })
             }
+
+            /// ML-DSA-65 (mldsa-1): the keys from 32 random bytes.
+            ///
+            /// # Safety
+            /// `public` 1952 writable bytes, `secret` 4032, `seed` 32 readable.
+            #[export_name = concat!($prefix, "mldsa65_keypair")]
+            pub unsafe extern "C" fn mldsa65_keypair(public: *mut u8, secret: *mut u8, seed: *const u8) {
+                // SAFETY: the caller's promise.
+                let (key, made) = S::mldsa65_keypair(unsafe { fixed(seed) });
+                // SAFETY: the caller's promise.
+                unsafe {
+                    *fixed_mut::<{ crate::mldsa::PK }>(public) = made;
+                    *fixed_mut::<{ crate::mldsa::SK }>(secret) = *key.as_bytes();
+                }
+            }
+
+            /// -1 for a key that is not one, or a context over 255 bytes.
+            ///
+            /// # Safety
+            /// `signature` 3309 writable bytes, `secret` 4032 readable,
+            /// `random` 32, the others their lengths'.
+            #[export_name = concat!($prefix, "mldsa65_sign")]
+            pub unsafe extern "C" fn mldsa65_sign(
+                signature: *mut u8,
+                secret: *const u8,
+                message: *const u8,
+                length: usize,
+                context: *const u8,
+                context_length: usize,
+                random: *const u8,
+            ) -> i32 {
+                // SAFETY: the caller's promise.
+                let Some(key) = crate::mldsa::SigningKey::from_bytes(unsafe { fixed(secret) }) else {
+                    return -1;
+                };
+                // SAFETY: the caller's promise.
+                match unsafe { S::mldsa65_sign(&key, input(message, length), input(context, context_length), fixed(random)) } {
+                    Ok(made) => {
+                        // SAFETY: the caller's promise.
+                        unsafe { *fixed_mut::<{ crate::mldsa::SIG }>(signature) = made };
+                        0
+                    }
+                    Err(_) => -1,
+                }
+            }
+
+            /// # Safety
+            /// `signature` 3309 readable bytes, `public` 1952, the others
+            /// their lengths'.
+            #[export_name = concat!($prefix, "mldsa65_verify")]
+            pub unsafe extern "C" fn mldsa65_verify(
+                signature: *const u8,
+                public: *const u8,
+                message: *const u8,
+                length: usize,
+                context: *const u8,
+                context_length: usize,
+            ) -> i32 {
+                // SAFETY: the caller's promise.
+                status(unsafe { S::mldsa65_verify(fixed(public), input(message, length), input(context, context_length), fixed(signature)) })
+            }
         }
     };
 }
@@ -301,6 +362,27 @@ c_names!(audited, "taaj_audited_", crate::audited::Audited);
 pub unsafe extern "C" fn taaj_equal(a: *const u8, b: *const u8, length: usize) -> i32 {
     // SAFETY: the caller's promise.
     i32::from(unsafe { crate::ct::equal(input(a, length), input(b, length)) })
+}
+
+/// What ours runs on (K181): "portable", or the CPU's instructions it
+/// uses ("AES-NI and PCLMULQDQ, SHA-NI, SHA512"), as a C string.
+#[no_mangle]
+pub extern "C" fn taaj_crypto_engine() -> *const core::ffi::c_char {
+    let text: &'static core::ffi::CStr = match crate::hw::features().describe() {
+        "AES-NI and PCLMULQDQ, SHA-NI, SHA512" => c"AES-NI and PCLMULQDQ, SHA-NI, SHA512",
+        "AES-NI and PCLMULQDQ, SHA-NI, SHA-512 portable" => c"AES-NI and PCLMULQDQ, SHA-NI, SHA-512 portable",
+        "AES-NI and PCLMULQDQ, SHA-256 and SHA-512 portable" => c"AES-NI and PCLMULQDQ, SHA-256 and SHA-512 portable",
+        "portable" => c"portable",
+        _ => c"some of the CPU's instructions",
+    };
+    text.as_ptr()
+}
+
+/// The knob from C: nonzero - the portable code from now on; 0 - the
+/// CPU's instructions again, where it has them.
+#[no_mangle]
+pub extern "C" fn taaj_crypto_portable(portable: i32) {
+    crate::hw::set_portable(portable != 0);
 }
 
 /// # Safety

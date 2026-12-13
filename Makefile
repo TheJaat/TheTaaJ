@@ -1778,8 +1778,11 @@ swap64-test: iso64 cprogs64 tfstool-rs
 KEYRING64_LOG = $(BUILD_DIR)/keyring64.log
 KEYRING_A64_LOG = $(BUILD_DIR)/aarch64/keyring.log
 keyring64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(KEYRING64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
+	@# BOOT_PUT_DISK_BLOCKS (24 MiB): its second boot puts pkg and a package
+	@# on it (keyring-pq-1). At 4096 blocks, on main of 2026-12-13, 116 were
+	@# left free of the 192 the script asks (crypto-chain-c1).
+	$(call make-test-disk,$(KEYRING64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
+	@PKG=$(USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
 	@echo "keyring64-test passed"
 
 # Files while the disk's driver is stopped as hung (K186): written and
@@ -2285,12 +2288,14 @@ kernel64-test:
 	cd gdbremote && cargo test
 	cd wifi && cargo test
 	cd tls && cargo test --features audited
+	cd ssh && cargo test --release --features audited
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited
 	cd tools/pkgtool && cargo test
 	cd tools/mkiso && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
+	cd crypto && TAAJ_CRYPTO_HW=portable cargo test --release --features c,audited --test vectors --test differential
 	cd gfx && cargo test
 	cd ttf && cargo test
 	cd image && cargo test --release
@@ -3367,8 +3372,8 @@ endif
 aarch64-keyring-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
-	@$(KERNEL64_DIR)/scripts/keyring-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYRING_A64_LOG).disk $(KEYRING_A64_LOG)
+	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_PUT_DISK_BLOCKS))
+	@PKG=$(A64_USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYRING_A64_LOG).disk $(KEYRING_A64_LOG)
 	@echo "aarch64-keyring-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
@@ -3620,6 +3625,30 @@ ifeq ($(HAVE_A64),yes)
 	@$(call put-program,$(TLS_A64_LOG).disk,tlsserve,$(A64_USER_BIN)/tlsserve)
 	@$(KERNEL64_DIR)/scripts/tls-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TLS_A64_LOG).disk $(TLS_A64_LOG)
 	@echo "aarch64-tls-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# SSH (K185, ssh-1; kernel64/scripts/ssh-test.sh): the machine's ssh to
+# an sshd of the test's own on this host - no root, a free port - an
+# unknown host key refused, then taken with accept-new, a command run, a
+# key sshd does not have refused. Passed over where there is no sshd
+# (SSHD names one). ssh goes on these disks only, as tlsserve does.
+SSH64_LOG     = $(BUILD_DIR)/ssh64.log
+SSH_A64_LOG   = $(BUILD_DIR)/aarch64/ssh.log
+ssh64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SSH64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	@$(call put-program,$(SSH64_LOG).disk,ssh,$(USER_BIN)/ssh)
+	@$(KERNEL64_DIR)/scripts/ssh-test.sh x86_64 $(ISO64_IMG) $(SSH64_LOG).disk $(SSH64_LOG)
+	@echo "ssh64-test passed"
+
+aarch64-ssh-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SSH_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
+	@$(call put-program,$(SSH_A64_LOG).disk,ssh,$(A64_USER_BIN)/ssh)
+	@$(KERNEL64_DIR)/scripts/ssh-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSH_A64_LOG).disk $(SSH_A64_LOG)
+	@echo "aarch64-ssh-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -4541,6 +4570,25 @@ packages64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(PACKAGES64_LOG).disk $(PACKAGES64_LOG) $(USER_BIN)/pkg $(USER_BIN)/pkgcheck $(A64_USER_BIN)/pkg $(A64_USER_BIN)/pkgcheck
 	@echo "packages64-test passed"
 
+# A signed repository (J101): pkg update and pkg fetch over HTTPS from
+# openssl s_server on the host, and from a directory on the disk - a
+# forged, a replayed, a forked and an expired index refused, a tampered
+# package refused, needs fetched - on both CPUs (scripts/repo-test.sh).
+REPO64_LOG = $(BUILD_DIR)/repo64.log
+repo64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/repo-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
+	    $(REPO64_LOG).disk $(REPO64_LOG) $(USER_BIN)/pkg $(A64_USER_BIN)/pkg
+	@echo "repo64-test passed"
+
+# System updates (J102): pkg update switches the whole set and keeps the
+# old one, pkg rollback puts it back, pkg confirm lets it go - three
+# boots of one disk, on both CPUs (scripts/update-test.sh).
+UPDATE64_LOG = $(BUILD_DIR)/update64.log
+update64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/update-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
+	    $(UPDATE64_LOG).disk $(UPDATE64_LOG) $(USER_BIN)/pkg $(A64_USER_BIN)/pkg
+	@echo "update64-test passed"
+
 # The everyday tools on TheTaaJ (J47): head, tail, sort, grep, find and
 # diff as their host build says (tools-check holds that to GNU's), and
 # cp -r, mv with several names, rm -r - on both CPUs, each on a copy of
@@ -5391,6 +5439,8 @@ TEST64_PARTS = \
 	aarch64-tcp-test \
 	tls64-test \
 	aarch64-tls-test \
+	ssh64-test \
+	aarch64-ssh-test \
 	ipv6-64-test \
 	aarch64-ipv6-test \
 	mnt64-test \
@@ -5435,6 +5485,8 @@ TEST64_PARTS = \
 	tools64-test \
 	watch64-test \
 	packages64-test \
+	repo64-test \
+	update64-test \
 	conformance64-test \
 	aarch64-conformance-test \
 	aarch64-thread-test \

@@ -17,6 +17,16 @@
 use crypto::argon2::Params;
 use crypto::{Audited, Error, Ours, Suite};
 
+/// TAAJ_CRYPTO_HW=portable: the portable code, not the CPU's
+/// instructions (K181, crate::hw) - so that `make` runs these tests both
+/// ways. Called first by every test.
+fn knob() {
+    if std::env::var("TAAJ_CRYPTO_HW").as_deref() == Ok("portable") {
+        crypto::hw::set_portable(true);
+        assert_eq!(crypto::hw::features(), crypto::hw::Features::default());
+    }
+}
+
 /// SplitMix64: small, fast, and the same everywhere for a seed.
 struct Random(u64);
 
@@ -91,6 +101,7 @@ fn same<T: PartialEq + std::fmt::Debug>(what: &str, ours: T, audited: T) -> Resu
 
 #[test]
 fn hashes_and_macs() {
+    knob();
     differential("hashes and MACs", rounds(), |r| {
         let data = r.some();
         let key = r.bytes_between(0, 200);
@@ -109,6 +120,7 @@ fn hashes_and_macs() {
 
 #[test]
 fn hkdf() {
+    knob();
     differential("HKDF", rounds(), |r| {
         let (salt, ikm, info) = (r.bytes_between(0, 100), r.bytes_between(0, 100), r.bytes_between(0, 100));
         // Up to a little past the most each may give (255 outputs).
@@ -141,6 +153,7 @@ fn maybe_change(r: &mut Random, tag: &mut [u8; 16], data: &mut [u8]) -> bool {
 
 #[test]
 fn chacha20_poly1305() {
+    knob();
     differential("ChaCha20-Poly1305", rounds(), |r| {
         let (key, nonce) = (r.array::<32>(), r.array::<12>());
         let (aad, message) = (r.bytes_between(0, 80), r.some());
@@ -155,8 +168,32 @@ fn chacha20_poly1305() {
     });
 }
 
+/// Bernstein's ChaCha20 and bare Poly1305 (ssh-1), the pieces of
+/// SSH's chacha20-poly1305@openssh.com: counters near 2^32 too, where
+/// ours has to carry into the counter's high word as Monocypher does.
+#[test]
+fn chacha20_djb_and_poly1305() {
+    knob();
+    differential("ChaCha20 (DJB) and Poly1305", rounds(), |r| {
+        let (key, nonce) = (r.array::<32>(), r.array::<8>());
+        let counter = match r.between(0, 3) {
+            0 => r.between(0, 2) as u64,
+            1 => 0xFFFF_FFFF - r.between(0, 3) as u64,
+            2 => u64::MAX - r.between(0, 3) as u64,
+            _ => r.next(),
+        };
+        let message = r.some();
+        let (mut a, mut b) = (message.clone(), message.clone());
+        Ours::chacha20_djb_xor(&key, &nonce, counter, &mut a);
+        Audited::chacha20_djb_xor(&key, &nonce, counter, &mut b);
+        same(&format!("xor from block {counter:#x}"), &a, &b)?;
+        same("poly1305", Ours::poly1305(&key, &message), Audited::poly1305(&key, &message))
+    });
+}
+
 #[test]
 fn aes_gcm() {
+    knob();
     differential("AES-GCM", rounds(), |r| {
         // Mostly good keys and nonces, sometimes bad ones.
         let key_length = [16, 24, 32, 16, 24, 32, 0, 20][r.between(0, 7)];
@@ -177,6 +214,7 @@ fn aes_gcm() {
 
 #[test]
 fn x25519() {
+    knob();
     differential("X25519", rounds(), |r| {
         let (scalar, point) = (r.array::<32>(), r.array::<32>());
         same("public", Ours::x25519_public(&scalar), Audited::x25519_public(&scalar))?;
@@ -198,6 +236,7 @@ const P256_G: [u8; 64] = [
 
 #[test]
 fn p256() {
+    knob();
     // The generator times a random scalar, then that point times another,
     // and the point changed by a bit (off the curve, both must refuse).
     differential("P-256", rounds(), |r| {
@@ -229,6 +268,7 @@ fn p256() {
 
 #[test]
 fn ed25519() {
+    knob();
     differential("Ed25519", rounds(), |r| {
         let (seed, message) = (r.array::<32>(), r.bytes_between(0, 300));
         let public = Ours::ed25519_public(&seed);
@@ -275,6 +315,7 @@ fn ed25519() {
 
 #[test]
 fn argon2id() {
+    knob();
     differential("Argon2id", (rounds() / 10).max(1), |r| {
         let lanes = r.between(1, 4) as u32;
         // Now and then too little memory, a salt too short or a tag too
@@ -295,6 +336,7 @@ fn argon2id() {
 
 #[test]
 fn the_seed_replays() {
+    knob();
     // The same seed gives the same cases: what CRYPTO_SEED relies on.
     let (mut a, mut b) = (Random(42), Random(42));
     assert_eq!(a.bytes(100), b.bytes(100));
@@ -307,6 +349,7 @@ fn the_seed_replays() {
 /// or nothing - and checked by both suites: the same answer each time.
 #[test]
 fn signatures() {
+    knob();
     // ("-" is an empty field.)
     let hex = |text: &str| -> Vec<u8> { (0..text.len()).step_by(2).filter(|_| text != "-").map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect() };
     let mut cases = Vec::new();
@@ -368,6 +411,7 @@ fn signatures() {
 /// refused by both.
 #[test]
 fn ecdsa_p256_signing() {
+    knob();
     differential("ECDSA P-256 signing", rounds(), |r| {
         let key = r.array::<32>();
         let digest = match r.between(0, 2) {
@@ -390,6 +434,7 @@ fn ecdsa_p256_signing() {
 /// refuse.
 #[test]
 fn p256_ecdh() {
+    knob();
     let n: [u8; 32] = [
         0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
     ];
@@ -404,5 +449,166 @@ fn p256_ecdh() {
             _ => {}
         }
         same("shared secret", Ours::p256_ecdh(&secret, &peer), Audited::p256_ecdh(&secret, &peer))
+    });
+}
+
+/// ML-KEM-768 (mlkem-2), ours against mlkem-native: a random seed gives
+/// both suites the same key pair; then each suite's encapsulation to the
+/// key is decapsulated by the other (ours encapsulates, mlkem-native
+/// decapsulates, and back), each giving the encapsulator's secret; and
+/// now and then the ciphertext changed (a bit, a byte, all random: both
+/// give the same implicit rejection key), or the key given a coefficient
+/// of q or more (both refuse it).
+#[test]
+fn mlkem768() {
+    knob();
+    mlkem768_against::<crypto::audited::AuditedOn<{ crypto::audited::BASELINE }>>();
+    if crypto::audited::avx2_usable() {
+        mlkem768_against::<crypto::audited::AuditedOn<{ crypto::audited::AVX2 }>>();
+    } else {
+        eprintln!("mlkem768: no AVX2 here, its build not run");
+    }
+}
+
+/// The above, against build `A` of the audited library (pq-avx2-1: the
+/// baseline, and the AVX2 build where this CPU can run it).
+fn mlkem768_against<A: Suite>() {
+    use crypto::mlkem::CT;
+    differential(&format!("ML-KEM-768 against {}", A::NAME), rounds(), |r| {
+        let seed = r.array::<64>();
+        let (dk_ours, mut ek) = Ours::mlkem768_keypair(&seed);
+        let (dk_audited, ek_audited) = A::mlkem768_keypair(&seed);
+        same("ek", &ek[..], &ek_audited[..])?;
+        same("dk", &dk_ours.as_bytes()[..], &dk_audited.as_bytes()[..])?;
+        let m = r.array::<32>();
+        if r.between(0, 7) == 0 {
+            // One of t's 3 x 256 12-bit coefficients (two in three
+            // bytes; ρ follows them) set to q to 4095.
+            let at = r.between(0, 3 * 256 - 1);
+            let value = r.between(3329, 4095) as u16;
+            let i = at / 2 * 3;
+            if at % 2 == 0 {
+                ek[i] = value as u8;
+                ek[i + 1] = (ek[i + 1] & 0xf0) | (value >> 8) as u8;
+            } else {
+                ek[i + 1] = (ek[i + 1] & 0x0f) | ((value << 4) as u8);
+                ek[i + 2] = (value >> 4) as u8;
+            }
+            let (ours, audited) = (Ours::mlkem768_encapsulate(&ek, &m), A::mlkem768_encapsulate(&ek, &m));
+            if ours.is_ok() || audited.is_ok() {
+                return Err(format!("a key with a coefficient of {value}: ours {:?}, audited {:?}", ours.is_ok(), audited.is_ok()));
+            }
+            return Ok(());
+        }
+        let (k_ours, mut c_ours) = Ours::mlkem768_encapsulate(&ek, &m).map_err(|e| format!("ours refused its key: {e:?}"))?;
+        let (k_audited, mut c_audited) = A::mlkem768_encapsulate(&ek, &m).map_err(|e| format!("audited refused the key: {e:?}"))?;
+        same("encapsulation", (&k_ours, &c_ours[..]), (&k_audited, &c_audited[..]))?;
+        // Ours encapsulates, mlkem-native decapsulates; and back.
+        same("ours to audited", k_ours, A::mlkem768_decapsulate(&dk_audited, &c_ours))?;
+        same("audited to ours", Ours::mlkem768_decapsulate(&dk_ours, &c_audited), k_audited)?;
+        let original = c_ours;
+        let changed = match r.between(0, 3) {
+            0 => {
+                c_ours[r.between(0, CT - 1)] ^= 1 << r.between(0, 7);
+                true
+            }
+            1 => {
+                c_ours[r.between(0, CT - 1)] = r.next() as u8;
+                true
+            }
+            2 => {
+                c_ours = r.array::<CT>();
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            c_audited = c_ours;
+            let (ours, audited) = (Ours::mlkem768_decapsulate(&dk_ours, &c_ours), A::mlkem768_decapsulate(&dk_audited, &c_audited));
+            same("a changed ciphertext", ours, audited)?;
+            if ours == k_ours && c_ours != original {
+                return Err("a changed ciphertext gave the real key".into());
+            }
+        }
+        Ok(())
+    });
+}
+
+/// ML-DSA-65 (mldsa-2), ours against mldsa-native: a random seed gives
+/// both suites the same key pair; the same message, context and rnd (all
+/// zeros half the time: the deterministic variant) give the same
+/// signature; and each suite's signature is verified by the other (ours
+/// signs, mldsa-native verifies, and back). Then a change - a bit of the
+/// signature, the public key, the message or the context, or a signature
+/// of random bytes - must be refused by both; and a context longer than
+/// 255 bytes is refused by both, signing and verifying.
+#[test]
+fn mldsa65() {
+    knob();
+    mldsa65_against::<crypto::audited::AuditedOn<{ crypto::audited::BASELINE }>>();
+    if crypto::audited::avx2_usable() {
+        mldsa65_against::<crypto::audited::AuditedOn<{ crypto::audited::AVX2 }>>();
+    } else {
+        eprintln!("mldsa65: no AVX2 here, its build not run");
+    }
+}
+
+/// The above, against build `A` of the audited library (pq-avx2-1: the
+/// baseline, and the AVX2 build where this CPU can run it).
+fn mldsa65_against<A: Suite>() {
+    use crypto::mldsa::{PK, SIG};
+    differential(&format!("ML-DSA-65 against {}", A::NAME), rounds(), |r| {
+        let seed = r.array::<32>();
+        let (key_ours, mut public) = Ours::mldsa65_keypair(&seed);
+        let (key_audited, public_audited) = A::mldsa65_keypair(&seed);
+        same("public key", &public[..], &public_audited[..])?;
+        same("secret key", &key_ours.as_bytes()[..], &key_audited.as_bytes()[..])?;
+        let size = r.between(0, 300);
+        let mut message = r.bytes(size);
+        let length = if r.between(0, 15) == 0 { r.between(256, 300) } else { r.between(0, 255) };
+        let mut context = r.bytes(length);
+        let random = if r.between(0, 1) == 0 { [0u8; 32] } else { r.array::<32>() };
+        let ours = Ours::mldsa65_sign(&key_ours, &message, &context, &random);
+        let audited = A::mldsa65_sign(&key_audited, &message, &context, &random);
+        if length > 255 {
+            same("signing in a long context", ours, audited)?;
+            let signature = r.array::<SIG>();
+            return same(
+                "verifying in a long context",
+                Ours::mldsa65_verify(&public, &message, &context, &signature),
+                A::mldsa65_verify(&public, &message, &context, &signature),
+            );
+        }
+        let ours = ours.map_err(|e| format!("ours refused to sign: {e:?}"))?;
+        let audited = audited.map_err(|e| format!("audited refused to sign: {e:?}"))?;
+        same("signature", &ours[..], &audited[..])?;
+        // Ours signs, mldsa-native verifies; and back.
+        same("ours to audited", A::mldsa65_verify(&public, &message, &context, &ours), Ok(()))?;
+        same("audited to ours", Ours::mldsa65_verify(&public, &message, &context, &audited), Ok(()))?;
+        let mut signature = ours;
+        match r.between(0, 4) {
+            0 => signature[r.between(0, SIG - 1)] ^= 1 << r.between(0, 7),
+            1 => public[r.between(0, PK - 1)] ^= 1 << r.between(0, 7),
+            2 => {
+                if message.is_empty() {
+                    message.push(0);
+                } else {
+                    let at = r.between(0, message.len() - 1);
+                    message[at] ^= 1 << r.between(0, 7);
+                }
+            }
+            3 => {
+                if context.is_empty() || context.len() < 255 && r.between(0, 1) == 0 {
+                    context.push(r.next() as u8);
+                } else {
+                    let at = r.between(0, context.len() - 1);
+                    context[at] ^= 1 << r.between(0, 7);
+                }
+            }
+            _ => signature = r.array::<SIG>(),
+        }
+        let (ours, audited) = (Ours::mldsa65_verify(&public, &message, &context, &signature), A::mldsa65_verify(&public, &message, &context, &signature));
+        same("a change", ours, audited)?;
+        same("a change refused", ours, Err(Error::Forged))
     });
 }

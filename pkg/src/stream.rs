@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 use crypto::sha2::Sha256;
 use crypto::{Hash, Suite};
 
-use crate::signature::{self, Refused, BLOCK};
+use crate::signature::{self, Policy, PublicKey, Refused, BLOCK};
 use crate::{data_length, table, Error, Header, Kind, Reader, CONTEXT, FILES_MAX, HEADER_MAX, MANIFEST_MAX, MAGIC, PATH_MAX};
 
 /// The most bytes before the first file's: the magic, the header, the
@@ -53,7 +53,7 @@ pub struct Index {
     pub manifest: String,
     pub files: Vec<File>,
     /// The public key that signed it.
-    pub signer: [u8; 32],
+    pub signer: PublicKey,
 }
 
 /// A package being checked.
@@ -66,10 +66,15 @@ pub struct Check {
 }
 
 impl Check {
-    /// For a package `length` bytes long: its last BLOCK bytes are its
-    /// signature block, which `finish` is given; `update` the rest.
-    pub fn new(length: u64) -> Result<Check, Error> {
-        let signed = length.checked_sub(BLOCK as u64).ok_or(Error::Signature(Refused::Unsigned))?;
+    /// For a package `length` bytes long whose last BLOCK bytes are
+    /// `tail`: they say how long its signature block is (version 1 or 2,
+    /// docs/signatures.md) - the block `finish` is given; `update` the
+    /// rest.
+    pub fn new(length: u64, tail: &[u8]) -> Result<Check, Error> {
+        if length < BLOCK as u64 {
+            return Err(Error::Signature(Refused::Unsigned));
+        }
+        let signed = signature::signed_length(length, tail).map_err(Error::Signature)?;
         Ok(Check { digest: Sha256::new(), front: Vec::new(), seen: 0, signed })
     }
 
@@ -96,16 +101,16 @@ impl Check {
     }
 
     /// The package checked, given its signature `block`: the signature
-    /// against `trusted`, then everything before the files' bytes, as
-    /// `open` checks them. Truncated if `update` was not given all of
-    /// `signed()`.
-    pub fn finish<S: Suite>(self, block: &[u8], trusted: &[[u8; 32]]) -> Result<Index, Error> {
+    /// against `trusted` under `policy`, then everything before the
+    /// files' bytes, as `open` checks them. Truncated if `update` was not
+    /// given all of `signed()`.
+    pub fn finish<S: Suite>(self, block: &[u8], trusted: &[PublicKey], policy: Policy) -> Result<Index, Error> {
         if self.seen != self.signed {
             return Err(Error::Truncated);
         }
         let mut digest = [0u8; 32];
         self.digest.finish_into(&mut digest);
-        let signer = signature::check_block::<S>(CONTEXT, &digest, block, trusted).map_err(Error::Signature)?;
+        let signer = signature::check_block::<S>(CONTEXT, &digest, block, trusted, policy).map_err(Error::Signature)?;
         let mut reader = Reader { bytes: &self.front };
         let (header, manifest, rows) = match table(&mut reader) {
             // Cut off by FRONT_MAX, not by the package's end: more than
@@ -129,23 +134,39 @@ impl Check {
 
 /// A package held whole, checked as `Check` would: for tests, and for
 /// a reader that has it all anyway.
-pub fn index<S: Suite>(bytes: &[u8], trusted: &[[u8; 32]]) -> Result<Index, Error> {
-    let mut check = Check::new(bytes.len() as u64)?;
+pub fn index<S: Suite>(bytes: &[u8], trusted: &[PublicKey], policy: Policy) -> Result<Index, Error> {
+    let tail = &bytes[bytes.len().saturating_sub(BLOCK)..];
+    let mut check = Check::new(bytes.len() as u64, tail)?;
     let signed = check.signed() as usize;
     check.update(&bytes[..signed]);
-    check.finish::<S>(&bytes[signed..], trusted)
+    check.finish::<S>(&bytes[signed..], trusted, policy)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build, open, Entry, Need, Version};
+    use crate::signature::BLOCK_HYBRID;
+    use crate::{build, open, Entry, Need, Signer, Version};
     use crypto::Ours;
 
-    const SEED: [u8; 32] = [5; 32];
+    /// A hybrid key's (pkgsig-pq-1): its block is BLOCK_HYBRID long, and
+    /// the tail says so.
+    const SEED: [u8; 64] = [5; 64];
+    const HYBRID: Policy = Policy::RequireHybrid;
 
-    fn public() -> [u8; 32] {
-        Ours::ed25519_public(&SEED)
+    fn key() -> Signer {
+        Signer::from_seed::<Ours>(&SEED).unwrap()
+    }
+
+    /// Made once: an ML-DSA key generation each time would cost the
+    /// debug build's tests more than all they check.
+    fn public() -> PublicKey {
+        static PUBLIC: std::sync::OnceLock<PublicKey> = std::sync::OnceLock::new();
+        PUBLIC.get_or_init(|| key().public::<Ours>()).clone()
+    }
+
+    fn tail(bytes: &[u8]) -> &[u8] {
+        &bytes[bytes.len().saturating_sub(BLOCK)..]
     }
 
     fn header(name: &str) -> Header {
@@ -162,23 +183,23 @@ mod tests {
             Entry { kind: Kind::File, mode: 0o600, path: "share/hello/empty", bytes: b"" },
         ];
         let header = Header { needs: alloc::vec![Need { name: String::from("libc"), least: None }], ..header("hello") };
-        build::<Ours>(&header, "uses net\n", &files, &SEED).unwrap()
+        build::<Ours>(&header, "uses net\n", &files, &key(), &[0; 32]).unwrap()
     }
 
     /// Fed in pieces of `piece` bytes, as a reader of a file would.
-    fn in_pieces(bytes: &[u8], piece: usize, trusted: &[[u8; 32]]) -> Result<Index, Error> {
-        let mut check = Check::new(bytes.len() as u64)?;
+    fn in_pieces(bytes: &[u8], piece: usize, trusted: &[PublicKey]) -> Result<Index, Error> {
+        let mut check = Check::new(bytes.len() as u64, tail(bytes))?;
         let signed = check.signed() as usize;
         for chunk in bytes[..signed].chunks(piece) {
             check.update(chunk);
         }
-        check.finish::<Ours>(&bytes[signed..], trusted)
+        check.finish::<Ours>(&bytes[signed..], trusted, HYBRID)
     }
 
     #[test]
     fn the_same_as_open() {
         let bytes = sample();
-        let package = open::<Ours>(&bytes, &[public()]).unwrap();
+        let package = open::<Ours>(&bytes, &[public()], HYBRID).unwrap();
         for piece in [1, 7, 4096, bytes.len()] {
             let index = in_pieces(&bytes, piece, &[public()]).unwrap();
             assert_eq!(index.header, package.header);
@@ -199,15 +220,16 @@ mod tests {
         let bytes = sample();
         // Every byte changed in turn: the header, the table, a file's
         // bytes, the signature block - each refused, as `open` does.
-        for at in (0..bytes.len()).step_by(97).chain(bytes.len() - BLOCK..bytes.len()) {
+        let block = bytes.len() - BLOCK_HYBRID;
+        for at in (0..bytes.len()).step_by(97).chain((block..bytes.len() - BLOCK).step_by(331)).chain(bytes.len() - BLOCK..bytes.len()) {
             let mut changed = bytes.clone();
             changed[at] ^= 0x20;
-            assert_eq!(index::<Ours>(&changed, &[public()]).err(), open::<Ours>(&changed, &[public()]).err(), "byte {at}");
-            assert!(index::<Ours>(&changed, &[public()]).is_err(), "byte {at}");
+            assert_eq!(index::<Ours>(&changed, &[public()], HYBRID).err(), open::<Ours>(&changed, &[public()], HYBRID).err(), "byte {at}");
+            assert!(index::<Ours>(&changed, &[public()], HYBRID).is_err(), "byte {at}");
         }
-        assert_eq!(index::<Ours>(&bytes, &[]), Err(Error::Signature(Refused::UntrustedKey)));
-        assert_eq!(index::<Ours>(&bytes[..bytes.len() - 1], &[public()]), Err(Error::Signature(Refused::Unsigned)));
-        assert_eq!(index::<Ours>(b"short", &[public()]), Err(Error::Signature(Refused::Unsigned)));
+        assert_eq!(index::<Ours>(&bytes, &[], HYBRID), Err(Error::Signature(Refused::UntrustedKey)));
+        assert_eq!(index::<Ours>(&bytes[..bytes.len() - 1], &[public()], HYBRID), Err(Error::Signature(Refused::Unsigned)));
+        assert_eq!(index::<Ours>(b"short", &[public()], HYBRID), Err(Error::Signature(Refused::Unsigned)));
     }
 
     #[test]
@@ -216,33 +238,33 @@ mod tests {
         // open's, the signature passing first.
         let sign = |unsigned: &[u8]| {
             let mut out = unsigned.to_vec();
-            out.extend_from_slice(&signature::sign::<Ours>(CONTEXT, unsigned, &SEED));
+            out.extend_from_slice(&signature::sign::<Ours>(CONTEXT, unsigned, &key(), &[0; 32]));
             out
         };
         let good = sample();
-        let unsigned = &good[..good.len() - BLOCK];
+        let unsigned = &good[..good.len() - BLOCK_HYBRID];
         // One byte of files more, or less, than the table says.
         let mut longer = unsigned.to_vec();
         longer.push(0);
         let shorter = &unsigned[..unsigned.len() - 1];
         for bytes in [sign(&longer), sign(shorter), sign(b"TAAJPKG0 and the rest"), sign(b"")] {
-            assert_eq!(index::<Ours>(&bytes, &[public()]).err(), open::<Ours>(&bytes, &[public()]).err());
-            assert!(index::<Ours>(&bytes, &[public()]).is_err());
+            assert_eq!(index::<Ours>(&bytes, &[public()], HYBRID).err(), open::<Ours>(&bytes, &[public()], HYBRID).err());
+            assert!(index::<Ours>(&bytes, &[public()], HYBRID).is_err());
         }
     }
 
     #[test]
     fn not_given_it_all() {
         let bytes = sample();
-        let mut check = Check::new(bytes.len() as u64).unwrap();
+        let mut check = Check::new(bytes.len() as u64, tail(&bytes)).unwrap();
         check.update(&bytes[..100]);
         assert_eq!(check.seen(), 100);
-        assert_eq!(check.finish::<Ours>(&bytes[bytes.len() - BLOCK..], &[public()]), Err(Error::Truncated));
+        assert_eq!(check.finish::<Ours>(&bytes[bytes.len() - BLOCK_HYBRID..], &[public()], HYBRID), Err(Error::Truncated));
         // Given more than it signs: the rest is not taken.
-        let mut check = Check::new(bytes.len() as u64).unwrap();
+        let mut check = Check::new(bytes.len() as u64, tail(&bytes)).unwrap();
         check.update(&bytes);
         assert_eq!(check.seen(), check.signed());
-        assert!(check.finish::<Ours>(&bytes[bytes.len() - BLOCK..], &[public()]).is_ok());
+        assert!(check.finish::<Ours>(&bytes[bytes.len() - BLOCK_HYBRID..], &[public()], HYBRID).is_ok());
     }
 
     #[test]
@@ -258,8 +280,8 @@ mod tests {
         unsigned.extend_from_slice(&((MANIFEST_MAX + 1) as u32).to_le_bytes());
         unsigned.extend_from_slice(&alloc::vec![b'x'; MANIFEST_MAX + 1]);
         let mut bytes = unsigned.clone();
-        bytes.extend_from_slice(&signature::sign::<Ours>(CONTEXT, &unsigned, &SEED));
-        assert_eq!(index::<Ours>(&bytes, &[public()]), Err(Error::TooBig));
-        assert_eq!(open::<Ours>(&bytes, &[public()]).err(), Some(Error::TooBig));
+        bytes.extend_from_slice(&signature::sign::<Ours>(CONTEXT, &unsigned, &key(), &[0; 32]));
+        assert_eq!(index::<Ours>(&bytes, &[public()], HYBRID), Err(Error::TooBig));
+        assert_eq!(open::<Ours>(&bytes, &[public()], HYBRID).err(), Some(Error::TooBig));
     }
 }

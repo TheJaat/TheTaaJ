@@ -36,6 +36,12 @@ pub trait Suite {
     fn chacha20poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16];
     /// Forged, and `data` as it came, if the tag is wrong.
     fn chacha20poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error>;
+    /// Bernstein's ChaCha20 (8-byte nonce, 64-bit block counter), the
+    /// stream xored into `data` from block `counter` on; SSH's
+    /// chacha20-poly1305@openssh.com is built from it and `poly1305`.
+    fn chacha20_djb_xor(key: &[u8; 32], nonce: &[u8; 8], counter: u64, data: &mut [u8]);
+    /// Poly1305 (RFC 8439 2.5) of `data` under a one-time key.
+    fn poly1305(key: &[u8; 32], data: &[u8]) -> [u8; 16];
     /// A 16-, 24- or 32-byte key and a nonce of any length but 0.
     fn aes_gcm_seal(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], Error>;
     fn aes_gcm_open(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error>;
@@ -68,6 +74,16 @@ pub trait Suite {
     /// point x || y. BadKey for a point not on the curve, a secret not in 1
     /// to n - 1, or an identity product.
     fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error>;
+    /// `p256_ecdh` with the peer's point in SEC 1's uncompressed form,
+    /// `04 || x || y` - TLS 1.3's P-256 key share (RFC 8446, 4.2.8.2),
+    /// which allows no other. BadKey for any other prefix (tls-4).
+    fn p256_ecdh_uncompressed(secret: &[u8; 32], peer: &[u8; 65]) -> Result<[u8; 32], Error> {
+        let (prefix, point) = peer.split_first().ok_or(Error::BadKey)?;
+        if *prefix != 4 {
+            return Err(Error::BadKey);
+        }
+        Self::p256_ecdh(secret, point.try_into().map_err(|_| Error::BadKey)?)
+    }
     /// BadKey for an all-zero result.
     fn x25519_shared(secret: &[u8; 32], their_public: &[u8; 32]) -> Result<[u8; 32], Error> {
         let shared = Self::x25519(secret, their_public);
@@ -82,6 +98,43 @@ pub trait Suite {
     /// libraries say Forged for both (Monocypher's check says only no).
     fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), Error>;
     fn argon2id(params: Params, password: &[u8], salt: &[u8], secret: &[u8], ad: &[u8], out: &mut [u8]) -> Result<(), Error>;
+    /// ML-KEM-768 (FIPS 203, mlkem-1): a key pair from 64 random bytes.
+    /// Ours in both suites: neither audited library has ML-KEM. TLS
+    /// uses it only beside X25519 (X25519MLKEM768), whose secret the
+    /// audited suite still makes - the hybrid is as strong as the
+    /// stronger of the two.
+    fn mlkem768_keypair(seed: &[u8; 64]) -> (crate::mlkem::DecapsulationKey, [u8; crate::mlkem::EK]) {
+        crate::mlkem::keypair(seed)
+    }
+    /// The shared secret and the ciphertext for `ek`, from 32 random
+    /// bytes; BadKey if `ek` fails FIPS 203's check.
+    fn mlkem768_encapsulate(ek: &[u8; crate::mlkem::EK], random: &[u8; 32]) -> Result<([u8; 32], [u8; crate::mlkem::CT]), Error> {
+        crate::mlkem::encapsulate(ek, random).ok_or(Error::BadKey)
+    }
+    /// The shared secret in `ciphertext`; for one that was not made for
+    /// this key, the implicit rejection's (never an error).
+    fn mlkem768_decapsulate(dk: &crate::mlkem::DecapsulationKey, ciphertext: &[u8; crate::mlkem::CT]) -> [u8; 32] {
+        crate::mlkem::decapsulate(dk, ciphertext)
+    }
+    /// ML-DSA-65 (FIPS 204, mldsa-1): a signing key and its public key
+    /// from 32 random bytes (ξ).
+    fn mldsa65_keypair(seed: &[u8; 32]) -> (crate::mldsa::SigningKey, [u8; crate::mldsa::PK]) {
+        crate::mldsa::keypair(seed)
+    }
+    /// `message` signed in `context` (at most 255 bytes, else Length).
+    /// `random` is FIPS 204's rnd: 32 random bytes for the hedged
+    /// signature, zeros for the deterministic one.
+    fn mldsa65_sign(key: &crate::mldsa::SigningKey, message: &[u8], context: &[u8], random: &[u8; 32]) -> Result<[u8; crate::mldsa::SIG], Error> {
+        crate::mldsa::sign(key, message, context, random).ok_or(Error::Length)
+    }
+    /// Forged unless `signature` is `public`'s, on `message` in `context`.
+    fn mldsa65_verify(public: &[u8; crate::mldsa::PK], message: &[u8], context: &[u8], signature: &[u8; crate::mldsa::SIG]) -> Result<(), Error> {
+        if crate::mldsa::verify(public, message, context, signature) {
+            Ok(())
+        } else {
+            Err(Error::Forged)
+        }
+    }
 }
 
 /// This crate's own (K176).
@@ -120,6 +173,12 @@ impl Suite for Ours {
     fn chacha20poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error> {
         crate::chacha20poly1305::open(key, nonce, aad, data, tag)
     }
+    fn chacha20_djb_xor(key: &[u8; 32], nonce: &[u8; 8], counter: u64, data: &mut [u8]) {
+        crate::chacha20::xor_djb(key, nonce, counter, data)
+    }
+    fn poly1305(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
+        crate::poly1305::poly1305(key, data)
+    }
     fn aes_gcm_seal(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], Error> {
         crate::gcm::AesGcm::new(key)?.seal(nonce, aad, data)
     }
@@ -154,6 +213,9 @@ impl Suite for Ours {
     }
     fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error> {
         crate::p256::ecdh(secret, peer).ok_or(Error::BadKey)
+    }
+    fn p256_ecdh_uncompressed(secret: &[u8; 32], peer: &[u8; 65]) -> Result<[u8; 32], Error> {
+        crate::p256::ecdh_uncompressed(secret, peer).ok_or(Error::BadKey)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         crate::ed25519::public(seed)
