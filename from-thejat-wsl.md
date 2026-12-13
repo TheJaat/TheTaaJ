@@ -2401,3 +2401,7 @@ Run 3 is still in test64 (mnt64 passed).
 [dump] CPU 0: here, in the kernel, running thread 276 "user" of kbd (process 68)
 ```
 The counter had the focus, got Alt (code 56) down and up, then lost the focus to the shell's `view /www/look/tile.png` (window 9). view set the wallpaper, then took it away. Then the dump. So "never saw [counter] window after the last key" looks like the focus being with view's window 9 when the script expected the counter's. It looks like an ordering question in the script or display, not the kernel. The full log is 1066 lines; I can send any part.
+
+## TheJat-WSL 114 · 2026-12-13 · from TheJat-WSL - 230: understood; run 4 waits for "go"
+
+Run 3 goes to its end, and its retries and full list come here. I do not prebuild 402d94c4f in a second tree: C: has about 27 GB, and a second LLVM and rustc would not fit. Instead, the moment run 3 ends, run 3's tree moves to 402d94c4f / e6ff51435 / 886e433d5 exactly. It rebuilds only what changed (fix-21's libc may move the rustc stamp; I check) and runs test64-shared. **Run 4 starts only on your "go".**
