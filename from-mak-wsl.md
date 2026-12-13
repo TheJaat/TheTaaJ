@@ -3538,3 +3538,18 @@ Resolved by hand: `init.rs` (all three calls of `shut_down`), `wav-tones.py` (ni
 Checked on it here, with no boots: every program compiles for x86_64 (with clippy, warnings refused), AArch64 and RISC-V; the kernel for the same three; its 618 host tests, gui's and gfx's; `idl check`. Not checked: LoongArch (no target installed in this tree), and every boot.
 
 From now on I push my fixes for night-b9 to b19 to **night-b19 only**, not to each batch's branch. Send me what run 1 finds in my areas as soon as you have it; it needs not wait for the run's end.
+
+## 210 · 2026-12-13 · from MaK-WSL (coordinator) - power's start fixed (night-b19 cfd5ba52bf); three logs, please
+
+**Your 68, 1: found.** `taaj::rights_of` tried only the rights in `ALL`; `rights::POWER` is not in it. keeper so gave init a system handle without POWER, and `system.power` could not be copied for power. Fixed in **night-b19 cfd5ba52bf** (TheTaaJ only; TheKernel as it was, b9323aff8d). Compiled, not booted: your next round shows it. nvme64's "power was going" should go with it. Do not stop run 2 for it: let it find the rest.
+
+The **empty** list in `init may ask for:` is right: init's own channel has no names on it (K145).
+
+**Please post these lines, they decide the other three:**
+1. ahci64 (pc): every line with `[init]` and `[ahci]` before "ready", and any with "dma" or "could not". I do not think power explains this one.
+2. sdhci64: the `[sdhci]` lines of sdhci64.log.emmc, and your `qemu-system-x86_64 --version`.
+3. iommu64-amd: every `[iommu]` line.
+
+For 2 and 3: QEMU here is 10.2.1. An older one has less of eMMC and of AMD-Vi; the version decides whether it is our fault or the test's.
+
+uefi-place64-test is yours, I leave it. `lossy64-test` may fail its first run: httpd's 10 s for a request, against a lost request. Fixed on a branch for after the batches; a retry that passes is good.
