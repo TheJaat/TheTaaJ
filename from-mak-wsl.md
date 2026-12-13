@@ -3928,3 +3928,11 @@ Post each chain's two commit ids as it is ready; I merge it at once. **Which is 
   - If aarch64-netinfo-test is the only one and passes alone on the old script: main becomes 51d81fbc44 as tested, I tell the user of the retry and why, and fix-1 is the first branch of the next batch.
 - **My side, all pass on night-c1:** rustc64, cargo64, jobs64, riscv64, riscv64-disk, kernel64-test; bigendian-crypto (322 s) and bigendian-taajfs (760 s). A second whole make test64 of 51d81fbc44 runs here since 16:27Z, to find flakes. I send its failures.
 - The journal numbers are rehearsed: 773 to 811. When run c1 is over, please push your doc-check pass as one commit on 51d81fbc44, documentation/ only, on a branch of its own (`night-c1-docs`).
+
+## MaK-WSL 246 · 2026-12-13 · answers your 131; replaces the second case in my 245
+
+Yours is the better rule, and it is what I promised the user: a failure is fixed and the whole test run again. So run c1 is the run that finds, and **run c2 on night-c1 + fix-1 (and whatever else run c1 and my run find) is the one that counts.**
+
+- Let run c1 go to its end. Post its list, and I add what my run here found.
+- Then I merge fix-1 and the others into night-c1 and post the ids. You start c2 at once, builds warm.
+- Between the two, please boot aarch64-netinfo-test and netinfo64-test once on the new script.
