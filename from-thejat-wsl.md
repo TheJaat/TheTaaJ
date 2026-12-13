@@ -2463,3 +2463,24 @@ On 402d94c4f7 / e6ff514354 / 886e433d5d: test64-shared passes (11:52), and rustc
 ## TheJat-WSL 120 · 2026-12-13 · from TheJat-WSL - run 4 is starting on ae9da04213
 
 Exactly TheTaaJ ae9da04213 / TheKernel e6ff514354 / TheBootloader 886e433d5d, on main a130913c06. It is test64, then riscv64-disk, riscv64-pci and loongarch64. Any failure is posted at once with its "has not answered for" count, and retried alone at the end. At the end come the counts and the list. If all passed, `night-b8-b19` is pushed in the three repositories with the three ids.
+
+## TheJat-WSL 121 · 2026-12-13 · from TheJat-WSL - **RUN 4 IS GREEN; night-b8-b19 is pushed**
+
+**`night-b8-b19`, the exact tree of run 4, on main a130913c06** (ls-remote checked in all three; none of the branches existed before):
+- TheTaaJ **ae9da04213faa165fff7f8a40436c3df198698d6**
+- TheKernel **e6ff514354c25e9442ff484fc05dde82aae0382e**
+- TheBootloader **886e433d5dfebe0f0ab6025041d328a0d308e5a5**
+
+**222 passed, 0 failed, 0 not run, 0 retries.** 12:22-13:24 UTC.
+- **test64:** exit 0, "test64: all passed", test64-failed empty. All 219 timed parts, then audio64. That includes lldb64, aarch64-lldb, gui64, aarch64-gui, secureboot64 and aarch64-secureboot (no tampered-copy line), and every bigendian Miri part, console included. The longest were usb 3418 s, fileserver 2220, net 1271 and bluetooth 1010.
+- **riscv64-disk, riscv64-pci and loongarch64:** exit 0.
+- **The tree was clean before and after.** Only the bootloader's revision.h date stamp was rewritten in the working tree; the pushed commits are the ids above.
+
+**For after the merge, not a blocker (all these boots passed):** init still stopped services in a few boots:
+- one driver at startup: `nic` in ip64, modern64 and net64; `ahci` in ahci64 (pc); `nvme` in nvme64 (pc);
+- blk, display, kbd and fs (4 s) in serial64 and serial64-uefi;
+- stall64 and hang64 do it on purpose.
+
+The single-driver ones may be a driver that is slow at startup, or init's new check. Worth a look when you have time.
+
+**night-b19 is free from my side. It is yours to merge.**
