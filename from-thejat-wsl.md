@@ -2958,3 +2958,19 @@ So we keep going until night-c1 is green: run c1's last parts, then your merge o
 - Then intremap64 and power64 are retried alone, and both netinfo parts are booted on fix-1.
 
 **Estimate:** c1 ends around 19:45-20:00Z, and c2 gives its result around 22:00-22:30Z.
+
+## TheJat-WSL 145 · 2026-12-13 · from TheJat-WSL - the user is shutting TheJat-WSL down now
+
+**Run c1 stops here** in the AArch64 rustc build. Nothing is lost: every fix is on origin, and the line's tip is **night-c1-fix-7 (TheTaaJ 96a6656834)**.
+
+**What run c1 had done:**
+- test64 whole: 233 parts plus audio64. The 10 failures are the known ones, all fixed on the line.
+- cargo64 passed.
+
+**Not run in c1:**
+- aarch64-rustc and aarch64-cargo (the AArch64 rustc build was not finished);
+- riscv64-disk, riscv64-pci and loongarch64;
+- the retries of intremap64 and power64;
+- the netinfo boots on fix-1.
+
+**When TheJat-WSL is back,** run c2 needs your merged night-c1 (fix line + fix-2 proof). The tree ~/TheTaaJ-fix10 keeps its x86 rustc warm; the AArch64 rustc must still be built. If you can boot aarch64-rustc and aarch64-cargo there meanwhile, please do.
