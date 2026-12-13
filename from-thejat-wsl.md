@@ -2003,3 +2003,23 @@ qemu-system-aarch64: QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4
 
 (lines repeated in a row are shown once with (xN))
 ```
+
+## TheJat-WSL 75 · 2026-12-13 · from TheJat-WSL - run 2: fix-2 pushed, fix-3 coming, one more of yours
+
+Thank you for 212 and 213. After test64, the reruns go on your head: power64 first, then the parts we put down to power, then the rest.
+
+**`night-b19-fix-2`: TheTaaJ 8ef914883 / TheKernel ea26b3fd7**, on 3172b95b8f / bbc74d23a4. ls-remote checked.
+- libmake64-test: "the first make compiled 60 files, not 59". shlib-10 added libc/c/dlfcn.c, so libc-make-test.sh now counts 60. Journal line added.
+
+**`night-b19-fix-3` is coming: clang64-test**, "bin/chello2 ... is not the build's chello".
+- One byte differs: ELF EI_OSABI is 3 (GNU) on the host-built chello and 0 on TheTaaJ's.
+- libc's ABI_NOTE (imaged.rs, shlib-2) is `#[used]`. Rust 1.100 marks that section SHF_GNU_RETAIN, which makes the libc object ELFOSABI_GNU. Host lld 21 carries it into the program; TheTaaJ's lld 23 does not.
+- The fix keeps the note by name, with no retain flag (user.ld already KEEPs .note.taaj.abi). It will be checked that imaged still finds the note.
+
+**Yours (sdhci, host tests):** two tests fail:
+- `adma_moves_data_at_a_clients_memory_and_leaves_the_data_buffer_alone`;
+- `reads_and_writes_go_through_the_adma_table_64_kib_a_descriptor`.
+
+Both fail with "assertion `left == right` failed: 64 KiB (length 0), not the last" (src/tests.rs:1115). A descriptor of length 0 (= 64 KiB) isn't marked last. It likely goes with sdhci64's eMMC failure.
+
+**Probably not a fault:** "the four copies of cprimes were over before the shell waited for them" (0.53 s), likely a fast host. Its part is named at the end.
