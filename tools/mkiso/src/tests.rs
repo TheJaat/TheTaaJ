@@ -290,3 +290,23 @@ fn a_tree_read_from_the_disk_and_an_image_written() {
     std::fs::remove_dir_all(&root).unwrap();
     assert!(matches!(make(&Node::File(Vec::new()), &Options::default()), Err(Error::Io(_))));
 }
+
+#[test]
+fn the_command_lines_numbers_and_disk_ids() {
+    assert_eq!(number("42"), Some(42));
+    assert_eq!(number("0x1f"), Some(31));
+    assert_eq!(number("0XEF"), Some(0xEF));
+    assert_eq!(number("0xg"), None);
+    assert_eq!(number("-1"), None);
+    assert_eq!(disk_id("0xDEADBEEF"), Some(0xDEAD_BEEF));
+    assert_eq!(disk_id("0"), None, "0 is no signature");
+    assert_eq!(disk_id("0x100000000"), None, "over 32 bits");
+    assert_eq!(disk_id("x"), None);
+}
+
+#[test]
+fn a_random_disk_id_is_never_0_and_not_always_the_same() {
+    let ids: Vec<u32> = (0..8).map(|_| random_id()).collect();
+    assert!(ids.iter().all(|&id| id != 0));
+    assert!(ids.iter().any(|&id| id != ids[0]), "eight random ids, all {:#x}", ids[0]);
+}

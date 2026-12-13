@@ -20,24 +20,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-fn number(text: &str) -> Option<u64> {
-    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => text.parse().ok(),
-    }
-}
-
-/// A random disk signature, never 0: the system's random bytes, or
-/// where there are none, the time and the process mixed.
-fn random_id() -> u32 {
-    use std::io::Read;
-    let mut bytes = [0u8; 4];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok() && bytes != [0; 4] {
-        return u32::from_le_bytes(bytes);
-    }
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    mkiso::signature_of(&[nanos.to_le_bytes().as_slice(), &std::process::id().to_le_bytes()].concat())
-}
+use mkiso::{disk_id, number, random_id};
 
 fn usage() -> ExitCode {
     eprintln!("usage: mkiso -o OUT [-V VOLUME] [-b BIOS_IMAGE] [-e EFI_IMAGE] [--mbr MBR [--append N TYPE FILE]... [--disk-id N]] DIR");
@@ -57,7 +40,7 @@ fn main() -> ExitCode {
             "-V" if rest >= 1 => options.volume = args[at + 1].to_ascii_uppercase(),
             "-b" if rest >= 1 => options.bios = Some(args[at + 1].clone()),
             "-e" if rest >= 1 => options.efi = Some(args[at + 1].clone()),
-            "--disk-id" if rest >= 1 => match number(&args[at + 1]).and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0) {
+            "--disk-id" if rest >= 1 => match disk_id(&args[at + 1]) {
                 Some(id) => options.disk_id = Some(id),
                 None => return usage(),
             },
