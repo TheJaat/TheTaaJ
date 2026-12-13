@@ -38,11 +38,11 @@ pub struct Entry {
 const NAME_MAX: usize = 255;
 /// The entry at a checksummed leaf block's end: inode 0, length 12, name
 /// length 0, type 0xDE, then the checksum.
-const LEAF_TAIL: usize = 12;
+pub(crate) const LEAF_TAIL: usize = 12;
 /// Where the count and limit of a hashed directory's index are, in its
 /// root block and in an inner block.
-const ROOT_COUNT: usize = 32;
-const NODE_COUNT: usize = 8;
+pub(crate) const ROOT_COUNT: usize = 32;
+pub(crate) const NODE_COUNT: usize = 8;
 /// A directory longer than this is not read (Linux's own largest, with
 /// large_dir, is far below it).
 const DIRECTORY_MAX: u64 = 1 << 32;
@@ -62,7 +62,7 @@ struct Level {
     at: usize,
 }
 
-fn check_name(name: &[u8]) -> Result<(), Error> {
+pub(crate) fn check_name(name: &[u8]) -> Result<(), Error> {
     if name.is_empty() || name.len() > NAME_MAX || name.contains(&b'/') || name.contains(&0) || name == b"." || name == b".." {
         return Err(Error::Name);
     }
@@ -126,7 +126,7 @@ impl<D: Device> Ext4<D> {
     }
 
     /// Inode `number`, which must be a directory.
-    fn directory(&mut self, number: u32) -> Result<Inode, Error> {
+    pub(crate) fn directory(&mut self, number: u32) -> Result<Inode, Error> {
         let inode = self.inode(number)?;
         if inode.kind() != Kind::Directory {
             return Err(Error::NotDirectory);
@@ -179,7 +179,7 @@ impl<D: Device> Ext4<D> {
 
     /// The directory's logical block `logical`, read: a hole in a
     /// directory is damage.
-    fn dir_block(&mut self, dir: &Inode, logical: u64) -> Result<Vec<u8>, Error> {
+    pub(crate) fn dir_block(&mut self, dir: &Inode, logical: u64) -> Result<Vec<u8>, Error> {
         match self.map(dir, logical)? {
             Some(block) => self.read_block(block),
             None => Err(Error::Corrupt("a directory has a hole")),
@@ -206,7 +206,7 @@ impl<D: Device> Ext4<D> {
 
     /// An index block's count and limit, and its checksum (metadata_csum):
     /// its entries, the first with hash 0.
-    fn check_index_block(&mut self, dir: &Inode, block: &[u8], count_at: usize, logical: u64) -> Result<Vec<(u32, u32)>, Error> {
+    pub(crate) fn check_index_block(&mut self, dir: &Inode, block: &[u8], count_at: usize, logical: u64) -> Result<Vec<(u32, u32)>, Error> {
         let limit = usize::from(u16_at(block, count_at));
         let count = usize::from(u16_at(block, count_at + 2));
         let seed = self.inode_seed(dir.number, dir.generation());
@@ -330,13 +330,13 @@ impl<D: Device> Ext4<D> {
 
 /// Whether a hashed directory's block is an inner index block: one empty
 /// entry the size of the block.
-fn is_index_node(block: &[u8]) -> bool {
+pub(crate) fn is_index_node(block: &[u8]) -> bool {
     u32_at(block, 0) == 0 && rec_len(block, 0) == block.len() && block[6] == 0
 }
 
 /// An entry's length, as ext4 keeps it (with 64 KiB blocks, 0 and 65535
 /// mean the whole block).
-fn rec_len(block: &[u8], at: usize) -> usize {
+pub(crate) fn rec_len(block: &[u8], at: usize) -> usize {
     let len = usize::from(u16_at(block, at + 4));
     if block.len() >= 65536 && (len == 65535 || len == 0) {
         65536

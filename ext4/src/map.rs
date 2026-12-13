@@ -80,7 +80,7 @@ impl<D: Device> Ext4<D> {
     }
 
     /// An extent tree's node block, checked against its checksum.
-    fn tree_block(&mut self, inode: &Inode, block: u64) -> Result<Vec<u8>, Error> {
+    pub(crate) fn tree_block(&mut self, inode: &Inode, block: u64) -> Result<Vec<u8>, Error> {
         if let Some((cached, bytes)) = &self.map_cache {
             if *cached == block {
                 return Ok(bytes.clone());
