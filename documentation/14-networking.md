@@ -1830,7 +1830,7 @@ From entry 310:
 ### Read more
 
 - [310 The link noticed, a web server for more than one at a time, and a routing table](../docs/journal/310-net-5.md)
-- [NNN Routes and interfaces from a program](../docs/journal/NNN-netinfo-1.md)
+- [777 Routes and interfaces from a program](../docs/journal/777-netinfo-1.md)
 
 ## TCP window scale, timestamps, SACK and keepalive
 

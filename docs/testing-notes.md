@@ -13777,3 +13777,436 @@ make lossy64-test aarch64-lossy-test
 ```
 
 Says `host: 3 of 3 fetches whole, N asked again`.
+
+---
+
+## 773 · test-races-1: four tests that could fail by chance
+
+[The entry](journal/773-test-races-1.md)
+
+- `cargo test` in `fileserver` (171) and `ntfs`: all pass.
+- `make secureboot64-test aarch64-secureboot-test hang64-test coverage`.
+
+---
+
+## 774 · make repeat names a failed part again, and what flakes on main (j95-flaky-1)
+
+[The entry](journal/774-j95-flaky-1.md)
+
+`make repeat PARTS="..." TIMES=N`. Only the shared builds the parts need can be given, so that LLVM is not built: `TEST64_SHARED="build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp"`.
+
+---
+
+## 775 · bigmem64-test's rare failures, run again on main (k50-bigmem-1)
+
+[The entry](journal/775-k50-bigmem-1.md)
+
+`make repeat PARTS="bigmem64-test aarch64-bigmem-test" TIMES=20`, with j95-flaky-1's `tools/repeat.py`.
+
+---
+
+## 776 · A test that could not run says so, and coverage shows it (coverage-skip-1)
+
+[The entry](journal/776-coverage-skip-1.md)
+
+- `tools/coverage.py ntfs ext4 fat` with the tools here: the same numbers as before (ntfs 92.4%, ext4 90.0%, fat 95.5%), no skip lines, and it passes.
+- The same run in a private mount namespace with an empty `/usr/sbin` (`unshare -rm`, a tmpfs over it): ntfs 5.0% and ext4 14.6%, each with its skip lines under it, and `coverage: FAILED`. Before this change, that run would have shown only the two numbers below their floors.
+- `make unsafe-check` fails only where `night-b19` itself does, in files this branch does not touch: `libc/src/threads.rs` (E0425, E0381), `user/src/bin/term.rs:1107` (a SAFETY comment; fixed in `night-b8`), and the RISC-V programs `kernel64` includes but that were not built in this tree.
+
+---
+
+## 777 · Routes and interfaces from a program (netinfo-1)
+
+[The entry](journal/777-netinfo-1.md)
+
+`make netinfo64-test` and `make aarch64-netinfo-test` need this host to have an IPv4 address off 10.0.2.0/24 (`hostname -I`'s first), and ICMP sockets allowed to the user running QEMU (`net.ipv4.ping_group_range`; here `0 2147483647`). Without them, the first ping is not answered and the test fails at its first step.
+
+---
+
+## 778 · Each thread its own signal mask, and _start's stack end found again (sigmask-thread-1)
+
+[The entry](journal/778-sigmask-thread-1.md)
+
+- `make boot64-test`: clib's `thread_masks` checks are in "library: N checks". `make wake64-test` for the writing-handler pattern.
+- clib's exec check says which part failed: `M` the mask, `E` the environment, `S` the stack's end, `x` no exec.
+
+---
+
+## 779 · Non-blocking pipes (pipe-nonblock-1)
+
+[The entry](journal/779-pipe-nonblock-1.md)
+
+- `make boot64-test`: clib's pipe checks are in "library: N checks".
+
+---
+
+## 780 · sigwait, sigwaitinfo and sigtimedwait (sigwait-1)
+
+[The entry](journal/780-sigwait-1.md)
+
+boot64-test on this branch shows `cexec` failing, as on every branch from wake-lost-1. That is the base failure from j57-5 (MaK-WSL's), which cexec-path-1 fixes and which has been offered to MaK-WSL.
+
+---
+
+## 781 · A script's jobs, the rest of J84 (sh-jobs-2)
+
+[The entry](journal/781-sh-jobs-2.md)
+
+On night-b8, boot64-test's `cexec` check passes. On a base without cexec-path-1 it would fail (MaK-WSL's j57-5, fixed by cexec-path-1). boot64's `-c  bytes` line fails on night-b8 itself (see How I checked it).
+
+---
+
+## 782 · cargo: incremental builds, and rustc built here (cargo-2)
+
+[The entry](journal/782-cargo-2.md)
+
+- `make rustc64` first: about an hour, 15 GB in `host-tools/rustc-1.100.0`, and a host LLVM in `host-tools/llvm-23.1.5`. Then `make cargo64` and `make llvm64` (for lld).
+- `make cargo64-test`: "after an edit, incremental compiled hello alone in N s (in full: M s)". If the edited build is ever not faster, look at the `== edited ==` and `== cold ==` parts of `build/cargo64.log.work/log`: a "Compiling itoa" in either, or an "ignoring cache", says what went wrong.
+
+---
+
+## 783 · rustc and cargo on AArch64 TheTaaJ (rustc-aarch64-1)
+
+[The entry](journal/783-rustc-aarch64-1.md)
+
+- `make rustc-aarch64` builds AArch64's rustc in `host-tools/rustc-1.100.0` beside x86_64's. Build rustc before cargo: `make rustc64 rustc-aarch64`, then `make cargo64 cargo-aarch64`. `tools/build-rustc.sh std ARCH` brings back one target's std (`build/taaj-sysroot`) on its own. If the tree is new (a changed patch or script remakes it), the host's LLVM and stage 1 come first, about an hour. After that it takes about half an hour more. The tree with both CPUs is about 20 GB.
+- `make aarch64-cargo-test` needs `make rustc-aarch64` and `make llvm-aarch64` (for lld). It runs for about ten minutes under TCG.
+- `CARGO_A64_SPEED=say` only says the incremental build's time, if a slower machine ever makes the check flaky.
+
+---
+
+## 784 · rustc's fixed cost per run on TheTaaJ (rustc-startup-1)
+
+[The entry](journal/784-rustc-startup-1.md)
+
+- `make rustc64-test` now says "an empty crate in N s" and fails only past `EMPTY_MAX` (10 s; 120 s for `aarch64-rustc-test`).
+- A libc change reaches rustc only when it is linked again. `make rustc64` does that, and the stage 2 compiler then holds `__taaj_file_read_into` (`nm`). build-llvm.py relinks lld when libc.a is newer.
+
+---
+
+## 785 · The whole of CMake on TheTaaJ: cmake, ctest and cpack (cmake-2)
+
+[The entry](journal/785-cmake-2.md)
+
+- `make cmake64` (or `cmake-aarch64`) the first time unpacks the release (157 MB), builds the host's bootstrap cmake (309 files), configures CMake for TheTaaJ (about 30 s) and builds it: about 150 MB under `build/cmake/ARCH/build`.
+- If the configuration fails, look at `build/cmake/ARCH/build/configure.log`. The bootstrap's cmake keeps no log of failed checks, so redo the failing check by hand with the toolchain file's flags, as I did for `pthread_atfork`.
+- `make cmake64-test` boots once, with about 12 steps typed. Each step's output is between its `== NAME ==` lines in `build/cmake64.log.work/log`.
+
+---
+
+## 786 · C++ projects under CMake on TheTaaJ, with its own clang++ (cmake-3)
+
+[The entry](journal/786-cmake-3.md)
+
+- `make cmake-cxx64-test` needs TheTaaJ's LLVM (`make llvm64`): about 25 minutes with `LLVM_JOBS=4` and 1.1 GB, and a host LLVM in `host-tools/llvm-23.1.5`. That is copied in, or built by `make host-llvm` in an hour or two. Don't run the LLVM build without `LLVM_JOBS`: it starts one compile per CPU.
+- The disk is 384 MiB: clang alone is 85 MB, and libc++'s headers are about 1,000 files.
+- If it hangs in ctest, look at the last lines of `build/cmake-cxx64.log.work/log`: a `[process] ... exited` with nothing after it is the kernel's lost wake-up (Bugs), not CMake.
+
+---
+
+## 787 · night-c1: the branches behind the batches, combined and tested once
+
+[The entry](journal/787-night-c1.md)
+
+- `make test64` (the whole of it). For the bugs above: `make boot64-test imaged64-test`.
+- init's stops of services in passing boots were looked into too (seven boots' logs, TheJat-WSL): each comes right after the test's own order to stall, so init's limits are not too strict.
+
+## night-c1-fix-1 (TheJat-WSL, run c1)
+
+- Evidence: `aarch64-netinfo-test` in run c1: "the defaults shown were not the lease's, the admin's, the lease's: dhcp 10.0.2.2|route default none|admin 10.0.2.3|dhcp 10.0.2.2|". The table had shown the three defaults it should, and the service had said each change; init stopped nothing.
+- Cause: the kernel wrote "[net] IPv6: ... on the wire" just after the prompt ("taaj:/bin> [net] IPv6: ..."), so the echo of the next typed line, "route default none", landed alone on its line. netinfo-test.sh read the defaults with `^route +default ` and the table's order with `^route +`, and a typed route command matches both.
+- Fix: both read only table lines, which always say how their network is reached: `^route +[^ ]+ +(by way of|straight on) `. The script's other matches either want a whole table line (`... on 0, admin$`) or a program's answer (`route: `, `ping: `), which no typed command gives. Checked over run c1's failed aarch64 log (new: dhcp 10.0.2.2|admin 10.0.2.3|dhcp 10.0.2.2|, the echo left out) and its passing x86_64 one (the same, the table's eight lines either way). TheKernel night-c1-fix-1 (on b8157afe8c).
+
+## night-c1-fix-3 (TheJat-WSL, run c1)
+
+- Evidence: `libmake64-test` in run c1: "make install did not exit with code 0"; on TheTaaJ, "cp: /bin/sh.new: the file system is full", after libc.a (3434572 bytes) and eleven programs (2004610 to 2186398 bytes each) were installed. The disk (libc-make-test.sh, 16384 blocks) had 13000 free at the start. init stopped nothing.
+- Cause: libc grew, as expected. The x86_64 libc.a was 355 members, 2895922 bytes, in run 4 (night-b8-b19); it is 361 members, 3431008 bytes, at night-c1 (AArch64: 352 → 356 members, 3084216 → 3390836 bytes). The six new members are ML-KEM and ML-DSA (`mlkem-native*`, `mldsa-native*`, 405552 bytes together), and libc's one Rust object, now 1188344 bytes, calls them (`taaj_mldsa_verify` and the others are undefined in it). A program linked by clang and lld loses what it does not use (`--gc-sections`): chello is 158784 bytes and has none of them. tcc has no such step: a program that needs anything from the Rust object takes all of it, and with it the post-quantum code, so each program tcc builds on TheTaaJ is about 2 MiB. Twelve of them, built and then installed, no longer fit beside the two libraries. No regression: the growth is the crypto chain's, and only tcc's links carry it.
+- Fix: the test's disk is 32768 blocks, 128 MiB, for both CPUs' libmake boots (the same script). TheKernel night-c1-fix-3 (on night-c1-fix-1).
+
+## night-c1-fix-2 (MaK-WSL, run c1)
+
+- Evidence: `intremap64-test` in run c1: `cat long` printed its 300 lines and "[process] 389 cat exited with code 0" was logged, but "[shell] ran" never came: the last line typed "did not run". The state dump had the shell blocked, every CPU idle and process 388 "forever" asleep, though its line had been stopped with Ctrl+C long before.
+- It looked like a lost wake-up of the kernel's and was not. The shell was waiting for 388, the command before. From `service restart init` on, each "[shell] ran X" came before "[init] started X", and each Ctrl+C ended the process of the line before (386, then 387). The line before all that was `with programs askoff`, which had said "no answer from init".
+- Cause: the shell's answers from init came back on the request channel, whose end every program given "init" shares. askoff (K28's test) reads there too. It gave up before its answer came: most likely it met the shell's own "ok" first - with a handle, for which it had no room, so its receive failed at once (BufferTooSmall; that askoff did not say which error, and the only other way is 5 s without init). init's answer to it came after, with nobody left to read it, and the shell took it for the answer to its next command. From there it was one answer behind, and waited for the process of the line before: unnoticed while that one had ended, for ever when it slept. A program given "init" could also have taken an answer, and the process handle in it, that was the shell's.
+- Fix: the shell brings a channel of its own for each answer (`abi::init::REPLY`), as every other asker already did. An init that ends with the request in hand is then an error the shell says, not a wait for ever. init's log knew the shell by its having no REPLY; it is now told (`abi::init::SHELL`, a bit of the request's flags that is not a startup flag), so "started X for the shell" stays as the tests read it. askoff says which error it met.
+- Checked from now on: askoff asks twice and reads one answer, so one is left on the shared channel in every boot that runs it, not one in many. The commands typed after it (`service restart init`, the `forever`s, `cat long`) then fail with a shell that reads there.
+
+## night-c1-fix-4 (TheJat-WSL, run c1)
+
+- Evidence: `aarch64-conformance-test` and `conformance64-test` in run c1, on the host before either booted: "put: no free blocks", "cannot put math_yn" / "cannot put math_sqrtf".
+- Cause: 314 conformance programs build now (night-c1's pthread_atfork lets `regression_pthread_atfork-errno-clobber` build; run 4 built 313). Their files take 16144 blocks on AArch64 and 17224 on x86_64; a 64 MiB volume has 16379 free when it is made. In run 4 the disks started 10.8% (AArch64) and 4.4% (x86_64) free. The programs carry no post-quantum code (clang's `--gc-sections`); the growth is the test's own.
+- Fix: conformance-test.sh's disk is 32768 blocks, 128 MiB (both CPUs). Checked on the host: every program of each CPU's list put on a new disk, with 16110 (AArch64) and 15023 (x86_64) blocks left. TheKernel night-c1-fix-4.
+- The other disks the tests make, from how full TaajFS found each when it mounted it (run c1's logs; run 4's for the parts c1 had not reached):
+  - Under 15% free, and grown here: rustc64-test's, 11996 of 81920 blocks free (14.6%) in run 4; both rustc boots' disks are 98304 blocks, 384 MiB (Makefile). aarch64-rustc-test had not run here before.
+  - Under 15% free on purpose, not changed: fsbench (fills the volume: 92 and 108 of 8192 left), logspace (fills it to 1.2 MiB on the host: 288 of 8192), times (a 300 MiB file on 320 MiB: 4826 of 81920).
+  - Under 15% free, not changed here: install64-test's installed TaajFS, 1038 of 7931 (13.1%). Its size is the installer's layout of the 64 MiB target (32 MiB EFI partition, 30 MiB TaajFS), which the test checks word for word; growing it changes what the installer is expected to say, a change of its own.
+  - Every other disk had more than 15% free (ab64's 16.0-16.7% the least, clang64's 18.6% next).
+
+## night-c1-fix-5 (TheJat-WSL, run c1)
+
+- Evidence: the coverage part of run c1: "keyring 99.7% lines, 100.0% funcs, 315 lines, floor 100, BELOW ITS FLOOR". Measured alone (`tools/coverage.py keyring`), the one line no test ran is `keyring/src/lib.rs:584`, `return Err(Error::Length)` in `import_kept`.
+- Cause: the check that an imported secret is as long as its kind's (a sign-hybrid key's 64 bytes, the others' 32), added when taajfs-chain-c1 was merged into night-c1 (taajfs-chain-c1-on-c1). No test asked for it.
+- Fix: the import test (`imports`, run with both suites) imports 32 bytes as a sign-hybrid key and 64 as a seal key: both LENGTH, no key kept by either name, the ring's names unchanged. keyring at 100% of its 315 lines again; the floor is as it was. TheKernel unchanged (night-c1-fix-4's, cf3d49f).
+
+## night-c1-fix-6 (TheJat-WSL, run c1)
+
+- Evidence: `pages64-test` and `aarch64-pages-test` in run c1: "held at the start of main: 1616 KiB ... by posix_spawn; the program's segments: 1620 KiB writable, 276 KiB code and constants" (AArch64: 280), then "a child from a sealed file has its code shared with it" failed. init stopped nothing.
+- Cause: night-b19-fix-19's check wanted the child to hold at least its writable pages, so that the comparison would mean something. pages grew with night-c1 (its RW segment, 405 pages), and the child held 4 KiB less than that: not every last page of zeroed data is counted when a program starts. The sharing itself held: 1616 + 64 KiB against 1896 (x86_64) and 1900 (AArch64) for a copy of every segment.
+- Fix: the child must hold no less than its writable pages less 16, and no more than every segment less 16 pages; a failure says which bound broke and by how much. Checked with the numbers of run c1 (1616 against 1620 writable: 60 KiB to spare; 216 and 220 KiB under a copy) and of night-b19's run 3 and its retries (1608 and 1612 against 1600: 72 to 76 KiB to spare). A child with its code copied holds about 276 KiB more and still fails; one whose data were not counted at the start would hold a few hundred KiB and fail the other side. TheKernel night-c1-fix-6 (on night-c1-fix-4).
+
+## night-c1-fix-8 (TheJat-WSL, run c1)
+
+- Evidence: `power64-test` in run c1: "build/power64.log.q35-off: fs did not go on without the disk driver that gave up". The boot had done it: "[init] ahci ended (code 5) 5 times in 30 s - giving up on it", then, seven lines on, "[fs] no disk (no disk (or its driver stopped)): files in memory only". init stopped nothing.
+- Cause: power-test.sh wanted fs's line within three lines of the giving-up (`grep -A3`). Between them came three of the registry's "may ask for" lines, mnt's (which, with the TaajFS chain, names encrypted volumes too) and imaged's: the order services start in, not a fault. In the q35-reboot boot fs's line came next, and it passed.
+- Fix: after each "ahci ... giving up on it", the first "[fs] " line must be "no disk ... files in memory only", however far on; nothing before the giving-up counts, and there must be at least one. It was the script's only fixed window. Checked: run c1's q35-off (old window fails, new passes) and q35-reboot (both pass, two give-ups); the logs of an earlier run on main, 2026-11-26 (both pass); and three made-up logs - without fs's line, with another fs line first, and without the giving-up - which the new check fails. TheKernel night-c1-fix-8 (on night-c1-fix-6).
+
+## night-c1-fix-7 (TheJat-WSL, run c1)
+
+- Evidence: `crypto-ct-test` in run c1: "a function has a branch nobody has read". More branches than branches.txt holds in six functions: x86_64 mlkem-native `indcpa_dec` 16 (15 read) and `indcpa_enc` 20 (16), mlkem-native-avx2 `dec` 3 (2) and `shake256` 9 (8), AArch64 mldsa-native `pack_sig_h` 8 (7) and `signature_internal` 27 (26); about 25 others had fewer. It passed on crypto-chain-c1's tree, and on a fresh tree of night-c1-fix-5.
+- Cause: the compiler, not night-c1's code. branches.py runs `clang` from PATH, and the Makefile puts host-tools' LLVM 23 first on PATH where host-tools is built - in the run tree, not in a fresh one, which has the system's clang 21.1.8. Nothing branches.py compiles changed between crypto-chain-c1 and night-c1: crypto/ and ports/ are the same; of the libc headers it reads, stdlib.h gained a `ptsname` declaration and sys/types.h an `id_t`, neither used. The fresh night-c1-fix-5 tree with LLVM 23 put first on PATH gives the run's six counts exactly; with clang 21 it passes.
+- The new branches, read in LLVM 23's assembly against clang 21's:
+  - `indcpa_enc`: four loops by a counter to a constant: `cmpq $128/$256/$384, %rdx` (the public key's 12-bit coefficients unpacked, 4 at a time, each polynomial its own loop) and `cmpq $128, %rax` (v compressed to 4 bits, 4 bytes at a time). The other 16 are clang 21's, the same in form.
+  - `indcpa_dec`: clang 21's two nested counters (64, then 3) and its 128 became six counters: 128 (the ciphertext's v), 128, 256 and 384 (s's 12-bit coefficients, loop indexes only), 256 and 256. All `cmpq $N` on an index incremented by 4 or 8. The middle eight are clang 21's.
+  - mlkem-native-avx2 `dec`: `cmpq $1112, %rax`, the index of the constant-time ciphertext comparison (1088 bytes from offset 24, XORed and ORed together 32 bytes a pass): clang 21 unrolled it whole.
+  - mlkem-native-avx2 `shake256`: `cmpq $64, %rcx` with rcx = the squeezed length (at most 136) and 192: whether a second 64-byte copy is needed. The output length is public.
+  - `pack_sig_h` (AArch64): a 16-byte vector loop (`cmp x14, #128`) beside clang 21's byte loop, chosen by a pointer-overlap check (`tbz` on `cset lo` of the two buffers' ranges): counters and addresses. The hint branches are clang 21's (and public by mldsa-native's design, entry mldsa-2).
+  - `signature_internal` (AArch64): the same vector loop inlined there (`cmp x12, #128`).
+  - None depends on secret data: each is a loop counter against a constant, a public length, or the vectoriser's overlap check.
+- Fix: those six counts raised in branches.txt to LLVM 23's; the 25 that are lower under LLVM 23 keep clang 21's. Each count is now the larger of the two compilers', so crypto-ct-test passes with either (both run here). branches.py says so, and that `--update` with one clang must keep the other's larger counts. TheKernel unchanged (night-c1-fix-8's, 22641d2).
+
+## night-c1-fix-9 (MaK-WSL, run c2)
+
+- Evidence: `speech64-test` in run c2 (night-c1 96a6656834), its first failure: "the recording does not hold the voice". The voice was there: 6040 ms recorded, 4000 ms voiced, median pitch 116 Hz, and the card had 0 underruns.
+- Cause: the test added up what `say` and the screen reader said *whole* (1531 + 2120 + 1122 = 4773 ms) and allowed the recording a quarter more or less. The reader had also begun an utterance that newer text cut off ("[speaker] cut off by newer text"), as it should. It was heard for about 1.3 s, and recorded, and nobody says how long it was. When the keys come a little later, more of it is heard: here 27% over.
+- Fix: the recording is compared with what the card played, which the audio driver counts ("[audio] played N bytes", at the rate its "playing" line says), within a fifth; and the card must have played all that was said whole. Over the recordings kept here: the failed run 6040 of 6234 ms played (-3%); two older passing runs 4320 of 4773 (-9%), where played and said whole are the same to the millisecond. A tenth, the limit first tried, would have been too near those. A recording cut to 2520 ms, and a log with no "played" line, still fail.
+
+---
+
+## 788 · TLS key shares on P-256, and the HelloRetryRequest (tls-4)
+
+[The entry](journal/788-tls-4.md)
+
+- `cargo test --release --features audited` in tls/ runs the unit tests and the OpenSSL ones (passed over where there is no `openssl`); `--features c,audited` in crypto/.
+- `make tls64-test` and `make aarch64-tls-test`: s_client's view of the machine's server is `build/tls64.log.sclient` (and aarch64's); it should say "Peer Temp Key: ECDH, prime256v1".
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`:
+  - tls64-test and aarch64-tls-test passed. On both CPUs s_client said "Verify return code: 0 (ok)" and "Peer Temp Key: ECDH, prime256v1, 256 bits" and got the page, and tlsget's three connections were checked, the ECDSA one after a HelloRetryRequest for P-256;
+  - crypto-ct-test passed; boot64-test passed; aarch64-test "all passed";
+  - no openssl was left after them.
+
+---
+
+## 789 · ML-KEM-768, and TLS's X25519MLKEM768 (mlkem-1)
+
+[The entry](journal/789-mlkem-1.md)
+
+- `cargo test --release --features c,audited` in crypto/, `--features audited` in tls/ (the OpenSSL tests are passed over where there is no `openssl`; 3.5 or later is needed for X25519MLKEM768).
+- `python3 crypto/tools/vectors.py --mlkem DIR` remakes the ML-KEM and SHA-3 vectors from the six files its doc names.
+- `make tls64-test` and `make aarch64-tls-test`: s_client's view of tlsserve over the hybrid is `build/tls64.log.sclient-X25519MLKEM768` (and aarch64's); it should say "Negotiated TLS1.3 group: X25519MLKEM768".
+- Run on TheJat-WSL, 2026-12-11 and 12, one at a time under `/tmp/taaj-test64.lock`:
+  - tls64-test and aarch64-tls-test passed. On both CPUs s_client said "Negotiated TLS1.3 group: X25519MLKEM768" to the machine's tlsserve, and "Peer Temp Key: ECDH, prime256v1" for the P-256 one. tlsserve served its two connections. tlsget's three connections were checked, the RSA one over X25519MLKEM768 alone;
+  - boot64-test passed; aarch64-test "all passed";
+  - no openssl was left after them.
+- `make crypto-ct-test` passed; `make crypto-timing CT_SECONDS=10` as above.
+
+---
+
+## 790 · mlkem-native as the audited suite's ML-KEM-768 (mlkem-2)
+
+[The entry](journal/790-mlkem-2.md)
+
+`make crypto-ct-test` now also builds mlkem-native to assembly for both CPUs (in crypto/target/branches/mlkem-native) and takes a few seconds longer. A new branch in a vendored function fails like one in ours. Read it in the `.s` file and record it with `--update`. To check the vendored copy against its sums: `cd ports/mlkem-native && sha256sum -c SHA256SUMS`.
+
+---
+
+## 791 · ML-DSA-65, post-quantum signatures (mldsa-1)
+
+[The entry](journal/791-mldsa-1.md)
+
+`cargo test --release --features c,audited` in crypto runs everything, about 2 s more than before. `tools/vectors.py --mldsa DIR` remakes the vector files from the five JSON files named in its doc comment. To time signing's secret part, use `make crypto-timing` and its "ML-DSA-65 sign, one attempt" row: whole signatures vary with the number of attempts by design.
+
+---
+
+## 792 · mldsa-native as the audited suite's ML-DSA-65 (mldsa-2)
+
+[The entry](journal/792-mldsa-2.md)
+
+`make crypto-ct-test` now builds mldsa-native to assembly for both CPUs too (crypto/target/branches/mldsa-native). A new branch in a vendored function fails like one in ours: read it in the `.s` file, then `--update`. To check the vendored copy: `cd ports/mldsa-native && sha256sum -c SHA256SUMS`. The stack test is now 256 KiB deep; a function that needs more must raise `DEPTH` in wiping.rs.
+
+---
+
+## 793 · Hybrid package signatures: Ed25519 and ML-DSA-65 (pkgsig-pq-1)
+
+[The entry](journal/793-pkgsig-pq-1.md)
+
+`cargo test` in pkg runs the signature and package tests (add `--features audited` to compare the suites). `make packages64-test` boots both CPUs with a hybrid test key and checks the downgrade, a classic package under the default, and the same refused after `echo hybrid > /packages/policy`. To try by hand: `pkgtool key k` (hybrid) or `pkgtool key k --classic`, `pkgtool pack p.pkg --key k.seed ...`, `pkgtool show p.pkg --trust k.pub --policy hybrid`. A tree's `build/signing.*` from before this branch is Ed25519 alone; remove both files to get a hybrid one.
+
+---
+
+## 794 · Hybrid signing keys in the keyring (keyring-pq-1)
+
+[The entry](journal/794-keyring-pq-1.md)
+
+`cargo test --release --features audited` in keyring runs the hybrid tests in both suites. `make keyring64-test` / `make aarch64-keyring-test` boot twice, now on 4096-block disks; the second boot signs a package with a kept hybrid key and `pkg add`s it. To try at the shell: `keyring unlock < pass`, `keyring make sign-hybrid k`, `keyring public k raw > /packages/trusted/k.pub`, `keyring sign k TheTaaJ package 1 < UNSIGNED > SIGNED`, then `pkg add SIGNED`. An unsigned package is any package with its block cut off (`head -c -102` for an Ed25519-signed one, `-3411` for a hybrid one).
+
+---
+
+## 795 · The AVX2 builds of mlkem-native and mldsa-native (pq-avx2-1)
+
+[The entry](journal/795-pq-avx2-1.md)
+
+`cd crypto && cargo test --release --features c,audited` runs each build by name on an AVX2 host, and prints "no AVX2 here, its build not run" on a host without it. `make crypto-ct-test` counts the AVX2 build's branches. `make crypto-timing` times both builds. `cargo run --release --features audited --example pq_speed` compares their speed. `TAAJ_CPU=host make tls64-test` (KVM, a host with AVX2) checks that tlsserve used AVX2; plain `make tls64-test` checks it used the portable C.
+
+---
+
+## 796 · The CPU's own crypto instructions (aes-ni-1)
+
+[The entry](journal/796-aes-ni-1.md)
+
+- `cd crypto && cargo test --release --features c,audited` runs the hardware path and tests/hardware.rs. `TAAJ_CRYPTO_HW=portable cargo test --release --features c,audited --test vectors --test differential` runs the portable one; `make kernel64-test` runs both.
+- `cargo run --release --example hw_speed` measures throughput.
+- `make crypto-timing` has rows for ours on the hardware and on the portable code.
+- On TheTaaJ, ccrypto's first line says what ours ran on. QEMU's own CPU: portable. `TAAJ_CPU=host` under KVM: the host's instructions.
+
+---
+
+## 797 · SSH, the client's first step (ssh-1)
+
+[The entry](journal/797-ssh-1.md)
+
+- `cd ssh && cargo test --release --features audited` is the crate. `SSH_FUZZ_ROUNDS=N` runs the stream test longer. `SSHD=/path/to/sshd` runs tests/openssh.rs against that sshd; without it, /usr/sbin/sshd or nothing.
+- `make kernel64-test` runs the crate's tests; `make coverage` includes it.
+- `make ssh64-test` and `make aarch64-ssh-test` need sshd on the host (`sudo apt install openssh-server`; `sudo systemctl disable --now ssh` if no listening server is wanted, as the tests start their own on high ports, as you, with no root). Without it they say "no sshd here" and pass: so a pass means something only where `/usr/sbin/sshd` exists. On TheJat-WSL it does now.
+- The boot tests type `~` (10 s) or `~~` (90 s) to wait; there is no `~~~`.
+- `tools/fuzz.sh run 60 ssh` is the fuzz target.
+- `python3 -I ssh/tests/make-vectors.py > ssh/tests/vectors.txt` remakes the known answers (Python's `cryptography`).
+
+---
+
+## 798 · A signed repository: pkg update and pkg fetch (repo-1)
+
+[The entry](journal/798-repo-1.md)
+
+- `cd pkg && cargo test --features audited` and `cd tools/pkgtool && cargo test --release` are the host tests. `python3 -I tools/coverage.py pkg` checks the floor.
+- `make repo64-test` boots both CPUs under the lock. It needs `openssl` on the host, and uses its own free port, never a fixed one. Logs: `build/repo64.log.x86_64`, `.aarch64`, `.server`; the repositories it made are in `build/repo64.log.work`.
+
+---
+
+## 799 · System updates: a set switched whole, kept, rolled back (update-1)
+
+[The entry](journal/799-update-1.md)
+
+- `cd pkg && cargo test --features audited switch` runs the switching tests, the cut ones among them.
+- `make update64-test` boots each CPU three times on one disk: update, reboot, rollback, reboot, update again and confirm. Logs: `build/update64.log.x86_64.1` … `.aarch64.3`.
+- `make repo64-test` (repo-1) now expects hello 1.0.0 still on the disk at its end: it is in the set its first update kept.
+
+---
+
+## 800 · The crypto chain in one branch (crypto-chain-c1)
+
+[The entry](journal/800-crypto-chain-c1.md)
+
+- The whole chain: `make crypto-ct-test`; `cargo test --release --features c,audited` in `crypto`, `--features audited` in `tls`, `ssh`, `pkg` and `keyring`.
+- The boots: `make tls64-test aarch64-tls-test ssh64-test aarch64-ssh-test keyring64-test aarch64-keyring-test packages64-test repo64-test update64-test`.
+
+---
+
+## 801 · The block cache in one arena, and the deferred create on by default (block-arena-1)
+
+[The entry](journal/801-block-arena-1.md)
+
+- `make smallfiles64-test` (with `QUICK=1` for 1000 files on the PC alone): fs-defer is on now; `NODEFER=1` measures the old way.
+- `cd taajfs && cargo test cache`: the arena's tests among the cache's.
+
+---
+
+## 802 · Encrypted TaajFS volumes, the first slice (tfs-crypt-2, K184)
+
+[The entry](journal/802-tfs-crypt-2.md)
+
+- **`cd taajfs && cargo test`:** the sealed tests take about 15 seconds with crypto built optimised (set in taajfs's Cargo.toml for the dev and test profiles). Unoptimised they took minutes.
+- **tfstool now needs a C compiler**, because the audited library is built from C (clang, or $CC, and llvm-ar or ar), as the user programs already need.
+- **`make tfscrypt64-test`** (and `aarch64-tfscrypt-test`): a key file of 32 random bytes, an encrypted volume of 32 MiB made by tfstool, a blank third disk of 16 MiB. Both are in test64's parts.
+- **An encrypted image from the host:** `head -c 32 /dev/urandom > key; tfstool --key-file key mkfs vol.img 8192 --encrypt`.
+
+---
+
+## 803 · Encrypted TaajFS: seal-tree copies, /mnt, rotation (tfs-crypt-3, K184)
+
+[The entry](journal/803-tfs-crypt-3.md)
+
+- **`make tfscrypt64-test`** and `aarch64-tfscrypt-test` now boot twice: tfscrypt, then mnt. The second boot puts `/etc/mnt/key` and `/etc/mnt/options` on the system disk with tfstool, and gives the volume's drive `discard=unmap` so that `fstrim /mnt` has a disk that takes discards.
+- **To mount an encrypted volume at /mnt by hand:** `tfstool --key-file key mkfs vol.img 8192 --encrypt`, put the key on the system disk as `etc/mnt/key`, and give vol.img to QEMU as a second disk.
+
+---
+
+## 804 · Encrypted TaajFS: the key ring's key, no key file (tfs-crypt-4, K184)
+
+[The entry](journal/804-tfs-crypt-4.md)
+
+- **`make tfscrypt64-test` and `aarch64-tfscrypt-test`** now boot four times. The last two run on two CPUs and take a few minutes more (the ring's Argon2id under TCG).
+- **To use an encrypted volume with the key ring by hand:** `head -c 32 /dev/urandom > key`, `tfstool --key-file key mkfs vol.img 8192 --encrypt=keyd:disk`, put key on the system disk, then on TheTaaJ `keyring unlock < pass`, `keyring import seal disk /key`, `rm /key`. From then on /mnt appears once the ring is unlocked.
+
+---
+
+## 805 · Writable clones, and a roll back that keeps what it undoes (snap-2, J114)
+
+[The entry](journal/805-snap-2.md)
+
+- `cd taajfs && cargo test clone roll_back free_space scrub_reads`: the new tests; `cargo test --test sealed snapshots_clones`: the encrypted one.
+- `make snapshot64-test` / `make aarch64-snapshot-test`: one boot each, two CPUs, a few minutes.
+- By hand: `tfstool snapshot v.img take s`, a change, `tfstool snapshot v.img clone s c`, `tfstool snapshot v.img in c put f file`, `tfstool snapshot v.img rollback s`, `tfstool snapshot v.img list` shows `rolled-back-...`.
+
+---
+
+## 806 · Snapshots, clones and roll backs through the file service; the `snap` command (snap-3, J114)
+
+[The entry](journal/806-snap-3.md)
+
+- `cd fileserver && cargo test snapshots_clones_and`: the protocol test.
+- `make snapshot64-test` / `make aarch64-snapshot-test`: two boots each now, both on two CPUs.
+- By hand at TheTaaJ's shell: `snap take s`, a change, `snap rollback s`, `snap list` (shows `rolled-back-...`), `snap --reader list` (refused).
+
+---
+
+## 807 · The TaajFS chain on night-b19: block-arena-1, tfs-crypt-2/3/4, snap-2, snap-3 (taajfs-chain-b19)
+
+[The entry](journal/807-taajfs-chain-b19.md)
+
+- `cargo test` in `taajfs` and `fileserver`.
+- The boots: `make tfscrypt64-test aarch64-tfscrypt-test snapshot64-test aarch64-snapshot-test scrub64-test fstools64-test smallfiles64-test discard64-test`.
+
+---
+
+## 808 · Writing ext4 through its journal (ext4-3)
+
+[The entry](journal/808-ext4-3.md)
+
+- **`cd ext4 && cargo test`:** needs mkfs.ext4, e2fsck and debugfs (e2fsprogs 1.47 was used); without them each test says so and passes. The cut tests copy a 32 MiB image for every cut and run e2fsck twice on each; about 2 minutes in all.
+- **`make mnt64-test`** (and `aarch64-mnt-test`): the ext4 step now writes; the host checks with e2fsck -fn and debugfs.
+
+---
+
+## 809 · Big directories, links, attributes and open files on ext4 (ext4-4)
+
+[The entry](journal/809-ext4-4.md)
+
+- **`cd ext4 && cargo test`:** needs mkfs.ext4, e2fsck and debugfs (e2fsprogs 1.47.2 here). The level tests make tens of thousands of names; the cut tests copy an image for every cut. About 4 minutes in all.
+- **`make mnt64-test`** (and `aarch64-mnt-test`): the ext4 step also makes a symbolic link and a hard link.
+
+---
+
+## 810 · The orphan file and extended attributes on ext4 (ext4-5)
+
+[The entry](journal/810-ext4-5.md)
+
+- **`cd ext4 && cargo test`:** needs mkfs.ext4, e2fsck and debugfs (e2fsprogs 1.47.2 here; `orphan_file_size=1k` needs 1.47). getfattr is not needed: debugfs's `ea_list` and `ea_get` read the attributes with no root and no loop mount. About 4 minutes; the cut test is 2 of them.
+- **`make mnt64-test`** (and `aarch64-mnt-test`): the ext4 step also sets an attribute with `attr` and reads it back.
+
+---
+
+## 811 · The TaajFS chain and ext4-3/4/5 on main (taajfs-chain-c1)
+
+[The entry](journal/811-taajfs-chain-c1.md)
+
+- `cargo test` in `taajfs`, `fileserver`, `ext4` and `keyring`.
+- The boots of taajfs-chain-b19's note, and `make mnt64-test aarch64-mnt-test trimdisk64-test keyring64-test aarch64-keyring-test boot64-test`.

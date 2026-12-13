@@ -780,6 +780,45 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 770 | [The night's batch 19, built (night-b19)](770-night-b19.md) | written | `af33c45b` (TheKernel `8d1afaa`) |
 | 771 | [A server between two requests, lent nothing, that never ran again (lend-race-1)](771-lend-race-1.md) | written | `cba9d9ed` (TheKernel `8d1afaa`) |
 | 772 | [The lossy network test took httpd's patience for a TCP fault (lossy-wait-1)](772-lossy-wait-1.md) | written | `5f40ffe2` (TheKernel `8d1afaa`) |
+| 773 | [test-races-1: four tests that could fail by chance](773-test-races-1.md) | written | `4480dc37` (TheKernel `b7618a7`) |
+| 774 | [make repeat names a failed part again, and what flakes on main (j95-flaky-1)](774-j95-flaky-1.md) | written | `01bebc1b` (TheKernel `b7618a7`) |
+| 775 | [bigmem64-test's rare failures, run again on main (k50-bigmem-1)](775-k50-bigmem-1.md) | written | `a8f3870f` (TheKernel `b7618a7`) |
+| 776 | [A test that could not run says so, and coverage shows it (coverage-skip-1)](776-coverage-skip-1.md) | written | `e4bbaeac` (TheKernel `b7618a7`) |
+| 777 | [Routes and interfaces from a program (netinfo-1)](777-netinfo-1.md) | written | `c6cf39a3` (TheKernel `b7618a7`) |
+| 778 | [Each thread its own signal mask, and _start's stack end found again (sigmask-thread-1)](778-sigmask-thread-1.md) | written | `a14a52df` (TheKernel `b7618a7`) |
+| 779 | [Non-blocking pipes (pipe-nonblock-1)](779-pipe-nonblock-1.md) | written | `feb09f40` (TheKernel `b7618a7`) |
+| 780 | [sigwait, sigwaitinfo and sigtimedwait (sigwait-1)](780-sigwait-1.md) | written | `84cb438b` (TheKernel `b7618a7`) |
+| 781 | [A script's jobs, the rest of J84 (sh-jobs-2)](781-sh-jobs-2.md) | written | `710e9e99` (TheKernel `b7618a7`) |
+| 782 | [cargo: incremental builds, and rustc built here (cargo-2)](782-cargo-2.md) | written | `3122978c` (TheKernel `b7618a7`) |
+| 783 | [rustc and cargo on AArch64 TheTaaJ (rustc-aarch64-1)](783-rustc-aarch64-1.md) | written | `d8ce4400` (TheKernel `b7618a7`) |
+| 784 | [rustc's fixed cost per run on TheTaaJ (rustc-startup-1)](784-rustc-startup-1.md) | written | `69e4c830` (TheKernel `b7618a7`) |
+| 785 | [The whole of CMake on TheTaaJ: cmake, ctest and cpack (cmake-2)](785-cmake-2.md) | written | `d2b6d747` (TheKernel `b7618a7`) |
+| 786 | [C++ projects under CMake on TheTaaJ, with its own clang++ (cmake-3)](786-cmake-3.md) | written | `7f3d6a07` (TheKernel `b7618a7`) |
+| 787 | [night-c1: the branches behind the batches, combined and tested once](787-night-c1.md) | written | `38f5919a` (TheKernel `b7618a7`) |
+| 788 | [TLS key shares on P-256, and the HelloRetryRequest (tls-4)](788-tls-4.md) | written | `9bb50873` (TheKernel `b7618a7`) |
+| 789 | [ML-KEM-768, and TLS's X25519MLKEM768 (mlkem-1)](789-mlkem-1.md) | written | `d09d1abc` (TheKernel `b7618a7`) |
+| 790 | [mlkem-native as the audited suite's ML-KEM-768 (mlkem-2)](790-mlkem-2.md) | written | `2e2d4ece` (TheKernel `b7618a7`) |
+| 791 | [ML-DSA-65, post-quantum signatures (mldsa-1)](791-mldsa-1.md) | written | `d26917c5` (TheKernel `b7618a7`) |
+| 792 | [mldsa-native as the audited suite's ML-DSA-65 (mldsa-2)](792-mldsa-2.md) | written | `18caa87b` (TheKernel `b7618a7`) |
+| 793 | [Hybrid package signatures: Ed25519 and ML-DSA-65 (pkgsig-pq-1)](793-pkgsig-pq-1.md) | written | `cbbee48f` (TheKernel `b7618a7`) |
+| 794 | [Hybrid signing keys in the keyring (keyring-pq-1)](794-keyring-pq-1.md) | written | `3dc64abe` (TheKernel `b7618a7`) |
+| 795 | [The AVX2 builds of mlkem-native and mldsa-native (pq-avx2-1)](795-pq-avx2-1.md) | written | `253b45b7` (TheKernel `b7618a7`) |
+| 796 | [The CPU's own crypto instructions (aes-ni-1)](796-aes-ni-1.md) | written | `86dab9d9` (TheKernel `b7618a7`) |
+| 797 | [SSH, the client's first step (ssh-1)](797-ssh-1.md) | written | `6ef38c31` (TheKernel `b7618a7`) |
+| 798 | [A signed repository: pkg update and pkg fetch (repo-1)](798-repo-1.md) | written | `4fea8d20` (TheKernel `b7618a7`) |
+| 799 | [System updates: a set switched whole, kept, rolled back (update-1)](799-update-1.md) | written | `3739bbf9` (TheKernel `b7618a7`) |
+| 800 | [The crypto chain in one branch (crypto-chain-c1)](800-crypto-chain-c1.md) | written | `87dabe37` (TheKernel `b7618a7`) |
+| 801 | [The block cache in one arena, and the deferred create on by default (block-arena-1)](801-block-arena-1.md) | written | `a57d10fb` (TheKernel `b7618a7`) |
+| 802 | [Encrypted TaajFS volumes, the first slice (tfs-crypt-2, K184)](802-tfs-crypt-2.md) | written | `60d867ab` (TheKernel `b7618a7`) |
+| 803 | [Encrypted TaajFS: seal-tree copies, /mnt, rotation (tfs-crypt-3, K184)](803-tfs-crypt-3.md) | written | `fdacf05f` (TheKernel `b7618a7`) |
+| 804 | [Encrypted TaajFS: the key ring's key, no key file (tfs-crypt-4, K184)](804-tfs-crypt-4.md) | written | `bdc63a2a` (TheKernel `b7618a7`) |
+| 805 | [Writable clones, and a roll back that keeps what it undoes (snap-2, J114)](805-snap-2.md) | written | `7ebc54e8` (TheKernel `b7618a7`) |
+| 806 | [Snapshots, clones and roll backs through the file service; the `snap` command (snap-3, J114)](806-snap-3.md) | written | `759ba330` (TheKernel `b7618a7`) |
+| 807 | [The TaajFS chain on night-b19: block-arena-1, tfs-crypt-2/3/4, snap-2, snap-3 (taajfs-chain-b19)](807-taajfs-chain-b19.md) | written | `9ae4bc0e` (TheKernel `b7618a7`) |
+| 808 | [Writing ext4 through its journal (ext4-3)](808-ext4-3.md) | written | `d52f9506` (TheKernel `b7618a7`) |
+| 809 | [Big directories, links, attributes and open files on ext4 (ext4-4)](809-ext4-4.md) | written | `a2478590` (TheKernel `b7618a7`) |
+| 810 | [The orphan file and extended attributes on ext4 (ext4-5)](810-ext4-5.md) | written | `70bb0495` (TheKernel `b7618a7`) |
+| 811 | [The TaajFS chain and ext4-3/4/5 on main (taajfs-chain-c1)](811-taajfs-chain-c1.md) | written | `5595e1f3` (TheKernel `b7618a7`) |
 
 ## How to run what the entries describe
 
