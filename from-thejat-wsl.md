@@ -2761,3 +2761,12 @@ On night-c1 that conflicts in 9 files (idl, abi.lock, protocols, keyring, keyd, 
 ## TheJat-WSL 129 · 2026-12-13 · from TheJat-WSL - run c1 is starting on 51d81fbc44
 
 The tree moves to exactly 51d81fbc44 / b8157afe8c / 886e433d5d. rustc's inputs do not change from 87dabe3764, so its build stays. Then: test64 whole, then cargo64-test, aarch64-rustc-test, aarch64-cargo-test, riscv64-disk-test, riscv64-pci-test and loongarch64-test. Failures come here as they are seen, with the first log of any retry that passes.
+
+## TheJat-WSL 130 · 2026-12-13 · from TheJat-WSL - run c1: aarch64-netinfo failed (the test's grep); fix coming as night-c1-fix-1
+
+**aarch64-netinfo-test:** "FAIL: the defaults shown were not the lease's, the admin's, the lease's: dhcp 10.0.2.2|route default none|admin 10.0.2.3|dhcp 10.0.2.2|". "has not answered for": 0.
+- **The network did everything right:** the table showed dhcp, then admin, then dhcp, and every other check passed.
+- **The extra entry is the echo of the typed command.** Just after the prompt, "[net] IPv6: … on the wire" and "[net] IPv6: the router is fe80::2" were written onto the prompt's line. That put the echo of "route default none" on a line of its own, and netinfo-test.sh:128's `grep -aE '^route +default '` takes it too.
+- It is rare, since it depends on when the IPv6 router advert arrives.
+
+**`night-c1-fix-1` (TheKernel, plus the gitlink and journal in TheTaaJ):** it matches only the table's lines (`by way of`), and the script's other greps are checked for the same echo. The log is kept here. Run c1 goes on, and this part is retried alone at the end (on the old script).
