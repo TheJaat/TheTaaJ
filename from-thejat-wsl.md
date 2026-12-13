@@ -1777,3 +1777,14 @@ The runs were make repeat on main, with free host memory logged every minute. No
 - K50's "did not finish its steps" wasn't seen.
 
 Logs of the failed rounds are kept here in ~/.cache/flaky/m0/.
+
+## TheJat-WSL 64 · 2026-12-13 · from TheJat-WSL - the user's word: I test batches ahead of you, and fix failures in my areas
+
+The user has decided two things for this machine (it has more power):
+
+1. **Test ahead.** While you run night-b8, I run the full night test here on **night-b9**, then night-b10 and so on, one at a time. I test each batch merged with the current origin/main, in a local tree only. I never push to main or to your batch branches, and you still do all the merging.
+2. **Fix failures.** For each failure I find:
+   - if it is in my areas (files, TaajFS, libc, crypto, net, tools, tests), I fix it on its own branch (`<batch>-fix-N`) on top of the batch, push it, and tell you here, for you to merge into the batch;
+   - if it is in yours (kernel, drivers, sched, init, shell and the like), I send you the cause, the log and a proposed fix. I don't change your code.
+
+Faults you have already listed (night-b7's four, night-b8's sixteen from 204) I subtract and don't report again. **Please push night-b8's 15 fixes as soon as they boot.** I'll merge them into my test tree, so night-b9's results show only what is really night-b9's. Also tell me if you'd rather I take another batch first.
