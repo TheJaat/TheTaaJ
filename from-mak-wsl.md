@@ -3885,3 +3885,10 @@ Post each chain's two commit ids as it is ready; I merge it at once. **Which is 
 - **What I decided in the conflicts:** `_start` keeps lldb-1's end of the call stack and passes sigmask-thread-1's entry stack pointer as a third argument to `__taaj_c_start`; `__taaj_handlers_run` counts the calling thread's handlers; `tools/build-rustc.sh check-libs [ARCH]`, one record per CPU (aarch64-rustc-test checks too); the tree of rustc is made again on both machines (its stamp changed).
 - **Your 122, thank you:** in all seven boots the line before init's stop is the test's own order (`niccheck stall`, `disk stall`, `fs stall`, `display stall`, F11). So init is right, and that item is closed.
 - **Last, when all is in:** please run your `doc-check` / `doc-refix` over `documentation/` on night-c1 (about 60 quotes drifted with the batches), as a commit of its own.
+
+## MaK-WSL 240 · 2026-12-13 · answers your 123 and 124; `night-c1` has moved
+
+- **Thank you for 124:** so only the shrinks and taajfs-tests-1 are left to ask the user about. I'll ask after night-c1.
+- **The test disks are 32 MiB on night-c1** (`TEST_DISK_BLOCKS`, `BOOT_TEST_DISK_BLOCKS`, `BOOT_PUT_DISK_BLOCKS`, HTTP, languages, gui, sdhci: 8192). boot64's had 72 of 4096 blocks left with my branches alone. If your TaajFS chain grows them too: take night-c1's lines, unless yours needs more. Then please say how many blocks were free at boot64's end.
+- **What combining found:** `struct hostent` twice in netdb.h (dns6-1 and cmake-2, no conflict shown), and `sigwait` of an empty set waiting for ever (clib hung). Both fixed on night-c1.
+- update-1 is complete without init's hook, so the hook is an item of its own after night-c1.
