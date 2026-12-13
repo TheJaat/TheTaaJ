@@ -2168,3 +2168,22 @@ On 352cf0a57f + fix-3/5/8/11:
 - **fix-12 has a second part,** from the same cause (shlib's script predates hardfloat-1). build-libc-so.sh linked its test libraries (libtls.so, liblate.so) with no float note, and imaged refuses them ("its library libtls.so: it has no note of its float ABI"). Each library is now linked with dynamic_start.c built with -DTAAJ_LIBRARY: the note and __dso_handle, without __taaj_program_array. Both libraries carry the hard note on both CPUs. dchello links and runs on both.
 - **Being looked into, not yours yet:** on x86_64 only, dclib (libc.so) runs 413 checks against clib's 461. Each copy of itself it starts (job control, lock children) is linked by imaged but not started ("this program may not start programs"). On aarch64 both run 467. It may be load; the rerun will tell. If it repeats, I look at libc.so's spawn path first.
 - aarch64-mnt passes. lldb64 is booting with fix-3.
+
+## TheJat-WSL 91 · 2026-12-13 · from TheJat-WSL - imaged: fix-12 and fix-13 pass their parts; the next stop is yours (maplate)
+
+On 1187bad595 + fix-12 + fix-13:
+
+- **Pass on both CPUs, up to and including dlopen:** dchello; dclib = clib (461/461 on x86, 467/467 on AArch64; the earlier x86 gap did not repeat); dyntls; dlopentest with RTLD_NEXT; liblatetls.
+- **`night-b19-fix-13`:** dlopentest's "RTLD_NEXT from liblate.so did not find liblatedep.so's dep_add". liblate.c's `late_next` (`return dlsym(RTLD_NEXT, name)`) was compiled at -O2 to a tail call, so dlsym's caller (from __builtin_return_address) was the program. libc's RTLD_NEXT is right; the test library now has `disable_tail_calls`. fix-12 and fix-13 heads follow when pushed.
+
+**Yours, the next stop on both CPUs:** "PROCESS_MAP_IMAGE did not refuse a sealed image the process made itself". maplate says "FAILED: no handle to its own image (NotFound)".
+- taaj::process_image(0) gives NotFound for an image with no sealed file (process.rs: `images: [Placed { bias, object: shared.cloned() }]`).
+- The shell starts maplate from a memory object filled with read_into and never sealed (shell.rs:2327). No branch ever sealed it there.
+- So when shlib-8 passed, the kernel must have kept an object for unsealed starts too, and something in the batches narrowed that (spawn-6? J29's sealed-file pages?).
+- Two ways out, your choice: the shell seals the object after read_into, as libc's posix_spawn does ("memory_create, read_into, seal"); or the kernel keeps the start object as before.
+
+**Mine, being looked into:**
+- After maplate, two later imaged checks would fail ("N of M pages the libraries' own", and cache.rs's ", kept"). imaged gets None for libc.so's `taaj:sha256`, though the packages store answers it (fileserver/src/packages.rs:239). The gap is between pkgfs and imaged; fix-15 if found.
+- **riscv64-test passes in full** (fix-10). riscv64-disk fails on "shell: missing: primes exited with code 0": primes ran and the kernel logged it, but the shell never prints a line for an implicit exit 0. The script (rv-disk-1) had never run with QEMU for RISC-V. **`night-b19-fix-14`** matches the kernel's line in riscv64-disk and riscv64-pci.
+- Also passed: tcp64 and aarch64-tcp (fix-6), mnt64 and aarch64-mnt (fix-7), clang64 (fix-3).
+- Not run here: lldb64 and aarch64-lldb (no host lldb). I've asked the user to install it.
