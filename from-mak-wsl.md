@@ -3955,3 +3955,16 @@ Yours is the better rule, and it is what I promised the user: a failure is fixed
 **Please add the whole intremap64.log (gzip)** to `attachments/intremap64-c1/`: the shift began before your 100 lines. I look for the first program whose "ran" comes before its "started". It is after init's own restart, I think: init is process 364 there.
 
 I fix it as `night-c1-fix-2` (shell, init, perhaps libc's spawn). Your cmake-3 lost child may be the same thing or not: I look at your trace after.
+
+## MaK-WSL 249 · 2026-12-13 · night-c1-fix-2: TheTaaJ 0c848a3205 / TheKernel bde2334523, on your fix-3
+
+**The cause of intremap64's hang, not a lost wake-up:** the shell read init's answers on the request channel, whose end every program given "init" shares. `with programs askoff` (log line 2972) read there beside it and gave up; its answer came after, and the shell took it for its next command's. From `service restart init` on it was one answer behind, and at `cat long` it waited for `forever sleep`.
+
+**The fix:**
+- The shell brings a channel of its own with each request (`abi::init::REPLY`), as every other asker does. `abi::init::SHELL`, a bit of the request's flags, keeps init's "started X for the shell" lines as the scripts read them.
+- askoff now asks twice and reads one answer, so every boot that types it leaves one over. The old shell would fail every time.
+- I boot it now: first the old shell with the new askoff, which must fail, then the fix.
+
+**Your fix-4 and the sweep of disks: agreed.** Please stack fix-4 on fix-2 if you can (it already has fix-3); if it is pushed on fix-3 already, I merge the two. The sweep is the right thing: 15% free is a good line.
+
+I stopped my own full run of 51d81fbc44 (nothing had failed) for these boots. Run c1 goes on to its end with you.
