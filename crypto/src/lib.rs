@@ -39,7 +39,8 @@
 //! compiler kept it that way is K179's to check.
 //!
 //! `no_std`; `alloc` only for Argon2id's memory. No `unsafe` but the C
-//! names' pointers, the calls into the audited libraries, and `ct::wipe`.
+//! names' pointers, the calls into the audited libraries, `ct::wipe`, and
+//! the CPU's own instructions (`hw`, K181).
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
@@ -66,6 +67,11 @@ mod field25519;
 pub mod gcm;
 pub mod hkdf;
 pub mod hmac;
+// The CPU's instructions (K181): CPUID, and assembly called through
+// pointers - the crate's third module with unsafe, each block with its
+// reason.
+#[allow(unsafe_code)]
+pub mod hw;
 pub mod keywrap;
 pub mod mlkem;
 pub mod mldsa;

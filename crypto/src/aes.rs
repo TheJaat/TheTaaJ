@@ -8,9 +8,12 @@
 //! (Bernstein's attack, 2005; Osvik, Shamir and Tromer's). Here the
 //! S-box is computed, as the standard defines it: the inverse in
 //! GF(2^8), then an affine map, with every multiplication done the same
-//! way whatever the bits. It is slow - hundreds of operations where a table takes one -
-//! and the CPU's own AES instructions are K181's, once the kernel saves
-//! the vector registers.
+//! way whatever the bits. It is slow - hundreds of operations where a table takes one.
+//!
+//! **AES-NI** (K181, aes-ni-1): where the CPU has it, `encrypt` and
+//! `decrypt` use its instructions (crate::hw) with the round keys made
+//! here, and `encrypt_blocks` four blocks at a time. The same answers;
+//! no tables either.
 
 use crate::Error;
 
@@ -103,8 +106,28 @@ impl Aes {
         Ok(Aes { keys, rounds })
     }
 
+    /// Encrypts blocks in place - with AES-NI four at a time, where
+    /// the CPU has it.
+    pub fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::hw::aes() {
+            return crate::hw::aes_encrypt(&self.keys, self.rounds, blocks);
+        }
+        for block in blocks {
+            self.encrypt_portable(block);
+        }
+    }
+
     /// Encrypts one block in place.
     pub fn encrypt(&self, block: &mut [u8; 16]) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::hw::aes() {
+            return crate::hw::aes_encrypt(&self.keys, self.rounds, core::slice::from_mut(block));
+        }
+        self.encrypt_portable(block);
+    }
+
+    fn encrypt_portable(&self, block: &mut [u8; 16]) {
         let add = |block: &mut [u8; 16], key: &[u8; 16]| {
             for (b, k) in block.iter_mut().zip(key) {
                 *b ^= k;
@@ -140,6 +163,10 @@ impl Aes {
     /// Decrypts one block in place: the rounds of `encrypt` undone, in
     /// the opposite order.
     pub fn decrypt(&self, block: &mut [u8; 16]) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::hw::aes() {
+            return crate::hw::aes_decrypt(&self.keys, self.rounds, block);
+        }
         let add = |block: &mut [u8; 16], key: &[u8; 16]| {
             for (b, k) in block.iter_mut().zip(key) {
                 *b ^= k;

@@ -2,9 +2,11 @@
 # conditional branches were read and are on lengths, loop counters or
 # public values. Change only after reading the new ones.
 aarch64-unknown-none-softfloat 6 Aes::decrypt
-aarch64-unknown-none-softfloat 4 Aes::encrypt
+aarch64-unknown-none-softfloat 0 Aes::encrypt
+aarch64-unknown-none-softfloat 2 Aes::encrypt_blocks
+aarch64-unknown-none-softfloat 4 Aes::encrypt_portable
 aarch64-unknown-none-softfloat 10 Aes::new
-aarch64-unknown-none-softfloat 17 AesGcm::ctr
+aarch64-unknown-none-softfloat 14 AesGcm::ctr
 aarch64-unknown-none-softfloat 8 AesGcm::tag
 aarch64-unknown-none-softfloat 2 Fe::pow
 aarch64-unknown-none-softfloat 3 Fe::to_bytes
@@ -178,8 +180,10 @@ aarch64-unknown-none-softfloat 7 sha3 Sponge::squeeze
 aarch64-unknown-none-softfloat 5 sha3 Sponge::update
 aarch64-unknown-none-softfloat 1 sha3 keccak_f
 aarch64-unknown-none-softfloat 1 x25519::x25519
-x86_64-unknown-none 6 Aes::decrypt
+x86_64-unknown-none 9 Aes::decrypt
 x86_64-unknown-none 4 Aes::encrypt
+x86_64-unknown-none 6 Aes::encrypt_blocks
+x86_64-unknown-none 4 Aes::encrypt_portable
 x86_64-unknown-none 12 Aes::new
 x86_64-unknown-none 17 AesGcm::ctr
 x86_64-unknown-none 8 AesGcm::tag
@@ -193,6 +197,11 @@ x86_64-unknown-none 6 ct::equal
 x86_64-unknown-none 1 ecdsa Nonces::next
 x86_64-unknown-none 1 ecdsa sign_with
 x86_64-unknown-none 1 ed25519 Point::multiply
+x86_64-unknown-none 1 hw asm taaj_hw_aes_decrypt
+x86_64-unknown-none 6 hw asm taaj_hw_aes_encrypt
+x86_64-unknown-none 0 hw asm taaj_hw_clmul
+x86_64-unknown-none 1 hw asm taaj_hw_sha256
+x86_64-unknown-none 1 hw asm taaj_hw_sha512
 x86_64-unknown-none 13 mldsa Expanded::new
 x86_64-unknown-none 2 mldsa SigningKey::from_bytes
 x86_64-unknown-none 92 mldsa check

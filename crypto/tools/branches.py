@@ -50,6 +50,11 @@ FUNCTIONS = {
     "ct::equal": "2ct5equal",
     "Aes::new": "Aes3new",
     "Aes::encrypt": "Aes7encrypt",
+    "Aes::encrypt_portable": "Aes16encrypt_portable",
+    "Aes::encrypt_blocks": "Aes14encrypt_blocks",
+    "sha2 compress256": "4sha211compress256",
+    "sha2 compress512": "4sha211compress512",
+    "hw gf128_multiply": "2hw14gf128_multiply",
     "Aes::decrypt": "Aes7decrypt",
     "AesGcm::tag": "AesGcm3tag",
     "AesGcm::ctr": "AesGcm3ctr",
@@ -108,6 +113,11 @@ FUNCTIONS = {
     "mldsa check": "5mldsa5check",
     "mldsa sign_mu": "5mldsa7sign_mu",
 }
+
+# The CPU's own instructions (K181, aes-ni-1): crypto/src/hw.rs's
+# assembly, by its labels, on x86_64 (AArch64 has none yet). Its only
+# branches should count blocks and rounds.
+HW_ASM = ["taaj_hw_aes_encrypt", "taaj_hw_aes_decrypt", "taaj_hw_clmul", "taaj_hw_sha256", "taaj_hw_sha512"]
 
 # mlkem-native's (mlkem-2) functions that touch secrets, by their names
 # after taaj_mlkem_ (crypto/c/mlkem_config.h's prefix); the C on both
@@ -263,6 +273,18 @@ def counts(target):
                 break
             count += bool(CONDITIONAL[target].match(line))
         found[name] = count
+    if target.startswith("x86_64"):
+        for name in HW_ASM:
+            start = next((i for i, line in enumerate(lines) if line.strip() == f"{name}:"), None)
+            if start is None:
+                found[f"hw asm {name}"] = None
+                continue
+            count = 0
+            for line in lines[start + 1 :]:
+                if re.match(r"^\s*(taaj_hw_\w+:|_R\w+:|\.macro\b|\.globl\b|\.section\b|\.text\b)", line):
+                    break
+                count += bool(CONDITIONAL[target].match(line))
+            found[f"hw asm {name}"] = count
     for native in NATIVE:
         if target in native[8]:
             found.update(native_counts(target, *native))

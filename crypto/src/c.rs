@@ -364,6 +364,27 @@ pub unsafe extern "C" fn taaj_equal(a: *const u8, b: *const u8, length: usize) -
     i32::from(unsafe { crate::ct::equal(input(a, length), input(b, length)) })
 }
 
+/// What ours runs on (K181): "portable", or the CPU's instructions it
+/// uses ("AES-NI and PCLMULQDQ, SHA-NI, SHA512"), as a C string.
+#[no_mangle]
+pub extern "C" fn taaj_crypto_engine() -> *const core::ffi::c_char {
+    let text: &'static core::ffi::CStr = match crate::hw::features().describe() {
+        "AES-NI and PCLMULQDQ, SHA-NI, SHA512" => c"AES-NI and PCLMULQDQ, SHA-NI, SHA512",
+        "AES-NI and PCLMULQDQ, SHA-NI, SHA-512 portable" => c"AES-NI and PCLMULQDQ, SHA-NI, SHA-512 portable",
+        "AES-NI and PCLMULQDQ, SHA-256 and SHA-512 portable" => c"AES-NI and PCLMULQDQ, SHA-256 and SHA-512 portable",
+        "portable" => c"portable",
+        _ => c"some of the CPU's instructions",
+    };
+    text.as_ptr()
+}
+
+/// The knob from C: nonzero - the portable code from now on; 0 - the
+/// CPU's instructions again, where it has them.
+#[no_mangle]
+pub extern "C" fn taaj_crypto_portable(portable: i32) {
+    crate::hw::set_portable(portable != 0);
+}
+
 /// # Safety
 /// `secret` `length` writable bytes.
 #[no_mangle]
