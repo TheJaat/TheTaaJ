@@ -146,17 +146,39 @@ crt0 is the stage manager before a play. The actor (`main`) walks on stage expec
 
 ### How TheTaaJ does it
 
-TheTaaJ's `_start` is not assembly. It is an ordinary Rust function with the C calling convention, because the kernel enters a program as if calling a function with two arguments: the number of **startup handles** the program was given, and the parent's **startup flags** (chapter 06). On x86_64 those arrive in `rdi` and `rsi`; on AArch64 in `x0` and `x1`.
+The kernel enters a program as if calling a function with two arguments: the number of **startup handles** the program was given, and the parent's **startup flags** (chapter 06). On x86_64 those arrive in `rdi` and `rsi`; on AArch64 in `x0` and `x1`. So almost all of TheTaaJ's crt0 is an ordinary Rust function with the C calling convention, `__taaj_c_start`. `_start` itself is a few instructions of assembly before it. They keep the stack pointer the kernel started the program with as a third argument, mark the end of the call stack for debuggers (a zero frame pointer), align the stack and call the function. This is x86_64's; AArch64 and RISC-V have their own:
 
-`libc/src/lib.rs:238-274`
+`libc/src/lib.rs:247-261`
 ```rust
-#[no_mangle]
-pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined rip",
+    "mov rdx, rsp",
+    "xor ebp, ebp",
+    "and rsp, -16",
+    "call __taaj_c_start",
+    "ud2",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+```
+
+`__taaj_c_start` finds where its stack ends from that pointer. The kernel puts nothing above it but a small gap and, after an exec, two words: the signal mask and the ignored signals of the program before. (Until sigmask-thread-1, the end was found by rounding up the address of one of the function's own locals, believing its frame to be a few hundred bytes. It was more than 16 KiB, so the end was pages low, and after an exec the mask was read from the frame's own bytes.)
+
+`libc/src/lib.rs:334-384`
+```rust
+pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64, entry_stack: usize) -> ! {
     // Where the stack ends (K25): no longer abi::stack::TOP, but a
-    // random page below it. This frame is a few hundred bytes under the
-    // top, which the kernel keeps page-aligned.
-    let here = 0u8;
-    threads::stack_top_near(core::ptr::addr_of!(here) as usize);
+    // random page below it - just above the gap, and after an exec the
+    // two words (see `_start`).
+    let above = entry_stack + ENTRY_GAP;
+    let exec = argument & abi::startup::EXEC != 0;
+    let top = if exec { above + abi::startup::EXEC_WORDS as usize } else { above };
+    threads::stack_top(top);
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
     threads::init();
@@ -164,6 +186,19 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     // Then the stack protector's guard (stack.rs, K26), before any of
     // C's functions - the program's or libc's own - is running.
     stack::init();
+    // Started by an exec (J57): the program before's signal mask and
+    // ignored signals, which the kernel left at the top of this stack
+    // (abi::startup::EXEC) - taken after the stack protector's guard (signal.c is C) and
+    // before any of the program's code runs.
+    if exec {
+        let words = above as *const u64;
+        // SAFETY: the kernel wrote both words there, just above the
+        // entry gap; 8-aligned (the stack pointer it starts a program
+        // with is 16-aligned less the gap).
+        let (mask, ignored) = unsafe { (words.read_volatile(), words.add(1).read_volatile()) };
+        // SAFETY: a C function of libc's (signal.c), taking two numbers.
+        unsafe { __taaj_signal_inherit(mask, ignored) };
+    }
     // The strings: the name it was started by, then the arguments as
     // the shell divided them - each given the zero byte that ends a C
     // string. (None can have one inside: they travelled here divided by
@@ -191,7 +226,7 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
 
 and, after the environment is turned into `environ`:
 
-`libc/src/lib.rs:306-315`
+`libc/src/lib.rs:403-412`
 ```rust
     // SAFETY: a C function taking and returning nothing; what it calls
     // is the program's own code, compiled to be called exactly here.
@@ -223,7 +258,7 @@ The translation `_start` performs is between two ideas of "a program's arguments
 
 `main` itself is declared in Rust and defined in C, in an `extern "C"` block. Such a block is a *declaration*: "a function with this name and shape exists somewhere; the linker will find it". The same block declares the C half's functions that `_start` and `exit` call:
 
-`libc/src/lib.rs:140-159`
+`libc/src/lib.rs:142-161`
 ```rust
 extern "C" {
     /// The C program's own `main`. Declared here, defined there: the
@@ -249,7 +284,7 @@ extern "C" {
 
 At the other end, `exit` and `_exit` differ in one thing: whether buffered output is written out.
 
-`libc/src/lib.rs:324-342`
+`libc/src/lib.rs:421-439`
 ```rust
 #[no_mangle]
 pub extern "C" fn exit(code: c_int) -> ! {
@@ -291,7 +326,7 @@ The startup sequence as a picture:
 
 **Compiling and linking.** The compiler on the host has never heard of TheTaaJ, so the Makefile tells clang to build for "no operating system" and to use TheTaaJ's headers:
 
-`Makefile:367-370`
+`Makefile:415-418`
 ```make
 TAAJ_CFLAGS  = --target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
                $(TAAJ_STACK_FLAGS) -fno-pic -mno-red-zone \
@@ -457,7 +492,7 @@ A shop has a counter where it hands out what customers bought, and a separate co
 
 A program on TheTaaJ receives its streams as **startup handles**, with a bit in the startup flags for each one it got (chapter 06). Entry 037 added one constant, `STDERR`, bit 5. The shell offers standard error as a copy of its own handle on the display, whatever the line typed did with standard output. In the C library, descriptor 2 is just an entry in the descriptor table whose `write` goes to the runtime's `write_error`:
 
-`libc/src/descriptors.rs:569-571`
+`libc/src/descriptors.rs:610-612`
 ```rust
     match open {
         Open::Output => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
@@ -832,7 +867,7 @@ impl Errno {
 
 `pub struct Errno;` is a **unit struct** (a type with no fields). Its methods keep the old call sites unchanged while the storage moved: a small example of hiding a change behind an interface. One generic helper sets `errno` and produces -1 in whatever type the C function returns:
 
-`libc/src/descriptors.rs:315-319`
+`libc/src/descriptors.rs:349-353`
 ```rust
 /// Leaves the reason in errno and gives the -1 that says "look there".
 pub(crate) fn fail<T: From<i8>>(code: c_int) -> T {
@@ -1193,7 +1228,7 @@ pub(crate) struct File {
 
 The table starts with 0, 1 and 2 as ordinary entries, which is why `write(1, ...)` and `write(3, ...)` are the same function and why `close(1)` works:
 
-`libc/src/descriptors.rs:181-187`
+`libc/src/descriptors.rs:190-196`
 ```rust
     fn new() -> State {
         let mut table = Vec::with_capacity(OPEN_MAX);
@@ -1208,7 +1243,7 @@ The table starts with 0, 1 and 2 as ordinary entries, which is why `write(1, ...
 
 `lseek` shows best that the offset is just a number someone has to hold:
 
-`libc/src/descriptors.rs:786-815`
+`libc/src/descriptors.rs:828-857`
 ```rust
 pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
     let file = match with(|state| state.entry(fd)) {
@@ -1381,7 +1416,7 @@ static int put(FILE *stream, const void *from, size_t count)
 
 Every reading function ends in `fgetc_unlocked`:
 
-`libc/c/stdio.c:578-590`
+`libc/c/stdio.c:619-631`
 ```c
 int fgetc_unlocked(FILE *stream)
 {
@@ -1402,7 +1437,7 @@ The buffer is `unsigned char`, so byte 200 comes back as 200, not -56, and can n
 
 `ftell` shows the "two truths" as arithmetic: the descriptor's place, plus what is waiting to be written, or minus what was read ahead:
 
-`libc/c/stdio.c:877-887`
+`libc/c/stdio.c:918-928`
 ```c
 static long ftell_unlocked(FILE *stream)
 {
@@ -1421,7 +1456,7 @@ static long ftell_unlocked(FILE *stream)
 
 One `fprintf(stderr, ...)` should still be one write, or another program's text can land in the middle of a line on the screen. So `vfprintf` **lends** a stream with a tiny buffer 256 bytes of its own stack for the length of one call:
 
-`libc/c/stdio.c:796-817`
+`libc/c/stdio.c:837-858`
 ```c
     /* The text arrives in pieces: for "%s: %d\n", the string, then
      * ": ", then the digits, then the new line. A stream that keeps
@@ -1609,7 +1644,7 @@ The program needed three things the library did not have: `ctype.h`, `strtol` an
 
 `qsort` is **heap sort**, not quicksort (C does not require quicksort; the name is history):
 
-`libc/c/stdlib.c:228-239`
+`libc/c/stdlib.c:239-250`
 ```c
 void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *))
 {
@@ -1689,7 +1724,7 @@ Entry 057 found the port list empty, for two reasons. `_start` is an ordinary `e
 
 So the work was the build. The AArch64 flags mirror the PC's, without the red zone (an x86-64 convention AArch64 does not have):
 
-`Makefile:1980-1991`
+`Makefile:2656-2667`
 ```make
 # As TAAJ_CFLAGS. There is no red zone to switch off on this CPU; the
 # floating-point and vector registers are saved per thread here too.
@@ -1765,7 +1800,7 @@ What the child gets is listed at the top of `spawn.rs`: its arguments and `argv[
 
 A **process ID** here is the parent's own number for a child, counting from 2; the real name of a process is a handle. `waitpid` waits on the child's handle and builds the Unix status:
 
-`libc/src/spawn.rs:1283-1299`
+`libc/src/spawn.rs:1551-1567`
 ```rust
 /// What waitpid says of a child that ended with `code`: its exit code
 /// in the second byte, or the signal that ended it in the first - the
@@ -1786,22 +1821,16 @@ fn status_of(code: i64) -> c_int {
 }
 ```
 
-**`exec` without exec.** TheTaaJ has no call that replaces a running program; nothing a program holds (handles, memory) could be carried across one. Since entry 100, `execve` and its family start the new program as a process of its own with everything exec would leave it, wait for it, and end with exactly its exit code:
+**`exec` that keeps the pid.** From entry 100 until J57, TheTaaJ had no call that replaces a running program, and `execve` started the new program as a process of its own, waited for it and ended with its exit code. Since j57-5 (MaK-WSL), the kernel swaps the program in place: init prepares the next program on the process's ticket, and `PROCESS_EXEC` makes the swap:
 
-`libc/src/spawn.rs:1178-1189`
+`libc/src/spawn.rs:1416-1421`
 ```rust
-/// The exec family, as TheTaaJ can do it. A process here is not
-/// replaced by another: there is no such call, and nothing a program
-/// holds - its handles, its memory - could be kept across one. So exec
-/// starts `path` as a new process, with everything exec would leave it
-/// - the arguments, the environment, the current directory, every
-/// descriptor not marked close-on-exec, standard input too - waits for
-/// it, and ends this one with exactly the exit code it ended with (a
-/// signal's too): whoever waits for this program sees what Unix would
-/// have shown. What differs: this program stays in memory meanwhile,
-/// it is the new program's parent rather than becoming it, and the
-/// process ID changes. Returns (-1, with errno) only if the program
-/// could not be started, as exec does.
+/// The exec family (J57): this process becomes `path`, keeping its pid -
+/// whoever waits for it, its parent, sees the new program end. What the
+/// new program gets is what Unix's exec leaves: the arguments, the
+/// environment, the current directory, every descriptor not marked
+/// close-on-exec (standard input too), the signal mask and the ignored
+/// signals; caught signals are back to their default.
 ```
 
 `execvp` and `posix_spawnp` look a bare name up in `PATH` (with no `PATH`, in `/` then `/bin`). The list forms (`execl`, `execlp`, `execle`) are C, because they take `...`; they collect the arguments into an array for the `v` forms. Entry 100 found the classic `va_list` trap there: the helpers took a `va_list` by value. On x86_64 `va_list` is an array, so passing it passes a pointer and the caller's list moves on; on AArch64 it is a struct and is copied, so `execle` read the wrong argument as its environment. The helpers now take `va_list *`.
@@ -1882,18 +1911,27 @@ A pipe is a **channel** (chapter 07): exactly what a program's standard output a
 //! reach a program here only from itself).
 ```
 
-`write` to a pipe end is three lines; a closed peer becomes `EPIPE`:
+`write` to a pipe end waits for room, unless the end is non-blocking (below); a closed peer becomes `EPIPE`:
 
-`libc/src/pipes.rs:124-130`
+`libc/src/pipes.rs:202-211`
 ```rust
 pub(crate) fn write(end: &WriteEnd, bytes: &[u8]) -> isize {
-    match taaj::write_to_stream(end.0, bytes) {
+    if end.nonblocking.load(Ordering::Relaxed) {
+        return write_now(end, bytes);
+    }
+    match taaj::write_to_stream(end.channel.0, bytes) {
         Ok(()) => bytes.len() as isize,
         Err(Error::PeerClosed) => fail(EPIPE),
         Err(_) => fail(EIO),
     }
 }
 ```
+
+**Non-blocking ends** (pipe-nonblock-1). Event loops such as libuv's set **`O_NONBLOCK`** on their pipes: then a call that would wait fails with `EAGAIN` ("try again") instead, and `poll` says when to try again. The flag lives on the end, so every descriptor `dup` made of it shares it, as POSIX's *open file description* does; `fcntl(F_SETFL)`, `pipe2(fds, O_NONBLOCK)` and `ioctl(FIONBIO)` set it. A channel already answers the two questions without waiting: whether a message is there (`taaj::poll`), and whether a send would find room (`abi::wait::WRITABLE`; a send itself never waits, a full queue is `QueueFull`). So nothing in the kernel changed:
+
+- a read with nothing there: `EAGAIN`; after the last writer closed, 0 as always;
+- a write into a full pipe (`abi::CHANNEL_QUEUE_MAX` messages): `EAGAIN` if nothing fitted, else the bytes that did, a **partial write**. One message holds up to `DATA_MAX` bytes, `fpathconf`'s `_PC_PIPE_BUF`, so a write that size or smaller goes all or none, POSIX's rule for `PIPE_BUF`;
+- `poll` says `POLLOUT` for a write end only while its queue has room, and waits for room with `WRITABLE` (before, it said writable always, and a loop of non-blocking writes would have spun on `EAGAIN`).
 
 (A program whose *standard output's* reader has gone is ended by the runtime, and `waitpid` reports that as SIGPIPE through `abi::NO_READER`, shown in `status_of` above.)
 
@@ -1942,7 +1980,7 @@ A receptionist watching several phone lines at once, picking up whichever rings 
 
 TheTaaJ's kernel knows channels, not descriptors. A pipe's bytes are half in libc (bytes already received from a message, not yet read) and half in the kernel (messages not yet received). Only libc holds both halves, so `poll` is in libc. It asks each descriptor whether it is ready, and if none is, it waits on the channels behind those that could become ready, then asks again:
 
-`libc/src/poll.rs:66-100`
+`libc/src/poll.rs:66-110`
 ```rust
 fn now(fd: c_int) -> Now {
     let readable = |(bytes, ended): (bool, bool)| {
@@ -1961,9 +1999,19 @@ fn now(fd: c_int) -> Now {
         },
         Some(Open::PipeWrite(end)) => {
             // Nothing is sent back on a pipe: a write end that is
-            // "ready" to receive has a closed peer.
-            let closed = matches!(taaj::poll(&[end.0]), Ok(Some(_)));
-            Now { revents: if closed { POLLERR } else { WRITE }, wait_on: None, unknown: false }
+            // "ready" to receive has a closed peer. Otherwise writable
+            // while its queue has room for a message (DATA_MAX bytes,
+            // PIPE_BUF's and more) - else waited for (pipe-nonblock-1:
+            // it said writable always, and a loop of O_NONBLOCK writes
+            // would spin on EAGAIN).
+            let channel = end.channel.0;
+            if matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+                Now { revents: POLLERR, wait_on: None, unknown: false }
+            } else if crate::pipes::writable_now(&end) {
+                Now { revents: WRITE, wait_on: None, unknown: false }
+            } else {
+                Now { revents: 0, wait_on: Some([channel, abi::wait::WRITABLE]), unknown: false }
+            }
         }
         Some(Open::Output | Open::Error) => Now { revents: WRITE, wait_on: None, unknown: false },
         Some(Open::File(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
@@ -2228,7 +2276,7 @@ A set of tell-tale lights on a car dashboard that come on and stay on (the flags
 
 `libc/c/fenv.c` talks to the hardware directly. The x86_64 complication is that the PC has **two** floating-point units:
 
-`libc/c/fenv.c:1-16`
+`libc/c/fenv.c:1-19`
 ```c
 /* fenv.c - the floating-point environment (fenv.h): the hardware's
  * rounding mode and exception flags, read and written directly.
@@ -2250,7 +2298,7 @@ A set of tell-tale lights on a car dashboard that come on and stay on (the flags
 
 So on the PC a flag "is up" if either unit has it, which the three core functions show:
 
-`libc/c/fenv.c:62-81`
+`libc/c/fenv.c:65-84`
 ```c
 int feclearexcept(int excepts)
 {
@@ -2276,7 +2324,7 @@ int fetestexcept(int excepts)
 
 `clear_x87` can only clear all of the x87's flags at once; the ones to keep are passed on and set again in MXCSR. Rounding goes into both units: the x87 control word's bits 10-11, and MXCSR's bits 13-14, which is why the mode is shifted left by 3:
 
-`libc/c/fenv.c:89-96`
+`libc/c/fenv.c:92-99`
 ```c
 int fesetround(int round)
 {
@@ -2806,7 +2854,7 @@ Handing a sentence to the shell's own interpreter and asking only for the list o
 
 glibc and musl start a shell process for every call. TheTaaJ's libc contains a shell (`libc/src/sh.rs`, the one `sh -c` and `system` use; chapter 11), so `wordexp` calls its expansion directly, after a check of the words:
 
-`libc/src/sh_system.rs:583-603`
+`libc/src/sh_system.rs:594-614`
 ```rust
 pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, flags: c_int) -> c_int {
     // SAFETY: the caller's promise.
@@ -2877,7 +2925,7 @@ A timetable that says "trains leave at 9:00 local time", and a booklet listing, 
 
 `libc/c/time.c` reads both forms. The comment at the top of the time zone part is the best short guide to POSIX strings:
 
-`libc/c/time.c:81-97`
+`libc/c/time.c:82-98`
 ```c
 /* ---- the time zone (J103) ----
  *

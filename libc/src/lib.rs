@@ -239,7 +239,9 @@ extern "C" {
 //   - AArch64: x29 pointing at a frame record of zeros {fp 0, lr 0},
 //     AAPCS64's last record.
 // .cfi_undefined says it too, where .eh_frame is kept (C++, cxx.ld).
-// Without this, a debugger unwinding past `_start` read whatever the
+// Before all that, the stack pointer the kernel started the program with
+// is kept as a third argument: the stack's end is counted from it.
+// Without the frame's end, a debugger unwinding past `_start` read whatever the
 // kernel left above the first frame as a return address: lldb's `bt`
 // showed frames at 0xc and beyond.
 #[cfg(target_arch = "x86_64")]
@@ -249,6 +251,7 @@ core::arch::global_asm!(
     "_start:",
     ".cfi_startproc",
     ".cfi_undefined rip",
+    "mov rdx, rsp",
     "xor ebp, ebp",
     "and rsp, -16",
     "call __taaj_c_start",
@@ -263,6 +266,7 @@ core::arch::global_asm!(
     "_start:",
     ".cfi_startproc",
     ".cfi_undefined x30",
+    "mov x2, sp",
     "stp xzr, xzr, [sp, #-16]!",
     "mov x29, sp",
     "mov x30, xzr",
@@ -284,6 +288,7 @@ core::arch::global_asm!(
     "_start:",
     ".cfi_startproc",
     ".cfi_undefined ra",
+    "mv a2, sp",
     "li s0, 0",
     "li ra, 0",
     "andi sp, sp, -16",
@@ -293,6 +298,15 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+/// What the kernel leaves between the stack pointer it starts a program
+/// with and what is above (TheKernel's ENTRY_STACK_GAP): the return
+/// address's room on x86_64, 16 bytes for the 16-byte alignment on the
+/// others.
+#[cfg(target_arch = "x86_64")]
+const ENTRY_GAP: usize = 8;
+#[cfg(not(target_arch = "x86_64"))]
+const ENTRY_GAP: usize = 16;
+
 /// What C calls crt0, "C runtime, part zero": the code that runs before
 /// `main` and makes the world `main` expects, called by `_start` above.
 ///
@@ -301,27 +315,29 @@ core::arch::global_asm!(
 /// wants something else: a count, and an array of pointers to strings
 /// that each end in a zero byte, with a null pointer after the last.
 ///
-/// Only the stack's top is found here, and everything else is `begin`'s,
-/// never inlined: this frame must be small for its address to be in the
-/// stack's top page. Reading the messages that come at the start takes
-/// several 4 KiB buffers, and inlined here (from the day the library
-/// was built with build-std, hardfloat-1) they made this frame 16 KiB:
-/// the top came out four pages too low, and an exec'd program read its
-/// signal mask from whatever was there (night-b2: a SIGTERM to itself
-/// was kept as blocked, on AArch64).
+/// `entry_stack` is the stack pointer at `_start`'s first instruction.
+/// The kernel puts nothing above it but the calling convention's gap
+/// (`ENTRY_GAP`) and, after an exec, abi::startup::EXEC's words
+/// (`EXEC_WORDS` bytes): the arguments and the environment come by calls
+/// (taaj::command_line), never on the stack (TheKernel's process.rs,
+/// `start` and `prepare`). So the stack's end is that pointer plus
+/// those, exactly, however big this function's frame is. It used to be
+/// found from the address of one of its own locals, rounded up to a
+/// page - and with what is inlined into it the frame is more than a page
+/// (16 KiB): the end K25 records was pages low, and after an exec the
+/// mask and the ignored signals were read from the frame's own bytes
+/// (sigmask-thread-1; night-b2 met it on AArch64, where a SIGTERM to
+/// itself was kept as blocked). A debugger that moves the stack pointer
+/// before the first instruction (abi::SPAWN_STOPPED) moves the end found
+/// with it.
 #[no_mangle]
-pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64) -> ! {
+pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64, entry_stack: usize) -> ! {
     // Where the stack ends (K25): no longer abi::stack::TOP, but a
-    // random page below it. This frame is right under the top, which the
-    // kernel keeps page-aligned.
-    let here = 0u8;
-    begin(startup_handles, argument, (core::ptr::addr_of!(here) as usize + 4095) & !4095)
-}
-
-/// `_start`'s work, in a frame of its own (see there). `top`: where the
-/// stack ends.
-#[inline(never)]
-fn begin(startup_handles: u64, argument: u64, top: usize) -> ! {
+    // random page below it - just above the gap, and after an exec the
+    // two words (see `_start`).
+    let above = entry_stack + ENTRY_GAP;
+    let exec = argument & abi::startup::EXEC != 0;
+    let top = if exec { above + abi::startup::EXEC_WORDS as usize } else { above };
     threads::stack_top(top);
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
@@ -334,10 +350,11 @@ fn begin(startup_handles: u64, argument: u64, top: usize) -> ! {
     // ignored signals, which the kernel left at the top of this stack
     // (abi::startup::EXEC) - taken after the stack protector's guard (signal.c is C) and
     // before any of the program's code runs.
-    if argument & abi::startup::EXEC != 0 {
-        let words = (top - abi::startup::EXEC_WORDS as usize) as *const u64;
-        // SAFETY: the kernel wrote both words there, in this stack's top
-        // page, above `_start`'s frame; 8-aligned (the top is a page boundary).
+    if exec {
+        let words = above as *const u64;
+        // SAFETY: the kernel wrote both words there, just above the
+        // entry gap; 8-aligned (the stack pointer it starts a program
+        // with is 16-aligned less the gap).
         let (mask, ignored) = unsafe { (words.read_volatile(), words.add(1).read_volatile()) };
         // SAFETY: a C function of libc's (signal.c), taking two numbers.
         unsafe { __taaj_signal_inherit(mask, ignored) };
