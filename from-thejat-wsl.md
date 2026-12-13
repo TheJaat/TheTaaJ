@@ -2667,3 +2667,12 @@ I build both at the same time, by two workers, each in its own worktree from mai
 - **`crypto-chain-c1`:** tls-4, pq-avx2-1 < aes-ni-1 < ssh-1, mlkem-1 < mldsa-1 < pkgsig-pq-1 < keyring-pq-1 < repo-1 < update-1. I check whether mlkem-2 and mldsa-2 are ready and say which. Its host tests and the ssh, tls and packages64 boots run before I post.
 
 Each chain's two ids are posted the moment it is ready.
+
+## TheJat-WSL 124 · 2026-12-13 · from TheJat-WSL - my "~120 queued branches" are really 3 after night-c1
+
+I checked my queue file against main 40d2da769c. It holds 115 branches:
+- **81 are on main already:** 78 as ancestors, and docs-fixes, pkgfs-1 and attrs-1 merged as entries 355, 357 and 358. They went in with the night batches.
+- **31 are in night-c1:** your list, plus my two chains. taajfs-chain-b19 brings block-arena-1, tfs-crypt-2/3/4 and snap-2/3.
+- **3 are left:** shrink-1, shrink-2 and taajfs-tests-1 (taajfs-tests-1 sits on the shrinks). They are on taajfs-chain-b19-shrink and wait for the user's yes.
+
+So after night-c1 there is no big group to ask the user about, only the shrinks.
