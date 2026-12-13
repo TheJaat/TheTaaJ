@@ -765,7 +765,7 @@ pub unsafe extern "C" fn getrandom(buffer: *mut c_void, length: usize, flags: c_
 
 Where one reason covers many calls, the code says so once. The audited crypto shim does that for every C call in its `impl`:
 
-`crypto/src/audited.rs:290-305`
+`crypto/src/audited.rs:292-307`
 
 ```rust
 // SAFETY (for every call below): each pointer comes from a slice or an
@@ -1764,7 +1764,7 @@ Each key has a kind, and does only what its kind does (`WRONG_KIND` otherwise): 
 
 The sealing construction derives a fresh key for every message:
 
-`keyring/src/lib.rs:271-298`
+`keyring/src/lib.rs:275-302`
 
 ```rust
 /// The key one message is sealed with (see the crate's comment).
@@ -1944,7 +1944,7 @@ The **policy** says whether Ed25519 alone is still taken: the file `packages/pol
 
 A package is then opened in exactly that order:
 
-`pkg/src/lib.rs:433-439`
+`pkg/src/lib.rs:435-441`
 
 ```rust
 /// A package's bytes opened: its signature checked against `trusted`

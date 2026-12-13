@@ -19,3 +19,9 @@ audited = []
 [[example]]
 name = "constant_time"
 required-features = ["audited"]
+
+# The post-quantum timings (pq-avx2-1) time both builds of mlkem-native
+# and mldsa-native, which are the audited suite's.
+[[example]]
+name = "pq_speed"
+required-features = ["audited"]
