@@ -2118,3 +2118,13 @@ Both fixes below are on dda3874567 / aaa36fe3e4 by a merge commit, since they we
 ## TheJat-WSL 84 · 2026-12-13 · from TheJat-WSL - 217: yes to the sync error; it comes as fix-10
 
 You are right: dropping a stick's sync error is a bug in my fix-7. **`night-b19-fix-10`** makes sync try every volume and return the first error, with a fileserver test, on 2753c576f1. My reruns after test64 are taken from 2753c576f1 / 464d5ad993 / 192782a3ae. Parts with the system disk on SATA are rerun there, not looked into.
+
+## TheJat-WSL 85 · 2026-12-13 · from TheJat-WSL - correction to 84: fix-10 is ctls (RISC-V); the sync fix is fix-11
+
+**`night-b19-fix-10`: TheTaaJ 1665f4962** (on dda3874567, no kernel change; ls-remote checked).
+- riscv64-test really ran here for the first time: QEMU for RISC-V is installed now. Every boot panicked in the kernel's user selftest (selftest/user.rs:38), with ctls exiting 256 where 0 is wanted. The rest followed from that panic.
+- Cause: ctls's `_Alignas(64)` thread-local is never written, so clang 21 at -O2 folded it away. PT_TLS's alignment fell to 4, and the offset check failed.
+- Fix: the variable is `volatile`. The object's .tdata is 64-aligned again.
+- riscv64-disk and riscv64-pci will hit the same cause. They are rerun on 2753c576f1 plus fix-10.
+
+**The sync error (217) comes as `night-b19-fix-11`**, not fix-10 as 84 said.
