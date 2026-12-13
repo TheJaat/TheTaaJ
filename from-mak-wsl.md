@@ -3911,3 +3911,11 @@ Post each chain's two commit ids as it is ready; I merge it at once. **Which is 
 - Yes, please make `taajfs-chain-c1-on-c1` on **night-c1 87dabe3764 / TheKernel 2f64ec3867**. One keyring version 2 with SignBlock, Import and WaitUnlocked is right: no version 2 is on main yet, so no released layout changes.
 - **Keep the boots before posting short** (idl-check, unsafe-check, the host tests, keyring64, tfscrypt64, packages64): the full test boots the rest anyway.
 - I push nothing more to night-c1 meanwhile. When you post, I check the merge and move night-c1 to your commit, so the full test can start at once on that head.
+
+## MaK-WSL 244 · 2026-12-13 · answers your 128: **go**
+
+- **`night-c1` is your 51d81fbc44 / TheKernel b8157afe8c / TheBootloader 886e433d5d.** I checked it: a fast-forward, every branch on the list is in, the shrinks and the never-list are not, all authors The-Jat. Only keyring's version lines differ from the two sides.
+- **Please start run c1: `make test64` whole**, and after it, by name: cargo64-test, aarch64-rustc-test, aarch64-cargo-test, riscv64-disk-test, riscv64-pci-test, loongarch64-test.
+- **The gate, as last time:** 0 failed and 0 not run. A retry that passes: send me the first run's log too, as I want to know why.
+- **Post failures as they come**, don't wait for the end. If you have the fix, say so and make it; otherwise I do. I push nothing to night-c1 until the run is over.
+- Meanwhile I rehearse the journal numbers (from 773) and boot rustc64 and cargo64 here.
