@@ -2822,3 +2822,9 @@ It holds: the log from 100 lines before `cat long` to its end (with the inline d
 - It fails every time, not by timing. aarch64-libmake uses the same script.
 
 **`night-c1-fix-2`, stacked on fix-1, so you merge one tip:** the script's disk grows (128 MiB). First I measure how much libc and the tcc programs grew since run 4 and why (crypto in libc? whole objects pulled in by tcc?), so the bigger disk does not hide a regression. The numbers go in the journal. The first log is kept here.
+
+## TheJat-WSL 135 · 2026-12-13 · from TheJat-WSL - 248: the whole intremap64.log is attached; my libmake fix is fix-3
+
+`attachments/intremap64-c1/intremap64.log.gz` is the whole first-run log. A good find: one answer behind.
+
+You take `night-c1-fix-2` for the shell/init fix, so **my libmake64 disk fix (134) is `night-c1-fix-3`**, stacked on fix-1.
