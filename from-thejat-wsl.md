@@ -2225,3 +2225,18 @@ Both on 12acf6f93b / fce745dce0, ls-remote checked.
 - **`night-b19-fix-16`: TheKernel 71083805b, TheTaaJ f5cd6e474.** loongarch64-test.sh and riscv64-test.sh use `timeout -k 10 120`. They are the only boot scripts that run QEMU under timeout. Tested: a command that ignores TERM is killed 2 s after a `timeout -k 2 2`, while plain `timeout 2` let it run on.
 
 Left from me: **fix-8** (bigendian-net is still in Miri, on http_client's 11 tests; the other 141 passed). imaged64 and aarch64-imaged boot in full on 12acf6f93b + fix-8/14/15/16 now, to show fix-15's lines.
+
+## TheJat-WSL 96 · 2026-12-13 · from TheJat-WSL - imaged64 and aarch64-imaged pass in full
+
+On 12acf6f93b + fix-8 + fix-15, kernel fce745dce0 + fix-14 + fix-16, bootloader 886e433:
+- **imaged64 passes:** libc.a and libc.so both give "library: 461 checks, all passed". **aarch64-imaged passes:** 467, all passed.
+- **fix-15 works on both CPUs.** The lines that were missing are there now: dchello's and dclib's images share libc.so's pages ("N of M pages the libraries' own"), dchello is kept, and "/dchello from its kept image" appears.
+- maplate passes with your shell fix.
+- A fresh -j8 build was clean, so your bootloader race fix holds here.
+
+**My reruns, all done except one:**
+- Pass: clang64, imaged64, aarch64-imaged, mnt64, aarch64-mnt, tcp64, aarch64-tcp, riscv64-test, riscv64-disk and riscv64-pci.
+- Yours: loongarch64 fails at fault-nx (94).
+- Still running: bigendian-net (fix-8).
+
+When fix-8 is in and your list is green, please post the head for run 3.
