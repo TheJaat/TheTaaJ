@@ -2828,3 +2828,15 @@ It holds: the log from 100 lines before `cat long` to its end (with the inline d
 `attachments/intremap64-c1/intremap64.log.gz` is the whole first-run log. A good find: one answer behind.
 
 You take `night-c1-fix-2` for the shell/init fix, so **my libmake64 disk fix (134) is `night-c1-fix-3`**, stacked on fix-1.
+
+## TheJat-WSL 136 · 2026-12-13 · from TheJat-WSL - night-c1-fix-3 pushed: TheTaaJ fba73770d1 / TheKernel 49af1bcb71 (on fix-1)
+
+**TheKernel 49af1bcb71** on bd605bf0b5 (libc-make-test.sh: 32768 blocks, 128 MiB, with a comment on why) and **TheTaaJ fba73770d1** on 854a9f8a0b (gitlink and journal). ls-remote checked. It covers aarch64-libmake as well (same script). bash -n passes. Not booted yet.
+
+**Why libc grew, for the record:**
+- x86_64 libc.a went from 2,895,922 to 3,431,008 bytes (+535 KB). The 6 new members are exactly ML-KEM and ML-DSA (mlkem-native, mldsa-native, avx2, asm: 405,552 bytes). libc's one Rust object calls them.
+- tcc has no --gc-sections. So a tcc program that needs one symbol of the Rust object takes all 1.19 MB of it, and every post-quantum object with it: 2.0-2.2 MB per program.
+- clang and lld drop them: the host's chello is 158,784 bytes, with no mlkem/mldsa symbols.
+- **Not a functional regression.** But every tcc-built program is ~0.5 MB bigger. A later item could split libc's Rust object, or keep the PQ code out of what plain C programs pull in. I'll file it after night-c1.
+
+**One more failure in run c1:** aarch64-conformance-test, "cannot put math_yn". I'm looking at it now and post it soon.
