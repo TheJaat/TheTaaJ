@@ -384,6 +384,44 @@ fn a_missing_ring_is_not_made_again_over_kept_keys() {
     assert_eq!(Ring::new().unlock::<Ours>(b"other", &mut disk, &mut random), Ok(Unlocked::Made));
 }
 
+/// A key from outside (K184: a volume's, made by tfstool) taken in: kept
+/// as made keys are, opened the same, sealing what its bytes sealed
+/// outside - and refused as make_kept refuses.
+fn imports<S: Suite>() {
+    let mut disk = Disk::default();
+    let mut random = Counter(300);
+    let mut ring = Ring::new();
+    let outside = key(0x5a);
+    assert_eq!(ring.import_kept::<S>("volume", Kind::Seal, &outside, &mut disk, &mut random), Err(Error::Locked));
+    ring.unlock::<S>(b"pass", &mut disk, &mut random).unwrap();
+    // Sealed outside with the key's bytes, before it was taken in.
+    let wrapped = seal::<S>(&outside, b"TaajFS master key", &[7; 32], &mut random).unwrap();
+    ring.import_kept::<S>("volume", Kind::Seal, &outside, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.import_kept::<S>("volume", Kind::Seal, &key(1), &mut disk, &mut random), Err(Error::Exists));
+    assert_eq!(ring.import_kept::<S>("Bad/Name", Kind::Seal, &outside, &mut disk, &mut random), Err(Error::BadName));
+    assert_eq!(ring.names(&mut disk).unwrap(), ["volume"]);
+    // Not on the disk in the clear.
+    assert!(!disk.files.values().any(|file| file.windows(32).any(|w| w == outside.bytes())));
+    // A new keyd, unlocked: the same key, opening what it sealed outside.
+    let mut ring = Ring::new();
+    ring.unlock::<S>(b"pass", &mut disk, &mut random).unwrap();
+    let (kind, kept) = ring.open_kept::<S>("volume", &mut disk).unwrap();
+    assert_eq!((kind, kept.bytes()), (Kind::Seal, outside.bytes()));
+    assert_eq!(open::<S>(&kept, b"TaajFS master key", &wrapped).unwrap(), [7; 32]);
+    // Room counted as make_kept counts it.
+    for n in 1..KEPT_MAX {
+        ring.make_kept::<S>(&std::format!("k{n}"), Kind::Seal, &mut disk, &mut random).unwrap();
+    }
+    assert_eq!(ring.import_kept::<S>("one-more", Kind::Seal, &outside, &mut disk, &mut random), Err(Error::Full));
+}
+
+#[test]
+fn a_key_from_outside_is_imported_and_kept_as_made_keys_are() {
+    imports::<Ours>();
+    #[cfg(feature = "audited")]
+    imports::<Audited>();
+}
+
 #[test]
 fn kept_keys_are_at_most_kept_max() {
     let mut disk = Disk::default();

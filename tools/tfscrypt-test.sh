@@ -29,6 +29,17 @@
 # A second boot: the key in /etc/mnt/key and `trim` in /etc/mnt/options;
 # mnt mounts the volume at /mnt, TRIM on, and the shell's tools use it -
 # ls, cat, cp, write, mkdir, mv, rm, df, fstrim. Then read back here.
+#
+# Then the key ring's (tfs-crypt-4), two boots on two CPUs: here the
+# key's slot renamed "keyd:disk" (`tfstool rekey` with the same key: the
+# master key stays wrapped under it), /etc/mnt/key removed, and the key
+# put on the system disk as disk.key. The third boot: mnt waits for the
+# key ring, /mnt absent; the ring is made (`keyring unlock < pass`), the
+# key taken in (`keyring import seal disk /disk.key`) and the file
+# removed; /mnt appears, and is written. The fourth: the ring locked at
+# the start, mnt waiting, /mnt absent until the passphrase is given;
+# then there, with what the third wrote. Read back here; the key file
+# nowhere on the system disk.
 
 set -u
 ARCH=$1
@@ -122,7 +133,8 @@ fi
 said2() {
     grep -aEq "$1" "$LOG2" || fail "through mnt: $2"
 }
-said2 "\[mnt\] ready: install\.disk's encrypted TaajFS at sectors 0 to [0-9]+, [0-9]+ blocks, TRIM on, at /mnt" "mnt did not mount the encrypted volume, TRIM on"
+said2 "\[mnt\] ready: install\.disk's encrypted TaajFS at sectors 0 to [0-9]+, [0-9]+ blocks, TRIM on, key from the file, at /mnt" "mnt did not mount the encrypted volume, TRIM on"
+said2 "\[mnt\] install\.disk: opened with /etc/mnt/key, a key kept on the disk in the clear" "mnt did not warn that /etc/mnt/key is in the clear"
 said2 ' hello\.txt.?$' "ls /mnt did not list hello.txt"
 said2 '^hello from the host, sealed' "cat did not read hello.txt"
 said2 ' moved\.txt.?$' "ls /mnt/newdir did not list the moved file"
@@ -138,6 +150,99 @@ grep -aE 'KERNEL PANIC|CPU EXCEPTION' "$LOG2" && fail "through mnt: something fa
 for text in 'written through mnt' 'hello from the host' 'viamnt' 'moved.txt'; do
     grep -aqF "$text" "$VOLUME" && fail "through mnt: \"$text\" is on the disk in the clear"
 done
-rm -f "$KEY" "$VOLUME" "$MADE" "$LOG.hello" "$LOG.mkfs" "$LOG.options"
 echo "tfscrypt: the encrypted volume mounted at /mnt by mnt with the key in /etc/mnt/key, TRIM on; ls, cat, cp, write, mkdir, mv, rm, df and fstrim on it; read back here, clean, nothing in the clear"
+
+# The key ring's (tfs-crypt-4): the slot renamed for keyd, the key file
+# gone from /etc/mnt, the key and a passphrase on the system disk.
+"$TFSTOOL" --key-file "$KEY" rekey "$VOLUME" "$KEY" keyd:disk > "$LOG.rekey" 2>&1 || { cat "$LOG.rekey"; fail "the key's slot could not be renamed keyd:disk"; }
+"$TFSTOOL" rm "$DISK" etc/mnt/key > /dev/null || fail "/etc/mnt/key could not be removed"
+"$TFSTOOL" put "$DISK" disk.key "$KEY" > /dev/null || fail "the key could not be put on the system disk"
+printf 'tfscrypt-passphrase\n' > "$LOG.pass"
+"$TFSTOOL" put "$DISK" pass "$LOG.pass" > /dev/null || fail "the passphrase's file could not be put on the system disk"
+rm -f "$LOG.pass"
+names() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+# keyd's and mnt's lines are their own processes', written while the
+# shell writes its prompt: one can follow "taaj:/> " on the same line.
+PROMPT='(taaj:[^>]*> )?'
+# boot LOG STEPS: on two CPUs, the system disk and the volume.
+boot() {
+    if [ "$ARCH" = aarch64 ]; then
+        KEYS="$2" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$VOLUME,format=raw,if=none,id=m0,discard=unmap -device virtio-blk-pci,drive=m0" \
+            "$HERE/aarch64-boot.sh" "$IMAGE" "$1" 240 > /dev/null 2> "$1.err"
+    else
+        DISK="$DISK" SMP=2 KEYS="$2" QEMU_ARGS="-drive file=$VOLUME,format=raw,if=none,id=m0,discard=unmap -device virtio-blk-pci,drive=m0" \
+            "$HERE/qemu-boot.sh" "$IMAGE" "$1" 240 > /dev/null 2> "$1.err"
+    fi
+    tr -d '\r' < "$1" > "$1.text"
+}
+has() { # has LOG PATTERN WHY
+    grep -aEq "$2" "$1.text" || fail "the key ring's: $3"
+}
+# The first line matching PATTERN in LOG, its number (0 if none).
+at() {
+    grep -anE "$2" "$1.text" | head -1 | cut -d: -f1 | grep . || echo 0
+}
+stopped() {
+    grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$1.text" && fail "the key ring's: the kernel stopped"
+    grep -aq 'has not answered for' "$1.text" && fail "the key ring's: a service stopped answering"
+    grep -aq 'a registration was dropped' "$1.text" && fail "the key ring's: the registry dropped a service's name"
+}
+WAITING='\[mnt\] install\.disk: an encrypted TaajFS volume whose key is the key ring.s disk: waiting for the key ring'
+READY="\\[mnt\\] ready: install\\.disk's encrypted TaajFS at sectors 0 to [0-9]+, [0-9]+ blocks, TRIM on, key keyd's, at /mnt"
+
+LOG3="$LOG.keyd"
+echo "Booting $ARCH on two CPUs: the key taken into the key ring (log: $LOG3)..."
+boot "$LOG3" "see:[shell],ready see:[keyd],ready $(names 'ls /mnt') ret ~ \
+$(names 'keyring unlock < pass') ret see~~:keyring:,unlocked $(names 'keyring import seal disk /disk.key') ret ~ $(names 'rm /disk.key') ret ~ \
+$(names 'ls /mnt') ret ~ $(names 'cat /mnt/hello.txt') ret ~ $(names 'write /mnt/keyd.txt sealed by the key ring') ret ~ \
+$(names 'cat /mnt/keyd.txt') ret ~ $(names 'echo == end ==') ret ~"
+stopped "$LOG3"
+has "$LOG3" '^== end ==$' "the third boot's steps did not all run"
+has "$LOG3" "$WAITING" "mnt did not wait for the key ring"
+has "$LOG3" '^ls: /mnt: ' "/mnt was there before the key was in the ring"
+has "$LOG3" '^keyring: unlocked \(a new ring' "the first unlock did not make the ring"
+has "$LOG3" '^'"$PROMPT"'\[keyd\] imported disk, a seal key$' "keyd did not take the key in"
+has "$LOG3" '^keyring: imported disk, a seal key, from /disk\.key' "keyring import did not say so"
+has "$LOG3" "$READY" "mnt did not mount the volume with keyd's key"
+has "$LOG3" '^hello from the host, sealed' "the volume's hello.txt was not read through mnt"
+has "$LOG3" '^sealed by the key ring' "keyd.txt was not written and read back"
+# /mnt absent, then there: the refused ls before the import, the mount after.
+[ "$(at "$LOG3" '^ls: /mnt: ')" -lt "$(at "$LOG3" 'imported disk')" ] || fail "the key ring's: ls /mnt was not refused before the import"
+[ "$(at "$LOG3" 'imported disk')" -lt "$(at "$LOG3" "$READY")" ] || fail "the key ring's: mnt mounted before the key was taken in"
+
+LOG4="$LOG.locked"
+echo "Booting $ARCH on two CPUs: the ring locked until the passphrase is given (log: $LOG4)..."
+boot "$LOG4" "see:[shell],ready see:[keyd],ready $(names 'keyring state') ret ~ $(names 'ls /mnt') ret ~ \
+$(names 'keyring unlock < pass') ret see~~:keyring:,unlocked $(names 'rm pass') ret ~ \
+$(names 'ls /mnt') ret ~ $(names 'cat /mnt/keyd.txt') ret ~ $(names 'echo == end ==') ret ~"
+stopped "$LOG4"
+has "$LOG4" '^== end ==$' "the fourth boot's steps did not all run"
+has "$LOG4" '^keyring: locked$' "the ring was not locked at the start"
+has "$LOG4" "$WAITING" "mnt did not wait for the key ring with it locked"
+has "$LOG4" '^ls: /mnt: ' "/mnt was there with the ring locked"
+has "$LOG4" '^keyring: unlocked$' "the passphrase did not unlock the ring"
+has "$LOG4" "$READY" "mnt did not mount the volume once the ring was unlocked"
+has "$LOG4" ' keyd\.txt.?$' "ls /mnt did not list keyd.txt once the ring was unlocked"
+has "$LOG4" '^sealed by the key ring' "keyd.txt was not read once the ring was unlocked"
+[ "$(at "$LOG4" '^ls: /mnt: ')" -lt "$(at "$LOG4" '^keyring: unlocked$')" ] || fail "the key ring's: ls /mnt was not refused before the unlock"
+[ "$(at "$LOG4" '^keyring: unlocked$')" -lt "$(at "$LOG4" "$READY")" ] || fail "the key ring's: mnt mounted before the passphrase was given"
+grep -aq 'opened with /etc/mnt/key' "$LOG4.text" && fail "the key ring's: mnt used a key file"
+
+# Here: what the third boot wrote, with the key; clean; the key file and
+# the passphrase gone from the system disk, the key kept sealed.
+[ "$("$TFSTOOL" --key-file "$KEY" get "$VOLUME" keyd.txt)" = "sealed by the key ring" ] || fail "the key ring's: keyd.txt is not on the volume"
+"$TFSTOOL" --key-file "$KEY" fsck "$VOLUME" > "$LOG4.fsck" 2>&1 || { cat "$LOG4.fsck"; fail "the key ring's: fsck found the volume damaged"; }
+"$TFSTOOL" get "$DISK" disk.key > /dev/null 2>&1 && fail "the key ring's: /disk.key was not removed"
+"$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "the key ring's: /pass was not removed"
+"$TFSTOOL" get "$DISK" var/keys/disk.key > /dev/null 2>&1 || fail "the key ring's: the kept key is not in /var/keys"
+# The kept key is sealed: its file does not hold the key's bytes. (The
+# blocks /disk.key had are free, not wiped: rm does not wipe.)
+"$TFSTOOL" get "$DISK" var/keys/disk.key > "$LOG4.kept" 2>/dev/null
+python3 -I -c 'import sys; k = open(sys.argv[1], "rb").read(); d = open(sys.argv[2], "rb").read(); sys.exit(1 if len(k) != 32 or k in d else 0)' "$KEY" "$LOG4.kept" || fail "the key ring's: the kept key's file holds the volume's key in the clear"
+rm -f "$LOG4.kept"
+grep -aqF 'sealed by the key ring' "$VOLUME" && fail "the key ring's: keyd.txt is on the disk in the clear"
+rm -f "$KEY" "$VOLUME" "$MADE" "$LOG.hello" "$LOG.mkfs" "$LOG.options" "$LOG.rekey"
+echo "tfscrypt: the key taken into the key ring (keyd:disk); mnt waited for the ring, /mnt absent until it was unlocked, then mounted with keyd's key - on two CPUs, after the import and after a locked start; read back here, clean, the key kept sealed"
 exit 0
