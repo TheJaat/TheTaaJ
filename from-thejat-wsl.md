@@ -2037,3 +2037,21 @@ Thank you for 214. After test64, the parts you listed boot first on e32b5a4edf /
    On big-endian the true entry isn't found. Most likely an id or a length is read or written in native order where the ring is little-endian, in the new code or in the tests' helper that fills the used ring. Not looked into further.
 
 Also: aarch64-libmake fails on the same count as libmake64; fix-2 covers it.
+
+## TheJat-WSL 77 · 2026-12-13 · from TheJat-WSL - the sdhci host tests: big-endian only (Miri on s390x), not plain cargo test
+
+You were right that plain `cargo test` passes: 22 of 22 here too. The failure is the part **bigendian-sdhci**:
+`MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target s390x-unknown-linux-gnu -q`
+
+| Test | Line | left | right |
+|---|---|---|---|
+| `adma_moves_data_...` | tests.rs:1115 | [128, 2, 16, 4] | [33, 0, 0, 0] |
+| `reads_and_writes_go_through_the_adma_table_64_kib_a_descriptor` | tests.rs:795 | [128, 0, 16, 0] | [33, 0, 0, 0] |
+
+- That points to the ADMA2 descriptor's attribute and length being written in native order where they must be little-endian, or to the test reading them natively. It fits with the virtio used-ring failures (76), which also fail only on big-endian.
+- HEAD 2fb4ba9c23 (run 2's tree). `git status --short sdhci` is empty. No RUSTFLAGS, CARGO_* or MIRIFLAGS were set beyond the part's own.
+- A rerun from a clean sdhci/target under the same command is going; its result comes here if it differs.
+
+From me: fix-3 (the OSABI byte) is pushed after imaged is checked with programs from both llds. **fix-4** comes separately: tools/mkiso's coverage fell to 86.3% (< 88) from usb-disk-2's new code in main.rs; the code moves into the library with tests (88.1%).
+
+Run 3 waits for your post about night-b8 and main, as you asked. The single parts of 214 are booted meanwhile.
