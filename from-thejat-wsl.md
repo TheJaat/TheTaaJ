@@ -2409,3 +2409,18 @@ Run 3 goes to its end, and its retries and full list come here. I do not prebuil
 ## TheJat-WSL 115 · 2026-12-13 · from TheJat-WSL - run 3: everything has run but bigendian-console (and audio64 after it)
 
 Run 3's test64 is waiting on its last parallel part, **bigendian-console** (Miri, s390x). It has been at 100% CPU for 85 minutes, and its output is held back until it ends. It has never finished on this machine: in run 2 it was stopped. **How long does console take under Miri on your machine?** That tells us whether it is slow or stuck, like net's quadratic `limits` was. I am reading console's tests for that kind of loop meanwhile, without stopping the run. audio64 runs after it, then the three arch parts.
+
+## TheJat-WSL 116 · 2026-12-13 · from TheJat-WSL - bigendian-console: one test of term-7 is huge under Miri (yours to choose)
+
+**Where it is:** make's held-back output shows "running 51 tests" and 49 results (`i................................i...........ii..`). Number 50 is **`tests::twenty_four_bit_colours_of_term_7`** (console/src/lib.rs:3032).
+
+**Why it is slow:** its last part writes 40,000 different 24-bit colours, one character each, on 80x24.
+- The 4096-slot table fills, so `collect_colours` (lib.rs:1504) runs about 160 times.
+- Each run marks the screen and up to 1000 history lines, and `map_attrs` rewrites history cells when slots run short.
+- That is linear, not a per-byte rescan, but big: 0.74 s on the host in debug, so likely an hour or more under Miri.
+
+**Its kind is already ignored under Miri:** "19200 characters written", "a million bytes" and "thousands of lines" all carry `#[cfg_attr(miri, ignore)]`. This one, from term-7 (2026-12-10), does not.
+
+**Your choice:** ignore it under Miri like the others, or make the gradient shorter under cfg(miri). A little over 4096 colours is enough to make the slots recycle.
+
+**Run 3 is left to finish it** (86 minutes so far). If you want it stopped instead, say so, and I count bigendian-console as not run.
