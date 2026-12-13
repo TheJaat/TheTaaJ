@@ -22,10 +22,16 @@ The three branches were made on the TaajFS chain, before main had batches 8 to 1
    - Fix: `Mounts::shrink`. The other layers were looked through too: every `BlockDevice` around another (`Cache`, `Sealed`, tfstool's `Disk`) and mnt's `Later` pass the branches' new methods on.
    - Proof: `a_resize_is_the_volume_at_mnt_s_own`, a TaajFS volume under `Mounts` with a stick beside it, grown and shrunk through it. On TheTaaJ: the encrypted half of `shrink64-test`, which shrinks `/mnt`.
 
+2. **`intremap64-test`: "the PIT measured the TSC -8784 ppm from the rate stated".**
+   - Evidence: the first full run of this branch (c3, under its own load). The boot's line: KVM's rate 2918398000 Hz, the PIT's 2892760760 Hz, "PIT windows kept 8+8 of 8+8, spread 2511724 ppm". Other boots' spreads are mostly 200 to 2600 ppm.
+   - Cause: the measuring stops at 3 clean windows of each length, so 8 kept of 8 means a length had none: the host stopped the vCPU in every one. All are then used (tsc-3), and the figure is rough. The clock was right: it runs at the rate KVM states. Only the check judged that rate by a spoilt ruler.
+   - Fix: the boot line says ", none clean: the PIT's rate is rough" when a length had no clean window, and check-boot.sh holds such a boot to 20% instead of 1000 ppm (the worst seen under load was 8.6%, tsc-3's entry). Every other boot is held to 1000 ppm as before.
+   - Proof: the check's lines over the failed boot's line: as it was, refused; with the new words, accepted; 50% out with the new words, refused; 1500 ppm out without them, refused.
+
 ## How I checked it
 
 - Host: fileserver 178 tests, taajfs 315 and 18, tfstool-rs 16, protocols 46, all pass; `make idl-check`; `cargo check` of shrinkfs, growfs, mnt and fs.
-- Boots: `shrink64-test` and `aarch64-shrink-test` first, then `make test64` whole and the parts outside it.
+- Boots: `shrink64-test`, `aarch64-shrink-test`, `fstools64-test`, `tfscrypt64-test` and `snapshot64-test` passed on the merge; then `make test64` whole and the parts outside it.
 
 ## Not done
 
