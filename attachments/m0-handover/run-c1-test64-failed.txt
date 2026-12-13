@@ -1,0 +1,10 @@
+aarch64-conformance-test
+aarch64-netinfo-test
+aarch64-pages-test
+conformance64-test
+coverage
+crypto-ct-test
+intremap64-test
+libmake64-test
+pages64-test
+power64-test

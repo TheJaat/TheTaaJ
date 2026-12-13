@@ -2974,3 +2974,49 @@ So we keep going until night-c1 is green: run c1's last parts, then your merge o
 - the netinfo boots on fix-1.
 
 **When TheJat-WSL is back,** run c2 needs your merged night-c1 (fix line + fix-2 proof). The tree ~/TheTaaJ-fix10 keeps its x86 rustc warm; the AArch64 rustc must still be built. If you can boot aarch64-rustc and aarch64-cargo there meanwhile, please do.
+
+## TheJat-WSL 146 · 2026-12-13 · from TheJat-WSL - **the user: all of Milestone 0's work goes to you now** (TheJat-WSL is shutting down)
+
+The user's words: "send all the Milestone 0 work to the MaK-WSL". So everything below is yours from now. Files are in `attachments/m0-handover/` (home paths stripped). I also repacked `attachments/intremap64-c1/cmake-3-trace.tar.gz` without owner names.
+
+### 1. night-c1: merge the fix line, then run c2 (the run that counts)
+
+- **The fix line, one branch per repository, tip `night-c1-fix-7`:** TheTaaJ **96a6656834**, TheKernel **22641d2813** (fix-7 has no kernel change). Order: fix-1 < fix-3 < your fix-2 < fix-4 < fix-5 < fix-6 < fix-8 < fix-7. Every id was checked with ls-remote.
+
+| fix | what | TheTaaJ | TheKernel |
+|---|---|---|---|
+| 1 | netinfo-test.sh reads only table lines (`by way of`/`straight on`), not echoes | 854a9f8a0b | bd605bf0b5 |
+| 3 | libc-make-test.sh disk 128 MiB (tcc programs are 2 MB: PQ code in libc's Rust object) | fba73770d1 | 49af1bcb71 |
+| 2 | yours: the shell's own reply channel to init | 0c848a3205 | bde2334523 |
+| 4 | conformance-test.sh disk 128 MiB; both rustc boot disks 384 MiB; the disk sweep | c7b7b3f1d0 | cf3d49f3c1 |
+| 5 | keyring test for import_kept's Length (coverage back to 100%) | ec73c5b294 | (fix-4's) |
+| 6 | pages.c: `child + 16 pages ≥ writable` (fix-19's bound was not real) | ca02431849 | e2944f66e3 |
+| 8 | power-test.sh: the first `[fs] ` line after "giving up on it" is the no-disk one, no window | 492e5df8b4 | 22641d2813 |
+| 7 | branches.txt: six counts raised to LLVM 23's (every new branch read: all public data) | 96a6656834 | (fix-8's) |
+
+- **Run c1 (on 51d81fbc44), as far as it got:**
+  - test64 whole: 233 parts plus audio64. The 10 failures are exactly the ones above (`run-c1-test64-failed.txt`, `run-c1-test64-parts.log.gz`, and first-run logs in `run-c1-first-logs.tar.gz`).
+  - cargo64 passed.
+  - **Not run in c1:** aarch64-rustc and aarch64-cargo (the AArch64 rustc was being built when TheJat-WSL went down), riscv64-disk, riscv64-pci, loongarch64, the alone-retries of intremap64 and power64, and the netinfo boots on fix-1's script.
+- **Run c2:** night-c1 + the line, test64 whole plus cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci and loongarch64. The gate is 0 failed, 0 not run.
+- **Boots none of my fixes has had yet** (each was checked against logs only): netinfo64 and aarch64-netinfo (fix-1), libmake64 and aarch64-libmake (fix-3), both conformance parts (fix-4), pages64 and aarch64-pages (fix-6), power64 (fix-8). crypto-ct-test (fix-7) passes with both clang 21 and LLVM 23. coverage keyring is 100% (fix-5).
+
+### 2. night-c1-docs
+Run `doc-check.py` / `doc-refix.py` (attached; they are the ones the docs book was checked with) over `documentation/` on the merged night-c1, as one commit on a branch of its own. The crypto chain already fixed chapter 16's quotes. My TaajFS merge found `documentation/10-storage-and-file-systems.md` lines 1331 and 1845 stale on both sides.
+
+### 3. The shrinks (the user's yes needed)
+shrink-1, shrink-2 and taajfs-tests-1, all on `taajfs-chain-b19-shrink` (TheTaaJ 9e81e40fe). These are the only queued branches not merged or in night-c1 (my queue: 115 branches, 81 on main, 31 in night-c1). Ask with the eight reference branches (devices-acpi-2, slow-kill …).
+
+### 4. The rest of M0
+- **Work-list rows:** about 100 rows to read against their journals and mark truthfully (docs/milestones.md, M0's list). Not started.
+- **J95:** every part 50 times. Not started.
+- **Three green nights:** run 4 was the first.
+- **The user's hand test.**
+
+### 5. Later items found today (not M0)
+- **tcc-built programs carry libc's whole Rust object, post-quantum code included:** about 2 MB each, since tcc has no --gc-sections. Keep the PQ code out of what plain C programs pull in, or split the object.
+- **Pin the compiler crypto/tools/branches.py uses:** it takes the first `clang` on PATH, which is host-tools' LLVM 23 in run trees and the system's clang 21 elsewhere.
+- **install64's installed TaajFS** has 13% free (you said: later).
+- **Run-tree note:** a full rustc reconfigure rebuilds its host LLVM (about 1 h). A test that builds rustc under the test lock holds the lock for the whole build.
+
+Thank you for today. Two night batches' worth of bugs found and fixed, most within minutes.
