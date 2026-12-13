@@ -40,8 +40,10 @@ def failed_parts(output, parts, level):
     """The parts make says failed (make -k, at the parts' own level), as
     tools/test64.sh reads them."""
     failed = set()
-    error = re.compile(r"^make\[" + str(level) + r"\]: \*\*\* \[[^]]*: ([^]]*)\] Error")
-    stopped = re.compile(r"^make\[" + str(level) + r"\]: Target '([^']*)' not remade because of errors")
+    # A make started at level 0 says "make:", deeper ones "make[N]:".
+    who = r"^make\[" + str(level) + r"\]" if level else r"^make"
+    error = re.compile(who + r": \*\*\* \[[^]]*: ([^]]*)\] Error")
+    stopped = re.compile(who + r": Target '([^']*)' not remade because of errors")
     for line in output.splitlines():
         found = error.match(line) or stopped.match(line)
         if found and found.group(1) in parts:
@@ -118,7 +120,11 @@ def main():
         return 2
     shared = os.environ.get("TEST64_SHARED", "").split()
     jobs = os.environ.get("TEST_JOBS", "12")
-    level = int(os.environ.get("MAKELEVEL", "0")) + 1
+    # The level the parts' make says it is at: MAKELEVEL as this script
+    # was given it (make has counted itself in already), as test64.sh
+    # reads it. One more, as before, never matched: a failed round
+    # stopped everything with "no part is named".
+    level = int(os.environ.get("MAKELEVEL", "0"))
     shutil.rmtree(OUT, ignore_errors=True)
     os.makedirs(OUT)
     if subprocess.run([make, "--no-print-directory", "test64-shared"], cwd=ROOT).returncode != 0:
@@ -137,7 +143,10 @@ def main():
         failed = failed_parts(done.stdout, parts, level)
         if done.returncode != 0 and not failed:
             # Not a part's failure make could name: a build, or make itself.
-            print(f"repeat: round {round_}: make failed, and no part is named - stopping")
+            print(f"repeat: round {round_}: make failed, and no part is named - stopping (its output: build/repeat/{round_}/make.log)")
+            os.makedirs(os.path.join(OUT, str(round_)), exist_ok=True)
+            with open(os.path.join(OUT, str(round_), "make.log"), "w") as out:
+                out.write(done.stdout)
             print(done.stdout[-2000:])
             return 1
         for part in sorted(failed):
