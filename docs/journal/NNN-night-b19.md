@@ -203,3 +203,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `imaged64` and `aarch64-imaged`, once fix-12 let dlopentest's libraries load: "dlopentest: FAILED: RTLD_NEXT from liblate.so did not find liblatedep.so's dep_add".
 - Cause: liblate.c's `late_next` is `return dlsym(RTLD_NEXT, name);`, and clang at -O2 made it a tail call on both CPUs (`jmpq *dlsym@GOT`, `br x2`). dlsym (libc/c/dlfcn.c) knows its caller by `__builtin_return_address(0)`, which was then the program's: RTLD_NEXT searched the objects after the program, and liblate.so, loaded local, has its scope apart.
 - Fix: `late_next` is `__attribute__((disable_tail_calls))`, so dlsym is called from liblate.so. The disassembly has `callq` and `blr` now. RTLD_NEXT itself was right.
+
+### night-b19-fix-15 (TheJat-WSL, reruns on 352cf0a57f)
+- Evidence: `imaged64` and `aarch64-imaged` (checked by hand past maplate's failure): imaged never said spawn-5's "N of M pages the libraries' own" nor cache.rs's ", kept" / "from its kept image".
+- Cause: both need each library's signed SHA-256, which imaged reads as the attribute `taaj:sha256` from /system. pkgfs-hash gave PackageStore that attribute, but the packages program serves the tree through `Live`, which passed on every Store method but `attributes`: the trait's default answered "none" for every file, so imaged checked nothing against a hash, kept no image and composed none from libc.so's pages.
+- Fix: `Live` passes `attributes` on to the tree.
