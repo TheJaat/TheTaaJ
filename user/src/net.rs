@@ -1138,6 +1138,20 @@ impl TcpStream {
                             // Full of messages: the service has some to
                             // read, and will look at the ring.
                             Ok(()) | Err(Error::QueueFull) => {}
+                            // The end is in the ring, and the service took
+                            // it without the doorbell (it looks at every
+                            // ring each time round) and closed the
+                            // connection, both sides done, before this
+                            // rang (K52: on a busy host, now and then).
+                            // That is a clean end unless it said a
+                            // failure first.
+                            Err(Error::PeerClosed) if tag == net::STREAM_RECORD_END => {
+                                while self.failed.is_none() && matches!(self.receive_one(0), Ok(true)) {}
+                                return match self.failed {
+                                    Some(status) => Err(NetError::Refused(status)),
+                                    None => Ok(true),
+                                };
+                            }
                             Err(Error::PeerClosed) => return Err(self.closed()),
                             Err(error) => return Err(NetError::Unreachable(error)),
                         }

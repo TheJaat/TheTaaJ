@@ -124,3 +124,10 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Cause: usb-disk-2 (K78) added `--disk-id` and a random disk signature in `main.rs`, which has no tests.
 - Fix: `number`, `disk_id` and `random_id` moved into mkiso's library, with two tests (the numbers and ids the command line takes; random ids never 0 and not all the same). main.rs only calls them.
 - Proof: `tools/coverage.py tools/mkiso`: 88.1%, at its floor.
+
+
+### night-b19-fix-6 (TheJat-WSL, run 2): k52-tcp-1's fix
+- Evidence: `aarch64-tcp-test`: "a connection broke", from `tcpecho: 20000 bytes echoed to 10.0.2.2:41536 - and then the connection broke`.
+- Cause (k52-tcp-1, K52, found on main): since net-rings-1, `TcpStream::shutdown` puts the end in the ring and then rings the doorbell; the service reads rings without it, so it can send the FIN, see it ACKed, close and drop the channel first. The doorbell then gets PeerClosed, and `closed()` answers RESET because the end was set.
+- Fix (k52-tcp-1's 6ec680a0b, the same code): `net.rs`'s `send_to_ring` takes PeerClosed after the end as a clean end unless the service said STREAM_FAILED first; `tcpecho` says which step broke and why.
+- k52-tcp-1 in the queue is the same change on main; once this is in night-b19, it is not needed.
