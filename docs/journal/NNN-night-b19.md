@@ -137,3 +137,7 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Cause (k52-tcp-1, K52, found on main): since net-rings-1, `TcpStream::shutdown` puts the end in the ring and then rings the doorbell; the service reads rings without it, so it can send the FIN, see it ACKed, close and drop the channel first. The doorbell then gets PeerClosed, and `closed()` answers RESET because the end was set.
 - Fix (k52-tcp-1's 6ec680a0b, the same code): `net.rs`'s `send_to_ring` takes PeerClosed after the end as a clean end unless the service said STREAM_FAILED first; `tcpecho` says which step broke and why.
 - k52-tcp-1 in the queue is the same change on main; once this is in night-b19, it is not needed.
+### night-b19-fix-7 (TheJat-WSL, run 2)
+- Evidence: `mnt64-test` and `aarch64-mnt-test`: "whole: df did not say /mnt's size as mnt found it (64511 KiB)"; df printed `/mnt (cannot say)`.
+- Cause: mnt-usb-1's `Mounts` (the store at /mnt with the sticks under it) passed on only the requests that name a path; what is asked of the whole volume took the Store trait's defaults ("not supported").
+- Fix: `Mounts` gives space, scrub, TRIM, quotas and growth to /mnt's own volume, and sync to every mounted volume (as taajfs-chain-b19's f25bf0272 does, there with snapshots too).
