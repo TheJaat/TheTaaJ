@@ -1,2 +1,4 @@
 # keyring: the keyring (K182) from the shell - unlocked, locked, its kept keys.
 uses keyring.admin
+# keyring import (tfs-crypt-4): the key file it takes in, read only.
+uses files from files.look

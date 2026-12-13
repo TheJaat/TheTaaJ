@@ -567,25 +567,52 @@ impl Ring {
     /// A new key of `kind`, kept as `name`; refused if one is kept by that
     /// name already. Returns its secret, to be used.
     pub fn make_kept<S: Suite>(&self, name: &str, kind: Kind, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<Secret, Error> {
+        self.check_new(name, storage)?;
+        let secret = make_for(kind, random)?;
+        self.keep::<S>(name, kind, &secret, storage, random)?;
+        Ok(secret)
+    }
+
+    /// A key given from outside - `secret`, 32 bytes - kept as `name`, of
+    /// `kind`, sealed as `make_kept` seals the keys it makes (K184: a
+    /// volume's key, made where the volume was made, taken into the ring
+    /// so that the file it came in can go). Refused if one is kept by
+    /// that name already, and LENGTH if `secret` is not as long as its
+    /// kind's secrets (a `SignHybrid` key's are 64 bytes).
+    pub fn import_kept<S: Suite>(&self, name: &str, kind: Kind, secret: &Secret, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        if secret.bytes().len() != kind.secret_length() {
+            return Err(Error::Length);
+        }
+        self.check_new(name, storage)?;
+        self.keep::<S>(name, kind, secret, storage, random)
+    }
+
+    /// Whether a new key may be kept as `name`: a valid name, the ring
+    /// unlocked, none by that name, room for one more.
+    fn check_new(&self, name: &str, storage: &mut dyn Storage) -> Result<(), Error> {
         if !valid_name(name) {
             return Err(Error::BadName);
         }
-        let master = self.master()?;
-        let path = key_path(name);
-        if storage.read(&path)?.is_some() {
+        self.master()?;
+        if storage.read(&key_path(name))?.is_some() {
             return Err(Error::Exists);
         }
         if self.names(storage)?.len() >= KEPT_MAX {
             return Err(Error::Full);
         }
-        let secret = make_for(kind, random)?;
+        Ok(())
+    }
+
+    /// `secret` written as the kept key `name`: sealed under the master
+    /// key, bound to its kind and name.
+    fn keep<S: Suite>(&self, name: &str, kind: Kind, secret: &Secret, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        let master = self.master()?;
         let sealed = seal::<S>(master, &key_aad(kind, name), secret.bytes(), random)?;
         let mut file = Vec::with_capacity(9 + sealed.len());
         file.extend_from_slice(KEY_MAGIC);
         file.push(kind as u8);
         file.extend_from_slice(&sealed);
-        storage.write(&path, &file)?;
-        Ok(secret)
+        storage.write(&key_path(name), &file)
     }
 
     /// The kept key `name`: its kind and secret.

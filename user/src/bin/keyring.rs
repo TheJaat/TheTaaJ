@@ -18,6 +18,11 @@
 //!                                  no quotes): a package signed with
 //!                                  `keyring sign k TheTaaJ package 1`
 //!   keyring forget NAME            a kept key removed
+//!   keyring import seal|sign|derive NAME FILE
+//!                                  the key in FILE (32 bytes, made
+//!                                  elsewhere: an encrypted volume's, by
+//!                                  tfstool) kept as NAME (K184); FILE
+//!                                  can then go (rm it)
 //!
 //! A sign-hybrid key (keyring-pq-1) is Ed25519 and ML-DSA-65; it signs
 //! blocks only, version 2, both halves over the same message.
@@ -72,7 +77,7 @@ fn read_passphrase(out: &mut [u8; PASSPHRASE_MAX + 2]) -> Option<usize> {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: keyring state | unlock [shown] | lock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME");
+    eprintln!("usage: keyring state | unlock [shown] | lock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|derive NAME FILE");
     2
 }
 
@@ -173,6 +178,34 @@ fn main() -> i64 {
         }
         ["sign", name, ref context @ ..] if !context.is_empty() => return sign(&ring, name, &context.join(" ")),
         ["forget", name] => ring.forget(name).map(|()| println!("keyring: forgot {name}")),
+        ["import", which, name, file] => {
+            let Some(kind) = kind(which) else { return usage() };
+            let Some(files) = taaj::file_service() else {
+                eprintln!("keyring: started without the file service");
+                return 1;
+            };
+            // Never grown (a Vec that grew would leave the old buffer
+            // unwiped): what does not fit is counted, not kept.
+            let mut secret = alloc::vec::Vec::with_capacity(33);
+            let mut more = 0;
+            if let Err(error) = files.read(file, |piece| {
+                let room = (secret.capacity() - secret.len()).min(piece.len());
+                secret.extend_from_slice(&piece[..room]);
+                more += piece.len() - room;
+            }) {
+                eprintln!("keyring: {file}: {}", error.describe());
+                return 1;
+            }
+            let result = if secret.len() == 32 && more == 0 {
+                ring.import(kind, name, &secret).map(|()| println!("keyring: imported {name}, a {which} key, from {file} (which can go now)"))
+            } else {
+                eprintln!("keyring: {file} holds {} bytes; a key is 32", secret.len() + more);
+                crypto::ct::wipe(&mut secret);
+                return 1;
+            };
+            crypto::ct::wipe(&mut secret);
+            result
+        }
         _ => return usage(),
     };
     match done {

@@ -1,5 +1,6 @@
-//! Linux's ext4, read only (TheTaaJ J119) - and so ext2 and ext3, which
-//! it grew from: the file system of Linux's disks and many of its sticks.
+//! Linux's ext4 (TheTaaJ J119), read and written - and ext2 and ext3,
+//! which it grew from, read: the file system of Linux's disks and many
+//! of its sticks.
 //!
 //! What is read:
 //!
@@ -23,7 +24,17 @@
 //!
 //! - **the journal** (`journal.rs`, ext4-2), when the volume was not
 //!   unmounted cleanly (`needs_recovery`): replayed in memory, into an
-//!   overlay every read looks in first. Nothing is ever written.
+//!   overlay every read looks in first, and the volume left read only;
+//! - **extended attributes** (`xattr.rs`), in the inode and its block.
+//!
+//! What is written (ext4-3 to ext4-5), on a clean ext4 volume whose every
+//! feature is known (`write.rs`, `read_only_because` says why not): each
+//! change one jbd2 transaction, as Linux's data=ordered - files' bytes
+//! and sizes (`change.rs`, `extent.rs`); names made, removed, renamed and
+//! linked, hashed directories split and deepened (`names.rs`); symbolic
+//! links, modes, owners, times (`attrs.rs`); files removed while open,
+//! in the orphan file or list (`orphan.rs`); extended attributes
+//! (`xattr.rs`).
 //!
 //! What is refused, with its reason, rather than read wrong: an
 //! incompatible feature this crate does not know (by its name); a
@@ -48,8 +59,16 @@ mod dir;
 mod journal;
 mod map;
 mod time;
+mod write;
+mod extent;
+mod change;
+mod names;
+mod attrs;
+mod orphan;
+mod xattr;
+pub use xattr::{Attribute, USER_ATTRIBUTES};
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -66,6 +85,16 @@ pub trait Device {
     fn size(&self) -> u64;
     /// `out.len()` bytes from byte `offset`.
     fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<(), DeviceError>;
+    /// `data` written at byte `offset` (ext4-3). A device that cannot be
+    /// written keeps this: every write refused.
+    fn write(&mut self, _offset: u64, _data: &[u8]) -> Result<(), DeviceError> {
+        Err(DeviceError("the device is read-only"))
+    }
+    /// Everything written so far on the medium, before what is written
+    /// next.
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
 }
 
 /// Why the device could not do what was asked.
@@ -90,6 +119,13 @@ impl Device for MemDevice {
         let start = usize::try_from(offset).map_err(|_| DeviceError("read past the end"))?;
         let part = start.checked_add(out.len()).and_then(|end| self.0.get(start..end)).ok_or(DeviceError("read past the end"))?;
         out.copy_from_slice(part);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), DeviceError> {
+        let start = usize::try_from(offset).map_err(|_| DeviceError("write past the end"))?;
+        let part = start.checked_add(data.len()).and_then(|end| self.0.get_mut(start..end)).ok_or(DeviceError("write past the end"))?;
+        part.copy_from_slice(data);
         Ok(())
     }
 }
@@ -120,6 +156,21 @@ pub enum Error {
     Corrupt(&'static str),
     /// A checksum that does not hold: of what, and in which block.
     Checksum(&'static str, u64),
+    /// Not written: the volume is read only, and why (ext4-3).
+    ReadOnly(&'static str),
+    /// A change this crate does not make, by what it is about.
+    NotWritten(&'static str),
+    /// No free block or inode for it.
+    Full,
+    /// The name is there already.
+    Exists,
+    /// A directory with names in it.
+    NotEmpty,
+    /// A directory moved into itself, or below it.
+    IntoItself,
+    /// No room for it where it must be kept: a file's extended attributes
+    /// (its inode's space and one block) are full (ext4-5).
+    TooBig,
 }
 
 impl From<DeviceError> for Error {
@@ -152,6 +203,13 @@ impl fmt::Display for Error {
             }
             Error::Corrupt(what) => write!(f, "damaged: {what}"),
             Error::Checksum(what, block) => write!(f, "damaged: {what} is not what its checksum says (block {block})"),
+            Error::ReadOnly(why) => write!(f, "read only: {why}"),
+            Error::NotWritten(what) => write!(f, "not written here: {what}"),
+            Error::Full => f.write_str("no free space"),
+            Error::Exists => f.write_str("the name is there already"),
+            Error::NotEmpty => f.write_str("the directory is not empty"),
+            Error::IntoItself => f.write_str("a directory cannot move into itself"),
+            Error::TooBig => f.write_str("no room left in the file's extended attributes"),
         }
     }
 }
@@ -307,6 +365,25 @@ pub struct Ext4<D: Device> {
     overlay: BTreeMap<u64, Vec<u8>>,
     /// How many transactions were replayed, if the journal was.
     replayed: Option<u32>,
+    /// Blocks changed by the transaction being made (ext4-3): read in
+    /// place of the disk's, written through the journal at its commit.
+    pending: BTreeMap<u64, Vec<u8>>,
+    /// Blocks freed by the transaction being made: not given out again
+    /// until it is written (their old owner is theirs until then).
+    freed_now: alloc::collections::BTreeSet<u64>,
+    /// Why nothing is written, or None (ext4-3).
+    read_only_because: Option<&'static str>,
+    /// Where the time comes from: nanoseconds since 1970.
+    clock: Option<fn() -> u64>,
+    /// The volume's last write (s_wtime): the time of what is made
+    /// with no clock.
+    written_at: u32,
+    /// The incompatible features at mount, before a replay's: for why it
+    /// is read only.
+    mounted_recovering: bool,
+    /// Files removed while open, kept on the orphan list (ext4-4): their
+    /// inodes, read though they have no links.
+    orphans: BTreeSet<u32>,
 }
 
 impl<D: Device> Ext4<D> {
@@ -332,11 +409,13 @@ impl<D: Device> Ext4<D> {
             // descriptors may be in it.
             volume = Self::open(volume.device, replay.blocks)?;
             volume.replayed = Some(replay.transactions);
+            volume.mounted_recovering = true;
         }
         // The root must be a directory, read and checked.
         if volume.stat(ROOT)?.kind != Kind::Directory {
             return Err(Error::Corrupt("the root's inode is not a directory"));
         }
+        volume.decide_writable();
         Ok(volume)
     }
 
@@ -473,6 +552,13 @@ impl<D: Device> Ext4<D> {
             map_cache: None,
             overlay,
             replayed: None,
+            pending: BTreeMap::new(),
+            freed_now: alloc::collections::BTreeSet::new(),
+            read_only_because: None,
+            clock: None,
+            written_at: u32_at(&sb, 0x30),
+            mounted_recovering: false,
+            orphans: BTreeSet::new(),
         };
         Ok(volume)
     }
@@ -563,7 +649,7 @@ impl<D: Device> Ext4<D> {
         if block >= self.blocks || within + out.len() > 1 << self.block_shift {
             return Err(Error::Corrupt("a block number is outside the volume"));
         }
-        if let Some(bytes) = self.overlay.get(&block) {
+        if let Some(bytes) = self.pending.get(&block).or_else(|| self.overlay.get(&block)) {
             out.copy_from_slice(&bytes[within..within + out.len()]);
             return Ok(());
         }
@@ -595,11 +681,8 @@ impl<D: Device> Ext4<D> {
         })
     }
 
-    /// The block group `group`'s descriptor, checked.
-    fn group(&mut self, group: u32) -> Result<Group, Error> {
-        if group >= self.groups {
-            return Err(Error::Corrupt("an inode's group is past the volume's"));
-        }
+    /// Where group `group`'s descriptor is: its block, and its place in it.
+    pub(crate) fn desc_place(&self, group: u32) -> (u64, usize) {
         let per_block = (1u32 << self.block_shift) / self.desc_size as u32;
         let index = group / per_block;
         let block = if self.incompat & INCOMPAT_META_BG != 0 && index >= self.first_meta_bg {
@@ -610,12 +693,20 @@ impl<D: Device> Ext4<D> {
         } else {
             self.first_data_block + 1 + u64::from(index)
         };
+        (block, (group % per_block) as usize * self.desc_size)
+    }
+
+    /// The block group `group`'s descriptor, checked.
+    fn group(&mut self, group: u32) -> Result<Group, Error> {
+        if group >= self.groups {
+            return Err(Error::Corrupt("an inode's group is past the volume's"));
+        }
+        let (block, at) = self.desc_place(group);
         if self.desc_cache.as_ref().is_none_or(|(b, _)| *b != block) {
             let bytes = self.read_block(block)?;
             self.desc_cache = Some((block, bytes));
         }
         let (_, bytes) = self.desc_cache.as_ref().expect("read just now");
-        let at = (group % per_block) as usize * self.desc_size;
         let d = &bytes[at..at + self.desc_size];
         let stored = u16_at(d, 0x1E);
         if let Some(seed) = self.csum_seed {
@@ -820,7 +911,7 @@ impl<D: Device> Ext4<D> {
                 return Err(Error::Checksum("an inode", block));
             }
         }
-        if u16_at(&inode.raw, 0x1A) == 0 {
+        if u16_at(&inode.raw, 0x1A) == 0 && !self.orphans.contains(&number) {
             return Err(Error::Corrupt("a directory names an inode with no links: a free one"));
         }
         Ok(inode)

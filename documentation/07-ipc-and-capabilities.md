@@ -319,7 +319,7 @@ If the driver were taken over by an attacker, that is all the attacker would get
 
 There is no way to ask the kernel "what rights does this handle have?" in one call. When keeper needed to know (chapter 08), it found out by trying: a copy with one right succeeds only if the handle has that right.
 
-`user/src/lib.rs:1529-1544`
+`user/src/lib.rs:1686-1701`
 ```rust
 /// The rights `handle` carries, found out (K147): a copy with one right
 /// can be made only if the handle has it, and DUPLICATE. Each test copy
@@ -523,7 +523,7 @@ There is no "close channel" protocol message in TheTaaJ. The lifetime of a chann
 
 The system calls a program uses are `channel_create`, `channel_send`, `channel_receive`, `handle_close` and `handle_duplicate`. In the user library they are thin wrappers:
 
-`user/src/lib.rs:508-519`
+`user/src/lib.rs:561-572`
 ```rust
 /// Sends `data` and `handles` (which leave this process) on `channel`.
 pub fn send(channel: Handle, data: &[u8], handles: &[Handle]) -> Result<(), Error> {
@@ -818,7 +818,7 @@ The registry client in `user/src/services.rs` shows the pattern:
 
 The deadline wait is built from `object_wait_until`, which waits for a handle to become ready without taking anything:
 
-`user/src/lib.rs:536-544`
+`user/src/lib.rs:589-597`
 ```rust
 /// As `receive`, but waits only until the tick count reaches
 /// `deadline`: `TimedOut` if no message (and no closed peer) by then.
@@ -833,7 +833,7 @@ pub fn receive_until(channel: Handle, buffer: &mut [u8], handles: &mut [Handle],
 
 The patience is one constant:
 
-`user/src/lib.rs:570-577`
+`user/src/lib.rs:623-630`
 ```rust
 /// How long a client waits for a service's answer before it gives up,
 /// in ticks: 10 seconds. A service that is merely busy answers far
@@ -911,7 +911,7 @@ pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
 
 A send that fails waits for nothing. A reply that does not come by the deadline is `TimedOut`, and the request stays sent. The program side, `taaj::call`, fills in the nine words:
 
-`user/src/lib.rs:832-856`
+`user/src/lib.rs:935-959`
 ```rust
 /// Sends a request on `channel` and waits for the next message at the
 /// same end, its reply, in one call (K61): as `send`, then `receive`.
@@ -1025,7 +1025,7 @@ impl Waitable {
 
 For programs:
 
-`user/src/lib.rs:795-800`
+`user/src/lib.rs:898-903`
 ```rust
 /// Waits until a send on `channel` would not find its queue full (room,
 /// or a closed peer), until `deadline` if there is one: false if it
@@ -1840,7 +1840,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 
 On the program side, every program that works with files does the same thing:
 
-`user/src/lib.rs:1316-1318`
+`user/src/lib.rs:1642-1644`
 ```rust
 pub fn file_service() -> Option<files::Files> {
     let services = services()?;
@@ -1903,7 +1903,7 @@ Where it stops: an address book is a convenience; nobody else reads it. That is 
 
 The table is in the client library both C and Rust programs use, `taaj::files::Files`:
 
-`user/src/files.rs:222-237`
+`user/src/files.rs:263-278`
 ```rust
     /// Where a request about `name` goes: the channel, and the name to
     /// send on it - the whole path on the root's, the rest of it on a
@@ -2207,7 +2207,7 @@ Where it stops: a textbook's old edition is still on the shelf. A TheTaaJ servic
 
 **The system calls' version.** `abi::SYSCALLS_VERSION` is 1. Every program states it as it starts, in start code that Rust and C programs share:
 
-`user/src/lib.rs:1589-1607`
+`user/src/lib.rs:1746-1764`
 ```rust
 #[doc(hidden)]
 pub fn set_startup(count: u64, argument: u64) {

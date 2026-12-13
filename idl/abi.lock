@@ -370,6 +370,9 @@ net 1 RouteRemove 21 network:u32 prefix:u8 &answer
 net 1 GatewaySet 22 interface:u8 gateway:u32 &answer
 net 1 InterfacesDescribed reply status:u8 interfaces:bytes
 net 1 RoutesDescribed reply status:u8 routes:bytes
+files 2 Snapshot 109 name:text16 number:u64 data:bytes &answer
+files 2 Clone 110 name:text16 number:u64 data:bytes &answer
+files 2 Rollback 111 name:text16 number:u64 data:bytes &answer
 keyring 2 Version 0 version:u16 &answer
 keyring 2 Ping 1 &answer
 keyring 2 Make 2 kind:u8 name:text &answer &key
@@ -387,4 +390,6 @@ keyring 2 Public 19 &answer
 keyring 2 Derive 20 kind:u8 context:bytes &answer &key
 keyring 2 Describe 21 &answer
 keyring 2 SignBlock 22 context:text8 digest:bytes &answer
+keyring 2 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 2 WaitUnlocked 24 name:text8 &answer
 keyring 2 Answer reply status:u8 data:bytes

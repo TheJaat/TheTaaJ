@@ -4,8 +4,9 @@
 //! reference implementation, and `crosscheck.sh` checks that each tool
 //! reads what the other writes - and that both write identical bytes.
 //!
-//!   tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id]
-//!                                             a random volume id (version 20, volid-1) unless told
+//!   tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id] [--encrypt[=SLOT]]
+//!                                             a random volume id (version 20, volid-1) unless told;
+//!                                             encrypted (version 21, K184) under --key-file's key
 //!   tfstool clone-id <image> [HEX]            a copied image given an id of its own (volid-1)
 //!   tfstool dump  <image>
 //!   tfstool fsck  <image> [--repair] [--upgrade]   check every block; exit 0 clean, 1 problems, 2 not checkable
@@ -24,6 +25,8 @@
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
 //!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
 //!   tfstool trim <image>                      every free block's space given back to the host (J117)
+//!   tfstool --key-file OLD rekey <image> <newkeyfile> [name]   an encrypted volume's key changed: the
+//!                                             master key wrapped under the new key, the old slot retired (K184)
 //!   tfstool compress <image> <name>           the file compressed: its clusters LZ4 where that saves a block (J117)
 //!   tfstool quota <image> [<owner> <blocks> <files>]  each owner's limits and use; or one's limits set, 0 none (J117)
 //!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
@@ -31,8 +34,18 @@
 //!   tfstool snapshot <image> list                 the snapshots' names
 //!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
 //!   tfstool snapshot <image> get <snapshot> <name>  a file as the snapshot keeps it, to stdout
+//!   tfstool snapshot <image> rollback <snapshot> [--keep NAME | --no-keep]
+//!                                             the live tree kept as a snapshot by the time, or NAME (snap-2)
+//!   tfstool snapshot <image> clone <snapshot> <name>   a writable clone of a snapshot (snap-2)
+//!   tfstool snapshot <image> clones | delete-clone <name>
+//!   tfstool snapshot <image> in <clone> put <name> <file> | get <name> | ls [dir] | rm <name> | mkdir <name>
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
+//!
+//! `--key-file FILE` before the command: the 32-byte key an encrypted
+//! volume's key slot is wrapped under (K184, src/sealed.rs). Every
+//! command then opens the volume with it; without it, an encrypted
+//! volume is not mounted.
 //!
 //! A name is a path from the root: `docs/notes`. The C tool knows no
 //! directories; a volume that has had one made on it is marked (format
@@ -44,12 +57,14 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 
 use tfstool::device::FileDevice;
+use tfstool::sealed::{self, Disk};
 use tfstool::dump::{dump, volume_id_text};
 use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SYMLINK};
 use tfstool::volume::{self, Volume};
 
 const USAGE: &str = "\
-usage: tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id]
+usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an encrypted volume
+       tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id] [--encrypt[=SLOT]]
        tfstool clone-id <image> [HEX]     a copy given a volume id of its own
        tfstool dump  <image>
        tfstool fsck  <image> [--repair] [--upgrade]
@@ -70,6 +85,7 @@ usage: tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id]
        tfstool copies <image>              a copy of every metadata block (version 16)
        tfstool grow <image> <blocks>       the volume made bigger (17 past 32 GiB)
        tfstool trim <image>                every free block's space given back (a hole in the image)
+       tfstool --key-file OLD rekey <image> <newkeyfile> [name]   an encrypted volume moved to a new key (K184)
        tfstool compress <image> <name>     the file compressed, now and as it is written
        tfstool quota <image> [<owner> <blocks> <files>]
                                            each owner's limits and use; or one owner's limits set (0: none)
@@ -78,6 +94,9 @@ usage: tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id]
        tfstool snapshot <image> list
        tfstool snapshot <image> ls <snapshot> [dir]
        tfstool snapshot <image> get <snapshot> <name>
+       tfstool snapshot <image> rollback <snapshot> [--keep NAME | --no-keep]   the live tree kept (snap-2)
+       tfstool snapshot <image> clone <snapshot> <name> | clones | delete-clone <name>
+       tfstool snapshot <image> in <clone> put <name> <file> | get <name> | ls [dir] | rm <name> | mkdir <name>
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
@@ -101,9 +120,18 @@ fn main() -> ExitCode {
 /// matches the exact shape of the arguments and names the pieces. A
 /// wrong number of arguments simply matches no arm and gets the usage.
 fn run(args: &[&str]) -> Result<ExitCode, String> {
+    let args = match args {
+        ["--key-file", path, rest @ ..] => {
+            let key = sealed::read_key_file(path)?;
+            KEY.with(|k| k.set(Some(key)));
+            rest
+        }
+        _ => args,
+    };
     match args {
         ["mkfs", image, options @ ..] if options.first().is_none_or(|o| o.starts_with("--")) => {
-            mkfs(image, 4096, volume_id_option(options)?)
+            let (encrypt, options) = encrypt_option(options);
+            mkfs(image, 4096, volume_id_option(&options)?, encrypt)
         }
         ["gpt", disk, image] => gpt(disk, image, None),
         ["gpt", disk, image, esp] => gpt(disk, image, Some(esp)),
@@ -112,7 +140,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             let blocks = blocks
                 .parse::<u32>()
                 .map_err(|_| format!("mkfs: '{blocks}' is not a block count"))?;
-            mkfs(image, blocks, volume_id_option(options)?)
+            let (encrypt, options) = encrypt_option(options);
+            mkfs(image, blocks, volume_id_option(&options)?, encrypt)
         }
 
         ["clone-id", image, given @ ..] if given.len() <= 1 => {
@@ -132,7 +161,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 
         ["dump", image] => {
             let file = File::open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
-            let healthy = dump(&mut FileDevice::new(file), &mut io::stdout().lock())
+            let mut disk = Disk::open(FileDevice::new(file), key().as_ref())?;
+            let healthy = dump(&mut disk, &mut io::stdout().lock())
                 .map_err(|e| format!("dump: {e}"))?;
             Ok(if healthy {
                 ExitCode::SUCCESS
@@ -153,6 +183,42 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["grow" | "shrink", image, blocks] => {
             let blocks = blocks.parse::<u32>().map_err(|_| format!("{}: '{blocks}' is not a block count", args[0]))?;
             resize(image, blocks, args[0] == "grow")
+        }
+
+        // A new key (K184's rotation): the master key wrapped under the
+        // key in KEYFILE, in the empty slot; then the slot of the key that
+        // opened the volume (--key-file's) emptied. A cut at any point
+        // leaves one of the two keys opening it (taajfs::seal::rekey).
+        ["rekey", image, new_key, name @ ..] if name.len() <= 1 => {
+            let new_key = sealed::read_key_file(new_key)?;
+            // The same key under a new name is the slot renamed: a
+            // volume made with --encrypt given to the key ring
+            // ("keyd:NAME", tfs-crypt-4) - as crash-safe as a new key.
+            if key() == Some(new_key) && name.is_empty() {
+                return Err("rekey: the new key is the old one (give a name to rename its slot)".to_string());
+            }
+            let mut v = open(image)?;
+            let old = v.device().opened_by().ok_or("rekey: the volume is not encrypted (give its key with --key-file)")?.to_string();
+            let name = match name.first() {
+                Some(name) => name.to_string(),
+                None if old == sealed::KEY_FILE_SLOT => format!("{}.2", sealed::KEY_FILE_SLOT),
+                None => sealed::KEY_FILE_SLOT.to_string(),
+            };
+            let id = v.device_mut().sealed().expect("encrypted").volume_id();
+            // The master key, from the superblock as the disk has it.
+            let file = OpenOptions::new().read(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+            let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+            let old_key = key().expect("opened with a key");
+            let mut master = None;
+            let _ = taajfs::seal::Sealed::open(device, sealed::HostCrypto, |_, id, wrapped| {
+                master = master.or_else(|| sealed::unwrap(&old_key, id, wrapped));
+                master
+            });
+            let master = master.ok_or("rekey: the master key could not be unwrapped")?;
+            let wrapped = sealed::wrap(&new_key, &id, &master);
+            taajfs::seal::rekey(&mut v, &old, &name, &wrapped).map_err(|e| format!("rekey: {e}"))?;
+            println!("rekey: the volume opens with the new key (slot {name}); the old one (slot {old}) is retired");
+            Ok(ExitCode::SUCCESS)
         }
 
         ["trim", image] => {
@@ -342,6 +408,7 @@ fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
         .open(image)
         .map_err(|e| format!("cannot open {image}: {e}"))?;
     let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    let device = Disk::open(device, key().as_ref())?;
     let (_, status) = tfstool::fsck::fsck(device, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
     Ok(ExitCode::from(status))
 }
@@ -361,9 +428,73 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
             v.delete_snapshot(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
             println!("snapshot: {name} deleted, {} blocks free", v.free_blocks());
         }
-        ["rollback", name] => {
-            v.roll_back(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
-            println!("snapshot: the volume is {name} again");
+        // The live tree as it was kept as a snapshot in the same commit
+        // (snap-2): named by the time, or `--keep NAME`; `--no-keep` not.
+        ["rollback", name, how @ ..] => {
+            let keep = match how {
+                [] => Some(v.rollback_name().map_err(|e| format!("snapshot: {e}"))?),
+                ["--keep", keep] => Some(keep.to_string()),
+                ["--no-keep"] => None,
+                _ => return Err(USAGE.to_string()),
+            };
+            v.roll_back_keeping(name, keep.as_deref()).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            match keep {
+                Some(keep) => println!("snapshot: the volume is {name} again; what it was is the snapshot {keep}"),
+                None => println!("snapshot: the volume is {name} again"),
+            }
+        }
+        // Writable clones (snap-2).
+        ["clone", snapshot, name] => {
+            v.clone_snapshot(snapshot, name).map_err(|e| format!("snapshot: clone {name} of {snapshot}: {e}"))?;
+            println!("snapshot: {name} is a writable clone of {snapshot}");
+        }
+        ["clones"] => {
+            let mut names = v.clones().map_err(|e| format!("snapshot: {e}"))?;
+            names.sort();
+            for name in &names {
+                println!("  {name}");
+            }
+            println!("  {} clones", names.len());
+        }
+        ["delete-clone", name] => {
+            v.delete_clone(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: the clone {name} deleted, {} blocks free", v.free_blocks());
+        }
+        ["in", name, command @ ..] => {
+            let name = *name;
+            let done = v.in_clone(name, |v| -> taajfs::volume::Result<Option<Vec<u8>>> {
+                match command {
+                    ["put", path, source] => {
+                        let data = fs::read(source).map_err(|e| taajfs::Error::Corrupt(format!("cannot read {source}: {e}")))?;
+                        v.put(path, &data).map(|()| None)
+                    }
+                    ["get", path] => {
+                        let file = v.lookup(path)?;
+                        v.read_all(&file).map(Some)
+                    }
+                    ["ls", directory @ ..] if directory.len() <= 1 => {
+                        let mut entries = v.list_in(directory.first().copied().unwrap_or(""))?;
+                        entries.sort_by(|a, b| a.name.cmp(&b.name));
+                        let mut out = String::new();
+                        for entry in &entries {
+                            match entry.kind {
+                                TYPE_DIR => out.push_str(&format!("  {:<24} {:>8}\n", format!("{}/", entry.name), "dir")),
+                                _ => out.push_str(&format!("  {:<24} {:>8}\n", entry.name, entry.size)),
+                            }
+                        }
+                        Ok(Some(out.into_bytes()))
+                    }
+                    ["rm", path] => v.delete(path).map(|()| None),
+                    ["mkdir", path] => v.make_directory(path).map(|()| None),
+                    _ => Err(taajfs::Error::Name),
+                }
+            });
+            match done {
+                Err(taajfs::Error::Name) if !matches!(command, ["put" | "get" | "rm" | "mkdir", ..] | ["ls", ..]) => return Err(USAGE.to_string()),
+                Err(e) => return Err(format!("snapshot: in {name}: {e}")),
+                Ok(Some(bytes)) => io::stdout().lock().write_all(&bytes).map_err(|e| format!("snapshot: {e}"))?,
+                Ok(None) => {}
+            }
         }
         ["list"] => {
             let mut names = v.snapshots().map_err(|e| format!("snapshot: {e}"))?;
@@ -515,6 +646,37 @@ fn bios(disk: &str, mbr: &str, stage1: &str, stage2: &str) -> Result<ExitCode, S
     Ok(ExitCode::SUCCESS)
 }
 
+thread_local! {
+    /// The key `--key-file` gave, for an encrypted volume.
+    static KEY: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+}
+
+fn key() -> Option<[u8; 32]> {
+    KEY.with(|k| k.get())
+}
+
+/// Whether the image holds an encrypted volume (version 21's feature),
+/// by its superblocks' plaintext.
+fn encrypted(image: &str) -> bool {
+    let Ok(file) = File::open(image) else { return false };
+    let Ok((mut device, _)) = FileDevice::find(file) else { return false };
+    (0..2).any(|slot| {
+        let mut block = tfstool::format::empty_block();
+        use taajfs::BlockDevice;
+        device.read_block(slot, &mut block).is_ok()
+            && tfstool::format::Superblock::block_is_valid(&block)
+            && tfstool::format::Superblock::parse(&block).features() & tfstool::format::FEATURE_ENCRYPTED != 0
+    })
+}
+
+/// mkfs's `--encrypt`, taken out of its options: the name of the key
+/// slot the key file's key opens - "key-file", or what `--encrypt=NAME`
+/// says ("keyd:NAME" for a key the key ring is to keep, tfs-crypt-4).
+fn encrypt_option<'a>(options: &[&'a str]) -> (Option<&'a str>, Vec<&'a str>) {
+    let slot = options.iter().find_map(|&o| if o == "--encrypt" { Some(sealed::KEY_FILE_SLOT) } else { o.strip_prefix("--encrypt=") });
+    (slot, options.iter().copied().filter(|&o| o != "--encrypt" && !o.starts_with("--encrypt=")).collect())
+}
+
 /// mkfs's id option: `--volume-id HEX` that one, `--no-volume-id` none
 /// (a volume of version 1, as the C tool makes - crosscheck.sh), nothing
 /// a random one.
@@ -552,7 +714,10 @@ fn parse_volume_id(text: &str) -> Result<[u8; 16], String> {
     Ok(id)
 }
 
-fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>) -> Result<ExitCode, String> {
+fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>, encrypt: Option<&str>) -> Result<ExitCode, String> {
+    if let Some(slot) = encrypt {
+        return mkfs_encrypted(image, blocks, id, slot);
+    }
     let file = File::create(image).map_err(|e| format!("mkfs: cannot create {image}: {e}"))?;
     let mut device = FileDevice::new(file);
 
@@ -582,6 +747,33 @@ fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>) -> Result<ExitCode, Stri
     Ok(ExitCode::SUCCESS)
 }
 
+/// `mkfs --encrypt` (K184): a volume of version 21 on an image of
+/// `blocks`, its seal tree after its last block. The master key is new
+/// and random, wrapped under the key file's key in the first key slot,
+/// named `slot`.
+fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str) -> Result<ExitCode, String> {
+    let key = key().ok_or("mkfs: --encrypt needs a key: tfstool --key-file FILE mkfs ...")?;
+    if slot.is_empty() || slot.len() > taajfs::seal::KEY_NAME_MAX {
+        return Err(format!("mkfs: a key slot's name is 1 to {} bytes", taajfs::seal::KEY_NAME_MAX));
+    }
+    let id = id.ok_or("mkfs: an encrypted volume has a volume id (not --no-volume-id)")?;
+    let mut master = [0u8; 32];
+    taajfs::seal::Crypto::random(&mut sealed::HostCrypto, &mut master);
+    let wrapped = sealed::wrap(&key, &id, &master);
+    let file = File::create(image).map_err(|e| format!("mkfs: cannot create {image}: {e}"))?;
+    file.set_len(u64::from(blocks) * BLOCK_SIZE as u64).map_err(|e| format!("mkfs: {e}"))?;
+    let mut device = taajfs::seal::Sealed::create(FileDevice::new(file), sealed::HostCrypto, u64::from(blocks), &master, id, slot, &wrapped)
+        .map_err(|e| format!("mkfs: {e:?}"))?;
+    let total = device.blocks();
+    taajfs::format_encrypted(&mut device, total, id).map_err(|e| format!("mkfs: {e}"))?;
+    println!(
+        "mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}, encrypted: {total} for the volume, {} for its seals; volume id {}",
+        blocks - total,
+        volume_id_text(&id)
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `grow` and `shrink` (J118): the volume in a whole image (not one in
 /// a partition, whose table would need changing too) made `blocks`
 /// long, after a check: a volume with copies has them dropped and made
@@ -592,6 +784,9 @@ fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
     let (mut device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
     if partition.is_some() {
         return Err(format!("{command}: {image} holds the volume in a partition; only a whole image is resized"));
+    }
+    if encrypted(image) {
+        return Err(format!("{command}: not done on an encrypted volume: its seal tree is after its last block"));
     }
     let report = taajfs::check::check(&mut device).map_err(|e| format!("{command}: {e}"))?;
     if !report.is_clean() {
@@ -624,7 +819,7 @@ fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn open(image: &str) -> Result<Volume<FileDevice>, String> {
+fn open(image: &str) -> Result<Volume<Disk>, String> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -632,6 +827,10 @@ fn open(image: &str) -> Result<Volume<FileDevice>, String> {
         .map_err(|e| format!("cannot open {image}: {e}"))?;
     // A USB stick's image holds the volume in a partition.
     let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    if key().is_none() && encrypted(image) {
+        return Err(format!("mount: {image} is encrypted: give its key (tfstool --key-file FILE ...)"));
+    }
+    let device = Disk::open(device, key().as_ref())?;
     let mut volume = Volume::mount(device).map_err(|e| format!("mount: {e}"))?;
     // The host's clock for the times of files written here. Only a
     // volume that already keeps times (version 6: TheTaaJ raised it)
@@ -671,17 +870,52 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_is_written_in_and_a_roll_back_keeps_the_live_tree() {
+        let (image, file) = (super::tests::image("clones"), super::tests::image("clone-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "512"]).unwrap();
+        fs::write(&file.0, b"one").unwrap();
+        run(&["put", &image.0, "a", &file.0]).unwrap();
+        run(&["snapshot", &image.0, "take", "s"]).unwrap();
+        fs::write(&file.0, b"two").unwrap();
+        run(&["put", &image.0, "a", &file.0]).unwrap();
+        run(&["snapshot", &image.0, "clone", "s", "c"]).unwrap();
+        run(&["snapshot", &image.0, "in", "c", "put", "new", &file.0]).unwrap();
+        run(&["snapshot", &image.0, "in", "c", "mkdir", "d"]).unwrap();
+        run(&["snapshot", &image.0, "in", "c", "rm", "a"]).unwrap();
+        assert!(run(&["snapshot", &image.0, "in", "c", "frob"]).is_err());
+        assert!(run(&["snapshot", &image.0, "in", "none", "get", "a"]).is_err());
+        run(&["snapshot", &image.0, "rollback", "s", "--keep", "updated"]).unwrap();
+        run(&["snapshot", &image.0, "rollback", "updated", "--no-keep"]).unwrap();
+        run(&["snapshot", &image.0, "rollback", "s"]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        let file_a = v.lookup("a").unwrap();
+        assert_eq!(v.read_all(&file_a).unwrap(), b"one");
+        let mut names = v.snapshots().unwrap();
+        names.sort();
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[0].starts_with("rolled-back-"), "{names:?}");
+        assert_eq!(&names[1..], ["s", "updated"]);
+        let clone: Vec<String> = v.in_clone("c", |v| Ok(v.list_in("")?.into_iter().map(|f| f.name).collect())).unwrap();
+        assert_eq!(clone.len(), 2, "{clone:?}");
+        drop(v);
+        run(&["snapshot", &image.0, "clones"]).unwrap();
+        run(&["snapshot", &image.0, "delete-clone", "c"]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
+    }
+
+    #[test]
     fn mkfs_gives_each_volume_a_random_id_of_its_own() {
         let (a, b, c) = (image("a"), image("b"), image("c"));
-        mkfs(&a.0, 256, Some(random_volume_id().unwrap())).unwrap();
-        mkfs(&b.0, 256, volume_id_option(&[]).unwrap()).unwrap();
+        mkfs(&a.0, 256, Some(random_volume_id().unwrap()), None).unwrap();
+        mkfs(&b.0, 256, volume_id_option(&[]).unwrap(), None).unwrap();
         let (ida, idb) = (id_of(&a).unwrap(), id_of(&b).unwrap());
         assert_ne!(ida, idb, "two mkfs, two ids");
         assert_ne!(ida, [0; 16]);
         // Given, and none.
-        mkfs(&c.0, 256, volume_id_option(&["--volume-id", "00112233-4455-6677-8899-aabbccddeeff"]).unwrap()).unwrap();
+        mkfs(&c.0, 256, volume_id_option(&["--volume-id", "00112233-4455-6677-8899-aabbccddeeff"]).unwrap(), None).unwrap();
         assert_eq!(volume_id_text(&id_of(&c).unwrap()), "00112233-4455-6677-8899-aabbccddeeff");
-        mkfs(&c.0, 256, volume_id_option(&["--no-volume-id"]).unwrap()).unwrap();
+        mkfs(&c.0, 256, volume_id_option(&["--no-volume-id"]).unwrap(), None).unwrap();
         assert_eq!(id_of(&c), None);
         assert_eq!(open(&c.0).unwrap().superblock().version, 1, "as the C tool makes");
         // Wrong forms.
@@ -689,6 +923,70 @@ mod tests {
         assert!(parse_volume_id(&"0".repeat(32)).is_err());
         assert!(parse_volume_id(&"g".repeat(32)).is_err());
         assert!(volume_id_option(&["--sideways"]).is_err());
+    }
+
+    #[test]
+    fn an_encrypted_volume_is_made_and_opened_with_its_key_file_and_not_without() {
+        let (image, key_file) = (image("sealed"), image("key"));
+        fs::write(&key_file.0, [5u8; 32]).unwrap();
+        // Without a key, --encrypt is refused.
+        KEY.with(|k| k.set(None));
+        assert!(mkfs(&image.0, 512, Some([1; 16]), Some(sealed::KEY_FILE_SLOT)).is_err());
+        KEY.with(|k| k.set(Some(sealed::read_key_file(&key_file.0).unwrap())));
+        mkfs(&image.0, 512, Some([1; 16]), Some(sealed::KEY_FILE_SLOT)).unwrap();
+        assert!(mkfs(&image.0, 512, None, Some(sealed::KEY_FILE_SLOT)).is_err(), "an encrypted volume has an id");
+        {
+            let mut v = open(&image.0).unwrap();
+            assert!(v.encrypted());
+            v.put("hello.txt", b"from the host, sealed").unwrap();
+        }
+        let raw = fs::read(&image.0).unwrap();
+        assert!(!raw.windows(13).any(|w| w == b"from the host"), "plaintext on the disk");
+        assert!(encrypted(&image.0));
+        let mut v = open(&image.0).unwrap();
+        let file = v.lookup("hello.txt").unwrap();
+        assert_eq!(v.read_all(&file).unwrap(), b"from the host, sealed");
+        drop(v);
+        // Without the key: refused, saying why; with another: refused.
+        KEY.with(|k| k.set(None));
+        assert!(open(&image.0).err().unwrap().contains("is encrypted"));
+        KEY.with(|k| k.set(Some([6; 32])));
+        assert!(open(&image.0).err().unwrap().contains("opens none"));
+        // fsck with the key: clean.
+        KEY.with(|k| k.set(Some([5; 32])));
+        assert_eq!(fsck(&image.0, false, false).unwrap(), ExitCode::SUCCESS);
+        // A new key: the old one no longer opens it, the new one does.
+        let new_key = super::tests::image("newkey");
+        fs::write(&new_key.0, [7u8; 32]).unwrap();
+        run(&["rekey", &image.0, &new_key.0]).unwrap();
+        assert!(open(&image.0).err().unwrap().contains("opens none"), "the old key still opens it");
+        KEY.with(|k| k.set(Some([7; 32])));
+        let mut v = open(&image.0).unwrap();
+        let file = v.lookup("hello.txt").unwrap();
+        assert_eq!(v.read_all(&file).unwrap(), b"from the host, sealed");
+        assert_eq!(v.device_mut().sealed().unwrap().key_names(), vec!["key-file.2".to_string()]);
+        drop(v);
+        // Rekeyed again: back to the name "key-file".
+        run(&["rekey", &image.0, &key_file.0]).unwrap();
+        KEY.with(|k| k.set(Some([5; 32])));
+        assert!(open(&image.0).is_ok());
+        assert!(run(&["rekey", &image.0, &key_file.0]).is_err(), "the same key again");
+        // The same key under a new name: the slot renamed for the key
+        // ring (tfs-crypt-4), and the volume opens with it as before.
+        run(&["rekey", &image.0, &key_file.0, "keyd:disk"]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.device_mut().sealed().unwrap().key_names(), vec!["keyd:disk".to_string()]);
+        drop(v);
+        // Made so: `--encrypt=SLOT` names the first slot.
+        let named = super::tests::image("sealed-keyd");
+        run(&["mkfs", &named.0, "512", "--encrypt=keyd:volume"]).unwrap();
+        let mut v = open(&named.0).unwrap();
+        assert_eq!(v.device_mut().sealed().unwrap().key_names(), vec!["keyd:volume".to_string()]);
+        drop(v);
+        assert!(run(&["mkfs", &named.0, "512", "--encrypt="]).is_err(), "an empty slot name");
+        // Short key files are refused.
+        fs::write(&key_file.0, [5u8; 31]).unwrap();
+        assert!(sealed::read_key_file(&key_file.0).is_err());
     }
 }
 

@@ -7,6 +7,7 @@
 //!   device  - an image file as a block device
 //!   dump    - an independent reader that reports what is on disk
 //!   fsck    - the whole volume checked, and repaired (taajfs::check)
+//!   sealed  - encrypted volumes: the key file, keyd's wrapping (K184)
 //!
 //! `format` and `volume` are re-exported, so the tool's code and tests
 //! name them as before.
@@ -14,5 +15,6 @@
 pub mod device;
 pub mod dump;
 pub mod fsck;
+pub mod sealed;
 
 pub use taajfs::{format, volume};

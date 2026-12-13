@@ -34,6 +34,7 @@
 //! that points outside it or the volume.
 
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{crc32c, Device, Error, Ext4};
@@ -216,6 +217,18 @@ impl<D: Device> Ext4<D> {
     /// The journal's superblock, checked; None if nothing is to be
     /// replayed (s_start 0).
     fn journal(&mut self, number: u32) -> Result<Option<Journal>, Error> {
+        let journal = self.journal_layout(number)?;
+        if journal.start == 0 {
+            return Ok(None);
+        }
+        if journal.start < journal.first || journal.start >= journal.last {
+            return Err(Error::Journal("the journal's start is outside its ring"));
+        }
+        Ok(Some(journal))
+    }
+
+    /// The journal's superblock, checked, whatever its start.
+    fn journal_layout(&mut self, number: u32) -> Result<Journal, Error> {
         if number == 0 || number > self.inodes {
             return Err(Error::Journal("the superblock names no journal inode"));
         }
@@ -263,18 +276,11 @@ impl<D: Device> Ext4<D> {
             }
             journal.incompat = incompat;
         }
-        let start = u64::from(be32(&sb, 0x1C));
-        if start == 0 {
-            return Ok(None);
-        }
-        if start < first || start >= last {
-            return Err(Error::Journal("the journal's start is outside its ring"));
-        }
         journal.first = first;
         journal.last = last;
-        journal.start = start;
+        journal.start = u64::from(be32(&sb, 0x1C));
         journal.sequence = be32(&sb, 0x18);
-        Ok(Some(journal))
+        Ok(journal)
     }
 
     /// Pass 1: the number after the last whole transaction.
@@ -394,4 +400,170 @@ impl<D: Device> Ext4<D> {
 enum Pass {
     Revoke,
     Replay,
+}
+
+// ---- writing: one transaction at a time (ext4-3) ----------------------------
+
+/// What a transaction is written as, in the order it is written.
+pub(crate) struct Written {
+    /// The journal's own blocks: (block of the volume, bytes).
+    pub(crate) blocks: Vec<(u64, Vec<u8>)>,
+    /// The commit block's place and bytes: written last, alone.
+    pub(crate) commit: (u64, Vec<u8>),
+    /// The journal's superblock's place, and its bytes with the start
+    /// set (s_start the ring's first block) and empty again (s_start 0,
+    /// the sequence one on).
+    pub(crate) superblock: u64,
+    pub(crate) started: Vec<u8>,
+    pub(crate) emptied: Vec<u8>,
+}
+
+fn put_be32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+impl<D: Device> Ext4<D> {
+    /// Why the journal (inode `number`) cannot take a transaction here,
+    /// or None: one jbd2 knows, empty (nothing to replay), no fast
+    /// commits or asynchronous commits.
+    pub(crate) fn journal_writable(&mut self, number: u32) -> Result<Option<&'static str>, Error> {
+        let journal = self.journal_layout(number)?;
+        if journal.start != 0 {
+            return Ok(Some("its journal holds transactions not yet written home"));
+        }
+        if journal.incompat & (FAST_COMMIT | ASYNC_COMMIT) != 0 {
+            return Ok(Some("its journal has fast or asynchronous commits, which are not written here"));
+        }
+        Ok(None)
+    }
+
+    /// A transaction of `blocks` (home block, its new bytes), laid out in
+    /// journal `number`'s ring from its first block: descriptors (as many
+    /// as their tags need), each block's bytes (escaped where they start
+    /// with the journal's magic), then the commit block; with checksums
+    /// as the journal's features say (v2, v3). `now` is the commit time
+    /// in seconds and nanoseconds.
+    pub(crate) fn lay_out(&mut self, number: u32, blocks: &BTreeMap<u64, Vec<u8>>, now: (u64, u32)) -> Result<Written, Error> {
+        let journal = self.journal_layout(number)?;
+        let sequence = journal.sequence;
+        let size = journal.block_size;
+        let tag_bytes = journal.tag_bytes();
+        let end = size - journal.tail();
+        // Each descriptor's tags: the first with the journal's UUID after
+        // it, the rest SAME_UUID.
+        let mut descriptors: Vec<Vec<(u64, bool)>> = Vec::new();
+        let mut used = 0;
+        for (&home, bytes) in blocks {
+            let escaped = be32(bytes, 0) == MAGIC;
+            if descriptors.is_empty() || used + tag_bytes > end {
+                descriptors.push(Vec::new());
+                // The first tag has the journal's UUID after it.
+                used = HEADER + 16;
+            }
+            used += tag_bytes;
+            descriptors.last_mut().expect("one").push((home, escaped));
+        }
+        let total = descriptors.len() + blocks.len() + 1;
+        if total as u64 > journal.last - journal.first {
+            return Err(Error::NotWritten("a change bigger than the journal holds"));
+        }
+        let mut out = Vec::with_capacity(total);
+        let mut at = journal.first;
+        let place = |at: &mut u64, me: &mut Self| -> Result<u64, Error> {
+            let here = me.map(&journal.inode, *at)?.ok_or(Error::Journal("a hole in the journal's file"))?;
+            *at += 1;
+            Ok(here)
+        };
+        let uuid = self.uuid;
+        let mut iter = blocks.iter();
+        for tags in &descriptors {
+            let mut d = vec![0u8; size];
+            put_be32(&mut d, 0, MAGIC);
+            put_be32(&mut d, 4, DESCRIPTOR);
+            put_be32(&mut d, 8, sequence);
+            let mut p = HEADER;
+            let mut data = Vec::with_capacity(tags.len());
+            for (i, &(home, escaped)) in tags.iter().enumerate() {
+                let (_, bytes) = iter.next().expect("as many blocks as tags");
+                let mut bytes = bytes.clone();
+                if escaped {
+                    bytes[..4].fill(0);
+                }
+                let mut flags = if escaped { ESCAPE } else { 0 };
+                if i > 0 {
+                    flags |= SAME_UUID;
+                }
+                if i + 1 == tags.len() {
+                    flags |= LAST_TAG;
+                }
+                // The data's checksum is of its bytes as replayed.
+                let checksum = journal.seed.map_or(0, |seed| {
+                    let mut real = bytes.clone();
+                    if escaped {
+                        real[..4].copy_from_slice(&MAGIC.to_be_bytes());
+                    }
+                    crc32c(crc32c(seed, &sequence.to_be_bytes()), &real)
+                });
+                put_be32(&mut d, p, home as u32);
+                if journal.incompat & CSUM_V3 != 0 {
+                    put_be32(&mut d, p + 4, flags);
+                    put_be32(&mut d, p + 8, (home >> 32) as u32);
+                    put_be32(&mut d, p + 12, checksum);
+                } else {
+                    d[p + 4..p + 6].copy_from_slice(&(checksum as u16).to_be_bytes());
+                    d[p + 6..p + 8].copy_from_slice(&(flags as u16).to_be_bytes());
+                    if journal.wide() {
+                        put_be32(&mut d, p + 8, (home >> 32) as u32);
+                    } else if home >> 32 != 0 {
+                        return Err(Error::Corrupt("a block past 2^32 on a journal without 64-bit tags"));
+                    }
+                }
+                p += tag_bytes;
+                if i == 0 {
+                    d[p..p + 16].copy_from_slice(&uuid);
+                    p += 16;
+                }
+                data.push(bytes);
+            }
+            if let Some(seed) = journal.seed {
+                let sum = crc32c(seed, &d);
+                put_be32(&mut d, size - 4, sum);
+            }
+            let here = place(&mut at, self)?;
+            out.push((here, d));
+            for bytes in data {
+                let here = place(&mut at, self)?;
+                out.push((here, bytes));
+            }
+        }
+        let mut c = vec![0u8; size];
+        put_be32(&mut c, 0, MAGIC);
+        put_be32(&mut c, 4, COMMIT);
+        put_be32(&mut c, 8, sequence);
+        c[0x30..0x38].copy_from_slice(&now.0.to_be_bytes());
+        put_be32(&mut c, 0x38, now.1);
+        if let Some(seed) = journal.seed {
+            let sum = crc32c(seed, &c);
+            put_be32(&mut c, 0x10, sum);
+        }
+        let commit = (place(&mut at, self)?, c);
+        // The journal's superblock: started, then emptied.
+        let superblock = self.map(&journal.inode, 0)?.ok_or(Error::Journal("a hole in the journal's file"))?;
+        let sb = self.read_block(superblock)?;
+        let seal = |mut sb: Vec<u8>| {
+            if journal.seed.is_some() {
+                sb[0xFC..0x100].fill(0);
+                let sum = crc32c(!0, &sb[..1024]);
+                put_be32(&mut sb, 0xFC, sum);
+            }
+            sb
+        };
+        let mut started = sb.clone();
+        put_be32(&mut started, 0x18, sequence);
+        put_be32(&mut started, 0x1C, journal.first as u32);
+        let mut emptied = sb;
+        put_be32(&mut emptied, 0x18, sequence.wrapping_add(1));
+        put_be32(&mut emptied, 0x1C, 0);
+        Ok(Written { blocks: out, commit, superblock, started: seal(started), emptied: seal(emptied) })
+    }
 }

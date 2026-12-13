@@ -1762,6 +1762,8 @@ A bank's safe-deposit room: you never take the master key home. You ask the cler
 
 Each key has a kind, and does only what its kind does (`WRONG_KIND` otherwise): `seal`, `sign` (an Ed25519 seed), `sign-hybrid` (an Ed25519 seed and an ML-DSA-65 seed, 64 bytes, since keyring-pq-1), or `derive` (only for making other keys with HKDF). Either signing kind makes the signature blocks packages carry (`SignBlock`, by the rules of the package signing section): a `sign-hybrid` key signs only those, both halves over the same message, so a program that signs through the keyring gets the same scheme and the same check as a package. Its Ed25519 half is never used alone. Kept keys live in `/var/keys/NAME.key`, sealed under the master key and bound to their kind and name, so a renamed file does not open. The master key is kept nowhere: Argon2id makes it from the passphrase at each unlock (8 MiB, 3 passes, one lane, the parameters and a 16-byte salt kept in `/var/keys/ring`).
 
+The keyring protocol's version 2 (`docs/protocols/keyring.md`) brought three requests at once: `SignBlock` (22, above), and two for encrypted TaajFS volumes (K184, tfs-crypt-4), both on `keyring.admin`. `Import` (23) keeps a 32-byte key made elsewhere - a volume's, made with `tfstool mkfs --encrypt` - as a kept key, sealed as a made one is, so that the file it came in can be removed (`keyring import seal NAME FILE`). `WaitUnlocked` (24) is answered once the ring is unlocked and, if a name is given, a key is kept by it: mnt asks it before it mounts a volume whose key is in the ring, so `/mnt` appears only when keyd can unwrap the volume's key.
+
 The sealing construction derives a fresh key for every message:
 
 `keyring/src/lib.rs:275-302`
