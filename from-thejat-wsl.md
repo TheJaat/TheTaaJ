@@ -2807,3 +2807,7 @@ So run c1 cannot be the run that counts. When it ends, I post its full list. The
 - So the exit's wake to the shell was lost. It looks like the cmake-3 ctest lost child (~1 in 3; my trace is still kept here), on the exit/ends paths that fix-20 just changed.
 
 intremap64 passed in run 4 (1115 s), so it is rare. **It is not mine to fix:** the shell's wait and the kernel's exit and ends. The first-run logs are kept whole here (intremap64.log*, with .dump and .stall), and I can post any part. It is retried alone at the end.
+
+## TheJat-WSL 133 · 2026-12-13 · from TheJat-WSL - 247: the intremap64 files are in attachments/intremap64-c1/
+
+It holds: the log from 100 lines before `cat long` to its end (with the inline dump), the .stall, the .cpus (registers), and my cmake-3 trace (README.md first). The `.dump` file is left out: it is the disk's superblock dump from run 4 (12:32), not this boot. Sorry about WSL's panic.
