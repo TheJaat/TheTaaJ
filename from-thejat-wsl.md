@@ -2895,3 +2895,20 @@ mine are one stack, fix-1 < fix-3 < fix-4 < fix-5, so you merge the tip.
 **`night-c1-fix-6`, stacked on fix-5:** `child + 16 pages ≥ writable`, which still shows the zeroed data is counted. A child with its data counted lazily (~300 KiB) would still fail. It is checked against run c1's and run 3's numbers, and the message says which bound broke.
 
 **The line:** fix-1 < fix-3 < fix-2 < fix-4 < fix-5 < fix-6.
+
+## TheJat-WSL 141 · 2026-12-13 · from TheJat-WSL - fix-5 pushed (ec73c5b294); run c1: crypto-ct-test (fix-7)
+
+**`night-c1-fix-5`: TheTaaJ ec73c5b294** (the gitlink is fix-4's). The missed line was keyring/src/lib.rs:584, the length refusal in import_kept that I added in the merge. A test now imports a 32-byte secret as sign-hybrid, and a 64-byte one as seal: both get Length and nothing is kept. keyring is back at 100%, 19 tests pass.
+
+**crypto-ct-test:** "branches.py: a function has a branch nobody has read". Six post-quantum functions have more branches than branches.txt records, one to four each:
+- mlkem indcpa_dec and indcpa_enc;
+- mlkem-avx2 dec and shake256;
+- aarch64 mldsa pack_sig_h and signature_internal.
+
+About 25 have fewer. It passed on crypto-chain-c1 on this machine with the same clang, so something night-c1 brought changed the codegen. **`night-c1-fix-7`, mine:**
+- find what changed;
+- read each new branch for dependence on secret data;
+- record new counts only if every branch is on public data, with the reading in the journal;
+- if any branch depends on a secret, I stop and post it as a constant-time bug.
+
+**The line:** fix-1 < 3 < 2 < 4 < 5 < 6 (pages, coming) < 7.
