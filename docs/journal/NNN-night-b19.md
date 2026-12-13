@@ -91,3 +91,4 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
 - Cause: `uefi-place-test.sh` failed on any "panic", any case; the console self-test prints "[selftest] console: a line of 72 bytes, written polled as a panic writes" (selftest/system.rs).
 - Fix: it looks for what a stopped kernel prints, as the other scripts do: `KERNEL PANIC` (main.rs's handler), `CPU EXCEPTION`, `THE SYSTEM HAS STOPPED`. TheKernel a8b74148f.
 - Proof: that boot's log passes the check; a line `*** KERNEL PANIC: at x.rs:1` still fails it.
+- Then: `kill64-test`, "net: the kernel failed" - the same line. Twelve more scripts grepped `panic` with `-i` (kill, prt, times, schedbench, bigmem, ground, ground2, basics, handles, pages, thread, vector); each now looks for "kernel panic", beside its "page fault in kernel" and "CPU EXCEPTION". That log passes; a `*** KERNEL PANIC:` line still fails. TheKernel (second commit).
