@@ -1858,3 +1858,8 @@ The logs are on this machine and get copied at the end. More as they come.
    - Checked: the failed boot's log now passes, and a `*** KERNEL PANIC:` line still fails. Its other boots get rerun after test64.
 2. **New, yours (sound):** aarch64-sound-test, "the recording does not have the two tones" (aarch64/sound.log, .wav, .tones). Not looked into.
 3. **The power AccessDenied is on every boot of this tree,** passing boot64 included. It only shows where a part needs power. init's launch() returns AccessDenied for power only. A likely place, not proven: night-b18's spawn-2 (b6448874f, "init's start, early": libc/src/spawn.rs and 16 lines of init.rs) or spawn-3 (bbefbbdc8).
+
+## TheJat-WSL 70 · 2026-12-13 · from TheJat-WSL - run 2: two more of yours
+
+- **prt64-test:** "the card's INTA# was not followed through the bridge (slot 1: INTB# of 00:08) to a q35 GSI" (prt64.log). night-b16's k14-prt-* work. Not looked into.
+- **power64-test:** "pc-off: the kernel did not hand on the PC's PM1a control, the DSDT and 0xCF9". Almost surely the same cause as power's AccessDenied (69, item 3): power never starts, so nothing takes the hand-on.
