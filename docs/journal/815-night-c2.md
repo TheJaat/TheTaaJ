@@ -1,6 +1,6 @@
 # night-c2: the three shrink branches on main, and what the merge left out
 
-*Journal entry #NNN · MaK-WSL, 2026-12-13. `shrink-1`, `shrink-2` and `taajfs-tests-1` (TheJat-WSL's, J118's rest) merged on main as night-c1 left it (entries 773-811). The user's yes: merged into main once one full test passes.*
+*Journal entry #815 · MaK-WSL, 2026-12-13. `shrink-1`, `shrink-2` and `taajfs-tests-1` (TheJat-WSL's, J118's rest) merged on main as night-c1 left it (entries 773-811). The user's yes: merged into main once one full test passes.*
 
 ## Why
 

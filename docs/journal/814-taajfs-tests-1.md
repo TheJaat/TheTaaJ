@@ -1,6 +1,6 @@
 # taajfs's tests: faster under coverage, and the error paths tested (taajfs-tests-1)
 
-*Journal entry #NNN · taajfs-tests-1, written on TheJat-WSL, 2026-12-12. Based on `shrink-2`. Tests and `tools/coverage.py` only; no change to what taajfs does. The coverage switch also went to MaK early, on its own, as `taajfs-cov-speed-1` (from `night-b5`).*
+*Journal entry #814 · taajfs-tests-1, written on TheJat-WSL, 2026-12-12. Based on `shrink-2`. Tests and `tools/coverage.py` only; no change to what taajfs does. The coverage switch also went to MaK early, on its own, as `taajfs-cov-speed-1` (from `night-b5`).*
 
 ## Why
 

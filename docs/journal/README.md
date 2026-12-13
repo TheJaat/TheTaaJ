@@ -819,6 +819,10 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 809 | [Big directories, links, attributes and open files on ext4 (ext4-4)](809-ext4-4.md) | written | `a2478590` (TheKernel `b7618a7`) |
 | 810 | [The orphan file and extended attributes on ext4 (ext4-5)](810-ext4-5.md) | written | `70bb0495` (TheKernel `b7618a7`) |
 | 811 | [The TaajFS chain and ext4-3/4/5 on main (taajfs-chain-c1)](811-taajfs-chain-c1.md) | written | `5595e1f3` (TheKernel `b7618a7`) |
+| 812 | [Shrinking a TaajFS volume over blocks in use, offline and online (shrink-1, J118)](812-shrink-1.md) | written | `7b97ade8` (TheKernel `9c85e60`) |
+| 813 | [Shrinking an encrypted TaajFS volume: its seal tree moved inside the old end (shrink-2, J118)](813-shrink-2.md) | written | `c1cdf415` (TheKernel `9c85e60`) |
+| 814 | [taajfs's tests: faster under coverage, and the error paths tested (taajfs-tests-1)](814-taajfs-tests-1.md) | written | `b5b877fc` (TheKernel `9c85e60`) |
+| 815 | [night-c2: the three shrink branches on main, and what the merge left out](815-night-c2.md) | written | `3885f9e3` (TheKernel `9c85e60`) |
 
 ## How to run what the entries describe
 

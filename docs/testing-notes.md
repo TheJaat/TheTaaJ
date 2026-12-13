@@ -14210,3 +14210,41 @@ On night-b8, boot64-test's `cexec` check passes. On a base without cexec-path-1 
 
 - `cargo test` in `taajfs`, `fileserver`, `ext4` and `keyring`.
 - The boots of taajfs-chain-b19's note, and `make mnt64-test aarch64-mnt-test trimdisk64-test keyring64-test aarch64-keyring-test boot64-test`.
+
+---
+
+## 812 · Shrinking a TaajFS volume over blocks in use, offline and online (shrink-1, J118)
+
+[The entry](journal/812-shrink-1.md)
+
+- `cd taajfs && cargo test shrink`: the new volume tests (and names255-1's); `cargo test copies` for the copies.
+- `make shrink64-test` / `make aarch64-shrink-test`: one boot each, two CPUs, a few minutes.
+- By hand: `tfstool grow v.img N`, fill it, put a file, delete the filler, `tfstool shrink v.img OLD`, `tfstool fsck v.img`. On TheTaaJ: `shrinkfs / BLOCKS`, then `df`.
+
+---
+
+## 813 · Shrinking an encrypted TaajFS volume: its seal tree moved inside the old end (shrink-2, J118)
+
+[The entry](journal/813-shrink-2.md)
+
+- `cd taajfs && cargo test --test sealed shrink`: the three encrypted shrink tests (the cut test, about 80 cuts, takes under a second in release).
+- `make shrink64-test` / `make aarch64-shrink-test`: two boots each on two CPUs, the second the encrypted shrink with keyd. A few minutes.
+- By hand: `tfstool --key-file K mkfs v.img 8192 --encrypt`, fill it, `tfstool --key-file K shrink v.img 4096`, `tfstool --key-file K fsck v.img`.
+
+---
+
+## 814 · taajfs's tests: faster under coverage, and the error paths tested (taajfs-tests-1)
+
+[The entry](journal/814-taajfs-tests-1.md)
+
+- `cargo test` in taajfs runs everything whole. `TAAJ_COVERAGE=1 cargo test` runs it as coverage does.
+- `python3 tools/coverage.py taajfs`: about two minutes.
+
+---
+
+## 815 · night-c2: the three shrink branches on main, and what the merge left out
+
+[The entry](journal/815-night-c2.md)
+
+- `cd fileserver && cargo test mounts`
+- `make shrink64-test`, `make aarch64-shrink-test`: two boots each, the second with an encrypted volume at /mnt.

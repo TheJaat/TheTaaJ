@@ -1,6 +1,6 @@
 # Shrinking an encrypted TaajFS volume: its seal tree moved inside the old end (shrink-2, J118)
 
-*Journal entry #NNN · shrink-2, written on TheJat-WSL, 2026-12-12. J118's rest, after shrink-1 (which refused encrypted volumes). Based on `shrink-1`. TaajFS version and crypto version unchanged; TheKernel unchanged (86788af).*
+*Journal entry #813 · shrink-2, written on TheJat-WSL, 2026-12-12. J118's rest, after shrink-1 (which refused encrypted volumes). Based on `shrink-1`. TaajFS version and crypto version unchanged; TheKernel unchanged (86788af).*
 
 ## Why
 

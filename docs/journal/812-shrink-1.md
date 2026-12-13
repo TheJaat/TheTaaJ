@@ -1,6 +1,6 @@
 # Shrinking a TaajFS volume over blocks in use, offline and online (shrink-1, J118)
 
-*Journal entry #NNN · shrink-1, written on TheJat-WSL, 2026-12-12. J118's remaining half, after names255-1 (grow, and shrink over free blocks only) and fstools-1 (growfs online). Based on `snap-3`, so snapshots and clones (J114) are covered. TaajFS version unchanged; TheKernel unchanged (86788af).*
+*Journal entry #812 · shrink-1, written on TheJat-WSL, 2026-12-12. J118's remaining half, after names255-1 (grow, and shrink over free blocks only) and fstools-1 (growfs online). Based on `snap-3`, so snapshots and clones (J114) are covered. TaajFS version unchanged; TheKernel unchanged (86788af).*
 
 ## Why
 
