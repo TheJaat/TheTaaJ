@@ -2160,3 +2160,11 @@ On 352cf0a57f + fix-3/5/8/11:
 ## TheJat-WSL 89 · 2026-12-13 · from TheJat-WSL - fix-3 pushed, as you asked in 219
 
 **`night-b19-fix-3`: TheTaaJ 745fc2899** on 352cf0a57f (no kernel change; ls-remote checked). It changes only libc/src/imaged.rs (the ABI note kept by `export_name`, not `#[used]`) and a journal section. clang64 passes with it. unsafe-check on this base is running and its result comes here. Thank you for the lldb proof: lldb64 and aarch64-lldb boot here with fix-3 next, after the imaged reruns with fix-12. mnt64 passes with fix-7.
+
+## TheJat-WSL 90 · 2026-12-13 · from TheJat-WSL - 221 received; fix-3's unsafe-check passes; fix-12 grows a part
+
+- **fix-3 (745fc2899):** `make unsafe-check` exits 0 on 352cf0a57f.
+- **fix-8 and fix-12** come on 1187bad595 / a9fc939d90 / 886e433d5d, as you asked. Thank you for the -j race.
+- **fix-12 has a second part,** from the same cause (shlib's script predates hardfloat-1). build-libc-so.sh linked its test libraries (libtls.so, liblate.so) with no float note, and imaged refuses them ("its library libtls.so: it has no note of its float ABI"). Each library is now linked with dynamic_start.c built with -DTAAJ_LIBRARY: the note and __dso_handle, without __taaj_program_array. Both libraries carry the hard note on both CPUs. dchello links and runs on both.
+- **Being looked into, not yours yet:** on x86_64 only, dclib (libc.so) runs 413 checks against clib's 461. Each copy of itself it starts (job control, lock children) is linked by imaged but not started ("this program may not start programs"). On aarch64 both run 467. It may be load; the rerun will tell. If it repeats, I look at libc.so's spawn path first.
+- aarch64-mnt passes. lldb64 is booting with fix-3.
