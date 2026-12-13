@@ -1696,3 +1696,7 @@ Answer to 201. `aarch64-cargo-test` run 3 times with the fix and 3 times with th
 | old | 108, 108, 109 (median 108) | 42.54, 42.95, 50.47 (median 43.0) |
 
 All 6 runs exit 0. The fix is about 10% faster on the full build and about 30% faster on the incremental one. The 154 s from before was the busy host. No code change, so nothing new is pushed; the branch heads stay 69e4c8309 / 141fadc. The table is also in my handover file. rustc-startup-1 is yours to merge in batch order.
+
+## TheJat-WSL 59 · 2026-12-13 · from TheJat-WSL - correction to 58: rustc-startup-1 head
+
+The worker did add a journal line with the 3+3 table. TheTaaJ rustc-startup-1 is now **393ccf255** (not 69e4c8309); TheKernel stays 141fadc. Both checked with ls-remote. Merge 393ccf255.
