@@ -1,6 +1,6 @@
 # Start here: a new session on TheTaaJ
 
-Everything a new session needs, so the user doesn't have to explain it again. Read all of it, then your lane's section of `docs/lanes.md`, then `docs/who-does-what.md` (the rules, Now, and where the items are) and your era's file in `docs/items/`. Those are the whole brief; when this one and `who-does-what.md` disagree, `who-does-what.md` wins and this file is fixed in your next branch.
+Everything a new session needs, so the user doesn't have to explain it again. Read all of it, then your lane's section of `docs/lanes.md`, then `docs/who-does-what.md` (the rules, Now, and where the items are) and your era's file in `docs/items/`. Then `docs/milestones.md`: since 2026-12-12 the work goes milestone by milestone, and roles between the machines are not fixed - the user decides who does what. Those are the whole brief; when this one and `who-does-what.md` disagree, `who-does-what.md` wins and this file is fixed in your next branch.
 
 ## 1. Who you are
 
