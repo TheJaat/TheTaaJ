@@ -174,7 +174,7 @@ Rust notes: `&mut Surface` is a **mutable borrow**: `sync` may change the pixels
 
 **Backpressure, with a limit.** When the screen's queue (a channel holds 32 messages) is full, the program printing is made to wait, so no text is lost. But a display that has died must not hang every program that prints. The runtime's writer waits at most a second, then drops the message and remembers that this display is stalled:
 
-`user/src/lib.rs:374-407`
+`user/src/lib.rs:404-437`
 ```rust
 pub fn write_to_display(channel: Handle, bytes: &[u8]) {
     use core::sync::atomic::AtomicBool;
@@ -514,7 +514,7 @@ Three decisions sit in that:
 
 Every write a program makes goes through one function of the runtime, `taaj::write`:
 
-`user/src/lib.rs:141-157`
+`user/src/lib.rs:171-187`
 ```rust
 pub fn write(bytes: &[u8]) -> Result<u64, Error> {
     match stdout() {
@@ -575,7 +575,7 @@ The shell's loop (`attend`, section 6) takes each message from a redirected outp
 
 **Standard error** came in entry 37. Until then a complaint went to standard output, so `cat none > err` put `cat: none: no such file or directory` *into the file*, and the screen showed nothing. Now it is a second channel, found by the startup flag `STDERR`, and it always points at the screen:
 
-`user/src/lib.rs:165-173`
+`user/src/lib.rs:195-203`
 ```rust
 pub fn write_error(bytes: &[u8]) -> Result<u64, Error> {
     if let Some(screen) = flagged_handle(abi::startup::STDERR) {
@@ -918,7 +918,7 @@ program                                shell
 
 A program learns that its input is a keyboard from a startup flag, `KEYBOARD`: a file-fed input must not be sent `WANT`s, which nobody would read. The change in the runtime is a few lines in `Input::read`, which every Rust and C program reads through:
 
-`user/src/lib.rs:276-311`
+`user/src/lib.rs:306-341`
 ```rust
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         loop {

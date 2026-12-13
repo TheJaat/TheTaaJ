@@ -208,7 +208,7 @@ Where it stops: a swimmer pulled out can explain. A killed service cannot; and a
 `user/src/bin/init.rs:195-196`
 ```rust
 /// The file service's ping: "what does this channel allow?"
-const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const FILES_PING: [u8; 11] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 ```
 
 **init's state per watched service:**
@@ -383,7 +383,7 @@ The convention is one constant in the ABI and one library function:
 pub const PING: u8 = 1;
 ```
 
-`user/src/lib.rs:546-568`
+`user/src/lib.rs:599-621`
 ```rust
 /// Answers every ping waiting on `pings` (abi::PING): init's way of
 /// asking a service whether it is still running. Called from the
@@ -1267,7 +1267,7 @@ A service may have a **hold**: a channel to init on which it leaves copies of it
 
 The file-service loop (`serve.rs`, shared by fs, tmp, dev and proc) keeps each open file or directory as `node.ID` (its kind, access, whether it was removed, its path) and each watch as `watch.KEY` (and each live query as `live.KEY`, entry 467). It keeps a node again after a rename or remove, and forgets it when the client closes it. A service started again takes them back:
 
-`user/src/bin/common/serve.rs:653-728`
+`user/src/bin/common/serve.rs:695-770`
 ```rust
     // What the last process left in the hold (K146), once the port is
     // there to bind them to: its open nodes and watches, served again -
@@ -1590,7 +1590,7 @@ Each file service (fs, tmp, dev, proc) has `grant crashes read write` in its fil
 
 The file-service loop checks before serving:
 
-`user/src/bin/common/serve.rs:1028-1042`
+`user/src/bin/common/serve.rs:1157-1171`
 ```rust
     // A request this service died serving twice is refused, unserved
     // (K148): it would only take the service down again, for everyone.
@@ -1611,7 +1611,7 @@ The file-service loop checks before serving:
 
 and clears the record after:
 
-`user/src/bin/common/serve.rs:945-948`
+`user/src/bin/common/serve.rs:1070-1073`
 ```rust
     // Served, and the service lived: no request in the record (K148).
     if let Some(crashes) = service.crashes.as_mut() {

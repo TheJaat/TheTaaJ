@@ -165,8 +165,16 @@ pub const VERSION_INLINE: u32 = 19;
 /// bytes in the superblock after version 8's extension, with a CRC32 of
 /// its own: the volume's for life, whichever disk or partition holds it.
 pub const VERSION_VOLUME_ID: u32 = 20;
+/// Version 21 (K184, tfs-crypt-2): an encrypted volume
+/// (`FEATURE_ENCRYPTED`): every block but the superblocks sealed with
+/// ChaCha20-Poly1305 under a key of its own, the seals kept in a tree
+/// past the volume's last block and that tree's root in the superblock,
+/// whose fields after version 20's are the crypto header (`seal.rs`,
+/// docs/design/taajfs-encryption.md). Code of 20 would read ciphertext
+/// as the tree; it refuses the volume by its version.
+pub const VERSION_ENCRYPTED: u32 = 21;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_VOLUME_ID;
+pub const VERSION_NEWEST: u32 = VERSION_ENCRYPTED;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -176,7 +184,10 @@ pub const FEATURE_QUOTAS: u32 = 2;
 /// for them (COMPRESS_ATTRIBUTE).
 pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED;
+/// A version-21 feature: the volume is encrypted (K184). It needs a
+/// volume id, which every seal is bound to.
+pub const FEATURE_ENCRYPTED: u32 = 32;
 /// A version-20 feature: the superblock holds a volume id (volid-1).
 pub const FEATURE_VOLUME_ID: u32 = 16;
 /// A version-19 feature: files of at most INLINE_MAX bytes kept in their
@@ -185,8 +196,10 @@ pub const FEATURE_INLINE: u32 = 8;
 
 /// The features a volume of `version` may say.
 pub const fn features_of(version: u32) -> u32 {
-    if version >= VERSION_VOLUME_ID {
+    if version >= VERSION_ENCRYPTED {
         FEATURES_KNOWN
+    } else if version >= VERSION_VOLUME_ID {
+        FEATURES_KNOWN & !FEATURE_ENCRYPTED
     } else if version >= VERSION_INLINE {
         FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE
     } else if version >= VERSION_QUOTAS {
@@ -821,6 +834,8 @@ impl Superblock {
             && self.total_blocks != 0
             && self.total_blocks <= max_blocks(self.version)
             && self.features() & !features_of(self.version) == 0
+            // Every seal is bound to the volume id (K184).
+            && (self.features() & FEATURE_ENCRYPTED == 0 || self.features() & FEATURE_VOLUME_ID != 0)
             && self.checksum == self.compute_checksum()
     }
 }

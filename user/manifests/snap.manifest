@@ -1,0 +1,7 @@
+# snap (J114, snap-3): snapshots and clones, asked of the file service the
+# volume is on - the system disk's, /mnt's, or /tmp's (which keeps none). "reader" is the channel for
+# reading, for `snap --reader`: refused, as a program without the right is.
+uses files
+uses mnt
+uses tmp
+uses reader from files.look

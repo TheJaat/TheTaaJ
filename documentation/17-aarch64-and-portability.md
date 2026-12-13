@@ -1088,7 +1088,7 @@ The system call itself, in the Rust handler:
 
 `syscall::dispatch` is the same function the PC calls. The signal lines were added after entry 056 (signals are in [chapter 6](06-processes-and-system-calls.md)). On the program side, `taaj::syscall6` is the one function with a body per CPU:
 
-`user/src/lib.rs:89-106`
+`user/src/lib.rs:98-115`
 ```rust
 /// The raw system call with six arguments. `svc` ("supervisor call")
 /// changes no register by itself, and the kernel returns every one
@@ -1599,7 +1599,7 @@ Entry 060 made the serial port the system's terminal. A user-space driver, `seri
 
 Output is handed to the kernel's log (`debug_write`), so the kernel stays the only writer of the data register: two writers that each check "is there room?" and then write would lose bytes. On this machine the log *is* the screen, so the user library avoids printing everything twice:
 
-`user/src/lib.rs:121`
+`user/src/lib.rs:151`
 ```rust
 pub const LOG_IS_SCREEN: bool = cfg!(not(target_arch = "x86_64"));
 ```
