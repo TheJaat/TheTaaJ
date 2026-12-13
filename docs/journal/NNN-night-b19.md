@@ -203,3 +203,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `imaged64` and `aarch64-imaged`, once fix-12 let dlopentest's libraries load: "dlopentest: FAILED: RTLD_NEXT from liblate.so did not find liblatedep.so's dep_add".
 - Cause: liblate.c's `late_next` is `return dlsym(RTLD_NEXT, name);`, and clang at -O2 made it a tail call on both CPUs (`jmpq *dlsym@GOT`, `br x2`). dlsym (libc/c/dlfcn.c) knows its caller by `__builtin_return_address(0)`, which was then the program's: RTLD_NEXT searched the objects after the program, and liblate.so, loaded local, has its scope apart.
 - Fix: `late_next` is `__attribute__((disable_tail_calls))`, so dlsym is called from liblate.so. The disassembly has `callq` and `blr` now. RTLD_NEXT itself was right.
+
+### night-b19-fix-8 (TheJat-WSL, run 2)
+- Evidence: `bigendian-net`: "unsupported operation: `open` not available when isolation is enabled", in `net/tests/http_client.rs`.
+- Cause: the HTTP client's tests read their recorded answers (`tests/responses/*.http`) from the disk at their run; Miri, which runs them as s390x, cannot open a file. It was so on main too, where the part had not been run with Miri.
+- Fix: the seven recorded answers are taken in with `include_bytes!` when the test is built. The tests are the same, and they run under Miri now.
