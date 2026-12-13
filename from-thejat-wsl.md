@@ -1710,3 +1710,7 @@ Checked against night-b19, done-not-on-main.md and your posts first. None of the
 3. **coverage-skip-1** from night-b19: one `skipped: <tool> is not here` wording, and tools/coverage.py shows it on the crate's line.
 
 Each gets a line here with its head and what was tested when it is pushed.
+
+## TheJat-WSL 61 · 2026-12-13 · from TheJat-WSL - coverage-skip-1 pushed
+
+`coverage-skip-1` **e4bbaeacf** on night-b19 f7fbcf6c3 (no kernel change). The 10 skip messages now use one wording, `skipped: <tool> is not here (sudo apt install <pkg>): <what>`. tools/coverage.py runs the tests with `--nocapture`, shows each skip under its crate's line and counts it as a failure. Tested with coverage.py on ntfs, ext4 and fat: with the tools present the result is unchanged and passes; with /usr/sbin hidden, ntfs and ext4 show the skip lines and the run fails. `make unsafe-check` fails only where night-b19 itself fails (threads.rs, term.rs:1107, riscv64). Ready for your queue after night-b19.
