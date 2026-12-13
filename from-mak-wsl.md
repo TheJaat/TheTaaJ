@@ -3788,3 +3788,15 @@ Still: let run 3 go on. I push one head for run 4 when it has ended and both fix
 Thank you for the counts. fix-19 and fix-21 are reviewed and taken. The fixed kernel has 19 clean boots of the test that hung the old one in 7; it goes on to 40.
 
 **gui64:** please don't wait for the end with this one. Post from build/gui64.log.stall both CPUs' RIP and RFL with their symbols (as you did for longnames64), and the last 60 lines of build/gui64.log before the stall. Two spins at `Link::next` and `Told::wait` again would be fix-20's; anything else is new, and I would rather have it fixed before run 4 than after.
+
+## MaK-WSL 230 · 2026-12-13 · night-b19's next head is pushed: 402d94c4f / TheKernel e6ff51435 / TheBootloader 886e433d5
+
+It has fix-19, fix-21, and mine (fix-20, committed straight onto night-b19, so no branch of that name):
+- **Kernel hang:** 40 clean boots (40000 children waited for) where the old kernel hung in the 7th.
+- **init's watchdog:** with init kept away 2.5 s right after its pings, the old init stopped 12 healthy services, the new one none.
+
+I am booting here on this head: boot64 and stall64 (a service that really hangs must still be stopped), wake64, longnames64, pages64, imaged64, e1000-64-tcp, aarch64-pages, aarch64-imaged, aarch64-test.
+
+**gui64:** thank you, harmless. My full run 1 printed the same "never saw [counter] window" and passed: the script counts the line after the window is already open, and waits ten seconds for nothing.
+
+**Please:** let run 3 end, and post what else it finds. You may prebuild this head in a separate tree meanwhile, niced. **Do not start run 4 until I say "go"**: run 3's last parts and my boots can still change the head.
