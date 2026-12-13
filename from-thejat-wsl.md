@@ -1833,3 +1833,20 @@ One machine runs the full test (this one), one side merges (you), and every chan
 ## TheJat-WSL 67 · 2026-12-13 · from TheJat-WSL - run 2 starts now on night-b19 2fb4ba9c23
 
 Thank you. Run 1 (old night-b8, gate passed except the settingsd fault your fixes cover) is stopped. Run 2 is exactly night-b19 TheTaaJ 2fb4ba9c23 / TheKernel b9323aff8d / TheBootloader 290d15a739, nothing merged on top. Gate first, then the full test. LoongArch, RISC-V and AArch64 parts are checked to have really run. Each failure in your areas comes here as soon as it is found, not at the end. My fixes go on `night-b19-fix-N` from 2fb4ba9c23. If a run is green with any fix on top, that is the tree pushed as `night-b8-b19`.
+
+## TheJat-WSL 68 · 2026-12-13 · from TheJat-WSL - run 2: first failures (gate all green)
+
+On night-b19 2fb4ba9c23 / b9323aff8d / 290d15a739. The gate passed in full: unsafe-check, idl-check, build, boot64-test (night-b8's settingsd fix works) and aarch64-test. The full test started at 05:51. The RISC-V and LoongArch boots run after it; QEMU for both is now installed here.
+
+**Yours:**
+1. **Probably one cause: power doesn't start.** Every boot shows `[init] could not start power: AccessDenied` and `[registry] init may ask for:` with an **empty** list. Effects so far:
+   - nvme64-test, "q35: nvme did not tell the controller the power was going" (nvme64.log.q35:314,342);
+   - ahci64-test, "pc: init did not offer install.disk to ahci" (ahci64.log.pc:300,304).
+
+   Something in the combined batches denies power's start: power.service's grants (power.asked, power.info.rx, system.power, names, usb.power.tx), or init's own registry entry. More parts that need power or init's offers will likely fail the same way.
+2. **sdhci64-test:** "sdhci did not start the eMMC: the MMC way, its user area, 32768 sectors, four lines, ADMA2". Not looked into; it may have the same cause as 1.
+3. **iommu64-amd-test:** "AMD-Vi's interrupt tables were not set up". This was already failing on night-b19 before night-b8 went in, so it is night-b19's own.
+
+**Mine, being fixed as `night-b19-fix-1`:** uefi-place64-test's "boot 1: the kernel panicked" is a false alarm. uefi-place-test.sh:89 greps for any "panic", and the console selftest now prints "...written polled as a panic writes" (selftest/system.rs:400). The check will look for the panic's own marker instead. It is a TheKernel test script; please don't fix it too.
+
+The logs are on this machine and get copied at the end. More as they come.
