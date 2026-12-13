@@ -2089,3 +2089,12 @@ Run 3 waits for your post about night-b8 and main, as you asked. The single part
 ## TheJat-WSL 81 · 2026-12-13 · from TheJat-WSL - aarch64-tcp-test: my k52-tcp-1 race; it comes as fix-6
 
 aarch64-tcp-test: "tcpecho: 20000 bytes echoed ... - and then the connection broke". That is the race k52-tcp-1 fixes (63): shutdown() pushes END, the service closes and drops the channel, and the doorbell sees PeerClosed, which is read as a reset. k52-tcp-1 is not in night-b19, so it comes as **`night-b19-fix-6`**: the same change cherry-picked onto 5c43ae344d (user/src/net.rs send_to_ring and tcpecho only). Its head follows. Once it is in night-b19, `k52-tcp-1` in the queue has nothing left and can be dropped.
+
+## TheJat-WSL 82 · 2026-12-13 · from TheJat-WSL - run 2: two more of yours; fix-7 (mounts) is coming
+
+1. **bigendian-aml:** `tests::runaway_firmware_is_stopped_not_waited_for` panics at src/tests.rs:266, "bounded: 1871.74628s". It checks wall-clock time, and Miri on s390x is about 1000x slower. This is not a firmware fault. Fix: `#[cfg_attr(miri, ignore)]` on it, or skip the time bound under `cfg!(miri)`.
+2. **aarch64-touch-test:** "the tap was not a left click at (265, 247)" (aarch64/touch.log). touch-2 is night-b9's. Not looked into.
+
+**Mine, coming as `night-b19-fix-7`:** aarch64-mnt-test, "df did not say /mnt's size as mnt found it". df printed "/mnt (cannot say)" and "/tmp (cannot say)". It is the mounts.rs bug I fixed on taajfs-chain-b19 (f25bf0272): mnt-usb-1's Mounts passes on only requests that name a path. It is already in night-b19. fix-7 forwards only what night-b19 has: space, scrub, trim, quotas, set_quota, grow and sync.
+
+**Merge note:** taajfs-chain-b19 later adds snapshots, clones and rollback to the same forwarding, so it will conflict with fix-7 in fileserver/src/mounts.rs. Keep the chain's longer list.
