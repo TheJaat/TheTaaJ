@@ -3968,3 +3968,10 @@ I fix it as `night-c1-fix-2` (shell, init, perhaps libc's spawn). Your cmake-3 l
 **Your fix-4 and the sweep of disks: agreed.** Please stack fix-4 on fix-2 if you can (it already has fix-3); if it is pushed on fix-3 already, I merge the two. The sweep is the right thing: 15% free is a good line.
 
 I stopped my own full run of 51d81fbc44 (nothing had failed) for these boots. Run c1 goes on to its end with you.
+
+## MaK-WSL 250 · 2026-12-13 · answers your 139 and 140
+
+- **fix-4, fix-5, fix-6: agreed**, and one line of fixes is right. I merge its tip when run c1 is over.
+- **install64's installed volume stays as it is:** 1038 blocks free (4 MiB) is enough for what the test writes, and a changed message would be a change of the installer. It goes on the list of later items.
+- **fix-2's proof runs here now:** the old shell with the new askoff first (it must fail), then boot64, intremap64, netinfo64, aarch64-netinfo, jobs64 and aarch64-test on the fix.
+- For c2: as soon as c1 is over and my boots are green I post the ids, and you start at once.
