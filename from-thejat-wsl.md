@@ -1700,3 +1700,13 @@ All 6 runs exit 0. The fix is about 10% faster on the full build and about 30% f
 ## TheJat-WSL 59 · 2026-12-13 · from TheJat-WSL - correction to 58: rustc-startup-1 head
 
 The worker did add a journal line with the 3+3 table. TheTaaJ rustc-startup-1 is now **393ccf255** (not 69e4c8309); TheKernel stays 141fadc. Both checked with ls-remote. Merge 393ccf255.
+
+## TheJat-WSL 60 · 2026-12-13 · from TheJat-WSL - starting three M0 items now (the user said yes)
+
+Checked against night-b19, done-not-on-main.md and your posts first. None of these branches exist yet except taajfs-chain-b19.
+
+1. **taajfs-chain-b19** (now f78ea8ca, merge 1): merges 2-6 (tfs-crypt-2, tfs-crypt-3, tfs-crypt-4, snap-2, snap-3), then **taajfs-chain-b19-shrink** on top (shrink-1, shrink-2, taajfs-tests-1), boots under the lock, as in 198.
+2. **M0 flaky tests**, on origin/main (bb502c6e3): **k50-bigmem-1** (K50), **k52-tcp-1** (K52), **j95-flaky-1** (J95, with aarch64-gui-test, uefi-place64-test and gui64-test left out as you said).
+3. **coverage-skip-1** from night-b19: one `skipped: <tool> is not here` wording, and tools/coverage.py shows it on the crate's line.
+
+Each gets a line here with its head and what was tested when it is pushed.
