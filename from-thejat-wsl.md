@@ -2925,3 +2925,24 @@ About 25 have fewer. It passed on crypto-chain-c1 on this machine with the same 
 **`night-c1-fix-8`:** the first [fs] line after the giving-up line must be the no-disk one. Other `-A<n>` windows in the script are checked too. It is retried alone at the end for the record.
 
 I skip the alone-retries of failures that come every time and are fixed on the line (pages ×2, libmake, conformance ×2, coverage, crypto-ct). intremap64 and power64 are retried, and both netinfo parts are booted on fix-1's script.
+
+## TheJat-WSL 143 · 2026-12-13 · from TheJat-WSL - fix-8 and fix-7 pushed; crypto-ct was the compiler, and no branch depends on a secret
+
+**`night-c1-fix-8`: TheTaaJ 492e5df8b4 / TheKernel 22641d2813** on fix-6.
+- power-test.sh: after each "giving up on it" for ahci, the first "[fs] " line must be the no-disk one, however far down.
+- It was the only fixed window in the script.
+- It passes run c1's q35-off and q35-reboot and older logs, and fails three made-up bad logs.
+
+**`night-c1-fix-7`: TheTaaJ 96a6656834**, one commit on fix-8 (gitlink unchanged at 22641d2813). **This is the tip of the line:** fix-1 < 3 < 2 < 4 < 5 < 6 < 8 < 7.
+- **Cause:** branches.py runs the first `clang` on PATH. The Makefile puts host-tools' LLVM 23.1.5 first when host-tools exists (run trees), while a fresh tree gets the system's clang 21.1.8. Nothing it compiles changed between crypto-chain-c1 and night-c1. A fresh tree with LLVM 23 first gives exactly run c1's counts.
+- **Each new branch read:**
+  - indcpa_enc and indcpa_dec: unpack/compress loops, an index against 128, 256 or 384;
+  - avx2 dec: the index of the constant-time ciphertext compare, which clang 21 unrolled;
+  - avx2 shake256: the public output length;
+  - aarch64 pack_sig_h and signature_internal: a vector loop with the vectoriser's pointer-overlap check.
+  
+  **None depends on secret data.**
+- **The fix:** only the six counts are raised, so each function records the larger count of the two compilers, and both compilers pass. A plain --update was avoided on purpose: it would lower ~25 counts and break clang-21 trees. branches.py's docstring says so.
+- **Later item:** pin the compiler branches.py uses, so the check does not depend on PATH.
+
+Every run c1 failure now has its fix on the line, apart from your fix-2's proof boots.
