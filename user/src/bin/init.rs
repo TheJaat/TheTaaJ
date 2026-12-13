@@ -3164,7 +3164,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
         let flags = u64::from(run.flags);
         // GROUP: a group of processes to start it in (K100), its handle
         // after the descriptors'.
-        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP) == 0
+        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | u64::from(abi::init::SHELL)) == 0
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
@@ -3295,8 +3295,8 @@ fn serve_request(launcher: Handle, requests: Handle) {
     let mut length = 0;
     // Without GROUP: it is set again below with the group handed over,
     // the asker's or one of init's choosing - never a bit without its
-    // handle.
-    let mut flags = u64::from(run.flags) & !abi::startup::GROUP;
+    // handle. Nor SHELL, which is for the log line below only.
+    let mut flags = u64::from(run.flags) & !(abi::startup::GROUP | u64::from(abi::init::SHELL));
     if run.has_descriptors() {
         flags |= DESCRIPTORS;
     }
@@ -3358,8 +3358,8 @@ fn serve_request(launcher: Handle, requests: Handle) {
     match result {
         Ok(process) => {
             // For the shell, or for a program it let start programs
-            // (abi::init::REPLY).
-            let asker = if run.replies_apart() { "a program" } else { "the shell" };
+            // (abi::init::SHELL).
+            let asker = if run.for_shell() { "the shell" } else { "a program" };
             // The reply first, then the log line (spawn-3): a line to the
             // kernel's log costs 0.1-3 ms here (the serial port's
             // interrupt, filled byte by byte, often on this CPU), which

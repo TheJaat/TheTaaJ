@@ -40,7 +40,7 @@ impl Version {
     }
 }
 
-/// A program started. `kind` is BUILT_IN (1) or IMAGE (2), plus REPLY 0x80, ENVIRONMENT 0x40, DESCRIPTORS 0x20 and LOG 0x10; `flags` (two bytes, little-endian, since version 2) are abi::startup's handle flags (STDOUT, SERVICES, STDIN, STDERR, KEYBOARD, SCREEN), and GROUP (1 << 10, K100): a group of processes to start the program in. `name` is not empty. Without ENVIRONMENT, `arguments` is the command line, words each ending in a zero byte; with it, see RunWithEnvironment. The handles vary, so none are listed: the image if IMAGE, one per flag set, the descriptors' channel if DESCRIPTORS, the group if GROUP, and last a channel for the answer if REPLY.
+/// A program started. `kind` is BUILT_IN (1) or IMAGE (2), plus REPLY 0x80, ENVIRONMENT 0x40, DESCRIPTORS 0x20 and LOG 0x10; `flags` (two bytes, little-endian, since version 2) are abi::startup's handle flags (STDOUT, SERVICES, STDIN, STDERR, KEYBOARD, SCREEN), and GROUP (1 << 10, K100): a group of processes to start the program in; and SHELL (1 << 15), which is not one: a shell asks, and init's log says so. `name` is not empty. Without ENVIRONMENT, `arguments` is the command line, words each ending in a zero byte; with it, see RunWithEnvironment. The handles vary, so none are listed: the image if IMAGE, one per flag set, the descriptors' channel if DESCRIPTORS, the group if GROUP, and last a channel for the answer if REPLY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Run<'a> {
     pub kind: u8,

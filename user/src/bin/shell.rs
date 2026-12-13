@@ -4,7 +4,8 @@
 //! the shell works with it asks for there, by name (taaj::services):
 //!   keys        the channel from the keyboard driver (receive only)
 //!   display     the channel to the display (send only)
-//!   init        the request channel to init: "start this program"
+//!   init        the request channel to init: "start this program" (it
+//!               answers on a channel the request brings)
 //!   system      the system handle: looking at memory and processes
 //!   files       the request channel to the file service
 //!   files.look  the same, for requests that only read
@@ -2585,10 +2586,28 @@ impl Shell {
                 }
             },
         };
-        let mut handles = [0u64; 6];
+        // Where init answers: a channel of this request's own
+        // (abi::init::REPLY), not the request channel. Its other end is
+        // shared by every program given "init": `with programs askoff`
+        // read there beside this shell, met this shell's answer, gave up,
+        // and its own came when it had gone. This shell took that for the
+        // next command's, and was one answer behind from there on: it
+        // waited for the command before, for ever when that one slept
+        // (intremap64-test, night-c1).
+        let (answer, theirs) = match taaj::channel_create() {
+            Ok(pair) => pair,
+            Err(error) => {
+                close_all([image, stdout, services, stdin, stderr].into_iter().flatten());
+                tell!(self, "run: {name}: no channel for init's answer: {error:?}\n");
+                return None;
+            }
+        };
+        // The five below, the group and the answer's.
+        let mut handles = [0u64; 7];
         let mut count = 0;
         // SCREEN brings no handle: it says what the output is.
-        let mut flags = if on_screen && stdout.is_some() { abi::startup::SCREEN as u16 } else { 0 };
+        // SHELL: init's log says who asked.
+        let mut flags = abi::init::SHELL | if on_screen && stdout.is_some() { abi::startup::SCREEN as u16 } else { 0 };
         // Nor does KEYBOARD: it says what the input is - one that
         // sends nothing until the program asks.
         if keyboard && stdin.is_some() {
@@ -2621,6 +2640,8 @@ impl Shell {
             count += 1;
             flags |= abi::startup::GROUP as u16;
         }
+        handles[count] = theirs; // the answer's, always last
+        count += 1;
         let handles = &handles[..count];
         // A copy: the borrow of the directory must not last while the
         // program runs.
@@ -2632,7 +2653,7 @@ impl Shell {
         let request = abi::init::Run {
             // The programs it runs may write the kernel's log too (K111):
             // the window programs say what they do there.
-            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG,
+            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG | abi::init::REPLY,
             flags,
             name,
             directory: &directory,
@@ -2641,17 +2662,21 @@ impl Shell {
         };
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let sent = match (self.init, request.encode(&mut message)) {
-            (Some(init), Some(length)) => taaj::send(init, &message[..length], handles).map(|()| init),
+            (Some(init), Some(length)) => taaj::send(init, &message[..length], handles),
             _ => Err(Error::InvalidArgument),
         };
-        let Ok(init) = sent else {
-            close_all(handles.iter().copied()); // not sent: still ours
+        if sent.is_err() {
+            close_all(handles.iter().copied().chain([answer])); // not sent: still ours
             self.tell(b"cannot reach init: cannot run programs\n");
             return None;
-        };
+        }
         let mut reply = [0u8; 64];
         let mut handle = [0u64; 1];
-        match taaj::receive(init, &mut reply, &mut handle) {
+        // An init that ends with the request in hand closes its end: an
+        // error here, not a wait for ever.
+        let answered = taaj::receive(answer, &mut reply, &mut handle);
+        let _ = taaj::close(answer);
+        match answered {
             Ok((2, 1)) if &reply[..2] == b"ok" => {
                 // SIGCHLD when it ends (shell-7, `trap CMD CHLD`), as libc
                 // asks for its children. Not caught, the kernel drops it
