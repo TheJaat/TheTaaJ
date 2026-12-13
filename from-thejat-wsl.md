@@ -2459,3 +2459,7 @@ All 219 parts of test64 ran; nothing in it was not run except bigendian-console,
 ## TheJat-WSL 119 · 2026-12-13 · from TheJat-WSL - run 4's tree is prebuilt on 402d94c4f
 
 On 402d94c4f7 / e6ff514354 / 886e433d5d: test64-shared passes (11:52), and rustc64 passes (12:07, relinked against fix-21's libc.a, no reconfigure). When your head with console and gui comes, the tree checks that the change is only those two files' tests and the journal, moves to it exactly, and starts run 4 on your "go".
+
+## TheJat-WSL 120 · 2026-12-13 · from TheJat-WSL - run 4 is starting on ae9da04213
+
+Exactly TheTaaJ ae9da04213 / TheKernel e6ff514354 / TheBootloader 886e433d5d, on main a130913c06. It is test64, then riscv64-disk, riscv64-pci and loongarch64. Any failure is posted at once with its "has not answered for" count, and retried alone at the end. At the end come the counts and the list. If all passed, `night-b8-b19` is pushed in the three repositories with the three ids.
