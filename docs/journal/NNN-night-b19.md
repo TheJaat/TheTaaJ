@@ -158,3 +158,8 @@ Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `pow
 - Evidence: `riscv64-test`, now really run here (qemu-system-riscv64 10.2.1): every boot panics in the kernel's user self-test, `("ctls", Some(256))` where 0 was wanted; ctls said "[ctls] FAILED (256)".
 - Cause: 256 is ctls's offset check (its thread-local template linked 32 bytes past 64). ctls's `_Alignas(64)` thread-local is never written, so clang 21 at -O2 took it for a constant and left it out: the template's alignment was 4 (PT_TLS p_align 0x4), and its address modulo 4 is not 32.
 - Fix: the variable is `volatile`. The object's .tdata is 64-aligned again, with `aligned` at 0x40.
+
+### night-b19-fix-5 (TheJat-WSL, run 2)
+- Evidence: `bigendian-fileserver`: "unsupported operation: `statx` not available when isolation is enabled", in `ext4::tests` (ext4.rs's `volume()`, looking for the host's mkfs.ext4).
+- Cause: the ext4 and NTFS stores' tests (ext4-1, ntfs-1, longnames-stores-1) make their volumes with the host's tools; Miri, which runs the crate's tests as s390x, cannot look at the host or start a program. It was so on main too, where the part had not been run with Miri.
+- Fix: their `volume()` gives None under Miri, as when the tool is not installed, and `long_names`' ext4 and NTFS tests are ignored under Miri. Every other test still runs there.

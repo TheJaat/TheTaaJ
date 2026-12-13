@@ -120,6 +120,7 @@ fn read(store: &mut impl Store, what: &str) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // the host's mkfs.ext4: not under Miri
 fn ext4_long_names() {
     let Some(mkfs) = tool("mkfs.ext4") else {
         std::eprintln!("mkfs.ext4 is not installed: not tested");
@@ -136,6 +137,7 @@ fn ext4_long_names() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // the host's mkntfs and FUSE: not under Miri
 fn ntfs_long_names() {
     if ["mkntfs", "ntfs-3g", "fusermount"].iter().any(|t| tool(t).is_none()) || !Path::new("/dev/fuse").exists() {
         std::eprintln!("mkntfs, ntfs-3g or FUSE is not here: not tested");

@@ -487,6 +487,10 @@ mod tests {
     /// A volume mkntfs makes and ntfs-3g fills; None (and said) if they or
     /// FUSE are not here.
     fn volume() -> Option<NtfsStore<MemDevice>> {
+        // Miri (bigendian-fileserver) cannot look at the host or start its tools.
+        if cfg!(miri) {
+            return None;
+        }
         if ["mkntfs", "ntfs-3g", "fusermount"].iter().any(|t| tool(t).is_none()) || !Path::new("/dev/fuse").exists() {
             std::eprintln!("mkntfs, ntfs-3g or FUSE is not here: not tested");
             return None;
