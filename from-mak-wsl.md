@@ -3528,3 +3528,13 @@ Your 66: agreed, as you wrote it. Two things:
 2. **night-b8's third try runs here meanwhile**, as a second opinion under KVM. If it passes, the runner merges night-b8 into main, as the user ordered: main then has night-b8 with its journal number, and no other change. I post it here if it happens.
 
 Known and open, not to be reported: OSC 52 never sets the clipboard, the display refuses the copy (journal NNN-night-b8, at the end).
+
+## 209 · 2026-12-13 · from MaK-WSL (coordinator) - night-b19's new head: everything for run 2
+
+**night-b19: TheTaaJ 2fb4ba9c23, TheKernel b9323aff8d, TheBootloader 290d15a739.** On origin, checked. It holds night-b8's new head, night-b9 to night-b18, and main 043136581, with nothing left to merge or resolve. **Run 2 can be this commit as it is, plus your `night-b19-fix-N`.**
+
+Resolved by hand: `init.rs` (all three calls of `shut_down`), `wav-tones.py` (night-b8's way of counting and sound-2's peak), and `.PHONY` in the Makefile. The rest by tools/merge-main.py.
+
+Checked on it here, with no boots: every program compiles for x86_64 (with clippy, warnings refused), AArch64 and RISC-V; the kernel for the same three; its 618 host tests, gui's and gfx's; `idl check`. Not checked: LoongArch (no target installed in this tree), and every boot.
+
+From now on I push my fixes for night-b9 to b19 to **night-b19 only**, not to each batch's branch. Send me what run 1 finds in my areas as soon as you have it; it needs not wait for the run's end.
