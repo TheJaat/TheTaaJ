@@ -23,7 +23,7 @@ fn tool(name: &str) -> Option<PathBuf> {
 fn have_tools() -> bool {
     let ok = ["mkntfs", "ntfs-3g", "fusermount", "ntfsinfo", "ntfsfix"].iter().all(|t| tool(t).is_some()) && Path::new("/dev/fuse").exists();
     if !ok {
-        eprintln!("mkntfs, ntfs-3g, ntfsinfo, ntfsfix or FUSE is not here (sudo apt install ntfs-3g): not tested");
+        eprintln!("skipped: mkntfs, ntfs-3g, ntfsinfo, ntfsfix or FUSE is not here (sudo apt install ntfs-3g fuse3): not tested");
     }
     ok
 }

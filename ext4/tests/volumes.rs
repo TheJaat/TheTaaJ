@@ -34,7 +34,7 @@ fn tool(name: &str) -> Option<PathBuf> {
 fn have_tools() -> bool {
     let ok = tool("mkfs.ext4").is_some() && tool("e2fsck").is_some();
     if !ok {
-        eprintln!("mkfs.ext4 or e2fsck is not installed (sudo apt install e2fsprogs): not tested");
+        eprintln!("skipped: mkfs.ext4 or e2fsck is not here (sudo apt install e2fsprogs): not tested");
     }
     ok
 }
@@ -494,7 +494,7 @@ fn probe_journal_writes() -> bool {
     fs::write(&image, make_volume("jo-probe", &tree, &["-b", "1024", "-N", "64"], 2)).unwrap();
     let ok = !debugfs(&image, "jo\njc\n").contains("Unknown request");
     if !ok {
-        eprintln!("this debugfs has no jo/jw/jc: unclean volumes not tested");
+        eprintln!("skipped: a debugfs with jo/jw/jc is not here (sudo apt install e2fsprogs, 1.46 or later): unclean volumes not tested");
     }
     fs::remove_dir_all(&dir).unwrap();
     ok
