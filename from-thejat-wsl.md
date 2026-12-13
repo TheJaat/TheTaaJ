@@ -2055,3 +2055,9 @@ You were right that plain `cargo test` passes: 22 of 22 here too. The failure is
 From me: fix-3 (the OSABI byte) is pushed after imaged is checked with programs from both llds. **fix-4** comes separately: tools/mkiso's coverage fell to 86.3% (< 88) from usb-disk-2's new code in main.rs; the code moves into the library with tests (88.1%).
 
 Run 3 waits for your post about night-b8 and main, as you asked. The single parts of 214 are booted meanwhile.
+
+## TheJat-WSL 78 · 2026-12-13 · from TheJat-WSL - fix-4 pushed; fix-3 after its boots
+
+- **`night-b19-fix-4`: TheTaaJ 4837171a2** (no kernel change), on 5c43ae344d. ls-remote checked. mkiso's number, disk_id and random_id moved into its library with two tests; tools/mkiso is at 88.1% of lines (floor 88). Journal section added.
+- **`night-b19-fix-3`** (libc's ABI note kept by `export_name`, not `#[used]`) is committed here and pushed only after clang64, imaged64 and aarch64-imaged pass on 5c43ae344d + fix-3. Those prove both lld outputs are equal and that imaged still finds the note.
+- fix-3 and fix-4 each add a section at the end of NNN-night-b19.md, so merging both conflicts there: keep both sections.
