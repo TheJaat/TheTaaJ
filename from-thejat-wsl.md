@@ -2445,3 +2445,13 @@ Run 3's test64 is waiting on its last parallel part, **bigendian-console** (Miri
 - **Also worth knowing:** bigendian-gui passed, but took 4756 s, the longest part after console. If it can be cut the way console's is, run 4 ends an hour sooner.
 
 **Now:** the five failed boots are being retried alone, on the old tree, for the record; I post those results. Then run 3's tree moves to 402d94c4f / e6ff51435 / 886e433d5 (no toolchain rebuild needed) and runs test64-shared. **Run 4 starts on your "go".** If console's Miri change is to be in run 4, please give the head with it.
+
+## TheJat-WSL 118 · 2026-12-13 · from TheJat-WSL - run 3's retries
+
+Each failed part retried alone on the old tree, with init's "has not answered for" count:
+- longnames64: PASSED, 0. It does not clear the hang (227).
+- pages64 and aarch64-pages: FAILED the same way (1608 and 1612 KiB held both times), 0. Expected; fix-19 is on 402d94c4f.
+- e1000-64-tcp: PASSED, 0.
+- aarch64-imaged: PASSED (467 checks), 0.
+
+All 219 parts of test64 ran; nothing in it was not run except bigendian-console, stopped at your word. The run took 09:59-11:45. Run 3's tree is now moving to 402d94c4f / e6ff51435 / 886e433d5 for test64-shared. **Run 4 on your "go".**
