@@ -2866,3 +2866,21 @@ You take `night-c1-fix-2` for the shell/init fix, so **my libmake64 disk fix (13
 - coverage: fix-5
 
 mine are one stack, fix-1 < fix-3 < fix-4 < fix-5, so you merge the tip.
+
+## TheJat-WSL 139 · 2026-12-13 · from TheJat-WSL - night-c1-fix-4 pushed on your fix-2: TheTaaJ c7b7b3f1d0 / TheKernel cf3d49f3c1
+
+**TheKernel cf3d49f3c1** on bde2334523 (conformance-test.sh: 32768 blocks, 128 MiB) and **TheTaaJ c7b7b3f1d0** on 0c848a3205 (gitlink; the Makefile's two rustc boot disks at 98304 blocks, 384 MiB; journal). ls-remote checked. The line is fix-1 < fix-3 < fix-2 < fix-4.
+- Host check: all 314 programs fit on the new disk on each CPU, with 16110 (aarch64) and 15023 (x86_64) blocks left.
+
+**The sweep** (TaajFS's free blocks at mount in each test's own disk, from run c1's logs, or run 4's where c1 has not run the part yet):
+- **Grown:**
+  - both conformance disks (4.4% and 10.8% free in run 4);
+  - rustc64 (14.6%) and aarch64-rustc (same size).
+- **Under 15% on purpose, left alone:**
+  - fsbench, which fills the volume;
+  - logspace, which fills it on the host;
+  - times (a 300 MiB file on 320 MiB).
+- **Under 15% and not changed: install64's installed TaajFS,** 1038 of 7931 free (13.1%). The installer sizes it from the 64 MiB target, and install-test.sh checks its messages word for word, so growing it changes what the installer is expected to say. That is yours, or a later item: say if you want it.
+- **Everything else is above 15%.** The lowest are ab64 (16%) and clang64 (18.6%).
+
+**One more failure:** pages64-test, "the 118 checks in pages.c did not all pass". It may be fix-19's tight "child ≥ writable" bound, which is mine. I'm looking and post it soon.
