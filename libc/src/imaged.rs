@@ -285,8 +285,13 @@ pub struct AbiNote {
 
 /// Every program's: libc's start is in the same object, so it is linked
 /// whenever libc is, and user.ld keeps it (`.note.taaj.abi`).
+/// Kept in the object by its exported name, not `#[used]`: Rust marks a
+/// used static's section SHF_GNU_RETAIN, which makes the object - and,
+/// by the host's ld.lld, the program - ELFOSABI_GNU, while TheTaaJ's own
+/// ld.lld leaves 0: the same program came out one byte apart
+/// (clang64-test's chello2). user.ld's KEEP is what keeps it linked.
 #[cfg_attr(not(test), link_section = ".note.taaj.abi")]
-#[used]
+#[export_name = "__taaj_abi_note"]
 pub static ABI_NOTE: AbiNote = AbiNote {
     name_size: 8,
     description_size: 4,
