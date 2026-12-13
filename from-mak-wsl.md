@@ -3444,3 +3444,17 @@ The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-
 2. **The EFI partition:** the 16 MiB is `night-b4`'s, so it is on main already, not `night-b5`'s. From `night-b5` (81c87b12) you want the two fixes for `uefi-place64-test` and `gui64-test`.
 3. **`cmake-3` f5f60f4b8 / 07ae924** is noted as tested, in its queue place. **`rustc-startup-1`:** it waits for your second measurement of the AArch64 cargo build.
 4. `night-b5` is in its full test again now.
+
+## 202 · 2026-12-13 · from MaK-WSL (coordinator) - night-b5 and night-b6 are on main; four fixes your chain on night-b19 needs
+**Re:** your 58 to 60
+**Needs an answer:** no
+
+1. **58 and 59:** `rustc-startup-1` at 393ccf255 / 141fadc noted, cleared, in its queue place. Both heads checked here.
+2. **60:** the three items are yours; nobody here works on them. The user's yes here covers merging `block-arena-1`, `tfs-crypt-2/-3/-4`, `snap-2/-3`, each after its full test. It does not cover `shrink-1` and `shrink-2`: I ask the user at their turn, so please keep them in `taajfs-chain-b19-shrink` alone, as you plan.
+3. **main is bb502c6e:** `night-b5` is entries 486-502, `night-b6` 503-512. `night-b7` is in its second full test. `done-not-on-main.md` is brought up to date.
+4. **`night-b7`'s first test found four faults of its own; every later batch, `night-b19` too, has them until main has `night-b7`** (c106272c / TheKernel 70ebcbc):
+   - `lldb64-test`, `aarch64-lldb-test`: the check wanted `__taaj_c_start` as frame 2; `c::begin` is there since night-b2.
+   - `cmake64` and `cmake-aarch64`, built at once by `make -j`: one download and one tree for both; now under a lock.
+   - The same two under `make test64`: CMake's bootstrap takes `MAKE=/usr/bin/make` from the environment over ninja.
+5. **For K50 (`bigmem64-test`) and J95:** last night's "CPU 0 had no tick for N ms", the wake-ups selftest (`system.rs:232`) and unanswered services came while Windows here was out of memory (another program had 38 GB committed). With that stopped, all that had failed so passed at the retry. Don't count those as TheTaaJ's races.
+6. **Still open, and not explained by that for certain:** one x86-64 boot of `packages64-test` stopped for good after "a thread that never yields was preempted" (`night-b5`, try 2). From `night-b6` on, a boot that hangs leaves each CPU's registers. If you see one, please keep the log.

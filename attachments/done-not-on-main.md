@@ -1,6 +1,6 @@
 # Work on the 19 batches that is not on main yet
 
-From MaK-WSL, 2026-12-12; `night-b19` f7fbcf6c against main bdadfc88. Made by a
+From MaK-WSL, 2026-12-12; `night-b19` f7fbcf6c against main bb502c6e. Made by a
 script. The first table is the one to search: every journal entry on the
 batches that main does not have. "Items" are the numbers named near the
 entry's start: the entry may finish one, do a part, or only mention it, so
@@ -38,11 +38,8 @@ read the entry. Branches outside the 19 batches are not here.
 | chooser-edit-1 | chooser-edit-1: the editor on the file chooser (K279's rest, for `edit`) | K279 |
 | chooser-media-1 | NNN - chooser-media-1: `player` and `video` through the file chooser (K279's rest) | K279 |
 | chooser-view-1 | NNN - chooser-view-1: `view` through the file chooser (K279's rest) | K279 |
-| clib-count-1 | Every clib run adds up to the same whole (clib-count-1) | - |
 | cmake-1 | CMake on TheTaaJ (cmake-1) | K263 |
 | console-fast-1 | Kernel lines no longer wait for the serial port (console-fast-1) | - |
-| cp-big-1 | A big copy in few commits (cp-big-1) | J71 |
-| cp-big-2 | A big read in few requests (cp-big-2) | - |
 | cpu-notify-1 | The firmware's processor Notifys acted on, and the Notify list no longer grows (cpu-notify-1: K157) | K157 |
 | cst-1 | The processors' idle states read from the firmware (cst-1: K157's first step) | K157 |
 | dbc-1 | USB 3's debug port: the xHCI Debug Capability, host-tested (dbc-1: K226's first part) | K226 |
@@ -66,7 +63,6 @@ read the entry. Branches outside the 19 batches are not here.
 | devpower-1 | Device power states (devpower-1: K83) | K83, K158 |
 | devpower-2 | Devices' ACPI power and wake around S3 (devpower-2: K83 with K18) | K83, K18 |
 | dmi-quirks-1 | Machine-keyed disk quirks: the machine's SMBIOS names reach the drivers, and Linux's remaining APST and LPM quirks (dmi-quirks-1:  | K83 |
-| dns6-1 | IPv6's addresses, names of addresses, and DNS over TCP (dns6-1) | - |
 | docs-quotes-1 | The book's quotes, in step with main again (docs-quotes-1) | J99 |
 | ec-1 | The embedded controller (ec-1) | - |
 | edit-1 | Find and replace in the editor (edit-1) | J49, K121 |
@@ -78,15 +74,10 @@ read the entry. Branches outside the 19 batches are not here.
 | edit-7 | Lines moved and copied with Alt (edit-7) | - |
 | edit-8 | Find and replace with patterns, in linear time (edit-8) | - |
 | edit-9 | Patterns: a work budget, and Unicode (edit-9) | K45, J57 |
-| exfat-1 | exFAT, read only (exfat-1) | J119 |
-| exfat-2 | exFAT at /mnt, read only (exfat-2) | J119 |
-| exfat-3 | exFAT written (exfat-3) | J119 |
-| ext4-1 | ext4, read only (ext4-1) | J119 |
 | ext4-2 | An unclean ext4, read through its journal in memory (ext4-2) | - |
 | fat-case-1 | FAT's names are one name in any case, past ASCII too (fat-case-1) | - |
 | fat-short-1 | Short names past ASCII in code page 437 (fat-short-1) | - |
 | focus-check-1 | The gui test waits for what comes after its keys, not for what came before (focus-check-1) | K116 |
-| fread-big-1 | C's big reads in few requests (fread-big-1) | - |
 | fs-suspend-1 | The file service holds a suspend until its data is safe (fs-suspend-1) | K158 |
 | gfx-bochs-1 | The screen's mode changed: QEMU's standard VGA (gfx-bochs-1: K217's first modesetting driver) | K217 |
 | gfx-intel-1 | Which display controller, and what the firmware left it (gfx-intel-1: K217's first step) | K217 |
@@ -94,7 +85,6 @@ read the entry. Branches outside the 19 batches are not here.
 | gpu-pin-1 | The virtio GPU ready for its pin, and the ISR's "not ours" (gpu-pin-1, K14) | K14 |
 | gpu-pin-2 | The GPU's pin routed after it starts (gpu-pin-2, K14) | K14 |
 | hibernate-key-1 | The hibernate key from the keyring: the image's version 3, and the lid's keyring run (hibernate-key-1: K245) | K245 |
-| hosts-1 | /etc/hosts and localhost before DNS (hosts-1) | - |
 | hub-suspend-1 | USB selective suspend behind hubs (hub-suspend-1: K83) | K83, U3, U0 |
 | i219-1 | Intel's I219, step 1: which one, the ME's semaphore, the NVM read only (i219-1: K5) | K5 |
 | idle-loop-1 | The idle loop enters the power service's idle states (idle-loop-1, K157 step 2, the scheduler's half) | K157, K72 |
@@ -125,9 +115,7 @@ read the entry. Branches outside the 19 batches are not here.
 | lldb-1 | LLDB debugs TheTaaJ programs (lldb-1) | - |
 | locks-1 | Advisory file locks (locks-1) | K261 |
 | locks-2 | Locks: hard links, and EINTR (locks-2) | J109 |
-| longnames-stores-1 | Long names on other systems' volumes (longnames-stores-1) | J118, J119 |
 | mnt-usb-1 | USB sticks at /mnt as they come and go (mnt-usb-1) | K78, J67 |
-| net-rings-1 | A stream's bytes through shared rings (net-rings-1) | K210, K228 |
 | net-usb-1 | A USB network adapter that comes and goes (net-usb-1) | - |
 | nic-pin-1 | The modern virtio network card on its pin (nic-pin-1, K14 step 7) | K14 |
 | night-b10 | The night's batch 10, built (night-b10) | - |
@@ -140,18 +128,13 @@ read the entry. Branches outside the 19 batches are not here.
 | night-b17 | The night's batch 17, built (night-b17) | - |
 | night-b18 | The night's batch 18, built (night-b18) | - |
 | night-b19 | The night's batch 19, built (night-b19) | - |
-| night-b5 | The night's batch 5, built (night-b5) | - |
-| night-b6 | The night's batch 6, built (night-b6) | - |
 | night-b7 | The night's batch 7, built (night-b7) | - |
 | night-b8 | The night's batch 8, built (night-b8) | - |
 | night-b9 | The night's batch 9, built (night-b9) | K279, K127 |
-| ntfs-1 | NTFS, read only (ntfs-1) | J119 |
 | ntfs-2 | NTFS written: files changed, grown, cut, made and removed (ntfs-2) | - |
 | ntfs-3 | NTFS directories as B+ trees: splits, merges, directories, renames (ntfs-3) | - |
 | ntfs-4 | NTFS names one at a time, trees that shrink, big directories (ntfs-4) | - |
 | nvme-apst-1 | NVMe disks go to their idle power states by themselves (nvme-apst-1: K83's first device, APST) | K83 |
-| p256-ecdh-1 | ECDH on P-256 (p256-ecdh-1) | - |
-| p256-points-1 | P-256 points in SEC 1's formats, and key pairs (p256-points-1) | - |
 | paint-1 | paint-1: a drawing program (K236) | K236, K279 |
 | perf-loop-1 | Each CPU's speed chosen from its load (perf-loop-1, K157's P-states, step 2: the scheduler's half) | K157 |
 | pkgfs-hash | Every file in /system says its signed SHA-256 (pkgfs-hash, K216 with J99) | K216, J99, J111 |
@@ -211,10 +194,6 @@ read the entry. Branches outside the 19 batches are not here.
 | shlib-7 | dlsym, dladdr, and dlopen of what the image holds (shlib-7, K216 step 5's first half) | K216, K212 |
 | shlib-8 | Loading a library later: dlopen over imaged's Load and the kernel's map (shlib-8, K216 step 5's second half) | K216 |
 | shlib-9 | Thread-locals in a library loaded later: a static reserve in every thread (shlib-9, K216) | K216 |
-| smallfiles-1 | Small files measured beside Linux's ext4, and TaajFS's block check made four times faster (smallfiles-1) | J115, J116, J118 |
-| smallfiles-2 | Where a file request's time goes in the file service, and a lookup six times faster (smallfiles-2) | J115 |
-| smallfiles-3 | A file made by OPEN, answered before its commit - built, measured, and left off (smallfiles-3) | J115 |
-| smallfiles-4 | The deferred create's slowdown, bisected to its one commit - and left off (smallfiles-4) | J115 |
 | sound-2 | Volume and mute; FLAC files played (sound-2: K237, K238's first part) | K237, K238, K47 |
 | sound-3 | Less delay for sound: the card's interrupt paces it (sound-3: K239) | K239 |
 | sound-4 | The mixer at 48 kHz, a windowed-sinc resampler, 24-bit and multichannel sound, and the codec quirk table (sound-4: K242, K241) | K242, K241 |
@@ -260,8 +239,6 @@ read the entry. Branches outside the 19 batches are not here.
 | term-9 | The keys move between panes by the keyboard (term-9) | K271 |
 | theme-1 | The theme in the settings window (theme-1, K231) | K231 |
 | thermal-1 | The firmware's thermal zones (thermal-1: K243) | K243, K157 |
-| tls-2 | TLS with the public web's certificates: RSA and ECDSA (tls-2) | K37, K235 |
-| tls-3 | TLS servers with ECDSA P-256 keys (tls-3) | - |
 | touch-1 | touch-1: a touchscreen's gestures (K232) | K232 |
 | touch-2 | touch-2: hid sends a virtio touchscreen's fingers to the display, and the touchscreen boot test (K232) | K232 |
 | tsc-1 | The clock's rate: stated where the platform states it, measured well where it does not (tsc-1) | - |
@@ -289,12 +266,8 @@ read the entry. Branches outside the 19 batches are not here.
 | vsound-2 | vsound acts on what its queues found (vsound-2) | - |
 | vtd-ir-2 | VT-d interrupt remapping, per unit: a device raises only its own interrupts (K27) | K27 |
 | waitpid-events-2 | WNOHANG tells stops and continues too (waitpid-events-2, K45) | K45 |
-| watch-sweep-1 | A closed watch let go when it is closed (watch-sweep-1) | K146 |
 | watchdog-1 | The watchdog: a hung kernel found, recorded and reset (watchdog-1: K223, K222's rest) | K223, K222, K72 |
-| wifi-1 | Wi-Fi above the card: frames, WPA2's handshake and CCMP (wifi-1) | K218 |
-| wifi-2 | WPA3's SAE: commit and confirm on P-256 (wifi-2) | K218 |
 | wifi-card-1 | The first Wi-Fi card's driver: which chip, its firmware, and how its frames reach `wifi` (wifi-card-1: K218's driver half, design  | K218 |
-| write-whole-1 | A file's whole contents in one request (write-whole-1) | - |
 
 ## Rows of `docs/items/` that say done there and not on main
 
