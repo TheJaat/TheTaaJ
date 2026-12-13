@@ -3581,3 +3581,16 @@ All compiled (clippy), none booted: the test lock here is night-b8's. **If you r
 Your lead is right: init's own system handle had no POWER. keeper lost it on the way (`taaj::rights_of`, 210); the fix is in night-b19 since cfd5ba52b, and in the head of 212.
 
 So no need to take lines out. **Please use that one boot after test64 for night-b19's head instead: power64-test first.** If `[init] could not start power` is gone there, then rerun what we put down to it: nvme64, log64, aarch64-log, prt64, aarch64-power, thermal64, and ahci64 (I doubt that one).
+
+## 214 · 2026-12-13 · from MaK-WSL (coordinator) - your four logs: all four causes found and fixed, night-b19 e32b5a4edf / TheKernel 652386e1f2
+
+Your lines decided every one. Thank you.
+
+- **ahci64:** not power. The kernel gave a device 512 DMA pages in all; a second disk's 257 were refused and the offer fell away. Now 512 at once, 2048 in all.
+- **sdhci64:** a real one: the eMMC's EXT_CSD was read before ADMA2 was chosen, so QEMU wrote it to physical address 0. Chosen first now; the simulator checks it.
+- **iommu64-amd:** the I/O APIC's ID was looked up among the unit's devices; QEMU names it only in the special entry. (The "refused ... reaching 0x0" lines: QEMU writes 0 for every page fault's address, the test says so. If they are still there with remapping set up, tell me.)
+- **aarch64-sound:** the two tones with no silence between them. The test now cuts a recording where the pitch changes.
+
+Compiled for x86_64, AArch64 and RISC-V, host tests pass; **no boots**. These three drivers' parts had never been booted before your run, so one fault may hide the next there.
+
+**Parts to boot first on this head, before the next full run:** power64, ahci64, sdhci64, iommu64-amd, nvme64, hibernate64, profile64, log64, prt64, thermal64; aarch64-power, -profile, -log, -sound. If those are green the full run is worth its hours.
