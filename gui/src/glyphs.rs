@@ -633,6 +633,26 @@ impl Glyphs {
         colour: &impl Fn(&Item) -> u32,
         ascii: &mut impl FnMut(&mut Surface, i32, u8, u32),
     ) {
+        self.draw_line_styled(surface, format, line, (x, y), (cell_width, height), cells, colour, &|_| (false, false), ascii);
+    }
+
+    /// `draw_line`, each cluster bold or italic as `style(item)` says
+    /// (`set_style`) - the terminal's rows beyond ASCII. The ASCII ones'
+    /// style is the caller's, as their drawing is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line_styled(
+        &mut self,
+        surface: &mut Surface,
+        format: &Format,
+        line: &Line,
+        (x, y): (i32, i32),
+        (cell_width, height): (u32, u32),
+        cells: usize,
+        colour: &impl Fn(&Item) -> u32,
+        style: &impl Fn(&Item) -> (bool, bool),
+        ascii: &mut impl FnMut(&mut Surface, i32, u8, u32),
+    ) {
+        let before = (self.bold, self.italic);
         let items = &line.items;
         let mut k = 0;
         while k < items.len() {
@@ -666,6 +686,7 @@ impl Glyphs {
                     let next_chars = &line.chars[next.start..next.end];
                     let joins = !next.rtl
                         && colour(&next) == ink
+                        && style(&next) == style(&item)
                         && next.cell == items[end - 1].cell + items[end - 1].cells
                         && next.cell + next.cells <= cells
                         && next_chars.iter().all(|&c| Glyphs::wanted(c) && !c.is_control() && c != ' ')
@@ -676,6 +697,8 @@ impl Glyphs {
                     end += 1;
                 }
             }
+            let (bold, italic) = style(&item);
+            self.set_style(bold, italic);
             if end == k {
                 self.draw_cluster(surface, format, chars, at, y, cell_width * item.cells as u32, height, ink);
             } else {
@@ -685,6 +708,7 @@ impl Glyphs {
                 k = end;
             }
         }
+        (self.bold, self.italic) = before;
     }
 }
 
@@ -1045,6 +1069,32 @@ pub(crate) mod tests {
         glyphs.draw_line(&mut surface, &Format::XRGB8888, &laid, (0, 0), (18, 34), 2, &|_| 0xFFFFFF, &mut |_: &mut Surface, _, _, _| {});
         let joined = (0..34).any(|row| (4..=26).all(|x| pixels[row * 36 + x] & 0xFF > 64));
         assert!(joined, "no row joins the two letters");
+    }
+
+    #[test]
+    fn a_line_is_drawn_in_each_items_style() {
+        // A terminal's row with `é` in it (term-14, night-b8): bold asks
+        // for the bold face and is not drawn as plain; the style is the
+        // item's alone, and the glyphs' own is as it was afterwards.
+        let (disk, _) = Disk::new();
+        let mut glyphs = sized_with(disk);
+        let chars: Vec<char> = "éé".chars().collect();
+        let laid = line(&chars);
+        let mut row = |glyphs: &mut Glyphs, bold: fn(&Item) -> (bool, bool)| {
+            let mut pixels = vec![0u32; 24 * 20];
+            let mut surface = Surface::new(&mut pixels, 24, 20, 24).unwrap();
+            glyphs.draw_line_styled(&mut surface, &Format::XRGB8888, &laid, (0, 0), (12, 20), 2, &|_| 0xFFFFFF, &bold, &mut |_: &mut Surface, _, _, _| {});
+            let half = |from: usize| -> Vec<u32> { (0..20).flat_map(|y| pixels[y * 24 + from..y * 24 + from + 12].to_vec()).collect() };
+            (half(0), half(12))
+        };
+        let (plain, plain_too) = row(&mut glyphs, |_| (false, false));
+        assert_eq!(plain, plain_too);
+        assert!(!glyphs.styles_wanted());
+        let (first, second) = row(&mut glyphs, |item| (item.cell == 1, false));
+        assert_eq!(first, plain, "the first is not bold");
+        assert_ne!(second, plain, "the second is");
+        assert!(glyphs.styles_wanted(), "and its face is asked for");
+        assert_eq!((glyphs.bold, glyphs.italic), (false, false));
     }
 
     #[test]

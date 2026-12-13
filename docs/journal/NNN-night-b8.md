@@ -141,7 +141,51 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
 
 ## The shell did not link for RISC-V (2026-12-13)
 
-- Evidence: this batch's ready-check on `main` with `night-b7` (4 minutes in, no test run): `rust-lld: undefined symbol: taaj_shell_signal_entry`, building `shell` for `riscv64gc-unknown-none-elf`.
+- Evidence: this batch's ready-check on `main` with `night-b7` (3 minutes in, no test run): `rust-lld: undefined symbol: taaj_shell_signal_entry`, building `shell` for `riscv64gc-unknown-none-elf`.
 - Cause: shell-7's signal entry is assembly, written for x86-64 and AArch64; the RISC-V programs (K169) are built from the same list as AArch64's. `cargo check` and clippy do not link, so they say nothing.
 - Fix: the same entry for RISC-V: the signal's bit set in `CAUGHT` (`amoor.d`), then `signal_return` with the context - the registers are the kernel's convention (`traps.rs`: a0 the signal, a1 the context, the call's number in a7).
 - Proof: `make user-riscv64` links every program; the instructions read back from `shell`. No boot traps a signal in the shell on RISC-V: the entry is built there, not run.
+
+## What the first full test found (2026-12-13, try 2)
+
+Faults in the system: 1, 2, 3, 9 and 10. The others are the tests' own. Each failed at its own check, with the PC's memory free.
+
+1. **settingsd kept the channel of a watcher that had ended (a leak).**
+   - Evidence: `boot64-test` and `boot64-uefi-test`, the same in both: "running programs left processes, threads or channels behind": 104 channels at the first `ps`, 105 at the last; `settingsd` 5 handles, then 6, and no other program differs.
+   - Cause: a watcher's channel was let go of only when a change of what it watched could not be sent to it. The display watches `desktop.reduce-motion` (desktop-18), which the test never changes; the test ends the display, the new one watches too, and the old one's channel stayed. Any program that watches and ends did the same.
+   - Fix: settingsd's wait takes the watchers' channels too, and closes one whose other end has gone. At most `WAIT_HANDLES_MAX` in one wait; the rest go at a change, as before. A handle that cannot be waited on is refused at `Watch`, as it would end the wait for every client.
+2. **init did not start a program for the shell while it waited for the shell's end.**
+   - Evidence: `power64-test`, pc-off: `[registry] shell gave write`, then nothing for 3 s, `[init] shell needed SIGKILL`; no `termsaved` on the disk.
+   - Cause: the shell's TERM trap runs `write`, and programs are started by init, which at a shutdown only waited for the shell: each waited for the other. stop-1 and stop-2 were not booted before this batch.
+   - Fix: `end_gently`, at a shutdown, serves the shell's requests while the grace lasts. The process is looked at first: once it has ended, nothing more is started. `stop_service` (one service stopped) is as it was. From `night-b13` on `shut_down` has a third caller, which needs the new argument when main is merged into it.
+3. **A closed terminal's HUP trap had its own program hung up on.**
+   - Evidence: `gui64-test`: the HUP trap's `notify` ended before its notification was shown.
+   - Cause: with the terminal gone, `attend` sends SIGHUP to every job each time it finds it gone, so also while the trap's own command ran.
+   - Fix: `hung_up`: once the hang-up has been dealt with, what the trap starts is left alone.
+4. **gfx's `blend` was not tested on a format whose channels are not bytes.**
+   - Evidence: `coverage`: `gfx` below its floor of 100% (desktop-17's `else`, two lines).
+   - Fix: a blend on 5-6-5, against the value worked out by hand. Proof: 626 lines, none uncovered.
+5. **`chooser64-test` counted 6 file choosers; its steps open 8** (chooser-edit-1's `edit` with no FILE came after the count was written). The count is 8.
+6. **`gui64-test` typed the wallpaper's command into the counter.** After the display's crash the terminal is window 7, and one Alt+Tab reaches window 6. Two now.
+7. **`usb64-test` took poweroff for a crash.** It refused any `[init] usb ended`, and since stop-1 init says `ended on SIGTERM` of every service it stops. It looks for `ended with code`, as a crash says. The other scripts with such a check do not switch off.
+8. **`debug64-test`, every step passed, failed on an NMI the boot script sent.**
+   - Evidence: `forever` exits with code 0 and the shell runs on, then `CPU EXCEPTION 2: non-maskable interrupt`, the CPU idle; `qemu-boot: the last line typed did not run`.
+   - Cause: the last line, `x 0 1`, is typed to `debug`, not to the shell, so the shell never says it ran it. The script took that for a stall - harmless while it only read the registers; `cpus_now` also sends an NMI, which this kernel reports as a crash. The bug section above says none that passed ends that way: this one does, by the other way into the same function.
+   - Fix: no stall if the shell has run a line since the last Enter. Of the logs since 2026-12-12 18:00, this test's alone ends so.
+9. **The terminal drew a row with any character beyond ASCII without its styles.**
+   - Evidence: `languages64-test` and `aarch64-languages-test`: "term did not load DejaVuSansMono-Bold.ttf", nothing in 90 s; in the last picture the three `é` (bold, bold italic, italic) are the same plain letter, pixel for pixel.
+   - Cause: such a row is drawn by `draw_row`, which laid the styles aside since K269 ("the bitmap font's alone"). term-14 marked the faces wanted in `cell`, where only ASCII rows go: in the bitmap face its fonts could never be asked for. Underlines were lost there too.
+   - Fix: `Glyphs::draw_line_styled`, a style per item; `draw_row` gives each item's, the ASCII ones' too, and draws the underlines. Host test: a line of two `é`, the second bold.
+10. **The editor's second question came only at the next key, which was lost.**
+   - Evidence: `edit64-test`: Ctrl+R, "line", then "LINE" typed: `the dialog answered: INE`; the question "replace this one" never came.
+   - Cause: `answered` gave the editor the answer but did not look whether it now asks something else; only the next key's `feed` did, and took that key. edit-1 as written: not the merge's, and not booted before.
+   - Fix: `answered` asks at once, after a text and after Replace.
+11. **`video64-test` measured the film's sound as 0 Hz.**
+   - Evidence: the recording is 440 Hz, 12000 high, 3000 ms; `wav-tones.py` says 0 Hz.
+   - Cause: it counted a change of sign only as a loud step between neighbouring samples, as a square wave makes; a sine's step at zero is 752 at most, under the 1638 asked for.
+   - Fix: counted between loud samples. That recording: 440 Hz. `audio64-test`'s five tones stay within their limits (the mixed one 441 Hz, 465 to 469 before).
+12. **`aarch64-gui-test` took the light theme's picture too early.** 50516 pale pixels of 100000 asked for; the picture shows the terminal drawn pale down to a quarter of its rows. The terminal says the theme is on before it draws. The picture is now taken eight times, 0.2 s apart, the last kept. `gui64-test`'s own picture had 195668.
+
+**Not fixed here: `aarch64-thread-test` hung once (K65).** `threadcheck`'s `lent_priority`: its four threads at nice 5 hold the four CPUs (the registers in `thread.log.stall`, at the busy threads' loop in the program's code), the client waits for an answer that never comes. Read in the kernel: a server gives its loan back (`served`) before it is in the queue of those who wait; if it loses its CPU in between, the next call finds nobody to lend to, and at nice 19 it never runs again. The scheduler is not this batch's; the fix goes on a branch of its own, with a test.
+
+@@PROOF@@
