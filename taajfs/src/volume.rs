@@ -122,8 +122,9 @@ pub enum Error {
     /// A query no index can answer: none of its terms an index holds
     /// every match of (J112).
     NotIndexed,
-    /// A volume made smaller over blocks still in use (`resize`, J118):
-    /// how many there are at or past the new end.
+    /// A volume made smaller than what it holds (`resize`, J118): how
+    /// many blocks in use are at or past the new end, which could not all
+    /// be moved below it.
     InUse(u32),
     /// The change would take the owner past its quota (J117).
     Quota(u32),
@@ -158,7 +159,7 @@ impl fmt::Display for Error {
             Error::NotIndexed => f.write_str("no index answers the query"),
             Error::Quota(owner) => write!(f, "owner {owner} would be past its quota"),
             Error::NoCopies => f.write_str("the volume's metadata has no copies (tfstool copies)"),
-            Error::InUse(count) => write!(f, "{count} blocks at or past the new end are in use: a volume is made smaller only over free blocks"),
+            Error::InUse(count) => write!(f, "{count} blocks at or past the new end are in use, and what the volume holds does not fit below it"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
             Error::Encrypted(why) => write!(f, "not done on an encrypted volume: {why}"),
             Error::InClone(why) => write!(f, "not done inside a clone: {why}"),
@@ -902,6 +903,29 @@ fn index8_pointers(number: u32, block: &Block, count: usize) -> Result<Vec<Ptr>>
         .collect()
 }
 
+/// Blocks moved by a shrink (J118, shrink-1): those at or past `limit`
+/// moved below it, and every block written again for what is under it -
+/// each old number's new pointer, so a block two trees share is moved
+/// once.
+struct Moves {
+    limit: u32,
+    moved: BTreeMap<u32, Ptr>,
+}
+
+/// What a directory's entries are, to a shrink's walk (as `mark_tree`
+/// walks them).
+#[derive(Clone, Copy)]
+enum How {
+    /// A tree's directory, `depth` below its root; `whole` the whole
+    /// volume's root tree, whose snapshots' directory holds trees.
+    Tree { depth: usize, whole: bool },
+    /// The whole volume's snapshots' directory: each entry a tree.
+    Trees,
+    /// A snapshot's own snapshots' directory: its blocks, not what they
+    /// name.
+    Blocks,
+}
+
 /// A free map `write_free_map` wrote, for the volume to take once the
 /// superblock naming it has landed.
 struct WrittenMap {
@@ -1025,6 +1049,9 @@ pub struct Volume<D: BlockDevice> {
     /// used - with it. Set by the mount, and by `allow_copies` for the
     /// tree it writes before the version is raised.
     copies: bool,
+    /// No block at or past it is handed out (J118, shrink-1): while a
+    /// shrink moves what is past the new end, below it. u32::MAX else.
+    ceiling: u32,
     /// The most data blocks a version-8 inode names itself, and through
     /// one level of index blocks; more take two (`depth8`). The format's
     /// numbers, but tests lower them, to reach two levels without
@@ -1137,6 +1164,7 @@ impl<D: BlockDevice> Volume<D> {
             id_source: None,
             giving_id: false,
             copies: false,
+            ceiling: u32::MAX,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
             #[cfg(test)]
@@ -2075,7 +2103,11 @@ impl<D: BlockDevice> Volume<D> {
     /// moved; and a change that is not a removal leaves some more, so
     /// that a full volume can still be made emptier.
     fn reserve(&self, spending: Spending) -> u32 {
-        let total = self.sb.total_blocks;
+        self.reserve_at(self.sb.total_blocks, spending)
+    }
+
+    /// The same, for a volume of `total` blocks.
+    fn reserve_at(&self, total: u32, spending: Spending) -> u32 {
         let chunks = map_chunks(total).max(map8_chunks(total));
         let mut map = (1 + chunks + map9_groups(chunks)) as u32;
         if self.copies {
@@ -2106,6 +2138,9 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Full);
         }
         let index = self.first_free().ok_or(Error::Full)?;
+        if index >= self.ceiling as usize {
+            return Err(Error::Full);
+        }
         self.used.set(index, true);
         self.used_count += 1;
         self.fresh.push(index as u32);
@@ -2122,9 +2157,11 @@ impl<D: BlockDevice> Volume<D> {
         FIRST_DATA as usize
     }
 
-    /// The lowest free block from `first_place`, or else from the start.
+    /// The lowest free block from `first_place`, or else from the start;
+    /// below `ceiling`.
     fn first_free(&self) -> Option<usize> {
-        self.used.first_free(self.first_place()).or_else(|| self.used.first_free(FIRST_DATA as usize))
+        let below = |index: &usize| *index < self.ceiling as usize;
+        self.used.first_free(self.first_place()).filter(below).or_else(|| self.used.first_free(FIRST_DATA as usize))
     }
 
     /// A block for metadata: with its copy's free too, both taken
@@ -2139,7 +2176,7 @@ impl<D: BlockDevice> Volume<D> {
         let total = self.sb.total_blocks;
         let mut from = self.first_place();
         loop {
-            let index = self.used.first_free(from).ok_or(Error::Full)?;
+            let index = self.used.first_free(from).filter(|&i| i < self.ceiling as usize).ok_or(Error::Full)?;
             let copy = copy_of(total, index as u32);
             if copy as usize != index && self.used.get(copy as usize) == Some(false) {
                 for number in [index as u32, copy] {
@@ -3717,7 +3754,7 @@ impl<D: BlockDevice> Volume<D> {
         self.copies = true;
         let result = self.change(|v| {
             let root = v.committed_root();
-            let new = v.upgrade_directory(root, 0)?;
+            let new = v.upgrade_directory(root, 0, &mut BTreeMap::new())?;
             v.commit_as(new, version)
         });
         if let Err(error) = result {
@@ -3759,11 +3796,16 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Makes the volume `total` blocks (J118): bigger, the blocks past
-    /// the old end free; or smaller, if every block at or past the new
-    /// end is free (`Error::InUse` says how many are not - moving them
-    /// is not done). The device must already have them. One commit, the
-    /// tree unchanged: only the superblock's count and the free map
-    /// differ. A power cut leaves the old size or the new.
+    /// the old end free; or smaller. The device must already have them.
+    /// One commit, the tree unchanged: only the superblock's count and
+    /// the free map differ. A power cut leaves the old size or the new.
+    ///
+    /// Smaller over blocks in use (shrink-1): what is at or past the new
+    /// end is moved below it first, in a commit of its own
+    /// (`move_below`) - every tree, the snapshots and clones too. A cut
+    /// leaves the old size with all of it where it was, or moved, or the
+    /// new size. If it does not fit, `Error::InUse` says how many blocks
+    /// are past the end, and nothing changed.
     ///
     /// A volume bigger than its version allows is raised first: to 8
     /// past 4 GiB, to 17 past about 32 GiB. Copies (version 16) are
@@ -3772,11 +3814,12 @@ impl<D: BlockDevice> Volume<D> {
     /// between, a power cut leaves a sound volume without them, and
     /// `allow_copies` makes them again.
     pub fn resize(&mut self, total: u32) -> Result<()> {
+        self.not_in_clone()?;
         if total == self.sb.total_blocks {
             return Ok(());
         }
         if self.encrypted() {
-            return Err(Error::Encrypted("not resized: its seal tree is after its last block"));
+            return Err(Error::Encrypted("not resized: its seal tree is past its last block, and moving it is not done"));
         }
         if !(8..=MAX_BLOCKS17).contains(&total) {
             return Err(Error::BadSize);
@@ -3808,6 +3851,252 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// Every block of every tree at or past `limit` moved below it (J118,
+    /// shrink-1): the live tree, the snapshots and the clones, walked as
+    /// `mark_tree` walks them. A moved block is copied to a new place and
+    /// each block that points to it written again, up to the root: the
+    /// copy-on-write of any change, so one commit, and a cut leaves the
+    /// tree before or the tree after. A block reached from two trees is
+    /// moved once, and stays shared (`moves`). Nothing at or past `limit`
+    /// is handed out meanwhile (`ceiling`). `Error::Full` if it does not
+    /// fit below, nothing changed. On a volume without copies.
+    fn move_below(&mut self, limit: u32) -> Result<()> {
+        debug_assert!(!self.copies, "blocks are moved only on a volume without copies: `resize` drops them first");
+        let before = self.ceiling;
+        self.ceiling = limit;
+        let result = self.spending(Spending::Commit, |v| {
+            v.change(|v| {
+                let mut moves = Moves { limit, moved: BTreeMap::new() };
+                let root = v.committed_root();
+                let new_root = v.moved_dir(root, How::Tree { depth: 0, whole: true }, &mut moves)?;
+                if new_root != root {
+                    v.commit_as(new_root, v.sb.version)?;
+                }
+                Ok(())
+            })
+        });
+        self.ceiling = before;
+        self.own_indexes = None;
+        result
+    }
+
+    /// The directory that starts at `first`, its blocks and what they
+    /// reach below `moves.limit`: its new first block (the same, if
+    /// nothing under it moved).
+    fn moved_dir(&mut self, first: Ptr, how: How, moves: &mut Moves) -> Result<Ptr> {
+        if let Some(&to) = moves.moved.get(&first.0) {
+            return Ok(to);
+        }
+        if let How::Tree { depth, .. } = how {
+            if depth > MAX_DEPTH {
+                return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
+            }
+        }
+        let to = match self.hashed_index(first)? {
+            // A hashed directory (version 7): its index's bucket
+            // pointers, each a chain.
+            Some(buckets) => {
+                let mut block = self.read_checked(first)?;
+                let eight = get_u32(&block, 0) == HASH_MAGIC8;
+                let mut changed = first.0 >= moves.limit;
+                for (b, bucket) in buckets.into_iter().enumerate() {
+                    if bucket.0 == 0 {
+                        continue;
+                    }
+                    let to = self.moved_chain(bucket, how, moves)?;
+                    if to != bucket {
+                        changed = true;
+                        if eight {
+                            put_pointer(&mut block, HASH8_HEADER + POINTER * b, to.0, to.1);
+                        } else {
+                            put_u32(&mut block, HASH_HEADER + 4 * b, to.0);
+                        }
+                    }
+                }
+                if changed { self.write_meta(&block)? } else { first }
+            }
+            None => self.moved_chain(first, how, moves)?,
+        };
+        moves.moved.insert(first.0, to);
+        Ok(to)
+    }
+
+    /// One chain of directory blocks, from its last block back to
+    /// `start`, each written again if it or anything it names moved: the
+    /// new pointer to `start`.
+    fn moved_chain(&mut self, start: Ptr, how: How, moves: &mut Moves) -> Result<Ptr> {
+        let mut chain = Vec::new();
+        self.follow_chain(start, &mut BTreeSet::new(), &mut chain)?;
+        // Each block's pointer: `start`, then each block's `next`.
+        let mut pointers = vec![start];
+        pointers.extend(chain.iter().take(chain.len().saturating_sub(1)).map(|(_, dir)| (dir.next, dir.next_check)));
+        let mut next: Ptr = (0, 0);
+        for ((number, mut dir), pointer) in chain.into_iter().zip(pointers).rev() {
+            // A block already moved: two versions of a directory share
+            // the blocks after the first one a change wrote.
+            if let Some(&to) = moves.moved.get(&number) {
+                next = to;
+                continue;
+            }
+            let mut changed = number >= moves.limit;
+            if dir.next != next.0 || (dir.magic == MAGIC_DIR8 && dir.next_check != next.1) {
+                changed = true;
+                dir.next = next.0;
+                dir.next_check = if dir.magic == MAGIC_DIR8 { next.1 } else { 0 };
+            }
+            for entry in dir.entries.iter_mut().filter(|e| e.inode != 0) {
+                let from = (entry.inode, entry.check);
+                let to = match (entry.kind, how) {
+                    // A name in the inode table (J109): the table's.
+                    (TYPE_LINKED, _) => continue,
+                    (_, How::Blocks) => continue,
+                    (TYPE_DIR, How::Trees) => self.moved_dir(from, How::Tree { depth: 0, whole: false }, moves)?,
+                    (TYPE_DIR, How::Tree { depth: 0, whole }) if entry.is_named(SNAPSHOTS_DIR) => {
+                        // The whole volume's: each tree in it. A snapshot's
+                        // own (if one had it): its blocks alone, as
+                        // `mark_one_tree` reaches them.
+                        self.moved_dir(from, if whole { How::Trees } else { How::Blocks }, moves)?
+                    }
+                    (TYPE_DIR, How::Tree { depth, whole }) => self.moved_dir(from, How::Tree { depth: depth + 1, whole }, moves)?,
+                    (_, How::Trees) => {
+                        return Err(Error::Corrupt(format!("the snapshots' directory holds {:?}, which is no tree", entry.name_lossy())));
+                    }
+                    _ => self.moved_inode(from, moves)?,
+                };
+                if to != from {
+                    changed = true;
+                    entry.inode = to.0;
+                    entry.check = if dir.magic == MAGIC_DIR8 { to.1 } else { 0 };
+                }
+            }
+            next = if changed { self.write_meta(&dir.to_block())? } else { pointer };
+            moves.moved.insert(number, next);
+        }
+        Ok(next)
+    }
+
+    /// A file's inode and every block it reaches - its attribute block,
+    /// index blocks, data - moved below the limit: its new pointer.
+    fn moved_inode(&mut self, pointer: Ptr, moves: &mut Moves) -> Result<Ptr> {
+        if let Some(&to) = moves.moved.get(&pointer.0) {
+            return Ok(to);
+        }
+        let mut inode = self.read_inode(pointer)?;
+        let mut changed = pointer.0 >= moves.limit;
+        if inode.attributes.0 != 0 {
+            let to = self.moved_block(inode.attributes, true, moves)?;
+            if to != inode.attributes {
+                changed = true;
+                inode.attributes = to;
+            }
+        }
+        let blockless = inode.kind == TYPE_SYMLINK || inode.inline.is_some();
+        if !blockless && inode.is_v8() {
+            // Each pointer leads through `depth` levels of index blocks,
+            // and covers INDEX8_POINTERS^depth blocks of the file.
+            let per = (INDEX8_POINTERS as u64).pow(u32::from(inode.depth));
+            let mut left = inode.block_count;
+            for slot in 0..inode.blocks.len() {
+                let from = (inode.blocks[slot], inode.checks.get(slot).copied().unwrap_or(0));
+                let to = self.moved_pointer(from, inode.depth, left.min(per), moves)?;
+                left = left.saturating_sub(per);
+                if to != from {
+                    changed = true;
+                    inode.blocks[slot] = to.0;
+                    if let Some(check) = inode.checks.get_mut(slot) {
+                        *check = to.1;
+                    }
+                }
+            }
+        } else if !blockless && inode.is_big() {
+            // Before version 8: index blocks of INDEX_BLOCKS numbers.
+            let mut left = inode.block_count as usize;
+            for slot in 0..inode.blocks.len() {
+                let here = left.min(INDEX_BLOCKS);
+                left -= here;
+                let from = (inode.blocks[slot], 0);
+                if let Some(&to) = moves.moved.get(&from.0) {
+                    changed |= to.0 != from.0;
+                    inode.blocks[slot] = to.0;
+                    continue;
+                }
+                let mut block = self.read_index(from)?;
+                let mut inner = from.0 >= moves.limit;
+                for i in 0..here {
+                    let data = get_u32(&block, i * 4);
+                    let to = self.moved_block((data, 0), false, moves)?;
+                    if to.0 != data {
+                        inner = true;
+                        put_u32(&mut block, i * 4, to.0);
+                    }
+                }
+                let to = if inner { self.write_meta(&block)? } else { from };
+                moves.moved.insert(from.0, to);
+                if inner {
+                    changed = true;
+                    inode.blocks[slot] = to.0;
+                }
+            }
+        } else if !blockless {
+            for slot in 0..inode.blocks.len() {
+                let to = self.moved_block((inode.blocks[slot], 0), false, moves)?;
+                if to.0 != inode.blocks[slot] {
+                    changed = true;
+                    inode.blocks[slot] = to.0;
+                }
+            }
+        }
+        let to = if changed { self.write_meta(&inode.to_block())? } else { pointer };
+        moves.moved.insert(pointer.0, to);
+        Ok(to)
+    }
+
+    /// A version-8 pointer `levels` index blocks above `count` data
+    /// blocks, moved below the limit with all under it. A hole, or a
+    /// compressed cluster's marker (block 0), stays.
+    fn moved_pointer(&mut self, pointer: Ptr, levels: u16, count: u64, moves: &mut Moves) -> Result<Ptr> {
+        if pointer.0 == 0 {
+            return Ok(pointer);
+        }
+        if levels == 0 {
+            return self.moved_block(pointer, false, moves);
+        }
+        if let Some(&to) = moves.moved.get(&pointer.0) {
+            return Ok(to);
+        }
+        let per = (INDEX8_POINTERS as u64).pow(u32::from(levels - 1));
+        let here = count.div_ceil(per) as usize;
+        let mut block = self.read_index(pointer)?;
+        let mut changed = pointer.0 >= moves.limit;
+        let mut left = count;
+        for (i, from) in index8_pointers(pointer.0, &block, here)?.into_iter().enumerate() {
+            let to = self.moved_pointer(from, levels - 1, left.min(per), moves)?;
+            left = left.saturating_sub(per);
+            if to != from {
+                changed = true;
+                put_pointer(&mut block, i * POINTER, to.0, to.1);
+            }
+        }
+        let to = if changed { self.write_meta(&block)? } else { pointer };
+        moves.moved.insert(pointer.0, to);
+        Ok(to)
+    }
+
+    /// One block with nothing under it - data, or an attribute block
+    /// (`meta`) - copied below the limit if it is at or past it.
+    fn moved_block(&mut self, pointer: Ptr, meta: bool, moves: &mut Moves) -> Result<Ptr> {
+        if pointer.0 == 0 || pointer.0 < moves.limit {
+            return Ok(pointer);
+        }
+        if let Some(&to) = moves.moved.get(&pointer.0) {
+            return Ok(to);
+        }
+        let block = self.read_checked(pointer)?;
+        let to = if meta { self.write_meta(&block)? } else { self.write_new(&block)? };
+        moves.moved.insert(pointer.0, to);
+        Ok(to)
+    }
+
     /// `resize`'s commit, on a volume without copies.
     ///
     /// (On one with them, `resize` gives back the old size, its copies
@@ -3815,11 +4104,27 @@ impl<D: BlockDevice> Volume<D> {
     fn resize_now(&mut self, total: u32) -> Result<()> {
         let old = self.sb.total_blocks;
         if total < old {
-            // The map's own blocks are written again below the end.
-            let map = self.map_blocks();
-            let in_use = (total..old).filter(|&n| self.used.get(n as usize) == Some(true) && !map.contains(&n)).count();
-            if in_use > 0 {
-                return Err(Error::InUse(in_use as u32));
+            // The map's own blocks are written again below the end; the
+            // tree's are moved there first.
+            let in_use = |v: &Self| {
+                let map = v.map_blocks();
+                (total..old).filter(|&n| v.used.get(n as usize) == Some(true) && !map.contains(&n)).count() as u32
+            };
+            let past = in_use(self);
+            // What it holds, and what any change leaves free (`reserve`):
+            // else a volume as full as that could not be made emptier.
+            if self.used_count + self.reserve_at(total, Spending::Change) > total {
+                return Err(if past > 0 { Error::InUse(past) } else { Error::Full });
+            }
+            if past > 0 {
+                match self.move_below(total) {
+                    Err(Error::Full) => return Err(Error::InUse(past)),
+                    result => result?,
+                }
+                let left = in_use(self);
+                if left > 0 {
+                    return Err(Error::Corrupt(format!("{left} blocks past the new end are still in use after moving")));
+                }
             }
         }
         if total > old {
@@ -6765,22 +7070,45 @@ impl<D: BlockDevice> Volume<D> {
         self.allow_checksums()?;
         self.change(|v| {
             let root = v.root();
-            let new = v.upgrade_directory(root, 0)?;
+            let new = v.upgrade_directory(root, 0, &mut BTreeMap::new())?;
             v.commit(new)
         })
     }
 
-    fn upgrade_directory(&mut self, first: Ptr, depth: usize) -> Result<Ptr> {
+    ///
+    /// `done` keeps what each directory and file was written again as, by
+    /// its old block (shrink-1): a snapshot shares its blocks with the
+    /// live tree and the others, and each is written again once, not once
+    /// for each tree that reaches it - which made every snapshot cost the
+    /// copies of all of its metadata.
+    fn upgrade_directory(&mut self, first: Ptr, depth: usize, done: &mut BTreeMap<u32, Ptr>) -> Result<Ptr> {
         if depth > MAX_DEPTH {
             return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
         }
+        if let Some(&to) = done.get(&first.0) {
+            return Ok(to);
+        }
+        let to = self.upgrade_directory_once(first, depth, done)?;
+        done.insert(first.0, to);
+        Ok(to)
+    }
+
+    /// `upgrade_directory`'s work, for a directory not yet written again.
+    fn upgrade_directory_once(&mut self, first: Ptr, depth: usize, done: &mut BTreeMap<u32, Ptr>) -> Result<Ptr> {
         let block = self.first_block(first)?;
         let meta = dir_meta(&block).or(Some((Meta::new(MODE_DIR), 0)));
         let hashed = self.index_of(first.0, &block)?.is_some();
         let mut entries = self.entries(first)?;
         for entry in entries.iter_mut() {
+            if entry.kind != TYPE_DIR && entry.kind != TYPE_LINKED {
+                if let Some(&to) = done.get(&entry.inode) {
+                    (entry.inode, entry.check) = to;
+                    continue;
+                }
+            }
+            let old = entry.inode;
             let new = match entry.kind {
-                TYPE_DIR => self.upgrade_directory((entry.inode, entry.check), depth + 1)?,
+                TYPE_DIR => self.upgrade_directory((entry.inode, entry.check), depth + 1, done)?,
                 TYPE_FILE => {
                     let inode = self.read_inode((entry.inode, entry.check))?;
                     let mut blocks = self.file_blocks(&inode)?;
@@ -6829,6 +7157,9 @@ impl<D: BlockDevice> Volume<D> {
             (entry.inode, entry.check) = new;
             if entry.check == 0 {
                 entry.check = block_check(&self.read(entry.inode)?);
+            }
+            if entry.kind != TYPE_DIR {
+                done.insert(old, (entry.inode, entry.check));
             }
         }
         if hashed || pack_as(&entries, true).len() > HASH_FROM_BLOCKS {
@@ -12049,6 +12380,219 @@ mod tests {
         let mut device = v.into_device();
         let report = check(&mut device).unwrap();
         assert!(report.is_clean(), "{:?}", report.problems);
+    }
+
+    // ---- shrinking over blocks in use (J118, shrink-1) ---------------------
+
+    /// Every kind of block a tree reaches, given out at or past block
+    /// 3000 of 4096: directories (one deep, one hashed), files of no,
+    /// one and two levels of index, a hole, a compressed file, inline
+    /// files, a symbolic link, a second name, an attribute and an index,
+    /// quotas, a snapshot sharing most of it, and a clone with a change.
+    fn everything_high() -> Volume<MemDevice> {
+        let mut v = checked();
+        v.depths = (4, 12);
+        v.allow_inline().unwrap();
+        v.low_mark = 3000;
+        v.make_directory("d").unwrap();
+        v.make_directory("d/e").unwrap();
+        v.make_directory("d/e/f").unwrap();
+        v.put("d/e/f/deep", b"deep down").unwrap();
+        v.make_directory("many").unwrap();
+        for i in 0..300 {
+            v.put(&format!("many/n{i}"), &bytes(10 + i * 20, i as u8)).unwrap();
+        }
+        v.put("one", &bytes(3 * BLOCK_SIZE + 1, 1)).unwrap();
+        v.put("two", &bytes(10 * BLOCK_SIZE, 2)).unwrap();
+        v.put("three", &bytes(40 * BLOCK_SIZE + 7, 3)).unwrap();
+        v.create("holey").unwrap();
+        v.write_at("holey", 30 * BLOCK_SIZE as u64, b"after a hole").unwrap();
+        v.put("packed", &[b'a'; 20 * BLOCK_SIZE]).unwrap();
+        v.compress_file("packed").unwrap();
+        v.symlink("link", b"d/e/f/deep").unwrap();
+        v.link("one", "d/second").unwrap();
+        v.set_attribute("three", int("rating", 4)).unwrap();
+        v.make_index("rating", attribute_type::INT32).unwrap();
+        v.set_quota(0, 100_000, 10_000).unwrap();
+        v.snapshot("s").unwrap();
+        v.put("two", &bytes(10 * BLOCK_SIZE, 22)).unwrap();
+        v.delete("many/n7").unwrap();
+        v.clone_snapshot("s", "c").unwrap();
+        v.in_clone("c", |v| v.put("in-clone", b"the clone's own")).unwrap();
+        v.low_mark = 0;
+        v
+    }
+
+    /// What `everything_high` wrote, every tree of it.
+    fn holds_everything(v: &mut Volume<MemDevice>) {
+        assert_eq!(read(v, "d/e/f/deep"), b"deep down");
+        for i in (0..300).filter(|&i| i != 7) {
+            assert_eq!(read(v, &format!("many/n{i}")), bytes(10 + i * 20, i as u8), "many/n{i}");
+        }
+        assert!(matches!(v.lookup("many/n7"), Err(Error::NotFound)));
+        assert_eq!(read(v, "one"), bytes(3 * BLOCK_SIZE + 1, 1));
+        assert_eq!(read(v, "d/second"), bytes(3 * BLOCK_SIZE + 1, 1));
+        assert_eq!(read(v, "two"), bytes(10 * BLOCK_SIZE, 22));
+        assert_eq!(read(v, "three"), bytes(40 * BLOCK_SIZE + 7, 3));
+        let holey = read(v, "holey");
+        assert_eq!(&holey[30 * BLOCK_SIZE..], b"after a hole");
+        assert!(holey[..30 * BLOCK_SIZE].iter().all(|&b| b == 0));
+        assert_eq!(read(v, "packed"), [b'a'; 20 * BLOCK_SIZE]);
+        assert_eq!(v.read_link("link").unwrap(), b"d/e/f/deep");
+        assert_eq!(v.query("", "rating == 4").unwrap(), ["three"]);
+        assert!(v.quotas().is_some_and(|q| q.contains_key(&0)));
+        assert_eq!(snapshot_bytes(v, "s", "two"), bytes(10 * BLOCK_SIZE, 2));
+        assert_eq!(snapshot_bytes(v, "s", "many/n7"), bytes(150, 7));
+        assert_eq!(snapshot_bytes(v, "s", "three"), bytes(40 * BLOCK_SIZE + 7, 3));
+        assert_eq!(clone_bytes(v, "c", "in-clone"), b"the clone's own");
+        assert_eq!(clone_bytes(v, "c", "two"), bytes(10 * BLOCK_SIZE, 2));
+        assert_eq!(clone_bytes(v, "c", "d/e/f/deep"), b"deep down");
+    }
+
+    /// The highest block in use.
+    fn highest_used(v: &Volume<MemDevice>) -> u32 {
+        (0..v.superblock().total_blocks).rev().find(|&n| v.used.get(n as usize) == Some(true)).unwrap()
+    }
+
+    #[test]
+    fn a_shrink_moves_every_tree_past_the_new_end_below_it() {
+        let mut v = everything_high();
+        let many = v.find_in(v.root(), "many").unwrap().unwrap();
+        assert!(v.hashed_index((many.inode, many.check)).unwrap().is_some(), "many is hashed");
+        assert!(highest_used(&v) >= 3000);
+        let total = v.superblock().total_blocks;
+        let used = total - v.free_blocks();
+        let end = 2400;
+        v.resize(end).unwrap();
+        assert_eq!(v.superblock().total_blocks, end);
+        assert!(highest_used(&v) < end);
+        // What moved still shared: no more used than before.
+        let now = end - v.free_blocks();
+        assert!(now <= used, "{now} used after, {used} before");
+        holds_everything(&mut v);
+        let mut v = clean(v);
+        holds_everything(&mut v);
+        // Still a volume that changes: in each tree.
+        v.put("after", &bytes(5 * BLOCK_SIZE, 9)).unwrap();
+        v.in_clone("c", |v| v.delete("in-clone")).unwrap();
+        v.delete_snapshot("s").unwrap();
+        let mut v = clean(Volume::mount(device_of(v, end)).unwrap());
+        assert_eq!(read(&mut v, "after"), bytes(5 * BLOCK_SIZE, 9));
+        assert_eq!(read(&mut v, "three"), bytes(40 * BLOCK_SIZE + 7, 3));
+    }
+
+    #[test]
+    fn a_shrink_that_does_not_fit_changes_nothing() {
+        let mut v = everything_high();
+        let total = v.superblock().total_blocks;
+        let (free, generation) = (v.free_blocks(), v.superblock().generation);
+        let used = total - free;
+        let past = (used..total).filter(|&n| v.used.get(n as usize) == Some(true)).count() as u32;
+        assert!(matches!(v.resize(used - 10), Err(Error::InUse(n)) if n > 0 && n <= past));
+        // Room for the data, but not for what any change leaves free.
+        assert!(matches!(v.resize(used + 1), Err(Error::InUse(_))));
+        // (What a change leaves grows with the volume: at `used` blocks, no
+        // more than at the end tried.)
+        let spare = v.reserve_at(used, Spending::Change);
+        assert!(matches!(v.resize(used + spare - 1), Err(Error::InUse(_))));
+        assert_eq!((v.superblock().total_blocks, v.free_blocks(), v.superblock().generation), (total, free, generation));
+        assert_eq!(v.ceiling, u32::MAX);
+        holds_everything(&mut v);
+        let mut v = clean(v);
+        // And then one that fits.
+        v.resize(used + 400).unwrap();
+        holds_everything(&mut v);
+        clean(v);
+    }
+
+    #[test]
+    fn a_shrink_with_copies_moves_them_too() {
+        let mut v = everything_high();
+        v.allow_copies().unwrap();
+        let total = v.superblock().total_blocks;
+        // (A metadata block's copy is half the volume from it: room for
+        // the pairs, as well as for the blocks, is what a volume with
+        // copies needs.)
+        let end = 3400;
+        assert!(highest_used(&v) >= end);
+        // Too small for the copies: the old size, with them (names255-1),
+        // though what was past the end has moved.
+        assert!(matches!(v.resize(total - v.free_blocks() + 20), Err(Error::Full | Error::InUse(_))));
+        assert_eq!(v.superblock().total_blocks, total);
+        assert!(v.copies && v.superblock().copies());
+        v.resize(end).unwrap();
+        assert!(v.copies && v.superblock().copies(), "copies made again at their new places");
+        assert!(highest_used(&v) < end);
+        holds_everything(&mut v);
+        let mut v = clean(v);
+        holds_everything(&mut v);
+        let mut scrub = v.scrub_start().unwrap();
+        while !v.scrub_step(&mut scrub, 64).unwrap() {}
+        assert_eq!((scrub.counts().mended, scrub.counts().lost), (0, 0), "{:?}", scrub.counts());
+    }
+
+    #[test]
+    fn a_power_cut_at_every_write_of_a_shrink_that_moves_leaves_old_or_new() {
+        let v = everything_high();
+        let total = v.superblock().total_blocks;
+        let end = 2400;
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.resize(end).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert!([total, end].contains(&v.superblock().total_blocks), "after {writes_allowed} writes");
+            holds_everything(&mut v);
+            if done {
+                assert_eq!(v.superblock().total_blocks, end);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_layout_volume_is_shrunk_over_its_blocks_too() {
+        // Version 1's layouts: no checks, an inode's blocks and index
+        // blocks of numbers alone.
+        let mut v = fresh_big();
+        assert!(v.superblock().version < VERSION_CHECKSUMS);
+        v.low_mark = 3000;
+        v.make_directory("d").unwrap();
+        v.put("d/small", &bytes(2 * BLOCK_SIZE, 1)).unwrap();
+        // More blocks than its inode names: index blocks of numbers.
+        v.put("big", &bytes(1100 * BLOCK_SIZE, 2)).unwrap();
+        v.low_mark = 0;
+        assert!(inode_of(&mut v, "big").is_big());
+        assert!(highest_used(&v) >= 3000);
+        v.resize(2000).unwrap();
+        assert!(highest_used(&v) < 2000);
+        let mut v = clean(Volume::mount(device_of(v, 2000)).unwrap());
+        assert_eq!(read(&mut v, "d/small"), bytes(2 * BLOCK_SIZE, 1));
+        assert_eq!(read(&mut v, "big"), bytes(1100 * BLOCK_SIZE, 2));
+        // Version 7's hashed directory: its index's bucket pointers are
+        // numbers alone.
+        let mut v = fresh_big();
+        v.allow_free_map().unwrap();
+        v.low_mark = 3000;
+        v.make_directory("h").unwrap();
+        for i in 0..600 {
+            v.create(&format!("h/n{i}")).unwrap();
+        }
+        v.put("h/n7", b"one with bytes").unwrap();
+        v.low_mark = 0;
+        let h = v.find_in(v.root(), "h").unwrap().unwrap();
+        assert_eq!(get_u32(&v.read(h.inode).unwrap(), 0), HASH_MAGIC, "hashed, version 7's way");
+        v.resize(2500).unwrap();
+        assert!(highest_used(&v) < 2500);
+        let mut v = clean(Volume::mount(device_of(v, 2500)).unwrap());
+        assert_eq!(v.list_in("h").unwrap().len(), 600);
+        assert_eq!(read(&mut v, "h/n7"), b"one with bytes");
+        assert_eq!(read(&mut v, "h/n599"), b"");
     }
 
     fn magic_of_sparse(v: &mut Volume<Sparse>, number: u32) -> u32 {

@@ -29,7 +29,7 @@
 //!                                             master key wrapped under the new key, the old slot retired (K184)
 //!   tfstool compress <image> <name>           the file compressed: its clusters LZ4 where that saves a block (J117)
 //!   tfstool quota <image> [<owner> <blocks> <files>]  each owner's limits and use; or one's limits set, 0 none (J117)
-//!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
+//!   tfstool shrink <image> <blocks>           the same, smaller: what is past the end moved below it
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
 //!   tfstool snapshot <image> list                 the snapshots' names
 //!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
@@ -89,7 +89,7 @@ usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an enc
        tfstool compress <image> <name>     the file compressed, now and as it is written
        tfstool quota <image> [<owner> <blocks> <files>]
                                            each owner's limits and use; or one owner's limits set (0: none)
-       tfstool shrink <image> <blocks>     the volume made smaller, over free blocks
+       tfstool shrink <image> <blocks>     the volume made smaller, what is past the end moved
        tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
        tfstool snapshot <image> list
        tfstool snapshot <image> ls <snapshot> [dir]
@@ -901,6 +901,35 @@ mod tests {
         drop(v);
         run(&["snapshot", &image.0, "clones"]).unwrap();
         run(&["snapshot", &image.0, "delete-clone", "c"]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
+    }
+
+    #[test]
+    fn a_shrink_moves_what_is_past_the_new_end_and_the_image_follows() {
+        let (image, file) = (super::tests::image("shrink"), super::tests::image("shrink-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "2048"]).unwrap();
+        // A file low, one after it, the low one deleted: the second is
+        // past where the volume will end.
+        fs::write(&file.0, vec![1u8; 1200 * BLOCK_SIZE]).unwrap();
+        run(&["put", &image.0, "low", &file.0]).unwrap();
+        let high: Vec<u8> = (0..200 * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+        fs::write(&file.0, &high).unwrap();
+        run(&["put", &image.0, "high", &file.0]).unwrap();
+        run(&["snapshot", &image.0, "take", "s"]).unwrap();
+        run(&["rm", &image.0, "low"]).unwrap();
+        // Not past what it holds: refused, the image as it was.
+        assert!(run(&["shrink", &image.0, "100"]).is_err());
+        assert_eq!(fs::metadata(&image.0).unwrap().len(), 2048 * BLOCK_SIZE as u64);
+        // The snapshot keeps "low": too big for 1000 blocks.
+        assert!(run(&["shrink", &image.0, "1000"]).is_err());
+        run(&["snapshot", &image.0, "delete", "s"]).unwrap();
+        run(&["shrink", &image.0, "1000"]).unwrap();
+        assert_eq!(fs::metadata(&image.0).unwrap().len(), 1000 * BLOCK_SIZE as u64);
+        let mut v = open(&image.0).unwrap();
+        let high_file = v.lookup("high").unwrap();
+        assert_eq!(v.read_all(&high_file).unwrap(), high);
+        drop(v);
         run(&["fsck", &image.0]).unwrap();
     }
 

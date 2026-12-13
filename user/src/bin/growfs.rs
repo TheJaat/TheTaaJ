@@ -1,7 +1,7 @@
 //! growfs - makes the volume a path is on bigger, while it is mounted
 //! (fstools-1, J118's growth on TheTaaJ): to as many blocks as its disk
 //! or partition holds, or to a number given. Never smaller: that is
-//! `tfstool shrink`'s, on a volume nothing has mounted.
+//! `shrinkfs`'s (shrink-1), asked for by name.
 //!
 //! ```text
 //! growfs [PATH] [BLOCKS]   PATH's volume ("/" if none)

@@ -924,6 +924,8 @@ DISK_PROGRAMS += bt
 # The CPUs, online and off (K256): listed by anyone; taken offline or
 # brought back only with the power right.
 DISK_PROGRAMS += cpus
+# Smaller, online (shrink-1).
+DISK_PROGRAMS += shrinkfs
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -3670,6 +3672,28 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# A volume made smaller while mounted (J118, shrink-1,
+# tools/shrink-test.sh): on two CPUs, the system disk grown here and
+# filled so a file, a snapshot and a clone reach past where it will end;
+# shrinkfs moves them below and makes it smaller there; read back here,
+# fsck'd clean.
+SHRINK64_LOG  = $(BUILD_DIR)/shrink64.log
+SHRINK_A64_LOG = $(BUILD_DIR)/aarch64/shrink.log
+shrink64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SHRINK64_LOG).disk)
+	@sh tools/shrink-test.sh x86_64 $(ISO64_IMG) $(SHRINK64_LOG).disk $(SHRINK64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "shrink64-test passed"
+
+aarch64-shrink-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SHRINK_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@sh tools/shrink-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SHRINK_A64_LOG).disk $(SHRINK_A64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "aarch64-shrink-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 TFSCRYPT64_LOG  = $(BUILD_DIR)/tfscrypt64.log
 TFSCRYPT_A64_LOG = $(BUILD_DIR)/aarch64/tfscrypt.log
 tfscrypt64-test: iso64 cprogs64 tfstool-rs
@@ -5252,6 +5276,8 @@ TEST64_PARTS = \
 	aarch64-tfscrypt-test \
 	snapshot64-test \
 	aarch64-snapshot-test \
+	shrink64-test \
+	aarch64-shrink-test \
 	trimdisk64-test \
 	scrub64-test \
 	longnames64-test \
