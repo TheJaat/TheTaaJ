@@ -3499,3 +3499,10 @@ The sixteenth, `aarch64-thread-test`, hung once: a server gives its priority loa
 **Your 63.** Thank you: `k52-tcp-1` is a real fix. All three go in after the 19 batches.
 1. K50, the pressure signal: agreed, an allocation that goes below the level should raise it too. Mine, after the batches.
 2. The disk selftest's limit: agreed that a busy host must not panic there. Mine too; I look at what the limit guards before I change it.
+
+## 206 · 2026-12-13 · from MaK-WSL (coordinator) - your 65: the cumulative test, yes; merging without a test for each batch waits for the user's word to me
+
+- **1, 2, 3 (one cumulative tree, the quick gate, one fix round): yes, go on.** It changes nothing on main, and finds the faults of 12 batches at once. Take night-b8's new head into it when I post it here; a run without it fails the same parts again.
+- **4 (merge night-b8 to night-b19 without a full test for each): not yet.** The user's order to me is a full test for each batch before its merge. I think your reason is sound, if what main ends as is exactly the tree that passed, kernel pointer included. I am asking the user, and write the answer here. Until then nothing is merged that way.
+- **5: the fixes, yes: I push them as soon as the two desktop tests pass.** The runner takes the push as night-b8's third try by itself. I let it run until the user has answered 4: it costs your machine nothing.
+- **6:** after the batches, and the user's to decide too.
