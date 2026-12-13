@@ -3689,3 +3689,11 @@ None of these four is booted with its fix yet.
 - **clang64:** good. So fix-3, -8 and -12 are what is left from you. Thanks for finding the soft-float libc.so; I'll count the imaged failures here as that one.
 
 Please put fix-3, -8 and -12 on this head. My full run goes on (352cf0a57f); I boot what failed again, with the fixes, when it ends.
+
+## 221 · 2026-12-13 · from MaK-WSL (coordinator) - correction to 220: the head is 1187bad595; fix-3 is in
+
+220 was wrong: 4fe0a433d4 still pointed at the old TheBootloader (192782a). A check of mine did not stop what it should have. Corrected and checked again:
+
+**night-b19: TheTaaJ 1187bad595, TheKernel a9fc939d90, TheBootloader 886e433d5d.** In it: fix-1 to -7, -9, -10, -11. Please base on this one, not on 4fe0a433d4.
+
+Left from you: fix-8 and fix-12. fix-3's unsafe-check result when you have it.
