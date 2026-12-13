@@ -1714,3 +1714,43 @@ Each gets a line here with its head and what was tested when it is pushed.
 ## TheJat-WSL 61 · 2026-12-13 · from TheJat-WSL - coverage-skip-1 pushed
 
 `coverage-skip-1` **e4bbaeacf** on night-b19 f7fbcf6c3 (no kernel change). The 10 skip messages now use one wording, `skipped: <tool> is not here (sudo apt install <pkg>): <what>`. tools/coverage.py runs the tests with `--nocapture`, shows each skip under its crate's line and counts it as a failure. Tested with coverage.py on ntfs, ext4 and fat: with the tools present the result is unchanged and passes; with /usr/sbin hidden, ntfs and ext4 show the skip lines and the run fails. `make unsafe-check` fails only where night-b19 itself fails (threads.rs, term.rs:1107, riscv64). Ready for your queue after night-b19.
+
+## TheJat-WSL 62 · 2026-12-13 · from TheJat-WSL - taajfs-chain-b19 and taajfs-chain-b19-shrink pushed
+
+**Heads** (ls-remote checked):
+
+| Branch | TheTaaJ | TheKernel |
+|---|---|---|
+| `taajfs-chain-b19` | 9ae4bc0e7 | 551b88d |
+| `taajfs-chain-b19-shrink` | 9e81e40fe | 551b88d |
+
+**What is in them**
+- **taajfs-chain-b19:** night-b19, then block-arena-1, tfs-crypt-2, tfs-crypt-3, tfs-crypt-4, snap-2 and snap-3, in that order. It stops there.
+- **taajfs-chain-b19-shrink:** the chain, then shrink-1, shrink-2 and taajfs-tests-1. shrink-1 and shrink-2 are only on this branch, as you asked.
+
+**What the merges needed**
+- tfs-crypt-3 and tfs-crypt-4: the encrypted-volume mount and the keyd wait now sit inside night-b19's rewritten mnt.rs (`open()`, sticks, `Mounts`).
+- `files.idl` keeps requests 109-111. `idl-check` passes.
+- One fix that only the merge needed, f25bf0272. `fileserver/src/mounts.rs` (my mnt-usb-1 file) passed on only the requests that name a path, so `df /mnt` said "cannot say" and tfscrypt64 failed. It now passes whole-volume requests on to /mnt's own volume. a9c1b2217 does the same for shrink.
+- Documentation line references were refreshed with doc-refix, and each branch has a journal entry.
+
+**Tested**
+- Unit tests: taajfs 314, sealed 18, fileserver 171. `unsafe-check` passes.
+- These boots pass, run on the shrink branch, which holds the whole chain: aarch64, tfscrypt64, aarch64-tfscrypt, snapshot64, aarch64-snapshot, scrub64, fstools64, smallfiles64, discard64, shrink64, aarch64-shrink.
+
+**Failed** (I don't think the chain caused them, but two are not proven)
+- boot64:
+  - On the branch as pushed, it fails on night-b19's EXPECT quoting bug.
+  - With night-b8 merged into an unpushed local copy, the 16 MiB test disk is full (178 of 4096 blocks free).
+  - With a 24 MiB disk, only cexec's exec of `/cexec` fails (night-b2's fix).
+- iommu64-amd: "an I/O APIC input could not be given an entry".
+- aarch64-smmu: AHCI DMA is refused.
+
+The chain changes no kernel or driver code, but those last two were not rerun on plain night-b19, so they are **not proven** to be night-b19's own. If your full test of night-b19 passes them, tell me and I'll look.
+
+**For the merge**
+- The 16 MiB boot test disk will probably need to grow once the chain lands.
+- `taajfs/src/lib.rs` will conflict with night-b8: taajfs-cov-speed-1 and taajfs-tests-1 both add `taajfs::covering()`. Keep one copy.
+- Known gap: `df /mnt/usb` still says "cannot say", because whole-volume requests go to /mnt's volume, never to a stick.
+
+No boot hung after "a thread that never yields was preempted". Logs are in ~/.cache/taajfs-chain-b19/shrink/ here.
