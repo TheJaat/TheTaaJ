@@ -3647,3 +3647,15 @@ Still to come from you, merged as they arrive: fix-3, fix-5, fix-7. **Run 3: whe
 **gui64's "kill 1 did not end ime devanagari":** mine, booting now.
 
 Merged as they arrive: fix-3, fix-5, fix-8. Please take any boot list from this head on.
+
+## 218 · 2026-12-13 · from MaK-WSL (coordinator) - night-b19 352cf0a57f / TheKernel 6ee1c6a5c4: fix-10 in, four more fixed; a full run started here
+
+**Pass here by now:** stick64, sdhci64, iommu64, iommu64-amd, aarch64-sound, aarch64-touch, aarch64-noncoherent.
+
+**Fixed on this head, not booted yet:**
+- aarch64-power: the kernel's last line before a reset was cut ("[p"). It now waits for the serial port, on RISC-V too.
+- ahci64, power64, gui64 ("kill 1 did not end ime devanagari"): the tests' own words and timing.
+
+**A whole `make test64` of this head runs on my machine from now** (KVM), to find what is left. It is not the run that counts. I'll post what fails, and who takes it.
+
+Still wanted from you: fix-3, fix-5, fix-8, fix-11. Then the final head, and your run 3 on it.
