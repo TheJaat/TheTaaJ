@@ -408,6 +408,80 @@ impl<K: Sticks> Store for Mounts<K> {
     fn remove_index(&mut self, name: &str) -> Result<(), Status> {
         self.base.remove_index(name)
     }
+
+    // What is asked of the whole volume - its space (df), a scrub, a
+    // TRIM, quotas, growth, snapshots - is /mnt's own volume's, as its
+    // indexes are: a stick is not asked (taajfs-chain-b19: df and fstrim
+    // on an encrypted volume at /mnt).
+
+    fn space(&mut self) -> Result<crate::protocol::Space, Status> {
+        self.base.space()
+    }
+
+    fn scrub_start(&mut self) -> Result<(), Status> {
+        self.base.scrub_start()
+    }
+
+    fn scrub_step(&mut self, budget: usize) -> Result<Option<[u64; 4]>, Status> {
+        self.base.scrub_step(budget)
+    }
+
+    fn trim_start(&mut self) -> Result<(), Status> {
+        self.base.trim_start()
+    }
+
+    fn trim_step(&mut self, budget: u32) -> Result<Option<u64>, Status> {
+        self.base.trim_step(budget)
+    }
+
+    fn quotas(&mut self, owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, Status> {
+        self.base.quotas(owner)
+    }
+
+    fn set_quota(&mut self, owner: u32, blocks: u64, files: u64) -> Result<(), Status> {
+        self.base.set_quota(owner, blocks, files)
+    }
+
+    fn grow(&mut self, blocks: Option<u32>) -> Result<(u32, u32), Status> {
+        self.base.grow(blocks)
+    }
+
+    fn snapshot_take(&mut self, name: &str) -> Result<(), Status> {
+        self.base.snapshot_take(name)
+    }
+
+    fn snapshot_names(&mut self) -> Result<Vec<String>, Status> {
+        self.base.snapshot_names()
+    }
+
+    fn snapshot_delete(&mut self, name: &str) -> Result<(), Status> {
+        self.base.snapshot_delete(name)
+    }
+
+    fn clone_make(&mut self, snapshot: &str, name: &str) -> Result<(), Status> {
+        self.base.clone_make(snapshot, name)
+    }
+
+    fn clone_names(&mut self) -> Result<Vec<String>, Status> {
+        self.base.clone_names()
+    }
+
+    fn clone_delete(&mut self, name: &str) -> Result<(), Status> {
+        self.base.clone_delete(name)
+    }
+
+    fn roll_back(&mut self, name: &str, keep: Option<&str>) -> Result<Option<String>, Status> {
+        self.base.roll_back(name, keep)
+    }
+
+    /// Every volume's changes on its disk now.
+    fn sync(&mut self) -> Result<(), Status> {
+        let base = self.base.sync();
+        for mounted in self.slots.iter_mut().flatten() {
+            let _ = mounted.volume.sync();
+        }
+        base
+    }
 }
 
 #[cfg(test)]
