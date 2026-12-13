@@ -89,6 +89,10 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
 ## What the combined full test found (2026-12-13, TheJat-WSL's run 2, on 2fb4ba9c2)
 
 1. **The power service was never started** (`[init] could not start power: AccessDenied`, at every boot). idle-states-1 grants it `system.power`, a system handle with `rights::POWER`, which `rights::ALL` leaves out on purpose. The kernel gives keeper the handle with it, and keeper hands init copies "with the rights they have", found out by `taaj::rights_of` - which tried bits 0 to 7 and only those in ALL. POWER is bit 8: init's handle came without it, so the copy for power was refused. `rights_of` goes through `rights::KNOWN` now, every right there is. With it fell what needs power: an NVMe disk told that the power goes, for one. Read in the code and compiled; the boot is the next run's.
+2. **`profile -s 2` did not profile** (`profile64-test`, `aarch64-profile-test`; the cause found by TheJat-WSL). power-2 gave the shell a command of its own, `profile`, the power profile (K246), over the sampling profiler on the disk (K140). With an option (`profile -...`) it is the program now, also in a pipeline and with `&` (`own_name`, `profiler` in shell.rs): a power profile's name never begins with a `-`. `profile` alone stays the power profile's.
+3. **`hibernate64-test`: "a wrong passphrase was not refused"** - it was. hibernate-key-1 changed what is said ("the key is not the image's (a wrong passphrase, or another ring), ..."), and the test looked for the old words, in two places. "more than one CPU runs", also in that log, is another check's and expected.
+
+Put down to 1, to be seen in the next run: `nvme64-test` (the power going), `power64-test`, `log64-test` and `aarch64-log-test` (init refuses to switch off without power, so it stops nobody), `prt64-test` (power reads the firmware's `_PRT`).
 
 ### night-b19-fix-1 (TheJat-WSL, the combined tree's full test)
 - Evidence: `uefi-place64-test` on night-b19 2fb4ba9c: "boot 1: the kernel panicked", with no panic in the log.

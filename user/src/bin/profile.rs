@@ -9,9 +9,11 @@
 //! tracing's handle), programs by name and address (programs are built
 //! without their symbols).
 //!
-//!   profile          five seconds, the 15 busiest places
-//!   profile -s 10    ten seconds
-//!   profile -n 30    the 30 busiest
+//!   profile -s 10    ten seconds, the 15 busiest places
+//!   profile -n 30    the 30 busiest, in five seconds
+//!
+//! In the shell, `profile` with no option is the shell's own command,
+//! the power profile (K246).
 //!
 //! A program on the disk; the shell gives it tracing's handle, the
 //! kernel's symbols and the system's (to name the processes).

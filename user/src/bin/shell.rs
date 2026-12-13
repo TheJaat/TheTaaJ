@@ -255,7 +255,7 @@ const HELP: &[(&str, &str)] = &[
     ("echo", "echo TEXT   print TEXT (a word with spaces: \"two words\", 'two words', two\\ words)\n"),
     ("clear", "clear   clear the screen\n"),
     ("uptime", "uptime   the time since the machine started\n"),
-    ("profile", "profile [saver|balanced|performance|auto]  the power profile (K246)\n"),
+    ("profile", "profile [saver|balanced|performance|auto]  the power profile (K246)\nprofile -s SECONDS [-n PLACES]  where the CPUs' time goes (K140)\n"),
     ("lid", "lid [nothing|suspend|hibernate|off]  what closing the lid does (K17)\n"),
     ("suspend", "suspend          suspend to RAM (ACPI S3) until woken (K18)\n"),
     ("battery", "battery          the batteries: charge, state, time left, and the source (K17)\n"),
@@ -1150,14 +1150,14 @@ impl Shell {
             self.failed.set(true);
             return tell!(self, "a pipeline can join {PIPELINE_MAX} commands at most\n");
         }
-        if let Some(own) = commands[1..].iter().map(name).find(|name| OWN_COMMANDS.contains(name)) {
+        if let Some(own) = commands[1..].iter().find_map(own_name) {
             self.failed.set(true);
             return tell!(self, "{own} is one of the shell's own commands: it reads nothing, so it can only begin a pipeline\n");
         }
         // Every program is found and read before any is started: a
         // mistyped name at the end must not let the commands before it
         // run - `rm notes | wcc` would have removed the file.
-        let own_first = commands[0].here.is_some() || OWN_COMMANDS.contains(&name(&commands[0]));
+        let own_first = commands[0].here.is_some() || own_name(&commands[0]).is_some();
         let programs = &commands[usize::from(own_first)..];
         let mut images = Vec::new();
         for command in programs {
@@ -1333,7 +1333,9 @@ impl Shell {
             "help" => self.help(arguments),
             "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
-            "profile" => self.profile(rest.trim()),
+            // With an option it is the program on the disk, the sampling
+            // profiler (`own_name`): below, as any other.
+            "profile" if !profiler(words) => self.profile(rest.trim()),
             "lid" => self.lid(rest.trim()),
             "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
             "battery" => self.battery(),
@@ -4185,7 +4187,7 @@ impl Shell {
             // is then for. (First in a pipeline one runs to its end,
             // and the & is for the programs after it.)
             if let ([only], false) = (line.as_slice(), matches!(name(first), "run" | "with")) {
-                if only.here.is_none() && OWN_COMMANDS.contains(&name(only)) {
+                if only.here.is_none() && own_name(only).is_some() {
                     tell!(self, "{} is one of the shell's own commands: it cannot run in the background\n", name(only));
                     return 1;
                 }
@@ -4632,6 +4634,21 @@ impl Shell {
 /// compound command run here (`Command::here`), which may have none.
 fn name(command: &Command) -> &str {
     command.words.first().map_or("", String::as_str)
+}
+
+/// The name of `command` if it is one of the shell's own (OWN_COMMANDS).
+fn own_name(command: &Command) -> Option<&str> {
+    Some(name(command)).filter(|name| OWN_COMMANDS.contains(name) && !profiler(&command.words))
+}
+
+/// Two things have the name `profile`: the shell's own command, the
+/// power profile (K246: `profile`, `profile saver`), and the program on
+/// the disk, where the CPUs' time goes (K140: `profile -s 2`). An option
+/// says it is the program's: a power profile's name never begins with
+/// a '-'. (The command took the name from the program: profile64-test,
+/// night-b19.)
+fn profiler(words: &[String]) -> bool {
+    matches!(words, [name, option, ..] if name == "profile" && option.starts_with('-'))
 }
 
 /// A program's name as a label for the registry's log: the last part
