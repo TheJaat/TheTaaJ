@@ -25,6 +25,8 @@
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
 //!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
 //!   tfstool trim <image>                      every free block's space given back to the host (J117)
+//!   tfstool --key-file OLD rekey <image> <newkeyfile> [name]   an encrypted volume's key changed: the
+//!                                             master key wrapped under the new key, the old slot retired (K184)
 //!   tfstool compress <image> <name>           the file compressed: its clusters LZ4 where that saves a block (J117)
 //!   tfstool quota <image> [<owner> <blocks> <files>]  each owner's limits and use; or one's limits set, 0 none (J117)
 //!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
@@ -78,6 +80,7 @@ usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an enc
        tfstool copies <image>              a copy of every metadata block (version 16)
        tfstool grow <image> <blocks>       the volume made bigger (17 past 32 GiB)
        tfstool trim <image>                every free block's space given back (a hole in the image)
+       tfstool --key-file OLD rekey <image> <newkeyfile> [name]   an encrypted volume moved to a new key (K184)
        tfstool compress <image> <name>     the file compressed, now and as it is written
        tfstool quota <image> [<owner> <blocks> <files>]
                                            each owner's limits and use; or one owner's limits set (0: none)
@@ -172,6 +175,39 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["grow" | "shrink", image, blocks] => {
             let blocks = blocks.parse::<u32>().map_err(|_| format!("{}: '{blocks}' is not a block count", args[0]))?;
             resize(image, blocks, args[0] == "grow")
+        }
+
+        // A new key (K184's rotation): the master key wrapped under the
+        // key in KEYFILE, in the empty slot; then the slot of the key that
+        // opened the volume (--key-file's) emptied. A cut at any point
+        // leaves one of the two keys opening it (taajfs::seal::rekey).
+        ["rekey", image, new_key, name @ ..] if name.len() <= 1 => {
+            let new_key = sealed::read_key_file(new_key)?;
+            if key() == Some(new_key) {
+                return Err("rekey: the new key is the old one".to_string());
+            }
+            let mut v = open(image)?;
+            let old = v.device().opened_by().ok_or("rekey: the volume is not encrypted (give its key with --key-file)")?.to_string();
+            let name = match name.first() {
+                Some(name) => name.to_string(),
+                None if old == sealed::KEY_FILE_SLOT => format!("{}.2", sealed::KEY_FILE_SLOT),
+                None => sealed::KEY_FILE_SLOT.to_string(),
+            };
+            let id = v.device_mut().sealed().expect("encrypted").volume_id();
+            // The master key, from the superblock as the disk has it.
+            let file = OpenOptions::new().read(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+            let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+            let old_key = key().expect("opened with a key");
+            let mut master = None;
+            let _ = taajfs::seal::Sealed::open(device, sealed::HostCrypto, |_, id, wrapped| {
+                master = master.or_else(|| sealed::unwrap(&old_key, id, wrapped));
+                master
+            });
+            let master = master.ok_or("rekey: the master key could not be unwrapped")?;
+            let wrapped = sealed::wrap(&new_key, &id, &master);
+            taajfs::seal::rekey(&mut v, &old, &name, &wrapped).map_err(|e| format!("rekey: {e}"))?;
+            println!("rekey: the volume opens with the new key (slot {name}); the old one (slot {old}) is retired");
+            Ok(ExitCode::SUCCESS)
         }
 
         ["trim", image] => {
@@ -803,6 +839,22 @@ mod tests {
         // fsck with the key: clean.
         KEY.with(|k| k.set(Some([5; 32])));
         assert_eq!(fsck(&image.0, false, false).unwrap(), ExitCode::SUCCESS);
+        // A new key: the old one no longer opens it, the new one does.
+        let new_key = super::tests::image("newkey");
+        fs::write(&new_key.0, [7u8; 32]).unwrap();
+        run(&["rekey", &image.0, &new_key.0]).unwrap();
+        assert!(open(&image.0).err().unwrap().contains("opens none"), "the old key still opens it");
+        KEY.with(|k| k.set(Some([7; 32])));
+        let mut v = open(&image.0).unwrap();
+        let file = v.lookup("hello.txt").unwrap();
+        assert_eq!(v.read_all(&file).unwrap(), b"from the host, sealed");
+        assert_eq!(v.device_mut().sealed().unwrap().key_names(), vec!["key-file.2".to_string()]);
+        drop(v);
+        // Rekeyed again: back to the name "key-file".
+        run(&["rekey", &image.0, &key_file.0]).unwrap();
+        KEY.with(|k| k.set(Some([5; 32])));
+        assert!(open(&image.0).is_ok());
+        assert!(run(&["rekey", &image.0, &key_file.0]).is_err(), "the same key again");
         // Short key files are refused.
         fs::write(&key_file.0, [5u8; 31]).unwrap();
         assert!(sealed::read_key_file(&key_file.0).is_err());

@@ -1,0 +1,58 @@
+//! Encrypted TaajFS volumes on TheTaaJ (K184): the cryptography a
+//! sealed volume is given - the audited library (K177: real secrets) and
+//! the kernel's random bytes - and the master key unwrapped from a key
+//! slot as keyd's seal wraps it (and tfstool's `sealed::wrap`).
+
+use alloc::vec::Vec;
+
+use crypto::{Audited, Suite};
+use taajfs::seal::{Crypto, WRAPPED_SIZE};
+
+/// What a wrapped master key is bound to, with the volume id.
+pub const WRAP_AAD: &[u8] = b"TaajFS master key";
+
+/// The audited library, and the kernel's random bytes.
+pub struct TaajCrypto;
+
+impl Crypto for TaajCrypto {
+    fn seal(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        Audited::chacha20poly1305_seal(key, &[0; 12], aad, data)
+    }
+
+    fn open(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
+        Audited::chacha20poly1305_open(key, &[0; 12], aad, data, tag).is_ok()
+    }
+
+    fn blake2b(&mut self, out: &mut [u8], key: &[u8], data: &[u8]) {
+        Audited::blake2b(out, key, data).expect("1 to 64 bytes");
+    }
+
+    fn random(&mut self, out: &mut [u8]) {
+        crate::random(out).expect("the kernel's random bytes");
+    }
+}
+
+/// keyring's random source: the kernel's.
+pub struct KernelRandom;
+
+impl keyring::Random for KernelRandom {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), keyring::Error> {
+        crate::random(out).map_err(|_| keyring::Error::Random)
+    }
+}
+
+fn aad(volume_id: &[u8; 16]) -> Vec<u8> {
+    [WRAP_AAD, volume_id].concat()
+}
+
+/// The master key a slot wraps, if `key` is its key.
+pub fn unwrap(key: &[u8; 32], volume_id: &[u8; 16], wrapped: &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]> {
+    let master = keyring::open::<Audited>(&keyring::Secret::new(*key), &aad(volume_id), wrapped).ok()?;
+    master.try_into().ok()
+}
+
+/// `master` wrapped under `key` for the volume `volume_id`.
+pub fn wrap(key: &[u8; 32], volume_id: &[u8; 16], master: &[u8; 32]) -> Option<[u8; WRAPPED_SIZE]> {
+    let sealed = keyring::seal::<Audited>(&keyring::Secret::new(*key), &aad(volume_id), master, &mut KernelRandom).ok()?;
+    sealed.try_into().ok()
+}

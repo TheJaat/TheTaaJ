@@ -25,9 +25,12 @@
 //!      disks: "install.disk", "install.disk.2", "install.disk.3" (K76)
 //!   3, 4  its record of the requests it died serving, and where it
 //!      leaves its clients' channels (K148, K146), as fs's
+//!   5  the channel to the file service (K184): where the key of an
+//!      encrypted volume is kept
 //!
-//! The first of those disks with a FAT, exFAT, ext4 or NTFS volume is
-//! mounted. With none it
+//! The first of those disks with a FAT, exFAT, ext4 or NTFS volume, or
+//! an encrypted TaajFS one whose key is in /etc/mnt/key, is mounted.
+//! With none it
 //! serves an empty directory that cannot be changed, so that /mnt is
 //! there and says so.
 //!
@@ -45,9 +48,14 @@ use fileserver::protocol::{Kind, Status};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use fileserver::mounts::{mount_name, Mounted, Mounts, Sticks, SLOTS};
 use fileserver::{DiskStore, ExFatStore, Ext4Store, FatStore, NtfsStore, Store};
 use taaj::disk::{Disk, DiskError, Region, Window};
+use taaj::files::Files;
+use taaj::sealed::{unwrap, TaajCrypto};
+use taajfs::seal::{OpenError, Sealed};
+use taajfs::Cache;
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
 
@@ -243,7 +251,87 @@ fn is_ext4(superblock: &[u8; SECTOR]) -> bool {
 /// or its write-protect switch - mounted read only, FAT too); else one of
 /// the other disks the installer may write, as since J67. None if there
 /// is no volume this knows, said why.
-fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool) -> Option<(Box<dyn Store>, bool)> {
+/// Where the key of an encrypted volume is, and its options.
+const KEY_FILE: &str = "etc/mnt/key";
+const OPTIONS_FILE: &str = "etc/mnt/options";
+
+/// The blocks mnt's cache of an encrypted volume holds: 2 MiB.
+const CACHE_BLOCKS: usize = (2 << 20) / taajfs::format::BLOCK_SIZE;
+
+/// Whether sectors `start`.. of `disk` hold an encrypted TaajFS volume
+/// (K184): its superblock says so, in the clear (no key needed).
+fn is_sealed(disk: &Disk, start: u64) -> bool {
+    let mut first = [0u8; SECTOR];
+    let per = (taajfs::format::BLOCK_SIZE / SECTOR) as u64;
+    (0..2u64).any(|slot| {
+        disk.read(start + slot * per, &mut first).is_ok() && {
+            // The superblock is its block's first sector.
+            let mut block = taajfs::format::empty_block();
+            block[..SECTOR].copy_from_slice(&first);
+            taajfs::format::Superblock::block_is_valid(&block)
+                && taajfs::format::Superblock::parse(&block).features() & taajfs::format::FEATURE_ENCRYPTED != 0
+        }
+    })
+}
+
+/// The encrypted TaajFS volume (K184) at sectors `start`.. of `disk`,
+/// mounted at `at` if its key is in /etc/mnt/key.
+#[allow(clippy::too_many_arguments)]
+fn mount_sealed(name: &str, disk: Disk, window: Window, start: u64, sectors: u64, at: &str, read_only: bool, files: Option<&Files>) -> Option<(Box<dyn Store>, bool)> {
+    let Some(files) = files else {
+        println!("[mnt] {name} holds an encrypted TaajFS volume, and mnt was given no file service to find its key: not mounted");
+        return None;
+    };
+    let mut key = Vec::new();
+    if files.read(KEY_FILE, |piece| key.extend_from_slice(piece)).is_err() {
+        println!("[mnt] {name} holds an encrypted TaajFS volume: no key in /{KEY_FILE}, not mounted");
+        return None;
+    }
+    let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) else {
+        println!("[mnt] /{KEY_FILE} is not a key of 32 bytes: {name}'s encrypted volume not mounted");
+        return None;
+    };
+    let mut options = Vec::new();
+    let _ = files.read(OPTIONS_FILE, |piece| options.extend_from_slice(piece));
+    let trim = options.split(|&b| b == b'\n' || b == b' ' || b == b',').any(|word| word == b"trim");
+    let mut region = Region::new(disk, window, start, sectors);
+    let discards = region.discard_info().is_some();
+    let mut sealed = match Sealed::open(region, TaajCrypto, |_, id, wrapped| unwrap(&key, id, wrapped)) {
+        Ok(sealed) => sealed,
+        Err(OpenError::WrongKey(names)) => {
+            println!("[mnt] {name}: the key in /{KEY_FILE} opens none of the encrypted volume's key slots ({}): not mounted", names.join(", "));
+            return None;
+        }
+        Err(error) => {
+            println!("[mnt] {name}: the encrypted volume cannot be opened ({error:?}): not mounted");
+            return None;
+        }
+    };
+    sealed.allow_discards(trim);
+    match DiskStore::mount(Cache::new(sealed, CACHE_BLOCKS)) {
+        Ok(mut store) => {
+            store.set_clock(taaj::realtime_ns);
+            let told = trim && discards;
+            if told {
+                store.set_discard(true);
+            }
+            println!(
+                "[mnt] ready: {name}'s encrypted TaajFS at sectors {start} to {}, {} blocks, TRIM {}, at {at}{}",
+                start + sectors - 1,
+                store.total_blocks(),
+                if told { "on" } else if trim { "asked for, but the disk takes no discards" } else { "off" },
+                if read_only { ", read only" } else { "" }
+            );
+            Some((Box::new(store), read_only))
+        }
+        Err(error) => {
+            println!("[mnt] {name}: the encrypted volume did not mount: {error}");
+            None
+        }
+    }
+}
+
+fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool, files: Option<&Files>) -> Option<(Box<dyn Store>, bool)> {
     let disk = Disk::new(handle);
     let (sectors, protected) = match disk.info() {
         Ok(info) => info,
@@ -275,11 +363,15 @@ fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool) -> O
         }
     };
     let Some((start, count)) = found else {
-        // A stick of TheTaaJ's own: TaajFS, whole or in its partition.
+        // TaajFS, whole or in its partition: an encrypted volume (K184),
+        // or a stick of TheTaaJ's own.
+        let (start, count) = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).unwrap_or((0, sectors));
+        if is_sealed(&disk, start) {
+            return mount_sealed(name, disk, window, start, count, at, read_only, files);
+        }
         if !stick {
             return None;
         }
-        let (start, count) = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).unwrap_or((0, sectors));
         return match DiskStore::mount(Region::new(disk, window, start, count)) {
             Ok(mut store) => {
                 store.set_clock(taaj::realtime_ns);
@@ -397,6 +489,8 @@ struct UsbSticks {
     looked: [Option<u64>; SLOTS],
     mounted: [Option<Handle>; SLOTS],
     unknown: [Option<Handle>; SLOTS],
+    /// The file service: an encrypted stick's key (K184).
+    files: Option<Files>,
 }
 
 /// Whether the stick behind `handle` is there: its driver answers, and
@@ -443,7 +537,7 @@ impl Sticks for UsbSticks {
             }
         };
         let at = format!("/mnt/{}", mount_name(slot));
-        match open(&which, handle, &at, true, look_only) {
+        match open(&which, handle, &at, true, look_only, self.files.as_ref()) {
             Some((volume, read_only)) => {
                 self.mounted[slot] = Some(handle);
                 Some(Mounted { volume, read_only })
@@ -477,6 +571,7 @@ fn main() -> i64 {
     // the requests it died serving, a page - it has no disks.)
     let registry = taaj::startup_handle(2).filter(|&handle| taaj::memory_size(handle).is_err());
     let services = registry.map(Services::new);
+    let files = taaj::startup_handle(5).map(Files::new);
     // The other disks', at /mnt itself: the first with a volume, looked
     // for once (they are there from the boot, or not at all).
     let mut base: Option<Box<dyn Store>> = None;
@@ -484,7 +579,7 @@ fn main() -> i64 {
         for name in ["install.disk", "install.disk.2", "install.disk.3"] {
             match services.lookup(name) {
                 Ok(disk) => {
-                    base = open(name, disk, "/mnt", false, false).map(|(store, _)| store);
+                    base = open(name, disk, "/mnt", false, false, files.as_ref()).map(|(store, _)| store);
                     if base.is_some() {
                         break;
                     }
@@ -495,12 +590,12 @@ fn main() -> i64 {
         }
     }
     let base = base.unwrap_or_else(|| {
-        println!("[mnt] no FAT, exFAT, ext4 or NTFS volume on another disk: /mnt is empty but for USB sticks");
+        println!("[mnt] no FAT, exFAT, ext4 or NTFS volume, nor encrypted TaajFS one with its key, on another disk: /mnt is empty but for USB sticks");
         Box::new(Nothing)
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; SLOTS], mounted: [None; SLOTS], unknown: [None; SLOTS] };
+    let sticks = UsbSticks { services, looked: [None; SLOTS], mounted: [None; SLOTS], unknown: [None; SLOTS], files };
     let mut mounts = Mounts::new(base, sticks);
     serve::serve("mnt", &mut mounts, requests, look)
 }

@@ -129,6 +129,14 @@ pub trait BlockDevice {
     fn cache_counts(&self) -> Option<(u64, u64)> {
         None
     }
+
+    /// What the device keeps of its own, scrubbed (K184: an encrypted
+    /// volume's seal tree, read in all its copies and mended): pieces
+    /// read, copies mended, pieces lost. None for a device with nothing
+    /// of its own, the default. The volume's scrub calls it as it ends.
+    fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
+        Ok(None)
+    }
 }
 
 /// What MemDevice leaves in a block it is told to discard: bytes no
