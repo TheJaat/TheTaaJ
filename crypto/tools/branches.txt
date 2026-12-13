@@ -48,7 +48,7 @@ aarch64-unknown-none-softfloat 37 mldsa-native keccakf1600x4_extract_bytes
 aarch64-unknown-none-softfloat 0 mldsa-native keccakf1600x4_permute
 aarch64-unknown-none-softfloat 41 mldsa-native keccakf1600x4_xor_bytes
 aarch64-unknown-none-softfloat 11 mldsa-native keypair_internal
-aarch64-unknown-none-softfloat 7 mldsa-native pack_sig_h
+aarch64-unknown-none-softfloat 8 mldsa-native pack_sig_h
 aarch64-unknown-none-softfloat 3 mldsa-native pack_sig_z
 aarch64-unknown-none-softfloat 0 mldsa-native pack_sk_rho_key_tr
 aarch64-unknown-none-softfloat 4 mldsa-native poly_add
@@ -93,7 +93,7 @@ aarch64-unknown-none-softfloat 0 mldsa-native shake256x4_absorb_once
 aarch64-unknown-none-softfloat 0 mldsa-native shake256x4_init
 aarch64-unknown-none-softfloat 0 mldsa-native shake256x4_release
 aarch64-unknown-none-softfloat 10 mldsa-native shake256x4_squeezeblocks
-aarch64-unknown-none-softfloat 26 mldsa-native signature_internal
+aarch64-unknown-none-softfloat 27 mldsa-native signature_internal
 aarch64-unknown-none-softfloat 0 mldsa-native unpack_sk
 aarch64-unknown-none-softfloat 1 mlkem cbd
 aarch64-unknown-none-softfloat 1 mlkem compress_poly
@@ -348,8 +348,8 @@ x86_64-unknown-none 34 mlkem pke_encrypt
 x86_64-unknown-none 19 mlkem pke_keygen_expanded
 x86_64-unknown-none 3 mlkem-native dec
 x86_64-unknown-none 1 mlkem-native enc_derand
-x86_64-unknown-none 15 mlkem-native indcpa_dec
-x86_64-unknown-none 16 mlkem-native indcpa_enc
+x86_64-unknown-none 16 mlkem-native indcpa_dec
+x86_64-unknown-none 20 mlkem-native indcpa_enc
 x86_64-unknown-none 12 mlkem-native indcpa_keypair_derand
 x86_64-unknown-none 13 mlkem-native keccakf1600_extract_bytes
 x86_64-unknown-none 1 mlkem-native keccakf1600_permute
@@ -400,7 +400,7 @@ x86_64-unknown-none 0 mlkem-native-avx2 asm poly_mulcache_compute_avx2_asm
 x86_64-unknown-none 0 mlkem-native-avx2 asm polyvec_basemul_acc_montgomery_cached_k3_avx2_asm
 x86_64-unknown-none 0 mlkem-native-avx2 asm reduce_avx2_asm
 x86_64-unknown-none 0 mlkem-native-avx2 asm tomont_avx2_asm
-x86_64-unknown-none 2 mlkem-native-avx2 dec
+x86_64-unknown-none 3 mlkem-native-avx2 dec
 x86_64-unknown-none 1 mlkem-native-avx2 enc_derand
 x86_64-unknown-none 0 mlkem-native-avx2 indcpa_dec
 x86_64-unknown-none 0 mlkem-native-avx2 indcpa_enc
@@ -438,7 +438,7 @@ x86_64-unknown-none 0 mlkem-native-avx2 polyvec_reduce
 x86_64-unknown-none 0 mlkem-native-avx2 polyvec_tobytes
 x86_64-unknown-none 0 mlkem-native-avx2 polyvec_tomont
 x86_64-unknown-none 0 mlkem-native-avx2 sha3_512
-x86_64-unknown-none 8 mlkem-native-avx2 shake256
+x86_64-unknown-none 9 mlkem-native-avx2 shake256
 x86_64-unknown-none 3 mlkem-native-avx2 shake256x4
 x86_64-unknown-none 0 p256 EcPoint::add
 x86_64-unknown-none 7 p256 EcPoint::from_sec1

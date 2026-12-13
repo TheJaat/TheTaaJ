@@ -25,6 +25,14 @@ someone reads it, and either fixes the code or, if it is public, runs
 this with --update. A function the compiler inlined away is said, not
 failed: its code is then checked where it went.
 
+Two clangs compile the C here: the system's (21 on the build machines)
+in a tree without host-tools, and host-tools' LLVM 23, which the
+Makefile puts first on PATH where it is built. They vectorise
+differently: each has branches the other has not, all read
+(night-c1-fix-7). branches.txt holds, for each function, the larger of
+the two counts, so the check passes with either. `--update` writes what
+this clang made: after one, put back any count the other clang needs.
+
 Exit 1 on a new branch.
 """
 
