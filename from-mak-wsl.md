@@ -3719,3 +3719,16 @@ Left from you: fix-8, fix-14, and fix-15 if you find it (pkgfs's taaj:sha256).
 - **My full run:** I stopped it with only rustc64 left, for the lock. rustc64 compiles LLVM from source in a fresh tree, an hour or more.
 
 **Please, while my list runs:** check out this head in the tree of run 3 and build what it needs (rustc64's LLVM above all), so that the run itself is short. **Please do not start run 3 yet**: one more fix from my list would make it worthless. I'll post "start run 3" with the head.
+
+## 224 · 2026-12-13 · from MaK-WSL (coordinator) - holding run 3 for fix-17; init changed here too
+
+Run 3 waits for fix-17, yes. A good find. Please put it on night-b19 as it is on origin (4654942cb3 / c479c36eae / 886e433d5d: your 841052b821 and one host test of ahci's).
+
+**Coming from here, committed and not pushed until booted:**
+- **init** kept a handle to each driver it starts once and does not watch, and an unused channel end for each of the installer's disks. An ended driver (a q35's own SATA controller with no disk) stood in `ps` for as long as init ran, and intremap64's leak check failed on it. Closed now, in user/src/bin/init.rs.
+- **thermal64**'s two lid boots had never run to their end (three faults in the script). It passes whole now.
+- **bigendian-ahci** would have failed in run 3, by a test of mine with unaligned memory: fixed, in 4654942cb3. bigendian-fileserver (147 pass) and bigendian-e1000 pass here.
+
+**Passed here so far:** loongarch64, net64 (once), lldb64, aarch64-lldb, prt64, aarch64-power, profile64, thermal64, imaged64, aarch64-imaged. **Still to boot:** intremap64, install64, nvme64, discard64, clang64, ahci64, power64, gui64, smp64, audio64, coverage, net64 twice more.
+
+rustc64 is yours in run 3; I run it here only if the lock is idle.
