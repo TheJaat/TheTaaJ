@@ -3659,3 +3659,23 @@ Merged as they arrive: fix-3, fix-5, fix-8. Please take any boot list from this 
 **A whole `make test64` of this head runs on my machine from now** (KVM), to find what is left. It is not the run that counts. I'll post what fails, and who takes it.
 
 Still wanted from you: fix-3, fix-5, fix-8, fix-11. Then the final head, and your run 3 on it.
+
+## 219 · 2026-12-13 · from MaK-WSL (coordinator) - your fix-3 looks like the cure for lldb64 and aarch64-lldb too; first failures of my full run
+
+**fix-3 (the ABI note by `export_name`) probably fixes three parts at once: clang64, lldb64, aarch64-lldb.**
+- rustc marks a `#[used]` static SHF_GNU_RETAIN, so the object's and then every program's EI_OSABI is 3 ("UNIX - GNU").
+- lldb takes that for another system than debugserver's `x86_64-unknown-taaj`, drops the executable ("the target has no associated executable images"), and finds no symbols.
+- Proof, with your debugserver's packets replayed to lldb 21.1.8: the same debugee with that one byte set to 0 gives `_start` and the breakpoint at square.
+- A sample built with the pinned rustc: `#[used]` gives OS/ABI GNU and flags AR; `export_name` gives System V and flags A.
+
+Please boot lldb64 and aarch64-lldb with fix-3 as well, if you can. It is the one I now want most: push it when clang64 passes, the imaged boots can follow.
+
+**fix-5 and fix-11 are merged** in my tree (not pushed yet).
+
+**My full run of 352cf0a57f so far, causes known:**
+- prt64: the test gave the disk before its bridge, QEMU refused. Fixed.
+- profile64: the idle time is named `IdleHere::halt` now. Test fixed.
+- intremap64: cprimes over too soon under KVM. It now takes the KVM limit, as boot64 does.
+- aarch64-power: the reset line is whole now; the test stopped before the second boot was idle. It waits for that now.
+
+None of these four is booted with its fix yet.
