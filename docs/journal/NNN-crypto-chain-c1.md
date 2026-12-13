@@ -48,3 +48,8 @@ All on TheJat-WSL, the boots one at a time under the machine's test lock.
 - `tools/marker-check.py`, `tools/lanes-check.py` and `tools/journal-check.py`: passed.
 
 update-1 needs nothing of init: `pkg rollback` and `pkg confirm` are run by its test, and init's own fallback is a later item (update-1's Not done).
+
+## Testing note
+
+- The whole chain: `make crypto-ct-test`; `cargo test --release --features c,audited` in `crypto`, `--features audited` in `tls`, `ssh`, `pkg` and `keyring`.
+- The boots: `make tls64-test aarch64-tls-test ssh64-test aarch64-ssh-test keyring64-test aarch64-keyring-test packages64-test repo64-test update64-test`.

@@ -30,3 +30,8 @@ On `taajfs-chain-b19-shrink` (this branch, with shrink-1, shrink-2 and taajfs-te
 
 - These TheTaaJ commits are not in it, and arrive through `night-b19`: the 16 MiB EFI partitions (night-b4, on main) and the RISC-V `threads.rs` fix (060f5625). The EFI change was applied for the boots only, and not committed.
 - `Mounts` asks /mnt's own volume, never a stick, about the whole volume, so `df /mnt/usb` still says "cannot say".
+
+## Testing note
+
+- `cargo test` in `taajfs` and `fileserver`.
+- The boots: `make tfscrypt64-test aarch64-tfscrypt-test snapshot64-test aarch64-snapshot-test scrub64-test fstools64-test smallfiles64-test discard64-test`.

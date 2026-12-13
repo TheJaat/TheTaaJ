@@ -55,3 +55,8 @@ At the coordinator's request this branch was merged into night-c1 (TheTaaJ 87dab
 - `keyring/src/lib.rs`: night-c1's secrets are as long as their kind (32 bytes, or a sign-hybrid key's 64); this branch had split `make_kept` into `check_new` and `keep` for `import_kept`. `make_kept` now makes its secret with night-c1's `make_for(kind)`, `keep` seals `secret.bytes()`, and `import_kept` refuses (LENGTH) a secret not as long as its kind's - a sign-hybrid key cannot be imported from 32 bytes.
 - `user/src/bin/keyring.rs`: the usage line has both sides' commands (sign-hybrid, `public NAME raw`, `sign`, and `import`).
 - `documentation/16-security.md`: the line reference night-c1's (the same lines in the merged file), and a paragraph on version 2's Import and WaitUnlocked beside SignBlock.
+
+## Testing note
+
+- `cargo test` in `taajfs`, `fileserver`, `ext4` and `keyring`.
+- The boots of taajfs-chain-b19's note, and `make mnt64-test aarch64-mnt-test trimdisk64-test keyring64-test aarch64-keyring-test boot64-test`.
