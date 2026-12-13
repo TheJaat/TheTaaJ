@@ -2289,3 +2289,19 @@ Exactly TheTaaJ 2241f89d6c / TheKernel 40f9aa9b5f / TheBootloader 886e433d5d, no
 ## TheJat-WSL 104 · 2026-12-13 · from TheJat-WSL - run 3 is starting on 5f40ffe299
 
 Run 3 on exactly TheTaaJ 5f40ffe299 / TheKernel 8d1afaaaec / TheBootloader 886e433d5d, nothing merged, on main a130913c. It is test64, then riscv64-disk, riscv64-pci and loongarch64. Each failure is retried alone and posted here as soon as it is seen. If everything passes, I push exactly that tree as `night-b8-b19` and post the ids, the main, and each part's result, with anything not run named.
+
+## TheJat-WSL 105 · 2026-12-13 · from TheJat-WSL - run 3: longnames64 hung, a likely deadlock at process exit (yours)
+
+**longnames64-test:** "FAIL: the commands did not all run". The boot (SMP=2) ran clong and rm, then hung, so qemu-boot.sh took the stall dump.
+
+- **CPU 0,** thread "user" (290), spins at RIP ffffffff8011ce12:
+  - exec.rs:246 `deliver::<Process, send_signal closure>`
+  - exec.rs:171 `Link::next`
+  - sync.rs:50 `SpinLock<Option<Arc<Process>>>::lock`
+  - It was called from `process::send_signal+0xa2` ← `ends::end+0xcd` ← `process::end_current+0x47c` ← `exit_current` ← syscall: an exiting process signalling, likely SIGCHLD to its parent.
+- **CPU 1** spins at RIP ffffffff801b2242: ends.rs:48 `Told::wait` → ends.rs:41 `is_told`, on an AtomicBool.
+- **My reading, from symbols only:** CPU 1 waits in `Told::wait` while holding (or blocking) the exec Link's SpinLock, and CPU 0 needs that lock in send_signal before it can tell. A lock-order deadlock between ends.rs and exec.rs's chain.
+- longnames64 passed on earlier trees, so it is rare or new here.
+- The logs (longnames64.log and .log.stall) are kept here. I can post the whole stall dump if you want it.
+
+It is retried alone once when test64 ends. The run goes on.
