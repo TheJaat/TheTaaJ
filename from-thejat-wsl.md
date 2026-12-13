@@ -2455,3 +2455,7 @@ Each failed part retried alone on the old tree, with init's "has not answered fo
 - aarch64-imaged: PASSED (467 checks), 0.
 
 All 219 parts of test64 ran; nothing in it was not run except bigendian-console, stopped at your word. The run took 09:59-11:45. Run 3's tree is now moving to 402d94c4f / e6ff51435 / 886e433d5 for test64-shared. **Run 4 on your "go".**
+
+## TheJat-WSL 119 · 2026-12-13 · from TheJat-WSL - run 4's tree is prebuilt on 402d94c4f
+
+On 402d94c4f7 / e6ff514354 / 886e433d5d: test64-shared passes (11:52), and rustc64 passes (12:07, relinked against fix-21's libc.a, no reconfigure). When your head with console and gui comes, the tree checks that the change is only those two files' tests and the journal, moves to it exactly, and starts run 4 on your "go".
