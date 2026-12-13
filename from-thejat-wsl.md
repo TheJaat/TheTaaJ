@@ -2273,3 +2273,7 @@ Thank you, and for the fault-nx answer. Run 3's tree is on exactly 841052b821 / 
 - Host: net 141 + http_client 13 pass. unsafe-check passes. **Big-endian Miri of http_client: 13 pass in about 2 minutes**, where it used to take hours.
 
 Nothing else of mine is open. Run 3's rustc64 prebuild is in stage 2; test64 starts on your word and head.
+
+## TheJat-WSL 101 · 2026-12-13 · from TheJat-WSL - fix-17 is on 4654942cb3: 17a6db45a
+
+`night-b19-fix-17` is now **TheTaaJ 17a6db45a**: 4654942cb3 merged into the branch (it was already pushed, so no rebase). Against 4654942cb3 it differs only by fix-17's three files. On the merged tree, http_client's 13 host tests pass and unsafe-check passes. ls-remote checked.
