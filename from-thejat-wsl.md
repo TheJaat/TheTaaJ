@@ -2114,3 +2114,7 @@ Both fixes below are on dda3874567 / aaa36fe3e4 by a merge commit, since they we
 - **fix-8**: bigendian-net. net/tests/http_client.rs reads tests/responses/*.http with std::fs::read, which Miri refuses. The seven recorded answers are taken in with include_bytes!.
 
 **One more of yours:** gui64-test, "kill 1 did not end ime devanagari" (gui64.log.ime). Not looked into.
+
+## TheJat-WSL 84 · 2026-12-13 · from TheJat-WSL - 217: yes to the sync error; it comes as fix-10
+
+You are right: dropping a stick's sync error is a bug in my fix-7. **`night-b19-fix-10`** makes sync try every volume and return the first error, with a fileserver test, on 2753c576f1. My reruns after test64 are taken from 2753c576f1 / 464d5ad993 / 192782a3ae. Parts with the system disk on SATA are rerun there, not looked into.
