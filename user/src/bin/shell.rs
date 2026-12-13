@@ -2334,7 +2334,15 @@ impl Shell {
             Err(error) => Err(error.describe()),
         };
         match filled {
-            Ok(()) => Ok(Some(memory)),
+            Ok(()) => {
+                // Read-only for good, as libc's posix_spawn and
+                // taaj::start do: the kernel then uses its pages as they
+                // are (J58), and keeps it as the program's own image
+                // (PROCESS_IMAGE, which maplate asks for). Still mapped
+                // writable by the file service, it stays as it was.
+                let _ = taaj::memory_seal(memory);
+                Ok(Some(memory))
+            }
             Err(why) => {
                 let _ = taaj::close(memory);
                 Err(why)

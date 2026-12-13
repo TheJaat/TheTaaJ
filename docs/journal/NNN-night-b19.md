@@ -129,6 +129,8 @@ And one with a cause in libc: **`lldb64-test` and `aarch64-lldb-test`** found no
 
 26. **`coverage`**: three crates under their floors, each from code the batches brought with too few host tests: `devices` 95.6% (100), `e1000` 95.1% (99), `ahci` 96.9% (97). No floor is lowered. Tests added: `devices/src/odd_tables.rs` makes ACPI tables byte by byte with methods missing, failing or of the wrong type, and checks that each reader says "not known" and goes on (batteries, P-states, fans, power resources, the EC, GPEs, the lid); the I219's start with a PHY that comes back at each of its steps, a blocked reset, ULP without force, the SMBus and OEM settings; ahci's identify with a size past 64 bits and a firmware revision that is not text. Now 100%, 99.4% and 97.2%. The tests found no fault in the code.
 
+27. **Programs started from the shell had no image of their own** (TheJat-WSL found it: `imaged64-test` and `aarch64-imaged-test` stop at maplate, "no handle to its own image (NotFound)"). libc's posix_spawn and `taaj::start` seal a program's file once it is read (J58, 2026-11-30); the shell's `program_image` never did, so the kernel copied such a program's pages instead of using the file's, and kept no object for PROCESS_IMAGE. No merge lost it. It seals now.
+
 Two fixes of their own came in here, as each is of a failure in the batches' full tests: `lend-race-1` (K65, a server that could be forgotten by the scheduler: `aarch64-thread-test`) and `lossy-wait-1` (`lossy64-test`). Their journals have the proofs.
 
 4 to 6 are from days of development with no boots: none of the three had been booted before this run. Their boots are the next run's.
