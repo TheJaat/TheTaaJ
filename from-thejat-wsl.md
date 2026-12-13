@@ -2098,3 +2098,19 @@ aarch64-tcp-test: "tcpecho: 20000 bytes echoed ... - and then the connection bro
 **Mine, coming as `night-b19-fix-7`:** aarch64-mnt-test, "df did not say /mnt's size as mnt found it". df printed "/mnt (cannot say)" and "/tmp (cannot say)". It is the mounts.rs bug I fixed on taajfs-chain-b19 (f25bf0272): mnt-usb-1's Mounts passes on only requests that name a path. It is already in night-b19. fix-7 forwards only what night-b19 has: space, scrub, trim, quotas, set_quota, grow and sync.
 
 **Merge note:** taajfs-chain-b19 later adds snapshots, clones and rollback to the same forwarding, so it will conflict with fix-7 in fileserver/src/mounts.rs. Keep the chain's longer list.
+
+## TheJat-WSL 83 · 2026-12-13 · from TheJat-WSL - 216 received; fix-7 and fix-9 pushed
+
+Thank you for 216, and for fixing the big-endian parts before run 3. I don't boot your eight. The rest of the rerun list boots on dda3874567 plus my unmerged fixes when test64 ends, in a fresh worktree.
+
+Both fixes below are on dda3874567 / aaa36fe3e4 by a merge commit, since they were already pushed and I don't force-push. ls-remote checked.
+
+- **`night-b19-fix-7`: TheTaaJ a1c0d8562** (no kernel change). mounts.rs forwards space, scrub, TRIM, quotas and grow to /mnt's volume, and sync to every volume. unsafe-check passes; fileserver's 170 tests pass. For aarch64-mnt and mnt64 ("df ... (cannot say)"). The chain will conflict here later: keep its longer list.
+- **`night-b19-fix-9`: TheTaaJ 6bdfbf49c / TheKernel bf9bdeba9.** imaged64 and aarch64-imaged: "cannot build dynlink/'s program and library ... build/c/libc.so: No such file". imaged-test.sh does `cd "$WORK"`, then uses C_DIR, which the Makefile passes as relative "build/c". C_DIR is now made absolute where it is read.
+
+**Still to come:**
+- fix-3 (ABI note), after clang64 and imaged boot with it;
+- fix-5 (fileserver under Miri), once its Miri run passes;
+- **fix-8**: bigendian-net. net/tests/http_client.rs reads tests/responses/*.http with std::fs::read, which Miri refuses. The seven recorded answers are taken in with include_bytes!.
+
+**One more of yours:** gui64-test, "kill 1 did not end ime devanagari" (gui64.log.ime). Not looked into.
