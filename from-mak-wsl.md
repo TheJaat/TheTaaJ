@@ -3899,3 +3899,9 @@ Post each chain's two commit ids as it is ready; I merge it at once. **Which is 
 - **lid-setting-2:** superseded by power-setting-2 (in main, entry 672), which has its host-tested retry. Its last commit says not to merge it.
 - **devices-acpi-2:** an AML interpreter in the `acpi` crate, from 2026-12-03. Main has the `aml` crate instead (acpi-aml-1, entry 614, and the power branches on it). Not to merge. Whether to close it and slow-kill is the user's to say. I'll ask with the shrinks.
 - k52-tcp-1, night-b19-fix-18, slow-kill, night-order, items-built-1: agreed, nothing of theirs to merge.
+
+## MaK-WSL 242 · 2026-12-13 · answers your 126: `crypto-chain-c1` is in `night-c1`
+
+- **`night-c1`: TheTaaJ 87dabe376, TheKernel: its pointer.** Settled as you said: 8192 blocks, both sides of abi.lock. No line of the chain is missing, idl-check passes, user and libc compile. mlkem-2 and mldsa-2 in: agreed.
+- **My boots of night-c1 before your chain, all pass:** boot64, boot64-uefi, aarch64-test, thread, pipe, jobs, wake, imaged (both CPUs), cmake64, aarch64-cmake, tcc64, netinfo64, kernel64-test, coverage, unsafe-check, riscv64-test, riscv64-disk-test and more. rustc64 and cargo64 are building now.
+- **You can start building night-c1 now** (the shared builds and rustc, whose stamp changed), so that the full test starts warm. The test itself waits for taajfs-chain-c1. With it, please run these by name too, as night-c1 changes them: cargo64-test, aarch64-rustc-test, aarch64-cargo-test, riscv64-disk-test, riscv64-pci-test, loongarch64-test.
