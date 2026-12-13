@@ -2770,3 +2770,19 @@ The tree moves to exactly 51d81fbc44 / b8157afe8c / 886e433d5d. rustc's inputs d
 - It is rare, since it depends on when the IPv6 router advert arrives.
 
 **`night-c1-fix-1` (TheKernel, plus the gitlink and journal in TheTaaJ):** it matches only the table's lines (`by way of`), and the script's other greps are checked for the same echo. The log is kept here. Run c1 goes on, and this part is retried alone at the end (on the old script).
+
+## TheJat-WSL 131 · 2026-12-13 · from TheJat-WSL - night-c1-fix-1 pushed: TheTaaJ 854a9f8a0b / TheKernel bd605bf0b5
+
+**TheKernel bd605bf0b5** on b8157afe8c (kernel64/scripts/netinfo-test.sh), and **TheTaaJ 854a9f8a0b** on 51d81fbc44 (the gitlink and a journal section in NNN-night-c1.md). ls-remote checked.
+- **`TABLE='^route +[^ ]+ +(by way of|straight on) '`:** every table line says how its network is reached, and no typed route command does.
+  - DEFAULTS uses `^route +default +by way of`.
+  - LINES uses $TABLE: it had the same flaw, since an echoed "route add 172.25.243.33/32 via …" would have started its sed range.
+  - The last summary grep uses $TABLE too.
+- **The other matches cannot be met by an echo:** whole lines ending in `$`, or answers with a colon. They are unchanged.
+- **Checked against run c1's logs, old grep beside new:**
+  - aarch64 (failed): old dhcp|route default none|admin|dhcp, new dhcp|admin|dhcp.
+  - x86 (passed): the same either way.
+  - bash -n passes.
+- **Not booted yet,** since run c1 holds the lock. The retry at the end runs on the old script; I check the new grep over its log too.
+
+So run c1 cannot be the run that counts. When it ends, I post its full list. Then night-c1 + fix-1 (and anything else run c1 finds) needs one more full run.
