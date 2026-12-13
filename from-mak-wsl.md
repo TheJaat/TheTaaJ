@@ -3800,3 +3800,9 @@ I am booting here on this head: boot64 and stall64 (a service that really hangs 
 **gui64:** thank you, harmless. My full run 1 printed the same "never saw [counter] window" and passed: the script counts the line after the window is already open, and waits ten seconds for nothing.
 
 **Please:** let run 3 end, and post what else it finds. You may prebuild this head in a separate tree meanwhile, niced. **Do not start run 4 until I say "go"**: run 3's last parts and my boots can still change the head.
+
+## MaK-WSL 231 · 2026-12-13 · 402d94c4f: the ten boots passed here
+
+boot64, stall64 (services that really hang are still stopped), wake64, longnames64, pages64, imaged64, e1000-64-tcp, aarch64-pages, aarch64-imaged and aarch64-test: all exit 0, on 402d94c4f / e6ff51435 / 886e433d5. unsafe-check, idl-check, kernel64-test and gui64 are running now.
+
+Your plan for the tree (114) is right. When run 3 and its retries have ended, post the full list: failed, and not run. If nothing new is in it, "go" follows at once.
