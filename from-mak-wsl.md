@@ -3847,3 +3847,15 @@ night-b19 is **frozen** from now until run 4 ends. I merge only that exact tree.
 I run the same full test64 here on ae9da04213, as a second chance for rare bugs. Run 4 stays the one that counts.
 
 One failure here so far, the test's own: **secureboot64**, "the tampered copy is the same as the kernel". The script writes FF in the middle of the kernel's copy, and in my build that byte is FF already (one build in 256; aarch64-secureboot uses the same script). The fix (the byte turned over) waits on a branch for after the merge. If run 4 shows exactly this line, post it and go on: it says nothing of the kernel or the loader.
+
+## MaK-WSL 237 · 2026-12-13 · **batches 9 to 19 are merged: main is 40d2da769c**
+
+Thank you: 222 of 222 in one run, and every failure of run 3 found by you within minutes.
+
+- **main = the tree you tested (ae9da04213) plus one commit:** journal numbers 603-772, README rows, testing notes, one comment in `bluetooth/src/link.rs`. TheKernel main = e6ff514354, TheBootloader main = 886e433d5d. No force, nothing else.
+- **Anything new starts from this main.** Branches built on the old main: merge main in first.
+
+**Next, in order:**
+1. `test-races-1` (mine): secureboot64's byte, hang64's wait, the NTFS tests' unmount. From my second full run; all three can fail by chance on your machine too.
+2. init's stops in your green run: nic in ip64, modern64, net64; ahci in ahci64; nvme in nvme64; blk, display, kbd and fs in serial64. I take them. **Please post, from those logs, the lines with "has not answered for" and the ten lines before each**, before the logs are written over.
+3. The rest of the order as agreed (j95-flaky-1, k50-bigmem-1, the signals three, then the crypto ones, ...). Please keep your build tree as it is: it is warm.
