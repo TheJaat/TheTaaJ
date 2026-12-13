@@ -12,26 +12,26 @@
 #![no_std]
 #![no_main]
 
-use taaj::net::{Net, TcpStream};
+use taaj::net::{Net, NetError, TcpStream};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
 
 /// The bytes echoed, and whether the connection ended as it should:
 /// with the other side saying it had no more.
-fn serve(stream: &mut TcpStream) -> (u64, bool) {
+fn serve(stream: &mut TcpStream) -> (u64, Option<(&'static str, NetError)>) {
     let mut data = [0u8; 4096];
     let mut echoed = 0;
     loop {
         match stream.read(&mut data) {
-            Ok(0) => return (echoed, stream.shutdown().is_ok()),
+            Ok(0) => return (echoed, stream.shutdown().err().map(|error| ("shutdown", error))),
             Ok(count) => {
-                if stream.write(&data[..count]).is_err() {
-                    return (echoed, false);
+                if let Err(error) = stream.write(&data[..count]) {
+                    return (echoed, Some(("write", error)));
                 }
                 echoed += count as u64;
             }
-            Err(_) => return (echoed, false),
+            Err(error) => return (echoed, Some(("read", error))),
         }
     }
 }
@@ -71,8 +71,13 @@ fn main() -> i64 {
             }
         };
         let (from, from_port) = stream.peer();
-        let (echoed, in_order) = serve(&mut stream);
-        println!("tcpecho: {echoed} bytes echoed to {from}:{from_port}{}", if in_order { "" } else { " - and then the connection broke" });
+        match serve(&mut stream) {
+            (echoed, None) => println!("tcpecho: {echoed} bytes echoed to {from}:{from_port}"),
+            // Which step, and why: a broken connection is a failed test.
+            (echoed, Some((step, error))) => {
+                println!("tcpecho: {echoed} bytes echoed to {from}:{from_port} - and then the connection broke ({step}: {})", error.describe())
+            }
+        }
     }
     0
 }
