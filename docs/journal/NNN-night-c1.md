@@ -1,0 +1,38 @@
+# night-c1: the branches behind the batches, combined and tested once
+
+*Journal entry #NNN · MaK-WSL and TheJat-WSL, 2026-12-13.*
+
+## Why
+
+After batches 9-19 went in together (entry 770), the branches waiting behind them are put into `main` the same way: combined in one version, one full test, and `main` becomes exactly the version that passed. Combining found what each branch alone could not show.
+
+## What is in it
+
+test-races-1, j95-flaky-1, k50-bigmem-1, coverage-skip-1, milestones-1, rows-1, netinfo-1, sigmask-thread-1, pipe-nonblock-1, sigwait-1, sh-jobs-2, cargo-2, rustc-aarch64-1, rustc-startup-1, cmake-2, cmake-3 (MaK-WSL merged these); the TaajFS and ext4 chain and the cryptography chain (TheJat-WSL).
+
+Where two branches changed the same thing:
+
+| What | How it is now |
+|---|---|
+| `_start` (lldb-1 and sigmask-thread-1) | It ends the call stack for debuggers, as lldb-1 made it, and passes the stack pointer it started with to `__taaj_c_start`, which counts the stack's end from it exactly |
+| `__taaj_handlers_run` (locks-2 and sigmask-thread-1) | The calling thread's count: a handler on another thread does not end a lock's wait |
+| `tools/build-rustc.sh` (its library check and rustc-aarch64-1) | One record for each CPU; `check-libs [ARCH]`; aarch64-rustc-test checks too |
+| `tools/build-cmake.sh` (its lock and cmake-3) | The host's cmake is built while the lock is held, as both CPUs share it |
+
+## Bugs
+
+1. **The C library did not compile: `struct hostent` twice.** dns6-1 and cmake-2 each added it to `netdb.h`, in different places, so the merge had no conflict. dns6-1's stays. Every header is now known to compile alone and all together, in C and C++.
+2. **`clib.c` had two functions named `big_byte`** (big reads' and rustc-startup-1's). The second is `mapped_byte`.
+3. **clib hung in `boot64-test` and `imaged64-test`.**
+   - Evidence: no check after the shells for descriptor 9; its main thread asleep in steps of 60 s.
+   - Cause: `sigwait` of a set with no signal. `main`'s answered EINVAL; sigwait-1's waited for ever. `main`'s check of it (cargo-1) and sigwait-1 had never met.
+   - Fix: EINVAL again, as nothing could end such a wait.
+4. **The test disks were full.**
+   - Evidence: `boot64-test`'s disk had 4024 of 4096 blocks in use at its end; clib's index, its 1 MiB file to map and its big file were refused.
+   - Cause: every C program carries libc, which grew with these branches.
+   - Fix: the test disks are 32 MiB (`TEST_DISK_BLOCKS` and the others that were under it).
+
+## Testing note
+
+- `make test64` (the whole of it). For the bugs above: `make boot64-test imaged64-test`.
+- init's stops of services in passing boots were looked into too (seven boots' logs, TheJat-WSL): each comes right after the test's own order to stall, so init's limits are not too strict.

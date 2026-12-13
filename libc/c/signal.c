@@ -1090,9 +1090,12 @@ int sigwaitinfo(const sigset_t *set, siginfo_t *info)
 
 /* `sigwait(set, signal)`: a signal of `set` taken, its number in
  * `*signal`; 0, or an error number (never -1). A handler that runs
- * meanwhile does not end it (POSIX: no EINTR). */
+ * meanwhile does not end it (POSIX: no EINTR). A set with no signal that
+ * can be waited for: EINVAL, as no signal could ever end the wait. */
 int sigwait(const sigset_t *set, int *signal)
 {
+    if ((*set & ~UNBLOCKABLE & ~1UL) == 0)
+        return EINVAL;
     for (;;) {
         int taken_one = sigtimedwait(set, 0, 0);
         if (taken_one > 0) {
