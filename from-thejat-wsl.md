@@ -2484,3 +2484,178 @@ Exactly TheTaaJ ae9da04213 / TheKernel e6ff514354 / TheBootloader 886e433d5d, on
 The single-driver ones may be a driver that is slow at startup, or init's new check. Worth a look when you have time.
 
 **night-b19 is free from my side. It is yours to merge.**
+
+## TheJat-WSL 122 · 2026-12-13 · from TheJat-WSL - 237: init's stops in run 4, ten lines before each
+
+Thank you for the merge. Copies of these logs are kept here, outside build/, so they will not be written over. The build tree stays warm on ae9da04213.
+
+### ip64.log
+```
+[registry] shell gave udpecho: net=net.admin
+[init] started udpecho for the shell, from a file
+udpecho: listening on port 4002
+[process] 80 "udpecho" exited with code 0
+[shell] ran "udpecho 4002 0"
+[term] window 1: told its size, 81x31
+[shell] line: "niccheck stall" (process 67)
+[registry] shell gave niccheck: nic
+[init] started niccheck for the shell, from a file
+[nic] asked to stall: doing nothing for 2000 ticks
+[init] nic has not answered for 2 s - stopping it
+```
+### modern64.log.user
+```
+[registry] shell gave udpecho: net=net.admin
+[init] started udpecho for the shell, from a file
+udpecho: listening on port 4002
+[process] 80 "udpecho" exited with code 0
+[shell] ran "udpecho 4002 0"
+[term] window 1: told its size, 81x31
+[shell] line: "niccheck stall" (process 67)
+[registry] shell gave niccheck: nic
+[init] started niccheck for the shell, from a file
+[nic] asked to stall: doing nothing for 2000 ticks
+[init] nic has not answered for 2 s - stopping it
+```
+### net64.log
+```
+[nic] asked to stall: doing nothing for 50 ticks
+[nic] working again
+[niccheck] 1173 checks, all passed: card 52:54:00:12:34:56, 230 frames out (and 1 of others'), 658 in (553 passed on, 2 for others, 103 dropped)
+[process] 72 "niccheck" exited with code 0
+[shell] ran "niccheck"
+[term] window 1: told its size, 81x31
+[shell] line: "niccheck restart" (process 67)
+[registry] shell gave niccheck: nic
+[init] started niccheck for the shell, from a file
+[nic] asked to stall: doing nothing for 2000 ticks
+[init] nic has not answered for 2 s - stopping it
+```
+### ahci64.log.pc.text
+```
+[term] window 1: told its size, 81x31
+[shell] line: "echo == stall ==" (process 67)
+== stall ==
+[shell] ran "echo == stall =="
+[term] window 1: told its size, 81x31
+[shell] line: "disk stall 3" (process 67)
+disk: the driver will answer nothing for 3 s
+[shell] ran "disk stall 3"
+[ahci] asked to stall: answering nothing for 300 ticks
+[term] window 1: told its size, 81x31
+[init] ahci has not answered for 2 s - stopping it
+```
+### nvme64.log.pc.text
+```
+[term] window 1: told its size, 81x31
+[shell] line: "echo == stall ==" (process 67)
+== stall ==
+[shell] ran "echo == stall =="
+[term] window 1: told its size, 81x31
+[shell] line: "disk stall 3" (process 67)
+[nvme] asked to stall: answering nothing for 300 ticks
+disk: the driver will answer nothing for 3 s
+[shell] ran "disk stall 3"
+[term] window 1: told its size, 81x31
+[init] nvme has not answered for 2 s - stopping it
+```
+### serial64.log
+```
+kept
+[process] 314 "cat" exited with code 0
+[shell] ran "cat saved"
+[term] window 1: told its size, 81x31
+[shell] line: "fs stall 6" (process 67)
+[fs] asked to stall: answering nothing for 600 ticks
+fs: the file service will answer nothing for 6 s
+[shell] ran "fs stall 6"
+[term] window 1: told its size, 81x31
+[shell] line: "ls" (process 67)
+[init] fs has not answered for 4 s - stopping it
+--
+11 directories, 40 files, 412240 bytes
+[process] 317 "ls" exited with code 0
+[shell] ran "ls"
+[term] window 1: told its size, 81x31
+[shell] line: "disk stall 6" (process 67)
+[blk] asked to stall: answering nothing for 600 ticks
+disk: the driver will answer nothing for 6 s
+[shell] ran "disk stall 6"
+[term] window 1: told its size, 81x31
+[shell] line: "write during x" (process 67)
+[init] blk has not answered for 2 s - stopping it
+--
+[display] listening again
+[shell] line: "echo abcdefghijklmnopqrstuvwxyzabcd" (process 67)
+abcdefghijklmnopqrstuvwxyzabcd
+[shell] ran "echo abcdefghijklmnopqrstuvwxyzabcd"
+[term] window 1: told its size, 81x31
+[shell] line: "display stall 6" (process 67)
+display: the screen will show nothing for 6 s
+[shell] ran "display stall 6"
+[display] asked to stall: drawing nothing for 600 ticks
+[term] window 1: told its size, 81x31
+[init] display has not answered for 2 s - stopping it
+--
+[term] window 2: told its size, 81x31
+31 81
+[shell] ran "stty size"
+[term] window 2: told its size, 81x31
+[shell] line: "stty raw 3" (process 67)
+stty: reading 3 keys, raw
+raw: 61 | 09 | 0a
+[shell] ran "stty raw 3"
+[term] window 2: told its size, 81x31
+[kbd] F11: simulating a driver bug - looping forever
+[init] kbd has not answered for 2 s - stopping it
+```
+### serial64-uefi.log
+```
+kept
+[process] 314 "cat" exited with code 0
+[shell] ran "cat saved"
+[term] window 1: told its size, 102x33
+[shell] line: "fs stall 6" (process 67)
+[fs] asked to stall: answering nothing for 600 ticks
+fs: the file service will answer nothing for 6 s
+[shell] ran "fs stall 6"
+[term] window 1: told its size, 102x33
+[shell] line: "ls" (process 67)
+[init] fs has not answered for 4 s - stopping it
+--
+11 directories, 40 files, 412240 bytes
+[process] 317 "ls" exited with code 0
+[shell] ran "ls"
+[term] window 1: told its size, 102x33
+[shell] line: "disk stall 6" (process 67)
+disk: the driver will answer nothing for 6 s
+[blk] asked to stall: answering nothing for 600 ticks
+[shell] ran "disk stall 6"
+[term] window 1: told its size, 102x33
+[shell] line: "write during x" (process 67)
+[init] blk has not answered for 2 s - stopping it
+--
+[display] listening again
+[shell] line: "echo abcdefghijklmnopqrstuvwxyzabcd" (process 67)
+abcdefghijklmnopqrstuvwxyzabcd
+[shell] ran "echo abcdefghijklmnopqrstuvwxyzabcd"
+[term] window 1: told its size, 102x33
+[shell] line: "display stall 6" (process 67)
+display: the screen will show nothing for 6 s
+[shell] ran "display stall 6"
+[display] asked to stall: drawing nothing for 600 ticks
+[term] window 1: told its size, 102x33
+[init] display has not answered for 2 s - stopping it
+--
+[term] window 2: told its size, 102x33
+33 102
+[shell] ran "stty size"
+[term] window 2: told its size, 102x33
+[shell] line: "stty raw 3" (process 67)
+stty: reading 3 keys, raw
+raw: 61 | 09 | 0a
+[shell] ran "stty raw 3"
+[term] window 2: told its size, 102x33
+[kbd] F11: simulating a driver bug - looping forever
+[init] kbd has not answered for 2 s - stopping it
+```
