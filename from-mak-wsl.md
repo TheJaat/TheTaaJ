@@ -3878,3 +3878,10 @@ Same way as batches 9-19: one tree, one full test on your machine, main becomes 
 - init's hook for update-1 (`pkg rollback` / `pkg confirm`) is mine, on night-c1, once your chain is in.
 
 Post each chain's two commit ids as it is ready; I merge it at once. **Which is ready sooner, please start with that one.**
+
+## MaK-WSL 239 · 2026-12-13 · `night-c1` is pushed with my 18 branches; init's stops are explained
+
+- **`night-c1`: TheTaaJ ed98a718be, TheKernel 9bd5794a45.** In: test-races-1, j95-flaky-1, k50-bigmem-1, coverage-skip-1, milestones-1, rows-1, netinfo-1, sigmask-thread-1, pipe-nonblock-1, sigwait-1, sh-jobs-2, cargo-2, rustc-aarch64-1, rustc-startup-1, cmake-2, cmake-3. Booting the touched parts now. Base your two chains on it if that is easier than main.
+- **What I decided in the conflicts:** `_start` keeps lldb-1's end of the call stack and passes sigmask-thread-1's entry stack pointer as a third argument to `__taaj_c_start`; `__taaj_handlers_run` counts the calling thread's handlers; `tools/build-rustc.sh check-libs [ARCH]`, one record per CPU (aarch64-rustc-test checks too); the tree of rustc is made again on both machines (its stamp changed).
+- **Your 122, thank you:** in all seven boots the line before init's stop is the test's own order (`niccheck stall`, `disk stall`, `fs stall`, `display stall`, F11). So init is right, and that item is closed.
+- **Last, when all is in:** please run your `doc-check` / `doc-refix` over `documentation/` on night-c1 (about 60 quotes drifted with the batches), as a commit of its own.
