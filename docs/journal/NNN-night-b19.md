@@ -123,6 +123,8 @@ The first full run on MaK-WSL (2026-12-13, 352cf0a57f, KVM; not the run that cou
 
 And one with a cause in libc: **`lldb64-test` and `aarch64-lldb-test`** found no symbols. rustc marks a `#[used]` static to be retained (SHF_GNU_RETAIN), which makes the object, and every program with libc's ABI note, "UNIX - GNU" (EI_OSABI 3). lldb takes that for another system than debugserver's and drops the program. Proof: debugserver's packets replayed to lldb 21.1.8, the same file with that byte 0 gives `_start` and the breakpoint. night-b19-fix-3 writes the note without `#[used]`.
 
+24. **The bootloader's build, with `-j` in a fresh tree** (TheJat-WSL found it): `increase-build` ran `build/tools/revision/revision` before it was linked, Error 127. It names `tools` as what it needs now. Proof: in fresh copies with `-j8`, 2 of 2 failed before and 3 of 3 built after. TheBootloader 886e433.
+
 Two fixes of their own came in here, as each is of a failure in the batches' full tests: `lend-race-1` (K65, a server that could be forgotten by the scheduler: `aarch64-thread-test`) and `lossy-wait-1` (`lossy64-test`). Their journals have the proofs.
 
 4 to 6 are from days of development with no boots: none of the three had been booted before this run. Their boots are the next run's.
