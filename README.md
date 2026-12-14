@@ -95,7 +95,7 @@ This builds the user programs, the kernel, the bootloader and a bootable ISO, an
 
 Things to try at the prompt: `help`, `ls`, `ps`, `mem`, `mkdir docs`, `write docs/note hello`, `cat docs/note`, `cd docs`, `mv note plan`, `cp plan /copy`, `pwd`. More in [Using TheTaaJ](docs/using-taaj.md). Ctrl+C **in the QEMU window** stops a running program; Ctrl+C in the terminal ends QEMU.
 
-**The disk.** `make run64` attaches `build/taaj-disk.img`, a 16 MiB TaajFS volume. It is created the first time and kept afterwards, so files you write in the OS are still there on the next run. (`make clean` removes it.)
+**The disk.** `make run64` attaches `build/taaj-disk.img`, a 128 MiB TaajFS volume. It is created the first time and kept afterwards, so files you write in the OS are still there on the next run. (`make clean` removes it.) One made before it was 128 MiB may be too small for today's programs (`put: no free blocks`): `tfstool grow build/taaj-disk.img 32768` makes it bigger, its files kept.
 
 **Files between your machine and the OS** — with QEMU closed, using the host tool:
 
