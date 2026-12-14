@@ -12,6 +12,7 @@
 #define INIT_SERVICES_OP_STOP 3
 #define INIT_SERVICES_OP_START 4
 #define INIT_SERVICES_OP_RESTART 5
+#define INIT_SERVICES_OP_STALL 6
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t init_services_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -71,6 +72,17 @@ static inline size_t init_services_restart_encode(unsigned char *out, size_t roo
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 5))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* init ("init" only) answers, then does nothing ever again: a hang, for tests. keeper ends it and starts the next. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t init_services_stall_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 6))
         return 0;
     if (!taaj_put_text(out, room, &at, name, name_length))
         return 0;

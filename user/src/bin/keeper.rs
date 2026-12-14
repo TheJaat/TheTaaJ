@@ -18,15 +18,22 @@
 //! - When init ends, keeper starts it again - five times in a minute at
 //!   most; after that it ends too, and the kernel stops the system, as
 //!   it did when init ended.
+//! - An init that runs but does nothing is as good as ended (E3,
+//!   init-hang-1). init says, each time round its loop, that it is alive
+//!   and how long at most until it says so again; silent for longer, it
+//!   is stopped here, and started again as above. What was asked of it
+//!   meanwhile waits in its channels, which are kept: the next one
+//!   answers it.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use abi::keeper::{DATA_MAX, FORGET, KEEP, LIST, NAME_MAX, NONE, OK, TAKE};
+use abi::keeper::{ALIVE, DATA_MAX, FORGET, KEEP, LIST, NAME_MAX, NONE, OK, TAKE};
 use alloc::string::String;
 use alloc::vec::Vec;
+use servicefile::alive::{Alive, Verdict};
 use taaj::rights::{RECEIVE, SEND, TRANSFER};
 use taaj::{println, Error, Handle};
 
@@ -83,7 +90,8 @@ fn main() -> i64 {
     let mut kept: Vec<Entry> = Vec::new();
     let mut restarts: Vec<u64> = Vec::new();
     loop {
-        let init = match start_init(&given, &kept_devices, inits, ours, &mut kept) {
+        let mut alive = Alive::default();
+        let init = match start_init(&given, &kept_devices, inits, ours, &mut kept, &mut alive) {
             Ok(init) => init,
             Err(error) => {
                 println!("[keeper] could not start init: {error:?}");
@@ -92,9 +100,25 @@ fn main() -> i64 {
         };
         // Serve init's requests until it ends.
         let code = loop {
-            match taaj::object_wait(&[init, ours]) {
-                Ok(0) => break taaj::wait_any(&[init]).map_or(-1, |(_, code)| code),
-                Ok(_) => serve(ours, &mut kept),
+            let waited = match alive.deadline() {
+                Some(deadline) => taaj::object_wait_until(&[init, ours], deadline),
+                None => taaj::object_wait(&[init, ours]).map(Some),
+            };
+            match waited {
+                Ok(Some(0)) => break taaj::wait_any(&[init]).map_or(-1, |(_, code)| code),
+                Ok(Some(_)) => serve(ours, &mut kept, &mut alive),
+                Ok(None) => match alive.silent(taaj::ticks()) {
+                    Verdict::Wait => {}
+                    Verdict::Excused => println!("[keeper] the machine stood still: init has its time to answer again"),
+                    Verdict::Hung => {
+                        println!("[keeper] init does not answer - stopping it");
+                        if let Err(error) = taaj::kill(init) {
+                            println!("[keeper] could not stop init: {error:?}");
+                        }
+                        // It ends, and the wait above says so.
+                        alive = Alive::default();
+                    }
+                },
                 Err(error) => {
                     println!("[keeper] cannot wait for init: {error:?}");
                     return 1;
@@ -102,6 +126,7 @@ fn main() -> i64 {
             }
         };
         let _ = taaj::close(init);
+        settle(ours, inits, &mut kept);
         let now = taaj::ticks();
         restarts.retain(|&at| now - at < RESTART_WINDOW);
         if restarts.len() >= RESTARTS_MAX {
@@ -123,7 +148,7 @@ fn main() -> i64 {
 /// keeper serves init's requests (`ours`): init asks keeper for each
 /// driver's DMA memory as it reads the devices, and would otherwise
 /// wait for keeper while keeper waited for room.
-fn start_init(given: &[(Handle, u32)], devices: &[(Vec<u8>, Vec<Kept>)], inits: Handle, ours: Handle, kept: &mut Vec<Entry>) -> Result<Handle, Error> {
+fn start_init(given: &[(Handle, u32)], devices: &[(Vec<u8>, Vec<Kept>)], inits: Handle, ours: Handle, kept: &mut Vec<Entry>, alive: &mut Alive) -> Result<Handle, Error> {
     let (to_init, from_keeper) = taaj::channel_create()?;
     let init = spawn_init(given, from_keeper, inits).inspect_err(|_| {
         let _ = taaj::close(to_init);
@@ -140,7 +165,7 @@ fn start_init(given: &[(Handle, u32)], devices: &[(Vec<u8>, Vec<Kept>)], inits: 
             match taaj::send(to_init, bytes, &copies) {
                 Ok(()) => break,
                 Err(Error::QueueFull) => match taaj::object_wait_for(&[[to_init, abi::wait::WRITABLE], [ours, abi::wait::READY], [init, abi::wait::READY]], None) {
-                    Ok(Some(1)) => serve(ours, kept),
+                    Ok(Some(1)) => serve(ours, kept, alive),
                     // Room (or init gone: the next send says so).
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => {
@@ -196,8 +221,27 @@ fn spawn_init(given: &[(Handle, u32)], from_keeper: Handle, inits: Handle) -> Re
     Ok(init)
 }
 
-/// One request from init: KEEP or TAKE (abi::keeper).
-fn serve(channel: Handle, kept: &mut Vec<Entry>) {
+/// What the init that ended left in the channel to keeper: what it had
+/// asked, done - handles it made are to be found again - and the answers
+/// it never read, taken out. The channel is the next init's too, which
+/// would read them as the answers to its own questions, each one off.
+fn settle(ours: Handle, inits: Handle, kept: &mut Vec<Entry>) {
+    while matches!(taaj::poll(&[ours]), Ok(Some(_))) {
+        serve(ours, kept, &mut Alive::default());
+    }
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    while matches!(taaj::poll(&[inits]), Ok(Some(_))) {
+        let Ok((_, count)) = taaj::receive(inits, &mut message, &mut handles) else { break };
+        for &handle in &handles[..count] {
+            let _ = taaj::close(handle);
+        }
+    }
+}
+
+/// One request from init: KEEP, TAKE, LIST, FORGET or ALIVE
+/// (abi::keeper).
+fn serve(channel: Handle, kept: &mut Vec<Entry>, alive: &mut Alive) {
     let mut message = [0u8; 2 + NAME_MAX + DATA_MAX];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return };
@@ -214,6 +258,11 @@ fn serve(channel: Handle, kept: &mut Vec<Entry>) {
                 }
             }
             kept.push((String::from(name), data.to_vec(), handles));
+        }
+        Some(&ALIVE) => {
+            if let Ok(limit) = data.try_into() {
+                alive.said(taaj::ticks(), u64::from(u32::from_le_bytes(limit)));
+            }
         }
         Some(&LIST) => {
             let mut reply = alloc::vec![OK];

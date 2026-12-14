@@ -428,6 +428,15 @@ const START_PATIENCE: u64 = 500;
 /// a machine that stood still (a virtual one its host gave no time, one
 /// suspended), or init busy with something else.
 const AWAY: u64 = 50;
+/// How often init tells keeper it is alive, and how long keeper is to
+/// wait for the next time (init-hang-1). Long: nothing here waits more
+/// than a few seconds, and while init is hung only what is asked of init
+/// waits; a machine under a heavy load must not lose a sound one.
+const ALIVE_EVERY: u64 = 200;
+const ALIVE_LIMIT: u32 = 3000;
+/// The same for a job that may take long: a service asked to stop may
+/// have 30 s for it, and after a resume every driver is asked.
+const ALIVE_LONG: u32 = 30_000;
 
 /// The watchdog's view of one service.
 struct Watch {
@@ -666,6 +675,15 @@ impl Keeper {
                 core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(alloc::string::String::from).collect()
             }
             _ => alloc::vec::Vec::new(),
+        }
+    }
+
+    /// init is alive, and says so again within `limit` ticks - or never,
+    /// if 0 (init-hang-1). Nobody to tell: nothing.
+    fn alive(&self, limit: u32) {
+        if let Some(channel) = self.channel {
+            let [a, b, c, d] = limit.to_le_bytes();
+            let _ = taaj::send(channel, &[abi::keeper::ALIVE, 0, a, b, c, d], &[]);
         }
     }
 
@@ -2964,7 +2982,13 @@ fn main() -> i64 {
 
     // When the watchdog next had something to do, as last reckoned.
     let mut due = u64::MAX;
+    let mut alive_at = 0;
     loop {
+        // keeper's watchdog, for init itself.
+        if taaj::ticks() >= alive_at {
+            keeper.alive(ALIVE_LIMIT);
+            alive_at = taaj::ticks() + ALIVE_EVERY;
+        }
         // Held drivers whose answers did not come in time (K14): started
         // without their pins.
         for held in routes.expired(taaj::ticks()) {
@@ -2999,7 +3023,7 @@ fn main() -> i64 {
         if away > AWAY {
             println!("[init] looks {away} ticks late at its services: each has its time to answer again");
         }
-        let mut wake = routes.wake();
+        let mut wake = routes.wake().min(alive_at);
         for (n, service) in services.iter_mut().enumerate() {
             let (process, name) = (service.process, service.name);
             let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up && process != 0) else { continue };
@@ -3143,6 +3167,7 @@ fn main() -> i64 {
             // Power's answers about pins first (K14): shut_down's answer
             // from power must not be one of them.
             routes.settle(power_ask);
+            keeper.alive(0);
             shut_down(&mut services, action, power_ask, (launcher, requests));
         }
         if index >= holds_from {
@@ -3192,7 +3217,8 @@ fn main() -> i64 {
             continue;
         }
         if index == services_index {
-            serve_services(&mut services, services_in, &launch, keeper.channel.is_some(), gpu_driver.as_ref().map(|driver| driver.process));
+            alive_at = 0;
+            serve_services(&mut services, services_in, &launch, &keeper, gpu_driver.as_ref().map(|driver| driver.process));
             continue;
         }
         if index == gpu_index {
@@ -3221,6 +3247,8 @@ fn main() -> i64 {
             // Back from S3 (suspend-1): every device was reset - their
             // drivers restarted, and what uses them, as after a resume.
             if matches!(got, Ok((1, _)) if said[0] == abi::power::WOKE) {
+                keeper.alive(ALIVE_LONG);
+                alive_at = 0;
                 let restarted = restart_after_resume(&mut services, &launch, true);
                 println!("[init] woke from S3: {restarted}");
                 continue;
@@ -3233,6 +3261,10 @@ fn main() -> i64 {
             // ring locked, not a test disk, a write failed), it stays on.
             if matches!(got, Ok((1, _)) if said[0] == abi::power::HIBERNATE) {
                 let handed = Hibernation { keyring: keyring_hibernate_out, files: files_out, system: system_debug, services: services_out };
+                // As long as it takes: hibernate's own limit ends it, and
+                // the image holds keeper as it is now.
+                keeper.alive(0);
+                alive_at = 0;
                 match hibernate_by_keyring(launcher, &handed, b"image") {
                     Some(0) => {
                         println!("[init] the lid asks to hibernate: the image is written - switching off");
@@ -3264,6 +3296,7 @@ fn main() -> i64 {
                 routes.settle(power_ask);
                 // As `poweroff` does, the disk told to finish its writes
                 // first (K8, `devices-storage`).
+                keeper.alive(0);
                 shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
             }
             continue;
@@ -3824,8 +3857,9 @@ fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Han
 /// restarted. The registry and the shell cannot be stopped - everything
 /// else asks the one and runs under the other - nor what stays to the
 /// end (power).
-fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, kept: bool, gpu: Option<Handle>) {
-    use abi::init::services::{LIST, NO_SUCH, OK, REFUSED, RESTART, START, STATUS, STOP};
+fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, keeper: &Keeper, gpu: Option<Handle>) {
+    let kept = keeper.channel.is_some();
+    use abi::init::services::{LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
     // Room for any message and any handles: one that did not fit would
     // stay at the head of the queue for ever.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -3852,6 +3886,23 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         let _ = taaj::send(answer, b"\x02init cannot start again: there is no keeper", &[]);
         let _ = taaj::close(answer);
         return;
+    }
+    // A hang, when asked (init-hang-1): the worst kind, one that keeps a
+    // CPU busy. Only with a keeper to end it.
+    if name == "init" && message.first() == Some(&STALL) {
+        let said: &[u8] = if kept { b"\x00init does nothing from now on" } else { b"\x02init will not hang: there is no keeper" };
+        let _ = taaj::send(answer, said, &[]);
+        let _ = taaj::close(answer);
+        if kept {
+            println!("[init] asked to hang: doing nothing from now on");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        return;
+    }
+    if matches!(message.first(), Some(&(STOP | RESTART))) {
+        keeper.alive(ALIVE_LONG);
     }
     // The GPU's driver (desktop-8): not a service, but watched - "restart"
     // ends it, and init's watch starts it again on the same screen (the

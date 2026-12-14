@@ -6,6 +6,8 @@
 //!   service stop NAME        stopped, and left stopped
 //!   service start NAME       started again
 //!   service restart NAME     stopped and started at once
+//!   service stall init       init hangs, as a test: keeper starts it
+//!                            again within about half a minute
 //!
 //! A state is running, stopped (when asked), given-up (it ended too
 //! often) or absent (not on this machine). The registry and the shell
@@ -14,7 +16,7 @@
 #![no_std]
 #![no_main]
 
-use abi::init::services::{LIST, OK, RESTART, START, STATUS, STOP};
+use abi::init::services::{LIST, OK, RESTART, STALL, START, STATUS, STOP};
 use taaj::{eprintln, print};
 
 taaj::program!(main);
@@ -28,8 +30,9 @@ fn main() -> i64 {
         ["stop", name] => (STOP, name),
         ["start", name] => (START, name),
         ["restart", name] => (RESTART, name),
+        ["stall", "init"] => (STALL, "init"),
         _ => {
-            eprintln!("usage: service list | status NAME | stop NAME | start NAME | restart NAME");
+            eprintln!("usage: service list | status NAME | stop NAME | start NAME | restart NAME | stall init");
             return 2;
         }
     };

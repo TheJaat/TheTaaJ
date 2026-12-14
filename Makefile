@@ -3169,6 +3169,15 @@ manydev64-test: iso64 cprogs64 tfstool-rs
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/manydev-test.sh $(ISO64_IMG) $(MANYDEV64_LOG).disk $(MANYDEV64_LOG)
 	@echo "manydev64-test passed"
 
+# init hung, not ended (E3, init-hang-1): keeper stops it and starts the
+# next, which adopts every service (scripts/init-hang-test.sh).
+INITHANG64_LOG = $(BUILD_DIR)/inithang64.log
+.PHONY: inithang64-test
+inithang64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(INITHANG64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/init-hang-test.sh $(ISO64_IMG) $(INITHANG64_LOG).disk $(INITHANG64_LOG)
+	@echo "inithang64-test passed"
+
 # The card's test with Intel's cards, driven by `e1000`: the 82540EM
 # (QEMU's `e1000`, no MSI - polled) and the 82574L (`e1000e`, MSI-X:
 # receive, transmit and the link on entries of their own, K79); then
@@ -5522,6 +5531,7 @@ TEST64_PARTS = \
 	usb64-test \
 	net-usb64-test \
 	manydev64-test \
+	inithang64-test \
 	stick64-test \
 	stickinstall64-test \
 	satainstall64-test \

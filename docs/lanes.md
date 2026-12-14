@@ -120,7 +120,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 
 | Item | Wave | Note |
 |---|---|---|
-| E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147); left: a hung init, and the shell |
+| E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147) and when it hangs (`init-hang-1`, not merged yet); the shell answers no requests |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 

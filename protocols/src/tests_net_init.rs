@@ -258,7 +258,7 @@ fn a_run_is_abi_inits_own() {
 #[test]
 fn the_services_requests_are_the_service_programs_own() {
     use abi::init::services as hand;
-    assert_eq!((init_services::OP_LIST, init_services::OP_STATUS, init_services::OP_STOP, init_services::OP_START, init_services::OP_RESTART), (hand::LIST, hand::STATUS, hand::STOP, hand::START, hand::RESTART));
+    assert_eq!((init_services::OP_LIST, init_services::OP_STATUS, init_services::OP_STOP, init_services::OP_START, init_services::OP_RESTART, init_services::OP_STALL), (hand::LIST, hand::STATUS, hand::STOP, hand::START, hand::RESTART, hand::STALL));
     // As user/src/bin/service.rs makes them: the byte, then the name.
     let request = |op: u8, name: &str| {
         let mut request = Vec::from([op]);
@@ -270,6 +270,7 @@ fn the_services_requests_are_the_service_programs_own() {
     assert_eq!(written(|o| init_services::Stop { name: "audio" }.encode(o)), request(hand::STOP, "audio"));
     assert_eq!(written(|o| init_services::Start { name: "audio" }.encode(o)), request(hand::START, "audio"));
     assert_eq!(written(|o| init_services::Restart { name: "init" }.encode(o)), request(hand::RESTART, "init"));
+    assert_eq!(written(|o| init_services::Stall { name: "init" }.encode(o)), request(hand::STALL, "init"));
     assert_eq!(init_services::Request::decode(&request(hand::STATUS, "fs")), Some(init_services::Request::Status(init_services::Status { name: "fs" })));
     // What init answers: the status, then text.
     assert_eq!(written(|o| init_services::Answer { status: hand::REFUSED, text: "init cannot start again: there is no keeper" }.encode(o)), b"\x02init cannot start again: there is no keeper");

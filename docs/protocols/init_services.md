@@ -71,6 +71,17 @@ The service stopped and started at once, its restarts forgotten. Of "init": init
 
 Handles, in order: answer.
 
+## Stall (request 6)
+
+init ("init" only) answers, then does nothing ever again: a hang, for tests. keeper ends it and starts the next.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 6 |
+| 1 | name | text |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What each request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; then text - the lines asked for, or why not.

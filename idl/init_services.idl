@@ -25,6 +25,11 @@ request Restart 5
     name: text
     handle answer
 
+# init ("init" only) answers, then does nothing ever again: a hang, for tests. keeper ends it and starts the next.
+request Stall 6
+    name: text
+    handle answer
+
 # What each request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; then text - the lines asked for, or why not.
 reply Answer
     status: u8

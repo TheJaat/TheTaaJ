@@ -73,6 +73,7 @@ use alloc::vec::Vec;
 use abi::rights::{DEBUG, DUPLICATE, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
 pub mod audit;
+pub mod alive;
 pub mod crashes;
 pub mod settings;
 

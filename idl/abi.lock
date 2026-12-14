@@ -393,3 +393,4 @@ keyring 2 SignBlock 22 context:text8 digest:bytes &answer
 keyring 2 Import 23 kind:u8 name:text8 secret:bytes &answer
 keyring 2 WaitUnlocked 24 name:text8 &answer
 keyring 2 Answer reply status:u8 data:bytes
+init_services 1 Stall 6 name:text &answer
