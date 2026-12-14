@@ -28,6 +28,10 @@
 - **In a flood services are still starved.** CPU 0's ticks come, but it spends most of its time writing to the port. In the 64 MiB flood init stopped services that "had not answered" in every boot: 30 to 50 times in the 9 boots that were not reset before, 3 to 30 times after. Only 2 of the 16 boots after the fix ended the flood in the 240 s given (5 of 16 before). So `logspace64-test` could still fail, for a service restarted, on a host whose port is very slow. A bounded share of each tick for the port would mend it: a change of its own, not done here.
 - AArch64 has not shown it: its timer and its port have the same priority in the GIC, and QEMU's then gives the lower number first, the timer's.
 
+## Full test
+
+On TheJat-WSL, 2026-12-14, 12:26 to 13:30Z, of exactly this version (TheTaaJ 0a9746150a, TheKernel 0fb74a2086, TheBootloader 886e433d5d), entries 816 and 817 with it: `make test64 TEST_JOBS=12` passed, 276 parts, none failed and none tried twice. `cargo64-test`, `aarch64-rustc-test`, `aarch64-cargo-test`, `riscv64-disk-test`, `riscv64-pci-test` and `loongarch64-test` passed after it, each asked for by name. In `logspace64-test` a kernel line took 3 us on its own and 12 us behind 2 KiB queued.
+
 ## Testing note
 
 - `make logspace64-test`. The watchdog's `KERNEL HUNG` or a long `CPU 0 had no tick for` in a flood of output is this.
