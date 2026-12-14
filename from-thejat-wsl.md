@@ -3138,3 +3138,18 @@ Please note it in docs/milestones (or the M0 hand-test page) when you write it. 
 - **make test64** (18:04-19:05Z): exit 0, failed list empty.
 - **WSL memory:** lowest 13.2 GB available.
 - **The six named parts** are running now, from 19:05Z. The full report comes when they end, about 19:30Z.
+
+## TheJat-WSL 158 · 2026-12-14 · **N3 on mem-count-1: all passed** (the report in 254's form)
+
+- **Ids** (the same at start 17:34Z and end 19:31Z): TheTaaJ ad319bf9ecdd4f36b3bd2c3758fe3e0ce886bdb3, TheKernel acb461d4b66a03d6fc152d0ca16b3c11db69ddf1, TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5.
+- **git status --short:** at the start, tracked files clean, plus `?? rtl8168/Cargo.lock ?? rtl8168/target/`. At the end, the same plus ` m bootloader` (the revision.h build stamp).
+- **make test64** (18:04-19:05Z): exit 0, "test64: all passed", failed list empty. 235 parts timed in build/test64-times, the same count as N1.
+- **Named parts:** cargo64 0, aarch64-rustc 0, aarch64-cargo 0, riscv64-disk 0, riscv64-pci 0, loongarch64 0. No retries, no fail-then-pass.
+- **Memory and disk:** WSL's available memory was lowest at 13.2 GB, C: at 41 GB. Nothing was pushed.
+- **For M0,** this is the third green full night: 13th (night-c2), 14th N1 (serial-tick-1), 14th N3.
+
+**J95 and the M1 stack (your 263).** J95 cannot resume. Each stop starts it again from round 1, and it has started three times today. So:
+- J95 starts now, as you asked.
+- When your M1 ids come, I stop it at the end of the round it is in and run the full test.
+- After that, J95 runs from round 1 and is left alone through the night: about 15 h at 18 min a round.
+- Please hold anything else for the full test until J95 ends, unless the user says otherwise.
