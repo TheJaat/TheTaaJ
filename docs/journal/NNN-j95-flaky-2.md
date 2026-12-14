@@ -35,11 +35,11 @@ Round 6 of the 48 risky parts (the first after a restart of the host, with a sea
 
 And `tools/repeat.py` keeps what make said of a failed round (`build/repeat/ROUND/make.log`). Until now the FAIL lines were printed only after the last round, so a round looked at meanwhile had to have its checks run again by hand to learn which had failed.
 
-## Failures left as they are: the host was starved
+## Failures beside a starved host
 
-The full run of 05:42Z had four more failures, and none is called a fault here. From 04:26Z another program on the laptop's Windows side held up to 9.7 GB of its 24: 0.7 GB free, every CPU at 100%, 18750 pages a second in and out. J95's rounds 1 to 5 ended before it started; round 6 and both full runs were beside it.
+The full run of 05:42Z had four more failures, and three of them are not called faults here: all three passed on their own once the host had room. From 04:26Z another program on the laptop's Windows side held up to 9.7 GB of its 24: 0.7 GB free, every CPU at 100%, 18750 pages a second in and out. J95's rounds 1 to 5 ended before it started; the second half of round 6 and both full runs were beside it.
 
-- `logspace64-test`: the watchdog (K223) reset the machine, CPU 0 without a tick for 12.3 s. CPU 0 was in `Scheduler::resume_current`, taking an entry out of its own sleepers' map - no lock waited for - and went on by itself while the watchdog was still writing. CPU 1 takes neither of the locks there. So the likely cause is the host not running that vCPU; not proved, as nothing on the host recorded it.
+- `logspace64-test`: the watchdog (K223) reset the machine, CPU 0 without a tick for 12.3 s. First thought to be the host; it came back on a quiet host and is TheTaaJ's own: entry `serial-tick-1`.
 - `intremap64-test`: the PIT 24% off the stated rate with no clean window (the bound is 20%).
 - `aarch64-snapshot-test`: `mnt has not answered for 5 s`, stopped by init four times, then a flush failed.
 - `aarch64-smmu-test`: the boot self-test's `echoc` failed one check (exit code 94) on a machine whose CPU had missed 370 ms of ticks.

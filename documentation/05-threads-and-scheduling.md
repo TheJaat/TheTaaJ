@@ -733,7 +733,7 @@ Where it stops: a doorbell rings only once per visitor, but two CPUs could ring 
 
 **Entry 047: the reschedule interrupt.** It uses vector 0xF0:
 
-`kernel/kernel64/src/arch/x86_64/platform.rs:37-41`
+`kernel/kernel64/src/arch/x86_64/platform.rs:49-53`
 ```rust
 /// Raised on a CPU by another CPU, to say: there is a thread in the
 /// queue for you. The interrupt carries nothing; arriving is all it
@@ -744,7 +744,7 @@ pub const RESCHEDULE_VECTOR: u8 = 0xF0;
 
 Its handler does nothing special. It ends like any interrupt, and `interrupt_done` calls `preempt_if_needed` (section 2):
 
-`kernel/kernel64/src/arch/x86_64/platform.rs:403-407`
+`kernel/kernel64/src/arch/x86_64/platform.rs:415-419`
 ```rust
         RESCHEDULE_VECTOR => {
             interrupts::poked();
