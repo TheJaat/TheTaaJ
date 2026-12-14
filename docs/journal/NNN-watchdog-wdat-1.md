@@ -23,6 +23,11 @@ ACPI's WDAT table describes a watchdog as instructions: for each action (feed, s
 | AMD | the table | a driver for AMD's own registers (SP5100): right for a PC with no WDAT, to be seen on a real one |
 | Which first | the firmware's: it knows its board, and Windows uses it, so it is tried on every PC sold | the TCO first: two drivers for one timer |
 
+## Bugs
+
+1. **The sleep's first test could not fail.** It slept 33 s beside a watchdog of 24 s and was not reset: passed. So did a kernel made for it, without the line that holds the watchdog. QEMU's TCO stands still in S3 by itself, which a PC's need not. The register is read now, through QEMU's monitor; that kernel fails.
+2. **`hang64-test`'s later runs could pass on an earlier one's log**: the three shared a disk, and `log -s crash` showed all the hangs on it. A disk for each, and exactly one hang in it.
+
 ## Not done
 
 - **ARM's generic watchdog** (GTDT): QEMU's `virt` has none, so it could not be tried. For a real board.
@@ -30,5 +35,5 @@ ACPI's WDAT table describes a watchdog as instructions: for each action (feed, s
 
 ## Testing note
 
-- Automated: `cargo test wdat` in `kernel/kernel64` (12); `make hang64-test` (three times a hung CPU: the TCO, a WDAT, a WDAT that points into memory); `make suspend64-test` (its fourth boot sleeps for longer than the watchdog's 24 s).
+- Automated: `cargo test wdat` in `kernel/kernel64` (12); `make hang64-test` (three times a hung CPU: the TCO, a WDAT, a WDAT that points into memory); `make suspend64-test` (its fourth boot reads the watchdog's control register before, in and after a sleep).
 - By hand: on a real PC, the log's `[watchdog]` line says which one is used, or why not.
