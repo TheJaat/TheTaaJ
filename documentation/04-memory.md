@@ -138,7 +138,7 @@ Rust notes. `<U, R, I>` are **generic parameters**; the `where` clause says what
 
 **Memory in two goes** (entry 053). Before the kernel has its own page tables it can only touch the part of memory the boot tables reach: `mmu::early_reach()`, the first 4 GiB on a PC, the one GiB the kernel was loaded in on AArch64. The bitmap and every new page table must be written in that time. So `mm::init` hands memory to the allocator in two goes: what is in reach first, the tables built from it, then the rest.
 
-`kernel/kernel64/src/mm.rs:506-510`
+`kernel/kernel64/src/mm.rs:512-516`
 ```rust
     // The first go: only the memory in reach.
     for range in usable().filter_map(|r| inside(&r, &reach)) {
@@ -147,7 +147,7 @@ Rust notes. `<U, R, I>` are **generic parameters**; the `where` clause says what
     reserve_occupied(&mut frames);
 ```
 
-`kernel/kernel64/src/mm.rs:555-568`
+`kernel/kernel64/src/mm.rs:561-574`
 ```rust
     // The second go: the tables are built, so the memory out of reach
     // can join. Then everything occupied is marked again - a region
@@ -317,7 +317,7 @@ This chapter speaks of 4 KiB pages and 2 MiB big pages, the default everywhere.
 
 **Each CPU's frames** (K69, entry 271). A page fault in a program takes a frame from its own CPU's store of up to 16, and refills 16 at a time under one take of the allocator's lock:
 
-`kernel/kernel64/src/mm.rs:146-168`
+`kernel/kernel64/src/mm.rs:152-174`
 ```rust
 /// A frame for a program's page (K69), not zeroed: from this CPU's own,
 /// filled from the allocator when they run out. None rather than a
@@ -945,7 +945,7 @@ Rust notes. `*mut FreeBlock` is a **raw pointer**: like a C pointer, with no lif
 
 **The kernel's heap** lives at `0xFFFF_C000_0000_0000`, starts at 1 MiB, and grows by mapping fresh frames at its end, at least 1 MiB at a time, up to 256 MiB (`HEAP_INITIAL`, `HEAP_GROWTH`, `HEAP_MAX`). It is registered as Rust's allocator:
 
-`kernel/kernel64/src/mm.rs:668-671`
+`kernel/kernel64/src/mm.rs:674-677`
 ```rust
 /// What `alloc` - Box, Vec, String, ... - uses for memory.
 #[global_allocator]
@@ -973,7 +973,7 @@ pub fn class_size(class: usize) -> usize {
 
 Each CPU keeps up to 16 free blocks per class. A small `alloc` takes from its own CPU's stack under that CPU's lock only; when empty, it takes 8 from the heap at once under the heap's lock:
 
-`kernel/kernel64/src/mm.rs:679-709`
+`kernel/kernel64/src/mm.rs:685-715`
 ```rust
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // Small: from this CPU's own blocks (K200), filled from the heap
@@ -1012,7 +1012,7 @@ A small `dealloc` keeps the block on its CPU's stack; when that is full, half go
 
 **The heap gives back** (K85, entry 268). When a free block at the heap's end reaches 2 MiB, `dealloc` only sets a flag: it runs with the heap locked and often with interrupts off, and unmapping needs every CPU. On the way out of the next system call, `trim_heap` gives every CPU's kept blocks back first (one kept block at the heap's end would hold the whole tail), takes the tail out of the free list, unmaps it 64 pages at a time, tells every CPU to forget them, and frees the frames:
 
-`kernel/kernel64/src/mm.rs:781-800`
+`kernel/kernel64/src/mm.rs:787-806`
 ```rust
 pub fn trim_heap() -> usize {
     if !TRIM_WANTED.swap(false, Ordering::Relaxed) {
@@ -2224,7 +2224,7 @@ A blank form on a stand in a post office: everyone may look at the one sample. O
 
 The frame is made at boot and never freed:
 
-`kernel/kernel64/src/mm.rs:601-605`
+`kernel/kernel64/src/mm.rs:607-611`
 ```rust
     // The shared zero page (K92): one frame of zeros, never freed.
     let zero = frames.allocate().expect("no frame for the zero page");
@@ -2568,16 +2568,20 @@ pub fn out_of_memory(fault: Fault) -> ! {
 
 Rust notes. The return type `!` ("never") says the function does not return: the current thread ends inside `end_current`.
 
-**The pressure signal** (K86, `MEMORY_PRESSURE`, call 52). Any program may get a handle and wait on it with its other handles. It is ready while free frames are under twice the reserve, before calls are refused at half of it, and stays ready until there is room again. The boot CPU's timer tick looks; waiters are woken when it turns ready, not on every tick after:
+**The pressure signal** (K86, `MEMORY_PRESSURE`, call 52). Any program may get a handle and wait on it with its other handles. It is ready while free frames are under twice the reserve, before calls are refused at half of it, and stays ready until there is room again. It turns ready as the frame that crosses the level is taken (`pressure::note`, K50), so a program that looks while it allocates is never too late. The boot CPU's timer tick looks too: it wakes the waiters when the signal has turned - not on every tick after - and it alone clears it:
 
-`kernel/kernel64/src/pressure.rs:48-59`
+`kernel/kernel64/src/pressure.rs:78-93`
 ```rust
 pub fn check() {
     let turned_low = {
         let _looking = LOOKING.lock();
         let taken = PRETEND_TAKEN.load(Ordering::Relaxed);
-        let now = crate::mm::with_frames(|frames| low(frames.free_frames().saturating_sub(taken), frames.reserve()));
-        LOW.swap(now, Ordering::Relaxed) != now && now
+        let now = crate::mm::with_frames(|frames| {
+            let now = low(frames.free_frames().saturating_sub(taken), frames.reserve());
+            LOW.store(now, Ordering::Relaxed);
+            now
+        });
+        TOLD.swap(now, Ordering::Relaxed) != now && now
     };
     // Woken outside the lock: the waiters' queue has a lock of its own.
     if turned_low {
@@ -2614,7 +2618,7 @@ For Rust programs it is `taaj::memory_pressure()`, for C `__taaj_memory_low(ms)`
 | Who a new program's limit comes from | The lowest of default, loader's, file object's maker's | A limit field in the spawn request: init would pass on whatever the asker claimed (entry 096) |
 | What K103 counts | Channels, queued bytes, processes | Handles and threads: already bounded per process (entry 268) |
 | The pressure level | Twice the reserve, one level | Several levels: no program yet would act on two (entry 268) |
-| When pressure is looked at | The timer tick | Every frame allocation: the hottest path the kernel has (entry 268) |
+| When pressure is looked at | Each time the allocator's lock is held for frames (one in 16 of a program's page faults), and the timer tick, which wakes the waiters | The tick alone: on a busy host it came so late that a program was ended before the signal was on (K50). Waking from the allocator: its callers hold locks that waking takes |
 | Which program to stop | The one whose page fault found none | An OOM killer choosing a victim in the kernel: the item says that belongs to a user-space manager (entry 268) |
 
 ### See it work
