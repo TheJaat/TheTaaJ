@@ -1,8 +1,11 @@
 #!/bin/sh
 # mnt-ntfs-test.sh - /mnt on NTFS (TheTaaJ J119): an NTFS volume made on
 # this host by mkntfs and filled through ntfs-3g (FUSE, no root needed),
-# in a partition of type 0x07 - the type exFAT shares, so mnt must tell
-# them apart by the boot sector - at 1 MiB of a second disk, read and
+# on a second disk laid out as Windows does (mnt-disks-1): a GPT with the
+# EFI partition first, Microsoft's reserved one, the files' and one more.
+# That last is bigger and encrypted (a BitLocker boot sector), so mnt
+# looks at it first and must go on; the EFI partition it must leave alone.
+# The type is one exFAT shares, told apart by the boot sector. Read and
 # written by the machine's programs (ntfs-2). The step after
 # mnt-ext4-test.sh, in mnt64-test and aarch64-mnt-test.
 #
@@ -57,7 +60,7 @@ fail() {
 }
 
 PATH=$PATH:/usr/sbin:/sbin
-for tool in mkntfs ntfs-3g fusermount sfdisk python3; do
+for tool in mkntfs ntfs-3g fusermount sfdisk mkfs.fat mcopy python3; do
     command -v $tool > /dev/null || { echo "mnt-ntfs: $tool is not installed (sudo apt install ntfs-3g fdisk): not checked"; exit 0; }
 done
 [ -e /dev/fuse ] || { echo "mnt-ntfs: no /dev/fuse here, so ntfs-3g cannot fill a volume: not checked"; exit 0; }
@@ -112,16 +115,24 @@ BYTES=$(seq -f 'a line of text that compresses well, number %g' 1 2000 | wc -c)
 
 file=$LOG.parted.img
 rm -f "$file"
-dd if=/dev/zero of="$file" bs=1M count=26 2>/dev/null
+truncate -s 72M "$file"
 SECTORS=$(($(wc -c < "$VOLUME") / 512))
-printf 'label: dos\nstart=2048, size=%s, type=7\n' $SECTORS | sfdisk -q "$file" || fail "sfdisk could not make the partition table"
-dd if="$VOLUME" of="$file" bs=512 seek=2048 conv=notrunc 2>/dev/null
+ESP=2048 START=22528 LOCKED=77824
+BASIC=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
+printf 'label: gpt\nstart=%s, size=18432, type=U\nstart=20480, size=2048, type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE\nstart=%s, size=%s, type=%s\nstart=%s, size=65536, type=%s\n' \
+    $ESP $START $SECTORS $BASIC $LOCKED $BASIC | sfdisk -q "$file" || fail "sfdisk could not make the partition table"
+rm -f "$LOG.esp.img"
+mkfs.fat -F 16 -C -n SYSTEM "$LOG.esp.img" 9216 > /dev/null || fail "mkfs.fat could not make the EFI partition"
+printf 'boot loaders\n' > "$LOG.loader" && mcopy -i "$LOG.esp.img" "$LOG.loader" ::/loader.txt || fail "mtools could not fill the EFI partition"
+dd if="$LOG.esp.img" of="$file" bs=512 seek=$ESP conv=notrunc 2>/dev/null
+printf '\353\130\220-FVE-FS-' | dd of="$file" bs=1 seek=$((LOCKED * 512)) conv=notrunc 2>/dev/null
+dd if="$VOLUME" of="$file" bs=512 seek=$START conv=notrunc 2>/dev/null
 rm -f "$VOLUME"
 cp "$file" "$file.before"
 
 if [ "$ARCH" = aarch64 ]; then DEVICE=virtio-blk-pci; else DEVICE="nvme,serial=taajntfs"; fi
 log=$LOG.boot
-echo "Booting $ARCH with NTFS in a partition of type 0x07 on a second disk (log: $log)..."
+echo "Booting $ARCH with NTFS on a second disk laid out as Windows does (log: $log)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
         "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 150
@@ -133,7 +144,7 @@ fi
 said() {
     grep -aEq "$1" "$log" || fail "ntfs: $2"
 }
-said "\[mnt\] ready: install\.disk's NTFS at sectors 2048 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt.?$" "mnt did not mount the NTFS partition to be written"
+said "\[mnt\] ready: install\.disk's NTFS at sectors $START to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt.?$" "mnt did not mount the NTFS partition to be written"
 said ' hello\.txt.?$' "ls /mnt did not list hello.txt"
 said ' many/?.?$' "ls /mnt did not list many"
 said '/mnt/big\.txt: 3000 lines, 18000 words, 78000 bytes' "wc did not count big.txt"
@@ -149,13 +160,16 @@ grep -aEq 'rm: /mnt/gone' "$log" && fail "ntfs: rm did not remove gone.txt"
 grep -aEq ' gone\.txt.?$' "$log" && fail "ntfs: ls still lists gone.txt"
 grep -aEq '^(mkdir: /mnt/newdir: |mv: |rm: /mnt/empty|rm: /mnt/hardlink)' "$log" && fail "ntfs: mkdir, mv, rm of a directory or of a hard link failed"
 said ' moved\.txt.?$' "ls /mnt/newdir did not list the moved file"
+said "\[mnt\] install\.disk, sectors $LOCKED to [0-9]+: encrypted by Windows \(BitLocker\): not mounted" "mnt did not say why the encrypted partition is not mounted"
+grep -aEq ' loader\.txt.?$' "$log" && fail "ntfs: /mnt showed the EFI partition"
+cmp -s -i $((ESP * 512)):0 -n $((9216 * 1024)) "$file" "$LOG.esp.img" || fail "ntfs: the EFI partition was written"
 # Here: the volume taken out of the disk, whole by ntfsfix, and read by
 # ntfs-3g as TheTaaJ left it.
 cmp -s "$file" "$file.before" && fail "ntfs: nothing was written"
 VOLUME=$LOG.after.img
 # Exactly the partition: NTFS keeps a copy of its boot sector in its
 # last sector, where ntfsfix looks for it.
-dd if="$file" of="$VOLUME" bs=512 skip=2048 count=$SECTORS 2>/dev/null
+dd if="$file" of="$VOLUME" bs=512 skip=$START count=$SECTORS 2>/dev/null
 ntfsfix -n "$VOLUME" > "$LOG.ntfsfix" 2>&1 || { cat "$LOG.ntfsfix"; fail "ntfs: ntfsfix -n finds the volume damaged"; }
 mkdir -p "$M"
 ntfs-3g -o ro "$VOLUME" "$M" || fail "ntfs: ntfs-3g cannot mount the volume TheTaaJ wrote"
@@ -174,6 +188,6 @@ ntfs-3g -o ro "$VOLUME" "$M" || fail "ntfs: ntfs-3g cannot mount the volume TheT
 ) || { fusermount -u "$M"; fail "ntfs: ntfs-3g does not read what TheTaaJ wrote"; }
 fusermount -u "$M"
 rmdir "$M"
-rm -f "$file" "$file.before" "$LOG.mkntfs" "$LOG.ntfsfix" "$VOLUME"
-echo "mnt-ntfs: read and written through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file; a file made, written, moved, removed; a directory made and removed; a hard link removed; a long name renamed by its DOS name; ntfsfix and ntfs-3g agree"
+rm -f "$file" "$file.before" "$LOG.mkntfs" "$LOG.ntfsfix" "$VOLUME" "$LOG.esp.img" "$LOG.loader"
+echo "mnt-ntfs: read and written on a disk laid out as Windows does, its EFI and its encrypted partition left alone - names in any case, an index of several levels, a link, a hard link, a compressed file; a file made, written, moved, removed; a directory made and removed; a hard link removed; a long name renamed by its DOS name; ntfsfix and ntfs-3g agree"
 exit 0

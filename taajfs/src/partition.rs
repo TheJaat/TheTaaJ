@@ -38,6 +38,8 @@
 //! CRCs say it is whole; a damaged primary is passed over for the copy,
 //! as the UEFI specification says.
 
+use alloc::vec::Vec;
+
 /// The MBR partition type TaajFS volumes are given.
 pub const TAAJFS_TYPE: u8 = 0x7F;
 
@@ -134,11 +136,11 @@ pub fn find_esp(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) 
     find_partition(disk_sectors, ESP_TYPE, ESP_GUID, read)
 }
 
-/// The MBR types a FAT partition may have: FAT12, FAT16 (small and
-/// big), FAT32 (by CHS and by LBA), FAT16 by LBA, EFI's system
-/// partition in an MBR - and exFAT's (J119), 0x07, which it shares with
-/// NTFS: the caller tells them apart by the boot sector.
-pub const FAT_TYPES: [u8; 8] = [0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E, ESP_TYPE, EXFAT_TYPE];
+/// The MBR types a partition of somebody's files may have: FAT12, FAT16
+/// (small and big), FAT32 (by CHS and by LBA), FAT16 by LBA; exFAT's
+/// (J119), 0x07, which it shares with NTFS; and Linux's. The caller tells
+/// them apart by what is in them.
+pub const DATA_TYPES: [u8; 8] = [0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E, EXFAT_TYPE, LINUX_TYPE];
 
 /// The MBR type of an exFAT partition (and of NTFS's, and once HPFS's).
 pub const EXFAT_TYPE: u8 = 0x07;
@@ -147,13 +149,19 @@ pub const EXFAT_TYPE: u8 = 0x07;
 /// what Windows and most tools give a FAT (or NTFS, or exFAT) partition.
 pub const BASIC_DATA_GUID: [u8; 16] = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
 
-/// Where the first FAT or exFAT partition is (J67, J119): of an MBR
-/// type of FAT_TYPES, or GPT's EFI system or basic data type - which
-/// may hold something else; the caller looks at its boot sector. None if there is none (a
-/// stick that is one FAT volume throughout has no table: the caller
-/// looks at sector 0 itself first).
-pub fn find_fat(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
-    find_partition_of(disk_sectors, &FAT_TYPES, &[ESP_GUID, BASIC_DATA_GUID], read)
+/// Where somebody's files may be on a disk made elsewhere (J67, J119):
+/// its partitions of DATA_TYPES, or of GPT's basic data and Linux types,
+/// the biggest first (mnt-disks-1). What is in one the caller finds out,
+/// and goes on to the next if it cannot read it: a Windows disk may have
+/// a small "System Reserved" partition before the files', or an encrypted
+/// one. Not the EFI system partition, which nearly every PC's disk starts
+/// with and which holds only boot loaders: `find_esp` is for a disk with
+/// nothing else. None at all for a disk that is one volume throughout:
+/// the caller looks at sector 0 itself first.
+pub fn find_data(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Vec<(u64, u64)> {
+    let mut found = partitions_of(disk_sectors, &DATA_TYPES, &[BASIC_DATA_GUID, LINUX_GUID], read);
+    found.sort_by_key(|&(_, count)| core::cmp::Reverse(count));
+    found
 }
 
 /// Linux's MBR type for its file systems (ext2, ext3, ext4 and others).
@@ -162,46 +170,42 @@ pub const LINUX_TYPE: u8 = 0x83;
 /// GPT's "Linux filesystem data" type, 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
 pub const LINUX_GUID: [u8; 16] = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4];
 
-/// Where the first Linux partition is (J119): of MBR type 0x83, or GPT's
-/// Linux filesystem type - which may hold ext4 or another; the caller
-/// looks at its superblock.
-pub fn find_linux(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
-    find_partition(disk_sectors, LINUX_TYPE, LINUX_GUID, read)
-}
-
 /// The first partition of MBR type `mbr_type`, or of GPT type `gpt_type`
 /// (the MBR's own entries first): (first sector, sector count).
 pub fn find_partition(disk_sectors: u64, mbr_type: u8, gpt_type: [u8; 16], read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
-    find_partition_of(disk_sectors, &[mbr_type], &[gpt_type], read)
+    partitions_of(disk_sectors, &[mbr_type], &[gpt_type], read).first().copied()
 }
 
-/// The first partition of one of `mbr_types` in an MBR, or else of one of
-/// `gpt_types` in a GPT (the primary table, or its copy if the primary is
-/// damaged): (first sector, sector count).
-pub fn find_partition_of(disk_sectors: u64, mbr_types: &[u8], gpt_types: &[[u8; 16]], read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
+/// The most partitions taken from one table: more than any disk made for
+/// files has, and a bound on what a table made to be long costs.
+const PARTITIONS_MAX: usize = 32;
+
+/// The partitions of one of `mbr_types` in an MBR, or if it has none
+/// those of `gpt_types` in a GPT (the primary table, or its copy if the
+/// primary is damaged), in the table's order: (first sector, sector
+/// count).
+fn partitions_of(disk_sectors: u64, mbr_types: &[u8], gpt_types: &[[u8; 16]], read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Vec<(u64, u64)> {
     let mut sector0 = [0u8; SECTOR];
     if !read(0, &mut sector0) {
-        return None;
+        return Vec::new();
     }
-    if let Some(found) = mbr_partition(&sector0, disk_sectors, mbr_types) {
-        return Some(found);
+    let found: Vec<_> = mbr_partitions(&sector0, disk_sectors, mbr_types).collect();
+    if !found.is_empty() {
+        return found;
     }
     // A GPT disk says so in its MBR: an entry of type 0xEE.
     let protective = sector0[510] == 0x55 && sector0[511] == 0xAA && (0..4).any(|n| sector0[446 + 16 * n + 4] == PROTECTIVE_TYPE);
     if !protective || disk_sectors < 3 {
-        return None;
+        return Vec::new();
     }
     // The primary table, or - if it is damaged - the copy at the end.
-    match gpt_at(1, disk_sectors, read, gpt_types) {
-        Some(found) => found,
-        None => gpt_at(disk_sectors - 1, disk_sectors, read, gpt_types).flatten(),
-    }
+    gpt_at(1, disk_sectors, read, gpt_types).or_else(|| gpt_at(disk_sectors - 1, disk_sectors, read, gpt_types)).unwrap_or_default()
 }
 
 /// The GPT whose header is in sector `lba`: None if it is not a whole,
-/// consistent table; Some(the first partition it lists of one of
-/// `types`, if any).
-fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool, types: &[[u8; 16]]) -> Option<Option<(u64, u64)>> {
+/// consistent table; Some(the partitions it lists of one of `types`,
+/// PARTITIONS_MAX at most).
+fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool, types: &[[u8; 16]]) -> Option<Vec<(u64, u64)>> {
     let mut header = [0u8; SECTOR];
     if !read(lba, &mut header) || &header[..8] != b"EFI PART" {
         return None;
@@ -236,10 +240,9 @@ fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTO
         return None;
     }
     // The entries, a sector at a time: their CRC over exactly `bytes`,
-    // and the first of the types asked for that lies where partitions
-    // may.
+    // and those of the types asked for that lie where partitions may.
     let mut crc = 0xFFFF_FFFF;
-    let mut found = None;
+    let mut found = Vec::new();
     let mut entry = [0u8; 512];
     let mut filled = 0usize;
     let mut sector = [0u8; SECTOR];
@@ -256,10 +259,10 @@ fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTO
             }
             filled += 1;
             if filled as u64 == entry_size {
-                if found.is_none() && types.iter().any(|t| entry[..16] == t[..]) {
+                if found.len() < PARTITIONS_MAX && types.iter().any(|t| entry[..16] == t[..]) {
                     let (first, last) = (u64_at(&entry, 32), u64_at(&entry, 40));
                     if first >= first_usable && first <= last && last <= last_usable {
-                        found = Some((first, last - first + 1));
+                        found.push((first, last - first + 1));
                     }
                 }
                 filled = 0;
@@ -363,16 +366,14 @@ pub fn gpt_table(disk_sectors: u64, disk: [u8; 16], partitions: &[Partition<'_>]
 /// lists no partition of type 0x7F, or lists one that does not fit on a
 /// disk of `disk_sectors` sectors.
 pub fn find_taajfs(sector0: &[u8; SECTOR], disk_sectors: u64) -> Option<(u64, u64)> {
-    mbr_partition(sector0, disk_sectors, &[TAAJFS_TYPE])
+    mbr_partitions(sector0, disk_sectors, &[TAAJFS_TYPE]).next()
 }
 
-/// The first partition in an MBR (sector 0) of one of `types` that fits
-/// on a disk of `disk_sectors` sectors.
-fn mbr_partition(sector0: &[u8; SECTOR], disk_sectors: u64, types: &[u8]) -> Option<(u64, u64)> {
-    if sector0[510] != 0x55 || sector0[511] != 0xAA {
-        return None;
-    }
-    (0..4).find_map(|n| {
+/// The partitions in an MBR (sector 0) of one of `types` that fit on a
+/// disk of `disk_sectors` sectors.
+fn mbr_partitions<'a>(sector0: &'a [u8; SECTOR], disk_sectors: u64, types: &'a [u8]) -> impl Iterator<Item = (u64, u64)> + 'a {
+    let entries = if sector0[510] == 0x55 && sector0[511] == 0xAA { 0..4 } else { 0..0 };
+    entries.filter_map(move |n| {
         let entry = &sector0[446 + 16 * n..446 + 16 * (n + 1)];
         let first = u64::from(u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]));
         let count = u64::from(u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]));
@@ -498,8 +499,8 @@ mod tests {
         })
     }
 
-    fn fat_on(disk: &[[u8; SECTOR]]) -> Option<(u64, u64)> {
-        find_fat(disk.len() as u64, &mut |lba, out| match disk.get(lba as usize) {
+    fn data_on(disk: &[[u8; SECTOR]]) -> Vec<(u64, u64)> {
+        find_data(disk.len() as u64, &mut |lba, out| match disk.get(lba as usize) {
             Some(sector) => {
                 *out = *sector;
                 true
@@ -508,63 +509,70 @@ mod tests {
         })
     }
 
-    #[test]
-    fn fat_partitions_are_found_and_taajfs_is_not_taken_for_one() {
-        // An MBR with a FAT32 (LBA) partition and a TaajFS one.
-        let mut disk = vec![[0u8; SECTOR]; 4096];
-        disk[0] = mbr(&[(0x0C, 2048, 1024), (TAAJFS_TYPE, 3072, 1024)]);
-        assert_eq!(fat_on(&disk), Some((2048, 1024)));
-        assert_eq!(find_on(&disk), Some((3072, 1024)), "TaajFS's finder still finds its own");
-        // Every FAT type, one at a time; and one that is not FAT.
-        for kind in FAT_TYPES {
-            disk[0] = mbr(&[(kind, 100, 200)]);
-            assert_eq!(fat_on(&disk), Some((100, 200)), "type {kind:#x}");
+    /// A GPT disk of 8192 sectors with these partitions: (type, first,
+    /// count).
+    fn gpt_of(partitions: &[([u8; 16], u64, u64)]) -> Vec<[u8; SECTOR]> {
+        let mut disk = vec![[0u8; SECTOR]; 8192];
+        let partitions: Vec<_> = partitions.iter().map(|&(kind, first, count)| Partition { kind, guid: [2; 16], first, count, name: "a" }).collect();
+        for (lba, sector) in gpt_table(8192, [1; 16], &partitions).unwrap() {
+            disk[lba as usize] = sector;
         }
-        disk[0] = mbr(&[(0x83, 100, 200)]);
-        assert_eq!(fat_on(&disk), None, "Linux's type is not FAT");
-        // exFAT's type, after one that is not FAT's (J119).
-        disk[0] = mbr(&[(0x83, 100, 200), (EXFAT_TYPE, 300, 400)]);
-        assert_eq!(fat_on(&disk), Some((300, 400)));
-        // GPT: an EFI system partition, and a basic data one.
-        for kind in [ESP_GUID, BASIC_DATA_GUID] {
-            let mut disk = vec![[0u8; SECTOR]; 8192];
-            let partition = Partition { kind, guid: [2; 16], first: 2048, count: 4096, name: "EFI system" };
-            for (lba, sector) in gpt_table(8192, [1; 16], &[partition]).unwrap() {
-                disk[lba as usize] = sector;
-            }
-            assert_eq!(fat_on(&disk), Some((2048, 4096)));
-            assert_eq!(find_on(&disk), None, "a FAT partition is not TaajFS's");
-        }
-        // A TaajFS GPT disk has no FAT partition.
-        assert_eq!(fat_on(&gpt_disk(8192, 2048, 4096)), None);
+        disk
     }
 
     #[test]
-    fn linux_partitions_are_found_by_both_tables() {
-        let linux_on = |disk: &[[u8; SECTOR]]| {
-            find_linux(disk.len() as u64, &mut |lba, out| match disk.get(lba as usize) {
-                Some(sector) => {
-                    *out = *sector;
-                    true
-                }
-                None => false,
-            })
-        };
+    fn data_partitions_are_found_and_taajfs_is_not_taken_for_one() {
+        // An MBR with a FAT32 (LBA) partition and a TaajFS one.
         let mut disk = vec![[0u8; SECTOR]; 4096];
-        disk[0] = mbr(&[(0x0C, 100, 200), (LINUX_TYPE, 2048, 1024)]);
-        assert_eq!(linux_on(&disk), Some((2048, 1024)));
-        assert_eq!(fat_on(&disk), Some((100, 200)), "and the FAT one is FAT's");
-        let mut disk = vec![[0u8; SECTOR]; 8192];
-        let partition = Partition { kind: LINUX_GUID, guid: [3; 16], first: 2048, count: 4096, name: "linux" };
-        for (lba, sector) in gpt_table(8192, [1; 16], &[partition]).unwrap() {
-            disk[lba as usize] = sector;
+        disk[0] = mbr(&[(0x0C, 2048, 1024), (TAAJFS_TYPE, 3072, 1024)]);
+        assert_eq!(data_on(&disk), [(2048, 1024)]);
+        assert_eq!(find_on(&disk), Some((3072, 1024)), "TaajFS's finder still finds its own");
+        // Every type, one at a time; and some that are not.
+        for kind in DATA_TYPES {
+            disk[0] = mbr(&[(kind, 100, 200)]);
+            assert_eq!(data_on(&disk), [(100, 200)], "type {kind:#x}");
         }
-        assert_eq!(linux_on(&disk), Some((2048, 4096)));
-        assert_eq!(fat_on(&disk), None);
-        // As sgdisk prints it.
+        for kind in [ESP_TYPE, TAAJFS_TYPE, 0x82, 0x05, 0] {
+            disk[0] = mbr(&[(kind, 100, 200)]);
+            assert_eq!(data_on(&disk), [], "type {kind:#x}");
+        }
+        // One past the disk's end is not believed, the others are.
+        disk[0] = mbr(&[(0x0C, 4000, 1000), (0x83, 100, 200)]);
+        assert_eq!(data_on(&disk), [(100, 200)]);
+        // No table at all.
+        assert_eq!(data_on(&vec![[0u8; SECTOR]; 4096]), []);
+        // A TaajFS GPT disk has none, nor one with only an EFI partition.
+        assert_eq!(data_on(&gpt_disk(8192, 2048, 4096)), []);
+        assert_eq!(data_on(&gpt_of(&[(ESP_GUID, 2048, 4096)])), []);
+        let disk = gpt_of(&[(BASIC_DATA_GUID, 2048, 4096)]);
+        assert_eq!((data_on(&disk), find_on(&disk)), (vec![(2048, 4096)], None));
+    }
+
+    #[test]
+    fn a_pc_s_data_partitions_come_biggest_first_and_its_efi_one_never() {
+        // Windows by GPT: EFI, Microsoft's reserved one, C:, D:.
+        let reserved = [0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE];
+        let disk = gpt_of(&[(ESP_GUID, 2048, 1000), (reserved, 3048, 100), (BASIC_DATA_GUID, 3148, 1500), (BASIC_DATA_GUID, 4648, 2000)]);
+        assert_eq!(data_on(&disk), [(4648, 2000), (3148, 1500)]);
+        // By MBR: "System Reserved", then the files; and Linux beside.
+        let mut disk = vec![[0u8; SECTOR]; 8192];
+        disk[0] = mbr(&[(EXFAT_TYPE, 100, 200), (EXFAT_TYPE, 300, 4000), (LINUX_TYPE, 4300, 3000)]);
+        assert_eq!(data_on(&disk), [(300, 4000), (4300, 3000), (100, 200)]);
+        // Linux by GPT; two of a size stay in the table's order.
+        let disk = gpt_of(&[(ESP_GUID, 2048, 100), (LINUX_GUID, 3000, 500), (BASIC_DATA_GUID, 4000, 500)]);
+        assert_eq!(data_on(&disk), [(3000, 500), (4000, 500)]);
+        // As sgdisk prints Linux's type.
         let g = LINUX_GUID;
         let text = alloc::format!("{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}", g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6]);
         assert_eq!(text, "0FC63DAF-8483-4772");
+    }
+
+    #[test]
+    fn a_table_of_very_many_partitions_is_read_to_a_bound() {
+        let many: Vec<_> = (0..100).map(|n| (BASIC_DATA_GUID, 2048 + n * 10, 10)).collect();
+        let found = data_on(&gpt_of(&many));
+        assert_eq!(found.len(), PARTITIONS_MAX);
+        assert_eq!(found[0], (2048, 10));
     }
 
     #[test]

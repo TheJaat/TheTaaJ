@@ -624,6 +624,12 @@ fn is_ext4(superblock: &[u8; SECTOR]) -> bool {
 /// or its write-protect switch - mounted read only, FAT too); else one of
 /// the other disks the installer may write, as since J67. None if there
 /// is no volume this knows, said why.
+///
+/// Where on the disk (mnt-disks-1): all of it, if it is one volume; else
+/// its partitions of files, the biggest first, until one mounts; then
+/// TaajFS's; and, on a disk with no partition of files, the EFI system one. That one is first on
+/// nearly every PC's disk and was taken for the files: /mnt showed the
+/// boot loaders of a PC with Windows, to be written, and nothing else.
 fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<(Box<dyn Store>, bool)> {
     let disk = Disk::new(handle);
     let (sectors, protected) = match disk.info() {
@@ -641,49 +647,69 @@ fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool, file
     }
     let mut sector2 = [0u8; SECTOR];
     let whole_ext4 = sectors > 2 && disk.read(2, &mut sector2).is_ok() && is_ext4(&sector2);
+    let mut read = |lba: u64, out: &mut [u8; SECTOR]| disk.read(lba, out).is_ok();
     let known = fat::boot::layout(&sector0, sectors).is_ok() || fat::exfat::is_exfat(&sector0) || is_ntfs(&sector0) || whole_ext4;
-    let found = if known {
-        Some((0, sectors))
-    } else {
-        let fat = taajfs::partition::find_fat(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
-        fat.or_else(|| taajfs::partition::find_linux(sectors, &mut |lba, out| disk.read(lba, out).is_ok()))
-    };
-    let window = match Window::new(abi::block::SECTORS_MAX) {
-        Ok(window) => window,
-        Err(error) => {
-            println!("[mnt] no memory to share with {name}'s driver ({error:?}): not mounted");
-            return None;
+    let foreign = |(start, count)| open_foreign(name, handle, (start, count), at, stick, read_only);
+    if known {
+        return foreign((0, sectors));
+    }
+    let data = taajfs::partition::find_data(sectors, &mut read);
+    let files_elsewhere = !data.is_empty();
+    if let Some(opened) = data.into_iter().find_map(foreign) {
+        return Some(opened);
+    }
+    // TaajFS, whole or in its partition: an encrypted volume (K184), or a
+    // stick of TheTaaJ's own. (On another disk, in the clear: an installed
+    // system's, at /mnt/disk - `OtherDisks`.)
+    let (start, count) = taajfs::partition::find_volume(sectors, &mut read).unwrap_or((0, sectors));
+    if is_encrypted(&disk, start) {
+        let volume = Volume { name: String::from(name), at: String::from(at), disk: handle, start, sectors: count, files, keyring };
+        if let Some(later) = Later::new(volume) {
+            return Some((Box::new(later), read_only));
         }
-    };
-    let Some((start, count)) = found else {
-        // TaajFS, whole or in its partition: an encrypted volume (K184),
-        // or a stick of TheTaaJ's own.
-        let (start, count) = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).unwrap_or((0, sectors));
-        if is_encrypted(&disk, start) {
-            let volume = Volume { name: String::from(name), at: String::from(at), disk: handle, start, sectors: count, files, keyring };
-            return Later::new(volume).map(|later| (Box::new(later) as Box<dyn Store>, read_only));
+    } else if stick {
+        let window = share(name)?;
+        if let Ok(mut store) = DiskStore::mount(Region::new(Disk::new(handle), window, start, count)) {
+            store.set_clock(taaj::realtime_ns);
+            println!("[mnt] ready: {name}'s TaajFS at sectors {start} to {}, at {at}{}", start + count - 1, if read_only { ", read only" } else { "" });
+            return Some((Box::new(store), read_only));
         }
-        if !stick {
-            return None;
+    }
+    // Files there are, but none that can be mounted (Windows hibernated,
+    // or encrypted): the boot loaders are not what to show instead.
+    if !files_elsewhere {
+        if let Some(esp) = taajfs::partition::find_esp(sectors, &mut read) {
+            return foreign(esp);
         }
-        return match DiskStore::mount(Region::new(disk, window, start, count)) {
-            Ok(mut store) => {
-                store.set_clock(taaj::realtime_ns);
-                println!("[mnt] ready: {name}'s TaajFS at sectors {start} to {}, at {at}{}", start + count - 1, if read_only { ", read only" } else { "" });
-                Some((Box::new(store), read_only))
-            }
-            Err(_) => {
-                println!("[mnt] {name}: no FAT, exFAT, ext4, NTFS or TaajFS volume on it: not mounted");
-                None
-            }
-        };
-    };
+    }
+    if stick {
+        println!("[mnt] {name}: no FAT, exFAT, ext4, NTFS or TaajFS volume on it: not mounted");
+    }
+    None
+}
+
+/// Memory to share with disk `name`'s driver, or None, said why.
+fn share(name: &str) -> Option<Window> {
+    Window::new(abi::block::SECTORS_MAX)
+        .inspect_err(|error| println!("[mnt] no memory to share with {name}'s driver ({error:?}): not mounted"))
+        .ok()
+}
+
+/// The volume of another system's in `count` sectors from `start` of disk
+/// `name`: which, its boot sector or superblock says. The rest as `open`.
+fn open_foreign(name: &str, handle: Handle, (start, count): (u64, u64), at: &str, stick: bool, read_only: bool) -> Option<(Box<dyn Store>, bool)> {
+    let disk = Disk::new(handle);
+    let window = share(name)?;
     let mut boot = [0u8; SECTOR];
     if disk.read(start, &mut boot).is_err() {
         println!("[mnt] cannot read {name}: not mounted");
         return None;
     }
     let last = start + count - 1;
+    if &boot[3..11] == b"-FVE-FS-" {
+        println!("[mnt] {name}, sectors {start} to {last}: encrypted by Windows (BitLocker): not mounted");
+        return None;
+    }
     let device = DiskSectors { disk, window, start, sectors: count, boot };
     let refused = |error: &dyn core::fmt::Display| println!("[mnt] {name}, sectors {start} to {last}: {error}: not mounted");
     if fat::exfat::is_exfat(&boot) {

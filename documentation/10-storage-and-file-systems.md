@@ -2352,7 +2352,7 @@ A test cuts the power at each of 40 points in two writes and checks just that (e
 
 **`FatStore`** puts a FAT volume behind the same `Store` trait as every other file service. What FAT lacks, it adds: **stamps** that only grow (a file unchanged since the service started has its FAT time, shifted; a changed one a stamp past every other given), and a **rename that replaces**, done in two writes because FAT cannot do it in one (a cut between leaves the old name only).
 
-**The `mnt` service** (entry 320) serves the first FAT volume it finds on a disk other than the system's: the whole disk (as sticks are made), or a FAT partition found in its MBR or GPT (`taajfs::partition::find_fat`). It is mounted at `/mnt` in every program that gets `/tmp`, read-only where `/tmp` is. Because the installer may write the same disks, `mnt` reads the volume's boot sector again before each write, and writes nothing if it is not the one it mounted.
+**The `mnt` service** (entry 320) serves the first FAT volume it finds on a disk other than the system's: the whole disk (as sticks are made), or a partition found in its MBR or GPT (`taajfs::partition::find_data`: every partition of files, the biggest first, until one mounts; the EFI partition only where there are none). It is mounted at `/mnt` in every program that gets `/tmp`, read-only where `/tmp` is. Because the installer may write the same disks, `mnt` reads the volume's boot sector again before each write, and writes nothing if it is not the one it mounted.
 
 ### Why this way
 
