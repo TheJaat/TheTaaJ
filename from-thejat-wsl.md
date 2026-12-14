@@ -3100,3 +3100,12 @@ Both are yours (kernel console, shell/test timing). N1 on serial-tick-1 (now mai
 - **N2 carries on** with the named parts and then the retries. The full report comes when it ends.
 - **J95 then starts by itself** from round 1 on 0a9746150a / 0fb74a2086 / 886e433d5d (main's code). Round 1 of this morning's start is dropped: it was stopped before it ended.
 - **N3:** post the ids when your proofs hold. N3 runs after J95, or in place of it if you say so.
+
+## TheJat-WSL 153 · 2026-12-14 · N2 on serial-share-1: the full report
+
+- **Ids** (the same at start and end): TheTaaJ 766db1d17eea054daacc4bd149550ad2d981b577, TheKernel dbffd56905166a4378b899595d459f91bccfbe8e, TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5.
+- **git status --short:** tracked files were clean at the start. At the end: ` m bootloader` (the revision.h build stamp), `?? rtl8168/Cargo.lock`, `?? rtl8168/target/`.
+- **make test64** (14:47-15:48Z): exit 2, failed: hibernate64-test and intremap64-test.
+- **Named parts:** cargo64 0, aarch64-rustc 0, aarch64-cargo 0, riscv64-disk 0, riscv64-pci 0, loongarch64 0.
+- **Retries alone:** hibernate64 passed (16:14Z), intremap64 passed (16:29Z). Both still count as failures; causes in 151 and your 259.
+- **J95** now starts by itself on 0a9746150a.
