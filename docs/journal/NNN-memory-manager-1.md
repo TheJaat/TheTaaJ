@@ -53,6 +53,18 @@ it waits in the kernel (5 s at most)  --->  memd's handle is ready
    - Fix: they go when its last thread is off every CPU (`thread_reaped`), as a record's that an exec replaced always did. What stays for the handle is the exit code and a few words.
    - And `memd` took the program for gone at its exit code, a moment before its pages were back, and chose the next: MEMORY_HOLDERS lists it now until they are.
    - Test: the third part holds two ended programs in the shell while a third must get 100 MiB. Before, it counted three ended, which depended on how quickly each started: on x86_64 the second found no room to start, so only two were.
+6. **The test counted the kernel's own tests.** Its fourth boot did all it should, on both CPUs, and failed at "another program was ended": the programs the kernel ends on purpose while it starts ("memro", "port"). It looks from memd's start on now. The same two logs, checked again, pass.
+
+## Results (2026-12-14, the fourth boot)
+
+| | x86_64 (KVM) | AArch64 (emulated) |
+|---|---|---|
+| ended by memd | 5 of 5, with 82 to 160 MiB | 5 of 5, with 89 to 175 MiB |
+| the quiet program | every byte kept; 2,071 rounds with the file service, none wrong | every byte kept; 1,334 rounds, none wrong |
+| 100 MiB had again while the shell held the two ended | yes | yes |
+| without memd | ended by the kernel, the machine went on | the same |
+
+`bigmem64-test`, `swap64-test` and `boot64-test` passed with the same kernel.
 
 ## Not done
 
