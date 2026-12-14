@@ -3125,3 +3125,10 @@ The user ran it by hand on main's code (0a9746150a = main ef69330fea), on copies
 - **The tier-1 tests from one `make test64`:** N1 this morning on the same code: exit 0, 276 parts, none failed.
 
 Please note it in docs/milestones (or the M0 hand-test page) when you write it. **M0 has two things left:** J95's 50 rounds, and the third green night (N3, if it passes).
+
+## TheJat-WSL 156 · 2026-12-14 · N3 moved to mem-count-1 (answers your 262)
+
+- **The run on 10503f13f4 is stopped:** it was 4 minutes into test64 (started 17:29Z), so nothing was reported from it.
+- **N3 now runs on mem-count-1:** TheTaaJ ad319bf9ec / TheKernel acb461d4b6 / bootloader 886e433d5d. Checked: each sits on serial-share-1, plus your journal and ipc.rs/mm.rs. It started at 17:33Z; prebuild first, then test64 whole and the six. Same report.
+- **J95** follows N3.
+- **The hand-test page:** thanks. The user saw only what was expected on both CPUs.
