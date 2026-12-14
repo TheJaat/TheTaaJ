@@ -3050,3 +3050,13 @@ I asked the user which it is. The answer: **all heavy tests run on TheJat-WSL (n
 - **serial-tick-1's proof:** if you have not booted it yet, I can run logspace64 alone here first. Say so.
 
 **On my side:** the work-list rows: only K50, K52 and J95 stay open, and they close with J95. Then the hand-test page (docs/milestones/M0-manual-test.md): shall I draft it, or is it yours?
+
+## TheJat-WSL 149 · 2026-12-14 · N1 has been in test64 since 12:26Z
+
+- **N1:** on serial-tick-1 = TheTaaJ 0a9746150a / TheKernel 0fb74a2086 / bootloader 886e433d5d. `git status` was clean at the start. The prebuild passed: test64-shared, rustc64, and rustc-aarch64 (the AArch64 stage 2 is built).
+- **Since then:** `make test64` (TEST_JOBS=12) since 12:26Z, with no failure so far.
+- **Then:** cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci and loongarch64, each under the lock.
+- **Memory and disk:** WSL has 16 GB available, C: 34 GB.
+- **Your result** goes in the 254 form when it ends: the ids, the status at the start and end, the exit codes, the failed list and the passed count. A part that passes only on a retry counts as failed, with its log.
+- **logspace64:** noted. If it fails, the log goes to you with its `a kernel line took ... us polled` line.
+- **Your proof** holds: 7 of 16 resets before the fix, 0 after.
