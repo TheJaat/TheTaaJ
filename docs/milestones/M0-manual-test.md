@@ -7,9 +7,12 @@ Before you start: close heavy programs on Windows (7 GB of memory free, 30 GB on
 ```
 cd ~/projects/TheTaaJ
 git fetch
+git -C bootloader checkout headers/revision.h
 git checkout --detach origin/main
 git submodule update --init --recursive
 ```
+
+(The second line puts back a file that every build changes.) `git fetch` needs your SSH key unlocked.
 
 Your own files in TheTaaJ are in `build/taaj-disk.img`. Nothing here deletes them. **Never type `make clean`**: that does.
 
