@@ -25,7 +25,7 @@
 
 ## Limits
 
-- **In a flood services are still starved.** CPU 0's ticks come, but it spends most of its time writing to the port. In the 64 MiB flood init stopped services that "had not answered" in every boot: 11 to 50 times in the boots that were not reset before, 3 to 30 times after. Only 2 of the 16 boots after the fix ended the flood in the 240 s given (5 of 16 before). So `logspace64-test` could still fail, for a service restarted, on a host whose port is very slow. A bounded share of each tick for the port would mend it: a change of its own, not done here.
+- **In a flood services are still starved.** CPU 0's ticks come, but it spends most of its time writing to the port. In the 64 MiB flood init stopped services that "had not answered" in every boot: 30 to 50 times in the 9 boots that were not reset before, 3 to 30 times after. Only 2 of the 16 boots after the fix ended the flood in the 240 s given (5 of 16 before). So `logspace64-test` could still fail, for a service restarted, on a host whose port is very slow. A bounded share of each tick for the port would mend it: a change of its own, not done here.
 - AArch64 has not shown it: its timer and its port have the same priority in the GIC, and QEMU's then gives the lower number first, the timer's.
 
 ## Testing note
