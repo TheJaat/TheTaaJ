@@ -96,6 +96,8 @@ pub const FACTS: &[&str] = &[
     "usb-disk",
     // A USB controller.
     "usb",
+    // A second USB controller (K76).
+    "usb2",
     // A network card.
     "card",
     // A second one (K57).

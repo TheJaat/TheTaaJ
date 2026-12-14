@@ -1385,8 +1385,11 @@ fn main() -> i64 {
     // A second card (K57): a second network for net.
     let mut card2: Option<(Device, [Handle; 3], usize)> = None;
     // A USB (xHCI) controller: its description, registers, DMA memory
-    // and interrupt - the first one only.
+    // and interrupt.
     let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // The second one (K76), and its sticks' buffer.
+    let mut usb2_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    let mut usb2_buffer: Option<(Handle, u64)> = None;
     // The USB sticks' buffer, and its physical address (K78).
     let mut usb_buffer: Option<(Handle, u64)> = None;
     // The speakers' sound buffer (K240), likewise.
@@ -1485,6 +1488,12 @@ fn main() -> i64 {
                             (devices::Kind::Disk, n) => target_disks[n - 1] = Some((name, info, kept)),
                             (devices::Kind::Card, 0) => card = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Card, _) => card2 = Some((Device::Pci(info), kept, 2)),
+                            (devices::Kind::Usb, n) if n > 0 => {
+                                let key = alloc::format!("{dma_key}.sticks");
+                                usb2_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
+                                    .map(|(memory, physical, _)| (memory, physical));
+                                usb2_controller = Some((info, kept, 2));
+                            }
                             (devices::Kind::Usb, _) => {
                                 // The sticks' buffer (K78): kept, as the
                                 // controller's memory is, so a restarted
@@ -2034,6 +2043,18 @@ fn main() -> i64 {
     // again finds the same channel.
     let Ok((usb_hid_link, usbhid_link)) = keeper.pair("usb.hid.link") else { return 2 };
     let Ok((usb_storage_link, usbstorage_link)) = keeper.pair("usb.storage.link") else { return 2 };
+    // The second controller's usb, and its channels to the same class
+    // drivers (K76). With no second controller the ends that would be its
+    // are closed, so that a class driver's Hello tells it so at once.
+    let Ok((usb2_info_tx, usb2_info_rx)) = keeper.pair("usb2.info.tx") else { return 2 };
+    let Ok((usb2_ping_tx, usb2_ping_rx)) = keeper.pair("usb2.ping.tx") else { return 2 };
+    let Ok((usb2_hid_link, usbhid_link2)) = keeper.pair("usb2.hid.link") else { return 2 };
+    let Ok((usb2_storage_link, usbstorage_link2)) = keeper.pair("usb2.storage.link") else { return 2 };
+    if usb2_controller.is_none() {
+        keeper.close_end("usb2.hid.link", (usb2_hid_link, usbhid_link2), 0);
+        keeper.close_end("usb2.storage.link", (usb2_storage_link, usbstorage_link2), 0);
+    }
+    let [usb2_device, usb2_dma, _] = usb2_controller.map_or([0; 3], |(_, handles, _)| handles);
     let Ok((usbhid_ping_tx, usbhid_ping_rx)) = keeper.pair("usbhid.ping.tx") else { return 2 };
     let Ok((usbstorage_ping_tx, usbstorage_ping_rx)) = keeper.pair("usbstorage.ping.tx") else { return 2 };
     // And usbserial, the serial adapters' driver (usbserial-1).
@@ -2092,7 +2113,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 149] = [
+    let named: [(&str, Handle); 158] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2188,6 +2209,15 @@ fn main() -> i64 {
         ("usb.ping.tx", usb_ping_tx),
         ("usb.hid.link", usb_hid_link),
         ("usb.storage.link", usb_storage_link),
+        ("usb2.device", usb2_device),
+        ("usb2.dma", usb2_dma),
+        ("usb2.info.rx", usb2_info_rx),
+        ("usb2.ping.rx", usb2_ping_rx),
+        ("usb2.ping.tx", usb2_ping_tx),
+        ("usb2.hid.link", usb2_hid_link),
+        ("usb2.storage.link", usb2_storage_link),
+        ("usbhid.link2", usbhid_link2),
+        ("usbstorage.link2", usbstorage_link2),
         ("usb.serial.link", usb_serial_link),
         ("usb.power.rx", usb_power_rx),
         ("usb.power.tx", usb_power_tx),
@@ -2307,6 +2337,7 @@ fn main() -> i64 {
         "disk" => disk.is_some(),
         "usb-disk" => usb_disk,
         "usb" => usb_controller.is_some(),
+        "usb2" => usb2_controller.is_some(),
         "card" => card.is_some(),
         "card2" => card2.is_some(),
         "inputs" => has_inputs,
@@ -2732,6 +2763,23 @@ fn main() -> i64 {
                 return Err(error);
             }
         }
+        // The second controller's usb (K76): its sticks' buffer, and no
+        // more - no sound buffer, no network adapters, no radios.
+        if let (Some((info, _, _)), "usb2") = (usb2_controller, service.name) {
+            let mut message = [0u8; PciDeviceInfo::SIZE + 8];
+            message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
+            let sent = match usb2_buffer {
+                Some((memory, physical)) => {
+                    message[PciDeviceInfo::SIZE..].copy_from_slice(&physical.to_le_bytes());
+                    let copy = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER)?;
+                    taaj::send(usb2_info_tx, &message, &[copy]).inspect_err(|_| {
+                        let _ = taaj::close(copy);
+                    })
+                }
+                None => taaj::send(usb2_info_tx, &message[..PciDeviceInfo::SIZE], &[]),
+            };
+            sent?;
+        }
         // And each new network card's driver - the second card's too.
         for (card, is_it, tx) in [(card, service.name == card_driver, card_info_tx), (card2, service.name == "card2", card2_info_tx)] {
             if let (Some((info, _, _)), true) = (card, is_it) {
@@ -2770,6 +2818,7 @@ fn main() -> i64 {
         (card_driver, pci_of(card)),
         ("card2", pci_of(card2)),
         ("usb", usb_controller.map(|(info, [handle, ..], _)| (info, handle))),
+        ("usb2", usb2_controller.map(|(info, [handle, ..], _)| (info, handle))),
     ] {
         let Some((info, device)) = held.filter(|_| !recovering) else { continue };
         if let Some(pin) = taaj::device::wired_only_pin(device) {

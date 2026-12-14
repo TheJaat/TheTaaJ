@@ -72,7 +72,7 @@ impl Kind {
     /// Disks: fs takes the first, and the TARGETS after it are the
     /// installer's to choose from (K12, `install.disk`, `install.disk.2`,
     /// `install.disk.3`; mounting them is `files`' J67). Two cards, two
-    /// networks for net (K57); one USB controller and one GPU; up to
+    /// networks for net (K57); two USB controllers (K76); one GPU; up to
     /// four inputs, which one `hid` drives together.
     pub const fn most(self) -> usize {
         match self {
@@ -84,6 +84,8 @@ impl Kind {
             // has its own driver and is kept apart by init, so the one
             // found first must not leave the other undriven.
             Kind::Gpu => 2,
+            // The chipset's, and the processor's or Thunderbolt's (K76).
+            Kind::Usb => usb::class::controllers::MOST,
             _ => 1,
         }
     }
@@ -216,13 +218,13 @@ pub const DRIVERS: &[Driver] = &[
     // (rtl8168/src/lib.rs, `layout`) - used only without an IOMMU; with
     // one, the driver maps memory of its own for the card.
     Driver { name: "rtl8168", kind: Kind::Card, dma_pages: rtl8168::layout::NEEDED.div_ceil(rtl8168::layout::PAGE) as u64, matches: Match::PciIds(rtl8168::VENDOR, &rtl8168::DEVICES) },
-    // Five pages of the controller's own, four for each of 8 devices, and
+    // Five pages of the controller's own, four for each device, and
     // up to 32 scratchpad pages (usb/src/xhci.rs, `layout`). The sticks'
     // buffer is memory of its own since K78: `USB_STICK_BUFFER_PAGES`.
     Driver {
         name: "usb",
         kind: Kind::Usb,
-        dma_pages: 5 + 8 * 4 + 32,
+        dma_pages: usb::xhci::layout::STORAGE_CBW.div_ceil(usb::xhci::layout::PAGE) as u64,
         matches: Match::PciClass(usb::xhci::CLASS, usb::xhci::SUBCLASS, usb::xhci::INTERFACE),
     },
     // The screen's pixels, then the control queue and a command page
@@ -560,7 +562,7 @@ mod tests {
         assert_eq!(dma_pages("ahci"), Some(257));
         assert_eq!(dma_pages("sdhci"), Some(33));
         // The controller's own; the sticks' buffer is apart since K78.
-        assert_eq!(dma_pages("usb"), Some(69));
+        assert_eq!(dma_pages("usb"), Some(5 + 16 * 4 + 32));
         assert_eq!(USB_STICK_BUFFER_PAGES, 33);
         assert_eq!(USB_SOUND_BUFFER_PAGES, 16);
         assert_eq!(dma_pages("audio"), Some(34));
@@ -587,9 +589,9 @@ mod tests {
         assert_eq!(taken.take(Kind::Card), Some(1), "a second card: a second network (K57)");
         assert_eq!(taken.take(Kind::Card), None);
         // One of each of the rest.
-        for kind in [Kind::Usb, Kind::Audio] {
-            assert_eq!((taken.take(kind), taken.take(kind)), (Some(0), None), "{kind:?}");
-        }
+        assert_eq!((taken.take(Kind::Audio), taken.take(Kind::Audio)), (Some(0), None));
+        // Two USB controllers (K76).
+        assert_eq!((taken.take(Kind::Usb), taken.take(Kind::Usb), taken.take(Kind::Usb)), (Some(0), Some(1), None));
         // Two screens: a virtio GPU and a standard VGA (K217).
         assert_eq!((taken.take(Kind::Gpu), taken.take(Kind::Gpu), taken.take(Kind::Gpu)), (Some(0), Some(1), None));
         for n in 0..4 {

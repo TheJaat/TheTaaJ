@@ -257,8 +257,10 @@ pub mod layout {
     pub const STORAGE_END: usize = STORAGE_DATA + STORAGE_DATA_SIZE;
 }
 
-/// The most devices driven at once: slots 1 to SLOTS.
-pub const SLOTS: u8 = 8;
+/// The most devices driven at once: slots 1 to SLOTS. (8 until K76's
+/// second controller: a laptop has a camera, a Bluetooth radio and a card
+/// reader of its own, and a hub is a device too.)
+pub const SLOTS: u8 = 16;
 /// The most scratchpad pages a controller may ask for here.
 pub const SCRATCHPADS_MAX: usize = 32;
 /// TRBs per ring: a page's worth for the command and event rings (256),

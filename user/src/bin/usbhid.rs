@@ -30,6 +30,8 @@
 //!   1  the keys' channel (send only)
 //!   2  the display's channel: pointer reports (send only)
 //!   3  pings from init (abi::PING)
+//!   4  the channel to the second USB controller's usb (K76), as 0 is:
+//!      closed at its other end where there is none
 
 #![no_std]
 #![no_main]
@@ -44,7 +46,7 @@ use input::pointer::Report;
 use input::usb::{boot_mouse, BootKeyboard, Repeat};
 use input::{evdev, terminal_bytes, Decoder};
 use taaj::{keys, println, Error, Handle};
-use usb::class::{Message, Place, What, MESSAGE_MAX};
+use usb::class::{controllers, Message, Place, What, MESSAGE_MAX};
 
 taaj::program!(main);
 
@@ -92,7 +94,8 @@ fn read_descriptor(memory: Option<Handle>, length: u16) -> Result<(Box<Descripto
 }
 
 struct Driver {
-    link: Handle,
+    /// The channel to each controller's usb (K76); None: no such one.
+    links: [Option<Handle>; controllers::MOST],
     functions: [Option<Function>; FUNCTIONS],
     /// Where the keys go - held, not dropped, when their reader's queue
     /// is full (K?-lost-key).
@@ -101,13 +104,20 @@ struct Driver {
 }
 
 impl Driver {
-    /// `handles`: what came with the message - a report device's
-    /// descriptor - closed by the caller afterwards.
-    fn message(&mut self, message: Message, handles: &[Handle]) {
+    /// `from`: which controller's usb it came from. `handles`: what came
+    /// with the message - a report device's descriptor - closed by the
+    /// caller afterwards.
+    fn message(&mut self, from: usize, message: Message, handles: &[Handle]) {
         match message {
-            // The bus (re)started, or answers our Hello: what follows is
-            // all there is.
-            Message::Welcome { .. } => self.functions = [const { None }; FUNCTIONS],
+            // A bus (re)started, or answers our Hello: what follows is
+            // all there is on it. The other's devices are as they were.
+            Message::Welcome { .. } => {
+                for function in &mut self.functions {
+                    if function.as_ref().is_some_and(|f| controllers::of(f.slot) == from) {
+                        *function = None;
+                    }
+                }
+            }
             Message::Attached(device) => {
                 let place = Place(device.port, device.route);
                 let (dci, keyboard, described) = match device.what {
@@ -196,7 +206,8 @@ impl Driver {
                     Some((keyboard, decoder, repeat)) => {
                         let n = data.len().min(8);
                         let out = &mut self.keys;
-                        let link = self.link;
+                        // Its own controller's usb holds an interrupt.
+                        let link = self.links[controllers::of(slot)];
                         keyboard.feed(&data[..n], |code, pressed| {
                             // Ctrl+Alt+SysRq (K222): the kernel's state dump.
                             // Only a holder of an interrupt may ask for it,
@@ -207,7 +218,9 @@ impl Driver {
                                     println!("[usbhid] Ctrl+Alt+SysRq: the kernel's state, asked of usb");
                                     let mut message = [0u8; MESSAGE_MAX];
                                     let length = Message::Dump.encode(&mut message);
-                                    let _ = taaj::send(link, &message[..length], &[]);
+                                    if let Some(link) = link {
+                                        let _ = taaj::send(link, &message[..length], &[]);
+                                    }
                                 }
                                 return;
                             }
@@ -295,24 +308,35 @@ fn main() -> i64 {
         println!("[usbhid] usb is not there");
         return 2;
     }
+    // The second controller's, where there is one: init closed the other
+    // end where there is none.
+    let second = taaj::startup_handle(4).filter(|&link| taaj::send(link, &out[..n], &[]).is_ok());
     let keys = keys::Out::new("usbhid", keys_out, Some(pointer_out));
-    let mut driver = Driver { link, functions: [const { None }; FUNCTIONS], keys, pointer_out };
-    // Until Welcome, what comes was meant for this program's last life.
-    let mut welcomed = false;
+    let mut driver = Driver { links: [Some(link), second], functions: [const { None }; FUNCTIONS], keys, pointer_out };
+    // Until Welcome, what comes was meant for this program's last life:
+    // from each usb on its own.
+    let mut welcomed = [false; controllers::MOST];
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     loop {
         driver.keys.flush();
         let repeat_at = driver.repeat();
-        let mut waiting = [driver.link, 0];
-        let length = match pings {
-            Some(channel) => {
-                waiting[1] = channel;
-                2
+        // The controllers' channels, then init's pings.
+        let mut waiting = [0; controllers::MOST + 1];
+        let mut whose = [0; controllers::MOST];
+        let mut length = 0;
+        for (number, link) in driver.links.iter().enumerate() {
+            if let Some(link) = *link {
+                (waiting[length], whose[length]) = (link, number);
+                length += 1;
             }
-            None => 1,
-        };
+        }
+        let buses = length;
+        if let Some(channel) = pings {
+            waiting[length] = channel;
+            length += 1;
+        }
         // Keys held: the next tick, to try them again.
         let until = if driver.keys.waiting() { Some(taaj::ticks() + 1) } else { repeat_at };
         let ready = match until {
@@ -320,12 +344,13 @@ fn main() -> i64 {
             None => taaj::object_wait(&waiting[..length]).map(Some),
         };
         match ready {
-            Ok(Some(0)) => match taaj::receive(driver.link, &mut message, &mut handles) {
+            Ok(Some(which)) if which < buses => match taaj::receive(waiting[which], &mut message, &mut handles) {
                 Ok((n, given)) => {
-                    if let Some(m) = Message::decode(&message[..n]) {
-                        welcomed |= m == Message::Welcome { nonce };
-                        if welcomed {
-                            driver.message(m, &handles[..given]);
+                    let from = whose[which];
+                    if let Some(m) = Message::decode(&message[..n]).and_then(|m| m.from_controller(from)) {
+                        welcomed[from] |= m == Message::Welcome { nonce };
+                        if welcomed[from] {
+                            driver.message(from, m, &handles[..given]);
                         }
                     }
                     for &handle in &handles[..given] {

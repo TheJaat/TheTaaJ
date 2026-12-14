@@ -5,5 +5,8 @@ grant usbhid.link send receive
 grant keys.out send
 grant display.tx send
 grant usbhid.ping.rx receive
+# The second controller's bus driver (K76): the fifth handle. init has
+# closed the other end where there is none.
+grant usbhid.link2 send receive
 watch usbhid.ping.tx ping 200
 priority interactive

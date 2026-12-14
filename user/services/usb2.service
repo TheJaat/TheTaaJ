@@ -1,0 +1,15 @@
+# The second USB controller's bus driver (K76): the same program as usb,
+# with a controller, memory and channels of its own, so a fault on one
+# controller leaves the other's devices alone. Its keyboards, mice and
+# sticks go to the same usbhid and usbstorage, which tell the two apart.
+# Its serial and network adapters, radios and speakers are not driven yet.
+program usb
+when usb2
+grant usb2.device none
+grant usb2.dma read write
+grant usb2.info.rx receive
+grant usb2.hid.link send receive
+grant usb2.storage.link send receive
+grant usb2.ping.rx receive
+watch usb2.ping.tx ping 200
+priority interactive

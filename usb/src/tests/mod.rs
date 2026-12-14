@@ -1174,3 +1174,70 @@ fn a_disk_started_from_under_uefi_is_known_by_its_partition() {
     assert_eq!(found(Some(&boot(0))), is(boot(1)));
     assert_eq!(found(None), is(boot(1)));
 }
+
+/// Every message with a slot, and those without one.
+fn messages(slot: u8) -> (std::vec::Vec<crate::class::Message>, std::vec::Vec<crate::class::Message>) {
+    use crate::class::{Device, Message, What, ACL_OUT_MAX, ACL_PIECE, HCI_COMMAND_MAX, REPORT_MAX, SERIAL_OUT_MAX};
+    let device = Device { slot, port: 3, route: 0x21, speed: 3, vendor: 1, product: 2, what: What::Keyboard { dci: 3, packet: 8 } };
+    let with = std::vec![
+        Message::Attached(device),
+        Message::Detached { slot },
+        Message::Report { slot, dci: 3, length: 8, data: [0; REPORT_MAX] },
+        Message::Bulk { seq: 1, slot, dci: 3, at: 0, length: 512 },
+        Message::ClearStall { seq: 1, slot, dci: 3 },
+        Message::Reset { seq: 1, slot },
+        Message::Iso { seq: 1, slot, dci: 2, at: 0, frames: 48, frame: 4, packets: 1 },
+        Message::SerialOut { seq: 1, slot, length: 1, data: [0; SERIAL_OUT_MAX] },
+        Message::NetIn { slot, lost: false, length: 1, data: [0; crate::net::PIECE] },
+        Message::NetOut { seq: 1, slot, length: 1, data: [0; crate::net::NTB_OUT_MAX] },
+        Message::NetDropped { slot },
+        Message::Command { seq: 1, slot, length: 1, data: [0; HCI_COMMAND_MAX] },
+        Message::AclIn { slot, lost: false, length: 1, data: [0; ACL_PIECE] },
+        Message::AclOut { seq: 1, slot, length: 1, data: [0; ACL_OUT_MAX] },
+    ];
+    let without = std::vec![Message::Hello { nonce: 7 }, Message::Welcome { nonce: 7 }, Message::Done { seq: 1, result: Ok(5) }, Message::Dump];
+    (with, without)
+}
+
+#[test]
+fn two_controllers_devices_are_told_apart() {
+    use crate::class::{controllers, Message};
+    let (first, plain) = messages(5);
+    let (second, _) = messages(5 + controllers::SLOTS);
+    for (message, moved) in first.iter().zip(&second) {
+        // The first controller's are as they came; the second's move up,
+        // and a device's port with them.
+        assert_eq!(message.from_controller(0), Some(*message));
+        let got = message.from_controller(1).expect("a slot that is right");
+        let mut expected = *moved;
+        if let Message::Attached(device) = &mut expected {
+            device.port += controllers::PORTS;
+        }
+        assert_eq!(got, expected);
+        // And back, for the bus driver: its own slot.
+        if !matches!(message, Message::Attached(_)) {
+            assert_eq!(got.for_controller(), *message);
+            assert_eq!(message.for_controller(), *message);
+        }
+    }
+    for message in plain {
+        assert_eq!((message.from_controller(1), message.for_controller()), (Some(message), message));
+    }
+    // A slot no controller gives would be another's device: refused. So
+    // is a controller there is none of.
+    for slot in [0, controllers::SLOTS + 1, u8::MAX] {
+        for message in messages(slot).0 {
+            assert_eq!(message.from_controller(0), None, "slot {slot}");
+            assert_eq!(message.from_controller(1), None, "slot {slot}");
+        }
+    }
+    assert_eq!(Message::Dump.from_controller(controllers::MOST), None);
+    // Which controller a slot is on, at each end of each's.
+    for (slot, number) in [(0, 0), (1, 0), (32, 0), (33, 1), (64, 1), (u8::MAX, 1)] {
+        assert_eq!(controllers::of(slot), number, "slot {slot}");
+    }
+    // A port past 155 on the second stays a port.
+    let Message::Attached(mut device) = messages(1).0[0] else { panic!("the first is a device") };
+    device.port = 200;
+    assert!(matches!(Message::Attached(device).from_controller(1), Some(Message::Attached(d)) if d.port == u8::MAX));
+}

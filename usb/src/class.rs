@@ -255,7 +255,80 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// Several controllers, a bus driver (`usb`) for each (K76): each counts
+/// its slots and ports from 1 and knows nothing of the others. A class
+/// driver with a channel to each tells them apart by these: what comes
+/// from controller n has its slot and port moved up (`from_controller`),
+/// and a request is moved back for the one it goes to (`for_controller`).
+pub mod controllers {
+    /// Controllers driven. A PC has one in its chipset, and a second in
+    /// its processor (AMD's) or behind Thunderbolt.
+    pub const MOST: usize = 2;
+    /// Slots set apart for each: more than `xhci::SLOTS`.
+    pub const SLOTS: u8 = 32;
+    /// The second controller's ports are said from 101: "port 103".
+    pub const PORTS: u8 = 100;
+
+    /// Which controller a device's slot, as a class driver holds it, is
+    /// on (from 0).
+    pub const fn of(slot: u8) -> usize {
+        let n = (slot.saturating_sub(1) / SLOTS) as usize;
+        if n < MOST { n } else { MOST - 1 }
+    }
+
+    const _: () = assert!(crate::xhci::SLOTS <= SLOTS);
+    const _: () = assert!(MOST * SLOTS as usize <= u8::MAX as usize);
+}
+
 impl Message {
+    /// The slot it is about, if it is about one.
+    fn slot_mut(&mut self) -> Option<&mut u8> {
+        match self {
+            Message::Attached(device) => Some(&mut device.slot),
+            Message::Detached { slot }
+            | Message::Report { slot, .. }
+            | Message::Bulk { slot, .. }
+            | Message::ClearStall { slot, .. }
+            | Message::Reset { slot, .. }
+            | Message::Iso { slot, .. }
+            | Message::SerialOut { slot, .. }
+            | Message::NetIn { slot, .. }
+            | Message::NetOut { slot, .. }
+            | Message::NetDropped { slot }
+            | Message::Command { slot, .. }
+            | Message::AclIn { slot, .. }
+            | Message::AclOut { slot, .. } => Some(slot),
+            Message::Hello { .. } | Message::Welcome { .. } | Message::Done { .. } | Message::Dump => None,
+        }
+    }
+
+    /// The message as a class driver holds it, come from controller
+    /// `number` (from 0): its slot and its port among all controllers'.
+    /// None for a slot no controller gives - it could be taken for
+    /// another controller's device.
+    pub fn from_controller(mut self, number: usize) -> Option<Message> {
+        let number = u8::try_from(number).ok().filter(|&n| usize::from(n) < controllers::MOST)?;
+        if let Some(slot) = self.slot_mut() {
+            if !(1..=controllers::SLOTS).contains(slot) {
+                return None;
+            }
+            *slot += number * controllers::SLOTS;
+        }
+        if let Message::Attached(device) = &mut self {
+            device.port = device.port.saturating_add(number * controllers::PORTS);
+        }
+        Some(self)
+    }
+
+    /// The message as its controller's bus driver takes it: a request's
+    /// slot as that controller counts it.
+    pub fn for_controller(mut self) -> Message {
+        if let Some(slot) = self.slot_mut() {
+            *slot -= controllers::of(*slot) as u8 * controllers::SLOTS;
+        }
+        self
+    }
+
     /// Writes the message into `out`; returns its length.
     pub fn encode(&self, out: &mut [u8; MESSAGE_MAX]) -> usize {
         let mut put = Put { out, at: 0 };

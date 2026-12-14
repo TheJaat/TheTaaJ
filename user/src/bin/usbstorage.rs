@@ -35,16 +35,18 @@
 //!   1  pings from init (abi::PING)
 //!   2  to init, the sticks' names (send only): `usb::disks::Publication`
 //!   3  the boot disk's identity (a page, read only): `usb::disks::BootDisk`
-//!   4  the disk's requests, which may write (receive only) - when a
+//!   4  the channel to the second USB controller's usb (K76), as 0 is:
+//!      closed at its other end where there is none
+//!   5  the disk's requests, which may write (receive only) - when a
 //!      stick is the system's disk
-//!   5  the disk's requests that only read (receive only) - likewise
+//!   6  the disk's requests that only read (receive only) - likewise
 
 #![no_std]
 #![no_main]
 
 use taaj::block_service::{self, Served};
 use taaj::{println, Error, Handle};
-use usb::class::{Device, Message, Place, What, MESSAGE_MAX};
+use usb::class::{controllers, Device, Message, Place, What, MESSAGE_MAX};
 use usb::disks::{self, BootDisk, Choice, Identity, Names, NAMES};
 
 // usb::disks has no dependencies: its copy of the boot disk's layout
@@ -65,14 +67,26 @@ const STICKS: usize = 8;
 /// times out here when usb itself is stuck.
 const ANSWER_TICKS: u64 = 3000;
 
+/// How long every controller's usb is waited for at the start, before
+/// the sticks there are by then are placed and served (K76). usb answers
+/// once it has enumerated what was plugged in, a second or so.
+const HELLO_TICKS: u64 = 300;
+
 /// Messages that came while a request waited for its answer: devices
 /// coming and going, handled once the request is done.
 const PENDING: usize = 16;
 
-/// The channel to usb, and the buffer it gave: a `Transport` for a
-/// stick on it.
+/// The channel to a controller's usb, and the buffer it gave: a
+/// `Transport` for a stick on it.
 struct Bus {
-    link: Handle,
+    /// Which controller's it is (K76): its sticks' slots are told apart
+    /// by it (`class::controllers`).
+    number: usize,
+    /// None: there is no such controller.
+    link: Option<Handle>,
+    /// Its Welcome has come: until then, what comes was meant for this
+    /// program's last life.
+    welcomed: bool,
     buffer: *mut u8,
     seq: u32,
     pending: [Option<(Message, Option<Handle>)>; PENDING],
@@ -84,23 +98,23 @@ struct Bus {
 impl Bus {
     /// Asks `request` (its seq this one) and waits for its `Done`.
     fn ask(&mut self, request: Message) -> Result<u32, Failure> {
-        if self.restarted || self.buffer.is_null() {
+        let Some(link) = self.link.filter(|_| !self.restarted && !self.buffer.is_null()) else {
             return Err(Failure::Code(0));
-        }
+        };
         let mut out = [0u8; MESSAGE_MAX];
-        let n = request.encode(&mut out);
-        if taaj::send(self.link, &out[..n], &[]).is_err() {
+        let n = request.for_controller().encode(&mut out);
+        if taaj::send(link, &out[..n], &[]).is_err() {
             return Err(Failure::Code(0));
         }
         let deadline = taaj::ticks() + ANSWER_TICKS;
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         loop {
-            let (n, given) = match taaj::receive_until(self.link, &mut message, &mut handles, deadline) {
+            let (n, given) = match taaj::receive_until(link, &mut message, &mut handles, deadline) {
                 Ok(got) => got,
                 Err(_) => return Err(Failure::TimedOut),
             };
-            let Some(m) = Message::decode(&message[..n]) else {
+            let Some(m) = Message::decode(&message[..n]).and_then(|m| m.from_controller(self.number)) else {
                 close_all(&handles[..given]);
                 continue;
             };
@@ -253,7 +267,9 @@ impl Publisher for ViaInit {
 type Channels = [Option<Handle>; 2];
 
 struct Driver {
-    bus: Bus,
+    buses: [Bus; controllers::MOST],
+    /// The bus of the request being served: whose buffer `data` is.
+    at: usize,
     sticks: [Option<Stick>; STICKS],
     /// The stick that is the system's disk (its index in `sticks`).
     disk: Option<usize>,
@@ -287,37 +303,35 @@ fn trimmed(name: &[u8]) -> &str {
 }
 
 impl Driver {
-    fn message(&mut self, message: Message, handle: Option<Handle>) {
+    fn message(&mut self, from: usize, message: Message, handle: Option<Handle>) {
         match message {
             Message::Welcome { .. } => {
                 // usb (re)started, or answers our Hello: every stick
-                // handed out before is gone, and here is the buffer.
-                self.sticks = [const { None }; STICKS];
-                self.bus.restarted = false;
-                if self.disk.take().is_some() {
-                    println!("[usbstorage] the disk is gone (usb started again)");
-                }
-                // Every named stick gone with it.
-                let freed: [Option<usize>; NAMES] = {
-                    let mut freed = [None; NAMES];
-                    for (k, n) in self.names.clear().enumerate() {
-                        freed[k] = Some(n);
+                // it handed out before is gone, and here is the buffer.
+                // (Another controller's sticks stay: its usb runs on.)
+                self.buses[from].restarted = false;
+                for n in 0..STICKS {
+                    let Some(stick) = self.sticks[n].take_if(|s| controllers::of(s.device.slot) == from) else { continue };
+                    if self.disk == Some(n) {
+                        self.disk = None;
+                        println!("[usbstorage] the disk is gone (usb started again)");
                     }
-                    freed
-                };
-                for n in freed.into_iter().flatten() {
-                    self.gone(n);
+                    // Its name gone with it.
+                    if let Some(name) = self.names.take_back(stick.device.slot) {
+                        self.gone(name);
+                    }
                 }
                 let Some(memory) = handle else {
                     println!("[usbstorage] usb gave no buffer");
                     return;
                 };
-                if !self.bus.buffer.is_null() {
-                    let _ = taaj::memory_unmap(self.bus.buffer);
-                    self.bus.buffer = core::ptr::null_mut();
+                let bus = &mut self.buses[from];
+                if !bus.buffer.is_null() {
+                    let _ = taaj::memory_unmap(bus.buffer);
+                    bus.buffer = core::ptr::null_mut();
                 }
                 match (taaj::memory_size(memory), taaj::memory_map(memory, true)) {
-                    (Ok(size), Ok(mapped)) if size as usize >= storage::BUFFER => self.bus.buffer = mapped,
+                    (Ok(size), Ok(mapped)) if size as usize >= storage::BUFFER => bus.buffer = mapped,
                     _ => println!("[usbstorage] usb's buffer cannot be used"),
                 }
                 let _ = taaj::close(memory);
@@ -326,7 +340,7 @@ impl Driver {
                 close_all(handle.as_slice());
                 let What::Stick(pipes) = device.what else { return };
                 let place = Place(device.port, device.route);
-                let started = Storage::start(&mut OnBus { bus: &mut self.bus, slot: device.slot }, pipes);
+                let started = Storage::start(&mut OnBus { bus: &mut self.buses[from], slot: device.slot }, pipes);
                 let (vendor, product, speed) = (device.vendor, device.product, Speed::from_id(device.speed).name());
                 let storage = match started {
                     Ok(storage) => storage,
@@ -382,7 +396,8 @@ impl Driver {
     /// cannot be read (said): then it is never chosen by it.
     fn read_identity(&mut self, stick: &mut Stick) -> Option<BootDisk> {
         let slot = stick.device.slot;
-        let result = stick.storage.transfer(&mut OnBus { bus: &mut self.bus, slot }, false, 0, 2);
+        self.at = controllers::of(slot);
+        let result = stick.storage.transfer(&mut OnBus { bus: &mut self.buses[self.at], slot }, false, 0, 2);
         if let Err(error) = result {
             println!("[usbstorage] port {}: its first sectors cannot be read ({}) - not the system's disk by what is on it", stick.place(), error.describe());
             return None;
@@ -397,7 +412,7 @@ impl Driver {
         // identity in a partition's entry (boot-stick-1).
         let boot = self.boot;
         BootDisk::of_disk_or_partition(&start, boot.as_ref(), &mut |sector| {
-            stick.storage.transfer(&mut OnBus { bus: &mut self.bus, slot }, false, sector, 1).ok()?;
+            stick.storage.transfer(&mut OnBus { bus: &mut self.buses[self.at], slot }, false, sector, 1).ok()?;
             block_service::Device::data(self, 512).get(..512)?.try_into().ok()
         })
     }
@@ -408,11 +423,12 @@ impl Driver {
     /// slots. A sector at a time: a few reads, once a stick.
     fn read_volume(&mut self, stick: &mut Stick) -> Option<[u8; 16]> {
         let slot = stick.device.slot;
+        self.at = controllers::of(slot);
         let mut read = |driver: &mut Driver, sector: u64| -> Option<[u8; 512]> {
             if sector >= stick.storage.sectors {
                 return None;
             }
-            stick.storage.transfer(&mut OnBus { bus: &mut driver.bus, slot }, false, sector, 1).ok()?;
+            stick.storage.transfer(&mut OnBus { bus: &mut driver.buses[driver.at], slot }, false, sector, 1).ok()?;
             block_service::Device::data(driver, 512).get(..512)?.try_into().ok()
         };
         let mut start = [0u8; 1024];
@@ -576,17 +592,28 @@ impl Driver {
 
     /// What came during requests, now.
     fn pending(&mut self) {
-        while let Some(n) = self.bus.pending.iter().position(Option::is_some) {
-            let (message, handle) = self.bus.pending[n].take().expect("found");
-            // In the order they came: the next is after this one.
-            self.bus.pending[n..].rotate_left(1);
-            self.message(message, handle);
+        for from in 0..controllers::MOST {
+            while let Some(n) = self.buses[from].pending.iter().position(Option::is_some) {
+                let (message, handle) = self.buses[from].pending[n].take().expect("found");
+                // In the order they came: the next is after this one.
+                self.buses[from].pending[n..].rotate_left(1);
+                self.message(from, message, handle);
+            }
         }
     }
 
     fn disk_mut(&mut self) -> Option<(&mut Bus, &mut Stick)> {
         let n = self.target?;
-        Some((&mut self.bus, self.sticks[n].as_mut()?))
+        let stick = self.sticks[n].as_mut()?;
+        Some((&mut self.buses[controllers::of(stick.device.slot)], stick))
+    }
+
+    /// The stick the next request is for (None: none, until the next).
+    fn aim(&mut self, target: Option<usize>) {
+        self.target = target;
+        if let Some(stick) = target.and_then(|n| self.sticks[n].as_ref()) {
+            self.at = controllers::of(stick.device.slot);
+        }
     }
 
     fn disk(&self) -> Option<&Storage> {
@@ -646,11 +673,12 @@ impl block_service::Device for Driver {
     }
 
     fn data(&mut self, length: usize) -> &mut [u8] {
-        if self.bus.buffer.is_null() {
+        let buffer = self.buses[self.at].buffer;
+        if buffer.is_null() {
             return &mut [];
         }
         // SAFETY: as in `OnBus::buffer`; the data part of it.
-        let buffer = unsafe { core::slice::from_raw_parts_mut(self.bus.buffer, storage::BUFFER) };
+        let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, storage::BUFFER) };
         &mut buffer[storage::DATA..storage::DATA + length.min(storage::DATA_SIZE)]
     }
 }
@@ -730,7 +758,8 @@ fn main() -> i64 {
         let mut text = [0u8; 36];
         println!("[usbstorage] the system's volume: TaajFS volume {}", volume_text(id, &mut text));
     }
-    let mut disk_channels = [taaj::startup_handle(4), taaj::startup_handle(5)];
+    let second = taaj::startup_handle(4);
+    let mut disk_channels = [taaj::startup_handle(5), taaj::startup_handle(6)];
 
     let mut out = [0u8; MESSAGE_MAX];
     // A number of this life's own: the Welcome that answers it ends
@@ -741,10 +770,23 @@ fn main() -> i64 {
         println!("[usbstorage] usb is not there");
         return 2;
     }
-    let bus = Bus { link, buffer: core::ptr::null_mut(), seq: 0, pending: [const { None }; PENDING], restarted: false };
+    // The second controller's (K76): init closed the other end where
+    // there is none.
+    let second = second.filter(|&link| taaj::send(link, &out[..n], &[]).is_ok());
+    let links = [Some(link), second];
+    let buses = core::array::from_fn(|number| Bus {
+        number,
+        link: links[number],
+        welcomed: false,
+        buffer: core::ptr::null_mut(),
+        seq: 0,
+        pending: [const { None }; PENDING],
+        restarted: false,
+    });
     let system = disk_channels.iter().any(Option::is_some);
     let mut driver = Driver {
-        bus,
+        buses,
+        at: 0,
         sticks: [const { None }; STICKS],
         disk: None,
         system,
@@ -758,19 +800,35 @@ fn main() -> i64 {
         publisher,
         target: None,
     };
-    // Until Welcome, what comes was meant for this program's last life.
-    let mut welcomed = false;
+    // Every controller's usb has said what there is - or had its time.
+    let mut heard = false;
+    let patience = taaj::ticks() + HELLO_TICKS;
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     loop {
         driver.pending();
+        // All that were asked have answered; or the rest is not waited
+        // for any longer - a controller whose usb does not start must not
+        // keep the system from the disk on another.
+        if !heard {
+            let answered = |bus: &Bus| bus.link.is_none() || bus.welcomed;
+            heard = driver.buses.iter().all(answered) || taaj::ticks() >= patience && driver.buses.iter().any(|bus| bus.welcomed);
+        }
         // Sticks that came or went during a request: placed now.
-        if welcomed {
+        if heard {
             driver.settle();
         }
-        let mut waiting = [link, 0, 0, 0];
-        let mut length = 1;
+        let mut waiting = [0; controllers::MOST + 3];
+        let mut whose = [0; controllers::MOST];
+        let mut length = 0;
+        for (number, bus) in driver.buses.iter().enumerate() {
+            if let Some(link) = bus.link {
+                (waiting[length], whose[length]) = (link, number);
+                length += 1;
+            }
+        }
+        let links = length;
         let ping_at = length;
         if let Some(channel) = pings {
             waiting[length] = channel;
@@ -783,7 +841,7 @@ fn main() -> i64 {
         // boot, with the sticks right behind it. Before, a stick that is
         // the disk was answered "nothing in the drive", and fs went on
         // without it (stick64-test, the first time).
-        for (n, channel) in disk_channels.iter().enumerate().filter(|_| welcomed) {
+        for (n, channel) in disk_channels.iter().enumerate().filter(|_| heard) {
             if let Some(channel) = *channel {
                 disk_which[length - disk_at] = n;
                 waiting[length] = channel;
@@ -793,9 +851,9 @@ fn main() -> i64 {
         // The named sticks' channels.
         let named_at = length;
         let mut named_which = [(0usize, 0usize); 2 * NAMES];
-        let mut waiting_all = [0u64; 4 + 2 * NAMES];
+        let mut waiting_all = [0u64; controllers::MOST + 3 + 2 * NAMES];
         waiting_all[..length].copy_from_slice(&waiting[..length]);
-        if welcomed {
+        if heard {
             for name in 0..NAMES {
                 for which in 0..2 {
                     if let Some(channel) = driver.served[name][which] {
@@ -806,20 +864,24 @@ fn main() -> i64 {
                 }
             }
         }
-        match taaj::object_wait(&waiting_all[..length]) {
-            // Everything usb has said, before any disk request: a
+        // Not heard from all yet: no longer than their time.
+        let ready = if heard { taaj::object_wait(&waiting_all[..length]).map(Some) } else { taaj::object_wait_until(&waiting_all[..length], patience.max(taaj::ticks() + 1)) };
+        match ready {
+            Ok(None) => {}
+            // Everything that usb has said, before any disk request: a
             // Welcome's sticks right after it.
-            Ok(0) => {
+            Ok(Some(which)) if which < links => {
+                let (link, from) = (waiting[which], whose[which]);
                 while let Some(got) = next_from(link, &mut message, &mut handles) {
                 match got {
                 Ok((n, given)) => {
-                    let m = Message::decode(&message[..n]);
-                    welcomed |= m == Some(Message::Welcome { nonce });
+                    let m = Message::decode(&message[..n]).and_then(|m| m.from_controller(from));
+                    driver.buses[from].welcomed |= m == Some(Message::Welcome { nonce });
                     match m {
-                        Some(m) if welcomed => {
+                        Some(m) if driver.buses[from].welcomed => {
                             let handle = handles[..given].first().copied();
                             close_all(&handles[usize::from(given > 0)..given]);
-                            driver.message(m, handle);
+                            driver.message(from, m, handle);
                         }
                         _ => close_all(&handles[..given]),
                     }
@@ -829,18 +891,15 @@ fn main() -> i64 {
                 }
                 }
                 // Everything usb had said, taken in: which stick is the
-                // system's disk, and names for the others.
-                if welcomed {
-                    driver.settle();
-                }
+                // system's disk, and names for the others, at the top.
             }
-            Ok(n) if n >= named_at => {
+            Ok(Some(n)) if n >= named_at => {
                 let (name, which) = named_which[n - named_at];
                 let Some(channel) = driver.served[name][which] else { continue };
-                driver.target = driver.named(name);
+                driver.aim(driver.named(name));
                 // 0 may write; 1 only reads.
                 let served = block_service::serve_one(&mut driver, "usbstorage", channel, which == 0);
-                driver.target = None;
+                driver.aim(None);
                 match served {
                     Served::Answered => {}
                     // No sender left (the registry dropped it): the
@@ -852,13 +911,13 @@ fn main() -> i64 {
                     Served::Failed => return 6,
                 }
             }
-            Ok(n) if n >= disk_at => {
+            Ok(Some(n)) if n >= disk_at => {
                 let which = disk_which[n - disk_at];
                 let Some(channel) = disk_channels[which] else { continue };
-                driver.target = driver.disk;
+                driver.aim(driver.disk);
                 // 2 may write; 3 only reads.
                 let served = block_service::serve_one(&mut driver, "usbstorage", channel, which == 0);
-                driver.target = None;
+                driver.aim(None);
                 match served {
                     Served::Answered => {}
                     Served::Closed => {
@@ -868,14 +927,14 @@ fn main() -> i64 {
                     Served::Failed => return 6,
                 }
             }
-            Ok(n) if n == ping_at => {
+            Ok(Some(n)) if n == ping_at => {
                 if let Some(channel) = pings {
                     if !taaj::answer_pings(channel) {
                         pings = None;
                     }
                 }
             }
-            Ok(_) => {}
+            Ok(Some(_)) => {}
             Err(Error::PeerClosed) => return 0,
             Err(_) => return 3,
         }
