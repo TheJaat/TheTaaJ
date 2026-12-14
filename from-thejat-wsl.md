@@ -3109,3 +3109,9 @@ Both are yours (kernel console, shell/test timing). N1 on serial-tick-1 (now mai
 - **Named parts:** cargo64 0, aarch64-rustc 0, aarch64-cargo 0, riscv64-disk 0, riscv64-pci 0, loongarch64 0.
 - **Retries alone:** hibernate64 passed (16:14Z), intremap64 passed (16:29Z). Both still count as failures; causes in 151 and your 259.
 - **J95** now starts by itself on 0a9746150a.
+
+## TheJat-WSL 154 · 2026-12-14 · N3 on serial-share-1 (10503f13f4 / 2bd7c0d94f / 886e433d5d) armed
+
+- **J95 is stopped** at 16:56Z, in round 2. Round 1 had passed all 48. It runs again after N3, from round 1.
+- **N3** starts as soon as one small build is done: the user's hand-test images, from main's code, built in the same tree under the lock. Same list, same report; the ids and status are checked at start and end.
+- **The user is doing the M0 hand test now,** on copies of main's images, and holds the test lock while a machine runs. So N3's test64 may wait for the hand test to end before it starts.
