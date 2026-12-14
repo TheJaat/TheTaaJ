@@ -1797,16 +1797,6 @@ memmanager64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/memory-manager-test.sh x86_64 $(ISO64_IMG) $(MEMMANAGER64_LOG).disk $(MEMMANAGER64_LOG)
 	@echo "memmanager64-test passed"
 
-aarch64-memmanager-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
-ifeq ($(HAVE_A64),yes)
-	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(MEMMANAGER_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
-	@$(KERNEL64_DIR)/scripts/memory-manager-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MEMMANAGER_A64_LOG).disk $(MEMMANAGER_A64_LOG)
-	@echo "aarch64-memmanager-test passed"
-else
-	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
-endif
-
 # The keyring (K182): keys used through keyd's channels, kept on the disk
 # sealed under a passphrase's key, found again at the next boot
 # (scripts/keyring-test.sh), on both CPUs.
@@ -3466,6 +3456,16 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
 	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
 	@echo "aarch64-swap-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+aarch64-memmanager-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(MEMMANAGER_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/memory-manager-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MEMMANAGER_A64_LOG).disk $(MEMMANAGER_A64_LOG)
+	@echo "aarch64-memmanager-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
