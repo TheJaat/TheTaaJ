@@ -153,6 +153,12 @@ def main():
             failures[part] = failures.get(part, 0) + 1
             reasons.setdefault(part, []).append((round_, why(done.stdout, part)))
         if failed:
+            # What make said of the round: each failure's FAIL line. The report
+            # comes only after the last round, and the logs alone do not say
+            # which check it was.
+            os.makedirs(os.path.join(OUT, str(round_)), exist_ok=True)
+            with open(os.path.join(OUT, str(round_), "make.log"), "w") as out:
+                out.write(done.stdout)
             kept = keep_logs(since, os.path.join(OUT, str(round_)))
             print(f"repeat: round {round_}/{times}: failed: {' '.join(sorted(failed))} ({kept} logs kept in build/repeat/{round_})", flush=True)
         else:
