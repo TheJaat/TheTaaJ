@@ -1418,6 +1418,27 @@ fn the_plan_is_linux_med_power_with_dipm() {
 }
 
 #[test]
+fn any_of_the_disks_can_be_the_first() {
+    // The option: the last word counts, and what is no number is 0.
+    for (options, first) in [("", 0), ("ahci.lpm=off", 0), ("ahci.first=2", 2), ("ahci.first=2 dmi.x=y ahci.first=1", 1), ("ahci.first=", 0), ("ahci.first=-1", 0)] {
+        assert_eq!(first_option(options), first, "{options:?}");
+    }
+    let order = |found: u32, first| {
+        let (order, count) = serving_order(found, first);
+        order[..count].to_vec()
+    };
+    // Ports 1, 2 and 5.
+    assert_eq!(order(0b10_0110, 0), [1, 2, 5]);
+    assert_eq!(order(0b10_0110, 1), [2, 1, 5]);
+    assert_eq!(order(0b10_0110, 2), [5, 1, 2]);
+    // No such disk: none, not another in its place.
+    assert_eq!(order(0b10_0110, 3), []);
+    assert_eq!(order(0, 0), []);
+    // Every port, the last first.
+    assert_eq!(order(u32::MAX, 31), core::iter::once(31).chain(0..31).collect::<Vec<_>>());
+}
+
+#[test]
 fn lpm_is_set_up_in_linux_order() {
     let sim = laptop_machine("Samsung SSD 860 EVO 500GB", "RVT04B6Q");
     let mut disk = start(&sim, false).unwrap();
@@ -1882,8 +1903,8 @@ fn a_begin_at_transfer_sent_again_after_a_queued_error_uses_the_clients_memory()
 /// PC's own controller often has none, and comes first.
 #[test]
 fn a_controller_with_no_disk_is_told_by_reading_alone() {
-    let ask = |implemented: u32, ports: &[(u32, u32)]| {
-        no_disk(|at| match at {
+    let count = |implemented: u32, ports: &[(u32, u32)]| {
+        disks_at_most(|at| match at {
             hba::PI => implemented,
             _ => {
                 let n = (0..32).find(|&n| (port::register(n, 0)..port::register(n + 1, 0)).contains(&at)).unwrap();
@@ -1896,6 +1917,8 @@ fn a_controller_with_no_disk_is_told_by_reading_alone() {
             }
         })
     };
+    let ask = |implemented, ports: &[(u32, u32)]| count(implemented, ports) == 0;
+    assert!(no_disk(|_| 0), "no port at all");
     const UP: u32 = 0x113;
     const ASLEEP: u32 = 0x613;
     let cd = (UP, port::SIG_ATAPI);
@@ -1905,6 +1928,8 @@ fn a_controller_with_no_disk_is_told_by_reading_alone() {
     assert!(ask(0x3F, &[none, none, cd]), "only a CD drive: a q35's own");
     assert!(ask(1, &[(UP, port::SIG_PM)]), "a port multiplier is not driven");
     assert!(!ask(0x3F, &[cd, none, disk]), "a disk on port 2");
+    // How many there may be: disks, one asleep, one that has not said.
+    assert_eq!(count(0x3F, &[disk, cd, disk, none, (ASLEEP, port::SIG_ATA), (UP, port::SIG_NONE)]), 4);
     assert!(ask(0x3, &[cd, none, disk]), "port 2 is not the controller's");
     assert!(!ask(0x3F, &[(UP, port::SIG_NONE)]), "not told yet: it may be a disk");
     assert!(!ask(0x3F, &[(ASLEEP, port::SIG_ATA)]), "a link asleep may be a disk's");

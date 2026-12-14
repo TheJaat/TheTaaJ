@@ -730,18 +730,18 @@ impl Keeper {
     }
 }
 
-/// Whether the SATA controller `device` certainly has no disk: read from
-/// its registers, as its driver will (`ahci::no_disk`), and let go of
-/// again. False when that cannot be asked.
-fn sata_without_disk(device: Handle) -> bool {
-    let Ok((registers, bar)) = taaj::device::bar(device, 5) else { return false };
+/// How many disks the SATA controller `device` may have: read from its
+/// registers, as its driver will (`ahci::disks_at_most`), and let go of
+/// again. 0: certainly none. 1 when that cannot be asked.
+fn sata_disks(device: Handle) -> usize {
+    let Ok((registers, bar)) = taaj::device::bar(device, 5) else { return 1 };
     let offset = (bar.base % taaj::page_size()) as usize;
     let size = bar.size as usize;
     let fits = !bar.io && size >= ahci::port::register(0, 0) && taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
-    let mut none = false;
+    let mut disks = 1;
     if fits {
         if let Ok(page) = taaj::memory_map(registers, false) {
-            none = ahci::no_disk(|at| {
+            disks = ahci::disks_at_most(|at| {
                 if at + 4 > size {
                     // Not in its registers: a port that cannot be there.
                     return 0;
@@ -754,7 +754,7 @@ fn sata_without_disk(device: Handle) -> bool {
         }
     }
     let _ = taaj::close(registers);
-    none
+    disks
 }
 
 /// Stick `n`'s two names withdrawn from the registry, and forgotten.
@@ -1023,22 +1023,52 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
 /// driver would take it for its description.
 const DRIVERS_WITH_OPTIONS: [&str; 2] = ["nvme", "ahci"];
 
+/// Sends driver `name` its options, on its device channel `to`, if it
+/// reads them and has any. `first`: which of a SATA controller's disks
+/// its first channels are for (sata-disks-1), from 0.
+fn send_options(to: Handle, name: &str, line: &str, machine: &str, first: usize) {
+    if !DRIVERS_WITH_OPTIONS.contains(&name) {
+        return;
+    }
+    // After the command line's own words: the last counts.
+    let chosen = if name == "ahci" && first > 0 { alloc::format!("{line} {}{first}", ahci::FIRST_WORD) } else { alloc::string::String::new() };
+    let mut options = [0u8; abi::MESSAGE_MAX as usize];
+    let n = devices::driver_options(if chosen.is_empty() { line } else { &chosen }, name, machine, &mut options);
+    if n > 0 {
+        let _ = taaj::send(to, &options[..n], &[]);
+    }
+}
+
+/// The installer's free names, offered to a SATA controller's driver for
+/// the disks on its further ports (ahci-ports-3): each with DMA memory
+/// of its own (its physical address first), then the two ends it serves.
+type Extras = Vec<(u64, Handle, Handle, Handle)>;
+
+/// Sends `extras`, on the driver's device channel `to` - before the
+/// description, which ends them.
+fn send_extras(to: Handle, extras: Extras) {
+    for (physical, memory, writers, readers) in extras {
+        let handles = [memory, writers, readers];
+        if taaj::send(to, &physical.to_le_bytes(), &handles).is_err() {
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+        }
+    }
+}
+
 /// Starts a driver for a disk besides the system's (K12; several since
 /// K76): the same program as the system disk's kind would have, with its
 /// own device, DMA memory and request channel. Its description is sent
 /// first, as for the system's. `number` is its place among them: 0 is
 /// "install.disk", 1 "install.disk.2", ... (`devices::target_name`).
-fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle, line: &str, machine: &str) {
+/// `extras`: names for the further disks of a SATA controller.
+fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle, extras: Extras, line: &str, machine: &str) {
     let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
     // Its options from the command line, as the system disk's driver
     // (nvme-apst-1).
-    if DRIVERS_WITH_OPTIONS.contains(&name) {
-        let mut options = [0u8; abi::MESSAGE_MAX as usize];
-        let n = devices::driver_options(line, name, machine, &mut options);
-        if n > 0 {
-            let _ = taaj::send(info_tx, &options[..n], &[]);
-        }
-    }
+    send_options(info_tx, name, line, machine, 0);
+    send_extras(info_tx, extras);
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [
         (device, 0),
@@ -1075,8 +1105,8 @@ fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInf
 /// starts it anew, as after any restart. Only for a machine that could
 /// have booted from another disk. A disk that says nothing costs at most
 /// `taaj::ANSWER_WAIT`; a controller with no disk ends its driver, and
-/// that is known at once.
-fn ask_disk(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, line: &str, machine: &str, boot: Option<&usb::disks::BootDisk>) -> usb::disks::Internal {
+/// that is known at once. `first`: which of a SATA controller's disks.
+fn ask_disk(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, first: usize, line: &str, machine: &str, boot: Option<&usb::disks::BootDisk>) -> usb::disks::Internal {
     use usb::disks::Internal;
     if taaj::device::wired_only_pin(device).is_some() {
         // Its interrupt is routed only once power runs (K14).
@@ -1093,13 +1123,7 @@ fn ask_disk(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, 
         pair.copy_from_slice(&[a, b]);
     }
     let [info_tx, info_rx, requests_in, requests_out, look_in, look_out] = ends;
-    if DRIVERS_WITH_OPTIONS.contains(&name) {
-        let mut options = [0u8; abi::MESSAGE_MAX as usize];
-        let n = devices::driver_options(line, name, machine, &mut options);
-        if n > 0 {
-            let _ = taaj::send(info_tx, &options[..n], &[]);
-        }
-    }
+    send_options(info_tx, name, line, machine, first);
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [(device, 0), (dma, READ | WRITE), (info_rx, RECEIVE), (requests_in, RECEIVE), (look_in, RECEIVE)];
     let started = start(launcher, name, &grants, 0);
@@ -1608,10 +1632,10 @@ fn main() -> i64 {
         if is_sata(&info) && target_disks.iter().any(Option::is_some) {
             let chosen = match keeper.take(SYSTEM_DISK) {
                 Some((data, _)) => data.first().copied().unwrap_or(0),
-                None if !sata_without_disk(kept[0]) => 0,
+                None if sata_disks(kept[0]) > 0 => 0,
                 None => (1..)
                     .zip(&target_disks)
-                    .find(|(_, other)| other.as_ref().is_some_and(|(_, info, kept)| !is_sata(info) || !sata_without_disk(kept[0])))
+                    .find(|(_, other)| other.as_ref().is_some_and(|(_, info, kept)| !is_sata(info) || sata_disks(kept[0]) > 0))
                     .map_or(0, |(number, _)| number),
             };
             keeper.keep(SYSTEM_DISK, &[chosen], &[]);
@@ -1650,6 +1674,10 @@ fn main() -> i64 {
     // ON_A_STICK.
     const BOOTED_FROM: &str = "disk.booted";
     const ON_A_STICK: u8 = u8::MAX;
+    // Which of its controller's disks it is, on SATA (sata-disks-1): a
+    // PC's disks are often all on the one controller, and its driver
+    // served the first port's to the system whichever it started from.
+    let mut system_first = 0;
     if let Some((Device::Pci(info), kept, count)) = disk {
         use usb::disks::{choose_system, volume, BootDisk, Internal, System};
         let (boot, id) = (BootDisk::from_bytes(&boot_disk), volume::of_record(&boot_disk));
@@ -1662,27 +1690,36 @@ fn main() -> i64 {
         })
         .map_or("", |driver| driver.name);
         let others = target_disks.iter().any(Option::is_some);
-        let chosen = match keeper.take(BOOTED_FROM) {
-            Some((data, _)) => data.first().copied().unwrap_or(0),
-            None if recovering || (boot.is_none() && id.is_none()) || !(others || usb_controller.is_some()) => 0,
+        let several = name == "ahci" && sata_disks(kept[0]) > 1;
+        let (chosen, first) = match keeper.take(BOOTED_FROM) {
+            Some((data, _)) => (data.first().copied().unwrap_or(0), data.get(1).copied().unwrap_or(0)),
+            None if recovering || (boot.is_none() && id.is_none()) || !(others || several || usb_controller.is_some()) => (0, 0),
             None => {
                 let mut asked: Vec<Internal> = Vec::new();
-                // (An empty place too, so that a disk's number here is its
-                // place in `target_disks`, plus one.)
-                for other in core::iter::once(Some((name, info, kept))).chain(target_disks) {
-                    asked.push(match other {
-                        Some((name, info, kept)) => ask_disk(launcher, name, &info, kept[0], kept[1], line, machine, boot.as_ref()),
-                        None => Internal::Silent,
-                    });
+                // Each one's place - 0, or in `target_disks` plus one -
+                // and which of its controller's disks it is.
+                let mut places: Vec<(u8, u8)> = Vec::new();
+                'asking: for (place, other) in core::iter::once(Some((name, info, kept))).chain(target_disks).enumerate() {
+                    let Some((name, info, kept)) = other else { continue };
+                    let disks = if name == "ahci" { sata_disks(kept[0]) } else { 1 };
+                    for first in 0..disks {
+                        let said = ask_disk(launcher, name, &info, kept[0], kept[1], first, line, machine, boot.as_ref());
+                        asked.push(said);
+                        places.push((place as u8, first as u8));
+                        if said.is_surely(boot.as_ref(), id.as_ref()) {
+                            break 'asking;
+                        }
+                    }
                 }
                 match choose_system(&asked, boot.as_ref(), id.as_ref()) {
-                    System::Disk(n) => n as u8,
-                    System::Stick if usb_controller.is_some() => ON_A_STICK,
-                    System::Stick | System::First => 0,
+                    System::Disk(n) => places[n],
+                    System::Stick if usb_controller.is_some() => (ON_A_STICK, 0),
+                    System::Stick | System::First => (0, 0),
                 }
             }
         };
-        keeper.keep(BOOTED_FROM, &[chosen], &[]);
+        keeper.keep(BOOTED_FROM, &[chosen, first], &[]);
+        system_first = usize::from(first);
         if chosen == ON_A_STICK {
             println!("[init] not started from an internal disk: the system's disk is the USB stick, the internal ones are the installer's");
             // Before the others, in the order found. With every place
@@ -1701,6 +1738,9 @@ fn main() -> i64 {
                 );
                 disk = Some((Device::Pci(its_info), its_kept, count));
             }
+        }
+        if system_first > 0 {
+            println!("[init] the system's disk is number {} on its SATA controller", system_first + 1);
         }
     }
     let recovery = line.split(' ').any(|word| word == "recovery");
@@ -1763,8 +1803,21 @@ fn main() -> i64 {
     // the driver's first start only: init keeps no reading end, so that
     // a closed one stays closed - a restarted driver serves the system
     // disk alone.
-    let system_ahci = matches!(disk, Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS));
-    let mut ahci_extras: alloc::vec::Vec<(u64, Handle, Handle, Handle)> = alloc::vec::Vec::new();
+    //
+    // With the system's disk elsewhere - the stick it was started from,
+    // an NVMe disk - they are offered to the first SATA controller among
+    // the installer's with several disks (sata-disks-1), or only the disk on its first port
+    // could be installed on. Not where its pin waits for power (K14).
+    let is_ahci = |info: &PciDeviceInfo| (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS);
+    let system_ahci = matches!(disk, Some((Device::Pci(info), _, _)) if is_ahci(&info));
+    let target_ahci = target_disks.iter().position(|t| t.is_some_and(|(_, info, kept)| is_ahci(&info) && sata_disks(kept[0]) > 1 && taaj::device::wired_only_pin(kept[0]).is_none()));
+    let offered_to = match (disk, target_ahci) {
+        (Some((_, [device, _, _], _)), _) if system_ahci => Some(device),
+        (_, Some(number)) => target_disks[number].map(|(_, _, [device, _, _])| device),
+        _ => None,
+    };
+    let mut ahci_extras: Extras = Vec::new();
+    let mut starting: Vec<(usize, Handle)> = Vec::new();
     // The drivers held back until power has said where their pins
     // arrive (K14): these disks', and some services' below. Not when
     // init starts again: the first init told the kernel, which keeps it.
@@ -1779,7 +1832,8 @@ fn main() -> i64 {
             Some((name, info, [device, dma, _])) => {
                 match taaj::device::wired_only_pin(device) {
                     Some(pin) => routes.held.push_back(Held { driver: HeldDriver::Target { number, name, dma, requests: target_in }, info, device, pin, root: None }),
-                    None => start_target(launcher, number, name, &info, device, dma, target_in, line, machine),
+                    // Below, once every free name is known.
+                    None => starting.push((number, target_in)),
                 }
                 // The driver's copy is now the only reading end:
                 // `start_target` closed init's, and keeper keeps the
@@ -1792,9 +1846,9 @@ fn main() -> i64 {
                 // init stopped mnt for not answering (K76's).
                 keeper.keep(kept, &[1], &[target_out]);
             }
-            None if system_ahci && recovering => {}
-            None if system_ahci => {
-                let dma = disk.and_then(|(_, [device, _, _], _)| {
+            None if offered_to.is_some() && recovering => {}
+            None if offered_to.is_some() => {
+                let dma = offered_to.and_then(|device| {
                     let key = ["ahci.extra.dma", "ahci.extra.dma.2", "ahci.extra.dma.3"][number];
                     device_dma(&keeper, key, device, "ahci")
                 });
@@ -1813,6 +1867,11 @@ fn main() -> i64 {
                 keeper.close_end(kept, (target_in, target_out), 0);
             }
         }
+    }
+    for (number, target_in) in starting {
+        let Some((name, info, [device, dma, _])) = target_disks[number] else { continue };
+        let extras = if !system_ahci && target_ahci == Some(number) { core::mem::take(&mut ahci_extras) } else { Extras::new() };
+        start_target(launcher, number, name, &info, device, dma, target_in, extras, line, machine);
     }
     let [target_out, target_out_2, target_out_3] = target_outs;
     let ahci_extras = core::cell::RefCell::new(ahci_extras);
@@ -2652,23 +2711,10 @@ fn main() -> i64 {
             // Its options from the command line first (nvme-apst-1), at
             // every start: `nvme.apst=off`. Only to drivers that read
             // them before the description.
-            if DRIVERS_WITH_OPTIONS.contains(&disk_driver) {
-                let mut options = [0u8; abi::MESSAGE_MAX as usize];
-                let n = devices::driver_options(line, disk_driver, machine, &mut options);
-                if n > 0 {
-                    let _ = taaj::send(disk_info_tx, &options[..n], &[]);
-                }
-            }
+            send_options(disk_info_tx, disk_driver, line, machine, system_first);
             // The extra disks first (ahci-ports-3), once: the driver reads
             // them until the description comes.
-            for (physical, memory, writers, readers) in ahci_extras.borrow_mut().drain(..) {
-                let handles = [memory, writers, readers];
-                if taaj::send(disk_info_tx, &physical.to_le_bytes(), &handles).is_err() {
-                    for handle in handles {
-                        let _ = taaj::close(handle);
-                    }
-                }
-            }
+            send_extras(disk_info_tx, ahci_extras.take());
             match info {
                 Device::Pci(info) => taaj::send(disk_info_tx, &info.to_bytes(), &[])?,
                 Device::Mmio(info) => taaj::send(disk_info_tx, &info.to_bytes(), &[])?,
@@ -2845,7 +2891,7 @@ fn main() -> i64 {
                     start(service);
                 }
             }
-            HeldDriver::Target { number, name, dma, requests } => start_target(launcher, number, name, &held.info, held.device, dma, requests, line, machine),
+            HeldDriver::Target { number, name, dma, requests } => start_target(launcher, number, name, &held.info, held.device, dma, requests, Extras::new(), line, machine),
             // Running already: it asks for its pin itself.
             HeldDriver::RouteOnly(_) => {}
         }

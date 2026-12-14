@@ -466,6 +466,9 @@ fn main() -> i64 {
     // are here when the description is.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut extras: alloc::vec::Vec<(Handle, u64, Handle, Handle)> = alloc::vec::Vec::new();
+    // Which of the controller's disks init's first channels are for
+    // (sata-disks-1): the system's need not be on the first port.
+    let mut chosen = 0;
     let described = loop {
         let mut handles = [0u64; 3];
         match taaj::receive(device, &mut message, &mut handles) {
@@ -492,6 +495,7 @@ fn main() -> i64 {
                     ahci::lpm::Option::Default => 0,
                 };
                 LPM_OPTION.store(option, core::sync::atomic::Ordering::Relaxed);
+                chosen = ahci::first_option(words);
             }
             Ok((n, _)) => break &message[..n],
             Err(_) => break &[][..],
@@ -522,7 +526,7 @@ fn main() -> i64 {
     // its DMA sees the caches - for every disk on the controller: one
     // device, one handle.
     let direct = taaj::device::coherent(handle).then_some(handle);
-    if extras.is_empty() {
+    if extras.is_empty() && chosen == 0 {
         let mut sata = match start(&info, mapped, first, interrupt, false, None) {
             Ok(sata) => sata,
             Err(code) => return code,
@@ -530,26 +534,31 @@ fn main() -> i64 {
         sata.direct = direct;
         return block_service::serve_queued(&mut sata, "ahci", writers, readers);
     }
-    several(&info, mapped, first, interrupt, (writers, readers), &extras, direct)
+    several(&info, mapped, first, interrupt, (writers, readers), &extras, chosen, direct)
 }
 
 /// Several disks on the controller (ahci-ports-2, K9): every port with a
-/// disk, in order, the first on init's first channels, each next on the
-/// next extra; each served by a thread of its own, its interrupt rung on
+/// disk, the one `chosen` on init's first channels (`ahci::
+/// serving_order`), each other in order on the next extra; each served by a thread of its own, its interrupt rung on
 /// its doorbell by one thread that waits on the line. Extras with no
 /// disk left for them have their channels closed: whoever asks there is
 /// told at once that nobody answers.
-fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt: Option<Handle>, channels: (Handle, Handle), extras: &[(Handle, u64, Handle, Handle)], direct: Option<Handle>) -> i64 {
+fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt: Option<Handle>, channels: (Handle, Handle), extras: &[(Handle, u64, Handle, Handle)], chosen: usize, direct: Option<Handle>) -> i64 {
     let mut look = Registers { base: mapped.0, size: mapped.1, interrupt: None };
     if let Err(why) = ahci::take_over(&mut look) {
         println!("[ahci] the controller would not start: {why}");
         return 5;
     }
     let found = ahci::disk_ports(&mut look, &first);
-    let ports: alloc::vec::Vec<usize> = (0..32).filter(|n| found & 1 << n != 0).collect();
-    println!("[ahci] the controller's disks: ports {:?}; {} more channels from init", ports, extras.len());
+    let in_order: alloc::vec::Vec<usize> = (0..32).filter(|n| found & 1 << n != 0).collect();
+    println!("[ahci] the controller's disks: ports {:?}; {} more channels from init", in_order, extras.len());
+    let (ports, count) = ahci::serving_order(found, chosen);
+    let ports = &ports[..count];
     let Some(&port) = ports.first() else {
-        println!("[ahci] the controller would not start: no disk is attached");
+        match in_order.len() {
+            0 => println!("[ahci] the controller would not start: no disk is attached"),
+            disks => println!("[ahci] disk {} was asked for, of {disks}: not served", chosen + 1),
+        }
         return 5;
     };
     // Every disk polls when it waits itself (IDENTIFY, a flush): the line

@@ -455,6 +455,13 @@ impl Internal {
             volume: volume::of_disk(&start, read),
         }
     }
+
+    /// It is the one booted from, and no other disk can be it more: it
+    /// bears the boot volume's id (None: not known) and the boot disk's
+    /// identity. The disks after it need not be asked.
+    pub fn is_surely(&self, boot: Option<&BootDisk>, id: Option<&[u8; 16]>) -> bool {
+        matches!(self, Internal::Read { disk: Some(disk), volume: Some(volume), .. } if Some(disk) == boot && Some(volume) == id)
+    }
 }
 
 /// Where the system's disk is (`choose_system`).
@@ -488,7 +495,7 @@ pub fn choose_system(disks: &[Internal], boot: Option<&BootDisk>, id: Option<&[u
     let found = if id.is_some() {
         // Two with the volume (a copy made with dd): the one that is the
         // boot disk too, else the first.
-        disks.iter().position(|d| bears_id(d) && on_boot_disk(d)).or_else(|| disks.iter().position(bears_id))
+        disks.iter().position(|d| d.is_surely(boot, id)).or_else(|| disks.iter().position(bears_id))
     } else {
         disks.iter().position(on_boot_disk)
     };

@@ -1124,6 +1124,15 @@ fn the_system_is_on_the_disk_booted_from_not_on_the_first_found() {
     // One that could not be asked may be it - unless another is.
     assert_eq!(by_id(&[Internal::NotAsked, empty]), System::First);
     assert_eq!(by_id(&[Internal::NotAsked, internal(7, true, Some(9))]), System::Disk(1));
+    // Sure, and the rest need not be asked: both the id and the identity
+    // are the boot disk's. Less, or nothing known of one, is not sure.
+    let surely = |disk: Internal, boot: Option<&BootDisk>, id: Option<&[u8; 16]>| disk.is_surely(boot, id);
+    assert!(surely(internal(7, true, Some(9)), Some(&boot), Some(&volume)));
+    assert!(!surely(internal(7, true, Some(5)), Some(&boot), Some(&volume)));
+    assert!(!surely(internal(4, true, Some(9)), Some(&boot), Some(&volume)));
+    assert!(!surely(internal(7, true, None), Some(&boot), None));
+    assert!(!surely(internal(0, true, Some(9)), None, Some(&volume)));
+    assert!(!surely(Internal::Silent, Some(&boot), Some(&volume)) && !surely(Internal::NotAsked, None, None));
 }
 
 #[test]

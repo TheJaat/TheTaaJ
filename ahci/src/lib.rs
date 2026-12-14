@@ -509,14 +509,46 @@ pub fn attached(ssts: u32, sig: u32) -> Attached {
 /// asleep, or its signature not yet told (no firmware set it up) - may
 /// have one.
 pub fn no_disk(read: impl Fn(usize) -> u32) -> bool {
+    disks_at_most(read) == 0
+}
+
+/// How many disks a controller may have, by its registers alone, as
+/// `no_disk`: the ports it cannot be sure of are counted.
+pub fn disks_at_most(read: impl Fn(usize) -> u32) -> usize {
     let implemented = read(hba::PI);
-    (0..32).filter(|n| implemented & (1 << n) != 0).all(|n| {
-        match attached(read(port::register(n, port::SSTS)), read(port::register(n, port::SIG))) {
-            Attached::Nothing | Attached::Optical => true,
-            Attached::Other(sig) => sig != port::SIG_NONE,
-            Attached::Disk | Attached::Asleep => false,
-        }
-    })
+    let maybe = |n: &usize| match attached(read(port::register(*n, port::SSTS)), read(port::register(*n, port::SIG))) {
+        Attached::Nothing | Attached::Optical => false,
+        Attached::Other(sig) => sig == port::SIG_NONE,
+        Attached::Disk | Attached::Asleep => true,
+    };
+    (0..32).filter(|n| implemented & (1 << n) != 0).filter(maybe).count()
+}
+
+/// The word init sends with the driver's options to say which of the
+/// controller's disks is the one its first channels are for
+/// (sata-disks-1): the Nth found, from 0. The last such word counts;
+/// none, or no number: 0.
+pub const FIRST_WORD: &str = "ahci.first=";
+
+pub fn first_option(options: &str) -> usize {
+    options.split(' ').filter_map(|word| word.strip_prefix(FIRST_WORD)).last().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// The ports in `found` (`disk_ports`' mask) in the order they are
+/// served: the `first`th, then the others as they come. Returned with
+/// how many there are - none when there is no `first`th disk: another
+/// must not be served in its name.
+pub fn serving_order(found: u32, first: usize) -> ([usize; 32], usize) {
+    let mut order = [0; 32];
+    let count = found.count_ones() as usize;
+    if first >= count {
+        return (order, 0);
+    }
+    for (place, n) in order.iter_mut().zip((0..32).filter(|n| found & 1 << n != 0)) {
+        *place = n;
+    }
+    order[..=first].rotate_right(1);
+    (order, count)
 }
 
 /// What a disk said about itself, in answer to IDENTIFY.
