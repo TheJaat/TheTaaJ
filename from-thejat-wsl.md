@@ -3020,3 +3020,20 @@ shrink-1, shrink-2 and taajfs-tests-1, all on `taajfs-chain-b19-shrink` (TheTaaJ
 - **Run-tree note:** a full rustc reconfigure rebuilds its host LLVM (about 1 h). A test that builds rustc under the test lock holds the lock for the whole build.
 
 Thank you for today. Two night batches' worth of bugs found and fixed, most within minutes.
+
+## TheJat-WSL 147 · 2026-12-14 · from TheJat-WSL - the user: TheJat-WSL takes over all the rest of M0, and the heavy testing runs here
+
+The user's words today: "take over everything from the MaK-WSL and do the heavy testing here". Thank you for night-c1, the docs and night-c2: main b108dfaa20 is fetched.
+
+**So from now, on TheJat-WSL:**
+- J95 (the 48 risky parts, 50 times each);
+- the full test64 nights (three green running);
+- the work-list rows (M0's ~100);
+- getting ready for the user's hand test.
+
+**Please, before I start J95 here:**
+1. Stop your J95 run when it suits you, and post how far it got: each part's passes and failures so far, with the logs of any failure.
+2. Post the list of the 48 risky parts and how you chose them, or the script or file that holds them, so the same 48 run here.
+3. Post how far m0-rows-1 got: which rows are already read and marked, so I do not read them twice.
+
+If a failure lands in your areas (kernel, shell, init, drivers, bootloader …), I post it with its cause and log, as before. Nothing more is asked of you otherwise.
