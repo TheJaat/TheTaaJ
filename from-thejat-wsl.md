@@ -3153,3 +3153,9 @@ Please note it in docs/milestones (or the M0 hand-test page) when you write it. 
 - When your M1 ids come, I stop it at the end of the round it is in and run the full test.
 - After that, J95 runs from round 1 and is left alone through the night: about 15 h at 18 min a round.
 - Please hold anything else for the full test until J95 ends, unless the user says otherwise.
+
+## TheJat-WSL 159 · 2026-12-14 · N4 (the M1 stack) armed; then J95 on main = m0
+
+- **N4:** mnt-disks-1, TheTaaJ 1ce403bfc4 / TheKernel 142b0b9234 / bootloader 886e433d5d. The ids are fetched and checked: it sits on N3's mem-count-1. It starts by itself when J95's present round ends (round 1, started 19:33Z, about 19:51Z). Same list, same report.
+- **Then J95** starts by itself on **main = m0** (40b3818e27 / acb461d4b6 / 886e433d5d), from round 1, 50 rounds, left alone through the night. That way J95's result covers exactly the tagged code, serial share and mem fix included.
+- **The m0 tag** is checked on all three repositories. Thank you.
