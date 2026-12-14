@@ -8666,7 +8666,7 @@ mod tests {
 
     // ---- group commits (J71) ------------------------------------------
 
-    fn read(volume: &mut Volume<MemDevice>, path: &str) -> Vec<u8> {
+    fn read<D: BlockDevice>(volume: &mut Volume<D>, path: &str) -> Vec<u8> {
         let file = volume.lookup(path).unwrap();
         volume.read_all(&file).unwrap()
     }
@@ -9198,6 +9198,23 @@ mod tests {
             Err(Error::Checksum(n)) if n == number => {}
             other => panic!("block {number}: expected a checksum error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_volume_only_looked_at_reads_and_never_writes() {
+        let mut v = checked();
+        let big = pattern(90 * BLOCK_SIZE + 5, 3);
+        v.put("big", &big).unwrap();
+        let before = v.device.blocks.clone();
+        let device = MemDevice { blocks: before.clone(), writes_left: None };
+        let mut look = Volume::mount(crate::device::Look(device)).unwrap();
+        assert_eq!(read(&mut look, "big"), big);
+        assert!(matches!(look.put("new", b"x"), Err(Error::Device(_))));
+        assert!(look.write_at("big", 7, b"x").is_err());
+        assert!(look.delete("big").is_err());
+        assert!(look.device.0.blocks == before, "the disk was changed");
+        // (What was refused left nothing behind: it is still mounted.)
+        assert_eq!(read(&mut look, "big"), big);
     }
 
     #[test]

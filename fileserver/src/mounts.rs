@@ -17,6 +17,11 @@
 //! first, so a gone one is not listed. Put back, it is mounted again at
 //! the next request that looks for it.
 //!
+//! The disks inside the machine (mnt-disks-1) are mounts of the same kind,
+//! after the sticks' slots: at `disk`, `disk.2`, `disk.3`, the files of
+//! the TheTaaJ installed on each. One installed over while it is mounted
+//! is, to this module, a stick pulled out and another put in.
+//!
 //! A stick only to be read (only its `.look` name, or its write-protect
 //! switch) refuses every change with ReadOnly. A change from one volume
 //! to another (a rename, a link) is CrossMount; the mount points
@@ -34,20 +39,25 @@ use crate::protocol::{FileMeta, Kind, Status};
 use crate::{Attribute, Store};
 
 /// How many sticks: usbstorage's names, `usb.disk` to `usb.disk.7`.
-pub const SLOTS: usize = 7;
+pub const STICKS: usize = 7;
 
-/// A stick's mount point in /mnt: `usb`, then `usb.2` ... `usb.7`.
+/// How many disks besides the system's: init's names for them,
+/// `install.disk` to `install.disk.3`.
+pub const DISKS: usize = 3;
+
+/// Every mount's slot: the sticks', then the disks'.
+pub const SLOTS: usize = STICKS + DISKS;
+
+/// A slot's mount point in /mnt: a stick's `usb`, then `usb.2` ...
+/// `usb.7`; a disk's `disk`, `disk.2`, `disk.3`.
 pub fn mount_name(slot: usize) -> String {
-    if slot == 0 { String::from("usb") } else { format!("usb.{}", slot + 1) }
+    let (name, n) = if slot < STICKS { ("usb", slot) } else { ("disk", slot - STICKS) };
+    if n == 0 { String::from(name) } else { format!("{name}.{}", n + 1) }
 }
 
 /// The slot whose mount point is `name`, if it is one.
 pub fn slot_of(name: &str) -> Option<usize> {
-    if name == "usb" {
-        return Some(0);
-    }
-    let n: usize = name.strip_prefix("usb.")?.parse().ok()?;
-    (2..=SLOTS).contains(&n).then(|| n - 1).filter(|_| name == format!("usb.{n}"))
+    (0..SLOTS).find(|&slot| mount_name(slot) == name)
 }
 
 /// A stick's volume, mounted.
@@ -647,10 +657,12 @@ mod tests {
         assert_eq!(mount_name(0), "usb");
         assert_eq!(mount_name(1), "usb.2");
         assert_eq!(mount_name(6), "usb.7");
+        assert_eq!(mount_name(7), "disk");
+        assert_eq!(mount_name(9), "disk.3");
         for slot in 0..SLOTS {
             assert_eq!(slot_of(&mount_name(slot)), Some(slot));
         }
-        for name in ["usb.1", "usb.8", "usb.02", "usb.", "usbx", "usb.disk", ""] {
+        for name in ["usb.1", "usb.8", "usb.02", "usb.", "usbx", "usb.disk", "disk.1", "disk.4", "disks", ""] {
             assert_eq!(slot_of(name), None, "{name}");
         }
     }
@@ -711,6 +723,28 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, [(String::from("usb.3"), Kind::Directory)]);
+    }
+
+    #[test]
+    fn a_disk_s_files_are_beside_the_sticks_and_only_read() {
+        let (mut m, world) = setup();
+        let disk = STICKS + 1;
+        world.borrow_mut().in_slot[0] = Some(vec![("a", b"1")]);
+        world.borrow_mut().in_slot[disk] = Some(vec![("marker", b"installed")]);
+        world.borrow_mut().read_only[disk] = true;
+        assert_eq!(names(&mut m, ""), ["hello.txt", "usb", "disk.2"]);
+        assert_eq!(read(&mut m, "disk.2/marker"), Ok(b"installed".to_vec()));
+        assert_eq!(m.write("disk.2/marker", 0, b"x"), Err(Status::ReadOnly));
+        assert_eq!(m.remove("disk.2/marker"), Err(Status::ReadOnly));
+        assert_eq!(m.rename("disk.2/marker", "usb/marker"), Err(Status::CrossMount));
+        assert_eq!(m.metadata("disk.2/marker").unwrap().mode & 0o222, 0);
+        // Installed over: what was mounted goes, and what is there now is
+        // mounted by the next listing.
+        world.borrow_mut().in_slot[disk] = None;
+        assert_eq!(read(&mut m, "disk.2/marker"), Err(Status::NoMedium));
+        world.borrow_mut().in_slot[disk] = Some(vec![("marker", b"again")]);
+        assert_eq!(names(&mut m, ""), ["hello.txt", "usb", "disk.2"]);
+        assert_eq!(read(&mut m, "disk.2/marker"), Ok(b"again".to_vec()));
     }
 
     #[test]

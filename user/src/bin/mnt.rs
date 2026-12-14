@@ -32,7 +32,15 @@
 //!
 //! The first of those disks with a FAT, exFAT, ext4 or NTFS volume, or
 //! an encrypted TaajFS one whose key is in /etc/mnt/key, is mounted.
-//! With none it
+//! The other disks' files that are TheTaaJ's own - a system installed on
+//! one - are at /mnt/disk, /mnt/disk.2 and /mnt/disk.3, by the disk's
+//! number in `install --list` (mnt-disks-1): started from a stick, what
+//! is on the PC can be read. Only read: an installed system that is
+//! hibernated trusts that nothing on its disk has changed, and the
+//! installer may write the disk at any time. Each is looked for when it
+//! is asked for, and one installed over meanwhile is mounted anew.
+//!
+//! With no volume for /mnt itself it
 //! serves an empty directory that cannot be changed, so that /mnt is
 //! there and says so.
 //!
@@ -67,13 +75,14 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use fileserver::mounts::{mount_name, Mounted, Mounts, Sticks, SLOTS};
+use fileserver::mounts::{mount_name, Mounted, Mounts, Sticks, DISKS, STICKS};
 use fileserver::{DiskStore, ExFatStore, Ext4Store, FatStore, NtfsStore, Store};
 use taaj::disk::{Disk, DiskError, Region, Window};
 use taaj::files::Files;
 use taaj::keyring::{self, KeyError, Keyring, Waiting as KeyWait};
 use taaj::sealed::{aad, unwrap, TaajCrypto, KEYD_SLOT};
 use taajfs::seal::{OpenError, Sealed};
+use taajfs::device::Look;
 use taajfs::Cache;
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
@@ -766,6 +775,80 @@ fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool, file
     }
 }
 
+/// The two superblocks' first sectors, as they are on a disk now.
+type Supers = [[u8; SECTOR]; 2];
+
+/// Where the TaajFS volume on `disk` is, if there is one in the clear,
+/// and its superblocks. Says nothing: most disks have none, and each
+/// listing asks. (An encrypted one is /mnt's own: `open`.)
+fn installed(disk: &Disk) -> Option<(u64, u64, Supers)> {
+    let (sectors, _) = disk.info().ok()?;
+    let (start, count) = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).unwrap_or((0, sectors));
+    let supers = supers(disk, start)?;
+    let plain = supers.iter().any(|first| {
+        let mut block = taajfs::format::empty_block();
+        block[..SECTOR].copy_from_slice(first);
+        taajfs::format::Superblock::block_is_valid(&block) && taajfs::format::Superblock::parse(&block).features() & taajfs::format::FEATURE_ENCRYPTED == 0
+    });
+    plain.then_some((start, count, supers))
+}
+
+fn supers(disk: &Disk, start: u64) -> Option<Supers> {
+    let mut supers = [[0u8; SECTOR]; 2];
+    for (slot, first) in supers.iter_mut().enumerate() {
+        disk.read(start + (slot * taajfs::format::BLOCK_SIZE / SECTOR) as u64, first).ok()?;
+    }
+    Some(supers)
+}
+
+/// The disks besides the system's (mnt-disks-1), looked up once: they are
+/// there from the start, or not at all.
+struct OtherDisks {
+    disks: [Option<Handle>; DISKS],
+    /// Each one mounted: where its volume starts, and its superblocks
+    /// then. Nobody writes such a disk but the installer, so while they
+    /// are the same it is the same volume.
+    mounted: [Option<(u64, Supers)>; DISKS],
+    /// The superblocks of one that did not mount: said once, not at each
+    /// listing.
+    refused: [Option<Supers>; DISKS],
+}
+
+impl OtherDisks {
+    fn arrive(&mut self, n: usize) -> Option<Mounted> {
+        let handle = self.disks[n]?;
+        let disk = Disk::new(handle);
+        let (start, count, supers) = installed(&disk)?;
+        if self.refused[n] == Some(supers) {
+            return None;
+        }
+        let at = mount_name(STICKS + n);
+        let window = Window::new(abi::block::SECTORS_MAX).ok()?;
+        match DiskStore::mount(Look(Region::new(disk, window, start, count))) {
+            Ok(store) => {
+                println!("[mnt] ready: disk {}'s TaajFS at sectors {start} to {}, at /mnt/{at}, read only", n + 1, start + count - 1);
+                self.mounted[n] = Some((start, supers));
+                Some(Mounted { volume: Box::new(store), read_only: true })
+            }
+            Err(error) => {
+                println!("[mnt] disk {}'s TaajFS did not mount: {error}", n + 1);
+                self.refused[n] = Some(supers);
+                None
+            }
+        }
+    }
+
+    fn present(&self, n: usize) -> bool {
+        let (Some(handle), Some((start, then))) = (self.disks[n], &self.mounted[n]) else { return false };
+        supers(&Disk::new(handle), *start).is_some_and(|now| now == *then)
+    }
+
+    fn left(&mut self, n: usize) {
+        self.mounted[n] = None;
+        println!("[mnt] disk {}: gone, or installed over - no longer at /mnt/{}", n + 1, mount_name(STICKS + n));
+    }
+}
+
 /// usbstorage's name for the stick in `slot`: `usb.disk`, `usb.disk.2`...
 fn stick_name(slot: usize) -> String {
     if slot == 0 { String::from("usb.disk") } else { format!("usb.disk.{}", slot + 1) }
@@ -781,9 +864,11 @@ struct UsbSticks {
     /// When each empty slot was last looked for by a listing (ticks):
     /// a listing looks at most once a second, as each look the registry
     /// does not find, it logs.
-    looked: [Option<u64>; SLOTS],
-    mounted: [Option<Handle>; SLOTS],
-    unknown: [Option<Handle>; SLOTS],
+    looked: [Option<u64>; STICKS],
+    mounted: [Option<Handle>; STICKS],
+    unknown: [Option<Handle>; STICKS],
+    /// The slots after the sticks'.
+    others: OtherDisks,
     /// The file service and keyd: an encrypted stick's key (K184,
     /// tfs-crypt-4).
     files: Option<&'static Files>,
@@ -802,6 +887,9 @@ fn in_drive(handle: Handle) -> bool {
 
 impl Sticks for UsbSticks {
     fn arrive(&mut self, slot: usize, listing: bool) -> Option<Mounted> {
+        if slot >= STICKS {
+            return self.others.arrive(slot - STICKS);
+        }
         if let Some(handle) = self.unknown[slot] {
             if in_drive(handle) {
                 return None;
@@ -847,10 +935,13 @@ impl Sticks for UsbSticks {
     }
 
     fn present(&mut self, slot: usize) -> bool {
-        self.mounted[slot].is_some_and(in_drive)
+        if slot >= STICKS { self.others.present(slot - STICKS) } else { self.mounted[slot].is_some_and(in_drive) }
     }
 
     fn left(&mut self, slot: usize) {
+        if slot >= STICKS {
+            return self.others.left(slot - STICKS);
+        }
         if let Some(handle) = self.mounted[slot].take() {
             let _ = taaj::close(handle);
         }
@@ -877,13 +968,14 @@ fn main() -> i64 {
     // The other disks', at /mnt itself: the first with a volume, looked
     // for once (they are there from the boot, or not at all).
     let mut base: Option<Box<dyn Store>> = None;
+    let mut disks = [None; DISKS];
     if let Some(services) = &services {
-        for name in ["install.disk", "install.disk.2", "install.disk.3"] {
+        for (n, name) in ["install.disk", "install.disk.2", "install.disk.3"].into_iter().enumerate() {
             match services.lookup(name) {
                 Ok(disk) => {
-                    base = open(name, disk, "/mnt", false, false, files, keyring).map(|(store, _)| store);
-                    if base.is_some() {
-                        break;
+                    disks[n] = Some(disk);
+                    if base.is_none() {
+                        base = open(name, disk, "/mnt", false, false, files, keyring).map(|(store, _)| store);
                     }
                 }
                 Err(ServiceError::NotFound) => {}
@@ -892,12 +984,12 @@ fn main() -> i64 {
         }
     }
     let base = base.unwrap_or_else(|| {
-        println!("[mnt] no FAT, exFAT, ext4 or NTFS volume, nor encrypted TaajFS one with its key, on another disk: /mnt is empty but for USB sticks");
+        println!("[mnt] no FAT, exFAT, ext4 or NTFS volume, nor encrypted TaajFS one with its key, on another disk: /mnt is empty but for USB sticks and installed disks");
         Box::new(Nothing { root: true })
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; SLOTS], mounted: [None; SLOTS], unknown: [None; SLOTS], files, keyring };
+    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, mounted: [None; DISKS], refused: [None; DISKS] }, files, keyring };
     let mut mounts = Mounts::new(base, sticks);
     serve::serve("mnt", &mut mounts, requests, look)
 }

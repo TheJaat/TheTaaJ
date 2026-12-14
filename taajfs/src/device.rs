@@ -328,6 +328,39 @@ pub fn discard_pieces(offset: u64, per_block: u64, first: u32, count: u32, granu
     pieces
 }
 
+/// A device only looked at (mnt-disks-1): reads go through, and every
+/// write is refused here, whatever is asked of the volume on it. For
+/// another system's disk - hibernated, it trusts that nothing on its
+/// disk has changed.
+pub struct Look<D>(pub D);
+
+const LOOK_ONLY: DeviceError = DeviceError::new("only looked at: nothing is written");
+
+impl<D: BlockDevice> BlockDevice for Look<D> {
+    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.0.read_block(number, buffer)
+    }
+    fn write_block(&mut self, _: u32, _: &Block) -> Result<(), DeviceError> {
+        Err(LOOK_ONLY)
+    }
+    /// Nothing was written: nothing to wait for.
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.0.read_blocks(first, buffer)
+    }
+    fn blocks(&mut self) -> Option<u32> {
+        self.0.blocks()
+    }
+    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.0.read_medium(number, buffer)
+    }
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        self.0.cache_counts()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

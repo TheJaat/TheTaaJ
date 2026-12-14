@@ -64,6 +64,7 @@ Save `/var/log/system.log` here even if all went well: it lists every device in 
 | `poweroff`, pull the stick out, start the PC *(tried)* | The desktop, from the internal disk |
 | `df` *(tried)* | The size of the whole disk |
 | Start from the stick again, beside the installed disk *(tried)* | The stick's own files, not the internal disk's |
+| There, `ls /mnt`, then `ls /mnt/disk` (`disk.2` for disk 2) *(tried)* | The installed disk's files; changing one is refused |
 
 ### 4. Devices
 
