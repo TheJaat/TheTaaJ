@@ -171,7 +171,8 @@ class Soak:
         """The services init says are running."""
         out = self.m.run("service list", STALL_SECONDS).decode(errors="replace")
         words = [line.split() for line in out.splitlines()]
-        return {w[0] for w in words if len(w) >= 2 and w[1] == "running"}
+        # "term running", and "fs running, restarted once, watched".
+        return {w[0] for w in words if len(w) >= 2 and w[1].rstrip(",") == "running"}
 
     def unasked(self):
         """Restarts since the last fault was over: nobody asked for them."""
@@ -200,7 +201,20 @@ class Soak:
             return f"{kind} {name}"
         if kind == "disk crash":
             n = self.rng.randrange(1, 40)
+            start = self.m.size()
             self.m.type_line(f"disk crash {n}")
+            # It dies in that write, whenever it comes: the writer may be
+            # done first, and the fault then fell in a later step (the
+            # first run). Writes, then, until it has.
+            end = time.monotonic() + 60
+            while b"dying mid-write" not in self.m.since(start):
+                if time.monotonic() > end:
+                    self.problems.append(f"step {self.step}: the disk's driver never died of disk crash {n}")
+                    break
+                try:
+                    self.m.run("write soakd x", 20)
+                except tm.Stall:
+                    break  # `recover` sees to it
             return f"disk crash {n}"
         if kind == "power":
             self.m.cut_power()
