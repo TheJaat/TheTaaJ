@@ -25,6 +25,18 @@ TheJat-WSL's N4, on `1ce403bfc4` / kernel `142b0b9234`: 238 timed parts, 235 pas
    - Cause: the check allowed 20% when no window was clean, a number taken from the worst seen until then.
    - Fix: 20%, or as far as the windows are apart if that is more. With clean windows nothing changes: 1000 ppm, or 5000 with few.
 
+## Results (2026-12-14, on MaK-WSL)
+
+| | |
+|---|---|
+| `aarch64-crashrec-test`, `boot64-test` | passed |
+| `aarch64-uefi-test`, `aarch64-secureboot-test`: the same boot partition | passed |
+| `riscv64-test` | passed, 4 of 4; `smp4` kept 2, 1, 1 and 2 - how near 0 always was |
+| the two RISC-V makes side by side (`make -j4 kernel-riscv64 riscv64-disk`, the library made anew) | before: 4 of 5 builds failed, as in N4; after: 0 of 5 |
+| N4's own logs, checked again | the clock's and `smp4`'s checks accept them |
+
+The first `riscv64-test` run here ended with 0 and had booted nothing: "qemu-system-riscv64 not found ... its boots are not run". The emulator was not on that tree's PATH. It is not counted above.
+
 ## Testing note
 
 - Automated: `make aarch64-crashrec-test`, `make riscv64-test`, `make boot64-test`; `make -j4 kernel-riscv64 riscv64-disk` after `touch libc/c/*.c` for bug 2.
