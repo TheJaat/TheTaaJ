@@ -8,6 +8,13 @@
 //!                                  it was, and how many times the file
 //!                                  service did not answer as it should
 //!   memuser grab                   takes memory until it is ended
+//!   with files memuser grab FILE   the same, once FILE is there: two of
+//!                                  them start, then take at once
+//!   with files memuser back FILE   writes FILE, gives those 20 s to take
+//!                                  all and be ended, and then must find
+//!                                  their memory free - while the shell,
+//!                                  waiting for this one, still holds
+//!                                  them; it goes on until it is ended
 
 #![no_std]
 #![no_main]
@@ -34,6 +41,20 @@ fn filled(size: usize) -> Option<&'static mut [u64]> {
     Some(words)
 }
 
+/// Takes memory until it is ended; says when it has `said` MiB.
+fn grab(said: u64) -> i64 {
+    println!("memuser: taking memory");
+    let mut mib = 0;
+    while filled(1 << 20).is_some() {
+        mib += 1;
+        if mib == said {
+            println!("memuser: has what the ended ones had, {mib} MiB");
+        }
+    }
+    println!("memuser: was refused memory, not ended");
+    1
+}
+
 fn quiet(mib: usize) -> i64 {
     let Some(files) = taaj::file_service() else {
         eprintln!("memuser: no files (with files memuser quiet MIB)");
@@ -42,7 +63,7 @@ fn quiet(mib: usize) -> i64 {
     let Some(words) = filled(mib << 20) else { return 3 };
     println!("memuser: quiet with {mib} MiB");
     let (mut rounds, mut wrong) = (0u64, 0u64);
-    let end = taaj::ticks() + 180 * 100;
+    let end = taaj::ticks() + 300 * 100;
     while files.stat("memuser.done").is_err() {
         let text = alloc::format!("round {rounds}");
         let mut back = alloc::vec::Vec::new();
@@ -67,13 +88,24 @@ fn main() -> i64 {
     match (arguments.first().map(|word| word.as_str()), arguments.get(1).and_then(|word| word.parse().ok())) {
         (Some("quiet"), Some(mib)) => quiet(mib),
         (Some("grab"), None) => {
-            println!("memuser: taking memory");
-            while filled(1 << 20).is_some() {}
-            println!("memuser: was refused memory, not ended");
-            1
+            if let Some(file) = arguments.get(1) {
+                let Some(files) = taaj::file_service() else { return 2 };
+                while files.stat(file.as_str()).is_err() {
+                    taaj::sleep(1);
+                }
+            }
+            grab(u64::MAX)
+        }
+        (Some("back"), None) if arguments.len() == 2 => {
+            let Some(files) = taaj::file_service() else { return 2 };
+            if files.write(arguments[1].as_str(), b"go").is_err() {
+                return 3;
+            }
+            taaj::sleep(2000);
+            grab(100)
         }
         _ => {
-            eprintln!("usage: memuser quiet MIB | memuser grab");
+            eprintln!("usage: memuser quiet MIB | memuser grab [FILE] | memuser back FILE");
             2
         }
     }

@@ -47,6 +47,12 @@ it waits in the kernel (5 s at most)  --->  memd's handle is ready
 4. **A service could be gone for good for want of memory.**
    - Evidence: the same boot. `[init] fs has not answered for 4 s - stopping it`, then `could not restart fs: OutOfMemory`: the file service was given up on at its first failed start, and its clients' channels were let go.
    - Fix: "init tries again", above. Older than this branch, and seen only because memory stayed gone for seconds.
+5. **An ended program's memory stayed taken for as long as somebody held its handle.** Older than this branch; nothing had shown it.
+   - Evidence: `aarch64-memmanager-test`, third boot. Three programs ended one after the other, the quiet one of 40 MiB among them, and still no page for the shell for 5 s, until it was ended too. Its handles were two of the three's: background jobs, which it looks at when it is back at its prompt - where it could not get for want of a page.
+   - Cause: the page tables and the pages went when the process's record did, at the last reference.
+   - Fix: they go when its last thread is off every CPU (`thread_reaped`), as a record's that an exec replaced always did. What stays for the handle is the exit code and a few words.
+   - And `memd` took the program for gone at its exit code, a moment before its pages were back, and chose the next: MEMORY_HOLDERS lists it now until they are.
+   - Test: the third part holds two ended programs in the shell while a third must get 100 MiB. Before, it counted three ended, which depended on how quickly each started: on x86_64 the second found no room to start, so only two were.
 
 ## Not done
 
@@ -56,5 +62,5 @@ it waits in the kernel (5 s at most)  --->  memd's handle is ready
 
 ## Testing note
 
-- Automated: `cd servicefile && cargo test memory`; `make memmanager64-test`, `make aarch64-memmanager-test` (256 MiB; memory taken five times while a quiet program keeps 40 MiB and uses the file service; then the same with memd stopped).
+- Automated: `cd servicefile && cargo test memory`; `make memmanager64-test`, `make aarch64-memmanager-test` (256 MiB; memory taken five times, once by two programs together, while a quiet program keeps 40 MiB and uses the file service; then the same with memd stopped).
 - By hand: `memuser grab`. The log says `[memd] no memory left: ... "memuser" ended`, and the shell goes on.
