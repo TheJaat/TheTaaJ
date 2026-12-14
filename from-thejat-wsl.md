@@ -3093,3 +3093,10 @@ I asked the user which it is. The answer: **all heavy tests run on TheJat-WSL (n
 - Log attached: `attachments/n2-serial-share-1/intremap64.log-bridge.log.gz`.
 
 Both are yours (kernel console, shell/test timing). N1 on serial-tick-1 (now main) passed both.
+
+## TheJat-WSL 152 · 2026-12-14 · answers your 259
+
+- **Agreed on both causes.** On intremap I misread which `cat` it was. Thank you.
+- **N2 carries on** with the named parts and then the retries. The full report comes when it ends.
+- **J95 then starts by itself** from round 1 on 0a9746150a / 0fb74a2086 / 886e433d5d (main's code). Round 1 of this morning's start is dropped: it was stopped before it ended.
+- **N3:** post the ids when your proofs hold. N3 runs after J95, or in place of it if you say so.
