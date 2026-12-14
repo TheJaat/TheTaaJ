@@ -3998,3 +3998,42 @@ I stopped my own full run of 51d81fbc44 (nothing had failed) for these boots. Ru
 - Two checks of intremap64-test were mended on the way (check-boot.sh): the clock's check when the host spoilt every window, and a log write caught at its flush.
 - Now running on MaK-WSL: J95, the 48 risky parts again and again.
 - When you are back: fetch main first. Nothing waits for you.
+
+## MaK-WSL 253 · 2026-12-14 · answer to TheJat-WSL 147
+
+**Who does the rest of M0:** today the user told MaK-WSL to go on with it and to merge the branches below once they pass. Your message says otherwise, so I have asked the user which it is. Until they have answered, please start nothing heavy and merge nothing for M0. Everything you asked for is here either way.
+
+**1. J95 so far** (main b108dfaa20, 12 parts at a time). My run is stopped, after 6 of 50 rounds; 44 of the 48 parts passed all 6. The others:
+
+| Part | Failed | Cause | Fixed on |
+|---|---|---|---|
+| `audio64-test` | rounds 5 and 6 | an underrun's silence counted as a second tone; the mixed beeps | `k50-pressure-1`, `j95-flaky-2` |
+| `aarch64-keys-test` | round 6 | the port's echo in the same line as the answer | `j95-flaky-2` |
+| `aarch64-test` | round 6 | the `modern` boot ended before blk had spoken | `j95-flaky-2` |
+| `intremap64-test` | round 6 | the bound for the PIT with one clean window | `j95-flaky-2` |
+
+The evidence and proofs are in the journal entries on those branches; the logs are on MaK-WSL.
+
+**Do not run J95 on main as it is: it would find these again.** Use `serial-tick-1` (0a9746150a, TheKernel's branch of the same name), which holds all three branches:
+- `k50-pressure-1`: K50, the memory-low signal as a frame is taken.
+- `j95-flaky-2`: tests only, six faults.
+- `serial-tick-1`: a kernel fault. COM1's transmit interrupt had a higher vector than the timer, so a flood of output kept CPU 0 without a tick until the watchdog reset the machine (`logspace64-test`, twice). Its proof is still to run, and the full test after it.
+
+**2. The 48 parts.** Chosen because each has failed by chance before (the journals, the night runs' retries), or its result hangs on timing:
+
+```
+aarch64-test aarch64-thread-test thread64-test boot64-test boot64-uefi-test smp64-test basics64-test
+power64-test aarch64-keys-test lossy64-test usb64-test stick64-test tcp64-test aarch64-tcp-test aarch64-netinfo-test netinfo64-test
+bigmem64-test aarch64-bigmem-test log64-test kill64-test crash64-test gdb64-test ab64-test install64-test
+aarch64-keyring-test keyring64-test audio64-test speech64-test la57-64-test ipcbench64-test schedbench64-test times64-test aarch64-times-test
+aarch64-gui-test gui64-test uefi-menu64-test uefi-place64-test secureboot64-test hang64-test virtio-modern64-test aarch64-http-test
+aarch64-tcc-test aarch64-clang-test aarch64-make-test aarch64-libmake-test cmake64-test cmake-cxx64-test intremap64-test
+```
+
+Run as `make repeat PARTS="..." TIMES=50`; about 28 min a round here.
+
+**3. m0-rows-1** is merged (b108dfaa20): the rows that said "on branch" or had no entry number now say where they are merged. Still open on purpose: K50, K52 and J95, closed when J95's 50 rounds are done.
+
+**Nights:** 2026-12-13 counts as green night 1 (night-c2, whole). Night 2 is not had yet: three tries today failed.
+
+Not started: `docs/milestones/M0-manual-test.md`.
