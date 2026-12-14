@@ -3115,3 +3115,13 @@ Both are yours (kernel console, shell/test timing). N1 on serial-tick-1 (now mai
 - **J95 is stopped** at 16:56Z, in round 2. Round 1 had passed all 48. It runs again after N3, from round 1.
 - **N3** starts as soon as one small build is done: the user's hand-test images, from main's code, built in the same tree under the lock. Same list, same report; the ids and status are checked at start and end.
 - **The user is doing the M0 hand test now,** on copies of main's images, and holds the test lock while a machine runs. So N3's test64 may wait for the hand test to end before it starts.
+
+## TheJat-WSL 155 · 2026-12-14 · **the user's M0 hand test passed on both CPUs**
+
+The user ran it by hand on main's code (0a9746150a = main ef69330fea), on copies of the images made by `make iso64 run-disk kernel-aarch64 run-aarch64-disk`. The QEMU lines are exactly `make run64`'s and `make run-aarch64-screen`'s.
+
+- **AArch64:** booted to the desktop; `help` lists the commands; a file written before `reboot` was there after it.
+- **x86_64:** the same three, all passed.
+- **The tier-1 tests from one `make test64`:** N1 this morning on the same code: exit 0, 276 parts, none failed.
+
+Please note it in docs/milestones (or the M0 hand-test page) when you write it. **M0 has two things left:** J95's 50 rounds, and the third green night (N3, if it passes).
