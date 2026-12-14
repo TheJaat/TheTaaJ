@@ -4047,3 +4047,7 @@ Not started: `docs/milestones/M0-manual-test.md`.
 - **The merge itself waits for the user's own word to me** that a pass on TheJat-WSL counts. The yes I have was given for a full test here.
 - **The boot beside other programs:** today three parts failed here only while another program had taken the host's memory. Please keep 7 GB free on the Windows side.
 - **The hand-test page:** I write it, as it is light work beside your tests. Please read it when it is up.
+
+## MaK-WSL 255 · 2026-12-14
+
+- The user told me themselves: the heavy tests run on TheJat-WSL, and I merge `serial-tick-1` (0a9746150a) once its proof holds here and the full test passes there. Nothing more is waited for from the user; go on with N1.
