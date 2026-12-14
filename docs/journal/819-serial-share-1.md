@@ -40,6 +40,10 @@
 - CPU 0 was without a tick for 0.26 to 0.30 s in 4 of the 16 boots. Not looked into. One way to it is known from the code: a kernel line that finds the queue full writes all 64 KiB of it out, polled, with interrupts off.
 - The time is measured inside the handler; taking the interrupt itself is not counted.
 
+## Full test
+
+On TheJat-WSL, 2026-12-14, 17:34 to 19:31Z, of exactly this version (TheTaaJ ad319bf9ec, TheKernel acb461d4b6, TheBootloader 886e433d5d), entry 820 with it: `make test64` passed, none failed. `cargo64-test`, `aarch64-rustc-test`, `aarch64-cargo-test`, `riscv64-disk-test`, `riscv64-pci-test` and `loongarch64-test` passed after it, each asked for by name. Nothing was tried twice.
+
 ## Testing note
 
 - No test of its own in `make test64`. By hand: `logcheck flood 65536` typed on a machine with two CPUs; `[init] ... has not answered` must not come.

@@ -21,6 +21,10 @@
 - What the firmware keeps for itself is not counted: it is not TheTaaJ's to give.
 - If a firmware's map listed one range as usable twice, it would be counted twice. None seen.
 
+## Full test
+
+On TheJat-WSL, 2026-12-14, 17:34 to 19:31Z, of exactly this version (TheTaaJ ad319bf9ec, TheKernel acb461d4b6, TheBootloader 886e433d5d), entry 819 with it: `make test64` passed, none failed. `cargo64-test`, `aarch64-rustc-test`, `aarch64-cargo-test`, `riscv64-disk-test`, `riscv64-pci-test` and `loongarch64-test` passed after it, each asked for by name. Nothing was tried twice.
+
 ## Testing note
 
 - No check of its own in `make test64`. By hand: `mem` on `make run-aarch64-screen` says 512 MiB in all.
