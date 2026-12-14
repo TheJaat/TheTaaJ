@@ -255,9 +255,16 @@ static CRASH_AT: AtomicU64 = AtomicU64::new(0);
 /// which tick, 0 for not at all; and whether only its writes do.
 static FAILS_UNTIL: AtomicU64 = AtomicU64::new(0);
 static FAILS_WRITES: AtomicU64 = AtomicU64::new(0);
+/// A FAIL that starts at a write: how many writes until it does (0 for
+/// none waiting), and its ticks then.
+static FAIL_IN: AtomicU64 = AtomicU64::new(0);
+static FAIL_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether this request is to fail now, as the FAIL test asked.
 fn failing(op: Option<u8>) -> bool {
+    if matches!(op, Some(block::WRITE | block::WRITE_MANY)) && FAIL_IN.load(Ordering::Relaxed) != 0 && FAIL_IN.fetch_sub(1, Ordering::Relaxed) == 1 {
+        FAILS_UNTIL.store(crate::ticks() + FAIL_TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     let until = FAILS_UNTIL.load(Ordering::Relaxed);
     until != 0 && block::fails(op, FAILS_WRITES.load(Ordering::Relaxed) != 0) && crate::ticks() < until
 }
@@ -336,10 +343,17 @@ fn answer_other(device: &mut impl Device, name: &str, request: &[u8], reply: &mu
         println!("[{name}] asked to die in the middle of write {writes} from now");
         reply[0] = block::OK;
         (1, 0)
-    } else if let Some((ticks, only_writes)) = block::fail_ticks(request) {
+    } else if let Some((ticks, from, only_writes)) = block::fail_ticks(request) {
         FAILS_WRITES.store(u64::from(only_writes), Ordering::Relaxed);
-        FAILS_UNTIL.store(crate::ticks() + ticks, Ordering::Relaxed);
-        println!("[{name}] asked to fail: every {} an error for {ticks} ticks", if only_writes { "write" } else { "read and write" });
+        let what = if only_writes { "write" } else { "read and write" };
+        if from == 0 {
+            FAILS_UNTIL.store(crate::ticks() + ticks, Ordering::Relaxed);
+            println!("[{name}] asked to fail: every {what} an error for {ticks} ticks");
+        } else {
+            FAIL_TICKS.store(ticks, Ordering::Relaxed);
+            FAIL_IN.store(u64::from(from), Ordering::Relaxed);
+            println!("[{name}] asked to fail: every {what} an error for {ticks} ticks, from write {from} from now");
+        }
         reply[0] = block::OK;
         (1, 0)
     } else if failing(request.first().copied()) {

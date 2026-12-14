@@ -113,6 +113,14 @@ def one_run(a, run, base_disk):
         count = 1000
     try:
         m.start()
+        if kind in ("fails", "worn"):
+            # Armed before the writes too, at a write the guest counts:
+            # typing it after a number of acks took a second, in which
+            # KVM wrote them all (disk-gone-1).
+            seconds = rng.randrange(1, 11)
+            n = rng.randrange(1, 400)
+            result["what"] = f"disk {kind} {seconds} s from write {n}"
+            m.run(f"disk fail {seconds}{' writes' if kind == 'worn' else ''} at {n}", 30)
         if kind == "disk":
             # Armed before the writes: the driver dies in its Nth write
             # from now (killcheck's, or logd's), a moment the guest times.
@@ -124,7 +132,7 @@ def one_run(a, run, base_disk):
         # The fault: once `after` files are acked, and up to 50 ms more -
         # a random point of the writes (typing the fault's line takes
         # a moment more; the power cut none).
-        after = rng.randrange(0, 150) if kind != "disk" else 0
+        after = rng.randrange(0, 150) if kind not in ("disk", "fails", "worn") else 0
         deadline = time.monotonic() + 120
         while len(tm.acked(m.text())) < after and time.monotonic() < deadline and m.alive():
             time.sleep(0.01)
@@ -156,13 +164,12 @@ def one_run(a, run, base_disk):
             if not m.wait_for(b"[memd] no memory left", 30, since=before):
                 result["problems"].append("the memory never ran out")
         elif kind in ("fails", "worn"):
-            seconds = rng.randrange(1, 11)
-            result["what"] = f"disk {kind} {seconds} s after {delay} acked"
-            m.run(f"disk fail {seconds}{' writes' if kind == 'worn' else ''}", 30)
-            if kind == "worn" and b"Hello from the host" not in m.run("cat welcome", 30):
-                result["problems"].append("a file could not be read while writes failed")
-            if b'"killcheck" exited with code' in m.text().split(b"asked to fail")[0]:
+            # Armed above. Meanwhile what is on the disk is still read.
+            m.wait_for(b"asked to fail", 30, since=0)
+            if not m.wait_for(b"cannot write the disk", 60, since=0):
                 result["missed"] = True
+            if kind == "worn" and not result.get("missed") and b"Hello from the host" not in m.run("cat welcome", 30):
+                result["problems"].append("a file could not be read while writes failed")
             if not m.wait_for(b"[fs] ready: TaajFS on the disk", 60, since=before) and not result.get("missed"):
                 result["problems"].append("the file service did not use the disk again")
         elif kind == "display":

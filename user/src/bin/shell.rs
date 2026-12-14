@@ -287,7 +287,7 @@ const HELP: &[(&str, &str)] = &[
     ("given", "given   say what it was given\n"),
     ("with", "with files COMMAND   run COMMAND with the files too (readonly: to read)\nwith programs COMMAND   the files, and it may start programs (clang x.c -o x)\n"),
     ("fs", "fs stall SECONDS   a test: the file service goes silent\n"),
-    ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk fail SECONDS [writes]   a test: every read and write of the disk, or every write, fails\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
+    ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk fail SECONDS [writes] [at N]   a test: every read and write of the disk, or every write, fails (from the Nth write)\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
     ("display", "display layout NAME   the keyboard's layout: us, dvorak\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
     ("services", "services [NAME]   the services the shell can ask for; ask for one\n"),
     ("poweroff reboot", "poweroff, reboot   stop the services, then switch the machine off or reset it\n"),
@@ -2110,13 +2110,14 @@ impl Shell {
                 }
             }
             // The test of a disk that fails for a while (disk-gone-1).
-            ("fail", Some(Ok(seconds @ 1..=30)), which @ (None | Some("writes"))) => {
-                let only = if which.is_some() { abi::block::FAIL_WRITES } else { 0 };
-                let mut request = [0u8; abi::block::REQUEST_SIZE];
-                request[0] = abi::block::FAIL;
-                request[1..].copy_from_slice(&(only | (seconds * 100)).to_le_bytes());
+            // `disk fail SECONDS [writes] [at N]`: from the Nth write on.
+            ("fail", Some(Ok(seconds @ 1..=30)), rest) if fail_words(rest).is_some() => {
+                let (only, from) = fail_words(rest).unwrap_or((false, 0));
+                let request = abi::block::fail_request(seconds * 100, from, only);
+                let what = if only { "write" } else { "read and write" };
                 match disk.raw(&request, None) {
-                    Ok(()) => say!(self, "disk: every {} fails for {seconds} s\n", if which.is_some() { "write" } else { "read and write" }),
+                    Ok(()) if from == 0 => say!(self, "disk: every {what} fails for {seconds} s\n"),
+                    Ok(()) => say!(self, "disk: every {what} fails for {seconds} s, from write {from} from now\n"),
                     Err(error) => say!(self, "disk: {}\n", error.describe()),
                 }
             }
@@ -2148,7 +2149,7 @@ impl Shell {
                 }
                 Err(failed) => say!(self, "disk check: FAILED - {failed}\n"),
             },
-            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk fail SECONDS [writes], disk crash WRITES, disk crash at SECTOR\n"),
+            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk fail SECONDS [writes] [at N], disk crash WRITES, disk crash at SECTOR\n"),
         }
     }
 
@@ -5157,4 +5158,17 @@ impl lineedit::complete::Sources for Completing<'_, '_> {
         let Some(text) = read_whole(files, pkg::active::LIST, COMPLETE_FILE_MAX) else { return Vec::new() };
         pkg::active::Active::parse(&text).map(|active| active.packages.into_iter().map(|(name, _)| name).collect()).unwrap_or_default()
     }
+}
+
+/// What follows `disk fail SECONDS`: "writes" for the writes alone, then
+/// "at N" for from the Nth write on (disk-gone-1). None if neither.
+fn fail_words(rest: Option<&str>) -> Option<(bool, u32)> {
+    let mut words = rest.unwrap_or("").split_whitespace().peekable();
+    let only = words.next_if_eq(&"writes").is_some();
+    let from = match (words.next(), words.next()) {
+        (None, _) => 0,
+        (Some("at"), Some(n)) => n.parse::<u32>().ok().filter(|&n| (1..0x8000_0000).contains(&n))?,
+        _ => return None,
+    };
+    words.next().is_none().then_some((only, from))
 }
