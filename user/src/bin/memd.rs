@@ -45,9 +45,8 @@ fn main() -> i64 {
             return 2;
         }
     };
-    let me = taaj::process_id();
     // Once, for nothing: every page it will use is there afterwards.
-    let _ = choose(holders(manager, &mut words), me);
+    let _ = choose(holders(manager, &mut words));
     println!("[memd] ready: with no memory left, the program that has the most ends, and no service");
     loop {
         if let Err(error) = taaj::object_wait(&[manager]) {
@@ -58,7 +57,7 @@ fn main() -> i64 {
         if !waited_for(manager) {
             continue;
         }
-        let Some(chosen) = choose(holders(manager, &mut words), me) else {
+        let Some(chosen) = choose(holders(manager, &mut words)) else {
             println!("[memd] no memory left, and no program to end for it");
             taaj::sleep(END_WAIT);
             continue;
