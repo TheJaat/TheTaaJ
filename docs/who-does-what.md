@@ -287,6 +287,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `memory-manager-1` on `registry-hold-1` - Milestone 2 part A, K86's rest: with no memory left a program waits, and `memd`, a new service, ends the one that has the most, never a service. System calls 92 to 94 are taken (rule 16) (journal NNN-memory-manager-1) | `memory-manager-1` |
 | MaK-WSL, 2026-12-14: `crash-count-1` on `memory-manager-1` - Milestone 2 part A, K148: a service stopped on purpose no longer counts as a death of the request it had in hand; the network service refuses a request that killed it twice (journal NNN-crash-count-1) | `crash-count-1` |
 | MaK-WSL, 2026-12-14: `service-kill-1` on `crash-count-1` - Milestone 2 part A, K214: `service kill NAME`, a crash put in by init; `soak64`'s and `faults64`'s service faults really kill, and every fault must show in the log that it happened (journal NNN-service-kill-1) | `service-kill-1` |
+| MaK-WSL, 2026-12-14: `watchdog-wdat-1` on `service-kill-1` - Milestone 2 part A, K223: the hardware watchdog that the firmware describes (ACPI's WDAT: AMD's and newer Intel PCs'), and no watchdog counting while the PC sleeps (journal NNN-watchdog-wdat-1) | `watchdog-wdat-1` |
 
 ### Now: TheJat-WSL
 

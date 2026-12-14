@@ -87,6 +87,7 @@ Filled in as each milestone's simulated half is finished. Known already:
 
 | Milestone | Needs real hardware |
 |---|---|
+| 2, reliable | The log's `[watchdog]` line: which hardware watchdog was found, or why none (`log -a`) |
 | 6, speed | Every comparison with Linux, on the same PC; the time from the power button to the desktop |
 | 7, laptop | Battery, lid, sleep and wake, temperature, touchpad, Wi-Fi, Bluetooth, the laptop's own sound |
 | 8, desktop | The graphics card's driver; two real monitors |

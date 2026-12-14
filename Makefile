@@ -1879,7 +1879,7 @@ suspend64-test: iso64 cprogs64 tfstool-rs
 	@# Boot 3 (4 CPUs, suspend-2) runs threadcheck after the wake: not one
 	@# of DISK_PROGRAMS, so put in /bin here, as the run disk has it.
 	@$(call put-program,$(SUSPEND64_LOG).disk,threadcheck,$(USER_BIN)/threadcheck)
-	@$(KERNEL64_DIR)/scripts/suspend-test.sh $(ISO64_IMG) $(SUSPEND64_LOG).disk $(SUSPEND64_LOG) $(CURDIR)/tools/fake-ssdt.py
+	@$(KERNEL64_DIR)/scripts/suspend-test.sh $(ISO64_IMG) $(SUSPEND64_LOG).disk $(SUSPEND64_LOG) $(CURDIR)/tools/fake-ssdt.py $(CURDIR)/tools/fake-wdat.py
 	@echo "suspend64-test passed"
 
 # The file service holds a suspend until its data is safe (fs-suspend-1,
@@ -2639,7 +2639,7 @@ crash64-test: build-bootloader user64 cprogs64 tfstool-rs mkiso
 .PHONY: hang64-test
 hang64-test: build-bootloader user64 cprogs64 tfstool-rs mkiso
 	$(call make-test-disk,$(BUILD_DIR)/hang64.disk)
-	@$(KERNEL64_DIR)/scripts/hang-test.sh $(STAGE1_BIN) $(STAGE2_BIN) $(BUILD_DIR)/hang64.disk $(BUILD_DIR)
+	@$(KERNEL64_DIR)/scripts/hang-test.sh $(STAGE1_BIN) $(STAGE2_BIN) $(BUILD_DIR)/hang64.disk $(BUILD_DIR) $(CURDIR)/tools/fake-wdat.py
 	@echo "hang64-test passed"
 
 # The gdb stub (K198): a kernel built for gdb waits for it on COM2; gdb
