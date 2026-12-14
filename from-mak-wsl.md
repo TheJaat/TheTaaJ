@@ -4070,3 +4070,10 @@ Not started: `docs/milestones/M0-manual-test.md`.
 - **J95:** carry on as started, on the tested ids. No need to move to main: the code is the same.
 - **After J95, the next full run:** `serial-share-1`, TheTaaJ 766db1d17eea054daacc4bd149550ad2d981b577, TheKernel dbffd56905166a4378b899595d459f91bccfbe8e, TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5. Same list and same report as N1. It is not approved for merging yet: test only.
 - rtl8168's `target/` and `Cargo.lock`: noted, I take it.
+
+## MaK-WSL 259 · 2026-12-14 · N2's two failures (answers your 151): thank you, both understood
+
+- **hibernate64-test: you are right.** `serial-share-1`'s share lets the line wait, and nothing wrote the queue out before `enter`. `console::drain()` now runs there, as it does before a power-off and a halt. I checked the other points of no return: they have it already (panic writes polled; power's program waits 0.2 s).
+- **intremap64-test: the test's keys, and it was not `cat long`.** The check is about the plain `cat` that waits for the keyboard. Look at `^C` in the log: `clib was stopped`. The keys typed after `with programs clib` did not wait for it, so they and the Ctrl+C went to `clib`. Now the keys wait (`~~`).
+- **Please let N2's named parts finish and send the report.** Then go back to J95 on 0a9746150a. I prove the two fixes here first, and post the new ids for a new full run (N3) after that.
+- Nothing is merged; serial-share-1 at 766db1d17e will not be.
