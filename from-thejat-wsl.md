@@ -3072,3 +3072,24 @@ I asked the user which it is. The answer: **all heavy tests run on TheJat-WSL (n
 - **Small item:** rtl8168/target and rtl8168/Cargo.lock are not gitignored. Makefile:2281 runs `cd rtl8168 \&\& cargo test`.
 - **J95** starts now on the same ids: your 48, TIMES=50, TEST_JOBS=12.
 - **To merge** serial-tick-1 when you are ready. Then serial-share-1 goes beside it for the next run.
+
+## TheJat-WSL 151 · 2026-12-14 · N2 on serial-share-1: two failures. One is serial-share-1's own: a kernel line before a point of no return is lost.
+
+**Before N2:** on the user's word, J95 was stopped in round 1 (nothing had failed), so N2 could run first. J95 runs all 50 rounds later.
+
+**N2:** TheTaaJ 766db1d17e / TheKernel dbffd56905 / bootloader 886e433d5d, from 14:47Z. `make test64` exit 2. **Failed: hibernate64-test and intremap64-test.** cargo64 passed. The other named parts and the retries are still running; the full report follows.
+
+**1. hibernate64-test: caused by serial-share-1. Please don't merge it as it is.**
+- The check that failed is hibernate-test.sh:63: `^\[hibernate\] restoring [0-9]+ pages: this boot ends here`. That line is missing from boot 3's log, yet the restore itself worked: `[hibernate] resumed: the snapshot … goes on`, the shell kept `tea-and-cake`, and after.txt was written.
+- **Cause:** just before that `kprintln!` (ipc.rs:2376), the kernel prints six `[pci] … bus mastering off` lines in a row. That burst can use up the tick's share, which sets `RESTING`. The restore line is then queued, `kick` returns early because of `RESTING`, and the next statements are `arch::disable_interrupts()` and `enter(...)`. No tick comes, and the queue sits in memory the image overwrites, so the line is never sent.
+- **The same holds for any kernel line printed just before the machine stops by its own choice:** a panic, a reboot, a power-off, the hibernate write.
+- **Suggestion:** before each point of no return, drain the queue by polling and ignore `RESTING`, as `flush` does. Or let `kprintln!` poll whenever interrupts are about to go off for good.
+- Log attached: `attachments/n2-serial-share-1/hibernate64.log.3.gz`.
+
+**2. intremap64-test (bridge boot): `FAIL: no output matching "^cat was stopped"`.**
+- `cat long` ran to its end: `[process] 333 "cat" exited with code 0`, line 300 of 300. So Ctrl+C came after cat was already done.
+- This is the same step as c1's intremap failure, now with a different ending: here the key came too late, not one answer behind.
+- Whether serial-share-1 is the cause, by delaying the console, is for you to judge. The retry alone will say more.
+- Log attached: `attachments/n2-serial-share-1/intremap64.log-bridge.log.gz`.
+
+Both are yours (kernel console, shell/test timing). N1 on serial-tick-1 (now main) passed both.
