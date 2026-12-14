@@ -35,6 +35,11 @@ it waits in the kernel (5 s at most)  --->  memd's handle is ready
 | memd's own memory | Used once at the start, so it asks for none later; the kernel never makes it wait | Memory kept apart for it in the kernel |
 | No memd, or a memd that does nothing | As it was before: whoever asks is ended, after 5 s at most | Waiting without an end |
 
+## Bugs
+
+1. **`memd` ended five times at its start, and the machine went on without it.** Its first boot: `[memd] no manager's handle: InvalidHandle`. It asked with handle 0; a program's first handle is `startup_handle(0)`, which is 1. Fixed there. The boot showed the other half by itself: with no memd, whoever asks next is ended, as before.
+2. **`aarch64-memmanager-test` passed without a boot.** It stood in the Makefile above the line that looks for QEMU's ARM machine (`HAVE_A64`), and `ifeq` is read where it stands: "not found ... not run", exit 0. Moved below it. No other test stands so (every `ifeq` of `HAVE_A64`, `HAVE_CC`, `HAVE_CLANG` looked at against where it is set).
+
 ## Not done
 
 - **A system call that needs a page** for its answer (a read into memory never touched) still fails with `OutOfMemory`, as before: it may hold the kernel's locks, and cannot wait there. The same for starting a program.

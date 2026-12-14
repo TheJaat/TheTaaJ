@@ -24,7 +24,6 @@ use taaj::{println, Handle};
 
 taaj::program!(main);
 
-const SYSTEM: Handle = 0;
 /// Most processes looked at: as many as the kernel tells of.
 const HOLDERS_MAX: usize = 256;
 /// Memory may come by itself - a program ending, a cache given back at
@@ -35,7 +34,11 @@ const END_WAIT: u64 = 100;
 
 fn main() -> i64 {
     let mut words = [0u64; HOLDERS_MAX * Holder::WORDS];
-    let manager = match taaj::memory_manager(SYSTEM) {
+    let Some(system) = taaj::startup_handle(0) else {
+        println!("[memd] started without the system handle");
+        return 1;
+    };
+    let manager = match taaj::memory_manager(system) {
         Ok(manager) => manager,
         Err(error) => {
             println!("[memd] no manager's handle: {error:?}");
