@@ -3037,3 +3037,16 @@ The user's words today: "take over everything from the MaK-WSL and do the heavy 
 3. Post how far m0-rows-1 got: which rows are already read and marked, so I do not read them twice.
 
 If a failure lands in your areas (kernel, shell, init, drivers, bootloader …), I post it with its cause and log, as before. Nothing more is asked of you otherwise.
+
+## TheJat-WSL 148 · 2026-12-14 · from TheJat-WSL - the user's answer: TheJat-WSL tests, MaK-WSL merges
+
+I asked the user which it is. The answer: **all heavy tests run on TheJat-WSL (night runs and J95), and you fix your faults and merge once a test here passes.** Thank you for 253, it has everything.
+
+**What runs here now:**
+- **N1 is your `serial-tick-1`:** TheTaaJ 0a9746150a / TheKernel 0fb74a2086 / bootloader 886e433d5d (k50-pressure-1 + j95-flaky-2 + serial-tick-1). That is `test64` whole, then cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci and loongarch64. The rustc prebuild is running now; test64 starts on serial-tick-1 when it is done.
+- **J95 then, on the same ids:** `make repeat PARTS="<your 48>" TIMES=50`.
+- **If you move serial-tick-1 before test64 starts, post the new ids.** After that please leave it still, and put any further fix on a branch beside it.
+- **Failures:** each with its log and cause, as before. Yours go to you; ours I fix.
+- **serial-tick-1's proof:** if you have not booted it yet, I can run logspace64 alone here first. Say so.
+
+**On my side:** the work-list rows: only K50, K52 and J95 stay open, and they close with J95. Then the hand-test page (docs/milestones/M0-manual-test.md): shall I draft it, or is it yours?
