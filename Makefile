@@ -1427,6 +1427,7 @@ run64-stick-uefi: stick64
 # (tools/handtest/pc.sh). `make pc64` builds it all anew, in build/pc/;
 # `make run64-pc` starts it and builds nothing, so what was written stays;
 # `make run64-pc PC_STICK=no` starts it with TheTaaJ's stick pulled out.
+# PC_ARGS: more of QEMU's arguments.
 PC_DIR = $(BUILD_DIR)/pc
 PC_STICK ?= yes
 .PHONY: pc64 run64-pc handtest64-test
@@ -1437,7 +1438,7 @@ pc64: stick64
 
 run64-pc:
 	@args=$$(OVMF=$(OVMF) tools/handtest/pc.sh args $(PC_DIR) $(if $(filter no,$(PC_STICK)),no,$(PC_DIR)/stick.img)) || exit 1; \
-	    exec qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -serial stdio $$args -netdev user,id=n0 -device e1000e,netdev=n0
+	    exec qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -serial stdio $$args -netdev user,id=n0 -device e1000e,netdev=n0 $(PC_ARGS)
 
 # The steps of those tests, typed on that PC.
 HANDTEST64_LOG = $(BUILD_DIR)/handtest-64

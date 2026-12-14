@@ -55,6 +55,8 @@ said live '^install: disk 1: 8192 MiB$' "the internal disk was not offered"
 said live '^hello$' "a file was not kept"
 said live '^hello from the fat32 stick$' "the FAT32 stick was not read"
 said live '^hello from the ext4 stick$' "the ext4 stick was not read"
+said live '^address  10[.]0[.]2[.]15/24$' "the network card got no address"
+said live '^empty$' "the NTFS stick was not listed"
 said live '^one$' "the FAT32 stick was not written"
 said live '^two$' "the exFAT stick was not written"
 said live '^install: done - the machine can boot TheTaaJ from disk 1' "it was not installed"
@@ -63,10 +65,12 @@ echo "Installed, the stick out (log: $LOG.installed)..."
 boot installed "$(typed 'df' 'cat keep' 'service list' 'service restart fs' 'cat keep' 'service restart net' 'netinfo' \
     'service restart display' 'service kill dev' 'service status dev') $(keys 'service stall init') ret \
     see~~:init,does,not,answer $(keys 'cat keep') ret ~~ \
-    $(typed 'setting set test.hand yes' 'write after reboot' 'log -n 5' 'echo == end ==') !system_powerdown" no
+    $(typed 'setting set test.hand yes' 'write after reboot' 'echo == end ==') !system_powerdown" no
 said installed '^hello$' "the installed disk does not hold the file"
 [ "$(grep -acE '^hello$' "$LOG.installed.text")" = 3 ] || fail "$LOG.installed: a file was not read after the file service or init was started again"
-said installed '^.*restarted once' "a killed service was not started again"
+said installed '^dev running, restarted once, watched$' "a killed service was not started again"
+[ "$(grep -acE '^address  10[.]0[.]2[.]15/24$' "$LOG.installed.text")" = 1 ] || fail "$LOG.installed: no address after the network service was started again"
+[ "$(grep -acE '^.display. window 1 .terminal. opened' "$LOG.installed.text")" = 2 ] || fail "$LOG.installed: the terminal did not come back with the display"
 said installed '^\[keeper\] init does not answer - stopping it' "a hung init was not found"
 
 echo "And once more (log: $LOG.again)..."

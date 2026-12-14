@@ -288,6 +288,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `crash-count-1` on `memory-manager-1` - Milestone 2 part A, K148: a service stopped on purpose no longer counts as a death of the request it had in hand; the network service refuses a request that killed it twice (journal NNN-crash-count-1) | `crash-count-1` |
 | MaK-WSL, 2026-12-14: `service-kill-1` on `crash-count-1` - Milestone 2 part A, K214: `service kill NAME`, a crash put in by init; `soak64`'s and `faults64`'s service faults really kill, and every fault must show in the log that it happened (journal NNN-service-kill-1) | `service-kill-1` |
 | MaK-WSL, 2026-12-14: `watchdog-wdat-1` on `service-kill-1` - Milestone 2 part A, K223: the hardware watchdog that the firmware describes (ACPI's WDAT: AMD's and newer Intel PCs'), and no watchdog counting while the PC sleeps (journal NNN-watchdog-wdat-1) | `watchdog-wdat-1` |
+| MaK-WSL, 2026-12-14: `m2-manual-test-1` on `watchdog-wdat-1` - the user's tests by hand of Milestones 1 and 2, the simulated PC they are done on (`make pc64`, `make run64-pc`), and a test that types their steps (journal NNN-m2-manual-test-1) | `m2-manual-test-1` |
 
 ### Now: TheJat-WSL
 
