@@ -1,6 +1,6 @@
 # The serial port gets half a tick, not all of it (serial-share-1)
 
-*Journal entry #NNN · MaK-WSL, 2026-12-14. On `serial-tick-1`, whose limit it takes away.*
+*Journal entry #819 · MaK-WSL, 2026-12-14. On `serial-tick-1`, whose limit it takes away.*
 
 ## Why
 

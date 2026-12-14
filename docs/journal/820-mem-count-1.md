@@ -1,6 +1,6 @@
 # `mem` counts the machine's memory, not its addresses (mem-count-1)
 
-*Journal entry #NNN · MaK-WSL, 2026-12-14. On `serial-share-1`. Found while trying the steps of the user's test by hand for M0.*
+*Journal entry #820 · MaK-WSL, 2026-12-14. On `serial-share-1`. Found while trying the steps of the user's test by hand for M0.*
 
 ## Bugs
 

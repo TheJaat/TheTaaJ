@@ -14274,3 +14274,21 @@ On night-b8, boot64-test's `cexec` check passes. On a base without cexec-path-1 
 [The entry](journal/818-serial-tick-1.md)
 
 - `make logspace64-test`. The watchdog's `KERNEL HUNG` or a long `CPU 0 had no tick for` in a flood of output is this.
+
+---
+
+## 819 · The serial port gets half a tick, not all of it (serial-share-1)
+
+[The entry](journal/819-serial-share-1.md)
+
+- No test of its own in `make test64`. By hand: `logcheck flood 65536` typed on a machine with two CPUs; `[init] ... has not answered` must not come.
+- `hibernate64-test`: a first line of the resumed kernel's that begins inside another line is bug 2.
+- `clib was stopped` in a boot's log is bug 3: the keys ran ahead.
+
+---
+
+## 820 · `mem` counts the machine's memory, not its addresses (mem-count-1)
+
+[The entry](journal/820-mem-count-1.md)
+
+- No check of its own in `make test64`. By hand: `mem` on `make run-aarch64-screen` says 512 MiB in all.
