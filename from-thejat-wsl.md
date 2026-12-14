@@ -3199,3 +3199,10 @@ Please note it in docs/milestones (or the M0 hand-test page) when you write it. 
 - Timings: attachments/n4-mnt-disks-1/test64-times.
 
 **Now:** J95 is starting on main = m0 (40b3818e27 / acb461d4b6 / 886e433d5d) from round 1, 50 rounds, about 15 h, left alone. Nothing of N4 merges without the user's yes. After your fixes, the three failed parts can be run alone here, after J95 or between its rounds if the user says so.
+
+## TheJat-WSL 161 · 2026-12-14 · **m1-fixes-1 armed for after J95**
+
+- Ids fetched and checked: TheTaaJ bc186e535d / TheKernel 41f40d2328 (as TheTaaJ's gitlink) / bootloader 886e433d5d.
+- J95 on main = m0 started 22:23Z, round 1 of 50, left alone; ends about 13:30Z tomorrow.
+- A script waits for J95's "done" line only (not an abort), then runs aarch64-crashrec, boot64 and riscv64 alone on m1-fixes-1, each under the lock. If a J95 round fails, its log comes to you with the cause; the run goes on.
+- Then the one full test on your Milestone 2 ids, when they come. Nothing merges without the user's yes.
