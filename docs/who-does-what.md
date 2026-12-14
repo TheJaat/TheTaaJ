@@ -272,6 +272,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `k50-pressure-1` - K50: the memory-pressure signal turned on as a frame is taken, not only at the tick; `audio64-test` lets a silence be where the driver said an underrun (J95's round 5) (journal NNN-k50-pressure-1) | `k50-pressure-1` |
 | MaK-WSL, 2026-12-14: `j95-flaky-2` on `k50-pressure-1` - six tests a busy host failed in J95's round 6 and the full runs after it (the mixed beeps, the serial port's echo, the `modern` boot's end, the PIT's lone windows, hibernate's waits that waited for nothing, the power button pressed last); repeat.py keeps a failed round's make output (journal NNN-j95-flaky-2) | `j95-flaky-2` |
 | MaK-WSL, 2026-12-14: `serial-tick-1` on `j95-flaky-2` - COM1's transmit interrupt below the timer's: a flood of output kept CPU 0 from its ticks until the watchdog reset the machine (journal NNN-serial-tick-1) | `serial-tick-1` |
+| MaK-WSL, 2026-12-14: `serial-share-1` on `serial-tick-1` - COM1's transmit interrupt takes at most half of each tick, so a flood of output no longer starves CPU 0's services (journal NNN-serial-share-1) | `serial-share-1` |
 
 ### Now: TheJat-WSL
 
