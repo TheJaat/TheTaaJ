@@ -3195,6 +3195,20 @@ endif
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/stick-install-test.sh $(STICKINSTALL64_LOG).img $(STICKINSTALL64_LOG)
 	@echo "stickinstall64-test passed"
 
+# The same with both disks on one SATA controller (K9, sata-disks-1): the
+# system's is the one started from, not the one on the first port.
+SATAINSTALL64_LOG = $(BUILD_DIR)/satainstall-64
+.PHONY: satainstall64-test
+satainstall64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the installed disk boots with the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(SATAINSTALL64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
+	$(call put-boot,$(SATAINSTALL64_LOG).disk)
+	$(call hybrid64,$(SATAINSTALL64_LOG).img,--append 3 0x7f $(SATAINSTALL64_LOG).disk)
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/stick-install-test.sh $(SATAINSTALL64_LOG).img $(SATAINSTALL64_LOG) sata
+	@echo "satainstall64-test passed"
+
 # K76: two USB controllers, each with a driver of its own, their sticks
 # and keyboards told apart; ten devices on one.
 USBTWO64_LOG = $(BUILD_DIR)/usbtwo-64
@@ -5510,6 +5524,7 @@ TEST64_PARTS = \
 	manydev64-test \
 	stick64-test \
 	stickinstall64-test \
+	satainstall64-test \
 	usbtwo64-test \
 	gpt64-test \
 	aarch64-net-test \

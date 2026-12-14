@@ -47,7 +47,7 @@ The first thing the user will do with a real PC is start it from a USB stick and
 
 ## Not done
 
-- **A system disk that is not the first on its SATA controller.** `ask_disk` hears the driver's first disk only. Such a machine is taken for one started from a stick.
+- **A system disk that is not the first on its SATA controller.** `ask_disk` hears the driver's first disk only. Such a machine is taken for one started from a stick. (Done in `sata-disks-1`.)
 - **A big volume mounts slowly:** 2.6 s for 500 GiB in QEMU, against 15 ms for the stick's 128 MiB. The whole free map is read, a block at a time. For K259.
 - **A real PC.** `docs/milestones/real-pc-list.md`, new here, is what to do when there is one.
 

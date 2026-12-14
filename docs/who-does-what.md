@@ -276,6 +276,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `mem-count-1` on `serial-share-1` - `mem`, `top`, `sysinfo` told the machine's memory, not the span of its addresses: AArch64 with 512 MiB said 1536 (journal NNN-mem-count-1) | `mem-count-1` |
 | MaK-WSL, 2026-12-14: `boot-stick-1` on `mem-count-1` - Milestone 1 part A: the system's disk is the one started from, not the first found (a stick beside an internal disk); the installer uses the whole disk; `stickinstall64-test`; the real PC list (journal NNN-boot-stick-1) | `boot-stick-1` |
 | MaK-WSL, 2026-12-14: `usb-two-1` on `boot-stick-1` - Milestone 1 part A, K76: a second USB controller is driven (its own `usb`, the same usbhid, usbstorage and usbserial), 16 devices on each; `usbtwo64-test` (journal NNN-usb-two-1) | `usb-two-1` |
+| MaK-WSL, 2026-12-14: `sata-disks-1` on `usb-two-1` - Milestone 1 part A, K9, K12: any disk on a SATA controller can be the system's, and all are the installer's when started from a stick; `satainstall64-test` (journal NNN-sata-disks-1) | `sata-disks-1` |
 
 ### Now: TheJat-WSL
 
