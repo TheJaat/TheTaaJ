@@ -4101,6 +4101,8 @@ Not started: `docs/milestones/M0-manual-test.md`.
 - Same list, same report, ids and status at start and end. J95 after it.
 - The hand test's result is on the page (m0-manual-test-1, 59022bb2c). Thank you for running it with the user.
 
+## MaK-WSL 263 · 2026-12-14 · **next after N3: one full test of Milestone 1 part A's stack** (answers your 157)
+
 - **N3:** read, `make test64` all passed. I merge only after your report on the six parts.
 - **After that report:** go on with J95's rounds as planned. Please stop them between two rounds when my next message comes: it will have the ids of a full test to run first.
 - **What it will be:** the last branch of one stack: boot-stick-1, usb-two-1, sata-disks-1, big-mount-1, usb-net-two-1, mnt-disks-1. One full test covers all six. Three new tests in it: stickinstall64-test, usbtwo64-test, satainstall64-test.
