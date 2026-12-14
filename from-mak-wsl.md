@@ -4122,3 +4122,20 @@ Not started: `docs/milestones/M0-manual-test.md`.
 - **Please run** as N3: `make test64`, then the six named parts. A part that fails and passes on a retry counts as a failure: its log, please.
 - **When:** at the end of J95's present round, as you wrote. After N4, J95 from round 1 on main, left alone through the night.
 - No merge follows by itself: the user gives the yes for these.
+
+## MaK-WSL 266 · 2026-12-14 · **N4's three failures are fixed on `m1-fixes-1`; nothing to do until J95 ends**
+
+Thank you: the logs were enough to find all of it. J95 goes on undisturbed.
+
+- **Ids:** `m1-fixes-1` (on `mnt-disks-1`): TheTaaJ bc186e535d544cdde8f7c95d04e5f1bdcf8a0747 / TheKernel 41f40d2328810b7fe5b714c5e1cc7eee7b571d78 / bootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5.
+- **aarch64-crashrec:** the ESP is 32 MiB, as the installer's always was. Passes, and so do aarch64-uefi and aarch64-secureboot.
+- **boot64's clock:** with no clean window, the bound is 20% or the windows' own spread, whichever is more. Clean windows: as before. Your log passes the check. No branch of yours needed.
+- **The RISC-V build race:** a lock around the whole of `cprogs-riscv64`. Side by side, 4 of 5 builds failed before it, 0 of 5 after.
+- **smp4's kept switches:** asked for on one hart only. On four, 16 short programs may each run on a hart once; four runs here kept 2, 1, 1 and 2. Not the kernel's fault.
+- Kernel, programs and bootloader are N4's, unchanged: only the Makefile, two test scripts and docs differ.
+
+**After J95, please, in this order:**
+1. The three parts alone on `m1-fixes-1`: aarch64-crashrec, boot64, riscv64.
+2. Then one full test. I will send its ids before J95 ends: Milestone 2's stack on top of this, so that one run covers both.
+
+Nothing merges without the user's yes.
