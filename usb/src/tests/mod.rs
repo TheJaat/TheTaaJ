@@ -1129,9 +1129,9 @@ fn the_system_is_on_the_disk_booted_from_not_on_the_first_found() {
 #[test]
 fn an_internal_disk_is_read_as_the_loaders_read_it() {
     use crate::disks::{volume, Internal};
-    assert_eq!(Internal::of(&mut |_| None), Internal::Silent);
+    assert_eq!(Internal::of(None, &mut |_| None), Internal::Silent);
     let empty = Internal::Read { disk: None, taajfs: false, volume: None };
-    assert_eq!(Internal::of(&mut |_| Some([0; 512])), empty);
+    assert_eq!(Internal::of(None, &mut |_| Some([0; 512])), empty);
     // An MBR with a signature and a TaajFS partition at sector 64,
     // whose slots cannot be read: TaajFS, without an id.
     let mut mbr = [0u8; 512];
@@ -1140,5 +1140,37 @@ fn an_internal_disk_is_read_as_the_loaders_read_it() {
     mbr[446 + 8] = 64;
     mbr[446 + 13] = 1;
     mbr[510..].copy_from_slice(&[0x55, 0xAA]);
-    assert_eq!(Internal::of(&mut |sector| (sector == 0).then_some(mbr)), internal(7, true, None));
+    assert_eq!(Internal::of(None, &mut |sector| (sector == 0).then_some(mbr)), internal(7, true, None));
+}
+
+#[test]
+fn a_disk_started_from_under_uefi_is_known_by_its_partition() {
+    use crate::disks::{volume, BootDisk, Internal, BOOT_DISK_GPT};
+    // A GPT: the disk's GUID all 1, an EFI system partition's all 2, a
+    // TaajFS partition's all 3 at sector 100.
+    let mut sectors = [[0u8; 512]; 3];
+    sectors[0][446 + 4] = 0xEE;
+    sectors[0][510..].copy_from_slice(&[0x55, 0xAA]);
+    sectors[1][..8].copy_from_slice(b"EFI PART");
+    sectors[1][56..72].fill(1);
+    sectors[1][72] = 2;
+    sectors[1][80] = 4;
+    sectors[1][84] = 128;
+    sectors[2][..16].fill(9);
+    sectors[2][16..32].fill(2);
+    sectors[2][128..144].copy_from_slice(&volume::GPT_TYPE);
+    sectors[2][144..160].fill(3);
+    sectors[2][160] = 100;
+    sectors[2][168] = 200;
+    let boot = |n: u8| BootDisk { kind: BOOT_DISK_GPT, length: 16, id: [n; 16] };
+    let found = |asked: Option<&BootDisk>| Internal::of(asked, &mut |sector| sectors.get(sector as usize).copied());
+    let is = |disk: BootDisk| Internal::Read { disk: Some(disk), taajfs: true, volume: None };
+    // By the disk's own GUID (the BIOS loader), or a partition's (UEFI's).
+    assert_eq!(found(Some(&boot(1))), is(boot(1)));
+    assert_eq!(found(Some(&boot(2))), is(boot(2)));
+    // Another disk's: this one is itself, not the one asked for. Nor is
+    // an empty entry (its GUID zeroes) anything's.
+    assert_eq!(found(Some(&boot(7))), is(boot(1)));
+    assert_eq!(found(Some(&boot(0))), is(boot(1)));
+    assert_eq!(found(None), is(boot(1)));
 }

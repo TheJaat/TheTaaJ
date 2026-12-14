@@ -203,6 +203,28 @@ impl BootDisk {
         disk.id[..length].copy_from_slice(&start[at..at + length]);
         (disk.id != [0; 16]).then_some(disk)
     }
+
+    /// The same, for a disk that may be the one booted from: `boot`
+    /// itself when one of the disk's GPT partitions bears its GUID.
+    ///
+    /// A UEFI loader knows the partition it was loaded from by the
+    /// firmware's device path, and that names the partition's own GUID
+    /// where a GPT disk is meant to be named by the disk's (boot-stick-1):
+    /// compared with the disk's alone, a disk installed under UEFI was
+    /// never the one booted from. Both are unique, so either tells; and
+    /// an installed disk keeps the loader it was installed with. Where
+    /// the entries are, and how many are looked through, as in
+    /// `volume::find`.
+    pub fn of_disk_or_partition(start: &[u8], boot: Option<&BootDisk>, read: &mut dyn FnMut(u64) -> Option<[u8; 512]>) -> Option<BootDisk> {
+        let disk = BootDisk::of_disk(start);
+        match boot {
+            Some(boot) if boot.kind == BOOT_DISK_GPT && disk.is_some_and(|d| d.kind == BOOT_DISK_GPT) && disk != Some(*boot) => {
+                let entry = volume::gpt_entry(start, read, |e| e[..16] != [0; 16] && e[16..32] == boot.id);
+                entry.map_or(disk, |_| Some(*boot))
+            }
+            _ => disk,
+        }
+    }
 }
 
 /// The TaajFS volume id (usb-volid-1; TaajFS version 20, volid-1): 16
@@ -295,7 +317,19 @@ pub mod volume {
                 (e[4] == MBR_TYPE && first > 0 && u64::from(count) > SLOT1_SECTOR).then_some(u64::from(first))
             });
         }
-        let header = sector1?;
+        sector1?;
+        let entry = gpt_entry(start, read, |e| {
+            let (first, last) = (le64(e, 32), le64(e, 40));
+            e[..16] == GPT_TYPE && first > 0 && last > first + SLOT1_SECTOR
+        })?;
+        Some(le64(&entry, 32))
+    }
+
+    /// The first of a GPT's entries that `is_it` says yes to (its first
+    /// 128 bytes), from the disk's first two sectors; None without a GPT,
+    /// or when an entry before it cannot be read.
+    pub(super) fn gpt_entry(start: &[u8], read: &mut dyn FnMut(u64) -> Option<[u8; 512]>, is_it: impl Fn(&[u8]) -> bool) -> Option<[u8; 128]> {
+        let header = start.get(512..1024)?;
         if &header[..8] != b"EFI PART" {
             return None;
         }
@@ -307,12 +341,11 @@ pub mod volume {
         let mut sector = [0u8; 512];
         for n in 0..count as usize {
             if n % per == 0 {
-                sector = read(at + (n / per) as u64)?;
+                sector = read(at.checked_add((n / per) as u64)?)?;
             }
-            let e = &sector[(n % per) * size..(n % per + 1) * size];
-            let (first, last) = (le64(e, 32), le64(e, 40));
-            if e[..16] == GPT_TYPE && first > 0 && last > first + SLOT1_SECTOR {
-                return Some(first);
+            let entry = &sector[(n % per) * size..(n % per + 1) * size];
+            if is_it(entry) {
+                return entry[..128].try_into().ok();
             }
         }
         None
@@ -408,8 +441,8 @@ pub enum Internal {
 
 impl Internal {
     /// What is written on a disk, its sectors read by `read` (None:
-    /// unreadable) as the loaders read the boot disk's.
-    pub fn of(read: &mut dyn FnMut(u64) -> Option<[u8; 512]>) -> Internal {
+    /// unreadable) as the loaders read the boot disk's, `boot`.
+    pub fn of(boot: Option<&BootDisk>, read: &mut dyn FnMut(u64) -> Option<[u8; 512]>) -> Internal {
         let Some(sector0) = read(0) else { return Internal::Silent };
         let mut start = [0u8; 1024];
         start[..512].copy_from_slice(&sector0);
@@ -417,7 +450,7 @@ impl Internal {
             start[512..].copy_from_slice(&sector1);
         }
         Internal::Read {
-            disk: BootDisk::of_disk(&start),
+            disk: BootDisk::of_disk_or_partition(&start, boot, read),
             taajfs: volume::find(&start, read).is_some(),
             volume: volume::of_disk(&start, read),
         }

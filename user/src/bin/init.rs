@@ -1076,7 +1076,7 @@ fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInf
 /// have booted from another disk. A disk that says nothing costs at most
 /// `taaj::ANSWER_WAIT`; a controller with no disk ends its driver, and
 /// that is known at once.
-fn ask_disk(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, line: &str, machine: &str) -> usb::disks::Internal {
+fn ask_disk(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, line: &str, machine: &str, boot: Option<&usb::disks::BootDisk>) -> usb::disks::Internal {
     use usb::disks::Internal;
     if taaj::device::wired_only_pin(device).is_some() {
         // Its interrupt is routed only once power runs (K14).
@@ -1111,7 +1111,7 @@ fn ask_disk(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, 
     let found = match started {
         Ok(process) => {
             let disk = taaj::disk::Disk::new(requests_out);
-            let found = Internal::of(&mut |sector| {
+            let found = Internal::of(boot, &mut |sector| {
                 let mut data = [0u8; 512];
                 disk.read(sector, &mut data).ok().map(|()| data)
             });
@@ -1662,7 +1662,7 @@ fn main() -> i64 {
                 // place in `target_disks`, plus one.)
                 for other in core::iter::once(Some((name, info, kept))).chain(target_disks) {
                     asked.push(match other {
-                        Some((name, info, kept)) => ask_disk(launcher, name, &info, kept[0], kept[1], line, machine),
+                        Some((name, info, kept)) => ask_disk(launcher, name, &info, kept[0], kept[1], line, machine, boot.as_ref()),
                         None => Internal::Silent,
                     });
                 }

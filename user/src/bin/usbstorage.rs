@@ -391,7 +391,15 @@ impl Driver {
         if data.len() < 1024 {
             return None;
         }
-        BootDisk::of_disk(data)
+        let mut start = [0u8; 1024];
+        start.copy_from_slice(&data[..1024]);
+        // A GPT stick started from under UEFI bears the boot disk's
+        // identity in a partition's entry (boot-stick-1).
+        let boot = self.boot;
+        BootDisk::of_disk_or_partition(&start, boot.as_ref(), &mut |sector| {
+            stick.storage.transfer(&mut OnBus { bus: &mut self.bus, slot }, false, sector, 1).ok()?;
+            block_service::Device::data(self, 512).get(..512)?.try_into().ok()
+        })
     }
 
     /// The TaajFS volume id on `stick` (usb-volid-1), read as the loaders

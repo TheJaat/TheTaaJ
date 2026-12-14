@@ -19,6 +19,12 @@ The first thing the user will do with a real PC is start it from a USB stick and
    - Fix: it makes format 17 (`format_volume17`), and its limit is that format's.
    - Proof: on a 500 GiB disk (a sparse file) TaajFS took 511966 of 512000 MiB, and the disk started alone. `stickinstall64-test` has a 6 GiB one.
 
+3. **A disk installed under UEFI was never known as the one started from.** Found by this branch's own test, on its first run.
+   - Evidence: the machine `second` of `stickinstall64-test`, started from the installed second disk: `[fs] no TaajFS volume on the disk`, the first disk's size. The loader's record said `GPT disk 9bb7d926...`; on the disk, the disk's GUID was `b14a6534...`, and `9bb7d926...` was its EFI partition's.
+   - Cause: the UEFI loader takes the identity from the firmware's device path, whose "hard drive" node names the partition's GUID on a GPT disk (entry 642 took it for the disk's). The BIOS loader reads the disk's own, from the header. An MBR's signature is the disk's in both, so sticks were right. A new volume has no id of its own until it is first mounted, so nothing else told either.
+   - Fix: `BootDisk::of_disk_or_partition` takes either, for init and for usbstorage. On the reading side, because an installed disk keeps the loader it was installed with.
+   - Proof: the host test `a_disk_started_from_under_uefi_is_known_by_its_partition`, and `second` and `kept` in `stickinstall64-test`.
+
 ## What it is
 
 - **init asks the internal disks** (`ask_disk`), before any service starts. Each one's driver is started for that alone, its first sectors and its TaajFS volume's two slots are read, and the driver is ended. The service's driver then starts anew, as after any restart.
