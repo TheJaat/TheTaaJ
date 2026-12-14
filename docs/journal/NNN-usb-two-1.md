@@ -11,8 +11,8 @@ A controller also gave a place to 8 devices at most. A laptop uses up several be
 ## What it is
 
 - **A second `usb` process** (`usb2.service`, `program usb`), with the second controller's registers, interrupt and DMA memory, and its own sticks' buffer. The program is unchanged and knows of one controller. A fault on one controller costs the other nothing, and each driver is restarted alone.
-- **The same class drivers.** `usbhid` and `usbstorage` have a channel to each. Two copies of `usbstorage` would each have had to choose the system's disk and name sticks `usb.disk`, without knowing of the other.
-- **Numbers told apart** (`usb::class::controllers`). Each controller counts its slots and ports from 1. On the way in, the second one's slots are moved up by 32 and its ports by 100 (`Message::from_controller`); a request is moved back (`for_controller`). A slot no controller gives is refused, since it could pass for a device on the other. In the logs, `usbhid` and `usbstorage` say "port 103" for the second controller's port 3; `usb` itself says "port 3".
+- **The same class drivers.** `usbhid`, `usbstorage` and `usbserial` have a channel to each. Two copies of `usbstorage` would each have had to choose the system's disk and name sticks `usb.disk`, without knowing of the other.
+- **Numbers told apart** (`usb::class::controllers`). Each controller counts its slots and ports from 1. On the way in, the second one's slots are moved up by 32 and its ports by 100 (`Message::from_controller`); a request is moved back (`for_controller`). A slot no controller gives is refused, since it could pass for a device on the other. In the logs, the class drivers say "port 103" for the second controller's port 3; `usb` itself says "port 3".
 - **`Welcome` is one controller's.** When a bus driver starts again, only its own devices are forgotten.
 - **Choosing the system's disk waits for both** controllers to say what is plugged in, for 3 seconds at most (`HELLO_TICKS`). A controller that never starts must not keep the system from a disk on the other.
 - **No second controller:** init closes the other end of its channels, so the `Hello` fails at once and nobody waits.
@@ -32,12 +32,12 @@ A controller also gave a place to 8 devices at most. A laptop uses up several be
 
 ## Not done
 
-- The second controller's serial and network adapters, Bluetooth radios and speakers are named in the log and not driven. Their class drivers have one channel still.
+- The second controller's network adapters, Bluetooth radios and speakers are named in the log and not driven. Their class drivers have one channel still.
 - Selective suspend's policy (K83) goes to the first controller only.
 - A third controller.
 
 ## Testing note
 
-- Automated: `make usbtwo64-test` (in `make test64`), three machines at once: `both` (ten devices on the second controller, hubs in a row, each driver restarted), `silent` (the second driver stopped), `system` (started from a stick on the second). Host: `cd usb && cargo test` (`two_controllers_devices_are_told_apart` has every message), `cd devices && cargo test`.
-- "port 101" and up in `[usbhid]` and `[usbstorage]` lines is the second controller's port 1 and up.
+- Automated: `make usbtwo64-test` (in `make test64`), three machines at once: `both` (eleven devices on the second controller, hubs in a row, a serial adapter, each driver restarted), `silent` (the second driver stopped), `system` (started from a stick on the second). Host: `cd usb && cargo test` (`two_controllers_devices_are_told_apart` has every message), `cd devices && cargo test`.
+- "port 101" and up in `[usbhid]`, `[usbstorage]` and `[usbserial]` lines is the second controller's port 1 and up.
 - By hand: on a real PC, a keyboard in every port in turn (`docs/milestones/real-pc-list.md`).

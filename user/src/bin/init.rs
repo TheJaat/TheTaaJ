@@ -2050,7 +2050,9 @@ fn main() -> i64 {
     let Ok((usb2_ping_tx, usb2_ping_rx)) = keeper.pair("usb2.ping.tx") else { return 2 };
     let Ok((usb2_hid_link, usbhid_link2)) = keeper.pair("usb2.hid.link") else { return 2 };
     let Ok((usb2_storage_link, usbstorage_link2)) = keeper.pair("usb2.storage.link") else { return 2 };
+    let Ok((usb2_serial_link, usbserial_link2)) = keeper.pair("usb2.serial.link") else { return 2 };
     if usb2_controller.is_none() {
+        keeper.close_end("usb2.serial.link", (usb2_serial_link, usbserial_link2), 0);
         keeper.close_end("usb2.hid.link", (usb2_hid_link, usbhid_link2), 0);
         keeper.close_end("usb2.storage.link", (usb2_storage_link, usbstorage_link2), 0);
     }
@@ -2113,7 +2115,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 158] = [
+    let named: [(&str, Handle); 160] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2216,6 +2218,8 @@ fn main() -> i64 {
         ("usb2.ping.tx", usb2_ping_tx),
         ("usb2.hid.link", usb2_hid_link),
         ("usb2.storage.link", usb2_storage_link),
+        ("usb2.serial.link", usb2_serial_link),
+        ("usbserial.link2", usbserial_link2),
         ("usbhid.link2", usbhid_link2),
         ("usbstorage.link2", usbstorage_link2),
         ("usb.serial.link", usb_serial_link),

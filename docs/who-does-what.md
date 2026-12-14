@@ -275,7 +275,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `serial-share-1` on `serial-tick-1` - COM1's transmit interrupt takes at most half of each tick, so a flood of output no longer starves CPU 0's services (journal NNN-serial-share-1) | `serial-share-1` |
 | MaK-WSL, 2026-12-14: `mem-count-1` on `serial-share-1` - `mem`, `top`, `sysinfo` told the machine's memory, not the span of its addresses: AArch64 with 512 MiB said 1536 (journal NNN-mem-count-1) | `mem-count-1` |
 | MaK-WSL, 2026-12-14: `boot-stick-1` on `mem-count-1` - Milestone 1 part A: the system's disk is the one started from, not the first found (a stick beside an internal disk); the installer uses the whole disk; `stickinstall64-test`; the real PC list (journal NNN-boot-stick-1) | `boot-stick-1` |
-| MaK-WSL, 2026-12-14: `usb-two-1` on `boot-stick-1` - Milestone 1 part A, K76: a second USB controller is driven (its own `usb`, the same usbhid and usbstorage), 16 devices on each; `usbtwo64-test` (journal NNN-usb-two-1) | `usb-two-1` |
+| MaK-WSL, 2026-12-14: `usb-two-1` on `boot-stick-1` - Milestone 1 part A, K76: a second USB controller is driven (its own `usb`, the same usbhid, usbstorage and usbserial), 16 devices on each; `usbtwo64-test` (journal NNN-usb-two-1) | `usb-two-1` |
 
 ### Now: TheJat-WSL
 

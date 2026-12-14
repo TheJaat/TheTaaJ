@@ -25,13 +25,15 @@
 //!   0  the channel to usb (send and receive)
 //!   1  pings from init (abi::PING)
 //!   2  the kernel's log ring (read only)
+//!   3  the channel to the second USB controller's usb (K76), as 0 is:
+//!      closed at its other end where there is none
 
 #![no_std]
 #![no_main]
 
 use abi::log::{kind, Next, Reader, Ring};
 use taaj::{println, Handle};
-use usb::class::{Message, Place, What, MESSAGE_MAX, SERIAL_OUT_MAX};
+use usb::class::{controllers, Message, Place, What, MESSAGE_MAX, SERIAL_OUT_MAX};
 use usb::serial::{Flavour, Writer, Written};
 
 taaj::program!(main);
@@ -53,15 +55,24 @@ struct Adapter {
 }
 
 struct Driver {
-    link: Handle,
+    /// The channel to each controller's usb (K76); None: no such one.
+    links: [Option<Handle>; controllers::MOST],
     adapters: [Option<Adapter>; ADAPTERS],
     seq: u32,
 }
 
 impl Driver {
-    fn message(&mut self, message: Message) {
+    /// `from`: which controller's usb it came from.
+    fn message(&mut self, from: usize, message: Message) {
         match message {
-            Message::Welcome { .. } => self.adapters = [const { None }; ADAPTERS],
+            // That controller's adapters only: the other's go on.
+            Message::Welcome { .. } => {
+                for entry in &mut self.adapters {
+                    if entry.as_ref().is_some_and(|a| controllers::of(a.slot) == from) {
+                        *entry = None;
+                    }
+                }
+            }
             Message::Attached(device) => {
                 let What::Serial { flavour, .. } = device.what else { return };
                 let place = Place(device.port, device.route);
@@ -124,8 +135,9 @@ impl Driver {
             let Some(n) = adapter.writer.next(&mut data) else { continue };
             self.seq = self.seq.wrapping_add(1).max(1);
             adapter.seq = self.seq;
-            let length = Message::SerialOut { seq: self.seq, slot: adapter.slot, length: n as u8, data }.encode(&mut out);
-            if taaj::send(self.link, &out[..length], &[]).is_err() {
+            let length = Message::SerialOut { seq: self.seq, slot: adapter.slot, length: n as u8, data }.for_controller().encode(&mut out);
+            let link = self.links[controllers::of(adapter.slot)];
+            if link.is_none_or(|link| taaj::send(link, &out[..length], &[]).is_err()) {
                 // usb is not taking it: the piece is dropped and counted.
                 adapter.writer.sent(Err(()));
                 adapter.seq = 0;
@@ -172,8 +184,11 @@ fn main() -> i64 {
         println!("[usbserial] usb is not there");
         return 2;
     }
-    let mut driver = Driver { link, adapters: [const { None }; ADAPTERS], seq: 0 };
-    let mut welcomed = false;
+    // The second controller's, where there is one: init closed the other
+    // end where there is none.
+    let second = taaj::startup_handle(3).filter(|&link| taaj::send(link, &out[..n], &[]).is_ok());
+    let mut driver = Driver { links: [Some(link), second], adapters: [const { None }; ADAPTERS], seq: 0 };
+    let mut welcomed = [false; controllers::MOST];
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -204,14 +219,21 @@ fn main() -> i64 {
             driver.send();
         }
 
-        let mut waiting = [link, 0];
-        let length = match pings {
-            Some(channel) => {
-                waiting[1] = channel;
-                2
+        // The controllers' channels, then init's pings.
+        let mut waiting = [0; controllers::MOST + 1];
+        let mut whose = [0; controllers::MOST];
+        let mut length = 0;
+        for (number, link) in driver.links.iter().enumerate() {
+            if let Some(link) = *link {
+                (waiting[length], whose[length]) = (link, number);
+                length += 1;
             }
-            None => 1,
-        };
+        }
+        let buses = length;
+        if let Some(channel) = pings {
+            waiting[length] = channel;
+            length += 1;
+        }
         // The ring has nothing to wait on: looked at every 50 ms while
         // an adapter is there.
         let ready = if driver.any() {
@@ -220,15 +242,16 @@ fn main() -> i64 {
             taaj::object_wait(&waiting[..length]).map(Some)
         };
         match ready {
-            Ok(Some(0)) => match taaj::receive(link, &mut message, &mut handles) {
+            Ok(Some(which)) if which < buses => match taaj::receive(waiting[which], &mut message, &mut handles) {
                 Ok((n, given)) => {
                     for &handle in &handles[..given] {
                         let _ = taaj::close(handle);
                     }
-                    if let Some(m) = Message::decode(&message[..n]) {
-                        welcomed |= m == Message::Welcome { nonce };
-                        if welcomed {
-                            driver.message(m);
+                    let from = whose[which];
+                    if let Some(m) = Message::decode(&message[..n]).and_then(|m| m.from_controller(from)) {
+                        welcomed[from] |= m == Message::Welcome { nonce };
+                        if welcomed[from] {
+                            driver.message(from, m);
                         }
                     }
                 }
