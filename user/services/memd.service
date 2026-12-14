@@ -1,0 +1,6 @@
+# The memory manager (K86): when the machine has no memory left, it
+# chooses which program ends. The system handle with `kill` is what lets
+# it: MEMORY_MANAGER asks for that.
+grant system kill
+# It must run while everything else waits for memory.
+priority watched

@@ -1241,6 +1241,28 @@ pub fn signal_send(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_SEND, process, signal, 0)).map(|_| ())
 }
 
+/// The memory manager's handle (K86, MEMORY_MANAGER): ready, for
+/// `object_wait`, while a program waits for memory there is none of.
+/// `system` needs KILL.
+pub fn memory_manager(system: Handle) -> Result<Handle, Error> {
+    abi::decode(syscall(call::MEMORY_MANAGER, system, 0, 0))
+}
+
+/// The running processes, with what memory each has (MEMORY_HOLDERS):
+/// as many as `words` has room for, `Holder::WORDS` each; how many. It
+/// takes no memory of its own: there may be none.
+pub fn memory_holders(manager: Handle, words: &mut [u64]) -> Result<usize, Error> {
+    let room = words.len() / abi::memory_manager::Holder::WORDS;
+    let count = abi::decode(syscall(call::MEMORY_HOLDERS, manager, words.as_mut_ptr() as u64, room as u64))?;
+    Ok((count as usize).min(room))
+}
+
+/// Ends process `pid` for its memory (MEMORY_STOP): NotFound if nobody
+/// waits for any.
+pub fn memory_stop(manager: Handle, pid: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_STOP, manager, pid, 0)).map(|_| ())
+}
+
 /// A handle that is ready, for `object_wait`, while memory is running
 /// low (K86): a program keeping a cache gives some back. It stays ready
 /// until there is room again.

@@ -70,11 +70,12 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use abi::rights::{DEBUG, DUPLICATE, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
+use abi::rights::{DEBUG, DUPLICATE, KILL, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
 pub mod audit;
 pub mod alive;
 pub mod crashes;
+pub mod memory;
 pub mod settings;
 
 #[cfg(test)]
@@ -330,6 +331,9 @@ fn rights(words: &[&str]) -> Result<u32, &'static str> {
             // states the CPUs may enter (K157, idle-states-1) - the
             // power service's alone (yes: TheJat-WSL, mailbox 19).
             "power" => POWER,
+            // Ending programs, on the system's handle: the memory
+            // manager's alone (K86, memory-manager-1).
+            "kill" => KILL,
             _ => return Err("no such right"),
         };
     }

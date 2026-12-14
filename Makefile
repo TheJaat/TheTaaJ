@@ -840,7 +840,7 @@ PACKAGE_VERSION = 0.1.0
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(shell date -u +%Y-%m-%d))
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -1786,6 +1786,26 @@ swap64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SWAP64_LOG).disk,49152)
 	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
 	@echo "swap64-test passed"
+
+# No memory left (K86, memory-manager-1): memd ends the program that took
+# it, and no service (scripts/memory-manager-test.sh), on both CPUs.
+MEMMANAGER64_LOG = $(BUILD_DIR)/memmanager64.log
+MEMMANAGER_A64_LOG = $(BUILD_DIR)/aarch64/memmanager.log
+.PHONY: memmanager64-test aarch64-memmanager-test
+memmanager64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MEMMANAGER64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/memory-manager-test.sh x86_64 $(ISO64_IMG) $(MEMMANAGER64_LOG).disk $(MEMMANAGER64_LOG)
+	@echo "memmanager64-test passed"
+
+aarch64-memmanager-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(MEMMANAGER_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/memory-manager-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MEMMANAGER_A64_LOG).disk $(MEMMANAGER_A64_LOG)
+	@echo "aarch64-memmanager-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
 
 # The keyring (K182): keys used through keyd's channels, kept on the disk
 # sealed under a passphrase's key, found again at the next boot
@@ -5551,6 +5571,7 @@ TEST64_PARTS = \
 	aarch64-its-test \
 	aarch64-smmu-test \
 	swap64-test \
+	memmanager64-test \
 	keyring64-test \
 	aarch64-keyring-test \
 	stall64-test \
@@ -5564,6 +5585,7 @@ TEST64_PARTS = \
 	aarch64-lossy-test \
 	aarch64-route-test \
 	aarch64-swap-test \
+	aarch64-memmanager-test \
 	aarch64-e1000-test \
 	ip64-test \
 	aarch64-ip-test \

@@ -1,0 +1,47 @@
+# With no memory left, the program that took it ends (memory-manager-1: K86)
+
+*Journal entry #NNN · MaK-WSL, 2026-12-14. On `registry-hold-1`. Milestone 2 part A: the rest of K86, "which program to stop decided by a user-space manager, not the kernel".*
+
+## Why
+
+Entry 268 gave the kernel a reserve and a signal when memory runs low. When it was gone all the same, the kernel ended whichever program touched a new page next. That is chance: a program that has taken 3 GiB goes on while the file service, which needed one page more, is ended, and every program with it loses its files for a moment. A soak with faults (K214) that starves the machine is bound to meet it.
+
+## What it is
+
+```
+a program touches a page, and no frame is left
+   |  before: it is ended
+   v
+it waits in the kernel (5 s at most)  --->  memd's handle is ready
+                                              |  who has what?   MEMORY_HOLDERS
+                                              |  choose          servicefile::memory
+   its page is there, it goes on  <-----------+  end that one    MEMORY_STOP
+```
+
+- **The kernel has the mechanism.** A fault that finds no frame, with a manager there, is tried again each tick. Three calls: `MEMORY_MANAGER` (92), `MEMORY_HOLDERS` (93), `MEMORY_STOP` (94).
+- **`memd`, a new service, has the choice** (`servicefile/src/memory.rs`, host-tested):
+  - never a service;
+  - the program with the most memory;
+  - but one that is asking for more now goes before a quiet one of up to twice its size;
+  - of two alike, the one started last.
+- **A service is known by its distance from the kernel**, counted in starts: keeper 0, init 1, the services 2. The count is the process's own and does not change when init is started again, as its starter's number would.
+
+## Design decisions
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| When to end a program | When one waits for memory, and still does 0.05 s later | At the low-memory signal: programs that can give back a cache are told then, and most times that is enough |
+| memd's authority | Its handle, which ends a program only while one waits for memory | A right to end any program at any time: more than it needs |
+| memd's own memory | Used once at the start, so it asks for none later; the kernel never makes it wait | Memory kept apart for it in the kernel |
+| No memd, or a memd that does nothing | As it was before: whoever asks is ended, after 5 s at most | Waiting without an end |
+
+## Not done
+
+- **A system call that needs a page** for its answer (a read into memory never touched) still fails with `OutOfMemory`, as before: it may hold the kernel's locks, and cannot wait there. The same for starting a program.
+- **The user is told in the log only**, not on the desktop.
+- **A service that itself takes all the memory** is not ended by memd: it ends nobody then, and after 5 s the kernel's old way applies.
+
+## Testing note
+
+- Automated: `cd servicefile && cargo test memory`; `make memmanager64-test`, `make aarch64-memmanager-test` (256 MiB; memory taken five times while a quiet program keeps 40 MiB and uses the file service; then the same with memd stopped).
+- By hand: `memuser grab`. The log says `[memd] no memory left: ... "memuser" ended`, and the shell goes on.

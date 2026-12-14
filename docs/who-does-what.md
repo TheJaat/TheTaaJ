@@ -283,6 +283,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `init-hang-1` on `mnt-disks-1` - Milestone 2 part A, E3: an init that hangs is stopped by keeper and started again, and nothing is lost; `service stall init`; `inithang64-test` (journal NNN-init-hang-1) | `init-hang-1` |
 | MaK-WSL, 2026-12-14: `soak-faults-1` on `init-hang-1` - Milestone 2 part A, K213 and K214: `make soak64 SOAK_FAULTS=N`, one machine kept busy and hurt at random moments - services, init, the registry, the disk's driver, memory, the power - with everything checked after each (journal NNN-soak-faults-1) | `soak-faults-1` |
 | MaK-WSL, 2026-12-14: `registry-hold-1` on `soak-faults-1` - Milestone 2 part A, K147, K148: a program that is running when the registry crashes goes on finding its services; only the shell may crash the registry (journal NNN-registry-hold-1) | `registry-hold-1` |
+| MaK-WSL, 2026-12-14: `memory-manager-1` on `registry-hold-1` - Milestone 2 part A, K86's rest: with no memory left a program waits, and `memd`, a new service, ends the one that has the most, never a service. System calls 92 to 94 are taken (rule 16) (journal NNN-memory-manager-1) | `memory-manager-1` |
 
 ### Now: TheJat-WSL
 
