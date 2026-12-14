@@ -2110,7 +2110,9 @@ fn main() -> i64 {
     let Ok((usb2_hid_link, usbhid_link2)) = keeper.pair("usb2.hid.link") else { return 2 };
     let Ok((usb2_storage_link, usbstorage_link2)) = keeper.pair("usb2.storage.link") else { return 2 };
     let Ok((usb2_serial_link, usbserial_link2)) = keeper.pair("usb2.serial.link") else { return 2 };
+    let Ok((usb2_net_link, usbnet_link2)) = keeper.pair("usb2.net.link") else { return 2 };
     if usb2_controller.is_none() {
+        keeper.close_end("usb2.net.link", (usb2_net_link, usbnet_link2), 0);
         keeper.close_end("usb2.serial.link", (usb2_serial_link, usbserial_link2), 0);
         keeper.close_end("usb2.hid.link", (usb2_hid_link, usbhid_link2), 0);
         keeper.close_end("usb2.storage.link", (usb2_storage_link, usbstorage_link2), 0);
@@ -2174,7 +2176,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 160] = [
+    let named: [(&str, Handle); 161] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2279,6 +2281,7 @@ fn main() -> i64 {
         ("usb2.storage.link", usb2_storage_link),
         ("usb2.serial.link", usb2_serial_link),
         ("usbserial.link2", usbserial_link2),
+        ("usbnet.link2", usbnet_link2),
         ("usbhid.link2", usbhid_link2),
         ("usbstorage.link2", usbstorage_link2),
         ("usb.serial.link", usb_serial_link),
@@ -2813,22 +2816,33 @@ fn main() -> i64 {
                 return Err(error);
             }
         }
-        // The second controller's usb (K76): its sticks' buffer, and no
-        // more - no sound buffer, no network adapters, no radios.
+        // The second controller's usb (K76): its sticks' buffer and its
+        // channel to usbnet - no sound buffer, no radios.
         if let (Some((info, _, _)), "usb2") = (usb2_controller, service.name) {
             let mut message = [0u8; PciDeviceInfo::SIZE + 8];
             message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let sent = match usb2_buffer {
-                Some((memory, physical)) => {
-                    message[PciDeviceInfo::SIZE..].copy_from_slice(&physical.to_le_bytes());
-                    let copy = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER)?;
-                    taaj::send(usb2_info_tx, &message, &[copy]).inspect_err(|_| {
-                        let _ = taaj::close(copy);
-                    })
+            let (mut copies, mut given, mut length) = ([0; 2], 0, PciDeviceInfo::SIZE);
+            let mut sent = Ok(());
+            let buffer = usb2_buffer.map(|(memory, physical)| (memory, physical, READ | WRITE | DUPLICATE | TRANSFER));
+            for (handle, physical, rights) in buffer.into_iter().chain([(usb2_net_link, 0, SEND | RECEIVE | TRANSFER)]) {
+                match taaj::duplicate(handle, rights) {
+                    Ok(copy) => {
+                        (copies[given], given) = (copy, given + 1);
+                        if physical != 0 {
+                            message[length..length + 8].copy_from_slice(&physical.to_le_bytes());
+                            length += 8;
+                        }
+                    }
+                    Err(error) => sent = Err(error),
                 }
-                None => taaj::send(usb2_info_tx, &message[..PciDeviceInfo::SIZE], &[]),
-            };
-            sent?;
+            }
+            sent = sent.and_then(|()| taaj::send(usb2_info_tx, &message[..length], &copies[..given]));
+            if let Err(error) = sent {
+                for &copy in &copies[..given] {
+                    let _ = taaj::close(copy);
+                }
+                return Err(error);
+            }
         }
         // And each new network card's driver - the second card's too.
         for (card, is_it, tx) in [(card, service.name == card_driver, card_info_tx), (card2, service.name == "card2", card2_info_tx)] {

@@ -1,9 +1,9 @@
 # The second USB controller's bus driver (K76): the same program as usb,
 # with a controller, memory and channels of its own, so a fault on one
 # controller leaves the other's devices alone. Its keyboards, mice,
-# sticks and serial adapters go to the same usbhid, usbstorage and
-# usbserial, which tell the two apart. Its network adapters, radios and
-# speakers are not driven yet.
+# sticks, serial and network adapters go to the same usbhid, usbstorage,
+# usbserial and usbnet (its channel comes in the description message),
+# which tell the two apart. Its radios and speakers are not driven yet.
 program usb
 when usb2
 grant usb2.device none

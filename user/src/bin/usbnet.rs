@@ -54,6 +54,8 @@
 //!   0  the channel to usb (send and receive)
 //!   1  pings from init (abi::PING)
 //!   2  the request channel (abi::nic)
+//!   3  the channel to the second USB controller's usb (K76), as 0 is:
+//!      closed at its other end where there is none
 
 #![no_std]
 #![no_main]
@@ -64,7 +66,7 @@ use alloc::boxed::Box;
 use abi::nic;
 use taaj::nic_service::{self, Address};
 use taaj::{println, Handle};
-use usb::class::{Message, Place, What, MESSAGE_MAX};
+use usb::class::{controllers, Message, Place, What, MESSAGE_MAX};
 use usb::net::{Assembled, Assembler, Framing, Gathered, Gatherer, Malformed, Notice, Thrown};
 
 taaj::program!(main);
@@ -102,7 +104,12 @@ struct Dropped {
 }
 
 struct Usb {
-    link: Handle,
+    /// The channel to each controller's usb (K76); None: no such one.
+    links: [Option<Handle>; controllers::MOST],
+    /// This life's number, and which of them have answered it: what one
+    /// says before that was meant for this program's last life.
+    nonce: u32,
+    welcomed: [bool; controllers::MOST],
     pings: Option<Handle>,
     address: [u8; nic::ADDRESS],
     /// None while it is pulled out.
@@ -123,36 +130,41 @@ struct Usb {
 }
 
 impl Usb {
-    fn tell(&mut self, message: Message) -> bool {
+    /// Tells controller `number`'s usb.
+    fn tell(&mut self, number: usize, message: Message) -> bool {
         let mut out = [0u8; MESSAGE_MAX];
-        let n = message.encode(&mut out);
-        taaj::send(self.link, &out[..n], &[]).is_ok()
+        let n = message.for_controller().encode(&mut out);
+        self.links[number].is_some_and(|link| taaj::send(link, &out[..n], &[]).is_ok())
     }
 
-    /// The next message from usb, if one is waiting.
-    fn next(&mut self) -> Option<Message> {
+    /// The next message from a usb, if one is waiting, and whose.
+    fn next(&mut self) -> Option<(usize, Message)> {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        loop {
-            if !matches!(taaj::poll(&[self.link]), Ok(Some(_))) {
-                return None;
-            }
-            match taaj::receive(self.link, &mut self.message, &mut handles) {
-                Ok((n, given)) => {
-                    for &handle in &handles[..given] {
-                        let _ = taaj::close(handle);
+        for number in 0..controllers::MOST {
+            let Some(link) = self.links[number] else { continue };
+            while matches!(taaj::poll(&[link]), Ok(Some(_))) {
+                match taaj::receive(link, &mut self.message, &mut handles) {
+                    Ok((n, given)) => {
+                        for &handle in &handles[..given] {
+                            let _ = taaj::close(handle);
+                        }
+                        if let Some(m) = Message::decode(&self.message[..n]).and_then(|m| m.from_controller(number)) {
+                            self.welcomed[number] |= m == Message::Welcome { nonce: self.nonce };
+                            if self.welcomed[number] {
+                                return Some((number, m));
+                            }
+                        }
                     }
-                    if let Some(m) = Message::decode(&self.message[..n]) {
-                        return Some(m);
-                    }
+                    // usb's channel is init's: closed only as the system ends.
+                    Err(_) => taaj::exit(3),
                 }
-                // usb's channel is init's: closed only as the system ends.
-                Err(_) => taaj::exit(3),
             }
         }
+        None
     }
 
-    /// One message from usb, while serving.
-    fn handle(&mut self, message: Message, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
+    /// One message from controller `from`'s usb, while serving.
+    fn handle(&mut self, from: usize, message: Message, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
         let current = self.adapter.map(|a| a.slot);
         let ours = |slot| current == Some(slot);
         match message {
@@ -289,6 +301,8 @@ impl Usb {
             }
             // usb started again: everything handed over is gone, and is
             // handed over again (`Attached`) if it is still there.
+            // (The other controller's: its adapter is as it was.)
+            Message::Welcome { .. } if self.adapter.is_some_and(|a| controllers::of(a.slot) != from) => {}
             Message::Welcome { .. } => {
                 if let Some(adapter) = self.adapter.take() {
                     println!("[usbnet] port {}: usb started again", adapter.place);
@@ -343,8 +357,8 @@ impl nic_service::Card for Usb {
         // Bounded: a flood from usb must not keep the service from its
         // clients. What is left is taken next time round.
         for _ in 0..256 {
-            let Some(message) = self.next() else { break };
-            self.handle(message, pass);
+            let Some((from, message)) = self.next() else { break };
+            self.handle(from, message, pass);
         }
         if let Some(pings) = self.pings {
             if !taaj::answer_pings(pings) {
@@ -377,7 +391,7 @@ impl nic_service::Card for Usb {
             }
         };
         self.seq = self.seq.wrapping_add(1).max(1);
-        let sent = self.tell(Message::NetOut { seq: self.seq, slot: adapter.slot, length: length as u16, data });
+        let sent = self.tell(controllers::of(adapter.slot), Message::NetOut { seq: self.seq, slot: adapter.slot, length: length as u16, data });
         if sent {
             self.in_flight += 1;
         }
@@ -433,8 +447,13 @@ fn main() -> i64 {
         println!("[usbnet] started without its channels");
         return 1;
     };
+    // A number of this life's own: the Welcome that answers it ends what
+    // was meant for the last one.
+    let nonce = (taaj::ticks() as u32) | 1;
     let mut usb = Usb {
-        link,
+        links: [Some(link), taaj::startup_handle(3)],
+        nonce,
+        welcomed: [false; controllers::MOST],
         pings,
         address: [0; nic::ADDRESS],
         adapter: None,
@@ -449,24 +468,22 @@ fn main() -> i64 {
         dropped: Dropped::default(),
         message: [0; MESSAGE_MAX],
     };
-    // A number of this life's own: the Welcome that answers it ends what
-    // was meant for the last one.
-    let nonce = (taaj::ticks() as u32) | 1;
-    if !usb.tell(Message::Hello { nonce }) {
+    if !usb.tell(0, Message::Hello { nonce }) {
         println!("[usbnet] usb is not there");
         return 2;
+    }
+    // init closed the other end where there is no second controller.
+    if !usb.tell(1, Message::Hello { nonce }) {
+        usb.links[1] = None;
     }
 
     // Until an adapter comes: usb's messages and init's pings only. The
     // request channel is not read - the network stack is not answered
     // until there is an address to give it.
-    let mut welcomed = false;
     loop {
-        while let Some(message) = usb.next() {
-            welcomed |= message == Message::Welcome { nonce };
-            if !welcomed {
-                continue;
-            }
+        // (The first adapter's the one: a second is `handle`'s to refuse.)
+        while usb.adapter.is_none() {
+            let Some((_, message)) = usb.next() else { break };
             if let Message::Attached(device) = message {
                 if let What::Network { address, framing, .. } = device.what {
                     let kind = match framing {
@@ -482,16 +499,15 @@ fn main() -> i64 {
         if usb.adapter.is_some() {
             break;
         }
-        let mut waiting = [link, 0];
-        let length = match usb.pings {
-            Some(channel) => {
-                waiting[1] = channel;
-                2
-            }
-            None => 1,
-        };
+        // The controllers' channels, then init's pings.
+        let mut waiting = [0; controllers::MOST + 1];
+        let mut length = 0;
+        for channel in usb.links.into_iter().flatten().chain(usb.pings) {
+            waiting[length] = channel;
+            length += 1;
+        }
         match taaj::object_wait(&waiting[..length]) {
-            Ok(1) => {
+            Ok(n) if Some(waiting[n]) == usb.pings => {
                 if let Some(channel) = usb.pings {
                     if !taaj::answer_pings(channel) {
                         usb.pings = None;
