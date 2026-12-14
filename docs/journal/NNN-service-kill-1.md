@@ -11,6 +11,11 @@ The soak with faults held for 20 minutes and 37 faults, and 12 of those had not 
 - **`service kill NAME`** (init.services, Kill 7): init ends the service's process at once and says nothing more. It then finds it ended, as after any crash: the restart is counted, the hold taken back, and five in half a minute is giving up. Refused for the shell and for what stays to the end. Only the `service` program is given init.services, as before.
 - **Every fault must leave its trace.** `tools/soak.py` knows the line each kind of fault writes to the log (`EVIDENCE`), and a fault without it is a problem. `tools/faults.py` checks the same for services and memory.
 - **Memory is really starved:** `memuser grab` (`memory-manager-1`), which `memd` ends, in place of `bigmem big`, which fitted in the machine.
+- **The log of a boot between two power cuts is packed (`.gz`), not deleted.** It was deleted when nothing was wrong, and with it the proof of what its faults had done.
+
+## The run (2026-12-14, 20 minutes, seed 3)
+
+33 faults, two of them power cuts: each answered again within 3 s, a hung init within 29 s, a power cut within 10. 7 services killed for good (chooser, dev, imaged, keyd, memd, proc twice), memory taken whole four times (446 MiB, three programs each time, each ended by `memd`, and no service with them). No file lost, no handle, channel or thread more at the end than at the start. Each fault was seen in the log as it happened; of the 7 kills, two are in the logs that were kept.
 
 ## What it says about earlier results
 

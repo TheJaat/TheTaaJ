@@ -52,8 +52,10 @@ At the end the machine is switched off and the disk checked on the host
 LOG.report (a table of the samples, then the verdict); exit 0 if it held.
 """
 import argparse
+import gzip
 import os
 import random
+import shutil
 import sys
 import time
 
@@ -283,6 +285,11 @@ class Soak:
             self.m.start()
             began = self.m.started
             if not self.problems:
+                # The log packed, not deleted: it is the proof of what its
+                # faults did (a tenth of its size).
+                if old != self.log:
+                    with open(old, "rb") as whole, gzip.open(old + ".gz", "wb") as packed:
+                        shutil.copyfileobj(whole, packed)
                 for path in (old, old + ".qmp", old + ".monitor", old + ".stderr"):
                     if path != self.log and os.path.exists(path):
                         os.remove(path)
