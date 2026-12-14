@@ -38,7 +38,9 @@
 //! The registry holds a copy of every service's handle, and answers a
 //! lookup with a fresh copy. It keeps nothing that cannot be given
 //! again: if it crashes, init starts another and tells it everything
-//! once more, and clients keep the channels they have.
+//! once more, and clients keep the channels they have. The narrower
+//! namespaces, which init knows nothing of, it leaves in its hold
+//! (K146) and makes again from there (`Table::describe`, `restore`).
 //!
 //! This crate is the part with no system calls in it - the messages
 //! (`protocol`) and the table (`Table`) - so it is tested on the host.

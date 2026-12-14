@@ -149,6 +149,32 @@ impl<H> Table<H> {
         Ok(())
     }
 
+    /// What the narrowed namespace at `index` is, in bytes, for a
+    /// registry started again to make it anew (registry-hold-1): its
+    /// label, then each name and the service it means, each ending in a
+    /// zero byte. None if init made it (init says those again itself).
+    pub fn describe(&self, index: usize) -> Option<Vec<u8>> {
+        let namespace = self.namespaces.get(index).filter(|namespace| namespace.narrowed)?;
+        let pairs = namespace.names.iter().flat_map(|(name, service)| [name, service]);
+        Some(core::iter::once(&namespace.label).chain(pairs).flat_map(|word| word.bytes().chain([0])).collect())
+    }
+
+    /// The narrowed namespace `described`, answered on `channel` again.
+    /// `Err(channel)` if the bytes are not `describe`'s, or the table is
+    /// full.
+    pub fn restore(&mut self, described: &[u8], channel: H) -> Result<(), H> {
+        let words = described.strip_suffix(&[0]).and_then(|bytes| bytes.split(|&b| b == 0).map(|word| core::str::from_utf8(word).ok()).collect::<Option<Vec<_>>>());
+        let Some((label, names)) = words.as_deref().and_then(|words| words.split_first()) else { return Err(channel) };
+        let (pairs, odd) = names.as_chunks::<2>();
+        let valid = valid_name(label) && odd.is_empty() && pairs.len() <= NAMES_MAX && names.iter().all(|name| valid_name(name));
+        if !valid || self.namespaces.len() == NAMESPACES_MAX {
+            return Err(channel);
+        }
+        let names = pairs.iter().map(|&[name, service]| (String::from(name), String::from(service))).collect();
+        self.namespaces.push(Namespace { label: String::from(*label), names, channel, narrowed: true });
+        Ok(())
+    }
+
     /// Forgets the namespace at `index` - its client has gone - and
     /// returns its channel. The namespaces after it move down one.
     pub fn remove_namespace(&mut self, index: usize) -> Option<H> {
@@ -320,6 +346,42 @@ mod tests {
         table.register("display", 13, 1).unwrap();
         assert_eq!(table.lookup(2, "screen"), Ok((&13, 1)));
         assert_eq!(table.list(2), ["screen"]);
+    }
+
+    #[test]
+    fn a_narrowed_namespace_is_made_again_from_its_description() {
+        let mut table = filled();
+        table.narrow(0, "ls", &[("files", "files.look"), ("screen", "display")], 300).unwrap();
+        table.narrow(0, "none", &[], 301).unwrap();
+        assert_eq!(table.describe(0), None, "init's own it says again itself");
+        assert_eq!(table.describe(9), None);
+        let (ls, none) = (table.describe(2).unwrap(), table.describe(3).unwrap());
+        assert_eq!(ls, b"ls\0files\0files.look\0screen\0display\0");
+        // A new registry: what init says, then what was kept.
+        let mut table = filled();
+        assert_eq!(table.restore(&ls, 400), Ok(()));
+        assert_eq!(table.restore(&none, 401), Ok(()));
+        assert_eq!((table.label(2), table.label(3)), ("ls", "none"));
+        assert_eq!(table.lookup(2, "files"), Ok((&11, 1)), "still the read-only one");
+        assert_eq!(table.lookup(2, "screen"), Err(Miss::NotRegistered));
+        assert_eq!(table.lookup(2, "disk"), Err(Miss::NotInNamespace));
+        assert!(table.list(3).is_empty());
+        assert_eq!(table.describe(2), Some(ls), "and kept again the same");
+        // A program of its own can still give no more than it has.
+        assert_eq!(table.narrow(2, "child", &[("files", "files")], 402), Ok(()));
+        assert_eq!(table.lookup(4, "files"), Ok((&11, 1)));
+    }
+
+    #[test]
+    fn a_description_that_is_not_one_makes_nothing() {
+        let mut table = filled();
+        let long = [b"a\0".to_vec(), b"x\0y\0".repeat(NAMES_MAX + 1)].concat();
+        for bytes in [&b""[..], b"\0", b"ls", b"ls\0files\0", b"ls\0files\0\0", b"ls\0\xff\0y\0", b"a b\0", &long] {
+            assert_eq!(table.restore(bytes, 400), Err(400), "{bytes:?}");
+        }
+        assert_eq!(table.namespace_count(), 2);
+        while table.restore(b"ls\0", 400).is_ok() {}
+        assert_eq!(table.namespace_count(), NAMESPACES_MAX);
     }
 
     #[test]

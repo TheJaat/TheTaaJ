@@ -1,7 +1,10 @@
 //! registry: the service that knows where the services are.
 //!
 //! Startup handle, from init:
-//!   1  the admin channel (receive only): init's registrations
+//!   0  the admin channel (receive only): init's registrations
+//!   1  the audit log
+//!   2  its record of the requests it died serving (K148)
+//!   3  its hold (K146)
 //!
 //! init tells it two kinds of thing (registry::protocol). "This handle
 //! answers to this name" - and the registry keeps the handle. "Here is
@@ -23,10 +26,13 @@
 //! It keeps nothing of init's that cannot be told again. When it
 //! ends, init starts another and repeats every registration; clients
 //! keep their channels, and a lookup that was waiting is answered by
-//! the new one. The narrowed namespaces are the exception: nobody can
-//! repeat those, so a program that was running across the crash finds
-//! its channel to the registry closed. What it had already asked for,
-//! it keeps.
+//! the new one. The narrowed namespaces nobody can repeat: each is left
+//! in its hold, channel and names (registry-hold-1), and the next
+//! registry takes them back. Only once it has been there for HOLD_AFTER:
+//! most programs are done sooner, and starting one is not to cost two
+//! messages more. (Until registry-hold-1 a program that was running
+//! when the registry crashed found its channel closed, and could not ask
+//! for anything again: a shell's every command failed from then on.)
 
 #![no_std]
 #![no_main]
@@ -97,12 +103,126 @@ fn admin(table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
     }
 }
 
+/// How long a program has its namespace before it is left in the hold:
+/// 0.2 s.
+const HOLD_AFTER: u64 = 20;
+
+/// What was asked of the hold, whose answers come in the same order.
+enum Asked {
+    /// The names kept.
+    List,
+    /// What is kept under this one.
+    Take(u64),
+}
+
+/// The narrowed namespaces in the hold (K146).
+struct Held {
+    /// init answers on it once it is in its loop, so never waited for:
+    /// the answers are read as clients' requests are.
+    channel: Option<Handle>,
+    asked: alloc::collections::VecDeque<Asked>,
+    /// Each narrowed namespace's channel, the number it is or will be
+    /// kept under, and when to keep it (None: it is).
+    known: Vec<(Handle, u64, Option<u64>)>,
+    /// The next number: of this life's own, as the last one's may still
+    /// be in the hold.
+    next: u64,
+}
+
+impl Held {
+    fn new(channel: Option<Handle>) -> Held {
+        let mut held = Held { channel, asked: Default::default(), known: Vec::new(), next: (taaj::ticks() << 16) | 1 };
+        held.ask(abi::keeper::LIST, "ns.", Asked::List);
+        held
+    }
+
+    fn send(&self, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> bool {
+        let Some(channel) = self.channel else { return false };
+        let mut message = alloc::vec![op, name.len() as u8];
+        message.extend_from_slice(name.as_bytes());
+        message.extend_from_slice(data);
+        taaj::send(channel, &message, handles).is_ok()
+    }
+
+    fn ask(&mut self, op: u8, name: &str, asked: Asked) {
+        if self.send(op, name, &[], &[]) {
+            self.asked.push_back(asked);
+        }
+    }
+
+    /// A namespace was made for a program, answered on `channel`.
+    fn made(&mut self, channel: Handle) {
+        self.known.push((channel, self.next, Some(taaj::ticks() + HOLD_AFTER)));
+        self.next += 1;
+    }
+
+    /// Its program has gone; `channel` is still open here.
+    fn gone(&mut self, channel: Handle) {
+        let Some(at) = self.known.iter().position(|known| known.0 == channel) else { return };
+        let (_, number, due) = self.known.swap_remove(at);
+        if due.is_none() {
+            self.send(abi::keeper::FORGET, &alloc::format!("ns.{number}"), &[], &[]);
+        }
+    }
+
+    /// When the next one is to be kept.
+    fn wake(&self) -> Option<u64> {
+        self.channel.and(self.known.iter().filter_map(|known| known.2).min())
+    }
+
+    /// Those whose time has come, kept.
+    fn keep(&mut self, table: &Table<Handle>) {
+        let now = taaj::ticks();
+        for at in 0..self.known.len() {
+            let (channel, number, Some(due)) = self.known[at] else { continue };
+            if due > now {
+                continue;
+            }
+            self.known[at].2 = None;
+            let described = table.channels().position(|&c| c == channel).and_then(|index| table.describe(index));
+            let Some(described) = described.filter(|bytes| bytes.len() <= abi::keeper::DATA_MAX) else { continue };
+            let Ok(copy) = taaj::duplicate(channel, taaj::rights_of(channel)) else { continue };
+            if !self.send(abi::keeper::KEEP, &alloc::format!("ns.{number}"), &described, &[copy]) {
+                let _ = taaj::close(copy);
+            }
+        }
+    }
+
+    /// An answer from the hold: what the last registry left there. By
+    /// now init has said everything of its own - it did as it started
+    /// this process, before it read anything asked here.
+    fn answered(&mut self, table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
+        let kept = message.split_first().filter(|(&status, _)| status == abi::keeper::OK).map(|(_, rest)| rest);
+        match (self.asked.pop_front(), kept, handles) {
+            (Some(Asked::List), Some(names), []) => {
+                let numbers = names.split(|&b| b == b'\n').filter_map(|name| core::str::from_utf8(name).ok()?.strip_prefix("ns.")?.parse().ok());
+                let numbers: Vec<u64> = numbers.collect();
+                if !numbers.is_empty() {
+                    println!("[registry] started again: {} programs' namespaces taken back", numbers.len());
+                }
+                for number in numbers {
+                    self.ask(abi::keeper::TAKE, &alloc::format!("ns.{number}"), Asked::Take(number));
+                }
+            }
+            (Some(Asked::Take(number)), Some(described), &[channel]) => match table.restore(described, channel) {
+                Ok(()) => self.known.push((channel, number, None)),
+                Err(channel) => {
+                    println!("[registry] a program's namespace could not be taken back");
+                    close_all(&[channel]);
+                    self.send(abi::keeper::FORGET, &alloc::format!("ns.{number}"), &[], &[]);
+                }
+            },
+            _ => close_all(handles),
+        }
+    }
+}
+
 /// The audit log's channel (K113): 0 if none was given.
 static AUDIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Answers one request from the client whose namespace is at `index`.
 /// `reply` is where the answer goes; it is closed by the caller.
-fn serve(table: &mut Table<Handle>, index: usize, message: &[u8], reply: Handle) {
+fn serve(table: &mut Table<Handle>, held: &mut Held, index: usize, message: &[u8], reply: Handle) {
     match Request::decode(message) {
         Some(Request::Lookup(name)) => {
             let found = table.lookup(index, name).map_err(|miss| match miss {
@@ -135,7 +255,10 @@ fn serve(table: &mut Table<Handle>, index: usize, message: &[u8], reply: Handle)
             // A new channel: one end kept here and answered like any
             // client's, the other sent to the asker - to pass on.
             let made = taaj::channel_create().ok().and_then(|(ours, theirs)| match table.narrow(index, label, &names, ours) {
-                Ok(()) => Some(theirs),
+                Ok(()) => {
+                    held.made(ours);
+                    Some(theirs)
+                }
                 Err(ours) => {
                     close_all(&[ours, theirs]);
                     None
@@ -169,11 +292,8 @@ fn serve(table: &mut Table<Handle>, index: usize, message: &[u8], reply: Handle)
                 }
             }
         }
-        Some(Request::Crash) => {
-            println!("[registry] asked to crash (a test)");
-            taaj::exit(1);
-        }
-        None => {
+        // (Crash comes with nowhere to answer: `main`.)
+        Some(Request::Crash) | None => {
             let _ = taaj::send(reply, &[BAD_REQUEST], &[]);
         }
     }
@@ -189,6 +309,14 @@ fn main() -> i64 {
         println!("[registry] started without its channel from init");
         return 1;
     };
+    // The requests it died serving (K148): one that did twice is refused.
+    let mut crashes = taaj::crash_record().map(|(crashes, died)| {
+        if let Some((hash, deaths)) = died {
+            println!("[registry] the last one died serving a request ({hash:016x}), its death number {deaths}");
+        }
+        crashes
+    });
+    let mut held = Held::new(taaj::hold::Hold::find().map(|hold| hold.channel()));
     println!("[registry] ready");
     let mut table: Table<Handle> = Table::new();
     let mut message = [0u8; MESSAGE_MAX];
@@ -206,10 +334,18 @@ fn main() -> i64 {
                 Err(_) => return 0, // init is gone: so is the system
             }
         }
-        // `once` and `chain`: init's channel, then every client's.
-        let watched: Vec<Handle> = core::iter::once(init).chain(table.channels().copied()).collect();
-        let ready = match taaj::object_wait(&watched) {
-            Ok(ready) => ready,
+        held.keep(&table);
+        // `once` and `chain`: init's channel, then every client's, and
+        // the hold's while it owes an answer.
+        let answers = held.channel.filter(|_| !held.asked.is_empty());
+        let watched: Vec<Handle> = core::iter::once(init).chain(table.channels().copied()).chain(answers).collect();
+        let waited = match held.wake() {
+            Some(wake) => taaj::object_wait_until(&watched, wake),
+            None => taaj::object_wait(&watched).map(Some),
+        };
+        let ready = match waited {
+            Ok(Some(ready)) => ready,
+            Ok(None) => continue,
             Err(error) => {
                 println!("[registry] cannot wait: {error:?}");
                 return 2;
@@ -217,23 +353,47 @@ fn main() -> i64 {
         };
         // init's turn is the top of the loop.
         let Some(index) = ready.checked_sub(1) else { continue };
+        if answers == Some(watched[ready]) {
+            match taaj::receive(watched[ready], &mut message, &mut handles) {
+                Ok((length, count)) => held.answered(&mut table, &message[..length], &handles[..count]),
+                Err(_) => held.channel = None,
+            }
+            continue;
+        }
         match taaj::receive(watched[ready], &mut message, &mut handles) {
             // A request brings exactly one handle: where to answer.
             Ok((length, 1)) => {
-                serve(&mut table, index, &message[..length], handles[0]);
+                let begun = crashes.as_mut().map_or(Ok(()), |crashes| crashes.begin(&message[..length]));
+                match begun {
+                    Ok(()) => serve(&mut table, &mut held, index, &message[..length], handles[0]),
+                    Err(deaths) => {
+                        println!("[registry] {} asked what this died serving {deaths} times: refused", table.label(index));
+                        let _ = taaj::send(handles[0], &[BAD_REQUEST], &[]);
+                    }
+                }
+                if let Some(crashes) = crashes.as_mut() {
+                    crashes.end();
+                }
                 let _ = taaj::close(handles[0]);
             }
             Ok((length, count)) => {
                 // None: nowhere to answer - though a crash needs none.
+                // A test, for who may ask on a channel init made: the
+                // shell. Any program could until registry-hold-1, and
+                // five times in half a minute ended the registry for good.
                 if count == 0 && Request::decode(&message[..length]) == Some(Request::Crash) {
-                    println!("[registry] asked to crash (a test)");
-                    return 1;
+                    if table.describe(index).is_none() {
+                        println!("[registry] asked to crash (a test)");
+                        return 1;
+                    }
+                    println!("[registry] {} may not ask for a crash", table.label(index));
                 }
                 close_all(&handles[..count]);
             }
             // Every sender has gone: the namespace has no client.
             Err(_) => {
                 if let Some(channel) = table.remove_namespace(index) {
+                    held.gone(channel);
                     let _ = taaj::close(channel);
                 }
             }

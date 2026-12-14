@@ -31,6 +31,12 @@ impl Hold {
         Some(Hold { channel })
     }
 
+    /// The channel itself, for a service that cannot wait for init's
+    /// answers (the registry: init may be waiting for it).
+    pub fn channel(&self) -> Handle {
+        self.channel
+    }
+
     fn request(&self, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> Result<(), Error> {
         let length = u8::try_from(name.len()).map_err(|_| Error::InvalidArgument)?;
         let mut message = alloc::vec![op, length];

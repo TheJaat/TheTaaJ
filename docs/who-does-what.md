@@ -281,6 +281,8 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `usb-net-two-1` on `big-mount-1` - Milestone 1 part A, K76: network adapters and tethered phones on the second USB controller too; `usbnet` serves the first adapter it finds, not the last (journal NNN-usb-two-1) | `usb-net-two-1` |
 | MaK-WSL, 2026-12-14: `mnt-disks-1` on `usb-net-two-1` - Milestone 1 part A, J67: the files of a TheTaaJ installed on another disk at `/mnt/disk`, `/mnt/disk.2`, `/mnt/disk.3`, only read; on a PC with Windows or Linux `/mnt` is its files, not its EFI partition (journal NNN-mnt-disks-1) | `mnt-disks-1` |
 | MaK-WSL, 2026-12-14: `init-hang-1` on `mnt-disks-1` - Milestone 2 part A, E3: an init that hangs is stopped by keeper and started again, and nothing is lost; `service stall init`; `inithang64-test` (journal NNN-init-hang-1) | `init-hang-1` |
+| MaK-WSL, 2026-12-14: `soak-faults-1` on `init-hang-1` - Milestone 2 part A, K213 and K214: `make soak64 SOAK_FAULTS=N`, one machine kept busy and hurt at random moments - services, init, the registry, the disk's driver, memory, the power - with everything checked after each (journal NNN-soak-faults-1) | `soak-faults-1` |
+| MaK-WSL, 2026-12-14: `registry-hold-1` on `soak-faults-1` - Milestone 2 part A, K147, K148: a program that is running when the registry crashes goes on finding its services; only the shell may crash the registry (journal NNN-registry-hold-1) | `registry-hold-1` |
 
 ### Now: TheJat-WSL
 

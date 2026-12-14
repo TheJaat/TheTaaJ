@@ -6,3 +6,8 @@ grant admin.rx receive
 watch init.names.tx names-list 200
 # The audit log (K113): every name it gives a program is said there.
 grant audit.out send
+# The requests it died serving (K148), and its hold (K146): the names
+# each running program may ask for, taken back when it is started again
+# (registry-hold-1).
+grant crashes read write
+grant hold send receive

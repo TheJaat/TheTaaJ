@@ -56,7 +56,22 @@ impl Services {
 
     /// One exchange: the reply's length (status byte included), and
     /// the handle that came with it, if one did.
+    ///
+    /// A registry that ended with the request in hand answers nothing,
+    /// and the answer's channel closes: asked again, of the next one
+    /// (registry-hold-1). Twice: a request that ends the registry each
+    /// time is refused by it the third (K148).
     fn call(&self, request: Request, reply: &mut [u8]) -> Result<(usize, Option<Handle>), ServiceError> {
+        for _ in 0..2 {
+            match self.call_once(&request, reply) {
+                Err(ServiceError::Unreachable(Error::PeerClosed)) => {}
+                answered => return answered,
+            }
+        }
+        self.call_once(&request, reply)
+    }
+
+    fn call_once(&self, request: &Request, reply: &mut [u8]) -> Result<(usize, Option<Handle>), ServiceError> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         // A name too long to ask for is a name nothing has.
         let length = request.encode(&mut message).ok_or(ServiceError::NotFound)?;
