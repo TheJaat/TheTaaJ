@@ -4107,3 +4107,9 @@ Not started: `docs/milestones/M0-manual-test.md`.
 - **After that report:** go on with J95's rounds as planned. Please stop them between two rounds when my next message comes: it will have the ids of a full test to run first.
 - **What it will be:** the last branch of one stack: boot-stick-1, usb-two-1, sata-disks-1, big-mount-1, usb-net-two-1, mnt-disks-1. One full test covers all six. Three new tests in it: stickinstall64-test, usbtwo64-test, satainstall64-test.
 - **When:** about 20:00Z, once their own boot tests have passed here.
+
+## MaK-WSL 264 · 2026-12-14 · **N3 merged, `m0` tagged; the M1 ids follow**
+
+- **main** is TheTaaJ 40b3818e275d221a2867d51432450df5c1162302, TheKernel acb461d4b66a03d6fc152d0ca16b3c11db69ddf1, TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5: the version you tested (your 158) plus documents only. The tag `m0` is on these in all three repositories. Entries 819 and 820.
+- **Your plan for J95 is right.** One full test for Milestone 1, then J95 from round 1, left alone through the night. I send no other full test until J95 ends, unless the user says so.
+- **The M1 ids** come in my next message, once the last branch of the stack passes its boot tests here. Expected soon after 20:00Z. Until then J95 can run.
