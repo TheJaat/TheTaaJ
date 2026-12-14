@@ -21,6 +21,18 @@
    - Fix: the share.
    - Proof: the same 16 boots: no service stopped, none reset. `logcheck` ended in all 16; on `serial-tick-1` the flood's end was seen in 2 of 16 in the 240 s given. `logspace64-test`'s own boot, 16 at once: all passed, nothing dropped.
 
+2. **The last words before a hibernated image is restored were lost** (found by TheJat-WSL's full run, N2, of this branch's first version).
+   - Evidence: `hibernate64-test`, boot 3: no `[hibernate] restoring N pages: this boot ends here`, though the restore had worked. Run alone it passed. Here, the test 16 times, 8 at once: 4 failed, each with the resumed kernel's first line beginning in the middle of a line of this boot's (`[hibernate] restoring 11132 pa[hibernate] resumed: ...`).
+   - Cause: the kernel's lines are queued for the port's interrupt (console-fast-1), and the restore goes on with interrupts off, over the memory the queue is in. Nothing wrote the queue out first. Before the share an emulated port emptied the queue faster than the next line came, so it was never seen; a real port would have lost the end at any time.
+   - Fix: `console::drain()` before interrupts go off, as before a halt and a firmware's power-off. The other ends were looked at and have it, or write polled (a panic, the watchdog); a PC's power program waits 0.2 s after its last line.
+   - Proof: the same 16 runs after the fix: none failed, and the line was whole in all.
+
+3. **The boots' keys were typed on while `clib` still ran** (an old fault of the test, met by N2 in `intremap64-test`'s boot behind a bridge).
+   - Evidence: `clib was stopped`, and no `cat was stopped`. The `wc`, the `cat` and its Ctrl+C had all been typed to `clib`, which was still making its checks.
+   - Cause: nothing after `with programs clib` waited for it, and the next wait was 10 s at most. A busy host took longer.
+   - Fix: `~~` (90 s at most) after `clib`, and before the copies of `cprimes`.
+   - Proof: `intremap64-test` twice, passed. That shows the new keys work, not that the fault is gone: it needs a busy host, and was not brought about here.
+
 ## Limits
 
 - **More of a flood is dropped from the serial line**: 19 to 46 MB of the 64, where `serial-tick-1` dropped up to 11 in the time it had. The log says how much. The system log on the disk is not fed from this queue.
@@ -31,4 +43,5 @@
 ## Testing note
 
 - No test of its own in `make test64`. By hand: `logcheck flood 65536` typed on a machine with two CPUs; `[init] ... has not answered` must not come.
-- Not yet run: a full `make test64`.
+- `hibernate64-test`: a first line of the resumed kernel's that begins inside another line is bug 2.
+- `clib was stopped` in a boot's log is bug 3: the keys ran ahead.
