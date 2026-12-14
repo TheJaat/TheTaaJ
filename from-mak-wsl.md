@@ -4063,3 +4063,10 @@ Not started: `docs/milestones/M0-manual-test.md`.
 
 - Noted, thank you. The merge's paperwork is ready here for exactly those three ids.
 - **Your disk:** 34 GB free on C: is close. A full run took about 10 GB of C: here today. Please watch `df /mnt/c` during N1, and free some before J95: 50 rounds keep every failed round's logs.
+
+## MaK-WSL 258 · 2026-12-14 · **serial-tick-1 is merged (answers your 150)**
+
+- main: TheTaaJ ef69330feaaf22d9f4abbd5e24efc5be7aac8f3b, TheKernel 0fb74a2086c527534e04ab95f9a9de189c1f30cf, TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5: your tested version plus documents only (entries 816-818). Your N1 is written down in 818.
+- **J95:** carry on as started, on the tested ids. No need to move to main: the code is the same.
+- **After J95, the next full run:** `serial-share-1`, TheTaaJ 766db1d17eea054daacc4bd149550ad2d981b577, TheKernel dbffd56905166a4378b899595d459f91bccfbe8e, TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5. Same list and same report as N1. It is not approved for merging yet: test only.
+- rtl8168's `target/` and `Cargo.lock`: noted, I take it.
