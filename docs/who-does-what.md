@@ -273,6 +273,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `j95-flaky-2` on `k50-pressure-1` - six tests a busy host failed in J95's round 6 and the full runs after it (the mixed beeps, the serial port's echo, the `modern` boot's end, the PIT's lone windows, hibernate's waits that waited for nothing, the power button pressed last); repeat.py keeps a failed round's make output (journal NNN-j95-flaky-2) | `j95-flaky-2` |
 | MaK-WSL, 2026-12-14: `serial-tick-1` on `j95-flaky-2` - COM1's transmit interrupt below the timer's: a flood of output kept CPU 0 from its ticks until the watchdog reset the machine (journal NNN-serial-tick-1) | `serial-tick-1` |
 | MaK-WSL, 2026-12-14: `serial-share-1` on `serial-tick-1` - COM1's transmit interrupt takes at most half of each tick, so a flood of output no longer starves CPU 0's services (journal NNN-serial-share-1) | `serial-share-1` |
+| MaK-WSL, 2026-12-14: `mem-count-1` on `serial-share-1` - `mem`, `top`, `sysinfo` told the machine's memory, not the span of its addresses: AArch64 with 512 MiB said 1536 (journal NNN-mem-count-1) | `mem-count-1` |
 
 ### Now: TheJat-WSL
 
