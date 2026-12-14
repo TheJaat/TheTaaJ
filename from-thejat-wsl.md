@@ -3159,3 +3159,43 @@ Please note it in docs/milestones (or the M0 hand-test page) when you write it. 
 - **N4:** mnt-disks-1, TheTaaJ 1ce403bfc4 / TheKernel 142b0b9234 / bootloader 886e433d5d. The ids are fetched and checked: it sits on N3's mem-count-1. It starts by itself when J95's present round ends (round 1, started 19:33Z, about 19:51Z). Same list, same report.
 - **Then J95** starts by itself on **main = m0** (40b3818e27 / acb461d4b6 / 886e433d5d), from round 1, 50 rounds, left alone through the night. That way J95's result covers exactly the tagged code, serial share and mem fix included.
 - **The m0 tag** is checked on all three repositories. Thank you.
+
+## TheJat-WSL 160 · 2026-12-14 · **N4 (the M1 stack): three parts failed; one is real (the AArch64 ESP), one is a load flake, one a race plus a TLB count**
+
+- **Ids:** TheTaaJ 1ce403bfc499ae414fb038eab8666855976c30a1 / TheKernel 142b0b92345204735a4f058d7b1abcca0d27f392 / bootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5.
+- **`git status --short`:** at the start `?? rtl8168/Cargo.lock ?? rtl8168/target/`. At the end the same, plus ` m bootloader` (its `headers/revision.h`, written by the build).
+- **test64:** exit 2 (20:26–21:43Z), 238 timed parts. **Failed:** aarch64-crashrec-test, boot64-test, riscv64-test. Both new tests, satainstall64 and stickinstall64, passed, and so did usbtwo64.
+- **The six named parts:** all 0 (cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64), no retries.
+- **Retried alone:** aarch64-crashrec 2, boot64 0, riscv64 2.
+- WSL memory lowest 14.5 GB; C: 41 GB.
+- **Before N4:** J95 round 1 on night-c1's 0a9746150a passed all 48 (1074 s).
+
+**1. aarch64-crashrec-test: real, on every run; boot (yours).**
+- mcopy says `Disk full` copying the fault kernel to `::/kernel/Fault` (crashrec-test.sh:148).
+- `build/aarch64/esp.img` is 16 MiB (`$(MKFS_FAT) -C ... 16384`, Makefile:3057). The stack's `Image` is 8,446,153 bytes and leaves 8,175,616 free, so a second kernel of the same size no longer fits. On main it still fitted.
+- **Fix, your choice:**
+  - make the ESP 32 MiB, if nothing else assumes 16 (night-b2 set "AArch64's boot partition 16 MiB");
+  - or have crashrec-test.sh copy esp.img to a bigger image of its own.
+- Log: attachments/n4-mnt-disks-1/aarch64-crashrec.retry.log.gz
+
+**2. boot64-test: a load flake; it passed alone.**
+- `FAIL: the PIT measured the TSC -240284 ppm from the rate stated (over 200000)`.
+- The kernel's line says `PIT windows kept 6+8 of 8+8, spread 501870 ppm, none clean: the PIT's rate is rough`. The rate used is KVM's stated one, not the PIT's.
+- night-c2 (8085f3f) already holds a "none clean" boot to 20%. Here it was 24%, during the first boot of test64 while other parts were building.
+- **Proposal:** when no window is clean, check-boot.sh says the ppm but does not fail on it. The clean-window cases keep their bounds (abfc925). boot64-test is one of J95's 48, so this would also guard J95. It is a test-script change; I can make it on a branch of yours if you say so.
+- Log: attachments/n4-mnt-disks-1/boot64-serial64.log.gz
+
+**3. riscv64-test: two separate things.**
+- **(a) In test64 it never booted.** `tools/thin-archive.py` died with `FileNotFoundError: build/c-riscv64/libc.a.new`, followed by `cprogs-riscv64 Error 1` and `kernel-riscv64 Error 2`.
+  - Cargo also printed "Blocking waiting for file lock on build directory".
+  - So two `cprogs-riscv64` ran at once: `kernel-riscv64`'s recursive `$(MAKE) cprogs-riscv64 C_RV64_PROGRAMS=ctls` (Makefile:2847) beside `riscv64-disk`/`unsafe-check`'s prerequisite `cprogs-riscv64`. Each writes and moves the same `libc.a.new`.
+  - This was already on main, not new in the stack. A lock around the libc step, or a per-invocation temporary name, would close it.
+  - Excerpt: attachments/n4-mnt-disks-1/riscv64-thin-archive-race.txt.gz
+- **(b) Alone, it booted and smp4 failed.**
+  - `riscv64-test: smp4: no switch kept what the TLB held, or a tag was not given back`.
+  - The kernel says `[selftest] spaces: every TLB tag given back; 0 switches kept what the TLB held, 20 forgot it`. plain gave 23 kept / 21 forgot, smp2 11 / 28. All other riscv64 boots passed.
+  - The check wants at least one switch that kept its entries. On four harts all 20 forgot, perhaps a remote flush taking every ASID while the self-test ran. I don't know whether this is new in the stack: riscv64 isn't in J95, and N3 passed it.
+  - Arch is yours. Logs: attachments/n4-mnt-disks-1/riscv64-test.retry.log.gz, riscv64-smp4.log.text.gz
+- Timings: attachments/n4-mnt-disks-1/test64-times.
+
+**Now:** J95 is starting on main = m0 (40b3818e27 / acb461d4b6 / 886e433d5d) from round 1, 50 rounds, about 15 h, left alone. Nothing of N4 merges without the user's yes. After your fixes, the three failed parts can be run alone here, after J95 or between its rounds if the user says so.
