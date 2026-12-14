@@ -3195,6 +3195,16 @@ endif
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/stick-install-test.sh $(STICKINSTALL64_LOG).img $(STICKINSTALL64_LOG)
 	@echo "stickinstall64-test passed"
 
+# K76: two USB controllers, each with a driver of its own, their sticks
+# and keyboards told apart; ten devices on one.
+USBTWO64_LOG = $(BUILD_DIR)/usbtwo-64
+.PHONY: usbtwo64-test
+usbtwo64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(USBTWO64_LOG).disk)
+	$(call hybrid64,$(USBTWO64_LOG).stick,--append 3 0x7f $(USBTWO64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/usb-two-test.sh $(ISO64_IMG) $(USBTWO64_LOG).disk $(USBTWO64_LOG).stick $(USBTWO64_LOG)
+	@echo "usbtwo64-test passed"
+
 # K11: the file service finds its volume in a GPT partition, on both
 # CPUs - each one's test disk wrapped in a GUID partition table by
 # `tfstool gpt`, as a PC's own disk is laid out.
@@ -5500,6 +5510,7 @@ TEST64_PARTS = \
 	manydev64-test \
 	stick64-test \
 	stickinstall64-test \
+	usbtwo64-test \
 	gpt64-test \
 	aarch64-net-test \
 	aarch64-pci-test \
