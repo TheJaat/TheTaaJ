@@ -280,6 +280,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `big-mount-1` on `sata-disks-1` - Milestone 1 part A, K259, J118: a 1 TiB disk is mounted in well under a second (it would have outlasted the watchdog), and a commit's and a write's work no longer grow with the disk; the free map in shared pages (journal NNN-big-mount-1) | `big-mount-1` |
 | MaK-WSL, 2026-12-14: `usb-net-two-1` on `big-mount-1` - Milestone 1 part A, K76: network adapters and tethered phones on the second USB controller too; `usbnet` serves the first adapter it finds, not the last (journal NNN-usb-two-1) | `usb-net-two-1` |
 | MaK-WSL, 2026-12-14: `mnt-disks-1` on `usb-net-two-1` - Milestone 1 part A, J67: the files of a TheTaaJ installed on another disk at `/mnt/disk`, `/mnt/disk.2`, `/mnt/disk.3`, only read; on a PC with Windows or Linux `/mnt` is its files, not its EFI partition (journal NNN-mnt-disks-1) | `mnt-disks-1` |
+| MaK-WSL, 2026-12-14: `m1-fixes-1` on `mnt-disks-1` - Milestone 1 part A: the three parts the stack's full test failed (N4): AArch64's boot partition 32 MiB, one RISC-V C build at a time, two checks that asked for more than a busy machine can say (journal NNN-m1-fixes-1) | `m1-fixes-1` |
 
 ### Now: TheJat-WSL
 
