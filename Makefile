@@ -1801,6 +1801,19 @@ faults64: iso64 cprogs64 libc64 tfstool-rs
 	@python3 tools/faults.py $(ISO64_IMG) $(FAULTS64_LOG).disk $(FAULTS64_LOG) --runs $(FAULTS_RUNS) --seed $(SOAK_SEED) \
 	    --tfstool $(TFSTOOL_RS) $(if $(SOAK_LOCK),--lock $(SOAK_LOCK)) $(if $(FAULTS_KINDS),--kinds $(FAULTS_KINDS))
 
+# A disk that fails under a running machine (disk-gone-1), each way once:
+# dead for good, failing for some seconds, failing its writes alone. In
+# test64: files said to be kept were lost with the power, and no test had
+# a disk that fails.
+DISKFAIL64_LOG = $(BUILD_DIR)/diskfail64.log
+.PHONY: diskfail64-test
+diskfail64-test: iso64 cprogs64 libc64 tfstool-rs
+	$(call make-test-disk,$(DISKFAIL64_LOG).disk,$(SOAK_DISK_BLOCKS))
+	@for kind in gone fails worn; do \
+	    python3 tools/faults.py $(ISO64_IMG) $(DISKFAIL64_LOG).disk $(DISKFAIL64_LOG).$$kind --runs 1 --seed 3 --kinds $$kind --tfstool $(TFSTOOL_RS) || { echo "FAIL: a disk that fails ($$kind): see $(DISKFAIL64_LOG).$$kind.report"; exit 1; }; \
+	done
+	@echo "diskfail64-test passed"
+
 linux-faults:
 	@python3 tools/linux-faults.py $(LINUX_KERNEL) $(BUSYBOX) $(LINUX_FAULTS_LOG) --runs $(FAULTS_RUNS) --seed $(SOAK_SEED) \
 	    $(if $(SOAK_LOCK),--lock $(SOAK_LOCK)) $(if $(FAULTS_KINDS),--kinds $(FAULTS_KINDS))
@@ -5601,6 +5614,7 @@ TEST64_PARTS = \
 	stickinstall64-test \
 	satainstall64-test \
 	handtest64-test \
+	diskfail64-test \
 	usbtwo64-test \
 	gpt64-test \
 	aarch64-net-test \

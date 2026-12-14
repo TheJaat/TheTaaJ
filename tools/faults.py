@@ -108,6 +108,9 @@ def one_run(a, run, base_disk):
     # Long enough that a fault typed after a random number of acks (below
     # half) still comes during the writes: 300 files, 2.4 MiB.
     count = 300
+    # Typing the fault takes about a second, and KVM writes 300 in that.
+    if kind in ("fails", "worn"):
+        count = 1000
     try:
         m.start()
         if kind == "disk":
@@ -121,7 +124,7 @@ def one_run(a, run, base_disk):
         # The fault: once `after` files are acked, and up to 50 ms more -
         # a random point of the writes (typing the fault's line takes
         # a moment more; the power cut none).
-        after = rng.randrange(0, count // 2) if kind != "disk" else 0
+        after = rng.randrange(0, 150) if kind != "disk" else 0
         deadline = time.monotonic() + 120
         while len(tm.acked(m.text())) < after and time.monotonic() < deadline and m.alive():
             time.sleep(0.01)
@@ -156,8 +159,10 @@ def one_run(a, run, base_disk):
             seconds = rng.randrange(1, 11)
             result["what"] = f"disk {kind} {seconds} s after {delay} acked"
             m.run(f"disk fail {seconds}{' writes' if kind == 'worn' else ''}", 30)
-            if kind == "worn" and b"Welcome" not in m.run("cat welcome", 30):
+            if kind == "worn" and b"Hello from the host" not in m.run("cat welcome", 30):
                 result["problems"].append("a file could not be read while writes failed")
+            if b'"killcheck" exited with code' in m.text().split(b"asked to fail")[0]:
+                result["missed"] = True
             if not m.wait_for(b"[fs] ready: TaajFS on the disk", 60, since=before) and not result.get("missed"):
                 result["problems"].append("the file service did not use the disk again")
         elif kind == "display":
@@ -275,7 +280,8 @@ def main():
     with open(a.log + ".report", "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
-    return 1 if failed else 0
+    # With one run, a fault that came after the writes tested nothing.
+    return 1 if failed or (missed and len(results) == 1) else 0
 
 
 if __name__ == "__main__":

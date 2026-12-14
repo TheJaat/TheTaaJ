@@ -31,6 +31,8 @@ pub struct DiskStore<D: BlockDevice> {
     scrub: Option<taajfs::Scrub>,
     /// A whole-volume trim under way (fstools-1).
     trim: Option<taajfs::Trim>,
+    /// Whether changes are refused for now (`rest_while`).
+    resting: Option<fn() -> bool>,
 }
 
 /// What a TaajFS error means to a client.
@@ -116,7 +118,7 @@ impl<D: BlockDevice> DiskStore<D> {
         volume.set_inline_raise(true);
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        Ok(DiskStore { volume, scrub: None, trim: None })
+        Ok(DiskStore { volume, scrub: None, trim: None, resting: None })
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -135,6 +137,25 @@ impl<D: BlockDevice> DiskStore<D> {
     /// for a disk that takes discards.
     pub fn set_discard(&mut self, on: bool) {
         self.volume.set_discard(on);
+    }
+
+    /// No change is tried while `resting` says so (disk-gone-1): each is
+    /// refused with DiskError, as the disk just did with one, and what is
+    /// on the disk is still read. Each failed commit ends the service -
+    /// what it has in memory is then not what the disk holds - and init
+    /// gives up on one that ends again and again: a worn-out disk took
+    /// every file with it that could still be read.
+    pub fn rest_while(&mut self, resting: fn() -> bool) {
+        self.resting = Some(resting);
+    }
+
+    /// The volume, to change it.
+    fn changed(&mut self) -> Result<&mut Volume<D>, Status> {
+        if self.resting.is_some_and(|resting| resting()) {
+            return Err(Status::DiskError);
+        }
+        self.resting = None;
+        Ok(&mut self.volume)
     }
 
     pub fn free_blocks(&self) -> u32 {
@@ -202,7 +223,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn touch(&mut self, name: &str) -> Result<(), Status> {
-        self.volume.touch(check(name)?).map_err(status)
+        self.changed()?.touch(check(name)?).map_err(status)
     }
 
     /// STAT's answer from one walk of the path (smallfiles-2, J115): the
@@ -247,15 +268,15 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
-        self.volume.set_mode(check_directory(path)?, mode).map_err(status)
+        self.changed()?.set_mode(check_directory(path)?, mode).map_err(status)
     }
 
     fn set_owner(&mut self, path: &str, owner: u32, group: u32) -> Result<(), Status> {
-        self.volume.set_owner(check_directory(path)?, owner, group).map_err(status)
+        self.changed()?.set_owner(check_directory(path)?, owner, group).map_err(status)
     }
 
     fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
-        self.volume.set_times(check_directory(path)?, accessed, modified).map_err(status)
+        self.changed()?.set_times(check_directory(path)?, accessed, modified).map_err(status)
     }
 
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<crate::Attribute>, Status> {
@@ -263,11 +284,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
-        self.volume.set_attribute(check(path)?, attribute).map_err(status)
+        self.changed()?.set_attribute(check(path)?, attribute).map_err(status)
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
-        match self.volume.remove_attribute(check(path)?, name).map_err(status)? {
+        match self.changed()?.remove_attribute(check(path)?, name).map_err(status)? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }
@@ -299,11 +320,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn make_index(&mut self, name: &str, kind: u32) -> Result<(), Status> {
-        self.volume.make_index(name, kind).map_err(status)
+        self.changed()?.make_index(name, kind).map_err(status)
     }
 
     fn remove_index(&mut self, name: &str) -> Result<(), Status> {
-        match self.volume.remove_index(name).map_err(status)? {
+        match self.changed()?.remove_index(name).map_err(status)? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }
@@ -317,11 +338,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
-        self.volume.link(check(from)?, check(to)?).map_err(status)
+        self.changed()?.link(check(from)?, check(to)?).map_err(status)
     }
 
     fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
-        self.volume.symlink(check(path)?, target).map_err(status)
+        self.changed()?.symlink(check(path)?, target).map_err(status)
     }
 
     fn read_link(&mut self, path: &str) -> Result<alloc::vec::Vec<u8>, Status> {
@@ -351,7 +372,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn make_directory(&mut self, path: &str) -> Result<(), Status> {
-        self.volume.make_directory(check(path)?).map_err(status)
+        self.changed()?.make_directory(check(path)?).map_err(status)
     }
 
     fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
@@ -368,12 +389,12 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let end = start.checked_add(data.len() as u64).filter(|&end| end <= self.volume.max_file_size()).ok_or(Status::TooBig)?;
         match size {
             Some(size) => {
-                self.volume.write_at(name, start, data).map_err(status)?;
+                self.changed()?.write_at(name, start, data).map_err(status)?;
                 Ok(size.max(end))
             }
             None => {
                 // New: made and filled in one commit.
-                self.volume.put_at(name, start, data).map_err(status)?;
+                self.changed()?.put_at(name, start, data).map_err(status)?;
                 Ok(end)
             }
         }
@@ -387,7 +408,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if data.len() as u64 > self.volume.max_file_size() {
             return Err(Status::TooBig);
         }
-        self.volume.put(name, data).map_err(status)?;
+        self.changed()?.put(name, data).map_err(status)?;
         Ok(data.len() as u64)
     }
 
@@ -396,13 +417,13 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         // Cut or grown in place - what it keeps is not read - or, not
         // there yet, made that long.
         match self.existing(name)? {
-            Some(_) => self.volume.truncate(name, length).map_err(status),
-            None => self.volume.put_at(name, length, &[]).map_err(status),
+            Some(_) => self.changed()?.truncate(name, length).map_err(status),
+            None => self.changed()?.put_at(name, length, &[]).map_err(status),
         }
     }
 
     fn remove(&mut self, name: &str) -> Result<(), Status> {
-        self.volume.delete(check(name)?).map_err(status)
+        self.changed()?.delete(check(name)?).map_err(status)
     }
 
     fn hold(&mut self) {
@@ -428,7 +449,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         // TaajFS does it in one commit, replacing what was there if
         // POSIX allows it: see Volume::rename.
-        self.volume.rename(check(from)?, check(to)?).map_err(status)
+        self.changed()?.rename(check(from)?, check(to)?).map_err(status)
     }
 
     /// One scrub at a time: a second one asked for while it runs is
@@ -437,7 +458,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if self.scrub.is_some() {
             return Err(Status::Busy);
         }
-        self.scrub = Some(self.volume.scrub_start().map_err(status)?);
+        self.scrub = Some(self.changed()?.scrub_start().map_err(status)?);
         Ok(())
     }
 
@@ -471,7 +492,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if !self.volume.takes_discards() {
             return Err(Status::NotSupported);
         }
-        self.trim = Some(self.volume.trim_start().map_err(status)?);
+        self.trim = Some(self.changed()?.trim_start().map_err(status)?);
         Ok(())
     }
 
@@ -497,7 +518,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn set_quota(&mut self, owner: u32, blocks: u64, files: u64) -> Result<(), Status> {
-        self.volume.set_quota(owner, blocks, files).map_err(status)
+        self.changed()?.set_quota(owner, blocks, files).map_err(status)
     }
 
     /// Bigger only, and not past what the device holds; not while a scrub
@@ -518,7 +539,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if new < old {
             return Err(Status::BadRequest);
         }
-        self.volume.resize(new).map_err(status)?;
+        self.changed()?.resize(new).map_err(status)?;
         Ok((old, new))
     }
 
@@ -530,7 +551,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if blocks > old {
             return Err(Status::BadRequest);
         }
-        self.volume.resize(blocks).map_err(status)?;
+        self.changed()?.resize(blocks).map_err(status)?;
         Ok((old, blocks))
     }
 
@@ -539,7 +560,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     // does: each walks the trees as they were when it began.
     fn snapshot_take(&mut self, name: &str) -> Result<(), Status> {
         self.not_walking()?;
-        self.volume.snapshot(name).map_err(status)
+        self.changed()?.snapshot(name).map_err(status)
     }
 
     fn snapshot_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
@@ -548,12 +569,12 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn snapshot_delete(&mut self, name: &str) -> Result<(), Status> {
         self.not_walking()?;
-        self.volume.delete_snapshot(name).map_err(status)
+        self.changed()?.delete_snapshot(name).map_err(status)
     }
 
     fn clone_make(&mut self, snapshot: &str, name: &str) -> Result<(), Status> {
         self.not_walking()?;
-        self.volume.clone_snapshot(snapshot, name).map_err(status)
+        self.changed()?.clone_snapshot(snapshot, name).map_err(status)
     }
 
     fn clone_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
@@ -562,7 +583,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn clone_delete(&mut self, name: &str) -> Result<(), Status> {
         self.not_walking()?;
-        self.volume.delete_clone(name).map_err(status)
+        self.changed()?.delete_clone(name).map_err(status)
     }
 
     fn roll_back(&mut self, name: &str, keep: Option<&str>) -> Result<Option<alloc::string::String>, Status> {
@@ -572,7 +593,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             Some(keep) => Some(alloc::string::String::from(keep)),
             None => None,
         };
-        self.volume.roll_back_keeping(name, keep.as_deref()).map_err(status)?;
+        self.changed()?.roll_back_keeping(name, keep.as_deref()).map_err(status)?;
         Ok(keep)
     }
 }
@@ -618,6 +639,45 @@ mod tests {
     /// smallfiles-2: the service looks for more requests to share a
     /// commit only while something is held - so only a change makes it
     /// look, and every change still does.
+    /// A disk that refused a write is only read for a while: every
+    /// change refused, nothing sent to it, and what it holds still given;
+    /// then it is changed again.
+    #[test]
+    fn a_resting_disk_is_read_and_not_changed() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static RESTING: AtomicBool = AtomicBool::new(true);
+        let mut s = fresh();
+        s.write("kept", 0, b"as it was").unwrap();
+        s.make_directory("d").unwrap();
+        s.rest_while(|| RESTING.load(Ordering::Relaxed));
+        let before = s.volume.device().blocks.clone();
+        let refused = [
+            s.write("kept", 0, b"x").map(|_| ()),
+            s.write("new", 0, b"x").map(|_| ()),
+            s.write_whole("kept", b"x").map(|_| ()),
+            s.truncate("kept", 0),
+            s.remove("kept"),
+            s.rename("kept", "other"),
+            s.link("kept", "other"),
+            s.symlink("other", b"kept"),
+            s.make_directory("e"),
+            s.touch("kept"),
+            s.set_mode("kept", 0o600),
+            s.set_owner("kept", 1, 1),
+            s.set_times("kept", Some(1), Some(1)),
+        ];
+        assert!(refused.iter().all(|&answer| answer == Err(Status::DiskError)), "{refused:?}");
+        assert_eq!(s.commit_held(), Ok(()), "nothing to commit: the service goes on");
+        assert!(s.volume.device().blocks == before, "the disk was written");
+        let mut out = [0; 9];
+        assert_eq!(s.read("kept", 0, &mut out), Ok(9));
+        assert_eq!(&out, b"as it was");
+        assert_eq!(s.stat("d").map(|(kind, _)| kind), Ok(Kind::Directory));
+        RESTING.store(false, Ordering::Relaxed);
+        assert_eq!(s.write("kept", 0, b"changed").map(|_| ()), Ok(()));
+        assert_eq!(s.remove("d"), Ok(()));
+    }
+
     #[test]
     fn only_changes_are_held_for_a_commit() {
         let mut s = fresh();

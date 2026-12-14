@@ -175,6 +175,28 @@ enum NoVolume {
 /// mounted since the machine started (disk-gone-1). init keeps it.
 const SERVED: &str = "served";
 
+/// The name under which it says that the disk refused a write: until
+/// which tick no other is tried, and for how long that was (u64 LE each).
+const REFUSED: &str = "refused";
+/// How long a disk that refused a write is left alone, in ticks: 10 s,
+/// twice as long each time it goes on refusing, a minute at most. Less
+/// than 5 ends in 30 s, after which init would give up on this service.
+const REST: u64 = 1000;
+const REST_MOST: u64 = 6000;
+static REST_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn resting() -> bool {
+    taaj::ticks() < REST_UNTIL.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The last rest this service took, as its hold says: until when, and
+/// how long.
+fn last_rest(hold: &taaj::hold::Hold) -> Option<(u64, u64)> {
+    let (bytes, _) = hold.take(REFUSED)?;
+    let word = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+    Some((word(0)?, word(8)?))
+}
+
 /// Asks for the disk and mounts its volume. `say`: the lines about it
 /// printed - not by the looks for a lost disk, one a second.
 fn open(say: bool) -> Result<DiskStore<Cache<DiskDevice>>, NoVolume> {
@@ -306,7 +328,26 @@ fn main() -> i64 {
             // Each suspend held until what is held is committed and the
             // disk flushed (fs-suspend-1). No power.watch (an older
             // system, a test without power): served as before.
-            return serve::serve_with("fs", &mut store, requests, look, Some(hold_suspends));
+            let last = hold.as_ref().and_then(last_rest);
+            if let Some((until, _)) = last.filter(|&(until, _)| taaj::ticks() < until) {
+                REST_UNTIL.store(until, core::sync::atomic::Ordering::Relaxed);
+                store.rest_while(resting);
+                println!("[fs] the disk refused a write: files are only read for {} s, then a write is tried again", (until - taaj::ticks()).div_ceil(100));
+            }
+            let code = serve::serve_with("fs", &mut store, requests, look, Some(hold_suspends));
+            if code == serve::CANNOT_WRITE {
+                if let Some(hold) = hold.as_ref() {
+                    // Soon after the last rest: it has not recovered.
+                    let now = taaj::ticks();
+                    let long = match last {
+                        Some((until, long)) if now < until + long => (2 * long).min(REST_MOST),
+                        _ => REST,
+                    };
+                    let bytes = [(now + long).to_le_bytes(), long.to_le_bytes()].concat();
+                    hold.keep(REFUSED, &bytes, &[]);
+                }
+            }
+            return code;
         }
         Err(why) => why,
     };

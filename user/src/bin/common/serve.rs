@@ -491,6 +491,8 @@ const UPKEEP: usize = 7;
 const TOP: usize = 8;
 /// `op` for a request that is an open file's channel closing.
 const CLOSED: u8 = 0xFF;
+/// The exit code of a service whose store could not write its disk.
+pub const CANNOT_WRITE: i64 = 3;
 
 impl Times {
     fn new(on: bool) -> Times {
@@ -879,7 +881,7 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
                     deferred = None;
                     if let Err(status) = service.store.commit_held() {
                         println!("[{name}] cannot write the disk: {}; files made and answered are lost, and ending", status.describe());
-                        return 3;
+                        return CANNOT_WRITE;
                     }
                     let changes = service.nodes.take_changes();
                     service.maps.seen = 0;
@@ -981,7 +983,7 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
             for answer in answers.drain(..) {
                 answer.refuse(status);
             }
-            return 3;
+            return CANNOT_WRITE;
         }
         for answer in answers.drain(..) {
             answer.send();
