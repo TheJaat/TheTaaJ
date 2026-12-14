@@ -544,6 +544,12 @@ impl Watch {
 
     /// A new process serves this now: give it time to start, and forget
     /// what the old one owed.
+    /// Whether the watchdog has stopped the process (the main loop puts
+    /// it so), and no other has been started since.
+    fn stopped_it(&self) -> bool {
+        self.next_ping == u64::MAX
+    }
+
     fn restarted(&mut self, now: u64) {
         self.answered(now);
         self.deadline = None;
@@ -595,6 +601,9 @@ struct Service {
     /// init's end of its hold (K146), if its file grants it one: where it
     /// leaves its clients' channels.
     hold: Option<Handle>,
+    /// Its record of the requests it died serving (K148), if its file
+    /// grants it one.
+    crashes: Option<Handle>,
 }
 
 /// The services on the way from a key to the screen (`priority
@@ -2486,6 +2495,7 @@ fn main() -> i64 {
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
         let mut hold = None;
+        let mut crashes = None;
         for grant in file.granted(holds) {
             let given = match grant.handle {
                 "names" => names.map(|(tx, _)| tx),
@@ -2498,7 +2508,10 @@ fn main() -> i64 {
                 // Its record of the requests it died serving (K148): a
                 // page made now and kept here, so that every process
                 // started as this service finds the same one.
-                "crashes" => keeper.memory(&alloc::format!("crashes.{name}"), taaj::page_size()).ok(),
+                "crashes" => {
+                    crashes = keeper.memory(&alloc::format!("crashes.{name}"), taaj::page_size()).ok();
+                    crashes
+                }
                 _ => handle(grant.handle),
             };
             match given {
@@ -2543,6 +2556,7 @@ fn main() -> i64 {
             watch,
             finish,
             hold,
+            crashes,
         });
     }
 
@@ -3311,6 +3325,11 @@ fn main() -> i64 {
         let Ok((_, code)) = taaj::wait_any(&watched[index..=index]) else { return 3 };
         let service = &mut services[which[index]];
         let _ = taaj::close(service.process);
+        // Stopped, and not by its watchdog: no death of the request it
+        // was serving (crash-count-1).
+        if servicefile::crashes::stopped(code) && !service.watch.as_ref().is_some_and(Watch::stopped_it) {
+            forgive(service);
+        }
 
         // Stopped for a new screen (K217): started again at once, not
         // counted - a user trying modes is not a display that crashes.
@@ -3810,7 +3829,24 @@ fn stop_service(service: &mut Service) -> bool {
     let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND, None);
     let _ = taaj::close(service.process);
     service.given_up = true;
+    if ended {
+        forgive(service);
+    }
     ended
+}
+
+/// The request `service`'s last process had in hand is not what ended
+/// it (crash-count-1): taken out of its record, which would refuse it
+/// after the second time. Until then `service restart fs` twice, each
+/// time with someone reading the same file, and that read was refused
+/// until the next boot.
+fn forgive(service: &Service) {
+    let Some(base) = service.crashes.and_then(|record| taaj::memory_map(record, true).ok()) else { return };
+    // SAFETY: the record is a page (`keeper.memory` made it), mapped
+    // writable just now and until the unmap below; its one other user,
+    // the service's process, has ended.
+    servicefile::crashes::forgive(unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() });
+    let _ = taaj::memory_unmap(base);
 }
 
 /// Ends a service as Unix's init does (stop-1): SIGTERM, which it may

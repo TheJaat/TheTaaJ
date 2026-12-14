@@ -22,6 +22,7 @@
 #define NET_OP_TCP_LISTEN6 13
 #define NET_OP_INFO6 14
 #define NET_OP_RESTART 15
+#define NET_OP_CRASH 23
 #define NET_OP_HOSTS 16
 #define NET_OP_HOSTS_NAME 17
 #define NET_OP_INTERFACES 18
@@ -216,6 +217,15 @@ static inline size_t net_restart_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 15))
+        return 0;
+    return at;
+}
+
+/* net.admin's, a test (K148, crash-count-1): the service dies serving it, unanswered; refused (Status BAD_REQUEST) after it has twice. Answered Status NOT_ALLOWED on "net". Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_crash_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 23))
         return 0;
     return at;
 }

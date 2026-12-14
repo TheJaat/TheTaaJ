@@ -42,6 +42,24 @@ pub fn hash(bytes: &[u8]) -> u64 {
     hash.max(1)
 }
 
+/// Whether a service that ended with `code` was stopped by someone -
+/// killed, or told to end by SIGTERM - and did not fall over the request
+/// it was serving (crash-count-1). One its watchdog stopped is not for
+/// this: the request in hand may be what hung it.
+pub fn stopped(code: i64) -> bool {
+    use abi::signal::{exit_code, SIGKILL, SIGTERM};
+    [abi::STOPPED, exit_code(SIGKILL), exit_code(SIGTERM)].contains(&code)
+}
+
+/// The request in the record, if any, taken out of it: the process that
+/// served it was stopped, and the next is not to count a death
+/// (crash-count-1). For init, with the process gone.
+pub fn forgive(words: &mut [u64; WORDS]) {
+    if words[0] == MARK {
+        Crashes { words }.end();
+    }
+}
+
 /// A service's record, in memory that outlives the process.
 pub struct Crashes<'a> {
     words: &'a mut [u64; WORDS],

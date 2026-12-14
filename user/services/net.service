@@ -8,9 +8,9 @@ grant net.in receive
 grant names send
 grant net.admin.in receive
 grant system write
-# Its crash record (K148) - unused, but the hold is found right after
-# it - and its hold (K146): where its sockets and listeners wait while
-# it is started again (K59).
+# The requests it died serving (K148), and its hold (K146), found right
+# after that: where its sockets and listeners wait while it is started
+# again (K59).
 grant crashes read write
 grant hold send receive
 # The cards: the first, a second (K57), a USB adapter (net-usb-1); and

@@ -189,6 +189,16 @@ net.admin's, a test (K59): answered Status OK, then the service ends and init st
 
 Handles, in order: answer.
 
+## Crash (request 23)
+
+net.admin's, a test (K148, crash-count-1): the service dies serving it, unanswered; refused (Status BAD_REQUEST) after it has twice. Answered Status NOT_ALLOWED on "net".
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 23 |
+
+Handles, in order: answer.
+
 ## Hosts (request 16)
 
 The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for programs given the network and not the files. Answered HostsFound (none if the file does not name it), or Status.

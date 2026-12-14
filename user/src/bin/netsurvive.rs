@@ -14,6 +14,11 @@
 //!      same port, taken by the same listener without asking again (it
 //!      had asked before), and a line both ways on it - after.
 //!
+//!   5. a request that the service dies serving (net.admin's CRASH,
+//!      K148): after the second time it is refused, and the service
+//!      stays - also for the same question twice with the service asked
+//!      to end in between, which is nobody's death (crash-count-1).
+//!
 //! Needs "net.admin" as its "net" (its manifest).
 
 #![no_std]
@@ -129,6 +134,20 @@ fn main() -> i64 {
     if let (Ok(again), Ok(Some(taken_again))) = (&mut again, &mut taken_again) {
         checks.check(exchange(again, taken_again), "a line both ways on it");
     }
+
+    // 5: a request that kills.
+    for time in ["once", "twice"] {
+        checks.check(matches!(net.crash(), Err(NetError::Unreachable(Error::PeerClosed))), "the service died serving a request");
+        println!("[netsurvive] the network service died serving a request, {time}");
+        // The next one answers once it has its address again.
+        let deadline = taaj::ticks() + BACK_WAIT;
+        while net.info().is_err() && taaj::ticks() < deadline {
+            taaj::sleep(10);
+        }
+    }
+    checks.check(matches!(net.crash(), Err(error) if !matches!(error, NetError::Unreachable(_))), "the third time the request is refused");
+    checks.check(net.info().is_ok(), "and the service is there for the others");
+    checks.check(datagram(&a, &b, b"still"), "a datagram between the same sockets");
 
     if checks.failed == 0 {
         println!("[netsurvive] {} checks, all passed: the sockets and the listener were kept", checks.done);

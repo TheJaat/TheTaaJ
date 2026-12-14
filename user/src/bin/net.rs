@@ -519,6 +519,8 @@ struct Service {
     hosts: Option<taaj::net::HostsFile>,
     /// Asked to end (RESTART, K59's test): after this turn.
     ending: bool,
+    /// The requests it died serving (K148).
+    crashes: Option<servicefile::crashes::Crashes<'static>>,
 }
 
 /// Socket `socket` left in the hold (K59): under its port, whether it is
@@ -1606,6 +1608,27 @@ impl Service {
         answer(reply, &[protocol::OK, low, high]);
     }
 
+    /// `request`, unless it is one this service died serving twice
+    /// (K148): that is refused. (The sockets' and connections' own
+    /// channels, and the frames from the wire, are not looked at: a hash
+    /// of every byte that comes by would cost more than it gives.)
+    fn request_that_lives(&mut self, request: &[u8], handles: &[Handle], card: &mut [Nic], now: u64, admin: bool) {
+        if let Some(Err(deaths)) = self.crashes.as_mut().map(|crashes| crashes.begin(request)) {
+            println!("[net] a request it died serving {deaths} times: refused");
+            if let Some(&reply) = handles.first() {
+                answer(reply, &[protocol::BAD_REQUEST]);
+            }
+            for &extra in handles.iter().skip(1) {
+                let _ = taaj::close(extra);
+            }
+            return;
+        }
+        self.request(request, handles, card, now, admin);
+        if let Some(crashes) = self.crashes.as_mut() {
+            crashes.end();
+        }
+    }
+
     /// One message on a request channel: "net"'s, or "net.admin"'s
     /// (`admin`, K56).
     fn request(&mut self, request: &[u8], handles: &[Handle], card: &mut [Nic], now: u64, admin: bool) {
@@ -1670,6 +1693,13 @@ impl Service {
                 } else {
                     answer(reply, &[protocol::NOT_ALLOWED]);
                 }
+            }
+            // K148's test: dead, with this request in the record.
+            (&[protocol::CRASH], &[reply]) => {
+                if admin {
+                    panic!("[net] asked to crash (abi::net::CRASH)");
+                }
+                answer(reply, &[protocol::NOT_ALLOWED]);
             }
             // /etc/hosts (hosts-1): its addresses for the name, if any.
             ([protocol::HOSTS, name @ ..], &[reply]) => match core::str::from_utf8(name) {
@@ -1937,6 +1967,12 @@ fn main() -> i64 {
         usb_slot: None,
         hosts: None,
         ending: false,
+        crashes: taaj::crash_record().map(|(crashes, died)| {
+            if let Some((hash, deaths)) = died {
+                println!("[net] the last one died serving a request ({hash:016x}), its death number {deaths}");
+            }
+            crashes
+        }),
     };
 
     // Where the connections' numbering starts is a secret (K29): a key
@@ -2180,7 +2216,7 @@ fn main() -> i64 {
             KEY_REQUESTS => {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                 match taaj::receive(requests, &mut message, &mut handles) {
-                    Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now, false),
+                    Ok((length, handed)) => service.request_that_lives(&message[..length], &handles[..handed], &mut card, now, false),
                     Err(Error::PeerClosed) => return 0, // no clients left, and none can come
                     Err(error) => {
                         println!("[net] cannot receive: {error:?}");
@@ -2192,7 +2228,7 @@ fn main() -> i64 {
                 let Some(admin) = admin_requests else { continue };
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                 match taaj::receive(admin, &mut message, &mut handles) {
-                    Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now, true),
+                    Ok((length, handed)) => service.request_that_lives(&message[..length], &handles[..handed], &mut card, now, true),
                     // Nobody can send on it any more: not waited on.
                     Err(Error::PeerClosed) => admin_requests = None,
                     Err(error) => {

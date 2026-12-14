@@ -321,6 +321,14 @@ impl Net {
         self.call(&[net::RESTART], None, 0, &mut reply).map(|_| ())
     }
 
+    /// K148's test, for a program given "net.admin": the network service
+    /// dies serving this - PeerClosed - and once it has twice, refuses
+    /// it.
+    pub fn crash(&self) -> Result<(), NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&[net::CRASH], None, 0, &mut reply).map(|_| ())
+    }
+
     /// Frames dropped on purpose from now on (K35's test): `percent` in
     /// a hundred, each way; only for a program given "net.admin".
     pub fn set_loss(&self, percent: u8) -> Result<(), NetError> {

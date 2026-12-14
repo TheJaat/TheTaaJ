@@ -23,6 +23,7 @@ pub const OP_TCP_CONNECT6: u8 = 12;
 pub const OP_TCP_LISTEN6: u8 = 13;
 pub const OP_INFO6: u8 = 14;
 pub const OP_RESTART: u8 = 15;
+pub const OP_CRASH: u8 = 23;
 pub const OP_HOSTS: u8 = 16;
 pub const OP_HOSTS_NAME: u8 = 17;
 pub const OP_INTERFACES: u8 = 18;
@@ -541,6 +542,33 @@ impl Restart {
             return None;
         }
         (at == message.len()).then_some(Restart)
+    }
+}
+
+/// net.admin's, a test (K148, crash-count-1): the service dies serving it, unanswered; refused (Status BAD_REQUEST) after it has twice. Answered Status NOT_ALLOWED on "net".
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crash;
+
+impl Crash {
+    pub const OP: u8 = 23;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Crash)
     }
 }
 
@@ -1612,6 +1640,7 @@ pub enum Request<'a> {
     TcpListen6(TcpListen6),
     Info6(Info6),
     Restart(Restart),
+    Crash(Crash),
     Hosts(Hosts<'a>),
     HostsName(HostsName),
     Interfaces(Interfaces),
@@ -1641,6 +1670,7 @@ impl<'a> Request<'a> {
             TcpListen6::OP => TcpListen6::decode(message).map(Request::TcpListen6),
             Info6::OP => Info6::decode(message).map(Request::Info6),
             Restart::OP => Restart::decode(message).map(Request::Restart),
+            Crash::OP => Crash::decode(message).map(Request::Crash),
             Hosts::OP => Hosts::decode(message).map(Request::Hosts),
             HostsName::OP => HostsName::decode(message).map(Request::HostsName),
             Interfaces::OP => Interfaces::decode(message).map(Request::Interfaces),
@@ -1739,6 +1769,11 @@ mod written_tests {
         assert_eq!(Restart::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Restart(sent)));
         assert_eq!(Restart::decode(&out[..n + 1]), None);
+        let sent = Crash;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Crash::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Crash(sent)));
+        assert_eq!(Crash::decode(&out[..n + 1]), None);
         let sent = Hosts { name: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Hosts::decode(&out[..n]), Some(sent));

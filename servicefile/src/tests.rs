@@ -262,6 +262,34 @@ fn a_request_that_died_twice_with_the_service_is_refused() {
 }
 
 #[test]
+fn a_service_stopped_with_a_request_in_hand_did_not_die_of_it() {
+    use crate::crashes::{forgive, hash, stopped, Crashes, REFUSED_AFTER, WORDS};
+    let mut memory = [0u64; WORDS];
+    // A page no service has used yet is left as it is.
+    forgive(&mut memory);
+    assert_eq!(memory, [0; WORDS]);
+    let (mut record, _) = Crashes::open(&mut memory);
+    // Died of "poison" once; then stopped with "read a" in hand, again
+    // and again: "read a" is served all the same.
+    assert_eq!(record.begin(b"poison"), Ok(()));
+    let (_, died) = Crashes::open(&mut memory);
+    assert_eq!(died, Some((hash(b"poison"), 1)));
+    for _ in 0..REFUSED_AFTER + 2 {
+        let (mut record, died) = Crashes::open(&mut memory);
+        assert_eq!(died, None);
+        assert_eq!(record.begin(b"read a"), Ok(()));
+        forgive(&mut memory);
+    }
+    let (record, _) = Crashes::open(&mut memory);
+    assert_eq!((record.deaths(hash(b"read a")), record.deaths(hash(b"poison"))), (0, 1), "what it did die of is kept");
+    // Which ends are a stop: not a fault, a panic, an exit or an abort.
+    let signal = abi::signal::exit_code;
+    for (code, stop) in [(abi::STOPPED, true), (signal(abi::signal::SIGTERM), true), (signal(abi::signal::SIGKILL), true), (abi::KILLED, false), (-2, false), (0, false), (1, false), (signal(abi::signal::SIGABRT), false)] {
+        assert_eq!(stopped(code), stop, "{code}");
+    }
+}
+
+#[test]
 fn a_manifest_says_what_a_program_is_given() {
     assert_eq!(manifest("# ls\nuses files from files.look\nuses dev\n").unwrap(), vec![("files", "files.look"), ("dev", "dev")]);
     assert_eq!(manifest("").unwrap(), vec![]);
