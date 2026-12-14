@@ -28,6 +28,15 @@ ACPI's WDAT table describes a watchdog as instructions: for each action (feed, s
 1. **The sleep's first test could not fail.** It slept 33 s beside a watchdog of 24 s and was not reset: passed. So did a kernel made for it, without the line that holds the watchdog. QEMU's TCO stands still in S3 by itself, which a PC's need not. The register is read now, through QEMU's monitor; that kernel fails.
 2. **`hang64-test`'s later runs could pass on an earlier one's log**: the three shared a disk, and `log -s crash` showed all the hangs on it. A disk for each, and exactly one hang in it.
 
+## Results (2026-12-14)
+
+| | |
+|---|---|
+| `hang64-test`, three hangs | found after 10.5 s, reset by the hardware, the record read by the next boot: by the TCO, by the WDAT, and by the TCO again beside a WDAT that points into memory |
+| `suspend64-test`, TCO1_CNT before, in and after the sleep | 0x0000, 0x0800, 0x0000: runs, held, runs |
+| the same without the line that holds it | 0x0000 three times: FAIL, as it should |
+| `crash64-test`, `sysrq64-test`, the host's 631 | passed |
+
 ## Not done
 
 - **ARM's generic watchdog** (GTDT): QEMU's `virt` has none, so it could not be tried. For a real board.
