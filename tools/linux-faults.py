@@ -35,7 +35,10 @@ not "recovered".
             Then e2fsck and every acked file checked on the host, and the
             disk booted again (the journal replayed at the mount)
   memory    memory starved: a program growing until the OOM killer ends
-            it (TheTaaJ's: `bigmem big`)
+            it (TheTaaJ's: `memuser grab`)
+  gone      the disk gone with the machine on: its SCSI device deleted,
+            as when its cable comes off (TheTaaJ's: every request to the
+            disk fails). Then the power, and the disk, as for `power`
 
 (TheTaaJ's disk driver crash and display crash have no Linux equal: its
 drivers are in the kernel, and the guest has no desktop.)
@@ -122,6 +125,14 @@ case $FAULT in
         echo "linux: starving memory at $(up)"
         awk 'BEGIN { s = "xxxxxxxxxxxxxxxx"; while (1) s = s s }'
         echo "linux: the memory eater ended ($?) at $(up)" ;;
+    gone)
+        echo 1 > /sys/block/sda/device/delete
+        kill $super
+        echo "linux: the disk is gone" > /dev/kmsg
+        # Without its disk: the writer's files must fail, and not be said.
+        echo none > /mnt/after-it 2>/dev/null && sync /mnt/after-it 2>/dev/null && echo "linux: a file written with no disk" > /dev/kmsg
+        echo "linux: cut the power now" > /dev/kmsg
+        echo b > /proc/sysrq-trigger ;;
     power)
         echo "linux: cut the power now" > /dev/kmsg
         echo b > /proc/sysrq-trigger ;;
@@ -244,7 +255,7 @@ def one_run(a, run, initrd):
         if g.wait_for(b"linux: ready", 120) is None:
             result["problems"].append("never ready")
             return result
-        if kind == "power":
+        if kind in ("power", "gone"):
             # The guest resets itself; QEMU (-no-reboot) then ends.
             g.end(seconds=120)
             text = g.text()
@@ -252,6 +263,8 @@ def one_run(a, run, initrd):
                 result["problems"].append("the moment never came")
             if b"the fault missed" in text:
                 result["missed"] = True
+            if kind == "gone" and (b"linux: the disk is gone" not in text or b"a file written with no disk" in text):
+                result["problems"].append("the disk did not go")
             names = [n.decode() for n in re.findall(rb"linux: acked (\S+)", text)]
             result["acked"] = len(names)
             result["problems"] += check_disk(disk, names, replay=True)
@@ -304,7 +317,7 @@ def main():
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--lock")
-    parser.add_argument("--kinds", default="service,power,memory")
+    parser.add_argument("--kinds", default="service,power,memory,gone")
     a = parser.parse_args()
     a.kinds = a.kinds.split(",")
     initrd = a.log + ".initrd"

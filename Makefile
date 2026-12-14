@@ -1780,6 +1780,8 @@ LINUX_FAULTS_LOG = $(BUILD_DIR)/linux-faults.log
 SOAK_MINUTES ?= 10
 SOAK_SEED    ?= 1
 FAULTS_RUNS  ?= 20
+# Only these kinds of fault, commas between: `FAULTS_KINDS=gone`.
+FAULTS_KINDS ?=
 SOAK_LOCK    ?=
 # 64 MiB (a sparse file, deleted after a run that held): the 12 MiB test
 # disk has about 1 MiB free, which logd's system log alone fills in a
@@ -1797,11 +1799,11 @@ soak64: iso64 cprogs64 libc64 tfstool-rs
 faults64: iso64 cprogs64 libc64 tfstool-rs
 	$(call make-test-disk,$(FAULTS64_LOG).disk,$(SOAK_DISK_BLOCKS))
 	@python3 tools/faults.py $(ISO64_IMG) $(FAULTS64_LOG).disk $(FAULTS64_LOG) --runs $(FAULTS_RUNS) --seed $(SOAK_SEED) \
-	    --tfstool $(TFSTOOL_RS) $(if $(SOAK_LOCK),--lock $(SOAK_LOCK))
+	    --tfstool $(TFSTOOL_RS) $(if $(SOAK_LOCK),--lock $(SOAK_LOCK)) $(if $(FAULTS_KINDS),--kinds $(FAULTS_KINDS))
 
 linux-faults:
 	@python3 tools/linux-faults.py $(LINUX_KERNEL) $(BUSYBOX) $(LINUX_FAULTS_LOG) --runs $(FAULTS_RUNS) --seed $(SOAK_SEED) \
-	    $(if $(SOAK_LOCK),--lock $(SOAK_LOCK))
+	    $(if $(SOAK_LOCK),--lock $(SOAK_LOCK)) $(if $(FAULTS_KINDS),--kinds $(FAULTS_KINDS))
 
 # Paged memory, pages given back, swap (K88, K89, E5): a 192 MiB machine
 # whose disk has room for /var/swap (scripts/swap-test.sh), on both CPUs.

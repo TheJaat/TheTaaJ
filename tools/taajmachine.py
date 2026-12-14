@@ -259,6 +259,14 @@ class Machine:
             time.sleep(0.1)
         raise Stall(f"{line!r} did not run in {seconds} s")
 
+    def lose_disk(self):
+        """The disk dies (disk-gone-1): its image taken from under QEMU's
+        virtio disk, whose every request fails from then on. The machine
+        goes on, as a PC does whose disk's cable came off."""
+        reply = self._qmp({"execute": "human-monitor-command", "arguments": {"command-line": "drive_del disk0"}})
+        if reply.get("return", "refused").strip():
+            raise Stall(f"QEMU did not take the disk: {reply}")
+
     def registers(self):
         """Where each CPU is (`info registers -a`), for a stall's report."""
         try:

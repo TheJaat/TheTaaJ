@@ -20,6 +20,13 @@ write, armed before the writes:
   memory    memory starved: `memuser grab` takes all a 512 MiB machine has
   display   the terminal or the window manager crashed
             (`display crash terminal|wm`)
+  gone      the disk dead from a random moment on: every request to it
+            fails, and the machine stays on (disk-gone-1)
+
+With the disk gone, the machine must still take lines, start a program
+it carries itself, answer one that looks for a file (with an error), and
+tell the writer its files failed; then the power is cut, and the disk
+checked and booted again as after a power cut.
 
 A run recovered when, after its fault:
 
@@ -43,7 +50,7 @@ import time
 
 import taajmachine as tm
 
-KINDS = ["service", "disk", "power", "memory", "display"]
+KINDS = ["service", "disk", "power", "memory", "display", "gone"]
 # Not killed: the kernel's and init's own, and what this harness types
 # through (the keyboard's driver is - its restart is waited for).
 SPARED = {"init", "kernel", "shell", "idle", "power"}
@@ -60,6 +67,25 @@ def probe(m, run, result):
     out = m.run("ls", ANSWER_SECONDS)
     if b'"ls" exited with code 0' not in out:
         result["problems"].append("ls did not run: " + out[-200:].decode(errors="replace"))
+
+
+def without_disk(m, run, result):
+    """What a machine whose disk has died must still do."""
+    lost = len(m.text())
+    out = m.run(f"echo alive-{run}", ANSWER_SECONDS)
+    if f"alive-{run}".encode() not in out:
+        result["problems"].append("without its disk, echo said nothing")
+    # Answered, whatever the answer: a Stall if not.
+    m.run("ls", ANSWER_SECONDS)
+    m.run("cat none", ANSWER_SECONDS)
+    if not m.wait_for(b'"killcheck" exited with code', 120):
+        result["problems"].append("without its disk, the writer never ended")
+    elif b'"killcheck" exited with code 0' in m.text() and not result.get("missed"):
+        result["problems"].append("every file acked, with the disk gone")
+    if b"shell] line" not in m.since(lost):
+        result["problems"].append("without its disk, no line was taken")
+    if m.dead():
+        result["problems"].append("without its disk: " + m.dead())
 
 
 def one_run(a, run, base_disk):
@@ -124,8 +150,13 @@ def one_run(a, run, base_disk):
             which = rng.choice(["terminal", "wm"])
             result["what"] = f"display crash {which} after {delay} acked"
             m.run(f"display crash {which}", 30)
-        elif kind == "power":
-            result["what"] = f"power cut after {delay} acked"
+        elif kind in ("power", "gone"):
+            if kind == "gone":
+                result["what"] = f"disk gone after {delay} acked"
+                m.lose_disk()
+                without_disk(m, run, result)
+            else:
+                result["what"] = f"power cut after {delay} acked"
             text = m.text()
             m.cut_power()
             names = tm.acked(text)
