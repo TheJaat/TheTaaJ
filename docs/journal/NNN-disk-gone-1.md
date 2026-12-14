@@ -32,6 +32,17 @@ K215's last fault to compare with Linux was a disk pulled in the middle of a wri
 - `make diskfail64-test`, in `make test64`: the three faults, once each. `make faults64 FAULTS_KINDS=gone,fails,worn` for more.
 - `make linux-faults` has `gone`.
 
+## Results (2026-12-14, MaK-WSL, KVM)
+
+| | Before | After |
+|---|---|---|
+| `gone`, TheTaaJ | 0 of 5: acked files lost, `ls` gone | 4 of 4, and 1 in `diskfail64-test` |
+| `gone`, Linux (WSL's kernel, ext4) | 5 of 5 | - |
+| `fails` (1 to 10 s) | - | 4 of 4, 6 of 6 (seeds 11-16), 1 |
+| `worn` (writes, 1 to 10 s) | 0 of 3: init gave up on fs | 4 of 4, 6 of 6, 1 |
+| `usb64-test`, `power64-test` (fs with no disk) | | passed |
+| host: `fileserver` 183, `abi`'s FAIL | | passed |
+
 ## Not done
 
 - **A dead disk replaced while the machine runs.**

@@ -289,6 +289,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `service-kill-1` on `crash-count-1` - Milestone 2 part A, K214: `service kill NAME`, a crash put in by init; `soak64`'s and `faults64`'s service faults really kill, and every fault must show in the log that it happened (journal NNN-service-kill-1) | `service-kill-1` |
 | MaK-WSL, 2026-12-14: `watchdog-wdat-1` on `service-kill-1` - Milestone 2 part A, K223: the hardware watchdog that the firmware describes (ACPI's WDAT: AMD's and newer Intel PCs'), and no watchdog counting while the PC sleeps (journal NNN-watchdog-wdat-1) | `watchdog-wdat-1` |
 | MaK-WSL, 2026-12-14: `m2-manual-test-1` on `watchdog-wdat-1` - the user's tests by hand of Milestones 1 and 2, the simulated PC they are done on (`make pc64`, `make run64-pc`), and a test that types their steps (journal NNN-m2-manual-test-1) | `m2-manual-test-1` |
+| MaK-WSL, 2026-12-14: `disk-gone-1` on `m2-manual-test-1` - Milestone 2 part A, K215's pulled disk: a disk that fails under a running machine. Fixed: fs went on with files in memory and lost acked files; a disk refusing writes made init give up on fs. `disk fail`, `diskfail64-test` (journal NNN-disk-gone-1) | `disk-gone-1` |
 
 ### Now: TheJat-WSL
 
