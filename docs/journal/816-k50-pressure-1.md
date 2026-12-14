@@ -1,6 +1,6 @@
 # Memory low said at once, and a sound test that knows an underrun (k50-pressure-1)
 
-*Journal entry #NNN · MaK-WSL, 2026-12-14. K50 and J95, two of Milestone 0's flaky tests. On main b108dfaa20.*
+*Journal entry #816 · MaK-WSL, 2026-12-14. K50 and J95, two of Milestone 0's flaky tests. On main b108dfaa20.*
 
 ## Why
 
