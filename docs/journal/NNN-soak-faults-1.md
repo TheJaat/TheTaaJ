@@ -27,6 +27,20 @@ A restart nobody asked for, a service init gave up on, and memory, channels or h
 
 Also: the harness looks only at the log's new part, not the whole of it ten times a second. A day's log is 17 MiB and more.
 
+## The first runs
+
+| Run | Faults | Found |
+|---|---|---|
+| 12 minutes, seed 1 (2026-12-14) | 16, of 12 kinds: services killed and restarted, the disk's driver crashed three times, the registry and the terminal crashed, init hung twice | Each answered again within 2 s; a hung init within 29 s, its limit being 30. No file lost, every listener still there, memory, channels and handles not growing. Three problems said, all the harness's own (below) |
+
+## Bugs
+
+1. **The harness said the terminal was not running again.**
+   - Evidence: `service list` had `term running, restarted once`.
+   - Cause: it looked for the word `running`, and that one has a comma. So it had never looked at the watched services either (`fs running, watched`).
+   - Fix: the comma taken off.
+2. **A disk crash could fall in a later step.** `disk crash 30` is the 30th write from then; with the writer nearly done it came a minute later, in another step's time. It is now waited for, with writes until it has come.
+
 ## Not done
 
 - The desktop: no window is opened by hand (no mouse in the harness yet).
