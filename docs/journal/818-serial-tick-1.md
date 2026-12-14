@@ -1,6 +1,6 @@
 # The clock goes before the serial port (serial-tick-1)
 
-*Journal entry #NNN · MaK-WSL, 2026-12-14. On `j95-flaky-2`. Found by the full test of that branch.*
+*Journal entry #818 · MaK-WSL, 2026-12-14. On `j95-flaky-2`. Found by the full test of that branch.*
 
 ## Why
 
