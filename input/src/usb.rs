@@ -112,6 +112,14 @@ impl BootKeyboard {
         self.keys = keys;
     }
 
+    /// The keyboard is gone - pulled out, or its controller's driver
+    /// started again: `each(code, false)` for every key still down.
+    /// Nobody else will say they came up, and whoever was told they went
+    /// down would hold them for ever (usb-two-1).
+    pub fn let_go(&mut self, each: impl FnMut(u16, bool)) {
+        self.feed(&[0; 8], each);
+    }
+
     /// The key that should repeat while it is held: the last one
     /// pressed that is not a modifier, as Linux's code - or None.
     pub fn held(&self) -> Option<u16> {
@@ -228,6 +236,19 @@ mod tests {
             .collect();
         let expected: Vec<char> = "abcdefghijklmnopqrstuvwxyz1234567890".chars().collect();
         assert_eq!(typed, expected);
+    }
+
+    #[test]
+    fn a_keyboard_that_goes_lets_its_keys_go() {
+        let mut keyboard = BootKeyboard::new();
+        // Left Shift, and Enter (usage 0x28) and A (0x04) held.
+        keyboard.feed(&[0x02, 0, 0x28, 0x04, 0, 0, 0, 0], |_, _| {});
+        let mut said = std::vec::Vec::new();
+        keyboard.let_go(|code, pressed| said.push((code, pressed)));
+        assert_eq!(said, [(MODIFIERS[1], false), (key_code(0x28).unwrap(), false), (key_code(0x04).unwrap(), false)]);
+        assert_eq!(keyboard.held(), None);
+        // Nothing held: nothing said, and once only.
+        keyboard.let_go(|code, pressed| panic!("{code} {pressed}"));
     }
 
     #[test]

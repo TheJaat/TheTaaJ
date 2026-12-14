@@ -29,6 +29,12 @@ A controller also gave a place to 8 devices at most. A laptop uses up several be
 ## Bugs
 
 1. **The second controller's devices did not exist.** Evidence: `Kind::Usb.most()` was 1, so init said the second was not driven. Fix: as above. Proof: `usbtwo64-test`.
+2. **A key held while its keyboard went away stayed down for ever.** Older than this branch: usbhid has done it since a keyboard could be pulled out. Found by `usbtwo64-test`'s first run.
+   - Evidence: `service restart usb2`, typed on the second controller's keyboard, then the next line. The shell ran two empty lines, then `echo after the secondecho == end ==` as one: the Enter between them was lost.
+   - Cause: the Enter that started the restart went down, and its "up" never came, because usbhid forgot the keyboard without a word. The display repeats a held key itself (K116), hence the empty lines. And it takes a press of a key it holds for a keyboard's own repeat, hence the lost Enter.
+   - Fix: a keyboard that goes lets its keys go (`BootKeyboard::let_go`), and a mouse its buttons (a drag would never have ended).
+   - Proof: the host test `a_keyboard_that_goes_lets_its_keys_go`; `usbtwo64-test` holds Enter for 1.5 s across the restart.
+   - Left: `usbhid` itself ending with a key down. The new one does not know what the old one had told.
 
 ## Not done
 

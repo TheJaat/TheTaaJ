@@ -67,6 +67,24 @@ struct Function {
     described: Option<(Box<Descriptor>, Pointing)>,
     /// A touchscreen's fingers, collected into frames (usb-touch-1).
     frames: Option<Box<Frames>>,
+    /// A mouse's buttons, as last told.
+    buttons: u8,
+}
+
+impl Function {
+    /// It is gone: its keys and buttons that were down come up. Told of
+    /// the downs alone, the display repeated a held key until the next
+    /// one, and dropped that key's next press as one more repeat - an
+    /// Enter lost, in usbtwo64-test's first run.
+    fn let_go(&mut self, keys: &mut keys::Out, pointer_out: Handle) {
+        if let Some((keyboard, decoder, _)) = &mut self.keyboard {
+            keyboard.let_go(|code, pressed| press(decoder, keys, true, code, pressed));
+        }
+        if self.buttons != 0 {
+            let message = Pointer { absolute: false, x: 0, y: 0, buttons: 0, wheel: 0 };
+            let _ = taaj::send(pointer_out, &message.to_message(), &[]);
+        }
+    }
 }
 
 /// A report descriptor lent by usb: `length` bytes at the start of the
@@ -113,8 +131,8 @@ impl Driver {
             // all there is on it. The other's devices are as they were.
             Message::Welcome { .. } => {
                 for function in &mut self.functions {
-                    if function.as_ref().is_some_and(|f| controllers::of(f.slot) == from) {
-                        *function = None;
+                    if let Some(mut gone) = function.take_if(|f| controllers::of(f.slot) == from) {
+                        gone.let_go(&mut self.keys, self.pointer_out);
                     }
                 }
             }
@@ -154,6 +172,7 @@ impl Driver {
                     dci,
                     keyboard: keyboard.then(|| (BootKeyboard::new(), Decoder::new(), Repeat::new())),
                     described,
+                    buttons: 0,
                 };
                 match self.functions.iter_mut().find(|f| f.is_none()) {
                     Some(free) => *free = Some(function),
@@ -162,8 +181,8 @@ impl Driver {
             }
             Message::Detached { slot } => {
                 for function in &mut self.functions {
-                    if function.as_ref().is_some_and(|f| f.slot == slot) {
-                        *function = None;
+                    if let Some(mut gone) = function.take_if(|f| f.slot == slot) {
+                        gone.let_go(&mut self.keys, self.pointer_out);
                     }
                 }
             }
@@ -198,6 +217,7 @@ impl Driver {
                         }),
                     };
                     if let Some(message) = message {
+                        function.buttons = message.buttons;
                         let _ = taaj::send(self.pointer_out, &message.to_message(), &[]);
                     }
                     return;
@@ -230,6 +250,7 @@ impl Driver {
                     }
                     None => {
                         if let Some(Report::Relative { dx, dy, buttons, wheel }) = boot_mouse(data) {
+                            function.buttons = buttons;
                             let message = Pointer { absolute: false, x: dx, y: dy, buttons, wheel: wheel.clamp(-128, 127) as i8 };
                             let _ = taaj::send(self.pointer_out, &message.to_message(), &[]);
                         }
