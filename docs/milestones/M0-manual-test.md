@@ -68,3 +68,9 @@ The first line keeps a copy. The second makes the disk 128 MB; your files stay.
 
 - All five worked: say "M0 is done".
 - Something did not: say which step and what you saw. A photo or a copy of the text helps. It is fixed, and only that step is done again.
+
+## The result, 2026-12-14
+
+The user did steps 1 to 4 on TheJat-WSL, on main's code (TheTaaJ 0a9746150a, TheKernel 0fb74a2086, TheBootloader 886e433d5d), on copies of the images the commands above make: x86_64 and AArch64 booted to the desktop, `help` listed the commands, and a file written before `reboot` was there after it. All passed. Step 5 is that morning's `make test64` there, on the same code: 276 parts, none failed.
+
+M0 itself is not closed by this: the 50 rounds of the risky tests (J95) and the third clean full run are still to come, and then the user's word.
