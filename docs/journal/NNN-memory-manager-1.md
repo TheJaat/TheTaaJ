@@ -24,7 +24,8 @@ it waits in the kernel (5 s at most)  --->  memd's handle is ready
   - the program with the most memory;
   - but one that is asking for more now goes before a quiet one of up to twice its size;
   - of two alike, the one started last.
-- **A service is known by its distance from the kernel**, counted in starts: keeper 0, init 1, the services 2. The count is the process's own and does not change when init is started again, as its starter's number would.
+- **A service is known by the kernel's own mark** (`SPAWN_SYSTEM`, K45): keeper, init and every service have it, and no program can give itself or another the mark.
+- **init tries again** when there is no memory to start a service that ended: every second, its hold kept. `service list` says `waiting-for-memory` meanwhile.
 
 ## Design decisions
 
@@ -39,6 +40,13 @@ it waits in the kernel (5 s at most)  --->  memd's handle is ready
 
 1. **`memd` ended five times at its start, and the machine went on without it.** Its first boot: `[memd] no manager's handle: InvalidHandle`. It asked with handle 0; a program's first handle is `startup_handle(0)`, which is 1. Fixed there. The boot showed the other half by itself: with no memd, whoever asks next is ended, as before.
 2. **`aarch64-memmanager-test` passed without a boot.** It stood in the Makefile above the line that looks for QEMU's ARM machine (`HAVE_A64`), and `ifeq` is read where it stands: "not found ... not run", exit 0. Moved below it. No other test stands so (every `ifeq` of `HAVE_A64`, `HAVE_CC`, `HAVE_CLANG` looked at against where it is set).
+3. **`memd` found no program to end.**
+   - Evidence: the second boot, both CPUs: `[memd] no memory left, and no program to end for it`, every second, until the kernel ended the program by its old way after 5 s.
+   - Cause: services were told from programs by how many starts each is from the kernel. init starts the shell's programs for it, so a program is as near as a service. Assumed, not looked up.
+   - Fix: the kernel's mark for system processes, which was there already.
+4. **A service could be gone for good for want of memory.**
+   - Evidence: the same boot. `[init] fs has not answered for 4 s - stopping it`, then `could not restart fs: OutOfMemory`: the file service was given up on at its first failed start, and its clients' channels were let go.
+   - Fix: "init tries again", above. Older than this branch, and seen only because memory stayed gone for seconds.
 
 ## Not done
 

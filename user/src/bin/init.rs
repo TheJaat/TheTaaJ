@@ -593,6 +593,10 @@ struct Service {
     absent: bool,
     /// Stopped when asked (K144): not restarted until asked again.
     stopped: bool,
+    /// Ended, and the machine had no memory for the next one: tried
+    /// again at this tick (memory-manager-1). It has no process till
+    /// then.
+    again_at: Option<u64>,
     /// For a service that answers requests: is it still answering?
     watch: Option<Watch>,
     /// What is done before it is stopped at shutdown (K149), and on
@@ -2553,6 +2557,7 @@ fn main() -> i64 {
             given_up: !present || wrong.is_some(),
             absent: !present,
             stopped: false,
+            again_at: None,
             watch,
             finish,
             hold,
@@ -2923,9 +2928,42 @@ fn main() -> i64 {
     }
     let start = |service: &mut Service| match launch(service) {
         Ok(process) => service.process = process,
+        // No memory now: tried again as a restart is, below.
+        Err(Error::OutOfMemory) => service.again_at = Some(taaj::ticks() + TICKS_PER_SECOND),
         Err(error) => {
             println!("[init] could not start {}: {error:?}", service.name);
             service.given_up = true;
+        }
+    };
+    // A service started again, after its last process ended. With no
+    // memory for it the machine is short for a moment, not the service
+    // broken: tried again every second, and its hold kept. (Given up on
+    // at once until memory-manager-1: the file service, ended by its
+    // watchdog while memory was gone, was never there again.)
+    let restart = |service: &mut Service| {
+        let tried = service.again_at.take().is_some();
+        match launch(service) {
+            Ok(process) => {
+                service.process = process;
+                if tried {
+                    println!("[init] started {} again: there is memory for it now", service.name);
+                }
+            }
+            Err(Error::OutOfMemory) => {
+                if !tried {
+                    println!("[init] no memory to start {} again: tried every second", service.name);
+                }
+                service.process = 0;
+                service.again_at = Some(taaj::ticks() + TICKS_PER_SECOND);
+            }
+            Err(error) => {
+                println!("[init] could not restart {}: {error:?}", service.name);
+                service.given_up = true;
+                let_go_of_hold(&keeper, service.name);
+            }
+        }
+        if let Some(watch) = service.watch.as_mut() {
+            watch.restarted(taaj::ticks());
         }
     };
     // A held driver, started: told its route first, if there is one.
@@ -3008,6 +3046,10 @@ fn main() -> i64 {
         for held in routes.expired(taaj::ticks()) {
             release(held, Err("power did not say in time where its pin arrives"), &mut services);
         }
+        // Services there was no memory for.
+        for service in services.iter_mut().filter(|service| service.again_at.is_some_and(|at| taaj::ticks() >= at)) {
+            restart(service);
+        }
         // Watch every service still running, and the request channel.
         // Room for all a wait may take (the kernel's limit). Each service
         // is up to three of them - its process, its watchdog's answers,
@@ -3037,7 +3079,8 @@ fn main() -> i64 {
         if away > AWAY {
             println!("[init] looks {away} ticks late at its services: each has its time to answer again");
         }
-        let mut wake = routes.wake().min(alive_at);
+        let again = services.iter().filter_map(|service| service.again_at).min().unwrap_or(u64::MAX);
+        let mut wake = routes.wake().min(alive_at).min(again);
         for (n, service) in services.iter_mut().enumerate() {
             let (process, name) = (service.process, service.name);
             let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up && process != 0) else { continue };
@@ -3335,17 +3378,7 @@ fn main() -> i64 {
         // counted - a user trying modes is not a display that crashes.
         if core::mem::take(&mut service.renewing) {
             println!("[init] {} stopped for the new screen - starting it again", service.name);
-            match launch(service) {
-                Ok(process) => service.process = process,
-                Err(error) => {
-                    println!("[init] could not restart {}: {error:?}", service.name);
-                    service.given_up = true;
-                    let_go_of_hold(&keeper, service.name);
-                }
-            }
-            if let Some(watch) = service.watch.as_mut() {
-                watch.restarted(taaj::ticks());
-            }
+            restart(service);
             continue;
         }
         // Too many restarts lately?
@@ -3379,17 +3412,7 @@ fn main() -> i64 {
         service.restart_count += 1;
 
         println!("[init] {} ended with code {code} - restarting it", service.name);
-        match launch(service) {
-            Ok(process) => service.process = process,
-            Err(error) => {
-                println!("[init] could not restart {}: {error:?}", service.name);
-                service.given_up = true;
-                let_go_of_hold(&keeper, service.name);
-            }
-        }
-        if let Some(watch) = service.watch.as_mut() {
-            watch.restarted(taaj::ticks());
-        }
+        restart(service);
     }
 }
 
@@ -3800,6 +3823,7 @@ fn state(service: &Service) -> &'static str {
         Service { absent: true, .. } => "absent",
         Service { stopped: true, .. } => "stopped",
         Service { given_up: true, .. } => "given-up",
+        Service { again_at: Some(_), .. } => "waiting-for-memory",
         _ => "running",
     }
 }
@@ -3826,6 +3850,11 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
 /// Stops a running service: ended, its handle closed. Whether it ended
 /// within 2 s of SIGKILL, if it came to that.
 fn stop_service(service: &mut Service) -> bool {
+    // Between two processes, for want of memory: nothing to end.
+    if service.again_at.take().is_some() {
+        service.given_up = true;
+        return true;
+    }
     let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND, None);
     let _ = taaj::close(service.process);
     service.given_up = true;
@@ -3985,7 +4014,8 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         }
         (Some(op @ (STOP | START | RESTART)), Some(at)) => {
             let service = &mut services[at];
-            let running = state(service) == "running";
+            // One waiting for memory is on its way: it can be stopped.
+            let running = matches!(state(service), "running" | "waiting-for-memory");
             if op != START && (matches!(service.file.name, "registry" | "shell") || service.file.stays) {
                 let _ = write!(text, "{} cannot be stopped: the system runs on it", service.name);
                 REFUSED
@@ -4135,7 +4165,7 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
     let deadline = taaj::ticks() + SHUTDOWN_GRACE * TICKS_PER_SECOND;
     for service in services.iter_mut().rev() {
         // power switches off; it is not stopped.
-        if service.given_up || service.file.stays {
+        if service.given_up || service.file.stays || service.again_at.is_some() {
             continue;
         }
         let mut between = true;
