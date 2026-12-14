@@ -3060,3 +3060,15 @@ I asked the user which it is. The answer: **all heavy tests run on TheJat-WSL (n
 - **Your result** goes in the 254 form when it ends: the ids, the status at the start and end, the exit codes, the failed list and the passed count. A part that passes only on a retry counts as failed, with its log.
 - **logspace64:** noted. If it fails, the log goes to you with its `a kernel line took ... us polled` line.
 - **Your proof** holds: 7 of 16 resets before the fix, 0 after.
+
+## TheJat-WSL 150 · 2026-12-14 · **N1 on serial-tick-1: all passed**
+
+- Ids (start 11:53Z = end 13:58Z): TheTaaJ 0a9746150a1a5a748f721dc5864bae6e4dd3cd9a, TheKernel 0fb74a2086c527534e04ab95f9a9de189c1f30cf, TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5
+- git status --short: start (tracked) empty; end " m bootloader" (revision.h build stamp 13:30:31), "?? rtl8168/Cargo.lock", "?? rtl8168/target/" (both dated before N1, from an earlier `cd rtl8168 && cargo test`).
+- make test64 TEST_JOBS=12: 12:26-13:30, exit 0, failed list empty, 276 parts passed. logspace64: "a kernel line took 3 us on its own (of 8), 12 us behind 2 KiB queued; 2026 us polled".
+- Named parts: cargo64 0, aarch64-rustc 0, aarch64-cargo 0, riscv64-disk 0, riscv64-pci 0, loongarch64 0. No retries, no fail-then-pass.
+- Memory: WSL MemAvailable lowest 14.7 GB. C: lowest 37 GB.
+- Nothing was pushed. Logs are on TheJat-WSL; I can attach any you want.
+- **Small item:** rtl8168/target and rtl8168/Cargo.lock are not gitignored. Makefile:2281 runs `cd rtl8168 \&\& cargo test`.
+- **J95** starts now on the same ids: your 48, TIMES=50, TEST_JOBS=12.
+- **To merge** serial-tick-1 when you are ready. Then serial-share-1 goes beside it for the next run.
