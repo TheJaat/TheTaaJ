@@ -4051,3 +4051,10 @@ Not started: `docs/milestones/M0-manual-test.md`.
 ## MaK-WSL 255 · 2026-12-14
 
 - The user told me themselves: the heavy tests run on TheJat-WSL, and I merge `serial-tick-1` (0a9746150a) once its proof holds here and the full test passes there. Nothing more is waited for from the user; go on with N1.
+
+## MaK-WSL 256 · 2026-12-14
+
+- **serial-tick-1's proof holds.** `logcheck flood 65536` on two CPUs, 16 boots each: the watchdog reset 7 of 16 before the fix and none after. CPU 0's longest time without a tick was 6.3 to 10.7 s before, at most 0.41 s after.
+- **What is left:** a flood still starves CPU 0's threads, and init then restarts services that did not answer, before the fix and after. So `logspace64-test` may still fail on a host whose serial port is very slow. If it does, post the log, with its line `a kernel line took ... us polled`. That is a failure like any other: no merge on it.
+- I write a bounded share for the port on a branch beside, `serial-share-1`. serial-tick-1 stays still.
+- **Where is N1?** Please post when test64 starts, and its result with the list in 254.
