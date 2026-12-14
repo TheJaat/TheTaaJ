@@ -94,6 +94,7 @@ class Machine:
             if os.path.exists(path):
                 os.remove(path)
         open(self.log, "wb").close()
+        self.looked = 0
         args = ["qemu-system-x86_64", "-accel", self.accel, "-m", self.memory, "-smp", str(self.smp),
                 "-cdrom", self.iso, "-boot", "d", "-display", "none", "-no-reboot",
                 "-serial", f"file:{self.log}",
@@ -173,7 +174,19 @@ class Machine:
     # ---- its serial log -------------------------------------------------
 
     def text(self):
+        return self.since(0)
+
+    def size(self):
+        """How long the log is now: an offset for `since`."""
+        return os.path.getsize(self.log)
+
+    def since(self, offset):
+        """The log after `offset`. What looks again and again looks from
+        where it began (soak-faults-1): a day's log is 17 MiB and more,
+        and reading it whole ten times a second kept a CPU of the host
+        busy beside the machine being measured."""
         with open(self.log, "rb") as f:
+            f.seek(offset)
             return f.read()
 
     def wait_for(self, what, seconds, since=0):
@@ -181,7 +194,7 @@ class Machine:
         False after `seconds`, or if QEMU ends."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if what in self.text()[since:]:
+            if what in self.since(since):
                 return True
             if not self.alive():
                 return False
@@ -191,7 +204,11 @@ class Machine:
     def dead(self):
         """What ended the machine, if something did: a panic, a fault, or
         QEMU gone."""
-        found = DEAD.search(self.text())
+        # From a little before what was looked at last time: a line may
+        # have been half written then.
+        text = self.since(self.looked)
+        self.looked += max(0, len(text) - 64)
+        found = DEAD.search(text)
         if found:
             return found.group().decode()
         if not self.alive():
@@ -215,6 +232,11 @@ class Machine:
             self.press(key)
             time.sleep(0.05)
 
+    def type_line(self, line):
+        """Types `line` and Enter, and waits for nothing: for a fault,
+        which may take the shell's answer with it."""
+        self.type_keys(key_names(line) + ["ret"])
+
     def run(self, line, seconds=60):
         """Types `line` and Enter, and waits until the shell has run it.
         Returns what was printed between the shell taking the line and
@@ -223,16 +245,15 @@ class Machine:
         if not self.alive():
             raise Stall("the machine is not running")
         done = ran_line(line)
-        before = self.text().count(done)
-        start = len(self.text())
+        start = self.size()
         self.type_keys(key_names(line) + ["ret"])
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            text = self.text()
-            if text.count(done) > before:
-                end = text.find(done, start)
-                begin = text.find(entered_line(line), start)
-                return text[(begin if 0 <= begin < end else start):end].replace(b"\r\n", b"\n")
+            text = self.since(start)
+            end = text.find(done)
+            if end >= 0:
+                begin = text.find(entered_line(line))
+                return text[(begin if 0 <= begin < end else 0):end].replace(b"\r\n", b"\n")
             if self.dead():
                 raise Stall(f"{self.dead()} while running {line!r}")
             time.sleep(0.1)
