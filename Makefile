@@ -1422,6 +1422,35 @@ run64-stick: stick64
 run64-stick-uefi: stick64
 	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -serial stdio $(RUN_STICK_ARGS) $(RUN_NET)
 
+# The PC of the tests by hand (docs/milestones/M1-manual-test.md): TheTaaJ's
+# stick, an empty internal disk, and a hub with four people's sticks
+# (tools/handtest/pc.sh). `make pc64` builds it all anew, in build/pc/;
+# `make run64-pc` starts it and builds nothing, so what was written stays;
+# `make run64-pc PC_STICK=no` starts it with TheTaaJ's stick pulled out.
+PC_DIR = $(BUILD_DIR)/pc
+PC_STICK ?= yes
+.PHONY: pc64 run64-pc handtest64-test
+pc64: stick64
+	@OVMF=$(OVMF) tools/handtest/pc.sh new $(PC_DIR)
+	@cp --sparse=always $(STICK64_IMG) $(PC_DIR)/stick.img
+	@echo "Made the PC in $(PC_DIR): start it with make run64-pc"
+
+run64-pc:
+	@args=$$(OVMF=$(OVMF) tools/handtest/pc.sh args $(PC_DIR) $(if $(filter no,$(PC_STICK)),no,$(PC_DIR)/stick.img)) || exit 1; \
+	    exec qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -serial stdio $$args -netdev user,id=n0 -device e1000e,netdev=n0
+
+# The steps of those tests, typed on that PC.
+HANDTEST64_LOG = $(BUILD_DIR)/handtest-64
+handtest64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the installed disk boots with the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(HANDTEST64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
+	$(call put-boot,$(HANDTEST64_LOG).disk)
+	$(call hybrid64,$(HANDTEST64_LOG).img,--append 3 0x7f $(HANDTEST64_LOG).disk)
+	@OVMF=$(OVMF) tools/handtest/pc-test.sh $(HANDTEST64_LOG).img $(HANDTEST64_LOG)
+	@echo "handtest64-test passed"
+
 # Where a boot's time goes (K23, K259): the PC's boot to the shell, by
 # BIOS and by UEFI, three boots each, every line stamped by the host,
 # and the milestones' medians - loader, kernel, self-tests, boot done,
@@ -5568,6 +5597,7 @@ TEST64_PARTS = \
 	stick64-test \
 	stickinstall64-test \
 	satainstall64-test \
+	handtest64-test \
 	usbtwo64-test \
 	gpt64-test \
 	aarch64-net-test \
