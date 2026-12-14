@@ -287,7 +287,7 @@ const HELP: &[(&str, &str)] = &[
     ("given", "given   say what it was given\n"),
     ("with", "with files COMMAND   run COMMAND with the files too (readonly: to read)\nwith programs COMMAND   the files, and it may start programs (clang x.c -o x)\n"),
     ("fs", "fs stall SECONDS   a test: the file service goes silent\n"),
-    ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
+    ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk fail SECONDS [writes]   a test: every read and write of the disk, or every write, fails\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
     ("display", "display layout NAME   the keyboard's layout: us, dvorak\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
     ("services", "services [NAME]   the services the shell can ask for; ask for one\n"),
     ("poweroff reboot", "poweroff, reboot   stop the services, then switch the machine off or reset it\n"),
@@ -2109,6 +2109,17 @@ impl Shell {
                     Err(error) => say!(self, "disk: {}\n", error.describe()),
                 }
             }
+            // The test of a disk that fails for a while (disk-gone-1).
+            ("fail", Some(Ok(seconds @ 1..=30)), which @ (None | Some("writes"))) => {
+                let only = if which.is_some() { abi::block::FAIL_WRITES } else { 0 };
+                let mut request = [0u8; abi::block::REQUEST_SIZE];
+                request[0] = abi::block::FAIL;
+                request[1..].copy_from_slice(&(only | (seconds * 100)).to_le_bytes());
+                match disk.raw(&request, None) {
+                    Ok(()) => say!(self, "disk: every {} fails for {seconds} s\n", if which.is_some() { "write" } else { "read and write" }),
+                    Err(error) => say!(self, "disk: {}\n", error.describe()),
+                }
+            }
             // The test of a driver killed mid-I/O (K82): it dies in the
             // middle of its Nth write from now, half of it written.
             ("crash", Some(Ok(writes)), None) => match abi::block::crash_request(writes) {
@@ -2137,7 +2148,7 @@ impl Shell {
                 }
                 Err(failed) => say!(self, "disk check: FAILED - {failed}\n"),
             },
-            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk crash WRITES, disk crash at SECTOR\n"),
+            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk fail SECONDS [writes], disk crash WRITES, disk crash at SECTOR\n"),
         }
     }
 

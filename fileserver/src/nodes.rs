@@ -537,13 +537,16 @@ impl Nodes {
     /// A node `describe` said, open again (K146): its new number - or
     /// None if what it named is not there any more (a directory removed,
     /// a file removed and closed), which the client is then told by its
-    /// channel closing.
+    /// channel closing. With a disk that cannot say (`LostStore`), it is
+    /// kept as described: the file may well be there when the disk is.
     pub fn restore(&mut self, store: &mut impl Store, bytes: &[u8]) -> Option<NodeId> {
         let (&[kind, read_only, may_touch, removed], path) = (bytes.first_chunk::<4>()?, bytes.get(4..)?);
         let path = String::from(core::str::from_utf8(path).ok()?);
         let kind = Kind::from_u8(kind);
-        if store.stat(&path).map(|(found, _)| found) != Ok(kind) {
-            return None;
+        match store.stat(&path) {
+            Ok((found, _)) if found == kind => {}
+            Err(Status::DiskError) => {}
+            _ => return None,
         }
         let access = if read_only == 1 { Access::ReadOnly } else { Access::ReadWrite };
         let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false };

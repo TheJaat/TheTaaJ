@@ -22,6 +22,10 @@ write, armed before the writes:
             (`display crash terminal|wm`)
   gone      the disk dead from a random moment on: every request to it
             fails, and the machine stays on (disk-gone-1)
+  fails     the disk failing every request for 1 to 10 s (`disk fail N`),
+            then working again: every file must be acked in the end
+  worn      the same of its writes alone (`disk fail N writes`): what is
+            on the disk must still be read meanwhile
 
 With the disk gone, the machine must still take lines, start a program
 it carries itself, answer one that looks for a file (with an error), and
@@ -50,7 +54,7 @@ import time
 
 import taajmachine as tm
 
-KINDS = ["service", "disk", "power", "memory", "display", "gone"]
+KINDS = ["service", "disk", "power", "memory", "display", "gone", "fails", "worn"]
 # Not killed: the kernel's and init's own, and what this harness types
 # through (the keyboard's driver is - its restart is waited for).
 SPARED = {"init", "kernel", "shell", "idle", "power"}
@@ -84,6 +88,8 @@ def without_disk(m, run, result):
         result["problems"].append("every file acked, with the disk gone")
     if b"shell] line" not in m.since(lost):
         result["problems"].append("without its disk, no line was taken")
+    if b"files in memory only" in m.text():
+        result["problems"].append("files were kept in memory, with a disk in the machine")
     if m.dead():
         result["problems"].append("without its disk: " + m.dead())
 
@@ -146,6 +152,14 @@ def one_run(a, run, base_disk):
             m.run("memuser grab", 180)
             if not m.wait_for(b"[memd] no memory left", 30, since=before):
                 result["problems"].append("the memory never ran out")
+        elif kind in ("fails", "worn"):
+            seconds = rng.randrange(1, 11)
+            result["what"] = f"disk {kind} {seconds} s after {delay} acked"
+            m.run(f"disk fail {seconds}{' writes' if kind == 'worn' else ''}", 30)
+            if kind == "worn" and b"Welcome" not in m.run("cat welcome", 30):
+                result["problems"].append("a file could not be read while writes failed")
+            if not m.wait_for(b"[fs] ready: TaajFS on the disk", 60, since=before) and not result.get("missed"):
+                result["problems"].append("the file service did not use the disk again")
         elif kind == "display":
             which = rng.choice(["terminal", "wm"])
             result["what"] = f"display crash {which} after {delay} acked"
@@ -187,6 +201,10 @@ def one_run(a, run, base_disk):
             result["problems"].append(m.dead())
         restarts = sum(1 for l in m.text().splitlines() if b"- restarting it" in l)
         result["restarts"] = restarts
+        if kind in ("fails", "worn") and b'"killcheck" exited with code 0' not in m.text():
+            result["problems"].append("the writer gave up, though the disk came back")
+        if b"files in memory only" in m.text():
+            result["problems"].append("files were kept in memory, with a disk in the machine")
         if kind == "disk" and b"dying mid-write, as asked" not in m.text():
             # The Nth write never came: no crash, so nothing was tested.
             result["missed"] = True

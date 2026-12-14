@@ -748,7 +748,17 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
             let taken = hold.take(&name);
             hold.forget(&name);
             let Some((bytes, handles)) = taken else { continue };
-            let live = Live::parts(&bytes).and_then(|(dir, text)| Live::new(service.store, dir, text).ok());
+            let live = Live::parts(&bytes).map(|(dir, text)| Live::new(service.store, dir, text));
+            // The disk cannot say what it finds now (disk-gone-1): left
+            // in the hold for the service that can.
+            if matches!(live, Some(Err(Status::DiskError))) && !handles.is_empty() {
+                hold.keep(&alloc::format!("live.{}", next_id()), &bytes, &handles);
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                continue;
+            }
+            let live = live.and_then(Result::ok);
             match (live, &handles[..]) {
                 (Some(live), &[channel]) => {
                     let key = next_id();
@@ -824,6 +834,10 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
                     }
                 };
             }
+        }
+        if service.store.over() {
+            println!("[{name}] the disk answers again: ending, for the next one to use it");
+            return 4;
         }
         service.times.start();
         send_inputs(service.store, &mut service.streams, &mut service.message);

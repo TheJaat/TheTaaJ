@@ -46,6 +46,7 @@ pub mod packages;
 pub mod path;
 pub mod power;
 pub mod proc;
+pub mod lost;
 pub mod ram;
 pub mod save;
 pub mod watch;
@@ -59,6 +60,7 @@ pub use fat::FatStore;
 pub use proc::ProcStore;
 pub use nodes::{NodeId, Nodes, Opened};
 pub use packages::PackageStore;
+pub use lost::LostStore;
 pub use ram::RamStore;
 
 /// The protocol: one request per message, one reply per request.
@@ -1233,6 +1235,12 @@ pub trait Store {
     /// store with no disk.
     fn sync(&mut self) -> Result<(), Status> {
         Ok(())
+    }
+    /// Whether this store has done its work and the service is to end, so
+    /// that the next one starts with a better: only `LostStore`'s, once
+    /// its disk is back. Asked after each group of requests.
+    fn over(&mut self) -> bool {
+        false
     }
     /// Whether anything is held for `commit_held` to put on the disk.
     /// The service looks for more requests to share a commit only while

@@ -17,6 +17,12 @@
 //! machine. With no disk - or one with no volume on it - files live in
 //! this process's memory, and go with it.
 //!
+//! A disk that cannot say what is on it is not one of those
+//! (disk-gone-1): nor is any disk this service has served files from
+//! since the machine started, whatever is wrong with it now. Then every
+//! request is answered with an error, and the disk tried again once a
+//! second (`LostStore`).
+//!
 //! It never formats a disk: a disk with something else on it is not
 //! this service's to erase. Volumes are made with tfstool, on the host.
 //!
@@ -59,12 +65,15 @@
 
 extern crate alloc;
 
-use fileserver::{DiskStore, RamStore};
-use taaj::disk::{Disk, Region, Window};
+use alloc::format;
+use alloc::string::String;
+
+use fileserver::{DiskStore, LostStore, RamStore};
+use taaj::disk::{Disk, DiskError, Region, Window};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
 use taajfs::format::BLOCK_SIZE;
-use taajfs::Cache;
+use taajfs::{Cache, Error as VolumeError};
 
 // The request loop, shared with dev (J65).
 #[path = "common/serve.rs"]
@@ -73,6 +82,8 @@ mod serve;
 taaj::program!(main);
 
 const SECTOR: usize = abi::block::SECTOR;
+/// How often a disk that cannot be used is tried again, in ticks: 1 s.
+const AGAIN: u64 = 100;
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR) as u64;
 /// Blocks kept in memory: a thirty-second of what this service may use,
 /// at least 1 MiB and at most 16 MiB - grown only as blocks are read.
@@ -151,41 +162,83 @@ fn new_volume_id() -> [u8; 16] {
     id
 }
 
+/// Why no volume was mounted, in words.
+enum NoVolume {
+    /// There is none: no disk, nothing in the drive, something else on it.
+    None(String),
+    /// It could not be found out: the disk, its driver or this machine's
+    /// memory failed, or the volume is there and damaged.
+    Unknown(String),
+}
+
+/// The name under which this service's hold says that a volume was
+/// mounted since the machine started (disk-gone-1). init keeps it.
+const SERVED: &str = "served";
+
+/// Asks for the disk and mounts its volume. `say`: the lines about it
+/// printed - not by the looks for a lost disk, one a second.
+fn open(say: bool) -> Result<DiskStore<Cache<DiskDevice>>, NoVolume> {
+    let registry = REGISTRY.load(core::sync::atomic::Ordering::Relaxed);
+    if registry == 0 {
+        return Err(NoVolume::None(String::from("no disk service")));
+    }
+    match Services::new(registry).lookup("disk") {
+        Ok(disk) => {
+            let mounted = mount(disk, say);
+            if mounted.is_err() {
+                // (Mounted, the volume's device holds it.)
+                let _ = taaj::close(disk);
+            }
+            mounted
+        }
+        Err(ServiceError::NotFound) => Err(NoVolume::None(String::from("no disk service"))),
+        Err(error) => Err(NoVolume::Unknown(format!("cannot ask for the disk: {}", error.describe()))),
+    }
+}
+
 /// The volume on the disk, if there is one this service can use.
-fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
+fn mount(disk: Handle, say: bool) -> Result<DiskStore<Cache<DiskDevice>>, NoVolume> {
     let disk = Disk::new(disk);
     let sectors = match disk.info() {
         Ok((sectors, false)) => sectors,
-        Ok((_, true)) => {
-            println!("[fs] the disk is read-only: files in memory only");
-            return None;
+        Ok((_, true)) => return Err(NoVolume::None(String::from("the disk is read-only"))),
+        // Nothing in the drive, or no driver: init closes the channel of
+        // one it has given up on, as for a controller with no disk.
+        Err(error @ (DiskError::Refused(abi::block::NO_MEDIUM) | DiskError::Unreachable(taaj::Error::PeerClosed))) => {
+            return Err(NoVolume::None(format!("no disk ({})", error.describe())));
         }
-        Err(error) => {
-            println!("[fs] no disk ({}): files in memory only", error.describe());
-            return None;
-        }
+        Err(error) => return Err(NoVolume::Unknown(format!("cannot ask the disk ({})", error.describe()))),
     };
     // The volume: in a TaajFS partition if the disk has a partition
     // table that lists one - an MBR's, or a GPT's (K11) - else the whole
     // disk (taajfs::partition).
     let mut sector0 = [0u8; abi::block::SECTOR];
     if let Err(error) = disk.read(0, &mut sector0) {
-        println!("[fs] cannot read the disk ({}): files in memory only", error.describe());
-        return None;
+        return Err(NoVolume::Unknown(format!("cannot read the disk ({})", error.describe())));
     }
-    let found = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
-    let (start, sectors) = match found {
-        Some((first, count)) => {
-            println!("[fs] TaajFS partition: sectors {first} to {}", first + count - 1);
+    let mut unread = None;
+    let found = taajfs::partition::find_volume(sectors, &mut |lba, out| match disk.read(lba, out) {
+        Ok(()) => true,
+        Err(error) => {
+            unread = Some(error);
+            false
+        }
+    });
+    let (start, sectors) = match (found, unread) {
+        (Some((first, count)), _) => {
+            if say {
+                println!("[fs] TaajFS partition: sectors {first} to {}", first + count - 1);
+            }
             (first, count)
         }
-        None => (0, sectors),
+        // A partition table that could not be read may list one.
+        (None, Some(error)) => return Err(NoVolume::Unknown(format!("cannot read the disk's partitions ({})", error.describe()))),
+        (None, None) => (0, sectors),
     };
     let window = match Window::new(abi::block::SECTORS_MAX) {
         Ok(window) => window,
         Err(error) => {
-            println!("[fs] no memory to share with the disk driver ({error:?}): files in memory only");
-            return None;
+            return Err(NoVolume::Unknown(format!("no memory to share with the disk driver ({error:?})")));
         }
     };
     // Whether the disk takes discards (J117): asked once, here.
@@ -202,19 +255,18 @@ fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
             // Blocks freed are told to a disk that takes discards, once
             // no tree a crash could fall back to needs them.
             if let Some((granularity, max)) = discards {
-                println!("[fs] the disk takes discards: units of {granularity} sectors, up to {max} a request");
+                if say {
+                    println!("[fs] the disk takes discards: units of {granularity} sectors, up to {max} a request");
+                }
                 store.set_discard(true);
             }
-            Some(store)
+            Ok(store)
         }
-        Ok(store) => {
-            println!("[fs] the volume says it has {} blocks; the disk is smaller - not using it", store.total_blocks());
-            None
+        Ok(store) => Err(NoVolume::None(format!("the volume says it has {} blocks; the disk is smaller", store.total_blocks()))),
+        Err(error @ (VolumeError::Device(_) | VolumeError::Corrupt(_) | VolumeError::Checksum(_))) => {
+            Err(NoVolume::Unknown(format!("cannot use the TaajFS volume on the disk ({error})")))
         }
-        Err(error) => {
-            println!("[fs] no TaajFS volume on the disk ({error}): files in memory only");
-            None
-        }
+        Err(error) => Err(NoVolume::None(format!("no TaajFS volume on the disk ({error})"))),
     }
 }
 
@@ -233,23 +285,16 @@ fn main() -> i64 {
     if let Some(registry) = registry {
         REGISTRY.store(registry, core::sync::atomic::Ordering::Relaxed);
     }
-    let disk = match registry.map(|registry| Services::new(registry).lookup("disk")) {
-        Some(Ok(disk)) => Some(disk),
-        Some(Err(ServiceError::NotFound)) | None => None,
-        // Not knowing is not the same as there being no disk: to go on
-        // with files in memory would hide every file there is. End,
-        // and be started again.
-        Some(Err(error)) => {
-            println!("[fs] cannot ask for the disk: {}", error.describe());
-            return 1;
-        }
-    };
     // How long mounting took: what a full volume costs at every boot
     // (TheTaaJ J70, the file-system benchmark, measures it).
     let started = taaj::monotonic_ns();
-    match disk.and_then(mount) {
-        Some(mut store) => {
+    let hold = taaj::hold::Hold::find();
+    let why = match open(true) {
+        Ok(mut store) => {
             let took = taaj::monotonic_ns() - started;
+            if let Some(hold) = hold.as_ref() {
+                hold.keep(SERVED, &[], &[]);
+            }
             println!(
                 "[fs] ready: TaajFS on the disk, {} of {} blocks free; a cache of {} blocks; mounted in {}.{:03} ms",
                 store.free_blocks(),
@@ -261,9 +306,16 @@ fn main() -> i64 {
             // Each suspend held until what is held is committed and the
             // disk flushed (fs-suspend-1). No power.watch (an older
             // system, a test without power): served as before.
-            serve::serve_with("fs", &mut store, requests, look, Some(hold_suspends))
+            return serve::serve_with("fs", &mut store, requests, look, Some(hold_suspends));
         }
-        None => {
+        Err(why) => why,
+    };
+    let served = hold.as_ref().is_some_and(|hold| hold.take(SERVED).is_some());
+    match why {
+        NoVolume::None(why) if !served => {
+            if registry.is_some() {
+                println!("[fs] {why}: files in memory only");
+            }
             println!(
                 "[fs] ready: files in memory, up to {} of {} KiB each, {} MiB in all",
                 fileserver::ram::FILES_MAX,
@@ -271,6 +323,23 @@ fn main() -> i64 {
                 fileserver::ram::BYTES_MAX >> 20
             );
             serve::serve("fs", &mut RamStore::new(), requests, look)
+        }
+        // Not knowing is not the same as there being no disk: to go on
+        // with files in memory would hide every file there is, and say
+        // of new ones that they are kept.
+        NoVolume::None(why) | NoVolume::Unknown(why) => {
+            println!("[fs] {why}: every request is answered with an error until the disk can be used again");
+            let mut next = taaj::ticks() + AGAIN;
+            let back = move || {
+                if taaj::ticks() < next {
+                    return false;
+                }
+                let found = open(false).is_ok();
+                next = taaj::ticks() + AGAIN;
+                found
+            };
+            // (With power: a suspend is not kept waiting for an answer.)
+            serve::serve_with("fs", &mut LostStore::new(back), requests, look, Some(hold_suspends))
         }
     }
 }

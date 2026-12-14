@@ -251,6 +251,17 @@ static CRASH_IN: AtomicU64 = AtomicU64::new(0);
 /// write the driver is to die in, plus one; 0 for none. Set by CRASH_AT.
 static CRASH_AT: AtomicU64 = AtomicU64::new(0);
 
+/// The test of a disk that fails for a while (FAIL, disk-gone-1): until
+/// which tick, 0 for not at all; and whether only its writes do.
+static FAILS_UNTIL: AtomicU64 = AtomicU64::new(0);
+static FAILS_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this request is to fail now, as the FAIL test asked.
+fn failing(op: Option<u8>) -> bool {
+    let until = FAILS_UNTIL.load(Ordering::Relaxed);
+    until != 0 && block::fails(op, FAILS_WRITES.load(Ordering::Relaxed) != 0) && crate::ticks() < until
+}
+
 /// Whether this request is the write the driver is to die in (CRASH,
 /// CRASH_AT). Counts it: to be asked of every request, once.
 fn crash_due(request: &[u8]) -> bool {
@@ -324,6 +335,15 @@ fn answer_other(device: &mut impl Device, name: &str, request: &[u8], reply: &mu
         CRASH_IN.store(writes, Ordering::Relaxed);
         println!("[{name}] asked to die in the middle of write {writes} from now");
         reply[0] = block::OK;
+        (1, 0)
+    } else if let Some((ticks, only_writes)) = block::fail_ticks(request) {
+        FAILS_WRITES.store(u64::from(only_writes), Ordering::Relaxed);
+        FAILS_UNTIL.store(crate::ticks() + ticks, Ordering::Relaxed);
+        println!("[{name}] asked to fail: every {} an error for {ticks} ticks", if only_writes { "write" } else { "read and write" });
+        reply[0] = block::OK;
+        (1, 0)
+    } else if failing(request.first().copied()) {
+        reply[0] = block::IO_ERROR;
         (1, 0)
     } else {
         if crash_due(request) {
@@ -864,6 +884,10 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         let writes = matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN | block::DISCARD));
         if writes && !may_write {
             send_answer(reply, lent, &[block::READ_ONLY]);
+            continue;
+        }
+        if failing(op) {
+            send_answer(reply, lent, &[block::IO_ERROR]);
             continue;
         }
         match op {
