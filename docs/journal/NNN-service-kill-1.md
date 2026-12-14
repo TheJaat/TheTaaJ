@@ -21,6 +21,16 @@ The soak with faults held for 20 minutes and 37 faults, and 12 of those had not 
 
 Entry 382's "service" faults, and its memory ones on a machine with room, tested the writer and the power but not what they were named for. The other kinds - the disk's driver, the display's, the power cut - did happen: their lines are in the logs.
 
+## Reviewed and not built: K148 for the disk drivers
+
+A service refuses a request that it died over twice. Left open was the same for the drivers. It would do harm there:
+
+- A disk request's bytes are the kind and the sector; the data is in a memory object beside it. Two deaths over "write sector 0", whatever the cause, and every later commit of TaajFS to that superblock slot would be refused: a disk nobody can write to any more, in place of a driver that was started again.
+- Up to the disk's depth of requests are in flight together, so the one in hand at the death is not known. The record has room for one.
+- What a request can do wrong - a sector past the end, a count too big, a handle without the right - is checked before the disk sees it, and answered.
+
+What is left is what there was: a driver that dies five times in half a minute is given up on.
+
 ## Testing note
 
 - Automated: `make inithang64-test` (a service killed and started again, the shell refused); `make soak64 SOAK_MINUTES=20 SOAK_FAULTS=20`; `make faults64 FAULTS_RUNS=10`.
