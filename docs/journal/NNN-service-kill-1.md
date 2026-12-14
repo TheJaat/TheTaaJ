@@ -17,6 +17,8 @@ The soak with faults held for 20 minutes and 37 faults, and 12 of those had not 
 
 33 faults, two of them power cuts: each answered again within 3 s, a hung init within 29 s, a power cut within 10. 7 services killed for good (chooser, dev, imaged, keyd, memd, proc twice), memory taken whole four times (446 MiB, three programs each time, each ended by `memd`, and no service with them). No file lost, no handle, channel or thread more at the end than at the start. Each fault was seen in the log as it happened; of the 7 kills two, and of the 4 times without memory three, are in the logs that were kept.
 
+`make faults64 FAULTS_RUNS=10` (seeds 1 to 10): 10 of 10 recovered, every acked file there - the disk's driver 4, the display 3, memory 1, the power 1, and one service really killed (display). One service in ten runs is little: the kills are the soak's to cover.
+
 ## What it says about earlier results
 
 Entry 382's "service" faults, and its memory ones on a machine with room, tested the writer and the power but not what they were named for. The other kinds - the disk's driver, the display's, the power cut - did happen: their lines are in the logs.
