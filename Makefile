@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -2854,7 +2854,7 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # 'No available targets are compatible with triple "riscv64-unknown-unknown-elf"'
 # (night-b2's night test, 2026-12-12 - a tree without host-tools built them
 # with the system's clang, so the branches' own runs passed).
-user-riscv64 cprogs-riscv64 kernel-riscv64 riscv64-disk kernel-loongarch64: PATH := $(SYSTEM_PATH)
+user-riscv64 cprogs-riscv64 cprogs-riscv64-locked kernel-riscv64 riscv64-disk kernel-loongarch64: PATH := $(SYSTEM_PATH)
 kernel-riscv64: user-riscv64
 	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
@@ -2968,7 +2968,16 @@ TAAJ_RV64_CFLAGS = --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmod
                    $(TAAJ_STACK_FLAGS) -fno-pic \
                    -nostdlibinc -isystem $(LIBC_DIR)/include
 TAAJ_RV64_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+# One at a time: kernel-riscv64 makes ctls with a make of its own, which
+# knows nothing of the cprogs-riscv64 that riscv64-disk or unsafe-check may
+# be at in the same `make -j` - the two wrote and moved the same
+# libc.a.new (m1-fixes-1: "No such file or directory", test64 of
+# 2026-12-14). The lock is the directory's, so other trees do not wait.
 cprogs-riscv64:
+	@mkdir -p $(C_RV64_BIN)
+	@flock $(C_RV64_BIN)/.lock $(MAKE) --no-print-directory cprogs-riscv64-locked C_RV64_PROGRAMS="$(C_RV64_PROGRAMS)"
+
+cprogs-riscv64-locked:
 ifeq ($(HAVE_CC),yes)
 	cd $(LIBC_DIR) && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET)
 	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
@@ -3066,7 +3075,9 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
-	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 16384 >/dev/null
+	@# 32 MiB, as the installer's: the kernel is 8.4 MB, and crashrec-test
+	@# puts a second one beside it - 16 no longer held two (m1-fixes-1).
+	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 32768 >/dev/null
 	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
 	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image
