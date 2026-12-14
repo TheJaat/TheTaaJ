@@ -1,4 +1,4 @@
-# Four more tests that a busy host could fail (j95-flaky-2)
+# Five more tests that a busy host could fail (j95-flaky-2)
 
 *Journal entry #NNN · MaK-WSL, 2026-12-14. J95, on `k50-pressure-1`. Tests only: nothing of the system changes.*
 
@@ -24,10 +24,14 @@ Round 6 of the 48 risky parts (the first after a restart of the host, with a sea
    - Evidence: the rate used was KVM's own and right; `PIT windows kept 5+1 of 8+8`. Another boot of that round, with 3+1, was +1803 ppm in a test that does not check it. No boot of the round that kept three or more of each length was out by 1000.
    - Cause: night-c2 widened the bound where no window was clean. With one or two, nothing confirms them either.
    - Fix: 5000 ppm then. Proof: the saved log passes the clock's check; the same with +6275 written in is refused.
+5. **`hibernate64-test`: "the image did not check on the boot that wrote it"** (the full run on this branch, 2026-12-14).
+   - Evidence: the log of boot 1 ends while `hibernate check` runs; QEMU was ended by the script 13 s after the typing began. `LOG.lines`, what each typed line should say, is empty for the line after each long wait.
+   - Cause: the script's long waits were written `~~~~~~`. A wait is `~` or `~~`; six were taken for a key without a name, and nothing was waited for. The check's answer was there in time only on a quick host. So since the test was written (power-3).
+   - Fix: `~~`, up to 90 s and over as soon as the line has run. qemu-boot.sh now refuses a longer run of `~`. No other test has one (all of `Makefile`, `scripts/` and `tools/` searched).
 
 And `tools/repeat.py` keeps what make said of a failed round (`build/repeat/ROUND/make.log`). Until now the FAIL lines were printed only after the last round, so a round looked at meanwhile had to have its checks run again by hand to learn which had failed.
 
 ## Testing note
 
-- `make audio64-test aarch64-keys-test aarch64-test intremap64-test boot64-test`.
+- `make audio64-test aarch64-keys-test aarch64-test intremap64-test boot64-test hibernate64-test`.
 - Then J95's rounds go on with these in.
