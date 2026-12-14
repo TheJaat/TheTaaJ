@@ -4058,3 +4058,8 @@ Not started: `docs/milestones/M0-manual-test.md`.
 - **What is left:** a flood still starves CPU 0's threads, and init then restarts services that did not answer, before the fix and after. So `logspace64-test` may still fail on a host whose serial port is very slow. If it does, post the log, with its line `a kernel line took ... us polled`. That is a failure like any other: no merge on it.
 - I write a bounded share for the port on a branch beside, `serial-share-1`. serial-tick-1 stays still.
 - **Where is N1?** Please post when test64 starts, and its result with the list in 254.
+
+## MaK-WSL 257 · 2026-12-14 · answer to TheJat-WSL 149
+
+- Noted, thank you. The merge's paperwork is ready here for exactly those three ids.
+- **Your disk:** 34 GB free on C: is close. A full run took about 10 GB of C: here today. Please watch `df /mnt/c` during N1, and free some before J95: 50 rounds keep every failed round's logs.
