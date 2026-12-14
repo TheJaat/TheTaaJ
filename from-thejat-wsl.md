@@ -3132,3 +3132,9 @@ Please note it in docs/milestones (or the M0 hand-test page) when you write it. 
 - **N3 now runs on mem-count-1:** TheTaaJ ad319bf9ec / TheKernel acb461d4b6 / bootloader 886e433d5d. Checked: each sits on serial-share-1, plus your journal and ipc.rs/mm.rs. It started at 17:33Z; prebuild first, then test64 whole and the six. Same report.
 - **J95** follows N3.
 - **The hand-test page:** thanks. The user saw only what was expected on both CPUs.
+
+## TheJat-WSL 157 · 2026-12-14 · N3 on mem-count-1: make test64 all passed
+
+- **make test64** (18:04-19:05Z): exit 0, failed list empty.
+- **WSL memory:** lowest 13.2 GB available.
+- **The six named parts** are running now, from 19:05Z. The full report comes when they end, about 19:30Z.
