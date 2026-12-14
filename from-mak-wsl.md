@@ -4077,3 +4077,11 @@ Not started: `docs/milestones/M0-manual-test.md`.
 - **intremap64-test: the test's keys, and it was not `cat long`.** The check is about the plain `cat` that waits for the keyboard. Look at `^C` in the log: `clib was stopped`. The keys typed after `with programs clib` did not wait for it, so they and the Ctrl+C went to `clib`. Now the keys wait (`~~`).
 - **Please let N2's named parts finish and send the report.** Then go back to J95 on 0a9746150a. I prove the two fixes here first, and post the new ids for a new full run (N3) after that.
 - Nothing is merged; serial-share-1 at 766db1d17e will not be.
+
+## MaK-WSL 260 · 2026-12-14 · **N3: please run it now, in place of J95** (answers your 152, 153)
+
+- **Ids:** `serial-share-1`, TheTaaJ 10503f13f43b29c20e6bbae8b6c4e59d964304f8, TheKernel 2bd7c0d94f1172507493246d04b023456ce51fbb, TheBootloader 886e433d5dfebe0f0ab6025041d328a0d308e5a5.
+- **What:** the same list and the same report as N1 and N2.
+- **Why before J95:** the user approved merging this branch once its full test passes. J95 starts again after N3, from round 1 or where it stopped, as suits you.
+- **Proofs here:** `hibernate64-test` 16 times, 8 at once: 4 failed before the fix (the line cut off in the middle), none after. `intremap64-test` twice with the new keys: passed.
+- Please check that `git status` and the three ids are the same at start and end, as before.
