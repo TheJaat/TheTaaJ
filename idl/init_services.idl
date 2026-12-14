@@ -30,6 +30,11 @@ request Stall 6
     name: text
     handle answer
 
+# The service's process ended at once, as if it had crashed, and started again by init as after any crash - one more of its restarts: a fault put in, for tests. The registry too; not the shell, nor what stays to the end (REFUSED).
+request Kill 7
+    name: text
+    handle answer
+
 # What each request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; then text - the lines asked for, or why not.
 reply Answer
     status: u8

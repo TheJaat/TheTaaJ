@@ -3895,7 +3895,7 @@ fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Han
 /// end (power).
 fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, keeper: &Keeper, gpu: Option<Handle>) {
     let kept = keeper.channel.is_some();
-    use abi::init::services::{LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
+    use abi::init::services::{KILL, LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
     // Room for any message and any handles: one that did not fit would
     // stay at the head of the queue for ever.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -3975,13 +3975,33 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
             }
             OK
         }
-        (Some(STATUS | STOP | START | RESTART), None) => {
+        (Some(STATUS | STOP | START | RESTART | KILL), None) => {
             let _ = write!(text, "no service is called {name}");
             NO_SUCH
         }
         (Some(STATUS), Some(at)) => {
             describe(&services[at], &mut text);
             OK
+        }
+        // A crash put in (service-kill-1): the process killed, and no more
+        // said here - the main loop finds it ended, as after any crash.
+        // The tests had `kill PID` for this, which ends the shell's jobs
+        // only: it killed no service, and they did not notice.
+        (Some(KILL), Some(at)) => {
+            let service = &services[at];
+            let (said, status) = if service.file.name == "shell" || service.file.stays {
+                (" is not killed: the system runs on it", REFUSED)
+            } else if state(service) != "running" || service.process == 0 {
+                (" is not running", REFUSED)
+            } else if taaj::kill(service.process).is_err() {
+                (" could not be killed", REFUSED)
+            } else {
+                println!("[init] killing {}, when asked (a test)", service.name);
+                audit(&alloc::format!("init: killed {}, when asked", service.name));
+                (" killed", OK)
+            };
+            let _ = write!(text, "{}{said}", service.name);
+            status
         }
         (Some(op @ (STOP | START | RESTART)), Some(at)) => {
             let service = &mut services[at];

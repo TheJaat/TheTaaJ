@@ -13,6 +13,7 @@
 #define INIT_SERVICES_OP_START 4
 #define INIT_SERVICES_OP_RESTART 5
 #define INIT_SERVICES_OP_STALL 6
+#define INIT_SERVICES_OP_KILL 7
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t init_services_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -83,6 +84,17 @@ static inline size_t init_services_stall_encode(unsigned char *out, size_t room,
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 6))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* The service's process ended at once, as if it had crashed, and started again by init as after any crash - one more of its restarts: a fault put in, for tests. The registry too; not the shell, nor what stays to the end (REFUSED). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t init_services_kill_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 7))
         return 0;
     if (!taaj_put_text(out, room, &at, name, name_length))
         return 0;

@@ -6,6 +6,8 @@
 //!   service stop NAME        stopped, and left stopped
 //!   service start NAME       started again
 //!   service restart NAME     stopped and started at once
+//!   service kill NAME        ended as if it had crashed, as a test:
+//!                            init starts it again
 //!   service stall init       init hangs, as a test: keeper starts it
 //!                            again within about half a minute
 //!
@@ -16,7 +18,7 @@
 #![no_std]
 #![no_main]
 
-use abi::init::services::{LIST, OK, RESTART, STALL, START, STATUS, STOP};
+use abi::init::services::{KILL, LIST, OK, RESTART, STALL, START, STATUS, STOP};
 use taaj::{eprintln, print};
 
 taaj::program!(main);
@@ -30,9 +32,10 @@ fn main() -> i64 {
         ["stop", name] => (STOP, name),
         ["start", name] => (START, name),
         ["restart", name] => (RESTART, name),
+        ["kill", name] => (KILL, name),
         ["stall", "init"] => (STALL, "init"),
         _ => {
-            eprintln!("usage: service list | status NAME | stop NAME | start NAME | restart NAME | stall init");
+            eprintln!("usage: service list | status NAME | stop NAME | start NAME | restart NAME | kill NAME | stall init");
             return 2;
         }
     };

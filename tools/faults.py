@@ -11,13 +11,13 @@ write said, "acked"); the moment is once a random number of them (below
 half) are acked, and up to 50 ms more - or, for the disk driver, its Nth
 write, armed before the writes:
 
-  service   a running service killed (`kill PID`) - its name chosen from
+  service   a running service killed (`service kill NAME`) - its name chosen from
             those `ps` lists, init and the kernel's own aside
   disk      the disk driver crashed in the middle of its Nth write from
             now (`disk crash N`, N random)
   power     the power cut (QEMU killed) at a random moment of the writes;
             then the disk checked on the host and booted again
-  memory    memory starved: `bigmem big` touches 3 GiB on a 512 MiB machine
+  memory    memory starved: `memuser grab` takes all a 512 MiB machine has
   display   the terminal or the window manager crashed
             (`display crash terminal|wm`)
 
@@ -46,7 +46,7 @@ import taajmachine as tm
 KINDS = ["service", "disk", "power", "memory", "display"]
 # Not killed: the kernel's and init's own, and what this harness types
 # through (the keyboard's driver is - its restart is waited for).
-SPARED = {"init", "kernel", "shell", "idle"}
+SPARED = {"init", "kernel", "shell", "idle", "power"}
 ANSWER_SECONDS = 60
 
 
@@ -100,12 +100,15 @@ def one_run(a, run, base_disk):
             result["missed"] = True
         before = len(m.text())
         if kind == "service":
-            ps = tm.parse_ps(m.run("ps", 30))
-            names = sorted(n for n in (ps[0] if ps else {}) if n not in SPARED and n not in {"killcheck", "ps"})
+            # init's own list, and init's own kill: `kill PID` ends the
+            # shell's jobs only, and killed no service (service-kill-1).
+            words = [line.split() for line in m.run("service list", 30).decode(errors="replace").splitlines()]
+            names = sorted({w[0] for w in words if len(w) >= 2 and w[1].rstrip(",") == "running"} - SPARED)
             name = rng.choice(names)
-            pid = rng.choice(ps[0][name])[0]
-            result["what"] = f"kill {name} ({pid}) after {delay} acked"
-            m.run(f"kill {pid}", 30)
+            result["what"] = f"kill {name} after {delay} acked"
+            m.run(f"service kill {name}", 30)
+            if not m.wait_for(f"[init] {name} ended with code".encode(), 30, since=before):
+                result["problems"].append(f"{name} was not killed")
             if name == "kbd":
                 # The keys go through it: wait for the new one.
                 if not m.wait_for(tm.KEYBOARD_READY, 60, since=before):
@@ -113,8 +116,10 @@ def one_run(a, run, base_disk):
         elif kind == "disk":
             pass  # armed above
         elif kind == "memory":
-            result["what"] = f"bigmem big after {delay} acked"
-            m.run("bigmem big", 180)
+            result["what"] = f"memuser grab after {delay} acked"
+            m.run("memuser grab", 180)
+            if not m.wait_for(b"[memd] no memory left", 30, since=before):
+                result["problems"].append("the memory never ran out")
         elif kind == "display":
             which = rng.choice(["terminal", "wm"])
             result["what"] = f"display crash {which} after {delay} acked"

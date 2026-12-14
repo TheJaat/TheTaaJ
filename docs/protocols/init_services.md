@@ -82,6 +82,17 @@ init ("init" only) answers, then does nothing ever again: a hang, for tests. kee
 
 Handles, in order: answer.
 
+## Kill (request 7)
+
+The service's process ended at once, as if it had crashed, and started again by init as after any crash - one more of its restarts: a fault put in, for tests. The registry too; not the shell, nor what stays to the end (REFUSED).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 7 |
+| 1 | name | text |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What each request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; then text - the lines asked for, or why not.

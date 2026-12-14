@@ -38,7 +38,7 @@ and tcpecho listens:
   the file service stalled; the registry, the window manager or the
   terminal crashed
   init started again, or hung until keeper ends it
-  memory starved (`bigmem big`, if it is on the disk)
+  memory starved (three `memuser grab`, which memd ends)
   the power cut: the disk checked here, and the machine booted again
 
 After each, within 90 s: the shell answers and `ls` runs; every service
@@ -63,12 +63,20 @@ STALL_SECONDS = 90
 # Services whose handles are watched for leaks: every running process
 # that is not one of the soak's own short-lived programs.
 TRANSIENT = {"hello", "ls", "primes", "write", "append", "cat", "wc", "rm", "killcheck", "tcpecho", "tcpsend",
-             "bigmem", "service", "kill", "disk"}
+             "bigmem", "memuser", "service", "kill", "disk"}
 # Not killed: init's own ways to hang and end are faults of their own,
 # keeper is the first process (its end is the machine's), and the shell
 # is what this types at.
-SPARED = {"keeper", "init", "shell", "kernel", "idle"}
+SPARED = {"keeper", "init", "shell", "kernel", "idle", "power"}
 RECOVER_SECONDS = 90
+# What the log says once a fault has happened, by its kind. A fault that
+# did not is a problem of its own: the first two runs "killed" services
+# with `kill PID`, which the shell refused, and starved nothing with
+# `bigmem big` - and held.
+EVIDENCE = {"kill": "[init] {} ended with code", "restart": "[init] started {}, when asked", "disk crash": "dying mid-write",
+            "disk stall": "has not answered for", "fs stall": "[init] fs has not answered for", "registry": "[init] registry ended with code",
+            "wm": "[init] wm ended with code", "terminal": "[init] term ended with code", "init restart": "[keeper] init ended",
+            "init hang": "[keeper] init does not answer", "memory": "[memd] no memory left"}
 # Each kind of fault, and how often it comes against the others.
 FAULTS = {"kill": 8, "restart": 2, "disk crash": 4, "disk stall": 1, "fs stall": 1, "registry": 1, "wm": 1, "terminal": 1,
           "init restart": 1, "init hang": 1, "memory": 1, "power": 1}
@@ -187,13 +195,13 @@ class Soak:
         """Does one fault; returns what it was."""
         run = self.m.run
         if kind in ("kill", "restart"):
-            ps = tm.parse_ps(run("ps", STALL_SECONDS))
-            entries = [(name, pid) for name, found in (ps[0] if ps else {}).items() for pid, _ in found
-                       if name not in TRANSIENT and name not in SPARED]
-            name, pid = self.rng.choice(sorted(entries))
+            # init's own list: what is a service, by its name. Only what
+            # can be: the registry is not restarted when asked.
+            names = sorted(self.services() - SPARED - ({"registry"} if kind == "restart" else set()))
+            name = self.rng.choice(names)
             before = self.m.size()
             if kind == "kill":
-                self.m.type_line(f"kill {pid}")
+                self.m.type_line(f"service kill {name}")
             else:
                 self.m.type_line(f"service restart {name}")
             if name == "kbd" and not self.m.wait_for(tm.KEYBOARD_READY, RECOVER_SECONDS, since=before):
@@ -221,7 +229,11 @@ class Soak:
             return "power cut"
         line = {"disk stall": "disk stall 6", "fs stall": "fs stall 6", "registry": "registry crash", "wm": "display crash wm",
                 "terminal": "display crash terminal", "init restart": "service restart init", "init hang": "service stall init",
-                "memory": "bigmem big"}[kind]
+                "memory": "memuser grab"}[kind]
+        if kind == "memory":
+            # Three at once: memory is gone again as soon as one has ended.
+            self.m.run("memuser grab &", STALL_SECONDS)
+            self.m.run("memuser grab &", STALL_SECONDS)
         self.m.type_line(line)
         return line
 
@@ -259,6 +271,7 @@ class Soak:
         while len(tm.acked(self.m.since(start))) < after and time.monotonic() < waited and self.m.alive():
             time.sleep(0.01)
         time.sleep(self.rng.uniform(0, 0.05))
+        hurt_at = self.m.size()
         what = self.hurt(kind)
         began = time.monotonic()
         if kind == "power":
@@ -291,6 +304,9 @@ class Soak:
             word = f"after-{n}"
             out = self.m.run(f"tcpsend 127.0.0.1 {port} {word}", STALL_SECONDS)
             self.expect(f"{what}, then tcpsend to the listener from before it", out, f"| {word}")
+        # It did happen: else nothing was tested.
+        if kind in EVIDENCE and not self.m.wait_for(EVIDENCE[kind].format(what.split()[-1]).encode(), RECOVER_SECONDS, since=hurt_at):
+            self.problems.append(f"{where}: the fault never happened")
         # Everything that ran runs again: a service takes a moment.
         missing = self.running
         patience = time.monotonic() + 30
@@ -319,8 +335,6 @@ class Soak:
         if self.every:
             self.running = self.services()
             self.calm = self.m.size()
-            if b"bigmem" not in self.m.run("ls", STALL_SECONDS):
-                self.kinds.pop("memory", None)
             self.schedule()
         while time.monotonic() < end:
             # Space: the serial log grows about 12 KB a minute; past the

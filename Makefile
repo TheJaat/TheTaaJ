@@ -1761,17 +1761,11 @@ SOAK_DISK_BLOCKS ?= 16384
 SOAK_FAULTS  ?=
 soak64: iso64 cprogs64 libc64 tfstool-rs
 	$(call make-test-disk,$(SOAK64_LOG).disk,$(SOAK_DISK_BLOCKS))
-ifneq ($(SOAK_FAULTS),)
-	@clang $(TAAJ_CFLAGS) -c $(BIGMEM_C) -o $(C_BIN)/bigmem.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/bigmem.o $(LIBC_A) -o $(C_BIN)/bigmem
-	@$(TFSTOOL_RS) put $(SOAK64_LOG).disk bigmem $(C_BIN)/bigmem > /dev/null
-endif
 	@python3 tools/soak.py $(ISO64_IMG) $(SOAK64_LOG).disk $(SOAK64_LOG) --minutes $(SOAK_MINUTES) --seed $(SOAK_SEED) \
 	    --tfstool $(TFSTOOL_RS) $(if $(SOAK_FAULTS),--faults $(SOAK_FAULTS)) $(if $(SOAK_LOCK),--lock $(SOAK_LOCK))
 
 faults64: iso64 cprogs64 libc64 tfstool-rs
 	$(call make-test-disk,$(FAULTS64_LOG).disk,$(SOAK_DISK_BLOCKS))
-	@clang $(TAAJ_CFLAGS) -c $(BIGMEM_C) -o $(C_BIN)/bigmem.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/bigmem.o $(LIBC_A) -o $(C_BIN)/bigmem
-	@$(TFSTOOL_RS) put $(FAULTS64_LOG).disk bigmem $(C_BIN)/bigmem > /dev/null
 	@python3 tools/faults.py $(ISO64_IMG) $(FAULTS64_LOG).disk $(FAULTS64_LOG) --runs $(FAULTS_RUNS) --seed $(SOAK_SEED) \
 	    --tfstool $(TFSTOOL_RS) $(if $(SOAK_LOCK),--lock $(SOAK_LOCK))
 

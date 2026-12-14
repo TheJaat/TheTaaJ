@@ -32,6 +32,7 @@ Also: the harness looks only at the log's new part, not the whole of it ten time
 | Run | Faults | Found |
 |---|---|---|
 | 12 minutes, seed 1 (2026-12-14) | 16, of 12 kinds: services killed and restarted, the disk's driver crashed three times, the registry and the terminal crashed, init hung twice | Each answered again within 2 s; a hung init within 29 s, its limit being 30. No file lost, every listener still there, memory, channels and handles not growing. Three problems said, all the harness's own (below) |
+| 20 minutes, seed 2, on `crash-count-1` (2026-12-14) | 37, two of them power cuts | Held: each answered again within 5 s, the power cuts within 10; no file lost, nothing growing. But 12 of the 37 were empty: bug 3 |
 
 ## Bugs
 
@@ -40,6 +41,10 @@ Also: the harness looks only at the log's new part, not the whole of it ten time
    - Cause: it looked for the word `running`, and that one has a comma. So it had never looked at the watched services either (`fs running, watched`).
    - Fix: the comma taken off.
 2. **A disk crash could fall in a later step.** `disk crash 30` is the 30th write from then; with the writer nearly done it came a minute later, in another step's time. It is now waited for, with writes until it has come.
+3. **A killed service was not killed, and starved memory not starved.**
+   - Evidence: in the run that held, `kill 67` was answered `kill: no job 67 (see jobs)`, nine times, and `bigmem big` touched 256 MiB, which the machine had, three times. "0 restarts" in the report's table gave it away.
+   - Cause: the shell's `kill` ends the shell's own jobs, and rightly so. Entry 382's `faults64` had used it the same way since it was made: its "service" faults killed nothing either.
+   - Fix: `service-kill-1` (a kill that init does), and a fault that leaves no trace in the log is now a problem the run reports.
 
 ## Not done
 
