@@ -1081,3 +1081,64 @@ fn isochronous_intervals_are_xhcis() {
     assert_eq!(xhci::isoch_interval(Speed::High, 0), 0, "0 is no interval: taken as 1");
     assert_eq!(xhci::isoch_interval(Speed::Full, 16), 15);
 }
+
+/// A disk started from (`MBR 7`) or another's, with or without TaajFS.
+fn internal(signature: u8, taajfs: bool, volume: Option<u8>) -> crate::disks::Internal {
+    use crate::disks::{BootDisk, Internal, BOOT_DISK_MBR};
+    let mut id = [0; 16];
+    id[0] = signature;
+    let disk = (signature != 0).then_some(BootDisk { kind: BOOT_DISK_MBR, length: 4, id });
+    Internal::Read { disk, taajfs, volume: volume.map(|v| [v; 16]) }
+}
+
+#[test]
+fn the_system_is_on_the_disk_booted_from_not_on_the_first_found() {
+    use crate::disks::{choose_system, BootDisk, Internal, System, BOOT_DISK_MBR};
+    let mut id = [0; 16];
+    id[0] = 7;
+    let boot = BootDisk { kind: BOOT_DISK_MBR, length: 4, id };
+    let volume = [9u8; 16];
+    let by_id = |disks: &[Internal]| choose_system(disks, Some(&boot), Some(&volume));
+    let by_disk = |disks: &[Internal]| choose_system(disks, Some(&boot), None);
+    let empty = internal(0, false, None);
+    let windows = internal(3, false, None);
+    let other_taaj = internal(4, true, Some(5));
+
+    // A loader that knew nothing (a CD): the first, as before.
+    assert_eq!(choose_system(&[empty, windows], None, None), System::First);
+    // Started from a stick, beside an empty disk, another system's,
+    // another TheTaaJ's, and a controller with no disk: the stick.
+    assert_eq!(by_id(&[empty]), System::Stick);
+    assert_eq!(by_id(&[windows, other_taaj, Internal::Silent]), System::Stick);
+    assert_eq!(by_disk(&[windows, empty, Internal::Silent]), System::Stick);
+    // Started from the second of two.
+    assert_eq!(by_id(&[other_taaj, internal(7, true, Some(9))]), System::Disk(1));
+    assert_eq!(by_disk(&[windows, internal(7, true, None)]), System::Disk(1));
+    // The same volume twice: the one that is the boot disk.
+    assert_eq!(by_id(&[internal(4, true, Some(9)), internal(7, true, Some(9))]), System::Disk(1));
+    assert_eq!(by_id(&[internal(4, true, Some(9)), windows]), System::Disk(0));
+    // The volume's id says another disk than the disk's identity does.
+    assert_eq!(by_id(&[internal(7, true, Some(5))]), System::Stick);
+    // No id, and a TaajFS disk that is not the boot disk: it stays.
+    assert_eq!(by_disk(&[other_taaj]), System::First);
+    // One that could not be asked may be it - unless another is.
+    assert_eq!(by_id(&[Internal::NotAsked, empty]), System::First);
+    assert_eq!(by_id(&[Internal::NotAsked, internal(7, true, Some(9))]), System::Disk(1));
+}
+
+#[test]
+fn an_internal_disk_is_read_as_the_loaders_read_it() {
+    use crate::disks::{volume, Internal};
+    assert_eq!(Internal::of(&mut |_| None), Internal::Silent);
+    let empty = Internal::Read { disk: None, taajfs: false, volume: None };
+    assert_eq!(Internal::of(&mut |_| Some([0; 512])), empty);
+    // An MBR with a signature and a TaajFS partition at sector 64,
+    // whose slots cannot be read: TaajFS, without an id.
+    let mut mbr = [0u8; 512];
+    mbr[440] = 7;
+    mbr[446 + 4] = volume::MBR_TYPE;
+    mbr[446 + 8] = 64;
+    mbr[446 + 13] = 1;
+    mbr[510..].copy_from_slice(&[0x55, 0xAA]);
+    assert_eq!(Internal::of(&mut |sector| (sector == 0).then_some(mbr)), internal(7, true, None));
+}

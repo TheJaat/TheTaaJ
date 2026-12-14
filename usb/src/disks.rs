@@ -393,6 +393,83 @@ pub fn choose_by_boot_disk(read: &[Option<Option<BootDisk>>], boot: &BootDisk) -
     found.map_or(Choice::Nothing, Choice::Stick)
 }
 
+/// What init found when it asked an internal disk - one with a driver of
+/// its own, not a stick - whether it is the one booted from (K1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Internal {
+    /// It could not be asked yet (its interrupt is not routed).
+    NotAsked,
+    /// It did not answer: no disk on its controller, or a broken one.
+    Silent,
+    /// What is written on it: its identity, whether it holds a TaajFS
+    /// volume, and that volume's id.
+    Read { disk: Option<BootDisk>, taajfs: bool, volume: Option<[u8; 16]> },
+}
+
+impl Internal {
+    /// What is written on a disk, its sectors read by `read` (None:
+    /// unreadable) as the loaders read the boot disk's.
+    pub fn of(read: &mut dyn FnMut(u64) -> Option<[u8; 512]>) -> Internal {
+        let Some(sector0) = read(0) else { return Internal::Silent };
+        let mut start = [0u8; 1024];
+        start[..512].copy_from_slice(&sector0);
+        if let Some(sector1) = read(1) {
+            start[512..].copy_from_slice(&sector1);
+        }
+        Internal::Read {
+            disk: BootDisk::of_disk(&start),
+            taajfs: volume::find(&start, read).is_some(),
+            volume: volume::of_disk(&start, read),
+        }
+    }
+}
+
+/// Where the system's disk is (`choose_system`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System {
+    /// The internal disk with this number.
+    Disk(usize),
+    /// None of them: the stick booted from, which usbstorage finds.
+    Stick,
+    /// Nothing tells: the first one, as always before.
+    First,
+}
+
+/// The system's disk, by what the loader read on the disk it booted
+/// from. A PC started from a stick has a disk of its own inside, and
+/// "the first disk found" took that one: its files (none, or another
+/// system's) instead of the stick's, and nowhere to install to.
+///
+/// The TaajFS volume's id tells for certain, where the loader read one:
+/// the disk bearing it, else the stick. Without one (a volume of before
+/// version 20, a boot disk with no TaajFS) the disk's identity does;
+/// if no disk bears that, a disk with a TaajFS volume stays the system's
+/// - booted with a loader from elsewhere - and only then is it the
+/// stick. A disk that could not be asked may be the one: `First`.
+pub fn choose_system(disks: &[Internal], boot: Option<&BootDisk>, id: Option<&[u8; 16]>) -> System {
+    if boot.is_none() && id.is_none() {
+        return System::First;
+    }
+    let on_boot_disk = |d: &Internal| matches!(d, Internal::Read { disk: Some(disk), .. } if Some(disk) == boot);
+    let bears_id = |d: &Internal| matches!(d, Internal::Read { volume: Some(volume), .. } if Some(volume) == id);
+    let found = if id.is_some() {
+        // Two with the volume (a copy made with dd): the one that is the
+        // boot disk too, else the first.
+        disks.iter().position(|d| bears_id(d) && on_boot_disk(d)).or_else(|| disks.iter().position(bears_id))
+    } else {
+        disks.iter().position(on_boot_disk)
+    };
+    if let Some(n) = found {
+        return System::Disk(n);
+    }
+    let unsure = |d: &Internal| match d {
+        Internal::NotAsked => true,
+        Internal::Silent => false,
+        Internal::Read { taajfs, .. } => id.is_none() && *taajfs,
+    };
+    if disks.iter().any(unsure) { System::First } else { System::Stick }
+}
+
 /// What usbstorage tells init about a stick's names (K78): init alone
 /// registers names, so the driver asks it. On their own channel, which
 /// only usbstorage holds the sending end of:

@@ -89,9 +89,11 @@ impl Layout {
         let esp = (GPT_FIRST, ESP_SECTORS);
         let first = GPT_FIRST + ESP_SECTORS;
         // To the last usable sector, in whole TaajFS blocks - or as
-        // many as a TaajFS volume holds (4 GiB until J75): the rest of a
-        // bigger disk is left free, outside any partition.
-        let blocks = (sectors.checked_sub(GPT_TAIL + 1 + first)? / BLOCK_SECTORS).min(u64::from(taajfs::format::MAX_BLOCKS));
+        // many as a TaajFS volume holds, about 10 TiB since J75: the
+        // rest of a bigger disk is left free, outside any partition.
+        // (Until K1's work it stopped at 4 GiB, the limit of before
+        // J75: all but that much of a PC's own disk was left unused.)
+        let blocks = (sectors.checked_sub(GPT_TAIL + 1 + first)? / BLOCK_SECTORS).min(u64::from(taajfs::format::max_blocks(taajfs::format::VERSION_LIMITS)));
         let count = blocks * BLOCK_SECTORS;
         (count >= TAAJFS_SECTORS_MIN).then_some(Layout { sectors, esp, taajfs: (first, count) })
     }
@@ -186,7 +188,7 @@ fn install(files: &Files, disk: Disk, layout: &Layout, boot: &[(Vec<u8>, &str)],
     // 3. TaajFS: made, then every file of the running system copied in.
     let mut region = Region::new(region.disk, window()?, taajfs.first, taajfs.count);
     let blocks = (taajfs.count / BLOCK_SECTORS) as u32;
-    taajfs::format_volume(&mut region, blocks).map_err(|e| alloc::format!("making TaajFS: {e}"))?;
+    taajfs::format_volume17(&mut region, blocks).map_err(|e| alloc::format!("making TaajFS: {e}"))?;
     let mut volume = taajfs::Volume::mount(region).map_err(|e| alloc::format!("the new TaajFS: {e}"))?;
     // As fs raises a volume it mounts (fileserver's disk.rs): the free
     // map and times, so that the copies carry the machine's time.

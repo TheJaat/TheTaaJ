@@ -1069,6 +1069,67 @@ fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInf
     }
 }
 
+/// Asks an internal disk what is written on it (K1): its driver started
+/// for that alone, its first sectors and its TaajFS volume's read, and
+/// the driver ended again - the disk's own service, or `start_target`,
+/// starts it anew, as after any restart. Only for a machine that could
+/// have booted from another disk. A disk that says nothing costs at most
+/// `taaj::ANSWER_WAIT`; a controller with no disk ends its driver, and
+/// that is known at once.
+fn ask_disk(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, line: &str, machine: &str) -> usb::disks::Internal {
+    use usb::disks::Internal;
+    if taaj::device::wired_only_pin(device).is_some() {
+        // Its interrupt is routed only once power runs (K14).
+        return Internal::NotAsked;
+    }
+    let mut ends = [0; 6];
+    for pair in ends.chunks_exact_mut(2) {
+        let Ok((a, b)) = taaj::channel_create() else {
+            for &end in ends.iter().filter(|&&end| end != 0) {
+                let _ = taaj::close(end);
+            }
+            return Internal::NotAsked;
+        };
+        pair.copy_from_slice(&[a, b]);
+    }
+    let [info_tx, info_rx, requests_in, requests_out, look_in, look_out] = ends;
+    if DRIVERS_WITH_OPTIONS.contains(&name) {
+        let mut options = [0u8; abi::MESSAGE_MAX as usize];
+        let n = devices::driver_options(line, name, machine, &mut options);
+        if n > 0 {
+            let _ = taaj::send(info_tx, &options[..n], &[]);
+        }
+    }
+    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let grants = [(device, 0), (dma, READ | WRITE), (info_rx, RECEIVE), (requests_in, RECEIVE), (look_in, RECEIVE)];
+    let started = start(launcher, name, &grants, 0);
+    // The driver's copies are now the only receiving ends: a driver that
+    // ends is known by its closed channel.
+    for handle in [info_tx, info_rx, requests_in, look_in, look_out] {
+        let _ = taaj::close(handle);
+    }
+    let found = match started {
+        Ok(process) => {
+            let disk = taaj::disk::Disk::new(requests_out);
+            let found = Internal::of(&mut |sector| {
+                let mut data = [0u8; 512];
+                disk.read(sector, &mut data).ok().map(|()| data)
+            });
+            // Ended before the next driver of this device starts.
+            let _ = taaj::kill(process);
+            let _ = taaj::wait_any(&[process]);
+            let _ = taaj::close(process);
+            found
+        }
+        Err(error) => {
+            println!("[init] {name} would not start to say what is on its disk: {error:?}");
+            Internal::NotAsked
+        }
+    };
+    let _ = taaj::close(requests_out);
+    found
+}
+
 /// The GPU's driver, watched (desktop-8): what a driver started again
 /// needs to show the same screen - the display still draws into the
 /// first one's memory, and keeps its channel for flushes.
@@ -1571,6 +1632,68 @@ fn main() -> i64 {
         Err(_) => alloc::string::String::new(),
     };
     let machine = machine.as_str();
+    // The system's disk is the one booted from, where the loader could
+    // read what is written on it (K78's boot record): not the first found.
+    // A PC started from a stick has a disk of its own inside, and took
+    // that one for the system's: no files, no programs from the disk and
+    // nowhere to install to. With one disk and no USB controller there is
+    // nothing to choose. Kept, as SYSTEM_DISK above: its number, or
+    // ON_A_STICK.
+    const BOOTED_FROM: &str = "disk.booted";
+    const ON_A_STICK: u8 = u8::MAX;
+    if let Some((Device::Pci(info), kept, count)) = disk {
+        use usb::disks::{choose_system, volume, BootDisk, Internal, System};
+        let (boot, id) = (BootDisk::from_bytes(&boot_disk), volume::of_record(&boot_disk));
+        let name = devices::for_pci(&devices::Pci {
+            vendor: info.vendor_id,
+            device: info.device_id,
+            class: info.class,
+            subclass: info.subclass,
+            interface: info.interface,
+        })
+        .map_or("", |driver| driver.name);
+        let others = target_disks.iter().any(Option::is_some);
+        let chosen = match keeper.take(BOOTED_FROM) {
+            Some((data, _)) => data.first().copied().unwrap_or(0),
+            None if recovering || (boot.is_none() && id.is_none()) || !(others || usb_controller.is_some()) => 0,
+            None => {
+                let mut asked: Vec<Internal> = Vec::new();
+                // (An empty place too, so that a disk's number here is its
+                // place in `target_disks`, plus one.)
+                for other in core::iter::once(Some((name, info, kept))).chain(target_disks) {
+                    asked.push(match other {
+                        Some((name, info, kept)) => ask_disk(launcher, name, &info, kept[0], kept[1], line, machine),
+                        None => Internal::Silent,
+                    });
+                }
+                match choose_system(&asked, boot.as_ref(), id.as_ref()) {
+                    System::Disk(n) => n as u8,
+                    System::Stick if usb_controller.is_some() => ON_A_STICK,
+                    System::Stick | System::First => 0,
+                }
+            }
+        };
+        keeper.keep(BOOTED_FROM, &[chosen], &[]);
+        if chosen == ON_A_STICK {
+            println!("[init] not started from an internal disk: the system's disk is the USB stick, the internal ones are the installer's");
+            // Before the others, in the order found. With every place
+            // taken the last one found goes without a driver.
+            if let [.., Some((name, info, _))] = target_disks {
+                println!("[init] more disks than the installer's places: {name}'s, {:02x}:{:02x}.{}, is left out", info.bus, info.device, info.function);
+            }
+            target_disks.rotate_right(1);
+            target_disks[0] = Some((name, info, kept));
+            disk = None;
+        } else if let Some(other) = usize::from(chosen).checked_sub(1).and_then(|n| target_disks.get_mut(n)) {
+            if let Some((its_name, its_info, its_kept)) = other.replace((name, info, kept)) {
+                println!(
+                    "[init] started from another disk than the first: the system's disk is {its_name}'s, {:02x}:{:02x}.{}",
+                    its_info.bus, its_info.device, its_info.function
+                );
+                disk = Some((Device::Pci(its_info), its_kept, count));
+            }
+        }
+    }
     let recovery = line.split(' ').any(|word| word == "recovery");
     let boot_slot = line.split(' ').find_map(|word| match word {
         "slot=a" => Some(b'a'),
