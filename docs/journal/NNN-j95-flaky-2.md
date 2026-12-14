@@ -1,4 +1,4 @@
-# Five more tests that a busy host could fail (j95-flaky-2)
+# Six more tests that a busy host could fail (j95-flaky-2)
 
 *Journal entry #NNN · MaK-WSL, 2026-12-14. J95, on `k50-pressure-1`. Tests only: nothing of the system changes.*
 
@@ -28,8 +28,23 @@ Round 6 of the 48 risky parts (the first after a restart of the host, with a sea
    - Evidence: the log of boot 1 ends while `hibernate check` runs; QEMU was ended by the script 13 s after the typing began. `LOG.lines`, what each typed line should say, is empty for the line after each long wait.
    - Cause: the script's long waits were written `~~~~~~`. A wait is `~` or `~~`; six were taken for a key without a name, and nothing was waited for. The check's answer was there in time only on a quick host. So since the test was written (power-3).
    - Fix: `~~`, up to 90 s and over as soon as the line has run. qemu-boot.sh now refuses a longer run of `~`. No other test has one (all of `Makefile`, `scripts/` and `tools/` searched).
+6. **`thermal64-test`: "the machine was not switched off"** (the next full run, the same night).
+   - Evidence: boot 5's log ends in the middle of init stopping the services after the power button: 17 had ended, one after the other, the shell taking 600 ms of it.
+   - Cause: the press is the last step, and no typed line follows it. qemu-boot.sh's last wait is for the last *line*, which had run before the press; so the machine had 0.6 s to switch itself off.
+   - Fix: when the power button is the last step, qemu-boot.sh waits for the machine to end, 60 s at most. `power64-test`'s button boot gains by it too: it had 10 s.
 
 And `tools/repeat.py` keeps what make said of a failed round (`build/repeat/ROUND/make.log`). Until now the FAIL lines were printed only after the last round, so a round looked at meanwhile had to have its checks run again by hand to learn which had failed.
+
+## Failures left as they are: the host was starved
+
+The full run of 05:42Z had four more failures, and none is called a fault here. From 04:26Z another program on the laptop's Windows side held up to 9.7 GB of its 24: 0.7 GB free, every CPU at 100%, 18750 pages a second in and out. J95's rounds 1 to 5 ended before it started; round 6 and both full runs were beside it.
+
+- `logspace64-test`: the watchdog (K223) reset the machine, CPU 0 without a tick for 12.3 s. CPU 0 was in `Scheduler::resume_current`, taking an entry out of its own sleepers' map - no lock waited for - and went on by itself while the watchdog was still writing. CPU 1 takes neither of the locks there. So the likely cause is the host not running that vCPU; not proved, as nothing on the host recorded it.
+- `intremap64-test`: the PIT 24% off the stated rate with no clean window (the bound is 20%).
+- `aarch64-snapshot-test`: `mnt has not answered for 5 s`, stopped by init four times, then a flush failed.
+- `aarch64-smmu-test`: the boot self-test's `echoc` failed one check (exit code 94) on a machine whose CPU had missed 370 ms of ticks.
+
+Each is to be looked at again if it comes back on a host with room. `vcpu-stalls.py` (not in the repository) now records each second whether the host ran QEMU's vCPU threads.
 
 ## Testing note
 
