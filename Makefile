@@ -3182,6 +3182,19 @@ stick64-test: iso64 cprogs64 tfstool-rs
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/stick-test.sh $(ISO64_IMG) $(STICK64_LOG).img $(STICK64_LOG).disk $(STICK64_LOG)
 	@echo "stick64-test passed"
 
+# K1, K12: started from a stick beside two disks, installed on the second,
+# and every later start on the disk it was started from.
+STICKINSTALL64_LOG = $(BUILD_DIR)/stickinstall-64
+stickinstall64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the installed disk boots with the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(STICKINSTALL64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
+	$(call put-boot,$(STICKINSTALL64_LOG).disk)
+	$(call hybrid64,$(STICKINSTALL64_LOG).img,--append 3 0x7f $(STICKINSTALL64_LOG).disk)
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/stick-install-test.sh $(STICKINSTALL64_LOG).img $(STICKINSTALL64_LOG)
+	@echo "stickinstall64-test passed"
+
 # K11: the file service finds its volume in a GPT partition, on both
 # CPUs - each one's test disk wrapped in a GUID partition table by
 # `tfstool gpt`, as a PC's own disk is laid out.
@@ -5486,6 +5499,7 @@ TEST64_PARTS = \
 	net-usb64-test \
 	manydev64-test \
 	stick64-test \
+	stickinstall64-test \
 	gpt64-test \
 	aarch64-net-test \
 	aarch64-pci-test \
