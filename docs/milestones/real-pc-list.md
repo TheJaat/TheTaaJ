@@ -44,7 +44,7 @@ Then in Windows write `stick64.img` to the stick with Rufus or balenaEtcher (in 
 | Do | You should see | If not |
 |---|---|---|
 | Start the PC from the stick (its boot menu is often F12, F11, F9 or Esc) | TheTaaJ's lines, then the desktop and the prompt | Photograph the last lines. Try another USB port |
-| Type `help` | The list of commands | The keyboard may be on a second USB controller: try every port |
+| Type `help` | The list of commands | Try another USB port: two USB controllers are driven, a third is not |
 | Move the mouse or touchpad | The pointer moves | A touchpad has no driver yet (Milestone 7): use a USB mouse |
 | `sysinfo` | The processor, memory and maker, right for this PC | Photograph it |
 | `install --list` *(tried)* | Every internal disk, with its size | Photograph it, and save the log |

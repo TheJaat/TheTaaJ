@@ -2159,7 +2159,7 @@ Once the kernel hands out every device the same way, someone must decide which p
 
 A job centre's board: each row says "plumbers wanted: anyone with a gas licence", "electricians: these three named companies". A new arrival is matched to the first row that fits.
 
-Where it stops being accurate: a job centre places everyone it can. TheTaaJ drives only as many devices of a kind as its clients can use (one USB controller, four disks), and gives the rest back.
+Where it stops being accurate: a job centre places everyone it can. TheTaaJ drives only as many devices of a kind as its clients can use (two USB controllers, four disks), and gives the rest back.
 
 ### How TheTaaJ does it
 
