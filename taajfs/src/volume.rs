@@ -39,10 +39,12 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::bitmap::{same, Bitmap};
 use crate::device::{BlockDevice, DeviceError};
 use crate::format::{
     empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
@@ -573,11 +575,12 @@ fn format_as<D: BlockDevice>(device: &mut D, total_blocks: u32, version: u32) ->
 /// Version 8 keeps it in its own layout (`format::MAP_MAGIC8`: more
 /// chunks, each named by a pointer with its CRC32), `eight`; each chunk
 /// here is its block, its CRC32 (version 8's; 0 in the older layout),
-/// and its bits.
+/// and its bits - the same memory as the volume's own map's
+/// (`bitmap`), for as long as nothing in them changed.
 struct FreeMap {
     index: u32,
     eight: bool,
-    chunks: Vec<(u32, u32, Block)>,
+    chunks: Vec<(u32, u32, Arc<Block>)>,
     /// A map of two levels (version 17, `MAP_MAGIC9`): its group blocks,
     /// each with its CRC32, in order. Empty for one level.
     groups: Vec<Ptr>,
@@ -725,105 +728,6 @@ fn map_magic(eight: bool, chunks: usize) -> u32 {
     }
 }
 
-/// Which blocks are in use: a bit a block, laid out as the map on the
-/// disk lays them out (bit n % 8 of byte n / 8, see
-/// `format::MAP_MAGIC`), so a chunk of the map is a copy of a range of
-/// bytes. One byte a block (a `Vec<bool>`) was 8 MiB for the largest
-/// volume of version 8; this is 1 MiB.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Bitmap {
-    pub(crate) bytes: Vec<u8>,
-    len: usize,
-}
-
-impl Bitmap {
-    pub(crate) fn new(len: usize) -> Bitmap {
-        Bitmap { bytes: vec![0; len.div_ceil(8)], len }
-    }
-
-    /// Whether block `n` is in use; None past the end.
-    pub(crate) fn get(&self, n: usize) -> Option<bool> {
-        (n < self.len).then(|| self.bytes[n / 8] & (1 << (n % 8)) != 0)
-    }
-
-    /// Marks block `n` used or free; whether that changed it (never past
-    /// the end).
-    pub(crate) fn set(&mut self, n: usize, value: bool) -> bool {
-        if self.get(n) != Some(!value) {
-            return false;
-        }
-        self.bytes[n / 8] ^= 1 << (n % 8);
-        true
-    }
-
-    /// The lowest free block from `from` on: whole bytes of used blocks
-    /// are passed over eight at a time.
-    pub(crate) fn first_free(&self, from: usize) -> Option<usize> {
-        let mut n = from;
-        while n < self.len {
-            if n % 8 == 0 {
-                let full = self.bytes[n / 8..].iter().take_while(|&&b| b == 0xFF).count();
-                n += 8 * full;
-                if n >= self.len {
-                    break;
-                }
-            }
-            if self.get(n) == Some(false) {
-                return Some(n);
-            }
-            n += 1;
-        }
-        None
-    }
-
-    /// The same bits for a volume of `len` blocks: those past the old
-    /// end free, those past the new one gone.
-    pub(crate) fn resized(&self, len: usize) -> Bitmap {
-        let mut bitmap = Bitmap::new(len);
-        let shared = self.bytes.len().min(bitmap.bytes.len());
-        bitmap.bytes[..shared].copy_from_slice(&self.bytes[..shared]);
-        if len % 8 != 0 {
-            if let Some(last) = bitmap.bytes.last_mut() {
-                *last &= (1u8 << (len % 8)) - 1;
-            }
-        }
-        bitmap
-    }
-
-    /// How many blocks are in use.
-    pub(crate) fn count(&self) -> u32 {
-        self.bytes.iter().map(|b| b.count_ones()).sum()
-    }
-
-    /// The bits of the blocks a chunk covers (`chunk_range`: always
-    /// whole bytes), into `out`: 1 if in use, 0 past the end.
-    pub(crate) fn bits_of(&self, (first, count): (usize, usize), out: &mut [u8]) {
-        debug_assert!(first % 8 == 0 && count % 8 == 0);
-        out.fill(0);
-        let start = (first / 8).min(self.bytes.len());
-        let length = (count / 8).min(self.bytes.len() - start);
-        out[..length].copy_from_slice(&self.bytes[start..start + length]);
-    }
-
-    /// Marks used the blocks whose bits in a chunk are 1. Err if one is
-    /// past the end of the volume.
-    pub(crate) fn read_bits(&mut self, (first, count): (usize, usize), bits: &[u8]) -> core::result::Result<(), ()> {
-        debug_assert!(first % 8 == 0 && count % 8 == 0);
-        for (i, &byte) in bits[..count / 8].iter().enumerate().filter(|(_, &b)| b != 0) {
-            let at = first / 8 + i;
-            // The volume's last byte may be partly past its end; a byte
-            // wholly past it has no bits to set.
-            let past = (0..8).any(|bit| byte & (1 << bit) != 0 && at * 8 + bit >= self.len);
-            if past {
-                return Err(());
-            }
-            self.bytes[at] |= byte;
-        }
-        Ok(())
-    }
-}
-
-/// The blocks in use in `before` and free in `after`, in order.
 /// The slots of cluster `c` of a file of `count` data slots.
 fn cluster_range(c: usize, count: usize) -> core::ops::Range<usize> {
     (c * CLUSTER_BLOCKS).min(count)..((c + 1) * CLUSTER_BLOCKS).min(count)
@@ -853,17 +757,6 @@ impl Trim {
     pub fn told(&self) -> u32 {
         self.told
     }
-}
-
-fn freed_between(before: &Bitmap, after: &Bitmap) -> Vec<u32> {
-    let mut freed = Vec::new();
-    for (i, (&old, &new)) in before.bytes.iter().zip(after.bytes.iter()).enumerate() {
-        let gone = old & !new;
-        for bit in (0..8).filter(|bit| gone & (1 << bit) != 0) {
-            freed.push((i * 8 + bit) as u32);
-        }
-    }
-    freed
 }
 
 /// Whether an error says the disk holds something damaged - not a
@@ -937,7 +830,7 @@ struct WrittenMap {
     index: u32,
     check: u32,
     eight: bool,
-    chunks: Vec<(u32, u32, Block)>,
+    chunks: Vec<(u32, u32, Arc<Block>)>,
     groups: Vec<Ptr>,
     used: Bitmap,
     count: u32,
@@ -1249,6 +1142,28 @@ impl<D: BlockDevice> Volume<D> {
             }
             result => result,
         }
+    }
+
+    /// Blocks of metadata read through `pointers`, in order, as
+    /// `read_checked` reads each - but those that lie one after another
+    /// on the disk in one request, up to READ_RUN_MAX at a time. One that is
+    /// not what its pointer says is read again by itself, and from its
+    /// copy.
+    fn read_all_checked(&mut self, pointers: &[Ptr]) -> Result<Vec<Block>> {
+        let mut blocks = Vec::with_capacity(pointers.len());
+        let mut buffer = Vec::new();
+        while let Some(&(first, _)) = pointers.get(blocks.len()) {
+            let rest = &pointers[blocks.len()..];
+            let run = rest.iter().take(READ_RUN_MAX).zip(first..).take_while(|(pointer, number)| pointer.0 == *number).count();
+            buffer.resize(run * BLOCK_SIZE, 0);
+            let read = self.device.read_blocks(first, &mut buffer).is_ok();
+            for (&(number, check), bytes) in rest[..run].iter().zip(buffer.chunks_exact(BLOCK_SIZE)) {
+                let block: Block = bytes.try_into().expect("a block's bytes");
+                let good = read && verify(number, check, &block).is_ok();
+                blocks.push(if good { block } else { self.read_checked((number, check))? });
+            }
+        }
+        Ok(blocks)
     }
 
     /// Writes a block. On a volume of version 8 it is summed, for the
@@ -1580,7 +1495,10 @@ impl<D: BlockDevice> Volume<D> {
         let mut used = Bitmap::new(total as usize);
         let header = if eight { MAP8_HEADER } else { MAP_HEADER };
         used.read_bits(chunk_range(eight, 0), &index[header..]).map_err(|()| bad("a block past the end is marked"))?;
-        let mut read_chunks = Vec::with_capacity(chunks);
+        // The chunks' pointers, then the chunks: 8 MiB of them for each
+        // 256 GiB of the volume, read in runs (big-mount-1) - one block a
+        // request, a disk of 500 GiB took 2.5 s to mount.
+        let mut pointers = Vec::with_capacity(chunks);
         for chunk in 1..=chunks {
             let (number, check) = match eight {
                 true if !groups.is_empty() => {
@@ -1593,11 +1511,21 @@ impl<D: BlockDevice> Volume<D> {
             if !in_volume(number) {
                 return Err(bad("a chunk is outside the volume"));
             }
-            let block = self.read_checked((number, check))?;
-            used.read_bits(chunk_range(eight, chunk), &block).map_err(|()| bad("a block past the end is marked"))?;
+            pointers.push((number, check));
+        }
+        let mut read_chunks = Vec::with_capacity(chunks);
+        let blocks = self.read_all_checked(&pointers)?;
+        for (chunk, ((number, check), block)) in (1..).zip(pointers.into_iter().zip(blocks)) {
+            let mut block = Arc::new(block);
+            if eight {
+                used.set_page(chunk, block).map_err(|()| bad("a block past the end is marked"))?;
+                block = used.page(chunk).clone();
+            } else {
+                used.read_bits(chunk_range(eight, chunk), &*block).map_err(|()| bad("a block past the end is marked"))?;
+            }
             // A check kept for the next index that names the chunk
             // unchanged: the one read, or (none carried) the block's own.
-            let check = if eight && check == 0 { block_check(&block) } else { check };
+            let check = if eight && check == 0 { block_check(&*block) } else { check };
             read_chunks.push((number, check, block));
         }
         let groups: Vec<Ptr> = groups.into_iter().map(|(pointer, _)| pointer).collect();
@@ -2424,7 +2352,7 @@ impl<D: BlockDevice> Volume<D> {
                 return Ok(());
             }
             walked?;
-            assert!(self.used.bytes.iter().zip(&used.bytes).all(|(walk, map)| walk & !map == 0), "{what}");
+            assert!(self.used.within(&used), "{what}");
             (self.used, self.used_count) = (used, count);
         } else {
             walked?;
@@ -3115,7 +3043,7 @@ impl<D: BlockDevice> Volume<D> {
         let before = self.discarding.then(|| self.used.clone());
         self.commit_now(new_root, version)?;
         if let Some(before) = before {
-            let freed = freed_between(&before, &self.used);
+            let freed = self.used.freed_since(&before);
             let told = core::mem::replace(&mut self.freed, freed);
             self.discard_free(told.into_iter());
         }
@@ -3479,15 +3407,22 @@ impl<D: BlockDevice> Volume<D> {
         // naming a chunk that moved.
         let mut moved: Vec<Option<u32>> = vec![None; chunks];
         let mut moved_groups: Vec<Option<u32>> = vec![None; groups];
-        let mut bits = empty_block();
+        // Chunk `chunk` of `used`: version 8's are its pages, shared.
+        let bits_now = |used: &Bitmap, chunk: usize| match eight {
+            true => used.page(chunk).clone(),
+            false => {
+                let mut bits = empty_block();
+                used.bits_of(chunk_range(eight, chunk), &mut bits);
+                Arc::new(bits)
+            }
+        };
         loop {
             let mut again = false;
             for chunk in 1..=chunks {
                 if moved[chunk - 1].is_some() {
                     continue;
                 }
-                used.bits_of(chunk_range(eight, chunk), &mut bits);
-                if old.is_some_and(|on_disk| on_disk.chunks[chunk - 1].2 == bits) {
+                if old.is_some_and(|on_disk| same(&on_disk.chunks[chunk - 1].2, &bits_now(&used, chunk))) {
                     continue;
                 }
                 let block = self.allocate_meta()?;
@@ -3523,11 +3458,11 @@ impl<D: BlockDevice> Volume<D> {
         let mut group_block = empty_block();
         let mut written_groups = Vec::with_capacity(groups);
         for chunk in 1..=chunks {
-            used.bits_of(chunk_range(eight, chunk), &mut bits);
+            let bits = bits_now(&used, chunk);
             let (number, check) = match moved[chunk - 1] {
                 Some(number) => {
                     self.write_meta_at(number, &bits)?;
-                    (number, if eight { block_check(&bits) } else { 0 })
+                    (number, if eight { block_check(&*bits) } else { 0 })
                 }
                 None => old.map(|on_disk| (on_disk.chunks[chunk - 1].0, on_disk.chunks[chunk - 1].1)).expect("an unmoved chunk is on the disk"),
             };
@@ -6981,11 +6916,7 @@ impl<D: BlockDevice> Volume<D> {
         for number in [SUPER_A, SUPER_B].into_iter().chain(volume.stale_map.clone()) {
             volume.used.set(number as usize, true);
         }
-        for (i, &byte) in reached.bytes.iter().enumerate() {
-            if let Some(mine) = volume.used.bytes.get_mut(i) {
-                *mine |= byte;
-            }
-        }
+        volume.used.add(reached);
         volume.used_count = volume.used.count();
         volume.newest = volume.newest.max(newest);
         volume.repairing = true;
@@ -9990,26 +9921,6 @@ mod tests {
         assert_eq!(&data[100 * BLOCK_SIZE..], b"end");
         v.delete("f").unwrap();
         assert_eq!(remount(v).free_blocks(), free + 1, "the inode of the empty file too");
-    }
-
-    #[test]
-    fn the_bitmap_counts_and_finds() {
-        let mut map = Bitmap::new(21);
-        for n in 0..17 {
-            assert!(map.set(n, true));
-        }
-        assert!(!map.set(3, true), "already");
-        assert!(!map.set(21, true), "past the end");
-        assert_eq!((map.count(), map.first_free(0), map.first_free(18)), (17, Some(17), Some(18)));
-        assert!(map.set(5, false));
-        assert_eq!(map.first_free(2), Some(5));
-        let mut bits = [0u8; 8];
-        map.bits_of((0, 64), &mut bits);
-        assert_eq!(bits[..3], [0xDF, 0xFF, 0x01]);
-        let mut back = Bitmap::new(21);
-        back.read_bits((0, 64), &bits).unwrap();
-        assert_eq!(back, map);
-        assert!(back.read_bits((0, 64), &[0, 0, 0x20, 0, 0, 0, 0, 0]).is_err(), "block 21 is past the end");
     }
 
     #[test]

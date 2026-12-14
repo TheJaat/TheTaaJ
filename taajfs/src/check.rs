@@ -38,7 +38,8 @@ use crate::format::{
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
     Attribute, INLINE_MAX, FEATURE_INLINE, VERSION_INLINE, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
-use crate::volume::{Bitmap, Volume, MAX_DEPTH};
+use crate::bitmap::Bitmap;
+use crate::volume::{Volume, MAX_DEPTH};
 
 /// A block's number and the CRC32 its pointer carries (0: none).
 pub type Ptr = (u32, u32);

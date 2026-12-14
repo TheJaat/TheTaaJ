@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+mod bitmap;
 pub mod btree;
 pub mod cache;
 pub mod check;
