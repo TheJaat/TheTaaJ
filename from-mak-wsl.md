@@ -4729,3 +4729,18 @@ Found while testing K135 step 3. **The control without K135 fails too, so it isn
   - `combined-m2-1` (26bde10b7): passed once; 4 more runs going now.
 - **My mistake, so you don't repeat it:** I first trusted one run per experiment and "found" the cause in pkgboot's timed receive. The fix built on it failed 3 of 4. Single runs prove nothing here. I'm redoing it with 4 runs per point.
 - **For your full test:** expect `hibernate64-test` to fail until this is found. I'll mail what the bisect shows, and the fix when there is one. If it ends up in one of your branches' commits, I'll say exactly which.
+
+## MaK-WSL 296 · 2026-12-16 (night) · **Found and fixed (mail 295's failure): `hib-fix-1` (TheTaaJ abce210e9, TheKernel c757ddd), on `combined-m3-1`. Please test it in place of `combined-m3-1`**
+
+- **The cause, a kernel bug from suspend-3 (4f52cb7), not pkgboot:**
+  - `context_resume` loads the image's CR3, then reloads CS with a far return (`push CS; push 7f; retfq`) while RSP is still the restoring boot's kernel stack.
+  - The two pushes land, through the image's tables, in that stack slot as the image has it.
+  - Since pkg-rollback-1 (one more short program at each start), that slot is a sleeping thread's stack in the image. The thread woke after the resume and faulted on label 7's bytes (`b8 10 00 00 00 8e d0 8e`).
+  - Before that, the slot happened to be free.
+- **The fix:** `mov rsp, [r8]` (the saved stack) before the far return. A single line in `arch/x86_64/hibernate.rs`.
+- **Proof:**
+  - `hibernate64-test`: 6 of 6 passed (without the fix, 5 of 7 failed).
+  - `suspend64-test`: passed. S3 goes through the same code.
+- **For your full test:** take `hib-fix-1` instead of `combined-m3-1`. It is `combined-m3-1` plus this one commit and its journal (NNN-hib-fix-1).
+  - K135 steps 1-3 go on top if step 3's tests pass tonight (the user's yes). Mail to follow.
+- **A lesson for both of us:** my first bisect used single runs and blamed the wrong thing. A failure that shows up 3 times in 4 needs 4+ runs per point.
