@@ -88,6 +88,8 @@ The password crosses one channel, from the shell to fs, both built into the kern
 
 ## Decisions for the user
 
+**Decided by the user, 2026-12-15: all three as recommended** - unlocked at the log-in by each user's password; existing plain disks stay plain; installs encrypted by default (`install --plain` for a plain one).
+
 1. **(user) Where the disk is unlocked.** Recommended: **at the log-in, by each user's password** (above). Others: a separate disk passphrase asked at boot before the log-in, as LUKS does (two things to type); or a key sealed to the TPM (no typing, but no protection against someone holding the whole PC, and TheTaaJ has no TPM driver yet: later, as a second way in).
 2. **(user) Existing plain disks.** Recommended: **they stay plain; new installs are encrypted.** Other: encrypt an existing disk in place (every block written again; a long step that must survive a cut).
 3. **(user) Encrypted by default at install.** Recommended: **yes**, with `install --plain` to choose a plain disk.
