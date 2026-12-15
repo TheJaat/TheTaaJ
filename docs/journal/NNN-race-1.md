@@ -59,6 +59,7 @@ All three were in the fuzzer or in my own code; none in the kernel.
    - **Cause:** `taaj::command_line()` reads the startup messages off their channel, so its doc says to call it, or `arguments()`, once. The sender called `arguments()` in `main` and again in `sender()`. The second call found the next message, no count was there, and it used its default of 20,000.
    - **Fix:** `main` reads the command line once and passes the arguments and file down.
    - **The same mistake in `escape`** (mine, K248): `main` read the arguments, then `parent()` called `command_line()` again for its file and got none. It worked only because the fallback, `/escape`, was right. Fixed the same way.
+   - **The same in `fuzz`** (K104, also this lane's): fixed the same way. TheJat-WSL's `viewescape` and `netescape` (on `escape-net-1`) have it too; told in mail 303. `netescape` tries `/bin/netescape` first, so installed as a package it would read the wrong copy of itself.
    - **Proof:** the 100,000-round runs below have the full count (97,326 and 98,445 written; the rest refused); escape64 and aarch64-escape give the same probe counts as before (797,695 and 797,665).
    - Also: the sender now waits on OutOfMemory as on QueueFull. Each queued message is charged to the sender (K103), so a full share means the receiver is behind, not the end. A sender that ends short now counts as odd instead of passing quietly.
 3. **race-test.sh's seed check could not pass with `random`.** It expected the word "random" where the program prints the number it drew, and then a `\r?` that grep's extended syntax reads as a plain `r`. It now matches a number followed by a non-digit or the end of the line.
@@ -71,4 +72,9 @@ All three were in the fuzzer or in my own code; none in the kernel.
 | `aarch64-race-test` | passed 3 times (18-20 s) | receives: 19,938 written, 137 refused, 5,033 buffers taken away, 3,595 sentinel pages checked; 0 escapes |
 | 100,000 rounds, random seed, x86 | passed twice | Seeds 141213975869948 and the next: sends 30,093 delivered / 69,907 refused; compositions 5,909 / 94,091; receives 98,445 written, 1,654 refused, 34,452 buffers taken away, 26,707 sentinel pages; 0 escapes |
 | the control (two double fetches) | **failed**, as it must, twice | Above |
+| `fuzz64-test` | passed (221 s) | fuzz after its command-line fix |
 | `escape64-test`, `aarch64-escape-test` | passed (797,695 and 797,665 probes, 0 escapes) | escape after its command-line fix |
+
+## Seen on the way, not from this branch
+
+`fuzz64-test` passes, but says `0 made all their calls, 0 were killed for breaking a rule, 100 were stopped after 2 s`. Earlier runs recorded `87 made all their calls, 12 were killed ..., 0 were stopped`. **The old `fuzz.rs` gives the same 100 stopped on this tree** (a control run), so it is not this branch's change: every fuzz child is still running at 2 s on this stack. The test checks only that all started, and the kernel survives, which is fuzz's question. But the children may now block in some call they reach, or run slower, and fuzz then probes less than it did. To find which change did it (bisect at 4 runs a point), as a follow-up.

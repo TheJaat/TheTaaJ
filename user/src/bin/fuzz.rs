@@ -92,11 +92,16 @@ const WAITING: [u64; 11] = [
 const NUMBERS: u64 = 80;
 
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    // Read once: the command line comes off its channel, and a second
+    // read finds the next message instead (taaj::command_line). The
+    // parent read it again for its file, got none, and went on only
+    // because the fallback, /fuzz, was right (found by race-1).
+    let line = taaj::command_line();
+    let arguments = line.arguments;
     if arguments.first().map(String::as_str) == Some("child") {
         return child(&arguments[1..]);
     }
-    parent(&arguments)
+    parent(&arguments, line.file.unwrap_or_else(|| String::from("/fuzz")))
 }
 
 // ---- the children -------------------------------------------------------
@@ -196,7 +201,7 @@ struct Endings {
 /// `with programs fuzz CHILDREN CALLS SEED trace`: the children trace.
 static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn parent(arguments: &[String]) -> i64 {
+fn parent(arguments: &[String], file: String) -> i64 {
     TRACE.store(arguments.get(3).map(String::as_str) == Some("trace"), core::sync::atomic::Ordering::Relaxed);
     let children = arguments.first().and_then(|s| s.parse().ok()).unwrap_or(100u64);
     let calls = arguments.get(1).and_then(|s| s.parse().ok()).unwrap_or(3_000u64);
@@ -218,7 +223,6 @@ fn parent(arguments: &[String]) -> i64 {
         return 2;
     };
     // Its own file, read once, lent to init for each child.
-    let file = taaj::command_line().file.unwrap_or_else(|| String::from("/fuzz"));
     let Some(image) = read(&files, file.trim_start_matches('/')) else {
         println!("fuzz: cannot read {file}");
         return 2;
