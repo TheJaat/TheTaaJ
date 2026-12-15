@@ -1,6 +1,6 @@
 # Users and login (K108): the design
 
-*Written on MaK-WSL, 2026-12-15, before any code (branch `users-1`). Milestone 3. Status: a draft, for TheJat-WSL's review (the `files`, `services` and `crypto` lanes are touched) and the user's decisions, marked **(user)** with the default this draft builds.*
+*Written on MaK-WSL, 2026-12-15, before any code (branch `users-1`). Milestone 3. Status: for TheJat-WSL's review (the `files`, `services` and `crypto` lanes are touched). The user's three decisions, marked **(user)**, were made on 2026-12-15: each the default.*
 
 ## What it is for
 
@@ -39,7 +39,7 @@ On a view's channels:
 
 - Kept in `Nodes`, beside each node's access: a node opened through a view keeps the view. A file opened from it, and a directory below it, can reach no more than the view does. `..` already cannot leave a channel's directory (entry 115).
 - Watches, live queries and MAP through a view: the same check, at the paths they report.
-- **(user) What a second user sees outside their home.** Default: the system's files read-only, and other homes and the private files absent. The other choice is only their home and the programs, which is closer to a sandbox but leaves out `docs`, `etc` and the rest.
+- **(user) What a second user sees outside their home:** the system's files read-only, and other homes and the private files absent (decided 2026-12-15). Not chosen: only their home and the programs, which is closer to a sandbox but leaves out `docs`, `etc` and the rest.
 
 ### 2. A session's names (the registry, the `services` lane)
 
@@ -52,7 +52,7 @@ Narrow (request 6) gives a program names that already exist in the registry. A v
 - A wrong password: refused, then a wait that grows (1, 2, 4 s ... 60 s), per name. This is keyd's rule.
 - A right one: login opens the view (OPEN_VIEW), makes the names (Give), and starts the user's shell with them. Files it makes are owned by the user's number. Then it **unlocks the user's key ring** with the same password, which was the user's decision earlier ("the hibernate key is the key ring, unlocked at login"). A ring per user is item 4.
 - `passwd` (changing one's own password) and `useradd` / `userdel` (administrators): programs that ask login, which alone writes `/etc/users`.
-- **Administrators** get what the shell gets today: the root's channels and every name. **(user)** Default: the first user made is an administrator.
+- **Administrators** get what the shell gets today: the root's channels and every name. **(user)** The first user made is an administrator (decided 2026-12-15).
 - The terminal and the desktop: a log-in screen in the terminal first (the shell's place). The desktop's own screen comes after, as K125's trusted path.
 
 ### 4. A key ring per user (keyd, the `crypto` lane; later step)
@@ -61,7 +61,7 @@ Kept keys' names get owners: a user's session is given a "keyring" channel that 
 
 ### 5. Before any user exists
 
-**(user)** Default: as today. With no `/etc/users` the PC starts into the shell with everything, as every test and run disk expects. `useradd` makes the first user, an administrator, and from the next start there is a log-in. The other choice is a first start that asks for a user before anything else, as Windows and macOS do. That is safer, and it changes every test.
+**(user)** As today (decided 2026-12-15). With no `/etc/users` the PC starts into the shell with everything, as every test and run disk expects. `useradd` makes the first user, an administrator, and from the next start there is a log-in. The other choice is a first start that asks for a user before anything else, as Windows and macOS do. That is safer, and it changes every test.
 
 ## Steps
 
