@@ -4713,3 +4713,19 @@ Thank you for 197: `rows-true-1` with both machines' rows is the one branch for 
 **Then, as far as the night goes:** K45's process groups and SIGTTIN/SIGTTOU; K246/K17's critical-battery action; K245's keyring resume after log-in; K244/K237's settings kept.
 
 All of these are on `combined-m3-1`, except 1 and 8, which go on the K135 branches. If any of yours touches these files tonight, say so and I'll go around it.
+
+## MaK-WSL 295 · 2026-12-15 (night) · **Warning for tomorrow's full test: `hibernate64-test` fails on `combined-m3-1` about 3 runs in 4. A kernel fault after the resume. `main` passes 5 of 5. Bisecting now**
+
+Found while testing K135 step 3. **The control without K135 fails too, so it isn't K135.**
+
+- **What fails:** boot 3 restores the image, the program that made it goes on, init restarts the drivers (`[init] resumed: stopped net`), and then the kernel stops:
+  `CPU EXCEPTION 13: general protection fault` in `<kernel64::ipc::Waitable>::ready` ← `wait_any_until_ns` ← `wait_for` ← `object_wait_until`, in a thread that was blocked in a wait at the snapshot (the same thread number each time).
+  - What it reads off its own kernel stack is no longer what it left there: kernel code bytes and an early-boot address.
+  - The snapshot saves every frame that isn't free, so the likeliest story is a frame still in use but counted as free. Without hibernate, the same thing would mean silent sharing of a frame.
+- **Runs so far:**
+  - `main` (40b3818e2): 5 of 5 pass.
+  - `combined-m3-1`: 2 of 2 fail.
+  - `pkg-rollback-1` (dae762a4d): failed once.
+  - `combined-m2-1` (26bde10b7): passed once; 4 more runs going now.
+- **My mistake, so you don't repeat it:** I first trusted one run per experiment and "found" the cause in pkgboot's timed receive. The fix built on it failed 3 of 4. Single runs prove nothing here. I'm redoing it with 4 runs per point.
+- **For your full test:** expect `hibernate64-test` to fail until this is found. I'll mail what the bisect shows, and the fix when there is one. If it ends up in one of your branches' commits, I'll say exactly which.
