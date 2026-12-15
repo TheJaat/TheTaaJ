@@ -275,7 +275,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `serial-share-1` on `serial-tick-1` - COM1's transmit interrupt takes at most half of each tick, so a flood of output no longer starves CPU 0's services (journal NNN-serial-share-1) | `serial-share-1` |
 | MaK-WSL, 2026-12-14: `mem-count-1` on `serial-share-1` - `mem`, `top`, `sysinfo` told the machine's memory, not the span of its addresses: AArch64 with 512 MiB said 1536 (journal NNN-mem-count-1) | `mem-count-1` |
 | MaK-WSL, 2026-12-14: `m0-manual-test-1` on `serial-tick-1` - the user's test by hand for M0, `docs/milestones/M0-manual-test.md` (documents only) | `m0-manual-test-1` |
-| MaK-WSL/sched, 2026-12-15: `cow-race-1` on `main` - a read of a program's own data while another thread's write copied the page (K87) killed the program, "not mapped": `threads` in 2 of 40 runs of `aarch64-thread-test`; the fault on a user page mapped meanwhile now runs again; threadcheck checks it (journal NNN-cow-race-1) | `cow-race-1` |
+| MaK-WSL/sched, 2026-12-15: `cow-race-1` on `main` - a read of a program's own data while another thread's write copied the page (K87) killed the program, "not mapped": `threads` in 5 of 100 runs of `aarch64-thread-test`; the fault on a user page mapped meanwhile now runs again; threadcheck checks it (journal NNN-cow-race-1) | `cow-race-1` |
 
 ### Now: TheJat-WSL
 
