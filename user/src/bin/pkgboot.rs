@@ -104,6 +104,11 @@ fn boot(files: &Files, signals: Handle) -> Result<(), String> {
             if let Err(why) = switch::collect(&mut OnDisk(files)) {
                 println!("[pkgboot] the update's packages are not removed: {why}");
             }
+            // update-2's record of the update let go, its snapshot kept,
+            // as `pkg rollback` by hand does (TheJat-WSL's mail 189).
+            if let Err(why) = pkg::record::remove(&mut OnDisk(files)) {
+                println!("[pkgboot] the update's record is not removed: {why}");
+            }
             return Ok(());
         }
         switch::Boot::Trying(set) => {

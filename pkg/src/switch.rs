@@ -163,7 +163,13 @@ pub fn at_boot<D: Disk + ?Sized>(disk: &mut D) -> Result<Boot, String> {
         }
         return Ok(Boot::Settled);
     }
-    if disk.read(TRIED)?.is_some() {
+    // A TRIED that CAME_UP already holds: a `came_up` cut off after its
+    // RENAME while an update made in the trial is in use - the trial came
+    // up, so the newer set is tried, not rolled back untried.
+    let tried = disk.read(TRIED)?;
+    if tried.is_some() && tried == disk.read(CAME_UP)? {
+        disk.remove(TRIED)?;
+    } else if tried.is_some() {
         let back = rollback(disk)?;
         for marker in [TRIED, CAME_UP, CAME_UP_NEW] {
             if disk.read(marker)?.is_some() {

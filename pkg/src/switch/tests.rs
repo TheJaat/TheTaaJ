@@ -429,3 +429,19 @@ fn the_same_update_again_is_tried_again() {
     assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(new.clone()));
     assert_eq!(at_boot(&mut d).unwrap(), Boot::RolledBack(old));
 }
+
+#[test]
+fn a_came_up_cut_before_tried_is_removed_after_an_update_in_the_trial() {
+    let (mut d, _old, _new) = updated();
+    assert!(matches!(at_boot(&mut d).unwrap(), Boot::Trying(_)));
+    // During the trial, another update (the set before stays kept).
+    let newer = set(&[("base", "1.2.0"), ("hello", "3.0.0")]);
+    change(&mut d, &newer, true).unwrap();
+    // came_up cut after its RENAME, before TRIED is removed: 2 steps.
+    d.left = Some(2);
+    let _ = came_up(&mut d);
+    d.left = None;
+    assert!(d.files.contains_key(CAME_UP) && d.files.contains_key(TRIED));
+    // The trial came up; the newer set was never tried. Expected: Trying.
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(newer.clone()));
+}

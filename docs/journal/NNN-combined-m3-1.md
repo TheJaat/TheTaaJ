@@ -52,6 +52,15 @@ TheJat-WSL's mail 186 asked for one call in init too: "a service started from a 
    - Fix: `EXPECT_FILES` expects `dir  packages/` and 11 directories.
    - Proof: `boot64-test` passed (below).
 
+2. **A start that came up was rolled back after an update made during its trial** (pkg-rollback-1's; found by TheJat-WSL's review, mail 189, with a failing host test and the fix).
+   - Evidence: their test `a_came_up_cut_before_tried_is_removed_after_an_update_in_the_trial` fails on pkg-rollback-1: `left: RolledBack(base 1.0.0, hello 1.0.0)`, `right: Trying(base 1.2.0, hello 3.0.0)`.
+   - Cause: set A is tried, and an update to B is made during the trial. `came_up` writes `boot.good` = A (the trial's list, not the one in use) and is cut off after its RENAME, before `boot.tried` (A) is removed. At the next start, `boot.good` does not match the set in use (B), and `boot.tried` is there, so `at_boot` takes the start as failed and rolls back past A. B is never tried.
+   - Fix (theirs, 6 lines in `at_boot`): a `boot.tried` equal to `boot.good` means the trial came up. It is removed, and the set in use is tried.
+   - Proof: the test passes with the fix and fails without it (control, re-run here). pkg's host tests: 69 passed. `update64-test`: below.
+3. **After an automatic rollback, update-2's record still described the update** (from mail 189).
+   - Fix: `pkgboot` calls `pkg::record::remove` after it rolls back, keeping the snapshot, as `pkg rollback` by hand does.
+   - Proof: `pkg::record::remove` is update-2's, host-tested there. No boot checks it yet: boot 6 runs `pkg update` again after the rollback, which writes a new record.
+
 ## How I checked it
 
 2026-12-15, under KVM (x86_64) and TCG (AArch64):
@@ -66,9 +75,13 @@ TheJat-WSL's mail 186 asked for one call in init too: "a service started from a 
 | `crypt-root64-test` | passed, 287 s |
 | `boot64-test`, first run | failed: `no output matching "^10 directories, 4 files, [0-9]+ bytes"` (bug 1) |
 | `boot64-test`, bug 1 fixed | **passed**, 699 s |
+| bugs 2 and 3 fixed: pkg host tests | 69 passed; the new test fails without bug 2's fix (control) |
+| bugs 2 and 3 fixed: `update64-test` | **passed**, 339 s, both CPUs |
 
 ## Not done
 
-- **The automatic rollback leaves update-2's snapshot and record**, as `pkg rollback` by hand does (update-2: "`pkg rollback` leaves it, and says `snap rollback NAME`"). `pkgboot` does not yet name the snapshot in its log line. It could read `pkg::record` and say it.
+- **The automatic rollback keeps update-2's snapshot**, as `pkg rollback` by hand does (its record is removed, bug 3). `pkgboot` does not name the snapshot in its log line.
+- **A kept list that does not parse** (damage, or a hand edit) makes `at_boot` fail at every start, with `boot.tried` left behind: the updated set stays in use, never rolled back and never settled. `pkgboot` says `pkgboot: ...` each time. TheJat-WSL's mail 189, note 2.
+- **A rollback goes back past a set that came up** if an update was made in that set's session: the set kept is the one before (the last confirmed). Mail 189, note 1; changing it would make `pkg rollback` by hand go back one step only.
 - **The shell's half of K106** is TheJat-WSL's draft, to come as a separate commit for my review (mail 289). Until then, a program written into the root (`/ls`) still gets the real `ls`'s names.
 - The test scripts that make their own disks need a `pkgtool sign-bin` line once the shell checks; TheJat-WSL's, after the shell's half.
