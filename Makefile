@@ -2366,7 +2366,7 @@ tools-check:
 # miri`) it says so and passes.
 BIGENDIAN_TARGET = s390x-unknown-linux-gnu
 BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
-BIGENDIAN_WHOLE  = kernel/abi net http cookies virtio ahci e1000 nvme sdhci usb bluetooth registry syslog acpi heap input hid console gfx gui script
+BIGENDIAN_WHOLE  = kernel/abi net http cookies gitwire virtio ahci e1000 nvme sdhci usb bluetooth registry syslog acpi heap input hid console gfx gui script
 BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto aml)
 HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
 .PHONY: bigendian-test $(BIGENDIAN_PARTS)
@@ -2427,6 +2427,7 @@ kernel64-test:
 	cd net && cargo test
 	cd http && cargo test
 	cd cookies && cargo test
+	cd gitwire && cargo test
 	cd gdbremote && cargo test
 	cd wifi && cargo test
 	cd tls && cargo test --features audited
@@ -4273,6 +4274,20 @@ git64-test: iso64 git64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-test.sh x86_64 $(ISO64_IMG) $(GIT64_LOG).disk $(GIT64_LOG) $(GIT_X86_DIR)/git
 	@echo "git64-test passed"
+else
+	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# githttp64-test (K260): git on TheTaaJ clones, pushes and fetches over
+# HTTP and HTTPS through git-remote-http, TheTaaJ's own remote helper
+# (user/src/bin/common/git_remote.rs, the gitwire crate), from the
+# host's `git http-backend` (kernel64/scripts/git-http-test.sh).
+.PHONY: githttp64-test
+GITHTTP64_LOG = $(BUILD_DIR)/githttp64.log
+githttp64-test: iso64 git64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-http-test.sh $(ISO64_IMG) $(GITHTTP64_LOG).disk $(GITHTTP64_LOG) $(GIT_X86_DIR)/git $(USER_BIN)
+	@echo "githttp64-test passed"
 else
 	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
 endif

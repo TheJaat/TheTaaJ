@@ -285,3 +285,64 @@ fn no_more_connections_are_kept_than_allowed() {
     get(&mut c, "http://c.org/");
     assert_eq!((c.opened, c.reused), (4, 1));
 }
+
+fn streamed(client: &mut Client<Fake>, url: &str) -> (Result<Response, Error>, Vec<(u16, Vec<u8>)>) {
+    let mut pieces = Vec::new();
+    let renewed = std::cell::Cell::new(0u64);
+    let result = {
+        let mut sink = |status: u16, piece: &[u8]| {
+            pieces.push((status, piece.to_vec()));
+            Ok(())
+        };
+        let renew = || {
+            renewed.set(renewed.get() + 1);
+            renewed.get()
+        };
+        let mut stream = Stream { sink: &mut sink, renew: &renew };
+        client.exchange_streaming(&at(url), &Request::get(at(url).path()), Context::SameSite, 0, NOW, &mut stream)
+    };
+    assert!(pieces.is_empty() || renewed.get() > 0, "the deadline is renewed as pieces come");
+    (result, pieces)
+}
+
+#[test]
+fn a_streamed_body_comes_in_pieces_and_its_connection_is_still_kept() {
+    let body = "x".repeat(100);
+    let (mut client, world) = client(vec![ok(&body), ok("again")]);
+    let (answer, pieces) = streamed(&mut client, "http://a.test/pack");
+    let answer = answer.unwrap();
+    assert_eq!((answer.status, answer.body.len()), (200, 0), "the body went to the sink, not the answer");
+    assert!(pieces.len() > 1, "handed on as it came, not at the end");
+    assert_eq!(pieces.iter().flat_map(|(_, p)| p.clone()).collect::<Vec<u8>>(), body.as_bytes());
+    assert!(pieces.iter().all(|(status, _)| *status == 200));
+    // Its length counted though taken: the connection is reusable.
+    let (again, _) = streamed(&mut client, "http://a.test/next");
+    again.unwrap();
+    assert_eq!(world.borrow().connections, 1);
+}
+
+#[test]
+fn a_streamed_chunked_body_and_one_that_ends_with_the_connection() {
+    let chunked = Step::Answer { bytes: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n".to_vec(), close: false };
+    let until_closed = Step::Answer { bytes: b"HTTP/1.0 200 OK\r\n\r\nto the end".to_vec(), close: true };
+    let (mut client, _) = client(vec![chunked, until_closed]);
+    let (answer, pieces) = streamed(&mut client, "http://a.test/c");
+    answer.unwrap();
+    assert_eq!(pieces.iter().flat_map(|(_, p)| p.clone()).collect::<Vec<u8>>(), b"abcdefg");
+    let (answer, pieces) = streamed(&mut client, "http://a.test/u");
+    answer.unwrap();
+    assert_eq!(pieces.iter().flat_map(|(_, p)| p.clone()).collect::<Vec<u8>>(), b"to the end");
+}
+
+#[test]
+fn a_sink_that_refuses_ends_the_exchange_and_the_connection_is_not_kept() {
+    let (mut client, world) = client(vec![ok(&"y".repeat(50)), ok("next")]);
+    let mut sink = |_: u16, _: &[u8]| Err(String::from("the disk is full"));
+    let renew = || 0;
+    let mut stream = Stream { sink: &mut sink, renew: &renew };
+    let refused = client.exchange_streaming(&at("http://a.test/p"), &Request::get("/p"), Context::SameSite, 0, NOW, &mut stream);
+    assert_eq!(refused.unwrap_err(), Error::Stopped(String::from("the disk is full")));
+    assert_eq!(client.kept(), 0);
+    client.exchange(&at("http://a.test/n"), &Request::get("/n"), 100, Context::SameSite, 0, NOW).unwrap();
+    assert_eq!(world.borrow().connections, 2);
+}

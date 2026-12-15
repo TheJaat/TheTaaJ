@@ -75,6 +75,23 @@ impl Reader {
         }
     }
 
+    /// Whether bytes taken from the channel wait here to be read. A
+    /// thread reading now holds them (and the lock): they are its, so
+    /// not held for anyone else.
+    pub(crate) fn has_held(&self) -> bool {
+        self.held.try_lock().is_some_and(|held| held.taken < held.bytes.len())
+    }
+
+    /// The bytes taken from the channel and not yet read, taken out:
+    /// for spawn.rs, which hands them to a new program ahead of the
+    /// channel's (`forwarded`).
+    pub(crate) fn take_held(&self) -> Vec<u8> {
+        let Some(mut held) = self.held.try_lock() else { return Vec::new() };
+        let rest = held.bytes[held.taken..].to_vec();
+        held.taken = held.bytes.len();
+        rest
+    }
+
     /// A read as `read(2)` makes it: `read`'s, or with O_NONBLOCK
     /// `read_now`'s - EAGAIN for nothing there yet.
     pub(crate) fn read_as_asked(&self, out: &mut [u8]) -> isize {

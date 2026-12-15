@@ -130,6 +130,10 @@ pub struct Reader {
     searched: usize,
     head: Option<Head>,
     body: Vec<u8>,
+    /// Body bytes already handed out by `take_body` (a streaming
+    /// caller's, K260): counted, so the framing still knows where the
+    /// answer ends.
+    taken: usize,
     chunk: Chunk,
     /// A HEAD's answer: no body, whatever the head says.
     head_only: bool,
@@ -150,7 +154,20 @@ struct Head {
 impl Reader {
     /// A reader that refuses a body longer than `limit` bytes.
     pub fn new(limit: usize) -> Reader {
-        Reader { limit, pending: Vec::new(), searched: 0, head: None, body: Vec::new(), chunk: Chunk::Size, head_only: false, past_end: false }
+        Reader { limit, pending: Vec::new(), searched: 0, head: None, body: Vec::new(), taken: 0, chunk: Chunk::Size, head_only: false, past_end: false }
+    }
+
+    /// The body that has come so far, taken out: a caller that streams
+    /// it (git's packs, K260) hands it on, and the reader holds no more
+    /// than one push's worth. `finish` then gives what came after.
+    pub fn take_body(&mut self) -> Vec<u8> {
+        self.taken += self.body.len();
+        core::mem::take(&mut self.body)
+    }
+
+    /// Body bytes read so far, taken or not.
+    fn got(&self) -> usize {
+        self.taken + self.body.len()
     }
 
     /// A reader of the answer to a HEAD: its head alone (RFC 9110, 9.3.2).
@@ -175,7 +192,7 @@ impl Reader {
         let whole = match head.framing {
             Framing::None => true,
             Framing::UntilClosed => false,
-            Framing::Length(length) => self.body.len() == length,
+            Framing::Length(length) => self.got() == length,
             Framing::Chunked => self.chunk == Chunk::Done,
         };
         whole && head.keep && !self.past_end && self.pending.is_empty()
@@ -235,12 +252,12 @@ impl Reader {
                 if length > self.limit {
                     return Err(Error::TooBig);
                 }
-                let want = length - self.body.len();
+                let want = length - self.got();
                 let n = want.min(self.pending.len());
                 self.body.extend_from_slice(&self.pending[..n]);
                 self.past_end |= self.pending.len() > n;
                 self.pending.clear();
-                Ok(self.body.len() == length)
+                Ok(self.got() == length)
             }
             Framing::Chunked => self.chunks(),
         }
@@ -253,7 +270,7 @@ impl Reader {
         };
         let whole = match framing {
             Framing::None | Framing::UntilClosed => true,
-            Framing::Length(length) => self.body.len() == length,
+            Framing::Length(length) => self.got() == length,
             Framing::Chunked => self.chunk == Chunk::Done,
         };
         if !whole {
@@ -263,7 +280,7 @@ impl Reader {
     }
 
     fn take_raw(&mut self) -> Result<(), Error> {
-        if self.body.len() + self.pending.len() > self.limit {
+        if self.got() + self.pending.len() > self.limit {
             return Err(Error::TooBig);
         }
         self.body.append(&mut self.pending);
@@ -284,7 +301,7 @@ impl Reader {
                     }
                     let size = usize::from_str_radix(hex, 16).map_err(|_| Error::Malformed)?;
                     at += line.1;
-                    if size > self.limit.saturating_sub(self.body.len()) {
+                    if size > self.limit.saturating_sub(self.got()) {
                         break Err(Error::TooBig);
                     }
                     self.chunk = if size == 0 { Chunk::Trailer } else { Chunk::Data(size) };

@@ -102,6 +102,8 @@ pub enum Error {
     Redirects,
     /// A Location the caller cannot join to the address.
     Location(String),
+    /// A streaming caller's sink refused a piece of the body (K260).
+    Stopped(String),
 }
 
 impl Error {
@@ -113,6 +115,7 @@ impl Error {
             Error::Answer(error) => String::from(error.describe()),
             Error::Redirects => format!("more than {REDIRECTS_MAX} redirects"),
             Error::Location(location) => format!("a redirect to {location}, which it cannot fetch"),
+            Error::Stopped(why) => why.clone(),
         }
     }
 }
@@ -124,6 +127,18 @@ enum Ended {
     Lost(String),
     Timeout,
     Answer(response::Error),
+    Stopped(String),
+}
+
+/// Where a streamed answer's body goes as it comes (K260: git's packs,
+/// which may be far larger than memory should hold).
+pub struct Stream<'a> {
+    /// Each piece of the body, with the answer's status. An Err ends the
+    /// exchange (the connection is not kept).
+    pub sink: &'a mut dyn FnMut(u16, &[u8]) -> Result<(), String>,
+    /// The deadline renewed after each piece: a long download is given
+    /// up when the server goes quiet, not when it takes long.
+    pub renew: &'a dyn Fn() -> u64,
 }
 
 /// Bytes read from a connection at a time.
@@ -193,6 +208,20 @@ impl<C: Connector> Client<C> {
 
     /// One request and its answer, no redirect followed.
     pub fn exchange(&mut self, to: &Address, request: &Request, most: usize, context: Context, deadline: u64, now: i64) -> Result<Response, Error> {
+        self.exchange_into(to, request, most, context, deadline, now, None)
+    }
+
+    /// The same, the body handed to `stream` as it comes instead of
+    /// kept: the answer returned has its status and headers, and an
+    /// empty body. No length limit - the sink decides. A kept
+    /// connection the server had closed is tried again only if nothing
+    /// had come, so the sink never sees a piece twice.
+    pub fn exchange_streaming(&mut self, to: &Address, request: &Request, context: Context, deadline: u64, now: i64, stream: &mut Stream) -> Result<Response, Error> {
+        self.exchange_into(to, request, usize::MAX, context, deadline, now, Some(stream))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_into(&mut self, to: &Address, request: &Request, most: usize, context: Context, deadline: u64, now: i64, mut stream: Option<&mut Stream>) -> Result<Response, Error> {
         let site = Site { host: &to.host, path: to.path(), secure: to.secure };
         let cookie = self.jar.header(&site, context, now);
         let bytes = request.encode(&to.host_header(), cookie.as_deref(), true).map_err(Error::Request)?;
@@ -216,7 +245,7 @@ impl<C: Connector> Client<C> {
             };
             let mut reader = if request.method == Method::Head { Reader::for_head() } else { Reader::new(most) };
             let mut heard = false;
-            let ended = run(&mut connection, &bytes, &mut reader, &mut heard, deadline);
+            let ended = run(&mut connection, &bytes, &mut reader, &mut heard, deadline, stream.as_deref_mut());
             // A kept connection the server had closed: once more, new.
             if was_kept && !heard && matches!(ended, Ended::Closed | Ended::Lost(_)) {
                 may_keep = false;
@@ -228,6 +257,7 @@ impl<C: Connector> Client<C> {
                 Ended::Lost(why) => return Err(Error::Lost(why)),
                 Ended::Timeout => return Err(Error::Timeout),
                 Ended::Answer(error) => return Err(Error::Answer(error)),
+                Ended::Stopped(why) => return Err(Error::Stopped(why)),
             };
             if reusable {
                 self.keep(origin, connection);
@@ -248,17 +278,33 @@ impl<C: Connector> Client<C> {
     }
 }
 
-fn run<T: Connection>(connection: &mut T, bytes: &[u8], reader: &mut Reader, heard: &mut bool, deadline: u64) -> Ended {
+fn run<T: Connection>(connection: &mut T, bytes: &[u8], reader: &mut Reader, heard: &mut bool, mut deadline: u64, mut stream: Option<&mut Stream>) -> Ended {
     if let Err(why) = connection.send(bytes) {
         return Ended::Lost(why);
     }
     let mut buffer = alloc::vec![0u8; PIECE];
     loop {
         match connection.receive(&mut buffer, deadline) {
-            Ok(Some(0)) => return Ended::Closed,
+            Ok(Some(0)) => {
+                // An answer that ends when the connection does: its last
+                // piece, to the sink.
+                if let Some(stream) = stream.as_deref_mut() {
+                    if let Err(why) = hand_on(reader, stream) {
+                        return Ended::Stopped(why);
+                    }
+                }
+                return Ended::Closed;
+            }
             Ok(Some(n)) => {
                 *heard = true;
-                match reader.push(&buffer[..n]) {
+                let pushed = reader.push(&buffer[..n]);
+                if let Some(stream) = stream.as_deref_mut() {
+                    if let Err(why) = hand_on(reader, stream) {
+                        return Ended::Stopped(why);
+                    }
+                    deadline = (stream.renew)();
+                }
+                match pushed {
                     Ok(true) => return Ended::Whole,
                     Ok(false) => {}
                     Err(error) => return Ended::Answer(error),
@@ -268,6 +314,16 @@ fn run<T: Connection>(connection: &mut T, bytes: &[u8], reader: &mut Reader, hea
             Err(why) => return Ended::Lost(why),
         }
     }
+}
+
+/// The body read so far, to a streaming caller's sink.
+fn hand_on(reader: &mut Reader, stream: &mut Stream) -> Result<(), String> {
+    let Some(status) = reader.status() else { return Ok(()) };
+    let piece = reader.take_body();
+    if piece.is_empty() {
+        return Ok(());
+    }
+    (stream.sink)(status, &piece)
 }
 
 #[cfg(test)]

@@ -7,7 +7,11 @@
 #   init   starting programs (posix_spawn, ports/git/git-taaj.patch): its
 #          own commands - fsck runs `git refs verify` and more - hooks,
 #          a pager, an editor
+#   net    clone, fetch and push over HTTP (K260): git starts
+#          git-remote-http(s), which has git's services and no more,
+#          and connects for it; git itself opens no connection
 uses files
 uses tmp
 uses dev
 uses init
+uses net

@@ -1,0 +1,8 @@
+[package]
+name = "gitwire"
+version = "0.1.0"
+edition = "2021"
+description = "Git's smart HTTP protocol, the parts a remote helper needs: pkt-lines, the service header, where a request ends (K260)"
+publish = false
+
+[dependencies]

@@ -67,6 +67,8 @@ use taaj::window::{Window, MESSAGE};
 
 taaj::program!(main);
 
+#[path = "common/connect.rs"]
+mod connect;
 #[path = "common/fetch.rs"]
 mod fetch;
 use cookies::Context;

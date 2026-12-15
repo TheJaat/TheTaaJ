@@ -36,6 +36,8 @@ html = { path = "../html" }
 # K235: browse's HTTP client (keep-alive, POST, redirects) and its cookie jar.
 http = { path = "../http" }
 cookies = { path = "../cookies" }
+# K260: git-remote-http, the smart HTTP protocol's framing.
+gitwire = { path = "../gitwire" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
 wav = { path = "../wav" }

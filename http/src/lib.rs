@@ -19,6 +19,6 @@ pub mod redirect;
 pub mod request;
 pub mod response;
 
-pub use client::{Address, Client, Connection, Connector, Error};
+pub use client::{Address, Client, Connection, Connector, Error, Stream};
 pub use request::{Method, Request};
 pub use response::{Reader, Response};

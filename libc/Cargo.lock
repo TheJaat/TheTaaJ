@@ -99,6 +99,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gitwire"
+version = "0.1.0"
+
+[[package]]
 name = "gl"
 version = "0.1.0"
 
@@ -294,6 +298,7 @@ dependencies = [
  "flac",
  "gdbremote",
  "gfx",
+ "gitwire",
  "gl",
  "gui",
  "hda",
