@@ -68,6 +68,14 @@ pub fn read<D: Disk + ?Sized>(disk: &mut D, path: &str) -> Result<Option<Active>
 /// older one is kept already). The packages `new` names must be on the
 /// disk before this.
 pub fn switch<D: Disk + ?Sized>(disk: &mut D, new: &Active, keep: bool) -> Result<(), String> {
+    // Every set put in use is tried at the next start (J102), even one
+    // that came up before - a rollback by hand and the same update again
+    // left its mark matching, and it was never tried (update64-test's
+    // boot 9, the first run). Let go first: cut off after this, the set
+    // in use is only tried again.
+    if disk.read(CAME_UP)?.is_some() {
+        disk.remove(CAME_UP)?;
+    }
     if keep && disk.read(PREVIOUS)?.is_none() {
         let old = read(disk, LIST)?.unwrap_or_default();
         disk.write(PREVIOUS_NEW, old.text().as_bytes())?;
@@ -96,6 +104,93 @@ pub fn confirm<D: Disk + ?Sized>(disk: &mut D) -> Result<Option<Active>, String>
         disk.remove(PREVIOUS)?;
     }
     Ok(previous)
+}
+
+// ---- at each start: an update tried, and rolled back if it did not come up
+
+/// Written at a start that tries an updated set, holding that set's list:
+/// there while it is tried. Found at the next start, it says that start
+/// never came up.
+pub const TRIED: &str = "packages/boot.tried";
+/// The set that came up once (the text of `active` then): from then on
+/// it is no longer tried at each start, though it stays kept until `pkg
+/// confirm` - `pkg rollback` still goes back by hand.
+pub const CAME_UP: &str = "packages/boot.good";
+/// The name it is written under before it is in place.
+pub const CAME_UP_NEW: &str = "packages/boot.good.new";
+
+/// What `at_boot` found and did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Boot {
+    /// No updated set to try: no set kept, or the one in use came up
+    /// once already.
+    Settled,
+    /// The set in use is an update not yet seen to come up: tried now.
+    Trying(Active),
+    /// The start before tried this set and never came up: the set kept
+    /// is back in use (the update's packages are the caller's to
+    /// collect). Holds the set put back.
+    RolledBack(Active),
+}
+
+/// At each start, before anything relies on the set in use (init's
+/// `pkg boot`, J102). An update's set is tried at the first start after
+/// it: `TRIED` written first. If a start finds `TRIED` there, the start
+/// before it never came up (`came_up` was not reached): the set kept is
+/// put back, as `pkg rollback` does.
+///
+/// Every step is one write, RENAME or remove, and the order makes a
+/// crash anywhere safe: the rollback is the RENAME, and the markers go
+/// after it, so a crash between leaves no set kept and stale markers -
+/// which the next start removes (Settled).
+pub fn at_boot<D: Disk + ?Sized>(disk: &mut D) -> Result<Boot, String> {
+    if disk.read(PREVIOUS)?.is_none() {
+        // Nothing kept: nothing to try. Markers left by a rollback or a
+        // confirm (by hand, or cut off) are let go.
+        for marker in [TRIED, CAME_UP, CAME_UP_NEW] {
+            if disk.read(marker)?.is_some() {
+                disk.remove(marker)?;
+            }
+        }
+        return Ok(Boot::Settled);
+    }
+    let in_use = disk.read(LIST)?.unwrap_or_default();
+    if disk.read(CAME_UP)?.as_deref() == Some(in_use.as_slice()) {
+        // A TRIED left by a `came_up` cut off after its RENAME: let go,
+        // or a later update would be rolled back without being tried.
+        if disk.read(TRIED)?.is_some() {
+            disk.remove(TRIED)?;
+        }
+        return Ok(Boot::Settled);
+    }
+    if disk.read(TRIED)?.is_some() {
+        let back = rollback(disk)?;
+        for marker in [TRIED, CAME_UP, CAME_UP_NEW] {
+            if disk.read(marker)?.is_some() {
+                disk.remove(marker)?;
+            }
+        }
+        return Ok(Boot::RolledBack(back));
+    }
+    let trying = read(disk, LIST)?.unwrap_or_default();
+    disk.write(TRIED, &in_use)?;
+    Ok(Boot::Trying(trying))
+}
+
+/// The start came up (init, J102): the set being tried is marked as
+/// having come up - `CAME_UP` holds its list (TRIED's, not whatever is in
+/// use by now: an update made during the trial is tried at the next
+/// start), written whole and put in place by a RENAME, and only then is
+/// `TRIED` removed. Returns whether a set was being tried.
+pub fn came_up<D: Disk + ?Sized>(disk: &mut D) -> Result<bool, String> {
+    if disk.read(PREVIOUS)?.is_none() {
+        return Ok(false);
+    }
+    let Some(tried) = disk.read(TRIED)? else { return Ok(false) };
+    disk.write(CAME_UP_NEW, &tried)?;
+    disk.rename(CAME_UP_NEW, CAME_UP)?;
+    disk.remove(TRIED)?;
+    Ok(true)
 }
 
 /// The package files no list names removed, and copies cut off. Returns

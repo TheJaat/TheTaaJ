@@ -1550,6 +1550,13 @@ fn flagged_handle(flag: u64) -> Option<Handle> {
     abi::startup::index(STARTUP_ARGUMENT.load(Ordering::Relaxed), flag).and_then(startup_handle)
 }
 
+/// The channel the arguments came on (abi::startup::ARGUMENTS), if any:
+/// once `command_line` has read them, whatever its sender says after
+/// (init's `pkg boot`, J102, is told on it when the start came up).
+pub fn arguments_channel() -> Option<Handle> {
+    flagged_handle(abi::startup::ARGUMENTS)
+}
+
 /// The channel of descriptors beyond 0, 1 and 2 a C program's parent
 /// handed down (abi::startup::DESCRIPTORS), if it did: libc reads it.
 pub fn descriptors() -> Option<Handle> {

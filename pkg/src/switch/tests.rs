@@ -288,3 +288,144 @@ fn cut_during_a_change_while_a_set_is_kept() {
     let target = three.clone();
     cut_everywhere(&updated, &move |d| change(d, &target, false), &two, &three, Some(&one), true);
 }
+
+// ---- at each start (J102: init's automatic rollback) --------------------
+
+/// An update made and kept: the disk as `pkg update` leaves it.
+fn updated() -> (Memory, Active, Active) {
+    let old = set(&[("base", "1.0.0"), ("hello", "1.0.0")]);
+    let new = set(&[("base", "1.1.0"), ("hello", "2.0.0")]);
+    let mut d = disk(&old);
+    change(&mut d, &new, true).unwrap();
+    (d, old, new)
+}
+
+#[test]
+fn an_update_is_tried_once_and_kept_once_it_came_up() {
+    let (mut d, old, new) = updated();
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(new.clone()));
+    assert!(came_up(&mut d).unwrap());
+    // From then on it is not tried again, and the old set is still kept:
+    // `pkg rollback` by hand still goes back.
+    for _ in 0..3 {
+        assert_eq!(at_boot(&mut d).unwrap(), Boot::Settled);
+        assert!(!came_up(&mut d).unwrap());
+    }
+    assert_eq!(in_use(&mut d), new);
+    assert_eq!(kept(&mut d), Some(old.clone()));
+    assert!(!d.files.contains_key(TRIED));
+    // By hand: back, and the markers let go at the next start.
+    rollback(&mut d).unwrap();
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Settled);
+    assert_eq!(in_use(&mut d), old);
+    assert!(!d.files.contains_key(CAME_UP) && !d.files.contains_key(TRIED));
+}
+
+#[test]
+fn a_start_that_never_came_up_is_rolled_back_at_the_next() {
+    let (mut d, old, new) = updated();
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(new.clone()));
+    // No came_up: the machine stopped, hung or was reset.
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::RolledBack(old.clone()));
+    collect(&mut d).unwrap();
+    assert_eq!(in_use(&mut d), old);
+    assert_eq!(kept(&mut d), None);
+    assert!(whole(&d, &old));
+    assert!(!whole(&d, &new), "the update's packages are collected");
+    assert!(!d.files.contains_key(TRIED) && !d.files.contains_key(CAME_UP));
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Settled);
+}
+
+#[test]
+fn no_update_nothing_tried() {
+    let old = set(&[("base", "1.0.0")]);
+    let mut d = disk(&old);
+    for _ in 0..2 {
+        assert_eq!(at_boot(&mut d).unwrap(), Boot::Settled);
+        assert!(!came_up(&mut d).unwrap());
+    }
+    assert_eq!(in_use(&mut d), old);
+}
+
+#[test]
+fn an_update_made_during_a_trial_is_tried_at_the_next_start() {
+    let (mut d, _old, new) = updated();
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(new.clone()));
+    // Before the start came up, another update (the old set stays the one
+    // kept, the last confirmed).
+    let newer = set(&[("base", "1.2.0"), ("hello", "2.0.0")]);
+    change(&mut d, &newer, true).unwrap();
+    assert!(came_up(&mut d).unwrap());
+    // What came up was `new`, not `newer`: `newer` is tried next.
+    assert_eq!(d.files.get(CAME_UP), Some(&new.text().into_bytes()));
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(newer));
+}
+
+#[test]
+fn a_stale_tried_mark_never_rolls_back_a_later_update_untried() {
+    let (mut d, old, new) = updated();
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(new.clone()));
+    // came_up cut off after its RENAME: TRIED left behind.
+    d.files.insert(CAME_UP.to_string(), new.text().into_bytes());
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Settled);
+    assert!(!d.files.contains_key(TRIED));
+    let newer = set(&[("base", "1.2.0"), ("hello", "2.0.0")]);
+    change(&mut d, &newer, true).unwrap();
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(newer));
+    assert_eq!(kept(&mut d), Some(old));
+}
+
+/// `run` cut at every step it takes: afterwards a start finds a set in use
+/// that is whole, and never rolls back a set that came up, nor keeps
+/// trying for ever.
+fn boot_cut_everywhere(start: &Memory, run: &dyn Fn(&mut Memory) -> Result<(), String>, old: &Active, new: &Active) {
+    let mut whole_run = start.clone();
+    run(&mut whole_run).unwrap();
+    let steps = whole_run.steps - start.steps;
+    for cut in 0..steps {
+        let mut d = start.clone();
+        d.left = Some(cut);
+        assert!(run(&mut d).is_err(), "cut at step {cut} of {steps}");
+        d.left = None;
+        // The next start, and the one after: always a whole set, the
+        // old or the new, and settled by the second at the latest when it
+        // came up, or rolled back to the old.
+        for _ in 0..3 {
+            let now = in_use(&mut d);
+            assert!(now == *old || now == *new, "cut at {cut}: in use {now:?}");
+            assert!(whole(&d, &now), "cut at {cut}: a package of the set in use is not whole");
+            match at_boot(&mut d).unwrap() {
+                Boot::RolledBack(back) => assert_eq!(back, *old, "cut at {cut}"),
+                Boot::Trying(_) => {
+                    came_up(&mut d).unwrap();
+                }
+                Boot::Settled => {}
+            }
+        }
+        assert_eq!(at_boot(&mut d).unwrap(), Boot::Settled, "cut at {cut}: still not settled");
+    }
+}
+
+#[test]
+fn a_cut_anywhere_in_a_start_or_its_coming_up_leaves_a_whole_set() {
+    let (d, old, new) = updated();
+    // A trial start that comes up, cut at each step.
+    boot_cut_everywhere(&d, &|d| at_boot(d).map(|_| ()).and_then(|()| came_up(d).map(|_| ())), &old, &new);
+    // A start that rolls back, cut at each step.
+    let mut tried = d.clone();
+    at_boot(&mut tried).unwrap();
+    boot_cut_everywhere(&tried, &|d| at_boot(d).map(|_| ()).and_then(|()| collect(d).map(|_| ())), &old, &new);
+}
+
+#[test]
+fn the_same_update_again_is_tried_again() {
+    let (mut d, old, new) = updated();
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(new.clone()));
+    assert!(came_up(&mut d).unwrap());
+    // Back by hand, then the same update: tried again at the next start,
+    // and rolled back if that start does not come up.
+    rollback(&mut d).unwrap();
+    change(&mut d, &new, true).unwrap();
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(new.clone()));
+    assert_eq!(at_boot(&mut d).unwrap(), Boot::RolledBack(old));
+}

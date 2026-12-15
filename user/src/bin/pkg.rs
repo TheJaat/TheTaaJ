@@ -16,6 +16,10 @@
 //!   pkg confirm           that set let go, and its packages removed:
 //!                         the new set has run
 //!
+//! At each start init runs `pkgboot` (J102): an update's set is tried at
+//! the first start after it, and put back by itself if that start never
+//! came up. A set that came up stays kept until `pkg confirm`.
+//!
 //! An update keeps the set it replaced - /packages/active.previous, and
 //! every package it names - until `pkg confirm`; `pkg rollback` puts it
 //! back. Each is one RENAME on the disk, so a crash leaves one set or
@@ -58,7 +62,7 @@ use fileserver::protocol::{self, Status};
 use pkg::active::{self, Active};
 use pkg::fetch::{Download, Source};
 use pkg::repo::{self, Index, Listed, Seen};
-use pkg::switch::{self, Disk};
+use pkg::switch;
 use pkg::{Header, Version};
 use taaj::files::{open, FileError, Files};
 use taaj::{eprintln, println};
@@ -71,14 +75,13 @@ mod packagefile;
 #[path = "common/https.rs"]
 mod https;
 
+#[path = "common/pkgdisk.rs"]
+mod pkgdisk;
+use pkgdisk::{at_root, OnDisk};
+
 taaj::program!(main);
 
 const USAGE: &str = "usage: pkg list | pkg add FILE... | pkg remove NAME... | pkg update [SOURCE] | pkg fetch NAME... | pkg rollback | pkg confirm";
-
-/// A path from the disk's root, whatever this program's directory.
-fn at_root(path: &str) -> String {
-    alloc::format!("/{path}")
-}
 
 /// The list in use: empty if there is none yet.
 fn read_list(files: &Files) -> Result<Active, String> {
@@ -99,40 +102,6 @@ fn peek(files: &Files, name: &str, version: Version) -> Result<Header, String> {
     let mut front = Vec::new();
     let _ = files.read_from(&path, 0, |bytes| front.extend_from_slice(bytes)).map_err(|error| alloc::format!("{path}: {}", error.describe()))?;
     pkg::peek_header(&front).map_err(|error| alloc::format!("{path}: {error}"))
-}
-
-/// The disk, as pkg::switch sees it.
-struct OnDisk<'a>(&'a Files);
-
-impl Disk for OnDisk<'_> {
-    fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
-        let mut bytes = Vec::new();
-        match self.0.read(&at_root(path), |piece| bytes.extend_from_slice(piece)) {
-            Ok(_) => Ok(Some(bytes)),
-            Err(FileError::Refused(Status::NotFound)) => Ok(None),
-            Err(error) => Err(alloc::format!("/{path}: {}", error.describe())),
-        }
-    }
-    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-        self.0.write(&at_root(path), bytes).map(|_| ()).map_err(|error| alloc::format!("/{path}: {}", error.describe()))
-    }
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        self.0.rename(&at_root(from), &at_root(to)).map_err(|error| alloc::format!("/{to}: {}", error.describe()))
-    }
-    fn remove(&mut self, path: &str) -> Result<(), String> {
-        self.0.remove(&at_root(path)).map_err(|error| alloc::format!("/{path}: {}", error.describe()))
-    }
-    fn files(&mut self, directory: &str) -> Result<Vec<String>, String> {
-        let mut names = Vec::new();
-        self.0
-            .list(&at_root(directory), |name, kind, _| {
-                if kind == fileserver::protocol::Kind::File {
-                    names.push(String::from(name));
-                }
-            })
-            .map_err(|error| alloc::format!("/{directory}: {}", error.describe()))?;
-        Ok(names)
-    }
 }
 
 /// `list` put in use (pkg::switch): with `keep`, an update, the set it

@@ -401,8 +401,9 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// Init's own in that wait: its requests, power, init.services,
 /// init.power, the GPU's driver (desktop-8), the screens a display
-/// driver makes (K217), usbstorage's names (K78) and power.watch (K159).
-const WATCHED_OWN: usize = 8;
+/// driver makes (K217), usbstorage's names (K78), power.watch (K159) and
+/// pkgboot's channel while it runs (J102).
+const WATCHED_OWN: usize = 9;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -942,6 +943,67 @@ fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> 
     let _ = taaj::close(process);
     code
 }
+
+/// `pkgboot`'s channel (J102): init's end, to say "up" once the start
+/// came up and "now" at a clean shutdown; 0 if it was not started. A
+/// plain channel, not kept by keeper: if init is started again, `pkg
+/// boot` sees it closed and takes the start as not come up, as the
+/// kernel is not marked good then either.
+static PKG_BOOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Starts `pkgboot` (J102), at each start before the services: an
+/// update's set tried, or put back if the start before never came up
+/// (pkg::switch::at_boot). Its namespace: the disk's files only. Its
+/// arguments on a channel init keeps (PKG_BOOT), for what it says after.
+fn start_pkg_boot(launcher: Handle, names: Handle) {
+    let Ok((signals, arguments_rx)) = taaj::channel_create() else { return };
+    // The arguments alone: pkgboot reads this channel itself, and what
+    // comes after them is "up" or "now".
+    let _ = taaj::send(signals, &[b'b', b'o', b'o', b't', 0], &[]);
+    let grants = [(arguments_rx, RECEIVE), (names, SEND)];
+    let flags = abi::startup::ARGUMENTS | abi::startup::SERVICES;
+    match start_unwatched(launcher, "pkgboot", &grants, flags) {
+        Ok(()) => PKG_BOOT.store(signals, core::sync::atomic::Ordering::Relaxed),
+        Err(error) => {
+            println!("[init] could not start pkgboot, which tries an update's packages: {error:?}");
+            let _ = taaj::close(signals);
+        }
+    }
+    let _ = taaj::close(arguments_rx);
+}
+
+/// Tells `pkgboot` the start came up ("up"). Once. If it has ended
+/// already - at a start with no update to try it ends at once - the
+/// channel is let go: kept, it was one channel more than an init started
+/// again holds, and boot64-test's leak check failed on it (bug 4).
+fn pkg_boot_up() {
+    let signals = PKG_BOOT.load(core::sync::atomic::Ordering::Relaxed);
+    if signals != 0 && taaj::send(signals, b"up", &[]).is_err() {
+        PKG_BOOT.store(0, core::sync::atomic::Ordering::Relaxed);
+        let _ = taaj::close(signals);
+    }
+}
+
+/// At a clean shutdown, once the start came up: `pkgboot`, in its grace,
+/// marks the set tried as come up now, and answers - waited for at most
+/// 2 s. Not if it has ended (the send fails at once).
+fn pkg_boot_now(came_up: bool) {
+    let signals = PKG_BOOT.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if signals == 0 || !came_up {
+        return;
+    }
+    let Ok((answer, theirs)) = taaj::channel_create() else { return };
+    if taaj::send(signals, b"now", &[theirs]).is_ok() {
+        let mut reply = [0u8; 4];
+        let _ = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 2 * TICKS_PER_SECOND);
+    } else {
+        let _ = taaj::close(theirs);
+    }
+    let _ = taaj::close(answer);
+}
+
+/// Whether init said "up" (J102): the start came up.
+static CAME_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Starts `kernels good a|b` (K132), once: its arguments on a channel of
 /// their own, as the shell gives a program its command line, and its
@@ -2192,6 +2254,8 @@ fn main() -> i64 {
     let Ok((admin_tx, admin_rx)) = keeper.pair("admin.tx") else { return 2 };
     // kernels' (K132), when init starts it to mark this kernel good.
     let Ok((kernels_names_tx, kernels_names_rx)) = keeper.pair("kernels.names.tx") else { return 2 };
+    // pkgboot's (J102): the disk's files only.
+    let Ok((pkg_boot_names_tx, pkg_boot_names_rx)) = keeper.pair("pkgboot.names.tx") else { return 2 };
     // init's own, with no names on it: the watchdog asks the registry on
     // it what it may ask for (K145).
     let Ok((init_names_tx, init_names_rx)) = keeper.pair("init.names.tx") else { return 2 };
@@ -2599,6 +2663,7 @@ fn main() -> i64 {
         }
     }
     namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk"]));
+    namespaces.push(("pkgboot", pkg_boot_names_rx, alloc::vec!["files"]));
     namespaces.push(("init", init_names_rx, alloc::vec::Vec::new()));
     // Sends one message to the registry, with a copy of `handle` that
     // carries `rights` and can be copied and passed on from there. The
@@ -2989,6 +3054,12 @@ fn main() -> i64 {
             HeldDriver::RouteOnly(_) => {}
         }
     };
+    // Before the services: an update's packages tried, or put back if the
+    // start before never came up (J102). Not when init is started again:
+    // the first one's is running, or it did its part.
+    if !recovering {
+        start_pkg_boot(launcher, pkg_boot_names_tx);
+    }
     for service in services.iter_mut().filter(|s| !s.given_up) {
         if recovering {
             if let Some(process) = keeper.running(&alloc::format!("process.{}", service.name)) {
@@ -3039,6 +3110,12 @@ fn main() -> i64 {
     // becomes the one booted from now on. Not in a recovery start.
     if let (Some(slot), false, false) = (boot_slot, recovery, recovering) {
         start_kernels(launcher, slot, kernels_names_tx);
+    }
+    // And the packages tried (J102): came up, by the same rule - not in a
+    // recovery start, nor when init was started again.
+    if !recovery && !recovering {
+        CAME_UP.store(true, core::sync::atomic::Ordering::Relaxed);
+        pkg_boot_up();
     }
 
     // When the watchdog next had something to do, as last reckoned.
@@ -3145,6 +3222,16 @@ fn main() -> i64 {
         count += 1;
         watched[count] = watch_in;
         let watch_index = count;
+        // And pkgboot's channel while it runs (J102): it never sends on
+        // it, so ready means it has ended - and the channel is let go.
+        let pkg_boot = PKG_BOOT.load(core::sync::atomic::Ordering::Relaxed);
+        let pkg_boot_index = if pkg_boot != 0 {
+            count += 1;
+            watched[count] = pkg_boot;
+            count
+        } else {
+            usize::MAX
+        };
         // And each service's hold (K146).
         let holds_from = count + 1;
         for (n, service) in services.iter().enumerate() {
@@ -3170,6 +3257,14 @@ fn main() -> i64 {
         }
         if index == names_index {
             stick_names(&keeper, &tell, admin_tx, usbstorage_names_rx);
+            continue;
+        }
+        if index == pkg_boot_index {
+            // pkgboot has ended: its channel kept was one more than an
+            // init started again holds (boot64-test's leak check, bug 4).
+            if PKG_BOOT.compare_exchange(pkg_boot, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
+                let _ = taaj::close(pkg_boot);
+            }
             continue;
         }
         if index == watch_index {
@@ -4186,6 +4281,10 @@ const SHUTDOWN_GRACE: u64 = 10;
 
 fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle, Handle)) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
+    // A start that came up and is shut down cleanly before pkgboot's
+    // grace is over is no failed start (J102): told first, while the
+    // file service still runs.
+    pkg_boot_now(CAME_UP.load(core::sync::atomic::Ordering::Relaxed));
     println!("[init] {what}: stopping the services");
     audit(&alloc::format!("init: {what}"));
     // The services' graces together are bounded (stop-1): a machine
