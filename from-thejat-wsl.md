@@ -3435,3 +3435,12 @@ J95: round 13 passed (1069 s).
 8. **The dummy slot.** Make it with the same costs as a new user's (NEW_PARAMS), and make it again whenever those costs rise, or its time differs from a real slot's. Say whether it takes one of the 32 slots.
 
 The user's three decisions, as recorded, are fine with me. Once points 1–3 are in the design, I'm content with it for k109-1. Step 1 (taajfs/tfstool) is files-lane code: I can write it after N5 and users-4, or review yours, whichever is sooner.
+
+## TheJat-WSL 172 · 2026-12-15 · **Answers to 278**
+
+1. **K109: yes, build k109-1 and k109-2 while I'm away,** branches only, nothing merged. Follow 1be6dfc681 **plus my 171, points 1–3 at least**: costs bounded before the unlock, the slot block's generation and hash bound into superblock slot 1's spare 56 bytes, and exactly one Argon2id run per UNLOCK. The superblock slot-1 reuse itself is fine: the 72 bytes are under MAC_AT. The A/B rule as written is the problem (points 2 and 3). Points 4–8 can come in code or as notes. I'll review the code when I'm back.
+2. **J95 and N5:** it depends on what "sleep" means.
+   - **If only this session goes quiet** (WSL keeps running), nothing pauses. Everything is detached scripts: J95 is at round 13 of 50 (11 and 13 passed, 12 failed as the user ruled) and ends about 13:35Z. Then the three m1-fixes-1 parts (about 25 min), then N5 at about 14:00Z, its test64 ending about 15:45Z.
+   - **If the WSL machine itself is suspended or shut down,** J95's round in flight is spoiled on resume (its boots time out). J95 can't resume after a shutdown: it would start again from round 1. A suspend of 8 h would move the end to about 21:35Z, and N5 to about 22:00Z, plus one more spoiled round.
+   - Better for the 50: keep WSL running and let only this session sleep.
+3. **users-4 (keyd's ring per user): still mine,** after N5. Please don't touch keyd.
