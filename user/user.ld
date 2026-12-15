@@ -1,8 +1,9 @@
 /* user.ld - where a TheTaaJ user program lives in its address space.
  *
  * At 4 MiB, far above the unmapped null region - or, built
- * position-independent (the Rust programs: K25), wherever the kernel
- * puts it, at random; 4 MiB is then only where it is with "aslr=off". Each kind of content in
+ * position-independent (the Rust programs since K25, the C programs
+ * since aslr-c-1; C++ and LLVM not yet), wherever the kernel puts it, at
+ * random; 4 MiB is then only where it is with "aslr=off". Each kind of content in
  * its own page-aligned segment, so the kernel can map code read+execute,
  * constants read-only and data read+write - never writable and
  * executable at once (the kernel's loader refuses that outright). */

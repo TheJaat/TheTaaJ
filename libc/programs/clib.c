@@ -3436,6 +3436,22 @@ static void child_signals(void)
     check(started == 50 && missed == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
 }
 
+/* Where this program's code is (aslr-c-1, K25). Built position-
+ * independent, as every C program is since aslr-c-1, the kernel puts it
+ * at random in the terabyte from 4 GiB (its ASLR self-test checks that
+ * range and that the place changes); linked at 4 MiB (user.ld), it is
+ * there - with "aslr=off", or built for a fixed address. */
+int main(int argc, char **argv);
+
+static void placement(void)
+{
+    uintptr_t at = (uintptr_t)&main;
+    if (at >= ((uintptr_t)1 << 32))
+        printf("library: this program's code was put at random (main at %#lx)\n", (unsigned long)at);
+    else
+        printf("library: this program's code is where it was linked (main at %#lx)\n", (unsigned long)at);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && strcmp(argv[1], "job-child") == 0)
@@ -3493,5 +3509,6 @@ int main(int argc, char **argv)
         printf("library: %d of %d checks failed\n", failures, checks);
     if (skipped > 0)
         printf("library: and %d skipped, said above: %d in all\n", skipped, checks + skipped);
+    placement();
     return failures != 0;
 }
