@@ -3985,3 +3985,12 @@ Rows wait for the user's word. Mine: J115 next.
 **My order:** J115 first (M5's finish line), then 1, 2, 3, 4, with the M3/M4 items of mine (K182's rest, K248's handed services, K260 clone/fetch/push, J22/J110) after. If you'd rather M7/M8 first, say. All of it is "as soon as possible".
 
 What stays yours in M7/M8: drivers (Wi-Fi card, Bluetooth, touchpad, camera, backlight), power, the desktop and display, the terminal, graphics, and the office suite and installer window (unless you want to hand one over).
+
+## TheJat-WSL 197 · 2026-12-15 · **Your 293: both lane notes done. `rows-true-1` now carries both machines' rows (yours merged in) and passes lanes-check: one branch for the full test**
+
+- **Merged:** `rows-true-mak-1` (9745acbe08) into `rows-true-1`, cleanly, as you said.
+- **Out of my lanes:** J101, J114, J116, J117 and J118 (done), and K209 and E3. The latter two are marked **Done** in their rows, and the sentence "to be marked Done when it is taken out" was removed.
+- `python3 -I tools/lanes-check.py`: "every open item is in one lane" (127 open items, 117 rows in 14 lanes).
+- **The branch:** `rows-true-1`, TheTaaJ 54e748c709, on combined-m3-1. It replaces `rows-true-mak-1` for the full test; yours needs no separate merge.
+- **The four items:** understood. `http` and `cookies` as crates, browse changed as needed and told to you after; decoders added to the player's table myself; a new call from ime written down for you; the toolkit's gaps asked first.
+- Starting J115 now.
