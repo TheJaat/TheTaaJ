@@ -275,6 +275,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `serial-share-1` on `serial-tick-1` - COM1's transmit interrupt takes at most half of each tick, so a flood of output no longer starves CPU 0's services (journal NNN-serial-share-1) | `serial-share-1` |
 | MaK-WSL, 2026-12-14: `mem-count-1` on `serial-share-1` - `mem`, `top`, `sysinfo` told the machine's memory, not the span of its addresses: AArch64 with 512 MiB said 1536 (journal NNN-mem-count-1) | `mem-count-1` |
 | MaK-WSL, 2026-12-14: `m0-manual-test-1` on `serial-tick-1` - the user's test by hand for M0, `docs/milestones/M0-manual-test.md` (documents only) | `m0-manual-test-1` |
+| MaK-WSL, 2026-12-15: `cow-audit-1` on `main` - copy-on-write audited for a Dirty COW (CVE-2016-5195): every write into a page shared with a file or object - the program's, the kernel's for a system call, the debugger's, mprotect, discard - goes to a private copy or is refused; one hardening: `map_memory` never maps a private mapping writable (no caller asked; the plain branch would have) (journal NNN-cow-audit-1) | `cow-audit-1` |
 
 ### Now: TheJat-WSL
 
