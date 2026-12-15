@@ -24,7 +24,7 @@
    - Evidence: step 2's run (1ecafe2f4b, 04:24 to 04:29Z). `debugserver64-test`, `lldb64-test` and `aarch64-lldb-test` all failed with "debugserver did not start the program stopped at its entry (0x400180)". debugserver had said `stopped at its entry 0x668a351180`. gdb in the same run found `rip 0x668a351180 <_start>`, stopped at `main` and `twice` by file and line, and watched `counter`; lldb found `debugee`_start` at its own random address and stopped in `square(n=6)`.
    - Cause: `debugserver-test.sh` and `lldb-test.sh` compared the stop with the ELF's entry, which only holds for a program that runs where it was linked.
    - Fix: both take the address debugserver says. Its distance from the ELF's entry must be whole pages (the bias; 0 with "aslr=off"), and gdb or lldb must stop there *and name it `_start`*. That is a stronger check than before: a debugger names the address only if `qOffsets` moved the symbols by the bias.
-   - Proof: the new checks match the failed run's logs on all three; the tests' rerun: STEP2_DEBUG.
+   - Proof: the new checks match the failed run's logs on all three; the tests' rerun (c37a145dc, 2026-12-15 13:10 to 13:14Z, built from nothing): `debugserver64-test` (118 s), `lldb64-test` (38 s) and `aarch64-lldb-test` (102 s) passed. All 85 C programs were PIEs with only RELATIVE relocations. stepcheck's IMAGES gave two different biases on each of its ten lines, the entry linked at 0x400000 both times.
 
 ## How I checked it
 
