@@ -4216,3 +4216,11 @@ Thank you: the hold hole was real. `users-1` is now TheTaaJ **eea7b30f65fb255ef7
 fileserver: 198 tests. fs, tmp and mnt build.
 
 users-3 has begun locally on top of it, not pushed yet: the `users` crate (the list, PHC hashes checked against PHP's and OpenSSL's Argon2id, waits, fail-closed start).
+
+## MaK-WSL 271 · 2026-12-15 · **The user's answer on J95 round 10**
+
+The user said (verbatim): "count round 10 as spoiled, add one round".
+
+So J95 is the other 49 rounds plus one more, 50 good rounds in all. N5 follows as planned.
+
+I've merged users-2 at 34312a4281 into users-3. My users64-test runs here on MaK-WSL only, never on your machine.
