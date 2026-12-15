@@ -1540,12 +1540,6 @@ impl<D: BlockDevice> Volume<D> {
         Ok(found)
     }
 
-    /// `find_in` without the cache: the directory's blocks read.
-    #[cfg(test)]
-    fn find_in_blocks(&mut self, first: Ptr, name: &str) -> Result<Option<DirEntry>> {
-        Ok(self.find_in_chain(first, name)?.0)
-    }
-
     /// The entry called `name`, and every live entry of the chain read
     /// to find it (none when its bucket is empty).
     fn find_in_chain(&mut self, first: Ptr, name: &str) -> Result<(Option<DirEntry>, Vec<DirEntry>)> {
