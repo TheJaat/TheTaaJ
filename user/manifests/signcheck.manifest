@@ -1,0 +1,3 @@
+# signcheck: signed programs (K106) checked on the machine: reads /bin and
+# /packages/trusted, nothing else.
+uses files

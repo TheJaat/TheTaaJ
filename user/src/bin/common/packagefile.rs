@@ -6,11 +6,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crypto::Audited;
-use fileserver::protocol::{Kind, Status, READ_MAX};
-use pkg::active;
+use fileserver::protocol::READ_MAX;
 use pkg::signature::{Policy, PublicKey, BLOCK, BLOCK_MAX};
 use pkg::stream::{Check, Index};
-use taaj::files::{File, FileError, Files};
+use taaj::files::{File, Files};
 
 /// Exactly `out.len()` bytes of `file` from `offset`.
 pub fn read_exactly(file: &File, offset: u64, out: &mut [u8]) -> Result<(), String> {
@@ -59,32 +58,9 @@ pub fn check(file: &File, size: u64, trust: &Trust) -> Result<Index, String> {
 /// The keys trusted - each file in `packages/trusted` whose name ends
 /// ".pub" and that is a public key of either kind - and the policy in
 /// `packages/policy`. `root` is "" or "/": how `files` names the disk's
-/// root.
+/// root. The same keys signed programs are checked against (K106,
+/// taaj::signed::trusted).
 pub fn trusted(files: &Files, root: &str) -> Trust {
-    let directory = alloc::format!("{root}{}", active::TRUSTED);
-    let mut names = Vec::new();
-    let _ = files.list(&directory, |name, kind, size| {
-        let length = usize::try_from(size).unwrap_or(0);
-        if kind == Kind::File && [pkg::signature::PUBLIC, pkg::signature::PUBLIC_HYBRID].contains(&length) && name.ends_with(".pub") {
-            names.push(String::from(name));
-        }
-    });
-    let mut keys = Vec::new();
-    for name in names {
-        let mut key = Vec::new();
-        if files.read(&alloc::format!("{directory}/{name}"), |bytes| key.extend_from_slice(bytes)).is_ok() {
-            if let Some(key) = PublicKey::from_bytes(&key) {
-                keys.push(key);
-            }
-        }
-    }
-    let mut text = Vec::new();
-    // No file: the default. A file that cannot be read: as one not
-    // understood - only hybrid - not loosened by a failure.
-    let policy = match files.read(&alloc::format!("{root}{}", active::POLICY), |bytes| text.extend_from_slice(bytes)) {
-        Ok(_) => active::policy(Some(&text)),
-        Err(FileError::Refused(Status::NotFound)) => active::policy(None),
-        Err(_) => Policy::RequireHybrid,
-    };
+    let (keys, policy) = taaj::signed::trusted(files, root);
     Trust { keys, policy }
 }

@@ -66,7 +66,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid]")
+    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE...")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
@@ -90,6 +90,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         "show" => show(rest),
         "install" => install(rest),
         "repo" => repo(rest),
+        "sign-bin" => sign_bin(rest),
         "installed" => match rest {
             [image] => {
                 let mut volume = open_image(image)?;
@@ -422,6 +423,39 @@ fn repo(arguments: &[String]) -> Result<(), String> {
     fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;
     fs::rename(&part, &index_path).map_err(|error| format!("{index_path}: {error}"))?;
     println!("pkgtool: {index_path}: repository {name}, sequence {sequence}, {} packages, expires {expires}", index.packages.len());
+    Ok(())
+}
+
+/// `OUT` (K106): the signed list of programs, a disk's `bin/signed` -
+/// each FILE by its base name (its name in /bin), its size and SHA-256,
+/// signed by `--key`. A name the list may not have, or one twice, is
+/// refused, not left out: a program left out would run with no grants,
+/// unnoticed.
+fn sign_bin(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["key"])?;
+    let [out, files @ ..] = &options.words[..] else { return Err(usage()) };
+    let key = read_signer(options.needed("key")?)?;
+    let mut programs: Vec<pkg::programs::Program> = Vec::new();
+    for file in files {
+        let name = std::path::Path::new(file).file_name().and_then(|name| name.to_str()).ok_or_else(|| format!("{file}: no file name"))?;
+        if !pkg::programs::valid_name(name) {
+            return Err(format!("{file}: {name} is not a name the signed list may have"));
+        }
+        if programs.iter().any(|program| program.name == name) {
+            return Err(format!("{file}: a second program called {name}"));
+        }
+        let bytes = fs::read(file).map_err(|error| format!("{file}: {error}"))?;
+        programs.push(pkg::programs::Program { name: name.to_string(), size: bytes.len() as u64, sha256: crypto::sha2::sha256(&bytes) });
+    }
+    let count = programs.len();
+    let list = pkg::programs::Programs::new(programs).ok_or("more programs than a list may name")?;
+    let mut rnd = [0u8; 32];
+    random(&mut rnd)?;
+    let bytes = pkg::programs::build::<Audited>(&list, &key, &rnd);
+    let part = format!("{out}.part");
+    fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;
+    fs::rename(&part, out).map_err(|error| format!("{out}: {error}"))?;
+    println!("pkgtool: {out}: {count} programs signed");
     Ok(())
 }
 

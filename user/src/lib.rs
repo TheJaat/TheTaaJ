@@ -33,6 +33,7 @@ pub mod keyring;
 pub mod machine;
 // Encrypted TaajFS volumes (K184): their cryptography and key slots.
 pub mod sealed;
+pub mod signed;
 pub mod sync;
 pub mod pool;
 pub mod thread;
