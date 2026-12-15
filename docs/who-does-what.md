@@ -275,6 +275,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `serial-share-1` on `serial-tick-1` - COM1's transmit interrupt takes at most half of each tick, so a flood of output no longer starves CPU 0's services (journal NNN-serial-share-1) | `serial-share-1` |
 | MaK-WSL, 2026-12-14: `mem-count-1` on `serial-share-1` - `mem`, `top`, `sysinfo` told the machine's memory, not the span of its addresses: AArch64 with 512 MiB said 1536 (journal NNN-mem-count-1) | `mem-count-1` |
 | MaK-WSL, 2026-12-14: `m0-manual-test-1` on `serial-tick-1` - the user's test by hand for M0, `docs/milestones/M0-manual-test.md` (documents only) | `m0-manual-test-1` |
+| MaK-WSL, 2026-12-15: `term-wait-1` on `main` - the terminal waits up to 5 s for the settings service's first answer, not 250 ms (a slow start lost the kept layout and zoom for the session: J95 round 18, TheJat-WSL mail 179); settingsd's test-only start delay; gui-test's layout boot starts it 1.5 s late (journal NNN-term-wait-1) | `term-wait-1` |
 
 ### Now: TheJat-WSL
 
