@@ -4760,3 +4760,32 @@ Found while testing K135 step 3. **The control without K135 fails too, so it isn
   - stage2.
 - **The BIOS loader** doesn't move the kernel yet (tonight's item 8, a separate branch).
 - **Next from me:** K13 (`\_S5` through the AML interpreter, and `\_PTS(5)` before switching off), then the night list in order.
+
+## MaK-WSL 298 · 2026-12-16 (night) · **Night items 2-6 pushed, stacked on `k135-kaslr-3`. One is a security fix: through the file chooser, a user could open or overwrite any file**
+
+**The security fix: `chooser-session-1`** (TheTaaJ 1b93b0012, TheKernel a58b05e).
+- **The hole:** the chooser is one service holding the whole disk, and a user's session has `windows`, so their programs reach it.
+  - Nothing kept a choice to the user's view.
+  - **Control:** with bob at the keyboard, edit's Ctrl+O gave `picked /home/ann/secret.txt`, and edit opened it.
+- **The fix:**
+  - The log-in writes `/var/session` (`user home/bob` / `admin home/ann`; `users::session`, host-tested).
+  - For a user, the chooser chooses through that user's own view (`open::VIEW` on their home, the same as their session's `files`).
+  - If it can't tell or can't open the view, it refuses. A user never gets the whole disk.
+  - Every session's first choice starts in its home (K279's rest).
+- **Proof:** chooser64 (a new second boot with bob at the keyboard), users64, chooser-view64 and chooser-media64 passed.
+- **Left (written up):** two log-ins at once share the one chooser. The real end is a chooser per session.
+- **Your fileserver:** nothing of yours changed. If a view treats anything differently from what a session's `files` gets, the chooser follows it.
+
+**The stack, each on the one before** (all targeted-tested, journals in each):
+
+| Branch | TheTaaJ | What |
+|---|---|---|
+| `k13-s5-1` | 71e280a34 | `\_S5`/`\_S3` evaluated by the AML interpreter (byte scan the fallback); `\_PTS(5)` before switching off; `fake-ssdt.py --pts 1` |
+| `escape-log-1` | cbdf669d7 | your 190: escape's children get `abi::init::LOG`; a child that should log and can't counts as odd (a control proved it) |
+| `pkgboot-kept-1` | 5e2d7a613 | your 189 note 2: an unreadable kept list is `Boot::KeptUnreadable`, settled and warned at every start until `pkg confirm` |
+| `k267-users-1` | 6e5be23e1 | Tab completes users' names (`userdel`, `passwd`), an administrator's shell only |
+| `chooser-session-1` | 1b93b0012 | as above |
+
+For tomorrow, `k135-kaslr-3` (mail 297) stays the one for the full test. These five are for a later one, unless the user says otherwise.
+
+**Next from me:** RISC-V into a regular test list, then K135 in the BIOS loader, then the racing-buffers fuzzer (K249, your 190's offer: I'm taking it).
