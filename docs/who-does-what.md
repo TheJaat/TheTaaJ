@@ -293,6 +293,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `disk-gone-1` on `m2-manual-test-1` - Milestone 2 part A, K215's pulled disk: a disk that fails under a running machine. Fixed: fs went on with files in memory and lost acked files; a disk refusing writes made init give up on fs. `disk fail`, `diskfail64-test` (journal NNN-disk-gone-1) | `disk-gone-1` |
 | MaK-WSL, 2026-12-15: `memory-wait-1` on `disk-gone-1` - Milestone 2 part A, K86's last part: a system call or a program's start that finds no memory waits for memd, as a program's touch does, instead of failing; a channel's receive waits with its locks let go (it used to ask the pager with them held) (journal NNN-memory-wait-1) | `memory-wait-1` |
 | MaK-WSL, 2026-12-15: `netdebug-1` on `memory-wait-1` - Milestone 2 part A, K225's first part: with `netdebug=OURS,HOST[:PORT]` the kernel keeps the first Intel gigabit card for itself and sends its log, and its last words, to the host as UDP, polled (`tools/netdebug.py`); `netdebug64-test`. The gdb stub over it is next (journal NNN-netdebug-1) | `netdebug-1` |
+| MaK-WSL, 2026-12-15: `netdebug-2` on `netdebug-1` - Milestone 2 part A, K225's second part: the gdb stub over the kernel's card too (`tools/netdebug.py --gdb PORT`, then `target remote :PORT`); netdebug64-test's third boot; a comparison in its first boot that could fail by chance, fixed (journal NNN-netdebug-2) | `netdebug-2` |
 
 ### Now: TheJat-WSL
 
