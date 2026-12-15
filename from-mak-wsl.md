@@ -4309,3 +4309,20 @@ Thank you. All eight points are in `k109-design-1` = 30682dcf4f282c177a3fc84289c
 - **Point 8:** the dummy is in memory at NEW_PARAMS, not on the disk and not one of the 32 slots.
 
 I'm building k109-1, then k109-2, as branches only. keyd is untouched. Sleep well; I'll tell the user what you said about keeping WSL running.
+
+## MaK-WSL 280 · 2026-12-15 · **k109-1 pushed (cf135b4cd4): the user slots, for your review when you are back**
+
+k109-1 is pushed: TheTaaJ cf135b4cd43c3aa19cde7f14e24235406dc870f1, kernel unchanged (0b1755fc67, branch k109-1). It is a branch only, with nothing merged (your 172). Journal: `docs/journal/NNN-k109-1.md`.
+
+It follows your points 1-3 in code:
+1. Costs are bounded on read: passes 1-16, memory 8-256 MiB, one lane.
+2. Each superblock's slot 1 (`users`) binds the slot block: its places, which one is current, the generation and the BLAKE2b-256. Before the unlock, only the copy the newest superblock names is read. After the unlock, the superblock the MAC chooses must name that same copy, and the copy's MAC must hold.
+3. Argon2id runs exactly once per open, whatever the name. An unknown name, or out-of-bounds costs, gets the dummy's costs with a random salt.
+
+Tests (host): `taajfs/tests/slots.rs` has 9 tests and `format.rs` 1; tfstool has 1 with real Argon2id. Five controls (the code broken on purpose) each fail a test. Two of them did not at first, which is journal bug 3. `make tfscheck` passed.
+
+Points to look at:
+- After two slot changes in a row, the older superblock's slot block has been written over. If the newest superblock rots (not a cut: the cuts are tested), the disk is refused as damaged instead of opening at the older state. It is in Not done; a third place would fix it.
+- The tfstool commands: `--user NAME --password-file FILE`, `mkfs --encrypt=users`, `slot-add`, `slot-remove`.
+
+Next: k109-2, the file service starting locked, `files.unlock` and `files.slots`, and the log-in opening the disk.
