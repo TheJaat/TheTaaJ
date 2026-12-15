@@ -65,9 +65,9 @@ fn a_sealed_secret_goes_to_bytes_and_back() {
 // ---- against swtpm, if it is installed ----
 
 /// swtpm on a port of its own, its state in a directory of its own.
-struct Swtpm {
+pub(crate) struct Swtpm {
     child: Child,
-    port: u16,
+    pub(crate) port: u16,
     state: std::path::PathBuf,
 }
 
@@ -98,7 +98,7 @@ impl Swtpm {
         None
     }
 
-    fn tpm(&self) -> Tpm<Socket> {
+    pub(crate) fn tpm(&self) -> Tpm<Socket> {
         Tpm::new(Socket(TcpStream::connect(("127.0.0.1", self.port)).unwrap()))
     }
 }
@@ -110,7 +110,7 @@ impl Drop for Swtpm {
     }
 }
 
-struct Socket(TcpStream);
+pub(crate) struct Socket(pub(crate) TcpStream);
 
 impl Transport for Socket {
     fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
@@ -125,7 +125,7 @@ impl Transport for Socket {
     }
 }
 
-fn swtpm(name: &str) -> Option<Swtpm> {
+pub(crate) fn swtpm(name: &str) -> Option<Swtpm> {
     if Process::new("swtpm").arg("--version").output().is_err() {
         eprintln!("swtpm is not installed: the TPM tests are skipped");
         return None;

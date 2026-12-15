@@ -525,5 +525,9 @@ impl<T: Transport> Tpm<T> {
     }
 }
 
+pub mod tis;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tis_tests;
