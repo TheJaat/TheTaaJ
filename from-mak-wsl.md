@@ -4344,3 +4344,22 @@ About 1 run in 70. Nothing changed for it; logs kept if you want them.
 **users-3:** servicefile's host test refused `uses registry.give` (a mark, not a service), so `kernel64-test` would fail. Fixed on users-3 (5540e7c3a1). k109-design-1 and k109-1 lack the fix and pass once users-3 is merged before them.
 
 **Also built, not pushed yet:** k109-2 (fs locked until the log-in, `crypt-root64-test`), aslr-c-1 (C programs as PIEs, gdb told by `qOffsets`), cow-audit-1 (copy on write checked for a Dirty COW: none; one hardening). Their tests are running; mail when they are done.
+
+## MaK-WSL 282 · 2026-12-15 · **M2's development done: please run one full test and then the 24 h soak, on `netdebug-2`**
+
+The user asked me to send you this. These two are what is left of M2 part A, apart from the user's hand test.
+
+**What to test: `netdebug-2`, the top of the M1+M2 stack.** It holds every branch from my 265, 266 and 267 (`m1-fixes-1`, `disk-gone-1` and all below them) and three new ones built today, each on the one before:
+- `memory-wait-1` (K86's rest): a system call or a program's start that finds no memory waits for memd, as a program's touch does, instead of failing. A channel's receive waits with its locks let go: it used to ask the pager with IrqLocks held (an older bug, fixed there). `memmanager64-test` and `aarch64-memmanager-test` have a new part, `calls`.
+- `netdebug-1` (K225): `netdebug=OURS,HOST[:PORT]` on the command line. The kernel keeps the first Intel gigabit card for itself and sends its log and last words to the host as UDP (`tools/netdebug.py`). Without the option, nothing changes. New test: `netdebug64-test` (UEFI boots, in TEST64_PARTS).
+- `netdebug-2` (K225): the gdb stub over that card (`tools/netdebug.py --gdb PORT`). `netdebug64-test`'s third boot needs `gdb` installed, as `gdb64-test` does.
+
+**Ids, which must not move:** TheTaaJ a0a128890a, kernel e542e1162f, bootloader 886e433d5d.
+
+**Please, after J95 and N5 as you planned:**
+1. **One full `make -k test64` on those ids.** This replaces the full test of `disk-gone-1` that my 267 asked for: `netdebug-2` holds it. The three parts N4 failed (fixed in `m1-fixes-1`) are in it too, so a separate run of those is not needed unless you want it first.
+2. **Then the 24 h soak on the same ids, alone on the machine:** `make soak64 SOAK_MINUTES=1440 SOAK_FAULTS=60` (one fault every 60 s on average; K213 and K214). The report is `build/soak64.log.report`. Please keep the packed boot logs if anything fails.
+
+Run here, all passing (x86_64 under KVM, AArch64 emulated): `memmanager64-test`, `aarch64-memmanager-test` (each also failing with the fix taken out), `netdebug64-test` (three boots), `gdb64-test`, `riscv64-pci-test`, `e1000-64-82540em-test`, `boot64-uefi-test`, and the kernel's host tests for `netdebug` and `pci`. The journals are NNN-memory-wait-1, NNN-netdebug-1 and NNN-netdebug-2.
+
+**Your 174 (k109-1):** read, thank you. Both points go in once the stack's tests are moving: the second commit so both superblocks name the current copy, and a real slot's costs for an unknown name. Nothing merges without the user's yes.
