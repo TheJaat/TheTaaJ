@@ -392,6 +392,10 @@ struct Shell {
     /// A user's session's names, given by the registry (K108, users-3),
     /// for the start of its shell (`Grant::Given`) to take.
     given: Cell<Option<Handle>>,
+    /// If this shell is a user's session (K108): the names it has, asked
+    /// of the registry once. A session is a shell without
+    /// "init.services", which init's shell and an administrator's have.
+    session: RefCell<Option<Option<Vec<String>>>>,
     /// `exit` was refused once for stopped jobs (K45): the next line,
     /// if it is `exit` again, ends the shell and them; any other line
     /// clears it - as bash does.
@@ -2510,6 +2514,16 @@ impl Shell {
         }
     }
 
+    /// The names this shell has, if it is a user's session; None if not.
+    fn session_has(&self) -> core::cell::Ref<'_, Option<Vec<String>>> {
+        if self.session.borrow().is_none() {
+            let names = self.services.list().unwrap_or_default();
+            let session = (!names.iter().any(|name| name == "init.services")).then_some(names);
+            *self.session.borrow_mut() = Some(session);
+        }
+        core::cell::Ref::map(self.session.borrow(), |known| known.as_ref().expect("asked just now"))
+    }
+
     /// Asks init to start `name`, and returns the new process - not
     /// waiting for it. `image` is the program, read from its file; with
     /// none, init looks among the programs built into the kernel image.
@@ -2593,6 +2607,20 @@ impl Shell {
             &with_imaged[..]
         } else {
             names
+        };
+        // In a user's session (K108, users-3) a program is given what it
+        // asks for that the session has: its manifest's "proc" or "mnt",
+        // which a user is not given, are left out - the program then has
+        // no /proc, as any program without that name - not the whole
+        // start refused (users64-test's fourth run: every ls and cat).
+        let session_names: Vec<(&str, &str)>;
+        let has = self.session_has();
+        let names = match &*has {
+            Some(has) => {
+                session_names = names.iter().copied().filter(|&(_, old)| has.iter().any(|name| name == old)).collect();
+                &session_names[..]
+            }
+            None => names,
         };
         // The registry makes a channel on which only those names exist,
         // and the program gets it. With no names there is nothing to
@@ -4789,6 +4817,7 @@ fn main() -> i64 {
         extra,
         read_unsent: Cell::new(false),
         given: Cell::new(None),
+        session: RefCell::new(None),
         exit_warned: Cell::new(false),
         terminals: RefCell::new(Vec::new()),
         editor: RefCell::new(lineedit::Editor::new()),
