@@ -27,7 +27,17 @@ None found in what existed. Two of my own, found by the tests before the commit:
 - **A user could not open their own home to make files in it.** The home itself is not writable through its view (it must not be removed, renamed or chmod-ed). OPEN took that as "not writable" and refused a directory channel opened with WRITE. The fix: the home opens with the view's access. Each name sent on it is then checked as it comes, and the home's own mode, owner and times stay read-only. A test opens the home, makes a file through it, and is refused a CHMOD of the home.
 - **`home/ann/../bob/notes` passed the view's check,** because the string starts with `home/ann/`. The disk store refused `..` as a bad name, so nothing leaked, but the view relied on that. `resolve` now refuses `.` and `..` itself, before the view looks, for every node. A test tries five such names with READ, WRITE and RENAME.
 
-## TheJat-WSL's review (mail 163)
+## TheJat-WSL's review of the code (mail 164)
+
+They ran the 193 tests in a worktree of their own, and found one hole and three places that did not fail closed. All are fixed, each with a test (198 now):
+
+- **A held view came back with any home it was given.** `Nodes::restore`, `Watcher::restore` and `Live::restore` made a view of whatever home the record said. With an empty home, every path was "in the home": every home shown, everything but the root writable. A record cut before its home came back as a node of the root. Their probe was a record with path "", a 0 byte and home "". **Fixed:** `View::restore` takes only `home/NAME`, NAME a user's name (lower case, as the user list keeps it). Node and watch records carry a "has a view" bit, so a record cut before its home, or a home without the bit, is dropped. Test: `a_held_record_never_comes_back_as_a_view_of_more`, with 10 damaged node records, 6 watch records and 2 live ones.
+- **The private list, on a failed read,** hid only itself, so `etc/users` showed through a view while the disk was gone. It also dropped lines past 64 or 4096 bytes, and read once where a store may give fewer bytes. **Fixed:** it is read to its end. Too long, not text, or `/`: an error. A new view is then refused with the read's error. A held view coming back while the list cannot be read shows only the home, so a session's open files live through a disk that went away (disk-gone-1). Tests: `a_private_list_that_cannot_be_read_whole_refuses_the_view`, and `a_private_list_is_read_to_its_end_and_a_failed_read_hides_all_but_the_home` (reads of 3 bytes, then a disk error).
+- **A store that folds case** (FAT, exFAT, NTFS) answers `HOME/BOB` as `home/bob`, and the view compares bytes. **Fixed:** `Store::exact_names`, false unless a store says so. TaajFS, the memory store and the gone disk's stand-in say so; a view is refused (NotSupported) and not restored on any other. Test: `a_store_that_folds_case_has_no_views`.
+- **A directory's size counted the users:** STAT of `home` through a view. **Fixed:** a directory outside the home says size 0 through a view, in STAT, LIST, OPEN's and WATCH's answers. Test: `a_view_does_not_count_the_users`.
+- Noted for users-3: OPEN_MAX and WATCHES_MAX are shared by every channel, so one session can use them all up; users-3 gives each view a share.
+
+## TheJat-WSL's review of the design (mail 163)
 
 Twelve points, four of them holes. The design answers each. users-1 carries the tests for points 1, 2, 8 and 9:
 
@@ -44,7 +54,7 @@ Twelve points, four of them holes. The design answers each. users-1 carries the 
 
 ## How I checked it
 
-- `cd fileserver && cargo test`: 193 tests pass (183 before), 10 new:
+- `cd fileserver && cargo test`: 198 tests pass (183 before), 15 new; 10 were in the first commit:
   - `view`: 3, the rules on paths, and a missing or overlong private list;
   - `nodes`: 7, covering opening a view, every request kind inside, outside and hidden, links, LIST paging, QUERY and LIVE, watches, the hold, and open files moved away.
 - `cargo check --release --bins` in `user`: every program builds.

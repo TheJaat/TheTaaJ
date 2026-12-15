@@ -183,6 +183,11 @@ impl<D: BlockDevice> DiskStore<D> {
 }
 
 impl<D: BlockDevice> Store for DiskStore<D> {
+    /// K108's views: TaajFS keeps names as they are written.
+    fn exact_names(&self) -> bool {
+        true
+    }
+
     /// The volume is this service's alone: every change to it is a
     /// request, seen by the MAP cache (J79).
     fn shares_maps(&self) -> bool {

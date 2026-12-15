@@ -169,10 +169,11 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// How a hold keeps it (K146): 1 for a directory or 0, the path; then,
-    /// with a view, a 0 byte and the view's home (no path holds a 0).
+    /// How a hold keeps it (K146): 1 for a directory or 0, with VIEWED
+    /// added if it has a view; the path; then, with a view, a 0 byte and
+    /// the view's home (no path holds a 0).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = alloc::vec![u8::from(self.directory)];
+        let mut bytes = alloc::vec![u8::from(self.directory) | if self.view.is_some() { VIEWED } else { 0 }];
         bytes.extend_from_slice(self.path.as_bytes());
         if let Some(view) = &self.view {
             bytes.push(0);
@@ -184,16 +185,28 @@ impl Watcher {
     /// A watch a hold kept, on `channel` under `key`: None if the bytes
     /// are not one.
     pub fn restore(store: &mut impl Store, bytes: &[u8], channel: u64, key: u64) -> Option<Watcher> {
-        let (&directory, rest) = bytes.split_first()?;
-        let (path, home) = match rest.iter().position(|&b| b == 0) {
-            Some(at) => (&rest[..at], Some(core::str::from_utf8(&rest[at + 1..]).ok()?)),
-            None => (rest, None),
+        let (&first, rest) = bytes.split_first()?;
+        if first & !(1 | VIEWED) != 0 {
+            return None;
+        }
+        // A view's record cut before its home, or a home that is no
+        // home: dropped, never a watch that hears of more.
+        let (path, home) = match (rest.iter().position(|&b| b == 0), first & VIEWED != 0) {
+            (Some(at), true) => (&rest[..at], Some(core::str::from_utf8(&rest[at + 1..]).ok()?)),
+            (None, false) => (rest, None),
+            _ => return None,
         };
         let path = String::from(core::str::from_utf8(path).ok()?);
-        let view = home.map(|home| View::new(store, home));
-        Some(Watcher { channel, path, directory: directory == 1, key, overflowed: false, view })
+        let view = match home {
+            Some(home) => Some(View::restore(store, home)?),
+            None => None,
+        };
+        Some(Watcher { channel, path, directory: first & 1 == 1, key, overflowed: false, view })
     }
 }
+
+/// A held watch's first byte (`Watcher::to_bytes`): it has a view.
+const VIEWED: u8 = 2;
 
 /// `change` as a view sees it (K108): what goes out of sight is removed
 /// for it, what comes into sight is made, and the rest it never hears of

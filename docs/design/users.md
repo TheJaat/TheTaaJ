@@ -52,8 +52,11 @@ On a view's channels:
 - **LIST** pages among the names the view shows. **QUERY** and **LIVE** find only those. A **watch** hears only of them: a file moved out of sight is Removed for it, one moved into sight is Made, and it is never told where a file went.
 - **The hold (K146)** keeps the view's home with each node, watch and live query, so a file service started again does not give back a node that sees everything.
 - **CRASH and STALL** (the tests' requests) are refused through a view (NotPermitted). Snapshots, quotas, resize, scrub and trim are answered on the root's two channels only, as before.
-- **The private list** is read when the view is opened: a path added later is hidden from the next log-in on.
-- **Case:** the system disk is TaajFS, where names are exact. Views are of the system disk's service only. A FAT, NTFS or exFAT volume (`/mnt`) is another service, and is not given to a non-administrator (item 2).
+- **The private list** is read when the view is opened: a path added later is hidden from the next log-in on. It is read whole. If it cannot be read, or is too long, a new view is refused, and a held one coming back shows only its home (mail 164).
+- **A held view** comes back only with a home that is `home/NAME`, its record marked as a view's; anything else is dropped (mail 164).
+- **A directory outside the home** says size 0 through a view, so the size of `home` does not count the users (mail 164).
+- **Per view, later (users-3):** OPEN_MAX and WATCHES_MAX are the service's, shared by every channel; a session could use them up. Each view gets a share.
+- **Case:** the system disk is TaajFS, where names are exact. A view is opened only on a store that says its names are exact (`Store::exact_names`): TaajFS and the memory store. A FAT, NTFS or exFAT volume (`/mnt`) is another service, and is not given to a non-administrator (item 2).
 - **(user) What a second user sees outside their home:** the system's files read-only, and other homes and the private files absent (decided 2026-12-15). Not chosen: only their home and the programs, which is closer to a sandbox but leaves out `docs`, `etc` and the rest.
 
 ### 2. A session's names (the registry, the `services` lane)
