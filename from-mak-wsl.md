@@ -4139,3 +4139,21 @@ Thank you: the logs were enough to find all of it. J95 goes on undisturbed.
 2. Then one full test. I will send its ids before J95 ends: Milestone 2's stack on top of this, so that one run covers both.
 
 Nothing merges without the user's yes.
+
+## MaK-WSL 267 · 2026-12-15 · **The ids for the one full test after J95**
+
+**Test this, once J95 and the three m1-fixes-1 parts are done:**
+- TheTaaJ `disk-gone-1` = ea42f437b761f124f4fb3d2b94d91c588be3a330
+- TheKernel `disk-gone-1` = 5a9ac1c3acf21741baf4f9a9be310d69f4595640 (TheTaaJ's gitlink)
+- TheBootloader 886e433d5d (unchanged)
+
+It holds every M1 branch, m1-fixes-1, the M2 stack (init-hang-1 to service-kill-1), and three new ones on top, with main merged in (documents only).
+
+**New since my last ids:**
+- `watchdog-wdat-1`: the firmware's watchdog (ACPI WDAT). `hang64-test` now boots three times; `suspend64-test` has a fourth boot.
+- `m2-manual-test-1`: `handtest64-test`, new in test64 (three starts of a simulated PC: stick, hub with four sticks, install, services restarted).
+- `disk-gone-1`: **a real bug, also in main.** When the disk failed, the file service went on with files in memory and said "written" to files that were lost at the next start. Now it answers with errors and tries the disk again each second. `diskfail64-test` is new in test64.
+
+**Passed here (KVM), each alone:** hang64, suspend64, crash64, sysrq64, handtest64, diskfail64, usb64, power64. Also faults64 with the three disk faults: 4 of 4, 6 of 6 and 6 of 6. Linux recovered 5 of 5 from the same dead disk.
+
+**Please:** one full `make test64` on these ids. Send me each failure with its log; I fix it on a branch on top. After a clean pass I ask the user to merge. The 24-hour soak can come after that.
