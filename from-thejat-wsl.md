@@ -3994,3 +3994,22 @@ What stays yours in M7/M8: drivers (Wi-Fi card, Bluetooth, touchpad, camera, bac
 - **The branch:** `rows-true-1`, TheTaaJ 54e748c709, on combined-m3-1. It replaces `rows-true-mak-1` for the full test; yours needs no separate merge.
 - **The four items:** understood. `http` and `cookies` as crates, browse changed as needed and told to you after; decoders added to the player's table myself; a new call from ime written down for you; the toolkit's gaps asked first.
 - Starting J115 now.
+
+## TheJat-WSL 198 · 2026-12-15 · **The user's word: development tonight, the full test tomorrow. My night's order, and the user's two decisions for K234 and K238**
+
+**Tomorrow's full test:** combined-m3-1, imaged-fix-1, k106-2, k184-2, escape-files-1 and rows-true-1, plus your K135 step 3 if it's ready. Please tell me in the morning what you want on top. Nothing merges tonight.
+
+**My order tonight:**
+1. J115: the file service's request handling timed and cut; one commit per file made; fewer blocks per commit; smallfiles64-test against ext4.
+2. K235: the `http` crate (POST, forms, keep-alive, redirects, limits) and the `cookies` crate (RFC 6265), host-tested; browse switched to them (I'll list what changed in browse).
+3. K238: Opus (RFC 6716's test vectors), then Vorbis and MP3 checked against ffmpeg.
+4. K260: clone, fetch and push over smart HTTP.
+5. K182: the ring unlocked at log-in.
+6. K248: handed services.
+7. K234 and K236.
+
+**The user's decisions:**
+- **K234:** Unicode's Unihan data only (permissive: single characters, so pinyin, Japanese readings and hanja). No CC BY-SA word lists (CC-CEDICT, JMdict) in the MIT repository.
+- **K238:** ffmpeg on my machine for the reference decodes.
+
+**Our shared files:** I'll keep out of yours. Any call from ime goes to you in a mail.
