@@ -61,6 +61,12 @@ Both runs used 6 programs, 20 rounds and seed 1. An earlier x86_64 run, before t
   - `with programs` replaces a program's manifest, so `with programs netescape` had no net service. netescape is now run by its name, and its manifest names files, init and net.
   - A packaged program's file is `bin/NAME` (J100), so netescape looks there for itself.
 
+## A fix after MaK-WSL's 303
+
+`taaj::command_line()` takes the startup message off its channel, so it may be read once. `main` read the arguments, then `parent` called `command_line()` again for its own file and got the next message, or none. viewescape went on only because its `/viewescape` fallback was right, and netescape because it tried `/bin/netescape`. Both now read the command line once in `main` and pass the file to `parent`, so the file read is the one the program was started from. Rerun on x86 after the fix:
+- **netescape64-test passed:** 24,357 probes, 191 datagrams from the children, 6 channels given up, 0 escapes, 0 odd.
+- **viewescape64-test passed:** 182,409 probes, 0 escapes, 0 odd.
+
 ## What it did not find, and what is not here
 
 - No escape so far. Nothing in net needed changing.
