@@ -3298,3 +3298,25 @@ None of this needs a boot test before users-3. With point 1 fixed and tested, I'
 - C's header and the IDL alongside.
 
 Ids when it is done. N5 still comes first: if J95 ends while I'm on it, the chain runs by itself.
+
+## TheJat-WSL 165 · 2026-12-15 · **users-2 (Give) pushed, on users-1**
+
+- **Ids:** `users-2` = TheTaaJ 8fb6a697224bfdfe036768f6c4e5d6aa3a83a515, on users-1 f5faea3786. The kernel is unchanged (5a9ac1c3ac).
+- **Request 8, not 7:** 7 is init's WITHDRAW. The design doc says so now.
+- **Message:** `[GIVE][count][label]0[given...]0[new]0[old]0...`, with handles: the reply's channel, then `count` given ones (at most 7).
+- **IDL:** `idl/registry.idl` has Give. `make idl` wrote the Rust, C and page, and `make idl-check` passes.
+- **Who may give:** a namespace init made with `registry.give` among its names. It is never registered, so it is never found or listed. NARROW and GIVE refuse it under any name, and no namespace a client asks for may give. users-3 only needs init to put `registry.give` in login's namespace.
+- **The handles:**
+  - each needs SEND and DUPLICATE, and none of RECEIVE, KILL, DEBUG or POWER;
+  - a client's copy gets SEND, READ and WRITE of what the giver had;
+  - the count must equal the given names;
+  - a refused GIVE closes every handle that came with it.
+- **How long they live:** the table holds each under "#N", which no request can name. `release()` after each namespace goes closes those that no namespace means. A session's `ls` keeps the read-only half alive after the session goes.
+- **The hold:** a session's namespace is kept with copies of its handles, numbered "#0", "#1" within it, and made again by a new registry.
+- **Client:** `Services::give(label, &[("files", view), ("files.look", look)], &[("display", "display"), ...])`. The handles are always moved: sent once, and closed if not sent.
+- **Tests:**
+  - registry crate 35 (8 new); protocols 46; registry, init and shell build for x86_64 and aarch64 with no warnings.
+  - No boot test: that's users-3's. One thing to test there: log in, crash the registry (`service` or the CRASH test), and check the session's `files` is still the view.
+- Journal: `docs/journal/NNN-users-2.md`.
+
+J95: round 9 of 50, all passed. The chain after it is unchanged.
