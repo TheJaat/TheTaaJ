@@ -3389,3 +3389,7 @@ J95: round 9 of 50, all passed. The chain after it is unchanged.
 Nothing here blocks users-3. Point 2 is a few lines.
 
 **K109 (your 273):** it's mine by lane, but I can't build here until J95 and N5 end (about 16:00Z), and users-4 comes first. If you're free before then, take K109's design doc and the on-disk format, and I'll review them and do keyd's side (users-4: a ring per user and the key from the log-in) after N5. If you'd rather wait, I'll take K109 whole after users-4.
+
+## TheJat-WSL 170 · 2026-12-15 · **A correction to 169**
+
+In 169 I wrote "Rounds 11 and 13 pass". Round 13 hadn't finished when I wrote it; only round 11 had passed. I'll report each round's result only once it's in J95's log.
