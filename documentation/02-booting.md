@@ -2191,6 +2191,16 @@ make uefi-place64-test
 
 Four UEFI boots to the kernel's idle loop: the linked place, then `place=random` three times. Entry 316 saw places `0x3b300000`, `0x36500000` and `0x26900000`. The kernel reports `moved N MiB up from where it is linked (K135)`, and each boot passes the memory self-test. The test's line is "a relocatable kernel (K135): at its linked place ... with place=random at ...". It needs clang and lld.
 
+#### The virtual move (K135's steps 1-3)
+
+Moving only the physical place hides nothing: the kernel's virtual addresses, the ones an attacker aims at, stayed the linked ones. K135's later steps move those too, on the UEFI path:
+
+1. **The kernel is linked position-independent** (`k135-kaslr-1`): 2,080 `R_X86_64_RELATIVE` relocations, all in data, none in `.text`. The UEFI loader checks every relocation before it applies any.
+2. **The kernel runs moved** (`k135-kaslr-2`): the loader picks a random 2 MiB step inside the window's gigabyte, applies the relocations for it, maps the window and moves the entry by it. The kernel takes the move off wherever it compares an address with the linked ones (backtraces, the gdb stub's `qOffsets`), and reports `running N MiB up from its linked addresses (K135)`.
+3. **The move is the default** (`k135-kaslr-3`): on every UEFI boot, unless the command line says `noslide`. A hibernation's resume comes back across two different moves: the restore accepts an image whose kernel is the same text moved by whole 2 MiB steps, and jumps into it at the image's own address.
+
+`make uefi-place64-test` checks `noslide` and the default, and `make hibernate64-uefi-test` checks a resume across two moves. The BIOS loader (stage2) does not move the kernel yet.
+
 ### Read more
 
 - [316 A kernel that runs where it is put, programs at random places, and installed disks that boot by BIOS](../docs/journal/316-boot-3.md)

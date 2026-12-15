@@ -1947,11 +1947,25 @@ logspace64-test: iso64 cprogs64 tfstool-rs
 # and checked on the next boot (scripts/hibernate-test.sh), on a test
 # disk big enough for it (256 MiB of blocks).
 HIBERNATE64_LOG = $(BUILD_DIR)/hibernate64.log
-.PHONY: hibernate64-test
+.PHONY: hibernate64-test hibernate64-uefi-test
 hibernate64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(HIBERNATE64_LOG).disk,65536)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_LOG).disk $(HIBERNATE64_LOG)
 	@echo "hibernate64-test passed"
+
+# The same through the UEFI loader (K135, k135-kaslr-3): it moves the
+# kernel's addresses to a random 2 MiB step on every boot, so the boot
+# that resumes runs its kernel elsewhere than the one that hibernated -
+# and must jump into the image's kernel at the image's own address. The
+# script checks each boot's kernel line says it was moved.
+HIBERNATE64_UEFI_LOG = $(BUILD_DIR)/hibernate64-uefi.log
+hibernate64-uefi-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(HIBERNATE64_UEFI_LOG).disk,65536)
+	@QEMU_ARGS="-bios $(OVMF)" UEFI=1 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_UEFI_LOG).disk $(HIBERNATE64_UEFI_LOG)
+	@echo "hibernate64-uefi-test passed"
 
 TOP64_LOG = $(BUILD_DIR)/top64.log
 top64-test: iso64 cprogs64 tfstool-rs
@@ -5620,6 +5634,7 @@ TEST64_PARTS = \
 	aarch64-log-test \
 	top64-test \
 	hibernate64-test \
+	hibernate64-uefi-test \
 	aarch64-top-test \
 	sysinfo64-test \
 	aarch64-sysinfo-test \
