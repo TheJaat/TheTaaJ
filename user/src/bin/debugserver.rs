@@ -210,6 +210,15 @@ impl Debugee for Program {
         Some(Slots { execute: (0..execute).collect(), watch: (first_watch..first_watch + watch).collect() })
     }
 
+    /// Image 0's bias: the program's own (its libraries' come after it;
+    /// gdb is told of them another way, not yet). An older kernel without
+    /// IMAGES: None, and gdb takes the addresses as linked.
+    fn load_bias(&mut self) -> Option<u64> {
+        let mut bias = [0u8; 8];
+        let count = taaj::process_debug(self.process, op::IMAGES, 0, bias.as_mut_ptr() as u64, 1).ok()?;
+        (count >= 1).then(|| u64::from_le_bytes(bias))
+    }
+
     fn set_hardware(&mut self, slot: u64, address: u64, kind: Hardware, length: u64) -> bool {
         use abi::debug::hw;
         let kind = match kind {

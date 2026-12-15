@@ -345,6 +345,14 @@ pub trait Debugee {
     fn hardware_slots(&mut self) -> Option<Slots> {
         None
     }
+    /// What was added to every address the program was linked at (K25:
+    /// a position-independent program is put somewhere new at every
+    /// start); None if the debugee cannot say. `qOffsets` gives it, and
+    /// gdb and lldb move the program's symbols by it - without it they
+    /// would look for every function and variable where it was linked.
+    fn load_bias(&mut self) -> Option<u64> {
+        None
+    }
     /// Sets slot `slot` to `kind` at `address`, `length` bytes (0: the
     /// CPU's own for an instruction); address 0 clears it.
     fn set_hardware(&mut self, _slot: u64, _address: u64, _kind: Hardware, _length: u64) -> bool {
@@ -778,6 +786,10 @@ impl<D: Debugee> Server<D> {
             // Started by this server: killed when gdb quits.
             b"qAttached" => b"0".to_vec(),
             b"qSymbol::" => b"OK".to_vec(),
+            // One bias for the whole program: it is moved as one piece.
+            // Not known: no answer (the packet is not supported), and the
+            // debugger takes the addresses as linked.
+            b"qOffsets" => self.debugee.load_bias().map_or_else(Vec::new, |bias| format!("Text={bias:x};Data={bias:x};Bss={bias:x}").into_bytes()),
             b"qHostInfo" => format!("triple:{};ptrsize:8;endian:little;", hexs(arch.triple())).into_bytes(),
             b"qProcessInfo" => format!("pid:{pid:x};triple:{};ptrsize:8;endian:little;", hexs(arch.triple())).into_bytes(),
             _ => Vec::new(),

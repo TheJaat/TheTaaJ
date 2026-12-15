@@ -36,6 +36,8 @@ struct Pretend {
     hardware_refuses: bool,
     /// The region it says it knows, if any (`Debugee::region`).
     known: Option<Region>,
+    /// Its load bias, if it says one (`Debugee::load_bias`).
+    bias: Option<u64>,
 }
 
 impl Pretend {
@@ -68,6 +70,7 @@ impl Pretend {
             step_fails: false,
             known: None,
             hardware_refuses: false,
+            bias: None,
         }
     }
 
@@ -199,6 +202,9 @@ impl Debugee for Pretend {
     }
     fn region(&mut self, address: u64) -> Option<Region> {
         self.known.filter(|r| (r.start..r.start + r.size).contains(&address))
+    }
+    fn load_bias(&mut self) -> Option<u64> {
+        self.bias
     }
     fn hardware_slots(&mut self) -> Option<Slots> {
         self.hardware.map(|_| Slots { execute: alloc::vec![0, 1, 2, 3], watch: alloc::vec![0, 1, 2, 3] })
@@ -777,6 +783,20 @@ fn hardware_breakpoints_and_watchpoints() {
 }
 
 #[test]
+fn qoffsets_says_where_the_program_was_put() {
+    // A position-independent program, put at a bias of its own (K25).
+    let mut pretend = Pretend::new(Arch::X86_64);
+    pretend.bias = Some(0x7f3a_1c40_0000);
+    let mut server = Server::new(pretend);
+    assert_eq!(answer(&mut server, "qOffsets"), "Text=7f3a1c400000;Data=7f3a1c400000;Bss=7f3a1c400000");
+    // A program run where it was linked: said as 0, not left out.
+    let mut pretend = Pretend::new(Arch::Aarch64);
+    pretend.bias = Some(0);
+    let mut server = Server::new(pretend);
+    assert_eq!(answer(&mut server, "qOffsets"), "Text=0;Data=0;Bss=0");
+}
+
+#[test]
 fn what_a_program_without_the_new_calls_gets() {
     let mut server = Server::new(Bare(Pretend::new(Arch::X86_64)));
     let mut answer = |packet: &str| match server.handle(packet.as_bytes()) {
@@ -787,6 +807,7 @@ fn what_a_program_without_the_new_calls_gets() {
     assert_eq!(answer("qfThreadInfo"), "m1");
     assert_eq!(answer("Hg2"), "OK", "no ids: any thread is the one");
     assert_eq!(answer("Z1,400010,1"), "", "no slots");
+    assert_eq!(answer("qOffsets"), "", "no load bias: qOffsets not supported");
     assert_eq!(answer("s"), "resumed", "stepped in software");
     assert_eq!(server.debugee.0.code[1], 0xcc);
     assert!(!Bare(Pretend::new(Arch::X86_64)).set_hardware(0, 1, Hardware::Write, 4));
