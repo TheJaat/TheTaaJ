@@ -2355,6 +2355,7 @@ kernel64-test:
 	cd ssh && cargo test --release --features audited
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited
+	cd users && cargo test
 	cd tools/pkgtool && cargo test
 	cd tools/mkiso && cargo test
 	cd syslog && cargo test
