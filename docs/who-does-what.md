@@ -292,6 +292,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-14: `m2-manual-test-1` on `watchdog-wdat-1` - the user's tests by hand of Milestones 1 and 2, the simulated PC they are done on (`make pc64`, `make run64-pc`), and a test that types their steps (journal NNN-m2-manual-test-1) | `m2-manual-test-1` |
 | MaK-WSL, 2026-12-14: `disk-gone-1` on `m2-manual-test-1` - Milestone 2 part A, K215's pulled disk: a disk that fails under a running machine. Fixed: fs went on with files in memory and lost acked files; a disk refusing writes made init give up on fs. `disk fail`, `diskfail64-test` (journal NNN-disk-gone-1) | `disk-gone-1` |
 | MaK-WSL, 2026-12-15: `users-1` on `disk-gone-1` - Milestone 3, K108's first step: a user's view of the disk, kept by the file service (`open::VIEW`): their home, the system read only, other homes and private files not there; reviewed by TheJat-WSL (mail 163); design `docs/design/users.md` (journal NNN-users-1) | `users-1` |
+| MaK-WSL, 2026-12-15: `users-3` on `users-1` with `users-2` - K108's log-in: the `users` crate (the list, Argon2id 64 MiB, waits), the log-in in the first terminal's shell once a user is made, `useradd`/`userdel`/`passwd`/`users` for an administrator, a user's session from Give (their view, own /tmp, the table's names); `users64-test` (three boots) in test64 (journal NNN-users-3) | `users-3` |
 
 ### Now: TheJat-WSL
 

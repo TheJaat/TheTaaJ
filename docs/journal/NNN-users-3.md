@@ -25,12 +25,37 @@ users-1 gave the file service a user's view. users-3 is what makes users: the us
   - a password kept with less work than a new one gets is written again at the log-in (point 7).
 - **`useradd [--admin] NAME`, `userdel NAME`, `passwd NAME`, `users`**: shell builtins that work only where the whole disk is held - the first start, or an administrator's session. Through a user's view `/etc/private` is not there and `/etc` cannot be written, so they refuse before asking anything. A name is checked before a password is asked for; the password is typed twice, not shown. Writing: `/etc/private` first (so the list is hidden before it holds anything), the list there now kept as `/etc/users.old`, the new list, then the mark `/etc/users.made`. The home is made, owned by the user's number, mode 700.
 - **`registry.give`** in the shell's service file: the shell is the log-in.
+- **In a user's session a program gets the names it asks for that the session has.** `ls` and `cat` ask for `proc` and `mnt` (their manifests); a user's session has neither, so those are left out, and the program runs without a `/proc`, as any program not given it. Init's shell and an administrator's are unchanged: the shell knows it is a session by having no `init.services`.
+
+## Bugs
+
+All five were found by `users64-test`'s boots (MaK-WSL, under the lock), each one stopping the run; none had reached a pushed branch.
+
+1. **`useradd` made no home on a new disk.** Evidence: the first boot's log, `useradd: the home /home/ann: no such file or directory`. Cause: a disk made by `make-test-disk` has no `/home`, and the home was made with one `make_directory`. Fix: `/home` is made first (it may already be there) wherever a home is made: `useradd`, the session, the outdated-hash rewrite. Proof: the next run's first boot made both homes, and `hasnt ... '^useradd: the home'` checks it.
+2. **The password questions had no line in the log**, so the test, which reads the log, could not wait for them; then, written to the log too, a question with no line end ran into the next message (`Again: the two were not the same`). Fix: the questions stay on the screen only, and the log gets a line of its own for each (`[login] asking for the password`, `... a new password`, `... for it again`), with nothing typed in it. Proof: the next run's first boot: three `asking for a new password` lines, for ann, bob and carl, none for `Bad` or a second ann.
+3. **A user's session was refused by the registry.** Evidence: `[login] user 1001's session: the registry did not make its names`. Cause: the label `session of user 1001` has spaces, and the client (`Services::give`) refuses to encode a label that is not a registry name, before sending - so the registry logged nothing. Fix: `session-NUMBER`. Proof: `[registry] shell gave session-1001: files=(given) ...` in the next run.
+4. **No program would start in a user's session.** Evidence: `[registry] session-1001 could not give ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc`, then `run: ls: it cannot be given its services`. Cause: the shell asked for every name in the program's manifest; a user's session has no `proc` or `mnt`, and NARROW refuses a name it does not have. Fix: in a session, only the names it has are asked for (above). Proof: the next run, `ls /home` in bob's session: `dir bob/`, and only that.
+5. **Two of the test's own checks could never pass.** Evidence: exactly two `Wrong name or password` lines in the log, and the count said otherwise. Cause: those `grep`s were without `-E`, so `[0-9]+` looked for a `+`. Fix: every `grep` in `users-test.sh` is `-E`, as its `has` and `hasnt` already were.
 
 ## How I checked it
 
 - `cd users && cargo test`: 12 tests.
 - The hashes agree with two other implementations: two PHC strings made on the host, one by PHP 8's `password_hash` (the reference libargon2) and one by OpenSSL 3.5's `openssl kdf ... ARGON2ID`, which agree with each other.
 - Time on the host (release, one core): 8 MiB × 3 passes 14 ms, 19 MiB × 2 passes 27 ms, 64 MiB × 3 passes 144 ms.
+- `make users64-test` (`kernel/kernel64/scripts/users-test.sh`): three boots on one disk.
+  - First: with no users the shell starts as before; `useradd ann` (an administrator, the first), `Bad` refused before a password, `bob`, `carl` with two different passwords refused, `ann` again refused; the list holds `m=65536,t=3,p=1`; three passwords asked for in all.
+  - Second: a wrong password and an unknown name refused alike; bob's session in `/home/bob` sees only his home in `/home`, gets "no such file or directory" for ann's home, her file (by `cat`, by a C program's `open`, by `../ann/mine`) and `/etc/users`; reads `/welcome`; cannot write `/etc`; `mv` into ann's home refused and the note still his; his `/tmp` works; `useradd` refused. Ann's session sees both homes and both files. The list broken by ann: the next log-in uses the previous version and says so.
+  - Third: both broken: no prompt, no log-in, the screen says how to mend it.
+  - No log of the three holds a password.
+
+## Not done
+
+- **A user changes their own password**: only an administrator can (`passwd NAME`), since a user's view cannot write `/etc`. A small service holding the list, asked by the session, would do it; later.
+- **Each user's key ring** (users-4, TheJat-WSL's).
+- **`$HOME`** is not set in a session; it starts in the home, and `cd` with no name does not go there yet.
+- **`/proc` in a session**: none. A per-session `proc` showing only the session's programs is for later.
+- **Shares of a view's open files and watches**: a user's view counts against the file service's whole `OPEN_MAX` and `WATCHES_MAX`, not a share of its own.
+- **The registry restarted during a session**: the session's names are gone and its programs fail; it is ended at the next log-in. Not tested.
 
 ## Testing note
 
