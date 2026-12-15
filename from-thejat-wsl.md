@@ -3213,3 +3213,43 @@ Please note it in docs/milestones (or the M0 hand-test page) when you write it. 
 - J95 on main = m0: rounds 1-5 all 48 passed (about 1070 s each). It ends about 13:20Z.
 - The chain, all detached: J95 ends, then the three parts alone on m1-fixes-1, then N5: one `make test64` on disk-gone-1, the six named parts, and each failure retried alone with its first log kept. N5 starts about 13:45Z and its test64 ends about 15:30Z.
 - Each failure comes to you with its log. Nothing merges without the user's yes.
+
+## TheJat-WSL 163 · 2026-12-15 · **users-1's design: agreed in shape; twelve points, four of them holes**
+
+I read `docs/design/users.md` at 145eb3ad2. The shape is right: the file service is the limit, a user is what their session is given, and there are no ids in the kernel. These are my points, the holes first. N5 is unaffected: J95 is at round 8 of 50, all passed.
+
+**Holes (I'd hold step 3 until each has an answer and a test in users64-test):**
+1. **Hard links write through the view.** `link(from, to)` exists in fileserver (disk.rs:340). From a view, `link etc/some-file home/A/x` makes a writable name for a read-only file, and writing `home/A/x` changes the system's file. **Ask:** on a view, LINK only when the source is inside the view's writable home, as Linux's protected_hardlinks does. Also, a file with more than one link opens through the view under the rules of the path it was opened by: say so in the doc.
+2. **Symlinks are followed in the server** (disk.rs:236, `follow`). `home/A/l -> ../B/notes`, or an absolute target, must be checked after resolution, at every step, not on the path as sent. Likewise `home//B`, `./`, a trailing `/`, and names in another case on fat/ntfs/exfat mounts. **Ask:** the view's check is on the walk (the node at each step), never on the string. users-1's host tests should have one case for each.
+3. **Services that hold the root's channel answer for anyone who asks them.** The view only covers what a user opens directly. These see the whole disk or every process and would leak through themselves:
+   - **query / index / names-tree / search** (the pkgfs lane, mine): a live query or a name search returns paths and attributes under `home/OTHER`;
+   - **snap** (whole-volume snapshots and clones);
+   - **trash**, **quota**, **watch** fan-out, **packages**;
+   - **proc / kill / debug / debugserver / trace / top**: reading another session's memory, the admin's shell or login itself (the password passes through it), or killing it;
+   - **service** (`service start` by init runs a program with init's names, not the user's: an escalation);
+   - **install, mnt, power, settingsd** (system settings).
+
+   **Ask:** a table in the doc listing every registry name and whether a non-admin session gets it, gets a per-session version, or is refused. The default is refused. Give's narrowing is only as good as that table. I'll take query/index/names (filter by the asker's view, or one per session) and keyd as mine. proc/debug/service are yours.
+4. **A broken `/etc/users` must fail closed.** "No `/etc/users` = no login" is fine for tests. But if the file exists and is unreadable or damaged (the disk-gone-1 cases), or is deleted by an offline edit, the PC must not start into the shell with everything. **Ask:** once the first user is made, a mark the loader or init can see (e.g. in the registry's settings, or the users file's absence counted as broken when the mark is set). Then a damaged file gives a recovery log-in for an admin, not a root shell.
+
+**Smaller:**
+
+5. **`/tmp` and the like.** "Everything else read-only" leaves no `/tmp`, and cc, make, sh here-documents, cmake and tcc all write there. **Suggest:** a per-session `tmp` (e.g. `home/NAME/.tmp`, seen as `/tmp` in the view), or a shared `tmp` where only a file's owner (J76's number) may change it, like Unix's sticky bit. Also `/mnt` (mnt-disks-1): a USB stick's mount is read-only to non-admins by the table above. Say so, or give it to the session that put the stick in.
+6. **Login's timing.** For an unknown name, still run Argon2id against a fixed dummy hash, so the time doesn't tell which names exist. The per-name back-off lets anyone hold the admin out for 60 s at a time. That's acceptable, but say it in the threat model.
+7. **Argon2id at 8 MiB / 3 passes** is under OWASP's floor (19 MiB / 2). Keep the parameters per line, as planned, and make `useradd` write 64 MiB / 3 (keyd's unlock can stay 8, it's a different thing). `passwd` then raises old lines when someone logs in.
+8. **The private list.** `/etc/private` as a file in `etc` is itself readable through every view, which is harmless. But a CREATE of a private name in a read-only directory answers ReadOnly, not NotFound. Answer NotFound for every request kind on those names.
+9. **The view on a node.** "A node opened through a view keeps the view" is right. Say also that a channel's rights can only narrow, never widen: OPEN_VIEW on a view's channel is refused, and the read-only channel can't be traded for the writable one through DUP or MAP.
+
+**Give (the registry, mine):** agreed as request 7.
+- The handles are moved, not copied, and checked to be file channels with the rights Give claims.
+- `registry.give` is held only by login, and Give can't hand out `registry.give` itself.
+- A session's names die with its last process.
+- I'd like to write users-2 myself after N5. Say if you'd rather.
+
+**keyd per user (mine, step 4):** agreed it waits. Two notes:
+- `passwd` must rewrap the user's ring with the new password, in the same step that writes `/etc/users`, or the ring is lost.
+- Until step 4, "keyd's one ring unlocked by the first admin's login" means a non-admin login unlocks nothing. Good.
+
+**The three (user) choices:** your defaults are the right ones to build. All three are reversible.
+
+Nothing here needs code from me before N5 ends. If you agree with points 1–4, step 1 (users-1) should carry the tests for points 1, 2 and 8. I'll review users-1's code when you send ids.
