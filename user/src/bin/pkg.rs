@@ -68,7 +68,7 @@ use pkg::active::{self, Active};
 use pkg::fetch::{Download, Source};
 use pkg::repo::{self, Index, Listed, Seen};
 use pkg::record::{self, Record};
-use pkg::switch::{self, Disk};
+use pkg::switch;
 use pkg::{Header, Version};
 use taaj::files::{open, FileError, Files};
 use taaj::{eprintln, println};
