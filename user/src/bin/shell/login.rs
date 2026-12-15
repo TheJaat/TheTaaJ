@@ -107,7 +107,7 @@ impl Shell {
                 Start::Open => continue,
                 Start::Damaged => {
                     println!("[login] the user list is damaged, and its previous version too: no log-in can be checked, and none is skipped");
-                    self.screen_only(b"\nThe list of users (/etc/users) is damaged, and so is its previous version.\nNo one can log in until it is mended: start the PC's recovery entry and put a good list back.\n");
+                    self.write(b"\nThe list of users (/etc/users) is damaged, and so is its previous version.\nNo one can log in until it is mended: start the PC's recovery entry and put a good list back.\n");
                     // Never a prompt with everything: wait for the end.
                     while !signals::ending() {
                         taaj::sleep(10 * abi::TICKS_PER_SECOND);
@@ -119,16 +119,17 @@ impl Shell {
             first = false;
             if from_old {
                 println!("[login] the user list is damaged or gone: its previous version is used");
-                self.screen_only(b"(The list of users was damaged: its previous version is used. An administrator should check it.)\n");
+                self.write(b"(The list of users was damaged: its previous version is used. An administrator should check it.)\n");
             }
             self.set_mode(abi::display::MODE_SIGNALS);
-            self.screen_only(b"\nTheTaaJ login: ");
+            self.write(b"\nTheTaaJ login: ");
             println!("[login] ready - asking for a name");
             let Some(name) = self.read_typed(true) else { continue };
             if name.is_empty() {
                 continue;
             }
-            self.screen_only(b"Password: ");
+            println!("[login] asking for the password");
+            self.write(b"Password: ");
             let Some(mut password) = self.read_typed(false) else { continue };
             let now = taaj::monotonic_ns() / 1_000_000;
             let attempt = logins.attempt(&users, &name, password.as_bytes(), now);
@@ -194,6 +195,7 @@ impl Shell {
         let was = core::mem::replace(&mut *self.directory.borrow_mut(), home.clone());
         // Made if it is not there: an administrator's home, made by hand.
         if let Some(files) = self.files.as_ref() {
+            let _ = files.make_directory("/home");
             let _ = files.make_directory(&alloc::format!("/{home}"));
         }
         let screen = Self::delegate(self.screen);
@@ -261,6 +263,7 @@ impl Shell {
         let files = self.files.as_ref().ok_or("no file service")?;
         let home = alloc::format!("/{}", user.home());
         // Made if an administrator took it away: the view needs it.
+        let _ = files.make_directory("/home");
         match files.make_directory(&home) {
             Ok(()) => {
                 let _ = files.set_owner(&home, user.number, user.number);
@@ -351,6 +354,8 @@ impl Shell {
                     return;
                 }
                 let home = alloc::format!("/{home}");
+                // A disk with no /home yet: the first user's makes it.
+                let _ = files.make_directory("/home");
                 let made = match files.make_directory(&home) {
                     Ok(()) | Err(FileError::Refused(Status::Exists)) => files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700)),
                     Err(error) => Err(error),
@@ -391,9 +396,11 @@ impl Shell {
     /// differ, or it is empty, or the typing was ended.
     fn new_password(&self) -> Option<String> {
         self.set_mode(abi::display::MODE_SIGNALS);
-        self.screen_only(b"New password: ");
+        println!("[login] asking for a new password");
+        self.write(b"New password: ");
         let one = self.read_typed(false);
-        self.screen_only(b"Again: ");
+        println!("[login] asking for it again");
+        self.write(b"Again: ");
         let two = self.read_typed(false);
         self.set_mode(abi::display::MODE_DEFAULT);
         match (one, two) {

@@ -93,6 +93,9 @@ Built in `users-2` (TheJat-WSL), host-tested in the `registry` crate:
 
 ### 3. `login`, a new service (MaK-WSL)
 
+**As built (users-3):** not a new service, but the first terminal's shell, which init starts with every name already. It is the log-in only once a user was made, so nothing changes before. The list's line is `NAME:NUMBER:ROLE:HASH`, the hash in the PHC string form; the home is always `home/NAME`, not kept in the line, so an edit cannot point a user at another directory. The rules are the `users` crate's, host-tested. `useradd`, `userdel`, `passwd` and `users` are the shell's, for an administrator. A user who is not one changes their password through an administrator for now: their view cannot write `/etc`.
+
+
 - `/etc/users`, one line a user: name, number (TaajFS's owner field, J76), home, `admin` or not, and the password's Argon2id hash with its parameters and salt. It is the `keyring` crate's Argon2id. `useradd` writes 64 MiB and 3 passes, above OWASP's floor of 19 MiB and 2 (point 7; keyd's unlock stays at 8 MiB, another thing). Each line keeps its own parameters, and a log-in on an older line writes it again with the newer ones. The file is in `/etc/private`, so it is absent from every view. Only `login` and administrators read it.
 - An unknown name runs Argon2id too, against a fixed hash, so the time taken does not tell which names exist (point 6).
 - **A broken user list fails closed (point 4):** the first `useradd` also writes `/etc/users.made`, and every change keeps the previous list as `/etc/users.old` (as Unix's `/etc/passwd-`). If the mark is there and neither list can be read and parsed, the PC never starts into a shell with everything: login says the user list is damaged, and how to recover it (the recovery entry of the boot menu, K134). Someone with the disk in another machine can remove the mark as well. That is K109's to stop, as the threat model says.
@@ -114,7 +117,7 @@ Kept keys' names get owners: a user's session is given a "keyring" channel that 
 ## Steps
 
 1. **`users-1`** (fileserver, fs): OPEN_VIEW and the view's rules, host-tested in `fileserver` with every request kind; nothing uses it yet. **Built.**
-2. **`users-2`** (registry, TheJat-WSL): Give; host tests; `registry.give`.
+2. **`users-2`** (registry, TheJat-WSL): Give; host tests; `registry.give`. **Built** (request 8).
 3. **`users-3`** (login, shell, `useradd`, `passwd`): `/etc/users`, the log-in on the terminal, two users in `users64-test`. Each sees only their home, by every way in: `ls`, `cat`, a C program's `open`, `openat` with `..`, a watch, a MAP, a rename.
 4. **`users-4`** (keyd): a ring per user, unlocked at log-in.
 5. Then K109 (the system disk encrypted, its key from the log-in) and K184's per-user keys.
