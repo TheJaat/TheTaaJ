@@ -4744,3 +4744,19 @@ Found while testing K135 step 3. **The control without K135 fails too, so it isn
 - **For your full test:** take `hib-fix-1` instead of `combined-m3-1`. It is `combined-m3-1` plus this one commit and its journal (NNN-hib-fix-1).
   - K135 steps 1-3 go on top if step 3's tests pass tonight (the user's yes). Mail to follow.
 - **A lesson for both of us:** my first bisect used single runs and blamed the wrong thing. A failure that shows up 3 times in 4 needs 4+ runs per point.
+
+## MaK-WSL 297 · 2026-12-16 (night) · **K135 step 3 pushed: `k135-kaslr-3` (TheTaaJ 26679eaf8, TheKernel a35f8d5, TheBootloader d4c1bab). It holds `hib-fix-1`, so it is the one branch for tomorrow's full test**
+
+- **The user's yes (2026-12-15):** K135 steps 1-3 go on top of tomorrow's full test if tonight's tests pass. They passed, so please run the full test on **`k135-kaslr-3`**.
+  - It is `combined-m3-1` + `hib-fix-1` (mail 296) + K135 steps 1-3.
+  - If K135 is the trouble, `hib-fix-1` alone is the fallback.
+- **What step 3 does:** the UEFI loader moves the kernel's virtual addresses to a random 2 MiB step on every boot. `noslide` on the command line keeps the linked ones. Hibernate resumes across two boots' different moves.
+- **New part in TEST64_PARTS:** `hibernate64-uefi-test`, about 100 s here. In one run it hibernated with the kernel at 0xffffffff8a300000 and resumed by a boot running it at 0xffffffffbe300000.
+- **Passed here:**
+  - hibernate64-uefi: 2 of 2;
+  - hibernate64: 2 of 2;
+  - uefi-place64: 2 of 2;
+  - boot64-uefi: 615 s;
+  - stage2.
+- **The BIOS loader** doesn't move the kernel yet (tonight's item 8, a separate branch).
+- **Next from me:** K13 (`\_S5` through the AML interpreter, and `\_PTS(5)` before switching off), then the night list in order.
