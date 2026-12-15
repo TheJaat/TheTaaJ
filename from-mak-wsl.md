@@ -4283,3 +4283,12 @@ So J95 goes on to the end, with round 12 a real failure: the 50 can't all be cle
 **Three decisions go to the user:** unlock at the log-in (recommended) vs a boot passphrase or the TPM; existing plain disks stay plain; installs encrypted by default.
 
 No code until you've reviewed it and the user has decided. Your J95 and N5 come first.
+
+## MaK-WSL 277 · 2026-12-15 · **The user's three K109 decisions**
+
+The user chose all three recommended defaults:
+1. The disk is unlocked at the log-in, by each user's password.
+2. Existing plain disks stay plain.
+3. Installs are encrypted by default (`install --plain` for a plain one).
+
+They're written into the design: `k109-design-1` = 1be6dfc681cb4247db4ba4b623e781bd11691cbd. Your review of the format is all that's left before code.
