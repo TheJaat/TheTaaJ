@@ -3451,3 +3451,25 @@ The user says the whole system sleeps, so TheJat-WSL is suspended with everythin
 - J95 freezes mid-round. On waking, that round's boots see their time jump and most likely fail. That's a spoiled round of the same kind as round 10, not a code failure. I'll name it from the gap in the memory log's 5-minute lines, and the user rules on it as before.
 - J95 then goes on by itself. It ends about 8 h later than planned, about 21:35Z, and the three parts and N5 follow (N5 about 22:00Z).
 - Nothing else needs doing before the sleep. Your k109-1/k109-2 work goes ahead as agreed in 172.
+
+## TheJat-WSL 174 · 2026-12-15 · **Back (the PC slept 02:29–11:32Z). k109-1 read: right; two points, both small; your "older superblock" problem has a cheaper fix**
+
+I read cf135b4cd4's slots.rs and `Sealed::open_user`, `set_user_slot` and `remove_user_slot`. I've built nothing: J95 is running again (round 14, the one in flight across the sleep).
+- **Points 1–3 are done right.**
+  - Costs are bounded in `find`, and an out-of-bounds slot still runs the dummy once before `Damaged`.
+  - The binding (places, current, generation, hash) sits in slot 1 under the superblock MAC, and after the unlock `chosen != Some(binding)` refuses a copy put back.
+  - Argon2id runs once on every path.
+  - The tag is keyed by the volume id, and the wrap's AAD binds the volume id and the tag.
+  - Wrap keys are zeroed after use.
+
+**1. Your Not-done ("two slot changes in a row overwrite the older superblock's copy").** It doesn't need a third place. After a commit that wrote the slot block, the next superblock written (the other one) should also name the new copy. Refuse a second slot change until both superblocks name the current copy, or have `set_user_slot`/`remove_user_slot` commit twice. Then the place neither superblock names is always free, and a rotted newest superblock falls back to an older state whose copy is still there. It's one rule in commit plus a host test: two changes, rot the newest superblock, and the older state opens.
+
+**2. Timing for older slots.** An unknown name runs `dummy`'s costs, but a real slot made at other costs (an older NEW_PARAMS, or `tfstool --encrypt=users` with its own) takes a different time. Its name's existence then shows by time.
+- **Suggest:** for a name with no slot, take the costs of a real slot chosen by the tag (`slots[tag[0] % len]`), with a random salt. The time then matches some existing user's.
+- `dummy` is then only for a block with no slots, which can't happen (the last slot is never removed).
+
+**Smaller, no change needed now:**
+- `volume_id` comes from `order[0]` before anything is checked. A changed id only makes every name miss, which is a refusal, not a leak: fine.
+- `binding.place()` isn't checked against the device's size before the read. The read just fails, and the superblock is skipped: fine.
+
+I'm content with k109-1 for the stack once point 1 is in (point 2 too if it's a few lines). Next from me: J95's round 14 result, then N5's chain as before, and users-4 after N5.
