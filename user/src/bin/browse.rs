@@ -13,17 +13,23 @@
 //!
 //! The web (browse-3): `browse http://HOST[:PORT]/PATH` (or `https://`),
 //! or a link to one from any page, is fetched over the network service's
-//! TCP (`common/fetch.rs`): one GET at a time, at most PAGE_MAX bytes a
-//! page and PICTURE_MAX a picture, ten seconds an exchange, up to five
-//! redirects; HTTPS by the `tls` crate, trusting the certificates in
-//! /etc/tls. A fetched page's links, sheets and pictures are joined with
-//! its address (`html::url`) and fetched the same way.
+//! TCP (`common/fetch.rs`, the `http` crate's client): one request at a
+//! time, each server's connection kept for the next (K235), at most
+//! PAGE_MAX bytes a page and PICTURE_MAX a picture, ten seconds an
+//! exchange, up to five redirects; HTTPS by the `tls` crate, trusting
+//! the certificates in /etc/tls. A fetched page's links, sheets and
+//! pictures are joined with its address (`html::url`) and fetched the
+//! same way. Cookies (K235, the `cookies` crate) are kept for the
+//! session and sent as RFC 6265 says: a picture from another site
+//! carries only that site's `SameSite=None` cookies.
 //!
 //! Forms (browse-3): text fields and buttons are in Tab's order with
 //! the links. A text field chosen takes the letters typed (Backspace
 //! takes one off); Enter in it, or on a button, or a click on a button,
-//! sends its form by GET - its fields as the action's query. POST and
-//! the other kinds of field are for later (docs/browser.md).
+//! sends its form: by GET, its fields as the action's query; by POST
+//! (K235), as an `application/x-www-form-urlencoded` body. Back to a
+//! page a POST gave fetches its address again by GET, not the POST.
+//! The other kinds of field are for later (docs/browser.md).
 //!
 //! Style and pictures (browse-2): the page's linked style sheets (read
 //! from the site, as its links are) and its own `<style>`s and `style`
@@ -63,7 +69,8 @@ taaj::program!(main);
 
 #[path = "common/fetch.rs"]
 mod fetch;
-use fetch::Fetcher;
+use cookies::Context;
+use fetch::{Ask, Fetcher};
 
 /// Where a page, sheet or picture is: a file of this machine's, or an
 /// address on the web.
@@ -187,16 +194,35 @@ impl Browser {
         resolve(&self.root, &self.page, href).map(Place::File)
     }
 
-    /// A page, sheet or picture, at most `most` bytes.
-    fn get(&self, place: &Place, most: usize) -> Result<Got, String> {
+    /// How a request to `place` comes about, for its cookies (RFC 6265bis
+    /// 5.2): from this page's own host, or asked by the user (a page
+    /// typed, Back, Forward), it is the site's own; a link from another
+    /// site's page is a cross-site navigation; anything else from another
+    /// site - a picture, a POST - is cross-site. "Site" is the host here:
+    /// without the list of public suffixes, a subdomain counts as
+    /// another site, which only sends fewer cookies.
+    fn context(&self, place: &Place, from_page: bool, navigation: bool) -> Context {
+        let Place::Web(to) = place else { return Context::SameSite };
+        match Url::parse(&self.page) {
+            _ if !from_page => Context::SameSite,
+            Some(page) if page.host == to.host => Context::SameSite,
+            None => Context::SameSite,
+            Some(_) if navigation => Context::CrossSiteNavigation,
+            Some(_) => Context::CrossSite,
+        }
+    }
+
+    /// A page, sheet or picture, at most `ask.most` bytes - or a form's
+    /// POST's answer.
+    fn get(&self, place: &Place, ask: Ask) -> Result<Got, String> {
         match place {
             Place::File(path) => {
-                let bytes = Self::bytes(&self.files, path, most).map_err(|why| String::from(if why == "too big" { "larger than this reader takes" } else { why }))?;
+                let bytes = Self::bytes(&self.files, path, ask.most).map_err(|why| String::from(if why == "too big" { "larger than this reader takes" } else { why }))?;
                 Ok(Got { at: path.clone(), status: 200, bytes })
             }
             Place::Web(url) => {
                 let start = taaj::monotonic_ns();
-                let (at, answer) = self.fetcher.fetch(url.clone(), most, &mut |line| log!("{line}"))?;
+                let (at, answer) = self.fetcher.fetch(url.clone(), ask, &mut |line| log!("{line}"))?;
                 log!("fetched {at}: {}, {} bytes{} in {} ms", answer.status, answer.body.len(), answer.media_type().map(|t| alloc::format!(" of {t}")).unwrap_or_default(), (taaj::monotonic_ns() - start) / 1_000_000);
                 Ok(Got { at: alloc::format!("{at}"), status: answer.status, bytes: answer.body })
             }
@@ -212,12 +238,22 @@ impl Browser {
         }
     }
 
-    /// A page read, laid out, shown from its top.
+    /// A page read, laid out, shown from its top: asked by the user
+    /// (typed, Back, Forward).
     fn open(&mut self, path: &str) -> bool {
+        self.open_from(path, None, false)
+    }
+
+    /// The same, `post` its form's body if it is a POST's answer, and
+    /// `from_page` if this page's link or form led there.
+    fn open_from(&mut self, path: &str, post: Option<Vec<u8>>, from_page: bool) -> bool {
         let start = taaj::monotonic_ns();
+        let place = Place::of(path);
+        let context = self.context(&place, from_page, post.is_none());
+        let ask = Ask { most: PAGE_MAX, post: post.map(|body| (http::form::URLENCODED, body)), context };
         // A page that answers with an error is still shown (its own
         // words say what went wrong), as browsers show it.
-        let (path, text) = match self.get(&Place::of(path), PAGE_MAX) {
+        let (path, text) = match self.get(&place, ask) {
             Ok(got) => {
                 if got.status >= 400 {
                     log!("{}: the server answered {}", got.at, got.status);
@@ -258,6 +294,10 @@ impl Browser {
             (laid - styled) / 1000,
             (taaj::monotonic_ns() - laid) / 1000
         );
+        let (opened, reused, cookies) = self.fetcher.counts();
+        if opened > 0 {
+            log!("connections so far: {opened} made, {reused} requests on a kept one; {cookies} cookies held");
+        }
         true
     }
 
@@ -269,7 +309,8 @@ impl Browser {
         let mut linked = 0;
         for href in Sheet::linked(&self.document) {
             let Some(place) = self.locate(&href) else { continue };
-            match self.get(&place, PAGE_MAX) {
+            let ask = Ask { most: PAGE_MAX, post: None, context: self.context(&place, true, false) };
+            match self.get(&place, ask) {
                 Ok(got) if got.status < 300 => {
                     self.sheet.add(&Self::text(got.bytes));
                     linked += 1;
@@ -292,7 +333,8 @@ impl Browser {
             let Some(place) = self.locate(&src) else { continue };
             let path = place.name();
             let limits = Limits { side: 4096, pixels: 4096 * 4096 };
-            let got = self.get(&place, PICTURE_MAX).and_then(|got| if got.status < 300 { Ok(got.bytes) } else { Err(alloc::format!("the server answered {}", got.status)) });
+            let ask = Ask { most: PICTURE_MAX, post: None, context: self.context(&place, true, false) };
+            let got = self.get(&place, ask).and_then(|got| if got.status < 300 { Ok(got.bytes) } else { Err(alloc::format!("the server answered {}", got.status)) });
             match got.and_then(|bytes| image::decode(&bytes, limits).map_err(|_| String::from("not a picture it can read"))) {
                 Ok(picture) => {
                     log!("picture {path}: {}x{}", picture.width, picture.height);
@@ -498,19 +540,17 @@ impl Browser {
         true
     }
 
-    /// The form of field `field` sent by GET (the HTML standard's form
-    /// submission, its common case): each named text, password and
+    /// The form of field `field` sent (the HTML standard's form
+    /// submission, its common cases): each named text, password and
     /// hidden field of the form, and the button pressed if it has a
-    /// name, as the action's query.
+    /// name - as the action's query (GET), or as an urlencoded body
+    /// (POST, K235).
     fn submit(&mut self, field: usize) {
         let Some(form) = self.layout.fields[field].form else {
             log!("field {} is in no form: nothing to send", field + 1);
             return;
         };
-        if self.layout.forms[form].post {
-            log!("form {}: POST is not sent yet (only GET: docs/browser.md)", form + 1);
-            return;
-        }
+        let post = self.layout.forms[form].post;
         let pairs: Vec<(&str, &str)> = self
             .layout
             .fields
@@ -519,8 +559,25 @@ impl Browser {
             .filter(|(n, f)| f.form == Some(form) && !f.name.is_empty() && (f.kind != FieldKind::Submit || *n == field))
             .map(|(n, f)| (f.name.as_str(), self.values[n].as_str()))
             .collect();
-        let query = form_query(&pairs);
         let action = self.layout.forms[form].action.clone();
+        if post {
+            let body = http::form::urlencoded(&pairs);
+            let to = match self.locate(&action) {
+                Some(Place::Web(url)) => alloc::format!("{url}"),
+                Some(Place::File(_)) | None => {
+                    log!("form {}: its action {action} is not an address it can POST to", form + 1);
+                    return;
+                }
+            };
+            log!("form {} sent by POST: {to}, {} bytes", form + 1, body.len());
+            let from = self.page.clone();
+            if self.open_from(&to, Some(body.into_bytes()), true) {
+                self.back.push(from);
+                self.forward.clear();
+            }
+            return;
+        }
+        let query = form_query(&pairs);
         let to = match self.locate(&action) {
             Some(Place::Web(url)) => alloc::format!("{}", url.with_query(&query)),
             // A file takes no query: the page is opened as it is.
@@ -532,7 +589,7 @@ impl Browser {
         };
         log!("form {} sent: {to}", form + 1);
         let from = self.page.clone();
-        if self.open(&to) {
+        if self.open_from(&to, None, true) {
             self.back.push(from);
             self.forward.clear();
         }
@@ -545,7 +602,7 @@ impl Browser {
                 let path = place.name();
                 let from = self.page.clone();
                 log!("following {href} to {path}");
-                if self.open(&path) {
+                if self.open_from(&path, None, true) {
                     self.back.push(from);
                     self.forward.clear();
                 }

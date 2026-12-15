@@ -37,6 +37,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cookies"
+version = "0.1.0"
+
+[[package]]
 name = "crypto"
 version = "0.1.0"
 
@@ -125,6 +129,13 @@ name = "html"
 version = "0.1.0"
 
 [[package]]
+name = "http"
+version = "0.1.0"
+dependencies = [
+ "cookies",
+]
+
+[[package]]
 name = "image"
 version = "0.1.0"
 
@@ -156,6 +167,7 @@ name = "net"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "http",
 ]
 
 [[package]]
@@ -262,6 +274,7 @@ dependencies = [
  "bluetooth",
  "bochs",
  "console",
+ "cookies",
  "crypto",
  "devices",
  "e1000",
@@ -277,6 +290,7 @@ dependencies = [
  "heap",
  "hid",
  "html",
+ "http",
  "image",
  "input",
  "keyring",

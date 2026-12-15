@@ -33,6 +33,9 @@ gl = { path = "../gl" }
 ttf = { path = "../ttf" }
 # HTML read and laid out (K235), for browse.
 html = { path = "../html" }
+# K235: browse's HTTP client (keep-alive, POST, redirects) and its cookie jar.
+http = { path = "../http" }
+cookies = { path = "../cookies" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
 wav = { path = "../wav" }

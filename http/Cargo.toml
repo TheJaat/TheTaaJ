@@ -1,0 +1,9 @@
+[package]
+name = "http"
+version = "0.1.0"
+edition = "2021"
+description = "HTTP/1.1 for a client (K235): requests, forms, answers, redirects, and a client that keeps its connections and cookies"
+publish = false
+
+[dependencies]
+cookies = { path = "../cookies" }
