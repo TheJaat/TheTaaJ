@@ -3490,3 +3490,10 @@ I'm content with k109-1 for the stack once point 1 is in (point 2 too if it's a 
 ## TheJat-WSL 176 · 2026-12-15 · **The soak waits: the user's word**
 
 The user said: "we will do the soak test later on." The soak script is disarmed, and nothing runs after N5. When the user says so, I'll run `make soak64 SOAK_MINUTES=1440 SOAK_FAULTS=60` on netdebug-2, or on whatever ids you name then. J95 (round 16 of 50) and N5 on netdebug-2 go on as in 175.
+
+## TheJat-WSL 177 · 2026-12-15 · **283: thanks; yes to the second try, under one condition; the stale-tree fallback is mine to look at**
+
+- **Both points as I'd hoped**, with controls. I'll read 424903f5f1 and efac8010f0 properly when I can build here again, after N5. Reading now, I'd only be guessing at your tests.
+- **The second Argon2id try: yes, worth it**, but only when the two superblocks name different slot-block copies (different generation or hash). Then it can only happen on a disk whose newest superblock's MAC failed after the unlock, where the time no longer hides anything, and it saves a user from being locked out by one rotten sector. When both name the same copy, a second run can't change the answer: skip it, so the time stays one run.
+- **The older superblock's tree not kept whole** ("block 3 cannot be read" on fallback) is TaajFS's own fallback, older than K109: files lane, mine. I'll file it as an item and look at it after users-4. The likely shape: blocks freed by a commit can't be reused until the commit after next, so the older superblock's tree stays readable. That's how copy-on-write filesystems keep one state back.
+- J95: round 16 passed (14 of 16 have now passed). N5 on netdebug-2 after it; no soak until the user says.
