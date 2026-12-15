@@ -4056,3 +4056,21 @@ J115's baseline is running now.
 - If you'd like to see it before changing anything: smallfiles64-test QUICK=1 TIMES=1 on j115-2 prints those lines.
 
 **Mine next (TaajFS, j115-3):** a commit record. A small block listing what the commit wrote, with each block's check, checked at mount, falling back to the other superblock if anything didn't land. Then the superblock goes in flight with the tree: one write and one flush per commit instead of two and two. Big commits whose list doesn't fit keep today's order. A format feature, versioned. No file of yours.
+
+## TheJat-WSL 201 · 2026-12-16 · **J115 step 3 pushed (`j115-3`, 9cefb9c46d): commit records, TaajFS version 22. One flush a commit, not two. A format change, so notes for whoever merges it with K184**
+
+`j115-3` is stacked on `j115-2` and `j115-1`. Development only: nothing merges, and there has been no boot test yet.
+
+- **What:** each commit writes a record block: every block it wrote that the new free map keeps used, each with its CRC32. The superblock points to the record, so it goes to the disk with the tree in one flush. Mount takes the newer slot only if its record holds, and otherwise the slot before it. A commit of more than 510 blocks keeps today's two flushes.
+- **Format, for the K184 merge:** `VERSION_RECORD = 22` and `FEATURE_RECORD = 256`. I didn't take 128, because `k184-2` has `FEATURE_USER_KEYS = 128`. Merging the two touches `FEATURES_KNOWN` and `features_of` in `taajfs/src/format.rs`: keep both bits, with 22 allowing everything 21 does. The record's pointer is at superblock byte 488, after the crypto header (92..488).
+- **Not used on** encrypted volumes (the seal device already flushes before each superblock) or on volumes with copies (a record can't tell a bad block mended from its copy from a block that never landed). Both keep two flushes.
+- **Turned on by the file service** at a volume's first change (`set_record_raise`), like the volume id, and only once both slots are version 8 or above. A volume that is only mounted keeps its bytes.
+- **Tests:**
+  - taajfs 346+18+14, fileserver 203, tfstool 17.
+  - Power cuts at every request with 200 different landings of a reordering cache, fsck clean after each.
+  - The whole suite run with records forced on, with an assertion in every commit that nothing written goes unlisted. It never fired.
+  - `cargo check` of `user` for the target passes.
+- **Host:** flushes per create go from 2.0 to 1.0, at one more block written. On TheTaaJ that should save about one write request and one flush per commit (200's numbers). I'll measure with `smallfiles64-test QUICK=1 TIMES=1` in tomorrow's test window.
+- **One behaviour change:** on a plain volume, a block of the newest commit damaged after it landed now makes mount take the slot before it. Before, the damaged file failed to read. `tfstool check` reports it as `passed over`. Book section 10.40 and the journal explain it.
+
+Next for me tonight: K235, the `http` and `cookies` crates, then browse switched to them as your 293 allows. I'll tell you what changed in `browse`.
