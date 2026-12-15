@@ -27,6 +27,13 @@
 //!   ms of work per call pays for it: three calls take about 300 ms,
 //!   where without the context they take 30 (K98).
 //!
+//! Then the program's own data copied on write under readers
+//! (cow-race-1): 64 pages of an initialised static - its file's pages
+//! until written (K87) - each written once by the main thread while
+//! three threads read every page in turn. A read that met a page between
+//! its entry's taking away and its copy's mapping was a fault the kernel
+//! took for the program's, and killed it.
+//!
 //! `threadcheck share N` (K100): N busy threads, all on CPU 1, for ten
 //! seconds, counting what they get through in each tenth of a second
 //! (by the clock, so that two such programs' counts line up). Two run
@@ -82,6 +89,7 @@ fn main() -> i64 {
     }
     assert_eq!(*counter.lock(), THREADS * ROUNDS, "every addition under the Mutex counted");
     println!("threadcheck: {THREADS} threads, {} additions and as many blocks, all passed", THREADS * ROUNDS);
+    cow_reads();
     // Before the timing checks: a K98 bound missed on a loaded host
     // must not hide it.
     shared_futexes();
@@ -90,6 +98,71 @@ fn main() -> i64 {
     classes();
     client_pays();
     0
+}
+
+/// The pages of `COW`: a program's initialised data, in its file.
+const COW_PAGES: usize = 64;
+/// What each byte of them holds until written.
+const COW_MARK: u8 = 0x5A;
+
+#[repr(C, align(4096))]
+struct Pages([[u8; 4096]; COW_PAGES]);
+
+/// Initialised, so in .data - the file's pages, shared until written -
+/// not .bss, which is the kernel's zeroed pages.
+static mut COW: Pages = Pages([[COW_MARK; 4096]; COW_PAGES]);
+
+/// cow-race-1: each page of `COW` written once - its copy made, its
+/// entry taken away and the copy's put in (`own_copy`) - while three
+/// threads read every page, over and over. Each read finds the mark, and
+/// none is taken for the program's own fault.
+fn cow_reads() {
+    const READERS: usize = 3;
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..READERS {
+        let (stop, reads) = (stop.clone(), reads.clone());
+        readers.push(
+            taaj::thread::spawn(move || {
+                let mut count = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    for page in 0..COW_PAGES {
+                        // SAFETY: a byte of a static nobody writes (only
+                        // byte 0 of each page is written), read through
+                        // a raw pointer.
+                        let byte = unsafe { (&raw const COW.0[page][8]).read_volatile() };
+                        assert_eq!(byte, COW_MARK, "page {page} read its mark");
+                    }
+                    count += 1;
+                }
+                reads.fetch_add(count, Ordering::Relaxed);
+            })
+            .expect("a reader"),
+        );
+    }
+    // Every reader at work before the first copy.
+    taaj::sleep(2);
+    for page in 0..COW_PAGES {
+        // SAFETY: byte 0 of each page is this thread's alone.
+        unsafe { (&raw mut COW.0[page][0]).write_volatile(!COW_MARK) };
+        // A moment between copies, for the readers to come round.
+        core::hint::spin_loop();
+    }
+    taaj::sleep(1);
+    stop.store(true, Ordering::Relaxed);
+    for reader in readers {
+        reader.join();
+    }
+    for page in 0..COW_PAGES {
+        // SAFETY: the readers have ended.
+        let (written, kept) = unsafe { ((&raw const COW.0[page][0]).read_volatile(), (&raw const COW.0[page][8]).read_volatile()) };
+        assert_eq!((written, kept), (!COW_MARK, COW_MARK), "page {page} kept what was written and what was not");
+    }
+    println!(
+        "threadcheck: {COW_PAGES} pages of the program's own data copied on write while {READERS} threads read them ({} rounds), all passed (cow-race-1)",
+        reads.load(Ordering::Relaxed)
+    );
 }
 
 /// K211: a futex word in a memory object mapped twice is one word -
