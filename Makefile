@@ -692,7 +692,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^1 line, 2 words, 10 bytes;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages screen.mode bluetooth power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages screen.mode tpm bluetooth power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -895,6 +895,8 @@ DISK_PROGRAMS += install kernels
 DISK_PROGRAMS += discardcheck
 # The screen's mode, where a driver can set it (K217).
 DISK_PROGRAMS += mode
+# The TPM through tpmd's "tpm" service (tpmd-1, K182).
+DISK_PROGRAMS += tpmcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
@@ -1661,6 +1663,17 @@ endif
 # A USB speaker (K240): QEMU's usb-audio on an xHCI controller, no HD
 # Audio card - usbaudio is the audio service's card; QEMU's recording of
 # it is measured as audio64-test's.
+# The TPM (tpmd-1, K182): QEMU's tpm-tis over swtpm - ACPI's TPM2 read
+# by the kernel, the registers to tpmd, "tpm" served, a secret sealed and
+# unsealed through it by tpmcheck; then a boot without one. Passes with a
+# message where swtpm is not installed.
+TPM64_LOG = $(BUILD_DIR)/tpm64.log
+.PHONY: tpm64-test
+tpm64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(TPM64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tpm-test.sh $(ISO64_IMG) $(TPM64_LOG).disk $(TPM64_LOG)
+	@echo "tpm64-test passed"
+
 USBAUDIO64_LOG = $(BUILD_DIR)/usbaudio64.log
 .PHONY: usbaudio64-test
 usbaudio64-test: iso64 cprogs64 tfstool-rs
