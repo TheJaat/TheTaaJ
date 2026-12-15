@@ -65,7 +65,7 @@ The context keeps a signature on one kind of thing from ever being good for anot
 |---|---|---|
 | `TheTaaJ package 1` | a package: everything before its block (`pkg`) | J98 |
 | `TheTaaJ repository 1` | a repository's index: its text, everything before its block (`pkg::repo`) | J101 |
-| `TheTaaJ program 1` | a program file and its manifest | K106 - reserved |
+| `TheTaaJ programs 1` | a disk's list of programs, `/bin/signed`: its text, each program's name, size and SHA-256 (`pkg::programs`). It took the place of the `TheTaaJ program 1` reserved for one signature per program: one list is checked once, and a program's manifest needs no signature of its own, being built into the shell (K105), which is in the list | K106 |
 | `TheTaaJ boot 1` | what the machine boots | K107 - reserved for MaK-WSL to define the bytes |
 
 A new kind, or a new version of a format, is a new context. A new version of the block is not a new kind of thing signed: the block's version is in what is signed instead.

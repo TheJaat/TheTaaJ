@@ -899,6 +899,8 @@ DISK_PROGRAMS += mode
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
 DISK_PROGRAMS += keyring keycheck
+# K106: signed programs, checked from a program.
+DISK_PROGRAMS += signcheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
 # What the system is and runs on (K227): its release, build, CPU,
@@ -1057,6 +1059,14 @@ define make-test-disk-from
 	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(3) --manifests user/manifests $(C_PROGRAMS)
 	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(1).packages/*.pkg > /dev/null
 	@rm -rf $(1).packages
+	@# Signed programs (K106): the key the machine trusts - this tree's,
+	@# which signed the packages above - and /bin/signed, every program
+	@# just put in /bin, its size and SHA-256, signed by it. A program the
+	@# list does not name runs with no names.
+	@$(TFSTOOL_RS) mkdir $(1) packages > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) packages/trusted > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) put $(1) packages/trusted/build.pub $(SIGNING_KEY).pub > /dev/null
+	@$(PKGTOOL) sign-bin $(1).signed --key $(SIGNING_KEY).seed $(addprefix $(2)/,$(DISK_PROGRAMS) $(5)) $(addprefix $(3)/,$(C_PROGRAMS)) > /dev/null
+	@$(TFSTOOL_RS) put $(1) bin/signed $(1).signed > /dev/null && rm -f $(1).signed
 	@head -c 300 $(2)/primes > $(1).broken && $(TFSTOOL_RS) put $(1) broken $(1).broken > /dev/null
 	@seq 300 | sed 's/.*/line & of 300/' > $(1).long && $(TFSTOOL_RS) put $(1) long $(1).long > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) docs > /dev/null && printf 'Read me, from the host\n' > $(1).readme \
@@ -1861,6 +1871,16 @@ keyring64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(KEYRING64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
 	@PKG=$(USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
 	@echo "keyring64-test passed"
+
+# Signed programs (K106): the test disk's /bin/signed read on the host,
+# then checked on the machine by signcheck - each program signed, and a
+# changed, unlisted, outside-/bin or unsealed image not.
+SIGNCHECK64_LOG = $(BUILD_DIR)/signcheck64.log
+signcheck64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SIGNCHECK64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/signcheck-test.sh x86_64 $(ISO64_IMG) $(SIGNCHECK64_LOG).disk $(SIGNCHECK64_LOG) \
+	    $(SIGNING_KEY).pub $(USER_BIN)/ls
+	@echo "signcheck64-test passed"
 
 # Users and the log-in (K108, users-1 to 3): a user list made in the
 # shell, a log-in at the next start, an administrator's session and a

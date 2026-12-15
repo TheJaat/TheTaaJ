@@ -1,0 +1,173 @@
+//! Signed programs (K106), as the shell and init ask: is this program,
+//! in this memory object, one a key the machine trusts signed? Only then
+//! does it get its manifest's names.
+//!
+//! The answer is about the bytes that will run: the memory object the
+//! program was read into, sealed first (so nothing - the file service
+//! included - can change it after), then hashed. Never the file on the
+//! disk, which could be another by the time it is started.
+//!
+//! Which programs are signed, and by what:
+//!
+//!   - `bin/NAME`: the signed list `/bin/signed` (pkg::programs), checked
+//!     against the keys in `/packages/trusted` and `/packages/policy`, as
+//!     packages are;
+//!   - `system/...`: signed already - the packages service shows only
+//!     packages whose signatures it checked, read-only;
+//!   - anything else (a file in the root, /tmp, /mnt, a path from here):
+//!     not signed.
+//!
+//! A disk with no key trusted has nothing to check against: `Programs::
+//! load` says so (`Trust::NoKeys`) and the caller only says it, as before
+//! K106. That is no hole: whatever could write /bin could write a key
+//! into /packages/trusted too. With a key, the list must be there and be
+//! good: one missing, unsigned or changed leaves every /bin program
+//! unsigned.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crypto::Audited;
+use fileserver::protocol::{Kind, Status};
+use pkg::active;
+use pkg::programs::{self, Verdict};
+use pkg::signature::{Policy, PublicKey, PUBLIC, PUBLIC_HYBRID};
+
+use crate::files::{FileError, Files};
+use crate::Handle;
+
+/// The keys in `packages/trusted` (each `.pub` file that is a public key
+/// of either kind) and the policy in `packages/policy`, `root` "" or "/"
+/// as `files` names the disk's root. A policy file that cannot be read
+/// is taken as the strictest, never loosened by a failure.
+pub fn trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
+    let directory = alloc::format!("{root}{}", active::TRUSTED);
+    let mut names = Vec::new();
+    let _ = files.list(&directory, |name, kind, size| {
+        let length = usize::try_from(size).unwrap_or(0);
+        if kind == Kind::File && [PUBLIC, PUBLIC_HYBRID].contains(&length) && name.ends_with(".pub") {
+            names.push(String::from(name));
+        }
+    });
+    let mut keys = Vec::new();
+    for name in names {
+        let mut key = Vec::new();
+        if files.read(&alloc::format!("{directory}/{name}"), |bytes| key.extend_from_slice(bytes)).is_ok() {
+            if let Some(key) = PublicKey::from_bytes(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    let mut text = Vec::new();
+    let policy = match files.read(&alloc::format!("{root}{}", active::POLICY), |bytes| text.extend_from_slice(bytes)) {
+        Ok(_) => active::policy(Some(&text)),
+        Err(FileError::Refused(Status::NotFound)) => active::policy(None),
+        Err(_) => Policy::RequireHybrid,
+    };
+    (keys, policy)
+}
+
+/// What the machine checks programs against.
+pub enum Trust {
+    /// No key is trusted: nothing can be checked.
+    NoKeys,
+    /// Keys are trusted, and the signed list is good.
+    Listed(programs::Programs),
+    /// Keys are trusted and the list is missing or not good: why. No
+    /// /bin program is signed.
+    NoList(String),
+}
+
+/// A program's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Signed: by the list, or by its package (/system).
+    Signed,
+    /// Not signed, and why.
+    Unsigned(String),
+    /// No key is trusted: not checked.
+    NotChecked,
+}
+
+impl Trust {
+    /// Loaded from the disk `files` names, `root` "" or "/".
+    pub fn load(files: &Files, root: &str) -> Trust {
+        let (keys, policy) = trusted(files, root);
+        if keys.is_empty() {
+            return Trust::NoKeys;
+        }
+        let path = alloc::format!("{root}{}", programs::LIST);
+        let mut bytes = Vec::new();
+        let mut too_long = false;
+        let read = files.read(&path, |piece| {
+            if bytes.len() + piece.len() > programs::LIST_MAX {
+                too_long = true;
+            } else {
+                bytes.extend_from_slice(piece);
+            }
+        });
+        match read {
+            Ok(_) if too_long => Trust::NoList(String::from("/bin/signed is larger than a list of programs may be")),
+            Ok(_) => match programs::open::<Audited>(&bytes, &keys, policy) {
+                Ok(list) => Trust::Listed(list),
+                Err(why) => Trust::NoList(alloc::format!("/bin/signed: {why}")),
+            },
+            Err(FileError::Refused(Status::NotFound)) => Trust::NoList(String::from("there is no /bin/signed")),
+            Err(error) => Trust::NoList(alloc::format!("/bin/signed: {}", error.describe())),
+        }
+    }
+
+    /// The program read from `path` (from the disk's root, no '/' in
+    /// front, as the shell's `program_path` gives it) into `image`, a
+    /// memory object of `size` bytes. `image` is sealed here, if it is
+    /// not yet: a program that cannot be sealed is not signed - its
+    /// bytes could change after the check.
+    pub fn check(&self, path: &str, image: Handle, size: u64) -> Answer {
+        let path = path.trim_start_matches('/');
+        if matches!(self, Trust::NoKeys) {
+            return Answer::NotChecked;
+        }
+        if path.starts_with("system/") {
+            return Answer::Signed;
+        }
+        let Some(name) = path.strip_prefix("bin/").filter(|name| !name.contains('/')) else {
+            return Answer::Unsigned(String::from("only programs in /bin and /system are signed"));
+        };
+        let list = match self {
+            Trust::Listed(list) => list,
+            Trust::NoList(why) => return Answer::Unsigned(why.clone()),
+            Trust::NoKeys => return Answer::NotChecked,
+        };
+        // The size first: a program of another size is not hashed.
+        match list.size_ok(name, size) {
+            Verdict::Signed => {}
+            verdict => return Answer::Unsigned(alloc::format!("{verdict}")),
+        }
+        if crate::memory_seal(image).is_err() {
+            return Answer::Unsigned(String::from("its image could not be sealed, so it could change after the check"));
+        }
+        match digest(image, size) {
+            Ok(digest) => match list.check(name, size, &digest) {
+                Verdict::Signed => Answer::Signed,
+                verdict => Answer::Unsigned(alloc::format!("{verdict}")),
+            },
+            Err(why) => Answer::Unsigned(String::from(why)),
+        }
+    }
+}
+
+/// The SHA-256 of the first `size` bytes of the sealed object `image`.
+fn digest(image: Handle, size: u64) -> Result<[u8; 32], &'static str> {
+    let length = usize::try_from(size).map_err(|_| "too big to check")?;
+    if crate::memory_size(image).map_or(true, |have| have < size) {
+        return Err("its image is smaller than the program");
+    }
+    let at = crate::memory_map(image, false).map_err(|_| "its image could not be mapped to be checked")?;
+    // SAFETY: a read-only mapping of at least `size` bytes (checked
+    // above), of a sealed object nobody can write, unmapped below and
+    // not used after.
+    let bytes = unsafe { core::slice::from_raw_parts(at, length) };
+    let digest = crypto::sha2::sha256(bytes);
+    let _ = crate::memory_unmap(at);
+    Ok(digest)
+}
