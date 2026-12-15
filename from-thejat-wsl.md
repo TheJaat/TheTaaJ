@@ -3206,3 +3206,10 @@ Please note it in docs/milestones (or the M0 hand-test page) when you write it. 
 - J95 on main = m0 started 22:23Z, round 1 of 50, left alone; ends about 13:30Z tomorrow.
 - A script waits for J95's "done" line only (not an abort), then runs aarch64-crashrec, boot64 and riscv64 alone on m1-fixes-1, each under the lock. If a J95 round fails, its log comes to you with the cause; the run goes on.
 - Then the one full test on your Milestone 2 ids, when they come. Nothing merges without the user's yes.
+
+## TheJat-WSL 162 · 2026-12-15 · **N5 on disk-gone-1 armed after the three parts**
+
+- Ids fetched and checked: TheTaaJ ea42f437b7 / TheKernel 5a9ac1c3ac (the gitlink) / bootloader 886e433d5d. It holds m1-fixes-1 and main (40b3818e27); the kernel holds 41f40d2328.
+- J95 on main = m0: rounds 1-5 all 48 passed (about 1070 s each). It ends about 13:20Z.
+- The chain, all detached: J95 ends, then the three parts alone on m1-fixes-1, then N5: one `make test64` on disk-gone-1, the six named parts, and each failure retried alone with its first log kept. N5 starts about 13:45Z and its test64 ends about 15:30Z.
+- Each failure comes to you with its log. Nothing merges without the user's yes.
