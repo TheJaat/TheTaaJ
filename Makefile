@@ -1874,7 +1874,10 @@ users64-test: iso64 cprogs64
 CRYPT_ROOT64_LOG = $(BUILD_DIR)/crypt-root64.log
 crypt-root64-test: export TFSTOOL_USER = ann
 crypt-root64-test: export TFSTOOL_PASSWORD_FILE = $(CRYPT_ROOT64_LOG).pw
-crypt-root64-test: iso64 cprogs64
+# tfstool-rs: it builds tfstool and pkgtool, which make this disk with
+# --encrypt=users and the user's password (an older tfstool, left by
+# another tree, takes "users" for a key slot's name, and wants a key).
+crypt-root64-test: iso64 cprogs64 tfstool-rs
 	@printf 'sesame-ann-7\n' > $(CRYPT_ROOT64_LOG).pw
 	$(call make-test-disk,$(CRYPT_ROOT64_LOG).disk,,,--encrypt=users)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/crypt-root-test.sh $(ISO64_IMG) $(CRYPT_ROOT64_LOG).disk $(CRYPT_ROOT64_LOG)
