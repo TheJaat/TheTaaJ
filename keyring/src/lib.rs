@@ -551,13 +551,14 @@ const TPM_AAD: &[u8] = b"TheTaaJ keyring tpm 1";
 /// `Sealed` is a few hundred bytes.
 pub const TPM_SEALED_MAX: usize = 2048;
 
-/// The wrapping's additional data: TPM_AAD and the sealed object, so
-/// that the two are kept together - an object changed or put beside
-/// another copy's wrapping opens nothing.
-fn tpm_aad(sealed: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(TPM_AAD.len() + sealed.len());
+/// The wrapping's additional data: TPM_AAD and the sealed object's
+/// SHA-256 (the object itself is longer than AAD_MAX), so that the two
+/// are kept together - an object changed or put beside another copy's
+/// wrapping opens nothing.
+fn tpm_aad<S: Suite>(sealed: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(TPM_AAD.len() + 32);
     aad.extend_from_slice(TPM_AAD);
-    aad.extend_from_slice(sealed);
+    aad.extend_from_slice(&S::sha256(sealed));
     aad
 }
 
@@ -719,7 +720,7 @@ impl Ring {
         if key.bytes().len() != 32 || sealed.is_empty() || sealed.len() > TPM_SEALED_MAX {
             return Err(Error::Length);
         }
-        let wrapped = seal::<S>(key, &tpm_aad(sealed), master.bytes(), random)?;
+        let wrapped = seal::<S>(key, &tpm_aad::<S>(sealed), master.bytes(), random)?;
         storage.write(TPM_FILE, &TpmCopy { sealed: sealed.to_vec(), wrapped }.encode())
     }
 
@@ -753,7 +754,7 @@ impl Ring {
     /// of this ring's (FORGED). See the journal's Limits for a ring with
     /// no kept keys.
     fn master_of_copy<S: Suite>(&self, key: &Secret, copy: &TpmCopy, storage: &mut dyn Storage) -> Result<Secret, Error> {
-        let mut bytes = open::<S>(key, &tpm_aad(&copy.sealed), &copy.wrapped)?;
+        let mut bytes = open::<S>(key, &tpm_aad::<S>(&copy.sealed), &copy.wrapped)?;
         let master = if bytes.len() == 32 { Secret::of(&bytes).ok_or(Error::Damaged) } else { Err(Error::Damaged) };
         crypto::ct::wipe(&mut bytes);
         let master = master?;

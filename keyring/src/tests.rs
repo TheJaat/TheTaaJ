@@ -754,13 +754,17 @@ fn the_tpms_copy_unlocks_the_system_ring_and_only_with_its_key() {
     // Lengths: a key of 32 bytes, a sealed object of 1 to TPM_SEALED_MAX.
     assert_eq!(ring.keep_tpm_copy::<Ours>(&tpm_key, b"", &mut disk, &mut random), Err(Error::Length));
     assert_eq!(ring.keep_tpm_copy::<Ours>(&tpm_key, &vec![1; TPM_SEALED_MAX + 1], &mut disk, &mut random), Err(Error::Length));
-    ring.keep_tpm_copy::<Ours>(&tpm_key, b"the TPM's object", &mut disk, &mut random).unwrap();
+    // As long as tpm2's Sealed is - longer than AAD_MAX, as on the
+    // machine (the first boot test found the object put in the additional
+    // data whole, refused as too long).
+    let object = vec![0x3C; 400];
+    ring.keep_tpm_copy::<Ours>(&tpm_key, &object, &mut disk, &mut random).unwrap();
     // Nothing secret in the copy's file: neither the master key's bytes
     // nor the TPM's key.
     let file = disk.files[TPM_FILE].clone();
     assert!(!file.windows(32).any(|w| w == ring.master().unwrap().bytes() || w == tpm_key.bytes()));
     let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
-    assert_eq!(copy.sealed, b"the TPM's object");
+    assert_eq!(copy.sealed, object);
     assert!(ring.tpm_copy_matches::<Ours>(&tpm_key, &copy, &mut disk).unwrap());
 
     // A new keyd: unlocked by the copy, the same kept key opens.

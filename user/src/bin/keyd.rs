@@ -659,7 +659,10 @@ impl Keyd {
                     println!("[keyd] the ring's master key sealed to the TPM (PCRs 0, 7, 9)");
                     reply.push(OK);
                 }
-                Err(failed) => failed.reply(reply),
+                Err(failed) => {
+                    failed.log("sealing");
+                    failed.reply(reply);
+                }
             },
             Some(protocol::Request::TpmForget(_)) if admin => match self.ring.forget_tpm_copy(&mut self.disk) {
                 Ok(true) => {
