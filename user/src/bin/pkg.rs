@@ -22,7 +22,12 @@
 //!
 //! An update keeps the set it replaced - /packages/active.previous, and
 //! every package it names - until `pkg confirm`; `pkg rollback` puts it
-//! back. Each is one RENAME on the disk, so a crash leaves one set or
+//! back. Before it, the disk is kept as a TaajFS snapshot,
+//! `pkg-update-SEQUENCE-SECONDS` (update-2), if the volume takes one:
+//! `snap rollback` undoes the whole update, what the new packages wrote
+//! too. /packages/update.record says when, from which index, and which
+//! snapshot (pkg::record); `pkg confirm` deletes the snapshot,
+//! `pkg rollback` leaves it, and says so. Each is one RENAME on the disk, so a crash leaves one set or
 //! the other in use (pkg::switch). An update made while a set is kept
 //! keeps that one: the last set confirmed.
 //!
@@ -62,7 +67,8 @@ use fileserver::protocol::{self, Status};
 use pkg::active::{self, Active};
 use pkg::fetch::{Download, Source};
 use pkg::repo::{self, Index, Listed, Seen};
-use pkg::switch;
+use pkg::record::{self, Record};
+use pkg::switch::{self, Disk};
 use pkg::{Header, Version};
 use taaj::files::{open, FileError, Files};
 use taaj::{eprintln, println};
@@ -160,7 +166,14 @@ fn copy(files: &Files, from: &str, to: &str) -> Result<(), String> {
 fn list(files: &Files) -> Result<(), String> {
     let list = read_list(files)?;
     match switch::read(&mut OnDisk(files), switch::PREVIOUS) {
-        Ok(Some(kept)) => println!("pkg: kept until pkg confirm (pkg rollback goes back to it): {}", names(&kept)),
+        Ok(Some(kept)) => {
+            println!("pkg: kept until pkg confirm (pkg rollback goes back to it): {}", names(&kept));
+            match record::read(&mut OnDisk(files)) {
+                Ok(Some(done)) => println!("pkg: the update: {}", record::shown(&done)),
+                Ok(None) => {}
+                Err(why) => println!("pkg: {why}"),
+            }
+        }
         Ok(None) => {}
         Err(why) => println!("pkg: {why}"),
     }
@@ -494,7 +507,37 @@ fn update(files: &Files, given: Option<&String>) -> Result<(), String> {
         println!("pkg: nothing in use has a newer version there");
         return Ok(());
     }
-    fetch_and_add(files, &source, &with_needs(&index, &list, &newer)?, true)?;
+    let wanted = with_needs(&index, &list, &newer)?;
+    // The first update since a confirm keeps a set: the disk kept as a
+    // snapshot first, and the record of it put in place, before anything
+    // is fetched or switched. An update while a set is kept leaves both.
+    let first = switch::read(&mut OnDisk(files), switch::PREVIOUS)?.is_none();
+    let mut taken = None;
+    if first {
+        record::remove(&mut OnDisk(files))?;
+        let when = now();
+        let name = record::snapshot_name(index.sequence, when);
+        match files.snapshot_take("/", &name) {
+            Ok(()) => {
+                println!("pkg: the disk as it is now kept as snapshot {name} (snap rollback {name} would undo all of this update)");
+                taken = Some(name);
+            }
+            Err(error) => println!("pkg: no snapshot taken before the update: {}", error.describe()),
+        }
+        let done = Record { when, repository: index.repository.clone(), sequence: index.sequence, source: alloc::format!("{source}"), snapshot: taken.clone() };
+        if let Err(why) = record::write(&mut OnDisk(files), &done) {
+            forget_snapshot(files, taken.as_deref());
+            return Err(alloc::format!("the update's record: {why}"));
+        }
+    }
+    let done = fetch_and_add(files, &source, &wanted, true);
+    // Nothing switched: no set is kept, so neither the record nor the
+    // snapshot is anything's.
+    if done.is_err() && first && matches!(switch::read(&mut OnDisk(files), switch::PREVIOUS), Ok(None)) {
+        forget_snapshot(files, taken.as_deref());
+        let _ = record::remove(&mut OnDisk(files));
+    }
+    done?;
     if let Ok(Some(kept)) = switch::read(&mut OnDisk(files), switch::PREVIOUS) {
         println!("pkg: the set before is kept ({}): pkg confirm once this one has run, pkg rollback to go back", names(&kept));
     }
@@ -517,9 +560,40 @@ fn names(list: &Active) -> String {
     each.join(", ")
 }
 
+/// The snapshot `name` deleted, if there is one; said if it cannot be.
+fn forget_snapshot(files: &Files, name: Option<&str>) {
+    if let Some(name) = name {
+        match files.snapshot_delete("/", name) {
+            Ok(()) => println!("pkg: snapshot {name} deleted"),
+            Err(error) => eprintln!("pkg: snapshot {name} could not be deleted ({}): snap delete {name}", error.describe()),
+        }
+    }
+}
+
+/// The record, if one can be read; said if not, and then left as it is:
+/// it may name a snapshot, which nothing deletes on a guess.
+fn the_record(files: &Files) -> Option<Record> {
+    match record::read(&mut OnDisk(files)) {
+        Ok(found) => found,
+        Err(why) => {
+            eprintln!("pkg: {why}: left as it is");
+            None
+        }
+    }
+}
+
 fn rollback(files: &Files) -> Result<(), String> {
+    let done = the_record(files);
     let back = switch::rollback(&mut OnDisk(files))?;
     println!("pkg: back to the set before the update: {}", names(&back));
+    // The snapshot is left: what the update's packages wrote outside
+    // /packages is still on the disk, and only it undoes that.
+    if let Some(done) = done {
+        if let Some(name) = &done.snapshot {
+            println!("pkg: the disk from before the update is still kept as snapshot {name}: snap rollback {name} for all of it, snap delete {name} once it is not needed");
+        }
+        let _ = record::remove(&mut OnDisk(files));
+    }
     if let Err(why) = switch::collect(&mut OnDisk(files)) {
         eprintln!("pkg: the update's packages are not removed: {why}");
     }
@@ -527,12 +601,19 @@ fn rollback(files: &Files) -> Result<(), String> {
 }
 
 fn confirm(files: &Files) -> Result<(), String> {
+    let done = the_record(files);
     match switch::confirm(&mut OnDisk(files))? {
         None => println!("pkg: no set is kept: nothing to confirm"),
         Some(kept) => {
             let removed = switch::collect(&mut OnDisk(files))?;
             println!("pkg: confirmed; the set before ({}) let go, {} package files removed", names(&kept), removed.len());
         }
+    }
+    // The update has run: its snapshot let go too. (A record left with no
+    // set kept - a cut before the switch - is let go the same way.)
+    if let Some(done) = done {
+        forget_snapshot(files, done.snapshot.as_deref());
+        record::remove(&mut OnDisk(files))?;
     }
     Ok(())
 }
