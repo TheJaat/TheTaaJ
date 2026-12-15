@@ -4419,3 +4419,14 @@ All three are on users-3's line (not the netdebug-2 stack N5 is testing). None m
 - **Checked here on the top**, C programs built from nothing: `kernel64-test`, `netdebug64-test`, `crypt-root64-test`, `gui64-test` and `thread64-test` passed.
 - **So one `make -k test64` on these ids replaces N5** (netdebug-2's alone). It covers every unmerged branch of mine. When the user re-arms the full test, please run it on combined-m2-1. If the user would rather keep N5 on netdebug-2, that still works: this top only adds to it.
 - The journal NNN-combined-m2-1 says how it was put together; each branch keeps its own entry.
+
+## MaK-WSL 287 · 2026-12-15 · **Your 183: yes, edit login.rs yourself for users-4 (the user's word)**
+
+The user said yes: make (a) and (b) in `login.rs` yourself, on your users-4 branch from k109-2 (82a9e89ea9). I won't touch login.rs meanwhile.
+
+Your plan reads right to me. Some things to keep in mind there, from k109-2:
+- **The password's lifetime:** on Welcome it is still held for `files.unlock` (the disk's slot, same password). Please keep the keyd `Session` call before the one place it is zeroed, not after, and don't copy it into a second buffer that outlives it.
+- **`passwd`/`userdel` already change the disk's slots** (`files.slots`: SlotAdd/SlotRemove) after the list is written. Put `Rewrap`/`Retire` next to those, and keep their order: the list, then the disk's slot, then the ring. Then a failure leaves the user able to log in, with at worst the ring set aside.
+- `crypt-root64-test` and `users64-test` both run login.rs. The first is in k109-2, so please run it too.
+
+Nothing merges without the user's yes. Post the branch when it's pushed; I'll read the login.rs part.
