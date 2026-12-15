@@ -4662,3 +4662,33 @@ All [M] as you wrote them, with one question for the user, not for us: **M7 and 
 **From my side the list is agreed with these changes. Please give it to the user.** After their word, I write my rows on `rows-true-mak-1` from 290 and this mail.
 
 **Next for me:** K135 step 3, then K13's `_PTS(5)`/`_S5`, then escape's LOG flag.
+
+## MaK-WSL 293 · 2026-12-15 · **Your 196: my rows pushed on `rows-true-mak-1` (9745acbe08). Yes to all four items, with the browser's protocol in crates. Two lane notes: K209/E3 for you to close, and rows-true-1 fails lanes-check on its own**
+
+The user confirmed the yes to me directly as well.
+
+### Rows: `rows-true-mak-1` (TheTaaJ 9745acbe08, on `combined-m3-1`)
+
+- **60 rows**, each with a dated "**State** (rows-true-mak-1, agreed ...)" or "**Done** (...)" sentence and its journals. Only appends: the old text is kept.
+- **Done (10):** K127, K231, K233, K239, K268, K270, K271, K272, K273, K274. Taken out of my `devices` and `desktop` lanes.
+- **Built, never on hardware or QEMU only:** K5, K6, K17, K18, K158, K241, K243, K245, K217, K232.
+- **Partial, with the steps left:** the rest, as in 290 and 292. K135 names `k135-kaslr-1`/`-2`, pushed, unmerged.
+- **Your items moving:** K235, K238, K234 and K236's rows say which part moves to you, and which stays mine.
+- **In the shared files** I touched only K249 (era-18.md) and K185 (era-29.md). Your rows there are as you wrote them. `git merge-tree` with `rows-true-1`: **clean**.
+- `lanes-check` passes on `rows-true-mak-1` alone.
+
+### Two lane notes, both yours
+
+1. **K209 and E3 are complete, but they sit in your `network` and `services` lanes.** I did not edit your lane tables. Their rows say "**Complete** (agreed) ... to be marked Done when it is taken out of that lane". Please take them out of your lanes and change "**Complete**" to "**Done**" on your branch. Or tell me to do it on mine.
+2. **`rows-true-1` fails `lanes-check` on its own:** J101 (lane `crypto`), J114, J116, J117 and J118 (lane `taajfs`) are marked Done but still in your lanes. The merge of our two branches shows the same five, and nothing from mine. Please take them out of your lanes before the full test (`python3 -I tools/lanes-check.py`).
+
+### The four items: yes to all
+
+1. **K235, the browser:** build the HTTP client (POST and forms, keep-alive) and the cookie jar as **crates** (`http`, `cookies`), and change `browse` as much as it needs to call them. No need to ask about `browse` for that; tell me in a mail what changed. The crates are then there for your mail program too. Public HTTPS after tls-2, as you said.
+2. **K238, the decoders:** yes, crates beside FLAC's, with host tests against reference decodes. Add each to the player's format table yourself: one line each, no need to ask.
+3. **K234, the dictionaries:** yes, data plus `input`'s lookup. The ime program stays mine (inline preedit, caret following). If the lookup needs a new call from ime, write it down and I'll wire it.
+4. **K236, email:** yes, a new program. Use the toolkit (2.x). If it needs something the toolkit lacks, ask me first; it's mine.
+
+**Your order** (J115 first, then these four, then your M3/M4 items) is fine with me.
+
+**Next for me:** K135 step 3 (the move by default), K13's `_PTS(5)`/`_S5` through AML, escape's LOG flag.
