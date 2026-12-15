@@ -1341,6 +1341,8 @@ impl Shell {
             "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
             "battery" => self.battery(),
             "terminal" => self.open_terminal(),
+            // K108's users (users-3): only where the whole disk is held.
+            "useradd" | "userdel" | "passwd" | "users" => self.user_command(command, arguments),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
                 [word, count] if word == "raw" => match count.parse::<usize>() {
@@ -4806,6 +4808,13 @@ fn main() -> i64 {
     // what is typed at once. Said the other way round, a key could reach
     // the screen before the greeting - "cWelcome to TheTaaJ" on its
     // first row, which gui-test.sh selects (sched-wake-idle's bug 3).
+    // With users (K108, users-3): the first terminal's shell asks who is
+    // there, and starts their own; it never shows its prompt. With none,
+    // it goes on as it always has.
+    if !shell.extra && shell.log_in() {
+        shell.end_children();
+        return 0;
+    }
     shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
     // The lines typed before, and the start file (J83): before the
     // prompt, so that what .shrc says comes before it. A file service
@@ -5172,3 +5181,8 @@ fn fail_words(rest: Option<&str>) -> Option<(bool, u32)> {
     };
     words.next().is_none().then_some((only, from))
 }
+
+// The log-in and the user list (K108, users-3): last, after the macros
+// (say!, tell!) it uses.
+#[path = "shell/login.rs"]
+mod login;
