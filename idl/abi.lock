@@ -426,3 +426,29 @@ keyring 3 Rewrap 26 user:u32 password:bytes &answer
 keyring 3 Retire 27 user:u32 &answer
 keyring 3 WaitUnlocked 24 name:text8 &answer
 keyring 3 Answer reply status:u8 data:bytes
+keyring 4 Version 0 version:u16 &answer
+keyring 4 Ping 1 &answer
+keyring 4 Make 2 kind:u8 name:text &answer &key
+keyring 4 Open 3 name:text &answer &key
+keyring 4 List 4 &answer
+keyring 4 Forget 5 name:text &answer
+keyring 4 Unlock 6 passphrase:bytes &answer
+keyring 4 Lock 7 &answer
+keyring 4 State 8 &answer
+keyring 4 Hibernate 9 salt:bytes8 &answer
+keyring 4 Seal 16 aad:bytes8 data:bytes &answer
+keyring 4 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 4 Sign 18 data:bytes &answer
+keyring 4 Public 19 &answer
+keyring 4 Derive 20 kind:u8 context:bytes &answer &key
+keyring 4 Describe 21 &answer
+keyring 4 SignBlock 22 context:text8 digest:bytes &answer
+keyring 4 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 4 Session 25 user:u32 password:bytes &answer &ring
+keyring 4 Rewrap 26 user:u32 password:bytes &answer
+keyring 4 Retire 27 user:u32 &answer
+keyring 4 TpmSeal 28 &answer
+keyring 4 TpmForget 29 &answer
+keyring 4 TpmUnlock 30 &answer
+keyring 4 WaitUnlocked 24 name:text8 &answer
+keyring 4 Answer reply status:u8 data:bytes

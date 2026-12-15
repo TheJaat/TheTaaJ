@@ -1674,6 +1674,17 @@ tpm64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tpm-test.sh $(ISO64_IMG) $(TPM64_LOG).disk $(TPM64_LOG)
 	@echo "tpm64-test passed"
 
+# The keyring's TPM copy (k182-3): the system ring sealed to PCRs 0, 7, 9,
+# unlocked at keyd's start, refused after PCR 9 changes and sealed again
+# after the passphrase; then a boot without a TPM. Three boots, one disk,
+# one swtpm state. Passes with a message where swtpm is not installed.
+KEYRINGTPM64_LOG = $(BUILD_DIR)/keyringtpm64.log
+.PHONY: keyringtpm64-test
+keyringtpm64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(KEYRINGTPM64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/keyring-tpm-test.sh $(ISO64_IMG) $(KEYRINGTPM64_LOG).disk $(KEYRINGTPM64_LOG)
+	@echo "keyringtpm64-test passed"
+
 USBAUDIO64_LOG = $(BUILD_DIR)/usbaudio64.log
 .PHONY: usbaudio64-test
 usbaudio64-test: iso64 cprogs64 tfstool-rs

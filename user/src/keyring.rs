@@ -196,6 +196,29 @@ impl Keyring {
         ask(self.channel, &message[..length], None).map(|_| ())
     }
 
+    /// keyring.admin's (k182-3): the unlocked system ring's master key
+    /// kept a second time, sealed to the TPM's PCRs 0, 7 and 9.
+    pub fn tpm_seal(&self) -> Result<(), KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::TpmSeal.encode(&mut message).unwrap_or(1);
+        ask(self.channel, &message[..length], None).map(|_| ())
+    }
+
+    /// keyring.admin's (k182-3): the TPM's copy removed (NO_SUCH if none).
+    pub fn tpm_forget(&self) -> Result<(), KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::TpmForget.encode(&mut message).unwrap_or(1);
+        ask(self.channel, &message[..length], None).map(|_| ())
+    }
+
+    /// keyring.admin's (k182-3): the system ring unlocked by the TPM's
+    /// copy - NO_SUCH if there is none, FORGED if the TPM refuses.
+    pub fn tpm_unlock(&self) -> Result<(), KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::TpmUnlock.encode(&mut message).unwrap_or(1);
+        ask(self.channel, &message[..length], None).map(|_| ())
+    }
+
     /// Whether the ring is unlocked.
     pub fn unlocked(&self) -> Result<bool, KeyError> {
         let mut message = [0u8; 4];

@@ -6,47 +6,23 @@
 //! no measurement of the boot is touched), unseals it, extends PCR 16 and
 //! checks the TPM now refuses to unseal. Each step is printed; it ends
 //! with "tpmcheck: sealed, unsealed, refused after PCR 16 changed".
+//!
+//! `tpmcheck extend PCR` extends one PCR and nothing else (k182-3's test:
+//! a kernel changed, as the TPM sees it).
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use taaj::{eprintln, println};
+use tpm2::Tpm;
 
-use taaj::{eprintln, println, Handle};
-use tpm2::{Tpm, Transport};
+#[path = "common/tpm_service.rs"]
+mod tpm_service;
+use tpm_service::{no_tpm, Service};
 
 taaj::program!(main);
-
-/// The service as a transport: a command, its answer within `wait`
-/// ticks.
-struct Service {
-    handle: Handle,
-    wait: u64,
-}
-
-impl Transport for Service {
-    fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
-        let (answer, theirs) = taaj::channel_create().map_err(|_| String::from("no channel for the answer"))?;
-        if taaj::send(self.handle, command, &[theirs]).is_err() {
-            let _ = taaj::close(theirs);
-            let _ = taaj::close(answer);
-            return Err(String::from("tpmd did not take the command"));
-        }
-        let mut reply = Vec::new();
-        reply.resize(abi::MESSAGE_MAX as usize, 0);
-        let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + self.wait);
-        let _ = taaj::close(answer);
-        let (n, _) = got.map_err(|_| String::from("no answer from tpmd"))?;
-        reply.truncate(n);
-        if let Some(why) = reply.strip_prefix(b"error: ") {
-            return Err(String::from_utf8_lossy(why).into());
-        }
-        Ok(reply)
-    }
-}
 
 fn main() -> i64 {
     let Some(service) = taaj::services().and_then(|services| services.lookup("tpm").ok()) else {
@@ -57,6 +33,30 @@ fn main() -> i64 {
     // name may be there (init makes its channel either way) with no
     // tpmd reading it - silence, then, is no TPM.
     let mut tpm = Tpm::new(Service { handle: service, wait: 5 * abi::TICKS_PER_SECOND });
+    // `tpmcheck extend N`: PCR N extended, as a new kernel or firmware
+    // would change it - what keyring-tpm-test does to see the keyring's
+    // copy refused (k182-3).
+    let arguments = taaj::arguments();
+    if let [what, pcr] = &arguments[..] {
+        let Some(pcr) = pcr.parse::<u8>().ok().filter(|&pcr| what == "extend" && pcr < tpm2::PCR_COUNT) else {
+            eprintln!("tpmcheck: usage: tpmcheck [extend PCR]");
+            return 2;
+        };
+        return match tpm.pcr_extend(pcr, &[0xA5; 32]) {
+            Ok(()) => {
+                println!("tpmcheck: PCR {pcr} extended");
+                0
+            }
+            Err(why) if no_tpm(&why) => {
+                eprintln!("tpmcheck: no TPM here (\"tpm\" does not answer: no tpmd)");
+                1
+            }
+            Err(why) => {
+                eprintln!("tpmcheck: extending PCR {pcr}: {}", why.describe());
+                1
+            }
+        };
+    }
     let step = |what: &str, result: Result<(), tpm2::Error>| match result {
         Ok(()) => {
             println!("tpmcheck: {what}");
@@ -69,7 +69,7 @@ fn main() -> i64 {
     };
     match tpm.random(16) {
         Ok(_) => println!("tpmcheck: 16 random bytes"),
-        Err(tpm2::Error::Transport(why)) if why == "no answer from tpmd" => {
+        Err(why) if no_tpm(&why) => {
             eprintln!("tpmcheck: no TPM here (\"tpm\" does not answer: no tpmd)");
             return 1;
         }

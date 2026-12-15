@@ -7,6 +7,10 @@ grant files.out send
 # The hibernation image's key (keyd-hibernate-1, K245): handle 3, asked
 # only by the `hibernate` run init starts, which alone gets the other end.
 grant keyring.hibernate.in receive
+# The TPM, through tpmd (k182-3): handle 4, to keep the system ring's
+# master key a second time, sealed to the TPM's PCRs, where keyring.admin
+# asks. The name is there with no TPM too (nothing reads it then).
+grant tpm.requests.out send
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 # The longer patience: an unlock makes the master key with Argon2id (8

@@ -1,11 +1,11 @@
-//! The `keyring` protocol, version 3. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+//! The `keyring` protocol, version 4. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 //!
 //! Written by tools/idl from idl/keyring.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "keyring";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_PING: u8 = 1;
@@ -28,6 +28,9 @@ pub const OP_IMPORT: u8 = 23;
 pub const OP_SESSION: u8 = 25;
 pub const OP_REWRAP: u8 = 26;
 pub const OP_RETIRE: u8 = 27;
+pub const OP_TPM_SEAL: u8 = 28;
+pub const OP_TPM_FORGET: u8 = 29;
+pub const OP_TPM_UNLOCK: u8 = 30;
 pub const OP_WAIT_UNLOCKED: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
@@ -684,6 +687,87 @@ impl Retire {
     }
 }
 
+/// Since version 4 (k182-3). keyring.admin's, the system ring unlocked: its master key kept a second time, in /var/keys/ring.tpm - wrapped under a new random key that the TPM seals to PCRs 0, 7 and 9 as they are now (the firmware, Secure Boot's state, TheTaaJ's kernel). From then on keyd unlocks the ring at its start, without the passphrase, while those PCRs are the same; the passphrase still unlocks it, and after a passphrase unlock the TPM's copy is sealed again if it would not unseal. Replaces an older copy. REFUSED with why if there is no TPM, or it would not seal. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TpmSeal;
+
+impl TpmSeal {
+    pub const OP: u8 = 28;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(TpmSeal)
+    }
+}
+
+/// Since version 4 (k182-3). keyring.admin's: /var/keys/ring.tpm removed - the ring unlocked by its passphrase alone from then on. NO_SUCH if there is none. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TpmForget;
+
+impl TpmForget {
+    pub const OP: u8 = 29;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(TpmForget)
+    }
+}
+
+/// Since version 4 (k182-3). keyring.admin's: the system ring unlocked by the TPM's copy, as keyd's start does. NO_SUCH if there is none; FORGED if the TPM would not unseal it (the PCRs are not what they were); REFUSED with why if no TPM answers. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TpmUnlock;
+
+impl TpmUnlock {
+    pub const OP: u8 = 30;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(TpmUnlock)
+    }
+}
+
 /// Since version 2 (K184). Answered Answer with OK once the ring is unlocked and, if `name` is not empty, a key is kept by that name - at once if that is so already. keyd keeps `answer` until then: what mnt waits on before it mounts a volume whose key is in the ring. On "keyring" `name` must be empty (REFUSED): which keys are kept is keyring.admin's to know.
 ///
 /// Its handles, in order: answer.
@@ -766,6 +850,9 @@ pub enum Request<'a> {
     Session(Session<'a>),
     Rewrap(Rewrap<'a>),
     Retire(Retire),
+    TpmSeal(TpmSeal),
+    TpmForget(TpmForget),
+    TpmUnlock(TpmUnlock),
     WaitUnlocked(WaitUnlocked<'a>),
 }
 
@@ -794,6 +881,9 @@ impl<'a> Request<'a> {
             Session::OP => Session::decode(message).map(Request::Session),
             Rewrap::OP => Rewrap::decode(message).map(Request::Rewrap),
             Retire::OP => Retire::decode(message).map(Request::Retire),
+            TpmSeal::OP => TpmSeal::decode(message).map(Request::TpmSeal),
+            TpmForget::OP => TpmForget::decode(message).map(Request::TpmForget),
+            TpmUnlock::OP => TpmUnlock::decode(message).map(Request::TpmUnlock),
             WaitUnlocked::OP => WaitUnlocked::decode(message).map(Request::WaitUnlocked),
             _ => None,
         }
@@ -900,6 +990,21 @@ mod written_tests {
         assert_eq!(Retire::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Retire(sent)));
         assert_eq!(Retire::decode(&out[..n + 1]), None);
+        let sent = TpmSeal;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TpmSeal::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TpmSeal(sent)));
+        assert_eq!(TpmSeal::decode(&out[..n + 1]), None);
+        let sent = TpmForget;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TpmForget::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TpmForget(sent)));
+        assert_eq!(TpmForget::decode(&out[..n + 1]), None);
+        let sent = TpmUnlock;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TpmUnlock::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TpmUnlock(sent)));
+        assert_eq!(TpmUnlock::decode(&out[..n + 1]), None);
         let sent = WaitUnlocked { name: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(WaitUnlocked::decode(&out[..n]), Some(sent));

@@ -1,11 +1,11 @@
-/* The `keyring` protocol, version 3. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+/* The `keyring` protocol, version 4. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
  * Written by tools/idl from idl/keyring.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_KEYRING_H
 #define TAAJ_PROTOCOL_KEYRING_H
 
 #include <taaj/wire.h>
 
-#define KEYRING_VERSION 3
+#define KEYRING_VERSION 4
 #define KEYRING_OP_VERSION 0
 #define KEYRING_OP_PING 1
 #define KEYRING_OP_MAKE 2
@@ -27,6 +27,9 @@
 #define KEYRING_OP_SESSION 25
 #define KEYRING_OP_REWRAP 26
 #define KEYRING_OP_RETIRE 27
+#define KEYRING_OP_TPM_SEAL 28
+#define KEYRING_OP_TPM_FORGET 29
+#define KEYRING_OP_TPM_UNLOCK 30
 #define KEYRING_OP_WAIT_UNLOCKED 24
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
@@ -262,6 +265,33 @@ static inline size_t keyring_retire_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u8(out, room, &at, 27))
         return 0;
     if (!taaj_put_u32(out, room, &at, user))
+        return 0;
+    return at;
+}
+
+/* Since version 4 (k182-3). keyring.admin's, the system ring unlocked: its master key kept a second time, in /var/keys/ring.tpm - wrapped under a new random key that the TPM seals to PCRs 0, 7 and 9 as they are now (the firmware, Secure Boot's state, TheTaaJ's kernel). From then on keyd unlocks the ring at its start, without the passphrase, while those PCRs are the same; the passphrase still unlocks it, and after a passphrase unlock the TPM's copy is sealed again if it would not unseal. Replaces an older copy. REFUSED with why if there is no TPM, or it would not seal. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_tpm_seal_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 28))
+        return 0;
+    return at;
+}
+
+/* Since version 4 (k182-3). keyring.admin's: /var/keys/ring.tpm removed - the ring unlocked by its passphrase alone from then on. NO_SUCH if there is none. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_tpm_forget_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 29))
+        return 0;
+    return at;
+}
+
+/* Since version 4 (k182-3). keyring.admin's: the system ring unlocked by the TPM's copy, as keyd's start does. NO_SUCH if there is none; FORGED if the TPM would not unseal it (the PCRs are not what they were); REFUSED with why if no TPM answers. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_tpm_unlock_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 30))
         return 0;
     return at;
 }
