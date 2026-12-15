@@ -293,8 +293,10 @@ impl Shell {
         }
         let have = self.services.list().unwrap_or_default();
         let names: Vec<(&str, &str)> = USER_NAMES.iter().filter(|name| have.iter().any(|known| known == *name)).map(|&name| (name, name)).collect();
-        // Give takes the handles whatever it answers.
-        self.services.give(&alloc::format!("session of user {}", user.number), &handed, &names).map_err(|_| "the registry did not make its names")
+        // Give takes the handles whatever it answers. The label is a
+        // registry name (lower case, digits, '.', '-'): "session of user
+        // 1001" was refused before it was sent (users64-test's third run).
+        self.services.give(&alloc::format!("session-{}", user.number), &handed, &names).map_err(|_| "the registry did not make its names")
     }
 
     /// `useradd [--admin] NAME`, `userdel NAME`, `passwd NAME`, `users`:
