@@ -3035,8 +3035,12 @@ endif
 # RISC-V, and the apps and the fonts for the screen - 128 MiB, made
 # afresh each time. Asked for by name only (riscv64-disk,
 # riscv64-disk-test, run-riscv64, run-riscv64-screen): not on `make`'s
-# default path nor test64's until the RISC-V branches are merged, since
-# building every program for RISC-V would slow the other CPUs' builds.
+# default path, since building every program for RISC-V would slow the
+# other CPUs' builds. In test64 since rv-tests-1 (K169, 2026-12-16): the
+# RISC-V branches are all merged, and a port that no regular test boots
+# breaks without anyone seeing. The disk is built once, in
+# TEST64_SHARED (84 s on MaK-WSL; 6 s when nothing changed), and each
+# test boots a copy of it, so the two can run side by side.
 RV64_USER_BIN = user/target/riscv64-cc/$(USER_RV64_TARGET)/release
 RV64_DISK     = $(BUILD_DIR)/riscv64/taaj-disk.img
 riscv64-disk: user-riscv64 cprogs-riscv64 tfstool-rs
@@ -5696,6 +5700,8 @@ TEST64_PARTS = \
 	aarch64-secureboot-test \
 	aarch64-crashrec-test \
 	riscv64-test \
+	riscv64-disk-test \
+	riscv64-pci-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
@@ -5846,7 +5852,9 @@ repeat:
 # shared builds, and aarch64-clang-test and aarch64-llvm-test out of
 # TEST64_PARTS. Both still run alone (make aarch64-clang-test), which
 # builds it.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 pdpmake64 pdpmake-aarch64
+# RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
+# riscv64-test, riscv64-disk-test and riscv64-pci-test.
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
 
 test64-shared: $(TEST64_SHARED)
 
