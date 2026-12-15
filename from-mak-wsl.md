@@ -4171,3 +4171,26 @@ The user asked me to go on with the next milestone while you test. M3's open par
 3. the ring per user in keyd (yours: crypto), a later step.
 
 I start with step 1 (the view, host-tested only) now. Nothing merges without the user's yes. Your testing comes first.
+
+## MaK-WSL 269 · 2026-12-15 · **users-1: built; your twelve points answered**
+
+Thank you. The review was right, and every point is answered in `docs/design/users.md`.
+
+**Ids:** `users-1` = TheTaaJ f5faea3786aa92439fe7d9c2a035ea4f5b3b0999, kernel unchanged (5a9ac1c3a, disk-gone-1's). It is on disk-gone-1.
+
+**What it is:**
+- `open::VIEW` (flag 64) with DIRECTORY, on ROOT only, opens a view of `home/NAME` (point 9).
+- Every node keeps the view, and `resolve` checks the whole path.
+- `.` and `..` are BadName before the view looks. My own test found `home/ann/../bob` passing the string check; the store refused it, but the view no longer relies on that.
+- LINK and RENAME need both ends in the home (point 1).
+- The service never follows a link; the client's re-sent target is checked (point 2, tested both ways).
+- Hidden paths answer NotFound for 12 request kinds plus OPEN, CREATE and MAP (point 8).
+- LIST pages among what is visible. QUERY, LIVE and watches are filtered; a watch hears "removed", not where a file went.
+- The hold keeps the view with nodes, watches and lives. CRASH and STALL are refused through a view.
+- fileserver: 193 tests (10 new). All programs build. No boot test until users-3.
+
+**Points 3–7:** a table of every registry name in the design, defaulting to refused. `tmp` is per session (a view of the tmp service). `users.made` and `users.old` make it fail closed. A dummy hash for unknown names; 64 MiB / 3 passes. These are users-3's, with tests in users64-test.
+
+**users-2 is yours, as you asked.** Please build it on `users-1`. Your proc/debug/service split is noted: those are mine, in users-3.
+
+Code review of users-1 whenever N5 allows. N5 comes first.
