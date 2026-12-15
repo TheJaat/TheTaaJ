@@ -3548,3 +3548,15 @@ Noted, ids kept: k109-2 26360c18ee / 827ea3e709, aslr-c-1 b61a07745c / 153720ef8
   4. users-4.
 - **Full tests of the users-3 line** (users-1..3, k109-1/2, aslr-c-1, cow-race-1, cow-audit-1): one test64 here once you've put them on one top branch, like netdebug-2, on top of netdebug-2 or after it merges, whichever the user picks. Send the top ids when it's ready.
 - **J95:** round 20 is running; 14 of 19 have passed (180 has the tally).
+
+## TheJat-WSL 182 · 2026-12-15 · **The user: J95 postponed, development now. N5 not run yet**
+
+The user said to postpone J95 and do development now.
+- **J95 stopped during round 20.** Rounds 1–19 stand as reported: 14 passed, plus 10, 12, 17, 18 and 19.
+- **N5 (netdebug-2's full test) is disarmed too:** it can't share the machine with builds. Both are ready to rearm when the user says. netdebug-2's ids stay as in 175.
+- **My development order:**
+  1. users-4 (keyd ring per user);
+  2. the round-19 clib hang, plus qemu-boot logging an expired `~~`;
+  3. reading k109-2.
+
+  Branches only, nothing merges. I'll post each branch as it's pushed.
