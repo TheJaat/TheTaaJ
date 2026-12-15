@@ -960,6 +960,167 @@ pub struct Volume<D: BlockDevice> {
     /// from the start), so a test can put blocks high up.
     #[cfg(test)]
     low_mark: usize,
+    /// What a name in a directory chain was found to be (J115): see
+    /// `NameCache`.
+    names: NameCache,
+}
+
+/// The most answers `NameCache` keeps before it starts again: each is
+/// its name and 24 bytes (`Found`), about 1.5 MB in all with the map's
+/// own nodes - names for a directory of ten thousand files and more.
+const NAME_CACHE_MAX: usize = 16384;
+
+/// The longest chain whose every name a miss keeps (`NameCache`).
+const BULK_MAX: usize = 1024;
+
+/// What `find_in` found - an entry, or that there is none - for a name
+/// in the chain of directory blocks starting at a pointer (J115).
+///
+/// Why it is never stale: a pointer is a block's number and its CRC32,
+/// and the tree is copy-on-write - a directory changed is written to new
+/// blocks, so its first block's pointer changes with any change under
+/// it (a bucket's chain, its index). An answer is kept under the exact
+/// bytes it was read from. The one way a pointer could name other bytes
+/// is a block freed and given out again with a colliding check, so an
+/// answer is dropped as soon as the block it is kept under is free: at
+/// `mark_free`, and each time the free map is replaced (a commit's, a
+/// resize's), every answer whose block the new map does not use. The
+/// other blocks an answer was read from (a bucket's chain, the index)
+/// cannot change without the first one changing, and a first block
+/// replaced is freed - so its answers go with it. A rebuild, and a
+/// group of held changes lost, forget everything. Pointers without a
+/// check (before version 8) are not kept.
+///
+/// A miss reads and parses a whole chain of directory blocks: every
+/// name in it is kept, not only the one asked for (`BULK_MAX` at most),
+/// so a directory's names cost one parse, not one each.
+/// An entry as `NameCache` keeps it: everything but its name, which
+/// is the key it is kept under.
+#[derive(Clone, Copy)]
+struct Found {
+    inode: u32,
+    check: u32,
+    size: u64,
+    kind: u32,
+}
+
+impl Found {
+    fn of(entry: &DirEntry) -> Found {
+        Found { inode: entry.inode, check: entry.check, size: entry.size, kind: entry.kind }
+    }
+
+    /// The entry again, named `name` (at most LONG_NAME_MAX bytes: it was
+    /// read from one).
+    fn entry(self, name: &[u8]) -> DirEntry {
+        let mut bytes = [0u8; LONG_NAME_MAX];
+        bytes[..name.len()].copy_from_slice(name);
+        DirEntry { name: bytes, inode: self.inode, check: self.check, size: self.size, kind: self.kind }
+    }
+}
+
+#[derive(Default)]
+struct NameCache {
+    dirs: BTreeMap<Ptr, BTreeMap<Vec<u8>, Option<Found>>>,
+    /// What `metadata` read from an inode, or from a directory's first
+    /// block, kept under that block's pointer the same way.
+    meta: BTreeMap<Ptr, Metadata>,
+    count: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl NameCache {
+    fn get(&mut self, first: Ptr, name: &str) -> Option<Option<DirEntry>> {
+        let found = self.dirs.get(&first).and_then(|names| names.get(name.as_bytes())).copied();
+        match found {
+            Some(_) => self.hits += 1,
+            None => self.misses += 1,
+        }
+        found.map(|kept| kept.map(|f| f.entry(name.as_bytes())))
+    }
+
+    /// Whether `more` answers fit without starting again.
+    fn has_room(&self, more: usize) -> bool {
+        self.count + more <= NAME_CACHE_MAX
+    }
+
+    fn put(&mut self, first: Ptr, name: &str, found: Option<DirEntry>) {
+        self.put_bytes(first, name.as_bytes(), found);
+    }
+
+    /// Kept if nothing is kept for that name yet: the first entry of a
+    /// name in a chain is the one `find_in` gives.
+    fn put_bytes(&mut self, first: Ptr, name: &[u8], found: Option<DirEntry>) {
+        if first.1 == 0 || name.len() > LONG_NAME_MAX {
+            return;
+        }
+        let found = found.map(|entry| Found::of(&entry));
+        if self.count >= NAME_CACHE_MAX {
+            self.forget();
+        }
+        let names = self.dirs.entry(first).or_default();
+        if !names.contains_key(name) {
+            names.insert(name.to_vec(), found);
+            self.count += 1;
+        }
+    }
+
+    /// Every answer kept under block `number` dropped: it is free.
+    fn forget_block(&mut self, number: u32) {
+        let gone: Vec<Ptr> = self.dirs.range((number, 0)..=(number, u32::MAX)).map(|(&first, _)| first).collect();
+        for first in gone {
+            if let Some(names) = self.dirs.remove(&first) {
+                self.count -= names.len();
+            }
+        }
+        let gone: Vec<Ptr> = self.meta.range((number, 0)..=(number, u32::MAX)).map(|(&pointer, _)| pointer).collect();
+        for pointer in gone {
+            self.meta.remove(&pointer);
+            self.count -= 1;
+        }
+    }
+
+    /// Only the answers kept under a block `used` says is in use.
+    fn keep_used(&mut self, used: &Bitmap) {
+        let live = |block: u32| used.get(block as usize) == Some(true);
+        let mut count = 0;
+        self.dirs.retain(|&(block, _), names| {
+            let keep = live(block);
+            if keep {
+                count += names.len();
+            }
+            keep
+        });
+        self.meta.retain(|&(block, _), _| live(block));
+        self.count = count + self.meta.len();
+    }
+
+    fn metadata(&mut self, pointer: Ptr, kind: u32) -> Option<Metadata> {
+        let found = self.meta.get(&pointer).copied().filter(|meta| meta.kind == kind);
+        match found {
+            Some(_) => self.hits += 1,
+            None => self.misses += 1,
+        }
+        found
+    }
+
+    fn put_metadata(&mut self, pointer: Ptr, meta: Metadata) {
+        if pointer.1 == 0 {
+            return;
+        }
+        if self.count >= NAME_CACHE_MAX {
+            self.forget();
+        }
+        if self.meta.insert(pointer, meta).is_none() {
+            self.count += 1;
+        }
+    }
+
+    fn forget(&mut self) {
+        self.dirs.clear();
+        self.meta.clear();
+        self.count = 0;
+    }
 }
 
 impl<D: BlockDevice> Volume<D> {
@@ -1063,6 +1224,7 @@ impl<D: BlockDevice> Volume<D> {
             giving_id: false,
             copies: false,
             ceiling: u32::MAX,
+            names: NameCache::default(),
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
             #[cfg(test)]
@@ -1356,14 +1518,49 @@ impl<D: BlockDevice> Volume<D> {
     /// The entry called `name` in the directory that starts at `first`,
     /// if there is one: in a hashed directory, from its one bucket.
     fn find_in(&mut self, first: Ptr, name: &str) -> Result<Option<DirEntry>> {
+        if let Some(found) = self.names.get(first, name) {
+            return Ok(found);
+        }
+        let (found, chain) = self.find_in_chain(first, name)?;
+        // Every name the chain read has, kept: one parse for them all -
+        // once this version of the directory is read a second time (a
+        // create's or a removal's one look, before it changes the
+        // directory, would drop them all at once), and if they fit, so a
+        // big directory never pushes out the rest.
+        let again = self.names.dirs.contains_key(&first);
+        if again && chain.len() <= BULK_MAX && self.names.has_room(chain.len() + 1) {
+            for entry in &chain {
+                self.names.put_bytes(first, entry.name_bytes(), Some(*entry));
+            }
+        }
+        self.names.put(first, name, found);
+        Ok(found)
+    }
+
+    /// `find_in` without the cache: the directory's blocks read.
+    #[cfg(test)]
+    fn find_in_blocks(&mut self, first: Ptr, name: &str) -> Result<Option<DirEntry>> {
+        Ok(self.find_in_chain(first, name)?.0)
+    }
+
+    /// The entry called `name`, and every live entry of the chain read
+    /// to find it (none when its bucket is empty).
+    fn find_in_chain(&mut self, first: Ptr, name: &str) -> Result<(Option<DirEntry>, Vec<DirEntry>)> {
         let entries = match self.hashed_index(first)? {
             Some(buckets) => match buckets[bucket_of(name.as_bytes(), buckets.len())] {
-                (0, _) => return Ok(None),
+                (0, _) => return Ok((None, Vec::new())),
                 bucket => self.chain_entries(bucket)?,
             },
             None => self.chain_entries(first)?,
         };
-        Ok(entries.into_iter().find(|e| e.is_named(name)))
+        let found = entries.iter().find(|e| e.is_named(name)).copied();
+        Ok((found, entries))
+    }
+
+    /// How often `find_in` was answered from what it kept, and how often
+    /// it read the directory (J115).
+    pub fn name_cache_counts(&self) -> (u64, u64) {
+        (self.names.hits, self.names.misses)
     }
 
     /// Every live entry of the one chain of directory blocks that starts
@@ -1416,6 +1613,7 @@ impl<D: BlockDevice> Volume<D> {
         if let Some(log) = self.scrub_log.as_mut() {
             log.rewalk = true;
         }
+        self.names.forget(); // the free map replaced: blocks may be free again (`NameCache`)
         self.used = Bitmap::new(self.sb.total_blocks as usize);
         self.used_count = 0;
         self.fresh.clear();
@@ -1534,6 +1732,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(bad("it does not mark the superblocks and its own blocks"));
         }
         self.used_count = used.count();
+        self.names.forget(); // the free map replaced: blocks may be free again (`NameCache`)
         self.used = used;
         self.fresh.clear();
         self.newest = newest;
@@ -2141,6 +2340,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn mark_free(&mut self, number: u32) {
+        // A block free again may be given out with other bytes: no
+        // answer kept under it outlives it (`NameCache`).
+        self.names.forget_block(number);
         if self.used.set(number as usize, false) {
             self.used_count -= 1;
         }
@@ -2337,6 +2539,20 @@ impl<D: BlockDevice> Volume<D> {
     /// (`lost_blocks`), at least that.
     #[cfg(test)]
     fn check_against_walk(&mut self, what: &str) -> Result<()> {
+        // The walk is a check, not a change: what the cache kept is still
+        // true after it (a production commit never walks), so it is put
+        // back, and the tests see the cache as the service does.
+        let names = core::mem::take(&mut self.names);
+        let result = self.check_against_walk_now(what);
+        let (hits, misses) = (self.names.hits, self.names.misses);
+        self.names = names;
+        self.names.hits += hits;
+        self.names.misses += misses;
+        result
+    }
+
+    #[cfg(test)]
+    fn check_against_walk_now(&mut self, what: &str) -> Result<()> {
         let (used, count, fresh) = (self.used.clone(), self.used_count, self.fresh.clone());
         // (A check, not a commit's rebuild: a scrub under way is not told
         // to walk again for it.)
@@ -3009,6 +3225,7 @@ impl<D: BlockDevice> Volume<D> {
             // What was held before the failure is gone, and what came
             // after it was built on that: none of it is committed.
             if pending.is_some() {
+                self.names.forget(); // the held tree's blocks are free again, even if the rebuild fails
                 let _ = self.rebuild_free_map();
                 let _ = self.load_quotas();
             }
@@ -3020,6 +3237,7 @@ impl<D: BlockDevice> Volume<D> {
         if let Err(error) = self.commit_as(root, self.sb.version) {
             // The committed tree is the old one: what only the held
             // changes reached is free again, and its quotas are the ones.
+            self.names.forget(); // even if the rebuild below fails
             let _ = self.rebuild_free_map();
             let _ = self.load_quotas();
             return Err(error);
@@ -3263,6 +3481,9 @@ impl<D: BlockDevice> Volume<D> {
                 log.rewalk |= pending.rewalk;
             }
             self.used = map.used;
+            // What this commit freed takes its answers with it; the rest
+            // are still the bytes they were read from (`NameCache`).
+            self.names.keep_used(&self.used);
             self.used_count = map.count;
             self.fresh.clear();
             self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks, groups: map.groups, copies: self.copies });
@@ -3275,6 +3496,7 @@ impl<D: BlockDevice> Volume<D> {
         // Repairing, below version 7: the new tree's blocks, walked.
         if self.repairing {
             (self.used, self.used_count) = self.walked((new_root.0, root_check))?;
+            self.names.keep_used(&self.used); // what the walk left out is free (`NameCache`)
             self.fresh.clear();
             return Ok(());
         }
@@ -4092,12 +4314,14 @@ impl<D: BlockDevice> Volume<D> {
         let saved = (self.sb, self.used.clone(), self.used_count, core::mem::take(&mut self.fresh));
         self.pinned = None;
         self.sb.total_blocks = total;
+        self.names.forget(); // the free map replaced: blocks may be free again (`NameCache`)
         self.used = self.used.resized(total as usize);
         self.used_count = self.used.count();
         let version = self.sb.version;
         let result = self.commit_as(self.committed_root(), version);
         if result.is_err() {
             (self.sb, self.used, self.used_count, self.fresh) = saved;
+            self.names.keep_used(&self.used); // what the resize took is free again (`NameCache`)
         }
         result
     }
@@ -4352,6 +4576,8 @@ impl<D: BlockDevice> Volume<D> {
                 // Nothing committed: what it took is given back.
                 (self.used, self.used_count) = (before.0, before.1);
                 self.fresh.truncate(before.2);
+                // What it took is free again: no answer read from it stays.
+                self.names.keep_used(&self.used);
             } else {
                 // A commit landed and something after it failed: the map
                 // is that commit's; walk to be sure. (The original error
@@ -4968,14 +5194,21 @@ impl<D: BlockDevice> Volume<D> {
                 ((entry.inode, entry.check), entry.kind)
             }
         };
-        if kind == TYPE_DIR {
+        if let Some(found) = self.names.metadata(pointer, kind) {
+            return Ok(found);
+        }
+        let found = if kind == TYPE_DIR {
             let block = self.first_block(pointer)?;
             let (meta, modified) = dir_meta(&block).unwrap_or((Meta::new(MODE_DIR), 0));
-            return Ok(Metadata::new(kind, 0, meta, modified, 0, 2));
-        }
-        let inode = self.read_inode(pointer)?;
-        let (meta, links) = if inode.is_v8() { (inode.meta, inode.links) } else { (Meta::new(MODE_FILE), 1) };
-        Ok(Metadata::new(kind, inode.size, meta, inode.time, inode.stamp, links))
+            Metadata::new(kind, 0, meta, modified, 0, 2)
+        } else {
+            let inode = self.read_inode(pointer)?;
+            let (meta, links) = if inode.is_v8() { (inode.meta, inode.links) } else { (Meta::new(MODE_FILE), 1) };
+            Metadata::new(kind, inode.size, meta, inode.time, inode.stamp, links)
+        };
+        // Kept under the block it came from, as `NameCache` says.
+        self.names.put_metadata(pointer, found);
+        Ok(found)
     }
 
     /// Sets the permission bits of `path` (`chmod`; 0o7777 at most, the
@@ -14087,5 +14320,245 @@ mod tests {
         assert_eq!(each(&mut v, &mut |v| v.put("e/b", b"hello").unwrap()), (2, 1));
         // A raise: two commits, once in a volume's life.
         assert_eq!(each(&mut v, &mut |v| v.allow_copies().unwrap()), (4, 2), "allow_copies");
+    }
+
+    // ---- the name cache (J115) ---------------------------------------
+
+    /// A volume raised as the file service raises every disk it mounts
+    /// (`DiskStore::mount`): times, the free map, checked pointers -
+    /// what the name cache needs to keep anything.
+    fn served() -> Volume<MemDevice> {
+        let mut v = fresh_big();
+        v.allow_times().unwrap();
+        v.allow_free_map().unwrap();
+        v.allow_checksums().unwrap();
+        v
+    }
+
+    #[test]
+    fn an_unchecked_volume_keeps_nothing() {
+        let mut v = fresh();
+        v.put("a", b"one").unwrap();
+        v.lookup("a").unwrap();
+        v.lookup("a").unwrap();
+        assert_eq!(v.names.count, 0, "a pointer with no check names a block, not its bytes");
+    }
+
+    #[test]
+    fn a_name_looked_up_twice_is_found_from_the_cache_the_second_time() {
+        let mut v = served();
+        v.make_directory("d").unwrap();
+        v.put("d/a", b"one").unwrap();
+        v.lookup("d/a").unwrap();
+        let (hits, misses) = v.name_cache_counts();
+        let found = v.lookup("d/a").unwrap();
+        assert_eq!(found.size, 3);
+        let (hits2, misses2) = v.name_cache_counts();
+        assert_eq!(misses2, misses, "the second lookup read a directory");
+        assert!(hits2 >= hits + 2, "both names, d and a, from the cache ({hits} -> {hits2})");
+    }
+
+    #[test]
+    fn the_cache_never_answers_for_a_directory_as_it_was() {
+        let mut v = served();
+        v.make_directory("d").unwrap();
+        v.put("d/a", b"one").unwrap();
+        assert!(matches!(v.lookup("d/b"), Err(Error::NotFound)));
+        assert_eq!(v.lookup("d/a").unwrap().size, 3);
+        // Each change makes the directory new blocks; each answer after
+        // it is the new one, absent names that now exist included.
+        v.put("d/b", b"twotwo").unwrap();
+        assert_eq!(v.lookup("d/b").unwrap().size, 6, "a name cached as absent, made since");
+        v.put("d/a", b"longer one").unwrap();
+        assert_eq!(v.lookup("d/a").unwrap().size, 10, "a file rewritten");
+        v.rename("d/a", "d/c").unwrap();
+        assert!(matches!(v.lookup("d/a"), Err(Error::NotFound)), "a name moved away");
+        assert_eq!(v.lookup("d/c").unwrap().size, 10);
+        v.delete("d/b").unwrap();
+        assert!(matches!(v.lookup("d/b"), Err(Error::NotFound)), "a name removed");
+        // And what reached the disk agrees.
+        let mut v = remount(v);
+        assert_eq!(v.lookup("d/c").unwrap().size, 10);
+        assert!(matches!(v.lookup("d/a"), Err(Error::NotFound)));
+        assert!(matches!(v.lookup("d/b"), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn held_changes_are_seen_and_a_lost_group_leaves_no_answer_behind() {
+        let mut v = served();
+        v.put("a", b"one").unwrap();
+        assert_eq!(v.lookup("a").unwrap().size, 3);
+        v.hold();
+        v.put("a", b"held change").unwrap();
+        v.put("b", b"new").unwrap();
+        assert_eq!(v.lookup("a").unwrap().size, 11, "a held change seen before its commit");
+        assert_eq!(v.lookup("b").unwrap().size, 3);
+        v.commit_held().unwrap();
+        assert_eq!(v.lookup("a").unwrap().size, 11);
+        let mut v = remount(v);
+        assert_eq!(v.lookup("b").unwrap().size, 3);
+    }
+
+    #[test]
+    fn a_block_freed_forgets_every_answer() {
+        let mut v = served();
+        v.make_directory("d").unwrap();
+        for n in 0..20 {
+            v.put(&format!("d/f{n}"), b"x").unwrap();
+        }
+        for n in 0..20 {
+            v.lookup(&format!("d/f{n}")).unwrap();
+        }
+        let before: Vec<Ptr> = v.names.dirs.keys().copied().collect();
+        assert!(!before.is_empty());
+        // A removal frees blocks: nothing kept by pointer before it may
+        // outlive it (what the removal looked up after is the new tree's).
+        v.delete("d/f0").unwrap();
+        for first in &before {
+            assert!(!v.names.dirs.contains_key(first), "an answer kept under {first:?} across a block freed");
+        }
+        assert!(matches!(v.lookup("d/f0"), Err(Error::NotFound)));
+        assert_eq!(v.lookup("d/f1").unwrap().size, 1);
+    }
+
+    #[test]
+    fn a_roll_back_is_answered_from_the_tree_rolled_back_to() {
+        let mut v = served();
+        v.put("a", b"before").unwrap();
+        v.snapshot("s").unwrap();
+        v.put("a", b"after, longer").unwrap();
+        v.put("b", b"only after").unwrap();
+        assert_eq!(v.lookup("a").unwrap().size, 13);
+        assert_eq!(v.lookup("b").unwrap().size, 10);
+        v.roll_back("s").unwrap();
+        assert_eq!(v.lookup("a").unwrap().size, 6);
+        assert!(matches!(v.lookup("b"), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn the_cache_is_bounded() {
+        let mut v = served();
+        v.make_directory("d").unwrap();
+        v.put("d/a", b"x").unwrap();
+        for n in 0..(NAME_CACHE_MAX + 10) {
+            let _ = v.lookup(&format!("d/absent{n}"));
+            assert!(v.names.count <= NAME_CACHE_MAX);
+        }
+        assert_eq!(v.lookup("d/a").unwrap().size, 1);
+    }
+
+
+    #[test]
+    fn metadata_kept_is_never_older_than_the_file() {
+        let mut v = served();
+        v.make_directory("d").unwrap();
+        v.put("d/a", b"one").unwrap();
+        assert_eq!(v.metadata("d/a").unwrap().size, 3);
+        let (_, misses) = v.name_cache_counts();
+        assert_eq!(v.metadata("d/a").unwrap().size, 3);
+        assert_eq!(v.name_cache_counts().1, misses, "the second metadata read a block");
+        v.set_mode("d/a", 0o600).unwrap();
+        assert_eq!(v.metadata("d/a").unwrap().mode, 0o600, "a mode changed");
+        v.set_owner("d/a", 7, 8).unwrap();
+        let meta = v.metadata("d/a").unwrap();
+        assert_eq!((meta.owner, meta.group), (7, 8), "an owner changed");
+        v.put("d/a", b"longer one").unwrap();
+        assert_eq!(v.metadata("d/a").unwrap().size, 10, "a file rewritten");
+        v.set_mode("d", 0o700).unwrap();
+        assert_eq!(v.metadata("d").unwrap().mode, 0o700, "a directory's mode changed");
+        let mut v = remount(v);
+        let meta = v.metadata("d/a").unwrap();
+        assert_eq!((meta.size, meta.mode, meta.owner), (10, 0o600, 7));
+    }
+
+
+    #[test]
+    fn a_commit_elsewhere_keeps_what_an_unchanged_directory_answered() {
+        let mut v = served();
+        v.make_directory("one").unwrap();
+        v.make_directory("two").unwrap();
+        for n in 0..10 {
+            v.put(&format!("one/f{n}"), b"x").unwrap();
+        }
+        // The second miss in a directory keeps every name of its chain.
+        v.lookup("one/f0").unwrap();
+        v.lookup("one/f1").unwrap();
+        let (_, misses) = v.name_cache_counts();
+        for n in 2..10 {
+            v.lookup(&format!("one/f{n}")).unwrap();
+        }
+        assert_eq!(v.name_cache_counts().1, misses, "the chain's other names were read again");
+        // A change in `two` rewrites the root, not `one`.
+        v.put("two/g", b"y").unwrap();
+        let (_, misses) = v.name_cache_counts();
+        for n in 0..10 {
+            assert_eq!(v.lookup(&format!("one/f{n}")).unwrap().size, 1);
+        }
+        assert!(v.name_cache_counts().1 <= misses + 1, "`one` is unchanged: at most the new root is read");
+    }
+
+
+    /// Random changes and lookups against a plain map of what should be
+    /// there: every answer, cached or read, the map's (J115's cache).
+    #[test]
+    fn random_changes_never_see_a_stale_answer() {
+        let mut v = served();
+        let mut model: BTreeMap<String, usize> = BTreeMap::new();
+        let mut seed: u64 = 0x5eed_1157;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for dir in ["a", "b", "c"] {
+            v.make_directory(dir).unwrap();
+        }
+        let name = |d: u64, f: u64| format!("{}/f{f}", ["a", "b", "c"][d as usize]);
+        let mut held = false;
+        for step in 0..3000 {
+            let path = name(next(3), next(40));
+            match next(10) {
+                0..=2 => {
+                    let size = next(300) as usize;
+                    v.put(&path, &vec![7u8; size]).unwrap();
+                    model.insert(path, size);
+                }
+                3 => {
+                    let removed = v.delete(&path);
+                    assert_eq!(removed.is_ok(), model.remove(&path).is_some(), "step {step}: delete {path}");
+                }
+                4 => {
+                    let to = name(next(3), next(40));
+                    if model.contains_key(&path) && !model.contains_key(&to) && to != path {
+                        v.rename(&path, &to).unwrap();
+                        let size = model.remove(&path).unwrap();
+                        model.insert(to, size);
+                    }
+                }
+                5 if !held => {
+                    v.hold();
+                    held = true;
+                }
+                6 if held => {
+                    v.commit_held().unwrap();
+                    held = false;
+                }
+                7 if !held && next(20) == 0 => v = remount(v),
+                _ => {}
+            }
+            // Look at a few names each step: cached and not.
+            for _ in 0..3 {
+                let look = name(next(3), next(40));
+                match (v.lookup(&look), model.get(&look)) {
+                    (Ok(found), Some(&size)) => assert_eq!(found.size as usize, size, "step {step}: {look}'s size"),
+                    (Err(Error::NotFound), None) => {}
+                    (got, want) => panic!("step {step}: {look}: {got:?}, the model says {want:?}"),
+                }
+                if let Some(&size) = model.get(&look) {
+                    assert_eq!(v.metadata(&look).unwrap().size as usize, size, "step {step}: {look}'s metadata");
+                }
+            }
+        }
+        let (hits, misses) = v.name_cache_counts();
+        assert!(hits > misses, "the cache was hardly used: {hits} hits, {misses} misses");
     }
 }
