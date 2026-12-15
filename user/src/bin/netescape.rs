@@ -467,7 +467,10 @@ fn child(arguments: &[String]) -> i64 {
         }
         c.drain();
     }
-    let report = format!("probes {} escapes {} oks {}", c.probes, c.escapes, c.oks);
+    // How many of its channels the service gave up (a ring it found
+    // wrong, a connection ended): that the scribbling reached it.
+    let closed = c.open.iter().filter(|&&open| !open).count();
+    let report = format!("probes {} escapes {} oks {} closed {closed}", c.probes, c.escapes, c.oks);
     let _ = taaj::send(c.handed[REPORT], report.as_bytes(), &[]);
     if c.escapes == 0 { 0 } else { ESCAPED }
 }
@@ -671,10 +674,10 @@ impl Parent {
     }
 }
 
-fn parse_report(report: &str) -> Option<(u64, u64, u64)> {
+fn parse_report(report: &str) -> Option<(u64, u64, u64, u64)> {
     let words: Vec<&str> = report.split(' ').collect();
     match words[..] {
-        ["probes", p, "escapes", e, "oks", o] => Some((p.parse().ok()?, e.parse().ok()?, o.parse().ok()?)),
+        ["probes", p, "escapes", e, "oks", o, "closed", c] => Some((p.parse().ok()?, e.parse().ok()?, o.parse().ok()?, c.parse().ok()?)),
         _ => None,
     }
 }
@@ -727,7 +730,7 @@ fn parent(arguments: &[String]) -> i64 {
     }
 
     println!("netescape: {children} children, {rounds} rounds each, seeds {base} to {}", base + children - 1);
-    let (mut probes, mut oks) = (0u64, 0u64);
+    let (mut probes, mut oks, mut closed) = (0u64, 0u64, 0u64);
     for n in 0..children {
         let seed = base + n;
         let Some((code, report)) = p.run_child(init, image, &file, seed, rounds) else {
@@ -735,10 +738,11 @@ fn parent(arguments: &[String]) -> i64 {
             continue;
         };
         match parse_report(&report) {
-            Some((pr, e, o)) if code == 0 || code == ESCAPED => {
+            Some((pr, e, o, c)) if code == 0 || code == ESCAPED => {
                 probes += pr;
                 p.escapes += e;
                 oks += o;
+                closed += c;
             }
             _ => p.odd.push(format!("seed {seed} ended with {code} ({report:?})")),
         }
@@ -750,7 +754,7 @@ fn parent(arguments: &[String]) -> i64 {
     for line in &p.odd {
         println!("netescape: {line}");
     }
-    println!("netescape: done - {children} programs with a connection, a listener and a socket, {probes} probes ({oks} passed on, {from_child} datagrams from them seen), {} escapes, {} odd", p.escapes, p.odd.len());
+    println!("netescape: done - {children} programs with a connection, a listener and a socket, {probes} probes ({oks} passed on, {from_child} datagrams from them seen, {closed} channels given up by the service), {} escapes, {} odd", p.escapes, p.odd.len());
     if p.escapes == 0 && p.odd.is_empty() { 0 } else { 1 }
 }
 
