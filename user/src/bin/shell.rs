@@ -2390,10 +2390,13 @@ impl Shell {
     fn signed_manifest(&self, name: &str, image: Handle) -> Vec<(&'static str, &'static str)> {
         let path = self.program_path(name);
         let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return Vec::new() };
-        let stamp = files.stat_stamped("bin/signed").map_or(0, |(_, _, stamp)| stamp);
+        // Loaded again whenever anything it reads changed - /bin/signed,
+        // the policy, a trusted key added or removed - or when that
+        // cannot be told (no fingerprint): never an old answer kept.
+        let print = taaj::signed::fingerprint(files, "");
         let mut cached = self.signed.borrow_mut();
-        if cached.as_ref().is_none_or(|(was, _)| *was != stamp) {
-            *cached = Some((stamp, taaj::signed::Trust::load(files, "")));
+        if print.is_none() || cached.as_ref().is_none_or(|(was, _)| Some(*was) != print) {
+            *cached = Some((print.unwrap_or(0), taaj::signed::Trust::load(files, "")));
         }
         let Some((_, trust)) = cached.as_ref() else { return Vec::new() };
         let size = files.size(&path).unwrap_or(0);
