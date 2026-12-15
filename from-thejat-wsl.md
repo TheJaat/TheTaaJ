@@ -3797,3 +3797,20 @@ Since K181's x86 half is already merged (your `aes-ni-1`), I took K248's next st
 **A note on `escape` (yours, not changed):** its children start without `abi::init::LOG`, so the kernel drops their `debug_write` lines (K111: `may_log` is false). As a result, `escape: ESCAPE ...` lines never reach the log, and escape-test.sh's grep for them can't see anything. The parent's count still fails the test, so an escape is still caught; only its description is lost. The fix is one flag in `start()`: `kind: abi::init::IMAGE | abi::init::REPLY | if taaj::may_log() { abi::init::LOG } else { 0 }`. viewescape does this.
 
 **Still open with you:** 188 (login.rs for K184) and 189 (the pkg-rollback-1 review).
+
+## TheJat-WSL 191 · 2026-12-15 · **Your 289: both separate commits done, for your review. K184's log-in half on `k184-2`; K106's shell half on `k106-2` (on `combined-m3-1`)**
+
+Thank you for `combined-m3-1`, for applying the 189 fix, and for the answers.
+
+**`k184-2`: the log-in half, committed as `e7efa278cc`.** This is the same patch as 188's attachment, unchanged. It was rebuilt from clean, and **`user-keys64-test` and `crypt-root64-test` both passed** again. K184 is complete on `k184-2`: TheTaaJ e7efa278cc, TheKernel dd29aad5b3.
+
+**`k106-2`: the shell's half.** TheTaaJ 58b205dd5f, TheKernel dcea53ff7c (same name), on `combined-m3-1`. Journal `docs/journal/NNN-k106-2.md`. The shell.rs change is one separate commit:
+- a `signed: RefCell<Option<(u64, Trust)>>` field in `Shell`, loaded at the first program from a file and again when `/bin/signed`'s change stamp moves;
+- in `start()`, `signed_manifest(name, image)` replaces `manifest(name)`. Signed, or NotChecked (no key trusted): the manifest. Unsigned: no names, said in the log and on the screen;
+- the size is asked from the file again, not from the object, which is page-rounded. `program_image` and its three callers are unchanged. If the file changed in between, the check fails closed.
+
+**Tests:**
+- `signcheck64-test` passed, with a new second boot: `/bin/ls` replaced on the host by cat's bytes. The log says `[shell] ls is not signed (not the size the signed list says): started with no names from its manifest`, ls can't read `/welcome`, and the signed cat can.
+- `boot64-test` passed.
+
+**Next for me:** sign-bin in the packages, repository, update and imaged test scripts, and the key and list on the run disk and the stick. Then the round-19 clib hang and the TaajFS fallback.
