@@ -124,11 +124,27 @@ fn disk(v: Volume<Disk>) -> MemDevice {
     v.into_device().into_inner()
 }
 
+/// Committed until no slot change is left to write: at most two
+/// commits (the first may only catch the other superblock up).
+fn commit(v: &mut Volume<Disk>) {
+    for _ in 0..2 {
+        v.commit_superblock().unwrap();
+        if !v.device().user_slots_pending() {
+            return;
+        }
+    }
+    panic!("a slot change still pending after two commits");
+}
+
 /// A user's slot added (or their password changed), committed.
 fn set(v: &mut Volume<Disk>, name: &str, password: &str, n: u8) {
-    let key = Derive::key(password, &NEW, &salt(n));
-    v.device_mut().set_user_slot(name, &key, NEW, salt(n)).unwrap();
-    v.commit_superblock().unwrap();
+    set_costs(v, name, password, n, NEW);
+}
+
+fn set_costs(v: &mut Volume<Disk>, name: &str, password: &str, n: u8, costs: Costs) {
+    let key = Derive::key(password, &costs, &salt(n));
+    v.device_mut().set_user_slot(name, &key, costs, salt(n)).unwrap();
+    commit(v);
 }
 
 fn raw(disk: &MemDevice) -> Vec<u8> {
@@ -216,7 +232,7 @@ fn users_are_added_changed_and_removed_and_the_last_is_kept() {
     let mut v = mounted(d, "bob", "three");
     v.device_mut().remove_user_slot("ann").unwrap();
     assert_eq!(v.device_mut().remove_user_slot("ann"), Err("no user slot by that name"));
-    v.commit_superblock().unwrap();
+    commit(&mut v);
     // The last is never removed.
     assert!(v.device_mut().remove_user_slot("bob").is_err());
     assert_eq!(v.device().user_slots(), 1);
@@ -235,7 +251,7 @@ fn every_slot_fills_and_one_more_is_refused() {
         let key = Derive::key(&format!("p{n}"), &NEW, &salt(n as u8));
         v.device_mut().set_user_slot(&format!("u{n}"), &key, NEW, salt(n as u8)).unwrap();
     }
-    v.commit_superblock().unwrap();
+    commit(&mut v);
     assert_eq!(v.device().user_slots(), SLOTS_MAX);
     assert_eq!(v.device_mut().set_user_slot("one-more", &[1; 32], NEW, salt(1)), Err("every user slot is in use"));
     // Out-of-bounds costs are refused when set, too.
@@ -394,7 +410,12 @@ fn a_cut_at_any_write_of_a_slot_change_leaves_the_old_password_or_the_new() {
         let mut v = mounted(cut, "ann", "old");
         let key = Derive::key("new", &NEW, &salt(5));
         v.device_mut().set_user_slot("ann", &key, NEW, salt(5)).unwrap();
-        let _ = v.commit_superblock();
+        // Up to two commits, as `commit` does, stopping at the first error.
+        for _ in 0..2 {
+            if v.commit_superblock().is_err() || !v.device().user_slots_pending() {
+                break;
+            }
+        }
         let mut cut = disk(v);
         cut.writes_left = None;
         let old = unlock(cut.clone_blocks(), "ann", "old", &Derive::default()).is_ok();
@@ -479,3 +500,88 @@ fn a_disk_with_no_user_slots_is_not_opened_by_a_name() {
     assert!(Sealed::create_with_users(MemDevice::new(512), Test::new(), 512, &master, [0; 16], "ann", &[1; 32], NEW, salt(1)).is_err());
 }
 
+
+#[test]
+fn after_slot_changes_in_a_row_a_newest_superblock_gone_bad_opens_the_older_state() {
+    // TheJat-WSL 174, point 1: every slot block either superblock names
+    // stays on the disk - also when a second change in a row is cut
+    // between its slot block and its superblock. The newest superblock's
+    // sector then goes bad: the older state must open.
+    let passwords = ["one", "two", "three"];
+    let mut v = made(1024, "ann", "one");
+    set(&mut v, "ann", "two", 2);
+    let start = disk(v);
+    let mut whole = start.clone_blocks();
+    whole.writes_left = Some(usize::MAX);
+    let mut v = mounted(whole, "ann", "two");
+    set(&mut v, "ann", "three", 3);
+    let mut d = disk(v);
+    let total = usize::MAX - d.writes_left.take().unwrap();
+    for allowed in 0..=total {
+        let mut cut = start.clone_blocks();
+        cut.writes_left = Some(allowed);
+        let mut v = mounted(cut, "ann", "two");
+        let key = Derive::key("three", &NEW, &salt(3));
+        v.device_mut().set_user_slot("ann", &key, NEW, salt(3)).unwrap();
+        for _ in 0..2 {
+            if v.commit_superblock().is_err() || !v.device().user_slots_pending() {
+                break;
+            }
+        }
+        let mut cut = disk(v);
+        cut.writes_left = None;
+        // Both superblocks' slot blocks are there.
+        for number in 0..2 {
+            let b = binding_of(&cut, number);
+            let copy = &cut.blocks[usize::try_from(b.place()).unwrap()];
+            assert_eq!(slots::hash(&mut Test::new(), copy), b.hash, "cut after {allowed} of {total}: superblock {number}'s slot block is there");
+        }
+        let (newest_number, _) = newest(&cut);
+        let mut rotten = cut.clone_blocks();
+        rotten.blocks[newest_number as usize].fill(0);
+        let opened: Vec<&str> = passwords.iter().copied().filter(|p| unlock(rotten.clone_blocks(), "ann", p, &Derive::default()).is_ok()).collect();
+        // Its key opens. (Not checked here: whether the older superblock's
+        // tree is still whole - the volume's matter, not the slots'.)
+        assert_eq!(opened.len(), 1, "cut after {allowed} of {total}, then the newest superblock lost: one older state opens (opened by {opened:?})");
+    }
+}
+
+#[test]
+fn a_change_waits_one_commit_only_while_the_other_superblock_is_behind() {
+    let mut v = made(1024, "ann", "one");
+    // Mounted afresh: the first change is written by the first commit
+    // when both superblocks name the same copy, else by the second.
+    set(&mut v, "bob", "b", 2);
+    let key = Derive::key("c", &NEW, &salt(3));
+    v.device_mut().set_user_slot("cat", &key, NEW, salt(3)).unwrap();
+    v.commit_superblock().unwrap();
+    assert!(v.device().user_slots_pending(), "right after a change, the other superblock is behind: the next one waits");
+    v.commit_superblock().unwrap();
+    assert!(!v.device().user_slots_pending(), "written by the second commit");
+    // A commit of nothing between changes catches it up: then one commit.
+    v.commit_superblock().unwrap();
+    let key = Derive::key("d", &NEW, &salt(4));
+    v.device_mut().set_user_slot("dan", &key, NEW, salt(4)).unwrap();
+    v.commit_superblock().unwrap();
+    assert!(!v.device().user_slots_pending());
+    let d = disk(v);
+    for (name, password) in [("ann", "one"), ("bob", "b"), ("cat", "c"), ("dan", "d")] {
+        assert!(unlock(d.clone_blocks(), name, password, &Derive::default()).is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn a_name_with_no_slot_takes_as_long_as_a_real_slot_made_at_other_costs() {
+    // TheJat-WSL 174, point 2: slots at costs other than the dummy's.
+    let older = Costs { passes: 2, memory: 16 * 1024, lanes: 1 };
+    assert_ne!(older, DUMMY);
+    let mut v = made(1024, "ann", "one");
+    set_costs(&mut v, "ann", "one", 2, older);
+    set_costs(&mut v, "bob", "two", 3, older);
+    let d = disk(v);
+    for name in ["nobody", "Ann", "", "someone else"] {
+        let derive = Derive::default();
+        assert!(matches!(unlock(d.clone_blocks(), name, "x", &derive), Err(OpenError::WrongKey(_))), "{name}");
+        assert_eq!(derive.runs(), vec![older], "{name:?}: one run, at a real slot's costs, not the dummy's");
+    }
+}

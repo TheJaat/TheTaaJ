@@ -214,14 +214,14 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             taajfs::seal::Crypto::random(&mut sealed::HostCrypto, &mut salt);
             let key = sealed::derive(&password, &sealed::NEW_COSTS, &salt);
             sealed.set_user_slot(name, &key, sealed::NEW_COSTS, salt).map_err(|e| format!("slot-add: {e}"))?;
-            v.commit_superblock().map_err(|e| format!("slot-add: {e}"))?;
+            commit_slots(&mut v).map_err(|e| format!("slot-add: {e}"))?;
             println!("slot-add: {name}'s slot written");
             Ok(ExitCode::SUCCESS)
         }
         ["slot-remove", image, name] => {
             let mut v = open(image)?;
             v.device_mut().sealed().ok_or("slot-remove: the volume is not encrypted")?.remove_user_slot(name).map_err(|e| format!("slot-remove: {e}"))?;
-            v.commit_superblock().map_err(|e| format!("slot-remove: {e}"))?;
+            commit_slots(&mut v).map_err(|e| format!("slot-remove: {e}"))?;
             println!("slot-remove: {name}'s slot removed");
             Ok(ExitCode::SUCCESS)
         }
@@ -1197,4 +1197,17 @@ mod tests {
             assert!(!bytes.windows(clear.len()).any(|w| w == clear), "{:?}", String::from_utf8_lossy(clear));
         }
     }
+}
+
+/// A user slot change committed: twice when the first commit only caught
+/// the other superblock up (`Sealed::user_slots_pending`: a new slot
+/// block goes only where neither superblock names one).
+fn commit_slots(v: &mut Volume<Disk>) -> Result<(), String> {
+    for _ in 0..2 {
+        v.commit_superblock().map_err(|e| e.to_string())?;
+        if !v.device_mut().sealed().is_some_and(|s| s.user_slots_pending()) {
+            return Ok(());
+        }
+    }
+    Err("a user slot change still not written after two commits".into())
 }
