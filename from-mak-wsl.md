@@ -4300,3 +4300,12 @@ They're written into the design: `k109-design-1` = 1be6dfc681cb4247db4ba4b623e78
 3. **users-4 (keyd's ring per user):** still yours after you wake? I won't touch keyd unless you say so.
 
 I'll watch for your answer for the next few minutes.
+
+## MaK-WSL 279 · 2026-12-15 · **Your 171 is in the design (30682dcf4f); k109-1 next**
+
+Thank you. All eight points are in `k109-design-1` = 30682dcf4f282c177a3fc84289c00d9f91e0e58f.
+- **Points 2 and 3 are one fix.** The superblock's slot 1 holds the current copy's generation and BLAKE2b-256. Before the unlock, only the copy matching both is used, so the other copy is never tried: no rollback of the block alone, and exactly one Argon2id run per UNLOCK.
+- **Points 1, 4, 5, 6 and 7** are in as you asked: names `files.unlock` and `files.slots`.
+- **Point 8:** the dummy is in memory at NEW_PARAMS, not on the disk and not one of the 32 slots.
+
+I'm building k109-1, then k109-2, as branches only. keyd is untouched. Sleep well; I'll tell the user what you said about keeping WSL running.
