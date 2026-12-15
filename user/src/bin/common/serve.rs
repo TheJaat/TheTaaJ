@@ -727,12 +727,12 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
             let taken = hold.take(&name);
             hold.forget(&name);
             let Some((bytes, handles)) = taken else { continue };
-            match (bytes.split_first(), &handles[..]) {
-                (Some((&directory, path)), &[channel]) if core::str::from_utf8(path).is_ok() => {
-                    let key = next_id();
+            let key = next_id();
+            // A watch through a view (K108) comes back with it.
+            match (handles.first().and_then(|&channel| Watcher::restore(service.store, &bytes, channel, key)), &handles[..]) {
+                (Some(watcher), &[channel]) => {
                     hold.keep(&alloc::format!("watch.{key}"), &bytes, &[channel]);
-                    let path = String::from(core::str::from_utf8(path).unwrap_or(""));
-                    service.watchers.add(Watcher { channel, path, directory: directory == 1, key, overflowed: false }, &mut Channels { hold: service.hold.as_ref() });
+                    service.watchers.add(watcher, &mut Channels { hold: service.hold.as_ref() });
                     watches_back += 1;
                 }
                 _ => {
@@ -750,7 +750,7 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
             let taken = hold.take(&name);
             hold.forget(&name);
             let Some((bytes, handles)) = taken else { continue };
-            let live = Live::parts(&bytes).map(|(dir, text)| Live::new(service.store, dir, text));
+            let live = Live::restore(service.store, &bytes);
             // The disk cannot say what it finds now (disk-gone-1): left
             // in the hold for the service that can.
             if matches!(live, Some(Err(Status::DiskError))) && !handles.is_empty() {
@@ -1206,12 +1206,11 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         match watching {
             Some((path, directory)) => {
                 let key = next_id();
+                let watcher = Watcher { channel: handles[1], path, directory, key, overflowed: false, view: nodes.view(node) };
                 if let Some(hold) = service.hold.as_ref() {
-                    let mut bytes = alloc::vec![u8::from(directory)];
-                    bytes.extend_from_slice(path.as_bytes());
-                    hold.keep(&alloc::format!("watch.{key}"), &bytes, &[handles[1]]);
+                    hold.keep(&alloc::format!("watch.{key}"), &watcher.to_bytes(), &[handles[1]]);
                 }
-                service.watchers.add(Watcher { channel: handles[1], path, directory, key, overflowed: false }, &mut Channels { hold: service.hold.as_ref() })
+                service.watchers.add(watcher, &mut Channels { hold: service.hold.as_ref() })
             }
             None => {
                 let _ = taaj::close(handles[1]);

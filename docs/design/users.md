@@ -16,6 +16,8 @@ TheTaaJ has no user ids in the kernel and wants none (K108's row): a user is **w
 - **The disk, taken out:** that is K109 (the system disk encrypted) and K184 (per-user keys, later).
 - **An administrator** (below): they have everything, as root does.
 - **A program the user runs:** it has the user's capabilities, as any program run by a Unix user has theirs. Narrowing a program further is J63's sandbox and K106's manifests, not this.
+- **Guessing at log-in, and holding a user out:** a wrong password costs a growing wait, per name (below). Anyone at the keyboard can therefore keep a name waiting up to 60 s at a time, the administrator's too. That is accepted: the other way, no wait, lets passwords be guessed as fast as Argon2id runs.
+- **A file service that answers for everyone** (TheJat-WSL's review, point 3): a service that holds the root's channel and answers whoever asks it shows the whole disk through its answers. The view covers only what the session opens itself; which services a session is given at all is the table in item 2.
 
 ## Why the file service must enforce it
 
@@ -39,19 +41,55 @@ On a view's channels:
 
 - Kept in `Nodes`, beside each node's access: a node opened through a view keeps the view. A file opened from it, and a directory below it, can reach no more than the view does. `..` already cannot leave a channel's directory (entry 115).
 - Watches, live queries and MAP through a view: the same check, at the paths they report.
+
+**As built (users-1), with TheJat-WSL's review (mail 163):**
+- **Opening one:** OPEN with the new flag `open::VIEW` (and DIRECTORY), name `home/NAME`, on the root's read-write channel only: once with WRITE for the session's `files`, once without for `files.look`. From a view, from the read-only root, or from any other directory it is refused, so **a channel's rights only narrow** (point 9). There is no DUP request, and MAP gives bytes to read.
+- **The check is on the whole path from the root,** after `names` has dropped doubled and trailing slashes. `.` and `..` sent as names are refused (BadName) before the view looks, so `home/ann/../bob` is never taken for a name in ann's home, whatever a store would do with it.
+- **Links (point 2):** the file service never follows a symbolic link. It answers Link with the target, and the client sends the target as a new name, which is checked in turn. A link inside another home, or to a private file, is not there for the view, and neither is its target.
+- **Hard links (point 1):** through a view, LINK and RENAME need both names inside the home. A second, writable name for a file the view may only read cannot be made (as Linux's protected_hardlinks). A file the root gave a second name in the home is changed by that name: a view goes by the name used.
+- **Not there (point 8):** a path the view does not show is NotFound for every kind of request, CREATE and MKDIR included (not ReadOnly), so its being there is not told.
+- **A file once opened is the holder's,** as a Unix descriptor: moved or removed by someone else, it is still theirs to read and write. A directory node's own mode, owner, times and attributes change only inside the home, never for the home or the view's root.
+- **LIST** pages among the names the view shows. **QUERY** and **LIVE** find only those. A **watch** hears only of them: a file moved out of sight is Removed for it, one moved into sight is Made, and it is never told where a file went.
+- **The hold (K146)** keeps the view's home with each node, watch and live query, so a file service started again does not give back a node that sees everything.
+- **CRASH and STALL** (the tests' requests) are refused through a view (NotPermitted). Snapshots, quotas, resize, scrub and trim are answered on the root's two channels only, as before.
+- **The private list** is read when the view is opened: a path added later is hidden from the next log-in on.
+- **Case:** the system disk is TaajFS, where names are exact. Views are of the system disk's service only. A FAT, NTFS or exFAT volume (`/mnt`) is another service, and is not given to a non-administrator (item 2).
 - **(user) What a second user sees outside their home:** the system's files read-only, and other homes and the private files absent (decided 2026-12-15). Not chosen: only their home and the programs, which is closer to a sandbox but leaves out `docs`, `etc` and the rest.
 
 ### 2. A session's names (the registry, the `services` lane)
 
 Narrow (request 6) gives a program names that already exist in the registry. A view's channels are new and are not registered. So: **Give (request 7)**, a Narrow that also takes handles: the session's `files` and `files.look` are the view's, and every other name is narrowed as the shell narrows today. Only a holder of `registry.give` may send it, and only `login` is given that.
 
+Agreed with TheJat-WSL (mail 163), who writes it (`users-2`): the handles are moved, not copied, and checked to be file channels with the rights Give says. Give cannot hand out `registry.give`. A session's names end with its last program.
+
+**What a non-administrator's session is given** (point 3). The default is refused: a name not in this table is not given. An administrator gets every name, as the shell today.
+
+| Name | A user's session | Why |
+|---|---|---|
+| `files`, `files.look` | Its view | Item 1 |
+| `tmp`, `tmp.look` | Its own: a view of the tmp service's `home/NAME`, mounted at `/tmp` | cc, make, sh and tcc write there (point 5). The tmp service is served by the same `Nodes`, so a view works there unchanged |
+| `names` | Its own namespace | The registry |
+| `display`, `windows`, `screen.text` | Given, through its terminal or desktop | Its own output |
+| `net`, `audio`, `power.watch`, `settings` | Given | Using the network, sound, the battery's state, reading settings |
+| `mnt.look` | Given | Sticks read. A stick to write: an administrator, or later the session that put it in |
+| `keyring` | Refused until users-4 | Kept keys have no owners until then (keyd) |
+| `proc` | Refused until it has a per-session view | It shows every program, login's and the administrator's |
+| `keys` | Refused | The keyboard itself: another session's typing, a password among it. The terminal gives the session its keys |
+| `init`, `init.services`, `init.power`, `system`, `system.debug`, `trace`, `trace.symbols` | Refused | Starting services with init's names is an escalation; debugging and tracing read other programs |
+| `mnt`, `dev`, `disk.look`, `nic`, `net.admin`, `install.disk*`, `boot.disk`, `swap`, `imaged`, `screen.mode`, `bluetooth`, `settings.change`, `audit`, `packages`, `keyring.admin` | Refused | The machine's own: an administrator's |
+| `query`, `index`, `names-tree` (pkgfs lane, TheJat-WSL's) | Filtered by the asker's view, or one per session | They answer from the whole disk |
+
+`proc`, `system.debug` and `service` are MaK-WSL's to give per session later; `query`/`index`/`names` and keyd are TheJat-WSL's.
+
 ### 3. `login`, a new service (MaK-WSL)
 
-- `/etc/users`, one line a user: name, number (TaajFS's owner field, J76), home, `admin` or not, and the password's Argon2id hash with its parameters and salt. It is the `keyring` crate's Argon2id, at 8 MiB and 3 passes (keyd's). The file is in `/etc/private`, so it is absent from every view. Only `login` and administrators read it.
+- `/etc/users`, one line a user: name, number (TaajFS's owner field, J76), home, `admin` or not, and the password's Argon2id hash with its parameters and salt. It is the `keyring` crate's Argon2id. `useradd` writes 64 MiB and 3 passes, above OWASP's floor of 19 MiB and 2 (point 7; keyd's unlock stays at 8 MiB, another thing). Each line keeps its own parameters, and a log-in on an older line writes it again with the newer ones. The file is in `/etc/private`, so it is absent from every view. Only `login` and administrators read it.
+- An unknown name runs Argon2id too, against a fixed hash, so the time taken does not tell which names exist (point 6).
+- **A broken user list fails closed (point 4):** the first `useradd` also writes `/etc/users.made`, and every change keeps the previous list as `/etc/users.old` (as Unix's `/etc/passwd-`). If the mark is there and neither list can be read and parsed, the PC never starts into a shell with everything: login says the user list is damaged, and how to recover it (the recovery entry of the boot menu, K134). Someone with the disk in another machine can remove the mark as well. That is K109's to stop, as the threat model says.
 - It asks for a name and a password on the terminal. The password is hidden with termios (J85, done), and is never in an argument or the system log.
 - A wrong password: refused, then a wait that grows (1, 2, 4 s ... 60 s), per name. This is keyd's rule.
 - A right one: login opens the view (OPEN_VIEW), makes the names (Give), and starts the user's shell with them. Files it makes are owned by the user's number. Then it **unlocks the user's key ring** with the same password, which was the user's decision earlier ("the hibernate key is the key ring, unlocked at login"). A ring per user is item 4.
-- `passwd` (changing one's own password) and `useradd` / `userdel` (administrators): programs that ask login, which alone writes `/etc/users`.
+- `passwd` (changing one's own password) and `useradd` / `userdel` (administrators): programs that ask login, which alone writes `/etc/users`. From users-4, `passwd` wraps the user's key ring again under the new password in the same step, or the ring would be lost.
 - **Administrators** get what the shell gets today: the root's channels and every name. **(user)** The first user made is an administrator (decided 2026-12-15).
 - The terminal and the desktop: a log-in screen in the terminal first (the shell's place). The desktop's own screen comes after, as K125's trusted path.
 
@@ -65,8 +103,8 @@ Kept keys' names get owners: a user's session is given a "keyring" channel that 
 
 ## Steps
 
-1. **`users-1`** (fileserver, fs): OPEN_VIEW and the view's rules, host-tested in `fileserver` with every request kind; nothing uses it yet.
-2. **`users-2`** (registry): Give; host tests; `registry.give`.
+1. **`users-1`** (fileserver, fs): OPEN_VIEW and the view's rules, host-tested in `fileserver` with every request kind; nothing uses it yet. **Built.**
+2. **`users-2`** (registry, TheJat-WSL): Give; host tests; `registry.give`.
 3. **`users-3`** (login, shell, `useradd`, `passwd`): `/etc/users`, the log-in on the terminal, two users in `users64-test`. Each sees only their home, by every way in: `ls`, `cat`, a C program's `open`, `openat` with `..`, a watch, a MAP, a rename.
 4. **`users-4`** (keyd): a ring per user, unlocked at log-in.
 5. Then K109 (the system disk encrypted, its key from the log-in) and K184's per-user keys.

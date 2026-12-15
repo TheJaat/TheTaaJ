@@ -47,6 +47,7 @@ pub mod path;
 pub mod power;
 pub mod proc;
 pub mod lost;
+pub mod view;
 pub mod ram;
 pub mod save;
 pub mod watch;
@@ -205,8 +206,14 @@ pub mod protocol {
         pub const EXCLUSIVE: u64 = 16;
         /// With WRITE: a file is emptied.
         pub const TRUNCATE: u64 = 32;
+        /// With DIRECTORY, on the root's channel for changing files only:
+        /// the root as the user whose home the name is ("home/NAME") sees
+        /// it - their home, the system read-only, other homes and the
+        /// paths in etc/private not there (K108, `view`). With WRITE the
+        /// channel changes files in the home; without, it only reads.
+        pub const VIEW: u64 = 64;
         /// Every flag there is; others are a bad request.
-        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE;
+        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW;
     }
     /// Most files and directories one service keeps open at once, for all
     /// its clients together. Each is a channel the service waits on,
@@ -1730,6 +1737,28 @@ fn answer(store: &mut impl Store, access: Access, message: &[u8], out: &mut [u8]
 /// The payload of the reply to a request already read, its name a path
 /// from the root. `hidden`, if given, is a name LIST leaves out of the
 /// directory it lists, with the place it is at: the entry numbers a
+
+/// QUERY's answer (J113): the paths `found` gives, from the `from`th on,
+/// as many as fit - each a u16 length and the path. A view (K108) gives
+/// only those it shows.
+pub(crate) fn query_answer<'a>(found: impl Iterator<Item = &'a alloc::string::String>, from: u64, out: &mut [u8]) -> Result<usize, Status> {
+    let from = usize::try_from(from).unwrap_or(usize::MAX);
+    let mut at = 0;
+    for path in found.skip(from) {
+        let entry = 2 + path.len();
+        if path.len() > usize::from(u16::MAX) {
+            return Err(Status::TooBig);
+        }
+        if at + entry > out.len() {
+            break;
+        }
+        out[at..at + 2].copy_from_slice(&(path.len() as u16).to_le_bytes());
+        out[at + 2..at + entry].copy_from_slice(path.as_bytes());
+        at += entry;
+    }
+    Ok(at)
+}
+
 /// client gives are counted without it (`nodes`, for its REMOVED).
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
     let request = *request;
@@ -1886,23 +1915,9 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         // match a client may see.
         protocol::QUERY => {
             let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
-            let from = usize::try_from(request.number).unwrap_or(usize::MAX);
-            let mut at = 0;
             let hidden = hidden.map(|(hidden, _)| hidden);
             let shown = |path: &&alloc::string::String| !hidden.is_some_and(|h| path.strip_prefix(h).is_some_and(|rest| rest.starts_with('/')));
-            for path in store.query(name, text)?.iter().filter(shown).skip(from) {
-                let entry = 2 + path.len();
-                if path.len() > usize::from(u16::MAX) {
-                    return Err(Status::TooBig);
-                }
-                if at + entry > out.len() {
-                    break;
-                }
-                out[at..at + 2].copy_from_slice(&(path.len() as u16).to_le_bytes());
-                out[at + 2..at + entry].copy_from_slice(path.as_bytes());
-                at += entry;
-            }
-            Ok(at)
+            query_answer(store.query(name, text)?.iter().filter(shown), request.number, out)
         }
         protocol::SPACE => {
             store.stat(name)?;
