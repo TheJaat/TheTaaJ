@@ -1,0 +1,40 @@
+# C programs put at random, and debuggers told where (aslr-c-1)
+
+*Journal entry #NNN · MaK-WSL, 2026-12-15. On `users-3` (5540e7c3a1). K25's last part for C: the Rust programs have been position-independent since K25; the C programs were still linked at 4 MiB, the same place at every start.*
+
+## What changed
+
+1. **A debugger is told where the program is** (step 1). Done first because without it, step 2 would have broken debugging: gdb and lldb would have looked for every symbol of a moved program where it was linked.
+   - The kernel: a new debug op, `IMAGES` (12). It writes up to `c` load biases at `b` (image 0 is the program, then its libraries in load order) and returns how many there are. `process::image_biases` reads them from the process's images, as `image_object` reads their files.
+   - `gdbremote`: `Debugee::load_bias()` (None by default), and `qOffsets` answered `Text=B;Data=B;Bss=B` from it. When the bias is not known, the answer is empty (not supported), and the debugger takes the addresses as linked, as before.
+   - `debugserver`: the bias from IMAGES, image 0's.
+   - `stepcheck` (the kernel's debugger self-test): stepee started twice more, each stopped at its entry. Each time there is one image and its bias is a whole number of pages. A call with room for none still says how many, and a call with room for two writes only one. The entry minus the bias, where stepee was linked to start, is the same both times. Its line: `[stepcheck] IMAGES: biases ... and ..., the entry linked at ... both times`.
+2. **The C programs are PIEs** (step 2).
+   - `TAAJ_CFLAGS`, `TAAJ_A64_CFLAGS`, `TAAJ_RV64_CFLAGS`: `-fPIE` for `-fno-pic`.
+   - `TAAJ_LDFLAGS` (and so the AArch64 and RISC-V flags made from it): `-pie --no-dynamic-linker -z text`, as the Rust programs' links. Each program then carries its own relocations, `R_*_RELATIVE` only, which the kernel's loader already applies. `-z text` refuses at link time any relocation in code, rather than making code writable.
+   - libc's Rust half: `relocation-model=pie` on all three CPUs. Code that names absolute addresses cannot go into a PIE with `-z text`.
+   - `tools/build-libc-so.sh` replaces `-fPIE` (or `-fno-pic`) in the flags it is given.
+   - Everything built with these flags is now a PIE: the C programs, `make`, tcc, nasm, git, python and the conformance suite.
+   - C++ and LLVM (`TAAJ_CXX_BASE`, `TAAJ_LLVM_*`, put-llvm.sh, build-rustc.sh) stay at 4 MiB. They link the same libc.a, which works either way.
+   - `clib` says where its code is: `library: this program's code was put at random (main at ...)` when `main` is in the terabyte from 4 GiB, where the kernel puts a PIE's code. Otherwise it says the code is where it was linked. `EXPECT_C` (boot64-test and the AArch64 key test) wants the first.
+
+## Bugs
+
+None found yet.
+
+## How I checked it
+
+- `cd gdbremote && cargo test`: 26 passed, one of them new (`qoffsets_says_where_the_program_was_put`: a bias, and 0 said as 0). The program without the new calls gets an empty `qOffsets`. Control: with the server's `qOffsets` line taken out, the new test fails.
+- `cargo check --release` of the kernel for x86_64 and AArch64; of `debugserver` and `stepcheck`.
+- STEP1_RESULT
+- STEP2_RESULT
+
+## Not done
+
+- C++ and LLVM programs, and the programs clang builds on TheTaaJ itself (put-llvm.sh's flags), are still linked at 4 MiB.
+- gdb is told only the program's bias. A program's libraries (shlib) need gdb's library list (`qXfer:libraries`), from IMAGES' other entries.
+
+## Testing note
+
+- `stepcheck`'s IMAGES line is in every boot's log, from the kernel's self-test, on x86-64 and AArch64.
+- `clib` in `EXPECT_C`: "library: this program's code was put at random".
