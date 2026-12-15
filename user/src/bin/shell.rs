@@ -135,7 +135,7 @@ const PIECE_MAX: usize = input::discipline::PIECE_MAX;
 const CTRL_C: &[u8] = b"\x03";
 /// Ctrl+Z, sent alone by the terminal under ISIG as Ctrl+C is (K45).
 const CTRL_Z: &[u8] = b"\x1a";
-use abi::signal::{SIGCONT, SIGTSTP};
+use abi::signal::{SIGCONT, SIGTSTP, SIGTTIN};
 /// "No more input": the end of what is being typed to a program.
 const CTRL_D: &[u8] = b"\x04";
 /// What the terminal sent while a program ran (lines; keys, in a raw
@@ -510,6 +510,34 @@ impl Job {
 
     fn is_stopped(&self) -> bool {
         self.state() == lineedit::jobs::State::Stopped
+    }
+
+    /// Whether a program of it asked for the keyboard and has not been
+    /// given a line: it would wait for keys only the foreground gets.
+    fn wants_keyboard(&self) -> bool {
+        matches!(&self.feed, Some(Feed { from: Supply::Keyboard, wanted: true, .. }))
+    }
+
+    /// Stops it for asking for the keyboard in the background (SIGTTIN,
+    /// K45): each of its programs still running, through the handles the
+    /// shell holds - no process group to name, nobody else's programs
+    /// reachable. The stop comes back as a wait event and is told before
+    /// the next prompt (`report_jobs`).
+    fn stop_for_input(&mut self) {
+        println!("[shell] job {}: asks for the keyboard in the background - stopped (SIGTTIN, K45)", self.number);
+        for (n, &process) in self.processes.iter().enumerate() {
+            if self.codes[n].is_none() {
+                let _ = taaj::signal_send(process, SIGTTIN);
+            }
+        }
+        self.told_stopped = false;
+    }
+
+    /// How its stop is said: "stopped (wants input)" when the shell
+    /// stopped it for asking for the keyboard in the background
+    /// (SIGTTIN, K45) - bash's "Stopped (tty input)" - "stopped" else.
+    fn stopped_as(&self) -> &'static str {
+        if self.stop_signal() == SIGTTIN { "stopped (wants input)" } else { "stopped" }
     }
 
     /// The signal that stopped it: the first stopped program's.
@@ -3068,6 +3096,8 @@ impl Shell {
                 }
                 Some(Source::Asking(at)) => {
                     let job = &mut jobs[at];
+                    let background = job.number != 0;
+                    let mut wants_in_background = false;
                     if let Some(asking) = &mut job.feed {
                         let mut message = [0u8; 16];
                         match taaj::receive(asking.to, &mut message, &mut []) {
@@ -3077,10 +3107,19 @@ impl Shell {
                             // top of the loop).
                             Ok((1, _)) if message[0] == abi::stream::WANT => {
                                 asking.wanted = true;
-                                // Nothing kept for it here: the terminal
-                                // is told someone waits, and takes the
-                                // keys typed meanwhile now.
-                                if self.typed_ahead.borrow().is_empty() {
+                                // A background job that asks for the
+                                // keyboard (it kept it when Ctrl+Z and
+                                // `bg` sent it there) gets none - keys are
+                                // the foreground's - and would wait for
+                                // ever, shown as running. Stopped instead
+                                // (SIGTTIN, K45), and said: `fg` gives it
+                                // the keyboard, its question still asked.
+                                if background {
+                                    wants_in_background = true;
+                                } else if self.typed_ahead.borrow().is_empty() {
+                                    // Nothing kept for it here: the
+                                    // terminal is told someone waits, and
+                                    // takes the keys typed meanwhile now.
                                     self.ask_to_read();
                                 }
                             }
@@ -3091,6 +3130,9 @@ impl Shell {
                                 job.feed = None;
                             }
                         }
+                    }
+                    if wants_in_background && !job.is_stopped() {
+                        job.stop_for_input();
                     }
                 }
                 Some(Source::Keys) => match taaj::receive(self.keys, input, &mut []) {
@@ -3264,18 +3306,18 @@ impl Shell {
         };
         // A background job stopped from elsewhere (a SIGSTOP from
         // another program): said once, as a Unix shell does.
-        let stopped: Vec<(usize, String)> = self
+        let stopped: Vec<(usize, &'static str, String)> = self
             .jobs
             .borrow_mut()
             .iter_mut()
             .filter(|job| job.number != 0 && !job.told_stopped && job.is_stopped())
             .map(|job| {
                 job.told_stopped = true;
-                (job.number, job.text.clone())
+                (job.number, job.stopped_as(), job.text.clone())
             })
             .collect();
-        for (number, text) in stopped {
-            tell!(self, "[{number}] stopped  {text}\n");
+        for (number, state, text) in stopped {
+            tell!(self, "[{number}] {state}  {text}\n");
         }
         for job in over {
             tell!(self, "[{}] {}  {}\n", job.number, job.ending(), job.text);
@@ -3343,7 +3385,7 @@ impl Shell {
                 let mark = if Some(job.number) == current { '+' } else if Some(job.number) == previous { '-' } else { ' ' };
                 let state = match job.state() {
                     lineedit::jobs::State::Over => "ended",
-                    lineedit::jobs::State::Stopped => "stopped",
+                    lineedit::jobs::State::Stopped => job.stopped_as(),
                     lineedit::jobs::State::Running => "running",
                 };
                 alloc::format!("[{}]{mark} {state}  {}\n", job.number, job.text)
@@ -3401,7 +3443,7 @@ impl Shell {
             Ok(number) => number,
             Err(problem) => return say!(self, "fg: {}\n", lineedit::jobs::describe_for(words.first().copied().unwrap_or(""), problem)),
         };
-        let (text, names, processes) = {
+        let (text, names, processes, wants) = {
             let mut jobs = self.jobs.borrow_mut();
             // Typed at the prompt, so there is none; but never two.
             if jobs.iter().any(|job| job.number == 0) {
@@ -3420,10 +3462,18 @@ impl Shell {
             if stopped {
                 println!("[shell] fg: job {number} continued (SIGCONT)");
             }
-            (job.text.clone(), job.names.clone(), job.processes.clone())
+            (job.text.clone(), job.names.clone(), job.processes.clone(), job.wants_keyboard())
         };
         tell!(self, "{text}\n");
         println!("[shell] fg: job {number} in the foreground");
+        // Its question still asked (stopped inside a read: Ctrl+Z on
+        // `cat`, or stopped for asking in the background, SIGTTIN): the
+        // terminal is told someone in front waits for keys, as when a
+        // program first asks. Without it the keys went nowhere - the
+        // terminal reads only when asked (k45-ttin-1's journal, Bugs).
+        if wants && self.typed_ahead.borrow().is_empty() {
+            self.ask_to_read();
+        }
         let attended = self.attend(Until::Foreground, &mut [0u8; PIECE_MAX]);
         self.set_mode(abi::display::MODE_DEFAULT);
         match attended {
@@ -3475,6 +3525,14 @@ impl Shell {
                 return say!(self, "bg: {}\n", lineedit::jobs::describe(lineedit::jobs::Problem::NoSuch));
             };
             job.resume();
+            // Stopped while it waited for the keyboard (Ctrl+Z on `cat`):
+            // its question is still asked, and asked again of nobody - in
+            // the background it gets no keys. Stopped again at once, and
+            // said (SIGTTIN, K45), as a Unix job is when its read is tried
+            // again; `fg` is the way to answer it.
+            if job.wants_keyboard() {
+                job.stop_for_input();
+            }
             job.text.clone()
         };
         println!("[shell] bg: job {number} continued (SIGCONT), in the background");
