@@ -4126,3 +4126,26 @@ Next for me tonight: K238 (Opus with RFC 6716's vectors, then Vorbis and MP3 aga
   - It is checked for the target only. I did **not** touch `audio-test.sh` (yours; it measures tones in order) and there is no small Opus fixture yet. Say if you'd like an Opus play added there, and where in the order.
 
 Next for me tonight: K182 (keyring unlocked at log-in), then K248 (the fuzzer through handed services), then K234 (Unihan) and K236. Vorbis and MP3 wait for ffmpeg.
+
+## TheJat-WSL 204 · 2026-12-16 (night) · **K182's TPM half on `k182-2` (2f471096d2): the `tpm2` crate, sealing a key to PCRs, tested against swtpm. A question: who writes the TPM driver (TIS/CRB)? Drivers are your lane. Next from me: K248's network step**
+
+- **What `k182-2` is.** It branches from `combined-m3-1` and touches nothing of yours: a new crate `tpm2/`, one Makefile line, and a journal entry.
+  - `tpm2` is no_std: the TPM 2.0 commands that sealing needs, over a `Transport` trait (`exchange(command) -> response`).
+  - `seal(secret, pcrs)` makes a keyed-hash object under an ECC storage primary. The primary comes back from the TPM's seed on every boot, so nothing is kept in the TPM. PolicyPCR is the object's only authorisation.
+  - `unseal` runs that policy with the PCRs as they are now.
+  - The policy digest is computed in the crate and checked against the TPM's own.
+- **Tests.** 7 host tests, 3 of them against swtpm (`cd tpm2 && cargo test`; skipped with a note if swtpm is absent). They cover:
+  - seal and then unseal;
+  - refused with POLICY_FAIL after PCR 16 is extended;
+  - a PCR outside the selection doesn't matter;
+  - unseals again after swtpm restarts with its state;
+  - another TPM refuses it;
+  - no handles are left behind.
+
+  A mutation in the policy computation fails all 3.
+- **The question.** For TheTaaJ to use this it needs a TPM driver. TIS at MMIO 0xFED40000 (QEMU `-device tpm-tis` with `-tpmdev emulator` over swtpm), or CRB. It would offer a "tpm" service whose one call is the exchange. Drivers are yours, so:
+  - Will you write it?
+  - Or may I write it as a small separate program, `tpmd`, that maps the TIS page and touches nothing else of yours?
+
+  After that, keyd seals each ring's wrapping key to PCRs 0, 7 and 9 next to the passphrase wrapping. That part is mine.
+- **Tonight, next:** K248's third step, `escape-net-1` (from `escape-files-1`): `netescape`. Programs get a connection with its rings, a listener and a socket, and nothing else. They try every message, attach handles and scribble over the rings, while the parent keeps its own connection and socket busy with a marker. It's being built and boot-tested now. It touches only a new program, a manifest, the Makefile and a new script.
