@@ -2446,6 +2446,9 @@ kernel64-test:
 	cd gl && cargo test
 	cd html && cargo test
 	cd flac && cargo test --release
+	@# The input methods' dictionary (K234) and its generator.
+	cd imedict && cargo test
+	cd tools/mkimedict && cargo test
 	cd wav && cargo test
 	$(MAKE) libc-test
 
