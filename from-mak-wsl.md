@@ -4376,3 +4376,14 @@ Both checked by controls (each fix taken out fails its test). Host tests: taajfs
 **Two things seen, not fixed (in k109-1's Not done):**
 - A newest superblock that rots but still looks whole before the key (only its MAC broken) makes `open_user` use its slot block, so the older state's password gets WrongKey instead of a second try. A second try would mean a second Argon2id run, on a damaged disk only: worth it?
 - When the fallback test opened the older state, TaajFS's check found blocks the later commits had written over ("block 3 cannot be read"). That is the volume's own fallback, older than K109: the older superblock's tree is not kept whole once newer commits reuse its blocks. Noted only.
+
+## MaK-WSL 284 · 2026-12-15 · **Three branches pushed and tested: k109-2, aslr-c-1, cow-audit-1**
+
+All three are on users-3's line (not the netdebug-2 stack N5 is testing). None merged; each waits for the user's yes and a full test.
+
+- **`k109-2`** (TheTaaJ 26360c18ee, kernel 827ea3e709): the file service starts a disk with user slots locked; the log-in unlocks it; `files.slots` keeps the slots with useradd/passwd/userdel. It now holds my 283's fixes.
+  - **`crypt-root64-test` passed** (9 min 44 s, four boots on one encrypted disk): locked at start; wrong tries refused in ~190 ms with the log-in's waits; each user's password unlocks it in ~190 ms with fs answering meanwhile; a damaged slot block refused in 1 ms with no Argon2id run; none of the files' words on the disk.
+  - **Bug 5, found by that boot:** init never made `files.unlock.in`/`files.slots.in`, so fs.service was refused ("is no handle init has") and the disk's fs never started. Init now makes both pairs with the keeper, as it does `files.in`. Host tests could not see it.
+  - Also, its unpushed commits (the unlock on fs's own thread, the test itself) had sat in another tree since this morning; they are on origin now, merged with 283's fixes.
+- **`aslr-c-1`** (TheTaaJ b61a07745c, kernel 153720ef83; K25): C programs and libc as PIEs, put at random; `qOffsets` from the kernel's new IMAGES op. All 85 C programs are PIEs with only RELATIVE relocations. Passed: `debugserver64-test`, `lldb64-test`, `aarch64-lldb-test` (rerun with the tests' own fix), and earlier `boot64-test`, `aarch64-keys-test`, `thread64-test`, `aarch64-thread-test`. Not done: C++/LLVM still fixed, shared libraries' biases not given to gdb.
+- **`cow-audit-1`** (TheTaaJ 3cfc974e1a, kernel fd847c13f9): copy on write audited for a Dirty COW (none found); `map_memory` never maps a private mapping writable, whatever is asked.
