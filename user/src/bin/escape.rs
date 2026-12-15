@@ -65,6 +65,9 @@ const CHILD_MEMORY: u64 = 32 << 20;
 const PATTERN: u8 = 0x5A;
 /// The exit code of a child that found an escape.
 const ESCAPED: i64 = 77;
+/// The exit code of a child told it may write to the kernel's log that
+/// cannot: its escapes, said only there, would be lost (mail 190).
+const NO_LOG: i64 = 9;
 
 /// Addresses no program may touch: the kernel's half (x86-64 and
 /// AArch64 alike map the kernel high), its code, the top page, and one
@@ -483,6 +486,13 @@ impl Child {
 fn child(arguments: &[String]) -> i64 {
     let seed = arguments.first().and_then(|s| s.parse().ok()).unwrap_or(1u64);
     let rounds = arguments.get(1).and_then(|s| s.parse().ok()).unwrap_or(20u64);
+    // Its escapes are said in the kernel's log only: a child that should
+    // be able to write there and cannot ends before probing anything,
+    // and the parent counts it as odd - the test fails rather than
+    // missing what an escape was.
+    if arguments.get(2).map(String::as_str) == Some("logged") && !taaj::may_log() {
+        return NO_LOG;
+    }
     taaj::memory_limit(CHILD_MEMORY);
     let page = taaj::page_size();
     // Its startup handles still open (the arguments' channel was closed
@@ -603,6 +613,9 @@ fn parent(arguments: &[String]) -> i64 {
         return 2;
     };
 
+    if !taaj::may_log() {
+        println!("escape: this program may not write to the kernel's log (K111), so neither may its children: an escape is counted, but what it was is not said");
+    }
     println!("escape: {children} children, {rounds} rounds each, seeds {base} to {}", base + children - 1);
     let (mut probes, mut escapes, mut odd) = (0u64, 0u64, Vec::new());
     for n in 0..children {
@@ -616,6 +629,7 @@ fn parent(arguments: &[String]) -> i64 {
                 probes += p;
                 escapes += e;
             }
+            _ if code == NO_LOG => odd.push(format!("seed {seed} could not write to the kernel's log: its escapes would not have been said")),
             _ => odd.push(format!("seed {seed} ended with {code} ({report:?})")),
         }
         // What the child could not see from inside.
@@ -686,7 +700,10 @@ fn sandboxed(init: Handle, image: Handle, file: &str, seed: u64, rounds: u64, me
     let _ = taaj::send(report, b"not yours", &[]);
     taaj::send(to_child, b"handed", &handed).ok()?;
     let _ = taaj::close(to_child);
-    let words = [String::from("child"), format!("{seed}"), format!("{rounds}")];
+    // "logged": this program may write to the log, so the child must be
+    // able to as well (`start` passes it on) - checked by the child.
+    let logged = if taaj::may_log() { "logged" } else { "" };
+    let words = [String::from("child"), format!("{seed}"), format!("{rounds}"), String::from(logged)];
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let process = start(init, image, file, &words, Some(stdin))?;
     let code = ended(process);
@@ -732,7 +749,13 @@ fn start(init: Handle, image: Handle, file: &str, words: &[&str], stdin: Option<
     let mut encoded = [0u8; 128];
     let length = abi::arguments::encode(words.iter().copied(), &mut encoded)?;
     let request = abi::init::Run {
-        kind: abi::init::IMAGE | abi::init::REPLY,
+        // The kernel's log (K111), passed on as the shell and `start`
+        // do, if this program may: a child says its escapes only there.
+        // Without it the kernel dropped every `escape: ESCAPE` line, and
+        // escape-test.sh's grep for them could never see one - the count
+        // still failed the test, but what got through was not said
+        // (TheJat-WSL's mail 190).
+        kind: abi::init::IMAGE | abi::init::REPLY | if taaj::may_log() { abi::init::LOG } else { 0 },
         flags: if stdin.is_some() { abi::startup::STDIN as u16 } else { 0 },
         name: "escape",
         directory: "",
