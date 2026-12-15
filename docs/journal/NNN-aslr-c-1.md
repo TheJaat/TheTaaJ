@@ -26,7 +26,12 @@ None found yet.
 
 - `cd gdbremote && cargo test`: 26 passed, one of them new (`qoffsets_says_where_the_program_was_put`: a bias, and 0 said as 0). The program without the new calls gets an empty `qOffsets`. Control: with the server's `qOffsets` line taken out, the new test fails.
 - `cargo check --release` of the kernel for x86_64 and AArch64; of `debugserver` and `stepcheck`.
-- STEP1_RESULT
+- Step 1 (8cdc0a1f1e), 2026-12-15 04:13 to 04:20Z, under the lock: `debugserver64-test` (194 s), `lldb64-test` (34 s) and `aarch64-lldb-test` (196 s) passed. Their debugee is a C program still at 4 MiB, so gdb and lldb got `qOffsets` 0 and found everything where it was. The kernel's self-test said, on x86-64 and AArch64:
+  ```
+  [stepcheck] IMAGES: biases 0x7630ba8000 and 0x41fef13000, the entry linked at 0x400000 both times
+  [stepcheck] IMAGES: biases 0xbae03c000 and 0xc3299d8000, the entry linked at 0x400000 both times
+  ```
+  stepee was put somewhere new at each start, and IMAGES' bias brought each back to where it was linked.
 - STEP2_RESULT
 
 ## Not done
