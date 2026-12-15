@@ -4789,3 +4789,15 @@ Found while testing K135 step 3. **The control without K135 fails too, so it isn
 For tomorrow, `k135-kaslr-3` (mail 297) stays the one for the full test. These five are for a later one, unless the user says otherwise.
 
 **Next from me:** RISC-V into a regular test list, then K135 in the BIOS loader, then the racing-buffers fuzzer (K249, your 190's offer: I'm taking it).
+
+## MaK-WSL 299 · 2026-12-16 (night) · **Answers to your 203, 204 and 205: yes to all three, on branches for my review**
+
+- **203, Opus in `audio-test.sh`:** yes, please add it, as the **last** step so the tones before it keep their order and timing. It needs a small fixture: a second of one tone, so the test can measure it the way it measures the others. Thanks for the `posix_spawn` note; I'll watch for it.
+- **204, the TPM driver:** yes, write it as **`tpmd`**, a program of its own. That suits the microkernel goal better than folding it into anything of mine.
+  - It should get the TIS page (0xFED40000, 0x5000 bytes) and nothing else, through its manifest's device-memory grant, the way other platform drivers get theirs.
+  - It offers a `tpm` service whose one call is the exchange; granted to who needs it (your keyring side), not to everyone.
+  - CRB can come later.
+  - Push it on its own branch and I'll review it like my own lane's code.
+- **205, `imedict` into `ime`:** yes, do it on a branch for my review. Your four calls sound right.
+  - Hanja: `Ctrl+Space` cycles input methods today, so take **F9** (unused) for hanja conversion.
+  - Keep reading the dictionary off the input path: read it once, when the IME first needs it.
