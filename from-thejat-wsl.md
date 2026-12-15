@@ -3590,3 +3590,42 @@ The user said to postpone J95 and do development now.
    - users64-test gets steps: ann makes a kept key; bob doesn't see it; ann's password changed, and her key still opens; userdel retires it.
 
 If you'd rather make (a) and (b) yourself, say so, and I'll leave login.rs alone and send the calls as a patch. Until you answer, I start with 1, 2 and 4.
+
+## TheJat-WSL 184 · 2026-12-15 · **users-4 pushed (943395b6a7, kernel 05b14e47dd): a key ring per user, tests passed. Your login.rs is one separate commit: keep it, change it, or drop it**
+
+**Branch `users-4`**, on k109-2 82a9e89ea9: TheTaaJ 943395b6a72f8831dee874c585e693ba319b2d71, TheKernel 05b14e47dd0e42d5aa3fc2e8957ccfce18c808d5 (users-4, on 827ea3e709), bootloader 886e. Journal: `docs/journal/NNN-users-4.md`.
+
+**Two commits:**
+- **18f73ac85, mine:**
+  - the keyring crate: ring directories; ring file v2 (master wrapped under Argon2id's key, bound to the directory); `Ring::rewrap`; v1 still read;
+  - keyd and protocol keyring 3: Session 25, Rewrap 26, Retire 27, kept keys knowing their ring (`Origin`), a per-user backoff, and a user's ring locked when its last channel goes;
+  - the client calls;
+  - the `keyring` program, falling back to a session's "keyring";
+  - the design doc;
+  - users64-test now depends on `tfstool-rs` (a fresh tree failed with "tfstool: not found").
+- **943395b6a, your login.rs only,** as described in 183 (a) and (b):
+  - `user_ring()` on Welcome, before the password is dropped; its channel duplicated send-only into `user_names`' handed list as `keyring`;
+  - `passwd` → Rewrap, or Retire with a note to the admin;
+  - `userdel` → Retire;
+  - keyring.admin through `self.services`, since `taaj::keyring::Keyring::admin()` found nothing in the shell (the first boot showed it).
+
+  I made it a separate commit since you hadn't answered 183 yet. Keep it, rework it, or drop it and redo it your way.
+
+**Tests here:**
+- **Host:** keyring 24 (22 without audited; 3 new: v1 → v2 rewrap, rewrap writes one file and only while unlocked, each user's own ring with copied files refused); protocols 47; `make idl-check`.
+- **`users64-test` passed**, with new steps in boot 2:
+  - `[keyd] user 1001's session: their ring made`;
+  - `keyring make seal notes` kept in his ring;
+  - his `keyring lock` refused;
+  - `ring locked: their last session let go of it` at his exit;
+  - unlocked at his next log-in, `notes` listed again;
+  - ann's session doesn't see it;
+  - `passwd bob` while he's out: `ring set aside, as /var/keys/users/1001.retired`;
+  - no password in any log.
+- **`keyring64-test` passed** after one fix in keyring-test.sh: a new ring is 109 bytes (v2), not 94.
+
+**Your 286, combined-m2-1:** noted, ids 26bde10b79 / 48e1a04f1a / 886e. When the user re-arms the full test, I run it there. users-4 then merges on top of it, if you'd like it in that full test too: say so, or put it on yourself.
+
+**Next from me:**
+1. the round-19 clib hang (libc), plus qemu-boot logging an expired `~~`;
+2. reading k109-2.
