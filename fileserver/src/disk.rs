@@ -1000,6 +1000,10 @@ mod tests {
     #[test]
     fn directories_on_a_disk() {
         let mut s = fresh();
+        // The first change raises the volume to 22 (j115-3), whose last
+        // commit's record keeps a block: counted from after it.
+        assert_eq!(s.make_directory("first"), Ok(()));
+        assert_eq!(s.remove("first"), Ok(()));
         let free = s.free_blocks();
         assert_eq!(s.make_directory("docs"), Ok(()));
         assert_eq!(s.make_directory("docs/notes"), Ok(()));
@@ -1338,13 +1342,14 @@ mod tests {
             data
         };
         // One commit, two flushes - TRUNCATE and WRITE were two and four.
+        // (Version 22, j115-3: one - the superblock goes with its tree.)
         let flushes = s.volume.device().flushes;
         assert_eq!(whole(&mut s, rw, "old", b"new"), (Status::Ok, Some(3)));
-        assert_eq!(s.volume.device().flushes - flushes, 2);
+        assert_eq!(s.volume.device().flushes - flushes, 1);
         assert_eq!(contents(&mut s, "old"), b"new", "the old contents gone, not kept past the new end");
         let flushes = s.volume.device().flushes;
         assert_eq!(whole(&mut s, rw, "made", b"made whole"), (Status::Ok, Some(10)));
-        assert_eq!(s.volume.device().flushes - flushes, 2);
+        assert_eq!(s.volume.device().flushes - flushes, 1);
         assert_eq!(contents(&mut s, "made"), b"made whole");
         assert_eq!(whole(&mut s, rw, "empty", b""), (Status::Ok, Some(0)));
         assert_eq!(s.size("empty"), Ok(0));

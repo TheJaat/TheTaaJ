@@ -679,12 +679,11 @@ pub const VOLUME_ID_AT: usize = SUPER8_SIZE;
 pub const VOLUME_ID_SIZE: usize = 16;
 pub const SUPER20_SIZE: usize = VOLUME_ID_AT + VOLUME_ID_SIZE + 4;
 /// Where a version-22 superblock keeps its commit's record (j115-3): a
-/// pointer (12 bytes) right after an encrypted volume's crypto header
-/// (which ends at 488, `seal.rs`), then a CRC32 of the generation and
-/// the pointer (`record_crc`) - all in the first sector, which a disk
-/// writes whole or not at all. Not of the bytes between: an encrypted
-/// volume's device fills in its header after the superblock is made.
-/// A plain volume leaves 92..488 zero.
+/// pointer (12 bytes) after where an encrypted volume keeps its crypto
+/// header (92..488, `seal.rs`; such a volume keeps no records, but the
+/// two never share a byte), then a CRC32 of the generation and the
+/// pointer (`record_crc`) - all in the first sector, which a disk
+/// writes whole or not at all. A plain volume leaves 92..488 zero.
 pub const RECORD_AT: usize = 488;
 pub const SUPER22_SIZE: usize = RECORD_AT + POINTER + 4;
 

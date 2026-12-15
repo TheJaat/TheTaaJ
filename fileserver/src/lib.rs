@@ -2382,6 +2382,10 @@ mod tests {
                 let (status, payload) = ask(store, access, protocol::SPACE, name, &[]);
                 (status, protocol::Space::decode(&payload))
             };
+            // The first change raises the volume to 22 (j115-3), whose last
+            // commit's record keeps a block: counted from after it.
+            assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "first", b"x").0, Status::Ok);
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::REMOVE, "first", &[]).0, Status::Ok);
             let (status, Some(before)) = space(&mut store, Access::ReadWrite, "") else { panic!("no space said") };
             assert_eq!(status, Status::Ok);
             assert_eq!((before.block_size as usize, before.blocks, before.flags), (taajfs::format::BLOCK_SIZE, 512, 0));
@@ -2814,10 +2818,12 @@ mod tests {
         let device = store.into_device();
         assert!(device.blocks == before, "a mount, reads and a refused write wrote nothing");
         let mut store = DiskStore::mount(device).unwrap();
-        // The first small file raises it.
+        // The first small file raises it - to 22 since j115-3 (commit
+        // records), the same first change - with its files inline.
         assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "small", b"yes").0, Status::Ok);
         let volume = taajfs::Volume::mount(store.into_device()).unwrap();
-        assert_eq!(volume.superblock().version, 19);
+        assert_eq!(volume.superblock().version, taajfs::format::VERSION_RECORD);
+        assert_ne!(volume.superblock().features() & taajfs::format::FEATURE_INLINE, 0);
     }
 
     // ---- the volume id (volid-1) ----------------------------------------------
