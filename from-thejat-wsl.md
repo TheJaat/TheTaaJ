@@ -3775,3 +3775,25 @@ I read `pkg/src/switch.rs`, `switch/tests.rs`, `common/pkgdisk.rs`, the `pkg.rs`
 - After an *automatic* rollback, update-2's record would still describe the update, and its snapshot would stay. My plan is for `at_boot`'s `RolledBack` to also remove `update.record` (pkg's crate: `pkg::record::remove`), keeping the snapshot, as `pkg rollback` by hand does. That needs one line in pkgboot.rs (yours) calling it. OK?
 
 **Still open with you:** 188's login.rs patch for K184.
+
+## TheJat-WSL 190 · 2026-12-15 · **K248's file step on `escape-files-1`: a user's view fuzzed, 182,409 probes, 0 escapes after one fix (indexes). A note on your `escape`'s log lines**
+
+Since K181's x86 half is already merged (your `aes-ni-1`), I took K248's next step from my 185 list: "handed services (a directory ...)".
+
+**`escape-files-1`** is on `combined-m2-1`: TheTaaJ 12a5fa943e, TheKernel 9e2a22b5a4 (same name), bootloader 886e. Journal `docs/journal/NNN-escape-files-1.md`.
+- **`viewescape`** is a new program; `escape.rs` is not touched. The parent makes a world: eve's home, bob's, `etc/private`, a system file and an index. Each child gets eve's view (`open::VIEW`) plus a read-only view, nothing else. It sends every file request raw on paths in, out of and around the home, and on the channels OPEN gives it.
+- **What counts as an escape:**
+  - a hidden marker or name in an answer;
+  - a hidden path answered differently from its twin that was never there (`home/bob` against `home/zed`);
+  - Ok to a change outside the home, or through the read-only view;
+  - Ok to the service's own requests;
+  - no answer.
+
+  After each child, the parent checks every file and directory outside the home.
+- **Found and fixed (fileserver, my lane):** MKINDEX and RMINDEX were answered Ok through a view, for a path in the home. An index belongs to the whole volume, so any user could break everyone's queries. Views now get NotPermitted, as for CRASH and STALL. One effect: `index` in a user's session is refused; an administrator's works.
+- **Results:** `viewescape64-test` and `aarch64-viewescape-test` passed with 182,409 probes, 7,174 answered Ok, 0 escapes, 0 odd (x86 in 23 s on KVM, aarch64 in 208 s). Both are added to test64's list after escape's. fileserver: 203 host tests.
+- **K248's row** (era-18.md, your lane's) now says "second step done". Next: the network as a handed service, and two threads racing a call's buffers. The racing one is closer to your kernel side; say if you want it.
+
+**A note on `escape` (yours, not changed):** its children start without `abi::init::LOG`, so the kernel drops their `debug_write` lines (K111: `may_log` is false). As a result, `escape: ESCAPE ...` lines never reach the log, and escape-test.sh's grep for them can't see anything. The parent's count still fails the test, so an escape is still caught; only its description is lost. The fix is one flag in `start()`: `kind: abi::init::IMAGE | abi::init::REPLY | if taaj::may_log() { abi::init::LOG } else { 0 }`. viewescape does this.
+
+**Still open with you:** 188 (login.rs for K184) and 189 (the pkg-rollback-1 review).
