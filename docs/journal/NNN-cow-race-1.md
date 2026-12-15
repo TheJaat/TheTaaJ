@@ -20,18 +20,19 @@
    - Fix: `fault_in` takes both locks, then asks the page tables first. A **user** page that is mapped now (writable, for a write) is `Filled`, and the instruction runs again.
      - It must be a user page. RISC-V sends every load fault here, including `peek`'s read of the kernel's half. That half is mapped in the same tables but is never the program's, and taken as Filled it would fault for ever.
      - A write to a page mapped read-only goes on to `fill` as before (the zero page's first write).
-   - Proof: see How I checked it.
+   - Proof: the new check (below) killed `threadcheck` in 10 runs of 10 on main's kernel, and passed in 40 of 40 with the fix.
 
 ## How I checked it
 
 - A new check in `threadcheck`, run by `aarch64-thread-test`, `thread-test` and the other architectures' thread tests: 64 pages of an initialised static (`.data`, the file's pages), each written once by the main thread while three threads read every page over and over. Each read must find its mark; at the end, each page must hold what was written and what was not.
-- Control (the new check on main's kernel, acb461d4b6): CONTROL_RESULT.
-- The fix (kernel f8a9cb5c9b): FIXED_RESULT.
+- Control: the new check on main's kernel (acb461d4b6), `aarch64-thread-test` 10 times, 2026-12-15 04:04 to 04:11Z. All 10 failed: `[process] 69 "threadcheck" killed: data abort in a program`, no cow-race-1 line. The check meets the bug every time; the C `threads` program met it in 5 runs of 100.
+- The fix (kernel f8a9cb5c9b), the same test 40 times, 04:47 to 05:24Z: the cow-race-1 line in all 40 ("64 pages of the program's own data copied on write while 3 threads read them (N rounds), all passed"), and no program killed for reading its own data. 39 runs passed whole. Run 12 failed with "the steps did not all run" after 355 s, with a `.stall` file: round 12 of J95, the same as run 17 of the first loop, which is not this bug and is still open (`~/scratch-taaj/cow/fixed/fail-12`).
 - `cargo check --release` of the kernel for x86_64, AArch64 and RISC-V: no new warnings.
 
 ## Not done
 
-- Other architectures' tests for the new check are left to the full test.
+- The new check on x86-64 (`thread64-test`), RISC-V and LoongArch is left to the full test.
+- Round 12 of J95 (the AArch64 thread test's stall, about 1 run in 50 here) is not touched by this.
 
 ## Testing note
 
