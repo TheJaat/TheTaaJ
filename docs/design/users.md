@@ -85,8 +85,11 @@ Built in `users-2` (TheJat-WSL), host-tested in the `registry` crate:
 | `keyring` | Refused until users-4 | Kept keys have no owners until then (keyd) |
 | `proc` | Refused until it has a per-session view | It shows every program, login's and the administrator's |
 | `keys` | Refused | The keyboard itself: another session's typing, a password among it. The terminal gives the session its keys |
-| `init`, `init.services`, `init.power`, `system`, `system.debug`, `trace`, `trace.symbols` | Refused | Starting services with init's names is an escalation; debugging and tracing read other programs |
-| `mnt`, `dev`, `disk.look`, `nic`, `net.admin`, `install.disk*`, `boot.disk`, `swap`, `imaged`, `screen.mode`, `bluetooth`, `settings.change`, `audit`, `packages`, `keyring.admin` | Refused | The machine's own: an administrator's |
+| `init` | Given (as built, users-3) | Starting the session's own programs. init gives a program it starts only the names its asker passed - the session's, already narrowed - and none of init's own (`init.rs`, the start request's handles); a program started stopped is the asker's to debug, no one else's. Not `init.services` or `init.power` |
+| `imaged` | Given (as built, users-3) | libc's posix_spawn asks it for a program with shared libraries (K216). It reads only the program handed to it and the signed packages' `/system/lib`, and holds no files |
+| `dev` | Given (as built, users-3) | Only null, zero, full, random and urandom (J65's `dev`): nothing of the machine's, nothing kept |
+| `init.services`, `init.power`, `system`, `system.debug`, `trace`, `trace.symbols` | Refused | Starting and stopping services is an escalation; debugging and tracing read other programs |
+| `mnt`, `disk.look`, `nic`, `net.admin`, `install.disk*`, `boot.disk`, `swap`, `screen.mode`, `bluetooth`, `settings.change`, `audit`, `packages`, `keyring.admin` | Refused | The machine's own: an administrator's |
 | `query`, `index`, `names-tree` (pkgfs lane, TheJat-WSL's) | Filtered by the asker's view, or one per session | They answer from the whole disk |
 
 `proc`, `system.debug` and `service` are MaK-WSL's to give per session later; `query`/`index`/`names` and keyd are TheJat-WSL's.
@@ -98,6 +101,7 @@ Built in `users-2` (TheJat-WSL), host-tested in the `registry` crate:
 
 - `/etc/users`, one line a user: name, number (TaajFS's owner field, J76), home, `admin` or not, and the password's Argon2id hash with its parameters and salt. It is the `keyring` crate's Argon2id. `useradd` writes 64 MiB and 3 passes, above OWASP's floor of 19 MiB and 2 (point 7; keyd's unlock stays at 8 MiB, another thing). Each line keeps its own parameters, and a log-in on an older line writes it again with the newer ones. The file is in `/etc/private`, so it is absent from every view. Only `login` and administrators read it.
 - An unknown name runs Argon2id too, against a fixed hash, so the time taken does not tell which names exist (point 6).
+- The waits after wrong passwords are kept in the log-in's memory only (TheJat-WSL's review of users-3, point 3): a log-in shell that is ended and started again starts its waits again. Ending it needs `init.services` or a SIGTERM from a process allowed one: an administrator's. Each guess still costs 64 MiB of Argon2id.
 - **A broken user list fails closed (point 4):** the first `useradd` also writes `/etc/users.made`, and every change keeps the previous list as `/etc/users.old` (as Unix's `/etc/passwd-`). If the mark is there and neither list can be read and parsed, the PC never starts into a shell with everything: login says the user list is damaged, and how to recover it (the recovery entry of the boot menu, K134). Someone with the disk in another machine can remove the mark as well. That is K109's to stop, as the threat model says.
 - It asks for a name and a password on the terminal. The password is hidden with termios (J85, done), and is never in an argument or the system log.
 - A wrong password: refused, then a wait that grows (1, 2, 4 s ... 60 s), per name. This is keyd's rule.

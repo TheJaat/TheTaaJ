@@ -28,6 +28,36 @@ const PATIENCE_TICKS: u64 = 10 * abi::TICKS_PER_SECOND;
 /// The longest name or password typed: more is refused, not cut.
 const TYPED_MAX: usize = 256;
 
+/// What was typed at the log-in: wiped when dropped, every byte it ever
+/// held (TheJat-WSL's review of users-3, point 2). Its room is taken
+/// once, TYPED_MAX and one more character, so it never moves: a String
+/// that grew by push would leave each shorter copy behind in freed
+/// memory, and a Backspace leaves the taken character past the end.
+struct Secret(String);
+
+impl Secret {
+    fn new() -> Self {
+        Secret(String::with_capacity(TYPED_MAX + 4))
+    }
+}
+
+impl core::ops::Deref for Secret {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // SAFETY: zeros are valid UTF-8, and the String is not used again.
+        let bytes = unsafe { self.0.as_mut_vec() };
+        let room = bytes.capacity();
+        bytes.resize(room, 0); // the room past the end too: no new allocation
+        crypto::ct::wipe(bytes);
+    }
+}
+
 impl Shell {
     /// A file of the user list, as `users::start` wants it - "/etc/users"
     /// and its kin, from the root's channel to change files.
@@ -56,11 +86,18 @@ impl Shell {
     /// only if `shown`, ended by Enter. Backspace takes the last
     /// character. None for Ctrl+C or Ctrl+D (start again), or more than
     /// TYPED_MAX bytes.
-    fn read_typed(&self, shown: bool) -> Option<String> {
-        let mut typed = String::new();
+    fn read_typed(&self, shown: bool) -> Option<Secret> {
         let mut input = [0u8; PIECE_MAX];
+        let typed = self.read_typed_into(shown, &mut input);
+        // The keys as they came, in this frame: wiped too.
+        crypto::ct::wipe(&mut input);
+        typed
+    }
+
+    fn read_typed_into(&self, shown: bool, input: &mut [u8; PIECE_MAX]) -> Option<Secret> {
+        let mut typed = Secret::new();
         loop {
-            let n = self.next_key(&mut input).ok()?;
+            let n = self.next_key(input).ok()?;
             let text = core::str::from_utf8(&input[..n]).ok()?;
             for c in text.chars() {
                 match c {
@@ -73,13 +110,13 @@ impl Shell {
                         return None;
                     }
                     '\u{8}' | '\u{7f}' => {
-                        if typed.pop().is_some() && shown {
+                        if typed.0.pop().is_some() && shown {
                             self.screen_only(b"\x08 \x08");
                         }
                     }
                     c if c.is_control() => {}
                     c => {
-                        typed.push(c);
+                        typed.0.push(c);
                         if typed.len() > TYPED_MAX {
                             return None;
                         }
@@ -130,7 +167,7 @@ impl Shell {
             }
             println!("[login] asking for the password");
             self.screen_only(b"Password: ");
-            let Some(mut password) = self.read_typed(false) else { continue };
+            let Some(password) = self.read_typed(false) else { continue };
             let now = taaj::monotonic_ns() / 1_000_000;
             let attempt = logins.attempt(&users, &name, password.as_bytes(), now);
             // A password kept with less work than a new one gets: written
@@ -146,8 +183,7 @@ impl Shell {
             }
             // Gone from memory as soon as it was checked.
             // SAFETY: zeros are valid UTF-8.
-            crypto::ct::wipe(unsafe { password.as_bytes_mut() });
-            drop(password);
+            drop(password); // wiped (Secret)
             match attempt {
                 Attempt::Welcome(at) => {
                     let user = &users[at];
@@ -193,10 +229,12 @@ impl Shell {
         };
         let home = user.home();
         let was = core::mem::replace(&mut *self.directory.borrow_mut(), home.clone());
-        // Made if it is not there: an administrator's home, made by hand.
-        if let Some(files) = self.files.as_ref() {
-            let _ = files.make_directory("/home");
-            let _ = files.make_directory(&alloc::format!("/{home}"));
+        // Made if it is not there, as every home is (review point 4): an
+        // administrator's too. A user's session needs it for its view.
+        if !user.admin {
+            // user_names makes it, and refuses the session without it.
+        } else if let Err(why) = self.make_home(user) {
+            println!("[login] user {}'s home: {why}", user.number);
         }
         let screen = Self::delegate(self.screen);
         let started = match screen {
@@ -258,20 +296,27 @@ impl Shell {
     /// service as `tmp` and `tmp.look`, and USER_NAMES - those this shell
     /// has - made by the registry's Give (users-2). The channel, or why
     /// not.
+    /// A user's home, made if it is not there: owned by their number,
+    /// mode 700 - one rule for every user, administrators too. One that
+    /// is there is left as it is (an administrator may have changed it).
+    fn make_home(&self, user: &User) -> Result<(), &'static str> {
+        let files = self.files.as_ref().ok_or("no file service")?;
+        let home = alloc::format!("/{}", user.home());
+        // A disk with no /home yet: the first home makes it.
+        let _ = files.make_directory("/home");
+        match files.make_directory(&home) {
+            Ok(()) => files.set_owner(&home, user.number, user.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set"),
+            Err(FileError::Refused(Status::Exists)) => Ok(()),
+            Err(_) => Err("the home could not be made"),
+        }
+    }
+
     fn user_names(&self, user: &User) -> Result<Handle, &'static str> {
         use taaj::files::open;
         let files = self.files.as_ref().ok_or("no file service")?;
         let home = alloc::format!("/{}", user.home());
         // Made if an administrator took it away: the view needs it.
-        let _ = files.make_directory("/home");
-        match files.make_directory(&home) {
-            Ok(()) => {
-                let _ = files.set_owner(&home, user.number, user.number);
-                let _ = files.set_mode(&home, 0o700);
-            }
-            Err(FileError::Refused(Status::Exists)) => {}
-            Err(_) => return Err("the home could not be made"),
-        }
+        self.make_home(user)?;
         let view = |flags| files.open(&home, open::VIEW | open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
         let tmp = self.services.lookup("tmp").map(Files::new).map_err(|_| "no tmp service")?;
         let _ = tmp.make_directory("/home");
@@ -396,7 +441,7 @@ impl Shell {
 
     /// A new password, typed twice and never shown: None if the two
     /// differ, or it is empty, or the typing was ended.
-    fn new_password(&self) -> Option<String> {
+    fn new_password(&self) -> Option<Secret> {
         self.set_mode(abi::display::MODE_SIGNALS);
         println!("[login] asking for a new password");
         self.screen_only(b"New password: ");
@@ -406,7 +451,7 @@ impl Shell {
         let two = self.read_typed(false);
         self.set_mode(abi::display::MODE_DEFAULT);
         match (one, two) {
-            (Some(one), Some(two)) if one == two && !one.is_empty() => Some(one),
+            (Some(one), Some(two)) if *one == *two && !one.is_empty() => Some(one),
             (Some(one), Some(_)) if one.is_empty() => {
                 self.write(b"a password is needed\n");
                 None

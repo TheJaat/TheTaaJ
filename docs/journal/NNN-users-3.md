@@ -37,6 +37,15 @@ All five were found by `users64-test`'s boots (MaK-WSL, under the lock), each on
 4. **No program would start in a user's session.** Evidence: `[registry] session-1001 could not give ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc`, then `run: ls: it cannot be given its services`. Cause: the shell asked for every name in the program's manifest; a user's session has no `proc` or `mnt`, and NARROW refuses a name it does not have. Fix: in a session, only the names it has are asked for (above). Proof: the next run, `ls /home` in bob's session: `dir bob/`, and only that.
 5. **Two of the test's own checks could never pass.** Evidence: exactly two `Wrong name or password` lines in the log, and the count said otherwise. Cause: those `grep`s were without `-E`, so `[0-9]+` looked for a `+`. Fix: every `grep` in `users-test.sh` is `-E`, as its `has` and `hasnt` already were.
 
+## TheJat-WSL's review of the code (mail 169)
+
+Read-only, of e16550c0b2. Nothing blocking; four points, all taken:
+
+1. **The design's table refused `init`, `imaged` and `dev`, which the code gives.** The code was right, and the table is corrected, each with its reason: init starts a program with only the names its asker passed (the session's, narrowed) and none of its own; imaged reads only the program handed to it and the signed packages; `dev` is null, zero, full, random and urandom.
+2. **The password stayed in memory.** What is typed is now a `Secret`: its room is taken once (TYPED_MAX and one more character), so it never moves and leaves no shorter copies behind; when dropped, every byte of its room is wiped, the part past the end too (a Backspace leaves the taken character there). The key pieces read on the stack are wiped, and so is a key taken from the typed-ahead queue. `new_password`'s two copies are Secrets, wiped when they go.
+3. **The waits after wrong passwords start again if the log-in shell is restarted.** Accepted, and said in the design's threat model: restarting it needs an administrator's rights, and each guess still costs 64 MiB of Argon2id.
+4. **An administrator's home was made with no owner or mode.** Every home is now made by one function, `make_home`: owned by the user's number, mode 700.
+
 ## How I checked it
 
 - `cd users && cargo test`: 12 tests.
@@ -55,6 +64,7 @@ All five were found by `users64-test`'s boots (MaK-WSL, under the lock), each on
 - **`$HOME`** is not set in a session; it starts in the home, and `cd` with no name does not go there yet.
 - **`/proc` in a session**: none. A per-session `proc` showing only the session's programs is for later.
 - **Shares of a view's open files and watches**: a user's view counts against the file service's whole `OPEN_MAX` and `WATCHES_MAX`, not a share of its own.
+- **The kernel's log is written by a session's programs**, as by every program the shell runs (K111's LOG). A user could write a line that looks like `[login] user 1000 logged in`. The log is a diagnostic, not a record; the audit log (K113) is the record, and a user's session is not given `audit`.
 - **The registry restarted during a session**: the session's names are gone and its programs fail; it is ended at the next log-in. Not tested.
 
 ## Testing note

@@ -3743,8 +3743,11 @@ impl Shell {
     /// else one from the keyboard driver - waiting for it, and looking
     /// after the background jobs meanwhile.
     fn next_key(&self, input: &mut [u8; PIECE_MAX]) -> Result<usize, Error> {
-        let n = if let Some(key) = self.typed_ahead.borrow_mut().pop_front() {
+        let n = if let Some(mut key) = self.typed_ahead.borrow_mut().pop_front() {
             input[..key.len()].copy_from_slice(&key);
+            // It may be a password's (the log-in reads through here): not
+            // left in freed memory (users-3, TheJat-WSL's point 2).
+            crypto::ct::wipe(&mut key);
             key.len()
         } else {
             self.ask_to_read();
