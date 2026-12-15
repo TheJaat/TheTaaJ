@@ -655,13 +655,39 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         // copy's own MAC must hold.
         let chosen = Binding::from_bytes(sealed.slots[0][KEY_NAME_MAX..].try_into().expect("72 bytes"));
         let super_key = sealed.super_key;
-        if chosen != Some(binding) || !slots::mac_holds(&mut sealed.crypto, &super_key, &copy) {
+        if !slots::mac_holds(&mut sealed.crypto, &super_key, &copy) {
             return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), sealed.into_inner()));
         }
-        // The other superblock's binding, unchecked: it is only compared
-        // with this one, and a wrong one costs a commit, never a copy.
-        let other = binding_of(&blocks[1 - used]);
-        sealed.users = Some(Users { master, binding, other, block, dirty: false });
+        if chosen == Some(binding) {
+            // The other superblock's binding, unchecked: it is only
+            // compared with this one, and a wrong one costs a commit,
+            // never a copy.
+            let other = binding_of(&blocks[1 - used]);
+            sealed.users = Some(Users { master, binding, other, block, dirty: false });
+            return Ok(sealed);
+        }
+        // The superblock the slots came from failed its MAC, and the
+        // volume opened at the other (TheJat-WSL 177: one rotten sector
+        // must not lock its users out). The master key is known now, so
+        // no second Argon2id run: the copy the chosen superblock names is
+        // checked as at any open (hash, generation, its own MAC), and must
+        // be older than the one the slots came from. The slots kept are
+        // the newer copy's - its own MAC holds, so the key's holder made
+        // it - so that falling back never brings back a slot removed (or
+        // a password changed) since; they are written again by the next
+        // commits (dirty; `other` unknown, so first a catch-up).
+        let Some(older) = chosen else { return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), sealed.into_inner())) };
+        let mut older_copy = empty_block();
+        let readable = u32::try_from(older.place()).is_ok_and(|place| sealed.inner.read_block(place, &mut older_copy).is_ok());
+        let sound = readable
+            && slots::hash(&mut sealed.crypto, &older_copy) == older.hash
+            && SlotBlock::parse(&older_copy).is_ok_and(|b| b.generation == older.generation)
+            && slots::mac_holds(&mut sealed.crypto, &super_key, &older_copy)
+            && older.generation < binding.generation;
+        if !sound {
+            return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), sealed.into_inner()));
+        }
+        sealed.users = Some(Users { master, binding: older, other: None, block, dirty: true });
         Ok(sealed)
     }
 
