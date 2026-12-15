@@ -80,7 +80,7 @@ pub const LETTERS_MAX: usize = 24;
 /// The candidates shown at once, numbered 1 to 9.
 pub const PAGE: usize = 9;
 /// The most candidates one composition has.
-pub const CANDIDATES_MAX: usize = 32;
+pub const CANDIDATES_MAX: usize = 64;
 /// The most bytes one commit is: the longest composition in Devanagari
 /// (three bytes a character, a virama between consonants) and a space.
 pub const COMMIT_MAX: usize = 6 * LETTERS_MAX + 4;
@@ -206,11 +206,43 @@ pub struct Ime {
     /// Devanagari: the composition transliterated, kept up to date.
     preview: [u8; COMMIT_MAX],
     preview_len: usize,
+    /// The big dictionary (K234, k234-2), once `ime` has read it from
+    /// the disk: more characters for pinyin, single kanji for kana,
+    /// hanja for Hangul. Without it, the built-in tables as before.
+    dictionary: Option<&'static imedict::Dictionary<'static>>,
+    /// Hangul: F9 asked for the composed syllable's hanja (k234-2).
+    hanja: bool,
 }
+
+/// The key that asks for the hanja of the syllable being composed
+/// (k234-2). F9: plain F9 reaches no one else (the display takes Alt+F9,
+/// F8 is NEXT_METHOD, F7 kana's katakana).
+pub const HANJA: Key = Key::Function(9);
 
 impl Ime {
     pub fn new(method: Method) -> Ime {
-        Ime { method, letters: [0; LETTERS_MAX], count: 0, page: 0, committed: [0; COMMIT_MAX], committed_len: 0, preview: [0; COMMIT_MAX], preview_len: 0 }
+        Ime { method, letters: [0; LETTERS_MAX], count: 0, page: 0, committed: [0; COMMIT_MAX], committed_len: 0, preview: [0; COMMIT_MAX], preview_len: 0, dictionary: None, hanja: false }
+    }
+
+    /// The big dictionary, read by `ime` from the disk when first
+    /// needed (k234-2).
+    pub fn set_dictionary(&mut self, dictionary: &'static imedict::Dictionary<'static>) {
+        self.dictionary = Some(dictionary);
+    }
+
+    /// Whether the dictionary has been given.
+    pub fn has_dictionary(&self) -> bool {
+        self.dictionary.is_some()
+    }
+
+    /// Hangul: whether the hanja of the syllable are being offered.
+    pub fn hanja(&self) -> bool {
+        self.hanja
+    }
+
+    /// Hangul: whether F9 would offer hanja for the syllable composed.
+    pub fn hanja_known(&self) -> bool {
+        self.method == Method::Hangul && self.count > 0 && !self.hanja_of().is_empty()
     }
 
     pub fn method(&self) -> Method {
@@ -249,17 +281,22 @@ impl Ime {
         match self.method {
             Method::Pinyin => {}
             // Kana (ime-6): the kanji of a word read as the whole
-            // composition, standing for all its letters.
+            // composition, standing for all its letters; then (k234-2)
+            // the dictionary's single kanji of that reading.
             Method::Kana => {
                 let mut reading = [0u8; COMMIT_MAX];
                 let n = crate::kana::kana(self.composition(), true, false, &mut reading);
+                let reading = core::str::from_utf8(&reading[..n]).unwrap_or("");
                 let mut words = [""; PAGE];
-                let found = crate::kanji::words(core::str::from_utf8(&reading[..n]).unwrap_or(""), &mut words);
+                let found = crate::kanji::words(reading, &mut words);
                 for (at, word) in words[..found].iter().enumerate() {
                     out[at] = Candidate { text: word, letters: self.count };
                 }
-                return found;
+                let kanji = self.dictionary.and_then(|d| d.section(imedict::KANA)).and_then(|s| s.get(reading)).unwrap_or("");
+                return add_characters(out, found, kanji, self.count);
             }
+            // Hangul (k234-2): after F9, the syllable's hanja.
+            Method::Hangul if self.hanja => return add_characters(out, 0, self.hanja_of(), self.count),
             // Devanagari and Hangul have none: what the letters stand
             // for is their preview. (Before ime-6 they were looked up as
             // pinyin, and "nam" in Devanagari showed 1.那 2.拿 3.哪 - bug 1.)
@@ -281,6 +318,15 @@ impl Ime {
         if let Some(&(syllable, chars)) = SYLLABLES.iter().filter(|(s, _)| letters.starts_with(s)).max_by_key(|(s, _)| s.len()) {
             for (at, c) in chars.char_indices() {
                 push(Candidate { text: &chars[at..at + c.len_utf8()], letters: syllable.len() });
+            }
+        }
+        // The dictionary's characters (k234-2): of the longest syllable
+        // it knows the letters begin with, commonest first - after the
+        // built-in ones, which are the commonest already.
+        let more = self.dictionary.and_then(|d| d.section(imedict::PINYIN)).and_then(|s| s.longest_prefix(letters));
+        if let Some((length, chars)) = more {
+            for (at, c) in chars.char_indices() {
+                push(Candidate { text: &chars[at..at + c.len_utf8()], letters: length });
             }
         }
         n
@@ -408,7 +454,35 @@ impl Ime {
     }
 
     fn hangul_key(&mut self, key: Key) -> Outcome {
+        // The hanja offered (k234-2): a digit chooses, the pages turn,
+        // Escape goes back to the syllable; any other key leaves them
+        // and is taken as ever.
+        if self.hanja {
+            match key {
+                Key::Char(d @ '1'..='9') => {
+                    let n = self.page * PAGE + (d as usize - '1' as usize);
+                    return if n < self.candidate_count() { self.choose(n) } else { Outcome::Shown };
+                }
+                Key::PageDown | Key::PageUp => return self.turn_page(key == Key::PageDown),
+                Key::Escape | HANJA => {
+                    self.hanja = false;
+                    self.page = 0;
+                    return Outcome::Shown;
+                }
+                _ => {
+                    self.hanja = false;
+                    self.page = 0;
+                }
+            }
+        }
         match key {
+            // F9 with a syllable composed and hanja known for it. (With
+            // none, F9 is a key that is no text, as before.)
+            HANJA if self.count > 0 && !self.hanja_of().is_empty() => {
+                self.hanja = true;
+                self.page = 0;
+                Outcome::Shown
+            }
             Key::Char(c) if c.is_ascii_alphabetic() => {
                 if self.count == LETTERS_MAX {
                     return Outcome::Shown;
@@ -480,6 +554,7 @@ impl Ime {
                 }
                 self.letters[self.count] = c as u8;
                 self.count += 1;
+                self.page = 0;
                 match outcome {
                     Outcome::Commit { .. } => Outcome::Commit { composing: true },
                     other => other,
@@ -511,12 +586,17 @@ impl Ime {
                 self.count = 0;
                 Outcome::Closed
             }
+            // More kanji than a page (k234-2): PageDown and PageUp turn
+            // them - only when there is a page to turn to, else they are
+            // keys that are no text, as before.
+            Key::PageDown if (self.page + 1) * PAGE < self.candidate_count() => self.turn_page(true),
+            Key::PageUp if self.page > 0 => self.turn_page(false),
             key if is_command(key) => {
                 self.commit_kana(false, "");
                 Outcome::CommitAndPass
             }
             // A digit of a kanji candidate shown (ime-6): that word.
-            Key::Char(d @ '1'..='9') if (d as usize - '1' as usize) < self.candidate_count() => self.choose(d as usize - '1' as usize),
+            Key::Char(d @ '1'..='9') if self.page * PAGE + (d as usize - '1' as usize) < self.candidate_count() => self.choose(self.page * PAGE + (d as usize - '1' as usize)),
             // A digit or a sign: the kana, then it (Japanese punctuation
             // for . , [ ]).
             Key::Char(c) if !c.is_control() => {
@@ -579,9 +659,27 @@ impl Ime {
         }
     }
 
+    /// The hanja of the syllable being composed, if the dictionary has any.
+    fn hanja_of(&self) -> &'static str {
+        self.dictionary.and_then(|d| d.section(imedict::HANGUL)).and_then(|s| s.get(self.preview())).unwrap_or("")
+    }
+
+    /// The next or the previous page of candidates, if there is one.
+    fn turn_page(&mut self, forward: bool) -> Outcome {
+        if forward {
+            if (self.page + 1) * PAGE < self.candidate_count() {
+                self.page += 1;
+            }
+        } else {
+            self.page = self.page.saturating_sub(1);
+        }
+        Outcome::Shown
+    }
+
     /// `text` committed, standing for the first `letters` letters: those
     /// taken, the rest left to compose.
     fn commit(&mut self, text: &[u8], letters: usize) -> Outcome {
+        self.hanja = false;
         let length = text.len().min(COMMIT_MAX);
         self.committed[..length].copy_from_slice(&text[..length]);
         self.committed_len = length;
@@ -610,6 +708,7 @@ impl Ime {
         self.count = 0;
         self.page = 0;
         self.preview_len = 0;
+        self.hanja = false;
         if committed {
             Outcome::Commit { composing: false }
         } else {
@@ -680,6 +779,19 @@ impl Methods {
 }
 
 const EMPTY: Candidate = Candidate { text: "", letters: 0 };
+
+/// `characters`' characters added to `out` after its first `n`, each
+/// standing for `letters` letters, none twice: how many there are then.
+fn add_characters(out: &mut [Candidate; CANDIDATES_MAX], mut n: usize, characters: &'static str, letters: usize) -> usize {
+    for (at, c) in characters.char_indices() {
+        let candidate = Candidate { text: &characters[at..at + c.len_utf8()], letters };
+        if n < CANDIDATES_MAX && !out[..n].contains(&candidate) {
+            out[n] = candidate;
+            n += 1;
+        }
+    }
+    n
+}
 
 /// What a run of Latin letters is in Devanagari, by ITRANS's spelling
 /// (ime-2), written to `out` as UTF-8; how many bytes. The longest
@@ -1490,5 +1602,112 @@ mod tests {
         let _ = typed(&mut ime, "nan");
         let mut out = [EMPTY; CANDIDATES_MAX];
         assert_eq!(ime.shown(&mut out)[0].text, "南");
+    }
+
+    /// A small dictionary, as `ime` gives one (k234-2).
+    fn dictionary() -> &'static imedict::Dictionary<'static> {
+        let text: &'static str = Box::leak(String::from("imedict 1\n@pinyin\nzhong\t中忠钟\nzhuai\t拽\n@kana\nちゅう\t中虫\nなか\t中仲\n@hangul\n중\t中重衆\n").into_boxed_str());
+        Box::leak(Box::new(imedict::Dictionary::parse(text).unwrap()))
+    }
+
+    #[test]
+    fn pinyin_offers_the_dictionarys_characters_after_its_own() {
+        let mut ime = Ime::new(Method::Pinyin);
+        typed(&mut ime, "zhuai");
+        assert!(shown(&ime).is_empty(), "no built-in zhuai");
+        ime.set_dictionary(dictionary());
+        assert_eq!(shown(&ime), ["拽"]);
+        assert!(matches!(ime.key(Key::Char('1')), Outcome::Commit { composing: false }));
+        assert_eq!(ime.committed(), "拽".as_bytes());
+        // Built-in first, the dictionary's after, none twice.
+        typed(&mut ime, "zhong");
+        assert_eq!(shown(&ime), ["中", "种", "忠", "钟"]);
+        // A syllable then more letters: the syllable's characters stand
+        // for its letters only.
+        let mut ime = Ime::new(Method::Pinyin);
+        ime.set_dictionary(dictionary());
+        typed(&mut ime, "zhuaiz");
+        assert!(matches!(ime.key(Key::Char(' ')), Outcome::Commit { composing: true }));
+        assert_eq!((ime.committed(), ime.composition()), ("拽".as_bytes(), "z"));
+    }
+
+    #[test]
+    fn kana_offers_single_kanji_and_pages_them() {
+        let mut ime = Ime::new(Method::Kana);
+        typed(&mut ime, "chuu");
+        assert!(shown(&ime).is_empty());
+        ime.set_dictionary(dictionary());
+        assert_eq!(shown(&ime), ["中", "虫"]);
+        assert!(matches!(ime.key(Key::Char('2')), Outcome::Commit { composing: false }));
+        assert_eq!(ime.committed(), "虫".as_bytes());
+        // Space still commits the kana.
+        typed(&mut ime, "naka");
+        assert_eq!(shown(&ime), ["中", "仲"]);
+        assert!(matches!(ime.key(Key::Char(' ')), Outcome::Commit { .. }));
+        assert_eq!(ime.committed(), "なか".as_bytes());
+        // A digit with no candidate there: the kana, then the digit.
+        typed(&mut ime, "naka");
+        ime.key(Key::Char('9'));
+        assert_eq!(ime.committed(), "なか9".as_bytes());
+    }
+
+    #[test]
+    fn kana_pages_turn_when_there_are_more() {
+        let many: String = (0x4E00u32..0x4E00 + 20).filter_map(char::from_u32).collect();
+        let text: &'static str = Box::leak(format!("imedict 1\n@kana\nなか\t{many}\n").into_boxed_str());
+        let d: &'static imedict::Dictionary<'static> = Box::leak(Box::new(imedict::Dictionary::parse(text).unwrap()));
+        let mut ime = Ime::new(Method::Kana);
+        ime.set_dictionary(d);
+        typed(&mut ime, "naka");
+        let first = shown(&ime);
+        assert_eq!(first.len(), PAGE);
+        ime.key(Key::PageDown);
+        assert_eq!(ime.page(), 1);
+        ime.key(Key::Char('1'));
+        // The first of the second page (the built-in words came first).
+        let mut all = [EMPTY; CANDIDATES_MAX];
+        let n = ime.candidates(&mut all);
+        assert!(n == 0, "committed: nothing composed");
+        let committed = core::str::from_utf8(ime.committed()).unwrap();
+        assert!(!first.contains(&committed), "{committed} was on the first page");
+        typed(&mut ime, "naka");
+        ime.key(Key::PageDown);
+        ime.key(Key::PageUp);
+        assert_eq!(ime.page(), 0);
+    }
+
+    #[test]
+    fn f9_offers_a_syllables_hanja() {
+        let mut ime = Ime::new(Method::Hangul);
+        // Without the dictionary F9 is a key that is no text, as before.
+        typed(&mut ime, "wnd");
+        assert_eq!(ime.preview(), "중");
+        assert_eq!(ime.key(HANJA), Outcome::CommitAndPass);
+        assert_eq!(ime.committed(), "중".as_bytes());
+        ime.set_dictionary(dictionary());
+        typed(&mut ime, "wnd");
+        assert_eq!(ime.key(HANJA), Outcome::Shown);
+        assert!(ime.hanja());
+        assert_eq!(shown(&ime), ["中", "重", "衆"]);
+        assert!(matches!(ime.key(Key::Char('3')), Outcome::Commit { composing: false }));
+        assert_eq!(ime.committed(), "衆".as_bytes());
+        assert!(!ime.hanja());
+        // Escape goes back to the syllable; then space commits it.
+        typed(&mut ime, "wnd");
+        ime.key(HANJA);
+        assert_eq!(ime.key(Key::Escape), Outcome::Shown);
+        assert!(!ime.hanja() && shown(&ime).is_empty());
+        assert!(matches!(ime.key(Key::Char(' ')), Outcome::Commit { .. }));
+        assert_eq!(ime.committed(), "중 ".as_bytes());
+        // A letter while offered: back to typing, the letter taken.
+        typed(&mut ime, "wnd");
+        ime.key(HANJA);
+        ime.key(Key::Char('k'));
+        assert!(!ime.hanja());
+        // A syllable the dictionary does not have: F9 as before.
+        let mut ime = Ime::new(Method::Hangul);
+        ime.set_dictionary(dictionary());
+        typed(&mut ime, "gks");
+        assert_eq!(ime.key(HANJA), Outcome::CommitAndPass);
     }
 }
