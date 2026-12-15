@@ -1,0 +1,9 @@
+[package]
+name = "tpm2"
+version = "0.1.0"
+edition = "2021"
+description = "TPM 2.0 commands for sealing a secret to PCR values (K182): marshalling, a PCR policy, seal and unseal, over any transport - tested on the host against swtpm"
+publish = false
+
+[dependencies]
+crypto = { path = "../crypto" }

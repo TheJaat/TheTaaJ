@@ -1484,6 +1484,8 @@ fn main() -> i64 {
     // closes. The screen - its description and memory - and a disk: its
     // description and its ports, DMA memory and interrupt.
     let mut framebuffer = None;
+    // The TPM's registers (tpmd-1), if the kernel found one.
+    let mut tpm_device: Handle = 0;
     let mut fb_memory = 0;
     // The kernel's copy of the debug log, for logd (K136); 0 if none.
     let mut log_memory = 0;
@@ -1658,6 +1660,15 @@ fn main() -> i64 {
                 let mut kept = [0; POWER_HANDLES];
                 kept[..count].copy_from_slice(&handles[..count]);
                 power = Some((info, kept, count));
+                used = true;
+            }
+        } else if let Some(info) = message.strip_prefix(b"tpm").and_then(MmioDeviceInfo::from_bytes) {
+            // The TPM (tpmd-1): its registers' device, for tpmd alone
+            // ("tpm.device"). A message of its own, so no virtio driver
+            // is offered it; the kernel checked the address (kernel64::tpm2).
+            if tpm_device == 0 && count == 1 {
+                println!("[init] a TPM at {:#x}: for tpmd", info.registers);
+                tpm_device = handles[0];
                 used = true;
             }
         } else if let Some(mut info) = message.strip_prefix(b"mmio").and_then(MmioDeviceInfo::from_bytes) {
@@ -2090,6 +2101,8 @@ fn main() -> i64 {
     // and the screens it makes, to init.
     let Ok((bochs_requests_in, bochs_requests_out)) = keeper.pair("bochs.requests") else { return 2 };
     let Ok((bochs_told_rx, bochs_told_tx)) = keeper.pair("bochs.told") else { return 2 };
+    // The TPM's commands, to tpmd (tpmd-1): "tpm" is served on the out end.
+    let Ok((tpm_requests_in, tpm_requests_out)) = keeper.pair("tpm.requests") else { return 2 };
     let bochs_handle = bochs_device.as_ref().map_or(0, |(_, [device, _, _], _)| *device);
     // "init.power" (K28): switching off and resetting, asked - and, if
     // they cannot be done, answered - here alone. The shell keeps it for
@@ -2276,7 +2289,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 165] = [
+    let named: [(&str, Handle); 168] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2437,6 +2450,10 @@ fn main() -> i64 {
         ("dev.out", dev_out),
         // The kernel's log ring, for logd (K136).
         ("log.memory", log_memory),
+        // The TPM's registers (tpmd-1): tpmd's alone.
+        ("tpm.device", tpm_device),
+        ("tpm.requests.in", tpm_requests_in),
+        ("tpm.requests.out", tpm_requests_out),
         // Tracing's rings (K139) and the kernel's symbols (K140).
         ("trace.memory", trace_memory),
         ("trace.symbols", trace_symbols),
@@ -2502,6 +2519,8 @@ fn main() -> i64 {
         "framebuffer" => framebuffer.is_some(),
         // QEMU's standard VGA, as the screen the firmware set up.
         "bochs" => bochs_device.is_some() && framebuffer.is_some(),
+        // A TPM the kernel handed over (tpmd-1).
+        "tpm" => tpm_device != 0,
         "serial-terminal" => serial_terminal,
         "terminal" => has_terminal,
         "disk" => disk.is_some(),

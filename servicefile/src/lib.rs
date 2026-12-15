@@ -118,6 +118,9 @@ pub const FACTS: &[&str] = &[
     "screen-text",
     // A recovery start (K133): the least that works.
     "recovery",
+    // A TPM 2.0 the kernel found (ACPI's TPM2, the FIFO interface:
+    // tpmd-1).
+    "tpm",
 ];
 
 /// Rights a copy can be passed on with: whoever holds it may give it

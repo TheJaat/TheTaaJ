@@ -251,6 +251,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpm2"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "ttf"
 version = "0.1.0"
 dependencies = [
@@ -307,6 +314,7 @@ dependencies = [
  "syslog",
  "taajfs",
  "tls",
+ "tpm2",
  "ttf",
  "usb",
  "users",
