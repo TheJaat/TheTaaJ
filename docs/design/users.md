@@ -61,9 +61,16 @@ On a view's channels:
 
 ### 2. A session's names (the registry, the `services` lane)
 
-Narrow (request 6) gives a program names that already exist in the registry. A view's channels are new and are not registered. So: **Give (request 7)**, a Narrow that also takes handles: the session's `files` and `files.look` are the view's, and every other name is narrowed as the shell narrows today. Only a holder of `registry.give` may send it, and only `login` is given that.
+Narrow (request 6) gives a program names that already exist in the registry. A view's channels are new and are not registered. So: **Give (request 8**; 7 is init's Withdraw), a Narrow that also takes handles: the session's `files` and `files.look` are the view's, and every other name is narrowed as the shell narrows today. Only a holder of `registry.give` may send it, and only `login` is given that.
 
 Agreed with TheJat-WSL (mail 163), who writes it (`users-2`): the handles are moved, not copied, and checked to be file channels with the rights Give says. Give cannot hand out `registry.give`. A session's names end with its last program.
+
+Built in `users-2` (TheJat-WSL), host-tested in the `registry` crate:
+- **Who may give:** a namespace init made with `registry.give` among its names. That name is never registered, so it is never found or listed. NARROW and GIVE refuse it under any name, so no namespace a client asks for can give.
+- **The handles:** at most 7 (a message carries 8, one of them the reply's channel), as many as there are names for them. Each must hold SEND and DUPLICATE and none of RECEIVE, KILL, DEBUG or POWER: the sending end of a channel, not a process or another's messages. A client's copy gets SEND, READ and WRITE of what the giver had.
+- **How long they live:** the table holds each under a name of its own ("#N", which no request can name, so init can neither register nor withdraw one). A namespace narrowed from the session (the shell's `ls`) means the same handle. The handle is closed when no namespace means it.
+- **A crashed registry:** a session's namespace is kept in the hold with copies of its handles, numbered within it, and made again from there, as narrowed namespaces are since registry-hold-1.
+- **The client:** `Services::give`. The handles are always moved, so it is asked once, not again of a registry started anew.
 
 **What a non-administrator's session is given** (point 3). The default is refused: a name not in this table is not given. An administrator gets every name, as the shell today.
 

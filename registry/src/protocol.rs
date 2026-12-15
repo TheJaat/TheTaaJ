@@ -36,6 +36,20 @@
 //! one of the old names is not in the asker's namespace: nobody can
 //! give what they cannot reach. `label` is for the log, as init's is.
 //!
+//!   [GIVE] [count: u8] [label] 0 [given] 0 ... [new] 0 [old] 0 ...
+//!                      + the reply's channel, then `count` handles
+//!                      reply: as NARROW's
+//!
+//! GIVE (K108, users-2) is a NARROW that also brings handles: the first
+//! `count` names after the label are names the new namespace is to
+//! have, each meaning the handle in the same place after the reply's
+//! channel - a user's view of the files (`files`, `files.look`), which
+//! is registered nowhere. The pairs after them are narrowed as NARROW's
+//! are. Only a namespace init made with GIVE_NAME in it may send it:
+//! `login`'s. Each handle must be the sending end of a channel (SEND
+//! and DUPLICATE, no RECEIVE, KILL, DEBUG or POWER); it is moved into
+//! the registry, and lives as long as a namespace means it.
+//!
 //! And a test:
 //!
 //!   [CRASH]            a test: the registry ends, as if it had failed
@@ -52,6 +66,17 @@ pub const LIST: u8 = 4;
 pub const CRASH: u8 = 5;
 pub const NARROW: u8 = 6;
 pub const WITHDRAW: u8 = 7;
+/// A client's (K108, users-2). Not 7: that is init's WITHDRAW.
+pub const GIVE: u8 = 8;
+
+/// The name that, in a namespace init makes, lets its client GIVE
+/// (`login`'s). It is never registered, so never looked up or listed,
+/// and never narrowed or given on.
+pub const GIVE_NAME: &str = "registry.give";
+
+/// Most handles one GIVE brings: a message carries 8, one of them the
+/// reply's channel.
+pub const GIVEN_MAX: usize = 7;
 
 /// A reply's first byte.
 pub const OK: u8 = 0;
@@ -148,6 +173,10 @@ pub enum Request<'a> {
     /// A new namespace: its label, and its names - each with the name
     /// in the asker's namespace that it is to mean.
     Narrow { label: &'a str, names: Vec<(&'a str, &'a str)> },
+    /// A new namespace with handles in it (K108): its label, the names
+    /// meaning the handles that come with it (in their order), and
+    /// names narrowed from the asker's, as Narrow's.
+    Give { label: &'a str, given: Vec<&'a str>, names: Vec<(&'a str, &'a str)> },
 }
 
 impl<'a> Request<'a> {
@@ -166,6 +195,19 @@ impl<'a> Request<'a> {
                 // after the other: the label, new, old, new, old, ...
                 let words = core::iter::once(*label).chain(names.iter().flat_map(|&(new, old)| [new, old]));
                 return abi::arguments::encode(words, &mut out[1..]).map(|length| length + 1);
+            }
+            Request::Give { label, given, names } => {
+                let valid = valid_name(label)
+                    && given.len() <= GIVEN_MAX
+                    && given.iter().all(|name| valid_name(name))
+                    && names.iter().all(|(new, old)| valid_name(new) && valid_name(old));
+                if !valid || out.len() < 2 {
+                    return None;
+                }
+                out[0] = GIVE;
+                out[1] = given.len() as u8;
+                let words = core::iter::once(*label).chain(given.iter().copied()).chain(names.iter().flat_map(|&(new, old)| [new, old]));
+                return abi::arguments::encode(words, &mut out[2..]).map(|length| length + 2);
             }
         };
         // Any text of a name's length may be asked for: asking for a
@@ -193,6 +235,18 @@ impl<'a> Request<'a> {
                 // a name with no partner.
                 let (pairs, []) = names.as_chunks::<2>() else { return None };
                 Some(Request::Narrow { label, names: pairs.iter().map(|&[new, old]| (new, old)).collect() })
+            }
+            (GIVE, rest) => {
+                let (&count, rest) = rest.split_first()?;
+                let count = usize::from(count);
+                if count > GIVEN_MAX {
+                    return None;
+                }
+                let words = abi::arguments::decode(rest).map(name).collect::<Option<Vec<&str>>>()?;
+                let (label, rest) = words.split_first()?;
+                let (given, names) = (rest.get(..count)?, &rest[count..]);
+                let (pairs, []) = names.as_chunks::<2>() else { return None };
+                Some(Request::Give { label, given: given.to_vec(), names: pairs.iter().map(|&[new, old]| (new, old)).collect() })
             }
             _ => None,
         }
@@ -235,6 +289,10 @@ mod tests {
         let m = idl::Withdraw { name: "usb.disk.2" }.encode(&mut written).unwrap();
         assert_eq!(&hand[..n], &written[..m]);
         assert_eq!(WITHDRAW, idl::OP_WITHDRAW);
+        let n = Request::Give { label: "ann", given: vec!["files", "files.look"], names: vec![("tmp", "tmp")] }.encode(&mut hand).unwrap();
+        let m = idl::Give { given: 2, names: b"ann\0files\0files.look\0tmp\0tmp\0" }.encode(&mut written).unwrap();
+        assert_eq!(&hand[..n], &written[..m]);
+        assert_eq!(GIVE, idl::OP_GIVE);
     }
 
     #[test]
@@ -331,6 +389,40 @@ mod tests {
         assert_eq!(Request::decode(&[NARROW]), None); // no label
         assert_eq!(Request::decode(&[NARROW, b'l', 0, b'a', 0]), None); // a name with no partner
         assert_eq!(Request::decode(&[NARROW, b'l', 0, b'a', 0, b'B', 0]), None);
+    }
+
+    #[test]
+    fn a_giving_comes_back_as_it_went() {
+        let mut out = [0u8; 128];
+        let request = Request::Give { label: "ann", given: vec!["files", "files.look"], names: vec![("display", "display"), ("tmp", "tmp")] };
+        let length = request.encode(&mut out).unwrap();
+        assert_eq!(&out[..2], &[GIVE, 2]);
+        assert_eq!(Request::decode(&out[..length]), Some(request));
+        // Handles alone, or names alone, or neither.
+        for request in [
+            Request::Give { label: "ann", given: vec!["files"], names: vec![] },
+            Request::Give { label: "ann", given: vec![], names: vec![("files", "files.look")] },
+            Request::Give { label: "ann", given: vec![], names: vec![] },
+        ] {
+            let length = request.encode(&mut out).unwrap();
+            assert_eq!(Request::decode(&out[..length]), Some(request));
+        }
+    }
+
+    #[test]
+    fn a_bad_giving_is_not_a_request() {
+        let mut out = [0u8; 256];
+        let eight = vec!["a", "b", "c", "d", "e", "f", "g", "h"];
+        assert_eq!(Request::Give { label: "ann", given: eight, names: vec![] }.encode(&mut out), None, "more handles than a message carries");
+        assert_eq!(Request::Give { label: "Ann", given: vec![], names: vec![] }.encode(&mut out), None);
+        assert_eq!(Request::Give { label: "ann", given: vec!["Files"], names: vec![] }.encode(&mut out), None);
+        assert_eq!(Request::Give { label: "ann", given: vec![], names: vec![("x", "NOT")] }.encode(&mut out), None);
+        assert_eq!(Request::decode(&[GIVE]), None, "no count");
+        assert_eq!(Request::decode(&[GIVE, 0]), None, "no label");
+        assert_eq!(Request::decode(&[GIVE, 8, b'l', 0]), None, "a count over GIVEN_MAX");
+        assert_eq!(Request::decode(&[GIVE, 2, b'l', 0, b'f', 0]), None, "fewer names than the count");
+        assert_eq!(Request::decode(&[GIVE, 1, b'l', 0, b'f', 0, b'a', 0]), None, "a pair cut short");
+        assert_eq!(Request::decode(&[GIVE, 1, b'l', 0, b'F', 0]), None);
     }
 
     #[test]

@@ -135,6 +135,61 @@ impl Services {
         }
     }
 
+    /// A new namespace with handles in it (GIVE, K108): a user's session.
+    /// `given` are names it is to have, each meaning the handle beside
+    /// it - a view of the files, say - and `names` are narrowed from
+    /// this one as `narrow`'s are. Only `login`'s namespace may ask
+    /// (init made it with "registry.give" in it); NotFound otherwise, or
+    /// if a name cannot be found here or a handle may not be given.
+    ///
+    /// The handles are always moved: the registry's if sent, whatever
+    /// the answer, and closed here if not. So it is asked once, not
+    /// again of a registry started anew as other requests are.
+    pub fn give(&self, label: &str, given: &[(&str, Handle)], names: &[(&str, &str)]) -> Result<Handle, ServiceError> {
+        let handed: Vec<Handle> = given.iter().map(|&(_, handle)| handle).collect();
+        let close_handed = || {
+            for &handle in &handed {
+                let _ = crate::close(handle);
+            }
+        };
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let request = Request::Give { label, given: given.iter().map(|&(name, _)| name).collect(), names: names.to_vec() };
+        let Some(length) = request.encode(&mut message) else {
+            close_handed();
+            return Err(ServiceError::NotFound);
+        };
+        let (answer, theirs) = match crate::channel_create() {
+            Ok(ends) => ends,
+            Err(error) => {
+                close_handed();
+                return Err(ServiceError::Unreachable(error));
+            }
+        };
+        let handles: Vec<Handle> = core::iter::once(theirs).chain(handed.iter().copied()).collect();
+        let sent = crate::send(self.registry, &message[..length], &handles);
+        if sent.is_err() {
+            let _ = crate::close(theirs); // not sent: still ours
+            close_handed();
+        }
+        let deadline = crate::ticks() + crate::ANSWER_WAIT;
+        let mut reply = [0u8; 8];
+        let mut handle = [0u64; 1];
+        let received = sent.and_then(|()| crate::receive_until(answer, &mut reply, &mut handle, deadline));
+        let _ = crate::close(answer);
+        match received.map_err(ServiceError::Unreachable)? {
+            (1.., 1) if reply[0] == OK => Ok(handle[0]),
+            (length, count) => {
+                if count == 1 {
+                    let _ = crate::close(handle[0]);
+                }
+                match (length, reply[0]) {
+                    (1.., NOT_FOUND) => Err(ServiceError::NotFound),
+                    _ => Err(ServiceError::Unreachable(Error::InvalidArgument)),
+                }
+            }
+        }
+    }
+
     /// The names a lookup would find.
     pub fn list(&self) -> Result<Vec<String>, ServiceError> {
         let mut reply = [0u8; abi::MESSAGE_MAX as usize];

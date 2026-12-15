@@ -91,6 +91,18 @@ init's: the name means nothing from now on - its service went (a USB stick pulle
 | 0 | (what it is) | u8 = 7 |
 | 1 | name | text |
 
+## Give (request 8)
+
+A new namespace with handles in it (K108, users-2): `names` is its label, then `given` names each meaning a handle sent after `answer` in the same order (a user's view of the files), then pairs as Narrow's. Only a namespace init made with "registry.give" in it may ask (login's). Each handle must be a channel's sending end; it is moved into the registry. At most 7. Answered Answer with OK and the new channel.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 8 |
+| 1 | given | u8 |
+| 2 | names | words |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What Lookup and Narrow are answered: 0 OK, 1 NOT_FOUND, 2 BAD_REQUEST, with a handle if OK.

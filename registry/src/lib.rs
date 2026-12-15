@@ -35,6 +35,16 @@
 //! that cannot change anything. What a program is allowed is decided by
 //! what its names mean, not by which names it knows to ask for.
 //!
+//! One client may do more: `login`, whose namespace init made with
+//! "registry.give" in it (`protocol::GIVE_NAME`), may GIVE a namespace
+//! with handles in it (K108, users-2) - a user's session, whose
+//! `files` and `files.look` are the file service's view of their home,
+//! channels registered nowhere. The table holds each given handle under
+//! a name of its own ("#N", which no request can name) while a
+//! namespace means it, and hands it back when none does (`release`).
+//! The right to give is never itself given: it is not a service, and
+//! NARROW and GIVE refuse the name.
+//!
 //! The registry holds a copy of every service's handle, and answers a
 //! lookup with a fresh copy. It keeps nothing that cannot be given
 //! again: if it crashes, init starts another and tells it everything
@@ -53,4 +63,4 @@ extern crate alloc;
 pub mod protocol;
 mod table;
 
-pub use table::{Miss, Table, NAMESPACES_MAX, NAMES_MAX, SERVICES_MAX};
+pub use table::{Miss, Refused, Table, GIVEN_TOTAL_MAX, NAMESPACES_MAX, NAMES_MAX, SERVICES_MAX};

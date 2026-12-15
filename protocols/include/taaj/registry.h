@@ -14,6 +14,7 @@
 #define REGISTRY_OP_CRASH 5
 #define REGISTRY_OP_NARROW 6
 #define REGISTRY_OP_WITHDRAW 7
+#define REGISTRY_OP_GIVE 8
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t registry_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -97,6 +98,19 @@ static inline size_t registry_withdraw_encode(unsigned char *out, size_t room, c
     if (!taaj_put_u8(out, room, &at, 7))
         return 0;
     if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* A new namespace with handles in it (K108, users-2): `names` is its label, then `given` names each meaning a handle sent after `answer` in the same order (a user's view of the files), then pairs as Narrow's. Only a namespace init made with "registry.give" in it may ask (login's). Each handle must be a channel's sending end; it is moved into the registry. At most 7. Answered Answer with OK and the new channel. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t registry_give_encode(unsigned char *out, size_t room, uint8_t given, const void *names, size_t names_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 8))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, given))
+        return 0;
+    if (!taaj_put_words(out, room, &at, names, names_length))
         return 0;
     return at;
 }

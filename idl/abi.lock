@@ -396,3 +396,4 @@ keyring 2 Answer reply status:u8 data:bytes
 init_services 1 Stall 6 name:text &answer
 net 1 Crash 23 &answer
 init_services 1 Kill 7 name:text &answer
+registry 1 Give 8 given:u8 names:words &answer

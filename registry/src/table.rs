@@ -8,7 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::protocol::valid_name;
+use crate::protocol::{valid_name, GIVEN_MAX, GIVE_NAME};
 
 /// Most services registered at once. (It was 32: the keyring's two
 /// names, K182, made 34 with init's, and the last two registered -
@@ -23,6 +23,9 @@ pub const NAMESPACES_MAX: usize = 30;
 /// K47: the registry refused the whole namespace, and the shell found
 /// nothing - not even its keyboard.)
 pub const NAMES_MAX: usize = SERVICES_MAX;
+/// Most handles given (GIVE, K108) held at once, all namespaces
+/// together: two for each namespace there may be, and room to spare.
+pub const GIVEN_TOTAL_MAX: usize = 2 * NAMESPACES_MAX + 4;
 
 struct Service<H> {
     name: String,
@@ -39,9 +42,12 @@ struct Namespace<H> {
     names: Vec<(String, String)>,
     /// The receiving end of the client's channel.
     channel: H,
-    /// Whether a client asked for it (NARROW), and not init. Such a
-    /// one is never replaced by label: two programs may be called `ls`.
+    /// Whether a client asked for it (NARROW, GIVE), and not init. Such
+    /// a one is never replaced by label: two programs may be called `ls`.
     narrowed: bool,
+    /// Whether its client may GIVE (K108): init made it, with GIVE_NAME
+    /// among its names. Never so for a namespace a client asked for.
+    may_give: bool,
 }
 
 /// Why a lookup found nothing. The client is told only "not found"
@@ -57,14 +63,26 @@ pub enum Miss {
 
 pub struct Table<H> {
     services: Vec<Service<H>>,
+    /// The handles given with GIVE (K108), each under a name of the
+    /// table's own making, "#N" - not a valid name, so init can neither
+    /// register nor withdraw one, and only a namespace that was given
+    /// it (or narrowed from one that was) means it. Each is held while
+    /// a namespace means it (`release`).
+    given: Vec<Service<H>>,
+    /// The next given handle's number.
+    next_given: u64,
     namespaces: Vec<Namespace<H>>,
 }
+
+/// Why a GIVE was refused, with every handle it brought handed back:
+/// the new namespace's channel, then the given handles in their order.
+pub type Refused<H> = (H, Vec<H>);
 
 // Written out, not derived: `#[derive(Default)]` would demand that H
 // have a default too, and an empty table holds no H at all.
 impl<H> Default for Table<H> {
     fn default() -> Self {
-        Table { services: Vec::new(), namespaces: Vec::new() }
+        Table { services: Vec::new(), given: Vec::new(), next_given: 0, namespaces: Vec::new() }
     }
 }
 
@@ -112,15 +130,17 @@ impl<H> Table<H> {
         if !valid_name(label) || names.len() > NAMES_MAX || !names.iter().all(|name| valid_name(name)) {
             return Err(channel);
         }
+        let may_give = names.contains(&GIVE_NAME);
         let names = names.iter().map(|&name| (String::from(name), String::from(name))).collect();
         if let Some(namespace) = self.namespaces.iter_mut().find(|namespace| !namespace.narrowed && namespace.label == label) {
             namespace.names = names;
+            namespace.may_give = may_give;
             return Ok(Some(core::mem::replace(&mut namespace.channel, channel)));
         }
         if self.namespaces.len() == NAMESPACES_MAX {
             return Err(channel);
         }
-        self.namespaces.push(Namespace { label: String::from(label), names, channel, narrowed: false });
+        self.namespaces.push(Namespace { label: String::from(label), names, channel, narrowed: false, may_give });
         Ok(None)
     }
 
@@ -132,46 +152,168 @@ impl<H> Table<H> {
     ///
     /// What is recorded is the *service* each name means, looked up
     /// now: the new namespace does not depend on the old one staying.
+    /// GIVE_NAME is never handed on, under any name.
     pub fn narrow(&mut self, index: usize, label: &str, names: &[(&str, &str)], channel: H) -> Result<(), H> {
-        let Some(from) = self.namespaces.get(index) else { return Err(channel) };
         if !valid_name(label) || names.len() > NAMES_MAX || self.namespaces.len() == NAMESPACES_MAX {
             return Err(channel);
         }
+        match self.narrowed(index, names) {
+            Some(meant) => {
+                self.namespaces.push(Namespace { label: String::from(label), names: meant, channel, narrowed: true, may_give: false });
+                Ok(())
+            }
+            None => Err(channel),
+        }
+    }
+
+    /// `names` (new, old) as the namespace at `index` means them: each
+    /// new name with the service its old one means. None if one is not
+    /// there, a new name is not valid, or GIVE_NAME is either.
+    fn narrowed(&self, index: usize, names: &[(&str, &str)]) -> Option<Vec<(String, String)>> {
+        let from = self.namespaces.get(index)?;
         let mut meant = Vec::new();
         for &(new, old) in names {
-            let found = from.names.iter().find(|(name, _)| name == old);
-            match found {
-                Some((_, service)) if valid_name(new) => meant.push((String::from(new), service.clone())),
-                _ => return Err(channel),
+            if new == GIVE_NAME || old == GIVE_NAME || !valid_name(new) {
+                return None;
+            }
+            let (_, service) = from.names.iter().find(|(name, _)| name == old)?;
+            meant.push((String::from(new), service.clone()));
+        }
+        Some(meant)
+    }
+
+    /// GIVE (K108, users-2): a namespace for a user's session, from the
+    /// one at `index` - which init must have made with GIVE_NAME in it.
+    /// `given` are names it is to have, each meaning a handle that comes
+    /// with it and the rights a client's copy is to carry; `names` are
+    /// narrowed as NARROW's. No name twice. `Err` hands back every
+    /// handle, untouched: the asker may not give, a name is not valid or
+    /// not there, or there are too many.
+    pub fn give(&mut self, index: usize, label: &str, given: Vec<(&str, H, u32)>, names: &[(&str, &str)], channel: H) -> Result<(), Refused<H>> {
+        let allowed = self.namespaces.get(index).is_some_and(|from| from.may_give && !from.narrowed);
+        let new_names = || given.iter().map(|(name, _, _)| *name).chain(names.iter().map(|(new, _)| *new));
+        let distinct = new_names().enumerate().all(|(at, name)| !new_names().take(at).any(|before| before == name));
+        let fits = given.len() <= GIVEN_MAX
+            && given.len() + names.len() <= NAMES_MAX
+            && self.namespaces.len() < NAMESPACES_MAX
+            && self.given.len() + given.len() <= GIVEN_TOTAL_MAX;
+        let valid = valid_name(label) && given.iter().all(|(name, _, _)| valid_name(name) && *name != GIVE_NAME) && distinct;
+        let narrowed = if allowed && fits && valid { self.narrowed(index, names) } else { None };
+        let Some(mut meant) = narrowed else {
+            return Err((channel, given.into_iter().map(|(_, handle, _)| handle).collect()));
+        };
+        for (name, handle, rights) in given {
+            let service = alloc::format!("#{}", self.next_given);
+            self.next_given += 1;
+            meant.push((String::from(name), service.clone()));
+            self.given.push(Service { name: service, handle, rights });
+        }
+        self.namespaces.push(Namespace { label: String::from(label), names: meant, channel, narrowed: true, may_give: false });
+        Ok(())
+    }
+
+    /// The given handles no namespace means any more - their last one
+    /// has gone: no longer held, for the caller to close.
+    pub fn release(&mut self) -> Vec<H> {
+        let mut released = Vec::new();
+        let mut at = 0;
+        while at < self.given.len() {
+            let name = &self.given[at].name;
+            if self.namespaces.iter().any(|namespace| namespace.names.iter().any(|(_, service)| service == name)) {
+                at += 1;
+            } else {
+                released.push(self.given.remove(at).handle);
             }
         }
-        self.namespaces.push(Namespace { label: String::from(label), names: meant, channel, narrowed: true });
-        Ok(())
+        released
+    }
+
+    /// The service a namespace's name means: registered by init, or given.
+    fn service(&self, meant: &str) -> Option<&Service<H>> {
+        self.services.iter().chain(self.given.iter()).find(|service| service.name == meant)
+    }
+
+    /// The given handles the namespace at `index` means, in the order
+    /// `describe` numbers them ("#0", "#1", ...).
+    fn given_order(&self, index: usize) -> Vec<usize> {
+        let mut order = Vec::new();
+        for (_, service) in self.namespaces.get(index).map_or(&[][..], |namespace| &namespace.names[..]) {
+            if let Some(at) = self.given.iter().position(|given| given.name == *service) {
+                if !order.contains(&at) {
+                    order.push(at);
+                }
+            }
+        }
+        order
+    }
+
+    /// The given handles the namespace at `index` means, in the order
+    /// its description numbers them: for the hold to keep with it.
+    pub fn given_of(&self, index: usize) -> Vec<&H> {
+        self.given_order(index).into_iter().map(|at| &self.given[at].handle).collect()
     }
 
     /// What the narrowed namespace at `index` is, in bytes, for a
     /// registry started again to make it anew (registry-hold-1): its
     /// label, then each name and the service it means, each ending in a
     /// zero byte. None if init made it (init says those again itself).
+    /// A name meaning a given handle (K108) has "#K" for its service:
+    /// the Kth of `given_of`, kept beside the bytes.
     pub fn describe(&self, index: usize) -> Option<Vec<u8>> {
         let namespace = self.namespaces.get(index).filter(|namespace| namespace.narrowed)?;
-        let pairs = namespace.names.iter().flat_map(|(name, service)| [name, service]);
-        Some(core::iter::once(&namespace.label).chain(pairs).flat_map(|word| word.bytes().chain([0])).collect())
+        let order = self.given_order(index);
+        let mut bytes = Vec::new();
+        let mut word = |text: &str| {
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.push(0);
+        };
+        word(&namespace.label);
+        for (name, service) in &namespace.names {
+            word(name);
+            match self.given.iter().position(|given| given.name == *service) {
+                Some(at) => word(&alloc::format!("#{}", order.iter().position(|&o| o == at).unwrap_or(0))),
+                None => word(service),
+            }
+        }
+        Some(bytes)
     }
 
     /// The narrowed namespace `described`, answered on `channel` again.
     /// `Err(channel)` if the bytes are not `describe`'s, or the table is
     /// full.
     pub fn restore(&mut self, described: &[u8], channel: H) -> Result<(), H> {
+        self.restore_given(described, channel, Vec::new()).map_err(|(channel, _)| channel)
+    }
+
+    /// `restore`, with the given handles kept beside the description
+    /// (K108), each with the rights a client's copy is to carry: "#K" is
+    /// the Kth. One the description does not mean is held only until
+    /// the next `release`.
+    pub fn restore_given(&mut self, described: &[u8], channel: H, given: Vec<(H, u32)>) -> Result<(), Refused<H>> {
         let words = described.strip_suffix(&[0]).and_then(|bytes| bytes.split(|&b| b == 0).map(|word| core::str::from_utf8(word).ok()).collect::<Option<Vec<_>>>());
-        let Some((label, names)) = words.as_deref().and_then(|words| words.split_first()) else { return Err(channel) };
+        let refuse = |channel, given: Vec<(H, u32)>| Err((channel, given.into_iter().map(|(handle, _)| handle).collect()));
+        let Some((label, names)) = words.as_deref().and_then(|words| words.split_first()) else { return refuse(channel, given) };
         let (pairs, odd) = names.as_chunks::<2>();
-        let valid = valid_name(label) && odd.is_empty() && pairs.len() <= NAMES_MAX && names.iter().all(|name| valid_name(name));
-        if !valid || self.namespaces.len() == NAMESPACES_MAX {
-            return Err(channel);
+        let kth = |service: &str| service.strip_prefix('#').and_then(|k| k.parse::<usize>().ok()).filter(|&k| k < given.len());
+        let valid = valid_name(label)
+            && odd.is_empty()
+            && pairs.len() <= NAMES_MAX
+            && given.len() <= GIVEN_MAX
+            && pairs.iter().all(|&[name, service]| valid_name(name) && name != GIVE_NAME && (valid_name(service) || kth(service).is_some()));
+        if !valid || self.namespaces.len() == NAMESPACES_MAX || self.given.len() + given.len() > GIVEN_TOTAL_MAX {
+            return refuse(channel, given);
         }
-        let names = pairs.iter().map(|&[name, service]| (String::from(name), String::from(service))).collect();
-        self.namespaces.push(Namespace { label: String::from(*label), names, channel, narrowed: true });
+        let first = self.next_given;
+        let names = pairs
+            .iter()
+            .map(|&[name, service]| (String::from(name), kth(service).map_or_else(|| String::from(service), |k| alloc::format!("#{}", first + k as u64))))
+            .collect();
+        for (handle, rights) in given {
+            let service = alloc::format!("#{}", self.next_given);
+            self.next_given += 1;
+            self.given.push(Service { name: service, handle, rights });
+        }
+        self.namespaces.push(Namespace { label: String::from(*label), names, channel, narrowed: true, may_give: false });
         Ok(())
     }
 
@@ -186,11 +328,7 @@ impl<H> Table<H> {
     pub fn lookup(&self, index: usize, name: &str) -> Result<(&H, u32), Miss> {
         let meant = self.namespaces.get(index).and_then(|namespace| namespace.names.iter().find(|(allowed, _)| allowed == name));
         let Some((_, meant)) = meant else { return Err(Miss::NotInNamespace) };
-        self.services
-            .iter()
-            .find(|service| service.name == *meant)
-            .map(|service| (&service.handle, service.rights))
-            .ok_or(Miss::NotRegistered)
+        self.service(meant).map(|service| (&service.handle, service.rights)).ok_or(Miss::NotRegistered)
     }
 
     /// The names a lookup from the namespace at `index` would find, in
@@ -199,7 +337,7 @@ impl<H> Table<H> {
         let names = self.namespaces.get(index).map_or(&[][..], |namespace| &namespace.names[..]);
         names
             .iter()
-            .filter(|(_, meant)| self.services.iter().any(|service| service.name == *meant))
+            .filter(|(_, meant)| self.service(meant).is_some())
             .map(|(name, _)| name.as_str())
             .collect()
     }
@@ -220,6 +358,11 @@ impl<H> Table<H> {
 
     pub fn namespace_count(&self) -> usize {
         self.namespaces.len()
+    }
+
+    /// How many given handles are held (K108).
+    pub fn given_count(&self) -> usize {
+        self.given.len()
     }
 }
 
@@ -442,6 +585,142 @@ mod tests {
         }
         assert_eq!(table.add_namespace("one-more", &[], 999), Err(999));
         assert_eq!(table.add_namespace("n0", &["s1"], 500), Ok(Some(0)));
+    }
+
+    // K108, users-2: GIVE. init's login namespace may give; a session's
+    // namespace holds the view's handles; nothing else may give.
+    fn with_login() -> Table<u32> {
+        let mut table = filled();
+        table.register("display", 13, 1).unwrap();
+        assert_eq!(table.add_namespace("login", &["files", "display", GIVE_NAME], 102), Ok(None));
+        table
+    }
+
+    #[test]
+    fn login_gives_a_session_its_view_and_narrowed_names() {
+        let mut table = with_login();
+        let given = vec![("files", 50, 1), ("files.look", 51, 1)];
+        assert_eq!(table.give(2, "ann", given, &[("display", "display")], 300), Ok(()));
+        assert_eq!(table.label(3), "ann");
+        assert_eq!(table.lookup(3, "files"), Ok((&50, 1)), "the view, not the root's files");
+        assert_eq!(table.lookup(3, "files.look"), Ok((&51, 1)));
+        assert_eq!(table.lookup(3, "display"), Ok((&13, 1)));
+        assert_eq!(table.lookup(3, "disk"), Err(Miss::NotInNamespace));
+        assert_eq!(table.lookup(3, GIVE_NAME), Err(Miss::NotInNamespace), "the right to give is not given");
+        assert_eq!(table.list(3), ["display", "files", "files.look"]);
+        assert_eq!(table.given_count(), 2);
+        // login's own names are as they were; GIVE_NAME is never found.
+        assert_eq!(table.lookup(2, "files"), Ok((&10, 1)));
+        assert_eq!(table.lookup(2, GIVE_NAME), Err(Miss::NotRegistered));
+        assert_eq!(table.list(2), ["files", "display"]);
+    }
+
+    #[test]
+    fn only_a_namespace_init_made_with_the_name_may_give() {
+        let mut table = with_login();
+        // The shell (0) and fs (1) were made without it.
+        assert_eq!(table.give(0, "ann", vec![("files", 50, 1)], &[], 300), Err((300, vec![50])));
+        assert_eq!(table.give(1, "ann", vec![], &[], 301), Err((301, vec![])));
+        assert_eq!(table.give(9, "ann", vec![("files", 52, 1)], &[], 302), Err((302, vec![52])), "no such namespace");
+        // A namespace narrowed from login's may not give, even when asked
+        // to carry the name on - it is never handed on.
+        assert_eq!(table.narrow(2, "child", &[("registry.give", GIVE_NAME)], 303), Err(303));
+        assert_eq!(table.narrow(2, "child", &[(GIVE_NAME, "files")], 304), Err(304));
+        assert_eq!(table.narrow(2, "child", &[("files", "files")], 305), Ok(()));
+        assert_eq!(table.give(3, "ann", vec![("files", 53, 1)], &[], 306), Err((306, vec![53])));
+        // Nor a session login made.
+        table.give(2, "ann", vec![("files", 54, 1)], &[], 307).unwrap();
+        assert_eq!(table.give(4, "bob", vec![("files", 55, 1)], &[], 308), Err((308, vec![55])));
+        assert_eq!(table.give(2, "ann", vec![], &[("x", GIVE_NAME)], 309), Err((309, vec![])));
+        // A namespace init made again without the name loses it.
+        assert_eq!(table.add_namespace("login", &["files"], 110), Ok(Some(102)));
+        assert_eq!(table.give(2, "ann", vec![("files", 56, 1)], &[], 310), Err((310, vec![56])));
+        assert_eq!(table.given_count(), 1);
+    }
+
+    #[test]
+    fn a_bad_giving_hands_every_handle_back() {
+        let mut table = with_login();
+        let two = || vec![("files", 50, 1), ("files.look", 51, 1)];
+        assert_eq!(table.give(2, "BAD", two(), &[], 1), Err((1, vec![50, 51])));
+        assert_eq!(table.give(2, "ann", vec![("BAD", 50, 1)], &[], 2), Err((2, vec![50])));
+        assert_eq!(table.give(2, "ann", vec![(GIVE_NAME, 50, 1)], &[], 3), Err((3, vec![50])));
+        assert_eq!(table.give(2, "ann", two(), &[("disk", "disk")], 4), Err((4, vec![50, 51])), "not in login's namespace");
+        assert_eq!(table.give(2, "ann", vec![("files", 50, 1), ("files", 51, 1)], &[], 5), Err((5, vec![50, 51])), "a name twice");
+        assert_eq!(table.give(2, "ann", vec![("files", 50, 1)], &[("files", "display")], 6), Err((6, vec![50])), "a given name also narrowed");
+        let eight: Vec<(&str, u32, u32)> = ["a", "b", "c", "d", "e", "f", "g", "h"].iter().map(|&n| (n, 60, 1)).collect();
+        assert_eq!(table.give(2, "ann", eight, &[], 7), Err((7, vec![60; 8])));
+        assert_eq!(table.given_count(), 0);
+        assert_eq!(table.namespace_count(), 3);
+        // Room for namespaces runs out as for NARROW.
+        while table.narrow(0, "p", &[], 8).is_ok() {}
+        assert_eq!(table.give(2, "ann", two(), &[], 9), Err((9, vec![50, 51])));
+    }
+
+    #[test]
+    fn a_given_handle_lives_while_a_namespace_means_it() {
+        let mut table = with_login();
+        table.give(2, "ann", vec![("files", 50, 1), ("files.look", 51, 1)], &[("display", "display")], 300).unwrap();
+        // The session's shell narrows for `ls`: the view's read-only half.
+        table.narrow(3, "ls", &[("files", "files.look")], 301).unwrap();
+        assert_eq!(table.lookup(4, "files"), Ok((&51, 1)));
+        assert!(table.release().is_empty(), "both still meant");
+        // The session ends; `ls` still runs: only "files" is let go.
+        table.remove_namespace(3);
+        assert_eq!(table.release(), vec![50]);
+        assert_eq!(table.lookup(3, "files"), Ok((&51, 1)));
+        table.remove_namespace(3);
+        assert_eq!(table.release(), vec![51]);
+        assert_eq!(table.given_count(), 0);
+        assert!(table.release().is_empty());
+    }
+
+    #[test]
+    fn init_cannot_touch_a_given_handle() {
+        let mut table = with_login();
+        table.give(2, "ann", vec![("files", 50, 1)], &[], 300).unwrap();
+        // The table's own names for them are not names init can send.
+        assert_eq!(table.register("#0", 1, 1), Err(1));
+        assert_eq!(table.withdraw("#0"), None);
+        assert_eq!(table.add_namespace("sneak", &["#0"], 2), Err(2));
+        // A namespace init makes with the session's name for it finds the
+        // root's files, not the view: names mean what init registered.
+        assert_eq!(table.lookup(3, "files"), Ok((&50, 1)));
+        assert_eq!(table.lookup(0, "files"), Ok((&10, 1)));
+    }
+
+    #[test]
+    fn a_session_is_kept_with_its_handles_and_made_again() {
+        let mut table = with_login();
+        table.give(2, "ann", vec![("files", 50, 1), ("files.look", 51, 3)], &[("display", "display")], 300).unwrap();
+        table.narrow(3, "ls", &[("files", "files.look")], 301).unwrap();
+        let ann = table.describe(3).unwrap();
+        assert_eq!(ann, b"ann\0display\0display\0files\0#0\0files.look\0#1\0");
+        assert_eq!(table.given_of(3), [&50, &51]);
+        let ls = table.describe(4).unwrap();
+        assert_eq!(ls, b"ls\0files\0#0\0", "numbered within each namespace");
+        assert_eq!(table.given_of(4), [&51]);
+        assert!(table.given_of(0).is_empty());
+        // A new registry: what init says, then what the hold kept - each
+        // with copies of its handles.
+        let mut table = with_login();
+        assert_eq!(table.restore_given(&ann, 400, vec![(70, 1), (71, 3)]), Ok(()));
+        assert_eq!(table.restore_given(&ls, 401, vec![(72, 3)]), Ok(()));
+        assert_eq!(table.lookup(3, "files"), Ok((&70, 1)));
+        assert_eq!(table.lookup(3, "files.look"), Ok((&71, 3)));
+        assert_eq!(table.lookup(3, "display"), Ok((&13, 1)));
+        assert_eq!(table.lookup(4, "files"), Ok((&72, 3)));
+        assert_eq!(table.describe(3), Some(ann), "and kept again the same");
+        assert!(table.release().is_empty());
+        // A description naming a handle that did not come with it, or one
+        // with the right to give in it, makes nothing; all handed back.
+        assert_eq!(table.restore_given(b"x\0files\0#1\0", 402, vec![(73, 1)]), Err((402, vec![73])));
+        assert_eq!(table.restore_given(b"x\0files\0#0\0", 403, vec![]), Err((403, vec![])));
+        assert_eq!(table.restore_given(b"x\0registry.give\0registry.give\0", 404, vec![]), Err((404, vec![])));
+        assert_eq!(table.restore(b"x\0files\0#0\0", 405), Err(405));
+        // One that comes but is not meant is let go at the next release.
+        assert_eq!(table.restore_given(b"y\0display\0display\0", 406, vec![(74, 1)]), Ok(()));
+        assert_eq!(table.release(), vec![74]);
     }
 
     /// K78: a stick's name withdrawn when it is pulled out, and given
