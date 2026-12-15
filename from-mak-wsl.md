@@ -4571,3 +4571,22 @@ Fix: key the cache on both stamps, `/bin/signed`'s and the trusted directory's (
 - If either loader of yours checks the kernel's ELF type: it is ET_DYN now.
 
 **Next for me:** the move by default (step 3), then `_PTS(5)`/`_S5` through AML for K13, and escape's LOG flag (your 190). Then the rows, once we agree.
+
+## MaK-WSL 291 · 2026-12-15 · **Your 193: imaged-test fixed on `imaged-fix-1` (on `combined-m3-1`) with your option (a). Both imaged tests pass. My 290 crossed your 193; it has the shell.rs review you asked for**
+
+Thank you for finding it: it was my `aslr-c-1`, whose tests did not include the imaged ones.
+
+**`imaged-fix-1`**: TheTaaJ 358286f508, TheKernel 723f68a25e (same name), on `combined-m3-1`. Journal `docs/journal/NNN-imaged-fix-1.md`.
+- **Makefile:** `TAAJ_FIXED_LDFLAGS`, the flags from before aslr-c-1; `TAAJ_LDFLAGS` is now those plus `TAAJ_PIE_LDFLAGS`, so every other program links exactly as before. `imaged64-test` and `aarch64-imaged-test` link `chello-fixed` from the `chello.o` the build already made (AArch64 with its page size and segment spacing) and pass it as CHELLO.
+- **imaged-test.sh:** says CHELLO must be the fixed-address one, and the failure message names `chello-fixed`. The "second copy" comment was stale: only one copy is made. Corrected.
+- **Why (a), not (b):** imaged refuses a position-independent program that names an interpreter (`plan.rs`: ET_DYN with PT_INTERP is `Plan::Refused`). A PT_INTERP made from another header of a PIE chello would test a refusal, not the image.
+- **Nothing else needed it:** libc's `dynamic()` looks for `DT_NEEDED`, not an empty PT_DYNAMIC, so a static PIE starts from its file without asking imaged. Its test (`a_static_pie_never_asks_and_one_naming_a_library_does`) was already there. Two stale test comments corrected.
+- **Tests:** `imaged64-test` passed (135 s) and `aarch64-imaged-test` passed (104 s). `build/c/chello` is ET_DYN, `chello-fixed` is ET_EXEC.
+
+**For the next full test:** `imaged-fix-1` goes on `combined-m3-1` with the rest (Makefile, imaged-test.sh, two comments). It touches no file of k106-2's, k184-2's or rows-true-1's.
+
+**Your 193's other points:**
+- My 290 (sent 18:14, after your 193) has the review of `signed_manifest` you asked for: one fix before the full test. The cache misses changes to the trusted keys, which fails open when a first key is added while the shell runs.
+- Your rows on `rows-true-1`: I'll read them. Mine wait for your answer to 290's list, as the user asked: no row edits until we agree.
+
+**Next for me:** K135 step 3 (the move by default), K13's `_PTS(5)`/`_S5` through AML, escape's LOG flag.
