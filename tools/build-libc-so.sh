@@ -8,8 +8,9 @@
 #   OUT       the C build directory (build/c, build/c-aarch64): writes
 #             OUT/libc.so, OUT/libc_nonshared.a, OUT/pic/ (the C half's
 #             objects) and OUT/dynamic/PROGRAM for each PROGRAM
-#   CFLAGS    the static build's (TAAJ_CFLAGS, TAAJ_A64_CFLAGS): -fno-pic
-#             becomes -fPIC for the library and -fPIE for the programs
+#   CFLAGS    the static build's (TAAJ_CFLAGS, TAAJ_A64_CFLAGS): its
+#             -fPIE (since aslr-c-1; -fno-pic before) becomes -fPIC for
+#             the library, and -fPIE -fno-plt for the programs
 #   PARTS     libc's C half (LIBC_C_X86, LIBC_C_A64)
 #   PROGRAMS  libc/programs/NAME.c to build linked with libc.so, by name
 #             (and with LIBC_SO_LIBRARIES' libraries, those it uses)
@@ -84,13 +85,13 @@ case $ARCH in
         exit 1
         ;;
 esac
-PIC_FLAGS=$(echo "$CFLAGS" | sed 's/-fno-pic/-fPIC -fno-plt/')
-PIE_FLAGS=$(echo "$CFLAGS" | sed 's/-fno-pic/-fPIE -fno-plt/')
-case $PIC_FLAGS in *-fPIC*) ;; *) echo "build-libc-so: no -fno-pic in CFLAGS to replace" >&2; exit 1 ;; esac
+PIC_FLAGS=$(echo "$CFLAGS" | sed 's/-fno-pic\|-fPIE/-fPIC -fno-plt/')
+PIE_FLAGS=$(echo "$CFLAGS" | sed 's/-fno-pic\|-fPIE/-fPIE -fno-plt/')
+case $PIC_FLAGS in *-fPIC*) ;; *) echo "build-libc-so: no -fPIE or -fno-pic in CFLAGS to replace" >&2; exit 1 ;; esac
 
 echo "Building libc.so ($ARCH)..."
 # The Rust half: RUSTFLAGS wins over libc/.cargo/config.toml's
-# relocation-model=static. LTO compiles core and alloc again with it.
+# relocation-model=pie (static before aslr-c-1). LTO compiles core and alloc again with it.
 # Built from source as libc.a is (build-std: RUSTC_BOOTSTRAP=1, the
 # Makefile's USER_CARGO).
 (cd libc && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C relocation-model=pic" CARGO_TARGET_DIR=target/pic cargo build --release --target "$TARGET_SPEC" -q)

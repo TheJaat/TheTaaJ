@@ -26,7 +26,12 @@
 //!   itself): the step stops at the handler's first instruction;
 //! - **detaching** with a step under way and a breakpoint still set on
 //!   its exit: the program runs to its end, exit code 0 - no stop, no
-//!   stray debug exception.
+//!   stray debug exception;
+//! - **the load bias** (IMAGES, aslr-c-1): `stepee` started twice more,
+//!   each time stopped at its entry: one image, its bias a whole number
+//!   of pages, and the entry less the bias - where `stepee` was linked
+//!   to start - the same both times, whatever each bias was. Asked with
+//!   room for none, it still says how many.
 //!
 //! Its exit code: 0, or a bit for each check that failed (`FAILED`),
 //! which the kernel's self-test names.
@@ -56,6 +61,8 @@ const SIGNAL: i64 = 1 << 9;
 const DETACH: i64 = 1 << 10;
 const SAME_ID: i64 = 1 << 11;
 const HELD_BACK: i64 = 1 << 12;
+/// IMAGES (aslr-c-1): the load bias a debugger answers `qOffsets` with.
+const IMAGES: i64 = 1 << 13;
 
 /// The step flag in a context's flags: x86's TF, AArch64's PSTATE.SS.
 #[cfg(target_arch = "x86_64")]
@@ -288,5 +295,42 @@ fn main() -> i64 {
         },
         Err(_) => d.check(DETACH, false, "no handle kept to wait for stepee"),
     }
-    d.failed.get()
+    d.failed.get() | images(launcher)
+}
+
+/// IMAGES: two starts of `stepee`, each stopped at its entry, compared.
+fn images(launcher: Handle) -> i64 {
+    let mut linked = [0u64; 2];
+    let mut biases = [0u64; 2];
+    for run in 0..2 {
+        let Ok(process) = taaj::spawn_from(launcher, None, "stepee", &[], 0, true) else {
+            println!("[stepcheck] FAILED: stepee not started stopped, for IMAGES");
+            return IMAGES;
+        };
+        let d = Debugee { process, thread: 0, failed: core::cell::Cell::new(0) };
+        let stop = d.wait();
+        let counted = d.call(op::IMAGES, 0, 0, 0);
+        // Room for two: a third word left as it was shows nothing more
+        // was written than there is.
+        let mut words = [0u64, u64::MAX, u64::MAX];
+        let count = d.call(op::IMAGES, 0, words.as_mut_ptr() as u64, 2);
+        let _ = taaj::kill(process);
+        let _ = taaj::close(process);
+        let Some((_, stop)) = stop.filter(|(_, stop)| stop.reason == reason::ENTRY) else {
+            println!("[stepcheck] FAILED: stepee did not stop at its entry, for IMAGES");
+            return IMAGES;
+        };
+        if counted != Ok(1) || count != Ok(1) || words[1] != u64::MAX || words[2] != u64::MAX || words[0] % 4096 != 0 {
+            println!("[stepcheck] FAILED: IMAGES said {counted:?} with no room, {count:?} and {words:#x?} with room for two");
+            return IMAGES;
+        }
+        biases[run] = words[0];
+        linked[run] = stop.address.wrapping_sub(words[0]);
+    }
+    if linked[0] != linked[1] {
+        println!("[stepcheck] FAILED: IMAGES: the entry less the bias was {:#x}, then {:#x}", linked[0], linked[1]);
+        return IMAGES;
+    }
+    println!("[stepcheck] IMAGES: biases {:#x} and {:#x}, the entry linked at {:#x} both times", biases[0], biases[1], linked[0]);
+    0
 }
