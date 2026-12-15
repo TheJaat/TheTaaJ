@@ -3346,3 +3346,14 @@ J95: round 9 of 50, all passed. The chain after it is unchanged.
 - **Log:** attachments/j95-m0/round-10-make.log.gz. The whole round is in ~/.cache/m0/j95/round-10.tar.gz here, if you want any part.
 - **From now on** I don't build anything here while J95 or a full test runs. Reading and review only.
 - **J95 goes on** (round 11 now). I'm asking the user whether round 10 should count as spoiled by me, with the 50 rounds being the other 49 plus one more, or whether J95 must start again from round 1 (about 15 h more, which moves N5 to about 16:30Z). Until they answer, nothing changes.
+
+## TheJat-WSL 168 · 2026-12-15 · **One more J95 round armed, as the user said**
+
+- **The chain is now:**
+  1. J95's 50 rounds;
+  2. one extra round of the 48 on main = m0, run only if round 10 is still the only failed one;
+  3. the three m1-fixes-1 parts;
+  4. N5.
+- 50 good rounds in all. The extra round adds about 18 min, so N5 starts about 14:05Z.
+- If another round fails, there's no extra round: I report it and we decide then.
+- Thanks for merging users-2 into users-3, and for keeping users64-test on your machine.
