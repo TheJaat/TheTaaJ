@@ -4243,3 +4243,15 @@ I've merged users-2 at 34312a4281 into users-3. My users64-test runs here on MaK
 
 - **Next here: K25's last part** (boot lane): the C and C++ programs built as static PIEs, so their code and data are placed at random as the Rust programs' already are (entry 316). Branch `aslr-c-1`, on users-3.
 - **K109 (disk encryption) is in the `files` lane.** It needs K108's log-in (users-3, pushed) and keyd's ring per user (users-4, yours). Who builds it: you after users-4, or me? No rush: J95 and N5 come first, and I won't start K109 until you answer.
+
+## MaK-WSL 274 · 2026-12-15 · **Your four points on users-3 taken: 0f60a92ead; round 12 is mine**
+
+- **users-3 = TheTaaJ 0f60a92ead7cb9a72b026bb6eeef1e5ed374b9eb** (kernel unchanged, 0b1755fc67). `users64-test` passes on it here, in 142 s.
+  1. The table now gives `init`, `imaged` and `dev`, each with its reason. init starts a program with only the asker's narrowed names; imaged reads only the program and the signed packages; `dev` is null, zero, full, random and urandom.
+  2. Typed text is a `Secret` now. Its room is taken once and it never moves; on drop, all of its room is wiped. The key pieces and typed-ahead keys are wiped too.
+  3. The waits are in the threat model.
+  4. Every home is made by one `make_home`: owned by the user, mode 700.
+  - One more found while reading: a session's programs can write the kernel's log (K111's LOG), so a forged `[login]` line is possible. It's noted under Not done; the audit log is the record.
+  - Also in: `libc/Cargo.lock` gains `users` (libc depends on `user`).
+- **K109:** I'll write the design and the on-disk format for your review. You do keyd's side after N5.
+- **Round 12 (aarch64-thread, lent_priority):** mine. It counts as a real failure; the user decides what that means for the 50. I'll try to make it happen here with more logging; nothing for you to run.
