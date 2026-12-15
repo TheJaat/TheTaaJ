@@ -105,6 +105,9 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             if live.features() & taajfs::format::FEATURE_ENCRYPTED != 0 {
                 said.push("encrypted (K184: every block sealed under the volume's key)");
             }
+            if live.features() & taajfs::format::FEATURE_USER_SLOTS != 0 {
+                said.push("user slots (K109: users' passwords open the key)");
+            }
             let said = if said.is_empty() { "none".to_string() } else { said.join(", ") };
             writeln!(out, "features: {said}")?;
         }

@@ -184,10 +184,15 @@ pub const FEATURE_QUOTAS: u32 = 2;
 /// for them (COMPRESS_ATTRIBUTE).
 pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED | FEATURE_USER_SLOTS;
 /// A version-21 feature: the volume is encrypted (K184). It needs a
 /// volume id, which every seal is bound to.
 pub const FEATURE_ENCRYPTED: u32 = 32;
+/// A version-21 feature (K109, k109-1): an encrypted volume whose master
+/// key each user's password opens, from a slot block past the seal tree
+/// (`slots.rs`, docs/design/disk-encryption.md). Only with
+/// FEATURE_ENCRYPTED. Code that knows no such feature refuses the volume.
+pub const FEATURE_USER_SLOTS: u32 = 64;
 /// A version-20 feature: the superblock holds a volume id (volid-1).
 pub const FEATURE_VOLUME_ID: u32 = 16;
 /// A version-19 feature: files of at most INLINE_MAX bytes kept in their
@@ -199,7 +204,7 @@ pub const fn features_of(version: u32) -> u32 {
     if version >= VERSION_ENCRYPTED {
         FEATURES_KNOWN
     } else if version >= VERSION_VOLUME_ID {
-        FEATURES_KNOWN & !FEATURE_ENCRYPTED
+        FEATURES_KNOWN & !FEATURE_ENCRYPTED & !FEATURE_USER_SLOTS
     } else if version >= VERSION_INLINE {
         FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE
     } else if version >= VERSION_QUOTAS {
@@ -836,6 +841,9 @@ impl Superblock {
             && self.features() & !features_of(self.version) == 0
             // Every seal is bound to the volume id (K184).
             && (self.features() & FEATURE_ENCRYPTED == 0 || self.features() & FEATURE_VOLUME_ID != 0)
+            // User slots (K109) open an encrypted volume's key: on a
+            // plain one they would mean nothing, so the pair is damage.
+            && (self.features() & FEATURE_USER_SLOTS == 0 || self.features() & FEATURE_ENCRYPTED != 0)
             && self.checksum == self.compute_checksum()
     }
 }
@@ -2487,6 +2495,20 @@ mod tests {
         assert_eq!(u64::from(MAX_BLOCKS17) * BLOCK_SIZE as u64 >> 30, 10912, "about 10.6 TiB");
         assert_eq!((map9_groups(MAP8_CHUNKS_MAX), map9_groups(MAP8_CHUNKS_MAX + 1)), (0, 1));
         assert_eq!(map9_groups(map8_chunks(MAX_BLOCKS17)), MAP8_CHUNKS_MAX);
+    }
+
+    #[test]
+    fn user_slots_are_known_from_version_21_and_only_on_an_encrypted_volume() {
+        let sb = Superblock { version: VERSION_NEWEST, ..Superblock::new(4096, 1, 2) };
+        let with = |features: u32| Superblock { reserved: [0, features], ..sb }.sealed();
+        let encrypted = FEATURE_ENCRYPTED | FEATURE_VOLUME_ID;
+        assert!(with(encrypted | FEATURE_USER_SLOTS).is_valid());
+        assert!(!with(FEATURE_USER_SLOTS).is_valid(), "user slots on a plain volume");
+        assert!(!with(FEATURE_VOLUME_ID | FEATURE_USER_SLOTS).is_valid());
+        // Version 20 knows neither encryption nor user slots.
+        assert!(!Superblock { version: 20, ..with(FEATURE_VOLUME_ID | FEATURE_USER_SLOTS) }.sealed().is_valid());
+        assert_eq!(features_of(20) & FEATURE_USER_SLOTS, 0);
+        assert_ne!(features_of(21) & FEATURE_USER_SLOTS, 0);
     }
 
     #[test]

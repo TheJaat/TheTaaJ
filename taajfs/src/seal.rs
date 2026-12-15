@@ -54,9 +54,10 @@ use alloc::vec::Vec;
 use crate::device::{BlockDevice, DeviceError};
 use crate::volume::Volume;
 use crate::format::{
-    block_check, empty_block, Block, Superblock, BLOCK_SIZE, FEATURE_ENCRYPTED, POINTER, SUPER8_SIZE, SUPER_SIZE, VERSION_ENCRYPTED,
-    VOLUME_ID_AT, VOLUME_ID_SIZE,
+    block_check, empty_block, Block, Superblock, BLOCK_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_SLOTS, POINTER, SUPER8_SIZE, SUPER_SIZE,
+    VERSION_ENCRYPTED, VOLUME_ID_AT, VOLUME_ID_SIZE,
 };
+use crate::slots::{self, Binding, Costs, Slot, SlotBlock, SLOTS_MAX, USERS_KEY_NAME};
 
 /// The cryptography a sealed volume needs.
 pub trait Crypto {
@@ -154,6 +155,34 @@ impl From<DeviceError> for OpenError {
     }
 }
 
+/// The master key, kept while the volume is open on a volume with user
+/// slots (K109): a new user's slot wraps it. Wiped when dropped.
+struct Master([u8; 32]);
+
+impl Drop for Master {
+    fn drop(&mut self) {
+        for byte in self.0.iter_mut() {
+            // SAFETY: a valid, aligned, exclusive reference.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A volume's user slots (K109, `slots.rs`), as this mount has them.
+struct Users {
+    master: Master,
+    /// What the newest committed superblock names.
+    binding: Binding,
+    /// The slots now: changed since the binding's copy if `dirty`.
+    block: SlotBlock,
+    dirty: bool,
+}
+
+/// The device's blocks past the seal tree a volume with user slots
+/// takes: its slot block's two places.
+const SLOT_PLACES: u64 = 2;
+
 /// One leaf or node of the seal tree, as this mount has it.
 struct Node {
     /// Its seals, in the clear.
@@ -191,18 +220,24 @@ fn copy_blocks(total: u32) -> u64 {
 /// The biggest volume a device of `device_blocks` holds with its seal
 /// tree after it, and the tree's blocks (its copies included).
 pub fn volume_blocks(device_blocks: u64) -> Option<(u32, u64)> {
-    volume_blocks_with(device_blocks, SEAL_COPIES)
+    volume_blocks_with(device_blocks, SEAL_COPIES, 0)
 }
 
-fn volume_blocks_with(device_blocks: u64, copies: u8) -> Option<(u32, u64)> {
+/// The same for a volume with user slots (K109): two blocks more after
+/// the seal tree, the slot block's places.
+pub fn volume_blocks_with_slots(device_blocks: u64) -> Option<(u32, u64)> {
+    volume_blocks_with(device_blocks, SEAL_COPIES, SLOT_PLACES)
+}
+
+fn volume_blocks_with(device_blocks: u64, copies: u8, tail: u64) -> Option<(u32, u64)> {
     let mut total = u32::try_from(device_blocks.min(u64::from(u32::MAX))).ok()?;
     while total >= 8 {
         let region = u64::from(copies) * copy_blocks(total);
-        if u64::from(total) + region <= device_blocks {
+        if u64::from(total) + region + tail <= device_blocks {
             return Some((total, region));
         }
         // Each step gives back at least the excess.
-        let over = u64::from(total) + region - device_blocks;
+        let over = u64::from(total) + region + tail - device_blocks;
         total = total.saturating_sub(u32::try_from(over).unwrap_or(u32::MAX).max(1));
     }
     None
@@ -240,6 +275,8 @@ pub struct Sealed<D: BlockDevice, C: Crypto> {
     /// superblock written next with it moves the seal tree inside the
     /// old end.
     shrinking: Option<u32>,
+    /// The user slots (K109), on a volume that has them.
+    users: Option<Users>,
 }
 
 /// The seal tree's pieces read with their copies, and what was done
@@ -303,6 +340,22 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     #[allow(clippy::too_many_arguments)]
     pub fn create_with_copies(
         inner: D,
+        crypto: C,
+        device_blocks: u64,
+        master: &[u8; 32],
+        volume_id: [u8; VOLUME_ID_SIZE],
+        key_name: &str,
+        wrapped: &[u8; WRAPPED_SIZE],
+        copies: u8,
+    ) -> Result<Sealed<D, C>, OpenError> {
+        Sealed::create_sized(inner, crypto, device_blocks, master, volume_id, key_name, wrapped, copies, 0)
+    }
+
+    /// `create_with_copies`, the volume sized to leave `tail` blocks after
+    /// the seal tree (a volume with user slots: its slot block's places).
+    #[allow(clippy::too_many_arguments)]
+    fn create_sized(
+        inner: D,
         mut crypto: C,
         device_blocks: u64,
         master: &[u8; 32],
@@ -310,6 +363,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         key_name: &str,
         wrapped: &[u8; WRAPPED_SIZE],
         copies: u8,
+        tail: u64,
     ) -> Result<Sealed<D, C>, OpenError> {
         if !(1..=SEAL_COPIES).contains(&copies) {
             return Err(OpenError::Damaged("the seal tree's copies are 1 or 2"));
@@ -320,7 +374,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         if volume_id == [0; VOLUME_ID_SIZE] {
             return Err(OpenError::Damaged("an encrypted volume needs a volume id"));
         }
-        let (total, _) = volume_blocks_with(device_blocks, copies).ok_or(OpenError::Damaged("too small a device for an encrypted volume"))?;
+        let (total, _) = volume_blocks_with(device_blocks, copies, tail).ok_or(OpenError::Damaged("too small a device for an encrypted volume"))?;
         let (leaves, levels) = geometry(total);
         let mut slots = [[0u8; SLOT_SIZE]; 2];
         slots[0][..key_name.len()].copy_from_slice(key_name.as_bytes());
@@ -344,6 +398,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             copies,
             mended: SealCounts::default(),
             shrinking: None,
+            users: None,
         };
         sealed.mount_id = sealed.new_mount_id(&[0; 16]);
         Ok(sealed)
@@ -354,18 +409,13 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// wrapping is bound to, the wrapped key), and
     /// the first it gives opens the volume. The superblock slot used is
     /// the newest whose MAC holds, as the volume picks it.
-    pub fn open(inner: D, mut crypto: C, mut unwrap: impl FnMut(&str, &[u8; VOLUME_ID_SIZE], &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]>) -> Result<Sealed<D, C>, OpenError> {
+    pub fn open(inner: D, crypto: C, mut unwrap: impl FnMut(&str, &[u8; VOLUME_ID_SIZE], &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]>) -> Result<Sealed<D, C>, OpenError> {
         let mut inner = inner;
-        let mut blocks = [empty_block(), empty_block()];
-        let mut encrypted = [false; 2];
-        for (slot, block) in blocks.iter_mut().enumerate() {
-            if inner.read_block(slot as u32, block).is_ok() && Superblock::block_is_valid(block) {
-                let sb = Superblock::parse(block);
-                encrypted[slot] = sb.version >= VERSION_ENCRYPTED && sb.features() & FEATURE_ENCRYPTED != 0 && CRYPTO_VERSIONS.contains(&block[HEADER_AT]) && block[HEADER_AT + 1] == ALGORITHM;
-            }
-        }
-        if !encrypted.contains(&true) {
-            return Err(OpenError::NotEncrypted);
+        let (blocks, encrypted) = read_heads(&mut inner)?;
+        if blocks.iter().zip(encrypted).any(|(block, e)| e && Superblock::parse(block).features() & FEATURE_USER_SLOTS != 0) {
+            // Its key slot 1 is the users' binding, not a key's: opened
+            // only by a user's password (`open_user`).
+            return Err(OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)]));
         }
         // The master key: from the first slot (of either superblock) whose
         // key unwraps it.
@@ -391,6 +441,15 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             }
         }
         let Some(master) = master else { return Err(OpenError::WrongKey(names)) };
+        let opened = Sealed::open_with_master(inner, crypto, &blocks, encrypted, &master);
+        let mut master = master;
+        master.fill(0);
+        opened
+    }
+
+    /// The rest of opening, once the master key is known: the newest
+    /// superblock whose MAC holds under it, and the volume as it says.
+    fn open_with_master(inner: D, mut crypto: C, blocks: &[Block; 2], encrypted: [bool; 2], master: &[u8; 32]) -> Result<Sealed<D, C>, OpenError> {
         // The newest slot whose MAC holds under that key.
         let mut best: Option<(usize, Superblock)> = None;
         for slot in 0..2 {
@@ -447,9 +506,182 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             copies,
             mended: SealCounts::default(),
             shrinking: None,
+            users: None,
         };
         sealed.mount_id = sealed.new_mount_id(&last);
         Ok(sealed)
+    }
+
+    /// A new encrypted volume with user slots (K109) over `inner`: as
+    /// `create`, but its master key is opened by a user's password, not
+    /// a key. The first user's slot is `name`'s, the master key wrapped
+    /// under `wrap_key` - Argon2id's output for their password with
+    /// `costs` and `salt`, which the caller ran. The slot block's two
+    /// places are the two blocks after the seal tree; the first commit
+    /// writes it, then the superblock naming it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_users(
+        inner: D,
+        mut crypto: C,
+        device_blocks: u64,
+        master: &[u8; 32],
+        volume_id: [u8; VOLUME_ID_SIZE],
+        name: &str,
+        wrap_key: &[u8; 32],
+        costs: Costs,
+        salt: [u8; 16],
+    ) -> Result<Sealed<D, C>, OpenError> {
+        if !costs.bounded() {
+            return Err(OpenError::Damaged("a slot's costs are out of bounds"));
+        }
+        if name.is_empty() {
+            return Err(OpenError::Damaged("a user slot needs a name"));
+        }
+        if volume_id == [0; VOLUME_ID_SIZE] {
+            return Err(OpenError::Damaged("an encrypted volume needs a volume id"));
+        }
+        let (total, region) = volume_blocks_with(device_blocks, SEAL_COPIES, SLOT_PLACES).ok_or(OpenError::Damaged("too small a device for an encrypted volume"))?;
+        let tag = slots::tag(&mut crypto, &volume_id, name);
+        let wrapped = slots::wrap(&mut crypto, wrap_key, &volume_id, &tag, master);
+        let mut sealed = Sealed::create_sized(inner, crypto, device_blocks, master, volume_id, USERS_KEY_NAME, &[0; WRAPPED_SIZE], SEAL_COPIES, SLOT_PLACES)?;
+        debug_assert_eq!(sealed.total, total);
+        let first = u64::from(total) + region;
+        sealed.users = Some(Users {
+            master: Master(*master),
+            // As if the committed copy were B: the first goes to A.
+            binding: Binding { places: [first, first + 1], current: 1, generation: 0, hash: [0; 32] },
+            block: SlotBlock { generation: 0, slots: alloc::vec![Slot { tag, costs, salt, wrapped }] },
+            dirty: true,
+        });
+        Ok(sealed)
+    }
+
+    /// An encrypted volume with user slots (K109) opened by `name`'s
+    /// password. `derive` is Argon2id over the password with a slot's
+    /// costs and salt (the caller's: TaajFS has no Argon2id); it is run
+    /// exactly once, whatever the name - with `dummy`'s costs and a
+    /// random salt for a name with no slot - so the time does not tell
+    /// which names have one.
+    ///
+    /// Before the key is known, only the slot block the newest
+    /// superblock names is read: the copy at its current place, whose
+    /// generation and BLAKE2b are the superblock's. Once the master key
+    /// is open, the superblock chosen by its MAC must name that same
+    /// copy, and the copy's own MAC must hold: else `Damaged` - the disk
+    /// was changed (an older slot block put back, say).
+    pub fn open_user(inner: D, mut crypto: C, name: &str, dummy: Costs, mut derive: impl FnMut(&Costs, &[u8; 16]) -> [u8; 32]) -> Result<Sealed<D, C>, OpenError> {
+        let mut inner = inner;
+        let (blocks, encrypted) = read_heads(&mut inner)?;
+        // The newest superblock first (by its generation, which cannot be
+        // checked yet: a changed one is found by its MAC below).
+        let mut order: Vec<usize> = (0..2).filter(|&s| encrypted[s]).collect();
+        order.sort_by_key(|&s| core::cmp::Reverse(Superblock::parse(&blocks[s]).generation));
+        let mut found = None;
+        for &s in &order {
+            let Some(binding) = binding_of(&blocks[s]) else { continue };
+            let mut copy = empty_block();
+            let Ok(place) = u32::try_from(binding.place()) else { continue };
+            if inner.read_block(place, &mut copy).is_err() || slots::hash(&mut crypto, &copy) != binding.hash {
+                continue;
+            }
+            match SlotBlock::parse(&copy) {
+                Ok(block) if block.generation == binding.generation => {
+                    found = Some((binding, block, copy));
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        let Some((binding, block, copy)) = found else {
+            if order.iter().all(|&s| binding_of(&blocks[s]).is_none()) {
+                return Err(OpenError::NotEncrypted);
+            }
+            return Err(OpenError::Damaged("the user slot block is not the one the superblock names"));
+        };
+        let volume_id: [u8; VOLUME_ID_SIZE] = blocks[order[0]][VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].try_into().expect("16 bytes");
+        let tag = slots::tag(&mut crypto, &volume_id, name);
+        let slot = match block.find(&tag) {
+            Ok(Some(slot)) => *slot,
+            out_of_bounds_or_none => {
+                // No slot to try: the same one Argon2id run, for nothing.
+                let mut salt = [0u8; 16];
+                crypto.random(&mut salt);
+                let mut wasted = derive(&dummy, &salt);
+                wasted.fill(0);
+                return Err(match out_of_bounds_or_none {
+                    Err(why) => OpenError::Damaged(why),
+                    Ok(_) => OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)]),
+                });
+            }
+        };
+        let mut wrap_key = derive(&slot.costs, &slot.salt);
+        let master = slots::unwrap(&mut crypto, &wrap_key, &volume_id, &slot);
+        wrap_key.fill(0);
+        let Some(master) = master.map(Master) else { return Err(OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)])) };
+        let mut sealed = Sealed::open_with_master(inner, crypto, &blocks, encrypted, &master.0)?;
+        // The superblock its MAC chose must name the copy used, and that
+        // copy's own MAC must hold.
+        let chosen = Binding::from_bytes(sealed.slots[0][KEY_NAME_MAX..].try_into().expect("72 bytes"));
+        let super_key = sealed.super_key;
+        if chosen != Some(binding) || !slots::mac_holds(&mut sealed.crypto, &super_key, &copy) {
+            return Err(OpenError::Damaged("the user slot block is not the one the superblock names"));
+        }
+        sealed.users = Some(Users { master, binding, block, dirty: false });
+        Ok(sealed)
+    }
+
+    /// Whether the volume's master key is opened by users' passwords.
+    pub fn has_user_slots(&self) -> bool {
+        self.users.is_some()
+    }
+
+    /// How many user slots are in use.
+    pub fn user_slots(&self) -> usize {
+        self.users.as_ref().map_or(0, |users| users.block.slots.len())
+    }
+
+    /// `name`'s slot, new or changed (a new password): the master key
+    /// wrapped under `wrap_key`, Argon2id's for the password with
+    /// `costs` and `salt`. Written by the next commit.
+    pub fn set_user_slot(&mut self, name: &str, wrap_key: &[u8; 32], costs: Costs, salt: [u8; 16]) -> Result<(), &'static str> {
+        if !costs.bounded() {
+            return Err("a slot's costs are out of bounds");
+        }
+        if name.is_empty() {
+            return Err("a user slot needs a name");
+        }
+        let volume_id = self.volume_id;
+        let tag = slots::tag(&mut self.crypto, &volume_id, name);
+        let users = self.users.as_mut().ok_or("the volume has no user slots")?;
+        let at = users.block.slots.iter().position(|slot| slot.tag == tag);
+        if at.is_none() && users.block.slots.len() >= SLOTS_MAX {
+            return Err("every user slot is in use");
+        }
+        let master = users.master.0;
+        let wrapped = slots::wrap(&mut self.crypto, wrap_key, &volume_id, &tag, &master);
+        let users = self.users.as_mut().expect("checked");
+        let slot = Slot { tag, costs, salt, wrapped };
+        match at {
+            Some(at) => users.block.slots[at] = slot,
+            None => users.block.slots.push(slot),
+        }
+        users.dirty = true;
+        Ok(())
+    }
+
+    /// `name`'s slot removed, at the next commit. Never the last: a
+    /// volume no password opens is lost.
+    pub fn remove_user_slot(&mut self, name: &str) -> Result<(), &'static str> {
+        let volume_id = self.volume_id;
+        let tag = slots::tag(&mut self.crypto, &volume_id, name);
+        let users = self.users.as_mut().ok_or("the volume has no user slots")?;
+        let at = users.block.slots.iter().position(|slot| slot.tag == tag).ok_or("no user slot by that name")?;
+        if users.block.slots.len() < 2 {
+            return Err("the last user slot is not removed: no password would open the volume");
+        }
+        users.block.slots.remove(at);
+        users.dirty = true;
+        Ok(())
     }
 
     /// The volume's blocks (the seal tree is after them).
@@ -480,6 +712,11 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         if self.key_names().iter().any(|n| n == name) {
             return Err("a key slot by that name already");
         }
+        if self.users.is_some() {
+            // Its slot 1 is the users' binding, and `open` refuses such
+            // a volume: a key slot beside it would open nothing.
+            return Err("a volume with user slots is opened by its users' passwords, not keys");
+        }
         let Some(slot) = self.slots.iter_mut().find(|s| s[..KEY_NAME_MAX].iter().all(|&b| b == 0)) else {
             return Err("both key slots are in use: retire one first");
         };
@@ -492,6 +729,9 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// The key slot of `name` emptied (its key retired), at the next
     /// commit. Never the last: a volume no key opens is lost.
     pub fn remove_key(&mut self, name: &str) -> Result<(), &'static str> {
+        if self.users.is_some() && name == USERS_KEY_NAME {
+            return Err("the users' slot is not a key's: users are removed by their slots");
+        }
         let names = self.key_names();
         if !names.iter().any(|n| n == name) {
             return Err("no key slot by that name");
@@ -821,14 +1061,20 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// written over before the switch. As if the device ended at the
     /// old end (`volume_blocks`).
     pub fn shrink_limit(&self) -> u32 {
-        volume_blocks_with(u64::from(self.total), self.copies).map_or(0, |(total, _)| total)
+        volume_blocks_with(u64::from(self.total), self.copies, self.tail()).map_or(0, |(total, _)| total)
     }
 
     /// The device's blocks the volume and its seal tree take: the
     /// volume's, then the tree's (an image file's length after a
     /// shrink).
     pub fn device_end(&self) -> u64 {
-        u64::from(self.total) + u64::from(self.copies) * copy_blocks(self.total)
+        u64::from(self.total) + u64::from(self.copies) * copy_blocks(self.total) + self.tail()
+    }
+
+    /// The blocks past the seal tree: the slot block's two places on a
+    /// volume with user slots, else none.
+    fn tail(&self) -> u64 {
+        if self.users.is_some() { SLOT_PLACES } else { 0 }
     }
 
     /// The volume is being made `total` blocks (shrink-2): the next
@@ -920,6 +1166,11 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                 }
             }
         }
+        // The user slot block (K109): a changed one written to the place
+        // the committed superblock does not name - or, if the seal tree
+        // moved (a shrink), to the first place after it - before the
+        // flush, so it is on the disk before the superblock naming it.
+        let binding = self.write_slot_block()?;
         self.inner.flush()?;
         let mut out = block.clone();
         // A volume of crypto version 1 stays one: its region has room for
@@ -938,6 +1189,18 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         for (k, s) in self.slots.iter().enumerate() {
             out[SLOTS_AT + k * SLOT_SIZE..SLOTS_AT + (k + 1) * SLOT_SIZE].copy_from_slice(s);
         }
+        if let Some(binding) = &binding {
+            // Key slot 1 is the users': its 72 bytes name the slot block,
+            // under the MAC. And the feature, whatever the volume said
+            // (format_encrypted knows nothing of slots): the CRCs are set
+            // again by mask_checks below.
+            out[SLOTS_AT + KEY_NAME_MAX..SLOTS_AT + SLOT_SIZE].copy_from_slice(&binding.to_bytes());
+            // The features word is in the base superblock, under its own
+            // checksum: encoded again through `sealed`, which sets it.
+            let mut sb = Superblock::parse(&out);
+            sb.reserved[1] |= FEATURE_USER_SLOTS;
+            out[..SUPER_SIZE].copy_from_slice(&sb.sealed().to_bytes());
+        }
         let generation = get_u32(&out, 16);
         mask_checks(&mut self.crypto, &self.super_key, generation, &mut out);
         let mut mac = [0u8; 32];
@@ -954,8 +1217,67 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             node.dirty = false;
         }
         self.root = root;
+        if let (Some(users), Some(binding)) = (self.users.as_mut(), binding) {
+            users.binding = binding;
+            users.block.generation = binding.generation;
+            users.dirty = false;
+        }
         Ok(())
     }
+
+    /// For the superblock about to be written: the binding it is to
+    /// hold, the slot block written first if it changed or must move.
+    /// None on a volume without user slots. Nothing here changes the
+    /// committed binding: a superblock write that fails leaves it, and
+    /// the next writes the same place again.
+    fn write_slot_block(&mut self) -> Result<Option<Binding>, DeviceError> {
+        let first = u64::from(self.total) + u64::from(self.copies) * copy_blocks(self.total);
+        let Some(users) = self.users.as_ref() else { return Ok(None) };
+        let committed = users.binding;
+        let places = [first, first + 1];
+        let moved = committed.places != places;
+        if !users.dirty && !moved {
+            return Ok(Some(committed));
+        }
+        // Moved: the new places are free (past the new seal tree, inside
+        // the old volume), and the first takes it. Else the place the
+        // committed superblock does not name.
+        let current = if moved { 0 } else { 1 - committed.current };
+        let block = SlotBlock { generation: committed.generation + 1, slots: users.block.slots.clone() };
+        let super_key = self.super_key;
+        let bytes = block.to_block(&mut self.crypto, &super_key);
+        let hash = slots::hash(&mut self.crypto, &bytes);
+        let at = u32::try_from(places[usize::from(current)]).map_err(|_| DeviceError::new("the slot block's place is past the device's addresses"))?;
+        self.inner.write_block(at, &bytes)?;
+        Ok(Some(Binding { places, current, generation: block.generation, hash }))
+    }
+}
+
+/// Both superblocks read, and which are an encrypted volume's.
+fn read_heads<D: BlockDevice>(inner: &mut D) -> Result<([Block; 2], [bool; 2]), OpenError> {
+    let mut blocks = [empty_block(), empty_block()];
+    let mut encrypted = [false; 2];
+    for (slot, block) in blocks.iter_mut().enumerate() {
+        if inner.read_block(slot as u32, block).is_ok() && Superblock::block_is_valid(block) {
+            let sb = Superblock::parse(block);
+            encrypted[slot] = sb.version >= VERSION_ENCRYPTED && sb.features() & FEATURE_ENCRYPTED != 0 && CRYPTO_VERSIONS.contains(&block[HEADER_AT]) && block[HEADER_AT + 1] == ALGORITHM;
+        }
+    }
+    if !encrypted.contains(&true) {
+        return Err(OpenError::NotEncrypted);
+    }
+    Ok((blocks, encrypted))
+}
+
+/// A superblock's binding of the user slot block: key slot 1 named
+/// `users`, its 72 bytes the `Binding`. None on any other.
+fn binding_of(block: &[u8]) -> Option<Binding> {
+    let name = &block[SLOTS_AT..SLOTS_AT + KEY_NAME_MAX];
+    let length = name.iter().position(|&b| b == 0).unwrap_or(KEY_NAME_MAX);
+    if &name[..length] != USERS_KEY_NAME.as_bytes() || Superblock::parse(block).features() & FEATURE_USER_SLOTS == 0 {
+        return None;
+    }
+    Binding::from_bytes(block[SLOTS_AT + KEY_NAME_MAX..SLOTS_AT + SLOT_SIZE].try_into().expect("72 bytes"))
 }
 
 /// The data key and the superblock key, made from the master key.

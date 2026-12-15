@@ -110,7 +110,7 @@ The password crosses one channel, from the shell to fs, both built into the kern
 
 ## Steps
 
-1. **`k109-1`** (taajfs, tfstool): the slot block, `FEATURE_USER_SLOTS`, `tfstool mkfs --encrypt=users`. Host tests: the format; the bounds on costs; the binding (an older copy put back is refused); one Argon2id run per unlock, whatever the name; a full, a grown and a shrunk volume keeping both places whole; fsck and `tfstool check` knowing them.
+1. **`k109-1`** (taajfs, tfstool; built 2026-12-15, journal NNN-k109-1 - an encrypted volume is not grown, so "grown" below is shrink only): the slot block, `FEATURE_USER_SLOTS`, `tfstool mkfs --encrypt=users`. Host tests: the format; the bounds on costs; the binding (an older copy put back is refused); one Argon2id run per unlock, whatever the name; a full, a grown and a shrunk volume keeping both places whole; fsck and `tfstool check` knowing them.
 2. **`k109-2`** (fs, shell, init): locked start, `files.unlock` and `files.slots`, the log-in unlocking, the slot deciding a log-in, `SLOT_ADD`/`SLOT_REMOVE` from `useradd`, `passwd` and `userdel`, the services that wait started after the unlock; `crypt-root64-test`.
 3. **`k109-3`** (installer): encrypted installs; the AArch64 test.
 4. With users-4: keyd's ring unlocked by the same password.

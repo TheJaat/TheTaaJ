@@ -25,6 +25,59 @@ const WRAP_AAD: &[u8] = b"TaajFS master key";
 /// The key slot's name for a key from a key file.
 pub const KEY_FILE_SLOT: &str = "key-file";
 
+/// mkfs's `--encrypt=users` (K109): a system disk whose master key each
+/// user's password opens, from its user slots.
+pub const USERS_SLOT: &str = taajfs::slots::USERS_KEY_NAME;
+
+/// A new user slot's Argon2id costs: users-3's for a new password
+/// (64 MiB, 3 passes, one lane), so a slot and `/etc/users` cost a
+/// guesser the same.
+pub const NEW_COSTS: taajfs::slots::Costs = taajfs::slots::Costs { passes: 3, memory: 64 * 1024, lanes: 1 };
+
+thread_local! {
+    /// `--user NAME --password-file FILE`: who opens a volume with user
+    /// slots, and their password (the file's bytes, one line end off).
+    static USER: std::cell::RefCell<Option<(String, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_user(name: &str, password: Vec<u8>) {
+    USER.with(|u| *u.borrow_mut() = Some((name.to_string(), password)));
+}
+
+pub fn clear_user() {
+    USER.with(|u| *u.borrow_mut() = None);
+}
+
+pub fn user() -> Option<(String, Vec<u8>)> {
+    USER.with(|u| u.borrow().clone())
+}
+
+/// A password from a file: its bytes, without one line end at the end.
+/// Empty is refused: no slot opens with nothing.
+pub fn read_password_file(path: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = std::fs::read(path).map_err(|e| format!("cannot read the password file {path}: {e}"))?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    if bytes.is_empty() {
+        return Err(format!("the password file {path} is empty"));
+    }
+    Ok(bytes)
+}
+
+/// Argon2id over `password` with a slot's costs and salt: the key the
+/// slot's master key is wrapped under. The crypto crate's own (RFC 9106's
+/// vectors), the one the users crate checks passwords with.
+pub fn derive(password: &[u8], costs: &taajfs::slots::Costs, salt: &[u8; 16]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let params = crypto::argon2::Params { passes: costs.passes, memory: costs.memory, lanes: costs.lanes };
+    crypto::argon2::argon2id(params, password, salt, &[], &[], &mut out).expect("costs bounded: at least 8 MiB, a 16-byte salt");
+    out
+}
+
 /// The audited library, and the host's random bytes.
 pub struct HostCrypto;
 
@@ -88,6 +141,16 @@ pub enum Disk {
 impl Disk {
     /// The volume on `device`: sealed if it is encrypted, given `key`.
     pub fn open(device: FileDevice, key: Option<&[u8; 32]>) -> Result<Disk, String> {
+        if let (None, Some((name, password))) = (key, user()) {
+            let opened = Sealed::open_user(device, HostCrypto, &name, NEW_COSTS, |costs, salt| derive(&password, costs, salt));
+            return match opened {
+                Ok(sealed) => Ok(Disk::Sealed(Box::new(sealed), format!("{USERS_SLOT}:{name}"))),
+                Err(OpenError::NotEncrypted) => Err("--user given, but the volume has no user slots".to_string()),
+                Err(OpenError::WrongKey(_)) => Err("wrong name or password".to_string()),
+                Err(OpenError::Damaged(why)) => Err(format!("the encrypted volume is damaged: {why}")),
+                Err(OpenError::Device(e)) => Err(format!("cannot read the volume: {e}")),
+            };
+        }
         let Some(key) = key else {
             // Without a key: as it is - an encrypted one is then told by
             // its version and features, which a mount refuses no further.
