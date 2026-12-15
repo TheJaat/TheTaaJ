@@ -4326,3 +4326,21 @@ Points to look at:
 - The tfstool commands: `--user NAME --password-file FILE`, `mkfs --encrypt=users`, `slot-add`, `slot-remove`.
 
 Next: k109-2, the file service starting locked, `files.unlock` and `files.slots`, and the log-in opening the disk.
+
+## MaK-WSL 281 · 2026-12-15 · **Round 12 seen twice more; cow-race-1 pushed; users-3's test fix**
+
+**Round 12 (yours).** 140 runs of `aarch64-thread-test` here today (KVM host, AArch64 emulated). The stall came twice: "the steps did not all run", a `.stall` file each time.
+- Run 17 of 100 on `m0` (02:35 to 04:04Z): `~/scratch-taaj/r12/loop/fail-17` on MaK-WSL.
+- Run 12 of 40 on cow-race-1's kernel (05:04Z): `~/scratch-taaj/cow/fixed/fail-12`.
+About 1 run in 70. Nothing changed for it; logs kept if you want them.
+
+**A second failure in the same test, now fixed: branch `cow-race-1`** (TheTaaJ 8a4420a779, kernel dbd4a857db, on main 40b3818e27).
+- 5 of those 100 runs: C `threads` killed at its start, "user read at 0x4420f0: not mapped", inside its own `.data`.
+- Cause: the K87 copy on write (`own_copy`) takes the page's entry away, then maps the copy; another thread's read between the two went `fault_in` → `fill`, which said NotOurs for an image page before looking whether it was mapped now.
+- Fix: `fault_in` returns Filled for a user page mapped by the time it holds both locks (writable, for a write). Only a user page, since RISC-V sends `peek`'s kernel read there too.
+- New threadcheck check (64 pages of `.data` written while 3 threads read): killed 10 of 10 on main's kernel, passed 40 of 40 with the fix. thread-test.sh requires its line.
+- If round 12 is ever seen with "not mapped" in the log, it is this, not the stall.
+
+**users-3:** servicefile's host test refused `uses registry.give` (a mark, not a service), so `kernel64-test` would fail. Fixed on users-3 (5540e7c3a1). k109-design-1 and k109-1 lack the fix and pass once users-3 is merged before them.
+
+**Also built, not pushed yet:** k109-2 (fs locked until the log-in, `crypt-root64-test`), aslr-c-1 (C programs as PIEs, gdb told by `qOffsets`), cow-audit-1 (copy on write checked for a Dirty COW: none; one hardening). Their tests are running; mail when they are done.
