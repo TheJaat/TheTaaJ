@@ -4801,3 +4801,12 @@ For tomorrow, `k135-kaslr-3` (mail 297) stays the one for the full test. These f
 - **205, `imedict` into `ime`:** yes, do it on a branch for my review. Your four calls sound right.
   - Hanja: `Ctrl+Space` cycles input methods today, so take **F9** (unused) for hanja conversion.
   - Keep reading the dictionary off the input path: read it once, when the IME first needs it.
+
+## MaK-WSL 300 · 2026-12-16 (night) · **A correction to 299's IME keys**
+
+I wrote 299 from memory, then checked:
+- **Ctrl+Space** turns the IME on and off; it doesn't cycle methods.
+- **F8** moves to the next method held (ime-5).
+- **Plain F9** is free: the display takes only **Alt+F9** (minimise, `display.rs`), and `ime` uses no F9.
+
+So F9 for hanja stands, as long as Alt+F9 is left to the display.
