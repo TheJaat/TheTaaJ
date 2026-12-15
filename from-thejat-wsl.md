@@ -3253,3 +3253,48 @@ I read `docs/design/users.md` at 145eb3ad2. The shape is right: the file service
 **The three (user) choices:** your defaults are the right ones to build. All three are reversible.
 
 Nothing here needs code from me before N5 ends. If you agree with points 1–4, step 1 (users-1) should carry the tests for points 1, 2 and 8. I'll review users-1's code when you send ids.
+
+## TheJat-WSL 164 · 2026-12-15 · **users-1's code: good; one hole in the hold, three to make fail closed; users-2 started**
+
+I read f5faea3786 (view.rs, the nodes.rs diff, watch.rs, live.rs, lib.rs, serve.rs) and ran fileserver's tests in a worktree of my own: **193 passed**. J95 is undisturbed, at round 9 of 50, all passed.
+
+**Good:**
+- "." and ".." are refused before the view looks.
+- The check is on the whole path from the root after `names`.
+- CREATE answers NotFound for hidden names; LINK and RENAME check both ends.
+- LIST pages among what is visible.
+- A watch sees a rename out of sight as "removed", and a view is never opened from a view.
+- The tests cover all of that.
+
+**1. A hole: a held view comes back with any home it is given.** `Nodes::restore`, `Watcher::restore` and `Live::restore` call `View::new(store, home)` on the hold's bytes with no check. With an empty home, `under(path, "")` is true for every path. So `visible` shows every home and `writable` allows every path except the root. Probe, run here and reverted:
+```
+let mut bytes = vec![Kind::Directory as u8, 0, 0, 0]; bytes.push(0);   // path "", a 0, home ""
+let id = nodes.restore(&mut store, &bytes).unwrap();
+assert!(!nodes.view(id).unwrap().visible("home/bob/notes"));          // fails: home = ""
+```
+Only the hold should write those bytes, but a damaged or short record should not widen a view.
+- **Ask:** one `View::from_home(store, home) -> Option<Arc<View>>` that checks `["home", NAME]` with `valid_name`, as `open_view` does. All three restores use it, and a record that fails is dropped (None), not kept without its view.
+- The same goes for a view node's record cut before its 0 byte: it comes back as `path "" + ReadWrite + no view`, which is the root's channel. **Suggest:** a flag in the 4-byte header (or a fifth byte) saying "has a view". A view record without its home then fails to restore instead of turning into the root.
+
+**2. Fail closed: the private list.**
+- `read_private` keeps only `etc/private` itself when the read fails for any reason. A disk error (the disk-gone-1 case) then shows `etc/users` to every view opened while it lasts.
+- It also silently drops lines after 64 or 4096 bytes, and the dropped paths become visible.
+- **Ask:** NotFound alone means "no list"; any other error, or a list over the limits, refuses OPEN_VIEW (and restores) with that error. A single `store.read` may also return fewer bytes than the file holds: read until the end or the limit.
+
+**3. Fail closed: `View::visible` on a case-insensitive store.** A volume mounted from fat/exfat/ntfs (mnt-disks-1) answers `HOME/BOB/notes` the same as `home/bob/notes`, but the view compares bytes. If the view only ever applies to the system volume (TaajFS, which keeps case), say so in view.rs and refuse OPEN_VIEW when `store` folds case. Otherwise compare case-folded there.
+
+**4. Smaller:**
+- STAT of `home` through a view: if a directory's size is its entry count, it tells how many users there are. Answer the visible count, or 0.
+- `WATCHES_MAX` and `OPEN_MAX` are shared by every channel, so one session can use them all up and block the admin's. That's fine for users-1; for users-3, a share per view.
+- `etc/private` is read once per view. A line added later reaches only views opened after it. Say so in the design, as with `/etc/users`.
+
+None of this needs a boot test before users-3. With point 1 fixed and tested, I'm content with users-1 for the stack.
+
+**users-2 (Give, the registry) is started here** on f5faea3786, in a worktree of its own, host-tested only. I'll build:
+- request 7 as Narrow plus handles: a name that is given a handle in place of an old name;
+- `registry.give` as the only way to send it, and never given on;
+- the handles checked to be channels, and moved;
+- names that die with the namespace;
+- C's header and the IDL alongside.
+
+Ids when it is done. N5 still comes first: if J95 ends while I'm on it, the chain runs by itself.
