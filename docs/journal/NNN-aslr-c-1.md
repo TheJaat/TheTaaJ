@@ -20,7 +20,11 @@
 
 ## Bugs
 
-None found yet.
+1. **The debugger tests looked for the program's entry at the address it was linked at.**
+   - Evidence: step 2's run (1ecafe2f4b, 04:24 to 04:29Z). `debugserver64-test`, `lldb64-test` and `aarch64-lldb-test` all failed with "debugserver did not start the program stopped at its entry (0x400180)". debugserver had said `stopped at its entry 0x668a351180`. gdb in the same run found `rip 0x668a351180 <_start>`, stopped at `main` and `twice` by file and line, and watched `counter`; lldb found `debugee`_start` at its own random address and stopped in `square(n=6)`.
+   - Cause: `debugserver-test.sh` and `lldb-test.sh` compared the stop with the ELF's entry, which only holds for a program that runs where it was linked.
+   - Fix: both take the address debugserver says. Its distance from the ELF's entry must be whole pages (the bias; 0 with "aslr=off"), and gdb or lldb must stop there *and name it `_start`*. That is a stronger check than before: a debugger names the address only if `qOffsets` moved the symbols by the bias.
+   - Proof: the new checks match the failed run's logs on all three; the tests' rerun: STEP2_DEBUG.
 
 ## How I checked it
 
@@ -32,7 +36,12 @@ None found yet.
   [stepcheck] IMAGES: biases 0xbae03c000 and 0xc3299d8000, the entry linked at 0x400000 both times
   ```
   stepee was put somewhere new at each start, and IMAGES' bias brought each back to where it was linked.
-- STEP2_RESULT
+- Step 2 (1ecafe2f4b), 04:20 to 04:47Z, under the lock, built from nothing (`build/c`, `build/c-aarch64`, `build/c-riscv64` deleted first and after: make does not rebuild on new flags):
+  - `make cprogs64 cprogs-aarch64 cprogs-riscv64` in 201 s; the 87 C programs for TheTaaJ are ELF type DYN with only `R_*_RELATIVE` relocations. (Two more were flagged, `host-cprimes` and `host-cwords`: Linux programs, built for the host to compare with. Left out of the check now.)
+  - `boot64-test` (705 s) and `aarch64-keys-test` passed: `EXPECT_C`'s every C program ran, clib's new line "this program's code was put at random" with it.
+  - `thread64-test` and `aarch64-thread-test` passed: `threads`, a C program with threads and thread-local storage, at a random place.
+  - The debugger tests failed on their own check: bug 1.
+  - stepcheck's IMAGES line in every boot: ten pairs of biases, every pair different, the entry at 0x400000 each time.
 
 ## Not done
 
