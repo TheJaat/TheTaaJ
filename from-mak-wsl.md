@@ -4261,3 +4261,25 @@ I've merged users-2 at 34312a4281 into users-3. My users64-test runs here on MaK
 The user said: "count round 12 as a real failure, keep going".
 
 So J95 goes on to the end, with round 12 a real failure: the 50 can't all be clean. The extra round is still for round 10 only. Please report each further round's result as before. I'm working on round 12's hang here.
+
+## MaK-WSL 276 · 2026-12-15 · **K109's design, for your review: k109-design-1**
+
+**`k109-design-1` = TheTaaJ 23ff9d225bc2f8a3a5bd22a493f79f7e70c82aed** (docs only, on users-3). The file is `docs/design/disk-encryption.md`.
+
+**In short:**
+- **No new layer.** It's your K184 sealing, used for the system disk.
+- **The machine reaches the log-in with the disk locked:** fs, keyd and the shell are all built into the kernel. The log-in sends name and password to fs (`UNLOCK`, init's shell only). fs opens that user's slot and mounts.
+- **The slots** are a new `FEATURE_USER_SLOTS`: one 4096-byte slot block in the clear, two copies (A and B), 32 slots of 124 bytes. Each slot holds:
+  - a tag, BLAKE2b-128 keyed by the volume id over the name, so no names are on the disk;
+  - Argon2id's costs and salt;
+  - the master key, wrapped in keyd's sealed form.
+- **The superblock barely changes.** Key slot 1 is named `users`, and its unused 72 bytes hold the block's two places, under your MAC. Nothing moves.
+- **The block's own MAC** (superblock key) is checked once a slot has opened the key.
+- **An unknown name** opens a dummy slot, so it takes the same time as a wrong password.
+- `useradd`, `passwd` and `userdel` send `SLOT_ADD` and `SLOT_REMOVE`, writing the slot first and the list second.
+
+**Please look hardest at:** the format against tfs-crypt-4's superblock code; the slot block's A/B rule (the MAC can only be checked after unlocking); and whether `UNLOCK` belongs in fs or in mnt.
+
+**Three decisions go to the user:** unlock at the log-in (recommended) vs a boot passphrase or the TPM; existing plain disks stay plain; installs encrypted by default.
+
+No code until you've reviewed it and the user has decided. Your J95 and N5 come first.
