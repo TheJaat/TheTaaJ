@@ -131,7 +131,7 @@ pub fn add_slot<D: BlockDevice, C: Crypto>(
         return PLAIN;
     }
     let mut wrap_key = derive(password, &NEW_COSTS, &salt);
-    let changed = store.change_device(|cache| cache.device_mut().set_user_slot(name, &wrap_key, NEW_COSTS, salt));
+    let changed = store.change_device(|cache| cache.device_mut().set_user_slot(name, &wrap_key, NEW_COSTS, salt), |cache| cache.device().user_slots_pending());
     wrap_key.fill(0);
     match changed {
         Ok(Ok(())) => OK,
@@ -150,7 +150,7 @@ pub fn remove_slot<D: BlockDevice, C: Crypto>(store: &mut DiskStore<Cache<Sealed
     if !store.device().device().has_user_slots() {
         return PLAIN;
     }
-    match store.change_device(|cache| cache.device_mut().remove_user_slot(name)) {
+    match store.change_device(|cache| cache.device_mut().remove_user_slot(name), |cache| cache.device().user_slots_pending()) {
         Ok(Ok(())) => OK,
         Ok(Err("no user slot by that name")) => NO_SUCH,
         Ok(Err(_)) => LAST,
@@ -280,13 +280,19 @@ mod tests {
         // not yet committed is there after.
         store.hold();
         store.write("held", 0, b"kept").unwrap();
+        // Each OK is written before the answer: also a change right
+        // after another, which needs a second commit (TheJat-WSL 174).
+        let written = |store: &DiskStore<Cache<Sealed<MemDevice, Toy>>>| !store.device().device().user_slots_pending();
         assert_eq!(add_slot(&mut store, "bob", b"bobs", [2; 16], |p, _, s| key(p, s)), OK);
+        assert!(written(&store));
         assert_eq!(add_slot(&mut store, "bob", b"", [2; 16], |p, _, s| key(p, s)), BAD);
         assert_eq!(remove_slot(&mut store, "zed"), NO_SUCH);
         assert_eq!(remove_slot(&mut store, "ann"), OK);
+        assert!(written(&store));
         assert_eq!(remove_slot(&mut store, "bob"), LAST);
         // A changed password: the old one no longer opens it.
         assert_eq!(add_slot(&mut store, "bob", b"new", [3; 16], |p, _, s| key(p, s)), OK);
+        assert!(written(&store));
         let device = store.into_device().into_device().into_inner();
         let Err((WRONG, _, device)) = unlock(device, toy(), "bob", b"bobs", |p, _, s| key(p, s)) else { panic!("the old password") };
         let Err((WRONG, _, device)) = unlock(device, toy(), "ann", b"pw", |p, _, s| key(p, s)) else { panic!("a removed user") };

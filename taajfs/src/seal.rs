@@ -174,6 +174,15 @@ struct Users {
     master: Master,
     /// What the newest committed superblock names.
     binding: Binding,
+    /// What the other superblock names (None if nothing readable). A
+    /// new slot block is written only where neither names a copy: so
+    /// only once both name `binding`, and the other place is free. A
+    /// change made while the other superblock is behind waits one
+    /// commit, which writes the superblock that catches it up (TheJat-WSL
+    /// 174: else two slot changes in a row wrote over the copy the
+    /// older superblock names, and a newest superblock gone bad left
+    /// the disk refused instead of opened at the older state).
+    other: Option<Binding>,
     /// The slots now: changed since the binding's copy if `dirty`.
     block: SlotBlock,
     dirty: bool,
@@ -550,6 +559,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             master: Master(*master),
             // As if the committed copy were B: the first goes to A.
             binding: Binding { places: [first, first + 1], current: 1, generation: 0, hash: [0; 32] },
+            other: None,
             block: SlotBlock { generation: 0, slots: alloc::vec![Slot { tag, costs, salt, wrapped }] },
             dirty: true,
         });
@@ -559,8 +569,9 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// An encrypted volume with user slots (K109) opened by `name`'s
     /// password. `derive` is Argon2id over the password with a slot's
     /// costs and salt (the caller's: TaajFS has no Argon2id); it is run
-    /// exactly once, whatever the name - with `dummy`'s costs and a
-    /// random salt for a name with no slot - so the time does not tell
+    /// exactly once, whatever the name - for a name with no slot, with
+    /// the costs of a slot chosen by the name's tag and a random salt
+    /// (`dummy`'s only if there is none) - so the time does not tell
     /// which names have one.
     ///
     /// Before the key is known, only the slot block the newest
@@ -586,6 +597,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let mut order: Vec<usize> = (0..2).filter(|&s| encrypted[s]).collect();
         order.sort_by_key(|&s| core::cmp::Reverse(Superblock::parse(&blocks[s]).generation));
         let mut found = None;
+        let mut used = 0;
         for &s in &order {
             let Some(binding) = binding_of(&blocks[s]) else { continue };
             let mut copy = empty_block();
@@ -596,6 +608,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             match SlotBlock::parse(&copy) {
                 Ok(block) if block.generation == binding.generation => {
                     found = Some((binding, block, copy));
+                    used = s;
                     break;
                 }
                 _ => continue,
@@ -612,10 +625,19 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let slot = match block.find(&tag) {
             Ok(Some(slot)) => *slot,
             out_of_bounds_or_none => {
-                // No slot to try: the same one Argon2id run, for nothing.
+                // No slot to try: the same one Argon2id run, for nothing -
+                // at a real slot's costs, chosen by the tag (TheJat-WSL
+                // 174): slots made at other costs (older ones, or
+                // tfstool's) take another time, and a name with no slot
+                // must take one of theirs. `dummy` only if that slot's
+                // costs are out of bounds (then Damaged) or none is left.
                 let mut salt = [0u8; 16];
                 crypto.random(&mut salt);
-                let mut wasted = derive(&dummy, &salt);
+                let costs = match block.slots.get(usize::from(tag[0]) % block.slots.len().max(1)) {
+                    Some(slot) if slot.costs.bounded() => slot.costs,
+                    _ => dummy,
+                };
+                let mut wasted = derive(&costs, &salt);
                 wasted.fill(0);
                 let error = match out_of_bounds_or_none {
                     Err(why) => OpenError::Damaged(why),
@@ -636,13 +658,24 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         if chosen != Some(binding) || !slots::mac_holds(&mut sealed.crypto, &super_key, &copy) {
             return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), sealed.into_inner()));
         }
-        sealed.users = Some(Users { master, binding, block, dirty: false });
+        // The other superblock's binding, unchecked: it is only compared
+        // with this one, and a wrong one costs a commit, never a copy.
+        let other = binding_of(&blocks[1 - used]);
+        sealed.users = Some(Users { master, binding, other, block, dirty: false });
         Ok(sealed)
     }
 
     /// Whether the volume's master key is opened by users' passwords.
     pub fn has_user_slots(&self) -> bool {
         self.users.is_some()
+    }
+
+    /// Whether a slot change is still to be written: after a commit, one
+    /// more is needed when the change waited for the other superblock
+    /// to name the current slot block (`Users::other`). Callers commit
+    /// until it is false - at most twice.
+    pub fn user_slots_pending(&self) -> bool {
+        self.users.as_ref().is_some_and(|users| users.dirty)
     }
 
     /// How many user slots are in use.
@@ -1228,9 +1261,14 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         }
         self.root = root;
         if let (Some(users), Some(binding)) = (self.users.as_mut(), binding) {
-            users.binding = binding;
-            users.block.generation = binding.generation;
-            users.dirty = false;
+            // The superblock not written now still names what was the
+            // newest's.
+            users.other = Some(users.binding);
+            if binding != users.binding {
+                users.binding = binding;
+                users.block.generation = binding.generation;
+                users.dirty = false;
+            }
         }
         Ok(())
     }
@@ -1247,6 +1285,15 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let places = [first, first + 1];
         let moved = committed.places != places;
         if !users.dirty && !moved {
+            return Ok(Some(committed));
+        }
+        // The change waits while the other superblock names another copy
+        // than the newest: the place it would go to is that copy's. This
+        // commit's superblock (the other one) names `committed`, so the
+        // next can write it. Not before the first copy (generation 0:
+        // nothing on the disk), nor for a move (the new places are named
+        // by neither).
+        if !moved && committed.generation != 0 && users.other != Some(committed) {
             return Ok(Some(committed));
         }
         // Moved: the new places are free (past the new seal tree, inside

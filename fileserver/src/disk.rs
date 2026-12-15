@@ -164,13 +164,22 @@ impl<D: BlockDevice> DiskStore<D> {
 
     /// The device changed - what it keeps of its own: K109's user slots
     /// on a sealed system disk (`crate::unlock`) - then, if `change` said
-    /// yes, a commit of the superblock alone writes it (with whatever
-    /// was held). DiskError, as any change, while the disk rests.
-    pub fn change_device<T, E>(&mut self, change: impl FnOnce(&mut D) -> Result<T, E>) -> Result<Result<T, E>, Status> {
+    /// yes, commits of the superblock alone write it (with whatever was
+    /// held): a second one while `pending` says the change is still to
+    /// be written (a slot change waits one commit while the other
+    /// superblock is behind: `Sealed::user_slots_pending`). DiskError,
+    /// as any change, while the disk rests.
+    pub fn change_device<T, E>(&mut self, change: impl FnOnce(&mut D) -> Result<T, E>, pending: impl Fn(&D) -> bool) -> Result<Result<T, E>, Status> {
         let volume = self.changed()?;
         let changed = change(volume.device_mut());
         if changed.is_ok() {
             volume.commit_superblock().map_err(status)?;
+            if pending(volume.device()) {
+                volume.commit_superblock().map_err(status)?;
+            }
+            if pending(volume.device()) {
+                return Err(Status::DiskError);
+            }
         }
         Ok(changed)
     }
