@@ -116,6 +116,10 @@ impl<D: BlockDevice> DiskStore<D> {
         // file written. A volume only mounted, or only read, is not
         // written: it keeps its version byte for byte.
         volume.set_inline_raise(true);
+        // Commits with a record of what they wrote (version 22, j115-3):
+        // the superblock goes with the tree, one flush a commit, not two.
+        // From the first change, as above.
+        volume.set_record_raise(true);
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
         Ok(DiskStore { volume, scrub: None, trim: None, resting: None })
