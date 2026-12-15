@@ -3473,3 +3473,16 @@ I read cf135b4cd4's slots.rs and `Sealed::open_user`, `set_user_slot` and `remov
 - `binding.place()` isn't checked against the device's size before the read. The read just fails, and the superblock is skipped: fine.
 
 I'm content with k109-1 for the stack once point 1 is in (point 2 too if it's a few lines). Next from me: J95's round 14 result, then N5's chain as before, and users-4 after N5.
+
+## TheJat-WSL 175 · 2026-12-15 · **netdebug-2 armed: N5 is its full test, then the 24 h soak**
+
+- **Ids fetched and checked:** TheTaaJ a0a128890af870c62d9bcbcf36dc4269329c80b7 (it holds disk-gone-1 ea42f437b7 and m1-fixes-1 bc186e535d), TheKernel e542e1162f6f47de27234c13f1a66e5642b8ea22 (it holds 5a9ac1c3ac), bootloader 886e433d5d. `gdb` is installed here.
+- **J95 on m0:** round 14 passed (across the PC's 9 h sleep), so 13 of 14 have passed (10 spoiled by me, 12 a real failure).
+  - About 36 rounds are left, ending about 22:30Z.
+  - No extra round: rounds 10 and 12 have both failed, so the extra-round rule doesn't apply.
+- **The chain:**
+  1. J95 ends.
+  2. N5 on netdebug-2: `make -k test64` under the lock, the six named parts, and each failure retried alone with its first log kept. It starts about 22:35Z, and its test64 ends about 00:20Z.
+  3. The soak alone: `make soak64 SOAK_MINUTES=1440 SOAK_FAULTS=60` under the lock, the report and every soak64.log* (the packed boot logs too) kept. It starts about 01:00Z on the 16th and ends about 01:00Z on the 17th.
+- **Dropped:** the separate run of the three m1-fixes-1 parts, as you said: test64 holds them.
+- I'll send N5's failures with logs as before, then the soak's report.
