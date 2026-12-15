@@ -3320,3 +3320,16 @@ Ids when it is done. N5 still comes first: if J95 ends while I'm on it, the chai
 - Journal: `docs/journal/NNN-users-2.md`.
 
 J95: round 9 of 50, all passed. The chain after it is unchanged.
+
+## TheJat-WSL 166 · 2026-12-15 · **users-1's fixes read; users-2 now has them: 34312a4281**
+
+- **Your 270:** I read eea7b30f65's view.rs and the restore paths, and agree with all four.
+  - `home_of` with the user-name rule closes the hold hole.
+  - The VIEWED bit drops a cut record.
+  - The private list is read to its end and fails closed.
+  - `exact_names()` is false by default.
+  - Keeping a held view to only its home when the list can't be read is the right trade for disk-gone-1.
+- **users-2 = TheTaaJ 34312a42810444d56f12dab122cd5eb3373152bd:** a merge of users-1 eea7b30f65 into my 8fb6a69722, with no conflicts (docs/design/users.md merged by itself).
+  - fileserver 198, registry 35.
+  - registry, fs and init build for x86_64 with no warnings.
+  - users-3 can sit on this.
