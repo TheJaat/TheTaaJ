@@ -358,6 +358,25 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         Some(self.stats())
     }
 
+    fn key_block(&mut self, number: u32, user: u16) {
+        self.device.key_block(number, user)
+    }
+
+    fn user_key(&self, user: u16) -> Option<bool> {
+        self.device.user_key(user)
+    }
+
+    /// The blocks held only to be read again let go (those waiting to be
+    /// written stay: they go to the device, sealed, at the next flush);
+    /// then the device's own.
+    fn forget_cached(&mut self) {
+        let clean: Vec<u32> = self.blocks.iter().filter(|(_, entry)| !entry.dirty).map(|(&number, _)| number).collect();
+        for number in clean {
+            self.forget(number);
+        }
+        self.device.forget_cached()
+    }
+
     /// The device's own (its seal tree): nothing of it is cached here.
     fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
         self.device.scrub_own()

@@ -52,6 +52,9 @@ fn status(error: Error) -> Status {
         // what the link points to: the client follows it (`find_link`).
         // READLINK of something that is not one: EINVAL.
         Error::IsLink => Status::Link,
+        // A file sealed with a user's key that is not loaded (K184): its
+        // user is not logged in.
+        Error::Locked => Status::Locked,
         Error::NotLink => Status::BadRequest,
         // Queries (J112).
         Error::Query(_) => Status::BadQuery,
