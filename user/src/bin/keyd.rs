@@ -6,14 +6,24 @@
 //!
 //! Two request channels: "keyring", on which keys are made for the moment,
 //! and "keyring.admin", on which kept keys are also made, opened, listed
-//! and forgotten, and the ring unlocked and locked. Kept keys have names,
-//! and names no owner yet (per user and per program: with K108); so only
-//! keyring.admin reaches them - a program given "keyring" could otherwise
-//! open, or take first, another's kept key by its name (K182's review). Each key a program holds is a
-//! channel of its own, whose other end keyd reads (`idl/keyring.idl`).
-//! Keys are kept in /var/keys, sealed under a master key that Argon2id
-//! makes from the passphrase at each unlock; nothing keeps the master key
-//! but keyd's memory, while unlocked. Everything but the channels is the
+//! and forgotten, and the ring unlocked and locked. The system ring's kept
+//! keys are keyring.admin's alone - a program given "keyring" could
+//! otherwise open, or take first, another's kept key by its name (K182's
+//! review). Each key a program holds is a channel of its own, whose other
+//! end keyd reads (`idl/keyring.idl`).
+//!
+//! **A ring per user** (users-4, K108): the log-in asks keyring.admin for
+//! a `Session` with the user's number and password, and gets a channel
+//! that is "keyring" for that user's session - their own ring, in
+//! /var/keys/users/NUMBER, and nothing else: kept keys made, opened,
+//! listed and forgotten there, the system's ring and other users' out of
+//! reach. The ring stays unlocked while any channel to it is held, and is
+//! locked - every channel to a key from it closed - when the last one is
+//! let go of (the session ended). `Rewrap` follows a password changed;
+//! `Retire` sets a ring aside when its user goes.
+//!
+//! Kept keys are sealed under a ring's master key, which nothing keeps but
+//! keyd's memory, while unlocked. Everything but the channels is the
 //! `keyring` crate, host-tested. Real secrets: the audited library
 //! (Era 29's rule), through `crypto::Audited`.
 
@@ -35,6 +45,9 @@ taaj::program!(main);
 /// The answers' statuses (idl/keyring.idl).
 const OK: u8 = 0;
 const REFUSED: u8 = 1;
+const LOCKED: u8 = 9;
+const NO_SUCH: u8 = 7;
+const STORAGE: u8 = 10;
 const MADE: u8 = 12;
 
 /// The most keys open at once: a program that leaks its channels runs
@@ -42,6 +55,13 @@ const MADE: u8 = 12;
 const KEYS_MAX: usize = 1024;
 /// WaitUnlocked answers keyd keeps at once (K184): mnt's, a few more.
 const WAITERS_MAX: usize = 32;
+/// Users' session channels held open at once (users-4), and the users
+/// keyd keeps a ring or a wrong-password count for.
+const SESSIONS_MAX: usize = 64;
+const USERS_MAX: usize = 64;
+/// A session channel's port key: this bit, with its slot's index and
+/// generation as a key's (`port_key`, which never reaches it).
+const SESSION_BIT: u64 = 1 << 56;
 /// The port's keys for the two request channels. A key's channel is its
 /// slot's index, with the slot's generation above it: a slot freed and
 /// given to a new key while the port still held the old one's readiness
@@ -111,9 +131,9 @@ impl Storage for Disk {
         }
     }
 
-    fn list(&mut self) -> Result<Vec<String>, Error> {
+    fn list(&mut self, directory: &str) -> Result<Vec<String>, Error> {
         let mut names = Vec::new();
-        match self.0.list(keyring::DIRECTORY, |name, kind, _| {
+        match self.0.list(directory, |name, kind, _| {
             if kind == FileKind::File {
                 names.push(String::from(name));
             }
@@ -131,13 +151,76 @@ impl Storage for Disk {
     }
 }
 
+impl Disk {
+    /// A user's ring's directory set aside as `NUMBER.retired` (users-4):
+    /// an older one removed first (its files, then it). Ok(false) if the
+    /// user has no ring.
+    fn retire(&mut self, number: u32) -> Result<bool, Error> {
+        let directory = keyring::user_directory(number);
+        let retired = alloc::format!("{directory}.retired");
+        let mut there = false;
+        match self.0.list(&directory, |_, _, _| ()) {
+            Ok(_) => there = true,
+            Err(FileError::Refused(Status::NotFound)) => {}
+            Err(_) => return Err(Error::Storage),
+        }
+        if !there {
+            return Ok(false);
+        }
+        let old = Storage::list(self, &retired)?;
+        for name in old {
+            Storage::remove(self, &alloc::format!("{retired}/{name}"))?;
+        }
+        Storage::remove(self, &retired)?;
+        self.0.rename(&directory, &retired).map_err(|_| Error::Storage)?;
+        Ok(true)
+    }
+}
+
+/// Which ring a key came from: none (made for the moment), the system's,
+/// or a user's (users-4) - closed when that ring is locked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Moment,
+    System,
+    User(u32),
+}
+
+/// What a request channel reaches: "keyring" (keys for the moment),
+/// "keyring.admin" (the system ring, and users' sessions made), or a
+/// user's session channel (their own ring, users-4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Plain,
+    Admin,
+    User(u32),
+}
+
+/// A user's ring (users-4) and what keyd keeps for it: how many session
+/// channels hold it unlocked, and their wrong passwords.
+struct UserRing {
+    number: u32,
+    ring: Ring,
+    channels: u32,
+    failures: u32,
+    not_before: u64,
+}
+
+/// A user's session channel: "keyring", for that user's ring alone.
+struct Session {
+    channel: Handle,
+    user: u32,
+    generation: u32,
+}
+
 /// A key a program holds a channel to.
 struct Key {
     channel: Handle,
     kind: Kind,
     secret: Secret,
-    /// Kept, or derived from one kept: closed when the ring is locked.
-    kept: bool,
+    /// Its ring, if it is kept or derived from one kept: closed when that
+    /// ring is locked.
+    origin: Origin,
     /// Which of its slot's keys this is (`port_key`).
     generation: u32,
 }
@@ -155,8 +238,11 @@ struct Keyd {
     failures: u32,
     not_before: u64,
     /// The WaitUnlocked not answered yet (K184): each one's answer
-    /// channel, and the kept key it waits for ("" for none).
-    waiters: Vec<(Handle, String)>,
+    /// channel, the kept key it waits for ("" for none), and whose ring.
+    waiters: Vec<(Handle, String, Scope)>,
+    /// Users' rings (users-4), and their session channels.
+    users: Vec<UserRing>,
+    sessions: Vec<Option<Session>>,
 }
 
 impl Keyd {
@@ -166,7 +252,7 @@ impl Keyd {
 
     /// `secret` handed out on `channel`; or `channel` closed, if keyd
     /// holds as many keys as it may, or cannot listen to it.
-    fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, kept: bool) -> Result<(), &'static str> {
+    fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin) -> Result<(), &'static str> {
         let index = match self.keys.iter().position(Option::is_none) {
             Some(index) => index,
             None if self.keys.len() < KEYS_MAX => {
@@ -185,7 +271,7 @@ impl Keyd {
             let _ = taaj::close(channel);
             return Err("keyd cannot listen to another key's channel");
         }
-        self.keys[index] = Some(Key { channel, kind, secret, kept, generation });
+        self.keys[index] = Some(Key { channel, kind, secret, origin, generation });
         Ok(())
     }
 
@@ -196,6 +282,105 @@ impl Keyd {
             let _ = taaj::port_unbind(self.port, port_key(index, key.generation));
             let _ = taaj::close(key.channel);
         }
+    }
+
+    /// Every channel to a key from `origin`'s ring closed: how many.
+    fn drop_keys_of(&mut self, origin: Origin) -> usize {
+        let mut closed = 0;
+        for index in 0..self.keys.len() {
+            if self.keys[index].as_ref().is_some_and(|key| key.origin == origin) {
+                self.drop_key(index);
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// The ring a request on `scope` is about - the system's, or the
+    /// user's whose session channel it came on - and the disk. None only
+    /// if that user has no entry, which a session channel held never
+    /// lets happen; the system's ring is never given instead.
+    fn parts(&mut self, scope: Scope) -> Option<(&mut Ring, &mut Disk)> {
+        let ring = match scope {
+            Scope::User(number) => &mut self.users.iter_mut().find(|user| user.number == number)?.ring,
+            _ => &mut self.ring,
+        };
+        Some((ring, &mut self.disk))
+    }
+
+    fn origin_of(scope: Scope) -> Origin {
+        match scope {
+            Scope::User(number) => Origin::User(number),
+            _ => Origin::System,
+        }
+    }
+
+    /// User `number`'s entry, made if there is none - room made by
+    /// forgetting one that holds nothing (no channel, no wait running).
+    fn user(&mut self, number: u32) -> Option<usize> {
+        if let Some(at) = self.users.iter().position(|user| user.number == number) {
+            return Some(at);
+        }
+        if self.users.len() >= USERS_MAX {
+            let now = taaj::ticks();
+            let idle = self.users.iter().position(|user| user.channels == 0 && user.not_before <= now)?;
+            self.users.swap_remove(idle);
+        }
+        self.users.push(UserRing { number, ring: Ring::of_user(number), channels: 0, failures: 0, not_before: 0 });
+        Some(self.users.len() - 1)
+    }
+
+    /// `channel` made user `number`'s session channel; or closed, if
+    /// keyd holds as many as it may or cannot listen to it.
+    fn add_session(&mut self, channel: Handle, number: u32) -> Result<(), &'static str> {
+        let index = match self.sessions.iter().position(Option::is_none) {
+            Some(index) => index,
+            None if self.sessions.len() < SESSIONS_MAX => {
+                self.sessions.push(None);
+                self.sessions.len() - 1
+            }
+            None => {
+                let _ = taaj::close(channel);
+                return Err("keyd holds as many sessions as it may");
+            }
+        };
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        if taaj::port_bind(self.port, channel, SESSION_BIT | port_key(index, generation), abi::wait::READY).is_err() {
+            let _ = taaj::close(channel);
+            return Err("keyd cannot listen to another session's channel");
+        }
+        self.sessions[index] = Some(Session { channel, user: number, generation });
+        if let Some(user) = self.users.iter_mut().find(|user| user.number == number) {
+            user.channels += 1;
+        }
+        Ok(())
+    }
+
+    /// Session channel `index` let go of: and, if it was its user's last,
+    /// their ring locked and every channel to a key from it closed.
+    fn drop_session(&mut self, index: usize) {
+        let Some(session) = self.sessions[index].take() else { return };
+        let _ = taaj::port_unbind(self.port, SESSION_BIT | port_key(index, session.generation));
+        let _ = taaj::close(session.channel);
+        let Some(at) = self.users.iter().position(|user| user.number == session.user) else { return };
+        self.users[at].channels = self.users[at].channels.saturating_sub(1);
+        if self.users[at].channels == 0 {
+            self.users[at].ring.lock();
+            let closed = self.drop_keys_of(Origin::User(session.user));
+            println!("[keyd] user {}'s ring locked: their last session let go of it; {closed} channels to its keys closed", session.user);
+            self.forget_waiters_of(Scope::User(session.user));
+        }
+    }
+
+    /// The waits on a user's ring (users-4) let go of: it is locked.
+    fn forget_waiters_of(&mut self, scope: Scope) {
+        self.waiters.retain(|&(answer, _, of)| {
+            if of == scope {
+                let _ = taaj::close(answer);
+            }
+            of != scope
+        });
     }
 
     /// A request on keyring.hibernate (keyd-hibernate-1, K245): only
@@ -222,29 +407,36 @@ impl Keyd {
 
     /// Whether a WaitUnlocked for `name` is answered now: the ring
     /// unlocked, and a key kept by that name if one is named.
-    fn waited_for(&mut self, name: &str) -> bool {
-        self.ring.is_unlocked() && (name.is_empty() || self.ring.names(&mut self.disk).is_ok_and(|names| names.iter().any(|kept| kept == name)))
+    fn waited_for(&mut self, name: &str, scope: Scope) -> bool {
+        let Some((ring, disk)) = self.parts(scope) else { return false };
+        ring.is_unlocked() && (name.is_empty() || ring.names(disk).is_ok_and(|names| names.iter().any(|kept| kept == name)))
     }
 
     /// The waiters whose wait is over answered OK (after an unlock, or a
     /// key kept); those whose client let go of the answer forgotten.
     fn wake(&mut self) {
         let waiters = core::mem::take(&mut self.waiters);
-        for (answer, name) in waiters {
-            if self.waited_for(&name) {
+        for (answer, name, scope) in waiters {
+            if self.waited_for(&name, scope) {
                 let _ = taaj::send(answer, &[OK], &[]);
                 let _ = taaj::close(answer);
             } else if gone(answer) {
                 let _ = taaj::close(answer);
             } else {
-                self.waiters.push((answer, name));
+                self.waiters.push((answer, name, scope));
             }
         }
     }
 
-    /// A request on "keyring" (or, `admin`, "keyring.admin"): true if
-    /// its answer channel was kept, to be answered later (WaitUnlocked).
-    fn request(&mut self, admin: bool, message: &[u8], handles: &[Handle], reply: &mut Vec<u8>) -> bool {
+    /// A request on "keyring", "keyring.admin" or a user's session channel
+    /// (`scope`): true if its answer channel was kept, to be answered
+    /// later (WaitUnlocked).
+    fn request(&mut self, scope: Scope, message: &[u8], handles: &[Handle], reply: &mut Vec<u8>) -> bool {
+        let admin = scope == Scope::Admin;
+        // Kept keys: the system ring's on keyring.admin, the user's own on
+        // their session channel; none on "keyring".
+        let keeps = scope != Scope::Plain;
+        let origin = Self::origin_of(scope);
         let key_channel = handles.get(1).copied();
         let mut used_key = false;
         let mut kept_answer = false;
@@ -256,33 +448,36 @@ impl Keyd {
                 reply.extend_from_slice(&protocol::VERSION.to_le_bytes());
             }
             Some(protocol::Request::State(_)) => {
+                let unlocked = self.parts(scope).is_some_and(|(ring, _)| ring.is_unlocked());
                 reply.push(OK);
-                reply.extend_from_slice(if self.ring.is_unlocked() { b"unlocked" } else { b"locked" });
+                reply.extend_from_slice(if unlocked { b"unlocked" } else { b"locked" });
             }
-            Some(protocol::Request::Make(protocol::Make { kind, name })) if key_channel.is_some() && (admin || name.is_empty()) => {
-                let made = match Kind::from_u8(kind) {
-                    None => Err(Error::WrongKind),
-                    Some(kind) if name.is_empty() => keyring::make_for(kind, &mut TaajRandom).map(|secret| (kind, secret, false)),
-                    Some(kind) => self.ring.make_kept::<Audited>(name, kind, &mut self.disk, &mut TaajRandom).map(|secret| (kind, secret, true)),
+            Some(protocol::Request::Make(protocol::Make { kind, name })) if key_channel.is_some() && (keeps || name.is_empty()) => {
+                let made = match (Kind::from_u8(kind), self.parts(scope)) {
+                    (None, _) => Err(Error::WrongKind),
+                    (Some(kind), _) if name.is_empty() => keyring::make_for(kind, &mut TaajRandom).map(|secret| (kind, secret, Origin::Moment)),
+                    (Some(_), None) => Err(Error::Locked),
+                    (Some(kind), Some((ring, disk))) => ring.make_kept::<Audited>(name, kind, disk, &mut TaajRandom).map(|secret| (kind, secret, origin)),
                 };
                 used_key = self.handed(made, key_channel, reply);
                 if used_key && !name.is_empty() {
-                    println!("[keyd] made {name}, a {} key", Kind::from_u8(kind).map_or("?", Kind::name));
+                    println!("[keyd] made {}, a {} key{}", name, Kind::from_u8(kind).map_or("?", Kind::name), Self::whose(scope));
                     woken = true;
                 }
             }
-            Some(protocol::Request::Import(protocol::Import { kind, name, secret })) if admin => {
-                let imported = match (Kind::from_u8(kind), <[u8; 32]>::try_from(secret)) {
-                    (None, _) => Err(Error::WrongKind),
-                    (_, Err(_)) => Err(Error::Length),
-                    (Some(kind), Ok(bytes)) => {
+            Some(protocol::Request::Import(protocol::Import { kind, name, secret })) if keeps => {
+                let imported = match (Kind::from_u8(kind), <[u8; 32]>::try_from(secret), self.parts(scope)) {
+                    (None, _, _) => Err(Error::WrongKind),
+                    (_, Err(_), _) => Err(Error::Length),
+                    (_, _, None) => Err(Error::Locked),
+                    (Some(kind), Ok(bytes), Some((ring, disk))) => {
                         let secret = Secret::new(bytes);
-                        self.ring.import_kept::<Audited>(name, kind, &secret, &mut self.disk, &mut TaajRandom)
+                        ring.import_kept::<Audited>(name, kind, &secret, disk, &mut TaajRandom)
                     }
                 };
                 match imported {
                     Ok(()) => {
-                        println!("[keyd] imported {name}, a {} key", Kind::from_u8(kind).map_or("?", Kind::name));
+                        println!("[keyd] imported {}, a {} key{}", name, Kind::from_u8(kind).map_or("?", Kind::name), Self::whose(scope));
                         reply.push(OK);
                         woken = true;
                     }
@@ -290,14 +485,14 @@ impl Keyd {
                 }
             }
             Some(protocol::Request::WaitUnlocked(protocol::WaitUnlocked { name })) => {
-                if !admin && !name.is_empty() {
+                if !keeps && !name.is_empty() {
                     reply.push(REFUSED);
                     reply.extend_from_slice(b"waiting for a kept key by name is keyring.admin's");
-                } else if self.waited_for(name) {
+                } else if self.waited_for(name, scope) {
                     reply.push(OK);
                 } else {
                     // Room made by forgetting those whose client let go.
-                    self.waiters.retain(|&(answer, _)| {
+                    self.waiters.retain(|&(answer, _, _)| {
                         let gone = gone(answer);
                         if gone {
                             let _ = taaj::close(answer);
@@ -306,7 +501,7 @@ impl Keyd {
                     });
                     match handles.first() {
                         Some(&answer) if self.waiters.len() < WAITERS_MAX => {
-                            self.waiters.push((answer, String::from(name)));
+                            self.waiters.push((answer, String::from(name), scope));
                             kept_answer = true;
                         }
                         _ => {
@@ -316,26 +511,31 @@ impl Keyd {
                     }
                 }
             }
-            Some(protocol::Request::Open(protocol::Open { name })) if key_channel.is_some() && admin => {
-                let opened = self.ring.open_kept::<Audited>(name, &mut self.disk).map(|(kind, secret)| (kind, secret, true));
+            Some(protocol::Request::Open(protocol::Open { name })) if key_channel.is_some() && keeps => {
+                let opened = match self.parts(scope) {
+                    Some((ring, disk)) => ring.open_kept::<Audited>(name, disk).map(|(kind, secret)| (kind, secret, origin)),
+                    None => Err(Error::Locked),
+                };
                 used_key = self.handed(opened, key_channel, reply);
             }
-            Some(protocol::Request::List(_)) if admin => match self.ring.names(&mut self.disk) {
-                Ok(names) => {
+            Some(protocol::Request::List(_)) if keeps => match self.parts(scope).map(|(ring, disk)| ring.names(disk)) {
+                Some(Ok(names)) => {
                     reply.push(OK);
                     for name in names {
                         reply.extend_from_slice(name.as_bytes());
                         reply.push(b'\n');
                     }
                 }
-                Err(error) => reply.push(status(error)),
+                Some(Err(error)) => reply.push(status(error)),
+                None => reply.push(LOCKED),
             },
-            Some(protocol::Request::Forget(protocol::Forget { name })) if admin => match self.ring.forget(name, &mut self.disk) {
-                Ok(()) => {
-                    println!("[keyd] forgot {name}");
+            Some(protocol::Request::Forget(protocol::Forget { name })) if keeps => match self.parts(scope).map(|(ring, disk)| ring.forget(name, disk)) {
+                Some(Ok(())) => {
+                    println!("[keyd] forgot {}{}", name, Self::whose(scope));
                     reply.push(OK);
                 }
-                Err(error) => reply.push(status(error)),
+                Some(Err(error)) => reply.push(status(error)),
+                None => reply.push(LOCKED),
             },
             Some(protocol::Request::Unlock(protocol::Unlock { passphrase })) if admin => {
                 let now = taaj::ticks();
@@ -363,19 +563,28 @@ impl Keyd {
             }
             Some(protocol::Request::Lock(_)) if admin => {
                 self.ring.lock();
-                let mut closed = 0;
-                for index in 0..self.keys.len() {
-                    if self.keys[index].as_ref().is_some_and(|key| key.kept) {
-                        self.drop_key(index);
-                        closed += 1;
-                    }
-                }
+                let closed = self.drop_keys_of(Origin::System);
                 println!("[keyd] locked: {closed} channels to kept keys closed");
                 reply.push(OK);
             }
+            Some(protocol::Request::Session(protocol::Session { user, password })) if admin => {
+                match key_channel {
+                    Some(channel) => {
+                        used_key = true;
+                        woken = self.session(user, password, channel, reply);
+                    }
+                    None => reply.push(REFUSED),
+                }
+            }
+            Some(protocol::Request::Rewrap(protocol::Rewrap { user, password })) if admin => self.rewrap(user, password, reply),
+            Some(protocol::Request::Retire(protocol::Retire { user })) if admin => self.retire(user, reply),
             Some(_) => {
                 reply.push(REFUSED);
-                reply.extend_from_slice(if admin { b"not a request on keyring.admin" } else { b"not a request on keyring: kept keys, and the ring, are keyring.admin's" });
+                reply.extend_from_slice(match scope {
+                    Scope::Admin => b"not a request on keyring.admin",
+                    Scope::Plain => b"not a request on keyring: kept keys, and the ring, are keyring.admin's",
+                    Scope::User(_) => b"not a request on a session's keyring: its ring is unlocked and locked with the session",
+                });
             }
             None => reply.push(REFUSED),
         }
@@ -390,15 +599,122 @@ impl Keyd {
         kept_answer
     }
 
+    /// For the log: whose ring, if a user's. The number, never a name.
+    fn whose(scope: Scope) -> String {
+        match scope {
+            Scope::User(number) => alloc::format!(", in user {number}'s ring"),
+            _ => String::new(),
+        }
+    }
+
+    /// Session (users-4): user `number`'s ring unlocked with `password`, or
+    /// made with it, and `channel` made their session channel - else
+    /// closed. Their own backoff after a wrong password, as Unlock's.
+    /// True if a ring was unlocked (waiters to wake).
+    fn session(&mut self, number: u32, password: &[u8], channel: Handle, reply: &mut Vec<u8>) -> bool {
+        let Some(at) = self.user(number) else {
+            let _ = taaj::close(channel);
+            reply.push(REFUSED);
+            reply.extend_from_slice(b"keyd keeps as many users' rings as it may");
+            return false;
+        };
+        let now = taaj::ticks();
+        if now < self.users[at].not_before {
+            let _ = taaj::close(channel);
+            reply.push(REFUSED);
+            reply.extend_from_slice(b"too soon after a wrong password");
+            return false;
+        }
+        let user = &mut self.users[at];
+        match user.ring.unlock::<Audited>(password, &mut self.disk, &mut TaajRandom) {
+            Ok(how) => {
+                user.failures = 0;
+                match self.add_session(channel, number) {
+                    Ok(()) => {
+                        reply.push(if how == Unlocked::Made { MADE } else { OK });
+                        println!("[keyd] user {number}'s session: their ring {}", if how == Unlocked::Made { "made" } else { "unlocked" });
+                        true
+                    }
+                    Err(why) => {
+                        // add_session closed it. A ring no channel holds
+                        // is not left unlocked.
+                        if let Some(user) = self.users.iter_mut().find(|user| user.number == number) {
+                            if user.channels == 0 {
+                                user.ring.lock();
+                            }
+                        }
+                        reply.push(REFUSED);
+                        reply.extend_from_slice(why.as_bytes());
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = taaj::close(channel);
+                if error == Error::Forged {
+                    user.not_before = now + (BACKOFF << user.failures.min(BACKOFF_DOUBLINGS));
+                    user.failures = user.failures.saturating_add(1);
+                    println!("[keyd] user {number}'s session: a wrong password ({} in a row)", user.failures);
+                }
+                reply.push(status(error));
+                false
+            }
+        }
+    }
+
+    /// Rewrap (users-4): user `number`'s ring wrapped under `password`,
+    /// while a session of theirs holds it unlocked.
+    fn rewrap(&mut self, number: u32, password: &[u8], reply: &mut Vec<u8>) {
+        let at = self.users.iter().position(|user| user.number == number);
+        match at.map(|at| &self.users[at].ring) {
+            Some(ring) if ring.is_unlocked() => match ring.rewrap::<Audited>(password, &mut self.disk, &mut TaajRandom) {
+                Ok(()) => {
+                    println!("[keyd] user {number}'s ring wrapped under their new password");
+                    reply.push(OK);
+                }
+                Err(error) => reply.push(status(error)),
+            },
+            _ => match Ring::of_user(number).exists(&mut self.disk) {
+                Ok(true) => reply.push(LOCKED),
+                Ok(false) => reply.push(NO_SUCH),
+                Err(error) => reply.push(status(error)),
+            },
+        }
+    }
+
+    /// Retire (users-4): user `number`'s sessions and keys closed, their
+    /// ring locked and forgotten here, and its directory set aside.
+    fn retire(&mut self, number: u32, reply: &mut Vec<u8>) {
+        for index in 0..self.sessions.len() {
+            if self.sessions[index].as_ref().is_some_and(|session| session.user == number) {
+                self.drop_session(index);
+            }
+        }
+        if let Some(at) = self.users.iter().position(|user| user.number == number) {
+            self.users[at].ring.lock();
+            self.users.swap_remove(at);
+        }
+        self.drop_keys_of(Origin::User(number));
+        self.forget_waiters_of(Scope::User(number));
+        match self.disk.retire(number) {
+            Ok(true) => {
+                println!("[keyd] user {number}'s ring set aside, as /var/keys/users/{number}.retired");
+                reply.push(OK);
+            }
+            Ok(false) => reply.push(NO_SUCH),
+            Err(_) => reply.push(STORAGE),
+        }
+    }
+
     /// A made, opened or derived key handed out on `channel`, and the
     /// answer said: whether the channel is now the key's.
-    fn handed(&mut self, made: Result<(Kind, Secret, bool), Error>, channel: Option<Handle>, reply: &mut Vec<u8>) -> bool {
+    fn handed(&mut self, made: Result<(Kind, Secret, Origin), Error>, channel: Option<Handle>, reply: &mut Vec<u8>) -> bool {
         let Some(channel) = channel else {
             reply.push(REFUSED);
             return false;
         };
         match made {
-            Ok((kind, secret, kept)) => match self.add(channel, kind, secret, kept) {
+            Ok((kind, secret, origin)) => match self.add(channel, kind, secret, origin) {
                 Ok(()) => {
                     reply.push(OK);
                     reply.push(kind as u8);
@@ -421,7 +737,7 @@ impl Keyd {
     /// A request on the channel of the key in slot `index`.
     fn use_key(&mut self, index: usize, message: &[u8], handles: &[Handle], reply: &mut Vec<u8>) {
         let Some(key) = self.keys[index].as_ref() else { return };
-        let (kind, kept) = (key.kind, key.kept);
+        let (kind, origin) = (key.kind, key.origin);
         let new_channel = handles.get(1).copied();
         let result: Result<Vec<u8>, Error> = match protocol::Request::decode(message) {
             Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Audited>(&key.secret, aad, data, &mut TaajRandom),
@@ -433,11 +749,11 @@ impl Keyd {
             Some(protocol::Request::SignBlock(protocol::SignBlock { context, digest })) if matches!(kind, Kind::Sign | Kind::SignHybrid) => {
                 keyring::sign_block::<Audited>(&key.secret, kind, context.as_bytes(), digest, &mut TaajRandom)
             }
-            Some(protocol::Request::Describe(_)) => Ok([kind as u8, kept as u8].to_vec()),
+            Some(protocol::Request::Describe(_)) => Ok([kind as u8, (origin != Origin::Moment) as u8].to_vec()),
             Some(protocol::Request::Derive(protocol::Derive { kind: wanted, context })) if kind == Kind::Derive && new_channel.is_some() => {
                 let derived = Kind::from_u8(wanted)
                     .ok_or(Error::WrongKind)
-                    .and_then(|wanted| keyring::derive::<Audited>(&key.secret, wanted, context).map(|secret| (wanted, secret, kept)));
+                    .and_then(|wanted| keyring::derive::<Audited>(&key.secret, wanted, context).map(|secret| (wanted, secret, origin)));
                 // `handed` answers, and closes the channel if it is not
                 // the new key's.
                 if !self.handed(derived, new_channel, reply) {
@@ -500,6 +816,8 @@ fn main() -> i64 {
         failures: 0,
         not_before: 0,
         waiters: Vec::with_capacity(WAITERS_MAX),
+        users: Vec::with_capacity(USERS_MAX),
+        sessions: Vec::with_capacity(SESSIONS_MAX),
     };
     keyd.bind(requests, REQUESTS);
     keyd.bind(admin, ADMIN);
@@ -527,16 +845,22 @@ fn main() -> i64 {
         let Ok(Some(count)) = taaj::port_wait(port, &mut ready, None) else { return 3 };
         for &which in &ready[..count] {
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
-            let (channel, admin) = match which {
-                REQUESTS => (requests, false),
-                ADMIN => (admin, true),
+            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which & SESSION_BIT != 0;
+            let (channel, scope) = match which {
+                REQUESTS => (requests, Scope::Plain),
+                ADMIN => (admin, Scope::Admin),
                 HIBERNATE => match hibernate {
-                    Some(channel) => (channel, false),
+                    Some(channel) => (channel, Scope::Plain),
                     None => continue,
+                },
+                // A user's session channel (users-4), if still the one.
+                _ if session => match keyd.sessions.get(slot).and_then(Option::as_ref) {
+                    Some(held) if SESSION_BIT | port_key(slot, held.generation) == which => (held.channel, Scope::User(held.user)),
+                    _ => continue,
                 },
                 // A key's, if it is still the one the port spoke of.
                 _ => match keyd.keys.get(slot).and_then(Option::as_ref) {
-                    Some(key) if port_key(slot, key.generation) == which => (key.channel, false),
+                    Some(key) if port_key(slot, key.generation) == which => (key.channel, Scope::Plain),
                     _ => continue,
                 },
             };
@@ -552,6 +876,12 @@ fn main() -> i64 {
                 // Nobody holds keyring.hibernate's other end: init's, so
                 // it has gone; not listened to again.
                 Err(_) if which == HIBERNATE => continue,
+                // A session's holder let go (it ended): the user's ring
+                // locked if it was their last.
+                Err(_) if session => {
+                    keyd.drop_session(slot);
+                    continue;
+                }
                 Err(_) if which != REQUESTS && which != ADMIN => {
                     keyd.drop_key(slot);
                     continue;
@@ -564,9 +894,9 @@ fn main() -> i64 {
             let mut answer = handles[..given].first().copied();
             if answer.is_some() {
                 match which {
-                    REQUESTS | ADMIN => {
+                    _ if which == REQUESTS || which == ADMIN || session => {
                         // Kept to be answered later (WaitUnlocked).
-                        if keyd.request(admin, &message[..length], &handles[..given], &mut reply) {
+                        if keyd.request(scope, &message[..length], &handles[..given], &mut reply) {
                             answer = None;
                         }
                     }
@@ -589,6 +919,11 @@ fn main() -> i64 {
             // The request channels and a key still held: listen again.
             match which {
                 REQUESTS | ADMIN | HIBERNATE => keyd.bind(channel, which),
+                _ if session => {
+                    if keyd.sessions.get(slot).and_then(Option::as_ref).is_some_and(|held| SESSION_BIT | port_key(slot, held.generation) == which) {
+                        keyd.bind(channel, which);
+                    }
+                }
                 _ => {
                     if keyd.keys.get(slot).and_then(Option::as_ref).is_some_and(|key| port_key(slot, key.generation) == which) {
                         keyd.bind(channel, which);
