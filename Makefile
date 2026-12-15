@@ -4922,6 +4922,26 @@ endif
 
 # The sandbox-escape fuzzer (K248): programs handed a few handles with
 # few rights try every way past them; none may get one.
+# The view-escape fuzzer (K248's file step, escape-files-1): programs
+# handed only a user's view of the disk try every file request on paths
+# in, out of and around the home (scripts/viewescape-test.sh). How many
+# programs, rounds and the first seed: VIEWESCAPE_ARGS.
+VIEWESCAPE64_LOG   = $(BUILD_DIR)/viewescape64.log
+VIEWESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/viewescape.log
+VIEWESCAPE_ARGS   ?= 10 20 1
+viewescape64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/viewescape-test.sh x86_64 $(ISO64_IMG) $(VIEWESCAPE64_LOG).disk $(VIEWESCAPE64_LOG) $(USER_BIN)/viewescape $(VIEWESCAPE_ARGS)
+	@echo "viewescape64-test passed"
+
+aarch64-viewescape-test: kernel-aarch64 user-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/viewescape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(VIEWESCAPE_A64_LOG).disk $(VIEWESCAPE_A64_LOG) $(A64_USER_BIN)/viewescape $(VIEWESCAPE_ARGS)
+	@echo "aarch64-viewescape-test passed"
+else
+	@echo "NOTE: aarch64-viewescape-test skipped - it needs qemu-system-aarch64"
+endif
+
 ESCAPE64_LOG   = $(BUILD_DIR)/escape64.log
 ESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/escape.log
 escape64-test: iso64 user64 tfstool-rs
@@ -5647,6 +5667,8 @@ TEST64_PARTS = \
 	aarch64-fuzz-test \
 	escape64-test \
 	aarch64-escape-test \
+	viewescape64-test \
+	aarch64-viewescape-test \
 	smp64-test \
 	big64-test \
 	stage2-test \

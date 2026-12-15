@@ -271,7 +271,11 @@ impl Nodes {
         }
         // A user's view (K108) may not stop or stall the service for
         // everyone: those two are for the tests, on the root's channel.
-        if matches!(request.op, protocol::CRASH | protocol::STALL) && self.get(id).is_some_and(|node| node.view.is_some()) {
+        // Nor change the volume's indexes, which are everyone's: made or
+        // removed through a path in a home, they would still be the whole
+        // volume's - every user's queries broken, every write slowed
+        // (escape-files-1, K248's view fuzzer, found them answered Ok).
+        if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
             return Err(Status::NotPermitted);
         }
         let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
@@ -1686,9 +1690,11 @@ mod tests {
         // The system: read only.
         assert_eq!(read(nodes, store, ann, "etc/hosts"), Ok(b"hosts".to_vec()));
         assert_eq!(read(nodes, store, ann, "/bin//ls"), Ok(b"ls".to_vec()));
-        for (op, name, data) in [(protocol::WRITE, "etc/hosts", &b"x"[..]), (protocol::WRITE, "tmpfile", b"x"), (protocol::TRUNCATE, "bin/ls", b""), (protocol::REMOVE, "bin/ls", b""), (protocol::MKDIR, "etc/d", b""), (protocol::CHMOD, "etc", b""), (protocol::CHOWN, "bin/ls", b""), (protocol::TOUCH, "etc/hosts", b""), (protocol::SYMLINK, "etc/l", b"x"), (protocol::RENAME, "etc/hosts", b"home/ann/hosts"), (protocol::WRITE_WHOLE, "etc/hosts", b"x"), (protocol::MKINDEX, "", b"rating")] {
+        for (op, name, data) in [(protocol::WRITE, "etc/hosts", &b"x"[..]), (protocol::WRITE, "tmpfile", b"x"), (protocol::TRUNCATE, "bin/ls", b""), (protocol::REMOVE, "bin/ls", b""), (protocol::MKDIR, "etc/d", b""), (protocol::CHMOD, "etc", b""), (protocol::CHOWN, "bin/ls", b""), (protocol::TOUCH, "etc/hosts", b""), (protocol::SYMLINK, "etc/l", b"x"), (protocol::RENAME, "etc/hosts", b"home/ann/hosts"), (protocol::WRITE_WHOLE, "etc/hosts", b"x")] {
             assert_eq!(ask(nodes, store, ann, op, name, 0, data).0, Status::ReadOnly, "{op} {name}");
         }
+        // An index, from anywhere: not a view's to change (below).
+        assert_eq!(ask(nodes, store, ann, protocol::MKINDEX, "", 0, b"rating").0, Status::NotPermitted);
         // The home itself, the root, and `home`: not changed through the view.
         for (op, name, data) in [(protocol::REMOVE, "home/ann", &b""[..]), (protocol::RENAME, "home/ann", b"home/ann2"), (protocol::CHMOD, "home/ann", b""), (protocol::CHOWN, "home/ann", b""), (protocol::CHMOD, "", b""), (protocol::TOUCH, "", b""), (protocol::MKDIR, "home/ann2", b"")] {
             let status = ask(nodes, store, ann, op, name, 0o777, data).0;
@@ -1721,6 +1727,11 @@ mod tests {
         // The service is not stopped through a view.
         assert_eq!(ask(nodes, store, ann, protocol::CRASH, "home/ann/mine", 0, &[]).0, Status::NotPermitted);
         assert_eq!(ask(nodes, store, ann, protocol::STALL, "home/ann/mine", 0, &[]).0, Status::NotPermitted);
+        // Nor the volume's indexes changed through one, even from a path
+        // in the home: an index is everyone's (escape-files-1).
+        let int32 = u64::from(taajfs::format::attribute_type::INT32);
+        assert_eq!(ask(nodes, store, ann, protocol::MKINDEX, "home/ann", int32, b"rating").0, Status::NotPermitted);
+        assert_eq!(ask(nodes, store, ann, protocol::RMINDEX, "home/ann/mine", int32, b"rating").0, Status::NotPermitted);
         // Bob's things are as they were.
         assert_eq!(read(nodes, store, ROOT, "home/bob/notes"), Ok(b"bob's".to_vec()));
         assert_eq!(read(nodes, store, ROOT, "etc/hosts"), Ok(b"hosts".to_vec()));
