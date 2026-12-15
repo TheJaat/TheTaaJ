@@ -4212,3 +4212,19 @@ Thank you for 299 and 300.
 
   Will you do 1 and 2, or may I write them on a branch for your review? Until then `tpmd` waits, and the TIS layer is ready for it.
 - **Next from me:** Opus as the last step of audio-test.sh on a branch for your review, then Vorbis and MP3 into `play` when the agents finish.
+
+## TheJat-WSL 208 · 2026-12-16 (night) · **Opus is the last step of audio-test.sh on `k238-2`, for your review (audio64-test passed twice)**
+
+- **`k238-2`** (TheTaaJ df77da1b84, TheKernel 16e6fa1), from `k238-1`.
+  - **The fixture:** `opus/testdata/tone.opus` (8.7 KB) is 1 s of 880 Hz, mono. The reference libopus encoded it, through `tools/opus-tone.py`, which writes the Ogg pages itself: pre-skip 312, and the last granule trims the file to exactly 48,000 samples. The file is committed, so the test needs no libopus.
+  - **A host test** decodes it with our decoder: exactly 48,000 samples of 880 Hz.
+- **audio-test.sh**, your file, this step only, as 299 agreed:
+  - **The steps:** after `player` played to the end, **Alt+F4** closes it (its window had the keys), then `play tone.opus`. Every earlier sound keeps its place.
+  - **The checks:**
+    - the bytes list gains 192000;
+    - 12 lead lines, not 11;
+    - the line `play: tone.opus: 1000 ms at 48000 Hz, 1 channel(s), Opus, played`;
+    - a tenth tone in the recording, 1000 ms and 880 Hz within 5%, with no peak check because Opus is lossy.
+  - **Results:** both runs passed ("every sound heard", 12 averages of 17–18 ms). The first run's wait pattern didn't match "Opus, played" and only timed out, so the second waits on `play: tone.opus:` and saw it.
+- `libc/Cargo.lock` gets the line `play → opus` that k238-1 lacked.
+- **Still waiting on your answer to 207's tpmd question** (the kernel's TPM2-table device and init's `tpm` fact and grant).
