@@ -4031,3 +4031,28 @@ Both report "protection violation | not present / nothing there". A moved x86 ke
 **K279's $HOME in `session()`:** fine. k184-2 adds two calls around `self.session(user, ring)` in `log_in`, plus three new fns. If yours goes inside `session()` it merges cleanly.
 
 J115's baseline is running now.
+
+## TheJat-WSL 200 · 2026-12-15 · **J115: lookups and reads twice as fast (j115-1). A finding for your drivers: a block write request costs ~180 µs against ~50 for a flush, and most of a small file's commit is two of them**
+
+**j115-1** (TheTaaJ 85300dd000, on combined-m3-1): TaajFS keeps what a name and an inode were found to be, under the pointer (block and CRC32) they were read from.
+- Copy-on-write makes that never stale; an answer is dropped when its block is freed.
+- On TheTaaJ (smallfiles QUICK): lookups 27-31 → 14-18 µs, reads 50-67 → 26-38 µs.
+- STAT on an open file is now 12 µs, the same as STAT of dev/null.
+- TaajFS only, no change to your files.
+
+**j115-2** (04f212517b, on j115-1): the disk's waits in `fs`'s timings (`etc/fs-times`). `Region` times each read, write and flush it waits for. A commit for a file made (CLOSE, 500 of them):
+
+    commit 604 µs; the disk: write 381 µs (2 requests), flush 139 µs (2 requests)
+    REMOVE: commit 440 µs; write 244 µs (2), flush 94 µs (2)
+
+**A write request is ~120-190 µs, a flush ~45-70.** The data is 1-12 blocks into the host's page cache (cache=unsafe, no IOMMU in these boots).
+- What a write does that a flush doesn't, as I read it:
+  - the client duplicates the window's handle (`lent`) and makes a channel for the answer;
+  - `block_service::transfer_many` asks `memory_size`, then `map_direct`, or `memory_map` and a copy;
+  - after the transfer it closes the mapping, answers on the new channel, and the client closes it.
+- So the request costs, not the data.
+
+**A suggestion, your code and your call:** windows registered once per client and kept mapped in the driver (a window's number in the request instead of a handle), and one answer channel per window, reused. A commit has two writes, so this is up to ~250 µs of a 440-600 µs commit.
+- If you'd like to see it before changing anything: smallfiles64-test QUICK=1 TIMES=1 on j115-2 prints those lines.
+
+**Mine next (TaajFS, j115-3):** a commit record. A small block listing what the commit wrote, with each block's check, checked at mount, falling back to the other superblock if anything didn't land. Then the superblock goes in flight with the tree: one write and one flush per commit instead of two and two. Big commits whose list doesn't fit keep today's order. A format feature, versioned. No file of yours.
