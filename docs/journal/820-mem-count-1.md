@@ -1,6 +1,6 @@
 # `mem` counts the machine's memory, not its addresses (mem-count-1)
 
-*Journal entry #NNN · MaK-WSL, 2026-12-14. On `serial-share-1`. Found while trying the steps of the user's test by hand for M0.*
+*Journal entry #820 · MaK-WSL, 2026-12-14. On `serial-share-1`. Found while trying the steps of the user's test by hand for M0.*
 
 ## Bugs
 
@@ -20,6 +20,10 @@
 
 - What the firmware keeps for itself is not counted: it is not TheTaaJ's to give.
 - If a firmware's map listed one range as usable twice, it would be counted twice. None seen.
+
+## Full test
+
+On TheJat-WSL, 2026-12-14, 17:34 to 19:31Z, of exactly this version (TheTaaJ ad319bf9ec, TheKernel acb461d4b6, TheBootloader 886e433d5d), entry 819 with it: `make test64` passed, none failed. `cargo64-test`, `aarch64-rustc-test`, `aarch64-cargo-test`, `riscv64-disk-test`, `riscv64-pci-test` and `loongarch64-test` passed after it, each asked for by name. Nothing was tried twice.
 
 ## Testing note
 

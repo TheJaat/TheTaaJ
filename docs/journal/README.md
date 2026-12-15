@@ -823,6 +823,11 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 813 | [Shrinking an encrypted TaajFS volume: its seal tree moved inside the old end (shrink-2, J118)](813-shrink-2.md) | written | `c1cdf415` (TheKernel `9c85e60`) |
 | 814 | [taajfs's tests: faster under coverage, and the error paths tested (taajfs-tests-1)](814-taajfs-tests-1.md) | written | `b5b877fc` (TheKernel `9c85e60`) |
 | 815 | [night-c2: the three shrink branches on main, and what the merge left out](815-night-c2.md) | written | `3885f9e3` (TheKernel `9c85e60`) |
+| 816 | [Memory low said at once, and a sound test that knows an underrun (k50-pressure-1)](816-k50-pressure-1.md) | written | `098c19df` (TheKernel `0fb74a2`) |
+| 817 | [Six more tests that a busy host could fail (j95-flaky-2)](817-j95-flaky-2.md) | written | `d06c18ed` (TheKernel `0fb74a2`) |
+| 818 | [The clock goes before the serial port (serial-tick-1)](818-serial-tick-1.md) | written | `0a974615` (TheKernel `0fb74a2`) |
+| 819 | [The serial port gets half a tick, not all of it (serial-share-1)](819-serial-share-1.md) | written | `766db1d1` (TheKernel `acb461d`) |
+| 820 | [`mem` counts the machine's memory, not its addresses (mem-count-1)](820-mem-count-1.md) | written | `eb0379ac` (TheKernel `acb461d`) |
 
 ## How to run what the entries describe
 

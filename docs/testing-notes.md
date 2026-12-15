@@ -14248,3 +14248,47 @@ On night-b8, boot64-test's `cexec` check passes. On a base without cexec-path-1 
 
 - `cd fileserver && cargo test mounts`
 - `make shrink64-test`, `make aarch64-shrink-test`: two boots each, the second with an encrypted volume at /mnt.
+
+---
+
+## 816 · Memory low said at once, and a sound test that knows an underrun (k50-pressure-1)
+
+[The entry](journal/816-k50-pressure-1.md)
+
+- `make boot64-test aarch64-test` (the self-test), `bigmem64-test aarch64-bigmem-test swap64-test`, `audio64-test`.
+- `make repeat PARTS="bigmem64-test audio64-test" TIMES=20`.
+
+---
+
+## 817 · Six more tests that a busy host could fail (j95-flaky-2)
+
+[The entry](journal/817-j95-flaky-2.md)
+
+- `make audio64-test aarch64-keys-test aarch64-test intremap64-test boot64-test hibernate64-test`.
+- Then J95's rounds go on with these in.
+
+---
+
+## 818 · The clock goes before the serial port (serial-tick-1)
+
+[The entry](journal/818-serial-tick-1.md)
+
+- `make logspace64-test`. The watchdog's `KERNEL HUNG` or a long `CPU 0 had no tick for` in a flood of output is this.
+
+---
+
+## 819 · The serial port gets half a tick, not all of it (serial-share-1)
+
+[The entry](journal/819-serial-share-1.md)
+
+- No test of its own in `make test64`. By hand: `logcheck flood 65536` typed on a machine with two CPUs; `[init] ... has not answered` must not come.
+- `hibernate64-test`: a first line of the resumed kernel's that begins inside another line is bug 2.
+- `clib was stopped` in a boot's log is bug 3: the keys ran ahead.
+
+---
+
+## 820 · `mem` counts the machine's memory, not its addresses (mem-count-1)
+
+[The entry](journal/820-mem-count-1.md)
+
+- No check of its own in `make test64`. By hand: `mem` on `make run-aarch64-screen` says 512 MiB in all.
