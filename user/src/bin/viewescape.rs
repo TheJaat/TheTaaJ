@@ -165,10 +165,14 @@ const SERVICES: [u8; 12] = [
 ];
 
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    // The command line read once: `command_line` takes the startup
+    // message off its channel, so a second call would find the next
+    // one, not this (MaK-WSL's 303). Its file goes to `parent`.
+    let line = taaj::command_line();
+    let arguments = line.arguments;
     match arguments.first().map(String::as_str) {
         Some("child") => child(&arguments[1..]),
-        _ => parent(&arguments),
+        _ => parent(&arguments, line.file),
     }
 }
 
@@ -618,7 +622,7 @@ fn fingerprint(files: &Files, path: &str) -> String {
 
 const WATCHED: [&str; 9] = ["", "home", BOB, BOB_FILE, "etc", PRIVATE, PRIVATE_FILE, SYSTEM_FILE, "bin"];
 
-fn parent(arguments: &[String]) -> i64 {
+fn parent(arguments: &[String], own_file: Option<String>) -> i64 {
     let children = arguments.first().and_then(|s| s.parse().ok()).unwrap_or(10u64);
     let rounds = arguments.get(1).and_then(|s| s.parse().ok()).unwrap_or(20u64);
     let base = match arguments.get(2).map(String::as_str) {
@@ -638,7 +642,7 @@ fn parent(arguments: &[String]) -> i64 {
         println!("viewescape: init would not be asked for");
         return 2;
     };
-    let file = taaj::command_line().file.unwrap_or_else(|| String::from("/viewescape"));
+    let file = own_file.unwrap_or_else(|| String::from("/viewescape"));
     let Some(image) = read(&files, file.trim_start_matches('/')) else {
         println!("viewescape: cannot read {file}");
         return 2;

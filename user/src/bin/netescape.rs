@@ -79,10 +79,14 @@ const CHILD_TAG: &[u8] = b"from-the-child";
 const LOOPBACK: Ipv4 = Ipv4([127, 0, 0, 1]);
 
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    // The command line read once: `command_line` takes the startup
+    // message off its channel, so a second call would find the next
+    // one, not this (MaK-WSL's 303). Its file goes to `parent`.
+    let line = taaj::command_line();
+    let arguments = line.arguments;
     match arguments.first().map(String::as_str) {
         Some("child") => child(&arguments[1..]),
-        _ => parent(&arguments),
+        _ => parent(&arguments, line.file),
     }
 }
 
@@ -682,7 +686,7 @@ fn parse_report(report: &str) -> Option<(u64, u64, u64, u64)> {
     }
 }
 
-fn parent(arguments: &[String]) -> i64 {
+fn parent(arguments: &[String], own_file: Option<String>) -> i64 {
     let children = arguments.first().and_then(|s| s.parse().ok()).unwrap_or(6u64);
     let rounds = arguments.get(1).and_then(|s| s.parse().ok()).unwrap_or(20u64);
     let base = match arguments.get(2).map(String::as_str) {
@@ -704,7 +708,7 @@ fn parent(arguments: &[String]) -> i64 {
     };
     // Its own file: as the command line names it, or where a package
     // puts it (J100: bin/NAME), or at the root.
-    let named = taaj::command_line().file;
+    let named = own_file;
     let tried = named.iter().cloned().chain([String::from("/bin/netescape"), String::from("/netescape")]);
     let Some((file, image)) = tried.into_iter().find_map(|file| read(&files, file.trim_start_matches('/')).map(|image| (file, image))) else {
         println!("netescape: cannot read its own file ({named:?}, /bin/netescape, /netescape)");
