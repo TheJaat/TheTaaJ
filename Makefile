@@ -2449,6 +2449,9 @@ kernel64-test:
 	@# Opus (K238): the RFC 8251 vectors too if OPUS_VECTORS names them
 	@# (tools/opus-vectors.sh fetches them once and says where).
 	cd opus && cargo test --release
+	@# Vorbis (K238, k238-3): 16 files from libvorbisenc, matched against
+	@# libvorbis's own decoding (vorbis/tools/vorbis-fixtures.py made them).
+	cd vorbis && cargo test --release
 	cd wav && cargo test
 	$(MAKE) libc-test
 

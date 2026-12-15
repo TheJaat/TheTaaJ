@@ -37,6 +37,7 @@ html = { path = "../html" }
 flac = { path = "../flac" }
 # K238: Opus and Ogg Opus, for play.
 opus = { path = "../opus" }
+vorbis = { path = "../vorbis" }
 wav = { path = "../wav" }
 script = { path = "../script" }
 heap = { path = "../heap" }

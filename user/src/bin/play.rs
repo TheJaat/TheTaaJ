@@ -1,5 +1,9 @@
-//! `play FILE`: a WAV, FLAC or Ogg Opus file on the sound card
-//! (TheTaaJ K48's first half; FLAC and Opus K238). Opus (the `opus`
+//! `play FILE`: a WAV, FLAC, Ogg Opus or Ogg Vorbis file on the sound
+//! card (TheTaaJ K48's first half; FLAC, Opus and Vorbis K238). Vorbis
+//! (the `vorbis` crate, k238-3): any rate, one to eight channels,
+//! decoded a packet at a time as its pages come. Ogg's channels of
+//! more than two are in Vorbis's order (L C R ...), put in the WAVE and
+//! FLAC order the mixer folds (`to_wave_order`). Opus (the `opus`
 //! crate): 48 kHz, one to eight channels (more than two sent all, if
 //! what plays them takes them, else the first two), its pre-skip and
 //! end trimmed, its output gain applied. WAV: PCM of 8 to 32 bits, 32 or 64-bit
@@ -113,6 +117,123 @@ impl Flac {
 /// is at most 65307 bytes; more is not Ogg.
 const OPUS_PENDING_MOST: usize = 1 << 20;
 
+/// Where each channel of an Ogg file - Vorbis's order, which Opus's
+/// mapping family 1 uses too (Vorbis I 4.3.9) - goes in the WAVE and
+/// FLAC order the mixer folds (hda::mix): for each channel sent, the
+/// Ogg channel it is. So the first two are always front left and right.
+fn to_wave_order(channels: usize) -> &'static [usize] {
+    match channels {
+        // L C R -> L R C
+        3 => &[0, 2, 1],
+        // FL C FR RL RR -> FL FR C RL RR
+        5 => &[0, 2, 1, 3, 4],
+        // FL C FR RL RR LFE -> FL FR C LFE RL RR
+        6 => &[0, 2, 1, 5, 3, 4],
+        // FL C FR SL SR RC LFE -> FL FR C LFE RC SL SR
+        7 => &[0, 2, 1, 6, 5, 3, 4],
+        // FL C FR SL SR RL RR LFE -> FL FR C LFE RL RR SL SR
+        8 => &[0, 2, 1, 7, 5, 6, 3, 4],
+        // 1, 2 and 4 (FL FR RL RR) are the same in both.
+        _ => &[0, 1, 2, 3],
+    }
+}
+
+/// `frame`'s first `kept` channels in the WAVE order, as little-endian
+/// 16-bit samples.
+fn put_frame(frame: &[i16], kept: usize, out: &mut Vec<u8>) {
+    let order = to_wave_order(frame.len());
+    for &from in &order[..kept] {
+        out.extend_from_slice(&frame[from].to_le_bytes());
+    }
+}
+
+/// Starts the card for an Ogg file of `channels` at `rate`: all of them
+/// if what plays them takes them (K242's mixer folds 5.1 and 7.1), else
+/// the first two. How many are sent.
+fn start_ogg(card: &Audio, rate: u32, channels: usize) -> Result<usize, AudioError> {
+    let mut kept = channels;
+    if channels > 2 && card.start_bits(rate, channels as u8, 16).is_err() {
+        kept = 2;
+    }
+    if kept <= 2 {
+        card.start(rate, kept as u8)?;
+    }
+    Ok(kept)
+}
+
+/// An Ogg Vorbis file being played (k238-3).
+struct Vorbis {
+    decoder: vorbis::Decoder,
+    /// The file's bytes not yet given to the decoder.
+    pending: Vec<u8>,
+    decoded: Vec<i16>,
+    out: Vec<u8>,
+    /// Known once the headers are read: the card is started then.
+    rate: u32,
+    channels: usize,
+    kept: usize,
+    frames: u64,
+}
+
+impl Vorbis {
+    /// Gives the decoder what it takes of `pending`, decodes every packet
+    /// it can, and sends what they gave a message at a time (all of it
+    /// if `last`).
+    fn pump(&mut self, card: &Audio, last: bool) -> Result<(), State> {
+        let mut used = 0;
+        loop {
+            self.decoded.clear();
+            match self.decoder.next_i16(&mut self.decoded) {
+                Ok(Some(n)) => {
+                    if self.channels == 0 {
+                        if let Some(info) = self.decoder.info() {
+                            self.rate = info.rate;
+                            self.channels = info.channels;
+                            self.kept = start_ogg(card, info.rate, info.channels).map_err(State::CardFailed)?;
+                        }
+                    }
+                    if n == 0 {
+                        continue;
+                    }
+                    self.frames += n as u64;
+                    for frame in self.decoded.chunks(self.channels) {
+                        put_frame(frame, self.kept, &mut self.out);
+                    }
+                    let whole = self.out.len() - self.out.len() % SAMPLES_MAX;
+                    if whole > 0 {
+                        card.samples(&self.out[..whole]).map_err(State::CardFailed)?;
+                        self.out.drain(..whole);
+                    }
+                }
+                Ok(None) if self.decoder.finished() => break,
+                Ok(None) => {
+                    let taken = self.decoder.push(&self.pending[used..]);
+                    if taken == 0 {
+                        break;
+                    }
+                    used += taken;
+                }
+                // As for Opus: a page or a packet that is not right ends
+                // the playing, with the decoder's words for it.
+                Err(vorbis::Error::NotVorbis) => return Err(State::Failed("an Ogg file, but neither Opus nor Vorbis")),
+                Err(why) => return Err(State::Failed(why.describe())),
+            }
+        }
+        self.pending.drain(..used);
+        if self.pending.len() > OPUS_PENDING_MOST {
+            return Err(State::Failed("an Ogg page larger than any can be"));
+        }
+        if last {
+            card.samples(&self.out).map_err(State::CardFailed)?;
+            self.out.clear();
+            if !self.decoder.finished() {
+                return Err(State::Failed(if self.channels == 0 { "it ends in its Vorbis headers" } else { "it ends before its last Ogg page" }));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// An Ogg Opus file being played.
 struct Opus {
     stream: opus::ogg::Stream,
@@ -138,10 +259,10 @@ impl Opus {
                 Ok(Some((n, samples))) => {
                     used += n;
                     self.frames += samples as u64;
+                    // In the WAVE order (k238-3: before, more than two
+                    // channels went to the mixer in Vorbis's order).
                     for frame in self.decoded.chunks(self.channels) {
-                        for &sample in &frame[..self.kept] {
-                            self.out.extend_from_slice(&sample.to_le_bytes());
-                        }
+                        put_frame(frame, self.kept, &mut self.out);
                     }
                     let whole = self.out.len() - self.out.len() % SAMPLES_MAX;
                     if whole > 0 {
@@ -183,6 +304,7 @@ enum State {
     Flac(alloc::boxed::Box<Flac>),
     OpusHeader(Vec<u8>),
     Opus(alloc::boxed::Box<Opus>),
+    Vorbis(alloc::boxed::Box<Vorbis>),
     Done,
     Failed(&'static str),
     CardFailed(AudioError),
@@ -215,7 +337,8 @@ fn main() -> i64 {
             if bytes.is_empty() && (piece.starts_with(b"fLaC") || piece.starts_with(b"ID3")) {
                 state = State::FlacHeader(Vec::new());
             } else if bytes.is_empty() && piece.starts_with(b"OggS") {
-                // An Ogg file: Opus, if its first page says OpusHead.
+                // An Ogg file: Opus, if its first page says OpusHead;
+                // else Vorbis (k238-3).
                 state = State::OpusHeader(Vec::new());
             }
         }
@@ -228,8 +351,12 @@ fn main() -> i64 {
             match opus::ogg::header(bytes) {
                 Ok(None) => return,
                 Err(opus::Error::NotOpus) => {
-                    state = State::Failed("an Ogg file, but not Opus (Ogg Vorbis is not played yet)");
-                    return;
+                    // The decoder knows its own first page: it is given
+                    // what came, and starts the card once its headers
+                    // are read.
+                    let pending = core::mem::take(bytes);
+                    state = State::Vorbis(alloc::boxed::Box::new(Vorbis { decoder: vorbis::Decoder::new(), pending, decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, kept: 0, frames: 0 }));
+                    piece = &[];
                 }
                 Err(why) => {
                     state = State::Failed(why.describe());
@@ -237,18 +364,13 @@ fn main() -> i64 {
                 }
                 Ok(Some((head, start))) => {
                     let channels = head.channels;
-                    // More than two channels: all of them, if what plays
-                    // them takes them (K242's mixer folds 5.1 and 7.1).
-                    let mut kept = channels;
-                    if channels > 2 && card.start_bits(48000, channels as u8, 16).is_err() {
-                        kept = 2;
-                    }
-                    if kept <= 2 {
-                        if let Err(why) = card.start(48000, kept as u8) {
+                    let kept = match start_ogg(&card, 48000, channels) {
+                        Ok(kept) => kept,
+                        Err(why) => {
                             state = State::CardFailed(why);
                             return;
                         }
-                    }
+                    };
                     let stream = match opus::ogg::Stream::new(head) {
                         Ok(stream) => stream,
                         Err(why) => {
@@ -265,6 +387,13 @@ fn main() -> i64 {
         if let State::Opus(o) = &mut state {
             o.pending.extend_from_slice(piece);
             if let Err(failed) = o.pump(&card, false) {
+                state = failed;
+            }
+            return;
+        }
+        if let State::Vorbis(v) = &mut state {
+            v.pending.extend_from_slice(piece);
+            if let Err(failed) = v.pump(&card, false) {
                 state = failed;
             }
             return;
@@ -382,6 +511,17 @@ fn main() -> i64 {
             Err(failed) => state = failed,
         }
     }
+    // A Vorbis file: what is left of it.
+    let mut vorbis_played = None;
+    if let State::Vorbis(v) = &mut state {
+        match v.pump(&card, true) {
+            Ok(()) => {
+                vorbis_played = Some((v.frames, v.rate, v.channels));
+                state = State::Done;
+            }
+            Err(failed) => state = failed,
+        }
+    }
     // An Opus file: what is left of it.
     let mut opus_played = None;
     if let State::Opus(o) = &mut state {
@@ -424,11 +564,16 @@ fn main() -> i64 {
             eprintln!("play: {}", why.describe());
             return 1;
         }
-        State::Samples { .. } | State::Flac(_) | State::Opus(_) => unreachable!(),
+        State::Samples { .. } | State::Flac(_) | State::Opus(_) | State::Vorbis(_) => unreachable!(),
     }
     if let Err(why) = card.drain() {
         eprintln!("play: {}", why.describe());
         return 1;
+    }
+    if let Some((frames, rate, channels)) = vorbis_played {
+        let rate = u64::from(rate);
+        println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), Vorbis, played", (frames * 1000 + rate / 2) / rate);
+        return 0;
     }
     if let Some((frames, channels)) = opus_played {
         println!("play: {name}: {} ms at 48000 Hz, {channels} channel(s), Opus, played", (frames + 24) / 48);

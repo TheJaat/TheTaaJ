@@ -24,6 +24,7 @@ image = { path = "../image" }
 pattern = { path = "../pattern" }
 flac = { path = "../flac" }
 opus = { path = "../opus" }
+vorbis = { path = "../vorbis" }
 wav = { path = "../wav" }
 crypto = { path = "../crypto" }
 ssh = { path = "../ssh" }

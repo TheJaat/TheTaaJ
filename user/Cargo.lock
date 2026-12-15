@@ -306,6 +306,7 @@ dependencies = [
  "usb",
  "users",
  "virtio",
+ "vorbis",
  "vsound",
  "wav",
 ]
@@ -319,6 +320,10 @@ dependencies = [
 
 [[package]]
 name = "virtio"
+version = "0.1.0"
+
+[[package]]
+name = "vorbis"
 version = "0.1.0"
 
 [[package]]
