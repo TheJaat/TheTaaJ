@@ -1,0 +1,326 @@
+//! The system disk's lock (K109, k109-2; `docs/design/disk-encryption.md`):
+//! an encrypted system disk with user slots, opened by a user's password
+//! at the log-in, and its slots kept as users are made, changed and
+//! removed.
+//!
+//! The file service serves two names of `idl/files_unlock.idl`.
+//! - `files.unlock`: init's shell, which is the log-in, takes Unlock.
+//! - `files.slots`: init's shell and an administrator's session take
+//!   SlotAdd and SlotRemove.
+//!
+//! Both take State. The service decodes the messages (`protocols`). This
+//! is what it does with them, tested on the host: the statuses, the
+//! checks on a name and a password, and the changes to the slots. The
+//! slots themselves are TaajFS's (`taajfs::slots`, `seal::Sealed`).
+//!
+//! Argon2id is given, as `derive`: it runs where the caller can afford
+//! 64 MiB, and nothing here depends on how. The password is never kept:
+//! it goes to `derive`, and the caller wipes its copy.
+
+use taajfs::seal::{Crypto, OpenError, Sealed};
+use taajfs::slots::{Costs, NEW_COSTS};
+use taajfs::{BlockDevice, Cache};
+
+use crate::disk::DiskStore;
+
+/// What every request is answered (`idl/files_unlock.idl`).
+pub const OK: u8 = 0;
+/// Not on this channel, or the disk is already unlocked.
+pub const REFUSED: u8 = 1;
+/// A wrong name or password: the same for both, after the same work.
+pub const WRONG: u8 = 2;
+/// The slots or the volume were changed or damaged (the log says which).
+pub const DAMAGED: u8 = 3;
+/// All 32 slots are in use.
+pub const FULL: u8 = 4;
+/// The last slot is never removed: no password would open the disk.
+pub const LAST: u8 = 5;
+/// No slot by that name.
+pub const NO_SUCH: u8 = 6;
+/// The disk is not encrypted with user slots.
+pub const PLAIN: u8 = 7;
+/// The disk is not unlocked yet.
+pub const LOCKED: u8 = 8;
+/// The disk failed the write.
+pub const DISK: u8 = 9;
+/// Not a name of 1 to 64 bytes, or a password of 1 to 1024.
+pub const BAD: u8 = 10;
+
+/// State's answer: what the disk is.
+pub const STATE_PLAIN: u8 = 0;
+pub const STATE_LOCKED: u8 = 1;
+pub const STATE_UNLOCKED: u8 = 2;
+
+/// The longest name: a user's name (users-3) is shorter.
+pub const NAME_MAX: usize = 64;
+/// The longest password taken. Argon2id takes any length, but a message
+/// that big is no password.
+pub const PASSWORD_MAX: usize = 1024;
+
+/// The status's words, for the log and the shell.
+pub fn describe(status: u8) -> &'static str {
+    match status {
+        OK => "done",
+        REFUSED => "not asked on this name, or the disk is already unlocked",
+        WRONG => "wrong name or password",
+        DAMAGED => "the disk's user slots are damaged or were changed",
+        FULL => "every user slot is in use",
+        LAST => "the last user slot is never removed",
+        NO_SUCH => "no user slot by that name",
+        PLAIN => "the disk is not encrypted",
+        LOCKED => "the disk is locked until someone logs in",
+        DISK => "the disk failed the write",
+        BAD => "a name of 1 to 64 bytes and a password of 1 to 1024",
+        _ => "an answer this program does not know",
+    }
+}
+
+/// Whether a request's name and password may be used. Each is refused
+/// before any Argon2id work: nothing about the disk is told by it.
+pub fn valid(name: &str, password: Option<&[u8]>) -> bool {
+    (1..=NAME_MAX).contains(&name.len()) && !name.contains('\0') && password.is_none_or(|p| (1..=PASSWORD_MAX).contains(&p.len()))
+}
+
+/// What an open that failed is answered.
+pub fn open_status(error: &OpenError) -> u8 {
+    match error {
+        OpenError::WrongKey(_) => WRONG,
+        OpenError::NotEncrypted => PLAIN,
+        OpenError::Damaged(_) => DAMAGED,
+        OpenError::Device(_) => DISK,
+    }
+}
+
+/// The locked disk opened by `name`'s `password`: the volume's device
+/// unlocked, or the status and the device again for the next try. One
+/// `derive` run whatever the name (`Sealed::try_open_user`), with a new
+/// slot's costs for a name with no slot.
+pub fn unlock<D: BlockDevice, C: Crypto>(
+    device: D,
+    crypto: C,
+    name: &str,
+    password: &[u8],
+    mut derive: impl FnMut(&[u8], &Costs, &[u8; 16]) -> [u8; 32],
+) -> Result<Sealed<D, C>, (u8, Option<&'static str>, D)> {
+    if !valid(name, Some(password)) {
+        return Err((BAD, None, device));
+    }
+    Sealed::try_open_user(device, crypto, name, NEW_COSTS, |costs, salt| derive(password, costs, salt)).map_err(|(error, device)| {
+        let why = match error {
+            OpenError::Damaged(why) => Some(why),
+            _ => None,
+        };
+        (open_status(&error), why, device)
+    })
+}
+
+/// `name`'s slot made, or its password changed: the master key wrapped
+/// under `password`'s Argon2id with a new slot's costs and `salt` (new
+/// and random, the caller's), and committed before the answer.
+pub fn add_slot<D: BlockDevice, C: Crypto>(
+    store: &mut DiskStore<Cache<Sealed<D, C>>>,
+    name: &str,
+    password: &[u8],
+    salt: [u8; 16],
+    derive: impl FnOnce(&[u8], &Costs, &[u8; 16]) -> [u8; 32],
+) -> u8 {
+    if !valid(name, Some(password)) {
+        return BAD;
+    }
+    if !store.device().device().has_user_slots() {
+        return PLAIN;
+    }
+    let mut wrap_key = derive(password, &NEW_COSTS, &salt);
+    let changed = store.change_device(|cache| cache.device_mut().set_user_slot(name, &wrap_key, NEW_COSTS, salt));
+    wrap_key.fill(0);
+    match changed {
+        Ok(Ok(())) => OK,
+        Ok(Err("every user slot is in use")) => FULL,
+        Ok(Err(_)) => BAD,
+        Err(_) => DISK,
+    }
+}
+
+/// `name`'s slot removed, and committed before the answer. Never the
+/// last.
+pub fn remove_slot<D: BlockDevice, C: Crypto>(store: &mut DiskStore<Cache<Sealed<D, C>>>, name: &str) -> u8 {
+    if !valid(name, None) {
+        return BAD;
+    }
+    if !store.device().device().has_user_slots() {
+        return PLAIN;
+    }
+    match store.change_device(|cache| cache.device_mut().remove_user_slot(name)) {
+        Ok(Ok(())) => OK,
+        Ok(Err("no user slot by that name")) => NO_SUCH,
+        Ok(Err(_)) => LAST,
+        Err(_) => DISK,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use alloc::rc::Rc;
+    use alloc::vec::Vec;
+    use core::cell::{Cell, RefCell};
+    use taajfs::seal::Crypto;
+    use taajfs::{format_encrypted, MemDevice, Volume};
+
+    const ID: [u8; 16] = *b"fs-unlock-test!!";
+
+    /// Not cryptography: the logic only. TaajFS's own tests seal with the
+    /// real ciphers (taajfs/tests/slots.rs).
+    #[derive(Clone)]
+    struct Toy(Rc<Cell<u64>>);
+
+    impl Crypto for Toy {
+        fn seal(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+            let mut tag = [0u8; 16];
+            for (i, byte) in data.iter_mut().enumerate() {
+                *byte ^= key[i % 32];
+                tag[i % 16] = tag[i % 16].wrapping_add(*byte).rotate_left(3);
+            }
+            for (i, byte) in aad.iter().enumerate() {
+                tag[i % 16] ^= byte.wrapping_add(key[i % 32]);
+            }
+            tag
+        }
+        fn open(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
+            let mut copy = data.to_vec();
+            for (i, byte) in copy.iter_mut().enumerate() {
+                *byte ^= key[i % 32];
+            }
+            let mut again = copy.clone();
+            if self.seal(key, aad, &mut again) != *tag {
+                return false;
+            }
+            data.copy_from_slice(&copy);
+            true
+        }
+        fn blake2b(&mut self, out: &mut [u8], key: &[u8], data: &[u8]) {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in key.iter().chain([0xff].iter()).chain(data) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+            for (i, byte) in out.iter_mut().enumerate() {
+                h = (h ^ i as u64).wrapping_mul(0x100_0000_01b3);
+                *byte = (h >> 32) as u8;
+            }
+        }
+        fn random(&mut self, out: &mut [u8]) {
+            for byte in out {
+                self.0.set(self.0.get().wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+                *byte = (self.0.get() >> 56) as u8;
+            }
+        }
+    }
+
+    fn toy() -> Toy {
+        Toy(Rc::new(Cell::new(7)))
+    }
+
+    /// The stand-in Argon2id: the password and salt mixed; each run
+    /// counted.
+    fn derive_counting(runs: &Rc<RefCell<Vec<Costs>>>) -> impl FnMut(&[u8], &Costs, &[u8; 16]) -> [u8; 32] + '_ {
+        move |password, costs, salt| {
+            runs.borrow_mut().push(*costs);
+            key(password, salt)
+        }
+    }
+
+    fn key(password: &[u8], salt: &[u8; 16]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        toy().blake2b(&mut out, salt, password);
+        out
+    }
+
+    /// A locked disk of `blocks`, its first user `name`.
+    fn locked(name: &str, password: &[u8]) -> MemDevice {
+        let mut sealed = Sealed::create_with_users(MemDevice::new(1024), toy(), 1024, &[9; 32], ID, name, &key(password, &[1; 16]), NEW_COSTS, [1; 16]).unwrap();
+        let total = sealed.blocks();
+        format_encrypted(&mut sealed, total, ID).unwrap();
+        let mut v = Volume::mount(sealed).unwrap();
+        v.put("etc-note", b"inside").unwrap();
+        v.into_device().into_inner()
+    }
+
+    fn mounted(sealed: Sealed<MemDevice, Toy>) -> DiskStore<Cache<Sealed<MemDevice, Toy>>> {
+        DiskStore::mount(Cache::new(sealed, 64)).unwrap()
+    }
+
+    #[test]
+    fn a_wrong_try_gives_the_device_back_and_the_right_one_opens_it() {
+        let runs = Rc::new(RefCell::new(Vec::new()));
+        let device = locked("ann", b"pw");
+        let Err((WRONG, None, device)) = unlock(device, toy(), "ann", b"no", derive_counting(&runs)) else { panic!("a wrong password") };
+        let Err((WRONG, None, device)) = unlock(device, toy(), "zed", b"pw", derive_counting(&runs)) else { panic!("an unknown name") };
+        assert_eq!(runs.borrow().len(), 2, "one run each, the unknown name's too");
+        assert!(runs.borrow().iter().all(|costs| *costs == NEW_COSTS));
+        // Refused before any run: no name, a name too long, no password.
+        let long = "n".repeat(NAME_MAX + 1);
+        let Err((BAD, _, device)) = unlock(device, toy(), "", b"pw", derive_counting(&runs)) else { panic!() };
+        let Err((BAD, _, device)) = unlock(device, toy(), &long, b"pw", derive_counting(&runs)) else { panic!() };
+        let Err((BAD, _, device)) = unlock(device, toy(), "ann", b"", derive_counting(&runs)) else { panic!() };
+        let Err((BAD, _, device)) = unlock(device, toy(), "ann", &[1; PASSWORD_MAX + 1], derive_counting(&runs)) else { panic!() };
+        assert_eq!(runs.borrow().len(), 2);
+        let sealed = unlock(device, toy(), "ann", b"pw", derive_counting(&runs)).ok().expect("the right password");
+        let mut store = mounted(sealed);
+        let mut out = [0u8; 16];
+        assert_eq!(store.read("etc-note", 0, &mut out), Ok(6));
+        assert_eq!(&out[..6], b"inside");
+    }
+
+    #[test]
+    fn slots_are_added_changed_and_removed_through_the_store() {
+        let sealed = unlock(locked("ann", b"pw"), toy(), "ann", b"pw", |p, _, s| key(p, s)).ok().unwrap();
+        let mut store = mounted(sealed);
+        // Held changes are committed with the slot: a file written and
+        // not yet committed is there after.
+        store.hold();
+        store.write("held", 0, b"kept").unwrap();
+        assert_eq!(add_slot(&mut store, "bob", b"bobs", [2; 16], |p, _, s| key(p, s)), OK);
+        assert_eq!(add_slot(&mut store, "bob", b"", [2; 16], |p, _, s| key(p, s)), BAD);
+        assert_eq!(remove_slot(&mut store, "zed"), NO_SUCH);
+        assert_eq!(remove_slot(&mut store, "ann"), OK);
+        assert_eq!(remove_slot(&mut store, "bob"), LAST);
+        // A changed password: the old one no longer opens it.
+        assert_eq!(add_slot(&mut store, "bob", b"new", [3; 16], |p, _, s| key(p, s)), OK);
+        let device = store.into_device().into_device().into_inner();
+        let Err((WRONG, _, device)) = unlock(device, toy(), "bob", b"bobs", |p, _, s| key(p, s)) else { panic!("the old password") };
+        let Err((WRONG, _, device)) = unlock(device, toy(), "ann", b"pw", |p, _, s| key(p, s)) else { panic!("a removed user") };
+        let sealed = unlock(device, toy(), "bob", b"new", |p, _, s| key(p, s)).ok().expect("the new password");
+        let mut store = mounted(sealed);
+        let mut out = [0u8; 8];
+        assert_eq!(store.read("held", 0, &mut out), Ok(4));
+        // Every slot: the 33rd is refused.
+        for n in 1..taajfs::slots::SLOTS_MAX {
+            assert_eq!(add_slot(&mut store, &alloc::format!("u{n}"), b"p", [n as u8; 16], |p, _, s| key(p, s)), OK);
+        }
+        assert_eq!(add_slot(&mut store, "one-more", b"p", [0; 16], |p, _, s| key(p, s)), FULL);
+    }
+
+    #[test]
+    fn a_plain_disk_has_no_slots_and_no_lock() {
+        let mut plain = MemDevice::new(256);
+        taajfs::format_volume(&mut plain, 256).unwrap();
+        let Err((PLAIN, None, _)) = unlock(plain, toy(), "ann", b"pw", |p, _, s| key(p, s)) else { panic!("a plain disk unlocked") };
+        // A key's encrypted volume, served as an encrypted one: no slots.
+        let mut sealed = Sealed::create(MemDevice::new(512), toy(), 512, &[3; 32], ID, "a key", &[0; 72]).unwrap();
+        let total = sealed.blocks();
+        format_encrypted(&mut sealed, total, ID).unwrap();
+        let mut store = mounted(sealed);
+        assert_eq!(add_slot(&mut store, "ann", b"pw", [1; 16], |p, _, s| key(p, s)), PLAIN);
+        assert_eq!(remove_slot(&mut store, "ann"), PLAIN);
+    }
+
+    #[test]
+    fn every_status_has_words_of_its_own() {
+        let all: Vec<&str> = (0..=BAD).map(describe).collect();
+        for (i, words) in all.iter().enumerate() {
+            assert!(!all[..i].contains(words), "{i}: {words}");
+        }
+        assert_eq!(describe(200), "an answer this program does not know");
+    }
+}

@@ -479,3 +479,37 @@ fn a_disk_with_no_user_slots_is_not_opened_by_a_name() {
     assert!(Sealed::create_with_users(MemDevice::new(512), Test::new(), 512, &master, [0; 16], "ann", &[1; 32], NEW, salt(1)).is_err());
 }
 
+
+#[test]
+fn a_file_service_tells_a_locked_disk_and_tries_again_with_the_same_device() {
+    let mut v = made(1024, "ann", "sesame");
+    v.put("x", b"y").unwrap();
+    let mut d = disk(v);
+    assert!(taajfs::seal::holds_user_slots(&mut d));
+    // Wrong, then right, on one device: it comes back with each error.
+    let derive = Derive::default();
+    let runs = derive.runs.clone();
+    let wrong = Sealed::try_open_user(d, Test::new(), "ann", DUMMY, |costs, salt| {
+        runs.borrow_mut().push(*costs);
+        Derive::key("not it", costs, salt)
+    });
+    let Err((OpenError::WrongKey(_), d)) = wrong else { panic!("a wrong password opened it") };
+    let unknown = Sealed::try_open_user(d, Test::new(), "zed", DUMMY, |costs, salt| Derive::key("sesame", costs, salt));
+    let Err((OpenError::WrongKey(_), d)) = unknown else { panic!("an unknown name opened it") };
+    let sealed = Sealed::try_open_user(d, Test::new(), "ann", DUMMY, |costs, salt| Derive::key("sesame", costs, salt));
+    let mut v = Volume::mount(sealed.ok().expect("the right password")).unwrap();
+    let file = v.lookup("x").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), b"y");
+    assert_eq!(derive.runs().len(), 1);
+    // A plain volume and an empty device hold none.
+    let mut plain = MemDevice::new(256);
+    taajfs::format_volume(&mut plain, 256).unwrap();
+    assert!(!taajfs::seal::holds_user_slots(&mut plain));
+    assert!(!taajfs::seal::holds_user_slots(&mut MemDevice::new(16)));
+    // Nor a key's encrypted volume.
+    let mut sealed = Sealed::create(MemDevice::new(512), Test::new(), 512, &[3; 32], ID, "a key", &[0; 72]).unwrap();
+    let total = sealed.blocks();
+    format_encrypted(&mut sealed, total, ID).unwrap();
+    let mut keyed = Volume::mount(sealed).unwrap().into_device().into_inner();
+    assert!(!taajfs::seal::holds_user_slots(&mut keyed));
+}

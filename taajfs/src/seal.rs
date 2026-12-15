@@ -441,7 +441,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             }
         }
         let Some(master) = master else { return Err(OpenError::WrongKey(names)) };
-        let opened = Sealed::open_with_master(inner, crypto, &blocks, encrypted, &master);
+        let opened = Sealed::open_with_master(inner, crypto, &blocks, encrypted, &master).map_err(|(error, _)| error);
         let mut master = master;
         master.fill(0);
         opened
@@ -449,7 +449,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
 
     /// The rest of opening, once the master key is known: the newest
     /// superblock whose MAC holds under it, and the volume as it says.
-    fn open_with_master(inner: D, mut crypto: C, blocks: &[Block; 2], encrypted: [bool; 2], master: &[u8; 32]) -> Result<Sealed<D, C>, OpenError> {
+    fn open_with_master(inner: D, mut crypto: C, blocks: &[Block; 2], encrypted: [bool; 2], master: &[u8; 32]) -> Result<Sealed<D, C>, (OpenError, D)> {
         // The newest slot whose MAC holds under that key.
         let mut best: Option<(usize, Superblock)> = None;
         for slot in 0..2 {
@@ -466,7 +466,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                 best = Some((slot, sb));
             }
         }
-        let Some((slot, sb)) = best else { return Err(OpenError::Damaged("no superblock's MAC holds under the key that opened it")) };
+        let Some((slot, sb)) = best else { return Err((OpenError::Damaged("no superblock's MAC holds under the key that opened it"), inner)) };
         let block = &blocks[slot];
         let volume_id = sb.volume_id;
         let (data_key, super_key) = keys(&mut crypto, &master, &volume_id);
@@ -476,11 +476,11 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             || get_u64(block, LEAVES_AT) != u64::from(leaves)
             || (0..MOST_LEVELS).any(|k| get_u32(block, LEVELS_AT + 4 * k) != levels.get(k).copied().unwrap_or(0))
         {
-            return Err(OpenError::Damaged("the seal tree's shape is not the volume's"));
+            return Err((OpenError::Damaged("the seal tree's shape is not the volume's"), inner));
         }
         let copies = if block[HEADER_AT] == 1 { 1 } else { block[COPIES_AT] };
         if !(1..=SEAL_COPIES).contains(&copies) {
-            return Err(OpenError::Damaged("the seal tree's copies are not 1 or 2"));
+            return Err((OpenError::Damaged("the seal tree's copies are not 1 or 2"), inner));
         }
         let root = read_seal(&block[ROOT_AT..ROOT_AT + 40]);
         let mut slots = [[0u8; SLOT_SIZE]; 2];
@@ -569,9 +569,18 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// is open, the superblock chosen by its MAC must name that same
     /// copy, and the copy's own MAC must hold: else `Damaged` - the disk
     /// was changed (an older slot block put back, say).
-    pub fn open_user(inner: D, mut crypto: C, name: &str, dummy: Costs, mut derive: impl FnMut(&Costs, &[u8; 16]) -> [u8; 32]) -> Result<Sealed<D, C>, OpenError> {
+    pub fn open_user(inner: D, crypto: C, name: &str, dummy: Costs, derive: impl FnMut(&Costs, &[u8; 16]) -> [u8; 32]) -> Result<Sealed<D, C>, OpenError> {
+        Sealed::try_open_user(inner, crypto, name, dummy, derive).map_err(|(error, _)| error)
+    }
+
+    /// `open_user`, the device given back with the error: the file
+    /// service asks again, at the next log-in, of the same disk (k109-2).
+    pub fn try_open_user(inner: D, mut crypto: C, name: &str, dummy: Costs, mut derive: impl FnMut(&Costs, &[u8; 16]) -> [u8; 32]) -> Result<Sealed<D, C>, (OpenError, D)> {
         let mut inner = inner;
-        let (blocks, encrypted) = read_heads(&mut inner)?;
+        let (blocks, encrypted) = match read_heads(&mut inner) {
+            Ok(heads) => heads,
+            Err(error) => return Err((error, inner)),
+        };
         // The newest superblock first (by its generation, which cannot be
         // checked yet: a changed one is found by its MAC below).
         let mut order: Vec<usize> = (0..2).filter(|&s| encrypted[s]).collect();
@@ -594,9 +603,9 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         }
         let Some((binding, block, copy)) = found else {
             if order.iter().all(|&s| binding_of(&blocks[s]).is_none()) {
-                return Err(OpenError::NotEncrypted);
+                return Err((OpenError::NotEncrypted, inner));
             }
-            return Err(OpenError::Damaged("the user slot block is not the one the superblock names"));
+            return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), inner));
         };
         let volume_id: [u8; VOLUME_ID_SIZE] = blocks[order[0]][VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].try_into().expect("16 bytes");
         let tag = slots::tag(&mut crypto, &volume_id, name);
@@ -608,23 +617,24 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                 crypto.random(&mut salt);
                 let mut wasted = derive(&dummy, &salt);
                 wasted.fill(0);
-                return Err(match out_of_bounds_or_none {
+                let error = match out_of_bounds_or_none {
                     Err(why) => OpenError::Damaged(why),
                     Ok(_) => OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)]),
-                });
+                };
+                return Err((error, inner));
             }
         };
         let mut wrap_key = derive(&slot.costs, &slot.salt);
         let master = slots::unwrap(&mut crypto, &wrap_key, &volume_id, &slot);
         wrap_key.fill(0);
-        let Some(master) = master.map(Master) else { return Err(OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)])) };
+        let Some(master) = master.map(Master) else { return Err((OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)]), inner)) };
         let mut sealed = Sealed::open_with_master(inner, crypto, &blocks, encrypted, &master.0)?;
         // The superblock its MAC chose must name the copy used, and that
         // copy's own MAC must hold.
         let chosen = Binding::from_bytes(sealed.slots[0][KEY_NAME_MAX..].try_into().expect("72 bytes"));
         let super_key = sealed.super_key;
         if chosen != Some(binding) || !slots::mac_holds(&mut sealed.crypto, &super_key, &copy) {
-            return Err(OpenError::Damaged("the user slot block is not the one the superblock names"));
+            return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), sealed.into_inner()));
         }
         sealed.users = Some(Users { master, binding, block, dirty: false });
         Ok(sealed)
@@ -1250,6 +1260,16 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let at = u32::try_from(places[usize::from(current)]).map_err(|_| DeviceError::new("the slot block's place is past the device's addresses"))?;
         self.inner.write_block(at, &bytes)?;
         Ok(Some(Binding { places, current, generation: block.generation, hash }))
+    }
+}
+
+/// Whether `device` holds an encrypted volume opened by users' passwords
+/// (K109): by its superblocks' plaintext, with no key and no Argon2id. A
+/// file service at start: locked until a log-in, then `try_open_user`.
+pub fn holds_user_slots<D: BlockDevice>(device: &mut D) -> bool {
+    match read_heads(device) {
+        Ok((blocks, encrypted)) => (0..2).any(|s| encrypted[s] && binding_of(&blocks[s]).is_some()),
+        Err(_) => false,
     }
 }
 

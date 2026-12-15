@@ -397,3 +397,9 @@ init_services 1 Stall 6 name:text &answer
 net 1 Crash 23 &answer
 init_services 1 Kill 7 name:text &answer
 registry 1 Give 8 given:u8 names:words &answer
+files_unlock 1 Version 0 version:u16 &answer
+files_unlock 1 Unlock 1 name:text8 password:bytes &answer
+files_unlock 1 SlotAdd 2 name:text8 password:bytes &answer
+files_unlock 1 SlotRemove 3 name:text &answer
+files_unlock 1 State 4 &answer
+files_unlock 1 Answer reply status:u8 data:bytes

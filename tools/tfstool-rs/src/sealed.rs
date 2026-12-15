@@ -29,10 +29,8 @@ pub const KEY_FILE_SLOT: &str = "key-file";
 /// user's password opens, from its user slots.
 pub const USERS_SLOT: &str = taajfs::slots::USERS_KEY_NAME;
 
-/// A new user slot's Argon2id costs: users-3's for a new password
-/// (64 MiB, 3 passes, one lane), so a slot and `/etc/users` cost a
-/// guesser the same.
-pub const NEW_COSTS: taajfs::slots::Costs = taajfs::slots::Costs { passes: 3, memory: 64 * 1024, lanes: 1 };
+/// A new user slot's Argon2id costs (and the dummy's): TaajFS's.
+pub const NEW_COSTS: taajfs::slots::Costs = taajfs::slots::NEW_COSTS;
 
 thread_local! {
     /// `--user NAME --password-file FILE`: who opens a volume with user

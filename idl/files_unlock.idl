@@ -1,0 +1,28 @@
+# The system disk's lock (K109): an encrypted system disk, opened by each user's password (its user slots, `taajfs::slots`). The file service serves two names of it. "files.unlock" (init's shell only, the log-in) takes Unlock. "files.slots" (init's shell and an administrator's session) takes SlotAdd and SlotRemove. Both take State. A plain disk answers PLAIN to all but State. Statuses: 0 OK, 1 REFUSED (not on this channel, or already unlocked), 2 WRONG (a wrong name or password: the same for both, after the same work), 3 DAMAGED (the slots or the volume changed or damaged; the log says which), 4 FULL (32 slots in use), 5 LAST (the last slot is never removed), 6 NO_SUCH (no slot by that name), 7 PLAIN (the disk is not encrypted with user slots), 8 LOCKED (not unlocked yet), 9 DISK (the disk failed the write), 10 BAD (a name of 1 to 64 bytes, a password of 1 to 1024).
+protocol files_unlock 1
+
+# The disk opened by `name`'s `password`, and its files served from then on. Answered Answer. The password is wiped as soon as it is used.
+request Unlock 1
+    name: text8
+    password: bytes
+    handle answer
+
+# `name`'s slot made, or its password changed, with a new slot's costs; written before the answer. Answered Answer.
+request SlotAdd 2
+    name: text8
+    password: bytes
+    handle answer
+
+# `name`'s slot removed, before the answer. Never the last. Answered Answer.
+request SlotRemove 3
+    name: text
+    handle answer
+
+# What the disk is: answered Answer with OK and the state as its one byte of data - 0 plain, 1 locked, 2 unlocked.
+request State 4
+    handle answer
+
+# What every request is answered: a status, then what it says.
+reply Answer
+    status: u8
+    data: bytes

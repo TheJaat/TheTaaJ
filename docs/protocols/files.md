@@ -630,7 +630,7 @@ Handles, in order: answer.
 
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium), then what the request says.
+What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|

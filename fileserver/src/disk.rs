@@ -162,6 +162,24 @@ impl<D: BlockDevice> DiskStore<D> {
         self.volume.free_blocks()
     }
 
+    /// The device changed - what it keeps of its own: K109's user slots
+    /// on a sealed system disk (`crate::unlock`) - then, if `change` said
+    /// yes, a commit of the superblock alone writes it (with whatever
+    /// was held). DiskError, as any change, while the disk rests.
+    pub fn change_device<T, E>(&mut self, change: impl FnOnce(&mut D) -> Result<T, E>) -> Result<Result<T, E>, Status> {
+        let volume = self.changed()?;
+        let changed = change(volume.device_mut());
+        if changed.is_ok() {
+            volume.commit_superblock().map_err(status)?;
+        }
+        Ok(changed)
+    }
+
+    /// The device, to read what it keeps of its own.
+    pub fn device(&self) -> &D {
+        self.volume.device()
+    }
+
     pub fn total_blocks(&self) -> u32 {
         self.volume.superblock().total_blocks
     }

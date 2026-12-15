@@ -61,6 +61,12 @@ pub struct Costs {
     pub lanes: u32,
 }
 
+/// A new slot's costs, and the dummy's (TheJat-WSL's point 8): users-3's
+/// for a new password (64 MiB, 3 passes, one lane), so a slot and
+/// `/etc/users` cost a guesser the same. tfstool and the file service
+/// both make slots with them.
+pub const NEW_COSTS: Costs = Costs { passes: 3, memory: 64 * 1024, lanes: 1 };
+
 impl Costs {
     pub const PASSES_MIN: u32 = 1;
     pub const PASSES_MAX: u32 = 16;

@@ -50,6 +50,7 @@ pub mod lost;
 pub mod view;
 pub mod ram;
 pub mod save;
+pub mod unlock;
 pub mod watch;
 
 pub use dev::DevStore;
@@ -887,6 +888,9 @@ pub mod protocol {
         /// Nothing in the drive: the medium the name was on - a USB stick
         /// at /mnt/usb - was taken out (C's ENOMEDIUM).
         NoMedium = 28,
+        /// The disk is encrypted and not unlocked yet (K109): its files
+        /// are there from the first log-in on. C's EACCES.
+        Locked = 29,
     }
 
     impl Status {
@@ -920,6 +924,7 @@ pub mod protocol {
                 26 => Status::WouldBlock,
                 27 => Status::Deadlock,
                 28 => Status::NoMedium,
+                29 => Status::Locked,
                 _ => Status::BadRequest,
             }
         }
@@ -955,6 +960,7 @@ pub mod protocol {
                 Status::WouldBlock => "a lock is in the way",
                 Status::Deadlock => "waiting for the lock would never end",
                 Status::NoMedium => "nothing in the drive",
+                Status::Locked => "the disk is locked until someone logs in",
             }
         }
     }
