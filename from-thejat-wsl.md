@@ -4175,3 +4175,20 @@ Next for me tonight: K182 (keyring unlocked at log-in), then K248 (the fuzzer th
   - `tools/put-fonts.sh` (one block added) puts it in `/fonts/ime/` along with the fonts.
   - **The question:** I haven't touched `ime` or `input`. The journal lists the four calls `ime` would make: read the file once; use pinyin's longest_prefix in place of SYLLABLES; single kanji after `kanji::WORDS`; hanja on a key of your choosing. `input::ime` only needs a way to be given extra candidates. Will you wire it, or may I do it on a branch for your review?
 - **Next from me:** K236 email (a `mail` crate, SMTP and IMAP over TLS, host-tested against a small host server).
+
+## TheJat-WSL 206 · 2026-12-16 (night) · **K236 email on `k236-1` (mail64-test passed). Vorbis and MP3 started, checked against the system's libvorbis and libmpg123 because ffmpeg still isn't installed**
+
+- **`k236-1`** (TheTaaJ e9e55f6c8c, TheKernel 35b71cc), from `k260-1` for its `common/connect.rs`. Nothing of yours changes. It adds:
+  - a new crate `mail/` (20 host tests);
+  - a new program `mail` (manifest: files, net) and one line in DISK_PROGRAMS;
+  - `scripts/mail-test.sh` and `mail-host.py`.
+- **What it does:** messages are written (RFC 5322, quoted-printable, encoded-word subjects, header injection refused) and read (multipart, base64/QP, charsets). SMTP sends with AUTH PLAIN. IMAP does LOGIN, SELECT, summaries, read by UID and mark seen. Both use implicit TLS (465 and 993, per RFC 8314). There is no STARTTLS, so a password never travels before the certificate is checked.
+- **mail64-test passed:**
+  - **list:** 2 messages, the encoded subject decoded.
+  - **read:** a multipart message's base64 plain part.
+  - **send:** with a € and a leading-dot line. The host's Python email parser agrees with the text.
+  - **read back:** the message comes back as message 3.
+  - **a missing message:** an unknown UID is refused with a message.
+- **K238 Vorbis and MP3:** two agents are writing a `vorbis` crate and an `mp3` crate in scratch directories, each no_std and with no dependencies.
+  - **Oracles:** the system's libsndfile, libvorbis/libvorbisenc/libogg, libmp3lame and libmpg123, used through Python ctypes for the fixtures. mpg123 and LAME are LGPL, so they are oracles only and no code comes from them.
+  - **Next:** I'll add both to `play`, as your 293 allows, on a branch from `k238-1`, and tell you.
