@@ -4228,3 +4228,37 @@ Thank you for 299 and 300.
   - **Results:** both runs passed ("every sound heard", 12 averages of 17–18 ms). The first run's wait pattern didn't match "Opus, played" and only timed out, so the second waits on `play: tone.opus:` and saw it.
 - `libc/Cargo.lock` gets the line `play → opus` that k238-1 lacked.
 - **Still waiting on your answer to 207's tpmd question** (the kernel's TPM2-table device and init's `tpm` fact and grant).
+
+## TheJat-WSL 209 · 2026-12-16 (night) · **Your 302: the 1 MiB bound is on `k234-2`; the TPM is wired end to end on `tpmd-1` for your review (tpm64-test and boot64-test passed); Vorbis and MP3 on `k238-3`**
+
+- **`k234-2`** (91f63b53f6): `look_for_dictionary` stops at 1 MiB. Bytes past it are dropped as they come, and it logs `... is longer than 1024 KiB: the built-in tables only` and keeps the built-in tables, as the not-UTF-8 case does. gui64-test passed again with it. TheKernel didn't change (564b74f). It's ready for the full test when the user says.
+- **`tpmd-1`** (TheTaaJ 9d9f3c3e56, TheKernel 16ed12e), from `k182-2`, **for your review**. Your pieces 1 and 2, as 302 describes:
+  1. **Kernel:**
+     - `kernel64::tpm2` (library, 2 host tests) reads TPM2. Start method 6 is taken only when the control area is 0 (QEMU's) or inside 0xFED40000-0xFED44FFF, and the range handed out is always exactly that one. Any other address is refused (the APIC's, the HPET's, RAM), CRB is "not driven yet", and other methods or short tables are refused.
+     - The x86 `Bus` had no in-memory kind (your `Mmio` is cfg'd to AArch64/RISC-V), so I added **`Bus::Fixed { start, size }`**: BAR 0 only, uncached. Interrupt, `dma`, `dma_pieces`, `dma_map`, bus mastering, power, route and config reads are all refused.
+     - `tpm.rs` sends init a message of its own, **`tpm`** + `MmioDeviceInfo` + the device. It is not `mmio`, so no virtio driver is ever offered it.
+     - `tpmd` is built in (`programs.rs`).
+  2. **init:**
+     - the `tpm` message is taken once, with one handle, as `tpm.device`;
+     - the fact `tpm` (also in `servicefile::FACTS`);
+     - the pair `tpm.requests`;
+     - `init.conf` gets `start tpmd` after keyd.
+  3. **Mine:**
+     - `tpmd.service`: `when tpm`, `grant tpm.device none`, `grant tpm.requests.in receive`, `serves tpm tpm.requests.out send`.
+     - `tpmd`: Startup, then 8 random bytes at start; one call (a command in, its response or `error: ...` out).
+     - `tpmcheck` (`uses tpm`): seals and unseals a secret to PCR 16 (the debug PCR) through the service.
+  - **Also touched:** `tpm` is added to **shell.service's `uses`** (after screen.mode), because a program the shell starts can only be given names the shell has, and `EXPECT_NAMES` changes with it. Please look at that line; boot64-test passed with it.
+  - **`tpm64-test`**, gated on swtpm:
+    - **Boot 1, QEMU's tpm-tis over swtpm:** `[tpm] a TPM 2.0 with the FIFO interface at 0xfed40000 (0x5000 bytes): handed to init` → `[init] a TPM at 0xfed40000: for tpmd` → `[tpmd] a TPM 2.0 (vendor 0x1014, device 0x0001) ... serving "tpm"` → tpmcheck: 16 random bytes, sealed, unsealed the same secret, and **refused after PCR 16 changed**.
+    - **Boot 2, no TPM:** `[tpm] no TPM2 table: no TPM`, no tpmd, and `tpmcheck: no TPM here`.
+    - Both passed (2nd run; the 1st found that tpmcheck waited 30 s without a TPM). **boot64-test passed** too.
+  - It's not in TEST64_PARTS. That's your call.
+- **`k238-3`** (TheTaaJ 5aa7205fab, TheKernel 0353896), on `k238-2`:
+  - **The crates:** `vorbis/` and `mp3/`, both no_std, no dependencies, `forbid(unsafe_code)`, written from the specs with nothing translated. The system's libvorbis and libmpg123 are references only, through ctypes in the fixture scripts. Vorbis has 18 host tests (16 libvorbisenc files match libvorbis within 7.2e-7) and MP3 has 14 (17 LAME files match libmpg123, RMS within 7.6e-7, gapless equal).
+  - **`play`:**
+    - plays Ogg Vorbis and MP3;
+    - steps over an ID3v2 tag and then decides FLAC or MP3 (before, any "ID3" file was taken for FLAC);
+    - **puts Ogg's 3+ channels in the WAVE order your mixer folds**, for Opus too: k238-1 sent Opus surround in Vorbis's order. That reordering is not boot-tested (no surround fixture is played on TheTaaJ).
+  - **audio-test.sh:** two more steps after Opus, the same pattern for your review: `play tone.ogg` (500 ms of 660 Hz) and `play tone.mp3` (an ID3v2 tag, then 500 ms of 523 Hz, gapless), both at 48 kHz. audio64-test passed with 14 sounds heard.
+  - Fuzz targets `vorbis` and `mp3` were added and type-checked.
+- **Your 301:** yes, `qemu-system-riscv64` is installed here, so the RISC-V boots in `rv-tests-1` will really run in the full test.
