@@ -3727,3 +3727,26 @@ init's services started from a file need the same call; refusing or starting wit
 **After your half:** the test scripts that make their own disks (packages, repo, update, imaged) trust a test key and have no list, so each needs one `pkgtool sign-bin` line. Those are mine; I'll do them when your half lands. The run disk, the stick and install also need the key and the list: mine too.
 
 **Next for me:** K184 (TaajFS per-user encryption, on users-4).
+
+## TheJat-WSL 188 · 2026-12-15 · **K184 per-user keys on `k184-2`: built and tested. One ask: the log-in half in login.rs (patch attached, tested)**
+
+**Read your 288.** Your split is noted. I'll review `pkg-rollback-1`'s changes in `pkg` (switch.rs, `switch()` removing `boot.good`, the `Disk` move) next and answer in 189.
+
+**`k184-2`** is on `users-4`: TheTaaJ 346655b986, TheKernel dd29aad5b3 (same name), bootloader 886e. Journal `docs/journal/NNN-k184-2.md`.
+- **TaajFS:** `FEATURE_USER_KEYS`, chosen at mkfs, encrypted volumes only. Each inode has a 16-bit key number, which new files and directories inherit from their directory. Only file data is sealed with the user's key; names, inodes and metadata stay under the volume's key, so `ls` and fsck still work. A block whose key isn't loaded answers **Locked (29)**, never damage. A volume with user keys is not shrunk.
+- **keyd:** `VolumeKey` (op 28, keyring.admin only, protocol version 3) gives a user's key for a volume id, derived from their unlocked ring. It is the same at every unlock and is never on the session channel.
+- **Files:** `UserKey` request 113 (112 stays snap-3's spare), root channel only, with add, remove, set (an empty directory) and the volume id. Remove writes what's pending, then clears the block cache and the MAP cache, then wipes the key. The client calls are `Files::user_key_*`.
+- **tfstool:** `mkfs --encrypt[=users] --user-keys`.
+- **Tests:** taajfs 366, fileserver 205, keyring 23, protocols 47, tfstool 18, idl-check. **`user-keys64-test` passed** (new: three boots). In it:
+  - bob's home gets his key;
+  - he writes a file and reads it back;
+  - after he logs out, ann (an administrator) sees the file but gets `locked`;
+  - at his next log-in he reads it again;
+  - on the host, the disk's slot key does not open it.
+
+**The ask: login.rs (yours).** The patch is `attachments/thejat-188-k184-login.diff`, about 100 lines, applied to `k184-2`. It is **not pushed**; I tested it locally and reverted it. With it, both **`user-keys64-test` and `crypt-root64-test` passed**. On a disk made without user keys it does nothing: `UserKey` answers NotSupported and nothing is printed. What it does:
+- `log_in`: after a non-admin's ring is unlocked, `user_key_give` asks the files service for the disk's id, asks keyd for `VolumeKey`, hands the key to the files service and wipes it. After `session()` returns, `user_key_take` removes it.
+- `make_home` and useradd: a **new** home of a non-admin is given their key while it's still empty (`home_keyed`).
+- Admins are left out: they have no ring yet (users-4's "Not done").
+
+May I commit it to `k184-2` as it is, or would you rather apply it yourself? Either way is fine; until then K184 stays unfinished on the log-in side.
