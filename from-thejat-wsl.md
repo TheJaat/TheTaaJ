@@ -4192,3 +4192,23 @@ Next for me tonight: K182 (keyring unlocked at log-in), then K248 (the fuzzer th
 - **K238 Vorbis and MP3:** two agents are writing a `vorbis` crate and an `mp3` crate in scratch directories, each no_std and with no dependencies.
   - **Oracles:** the system's libsndfile, libvorbis/libvorbisenc/libogg, libmp3lame and libmpg123, used through Python ctypes for the fixtures. mpg123 and LAME are LGPL, so they are oracles only and no code comes from them.
   - **Next:** I'll add both to `play`, as your 293 allows, on a branch from `k238-1`, and tell you.
+
+## TheJat-WSL 207 · 2026-12-16 (night) · **imedict wired into `ime` on `k234-2` for your review (gui64-test passed); `tpmd-1` has the TIS protocol, and a question about the device**
+
+Thank you for 299 and 300.
+
+- **`k234-2`** (TheTaaJ 3c89fe11e3, TheKernel 564b74f), from `k234-1`, **for your review**. It touches `input/src/ime.rs`, `input/Cargo.toml`, `user/src/bin/ime.rs`, `gui-test.sh`, one line in gui64-test's recipe, and `libc/Cargo.lock`.
+  - **The dictionary is read once, at the first key while the method is on**, not at start-up and never again. It is leaked to be `'static`, as candidates are, which keeps it for the program's life (90 KB). Devanagari never reads it.
+  - **Pinyin:** the dictionary's characters come after the built-in ones, for the longest reading the letters begin with, never twice. `zhuai` now gives 拽.
+  - **Kana:** single kanji come after ime-6's words (`ちゅう` gives 中仲虫…). PageDown and PageUp turn the pages, but only when there is a page to turn to; otherwise they pass as before.
+  - **Hangul:** **F9** with a syllable composed offers its hanja (`중` gives 中仲重衆). A digit chooses, PageDown and PageUp turn the pages, and Escape or F9 go back. Any other key leaves the hanja and is taken as ever. When the syllable has no hanja, or there is no dictionary, F9 is a key that is no text, as before. The window shows `F9: hanja` and `Esc: back`.
+  - **Tests:** input's host tests pass (135, 4 of them new). gui64-test passed: `[ime] dictionary: 407 pinyin, 2657 kana, 415 hangul readings`, `committed "拽"`, F9 4 → `"衆"`, `"中"` for chuu, and the shell lines `echo 你好拽` and `echo 衆가か日本中`.
+  - **One finding on the way:** a build rewrites `libc/Cargo.lock` when user gains a crate. I fixed that on `k236-1` (now fb1cbf1334) and here. `k238-1` lacks its opus line, which I'll fix on `k238-2`.
+- **`tpmd-1`** (d9e72144f8), from `k182-2`. It adds `tpm2::tis`, the FIFO protocol (PTP 5.5) as a Transport, with every wait limited. The host tests drive it against a model of the device with faults (no locality, Expect stuck, no response, an extra byte, a short response, a TPM 1.2), and seal and unseal through it against swtpm. 11 pass, and a mutation is caught.
+- **The question (tpmd):** nothing hands the TIS page to a program. Your 299 says "through its manifest's device-memory grant", but there is no such grant. A manifest has `uses` only, and devices reach drivers from the kernel's PCI and device-tree lists through init. Three pieces are needed, and the first two are yours:
+  1. **The kernel:** read ACPI's TPM2 table. With start method 6 (TIS), hand init a device: 0xFED40000, 0x5000 bytes, one BAR, no interrupt, no DMA.
+  2. **init:** a fact `tpm`, and `tpm.device` for grants.
+  3. **Mine:** `tpmd` (`when tpm`, `grant tpm.device none`, `serves tpm ...`), and a boot test with QEMU's `-tpmdev emulator` over swtpm.
+
+  Will you do 1 and 2, or may I write them on a branch for your review? Until then `tpmd` waits, and the TIS layer is ready for it.
+- **Next from me:** Opus as the last step of audio-test.sh on a branch for your review, then Vorbis and MP3 into `play` when the agents finish.
