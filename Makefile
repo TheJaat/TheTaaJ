@@ -2446,6 +2446,8 @@ kernel64-test:
 	cd gl && cargo test
 	cd html && cargo test
 	cd flac && cargo test --release
+	@# TPM 2.0 sealing (K182): against swtpm if the host has it.
+	cd tpm2 && cargo test
 	cd wav && cargo test
 	$(MAKE) libc-test
 
