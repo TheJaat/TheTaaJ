@@ -2446,6 +2446,9 @@ kernel64-test:
 	cd gl && cargo test
 	cd html && cargo test
 	cd flac && cargo test --release
+	@# Opus (K238): the RFC 8251 vectors too if OPUS_VECTORS names them
+	@# (tools/opus-vectors.sh fetches them once and says where).
+	cd opus && cargo test --release
 	cd wav && cargo test
 	$(MAKE) libc-test
 

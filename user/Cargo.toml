@@ -35,6 +35,8 @@ ttf = { path = "../ttf" }
 html = { path = "../html" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
+# K238: Opus and Ogg Opus, for play.
+opus = { path = "../opus" }
 wav = { path = "../wav" }
 script = { path = "../script" }
 heap = { path = "../heap" }

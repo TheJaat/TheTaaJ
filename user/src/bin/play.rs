@@ -1,5 +1,8 @@
-//! `play FILE`: a WAV or FLAC file on the sound card (TheTaaJ K48's
-//! first half; FLAC K238). WAV: PCM of 8 to 32 bits, 32 or 64-bit
+//! `play FILE`: a WAV, FLAC or Ogg Opus file on the sound card
+//! (TheTaaJ K48's first half; FLAC and Opus K238). Opus (the `opus`
+//! crate): 48 kHz, one to eight channels (more than two sent all, if
+//! what plays them takes them, else the first two), its pre-skip and
+//! end trimmed, its output gain applied. WAV: PCM of 8 to 32 bits, 32 or 64-bit
 //! float, A-law and mu-law (the `wav` crate, which makes them 16 or
 //! 32-bit PCM for the mixer); FLAC: 4 to 32 bits. One to eight channels, at any rate to 192 kHz: the mixer
 //! makes it 48 kHz stereo (K242: its resampler, 5.1 and 7.1 folded to
@@ -106,6 +109,69 @@ impl Flac {
     }
 }
 
+/// The most of an Ogg file held while a page is not yet whole: a page
+/// is at most 65307 bytes; more is not Ogg.
+const OPUS_PENDING_MOST: usize = 1 << 20;
+
+/// An Ogg Opus file being played.
+struct Opus {
+    stream: opus::ogg::Stream,
+    /// The file's bytes not yet taken.
+    pending: Vec<u8>,
+    decoded: Vec<i16>,
+    out: Vec<u8>,
+    channels: usize,
+    /// Channels sent: all, or the first two.
+    kept: usize,
+    /// Samples a channel played.
+    frames: u64,
+}
+
+impl Opus {
+    /// Decodes every packet of every whole page in `pending`, and sends
+    /// what it gave a message at a time (all of it if `last`).
+    fn pump(&mut self, card: &Audio, last: bool) -> Result<(), State> {
+        let mut used = 0;
+        while !self.stream.finished() {
+            self.decoded.clear();
+            match self.stream.next(&self.pending[used..], &mut self.decoded) {
+                Ok(Some((n, samples))) => {
+                    used += n;
+                    self.frames += samples as u64;
+                    for frame in self.decoded.chunks(self.channels) {
+                        for &sample in &frame[..self.kept] {
+                            self.out.extend_from_slice(&sample.to_le_bytes());
+                        }
+                    }
+                    let whole = self.out.len() - self.out.len() % SAMPLES_MAX;
+                    if whole > 0 {
+                        card.samples(&self.out[..whole]).map_err(State::CardFailed)?;
+                        self.out.drain(..whole);
+                    }
+                }
+                Ok(None) => break,
+                // A page or a packet that is not right: the stream says
+                // which only in words, so either ends the playing.
+                Err(why) => return Err(State::Failed(why.describe())),
+            }
+        }
+        self.pending.drain(..used);
+        if self.pending.len() > OPUS_PENDING_MOST {
+            return Err(State::Failed("an Ogg page larger than any can be"));
+        }
+        if last {
+            card.samples(&self.out).map_err(State::CardFailed)?;
+            self.out.clear();
+            // A file cut short at a page's end plays what came; one cut
+            // in the middle of a page says so.
+            if !self.stream.finished() && !self.pending.is_empty() {
+                return Err(State::Failed("it ends in the middle of an Ogg page"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Where the reading is.
 enum State {
     Header(Vec<u8>),
@@ -115,6 +181,8 @@ enum State {
     Samples { left: u64, format: wav::Format, partial: Vec<u8>, pending: Vec<u8> },
     FlacHeader(Vec<u8>),
     Flac(alloc::boxed::Box<Flac>),
+    OpusHeader(Vec<u8>),
+    Opus(alloc::boxed::Box<Opus>),
     Done,
     Failed(&'static str),
     CardFailed(AudioError),
@@ -146,7 +214,60 @@ fn main() -> i64 {
         if let State::Header(bytes) = &mut state {
             if bytes.is_empty() && (piece.starts_with(b"fLaC") || piece.starts_with(b"ID3")) {
                 state = State::FlacHeader(Vec::new());
+            } else if bytes.is_empty() && piece.starts_with(b"OggS") {
+                // An Ogg file: Opus, if its first page says OpusHead.
+                state = State::OpusHeader(Vec::new());
             }
+        }
+        if let State::OpusHeader(bytes) = &mut state {
+            if bytes.len() + piece.len() > OPUS_PENDING_MOST {
+                state = State::Failed("its first Ogg page is too long");
+                return;
+            }
+            bytes.extend_from_slice(piece);
+            match opus::ogg::header(bytes) {
+                Ok(None) => return,
+                Err(opus::Error::NotOpus) => {
+                    state = State::Failed("an Ogg file, but not Opus (Ogg Vorbis is not played yet)");
+                    return;
+                }
+                Err(why) => {
+                    state = State::Failed(why.describe());
+                    return;
+                }
+                Ok(Some((head, start))) => {
+                    let channels = head.channels;
+                    // More than two channels: all of them, if what plays
+                    // them takes them (K242's mixer folds 5.1 and 7.1).
+                    let mut kept = channels;
+                    if channels > 2 && card.start_bits(48000, channels as u8, 16).is_err() {
+                        kept = 2;
+                    }
+                    if kept <= 2 {
+                        if let Err(why) = card.start(48000, kept as u8) {
+                            state = State::CardFailed(why);
+                            return;
+                        }
+                    }
+                    let stream = match opus::ogg::Stream::new(head) {
+                        Ok(stream) => stream,
+                        Err(why) => {
+                            state = State::Failed(why.describe());
+                            return;
+                        }
+                    };
+                    let pending = bytes.split_off(start);
+                    state = State::Opus(alloc::boxed::Box::new(Opus { stream, pending, decoded: Vec::new(), out: Vec::new(), channels, kept, frames: 0 }));
+                    piece = &[];
+                }
+            }
+        }
+        if let State::Opus(o) = &mut state {
+            o.pending.extend_from_slice(piece);
+            if let Err(failed) = o.pump(&card, false) {
+                state = failed;
+            }
+            return;
         }
         if let State::FlacHeader(bytes) = &mut state {
             if bytes.len() + piece.len() > 1 << 20 {
@@ -261,6 +382,17 @@ fn main() -> i64 {
             Err(failed) => state = failed,
         }
     }
+    // An Opus file: what is left of it.
+    let mut opus_played = None;
+    if let State::Opus(o) = &mut state {
+        match o.pump(&card, true) {
+            Ok(()) => {
+                opus_played = Some((o.frames, o.channels));
+                state = State::Done;
+            }
+            Err(failed) => state = failed,
+        }
+    }
     // A file that ends before its data chunk does (cut short): what
     // came, in whole frames, played.
     if let State::Samples { pending, .. } = &state {
@@ -280,6 +412,10 @@ fn main() -> i64 {
             eprintln!("play: {name}: it ends in its FLAC metadata");
             return 1;
         }
+        State::OpusHeader(_) => {
+            eprintln!("play: {name}: it ends in its first Ogg page");
+            return 1;
+        }
         State::Failed(why) => {
             eprintln!("play: {name}: {why}");
             return 1;
@@ -288,11 +424,15 @@ fn main() -> i64 {
             eprintln!("play: {}", why.describe());
             return 1;
         }
-        State::Samples { .. } | State::Flac(_) => unreachable!(),
+        State::Samples { .. } | State::Flac(_) | State::Opus(_) => unreachable!(),
     }
     if let Err(why) = card.drain() {
         eprintln!("play: {}", why.describe());
         return 1;
+    }
+    if let Some((frames, channels)) = opus_played {
+        println!("play: {name}: {} ms at 48000 Hz, {channels} channel(s), Opus, played", (frames + 24) / 48);
+        return 0;
     }
     if let Some((frames, rate, channels, bits)) = flac_played {
         let rate = u64::from(rate);
