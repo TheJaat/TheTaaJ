@@ -849,7 +849,7 @@ PACKAGE_VERSION = 0.1.0
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(shell date -u +%Y-%m-%d))
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive mail tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -2428,6 +2428,7 @@ kernel64-test:
 	cd http && cargo test
 	cd cookies && cargo test
 	cd gitwire && cargo test
+	cd mail && cargo test
 	cd gdbremote && cargo test
 	cd wifi && cargo test
 	cd tls && cargo test --features audited
@@ -4277,6 +4278,16 @@ ifeq ($(HAVE_CC),yes)
 else
 	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
+
+# mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
+# over SMTP, both TLS from the first byte, to the host's mail-host.py;
+# the message sent comes back and is read again (scripts/mail-test.sh).
+.PHONY: mail64-test
+MAIL64_LOG = $(BUILD_DIR)/mail64.log
+mail64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MAIL64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/mail-test.sh $(ISO64_IMG) $(MAIL64_LOG).disk $(MAIL64_LOG)
+	@echo "mail64-test passed"
 
 # githttp64-test (K260): git on TheTaaJ clones, pushes and fetches over
 # HTTP and HTTPS through git-remote-http, TheTaaJ's own remote helper

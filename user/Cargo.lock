@@ -167,6 +167,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mail"
+version = "0.1.0"
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [
@@ -300,6 +304,7 @@ dependencies = [
  "input",
  "keyring",
  "lineedit",
+ "mail",
  "net",
  "ntfs",
  "nvme",
