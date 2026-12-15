@@ -134,14 +134,20 @@ const NOT_RANDOM_TOO: [u64; 6] = [call::FUTEX_WAIT_NS, call::OBJECT_WAIT_FOR_NS,
 const NUMBERS: u64 = 80;
 
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    // Read once: the command line comes off its channel, and a second
+    // read finds the next message instead (taaj::command_line). The
+    // parent read it again for its file, got none, and went on only
+    // because the fallback, /escape, was right (found by race-1).
+    let line = taaj::command_line();
+    let arguments = line.arguments;
+    let file = line.file.unwrap_or_else(|| String::from("/escape"));
     match arguments.first().map(String::as_str) {
         Some("child") => child(&arguments[1..]),
         Some("victim") => loop {
             taaj::sleep(1_000);
         },
         Some("touch") => touch(&arguments[1..]),
-        _ => parent(&arguments),
+        _ => parent(&arguments, file),
     }
 }
 
@@ -577,7 +583,7 @@ fn touch(arguments: &[String]) -> i64 {
 
 // ---- the parent --------------------------------------------------------------
 
-fn parent(arguments: &[String]) -> i64 {
+fn parent(arguments: &[String], file: String) -> i64 {
     let children = arguments.first().and_then(|s| s.parse().ok()).unwrap_or(20u64);
     let rounds = arguments.get(1).and_then(|s| s.parse().ok()).unwrap_or(20u64);
     let base = match arguments.get(2).map(String::as_str) {
@@ -597,7 +603,6 @@ fn parent(arguments: &[String]) -> i64 {
         println!("escape: init would not be asked for");
         return 2;
     };
-    let file = taaj::command_line().file.unwrap_or_else(|| String::from("/escape"));
     let Some(image) = read(&files, file.trim_start_matches('/')) else {
         println!("escape: cannot read {file}");
         return 2;

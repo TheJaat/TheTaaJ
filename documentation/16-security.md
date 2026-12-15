@@ -998,7 +998,7 @@ What makes this hold is the handle table's three rules:
 | Use-after-free, double free, an out-of-bounds write in the kernel's C (CVE-2024-1086 in nf_tables, CVE-2021-22555 in netfilter, CVE-2016-0728 a keyring's reference count) | Smaller | The kernel is Rust. In safe code an index past the end stops the machine (a denial of service, not a takeover), and the compiler refuses a freed value used again. About 300 `unsafe` blocks remain, for page tables, the direct map, context switches and the like; each must say why it is sound (`make unsafe-check`, above), but a wrong reason is still a bug |
 | A driver's bug in ring 0 (most of Linux's CVEs are in drivers) | Smaller | Drivers are programs. A driver asks for its device's resources with a device handle (`DEVICE`), and its DMA is confined by the IOMMU (below). The kernel still parses firmware's data itself: ACPI's tables and the device tree. Both are fuzzed on the host (`acpi_tables`, `devicetree`). ACPI's byte code (AML) is read by the power service, not the kernel |
 | An integer overflow in a size (CVE-2021-33909, a path's length taken as an int; CVE-2019-11477, TCP's SACK) | Possible | The kernel's release build does not turn on Rust's overflow checks, so a sum that overflows wraps without a word. In safe code the wrong size then meets a bounds check (a stop, not a write); in `unsafe` code it could become a wrong copy. To become an item: overflow checks on in the release build, their cost measured |
-| A user pointer read twice, its contents changed between the reads (double fetch) | Ruled out where it matters | A call's data is copied once into the kernel's memory, and only that copy is checked and used: `copy_from_user` returns a `Vec` |
+| A user pointer read twice, its contents changed between the reads (double fetch) | Ruled out where it matters | A call's data is copied once into the kernel's memory, and only that copy is checked and used: `copy_from_user` returns a `Vec` **Measured since race-1:** `race`'s probes 1 and 2 rewrite a send's handle list and a composition's pieces from a second thread while the call reads them, 0 escapes; a kernel given two double fetches on purpose was caught at once |
 | A race in copy-on-write that writes a page that should stay read only (CVE-2016-5195 Dirty COW, CVE-2022-0847 Dirty Pipe) | Possible, tested | The memory code is `unsafe`, so a logic race there is possible. `escape` maps a read-only page as a private copy, writes the copy, and checks that the page itself never changed. Sealed objects (code) cannot be mapped writable at all |
 | Privilege through a file system or a set-user-ID program (CVE-2023-0386 overlayfs, CVE-2021-4034 pkexec) | Ruled out in that form | There is no user ID that grants authority in the kernel, and no set-user-ID: a program has what its starter handed it. A path cannot climb out with `..`: TaajFS refuses `.` and `..` as names (`components` in `taajfs/src/volume.rs`), and each process sees its own names (chapter 10) |
 | Code a program hands the kernel to run (CVE-2021-3490 and many others in the eBPF verifier) | Ruled out | The kernel runs no program-supplied code and has no JIT. Memory a program maps or reserves is never executable |
@@ -1045,6 +1045,16 @@ escape: done - 20 sandboxed programs, ... probes, 0 escapes, 0 odd
 ```
 
 For a longer run at the shell: `with programs escape 200 50 random`.
+
+### Two threads racing one call (race-1)
+
+`escape` tries one call at a time. A program has threads, and they share its memory, so a second thread can rewrite a list while the kernel is reading it. A kernel that reads a word, checks it and reads it again (a *double fetch*) uses a word it never checked. `race` (`user/src/bin/race.rs`) runs three probes, each with a racer thread rewriting the buffer all the while:
+
+1. a send's handle list: a handle with TRANSFER, one without, a number not held;
+2. a composition's pieces: a page it may read and one it may not, lengths in and out of range;
+3. a receiver's buffer taken away (unmapped, freed) while a second process's message is written into it, and a third process keeping fresh pages filled with a pattern, among them the freed frames.
+
+Each probe must see the race end both ways, or nothing was measured. `make race64-test` and `make aarch64-race-test` run 20,000 rounds a probe on four CPUs; the log must end with `race: done - 3 probes, 20000 rounds each, 0 escapes, 0 odd`. To show the probes are not blind, a kernel with two double fetches added on purpose was run once: both were caught within the first 20 rounds (journal NNN-race-1). For a longer run at the shell: `with programs race 100000 random`.
 
 ### Read more
 

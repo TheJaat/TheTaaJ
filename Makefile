@@ -4958,6 +4958,25 @@ else
 	@echo "NOTE: aarch64-fuzz-test skipped - it needs qemu-system-aarch64"
 endif
 
+# The racing-buffers fuzzer (K249's racing half, race-1): a second
+# thread rewrites the buffer a call is reading - a send's handle list, a
+# composition's pieces - or takes away the page a receive is writing;
+# the kernel must use only what it read once and checked. Four CPUs.
+RACE64_LOG   = $(BUILD_DIR)/race64.log
+RACE_A64_LOG = $(BUILD_DIR)/aarch64/race.log
+race64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/race-test.sh x86_64 $(ISO64_IMG) $(RACE64_LOG).disk $(RACE64_LOG) $(USER_BIN)/race
+	@echo "race64-test passed"
+
+aarch64-race-test: kernel-aarch64 user-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/race-test.sh aarch64 $(KERNEL_A64_IMAGE) $(RACE_A64_LOG).disk $(RACE_A64_LOG) $(A64_USER_BIN)/race
+	@echo "aarch64-race-test passed"
+else
+	@echo "NOTE: aarch64-race-test skipped - it needs qemu-system-aarch64"
+endif
+
 # The sandbox-escape fuzzer (K248): programs handed a few handles with
 # few rights try every way past them; none may get one.
 ESCAPE64_LOG   = $(BUILD_DIR)/escape64.log
@@ -5686,6 +5705,8 @@ TEST64_PARTS = \
 	aarch64-fuzz-test \
 	escape64-test \
 	aarch64-escape-test \
+	race64-test \
+	aarch64-race-test \
 	smp64-test \
 	big64-test \
 	stage2-test \
