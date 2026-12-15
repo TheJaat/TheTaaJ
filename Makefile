@@ -1849,6 +1849,17 @@ keyring64-test: iso64 cprogs64 tfstool-rs
 	@PKG=$(USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
 	@echo "keyring64-test passed"
 
+# Users and the log-in (K108, users-1 to 3): a user list made in the
+# shell, a log-in at the next start, an administrator's session and a
+# user's with only their view of the disk, no password logged, and a
+# damaged list that never starts without a log-in
+# (scripts/users-test.sh: three boots on one disk).
+USERS64_LOG = $(BUILD_DIR)/users64.log
+users64-test: iso64 cprogs64
+	$(call make-test-disk,$(USERS64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/users-test.sh $(ISO64_IMG) $(USERS64_LOG).disk $(USERS64_LOG)
+	@echo "users64-test passed"
+
 # Files while the disk's driver is stopped as hung (K186): written and
 # timed in the background, the driver silent until init replaces it,
 # every file and its time checked (scripts/stall-test.sh), on both CPUs.
@@ -5627,6 +5638,7 @@ TEST64_PARTS = \
 	memmanager64-test \
 	keyring64-test \
 	aarch64-keyring-test \
+	users64-test \
 	stall64-test \
 	aarch64-stall-test \
 	std64-test \

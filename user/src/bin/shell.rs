@@ -245,6 +245,10 @@ enum Grant {
     /// of an extra terminal, whose keys and screen are that terminal's
     /// (K?-more-terminals).
     Shell,
+    /// A user's session (K108, users-3): the names the registry gave it
+    /// (users-2's Give), made before and kept in `Shell::given` - its own
+    /// view of the disk among them. Taken by the start.
+    Given,
 }
 
 /// `help`'s table (J48): the names each entry is found by, and what it
@@ -385,6 +389,9 @@ struct Shell {
     /// A READ that found the screen's queue full, to send again
     /// (`ask_to_read`).
     read_unsent: Cell<bool>,
+    /// A user's session's names, given by the registry (K108, users-3),
+    /// for the start of its shell (`Grant::Given`) to take.
+    given: Cell<Option<Handle>>,
     /// `exit` was refused once for stopped jobs (K45): the next line,
     /// if it is `exit` again, ends the shell and them; any other line
     /// clears it - as bash does.
@@ -2533,7 +2540,7 @@ impl Shell {
         // channel open after we ended, so `exit` in a pane whose shell
         // had opened other panes never closed it (term-5, term-4's bug 4).
         let stderr = match (&grant, &stdout) {
-            (Grant::Shell, Output::Channel(own)) => Self::delegate(Some(*own)),
+            (Grant::Shell | Grant::Given, Output::Channel(own)) => Self::delegate(Some(*own)),
             (Grant::Terminal, _) => None,
             _ => Self::delegate(self.screen),
         };
@@ -2567,6 +2574,7 @@ impl Shell {
         let names: &[(&str, &str)] = match grant {
             Grant::Terminal => &[("windows", "windows")],
             Grant::Shell => &shell_names,
+            Grant::Given => &[],
             // With the files, /tmp (J64): to change if the files may be
             // changed, to read if not; and /dev (J65) and /proc (J66),
             // which are the same for both - writing to /dev/null changes
@@ -2588,8 +2596,10 @@ impl Shell {
         };
         // The registry makes a channel on which only those names exist,
         // and the program gets it. With no names there is nothing to
-        // ask for, and no channel.
+        // ask for, and no channel. A user's session has its channel made
+        // already (Give).
         let services = match names {
+            _ if grant == Grant::Given => self.given.take(),
             [] => None,
             names => match self.services.narrow(&label(name), names) {
                 Ok(channel) => Some(channel),
@@ -2659,7 +2669,7 @@ impl Shell {
         let handles = &handles[..count];
         // A copy: the borrow of the directory must not last while the
         // program runs.
-        let directory = if names.is_empty() { String::new() } else { self.directory.borrow().clone() };
+        let directory = if names.is_empty() && grant != Grant::Given { String::new() } else { self.directory.borrow().clone() };
         // The program's file, which it is told (as Linux's programs read
         // /proc/self/exe): clang finds its headers from it. A program
         // built into the kernel image has none.
@@ -4778,6 +4788,7 @@ fn main() -> i64 {
         statuses: RefCell::new(None),
         extra,
         read_unsent: Cell::new(false),
+        given: Cell::new(None),
         exit_warned: Cell::new(false),
         terminals: RefCell::new(Vec::new()),
         editor: RefCell::new(lineedit::Editor::new()),

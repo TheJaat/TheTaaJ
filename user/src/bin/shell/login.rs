@@ -132,6 +132,17 @@ impl Shell {
             let Some(mut password) = self.read_typed(false) else { continue };
             let now = taaj::monotonic_ns() / 1_000_000;
             let attempt = logins.attempt(&users, &name, password.as_bytes(), now);
+            // A password kept with less work than a new one gets: written
+            // again now, while it is known (TheJat-WSL's point 7). Not
+            // from the old list, which is for getting in, not to keep.
+            if let (Attempt::Welcome(at), false, Some(files)) = (attempt, from_old, self.files.as_ref()) {
+                if users[at].hash.outdated() {
+                    let mut again = users.clone();
+                    if users::set_password(&mut again, &name, password.as_bytes(), Self::salt(), users::NEW_PARAMS) && self.write_users(files, &again).is_ok() {
+                        println!("[login] user {}'s password kept again with more work", users[at].number);
+                    }
+                }
+            }
             // Gone from memory as soon as it was checked.
             // SAFETY: zeros are valid UTF-8.
             crypto::ct::wipe(unsafe { password.as_bytes_mut() });
@@ -161,13 +172,21 @@ impl Shell {
     /// from this shell's keyboard, its screen a copy of this one's, and
     /// its starting directory the home.
     fn session(&self, user: &User) {
-        if !user.admin {
-            // A user's view of the disk is there (users-1); the registry's
-            // Give, which makes it the session's "files", is users-2's.
-            println!("[login] a session for a user who is not an administrator waits for users-2");
-            self.screen_only(b"Logging in as a user who is not an administrator comes with the next step (users-2).\n");
-            return;
-        }
+        let grant = if user.admin {
+            Grant::Shell
+        } else {
+            match self.user_names(user) {
+                Ok(names) => {
+                    self.given.set(Some(names));
+                    Grant::Given
+                }
+                Err(why) => {
+                    println!("[login] user {}'s session: {why}", user.number);
+                    say!(self, "login: the session could not be made: {why}\n");
+                    return;
+                }
+            }
+        };
         let Ok((keys_ours, keys_theirs)) = taaj::channel_create() else {
             return self.screen_only(b"login: no channel for the session's keys\n");
         };
@@ -179,12 +198,16 @@ impl Shell {
         }
         let screen = Self::delegate(self.screen);
         let started = match screen {
-            Some(screen) => self.start("shell", &[], None, Grant::Shell, Output::Channel(screen), Stdin { channel: Some(keys_theirs), keyboard: false }),
+            Some(screen) => self.start("shell", &[], None, grant, Output::Channel(screen), Stdin { channel: Some(keys_theirs), keyboard: false }),
             None => {
                 let _ = taaj::close(keys_theirs);
                 None
             }
         };
+        // Not taken (no screen, or the start failed first): closed.
+        if let Some(left) = self.given.take() {
+            let _ = taaj::close(left);
+        }
         *self.directory.borrow_mut() = was;
         let Some(process) = started else {
             let _ = taaj::close(keys_ours);
@@ -220,7 +243,57 @@ impl Shell {
     }
 }
 
+/// What a user who is not an administrator is given besides their files
+/// (docs/design/users.md, item 2's table): a name not here is refused.
+/// `init` starts programs, with no more names than the asker has
+/// (`init.services`, which starts services with init's own, is not here);
+/// the screen and keys come as the session's standard output and input.
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "mnt.look", "windows", "screen.text", "dev"];
+
 impl Shell {
+    /// A user's session's names (K108): their view of the disk as `files`
+    /// and `files.look` (users-1), their own directory in the tmp
+    /// service as `tmp` and `tmp.look`, and USER_NAMES - those this shell
+    /// has - made by the registry's Give (users-2). The channel, or why
+    /// not.
+    fn user_names(&self, user: &User) -> Result<Handle, &'static str> {
+        use taaj::files::open;
+        let files = self.files.as_ref().ok_or("no file service")?;
+        let home = alloc::format!("/{}", user.home());
+        // Made if an administrator took it away: the view needs it.
+        match files.make_directory(&home) {
+            Ok(()) => {
+                let _ = files.set_owner(&home, user.number, user.number);
+                let _ = files.set_mode(&home, 0o700);
+            }
+            Err(FileError::Refused(Status::Exists)) => {}
+            Err(_) => return Err("the home could not be made"),
+        }
+        let view = |flags| files.open(&home, open::VIEW | open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
+        let tmp = self.services.lookup("tmp").map(Files::new).map_err(|_| "no tmp service")?;
+        let _ = tmp.make_directory("/home");
+        match tmp.make_directory(&home) {
+            Ok(()) | Err(FileError::Refused(Status::Exists)) => {}
+            Err(_) => return Err("no directory in /tmp"),
+        }
+        let own = |flags| tmp.open(&home, open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
+        let mut handed: Vec<(&str, Handle)> = Vec::new();
+        let close = |handed: &[(&str, Handle)]| close_all(handed.iter().map(|&(_, handle)| handle));
+        for (name, made) in [("files", view(open::WRITE)), ("files.look", view(0)), ("tmp", own(open::WRITE)), ("tmp.look", own(0))] {
+            match made {
+                Ok(handle) => handed.push((name, handle)),
+                Err(_) => {
+                    close(&handed);
+                    return Err("the view of the disk could not be opened");
+                }
+            }
+        }
+        let have = self.services.list().unwrap_or_default();
+        let names: Vec<(&str, &str)> = USER_NAMES.iter().filter(|name| have.iter().any(|known| known == *name)).map(|&name| (name, name)).collect();
+        // Give takes the handles whatever it answers.
+        self.services.give(&alloc::format!("session of user {}", user.number), &handed, &names).map_err(|_| "the registry did not make its names")
+    }
+
     /// `useradd [--admin] NAME`, `userdel NAME`, `passwd NAME`, `users`:
     /// the user list changed or shown. Only a shell that holds the whole
     /// disk can - the first one before any user was made, or an
@@ -237,6 +310,15 @@ impl Shell {
         };
         let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let first = users.is_empty();
+        // The whole disk is needed, even to list them: /etc/private is put
+        // right first - through a user's view it is not there, and /etc
+        // cannot be written - before anything is asked. (Through a view
+        // the list itself is not there either, which would read as "no
+        // users".)
+        if let Err(why) = self.private_listed(files) {
+            println!("[login] {command}: refused - the user list is not this shell's");
+            return say!(self, "{command}: only an administrator can see or change the users ({why})\n");
+        }
         match (command, &words[..]) {
             ("users", []) => {
                 if users.is_empty() {
@@ -249,6 +331,12 @@ impl Shell {
             }
             ("useradd", [name] | ["--admin", name]) => {
                 let admin = words.len() == 2;
+                if !users::valid_name(name) {
+                    return self.write(b"useradd: a name is 1 to 32 lower-case letters, digits, - and _, a letter or _ first\n");
+                }
+                if users.iter().any(|user| user.name == *name) {
+                    return self.write(b"useradd: there is a user of that name\n");
+                }
                 let Some(password) = self.new_password() else { return };
                 let salt = Self::salt();
                 let added = users::add(&mut users, name, password.as_bytes(), admin, salt, users::NEW_PARAMS).map(|user| (user.number, user.admin, user.home()));
@@ -333,22 +421,29 @@ impl Shell {
     /// as /etc/users.old; then the new one; then the mark that users were
     /// made (TheJat-WSL's review, point 4). A failure stops at once and
     /// is said: the old list is there to start from.
-    fn write_users(&self, files: &Files, users: &[User]) -> Result<(), ()> {
-        let failed = |what: &str, error: FileError| {
-            say!(self, "users: {what}: {}\n", error.describe());
-        };
+    /// /etc/private with the user list's files in it (users-1's views
+    /// hide them), written if it was not: or why it cannot be.
+    fn private_listed(&self, files: &Files) -> Result<(), &'static str> {
         let private = alloc::format!("/{}", fileserver::view::PRIVATE);
         let existing = match self.read_users_file(&private) {
             Read::Text(text) => text,
             Read::Missing => String::new(),
-            Read::Unreadable => {
-                self.write(b"users: /etc/private cannot be read: nothing changed\n");
-                return Err(());
-            }
+            Read::Unreadable => return Err("/etc/private cannot be read"),
         };
         let wanted = users::private_list(&existing);
         if wanted != existing {
-            files.write(&private, wanted.as_bytes()).map_err(|error| failed("/etc/private", error))?;
+            files.write(&private, wanted.as_bytes()).map_err(|error| error.describe())?;
+        }
+        Ok(())
+    }
+
+    fn write_users(&self, files: &Files, users: &[User]) -> Result<(), ()> {
+        let failed = |what: &str, error: FileError| {
+            say!(self, "users: {what}: {}\n", error.describe());
+        };
+        if let Err(why) = self.private_listed(files) {
+            say!(self, "users: /etc/private: {why}: nothing changed\n");
+            return Err(());
         }
         if let Read::Text(now) = self.read_users_file(&alloc::format!("/{}", users::USERS)) {
             files.write(&alloc::format!("/{}", users::OLD), now.as_bytes()).map_err(|error| failed("/etc/users.old", error))?;
