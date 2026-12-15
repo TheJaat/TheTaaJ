@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn a_static_program_is_not_dynamic() {
-        // As every static program here: an empty PT_DYNAMIC.
+        // As a program linked at a fixed address: an empty PT_DYNAMIC.
         assert_eq!(plan(&elf(ET_EXEC, &[(LOAD, 100), (PT_DYNAMIC, 0)])), Plan::NotDynamic);
         assert_eq!(plan(&elf(ET_EXEC, &[(LOAD, 100)])), Plan::NotDynamic);
     }

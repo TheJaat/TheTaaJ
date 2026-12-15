@@ -428,7 +428,13 @@ TAAJ_PIE_LDFLAGS = -pie --no-dynamic-linker -z text
 TAAJ_CFLAGS  = --target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
                $(TAAJ_STACK_FLAGS) -fPIE -mno-red-zone \
                -nostdlibinc -isystem $(LIBC_DIR)/include
-TAAJ_LDFLAGS = -static -nostdlib --gc-sections -s -T user/user.ld $(TAAJ_PIE_LDFLAGS)
+# A program linked at user.ld's fixed address instead, ET_EXEC with an
+# empty PT_DYNAMIC as every C program was before aslr-c-1: only for the
+# imaged tests' chello, whose copy chello-interp is made by turning that
+# empty header into a PT_INTERP (imaged refuses a position-independent
+# program naming an interpreter; imaged-fix-1).
+TAAJ_FIXED_LDFLAGS = -static -nostdlib --gc-sections -s -T user/user.ld
+TAAJ_LDFLAGS = $(TAAJ_FIXED_LDFLAGS) $(TAAJ_PIE_LDFLAGS)
 # In EXPECT_C, what the background programs print (cfloat's lines, and
 # cprimes' answers, which check-boot.sh counts) is matched anywhere in a
 # line, not only at its start: a background program can print while the
@@ -4634,13 +4640,15 @@ ifeq ($(HAVE_CC),yes)
 endif
 
 imaged64-test: iso64 user64 cprogs64 libc-shared64 tfstool-rs
-	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask MAPLATE=$(USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello
+	@ld.lld $(TAAJ_FIXED_LDFLAGS) $(C_BIN)/chello.o $(LIBC_A) -o $(C_BIN)/chello-fixed
+	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask MAPLATE=$(USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello-fixed
 	@echo "imaged64-test passed"
 
 aarch64-imaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-shared-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask MAPLATE=$(A64_USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello
+	@ld.lld $(TAAJ_FIXED_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS) $(C_A64_BIN)/chello.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/chello-fixed
+	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask MAPLATE=$(A64_USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello-fixed
 	@echo "aarch64-imaged-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"
