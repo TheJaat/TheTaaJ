@@ -457,6 +457,64 @@ impl Logins {
     }
 }
 
+/// Who is at the keyboard (K279 with K108): written by the log-in when a
+/// session starts, removed when it ends, read by the file chooser - one
+/// service for the whole machine, holding the whole disk - so that a
+/// choice is made through the session's own view of the disk, never the
+/// system's, and starts in the session's home.
+pub mod session {
+    use alloc::format;
+    use alloc::string::String;
+
+    /// The file, from the root. Under /var, which a user's view shows
+    /// read-only: they can read who they are, not change it.
+    pub const FILE: &str = "var/session";
+
+    /// Whose session: an administrator's (the whole disk, as their shell
+    /// has) or a user's (their view of it).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Session {
+        pub admin: bool,
+        /// Their home, from the root: `home/NAME`.
+        pub home: String,
+    }
+
+    /// The file's text for a session.
+    pub fn format(admin: bool, home: &str) -> String {
+        format!("{} {home}\n", if admin { "admin" } else { "user" })
+    }
+
+    /// The file's text read: None for anything but one line of `admin`
+    /// or `user`, a space, and `home/NAME` with NAME a user's name - a
+    /// file damaged or written by anyone else is not a session, and the
+    /// chooser then refuses rather than choosing through the whole disk.
+    pub fn parse(text: &str) -> Option<Session> {
+        let line = text.strip_suffix('\n').unwrap_or(text);
+        let (who, home) = line.split_once(' ')?;
+        let admin = match who {
+            "admin" => true,
+            "user" => false,
+            _ => return None,
+        };
+        let name = home.strip_prefix("home/")?;
+        super::valid_name(name).then(|| Session { admin, home: String::from(home) })
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::session::{format, parse, Session};
+
+    #[test]
+    fn a_session_written_is_read_back_and_nothing_else_is_one() {
+        assert_eq!(parse(&format(false, "home/bob")), Some(Session { admin: false, home: "home/bob".into() }));
+        assert_eq!(parse(&format(true, "home/ann")), Some(Session { admin: true, home: "home/ann".into() }));
+        for bad in ["", "user", "user ", "user home/", "user home/Bob", "user home/bob/..", "user /home/bob", "user home/bob\nadmin home/ann\n", "root home/bob", "user  home/bob", "user etc"] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

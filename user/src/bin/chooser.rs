@@ -14,8 +14,22 @@
 //! and lets only the user's keys and clicks into it: no input method's
 //! text, nothing dropped on it. The application's request carries only a
 //! title, open or save, and a suggested plain name; where the chooser
-//! starts is its own choice - the folder last used (the top at first:
-//! there are no users' homes until K108).
+//! starts is its own choice - the folder last used in this session, the
+//! session's home at first.
+//!
+//! **Only what the person at the keyboard may reach** (K108, chooser-session-1).
+//! The chooser is one service holding the whole disk, and a user's
+//! programs reach it too (their sessions have `windows`). So each choice
+//! is made through the session's own view: the log-in writes who is at
+//! the keyboard (`users::session::FILE`), and for a user the chooser
+//! opens that user's view (`open::VIEW` on their home - exactly what
+//! their session's `files` is) and lists, opens and saves through it.
+//! An administrator's choices, and a machine with nobody logged in, use
+//! the whole disk, as their shells do. A session file that cannot be
+//! read, or a view that cannot be opened, refuses the choice: never the
+//! whole disk for a user. Before this, a user could open or overwrite
+//! any file - another user's home, `/etc/private` - through any
+//! program's Open or Save.
 //!
 //! **A save is put in place only when the application says so.** After
 //! the pick, the chooser waits - with the next requests - for `DONE`
@@ -79,6 +93,37 @@ struct Saving {
     channel: Handle,
     path: String,
     place: save::Place,
+    /// The session's view it was picked through (a user's), closed when
+    /// it is done; None for the whole disk.
+    view: Option<Handle>,
+}
+
+/// Whose choice it is (chooser-session-1).
+enum Whose {
+    /// Nobody logged in (no users, or none at the keyboard): the whole
+    /// disk, as before K108.
+    Machine,
+    Session(users::session::Session),
+    /// A session file that could not be read or is not one: refused.
+    Unknown,
+}
+
+fn whose(files: &Files) -> Whose {
+    let mut bytes = Vec::new();
+    match files.read(&format!("/{}", users::session::FILE), |piece| bytes.extend_from_slice(piece)) {
+        Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) => Whose::Machine,
+        Err(_) => Whose::Unknown,
+        Ok(_) => match core::str::from_utf8(&bytes).ok().and_then(users::session::parse) {
+            Some(session) => Whose::Session(session),
+            None => Whose::Unknown,
+        },
+    }
+}
+
+/// A user's view of the disk, as their session's `files` is (login.rs):
+/// their home writable, the system read-only, no other home.
+fn view_of(files: &Files, home: &str) -> Option<Handle> {
+    files.open(&format!("/{home}"), open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()).ok()
 }
 
 /// A path as the log shows it, from the root.
@@ -262,7 +307,7 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                     Ok(handle) => {
                         log!("choice {number}: picked {}", shown(&path));
                         answer(channel, Status::Picked, &name, Some(handle));
-                        place.map(|place| Saving { number, channel, path, place })
+                        place.map(|place| Saving { number, channel, path, place, view: None })
                     }
                     Err(error) => {
                         log!("choice {number}: could not open {}: {}", shown(&path), error.describe());
@@ -304,6 +349,8 @@ fn main() -> i64 {
     };
     let files = Files::new(files);
     let mut last = String::new();
+    // The session `last` belongs to: a new one starts in its home.
+    let mut last_session: Option<users::session::Session> = None;
     let mut saves: Vec<Saving> = Vec::new();
     let mut number = 0u64;
     log!("ready");
@@ -322,7 +369,13 @@ fn main() -> i64 {
                     let _ = taaj::close(handle);
                 }
             }
-            end_save(&files, saving, received.ok().map(|(n, _)| &message[..n]));
+            // Through the files it was picked through.
+            let view = saving.view;
+            let through = view.map(Files::new);
+            end_save(through.as_ref().unwrap_or(&files), saving, received.ok().map(|(n, _)| &message[..n]));
+            if let Some(view) = view {
+                let _ = taaj::close(view);
+            }
             continue;
         }
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -344,10 +397,44 @@ fn main() -> i64 {
             let _ = taaj::close(channel);
             continue;
         }
-        match serve(&files, &forward, channel, &mut last, number) {
-            Some(saving) => saves.push(saving),
+        // Through whose files (chooser-session-1), and from where.
+        let session = match whose(&files) {
+            Whose::Machine => None,
+            Whose::Session(session) => Some(session),
+            Whose::Unknown => {
+                log!("choice {number} for window {}: refused, who is at the keyboard is not known ({} unreadable)", forward.window, shown(users::session::FILE));
+                answer(channel, Status::Failed, "", None);
+                let _ = taaj::close(channel);
+                continue;
+            }
+        };
+        if session != last_session {
+            last = session.as_ref().map(|s| s.home.clone()).unwrap_or_default();
+            last_session = session.clone();
+        }
+        let view = match &session {
+            Some(s) if !s.admin => match view_of(&files, &s.home) {
+                Some(view) => Some(view),
+                None => {
+                    log!("choice {number} for window {}: refused, the view of /{} could not be opened", forward.window, s.home);
+                    answer(channel, Status::Failed, "", None);
+                    let _ = taaj::close(channel);
+                    continue;
+                }
+            },
+            _ => None,
+        };
+        let through = view.map(Files::new);
+        match serve(through.as_ref().unwrap_or(&files), &forward, channel, &mut last, number) {
+            Some(mut saving) => {
+                saving.view = view;
+                saves.push(saving);
+            }
             None => {
                 let _ = taaj::close(channel);
+                if let Some(view) = view {
+                    let _ = taaj::close(view);
+                }
             }
         }
     }

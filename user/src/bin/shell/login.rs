@@ -460,6 +460,21 @@ impl Shell {
     /// its starting directory the home. `ring`, their key ring's channel
     /// (users-4), is given to their session as "keyring", or closed.
     fn session(&self, user: &User, ring: Option<Handle>) {
+        // Who is at the keyboard, for the file chooser (chooser-session-1):
+        // one service holding the whole disk, which chooses through a
+        // user's own view only if it is told whose session this is. Not
+        // written, a user's session is not started - the chooser would
+        // otherwise not know to keep them to their view.
+        if let Err(why) = self.mark_session(Some(user)) {
+            println!("[login] user {}'s session: {why}", user.number);
+            if !user.admin {
+                if let Some(ring) = ring {
+                    let _ = taaj::close(ring);
+                }
+                say!(self, "login: the session could not be made: {why}\n");
+                return;
+            }
+        }
         let grant = if user.admin {
             if let Some(ring) = ring {
                 let _ = taaj::close(ring);
@@ -505,6 +520,7 @@ impl Shell {
         *self.directory.borrow_mut() = was;
         let Some(process) = started else {
             let _ = taaj::close(keys_ours);
+            let _ = self.mark_session(None);
             return self.screen_only(b"login: the session's shell did not start\n");
         };
         // Kept with the extra terminals: a SIGTERM to this shell ends it
@@ -532,8 +548,29 @@ impl Shell {
         }
         let _ = taaj::close(keys_ours);
         self.let_go_of_ended_terminals();
+        if let Err(why) = self.mark_session(None) {
+            println!("[login] after user {}'s session: {why}", user.number);
+        }
         // What the session left on the screen is the session's.
         self.screen_only(b"\x1b[2J\x1b[H");
+    }
+
+    /// `users::session::FILE` written for `user`'s session, or removed
+    /// (None) when it ends (chooser-session-1). Left behind by a crash, it
+    /// only keeps the chooser to that user's view until the next log-in.
+    fn mark_session(&self, user: Option<&User>) -> Result<(), &'static str> {
+        let files = self.files.as_ref().ok_or("no file service")?;
+        let path = alloc::format!("/{}", users::session::FILE);
+        match user {
+            Some(user) => {
+                let _ = files.make_directory("/var");
+                files.write(&path, users::session::format(user.admin, &user.home()).as_bytes()).map(|_| ()).map_err(|_| "who is at the keyboard could not be written for the file chooser")
+            }
+            None => match files.remove(&path) {
+                Ok(()) | Err(FileError::Refused(Status::NotFound)) => Ok(()),
+                Err(_) => Err("who was at the keyboard could not be removed"),
+            },
+        }
     }
 }
 
