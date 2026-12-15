@@ -54,6 +54,7 @@
 #define FILES_OP_SNAPSHOT 109
 #define FILES_OP_CLONE 110
 #define FILES_OP_ROLLBACK 111
+#define FILES_OP_USER_KEY 113
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -761,6 +762,21 @@ static inline size_t files_rollback_encode(unsigned char *out, size_t room, cons
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 111))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* Per-user keys on the volume `name` is on (K184, k184-2), by `number`: 0 add - `data` a user's number (u16 LE) then their 32-byte key, from their key ring (keyring's VolumeKey) - and their files open; 1 remove - `data` the number - what waits to be written of theirs written first, then what is cached of it forgotten and the key let go; 2 set - `name` an empty directory, `data` the number (0: none) - every file and directory made in it takes that key; 3 the volume's 16-byte id, which a user's key is derived for, as the Answer's payload. A file whose user's key is not loaded is refused Locked (29). Refused as Snapshot is; NotSupported on a volume made without per-user keys. (113: 112 is snap-3's, spare.) Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_user_key_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 113))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;

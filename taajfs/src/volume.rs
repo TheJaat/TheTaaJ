@@ -3873,6 +3873,11 @@ impl<D: BlockDevice> Volume<D> {
             if total > self.sb.total_blocks {
                 return Err(Error::Encrypted("not grown: its seal tree is after its last block, and moving it out is not done"));
             }
+            // Per-user keys (K184): moving a user's blocks would need their
+            // key, and must keep it; not done.
+            if self.has_user_keys() {
+                return Err(Error::Encrypted("not made smaller: it has per-user keys, and moving a user's blocks is not done"));
+            }
             // Checked before anything moves (`resize_now` tells the device).
             let most = self.device.shrinks_to().unwrap_or(u32::MAX);
             if total > most {

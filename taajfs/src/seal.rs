@@ -1659,6 +1659,18 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.user_keys_on.then(|| self.user_keys.contains_key(&user))
     }
 
+    fn load_user_key(&mut self, user: u16, key: &[u8; 32]) -> bool {
+        if !self.user_keys_on || user == 0 {
+            return false;
+        }
+        self.add_user_key(user, key);
+        true
+    }
+
+    fn drop_user_key(&mut self, user: u16) -> bool {
+        self.remove_user_key(user)
+    }
+
     fn blocks(&mut self) -> Option<u32> {
         // Not grown in place (the seal tree would have to move).
         Some(self.total)

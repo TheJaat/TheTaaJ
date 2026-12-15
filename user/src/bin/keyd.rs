@@ -577,6 +577,7 @@ impl Keyd {
                 }
             }
             Some(protocol::Request::Rewrap(protocol::Rewrap { user, password })) if admin => self.rewrap(user, password, reply),
+            Some(protocol::Request::VolumeKey(protocol::VolumeKey { user, volume })) if admin => self.volume_key(user, volume, reply),
             Some(protocol::Request::Retire(protocol::Retire { user })) if admin => self.retire(user, reply),
             Some(_) => {
                 reply.push(REFUSED);
@@ -671,6 +672,27 @@ impl Keyd {
                 Ok(()) => {
                     println!("[keyd] user {number}'s ring wrapped under their new password");
                     reply.push(OK);
+                }
+                Err(error) => reply.push(status(error)),
+            },
+            _ => match Ring::of_user(number).exists(&mut self.disk) {
+                Ok(true) => reply.push(LOCKED),
+                Ok(false) => reply.push(NO_SUCH),
+                Err(error) => reply.push(status(error)),
+            },
+        }
+    }
+
+    /// VolumeKey (k184-2): the key user `number`'s files on the TaajFS
+    /// volume `volume` are sealed with, while their ring is unlocked. In
+    /// the answer only (wiped after the send), never logged.
+    fn volume_key(&mut self, number: u32, volume: &[u8], reply: &mut Vec<u8>) {
+        let at = self.users.iter().position(|user| user.number == number);
+        match at.map(|at| &self.users[at].ring) {
+            Some(ring) if ring.is_unlocked() => match ring.volume_key::<Audited>(volume) {
+                Ok(key) => {
+                    reply.push(OK);
+                    reply.extend_from_slice(key.bytes());
                 }
                 Err(error) => reply.push(status(error)),
             },

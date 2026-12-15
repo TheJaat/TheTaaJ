@@ -28,6 +28,7 @@ fn round(request: Request, out: &mut [u8]) {
         Request::Session(m) => m.encode(out),
         Request::Rewrap(m) => m.encode(out),
         Request::Retire(m) => m.encode(out),
+        Request::VolumeKey(m) => m.encode(out),
     }
     .expect("fits");
     assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
@@ -71,6 +72,7 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::Session(Session { user: u32::MAX, password: b"" }),
         Request::Rewrap(Rewrap { user: 1002, password: b"new" }),
         Request::Retire(Retire { user: 1001 }),
+        Request::VolumeKey(VolumeKey { user: 1001, volume: b"sixteen byte id!" }),
     ] {
         round(request, &mut out);
     }
@@ -85,6 +87,7 @@ fn every_keyring_request_reads_back_as_itself() {
     // Version 3 (users-4): Session gives the answer and the ring's channel.
     assert_eq!(VERSION, 3);
     assert_eq!((Session::OP, Rewrap::OP, Retire::OP, Session::HANDLES, Rewrap::HANDLES, Retire::HANDLES), (25, 26, 27, 2, 1, 1));
+    assert_eq!((VolumeKey::OP, VolumeKey::HANDLES), (28, 1));
     // A name that is not UTF-8, and additional data longer than its byte says.
     assert_eq!(Open::decode(&[3, 0xff]), None);
     assert_eq!(Seal::decode(&[16, 5, 1, 2]), None);

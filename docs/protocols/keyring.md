@@ -2,7 +2,7 @@
 
 *Version 3. Written by `tools/idl` from `idl/keyring.idl`.*
 
-The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin; and (k184-2, K184) VolumeKey (28), the key their files on a TaajFS volume are sealed with. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -237,6 +237,18 @@ Since version 3 (users-4). keyring.admin's: user `user`'s ring set aside - its d
 |---|---|---|
 | 0 | (what it is) | u8 = 27 |
 | 1 | user | u32 |
+
+Handles, in order: answer.
+
+## VolumeKey (request 28)
+
+Since version 3 (k184-2, K184; one version with users-4's, neither released alone). keyring.admin's - the log-in's, which hands it to the file service and wipes it: the key user `user`'s files on the TaajFS volume `volume` (its 16-byte id) are sealed with, derived from their ring's master key (HKDF-SHA256, kind derive, "TaajFS user key" then the id). Only while keyd holds their ring unlocked - a session of theirs is open - else LOCKED; NO_SUCH if they have no ring; LENGTH if `volume` is not 16 bytes. Answered Answer with its 32 bytes.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 28 |
+| 1 | user | u32 |
+| 5 | volume | bytes8 |
 
 Handles, in order: answer.
 

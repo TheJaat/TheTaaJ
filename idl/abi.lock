@@ -426,3 +426,5 @@ keyring 3 Rewrap 26 user:u32 password:bytes &answer
 keyring 3 Retire 27 user:u32 &answer
 keyring 3 WaitUnlocked 24 name:text8 &answer
 keyring 3 Answer reply status:u8 data:bytes
+keyring 3 VolumeKey 28 user:u32 volume:bytes8 &answer
+files 2 UserKey 113 name:text16 number:u64 data:bytes &answer

@@ -68,8 +68,9 @@ use tfstool::volume::{self, Volume};
 const USAGE: &str = "\
 usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an encrypted volume
        tfstool [--user NAME --password-file FILE] <command> ...   a system disk with user slots (K109)
-       tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id] [--encrypt[=SLOT]]
-                                          (--encrypt=users: user slots, the first --user's)
+       tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id] [--encrypt[=SLOT]] [--user-keys]
+                                          (--encrypt=users: user slots, the first --user's;
+                                          --user-keys: per-user keys, K184, with --encrypt)
        tfstool --user NAME --password-file FILE slot-add <image> <name> <passwordfile>
                                           a user's slot added, or their password changed
        tfstool --user NAME --password-file FILE slot-remove <image> <name>   (never the last)
@@ -146,7 +147,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
     match args {
         ["mkfs", image, options @ ..] if options.first().is_none_or(|o| o.starts_with("--")) => {
             let (encrypt, options) = encrypt_option(options);
-            mkfs(image, 4096, volume_id_option(&options)?, encrypt)
+            let (user_keys, options) = user_keys_option(options);
+            mkfs(image, 4096, volume_id_option(&options)?, encrypt, user_keys)
         }
         ["gpt", disk, image] => gpt(disk, image, None),
         ["gpt", disk, image, esp] => gpt(disk, image, Some(esp)),
@@ -156,7 +158,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
                 .parse::<u32>()
                 .map_err(|_| format!("mkfs: '{blocks}' is not a block count"))?;
             let (encrypt, options) = encrypt_option(options);
-            mkfs(image, blocks, volume_id_option(&options)?, encrypt)
+            let (user_keys, options) = user_keys_option(options);
+            mkfs(image, blocks, volume_id_option(&options)?, encrypt, user_keys)
         }
 
         ["clone-id", image, given @ ..] if given.len() <= 1 => {
@@ -713,6 +716,26 @@ fn encrypt_option<'a>(options: &[&'a str]) -> (Option<&'a str>, Vec<&'a str>) {
     (slot, options.iter().copied().filter(|&o| o != "--encrypt" && !o.starts_with("--encrypt=")).collect())
 }
 
+/// mkfs's `--user-keys` (K184), taken out of its options: an encrypted
+/// volume whose files' data a user's key may seal.
+fn user_keys_option(options: Vec<&str>) -> (bool, Vec<&str>) {
+    let given = options.contains(&"--user-keys");
+    (given, options.into_iter().filter(|&o| o != "--user-keys").collect())
+}
+
+/// The encrypted volume on `device` formatted: with per-user keys if
+/// `--user-keys` was given (the device told first, before any write).
+fn format_sealed<D: taajfs::BlockDevice>(device: &mut taajfs::seal::Sealed<D, sealed::HostCrypto>, id: [u8; 16], user_keys: bool) -> Result<u32, String> {
+    let total = device.blocks();
+    if user_keys {
+        device.start_user_keys().map_err(|e| format!("mkfs: {e}"))?;
+        taajfs::format_encrypted_with(device, total, id, taajfs::format::FEATURE_USER_KEYS).map_err(|e| format!("mkfs: {e}"))?;
+    } else {
+        taajfs::format_encrypted(device, total, id).map_err(|e| format!("mkfs: {e}"))?;
+    }
+    Ok(total)
+}
+
 /// mkfs's id option: `--volume-id HEX` that one, `--no-volume-id` none
 /// (a volume of version 1, as the C tool makes - crosscheck.sh), nothing
 /// a random one.
@@ -750,9 +773,12 @@ fn parse_volume_id(text: &str) -> Result<[u8; 16], String> {
     Ok(id)
 }
 
-fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>, encrypt: Option<&str>) -> Result<ExitCode, String> {
+fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>, encrypt: Option<&str>, user_keys: bool) -> Result<ExitCode, String> {
     if let Some(slot) = encrypt {
-        return mkfs_encrypted(image, blocks, id, slot);
+        return mkfs_encrypted(image, blocks, id, slot, user_keys);
+    }
+    if user_keys {
+        return Err(String::from("mkfs: --user-keys is for an encrypted volume (--encrypt): its seals carry the keys"));
     }
     let file = File::create(image).map_err(|e| format!("mkfs: cannot create {image}: {e}"))?;
     let mut device = FileDevice::new(file);
@@ -787,9 +813,9 @@ fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>, encrypt: Option<&str>) -
 /// `blocks`, its seal tree after its last block. The master key is new
 /// and random, wrapped under the key file's key in the first key slot,
 /// named `slot`.
-fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str) -> Result<ExitCode, String> {
+fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str, user_keys: bool) -> Result<ExitCode, String> {
     if slot == sealed::USERS_SLOT {
-        return mkfs_users(image, blocks, id);
+        return mkfs_users(image, blocks, id, user_keys);
     }
     let key = key().ok_or("mkfs: --encrypt needs a key: tfstool --key-file FILE mkfs ...")?;
     if slot.is_empty() || slot.len() > taajfs::seal::KEY_NAME_MAX {
@@ -803,8 +829,7 @@ fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str) ->
     file.set_len(u64::from(blocks) * BLOCK_SIZE as u64).map_err(|e| format!("mkfs: {e}"))?;
     let mut device = taajfs::seal::Sealed::create(FileDevice::new(file), sealed::HostCrypto, u64::from(blocks), &master, id, slot, &wrapped)
         .map_err(|e| format!("mkfs: {e:?}"))?;
-    let total = device.blocks();
-    taajfs::format_encrypted(&mut device, total, id).map_err(|e| format!("mkfs: {e}"))?;
+    let total = format_sealed(&mut device, id, user_keys)?;
     println!(
         "mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}, encrypted: {total} for the volume, {} for its seals; volume id {}",
         blocks - total,
@@ -816,7 +841,7 @@ fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str) ->
 /// `mkfs --encrypt=users` (K109): a system disk whose master key each
 /// user's password opens. The first user's slot is --user's, under
 /// --password-file's password, with a new slot's costs.
-fn mkfs_users(image: &str, blocks: u32, id: Option<[u8; 16]>) -> Result<ExitCode, String> {
+fn mkfs_users(image: &str, blocks: u32, id: Option<[u8; 16]>, user_keys: bool) -> Result<ExitCode, String> {
     let (name, password) = sealed::user().ok_or("mkfs: --encrypt=users needs its first user: tfstool --user NAME --password-file FILE mkfs ...")?;
     let id = id.ok_or("mkfs: an encrypted volume has a volume id (not --no-volume-id)")?;
     let mut master = [0u8; 32];
@@ -829,8 +854,7 @@ fn mkfs_users(image: &str, blocks: u32, id: Option<[u8; 16]>) -> Result<ExitCode
     let mut device = taajfs::seal::Sealed::create_with_users(FileDevice::new(file), sealed::HostCrypto, u64::from(blocks), &master, id, &name, &key, sealed::NEW_COSTS, salt)
         .map_err(|e| format!("mkfs: {e:?}"))?;
     master.fill(0);
-    let total = device.blocks();
-    taajfs::format_encrypted(&mut device, total, id).map_err(|e| format!("mkfs: {e}"))?;
+    let total = format_sealed(&mut device, id, user_keys)?;
     println!(
         "mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}, encrypted for users ({name} first): {total} for the volume, {} for its seals and slots; volume id {}",
         blocks - total,
@@ -1009,6 +1033,25 @@ mod tests {
     }
 
     #[test]
+    fn mkfs_user_keys_makes_an_encrypted_volume_with_them_and_refuses_a_plain_one() {
+        let (image, key) = (super::tests::image("user-keys"), super::tests::image("user-keys-key"));
+        fs::write(&key.0, [0x5b; 32]).unwrap();
+        KEY.with(|k| k.set(None));
+        assert!(run(&["mkfs", &image.0, "1024", "--user-keys"]).unwrap_err().contains("--encrypt"));
+        run(&["--key-file", key.0.as_str(), "mkfs", &image.0, "2048", "--encrypt", "--user-keys"]).unwrap();
+        KEY.with(|k| k.set(Some([0x5b; 32])));
+        let v = open(&image.0).unwrap();
+        assert!(v.has_user_keys(), "the feature on the volume");
+        drop(v);
+        // And without --user-keys: none.
+        KEY.with(|k| k.set(None));
+        run(&["--key-file", key.0.as_str(), "mkfs", &image.0, "2048", "--encrypt"]).unwrap();
+        KEY.with(|k| k.set(Some([0x5b; 32])));
+        assert!(!open(&image.0).unwrap().has_user_keys());
+        KEY.with(|k| k.set(None));
+    }
+
+    #[test]
     fn an_encrypted_volume_shrinks_with_its_key_and_its_image_keeps_the_seal_tree() {
         let (image, file, key) = (super::tests::image("shrink-crypt"), super::tests::image("shrink-crypt-file"), super::tests::image("shrink-crypt-key"));
         fs::write(&key.0, [0x5a; 32]).unwrap();
@@ -1052,15 +1095,15 @@ mod tests {
     #[test]
     fn mkfs_gives_each_volume_a_random_id_of_its_own() {
         let (a, b, c) = (image("a"), image("b"), image("c"));
-        mkfs(&a.0, 256, Some(random_volume_id().unwrap()), None).unwrap();
-        mkfs(&b.0, 256, volume_id_option(&[]).unwrap(), None).unwrap();
+        mkfs(&a.0, 256, Some(random_volume_id().unwrap()), None, false).unwrap();
+        mkfs(&b.0, 256, volume_id_option(&[]).unwrap(), None, false).unwrap();
         let (ida, idb) = (id_of(&a).unwrap(), id_of(&b).unwrap());
         assert_ne!(ida, idb, "two mkfs, two ids");
         assert_ne!(ida, [0; 16]);
         // Given, and none.
-        mkfs(&c.0, 256, volume_id_option(&["--volume-id", "00112233-4455-6677-8899-aabbccddeeff"]).unwrap(), None).unwrap();
+        mkfs(&c.0, 256, volume_id_option(&["--volume-id", "00112233-4455-6677-8899-aabbccddeeff"]).unwrap(), None, false).unwrap();
         assert_eq!(volume_id_text(&id_of(&c).unwrap()), "00112233-4455-6677-8899-aabbccddeeff");
-        mkfs(&c.0, 256, volume_id_option(&["--no-volume-id"]).unwrap(), None).unwrap();
+        mkfs(&c.0, 256, volume_id_option(&["--no-volume-id"]).unwrap(), None, false).unwrap();
         assert_eq!(id_of(&c), None);
         assert_eq!(open(&c.0).unwrap().superblock().version, 1, "as the C tool makes");
         // Wrong forms.
@@ -1076,10 +1119,10 @@ mod tests {
         fs::write(&key_file.0, [5u8; 32]).unwrap();
         // Without a key, --encrypt is refused.
         KEY.with(|k| k.set(None));
-        assert!(mkfs(&image.0, 512, Some([1; 16]), Some(sealed::KEY_FILE_SLOT)).is_err());
+        assert!(mkfs(&image.0, 512, Some([1; 16]), Some(sealed::KEY_FILE_SLOT), false).is_err());
         KEY.with(|k| k.set(Some(sealed::read_key_file(&key_file.0).unwrap())));
-        mkfs(&image.0, 512, Some([1; 16]), Some(sealed::KEY_FILE_SLOT)).unwrap();
-        assert!(mkfs(&image.0, 512, None, Some(sealed::KEY_FILE_SLOT)).is_err(), "an encrypted volume has an id");
+        mkfs(&image.0, 512, Some([1; 16]), Some(sealed::KEY_FILE_SLOT), false).unwrap();
+        assert!(mkfs(&image.0, 512, None, Some(sealed::KEY_FILE_SLOT), false).is_err(), "an encrypted volume has an id");
         {
             let mut v = open(&image.0).unwrap();
             assert!(v.encrypted());

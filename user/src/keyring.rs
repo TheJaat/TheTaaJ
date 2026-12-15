@@ -276,6 +276,19 @@ impl Keyring {
         ask(self.channel, &message[..length], None).map(|_| ())
     }
 
+    /// keyring.admin's (k184-2): the 32-byte key user `user`'s files on
+    /// the TaajFS volume `volume` (its id) are sealed with - for the log-in
+    /// to hand the file service and wipe. LOCKED unless a session of
+    /// theirs holds their ring unlocked; NO_SUCH if they have none.
+    pub fn volume_key(&self, user: u32, volume: &[u8; 16]) -> Result<[u8; 32], KeyError> {
+        let mut message = [0u8; 8 + 16 + 8];
+        let length = protocol::VolumeKey { user, volume }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        let (_, mut answer) = ask(self.channel, &message[..length], None)?;
+        let key: Option<[u8; 32]> = answer.get(..32).and_then(|bytes| bytes.try_into().ok());
+        crypto::ct::wipe(&mut answer);
+        key.ok_or(KeyError::Refused(LENGTH, String::from("keyd's answer is not a 32-byte key")))
+    }
+
     /// The channel, given away (to a session's names): no longer closed
     /// when this is dropped.
     pub fn into_channel(self) -> Handle {

@@ -793,6 +793,40 @@ impl Files {
         self.call_with(protocol::SNAPSHOT, path, protocol::SNAP_DELETE, name.as_bytes(), &mut reply).map(|_| ())
     }
 
+    /// Per-user keys (K184, k184-2), the log-in's: the 16-byte id of the
+    /// volume `path` is on - what keyd derives a user's key for.
+    /// NotSupported on a volume made without per-user keys.
+    pub fn user_key_volume(&self, path: &str) -> Result<[u8; 16], FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_VOLUME, &[], &mut reply)?;
+        reply.get(1..=n).and_then(|id| id.try_into().ok()).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// `user`'s key (from keyd's VolumeKey) given to the volume `path` is
+    /// on: their files open. The request's copy of the key is wiped.
+    pub fn user_key_add(&self, path: &str, user: u16, key: &[u8; 32]) -> Result<(), FileError> {
+        let mut data = [0u8; 34];
+        data[..2].copy_from_slice(&user.to_le_bytes());
+        data[2..].copy_from_slice(key);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let done = self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_ADD, &data, &mut reply).map(|_| ());
+        crypto::ct::wipe(&mut data);
+        done
+    }
+
+    /// `user`'s key let go: their files are locked until it is given again.
+    pub fn user_key_remove(&self, path: &str, user: u16) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_REMOVE, &user.to_le_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// The empty directory `path` given `user`'s key (0: none): what is
+    /// made in it takes it.
+    pub fn user_key_set(&self, path: &str, user: u16) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_SET, &user.to_le_bytes(), &mut reply).map(|_| ())
+    }
+
     /// A writable clone `name` of the snapshot `snapshot` (snap-3).
     pub fn clone_make(&self, path: &str, snapshot: &str, name: &str) -> Result<(), FileError> {
         let mut reply = [0u8; MESSAGE_MAX];

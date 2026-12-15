@@ -491,6 +491,23 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.roll_back(name, keep)
     }
 
+    // Per-user keys (K184): the base volume's - the system disk's.
+    fn user_key_add(&mut self, user: u16, key: &[u8; 32]) -> Result<(), Status> {
+        self.base.user_key_add(user, key)
+    }
+
+    fn user_key_remove(&mut self, user: u16) -> Result<(), Status> {
+        self.base.user_key_remove(user)
+    }
+
+    fn user_key_set(&mut self, path: &str, user: u16) -> Result<(), Status> {
+        self.base.user_key_set(path, user)
+    }
+
+    fn user_key_volume(&mut self) -> Result<[u8; 16], Status> {
+        self.base.user_key_volume()
+    }
+
     /// Every volume's changes on its disk now: each is tried, and the
     /// first that could not answers for all - a stick pulled out before
     /// its changes were on it is not "all well" (night-b19-fix-11).

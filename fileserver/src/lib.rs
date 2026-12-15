@@ -408,6 +408,19 @@ pub mod protocol {
     pub const SNAP_DELETE: u64 = 2;
     /// ROLLBACK's `number` to keep no snapshot of the live tree.
     pub const ROLLBACK_NO_KEEP: u64 = 1;
+    /// Per-user keys (K184, k184-2), by `number`: USER_KEY_ADD (`data` the
+    /// user's number, u16 LE, then their 32-byte key - from their key ring,
+    /// keyd's VolumeKey), USER_KEY_REMOVE (`data` the number), USER_KEY_SET
+    /// (`name` an empty directory, `data` the number; 0 takes its key
+    /// away), USER_KEY_VOLUME (the payload: the volume's 16-byte id, which
+    /// the user's key is derived for). As SNAPSHOT: only on the root
+    /// channel that may change files; NotSupported where the volume has no
+    /// per-user keys.
+    pub const USER_KEY: u8 = LONG + 49;
+    pub const USER_KEY_ADD: u64 = 0;
+    pub const USER_KEY_REMOVE: u64 = 1;
+    pub const USER_KEY_SET: u64 = 2;
+    pub const USER_KEY_VOLUME: u64 = 3;
 
     /// Names as SNAPSHOT's list (and ROLLBACK's data) lays them out: each
     /// a text8.
@@ -1391,6 +1404,23 @@ pub trait Store {
     fn roll_back(&mut self, _name: &str, _keep: Option<&str>) -> Result<Option<alloc::string::String>, Status> {
         Err(Status::NotSupported)
     }
+    /// Per-user keys (USER_KEY, K184): `user`'s key loaded - their files
+    /// open from now on. NotSupported where the volume has none.
+    fn user_key_add(&mut self, _user: u16, _key: &[u8; 32]) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// `user`'s key let go, and every block of theirs cached forgotten.
+    fn user_key_remove(&mut self, _user: u16) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// The empty directory `path` given `user`'s key (0: none).
+    fn user_key_set(&mut self, _path: &str, _user: u16) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// The volume's id, which a user's key is derived for.
+    fn user_key_volume(&mut self) -> Result<[u8; 16], Status> {
+        Err(Status::NotSupported)
+    }
 }
 
 /// Whether an administrative request (fstools-1: TRIM, QUOTA_GET,
@@ -1414,7 +1444,7 @@ pub fn admin_allowed(access: Access, root: bool) -> Result<(), Status> {
 /// `Store::trim_start`.)
 pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let op = *message.first()?;
-    if ![protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE, protocol::SNAPSHOT, protocol::CLONE, protocol::ROLLBACK].contains(&op) {
+    if ![protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE, protocol::SNAPSHOT, protocol::CLONE, protocol::ROLLBACK, protocol::USER_KEY].contains(&op) {
         return None;
     }
     let answered = (|| -> Result<alloc::vec::Vec<u8>, Status> {
@@ -1464,6 +1494,22 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                     }
                     protocol::SNAP_DELETE if snapshots => store.snapshot_delete(name()?).map(|()| alloc::vec::Vec::new()),
                     protocol::SNAP_DELETE => store.clone_delete(name()?).map(|()| alloc::vec::Vec::new()),
+                    _ => Err(Status::BadRequest),
+                }
+            }
+            protocol::USER_KEY => {
+                let user = request.data.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or(Status::BadRequest);
+                match (request.number, request.data.len()) {
+                    (protocol::USER_KEY_ADD, 34) => {
+                        let key: [u8; 32] = request.data[2..34].try_into().map_err(|_| Status::BadRequest)?;
+                        match user? {
+                            0 => Err(Status::BadRequest),
+                            user => store.user_key_add(user, &key).map(|()| alloc::vec::Vec::new()),
+                        }
+                    }
+                    (protocol::USER_KEY_REMOVE, 2) => store.user_key_remove(user?).map(|()| alloc::vec::Vec::new()),
+                    (protocol::USER_KEY_SET, 2) => store.user_key_set(request.name, user?).map(|()| alloc::vec::Vec::new()),
+                    (protocol::USER_KEY_VOLUME, 0) => store.user_key_volume().map(|id| id.to_vec()),
                     _ => Err(Status::BadRequest),
                 }
             }
@@ -2018,7 +2064,7 @@ mod idl_tests {
             Scrub = protocol::SCRUB,
             Trim = protocol::TRIM, QuotaGet = protocol::QUOTA_GET, QuotaSet = protocol::QUOTA_SET, Resize = protocol::RESIZE,
             WriteWhole = protocol::WRITE_WHOLE, ReadIntoAt = protocol::READ_INTO_AT,
-            Snapshot = protocol::SNAPSHOT, Clone = protocol::CLONE, Rollback = protocol::ROLLBACK,
+            Snapshot = protocol::SNAPSHOT, Clone = protocol::CLONE, Rollback = protocol::ROLLBACK, UserKey = protocol::USER_KEY,
         );
     }
 

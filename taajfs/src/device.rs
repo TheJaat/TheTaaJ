@@ -72,6 +72,18 @@ pub trait BlockDevice {
     /// read from memory after. Blocks waiting to be written stay.
     fn forget_cached(&mut self) {}
 
+    /// Per-user keys (K184): `user`'s key loaded on the encrypted device
+    /// below. False where there is none with per-user keys.
+    fn load_user_key(&mut self, _user: u16, _key: &[u8; 32]) -> bool {
+        false
+    }
+
+    /// Per-user keys (K184): `user`'s key let go below. Whether it was
+    /// loaded.
+    fn drop_user_key(&mut self, _user: u16) -> bool {
+        false
+    }
+
     /// Blocks `first`, `first + 1`, ... into `buffer`, whose length is a
     /// whole number of blocks. One block at a time unless a device can
     /// do better - a disk, in one request (journal entry 080).
@@ -380,6 +392,12 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     }
     fn forget_cached(&mut self) {
         self.0.forget_cached()
+    }
+    fn load_user_key(&mut self, user: u16, key: &[u8; 32]) -> bool {
+        self.0.load_user_key(user, key)
+    }
+    fn drop_user_key(&mut self, user: u16) -> bool {
+        self.0.drop_user_key(user)
     }
 }
 

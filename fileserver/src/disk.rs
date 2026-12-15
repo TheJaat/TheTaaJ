@@ -631,6 +631,40 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.changed()?.roll_back_keeping(name, keep.as_deref()).map_err(status)?;
         Ok(keep)
     }
+
+    fn user_key_add(&mut self, user: u16, key: &[u8; 32]) -> Result<(), Status> {
+        if !self.volume.has_user_keys() || !self.volume.device_mut().load_user_key(user, key) {
+            return Err(Status::NotSupported);
+        }
+        Ok(())
+    }
+
+    /// What is waiting to be written of theirs goes first, sealed with
+    /// their key; then what the cache holds opened is forgotten, and the
+    /// key let go.
+    fn user_key_remove(&mut self, user: u16) -> Result<(), Status> {
+        if !self.volume.has_user_keys() {
+            return Err(Status::NotSupported);
+        }
+        self.volume.device_mut().flush().map_err(|_| Status::DiskError)?;
+        self.volume.device_mut().forget_cached();
+        self.volume.device_mut().drop_user_key(user);
+        Ok(())
+    }
+
+    fn user_key_set(&mut self, path: &str, user: u16) -> Result<(), Status> {
+        if !self.volume.has_user_keys() {
+            return Err(Status::NotSupported);
+        }
+        self.changed()?.set_key(path, user).map_err(status)
+    }
+
+    fn user_key_volume(&mut self) -> Result<[u8; 16], Status> {
+        if !self.volume.has_user_keys() {
+            return Err(Status::NotSupported);
+        }
+        Ok(self.volume.superblock().volume_id)
+    }
 }
 
 impl<D: BlockDevice> DiskStore<D> {

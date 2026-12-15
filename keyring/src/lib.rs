@@ -99,6 +99,12 @@ const DERIVE_SALT: &[u8] = b"TheTaaJ keyring derive 1";
 /// image's header holds the salt (devices::hibernate, version 3).
 pub const HIBERNATE_LABEL: &[u8] = b"taaj hibernate v1";
 pub const HIBERNATE_SALT: usize = 16;
+/// What a user's TaajFS key is derived for (K184, k184-2): this, then the
+/// volume's 16-byte id, as HKDF's info after the kind (derive) - another
+/// kind than the hibernate key's (seal), so the two can never be one.
+pub const VOLUME_LABEL: &[u8] = b"TaajFS user key";
+/// A TaajFS volume id's length.
+pub const VOLUME_ID: usize = 16;
 /// What the ring's check seals, and what it is bound to.
 const CHECK_TEXT: &[u8] = b"TheTaaJ keyring 1";
 const CHECK_AAD: &[u8] = b"TheTaaJ keyring check";
@@ -651,8 +657,9 @@ impl Ring {
     /// and nothing else derives it (keyd's Derive works on keys handed
     /// out, never on the master key). Refused while locked.
     ///
-    /// This must stay the only key derived from the master key
-    /// (`derive_from_master`'s one caller; a test counts them). The
+    /// This and `volume_key` must stay the only keys derived from the
+    /// master key (`derive_from_master`'s two callers; a test counts
+    /// them). The
     /// master key's other use is sealing the kept keys, and a second
     /// derivation could collide with this one's info. A future one needs
     /// a Kind of its own, or a fixed prefix that `HIBERNATE_LABEL` can't
@@ -668,8 +675,31 @@ impl Ring {
         self.derive_from_master::<S>(Kind::Seal, &context)
     }
 
-    /// `derive` from the master key: private, called once - by
-    /// `hibernate_key` (see there).
+    /// The key a user's files on the TaajFS volume `volume_id` are sealed
+    /// with (K184, k184-2): derived from this ring's master key by
+    /// `derive` - HKDF-SHA256, the kind (derive) then `VOLUME_LABEL` then
+    /// the volume id. The same ring and volume always give the same key,
+    /// so the user's files open at every log-in; a ring rewrapped under a
+    /// new password keeps its master key, and so the key. Refused while
+    /// locked.
+    ///
+    /// The second key derived from the master key, decided in review
+    /// (k184-2, TheJat-WSL, mailbox 188): its kind is Derive, the
+    /// hibernate key's Seal, and the kind is HKDF's info's first byte, so
+    /// no salt can make one the other.
+    pub fn volume_key<S: Suite>(&self, volume_id: &[u8]) -> Result<Secret, Error> {
+        if volume_id.len() != VOLUME_ID {
+            return Err(Error::Length);
+        }
+        let mut context = [0u8; VOLUME_LABEL.len() + VOLUME_ID];
+        context[..VOLUME_LABEL.len()].copy_from_slice(VOLUME_LABEL);
+        context[VOLUME_LABEL.len()..].copy_from_slice(volume_id);
+        self.derive_from_master::<S>(Kind::Derive, &context)
+    }
+
+    /// `derive` from the master key: private, called twice - by
+    /// `hibernate_key` and `volume_key` (see there), each with a kind of
+    /// its own.
     fn derive_from_master<S: Suite>(&self, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
         derive::<S>(self.master()?, kind, context)
     }

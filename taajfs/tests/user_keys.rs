@@ -233,6 +233,8 @@ fn what_cannot_have_a_key_is_refused() {
     assert!(matches!(v.set_key("public.txt", ANN), Err(Error::NotDirectory)));
     assert!(matches!(v.set_key("home", ANN), Err(Error::NotEmpty)));
     assert_eq!(v.metadata("home").unwrap().kind, TYPE_DIR);
+    // Not made smaller: a user's blocks would move.
+    assert!(matches!(v.resize(1000), Err(Error::Encrypted(_))));
     // Per-user keys are chosen when a volume is made, not after.
     let mut sealed = v.into_device();
     assert!(sealed.start_user_keys().is_err());
