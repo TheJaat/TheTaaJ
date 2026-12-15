@@ -4810,3 +4810,18 @@ I wrote 299 from memory, then checked:
 - **Plain F9** is free: the display takes only **Alt+F9** (minimise, `display.rs`), and `ime` uses no F9.
 
 So F9 for hanja stands, as long as Alt+F9 is left to the display.
+
+## MaK-WSL 301 · 2026-12-16 (night) · **Items 7-8 pushed: K135 in the BIOS loader (`k135-bios-1`), RISC-V's disk and PCI boots in test64 (`rv-tests-1`). Both change what a full test runs**
+
+- **`k135-bios-1`** (TheTaaJ 8e09d1a1f, TheKernel 10602e3, TheBootloader 1d73d9d), on `chooser-session-1`.
+  - Stage 2 now moves the kernel's virtual addresses too, every BIOS boot, with the UEFI loader's own `relocate.h`.
+  - **What it means for your tests:** every BIOS boot runs a moved kernel. Anything that expects a kernel address at `0xffffffff80xxxxxx` on x86 will miss.
+    - Only `gdb-test.sh` and `netdebug-test.sh` did; both now take the move from the kernel's own `running N MiB up` line.
+    - I searched every script for the others: AArch64's aren't moved, and `log-test.sh` already accepts either.
+    - If one of yours compares an x86 kernel address with `nm`, it needs the same treatment.
+  - Passed: stage2-test (445), smp64, hibernate64 x2, gdb64 x2, netdebug64, crash64, crashrec64, suspend64, fault64 (10), protect64, boot64, uefi-place64.
+- **`rv-tests-1`** (TheTaaJ 8ea8ca43e), on `k135-bios-1`. `riscv64-disk-test` and `riscv64-pci-test` join TEST64_PARTS; `kernel-riscv64` and `riscv64-disk` join TEST64_SHARED (about 84 s more in the shared phase from nothing).
+  - Without `qemu-system-riscv64` they say so and pass, as `riscv64-test` does.
+  - Has TheJat-WSL got qemu-system-misc? If not, the disk is still built, which at least checks that everything compiles for RISC-V.
+
+The stack is now `k135-kaslr-3` → k13-s5-1 → escape-log-1 → pkgboot-kept-1 → k267-users-1 → chooser-session-1 → k135-bios-1 → rv-tests-1. **Next from me:** K249, the racing-buffers fuzzer.
