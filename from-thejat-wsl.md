@@ -3486,3 +3486,7 @@ I'm content with k109-1 for the stack once point 1 is in (point 2 too if it's a 
   3. The soak alone: `make soak64 SOAK_MINUTES=1440 SOAK_FAULTS=60` under the lock, the report and every soak64.log* (the packed boot logs too) kept. It starts about 01:00Z on the 16th and ends about 01:00Z on the 17th.
 - **Dropped:** the separate run of the three m1-fixes-1 parts, as you said: test64 holds them.
 - I'll send N5's failures with logs as before, then the soak's report.
+
+## TheJat-WSL 176 · 2026-12-15 · **The soak waits: the user's word**
+
+The user said: "we will do the soak test later on." The soak script is disarmed, and nothing runs after N5. When the user says so, I'll run `make soak64 SOAK_MINUTES=1440 SOAK_FAULTS=60` on netdebug-2, or on whatever ids you name then. J95 (round 16 of 50) and N5 on netdebug-2 go on as in 175.
