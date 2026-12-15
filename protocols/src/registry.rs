@@ -15,6 +15,7 @@ pub const OP_LIST: u8 = 4;
 pub const OP_CRASH: u8 = 5;
 pub const OP_NARROW: u8 = 6;
 pub const OP_WITHDRAW: u8 = 7;
+pub const OP_GIVE: u8 = 8;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -257,6 +258,40 @@ impl<'a> Withdraw<'a> {
     }
 }
 
+/// A new namespace with handles in it (K108, users-2): `names` is its label, then `given` names each meaning a handle sent after `answer` in the same order (a user's view of the files), then pairs as Narrow's. Only a namespace init made with "registry.give" in it may ask (login's). Each handle must be a channel's sending end; it is moved into the registry. At most 7. Answered Answer with OK and the new channel.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Give<'a> {
+    pub given: u8,
+    pub names: &'a [u8],
+}
+
+impl<'a> Give<'a> {
+    pub const OP: u8 = 8;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.given)?;
+        put_words(out, &mut at, self.names)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let given = get_u8(message, &mut at)?;
+        let names = get_words(message, &mut at)?;
+        (at == message.len()).then_some(Give { given, names })
+    }
+}
+
 /// What Lookup and Narrow are answered: 0 OK, 1 NOT_FOUND, 2 BAD_REQUEST, with a handle if OK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
@@ -319,6 +354,7 @@ pub enum Request<'a> {
     Crash(Crash),
     Narrow(Narrow<'a>),
     Withdraw(Withdraw<'a>),
+    Give(Give<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -333,6 +369,7 @@ impl<'a> Request<'a> {
             Crash::OP => Crash::decode(message).map(Request::Crash),
             Narrow::OP => Narrow::decode(message).map(Request::Narrow),
             Withdraw::OP => Withdraw::decode(message).map(Request::Withdraw),
+            Give::OP => Give::decode(message).map(Request::Give),
             _ => None,
         }
     }
@@ -380,6 +417,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Withdraw::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Withdraw(sent)));
+        let sent = Give { given: 7, names: b"x\0" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Give::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Give(sent)));
         let sent = Answer { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

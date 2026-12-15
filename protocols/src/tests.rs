@@ -92,7 +92,7 @@ fn a_message_refuses_another_ones_bytes() {
         net: [Version, Info, Ping, UdpBind, TcpConnect, TcpListen, FilterSet, FilterGet, TimeSync, LossSet, Ping6, UdpBind6, TcpConnect6, TcpListen6, Info6, Restart] [Request];
         nic: [Version, Info, Part, Last, Listen, Stats, Stall, DropFrame, Crash, Hint, Checked, ListenRing, RingReady, RingSend, Groups] [Request];
         power: [Version, Off, Reset, Button] [Request];
-        registry: [Version, Register, Namespace, Lookup, List, Crash, Narrow] [Request];
+        registry: [Version, Register, Namespace, Lookup, List, Crash, Narrow, Give] [Request];
         settings: [Version, Ping, Get, Set, List, Watch, Changed] [Request];
         swap: [Version, Memory, Ping] [Request];
         window: [Version, Damage, Title, Wrote, Copied, Resized, Attention, Setting, Say] [Request];
