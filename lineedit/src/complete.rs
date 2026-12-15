@@ -33,7 +33,9 @@
 //! Tab lists options (shell-9), as fish and zsh do. A word gets one by a
 //! line of its own, `WORD :: what it does` (shell-13: `add :: install
 //! package files`). `packages` is the kind for the packages installed
-//! (shell-13, `pkg remove`).
+//! (shell-13, `pkg remove`); `users` for the users' names (`userdel`,
+//! `passwd`) - offered only where the shell can read the user list, an
+//! administrator's: a user is not shown the others' names (K108).
 //!
 //! An argument nothing says anything about is a file, as before K267.
 //!
@@ -64,6 +66,9 @@ pub enum Kind {
     Packages,
     /// The shell's variables' names.
     Variables,
+    /// The users' names (K267's last part): where the shell may read the
+    /// user list - an administrator's - and nothing elsewhere.
+    Users,
     /// Nothing is offered.
     Nothing,
     /// These words.
@@ -160,6 +165,7 @@ impl Spec {
             ["services"] => Kind::Services,
             ["packages"] => Kind::Packages,
             ["variables"] => Kind::Variables,
+            ["users"] => Kind::Users,
             ["none"] => Kind::Nothing,
             words => Kind::Words(words.iter().map(|w| String::from(*w)).collect()),
         };
@@ -224,6 +230,11 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("view", "* files\n"),
     ("fileman", "1 dirs\n* none\n"),
     ("setting", "1 list get set watch\n* none\n"),
+    // The user list (K108), an administrator's commands.
+    ("useradd", "--admin  an administrator\n* none\n"),
+    ("userdel", "1 users\n* none\n"),
+    ("passwd", "1 users\n* none\n"),
+    ("users", "* none\n"),
 ];
 
 /// The directories the commands known are listed from (shell-13, 15):
@@ -379,6 +390,11 @@ pub trait Sources {
     fn packages(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// The users' names. None by default: a source that may not read
+    /// the user list - a user's own shell - offers nothing (K108).
+    fn users(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What Tab could put in place of `word`, the word the cursor ends, in
@@ -428,6 +444,7 @@ pub fn candidates_noted(context: &Context, word: &str, sources: &mut impl Source
                     Kind::Services => sources.services(),
                     Kind::Packages => sources.packages(),
                     Kind::Variables => sources.variables(),
+                    Kind::Users => sources.users(),
                     Kind::Nothing => Vec::new(),
                     Kind::Words(words) => words,
                 };
@@ -627,6 +644,28 @@ mod tests {
         assert_eq!(offer("pkg r").1.len(), 1, "only the words offered");
         // A source that cannot know them (the tests' Lists): nothing.
         assert_eq!(candidates(&context("pkg remove "), "", &mut Lists), Vec::<String>::new());
+        // K267's last part: users' names for userdel and passwd, from a
+        // source that may read the list; none from one that may not.
+        struct Admin;
+        impl Sources for Admin {
+            fn files(&mut self, word: &str, _: bool) -> Vec<String> { Lists.files(word, false) }
+            fn commands(&mut self, word: &str) -> Vec<String> { Lists.commands(word) }
+            fn services(&mut self) -> Vec<String> { Lists.services() }
+            fn variables(&mut self) -> Vec<String> { Lists.variables() }
+            fn spec(&mut self, program: &str) -> Option<Spec> { built_in(program) }
+            fn users(&mut self) -> Vec<String> { vec!["ann".to_string(), "bob".to_string(), "bea".to_string()] }
+        }
+        let users = |line: &str| {
+            let word = line.rsplit(' ').next().unwrap_or("");
+            candidates(&context(line), word, &mut Admin)
+        };
+        assert_eq!(users("userdel "), ["ann", "bea", "bob"]);
+        assert_eq!(users("passwd b"), ["bea", "bob"]);
+        assert_eq!(users("passwd bob "), Vec::<String>::new(), "one name only");
+        assert_eq!(users("useradd -"), ["--admin"]);
+        assert_eq!(users("useradd "), Vec::<String>::new(), "a new name: nothing to offer");
+        assert_eq!(candidates(&context("userdel "), "", &mut Lists), Vec::<String>::new(), "a user's shell: no names");
+        assert_eq!(Spec::parse("1 users\n").argument(1), Kind::Users);
         // `WORD ::` with no text says nothing; a later line wins.
         let spec = Spec::parse("a ::\nb :: one\nb :: two\n");
         assert_eq!((spec.note("a"), spec.note("b")), (None, Some("two")));

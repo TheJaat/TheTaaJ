@@ -88,6 +88,24 @@ impl Shell {
         }
     }
 
+    /// The users' names, for Tab (K267's last part): /etc/users read
+    /// once, with no waiting - a Tab must not stall on a disk that is
+    /// slow to answer, as the log-in may - and only the names kept. Only
+    /// a shell that can read the list gets any: an administrator's, or
+    /// the first one before any user. Through a user's view the list is
+    /// not there (K108: users are not shown each other), so nothing is.
+    pub(super) fn users_for_tab(&self) -> Vec<String> {
+        let Some(files) = self.files.as_ref() else { return Vec::new() };
+        let mut bytes = Vec::new();
+        if files.read(&alloc::format!("/{}", users::USERS), |piece| bytes.extend_from_slice(piece)).is_err() {
+            return Vec::new();
+        }
+        let names = core::str::from_utf8(&bytes).ok().and_then(|text| users::parse(text).ok()).map(|list| list.into_iter().map(|user| user.name).collect());
+        // The hashes read with them are not kept past this.
+        crypto::ct::wipe(&mut bytes);
+        names.unwrap_or_default()
+    }
+
     /// How this PC starts: open, a log-in, or a damaged list.
     fn users_start(&self) -> Start {
         let made = self.read_users_file(&alloc::format!("/{}", users::MADE)) != Read::Missing;

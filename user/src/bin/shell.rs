@@ -5216,6 +5216,10 @@ impl lineedit::complete::Sources for Completing<'_, '_> {
         let Some(text) = read_whole(files, pkg::active::LIST, COMPLETE_FILE_MAX) else { return Vec::new() };
         pkg::active::Active::parse(&text).map(|active| active.packages.into_iter().map(|(name, _)| name).collect()).unwrap_or_default()
     }
+    /// The users' names (K267's last part, `userdel`, `passwd`).
+    fn users(&mut self) -> Vec<String> {
+        self.shell.users_for_tab()
+    }
 }
 
 /// What follows `disk fail SECONDS`: "writes" for the writes alone, then
