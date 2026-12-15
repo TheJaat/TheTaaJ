@@ -152,6 +152,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mp3"
+version = "0.1.0"
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [
@@ -295,6 +299,7 @@ dependencies = [
  "input",
  "keyring",
  "lineedit",
+ "mp3",
  "net",
  "ntfs",
  "nvme",
@@ -316,6 +321,7 @@ dependencies = [
  "usb",
  "users",
  "virtio",
+ "vorbis",
  "vsound",
  "wav",
 ]
@@ -329,6 +335,10 @@ dependencies = [
 
 [[package]]
 name = "virtio"
+version = "0.1.0"
+
+[[package]]
+name = "vorbis"
 version = "0.1.0"
 
 [[package]]
