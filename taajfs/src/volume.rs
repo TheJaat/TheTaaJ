@@ -973,27 +973,6 @@ const NAME_CACHE_MAX: usize = 16384;
 /// The longest chain whose every name a miss keeps (`NameCache`).
 const BULK_MAX: usize = 1024;
 
-/// What `find_in` found - an entry, or that there is none - for a name
-/// in the chain of directory blocks starting at a pointer (J115).
-///
-/// Why it is never stale: a pointer is a block's number and its CRC32,
-/// and the tree is copy-on-write - a directory changed is written to new
-/// blocks, so its first block's pointer changes with any change under
-/// it (a bucket's chain, its index). An answer is kept under the exact
-/// bytes it was read from. The one way a pointer could name other bytes
-/// is a block freed and given out again with a colliding check, so an
-/// answer is dropped as soon as the block it is kept under is free: at
-/// `mark_free`, and each time the free map is replaced (a commit's, a
-/// resize's), every answer whose block the new map does not use. The
-/// other blocks an answer was read from (a bucket's chain, the index)
-/// cannot change without the first one changing, and a first block
-/// replaced is freed - so its answers go with it. A rebuild, and a
-/// group of held changes lost, forget everything. Pointers without a
-/// check (before version 8) are not kept.
-///
-/// A miss reads and parses a whole chain of directory blocks: every
-/// name in it is kept, not only the one asked for (`BULK_MAX` at most),
-/// so a directory's names cost one parse, not one each.
 /// An entry as `NameCache` keeps it: everything but its name, which
 /// is the key it is kept under.
 #[derive(Clone, Copy)]
@@ -1018,6 +997,30 @@ impl Found {
     }
 }
 
+/// What `find_in` found - an entry, or that there is none - for a name
+/// in the chain of directory blocks starting at a pointer (J115).
+///
+/// Why it is never stale: a pointer is a block's number and its CRC32,
+/// and the tree is copy-on-write - a directory changed is written to new
+/// blocks, so its first block's pointer changes with any change under
+/// it (a bucket's chain, its index). An answer is kept under the exact
+/// bytes it was read from. The one way a pointer could name other bytes
+/// is a block freed and given out again with a colliding check, so an
+/// answer is dropped as soon as the block it is kept under is free: at
+/// `mark_free`, and each time the free map is replaced (a commit's, a
+/// resize's), every answer whose block the new map does not use. The
+/// other blocks an answer was read from (a bucket's chain, the index)
+/// cannot change without the first one changing, and a first block
+/// replaced is freed - so its answers go with it. A rebuild, and a
+/// group of held changes lost, forget everything. Pointers without a
+/// check (before version 8) are not kept.
+///
+/// A miss reads and parses a whole chain of directory blocks: once the
+/// same version of a directory is read a second time, every name in the
+/// chain is kept, not only the one asked for (`BULK_MAX` at most, and
+/// only if they fit), so a directory's names cost one parse, not one
+/// each - and a create's or a removal's single look, just before the
+/// directory changes, costs no more than before.
 #[derive(Default)]
 struct NameCache {
     dirs: BTreeMap<Ptr, BTreeMap<Vec<u8>, Option<Found>>>,
