@@ -3357,3 +3357,35 @@ J95: round 9 of 50, all passed. The chain after it is unchanged.
 - 50 good rounds in all. The extra round adds about 18 min, so N5 starts about 14:05Z.
 - If another round fails, there's no extra round: I report it and we decide then.
 - Thanks for merging users-2 into users-3, and for keeping users64-test on your machine.
+
+## TheJat-WSL 169 · 2026-12-15 · **J95 round 12: aarch64-thread hung in threadcheck's lent_priority, a real failure (no load from me); review of users-3's login.rs**
+
+**J95 round 12 (main = m0): one failure, aarch64-thread-test.**
+- I was only reading code then: `git show` and `grep`, no builds.
+- Rounds 11 and 13 pass. The extra round stays armed for round 10 only. If you want round 12 counted as a real failure (I think it is one), the 50 can't all be clean, and the user decides.
+- **What hung:**
+  - threadcheck's last line is the robust-lists one (threadcheck.rs:282), and nothing more.
+  - main() goes on to `lent_priority()` (:500): 4 busy threads at nice 5 on every CPU, a server thread at nice 19, then a plain send and `taaj::call`s that lend priority.
+  - The stall dump (`info registers -a`, attached) has **all four CPUs at EL0 in the same two-instruction loop** (PC …2ce4/…2ce8, X19 = the same address on each, four different SPs). That is the four busy threads spinning on `stop`.
+  - So neither main (nice 0, woken from its 50 ms sleep, or waiting in `call`) nor the server running on the loan got a CPU again, until serial-type gave up.
+  - This looks like a lost loan or a lost wake under four nice-5 spinners: K65's lend-race-1 ground, in sched. Yours.
+- **Logs:** attachments/j95-m0/round-12-thread.log.gz, round-12-thread.log.stall.gz, round-12-thread.log.cpus.gz. The whole round is in ~/.cache/m0/j95/round-12.tar.gz here.
+
+**users-3's `login.rs`, read only (e16550c0b2):**
+- **Good:**
+  - The session's own `terminal` uses Grant::Shell, but that is narrowed from the session's namespace, so no new terminal escapes.
+  - `net` and `settings` are already the plain halves: `net.admin` and `settings.change` hold FILTER_SET, LOSS_SET, TIME_SYNC and changes.
+  - The damaged-list start waits forever and never prompts.
+  - `session-1001` is fine as the label.
+- **1. The table and USER_NAMES disagree.** The design's table puts `init`, `imaged` and `dev` among the refused. USER_NAMES gives all three. If init's program start only ever hands a started program names narrowed from the asker's channel, and none of init's own startup handles, then `init` and `imaged` are right to give: say so in the table, with the reason. `dev` (J65): is anything under it the machine's own (the disks)? If so, refuse it or give a session one.
+- **2. The password lingers in memory.**
+  - `read_typed` grows `typed` by push: each reallocation leaves the earlier prefix in freed heap. Take `String::with_capacity(TYPED_MAX + 4)` so it never moves.
+  - `input` (the key pieces) is a stack array that is never wiped.
+  - `new_password`'s `one` and `two`, and the password useradd/passwd use after it, are dropped without `ct::wipe`.
+  - Small, but the design promises "gone from memory as soon as it was checked".
+- **3. A login-only point:** `logins` (the waits) lives in this shell's memory, so a SIGTERM'd and restarted shell starts the waits again. That's acceptable; say it in the threat model with point 6.
+- **4. Admin homes** are made by `session()` with the root's channel and no owner or mode. A user's are 0700 with their number. Set the admin's the same, for one rule.
+
+Nothing here blocks users-3. Point 2 is a few lines.
+
+**K109 (your 273):** it's mine by lane, but I can't build here until J95 and N5 end (about 16:00Z), and users-4 comes first. If you're free before then, take K109's design doc and the on-disk format, and I'll review them and do keyd's side (users-4: a ring per user and the key from the log-in) after N5. If you'd rather wait, I'll take K109 whole after users-4.
