@@ -849,7 +849,7 @@ PACKAGE_VERSION = 0.1.0
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(shell date -u +%Y-%m-%d))
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive netescape tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -4940,6 +4940,30 @@ ifeq ($(HAVE_A64),yes)
 	@echo "aarch64-viewescape-test passed"
 else
 	@echo "NOTE: aarch64-viewescape-test skipped - it needs qemu-system-aarch64"
+endif
+
+# The network-escape fuzzer (K248's network step, escape-net-1):
+# programs handed only a connection with its rings, a listener and a
+# socket send every message, attach handles and scribble over the rings
+# while the parent keeps a connection and a socket of its own busy
+# (scripts/netescape-test.sh). How many programs, rounds and the first
+# seed: NETESCAPE_ARGS.
+NETESCAPE64_LOG   = $(BUILD_DIR)/netescape64.log
+NETESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/netescape.log
+NETESCAPE_ARGS   ?= 6 20 1
+netescape64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETESCAPE64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/netescape-test.sh x86_64 $(ISO64_IMG) $(NETESCAPE64_LOG).disk $(NETESCAPE64_LOG) $(NETESCAPE_ARGS)
+	@echo "netescape64-test passed"
+
+aarch64-netescape-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(NETESCAPE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/netescape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(NETESCAPE_A64_LOG).disk $(NETESCAPE_A64_LOG) $(NETESCAPE_ARGS)
+	@echo "aarch64-netescape-test passed"
+else
+	@echo "NOTE: aarch64-netescape-test skipped - it needs qemu-system-aarch64"
 endif
 
 ESCAPE64_LOG   = $(BUILD_DIR)/escape64.log

@@ -1,0 +1,3 @@
+# netescape: K248's network step - it hands its children a connection,
+# a listener and a socket it made, and keeps a connection of its own busy.
+uses net
