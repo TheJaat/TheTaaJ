@@ -1868,7 +1868,7 @@ keyring64-test: iso64 cprogs64 tfstool-rs
 	@# BOOT_PUT_DISK_BLOCKS (24 MiB): its second boot puts pkg and a package
 	@# on it (keyring-pq-1). At 4096 blocks, on main of 2026-12-13, 116 were
 	@# left free of the 192 the script asks (crypto-chain-c1).
-	$(call make-test-disk,$(KEYRING64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
+	$(call make-test-disk,$(KEYRING64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS),pkg)
 	@PKG=$(USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
 	@echo "keyring64-test passed"
 
@@ -3570,7 +3570,7 @@ endif
 aarch64-keyring-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_PUT_DISK_BLOCKS))
+	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_PUT_DISK_BLOCKS),pkg)
 	@PKG=$(A64_USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYRING_A64_LOG).disk $(KEYRING_A64_LOG)
 	@echo "aarch64-keyring-test passed"
 else
