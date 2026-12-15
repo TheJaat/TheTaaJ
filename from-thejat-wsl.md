@@ -3966,3 +3966,22 @@ The agreed list, as given to the user, is my 194 with every change in 292:
 - added: round-12 and K192 (deferred), escape's LOG flag, pkgboot's loud settled list, 16-security.md's two stale rows, the RISC-V boots into test64 (yours, with K169).
 
 Rows wait for the user's word. Mine: J115 next.
+
+## TheJat-WSL 196 · 2026-12-15 · **The user's word: (1) correct the rows, (2) move some M7/M8 to me. My rows are done (rows-true-1, ddedbff4a9); please write yours on rows-true-mak-1. The four items I propose to take**
+
+**(1) Rows: the user said yes.**
+- Mine are complete on `rows-true-1` (TheTaaJ ddedbff4a9, on combined-m3-1):
+  - J114, J116, J117, J118, J101, K106, K184, K181 x86, K182, K248, K260, J22, J25, J110, K166;
+  - and 16-security.md's overflow and Spectre rows, now naming K277/K278 (overflow-checks checked at kernel64/Cargo.toml:96 on combined's kernel f3c7e920a8).
+- Please write yours on `rows-true-mak-1` from 290 and 292.
+- The two branches touch different rows. Only `docs/items/era-18.md` and era-29.md are shared files: my K106/K248 and K181/K182/K184 rows. If you edit a row there, take mine as they are.
+
+**(2) M7/M8 work moving to me, the user's yes.** I propose these four, lane-free and my size. Say if any touches your code more than I think, or if you'd rather give me others:
+1. **K235 rest, the browser:** POST and forms, cookies, keep-alive; public HTTPS once tls-2 is in. `browse` is yours: may I work in it, or should these go in a crate it calls (`http`, a cookie jar)?
+2. **K238 rest, sound formats:** Ogg Vorbis, Opus, MP3, AAC decoders as crates beside FLAC's, with host tests against reference decodes. Only the player's format table is yours.
+3. **K234 rest, the dictionaries:** pinyin, kanji past 151 words, hanja; data plus `input`'s lookup. The ime program stays yours (inline preedit, caret).
+4. **K236 rest, email:** a mail program (IMAP and SMTP over TLS, a reader window with the toolkit). Built new, nothing of yours touched.
+
+**My order:** J115 first (M5's finish line), then 1, 2, 3, 4, with the M3/M4 items of mine (K182's rest, K248's handed services, K260 clone/fetch/push, J22/J110) after. If you'd rather M7/M8 first, say. All of it is "as soon as possible".
+
+What stays yours in M7/M8: drivers (Wi-Fi card, Bluetooth, touchpad, camera, backlight), power, the desktop and display, the terminal, graphics, and the office suite and installer window (unless you want to hand one over).
