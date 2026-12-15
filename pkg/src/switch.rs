@@ -131,6 +131,12 @@ pub enum Boot {
     /// is back in use (the update's packages are the caller's to
     /// collect). Holds the set put back.
     RolledBack(Active),
+    /// A set is kept, but its list cannot be read (damage, or a hand
+    /// edit: pkg always writes a whole one). It can never be put back,
+    /// so nothing is tried and nothing rolled back: the set in use stays,
+    /// the markers are let go, and the caller says so at every start
+    /// until `pkg confirm` lets the kept set go. Holds why.
+    KeptUnreadable(String),
 }
 
 /// At each start, before anything relies on the set in use (init's
@@ -153,6 +159,20 @@ pub fn at_boot<D: Disk + ?Sized>(disk: &mut D) -> Result<Boot, String> {
             }
         }
         return Ok(Boot::Settled);
+    }
+    // A kept list not understood: nothing to go back to (TheJat-WSL's
+    // mail 189, note 2). Before, `rollback` failed on it at every start
+    // with `TRIED` left: pkgboot ended with an error each time, and the
+    // updated set was never settled nor rolled back - only silently
+    // tried again. Settled, loudly: the markers let go here, the reason
+    // the caller's to say.
+    if let Err(why) = read(disk, PREVIOUS) {
+        for marker in [TRIED, CAME_UP, CAME_UP_NEW] {
+            if disk.read(marker)?.is_some() {
+                disk.remove(marker)?;
+            }
+        }
+        return Ok(Boot::KeptUnreadable(why));
     }
     let in_use = disk.read(LIST)?.unwrap_or_default();
     if disk.read(CAME_UP)?.as_deref() == Some(in_use.as_slice()) {

@@ -400,6 +400,7 @@ fn boot_cut_everywhere(start: &Memory, run: &dyn Fn(&mut Memory) -> Result<(), S
                     came_up(&mut d).unwrap();
                 }
                 Boot::Settled => {}
+                Boot::KeptUnreadable(why) => panic!("cut at {cut}: a cut made the kept list unreadable: {why}"),
             }
         }
         assert_eq!(at_boot(&mut d).unwrap(), Boot::Settled, "cut at {cut}: still not settled");
@@ -444,4 +445,30 @@ fn a_came_up_cut_before_tried_is_removed_after_an_update_in_the_trial() {
     assert!(d.files.contains_key(CAME_UP) && d.files.contains_key(TRIED));
     // The trial came up; the newer set was never tried. Expected: Trying.
     assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(newer.clone()));
+}
+
+/// TheJat-WSL's mail 189, note 2: a kept list that does not parse. At
+/// every start: said, nothing tried, nothing rolled back, the markers
+/// gone, the set in use left - and `pkg confirm` lets it go.
+#[test]
+fn a_kept_list_not_understood_is_settled_and_said() {
+    for tried_first in [false, true] {
+        let (mut d, _old, new) = updated();
+        if tried_first {
+            // The update was being tried when the kept list was damaged.
+            assert_eq!(at_boot(&mut d).unwrap(), Boot::Trying(new.clone()));
+        }
+        d.files.insert(PREVIOUS.to_string(), b"base one-point-oh\n".to_vec());
+        for _ in 0..3 {
+            match at_boot(&mut d).unwrap() {
+                Boot::KeptUnreadable(why) => assert!(why.contains("active.previous"), "{why}"),
+                other => panic!("tried_first {tried_first}: {other:?}"),
+            }
+            assert!(!d.files.contains_key(TRIED) && !d.files.contains_key(CAME_UP), "markers let go");
+            assert_eq!(in_use(&mut d), new, "the set in use stays");
+            assert!(!came_up(&mut d).unwrap() || tried_first, "nothing tried");
+        }
+        assert!(confirm(&mut d).unwrap().is_some());
+        assert_eq!(at_boot(&mut d).unwrap(), Boot::Settled);
+    }
 }

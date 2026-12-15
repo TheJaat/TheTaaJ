@@ -99,6 +99,12 @@ fn boot(files: &Files, signals: Handle) -> Result<(), String> {
     }
     match switch::at_boot(&mut OnDisk(files))? {
         switch::Boot::Settled => return Ok(()),
+        // Said at every start until it is dealt with (mail 189, note 2):
+        // an update can no longer be undone, by this or by hand.
+        switch::Boot::KeptUnreadable(why) => {
+            println!("[pkgboot] WARNING: the set kept to go back to cannot be read ({why}): an update can no longer be rolled back, automatically or by `pkg rollback`. The set in use stays. `pkg confirm` lets the kept set go");
+            return Ok(());
+        }
         switch::Boot::RolledBack(back) => {
             println!("[pkgboot] the start before tried the updated set and never came up: back to the set before ({})", names(&back));
             if let Err(why) = switch::collect(&mut OnDisk(files)) {
