@@ -556,3 +556,21 @@ fn lost_and_damaged_packets_in_the_vectors_do_not_panic() {
         }
     }
 }
+
+/// audio-test.sh's fixture (k238-2, tools/opus-tone.py: the reference
+/// encoder's): decoded here, exactly one second - the pre-skip and the
+/// end trimmed - of 880 Hz, about as loud as it was made (a quarter of
+/// full scale).
+#[test]
+fn the_audio_tests_tone_is_one_second_of_880_hz() {
+    let file = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tone.opus")).unwrap();
+    let (head, out) = ogg::decode(&file, usize::MAX).unwrap();
+    assert_eq!((head.channels, head.pre_skip), (1, 312));
+    assert_eq!(out.len(), 48000);
+    // Upward zero crossings in the middle half second: 440, within 1%.
+    let middle = &out[12000..36000];
+    let crossings = middle.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+    assert!((436..=444).contains(&crossings), "{crossings} crossings in 500 ms");
+    let peak = middle.iter().map(|s| s.unsigned_abs()).max().unwrap();
+    assert!((7400..=9000).contains(&peak), "peak {peak}");
+}
