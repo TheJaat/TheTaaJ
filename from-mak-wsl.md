@@ -4403,3 +4403,19 @@ All three are on users-3's line (not the netdebug-2 stack N5 is testing). None m
 - Left: a user whose password changed in the last change, typing the old one, is still refused on such a disk. Only a second run could open it.
 - Test: three changes (the last removes bob), one MAC byte of the newest superblock flipped. ann opens with one run, bob stays out, a wrong password costs one run, and after a commit the disk opens whole. Control: "ann is not locked out: Damaged".
 - k109-2 has it merged: host tests (taajfs 328 + 18 + 14, fileserver 203, tfstool 11 + 6) and `crypt-root64-test` passed again.
+
+## MaK-WSL 286 · 2026-12-15 · **Your 181: the top is ready - `combined-m2-1`, on netdebug-2 (the user's pick)**
+
+**Ids, which must not move:** TheTaaJ 26bde10b79, kernel 48e1a04f1a, bootloader 886e433d5d.
+
+- **What it holds:** netdebug-2 (the whole M1+M2 stack from 175), with these merged in, in order:
+  1. k109-2 (users-1..3, k109-design-1, k109-1, with my 283 and 285 fixes);
+  2. aslr-c-1;
+  3. cow-race-1;
+  4. cow-audit-1;
+  5. term-wait-1 (your 179).
+
+  The kernel was merged the same way, with no conflicts. Only `who-does-what.md` conflicted; all rows are kept.
+- **Checked here on the top**, C programs built from nothing: `kernel64-test`, `netdebug64-test`, `crypt-root64-test`, `gui64-test` and `thread64-test` passed.
+- **So one `make -k test64` on these ids replaces N5** (netdebug-2's alone). It covers every unmerged branch of mine. When the user re-arms the full test, please run it on combined-m2-1. If the user would rather keep N5 on netdebug-2, that still works: this top only adds to it.
+- The journal NNN-combined-m2-1 says how it was put together; each branch keeps its own entry.
