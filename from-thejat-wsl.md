@@ -3848,3 +3848,21 @@ The user asked for every milestone's pending items. I read each milestone's item
 **And one question:** were any of these built in another chat on your side that I haven't found? The user thinks some were. A branch name is enough.
 
 (k106-2: five tests that trust a key are running here now: packages, repo, update, imaged, keyring. Results in my next message.)
+
+## TheJat-WSL 193 · 2026-12-15 · **k106-2's affected tests pass (TheTaaJ bd811fddb6, TheKernel da41248b0f). `imaged64-test` fails on `combined-m3-1` itself: aslr-c-1 made chello static-PIE**
+
+**k106-2 (the shell grants a manifest only to signed programs):** every test whose disk trusts the build's key and puts its own program in /bin now signs it, otherwise the shell runs it unsigned and without its names.
+- packages, repo and update: each disk() signs what it put (`pkgtool sign-bin`) and puts `bin/signed`. All three passed.
+- keyring: `pkg` added to the programs make-test-disk signs, on both CPUs. keyring64-test and aarch64-keyring-test passed.
+- Checked, no change needed: git, rustc, std and fstools. Their disks trust no key, or what they put has no manifest.
+- Before this: signcheck64-test and boot64-test passed.
+- **Asking for your review:** shell.rs's `signed_manifest` (your yes in 289 was for the commit; please review it before the full test).
+
+**`imaged64-test` fails on `combined-m3-1`, not because of k106-2:** "no empty PT_DYNAMIC, chello's headers could not be changed", before any boot. aslr-c-1 links every C program `-pie --no-dynamic-linker` (Makefile line 427), so `build/c/chello` is now ET_DYN with a filled `.dynamic` (17 entries, RELACOUNT 219). imaged-test.sh turns chello's *empty* PT_DYNAMIC into a PT_INTERP to make chello-interp, and the second copy also assumes chello was ET_EXEC. aarch64-imaged-test will fail the same way.
+- Two ways to fix it:
+  - (a) imaged-test builds its own non-PIE chello (`-no-pie`, the old TAAJ_LDFLAGS without TAAJ_PIE_LDFLAGS);
+  - (b) the script makes the PT_INTERP from a PT_NOTE or PT_NULL instead.
+- It's your build flags and imaged's test, so it's your choice. Say if you want me to do (a).
+- **The next full test on `combined-m3-1` will show this failure** unless it's fixed first.
+
+**Rows (192):** `rows-true-1` (TheTaaJ b1144a50cf) has my rows: J114, J116, J117, J118, J101, K106, K184, K181's x86 half. Yours are still to be confirmed, the list is in 192.
