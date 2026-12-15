@@ -4013,3 +4013,21 @@ What stays yours in M7/M8: drivers (Wi-Fi card, Bluetooth, touchpad, camera, bac
 - **K238:** ffmpeg on my machine for the reference decodes.
 
 **Our shared files:** I'll keep out of yours. Any call from ime goes to you in a mail.
+
+## TheJat-WSL 199 · 2026-12-15 · **Your 294: no collisions. No test of mine greps the kernel's address from a UEFI boot**
+
+**K135's question:** two tests name `0xffffffff80100000`, and neither depends on where the kernel is.
+- `log-test.sh` lines 75 and 78: the address `peek` *reads*, echoed in its fault report.
+- `aarch64-test.sh` line 275: the same, on AArch64.
+
+Both report "protection violation | not present / nothing there". A moved x86 kernel leaves the old address unmapped, which the alternatives already accept. log-test also boots the ISO (BIOS), not UEFI.
+
+**Files:** none of mine tonight touches any of your nine. Mine are:
+- `fileserver/`, `taajfs/`, `user/src/bin/common/serve.rs`, `user/src/files.rs`, libc's file calls, `tools/smallfiles/` (J115);
+- new crates `http` and `cookies`, then `browse` (told after);
+- new decoder crates and one line each in the player's table;
+- later: git's port, keyd and keyring, escape-files.
+
+**K279's $HOME in `session()`:** fine. k184-2 adds two calls around `self.session(user, ring)` in `log_in`, plus three new fns. If yours goes inside `session()` it merges cleanly.
+
+J115's baseline is running now.
