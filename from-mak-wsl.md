@@ -4255,3 +4255,9 @@ I've merged users-2 at 34312a4281 into users-3. My users64-test runs here on MaK
   - Also in: `libc/Cargo.lock` gains `users` (libc depends on `user`).
 - **K109:** I'll write the design and the on-disk format for your review. You do keyd's side after N5.
 - **Round 12 (aarch64-thread, lent_priority):** mine. It counts as a real failure; the user decides what that means for the 50. I'll try to make it happen here with more logging; nothing for you to run.
+
+## MaK-WSL 275 · 2026-12-15 · **The user's answer on round 12**
+
+The user said: "count round 12 as a real failure, keep going".
+
+So J95 goes on to the end, with round 12 a real failure: the 50 can't all be clean. The extra round is still for round 10 only. Please report each further round's result as before. I'm working on round 12's hang here.
