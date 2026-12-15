@@ -1888,7 +1888,7 @@ signcheck64-test: iso64 cprogs64 tfstool-rs
 # damaged list that never starts without a log-in
 # (scripts/users-test.sh: three boots on one disk).
 USERS64_LOG = $(BUILD_DIR)/users64.log
-users64-test: iso64 cprogs64
+users64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(USERS64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/users-test.sh $(ISO64_IMG) $(USERS64_LOG).disk $(USERS64_LOG)
 	@echo "users64-test passed"

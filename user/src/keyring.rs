@@ -228,6 +228,62 @@ impl Keyring {
         result.map(|_| ())
     }
 
+    /// keyring.admin's - the log-in's (users-4): user `user`'s own ring
+    /// unlocked with `password` (made with it if they had none: the bool),
+    /// and a channel to it - "keyring" for their session, which sees
+    /// that ring alone. Their ring is locked when every channel to it is
+    /// closed. The message holding the password is wiped.
+    pub fn session(&self, user: u32, password: &[u8]) -> Result<(Keyring, bool), KeyError> {
+        let mut message = alloc::vec![0u8; 8 + password.len() + 8];
+        let length = protocol::Session { user, password }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()));
+        let channels = crate::channel_create().map_err(KeyError::Unreachable);
+        let result = match (length, channels) {
+            (Ok(length), Ok((ours, theirs))) => match ask(self.channel, &message[..length], Some(theirs)) {
+                Ok((status, _)) => Ok((Keyring { channel: ours }, status == MADE)),
+                Err(error) => {
+                    let _ = crate::close(ours);
+                    Err(error)
+                }
+            },
+            (Err(error), Ok((ours, theirs))) => {
+                let _ = crate::close(ours);
+                let _ = crate::close(theirs);
+                Err(error)
+            }
+            (_, Err(error)) => Err(error),
+        };
+        crypto::ct::wipe(&mut message);
+        result
+    }
+
+    /// keyring.admin's (users-4): user `user`'s ring wrapped under their
+    /// new `password`. Refused LOCKED unless a session of theirs holds it
+    /// unlocked, NO_SUCH if they have none.
+    pub fn rewrap(&self, user: u32, password: &[u8]) -> Result<(), KeyError> {
+        let mut message = alloc::vec![0u8; 8 + password.len() + 8];
+        let length = protocol::Rewrap { user, password }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()));
+        let result = length.and_then(|length| ask(self.channel, &message[..length], None));
+        crypto::ct::wipe(&mut message);
+        result.map(|_| ())
+    }
+
+    /// keyring.admin's (users-4): user `user`'s ring set aside (renamed
+    /// `NUMBER.retired`), their channels to it closed. NO_SUCH if they
+    /// have none.
+    pub fn retire(&self, user: u32) -> Result<(), KeyError> {
+        let mut message = [0u8; 8];
+        let length = protocol::Retire { user }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        ask(self.channel, &message[..length], None).map(|_| ())
+    }
+
+    /// The channel, given away (to a session's names): no longer closed
+    /// when this is dropped.
+    pub fn into_channel(self) -> Handle {
+        let channel = self.channel;
+        core::mem::forget(self);
+        channel
+    }
+
     /// Asks keyd to answer once the ring is unlocked and, if `name` is
     /// not empty, a key is kept by that name (K184): what is waited on,
     /// without waiting here - `Waiting::answered` says when.

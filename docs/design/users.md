@@ -82,7 +82,7 @@ Built in `users-2` (TheJat-WSL), host-tested in the `registry` crate:
 | `display`, `windows`, `screen.text` | Given, through its terminal or desktop | Its own output |
 | `net`, `audio`, `power.watch`, `settings` | Given | Using the network, sound, the battery's state, reading settings |
 | `mnt.look` | Given | Sticks read. A stick to write: an administrator, or later the session that put it in |
-| `keyring` | Refused until users-4 | Kept keys have no owners until then (keyd) |
+| `keyring` | Its own ring (as built, users-4) | keyd's Session: a channel to that user's ring alone, unlocked at the log-in, locked when the session ends |
 | `proc` | Refused until it has a per-session view | It shows every program, login's and the administrator's |
 | `keys` | Refused | The keyboard itself: another session's typing, a password among it. The terminal gives the session its keys |
 | `init` | Given (as built, users-3) | Starting the session's own programs. init gives a program it starts only the names its asker passed - the session's, already narrowed - and none of init's own (`init.rs`, the start request's handles); a program started stopped is the asker's to debug, no one else's. Not `init.services` or `init.power` |
@@ -114,6 +114,21 @@ Built in `users-2` (TheJat-WSL), host-tested in the `registry` crate:
 
 Kept keys' names get owners: a user's session is given a "keyring" channel that sees only that user's keys. Not in the first step: until then, keyd's one ring is unlocked by the first administrator's login.
 
+**As built (users-4):**
+- **Where:** each user's ring is in `/var/keys/users/NUMBER`, beside the system's in `/var/keys` (the `keyring` crate's `Ring::of_user`). The same rules hold for both: names, the 200 kept keys, a missing ring file never made again over kept keys.
+- **Ring file version 2:** the master key is random, and the ring's file holds it sealed under Argon2id's key for the password, bound to the ring's directory. A password changed is one write of that file (`Ring::rewrap`), with every kept key left as it is. Version 1 rings (the system's so far) are still read, and a rewrap makes one version 2 with the same master key. Every ring made from now on is version 2.
+- **keyd, protocol keyring 3** (keyring.admin's, the log-in's):
+  - **`Session`** unlocks, or makes, a user's ring with their password and returns a channel that is "keyring" for that user's ring alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked work; Unlock, Lock and Hibernate are refused. A wrong password backs off per user, as Unlock's backoff does. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of.
+  - **`Rewrap`** follows a password change while the ring is unlocked.
+  - **`Retire`** renames the ring's directory `NUMBER.retired` (one kept), rather than deleting it.
+- **The log-in:** a non-administrator's password, once checked, opens their ring before it is wiped. The channel goes, send only, into their session's names as `keyring` (Give).
+  - `passwd NAME` rewraps their ring if they're logged in. If not (an administrator's reset, the old password unknown), it sets the ring aside, so their next log-in makes a new one, and the administrator is told.
+  - `userdel` sets the ring aside, as it keeps the home.
+- **Not done:**
+  - an administrator's own ring (Grant::Shell takes no handles; an administrator has keyring.admin, the system's ring);
+  - a user changing their own password (their view can't write `/etc`, as in users-3);
+  - a retired ring opened again: by hand, renaming it back, with the old password.
+
 ### 5. Before any user exists
 
 **(user)** As today (decided 2026-12-15). With no `/etc/users` the PC starts into the shell with everything, as every test and run disk expects. `useradd` makes the first user, an administrator, and from the next start there is a log-in. The other choice is a first start that asks for a user before anything else, as Windows and macOS do. That is safer, and it changes every test.
@@ -123,7 +138,7 @@ Kept keys' names get owners: a user's session is given a "keyring" channel that 
 1. **`users-1`** (fileserver, fs): OPEN_VIEW and the view's rules, host-tested in `fileserver` with every request kind; nothing uses it yet. **Built.**
 2. **`users-2`** (registry, TheJat-WSL): Give; host tests; `registry.give`. **Built** (request 8).
 3. **`users-3`** (login, shell, `useradd`, `passwd`): `/etc/users`, the log-in on the terminal, two users in `users64-test`. Each sees only their home, by every way in: `ls`, `cat`, a C program's `open`, `openat` with `..`, a watch, a MAP, a rename.
-4. **`users-4`** (keyd): a ring per user, unlocked at log-in.
+4. **`users-4`** (keyd): a ring per user, unlocked at log-in. **Built** (keyring 3: Session, Rewrap, Retire).
 5. Then K109 (the system disk encrypted, its key from the log-in) and K184's per-user keys.
 
 ## Alternatives

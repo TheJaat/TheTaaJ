@@ -1,11 +1,11 @@
-//! The `keyring` protocol, version 2. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+//! The `keyring` protocol, version 3. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 //!
 //! Written by tools/idl from idl/keyring.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "keyring";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_PING: u8 = 1;
@@ -25,6 +25,9 @@ pub const OP_DERIVE: u8 = 20;
 pub const OP_DESCRIBE: u8 = 21;
 pub const OP_SIGN_BLOCK: u8 = 22;
 pub const OP_IMPORT: u8 = 23;
+pub const OP_SESSION: u8 = 25;
+pub const OP_REWRAP: u8 = 26;
+pub const OP_RETIRE: u8 = 27;
 pub const OP_WAIT_UNLOCKED: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
@@ -582,6 +585,105 @@ impl<'a> Import<'a> {
     }
 }
 
+/// Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own ring (`/var/keys/users/USER`) unlocked with their `password`, or made with it if they have none yet (answered MADE), and `ring` made a channel to it: "keyring" for that user's session alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked are about that user's ring, and nothing else's; Unlock, Lock and Hibernate are refused. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of. A wrong password: FORGED, then refused for a while that doubles (per user). Answered Answer.
+///
+/// Its handles, in order: answer, ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Session<'a> {
+    pub user: u32,
+    pub password: &'a [u8],
+}
+
+impl<'a> Session<'a> {
+    pub const OP: u8 = 25;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.user)?;
+        put_bytes(out, &mut at, self.password)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let user = get_u32(message, &mut at)?;
+        let password = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Session { user, password })
+    }
+}
+
+/// Since version 3 (users-4). keyring.admin's: user `user`'s ring wrapped again under a new `password` (theirs changed): one write of the ring's file, every kept key as it was. Only while keyd holds it unlocked - a session of theirs is open - else LOCKED; NO_SUCH if they have no ring. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rewrap<'a> {
+    pub user: u32,
+    pub password: &'a [u8],
+}
+
+impl<'a> Rewrap<'a> {
+    pub const OP: u8 = 26;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.user)?;
+        put_bytes(out, &mut at, self.password)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let user = get_u32(message, &mut at)?;
+        let password = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Rewrap { user, password })
+    }
+}
+
+/// Since version 3 (users-4). keyring.admin's: user `user`'s ring set aside - its directory renamed `USER.retired` (one kept; an older one is removed), not deleted - when the user is removed, or their password reset with their ring locked. Their channels are closed first. NO_SUCH if they have no ring. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retire {
+    pub user: u32,
+}
+
+impl Retire {
+    pub const OP: u8 = 27;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.user)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let user = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Retire { user })
+    }
+}
+
 /// Since version 2 (K184). Answered Answer with OK once the ring is unlocked and, if `name` is not empty, a key is kept by that name - at once if that is so already. keyd keeps `answer` until then: what mnt waits on before it mounts a volume whose key is in the ring. On "keyring" `name` must be empty (REFUSED): which keys are kept is keyring.admin's to know.
 ///
 /// Its handles, in order: answer.
@@ -661,6 +763,9 @@ pub enum Request<'a> {
     Describe(Describe),
     SignBlock(SignBlock<'a>),
     Import(Import<'a>),
+    Session(Session<'a>),
+    Rewrap(Rewrap<'a>),
+    Retire(Retire),
     WaitUnlocked(WaitUnlocked<'a>),
 }
 
@@ -686,6 +791,9 @@ impl<'a> Request<'a> {
             Describe::OP => Describe::decode(message).map(Request::Describe),
             SignBlock::OP => SignBlock::decode(message).map(Request::SignBlock),
             Import::OP => Import::decode(message).map(Request::Import),
+            Session::OP => Session::decode(message).map(Request::Session),
+            Rewrap::OP => Rewrap::decode(message).map(Request::Rewrap),
+            Retire::OP => Retire::decode(message).map(Request::Retire),
             WaitUnlocked::OP => WaitUnlocked::decode(message).map(Request::WaitUnlocked),
             _ => None,
         }
@@ -779,6 +887,19 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Import::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Import(sent)));
+        let sent = Session { user: 0x1234_5678, password: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Session::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Session(sent)));
+        let sent = Rewrap { user: 0x1234_5678, password: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Rewrap::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Rewrap(sent)));
+        let sent = Retire { user: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Retire::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Retire(sent)));
+        assert_eq!(Retire::decode(&out[..n + 1]), None);
         let sent = WaitUnlocked { name: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(WaitUnlocked::decode(&out[..n]), Some(sent));

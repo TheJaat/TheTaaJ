@@ -34,13 +34,24 @@
 //! could not count for a key derived again after a boot; 24 bytes need no
 //! count (the same reasoning as XChaCha20's).
 //!
-//! **Kept keys.** A key may be kept, by name, in `/var/keys`: its secret
-//! sealed under the *master key*, which nothing keeps - Argon2id makes it
-//! from a passphrase each time the ring is unlocked. The ring's own file
-//! holds Argon2id's parameters, its salt, and a check sealed under the
-//! master key, so that a wrong passphrase is told as wrong and not taken
-//! as a new one. A key's name is in what its seal covers: a key file
-//! renamed does not open.
+//! **Kept keys.** A key may be kept, by name, in a ring's directory: its
+//! secret sealed under the ring's *master key*, which nothing keeps but
+//! keyd's memory while the ring is unlocked. A key's name is in what its
+//! seal covers: a key file renamed does not open.
+//!
+//! **Rings.** The system's ring is in `/var/keys`; each user's (users-4,
+//! K108) in `/var/keys/users/NUMBER`, unlocked by their password at the
+//! log-in. A ring's own file says how its master key is had:
+//! - version 1 (the first rings): the master key *is* Argon2id over the
+//!   passphrase, and the file holds a check sealed under it, so that a
+//!   wrong passphrase is told as wrong and not taken as a new one;
+//! - version 2 (every ring made since users-4): the master key is random,
+//!   and the file holds it sealed under Argon2id's key for the passphrase
+//!   (`wrapped`), bound to the ring's directory. A new passphrase is one
+//!   write of that small file (`Ring::rewrap`), every kept key left as it
+//!   is - a password changed must not need 200 files written again, cut
+//!   anywhere between. Rewrapping a version 1 ring makes it a version 2
+//!   one with the same master key.
 //!
 //! **Secrets are wiped**: every `Secret` when it is dropped, every key
 //! made for one message, and the passphrase's buffer by keyd.
@@ -94,14 +105,22 @@ const CHECK_AAD: &[u8] = b"TheTaaJ keyring check";
 /// What a kept key's seal is bound to, before its kind and name.
 const KEY_AAD: &[u8] = b"TheTaaJ keyring key";
 
+/// What a version 2 ring's wrapped master key is bound to, before the
+/// ring's directory; and what Argon2id's key for it is made for.
+const WRAP_AAD: &[u8] = b"TheTaaJ keyring master 2";
+const WRAP_INFO: &[u8] = b"TheTaaJ keyring wrap 2";
+
 const RING_MAGIC: &[u8; 8] = b"TAAJRING";
 const KEY_MAGIC: &[u8; 8] = b"TAAJKEY1";
-const RING_VERSION: u8 = 1;
 
-/// The ring's file and the directory its keys are in, under the file
-/// service's root.
+/// The system ring's file and the directory its keys are in, under the
+/// file service's root.
 pub const DIRECTORY: &str = "var/keys";
 pub const RING_FILE: &str = "var/keys/ring";
+/// Where users' rings are: one directory each, named by their number.
+pub const USERS_DIRECTORY: &str = "var/keys/users";
+/// A ring's file in its directory.
+const RING_NAME: &str = "ring";
 
 /// Argon2id's parameters for a new ring: 3 passes over 8 MiB, one lane.
 /// Kept in the ring's file, so a ring made later with more is read the
@@ -250,7 +269,7 @@ pub trait Random {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), Error>;
 }
 
-/// Where the ring's files are: the file service in keyd, a map in the
+/// Where the rings' files are: the file service in keyd, a map in the
 /// tests. Paths are under the root (`var/keys/...`).
 pub trait Storage {
     fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, Error>;
@@ -258,8 +277,8 @@ pub trait Storage {
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error>;
     /// Gone; Ok if it was not there.
     fn remove(&mut self, path: &str) -> Result<(), Error>;
-    /// The names of the files in `DIRECTORY`.
-    fn list(&mut self) -> Result<Vec<String>, Error>;
+    /// The names of the files (not directories) in `directory`.
+    fn list(&mut self, directory: &str) -> Result<Vec<String>, Error>;
     fn make_directory(&mut self, path: &str) -> Result<(), Error>;
 }
 
@@ -388,12 +407,24 @@ pub fn valid_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-')
 }
 
-fn key_path(name: &str) -> String {
-    let mut path = String::from(DIRECTORY);
+fn key_path(directory: &str, name: &str) -> String {
+    let mut path = String::from(directory);
     path.push('/');
     path.push_str(name);
     path.push_str(".key");
     path
+}
+
+/// A user's ring's directory.
+pub fn user_directory(number: u32) -> String {
+    alloc::format!("{USERS_DIRECTORY}/{number}")
+}
+
+fn wrap_aad(directory: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(WRAP_AAD.len() + directory.len());
+    aad.extend_from_slice(WRAP_AAD);
+    aad.extend_from_slice(directory.as_bytes());
+    aad
 }
 
 fn key_aad(kind: Kind, name: &str) -> Vec<u8> {
@@ -404,37 +435,52 @@ fn key_aad(kind: Kind, name: &str) -> Vec<u8> {
     aad
 }
 
-/// The ring's file, read: its parameters, salt and check.
+/// The ring's file, read: its version, parameters, salt, and what is
+/// sealed in it - version 1's check, or version 2's wrapped master key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RingFile {
+    version: u8,
     passes: u32,
     memory: u32,
     lanes: u32,
     salt: [u8; SALT],
-    check: Vec<u8>,
+    sealed: Vec<u8>,
 }
 
+const HEADER_LENGTH: usize = 8 + 1 + 12 + SALT;
 const CHECK_LENGTH: usize = NONCE + CHECK_TEXT.len() + TAG;
-const RING_LENGTH: usize = 8 + 1 + 12 + SALT + CHECK_LENGTH;
+const WRAPPED_LENGTH: usize = NONCE + 32 + TAG;
+/// A version 1 ring's file, and a version 2 one's.
+const RING_LENGTH: usize = HEADER_LENGTH + CHECK_LENGTH;
+const RING2_LENGTH: usize = HEADER_LENGTH + WRAPPED_LENGTH;
 
 impl RingFile {
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(RING_LENGTH);
+        let mut out = Vec::with_capacity(RING2_LENGTH);
         out.extend_from_slice(RING_MAGIC);
-        out.push(RING_VERSION);
+        out.push(self.version);
         out.extend_from_slice(&self.passes.to_le_bytes());
         out.extend_from_slice(&self.memory.to_le_bytes());
         out.extend_from_slice(&self.lanes.to_le_bytes());
         out.extend_from_slice(&self.salt);
-        out.extend_from_slice(&self.check);
+        out.extend_from_slice(&self.sealed);
         out
     }
 
-    /// Read strictly: the exact length, the magic, the version, and
+    /// Read strictly: the magic, a version known, its exact length, and
     /// parameters keyd will run (no more memory or passes than the
     /// limits, one lane).
     fn decode(bytes: &[u8]) -> Result<RingFile, Error> {
-        if bytes.len() != RING_LENGTH || &bytes[..8] != RING_MAGIC || bytes[8] != RING_VERSION {
+        if bytes.len() < HEADER_LENGTH || &bytes[..8] != RING_MAGIC {
+            return Err(Error::Damaged);
+        }
+        let version = bytes[8];
+        let length = match version {
+            1 => RING_LENGTH,
+            2 => RING2_LENGTH,
+            _ => return Err(Error::Damaged),
+        };
+        if bytes.len() != length {
             return Err(Error::Damaged);
         }
         let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
@@ -444,18 +490,57 @@ impl RingFile {
         }
         let mut salt = [0u8; SALT];
         salt.copy_from_slice(&bytes[21..21 + SALT]);
-        Ok(RingFile { passes, memory, lanes, salt, check: bytes[21 + SALT..].to_vec() })
+        Ok(RingFile { version, passes, memory, lanes, salt, sealed: bytes[HEADER_LENGTH..].to_vec() })
     }
 
     fn params(&self) -> Params {
         Params { passes: self.passes, memory: self.memory, lanes: self.lanes }
     }
+
+    /// A new version 2 file: `master` wrapped under Argon2id's key for
+    /// `passphrase`, with a new salt and NEW_PARAMS, bound to `directory`.
+    fn wrapping<S: Suite>(master: &Secret, passphrase: &[u8], directory: &str, random: &mut dyn Random) -> Result<RingFile, Error> {
+        let mut salt = [0u8; SALT];
+        random.fill(&mut salt)?;
+        let mut ring = RingFile { version: 2, passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, sealed: Vec::new() };
+        let key = argon2_key::<S>(passphrase, &ring, WRAP_INFO)?;
+        ring.sealed = seal::<S>(&key, &wrap_aad(directory), master.bytes(), random)?;
+        Ok(ring)
+    }
+
+    /// The master key this file and `passphrase` give: Forged if the
+    /// passphrase is not this ring's, Damaged if the file is not one
+    /// keyd made.
+    fn master<S: Suite>(&self, passphrase: &[u8], directory: &str) -> Result<Secret, Error> {
+        match self.version {
+            1 => {
+                let master = argon2_key::<S>(passphrase, self, b"TheTaaJ keyring master")?;
+                let mut text = open::<S>(&master, CHECK_AAD, &self.sealed)?;
+                let right = text == CHECK_TEXT;
+                crypto::ct::wipe(&mut text);
+                if right {
+                    Ok(master)
+                } else {
+                    Err(Error::Damaged)
+                }
+            }
+            _ => {
+                let key = argon2_key::<S>(passphrase, self, WRAP_INFO)?;
+                let mut bytes = open::<S>(&key, &wrap_aad(directory), &self.sealed)?;
+                let master = if bytes.len() == 32 { Secret::of(&bytes).ok_or(Error::Damaged) } else { Err(Error::Damaged) };
+                crypto::ct::wipe(&mut bytes);
+                master
+            }
+        }
+    }
 }
 
-fn master_from<S: Suite>(passphrase: &[u8], ring: &RingFile) -> Result<Secret, Error> {
-    let mut master = Secret { bytes: [0; SECRET_MAX], length: 32 };
-    S::argon2id(ring.params(), passphrase, &ring.salt, &[], b"TheTaaJ keyring master", &mut master.bytes[..32]).map_err(|_| Error::Damaged)?;
-    Ok(master)
+/// Argon2id over `passphrase` with the ring's parameters and salt, made
+/// for `info`: version 1's master key, or version 2's wrapping key.
+fn argon2_key<S: Suite>(passphrase: &[u8], ring: &RingFile, info: &[u8]) -> Result<Secret, Error> {
+    let mut key = Secret { bytes: [0; SECRET_MAX], length: 32 };
+    S::argon2id(ring.params(), passphrase, &ring.salt, &[], info, &mut key.bytes[..32]).map_err(|_| Error::Damaged)?;
+    Ok(key)
 }
 
 /// How an unlock went.
@@ -467,19 +552,45 @@ pub enum Unlocked {
     Made,
 }
 
-/// The keyring: locked (no master key) or unlocked.
-#[derive(Default)]
+/// A keyring: locked (no master key) or unlocked, and where it is.
 pub struct Ring {
     master: Option<Secret>,
+    directory: String,
+}
+
+impl Default for Ring {
+    fn default() -> Ring {
+        Ring::new()
+    }
 }
 
 impl Ring {
+    /// The system's ring, in `/var/keys`.
     pub fn new() -> Ring {
-        Ring { master: None }
+        Ring { master: None, directory: String::from(DIRECTORY) }
+    }
+
+    /// User `number`'s ring, in `/var/keys/users/NUMBER` (users-4).
+    pub fn of_user(number: u32) -> Ring {
+        Ring { master: None, directory: user_directory(number) }
+    }
+
+    /// Its directory, under the file service's root.
+    pub fn directory(&self) -> &str {
+        &self.directory
+    }
+
+    fn ring_file(&self) -> String {
+        alloc::format!("{}/{RING_NAME}", self.directory)
     }
 
     pub fn is_unlocked(&self) -> bool {
         self.master.is_some()
+    }
+
+    /// Whether the ring's file is there (made by an unlock before).
+    pub fn exists(&self, storage: &mut dyn Storage) -> Result<bool, Error> {
+        Ok(storage.read(&self.ring_file())?.is_some())
     }
 
     /// The master key made from `passphrase`, checked against the ring's
@@ -490,16 +601,9 @@ impl Ring {
         if passphrase.is_empty() || passphrase.len() > PASSPHRASE_MAX {
             return Err(Error::Length);
         }
-        match storage.read(RING_FILE)? {
+        match storage.read(&self.ring_file())? {
             Some(bytes) => {
-                let ring = RingFile::decode(&bytes)?;
-                let master = master_from::<S>(passphrase, &ring)?;
-                let mut text = open::<S>(&master, CHECK_AAD, &ring.check)?;
-                let right = text == CHECK_TEXT;
-                crypto::ct::wipe(&mut text);
-                if !right {
-                    return Err(Error::Damaged);
-                }
+                let master = RingFile::decode(&bytes)?.master::<S>(passphrase, &self.directory)?;
                 self.master = Some(master);
                 Ok(Unlocked::Opened)
             }
@@ -508,21 +612,36 @@ impl Ring {
                 // unlocked, or with kept keys there, the ring's file is
                 // missing, not new: a ring made now would have every kept
                 // key's file damaged for good.
-                if self.master.is_some() || storage.list()?.iter().any(|file| file.ends_with(".key")) {
+                if self.master.is_some() || storage.list(&self.directory)?.iter().any(|file| file.ends_with(".key")) {
                     return Err(Error::Damaged);
                 }
-                let mut salt = [0u8; SALT];
-                random.fill(&mut salt)?;
-                let mut ring = RingFile { passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, check: Vec::new() };
-                let master = master_from::<S>(passphrase, &ring)?;
-                ring.check = seal::<S>(&master, CHECK_AAD, CHECK_TEXT, random)?;
+                let master = make_for(Kind::Seal, random)?;
+                let ring = RingFile::wrapping::<S>(&master, passphrase, &self.directory, random)?;
                 storage.make_directory("var")?;
                 storage.make_directory(DIRECTORY)?;
-                storage.write(RING_FILE, &ring.encode())?;
+                if self.directory != DIRECTORY {
+                    storage.make_directory(USERS_DIRECTORY)?;
+                    storage.make_directory(&self.directory)?;
+                }
+                storage.write(&self.ring_file(), &ring.encode())?;
                 self.master = Some(master);
                 Ok(Unlocked::Made)
             }
         }
+    }
+
+    /// The master key wrapped again under `passphrase` (a password
+    /// changed, users-4): the ring's file written once, as version 2,
+    /// with a new salt; every kept key left as it is. Refused while
+    /// locked. A version 1 ring becomes a version 2 one with the same
+    /// master key, so its kept keys still open.
+    pub fn rewrap<S: Suite>(&self, passphrase: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        if passphrase.is_empty() || passphrase.len() > PASSPHRASE_MAX {
+            return Err(Error::Length);
+        }
+        let master = self.master()?;
+        let ring = RingFile::wrapping::<S>(master, passphrase, &self.directory, random)?;
+        storage.write(&self.ring_file(), &ring.encode())
     }
 
     /// The key a hibernation image is sealed with (keyd-hibernate-1, K245):
@@ -594,7 +713,7 @@ impl Ring {
             return Err(Error::BadName);
         }
         self.master()?;
-        if storage.read(&key_path(name))?.is_some() {
+        if storage.read(&key_path(&self.directory, name))?.is_some() {
             return Err(Error::Exists);
         }
         if self.names(storage)?.len() >= KEPT_MAX {
@@ -612,7 +731,7 @@ impl Ring {
         file.extend_from_slice(KEY_MAGIC);
         file.push(kind as u8);
         file.extend_from_slice(&sealed);
-        storage.write(&key_path(name), &file)
+        storage.write(&key_path(&self.directory, name), &file)
     }
 
     /// The kept key `name`: its kind and secret.
@@ -621,7 +740,7 @@ impl Ring {
             return Err(Error::BadName);
         }
         let master = self.master()?;
-        let file = storage.read(&key_path(name))?.ok_or(Error::NoSuch)?;
+        let file = storage.read(&key_path(&self.directory, name))?.ok_or(Error::NoSuch)?;
         if file.len() < 9 || &file[..8] != KEY_MAGIC {
             return Err(Error::Damaged);
         }
@@ -648,7 +767,7 @@ impl Ring {
             return Err(Error::BadName);
         }
         self.master()?;
-        let path = key_path(name);
+        let path = key_path(&self.directory, name);
         if storage.read(&path)?.is_none() {
             return Err(Error::NoSuch);
         }
@@ -659,7 +778,7 @@ impl Ring {
     pub fn names(&self, storage: &mut dyn Storage) -> Result<Vec<String>, Error> {
         self.master()?;
         let mut names: Vec<String> = storage
-            .list()?
+            .list(&self.directory)?
             .into_iter()
             .filter_map(|file| file.strip_suffix(".key").filter(|name| valid_name(name)).map(String::from))
             .collect();

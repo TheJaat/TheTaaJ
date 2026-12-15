@@ -1,11 +1,11 @@
-/* The `keyring` protocol, version 2. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+/* The `keyring` protocol, version 3. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
  * Written by tools/idl from idl/keyring.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_KEYRING_H
 #define TAAJ_PROTOCOL_KEYRING_H
 
 #include <taaj/wire.h>
 
-#define KEYRING_VERSION 2
+#define KEYRING_VERSION 3
 #define KEYRING_OP_VERSION 0
 #define KEYRING_OP_PING 1
 #define KEYRING_OP_MAKE 2
@@ -24,6 +24,9 @@
 #define KEYRING_OP_DESCRIBE 21
 #define KEYRING_OP_SIGN_BLOCK 22
 #define KEYRING_OP_IMPORT 23
+#define KEYRING_OP_SESSION 25
+#define KEYRING_OP_REWRAP 26
+#define KEYRING_OP_RETIRE 27
 #define KEYRING_OP_WAIT_UNLOCKED 24
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
@@ -222,6 +225,43 @@ static inline size_t keyring_import_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_text8(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_bytes(out, room, &at, secret, secret_length))
+        return 0;
+    return at;
+}
+
+/* Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own ring (`/var/keys/users/USER`) unlocked with their `password`, or made with it if they have none yet (answered MADE), and `ring` made a channel to it: "keyring" for that user's session alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked are about that user's ring, and nothing else's; Unlock, Lock and Hibernate are refused. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of. A wrong password: FORGED, then refused for a while that doubles (per user). Answered Answer. Handles: answer, ring. Its length, or 0 if it does not fit. */
+static inline size_t keyring_session_encode(unsigned char *out, size_t room, uint32_t user, const void *password, size_t password_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 25))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, user))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, password, password_length))
+        return 0;
+    return at;
+}
+
+/* Since version 3 (users-4). keyring.admin's: user `user`'s ring wrapped again under a new `password` (theirs changed): one write of the ring's file, every kept key as it was. Only while keyd holds it unlocked - a session of theirs is open - else LOCKED; NO_SUCH if they have no ring. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_rewrap_encode(unsigned char *out, size_t room, uint32_t user, const void *password, size_t password_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 26))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, user))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, password, password_length))
+        return 0;
+    return at;
+}
+
+/* Since version 3 (users-4). keyring.admin's: user `user`'s ring set aside - its directory renamed `USER.retired` (one kept; an older one is removed), not deleted - when the user is removed, or their password reset with their ring locked. Their channels are closed first. NO_SUCH if they have no ring. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_retire_encode(unsigned char *out, size_t room, uint32_t user)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 27))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, user))
         return 0;
     return at;
 }

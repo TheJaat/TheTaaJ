@@ -47,7 +47,8 @@ impl Storage for Disk {
         if self.refuse {
             return Err(Error::Storage);
         }
-        assert!(path.starts_with("var/keys/") && self.directories.iter().any(|d| d == DIRECTORY), "{path} written before its directory");
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        assert!(path.starts_with("var/keys/") && self.directories.iter().any(|d| d == parent), "{path} written before its directory");
         self.files.insert(path.to_string(), bytes.to_vec());
         Ok(())
     }
@@ -55,8 +56,9 @@ impl Storage for Disk {
         self.files.remove(path);
         Ok(())
     }
-    fn list(&mut self) -> Result<Vec<String>, Error> {
-        Ok(self.files.keys().filter_map(|path| path.strip_prefix("var/keys/")).map(String::from).collect())
+    fn list(&mut self, directory: &str) -> Result<Vec<String>, Error> {
+        let prefix = std::format!("{directory}/");
+        Ok(self.files.keys().filter_map(|path| path.strip_prefix(prefix.as_str())).filter(|name| !name.contains('/')).map(String::from).collect())
     }
     fn make_directory(&mut self, path: &str) -> Result<(), Error> {
         if self.refuse {
@@ -197,7 +199,7 @@ fn the_ring<S: Suite>() {
     // The first unlock makes the ring.
     assert_eq!(ring.unlock::<S>(b"correct horse", &mut disk, &mut random), Ok(Unlocked::Made));
     assert!(ring.is_unlocked());
-    assert_eq!(disk.files[RING_FILE].len(), RING_LENGTH);
+    assert_eq!(disk.files[RING_FILE].len(), RING2_LENGTH, "a new ring is version 2");
     let made = ring.make_kept::<S>("disk", Kind::Derive, &mut disk, &mut random).unwrap();
     let signer = ring.make_kept::<S>("signer", Kind::Sign, &mut disk, &mut random).unwrap();
     assert_eq!(ring.make_kept::<S>("disk", Kind::Seal, &mut disk, &mut random).map(|_| ()), Err(Error::Exists));
@@ -295,14 +297,15 @@ fn damaged_and_moved_files_are_refused() {
         let result = Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random);
         assert!(result == Err(Error::Damaged) || result == Err(Error::Forged), "byte {at}: {result:?}");
     }
-    // The salt or the check changed: the passphrase no longer opens it.
-    for at in [21, 21 + SALT, RING_LENGTH - 1] {
+    // The salt or the wrapped master key changed: the passphrase no
+    // longer opens it.
+    for at in [21, 21 + SALT, RING2_LENGTH - 1] {
         let mut bad = good.clone();
         bad[at] ^= 1;
         disk.files.insert(RING_FILE.to_string(), bad);
         assert_eq!(Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random), Err(Error::Forged), "byte {at}");
     }
-    for bad in [good[..RING_LENGTH - 1].to_vec(), [good.clone(), vec![0]].concat(), Vec::new()] {
+    for bad in [good[..RING2_LENGTH - 1].to_vec(), [good.clone(), vec![0]].concat(), Vec::new()] {
         disk.files.insert(RING_FILE.to_string(), bad);
         assert_eq!(Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random), Err(Error::Damaged));
     }
@@ -323,12 +326,131 @@ fn a_check_that_opens_to_other_words_is_damaged() {
     // other words: not one keyd made.
     let mut disk = Disk::default();
     let mut random = Counter(1);
-    Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
-    let mut ring = RingFile::decode(&disk.files[RING_FILE]).unwrap();
-    let master = master_from::<Ours>(b"pass", &ring).unwrap();
-    ring.check = seal::<Ours>(&master, CHECK_AAD, b"TheTaaJ keyring X", &mut random).unwrap();
+    let mut ring = version_1_ring(b"pass", &mut disk, &mut random);
+    let master = argon2_key::<Ours>(b"pass", &ring, b"TheTaaJ keyring master").unwrap();
+    ring.sealed = seal::<Ours>(&master, CHECK_AAD, b"TheTaaJ keyring X", &mut random).unwrap();
     disk.files.insert(RING_FILE.to_string(), ring.encode());
     assert_eq!(Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random), Err(Error::Damaged));
+}
+
+/// A version 1 ring's file, as the rings before users-4 were made: its
+/// master key Argon2id's over the passphrase, and a check sealed under it.
+fn version_1_ring(passphrase: &[u8], disk: &mut Disk, random: &mut Counter) -> RingFile {
+    let mut salt = [0u8; SALT];
+    random.fill(&mut salt).unwrap();
+    let mut ring = RingFile { version: 1, passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, sealed: Vec::new() };
+    let master = argon2_key::<Ours>(passphrase, &ring, b"TheTaaJ keyring master").unwrap();
+    ring.sealed = seal::<Ours>(&master, CHECK_AAD, CHECK_TEXT, random).unwrap();
+    disk.directories.extend(["var".to_string(), DIRECTORY.to_string()]);
+    disk.files.insert(RING_FILE.to_string(), ring.encode());
+    assert_eq!(disk.files[RING_FILE].len(), RING_LENGTH);
+    ring
+}
+
+/// The rings made before users-4 still open, keep their keys, and a new
+/// passphrase makes one a version 2 ring with the same master key - its
+/// kept keys open as before, the old passphrase no longer does.
+#[test]
+fn a_version_1_ring_opens_and_rewrapping_makes_it_version_2() {
+    let mut disk = Disk::default();
+    let mut random = Counter(21);
+    version_1_ring(b"old pass", &mut disk, &mut random);
+    let mut ring = Ring::new();
+    assert_eq!(ring.unlock::<Ours>(b"wrong", &mut disk, &mut random), Err(Error::Forged));
+    assert_eq!(ring.unlock::<Ours>(b"old pass", &mut disk, &mut random), Ok(Unlocked::Opened));
+    let kept = ring.make_kept::<Ours>("k", Kind::Seal, &mut disk, &mut random).unwrap();
+    let hibernate = ring.hibernate_key::<Ours>(&[3; HIBERNATE_SALT]).unwrap();
+
+    ring.rewrap::<Ours>(b"new pass", &mut disk, &mut random).unwrap();
+    assert_eq!(disk.files[RING_FILE].len(), RING2_LENGTH);
+    assert_eq!(disk.files[RING_FILE][8], 2);
+    let mut again = Ring::new();
+    assert_eq!(again.unlock::<Ours>(b"old pass", &mut disk, &mut random), Err(Error::Forged));
+    assert_eq!(again.unlock::<Ours>(b"new pass", &mut disk, &mut random), Ok(Unlocked::Opened));
+    assert_eq!(again.open_kept::<Ours>("k", &mut disk).unwrap().1.bytes(), kept.bytes());
+    // The same master key: a hibernation image sealed before still opens.
+    assert_eq!(again.hibernate_key::<Ours>(&[3; HIBERNATE_SALT]).unwrap().bytes(), hibernate.bytes());
+}
+
+/// A password changed (users-4): one write of the ring's file, the kept
+/// keys untouched; refused while locked or for a passphrase out of range;
+/// and a write that fails leaves the old passphrase the ring's.
+#[test]
+fn rewrapping_writes_the_ring_file_once_and_only_while_unlocked() {
+    let mut disk = Disk::default();
+    let mut random = Counter(31);
+    let mut ring = Ring::of_user(1001);
+    assert_eq!(ring.rewrap::<Ours>(b"new", &mut disk, &mut random), Err(Error::Locked));
+    ring.unlock::<Ours>(b"first", &mut disk, &mut random).unwrap();
+    let a = ring.make_kept::<Ours>("a", Kind::Seal, &mut disk, &mut random).unwrap();
+    let before: Vec<(String, Vec<u8>)> = disk.files.iter().map(|(p, b)| (p.clone(), b.clone())).collect();
+    assert_eq!(ring.rewrap::<Ours>(b"", &mut disk, &mut random), Err(Error::Length));
+    assert_eq!(ring.rewrap::<Ours>(&[b'p'; PASSPHRASE_MAX + 1], &mut disk, &mut random), Err(Error::Length));
+    disk.refuse = true;
+    assert_eq!(ring.rewrap::<Ours>(b"second", &mut disk, &mut random), Err(Error::Storage));
+    disk.refuse = false;
+    assert_eq!(Ring::of_user(1001).unlock::<Ours>(b"first", &mut disk, &mut random), Ok(Unlocked::Opened));
+    ring.rewrap::<Ours>(b"second", &mut disk, &mut random).unwrap();
+    // Only the ring's file changed.
+    for (path, bytes) in &before {
+        if path.ends_with("/ring") {
+            assert_ne!(&disk.files[path], bytes);
+        } else {
+            assert_eq!(&disk.files[path], bytes, "{path} untouched");
+        }
+    }
+    assert_eq!(disk.files.len(), before.len());
+    let mut again = Ring::of_user(1001);
+    assert_eq!(again.unlock::<Ours>(b"first", &mut disk, &mut random), Err(Error::Forged));
+    assert_eq!(again.unlock::<Ours>(b"second", &mut disk, &mut random), Ok(Unlocked::Opened));
+    assert_eq!(again.open_kept::<Ours>("a", &mut disk).unwrap().1.bytes(), a.bytes());
+}
+
+/// Users' rings (users-4): each in its own directory, made by its own
+/// password, and none of them the system's or another's - a ring's file
+/// or a key's file copied into another's directory does not open there.
+#[test]
+fn each_user_has_a_ring_of_their_own() {
+    let mut disk = Disk::default();
+    let mut random = Counter(41);
+    let mut system = Ring::new();
+    let mut ann = Ring::of_user(1001);
+    let mut bob = Ring::of_user(1002);
+    assert_eq!(ann.directory(), "var/keys/users/1001");
+    assert_eq!(ann.exists(&mut disk), Ok(false));
+    assert_eq!(system.unlock::<Ours>(b"system", &mut disk, &mut random), Ok(Unlocked::Made));
+    assert_eq!(ann.unlock::<Ours>(b"ann's", &mut disk, &mut random), Ok(Unlocked::Made));
+    assert_eq!(bob.unlock::<Ours>(b"bob's", &mut disk, &mut random), Ok(Unlocked::Made));
+    assert_eq!(ann.exists(&mut disk), Ok(true));
+    assert!(disk.files.contains_key("var/keys/users/1001/ring") && disk.files.contains_key("var/keys/users/1002/ring"));
+    system.make_kept::<Ours>("disk", Kind::Derive, &mut disk, &mut random).unwrap();
+    let notes = ann.make_kept::<Ours>("notes", Kind::Seal, &mut disk, &mut random).unwrap();
+    bob.make_kept::<Ours>("mail", Kind::Sign, &mut disk, &mut random).unwrap();
+    // Each lists its own; the system's list holds no user's ring or keys.
+    assert_eq!(system.names(&mut disk).unwrap(), ["disk"]);
+    assert_eq!(ann.names(&mut disk).unwrap(), ["notes"]);
+    assert_eq!(bob.names(&mut disk).unwrap(), ["mail"]);
+    assert_eq!(bob.open_kept::<Ours>("notes", &mut disk).map(|_| ()), Err(Error::NoSuch));
+    // The same name in two rings: two keys.
+    let bobs_notes = bob.make_kept::<Ours>("notes", Kind::Seal, &mut disk, &mut random).unwrap();
+    assert_ne!(bobs_notes.bytes(), notes.bytes());
+    assert_eq!(ann.open_kept::<Ours>("notes", &mut disk).unwrap().1.bytes(), notes.bytes());
+    // Ann's key file put in bob's directory: not bob's master key's seal.
+    let anns = disk.files["var/keys/users/1001/notes.key"].clone();
+    disk.files.insert("var/keys/users/1002/notes.key".to_string(), anns);
+    assert_eq!(bob.open_kept::<Ours>("notes", &mut disk).map(|_| ()), Err(Error::Damaged));
+    // Ann's ring file put in bob's directory: bound to ann's directory, so
+    // ann's password does not open bob's ring with it.
+    let anns_ring = disk.files["var/keys/users/1001/ring"].clone();
+    disk.files.insert("var/keys/users/1002/ring".to_string(), anns_ring.clone());
+    assert_eq!(Ring::of_user(1002).unlock::<Ours>(b"ann's", &mut disk, &mut random), Err(Error::Forged));
+    // Nor as the system's ring.
+    disk.files.insert(RING_FILE.to_string(), anns_ring);
+    assert_eq!(Ring::new().unlock::<Ours>(b"ann's", &mut disk, &mut random), Err(Error::Forged));
+    // Locking one leaves the others as they were.
+    ann.lock();
+    assert!(bob.is_unlocked() && system.is_unlocked());
+    assert_eq!(ann.names(&mut disk), Err(Error::Locked));
 }
 
 #[test]

@@ -370,7 +370,12 @@ impl Shell {
                     }
                 }
             }
-            // Gone from memory as soon as it was checked.
+            // The user's own key ring (users-4) unlocked with it, while it
+            // is known - then it is gone from memory.
+            let ring = match attempt {
+                Attempt::Welcome(at) => self.user_ring(&users[at], &password),
+                _ => None,
+            };
             // SAFETY: zeros are valid UTF-8.
             drop(password); // wiped (Secret)
             match attempt {
@@ -379,7 +384,7 @@ impl Shell {
                     // Not the name either: what was typed at the log-in is
                     // nobody's business but the log-in's. The number is.
                     println!("[login] user {} logged in{}", user.number, if user.admin { " (an administrator)" } else { "" });
-                    self.session(user);
+                    self.session(user, ring);
                     println!("[login] user {}'s session ended", user.number);
                     if signals::ending() {
                         return true;
@@ -394,14 +399,56 @@ impl Shell {
         }
     }
 
+    /// The user's own key ring (users-4, TheJat-WSL's): keyd's Session,
+    /// with their number and the password just checked - their ring
+    /// unlocked, or made at their first log-in - and the channel to it,
+    /// send only, to be their session's "keyring". None for an
+    /// administrator, whose session has every name already and no room
+    /// for one more (Grant::Shell; their own ring is in users-4's Not
+    /// done), or if keyd could not: the session goes on without it.
+    fn user_ring(&self, user: &User, password: &str) -> Option<Handle> {
+        if user.admin {
+            return None;
+        }
+        let Some(admin) = self.keyring_admin() else {
+            println!("[login] user {}'s key ring: no keyd (keyring.admin) here", user.number);
+            return None;
+        };
+        match admin.session(user.number, password.as_bytes()) {
+            Ok((ring, made)) => {
+                let channel = ring.into_channel();
+                let given = taaj::duplicate(channel, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER);
+                let _ = taaj::close(channel);
+                match given {
+                    Ok(given) => {
+                        println!("[login] user {}'s key ring {}", user.number, if made { "made" } else { "unlocked" });
+                        Some(given)
+                    }
+                    Err(_) => {
+                        println!("[login] user {}'s key ring: its channel could not be copied", user.number);
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                println!("[login] user {}'s key ring was not unlocked: {}", user.number, error.describe());
+                None
+            }
+        }
+    }
+
     /// The user's own shell, started and waited for: its keys passed on
     /// from this shell's keyboard, its screen a copy of this one's, and
-    /// its starting directory the home.
-    fn session(&self, user: &User) {
+    /// its starting directory the home. `ring`, their key ring's channel
+    /// (users-4), is given to their session as "keyring", or closed.
+    fn session(&self, user: &User, ring: Option<Handle>) {
         let grant = if user.admin {
+            if let Some(ring) = ring {
+                let _ = taaj::close(ring);
+            }
             Grant::Shell
         } else {
-            match self.user_names(user) {
+            match self.user_names(user, ring) {
                 Ok(names) => {
                     self.given.set(Some(names));
                     Grant::Given
@@ -500,18 +547,37 @@ impl Shell {
         }
     }
 
-    fn user_names(&self, user: &User) -> Result<Handle, &'static str> {
+    fn user_names(&self, user: &User, ring: Option<Handle>) -> Result<Handle, &'static str> {
         use taaj::files::open;
-        let files = self.files.as_ref().ok_or("no file service")?;
+        // Their key ring (users-4) is the session's "keyring"; closed if
+        // the session is not made.
+        let close_ring = || {
+            if let Some(ring) = ring {
+                let _ = taaj::close(ring);
+            }
+        };
+        let Some(files) = self.files.as_ref() else {
+            close_ring();
+            return Err("no file service");
+        };
         let home = alloc::format!("/{}", user.home());
         // Made if an administrator took it away: the view needs it.
-        self.make_home(user)?;
+        if let Err(why) = self.make_home(user) {
+            close_ring();
+            return Err(why);
+        }
         let view = |flags| files.open(&home, open::VIEW | open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
-        let tmp = self.services.lookup("tmp").map(Files::new).map_err(|_| "no tmp service")?;
+        let Ok(tmp) = self.services.lookup("tmp").map(Files::new) else {
+            close_ring();
+            return Err("no tmp service");
+        };
         let _ = tmp.make_directory("/home");
         match tmp.make_directory(&home) {
             Ok(()) | Err(FileError::Refused(Status::Exists)) => {}
-            Err(_) => return Err("no directory in /tmp"),
+            Err(_) => {
+                close_ring();
+                return Err("no directory in /tmp");
+            }
         }
         let own = |flags| tmp.open(&home, open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
         let mut handed: Vec<(&str, Handle)> = Vec::new();
@@ -521,9 +587,13 @@ impl Shell {
                 Ok(handle) => handed.push((name, handle)),
                 Err(_) => {
                     close(&handed);
+                    close_ring();
                     return Err("the view of the disk could not be opened");
                 }
             }
+        }
+        if let Some(ring) = ring {
+            handed.push(("keyring", ring));
         }
         let have = self.services.list().unwrap_or_default();
         let names: Vec<(&str, &str)> = USER_NAMES.iter().filter(|name| have.iter().any(|known| known == *name)).map(|&name| (name, name)).collect();
@@ -627,6 +697,12 @@ impl Shell {
                     if self.write_users(files, &users).is_ok() {
                         println!("[login] user {} taken out", user.number);
                         say!(self, "userdel: {name} taken out; /{} is kept\n", user.home());
+                        // Their key ring set aside (users-4), as their home is kept.
+                        if let Some(admin) = self.keyring_admin() {
+                            if admin.retire(user.number).is_ok() {
+                                say!(self, "userdel: {name}'s key ring set aside, as /var/keys/users/{}.retired\n", user.number);
+                            }
+                        }
                     }
                 }
                 Err(users::RemoveError::NotFound) => self.write(b"userdel: no such user\n"),
@@ -647,9 +723,37 @@ impl Shell {
                 }
                 if self.write_users(files, &users).is_ok() {
                     say!(self, "passwd: {name}'s password changed\n");
+                    if let Some(user) = users.iter().find(|user| user.name == *name) {
+                        self.ring_follows_password(user.number, name, &password);
+                    }
                 }
             }
             _ => self.write(b"usage: users; useradd [--admin] NAME; userdel NAME; passwd NAME\n"),
+        }
+    }
+
+    /// keyring.admin, through this shell's own registry channel (the
+    /// shell keeps its own, not the runtime's).
+    fn keyring_admin(&self) -> Option<taaj::keyring::Keyring> {
+        self.services.lookup("keyring.admin").ok().map(taaj::keyring::Keyring::on)
+    }
+
+    /// User `number`'s key ring (users-4) after `passwd`: wrapped under the
+    /// new password if a session of theirs holds it unlocked; if not (an
+    /// administrator's reset, the old password unknown), set aside - a
+    /// ring the new password cannot open would refuse every log-in's
+    /// session - and the administrator told.
+    fn ring_follows_password(&self, number: u32, name: &str, password: &str) {
+        use taaj::keyring::{LOCKED, NO_SUCH};
+        let Some(admin) = self.keyring_admin() else { return };
+        match admin.rewrap(number, password.as_bytes()) {
+            Ok(()) => say!(self, "passwd: {name}'s key ring now opens with it\n"),
+            Err(error) if error.status() == Some(NO_SUCH) => {}
+            Err(error) if error.status() == Some(LOCKED) => match admin.retire(number) {
+                Ok(()) => say!(self, "passwd: {name} is not logged in, so their key ring could not be moved to the new password: it was set aside, as /var/keys/users/{number}.retired, and a new one is made at their next log-in\n"),
+                Err(error) => say!(self, "passwd: {name}'s key ring could not be set aside: {}\n", error.describe()),
+            },
+            Err(error) => say!(self, "passwd: {name}'s key ring: {}\n", error.describe()),
         }
     }
 

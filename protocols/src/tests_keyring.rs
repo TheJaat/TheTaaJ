@@ -25,6 +25,9 @@ fn round(request: Request, out: &mut [u8]) {
         Request::SignBlock(m) => m.encode(out),
         Request::Import(m) => m.encode(out),
         Request::WaitUnlocked(m) => m.encode(out),
+        Request::Session(m) => m.encode(out),
+        Request::Rewrap(m) => m.encode(out),
+        Request::Retire(m) => m.encode(out),
     }
     .expect("fits");
     assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
@@ -63,6 +66,11 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::Import(Import { kind: 1, name: "volume", secret: &[9; 32] }),
         Request::WaitUnlocked(WaitUnlocked { name: "volume" }),
         Request::WaitUnlocked(WaitUnlocked { name: "" }),
+        // Version 3 (users-4): a ring per user.
+        Request::Session(Session { user: 1001, password: b"ann's password" }),
+        Request::Session(Session { user: u32::MAX, password: b"" }),
+        Request::Rewrap(Rewrap { user: 1002, password: b"new" }),
+        Request::Retire(Retire { user: 1001 }),
     ] {
         round(request, &mut out);
     }
@@ -72,8 +80,11 @@ fn every_keyring_request_reads_back_as_itself() {
     assert_eq!((OP_SEAL, OP_SIGN, OP_DERIVE, Derive::HANDLES, Make::HANDLES, Sign::HANDLES), (16, 18, 20, 2, 2, 1));
     // Version 2: keyring-pq-1's SignBlock and K184's Import and
     // WaitUnlocked, one version.
-    assert_eq!((VERSION, OP_SIGN_BLOCK, SignBlock::HANDLES), (2, 22, 1));
+    assert_eq!((OP_SIGN_BLOCK, SignBlock::HANDLES), (22, 1));
     assert_eq!((OP_IMPORT, OP_WAIT_UNLOCKED, Import::HANDLES, WaitUnlocked::HANDLES), (23, 24, 1, 1));
+    // Version 3 (users-4): Session gives the answer and the ring's channel.
+    assert_eq!(VERSION, 3);
+    assert_eq!((Session::OP, Rewrap::OP, Retire::OP, Session::HANDLES, Rewrap::HANDLES, Retire::HANDLES), (25, 26, 27, 2, 1, 1));
     // A name that is not UTF-8, and additional data longer than its byte says.
     assert_eq!(Open::decode(&[3, 0xff]), None);
     assert_eq!(Seal::decode(&[16, 5, 1, 2]), None);

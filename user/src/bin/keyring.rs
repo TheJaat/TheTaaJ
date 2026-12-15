@@ -1,4 +1,7 @@
-//! keyring: the keyring (K182), from the shell - on "keyring.admin".
+//! keyring: the keyring (K182), from the shell - on "keyring.admin", or,
+//! in a user's session (users-4), on their own ring's "keyring": there
+//! make, list, open, public, sign and forget are about the user's ring,
+//! which the log-in unlocked; unlock and lock are the session's.
 //!
 //!   keyring state                  locked or unlocked
 //!   keyring unlock < FILE          the passphrase read from standard input
@@ -121,8 +124,10 @@ fn sign(ring: &Keyring, name: &str, context: &str) -> i64 {
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let words: alloc::vec::Vec<&str> = arguments.iter().map(|w| w.as_str()).collect();
-    let Some(ring) = Keyring::admin() else {
-        eprintln!("keyring: this program was not given keyring.admin");
+    // keyring.admin first: an administrator's shell has both, and
+    // "keyring" there is keys for the moment only.
+    let Some(ring) = Keyring::admin().or_else(Keyring::new) else {
+        eprintln!("keyring: this program was given neither keyring.admin nor a session's keyring");
         return 1;
     };
     let done: Result<(), KeyError> = match words[..] {
