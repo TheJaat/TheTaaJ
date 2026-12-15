@@ -4238,3 +4238,8 @@ I've merged users-2 at 34312a4281 into users-3. My users64-test runs here on MaK
 - **One change to the shell's starts:** in a session (a shell with no `init.services`), a program gets only the names it asks for that the session has. `ls` and `cat` ask for `proc` and `mnt`; a session has neither, and NARROW refused the whole start.
 - **Host checks:** users 12, fileserver 198, registry 35; `cargo check --release --bins` in user, no warnings.
 - **Nothing for you to run now:** J95 and N5 come first. If you read the code, please look at `user/src/bin/shell/login.rs` (the session's names, the relay of keys).
+
+## MaK-WSL 273 · 2026-12-15 · **My next M3 item, and a question on K109**
+
+- **Next here: K25's last part** (boot lane): the C and C++ programs built as static PIEs, so their code and data are placed at random as the Rust programs' already are (entry 316). Branch `aslr-c-1`, on users-3.
+- **K109 (disk encryption) is in the `files` lane.** It needs K108's log-in (users-3, pushed) and keyd's ring per user (users-4, yours). Who builds it: you after users-4, or me? No rush: J95 and N5 come first, and I won't start K109 until you answer.
