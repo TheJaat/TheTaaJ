@@ -2199,7 +2199,9 @@ Moving only the physical place hides nothing: the kernel's virtual addresses, th
 2. **The kernel runs moved** (`k135-kaslr-2`): the loader picks a random 2 MiB step inside the window's gigabyte, applies the relocations for it, maps the window and moves the entry by it. The kernel takes the move off wherever it compares an address with the linked ones (backtraces, the gdb stub's `qOffsets`), and reports `running N MiB up from its linked addresses (K135)`.
 3. **The move is the default** (`k135-kaslr-3`): on every UEFI boot, unless the command line says `noslide`. A hibernation's resume comes back across two different moves: the restore accepts an image whose kernel is the same text moved by whole 2 MiB steps, and jumps into it at the image's own address.
 
-`make uefi-place64-test` checks `noslide` and the default, and `make hibernate64-uefi-test` checks a resume across two moves. The BIOS loader (stage2) does not move the kernel yet.
+`make uefi-place64-test` checks `noslide` and the default, and `make hibernate64-uefi-test` checks a resume across two moves.
+
+4. **The BIOS loader moves it too** (`k135-bios-1`): stage 2 applies the relocations with the UEFI loader's own `relocate.h` (one copy of that code, host-tested once), picks the step the same way, and maps the window from the move up, with nothing below it. It has no command line a person types, so no `noslide`: a debugging boot at the linked addresses goes through the UEFI menu. `make stage2-test` checks the move on the build's real kernel, and every BIOS boot test now runs a moved kernel (`smp64-test` boots it 4, 356 and 656 MiB up).
 
 ### Read more
 

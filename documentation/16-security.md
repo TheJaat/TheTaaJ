@@ -559,7 +559,7 @@ The kernel's own place: the UEFI loader asks the firmware for the kernel's pages
 | Who applies relocations | The kernel's loader, page by page | Code in each program's start-up: every program would carry it; read-only pointers would need to be writable first |
 | Which relocations | Only RELATIVE; anything else refused | A dynamic linker: TheTaaJ has no shared libraries |
 | A relocatable kernel (K135) | Done later, in its own step with the boot tests watched (entry 316) | In the first ASLR step overnight: "a mistake in any of them is a machine that does not boot" (entry 255) |
-| The kernel's virtual address (K135, steps 1-3) | Moved by the UEFI loader on every boot (`noslide` to keep the linked one), the kernel linked position-independent with no relocation in its text | Moving only the physical place, as entry 316 did first: the virtual addresses an attacker aims at would stay the linked ones |
+| The kernel's virtual address (K135, steps 1-3, and the BIOS step) | Moved by both loaders on every boot (UEFI: `noslide` to keep the linked one; the BIOS loader always, `k135-bios-1`), the kernel linked position-independent with no relocation in its text | Moving only the physical place, as entry 316 did first: the virtual addresses an attacker aims at would stay the linked ones |
 | The kernel's randomness | 2 MiB steps in the first GiB | Finer: the kernel's window is mapped with 2 MiB pages. The journal notes this is "tens of bits, not Linux's" |
 
 ### See it work
