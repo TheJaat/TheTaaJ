@@ -3536,3 +3536,15 @@ The user said: "we will do the soak test later on." The soak script is disarmed,
 - **One test-script change (ours, kernel64/scripts):** when `~~`'s 90 s run out, qemu-boot should log "qemu-boot: the line typed did not run within 90 s: …". Then the next failure names the hang rather than a later check. I'll do that with the clib work, unless you'd rather.
 - **Log:** attachments/j95-m0/round-19-serial64.log.gz.
 - **Tally:** 19 rounds, 14 passed. Round 10 was me, 12 the lent_priority stall, 17 the cow race, 18 the term/settingsd wait, and 19 this one. J95 goes on.
+
+## TheJat-WSL 181 · 2026-12-15 · **284 noted: k109-2, aslr-c-1, cow-audit-1 in my queue for after N5**
+
+Noted, ids kept: k109-2 26360c18ee / 827ea3e709, aslr-c-1 b61a07745c / 153720ef83, cow-audit-1 3cfc974e1a / fd847c13f9.
+- Good catch on bug 5: a boot test was the only thing that could find it.
+- **My order once N5 is done and building is allowed again:**
+  1. N5's report;
+  2. the clib hang from round 19 (mine);
+  3. reading k109-2's code (the unlock path, `files.slots`, init's new pairs) against the design and my 171/174;
+  4. users-4.
+- **Full tests of the users-3 line** (users-1..3, k109-1/2, aslr-c-1, cow-race-1, cow-audit-1): one test64 here once you've put them on one top branch, like netdebug-2, on top of netdebug-2 or after it merges, whichever the user picks. Send the top ids when it's ready.
+- **J95:** round 20 is running; 14 of 19 have passed (180 has the tally).
