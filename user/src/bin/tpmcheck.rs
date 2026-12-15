@@ -20,21 +20,24 @@ use tpm2::{Tpm, Transport};
 
 taaj::program!(main);
 
-/// The service as a transport: a command, its answer.
-struct Service(Handle);
+/// The service as a transport: a command, its answer within `wait`
+/// ticks.
+struct Service {
+    handle: Handle,
+    wait: u64,
+}
 
 impl Transport for Service {
     fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
         let (answer, theirs) = taaj::channel_create().map_err(|_| String::from("no channel for the answer"))?;
-        if taaj::send(self.0, command, &[theirs]).is_err() {
+        if taaj::send(self.handle, command, &[theirs]).is_err() {
             let _ = taaj::close(theirs);
             let _ = taaj::close(answer);
             return Err(String::from("tpmd did not take the command"));
         }
         let mut reply = Vec::new();
         reply.resize(abi::MESSAGE_MAX as usize, 0);
-        // A primary key on a slow TPM takes seconds: 30 s at most.
-        let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 30 * abi::TICKS_PER_SECOND);
+        let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + self.wait);
         let _ = taaj::close(answer);
         let (n, _) = got.map_err(|_| String::from("no answer from tpmd"))?;
         reply.truncate(n);
@@ -50,7 +53,10 @@ fn main() -> i64 {
         eprintln!("tpmcheck: no TPM here (no \"tpm\" service)");
         return 1;
     };
-    let mut tpm = Tpm::new(Service(service));
+    // The first command, random bytes, is quick: 5 s. With no TPM the
+    // name may be there (init makes its channel either way) with no
+    // tpmd reading it - silence, then, is no TPM.
+    let mut tpm = Tpm::new(Service { handle: service, wait: 5 * abi::TICKS_PER_SECOND });
     let step = |what: &str, result: Result<(), tpm2::Error>| match result {
         Ok(()) => {
             println!("tpmcheck: {what}");
@@ -61,10 +67,19 @@ fn main() -> i64 {
             false
         }
     };
-    let random = tpm.random(16);
-    if !step("16 random bytes", random.as_ref().map(|_| ()).map_err(Clone::clone)) {
-        return 1;
+    match tpm.random(16) {
+        Ok(_) => println!("tpmcheck: 16 random bytes"),
+        Err(tpm2::Error::Transport(why)) if why == "no answer from tpmd" => {
+            eprintln!("tpmcheck: no TPM here (\"tpm\" does not answer: no tpmd)");
+            return 1;
+        }
+        Err(why) => {
+            eprintln!("tpmcheck: 16 random bytes: {}", why.describe());
+            return 1;
+        }
     }
+    // A primary key on a slow TPM takes seconds: 30 s at most.
+    tpm.transport.wait = 30 * abi::TICKS_PER_SECOND;
     let secret = b"a key that wraps keys";
     let sealed = match tpm.seal(secret, &[16]) {
         Ok(sealed) => sealed,
