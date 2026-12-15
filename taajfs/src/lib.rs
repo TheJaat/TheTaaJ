@@ -36,6 +36,7 @@ pub mod names;
 pub mod partition;
 pub mod query;
 pub mod seal;
+pub mod slots;
 pub mod volume;
 
 pub use cache::Cache;

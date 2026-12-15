@@ -34,6 +34,12 @@ request Narrow 6
 request Withdraw 7
     name: text
 
+# A new namespace with handles in it (K108, users-2): `names` is its label, then `given` names each meaning a handle sent after `answer` in the same order (a user's view of the files), then pairs as Narrow's. Only a namespace init made with "registry.give" in it may ask (login's). Each handle must be a channel's sending end; it is moved into the registry. At most 7. Answered Answer with OK and the new channel.
+request Give 8
+    given: u8
+    names: words
+    handle answer
+
 # What Lookup and Narrow are answered: 0 OK, 1 NOT_FOUND, 2 BAD_REQUEST, with a handle if OK.
 reply Answer
     status: u8

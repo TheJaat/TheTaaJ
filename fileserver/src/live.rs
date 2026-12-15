@@ -27,7 +27,12 @@ use alloc::vec::Vec;
 
 use crate::nodes::REMOVED;
 use crate::protocol::{event, Status};
+use crate::view::View;
 use crate::watch::Change;
+use alloc::sync::Arc;
+
+/// A hold's bytes for a live query begin with it when it has a view.
+const VIEWED: u8 = 0xFF;
 use crate::Store;
 
 /// One live query: the directory, from the root; the query's text; and
@@ -37,14 +42,18 @@ pub struct Live {
     pub dir: String,
     pub text: String,
     pub matches: BTreeSet<String>,
+    /// Asked through a user's view (K108): it finds only what the view
+    /// shows - not another's files under `home`, nor private ones.
+    pub view: Option<Arc<View>>,
 }
 
 /// What the query `text` finds under `dir` now, as paths from it - not
 /// the files that wait, removed but open, in REMOVED.
-pub fn matches(store: &mut impl Store, dir: &str, text: &str) -> Result<BTreeSet<String>, Status> {
+pub fn matches(store: &mut impl Store, dir: &str, text: &str, view: Option<&View>) -> Result<BTreeSet<String>, Status> {
     let found = store.query(dir, text)?;
     let hidden = |path: &String| dir.is_empty() && path.strip_prefix(REMOVED).is_some_and(|rest| rest.starts_with('/'));
-    Ok(found.into_iter().filter(|path| !hidden(path)).collect())
+    let seen = |path: &String| view.is_none_or(|view| view.visible(&if dir.is_empty() { path.clone() } else { alloc::format!("{dir}/{path}") }));
+    Ok(found.into_iter().filter(|path| !hidden(path) && seen(path)).collect())
 }
 
 /// Whether `path` is `dir` or under it ("" is the root, over all).
@@ -62,9 +71,9 @@ pub fn message(code: u8, path: &str) -> Vec<u8> {
 
 impl Live {
     /// A live query on `dir`, its first answer found: or why not.
-    pub fn new(store: &mut impl Store, dir: &str, text: &str) -> Result<Live, Status> {
-        let matches = matches(store, dir, text)?;
-        Ok(Live { dir: String::from(dir), text: String::from(text), matches })
+    pub fn new(store: &mut impl Store, dir: &str, text: &str, view: Option<Arc<View>>) -> Result<Live, Status> {
+        let matches = matches(store, dir, text, view.as_deref())?;
+        Ok(Live { dir: String::from(dir), text: String::from(text), matches, view })
     }
 
     /// What it sends first: ENTERED for each match, then CURRENT.
@@ -88,26 +97,53 @@ impl Live {
         if !changes.iter().any(|change| self.concerns(change)) {
             return Ok(Vec::new());
         }
-        let now = matches(store, &self.dir, &self.text)?;
+        let now = matches(store, &self.dir, &self.text, self.view.as_deref())?;
         let mut events: Vec<Vec<u8>> = self.matches.difference(&now).map(|path| message(event::LEFT, path)).collect();
         events.extend(now.difference(&self.matches).map(|path| message(event::ENTERED, path)));
         self.matches = now;
         Ok(events)
     }
 
-    /// How a hold keeps it (K146): the directory, a 0 byte, the query.
+    /// How a hold keeps it (K146): the directory, a 0 byte, the query -
+    /// after VIEWED, the view's home and a 0 byte, if it has a view
+    /// (K108; no path starts with that byte, which is not UTF-8).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.dir.len() + 1 + self.text.len());
+        if let Some(view) = &self.view {
+            bytes.push(VIEWED);
+            bytes.extend_from_slice(view.describe().as_bytes());
+            bytes.push(0);
+        }
         bytes.extend_from_slice(self.dir.as_bytes());
         bytes.push(0);
         bytes.extend_from_slice(self.text.as_bytes());
         bytes
     }
 
-    /// The directory and query a hold kept.
-    pub fn parts(bytes: &[u8]) -> Option<(&str, &str)> {
+    /// The view's home, directory and query a hold kept.
+    pub fn parts(bytes: &[u8]) -> Option<(Option<&str>, &str, &str)> {
+        let (home, bytes) = match bytes.split_first() {
+            Some((&VIEWED, rest)) => {
+                let at = rest.iter().position(|&b| b == 0)?;
+                (Some(core::str::from_utf8(&rest[..at]).ok()?), &rest[at + 1..])
+            }
+            _ => (None, bytes),
+        };
         let at = bytes.iter().position(|&b| b == 0)?;
-        Some((core::str::from_utf8(&bytes[..at]).ok()?, core::str::from_utf8(&bytes[at + 1..]).ok()?))
+        Some((home, core::str::from_utf8(&bytes[..at]).ok()?, core::str::from_utf8(&bytes[at + 1..]).ok()?))
+    }
+
+    /// A live query a hold kept, asked again (K146): None if the bytes
+    /// are not one.
+    pub fn restore(store: &mut impl Store, bytes: &[u8]) -> Option<Result<Live, Status>> {
+        let (home, dir, text) = Live::parts(bytes)?;
+        // A view's home that is no home: the record is dropped, never
+        // asked again as a query that sees more (TheJat-WSL, mail 164).
+        let view = match home {
+            Some(home) => Some(View::restore(store, home)?),
+            None => None,
+        };
+        Some(Live::new(store, dir, text, view))
     }
 }
 
@@ -147,7 +183,7 @@ mod tests {
     #[test]
     fn a_live_query_says_what_starts_and_stops_matching() {
         let mut store = store();
-        let mut live = Live::new(&mut store, "d", "rating > 3").unwrap();
+        let mut live = Live::new(&mut store, "d", "rating > 3", None).unwrap();
         assert_eq!(said(&live.first()), [(event::ENTERED, "a".into()), (event::CURRENT, String::new())]);
         // A value into range, and one out of it.
         let changes = [rate(&mut store, "d/b", 9), rate(&mut store, "d/a", 0)];
@@ -175,21 +211,21 @@ mod tests {
     #[test]
     fn a_live_query_whose_directory_moves_or_whose_index_goes_ends() {
         let mut store = store();
-        let mut live = Live::new(&mut store, "d", "rating > 3").unwrap();
+        let mut live = Live::new(&mut store, "d", "rating > 3", None).unwrap();
         store.rename("d", "e").unwrap();
         assert_eq!(live.update(&mut store, &[Change::renamed("d", "e")]), Err(Status::NotFound));
-        let mut live = Live::new(&mut store, "", "rating > 3").unwrap();
+        let mut live = Live::new(&mut store, "", "rating > 3", None).unwrap();
         assert_eq!(live.matches.iter().cloned().collect::<Vec<_>>(), vec![String::from("e/a"), String::from("other/c")]);
         store.remove_index("rating").unwrap();
         let changes = [rate(&mut store, "e/a", 8)];
         assert_eq!(live.update(&mut store, &changes), Err(Status::NotIndexed));
-        assert_eq!(Live::new(&mut store, "", "rating >").map(|_| ()), Err(Status::BadQuery));
+        assert_eq!(Live::new(&mut store, "", "rating >", None).map(|_| ()), Err(Status::BadQuery));
     }
 
     #[test]
     fn what_a_hold_keeps_is_read_back() {
-        let live = Live { dir: "a/b".into(), text: "x == \"y\"".into(), matches: BTreeSet::new() };
-        assert_eq!(Live::parts(&live.to_bytes()), Some(("a/b", "x == \"y\"")));
+        let live = Live { dir: "a/b".into(), text: "x == \"y\"".into(), matches: BTreeSet::new(), view: None };
+        assert_eq!(Live::parts(&live.to_bytes()), Some((None, "a/b", "x == \"y\"")));
         assert_eq!(Live::parts(b"no zero"), None);
     }
 }

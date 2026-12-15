@@ -162,6 +162,33 @@ impl<D: BlockDevice> DiskStore<D> {
         self.volume.free_blocks()
     }
 
+    /// The device changed - what it keeps of its own: K109's user slots
+    /// on a sealed system disk (`crate::unlock`) - then, if `change` said
+    /// yes, commits of the superblock alone write it (with whatever was
+    /// held): a second one while `pending` says the change is still to
+    /// be written (a slot change waits one commit while the other
+    /// superblock is behind: `Sealed::user_slots_pending`). DiskError,
+    /// as any change, while the disk rests.
+    pub fn change_device<T, E>(&mut self, change: impl FnOnce(&mut D) -> Result<T, E>, pending: impl Fn(&D) -> bool) -> Result<Result<T, E>, Status> {
+        let volume = self.changed()?;
+        let changed = change(volume.device_mut());
+        if changed.is_ok() {
+            volume.commit_superblock().map_err(status)?;
+            if pending(volume.device()) {
+                volume.commit_superblock().map_err(status)?;
+            }
+            if pending(volume.device()) {
+                return Err(Status::DiskError);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The device, to read what it keeps of its own.
+    pub fn device(&self) -> &D {
+        self.volume.device()
+    }
+
     pub fn total_blocks(&self) -> u32 {
         self.volume.superblock().total_blocks
     }
@@ -183,6 +210,11 @@ impl<D: BlockDevice> DiskStore<D> {
 }
 
 impl<D: BlockDevice> Store for DiskStore<D> {
+    /// K108's views: TaajFS keeps names as they are written.
+    fn exact_names(&self) -> bool {
+        true
+    }
+
     /// The volume is this service's alone: every change to it is a
     /// request, seen by the MAP cache (J79).
     fn shares_maps(&self) -> bool {

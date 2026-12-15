@@ -13,3 +13,13 @@ taajfs = { path = "../../taajfs" }
 # (K177), and keyd's form wraps the master key.
 crypto = { path = "../../crypto", features = ["audited"] }
 keyring = { path = "../../keyring", features = ["audited"] }
+
+# The user slots' test (K109) runs Argon2id at a new slot's costs (64 MiB,
+# 3 passes) some fifteen times: the crypto crate built optimised, or
+# `make tfscheck` spends ~35 s on it (measured 2026-12-15), as TaajFS's
+# own tests do for their seals.
+[profile.dev.package.crypto]
+opt-level = 3
+
+[profile.test.package.crypto]
+opt-level = 3

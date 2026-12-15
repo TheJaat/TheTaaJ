@@ -74,6 +74,8 @@ tls = { path = "../tls" }
 ssh = { path = "../ssh" }
 syslog = { path = "../syslog" }
 keyring = { path = "../keyring", features = ["audited"] }
+# The user list, passwords and the log-in's decisions (K108, users-3).
+users = { path = "../users" }
 
 [profile.dev]
 panic = "abort"

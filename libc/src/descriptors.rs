@@ -381,6 +381,10 @@ pub(crate) fn reason(error: FileError) -> c_int {
         FileError::Refused(No::NameTooLong) => crate::errno::ENAMETOOLONG,
         // A USB stick taken out from under /mnt/usb.
         FileError::Refused(No::NoMedium) => crate::errno::ENOMEDIUM,
+        // The system disk encrypted and not unlocked yet (K109): Linux's
+        // fscrypt says ENOKEY of a locked directory, which this libc has
+        // not; EACCES, as for a file one may not read.
+        FileError::Refused(No::Locked) => EACCES,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
         // Locks (locks-1): another's in the way, and not to wait; or a

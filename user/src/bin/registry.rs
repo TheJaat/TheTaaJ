@@ -18,6 +18,13 @@
 //! else. The registry makes the channel, answers it like any other,
 //! and forgets it when the last holder of its other end has gone.
 //!
+//! And `login` may give one with handles in it (GIVE, K108, users-2):
+//! a user's session, whose `files` and `files.look` are the file
+//! service's view of that user's home - channels registered nowhere.
+//! Only a namespace init made with "registry.give" in it may; each
+//! handle must be the sending end of a channel; the registry holds it
+//! while a namespace means it, and keeps it in the hold with them.
+//!
 //! So the registry holds a handle to every service, which makes it as
 //! trusted as init. It is kept small for that reason: the deciding is
 //! in the `registry` crate, tested on the host, and what is here is
@@ -42,9 +49,9 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use registry::protocol::{Admin, Request, BAD_REQUEST, NOT_FOUND, OK};
+use registry::protocol::{Admin, Request, BAD_REQUEST, GIVE, NOT_FOUND, OK};
 use registry::{Miss, Table};
-use taaj::rights::TRANSFER;
+use taaj::rights::{DEBUG, DUPLICATE, KILL, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
 use taaj::{println, Buffer, Handle};
 
 taaj::program!(main);
@@ -55,6 +62,17 @@ fn close_all(handles: &[Handle]) {
     for &handle in handles {
         let _ = taaj::close(handle);
     }
+}
+
+/// The rights a client's copy of a given handle (K108) is to carry, if
+/// the handle may be given at all: the sending end of a channel - SEND
+/// and DUPLICATE (the registry copies it for each lookup), and none of
+/// RECEIVE (another's messages), KILL, DEBUG or POWER (a process, the
+/// machine). A client gets SEND, READ and WRITE of what it had.
+fn given_rights(handle: Handle) -> Option<u32> {
+    let held = taaj::rights_of(handle);
+    let needed = SEND | DUPLICATE;
+    (held & needed == needed && held & (RECEIVE | KILL | DEBUG | POWER) == 0).then_some(held & (SEND | READ | WRITE))
 }
 
 /// Takes in one message from init. Whatever handle is not kept - the
@@ -179,11 +197,23 @@ impl Held {
                 continue;
             }
             self.known[at].2 = None;
-            let described = table.channels().position(|&c| c == channel).and_then(|index| table.describe(index));
-            let Some(described) = described.filter(|bytes| bytes.len() <= abi::keeper::DATA_MAX) else { continue };
-            let Ok(copy) = taaj::duplicate(channel, taaj::rights_of(channel)) else { continue };
-            if !self.send(abi::keeper::KEEP, &alloc::format!("ns.{number}"), &described, &[copy]) {
-                let _ = taaj::close(copy);
+            let Some(index) = table.channels().position(|&c| c == channel) else { continue };
+            let Some(described) = table.describe(index).filter(|bytes| bytes.len() <= abi::keeper::DATA_MAX) else { continue };
+            // The channel, then copies of the handles given to it (K108),
+            // in the order its description numbers them.
+            let mut copies = Vec::new();
+            for &handle in core::iter::once(&channel).chain(table.given_of(index)) {
+                match taaj::duplicate(handle, taaj::rights_of(handle)) {
+                    Ok(copy) => copies.push(copy),
+                    Err(_) => break,
+                }
+            }
+            if copies.len() != 1 + table.given_of(index).len() || copies.len() > abi::MESSAGE_HANDLES_MAX as usize {
+                close_all(&copies);
+                continue;
+            }
+            if !self.send(abi::keeper::KEEP, &alloc::format!("ns.{number}"), &described, &copies) {
+                close_all(&copies);
             }
         }
     }
@@ -204,14 +234,27 @@ impl Held {
                     self.ask(abi::keeper::TAKE, &alloc::format!("ns.{number}"), Asked::Take(number));
                 }
             }
-            (Some(Asked::Take(number)), Some(described), &[channel]) => match table.restore(described, channel) {
-                Ok(()) => self.known.push((channel, number, None)),
-                Err(channel) => {
-                    println!("[registry] a program's namespace could not be taken back");
-                    close_all(&[channel]);
-                    self.send(abi::keeper::FORGET, &alloc::format!("ns.{number}"), &[], &[]);
+            (Some(Asked::Take(number)), Some(described), &[channel, ref given @ ..]) => {
+                // Handles given to it (K108) come after its channel; one
+                // that may not be given is not taken back.
+                let rights: Option<Vec<(Handle, u32)>> = given.iter().map(|&handle| given_rights(handle).map(|rights| (handle, rights))).collect();
+                let restored = match rights {
+                    Some(given) => table.restore_given(described, channel, given),
+                    None => Err((channel, given.to_vec())),
+                };
+                match restored {
+                    Ok(()) => {
+                        self.known.push((channel, number, None));
+                        close_all(&table.release());
+                    }
+                    Err((channel, given)) => {
+                        println!("[registry] a program's namespace could not be taken back");
+                        close_all(&[channel]);
+                        close_all(&given);
+                        self.send(abi::keeper::FORGET, &alloc::format!("ns.{number}"), &[], &[]);
+                    }
                 }
-            },
+            }
             _ => close_all(handles),
         }
     }
@@ -220,10 +263,29 @@ impl Held {
 /// The audit log's channel (K113): 0 if none was given.
 static AUDIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Says in the log and the audit log (K113) who was given what.
+fn tell(line: &str) {
+    println!("[registry] {line}");
+    let audit = AUDIT.load(core::sync::atomic::Ordering::Relaxed);
+    if audit != 0 {
+        let mut record = alloc::vec![abi::audit::RECORD];
+        record.extend_from_slice(alloc::format!("registry: {line}").as_bytes());
+        let _ = taaj::send(audit, &record, &[]);
+    }
+}
+
 /// Answers one request from the client whose namespace is at `index`.
 /// `reply` is where the answer goes; it is closed by the caller.
-fn serve(table: &mut Table<Handle>, held: &mut Held, index: usize, message: &[u8], reply: Handle) {
-    match Request::decode(message) {
+/// `given` are the handles that came after it - GIVE's (K108), and only
+/// GIVE's: they are the registry's to keep or close.
+fn serve(table: &mut Table<Handle>, held: &mut Held, index: usize, message: &[u8], reply: Handle, given: &[Handle]) {
+    let request = Request::decode(message);
+    if !given.is_empty() && !matches!(request, Some(Request::Give { .. })) {
+        close_all(given);
+        let _ = taaj::send(reply, &[BAD_REQUEST], &[]);
+        return;
+    }
+    match request {
         Some(Request::Lookup(name)) => {
             let found = table.lookup(index, name).map_err(|miss| match miss {
                 Miss::NotInNamespace => "it is not in its namespace",
@@ -271,18 +333,62 @@ fn serve(table: &mut Table<Handle>, held: &mut Held, index: usize, message: &[u8
             let line = core::str::from_utf8(line.as_bytes()).unwrap_or(" ?");
             match made {
                 Some(theirs) => {
-                    println!("[registry] {} gave {label}:{line}", table.label(index));
                     // And the audit log (K113): who was given what.
-                    let audit = AUDIT.load(core::sync::atomic::Ordering::Relaxed);
-                    if audit != 0 {
-                        let mut record = alloc::vec![abi::audit::RECORD];
-                        record.extend_from_slice(alloc::format!("registry: {} gave {label}:{line}", table.label(index)).as_bytes());
-                        let _ = taaj::send(audit, &record, &[]);
-                    }
+                    tell(&alloc::format!("{} gave {label}:{line}", table.label(index)));
                     if taaj::send(reply, &[OK], &[theirs]).is_err() {
                         // Not sent: closing it leaves the new
                         // namespace with no client, and it is
                         // forgotten like any other whose client left.
+                        let _ = taaj::close(theirs);
+                    }
+                }
+                None => {
+                    println!("[registry] {} could not give {label}:{line}", table.label(index));
+                    let _ = taaj::send(reply, &[NOT_FOUND], &[]);
+                }
+            }
+        }
+        Some(Request::Give { label, given: names_given, names }) => {
+            let mut line = Buffer::<1024>::new();
+            for name in &names_given {
+                let _ = write!(line, " {name}=(given)");
+            }
+            for (new, old) in &names {
+                let _ = if new == old { write!(line, " {new}") } else { write!(line, " {new}={old}") };
+            }
+            let line = alloc::string::String::from(core::str::from_utf8(line.as_bytes()).unwrap_or(" ?"));
+            // As many handles as names for them, each one that may be given.
+            let rights: Option<Vec<u32>> = given.iter().map(|&handle| given_rights(handle)).collect();
+            let rights = rights.filter(|rights| rights.len() == names_given.len());
+            let made = match (rights, taaj::channel_create()) {
+                (Some(rights), Ok((ours, theirs))) => {
+                    let handed: Vec<(&str, Handle, u32)> = names_given.iter().zip(given).zip(rights).map(|((&name, &handle), rights)| (name, handle, rights)).collect();
+                    match table.give(index, label, handed, &names, ours) {
+                        Ok(()) => {
+                            held.made(ours);
+                            Some(theirs)
+                        }
+                        Err((ours, handed_back)) => {
+                            close_all(&[ours, theirs]);
+                            close_all(&handed_back);
+                            None
+                        }
+                    }
+                }
+                (_, made) => {
+                    if let Ok((ours, theirs)) = made {
+                        close_all(&[ours, theirs]);
+                    }
+                    close_all(given);
+                    None
+                }
+            };
+            match made {
+                Some(theirs) => {
+                    tell(&alloc::format!("{} gave {label}:{line}", table.label(index)));
+                    if taaj::send(reply, &[OK], &[theirs]).is_err() {
+                        // As NARROW's: forgotten with no client, and
+                        // the given handles with it.
                         let _ = taaj::close(theirs);
                     }
                 }
@@ -362,13 +468,15 @@ fn main() -> i64 {
         }
         match taaj::receive(watched[ready], &mut message, &mut handles) {
             // A request brings exactly one handle: where to answer.
-            Ok((length, 1)) => {
+            // GIVE (K108) brings the handles it gives after that one.
+            Ok((length, count)) if count == 1 || (count > 1 && message[0] == GIVE) => {
                 let begun = crashes.as_mut().map_or(Ok(()), |crashes| crashes.begin(&message[..length]));
                 match begun {
-                    Ok(()) => serve(&mut table, &mut held, index, &message[..length], handles[0]),
+                    Ok(()) => serve(&mut table, &mut held, index, &message[..length], handles[0], &handles[1..count]),
                     Err(deaths) => {
                         println!("[registry] {} asked what this died serving {deaths} times: refused", table.label(index));
                         let _ = taaj::send(handles[0], &[BAD_REQUEST], &[]);
+                        close_all(&handles[1..count]);
                     }
                 }
                 if let Some(crashes) = crashes.as_mut() {
@@ -395,6 +503,9 @@ fn main() -> i64 {
                 if let Some(channel) = table.remove_namespace(index) {
                     held.gone(channel);
                     let _ = taaj::close(channel);
+                    // And the handles given to it (K108) that no other
+                    // namespace means.
+                    close_all(&table.release());
                 }
             }
         }

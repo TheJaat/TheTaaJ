@@ -202,12 +202,15 @@ fn the_files_init_is_built_with_are_right() {
     for serve in &conf.serves {
         all_names.push(serve.name);
     }
-    // Everything the shell may use is served by someone.
+    // Everything the shell may use is served by someone - but
+    // registry.give, which is no service: a mark in the namespace init
+    // makes, that the registry lets GIVE (K108, users-2's GIVE_NAME).
     let shell = names.iter().position(|name| name == "shell").unwrap();
     let shell = service("shell", &texts[shell]).unwrap();
     for used in &shell.uses {
-        assert!(all_names.contains(used), "the shell uses {used}, which nobody serves");
+        assert!(*used == "registry.give" || all_names.contains(used), "the shell uses {used}, which nobody serves");
     }
+    assert!(shell.uses.contains(&"registry.give"), "the shell is the log-in: it gives users' sessions their names");
     // A PC with a disk, a card and a screen: the disk's driver before
     // the file service, the shell before the keyboard, power last.
     let pc = |fact: &str| ["framebuffer", "terminal", "disk", "card", "ps2", "power", "log"].contains(&fact);

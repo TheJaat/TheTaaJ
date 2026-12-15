@@ -14,6 +14,8 @@
 //!       manifest MANIFESTS/NAME.manifest if there is one - DIRECTORY/NAME.pkg
 //!   pkgtool show PACKAGE --trust PUB... [--policy classic|hybrid]
 //!       what is in it, once its signature checks
+//!   (Before any command that opens an image: --user NAME --password-file FILE
+//!   for a system disk with user slots, K109, as tfstool takes them.)
 //!   pkgtool install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE...
 //!       installed into a TaajFS image: each checked against the keys,
 //!       what each needs there or among them, no file of another's or of
@@ -47,6 +49,7 @@ use pkg::{Entry, Header, Kind, Need, Policy, PublicKey, Signer, Version};
 use taajfs::format::TYPE_DIR;
 use taajfs::volume::{Error as FsError, Volume};
 use tfstool::device::FileDevice;
+use tfstool::sealed::Disk;
 
 /// Where an image keeps what each package put there (pkg::RECORDS).
 const RECORDS: &str = pkg::RECORDS;
@@ -63,10 +66,18 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid]")
+    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid]")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
+    // A system disk with user slots (K109): opened by this user's password.
+    let arguments = match arguments {
+        [user, name, file, path, rest @ ..] if user == "--user" && file == "--password-file" => {
+            tfstool::sealed::set_user(name, tfstool::sealed::read_password_file(path)?);
+            rest
+        }
+        _ => arguments,
+    };
     let (command, rest) = arguments.split_first().ok_or_else(usage)?;
     match command.as_str() {
         "key" => match rest {
@@ -422,13 +433,17 @@ struct Record {
     paths: Vec<String>,
 }
 
-fn open_image(image: &str) -> Result<Volume<FileDevice>, String> {
+/// An image's volume: as it is, or - after `--user NAME --password-file
+/// FILE` - a system disk with user slots (K109), opened by that user's
+/// password, as tfstool opens one.
+fn open_image(image: &str) -> Result<Volume<Disk>, String> {
     let file = OpenOptions::new().read(true).write(true).open(image).map_err(|error| format!("{image}: {error}"))?;
     let (device, _) = FileDevice::find(file).map_err(|error| format!("{image}: {error}"))?;
-    Volume::mount(device).map_err(|error| format!("{image}: {error}"))
+    let disk = Disk::open(device, None).map_err(|error| format!("{image}: {error}"))?;
+    Volume::mount(disk).map_err(|error| format!("{image}: {error}"))
 }
 
-fn records(volume: &mut Volume<FileDevice>) -> Result<BTreeMap<String, Record>, String> {
+fn records(volume: &mut Volume<Disk>) -> Result<BTreeMap<String, Record>, String> {
     let mut found: BTreeMap<String, Record> = BTreeMap::new();
     let listed = match volume.list_in(RECORDS) {
         Ok(listed) => listed,
@@ -466,7 +481,7 @@ fn records(volume: &mut Volume<FileDevice>) -> Result<BTreeMap<String, Record>, 
 }
 
 /// Every directory above `path`, then `path`, made if it is not there.
-fn make_directories(volume: &mut Volume<FileDevice>, path: &str) -> Result<(), String> {
+fn make_directories(volume: &mut Volume<Disk>, path: &str) -> Result<(), String> {
     let mut made = String::new();
     for name in path.split('/') {
         if !made.is_empty() {
@@ -484,7 +499,7 @@ fn make_directories(volume: &mut Volume<FileDevice>, path: &str) -> Result<(), S
 }
 
 /// What `path` is on the image: a directory, something else, or nothing.
-fn what_is(volume: &mut Volume<FileDevice>, path: &str) -> Result<Option<bool>, String> {
+fn what_is(volume: &mut Volume<Disk>, path: &str) -> Result<Option<bool>, String> {
     match volume.lookup(path) {
         Ok(file) => Ok(Some(file.kind == TYPE_DIR)),
         Err(FsError::NotFound) => Ok(None),

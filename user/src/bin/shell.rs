@@ -245,6 +245,10 @@ enum Grant {
     /// of an extra terminal, whose keys and screen are that terminal's
     /// (K?-more-terminals).
     Shell,
+    /// A user's session (K108, users-3): the names the registry gave it
+    /// (users-2's Give), made before and kept in `Shell::given` - its own
+    /// view of the disk among them. Taken by the start.
+    Given,
 }
 
 /// `help`'s table (J48): the names each entry is found by, and what it
@@ -385,6 +389,13 @@ struct Shell {
     /// A READ that found the screen's queue full, to send again
     /// (`ask_to_read`).
     read_unsent: Cell<bool>,
+    /// A user's session's names, given by the registry (K108, users-3),
+    /// for the start of its shell (`Grant::Given`) to take.
+    given: Cell<Option<Handle>>,
+    /// If this shell is a user's session (K108): the names it has, asked
+    /// of the registry once. A session is a shell without
+    /// "init.services", which init's shell and an administrator's have.
+    session: RefCell<Option<Option<Vec<String>>>>,
     /// `exit` was refused once for stopped jobs (K45): the next line,
     /// if it is `exit` again, ends the shell and them; any other line
     /// clears it - as bash does.
@@ -1341,6 +1352,8 @@ impl Shell {
             "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
             "battery" => self.battery(),
             "terminal" => self.open_terminal(),
+            // K108's users (users-3): only where the whole disk is held.
+            "useradd" | "userdel" | "passwd" | "users" => self.user_command(command, arguments),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
                 [word, count] if word == "raw" => match count.parse::<usize>() {
@@ -2501,6 +2514,16 @@ impl Shell {
         }
     }
 
+    /// The names this shell has, if it is a user's session; None if not.
+    fn session_has(&self) -> core::cell::Ref<'_, Option<Vec<String>>> {
+        if self.session.borrow().is_none() {
+            let names = self.services.list().unwrap_or_default();
+            let session = (!names.iter().any(|name| name == "init.services")).then_some(names);
+            *self.session.borrow_mut() = Some(session);
+        }
+        core::cell::Ref::map(self.session.borrow(), |known| known.as_ref().expect("asked just now"))
+    }
+
     /// Asks init to start `name`, and returns the new process - not
     /// waiting for it. `image` is the program, read from its file; with
     /// none, init looks among the programs built into the kernel image.
@@ -2531,7 +2554,7 @@ impl Shell {
         // channel open after we ended, so `exit` in a pane whose shell
         // had opened other panes never closed it (term-5, term-4's bug 4).
         let stderr = match (&grant, &stdout) {
-            (Grant::Shell, Output::Channel(own)) => Self::delegate(Some(*own)),
+            (Grant::Shell | Grant::Given, Output::Channel(own)) => Self::delegate(Some(*own)),
             (Grant::Terminal, _) => None,
             _ => Self::delegate(self.screen),
         };
@@ -2560,11 +2583,18 @@ impl Shell {
         // keys and the screen: its own come as its standard input and
         // output (K?-more-terminals).
         let listed = if matches!(grant, Grant::Shell) { self.services.list().unwrap_or_default() } else { Vec::new() };
-        let shell_names: Vec<(&str, &str)> =
-            listed.iter().map(String::as_str).filter(|&name| name != "keys" && name != "display").map(|name| (name, name)).collect();
+        // Nor files.unlock (K109): the log-in's alone - an administrator's
+        // session keeps users' slots (files.slots), but never unlocks.
+        let shell_names: Vec<(&str, &str)> = listed
+            .iter()
+            .map(String::as_str)
+            .filter(|&name| name != "keys" && name != "display" && name != "files.unlock")
+            .map(|name| (name, name))
+            .collect();
         let names: &[(&str, &str)] = match grant {
             Grant::Terminal => &[("windows", "windows")],
             Grant::Shell => &shell_names,
+            Grant::Given => &[],
             // With the files, /tmp (J64): to change if the files may be
             // changed, to read if not; and /dev (J65) and /proc (J66),
             // which are the same for both - writing to /dev/null changes
@@ -2584,10 +2614,26 @@ impl Shell {
         } else {
             names
         };
+        // In a user's session (K108, users-3) a program is given what it
+        // asks for that the session has: its manifest's "proc" or "mnt",
+        // which a user is not given, are left out - the program then has
+        // no /proc, as any program without that name - not the whole
+        // start refused (users64-test's fourth run: every ls and cat).
+        let session_names: Vec<(&str, &str)>;
+        let has = self.session_has();
+        let names = match &*has {
+            Some(has) => {
+                session_names = names.iter().copied().filter(|&(_, old)| has.iter().any(|name| name == old)).collect();
+                &session_names[..]
+            }
+            None => names,
+        };
         // The registry makes a channel on which only those names exist,
         // and the program gets it. With no names there is nothing to
-        // ask for, and no channel.
+        // ask for, and no channel. A user's session has its channel made
+        // already (Give).
         let services = match names {
+            _ if grant == Grant::Given => self.given.take(),
             [] => None,
             names => match self.services.narrow(&label(name), names) {
                 Ok(channel) => Some(channel),
@@ -2657,7 +2703,7 @@ impl Shell {
         let handles = &handles[..count];
         // A copy: the borrow of the directory must not last while the
         // program runs.
-        let directory = if names.is_empty() { String::new() } else { self.directory.borrow().clone() };
+        let directory = if names.is_empty() && grant != Grant::Given { String::new() } else { self.directory.borrow().clone() };
         // The program's file, which it is told (as Linux's programs read
         // /proc/self/exe): clang finds its headers from it. A program
         // built into the kernel image has none.
@@ -3703,8 +3749,11 @@ impl Shell {
     /// else one from the keyboard driver - waiting for it, and looking
     /// after the background jobs meanwhile.
     fn next_key(&self, input: &mut [u8; PIECE_MAX]) -> Result<usize, Error> {
-        let n = if let Some(key) = self.typed_ahead.borrow_mut().pop_front() {
+        let n = if let Some(mut key) = self.typed_ahead.borrow_mut().pop_front() {
             input[..key.len()].copy_from_slice(&key);
+            // It may be a password's (the log-in reads through here): not
+            // left in freed memory (users-3, TheJat-WSL's point 2).
+            crypto::ct::wipe(&mut key);
             key.len()
         } else {
             self.ask_to_read();
@@ -4776,6 +4825,8 @@ fn main() -> i64 {
         statuses: RefCell::new(None),
         extra,
         read_unsent: Cell::new(false),
+        given: Cell::new(None),
+        session: RefCell::new(None),
         exit_warned: Cell::new(false),
         terminals: RefCell::new(Vec::new()),
         editor: RefCell::new(lineedit::Editor::new()),
@@ -4806,6 +4857,13 @@ fn main() -> i64 {
     // what is typed at once. Said the other way round, a key could reach
     // the screen before the greeting - "cWelcome to TheTaaJ" on its
     // first row, which gui-test.sh selects (sched-wake-idle's bug 3).
+    // With users (K108, users-3): the first terminal's shell asks who is
+    // there, and starts their own; it never shows its prompt. With none,
+    // it goes on as it always has.
+    if !shell.extra && shell.log_in() {
+        shell.end_children();
+        return 0;
+    }
     shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
     // The lines typed before, and the start file (J83): before the
     // prompt, so that what .shrc says comes before it. A file service
@@ -5172,3 +5230,8 @@ fn fail_words(rest: Option<&str>) -> Option<(bool, u32)> {
     };
     words.next().is_none().then_some((only, from))
 }
+
+// The log-in and the user list (K108, users-3): last, after the macros
+// (say!, tell!) it uses.
+#[path = "shell/login.rs"]
+mod login;

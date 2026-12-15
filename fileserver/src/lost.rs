@@ -13,68 +13,83 @@ use crate::{protocol, Kind, Status, Store};
 /// Then the service ends (`Store::over`), and the next one mounts it.
 pub struct LostStore<F: FnMut() -> bool> {
     back: F,
+    /// What every request is answered: DiskError, or Locked while an
+    /// encrypted system disk waits for a log-in (K109).
+    refused: Status,
 }
 
 impl<F: FnMut() -> bool> LostStore<F> {
     pub fn new(back: F) -> LostStore<F> {
-        LostStore { back }
+        LostStore { back, refused: Status::DiskError }
+    }
+
+    /// The disk is there and locked (K109): every request is answered
+    /// Locked until it is unlocked - `back` then says so, and the service
+    /// goes on with the disk.
+    pub fn locked(back: F) -> LostStore<F> {
+        LostStore { back, refused: Status::Locked }
     }
 }
 
 impl<F: FnMut() -> bool> Store for LostStore<F> {
+    /// K108's views: it stands for the system disk (TaajFS) while that is gone: a held view lives through it.
+    fn exact_names(&self) -> bool {
+        true
+    }
+
     fn list(&mut self, _: &str, _: usize, _: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn stat(&mut self, _: &str) -> Result<(Kind, u64), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn stamp(&mut self, _: &str) -> Result<u64, Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn time(&mut self, _: &str) -> Result<u64, Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn touch(&mut self, _: &str) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn make_directory(&mut self, _: &str) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn link(&mut self, _: &str, _: &str) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn symlink(&mut self, _: &str, _: &[u8]) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn read_link(&mut self, _: &str) -> Result<alloc::vec::Vec<u8>, Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn read(&mut self, _: &str, _: u64, _: &mut [u8]) -> Result<usize, Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn write(&mut self, _: &str, _: u64, _: &[u8]) -> Result<u64, Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn truncate(&mut self, _: &str, _: u64) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn remove(&mut self, _: &str) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn rename(&mut self, _: &str, _: &str) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn sync(&mut self) -> Result<(), Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn holds_changes(&self) -> bool {
         false
     }
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn space(&mut self) -> Result<protocol::Space, Status> {
-        Err(Status::DiskError)
+        Err(self.refused)
     }
     fn over(&mut self) -> bool {
         (self.back)()
@@ -102,6 +117,24 @@ mod tests {
         assert_eq!(lost.remove("a"), Err(Status::DiskError));
         assert!(lost.metadata("a").is_err() && lost.attributes("a").is_err() && lost.space().is_err());
         assert!(!lost.holds_changes());
+    }
+
+    /// A locked system disk (K109): every request answered Locked, and
+    /// over once unlocked.
+    #[test]
+    fn a_locked_disk_answers_locked_until_it_is_unlocked() {
+        let mut unlocked = false;
+        let mut locked = LostStore::locked(|| {
+            let was = unlocked;
+            unlocked = true;
+            was
+        });
+        assert_eq!(locked.stat("etc/users"), Err(Status::Locked));
+        assert_eq!(locked.read("a", 0, &mut [0; 4]), Err(Status::Locked));
+        assert_eq!(locked.write("a", 0, b"x"), Err(Status::Locked));
+        assert_eq!(locked.list("", 0, &mut |_, _, _| panic!("a name")), Err(Status::Locked));
+        assert!(!locked.holds_changes());
+        assert_eq!([locked.over(), locked.over()], [false, true]);
     }
 
     #[test]

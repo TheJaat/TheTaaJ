@@ -144,6 +144,11 @@ impl RamStore {
 }
 
 impl Store for RamStore {
+    /// K108's views: names are kept as they are written.
+    fn exact_names(&self) -> bool {
+        true
+    }
+
     fn list(
         &mut self,
         directory: &str,

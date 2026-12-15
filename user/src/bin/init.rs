@@ -2064,6 +2064,11 @@ fn main() -> i64 {
     let Ok((files_in, files_out)) = keeper.pair("files.in") else { return 2 };
     // And a second: requests on it may read files, not change them.
     let Ok((files_look_in, files_look_out)) = keeper.pair("files.look.in") else { return 2 };
+    // The system disk's lock (K109, idl/files_unlock.idl): files.unlock,
+    // the log-in's, and files.slots, the users' slots. Kept by init as
+    // the two above, so a restarted fs serves the same channels.
+    let Ok((files_unlock_in, files_unlock_out)) = keeper.pair("files.unlock.in") else { return 2 };
+    let Ok((files_slots_in, files_slots_out)) = keeper.pair("files.slots.in") else { return 2 };
     // /tmp's (J64): a second file service, with no disk - its files in
     // memory, gone when it ends - and the same two channels. Every
     // program's namespace mounts it at /tmp (taaj::file_service).
@@ -2207,7 +2212,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 161] = [
+    let named: [(&str, Handle); 165] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2252,6 +2257,10 @@ fn main() -> i64 {
         ("files.out", files_out),
         ("files.look.in", files_look_in),
         ("files.look.out", files_look_out),
+        ("files.unlock.in", files_unlock_in),
+        ("files.unlock.out", files_unlock_out),
+        ("files.slots.in", files_slots_in),
+        ("files.slots.out", files_slots_out),
         // The disk's device handle: its driver asks it for the registers
         // and the interrupt (K75).
         ("disk.device", disk_device),

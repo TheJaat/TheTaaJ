@@ -1,0 +1,669 @@
+//! The system disk's user key slots (K109, k109-1): an encrypted volume
+//! whose master key each user's password opens, from a slot block in the
+//! clear past the seal tree, which the superblock names.
+//!
+//! Argon2id is the caller's (TaajFS has none): here a stand-in `derive`
+//! that counts its runs and records the costs it was asked for, so the
+//! tests can say "one run per log-in, whatever the name" (TheJat-WSL's
+//! review, point 3) and "never with costs read from a changed block"
+//! (point 1).
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use crypto::{Ours, Suite};
+use taajfs::device::MemDevice;
+use taajfs::format::{block_check, Superblock, FEATURE_ENCRYPTED, FEATURE_USER_SLOTS, SUPER8_SIZE};
+use taajfs::seal::{Crypto, OpenError, Sealed};
+use taajfs::slots::{self, Costs, SlotBlock, SLOTS_MAX};
+use taajfs::{format_encrypted, Volume};
+
+const ID: [u8; 16] = *b"system-disk-id!!";
+const NEW: Costs = Costs { passes: 3, memory: 64 * 1024, lanes: 1 };
+const DUMMY: Costs = Costs { passes: 3, memory: 64 * 1024, lanes: 1 };
+
+#[derive(Clone)]
+struct Test(Rc<Cell<u64>>);
+
+impl Test {
+    fn new() -> Test {
+        Test(Rc::new(Cell::new(0x1234_5678_9abc_def1)))
+    }
+}
+
+impl Crypto for Test {
+    fn seal(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        Ours::chacha20poly1305_seal(key, &[0; 12], aad, data)
+    }
+    fn open(&mut self, key: &[u8; 32], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
+        Ours::chacha20poly1305_open(key, &[0; 12], aad, data, tag).is_ok()
+    }
+    fn blake2b(&mut self, out: &mut [u8], key: &[u8], data: &[u8]) {
+        Ours::blake2b(out, key, data).expect("1 to 64 bytes");
+    }
+    fn random(&mut self, out: &mut [u8]) {
+        for chunk in out.chunks_mut(8) {
+            let mut z = self.0.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+            self.0.set(z);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+    }
+}
+
+/// The stand-in Argon2id: BLAKE2b of the password keyed by the salt and
+/// costs; every run recorded.
+#[derive(Default, Clone)]
+struct Derive {
+    runs: Rc<RefCell<Vec<Costs>>>,
+}
+
+impl Derive {
+    fn key(password: &str, costs: &Costs, salt: &[u8; 16]) -> [u8; 32] {
+        let mut key_input = salt.to_vec();
+        key_input.extend_from_slice(&costs.passes.to_le_bytes());
+        key_input.extend_from_slice(&costs.memory.to_le_bytes());
+        key_input.extend_from_slice(&costs.lanes.to_le_bytes());
+        let mut out = [0u8; 32];
+        Ours::blake2b(&mut out, &key_input, password.as_bytes()).unwrap();
+        out
+    }
+
+    fn runs(&self) -> Vec<Costs> {
+        self.runs.borrow().clone()
+    }
+}
+
+type Disk = Sealed<MemDevice, Test>;
+
+trait CloneBlocks {
+    fn clone_blocks(&self) -> MemDevice;
+}
+
+impl CloneBlocks for MemDevice {
+    fn clone_blocks(&self) -> MemDevice {
+        MemDevice { blocks: self.blocks.clone(), writes_left: None }
+    }
+}
+
+fn salt(n: u8) -> [u8; 16] {
+    [n; 16]
+}
+
+/// A new encrypted system disk of `blocks`, its first user `name`.
+fn made(blocks: u32, name: &str, password: &str) -> Volume<Disk> {
+    let mut c = Test::new();
+    let mut master = [0u8; 32];
+    c.random(&mut master);
+    let key = Derive::key(password, &NEW, &salt(1));
+    let mut sealed = Sealed::create_with_users(MemDevice::new(blocks), c, u64::from(blocks), &master, ID, name, &key, NEW, salt(1)).unwrap();
+    let total = sealed.blocks();
+    format_encrypted(&mut sealed, total, ID).unwrap();
+    let v = Volume::mount(sealed).unwrap();
+    assert!(v.encrypted());
+    assert!(v.device().has_user_slots());
+    v
+}
+
+/// The disk opened by `name` and `password`.
+fn unlock(disk: MemDevice, name: &str, password: &str, derive: &Derive) -> Result<Disk, OpenError> {
+    let runs = derive.runs.clone();
+    Sealed::open_user(disk, Test::new(), name, DUMMY, move |costs, salt| {
+        runs.borrow_mut().push(*costs);
+        Derive::key(password, costs, salt)
+    })
+}
+
+fn mounted(disk: MemDevice, name: &str, password: &str) -> Volume<Disk> {
+    Volume::mount(unlock(disk, name, password, &Derive::default()).unwrap()).unwrap()
+}
+
+fn disk(v: Volume<Disk>) -> MemDevice {
+    v.into_device().into_inner()
+}
+
+/// Committed until no slot change is left to write: at most two
+/// commits (the first may only catch the other superblock up).
+fn commit(v: &mut Volume<Disk>) {
+    for _ in 0..2 {
+        v.commit_superblock().unwrap();
+        if !v.device().user_slots_pending() {
+            return;
+        }
+    }
+    panic!("a slot change still pending after two commits");
+}
+
+/// A user's slot added (or their password changed), committed.
+fn set(v: &mut Volume<Disk>, name: &str, password: &str, n: u8) {
+    set_costs(v, name, password, n, NEW);
+}
+
+fn set_costs(v: &mut Volume<Disk>, name: &str, password: &str, n: u8, costs: Costs) {
+    let key = Derive::key(password, &costs, &salt(n));
+    v.device_mut().set_user_slot(name, &key, costs, salt(n)).unwrap();
+    commit(v);
+}
+
+fn raw(disk: &MemDevice) -> Vec<u8> {
+    disk.blocks.iter().flat_map(|b| b.iter().copied()).collect()
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The superblock with the highest generation, and its number.
+fn newest(disk: &MemDevice) -> (u32, Superblock) {
+    let a = Superblock::parse(&disk.blocks[0]);
+    let b = Superblock::parse(&disk.blocks[1]);
+    if b.generation > a.generation { (1, b) } else { (0, a) }
+}
+
+#[test]
+fn a_user_unlocks_the_disk_with_their_password_and_nothing_is_in_the_clear() {
+    let mut v = made(2048, "ann", "sesame-ann");
+    v.make_directory("etc").unwrap();
+    v.put("etc/users", b"ann:1000:admin:$argon2id$...").unwrap();
+    v.put("home-note.txt", b"plain words no thief may read").unwrap();
+    let d = disk(v);
+    // The feature is on both superblocks the volume wrote.
+    let (_, sb) = newest(&d);
+    assert_eq!(sb.features() & (FEATURE_ENCRYPTED | FEATURE_USER_SLOTS), FEATURE_ENCRYPTED | FEATURE_USER_SLOTS);
+    // Nothing in the clear: not the files, not the user's name.
+    let bytes = raw(&d);
+    for clear in [&b"plain words no thief"[..], b"ann:1000", b"etc", b"sesame-ann", b"ann\0"] {
+        assert!(!contains(&bytes, clear), "{:?} in the clear", String::from_utf8_lossy(clear));
+    }
+    // The right password: one Argon2id run, with the slot's costs.
+    let derive = Derive::default();
+    let mut v = Volume::mount(unlock(d.clone_blocks(), "ann", "sesame-ann", &derive).unwrap()).unwrap();
+    assert_eq!(derive.runs(), vec![NEW]);
+    let file = v.lookup("home-note.txt").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), b"plain words no thief may read");
+    let mut sealed = v.into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // Not by a key: its slot 1 is the users' binding.
+    assert!(matches!(Sealed::open(d.clone_blocks(), Test::new(), |_, _, _| Some([0; 32])), Err(OpenError::WrongKey(_))));
+}
+
+#[test]
+fn a_wrong_password_and_an_unknown_name_are_refused_alike_after_one_run() {
+    let mut v = made(1024, "ann", "sesame-ann");
+    set(&mut v, "bob", "bobs-pass", 2);
+    let d = disk(v);
+    for (name, password, why) in [
+        ("ann", "wrong", "a wrong password"),
+        ("ann", "", "an empty password"),
+        ("bob", "sesame-ann", "another user's password"),
+        ("nobody", "sesame-ann", "an unknown name"),
+        ("Ann", "sesame-ann", "a name in another case"),
+        ("", "sesame-ann", "no name"),
+    ] {
+        let derive = Derive::default();
+        let got = unlock(d.clone_blocks(), name, password, &derive);
+        assert!(matches!(got, Err(OpenError::WrongKey(_))), "{why}: {:?}", got.err());
+        assert_eq!(derive.runs().len(), 1, "{why}: one Argon2id run");
+        assert_eq!(derive.runs()[0], if ["nobody", "Ann", ""].contains(&name) { DUMMY } else { NEW }, "{why}");
+    }
+    // Both users open it.
+    for (name, password) in [("ann", "sesame-ann"), ("bob", "bobs-pass")] {
+        let derive = Derive::default();
+        assert!(unlock(d.clone_blocks(), name, password, &derive).is_ok(), "{name}");
+        assert_eq!(derive.runs().len(), 1);
+    }
+}
+
+#[test]
+fn users_are_added_changed_and_removed_and_the_last_is_kept() {
+    let mut v = made(1024, "ann", "one");
+    set(&mut v, "bob", "two", 2);
+    assert_eq!(v.device().user_slots(), 2);
+    // A password changed: the old refused, the new opens.
+    set(&mut v, "bob", "three", 3);
+    assert_eq!(v.device().user_slots(), 2, "changed, not added");
+    let d = disk(v);
+    assert!(unlock(d.clone_blocks(), "bob", "two", &Derive::default()).is_err());
+    assert!(unlock(d.clone_blocks(), "bob", "three", &Derive::default()).is_ok());
+    // Removed: refused from then on; the other still opens.
+    let mut v = mounted(d, "bob", "three");
+    v.device_mut().remove_user_slot("ann").unwrap();
+    assert_eq!(v.device_mut().remove_user_slot("ann"), Err("no user slot by that name"));
+    commit(&mut v);
+    // The last is never removed.
+    assert!(v.device_mut().remove_user_slot("bob").is_err());
+    assert_eq!(v.device().user_slots(), 1);
+    // Nor its binding taken for a key's slot.
+    assert!(v.device_mut().remove_key("users").is_err());
+    assert!(v.device_mut().add_key("a key", &[0; 72]).is_err());
+    let d = disk(v);
+    assert!(unlock(d.clone_blocks(), "ann", "one", &Derive::default()).is_err());
+    assert!(unlock(d.clone_blocks(), "bob", "three", &Derive::default()).is_ok());
+}
+
+#[test]
+fn every_slot_fills_and_one_more_is_refused() {
+    let mut v = made(1024, "u0", "p0");
+    for n in 1..SLOTS_MAX {
+        let key = Derive::key(&format!("p{n}"), &NEW, &salt(n as u8));
+        v.device_mut().set_user_slot(&format!("u{n}"), &key, NEW, salt(n as u8)).unwrap();
+    }
+    commit(&mut v);
+    assert_eq!(v.device().user_slots(), SLOTS_MAX);
+    assert_eq!(v.device_mut().set_user_slot("one-more", &[1; 32], NEW, salt(1)), Err("every user slot is in use"));
+    // Out-of-bounds costs are refused when set, too.
+    assert!(v.device_mut().set_user_slot("u1", &[1; 32], Costs { lanes: 2, ..NEW }, salt(1)).is_err());
+    let d = disk(v);
+    for n in [0, 17, SLOTS_MAX - 1] {
+        assert!(unlock(d.clone_blocks(), &format!("u{n}"), &format!("p{n}"), &Derive::default()).is_ok(), "u{n}");
+    }
+}
+
+/// The binding's bytes in superblock `number`'s key slot 1.
+fn binding_of(disk: &MemDevice, number: usize) -> slots::Binding {
+    slots::Binding::from_bytes(disk.blocks[number][184 + 64..184 + 136].try_into().unwrap()).unwrap()
+}
+
+/// A superblock's slot 1 binding replaced, its CRCs set again as anyone
+/// without the key can (the MAC cannot be).
+fn forge_binding(disk: &mut MemDevice, number: usize, binding: &slots::Binding) {
+    let block = &mut disk.blocks[number];
+    if !Superblock::block_is_valid(block) {
+        // Never written (a new volume's second): nothing to forge.
+        return;
+    }
+    block[184 + 64..184 + 136].copy_from_slice(&binding.to_bytes());
+    let check = block_check(&block[..SUPER8_SIZE - 4]);
+    block[SUPER8_SIZE - 4..SUPER8_SIZE].copy_from_slice(&check.to_le_bytes());
+    let at = taajfs::format::VOLUME_ID_AT + 16;
+    let check = block_check(&block[..at]);
+    block[at..at + 4].copy_from_slice(&check.to_le_bytes());
+    assert!(Superblock::block_is_valid(block));
+}
+
+#[test]
+fn an_older_slot_block_put_back_is_refused_before_any_run() {
+    // Ann's old password, and Bob a user, at first; then Ann's changed
+    // and Bob removed.
+    let mut v = made(1024, "ann", "old");
+    set(&mut v, "bob", "bobs", 2);
+    let old = disk(v);
+    let old_binding = binding_of(&old, newest(&old).0 as usize);
+    let old_block = old.blocks[old_binding.place() as usize];
+    let mut v = mounted(old.clone_blocks(), "ann", "old");
+    set(&mut v, "ann", "new", 3);
+    v.device_mut().remove_user_slot("bob").unwrap();
+    v.commit_superblock().unwrap();
+    let new = disk(v);
+    // The old block put back over both places: not the superblock's.
+    let mut back = new.clone_blocks();
+    let places = binding_of(&new, newest(&new).0 as usize).places;
+    for p in places {
+        back.blocks[p as usize] = old_block;
+    }
+    for (name, password) in [("bob", "bobs"), ("ann", "old"), ("ann", "new")] {
+        let derive = Derive::default();
+        assert!(matches!(unlock(back.clone_blocks(), name, password, &derive), Err(OpenError::Damaged(_))), "{name}/{password}");
+        assert!(derive.runs().is_empty(), "no Argon2id run for a block that is not the superblock's");
+    }
+    // And the superblocks' bindings forged to name the old block too:
+    // it gets as far as a run, and the superblock's MAC refuses it.
+    let mut forged = back.clone_blocks();
+    for number in 0..2 {
+        forge_binding(&mut forged, number, &slots::Binding { places, ..old_binding });
+    }
+    let derive = Derive::default();
+    assert!(matches!(unlock(forged.clone_blocks(), "bob", "bobs", &derive), Err(OpenError::Damaged(_))));
+    assert_eq!(derive.runs().len(), 1);
+    // The old block with its generation made the current one's: its
+    // hash is not the superblock's, so refused before any run. (Without
+    // the hash check, its generation alone would pass.)
+    let current = binding_of(&new, newest(&new).0 as usize);
+    let mut regenerated = old_block;
+    regenerated[12..20].copy_from_slice(&current.generation.to_le_bytes());
+    let mut back = new.clone_blocks();
+    for p in places {
+        back.blocks[p as usize] = regenerated;
+    }
+    let derive = Derive::default();
+    assert!(matches!(unlock(back, "bob", "bobs", &derive), Err(OpenError::Damaged(_))));
+    assert!(derive.runs().is_empty(), "a block whose hash is not the superblock's: no run");
+    // Only the newest superblock forged, to name the old block put in
+    // the spare place; the other superblock whole, naming the current
+    // block. The forged one is tried first (its generation), so Bob's
+    // removed slot opens the key - and then the superblock its MAC
+    // chooses names another block: refused. Without that last check,
+    // a removed user would be let in.
+    let (number, _) = newest(&new);
+    let mut forged = new.clone_blocks();
+    let spare = current.places[usize::from(1 - current.current)];
+    forged.blocks[spare as usize] = old_block;
+    let mut sc = Test::new();
+    let old_hash = slots::hash(&mut sc, &old_block);
+    let names_old = slots::Binding { places: current.places, current: 1 - current.current, generation: old_binding.generation, hash: old_hash };
+    forge_binding(&mut forged, number as usize, &names_old);
+    let other = 1 - number as usize;
+    assert!(Superblock::block_is_valid(&forged.blocks[other]), "the other superblock is a whole one");
+    let derive = Derive::default();
+    let got = unlock(forged.clone_blocks(), "bob", "bobs", &derive);
+    assert!(matches!(got, Err(OpenError::Damaged(_))), "a removed user let in: {:?}", got.as_ref().err());
+    assert_eq!(derive.runs().len(), 1);
+    // Ann's new password, the same disk: the forged superblock names a
+    // block where her slot holds the old one, so it is refused too, but
+    // the disk is not lost: a superblock put right opens it.
+    assert!(unlock(forged.clone_blocks(), "ann", "new", &Derive::default()).is_err());
+    assert!(unlock(new.clone_blocks(), "ann", "new", &Derive::default()).is_ok());
+    // The whole disk put back is an older disk, as K184 says.
+    assert!(unlock(old.clone_blocks(), "bob", "bobs", &Derive::default()).is_ok());
+}
+
+#[test]
+fn costs_out_of_bounds_in_a_changed_block_are_never_run() {
+    let v = made(1024, "ann", "sesame");
+    let d = disk(v);
+    let (number, _) = newest(&d);
+    let binding = binding_of(&d, number as usize);
+    let mut c = Test::new();
+    for costs in [
+        Costs { memory: 4 * 1024 * 1024, ..NEW },
+        Costs { passes: u32::MAX, ..NEW },
+        Costs { lanes: 255, ..NEW },
+        Costs { passes: 0, ..NEW },
+    ] {
+        // The slot block changed and the superblock's binding forged to
+        // it: all a disk thief can do without the key.
+        let mut changed = d.clone_blocks();
+        let mut block = SlotBlock::parse(&changed.blocks[binding.place() as usize]).unwrap();
+        block.slots[0].costs = costs;
+        let bytes = block.to_block(&mut c, &[0; 32]);
+        changed.blocks[binding.place() as usize] = bytes;
+        let hash = slots::hash(&mut c, &bytes);
+        for n in 0..2 {
+            forge_binding(&mut changed, n, &slots::Binding { hash, ..binding });
+        }
+        let derive = Derive::default();
+        let got = unlock(changed, "ann", "sesame", &derive);
+        assert!(matches!(got, Err(OpenError::Damaged(why)) if why.contains("out of bounds")), "{costs:?}");
+        assert_eq!(derive.runs(), vec![DUMMY], "{costs:?}: only the dummy's costs run");
+    }
+}
+
+#[test]
+fn a_cut_at_any_write_of_a_slot_change_leaves_the_old_password_or_the_new() {
+    let v = made(1024, "ann", "old");
+    let start = disk(v);
+    // How many writes the change takes.
+    let mut whole = start.clone_blocks();
+    whole.writes_left = Some(usize::MAX);
+    let mut v = mounted(whole, "ann", "old");
+    set(&mut v, "ann", "new", 5);
+    let mut d = disk(v);
+    let total = usize::MAX - d.writes_left.take().unwrap();
+    assert!(total >= 2, "the slot block and a superblock at least");
+    let (mut olds, mut news) = (0, 0);
+    for allowed in 0..=total {
+        let mut cut = start.clone_blocks();
+        cut.writes_left = Some(allowed);
+        let mut v = mounted(cut, "ann", "old");
+        let key = Derive::key("new", &NEW, &salt(5));
+        v.device_mut().set_user_slot("ann", &key, NEW, salt(5)).unwrap();
+        // Up to two commits, as `commit` does, stopping at the first error.
+        for _ in 0..2 {
+            if v.commit_superblock().is_err() || !v.device().user_slots_pending() {
+                break;
+            }
+        }
+        let mut cut = disk(v);
+        cut.writes_left = None;
+        let old = unlock(cut.clone_blocks(), "ann", "old", &Derive::default()).is_ok();
+        let new = unlock(cut.clone_blocks(), "ann", "new", &Derive::default()).is_ok();
+        assert!(old != new, "cut after {allowed} of {total}: exactly one password opens it (old {old}, new {new})");
+        olds += usize::from(old);
+        news += usize::from(new);
+        // And the volume opened is sound.
+        let password = if old { "old" } else { "new" };
+        let mut sealed = unlock(cut, "ann", password, &Derive::default()).unwrap();
+        let report = taajfs::check::check(&mut sealed).unwrap();
+        assert!(report.problems.is_empty(), "cut after {allowed}: {:?}", report.problems);
+    }
+    assert!(olds > 0 && news > 0, "both outcomes seen: {olds} old, {news} new");
+}
+
+#[test]
+fn a_full_volume_and_a_shrunk_one_keep_their_slot_block_whole() {
+    // Full: written until there is no room; the slots untouched.
+    let mut v = made(1024, "ann", "sesame");
+    let mut n = 0;
+    while v.put(&format!("fill-{n}"), &vec![n as u8; 40_000]).is_ok() {
+        n += 1;
+    }
+    assert!(n > 10, "some files went in before it was full");
+    let d = disk(v);
+    let mut v = mounted(d, "ann", "sesame");
+    assert!(v.lookup("fill-3").is_ok());
+    // Shrunk: the slot block moves with the seal tree, inside the old end.
+    for name in (0..n).map(|k| format!("fill-{k}")) {
+        let _ = v.delete(&name);
+    }
+    v.put("kept.txt", b"kept through the shrink").unwrap();
+    let old = v.superblock().total_blocks;
+    let old_end = v.device().device_end();
+    let target = old - 300;
+    assert!(target <= v.device().shrink_limit());
+    v.resize(target).unwrap();
+    assert!(v.device().device_end() <= u64::from(old), "the tree and the slot block inside the old end");
+    assert!(v.device().device_end() < old_end);
+    let d = disk(v);
+    let binding = binding_of(&d, newest(&d).0 as usize);
+    assert!(binding.places.iter().all(|&p| p >= u64::from(target) && p < u64::from(old)), "{binding:?}");
+    let mut v = mounted(d.clone_blocks(), "ann", "sesame");
+    assert_eq!(v.superblock().total_blocks, target);
+    let file = v.lookup("kept.txt").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), b"kept through the shrink");
+    let mut sealed = v.into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // A user added after the shrink: in the moved block.
+    let mut v = Volume::mount(sealed).unwrap();
+    set(&mut v, "bob", "bobs", 2);
+    let d = disk(v);
+    assert!(unlock(d.clone_blocks(), "bob", "bobs", &Derive::default()).is_ok());
+    assert!(unlock(d, "ann", "sesame", &Derive::default()).is_ok());
+}
+
+#[test]
+fn a_disk_with_no_user_slots_is_not_opened_by_a_name() {
+    // A plain volume: not encrypted.
+    let mut plain = MemDevice::new(256);
+    taajfs::format_volume(&mut plain, 256).unwrap();
+    assert!(matches!(unlock(plain, "ann", "x", &Derive::default()), Err(OpenError::NotEncrypted)));
+    // A key's encrypted volume (K184's): not by a name either.
+    let mut c = Test::new();
+    let master = [3u8; 32];
+    let mut sealed = Sealed::create(MemDevice::new(512), c.clone(), 512, &master, ID, "a key", &[0; 72]).unwrap();
+    let total = sealed.blocks();
+    format_encrypted(&mut sealed, total, ID).unwrap();
+    let mut v = Volume::mount(sealed).unwrap();
+    v.put("x", b"y").unwrap();
+    let d = v.into_device().into_inner();
+    let derive = Derive::default();
+    assert!(matches!(unlock(d, "ann", "x", &derive), Err(OpenError::NotEncrypted)));
+    assert!(derive.runs().is_empty());
+    c.random(&mut [0u8; 1]);
+    // Too small a device, bad costs, no name: refused at once.
+    assert!(Sealed::create_with_users(MemDevice::new(8), Test::new(), 8, &master, ID, "ann", &[1; 32], NEW, salt(1)).is_err());
+    assert!(Sealed::create_with_users(MemDevice::new(512), Test::new(), 512, &master, ID, "ann", &[1; 32], Costs { lanes: 4, ..NEW }, salt(1)).is_err());
+    assert!(Sealed::create_with_users(MemDevice::new(512), Test::new(), 512, &master, ID, "", &[1; 32], NEW, salt(1)).is_err());
+    assert!(Sealed::create_with_users(MemDevice::new(512), Test::new(), 512, &master, [0; 16], "ann", &[1; 32], NEW, salt(1)).is_err());
+}
+
+
+#[test]
+fn a_file_service_tells_a_locked_disk_and_tries_again_with_the_same_device() {
+    let mut v = made(1024, "ann", "sesame");
+    v.put("x", b"y").unwrap();
+    let mut d = disk(v);
+    assert!(taajfs::seal::holds_user_slots(&mut d));
+    // Wrong, then right, on one device: it comes back with each error.
+    let derive = Derive::default();
+    let runs = derive.runs.clone();
+    let wrong = Sealed::try_open_user(d, Test::new(), "ann", DUMMY, |costs, salt| {
+        runs.borrow_mut().push(*costs);
+        Derive::key("not it", costs, salt)
+    });
+    let Err((OpenError::WrongKey(_), d)) = wrong else { panic!("a wrong password opened it") };
+    let unknown = Sealed::try_open_user(d, Test::new(), "zed", DUMMY, |costs, salt| Derive::key("sesame", costs, salt));
+    let Err((OpenError::WrongKey(_), d)) = unknown else { panic!("an unknown name opened it") };
+    let sealed = Sealed::try_open_user(d, Test::new(), "ann", DUMMY, |costs, salt| Derive::key("sesame", costs, salt));
+    let mut v = Volume::mount(sealed.ok().expect("the right password")).unwrap();
+    let file = v.lookup("x").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), b"y");
+    assert_eq!(derive.runs().len(), 1);
+    // A plain volume and an empty device hold none.
+    let mut plain = MemDevice::new(256);
+    taajfs::format_volume(&mut plain, 256).unwrap();
+    assert!(!taajfs::seal::holds_user_slots(&mut plain));
+    assert!(!taajfs::seal::holds_user_slots(&mut MemDevice::new(16)));
+    // Nor a key's encrypted volume.
+    let mut sealed = Sealed::create(MemDevice::new(512), Test::new(), 512, &[3; 32], ID, "a key", &[0; 72]).unwrap();
+    let total = sealed.blocks();
+    format_encrypted(&mut sealed, total, ID).unwrap();
+    let mut keyed = Volume::mount(sealed).unwrap().into_device().into_inner();
+    assert!(!taajfs::seal::holds_user_slots(&mut keyed));
+}
+
+#[test]
+fn after_slot_changes_in_a_row_a_newest_superblock_gone_bad_opens_the_older_state() {
+    // TheJat-WSL 174, point 1: every slot block either superblock names
+    // stays on the disk - also when a second change in a row is cut
+    // between its slot block and its superblock. The newest superblock's
+    // sector then goes bad: the older state must open.
+    let passwords = ["one", "two", "three"];
+    let mut v = made(1024, "ann", "one");
+    set(&mut v, "ann", "two", 2);
+    let start = disk(v);
+    let mut whole = start.clone_blocks();
+    whole.writes_left = Some(usize::MAX);
+    let mut v = mounted(whole, "ann", "two");
+    set(&mut v, "ann", "three", 3);
+    let mut d = disk(v);
+    let total = usize::MAX - d.writes_left.take().unwrap();
+    for allowed in 0..=total {
+        let mut cut = start.clone_blocks();
+        cut.writes_left = Some(allowed);
+        let mut v = mounted(cut, "ann", "two");
+        let key = Derive::key("three", &NEW, &salt(3));
+        v.device_mut().set_user_slot("ann", &key, NEW, salt(3)).unwrap();
+        for _ in 0..2 {
+            if v.commit_superblock().is_err() || !v.device().user_slots_pending() {
+                break;
+            }
+        }
+        let mut cut = disk(v);
+        cut.writes_left = None;
+        // Both superblocks' slot blocks are there.
+        for number in 0..2 {
+            let b = binding_of(&cut, number);
+            let copy = &cut.blocks[usize::try_from(b.place()).unwrap()];
+            assert_eq!(slots::hash(&mut Test::new(), copy), b.hash, "cut after {allowed} of {total}: superblock {number}'s slot block is there");
+        }
+        let (newest_number, _) = newest(&cut);
+        let mut rotten = cut.clone_blocks();
+        rotten.blocks[newest_number as usize].fill(0);
+        let opened: Vec<&str> = passwords.iter().copied().filter(|p| unlock(rotten.clone_blocks(), "ann", p, &Derive::default()).is_ok()).collect();
+        // Its key opens. (Not checked here: whether the older superblock's
+        // tree is still whole - the volume's matter, not the slots'.)
+        assert_eq!(opened.len(), 1, "cut after {allowed} of {total}, then the newest superblock lost: one older state opens (opened by {opened:?})");
+    }
+}
+
+#[test]
+fn a_change_waits_one_commit_only_while_the_other_superblock_is_behind() {
+    let mut v = made(1024, "ann", "one");
+    // Mounted afresh: the first change is written by the first commit
+    // when both superblocks name the same copy, else by the second.
+    set(&mut v, "bob", "b", 2);
+    let key = Derive::key("c", &NEW, &salt(3));
+    v.device_mut().set_user_slot("cat", &key, NEW, salt(3)).unwrap();
+    v.commit_superblock().unwrap();
+    assert!(v.device().user_slots_pending(), "right after a change, the other superblock is behind: the next one waits");
+    v.commit_superblock().unwrap();
+    assert!(!v.device().user_slots_pending(), "written by the second commit");
+    // A commit of nothing between changes catches it up: then one commit.
+    v.commit_superblock().unwrap();
+    let key = Derive::key("d", &NEW, &salt(4));
+    v.device_mut().set_user_slot("dan", &key, NEW, salt(4)).unwrap();
+    v.commit_superblock().unwrap();
+    assert!(!v.device().user_slots_pending());
+    let d = disk(v);
+    for (name, password) in [("ann", "one"), ("bob", "b"), ("cat", "c"), ("dan", "d")] {
+        assert!(unlock(d.clone_blocks(), name, password, &Derive::default()).is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn a_name_with_no_slot_takes_as_long_as_a_real_slot_made_at_other_costs() {
+    // TheJat-WSL 174, point 2: slots at costs other than the dummy's.
+    let older = Costs { passes: 2, memory: 16 * 1024, lanes: 1 };
+    assert_ne!(older, DUMMY);
+    let mut v = made(1024, "ann", "one");
+    set_costs(&mut v, "ann", "one", 2, older);
+    set_costs(&mut v, "bob", "two", 3, older);
+    let d = disk(v);
+    for name in ["nobody", "Ann", "", "someone else"] {
+        let derive = Derive::default();
+        assert!(matches!(unlock(d.clone_blocks(), name, "x", &derive), Err(OpenError::WrongKey(_))), "{name}");
+        assert_eq!(derive.runs(), vec![older], "{name:?}: one run, at a real slot's costs, not the dummy's");
+    }
+}
+
+#[test]
+fn a_newest_superblock_with_a_bad_mac_opens_at_the_older_one_with_no_second_run_and_its_slots_kept() {
+    // TheJat-WSL 177: a newest superblock gone bad but still looking whole
+    // before the key (only its MAC broken) must not lock its users out.
+    let mut v = made(1024, "ann", "a");
+    set(&mut v, "bob", "b", 2);
+    set(&mut v, "cat", "c", 3);
+    // The last change: bob removed.
+    v.device_mut().remove_user_slot("bob").unwrap();
+    commit(&mut v);
+    let d = disk(v);
+    let (newest_number, _) = newest(&d);
+    let older = binding_of(&d, 1 - newest_number as usize);
+    let newer = binding_of(&d, newest_number as usize);
+    assert_ne!(older, newer, "the two superblocks name two copies");
+    let mut rotten = d.clone_blocks();
+    // A byte of its MAC (bytes 456 to 488 of the block).
+    rotten.blocks[newest_number as usize][460] ^= 0x01;
+    // ann's slot unwraps the master key from the newest copy: one run,
+    // and the volume opens at the older superblock.
+    let derive = Derive::default();
+    let opened = unlock(rotten.clone_blocks(), "ann", "a", &derive);
+    assert!(opened.is_ok(), "ann is not locked out: {:?}", opened.as_ref().err());
+    assert_eq!(derive.runs().len(), 1, "no second Argon2id run");
+    let sealed = opened.unwrap();
+    assert!(sealed.user_slots_pending(), "the newer slots are to be written again");
+    assert_eq!(sealed.user_slots(), 2, "the newer copy's slots: ann and cat, bob still removed");
+    // bob, removed by the change whose superblock went bad, stays out.
+    let derive = Derive::default();
+    assert!(unlock(rotten.clone_blocks(), "bob", "b", &derive).is_err(), "a removed user is not brought back");
+    assert_eq!(derive.runs().len(), 1);
+    // A wrong password: one run, refused, as on a whole disk.
+    let derive = Derive::default();
+    assert!(unlock(rotten.clone_blocks(), "ann", "wrong", &derive).is_err());
+    assert_eq!(derive.runs().len(), 1);
+    // Mounted and committed: the slots are written again, and the disk
+    // opens as a whole one, for ann and cat, never bob.
+    let mut v = Volume::mount(sealed).unwrap();
+    commit(&mut v);
+    assert!(!v.device().user_slots_pending());
+    let d = disk(v);
+    for (name, password, opens) in [("ann", "a", true), ("cat", "c", true), ("bob", "b", false)] {
+        let derive = Derive::default();
+        assert_eq!(unlock(d.clone_blocks(), name, password, &derive).is_ok(), opens, "{name} after the repair");
+        assert_eq!(derive.runs().len(), 1, "{name}: one run");
+    }
+}

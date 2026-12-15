@@ -7,6 +7,12 @@ grant crashes read write
 # Where it leaves its clients' channels - open files, watches - to
 # take back when it is started again (K146). Right after `crashes`.
 grant hold send receive
+# The system disk's lock (K109, idl/files_unlock.idl): startup handles 5
+# and 6, after the hold. files.unlock: the log-in's (init's shell) only.
+# files.slots: init's shell and an administrator's session. Neither is
+# delegable.
+grant files.unlock.in receive
+grant files.slots.in receive
 uses disk
 # Power's events (fs-suspend-1): it holds each suspend until what it
 # holds is committed and the disk flushed. Without it - an older system,
@@ -14,6 +20,8 @@ uses disk
 uses power.watch
 serves files files.out send delegable
 serves files.look files.look.out send delegable
+serves files.unlock files.unlock.out send
+serves files.slots files.slots.out send
 # The longer patience: it waits on the disk's driver, and must outlast
 # that driver's replacement.
 watch files.look.out files-access 400

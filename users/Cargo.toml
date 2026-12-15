@@ -1,0 +1,9 @@
+[package]
+name = "users"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's users (K108, users-3): the user list /etc/users, passwords as Argon2id hashes, the wait after a wrong one, and whether a PC starts with a log-in; host-tested"
+publish = false
+
+[dependencies]
+crypto = { path = "../crypto" }

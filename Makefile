@@ -959,7 +959,8 @@ DISK_PROGRAMS += shrinkfs
 define put-program
 $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) bin/$(2) > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/$(2) $(3) > /dev/null
 endef
-# make-test-disk-from DISK USER_BIN C_BIN [BLOCKS] [APPS]: APPS (some of APP_PROGRAMS) go on too; the programs are those
+# make-test-disk-from DISK USER_BIN C_BIN [BLOCKS] [APPS] [MKFS]: APPS (some of APP_PROGRAMS) go on too, MKFS is more
+# options for mkfs (make-test-disk); the programs are those
 # compiled for one CPU or the other; everything else is the same. The
 # programs go in /bin (J55). 12 MiB (16 MiB since sysinfo-1), TEST_DISK_BLOCKS: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
@@ -1037,7 +1038,7 @@ TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Par
                 America/Mexico_City America/Bogota America/Lima America/Santiago America/Sao_Paulo \
                 America/Argentina/Buenos_Aires Atlantic/Reykjavik Pacific/Chatham
 define make-test-disk-from
-	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),$(TEST_DISK_BLOCKS)) > /dev/null && truncate -s $$(( $(or $(4),$(TEST_DISK_BLOCKS)) * 4096 )) $(1)
+	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),$(TEST_DISK_BLOCKS)) $(6) > /dev/null && truncate -s $$(( $(or $(4),$(TEST_DISK_BLOCKS)) * 4096 )) $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
 	@# The programs, as packages (J100): one each, bin/NAME and its
 	@# manifest, signed with this tree's key and installed - each
@@ -1074,9 +1075,12 @@ define put-boot
 	    && $(TFSTOOL_RS) put $(1) boot/stage2.bin $(STAGE2_BIN) > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/disk-room.sh $(1) $(TEST_DISK_MIN_FREE)
 endef
-# make-test-disk DISK [BLOCKS] [APPS]: APPS, some of APP_PROGRAMS.
+# make-test-disk DISK [BLOCKS] [APPS] [MKFS]: APPS, some of APP_PROGRAMS;
+# MKFS, more options for tfstool's mkfs (crypt-root64-test's
+# --encrypt=users, with TFSTOOL_USER and TFSTOOL_PASSWORD_FILE exported
+# for every tfstool and pkgtool line after it).
 define make-test-disk
-	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2),$(3))
+	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2),$(3),$(4))
 endef
 # The disks with the web site on them (make-http-disk).
 # 20 MiB since night-b3: a test disk's 4096 and the site and big.bin
@@ -1849,6 +1853,37 @@ keyring64-test: iso64 cprogs64 tfstool-rs
 	@PKG=$(USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
 	@echo "keyring64-test passed"
 
+# Users and the log-in (K108, users-1 to 3): a user list made in the
+# shell, a log-in at the next start, an administrator's session and a
+# user's with only their view of the disk, no password logged, and a
+# damaged list that never starts without a log-in
+# (scripts/users-test.sh: three boots on one disk).
+USERS64_LOG = $(BUILD_DIR)/users64.log
+users64-test: iso64 cprogs64
+	$(call make-test-disk,$(USERS64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/users-test.sh $(ISO64_IMG) $(USERS64_LOG).disk $(USERS64_LOG)
+	@echo "users64-test passed"
+
+# K109: a system disk encrypted for its users, unlocked at the log-in.
+# The test disk is made on the host as ann's (her slot the first, as
+# `install` makes one): every tfstool and pkgtool line opens it with
+# her password, from a file that is deleted once the test has passed.
+# The test (crypt-root-test.sh): the disk locked until the log-in, a
+# wrong password refused, the right one unlocks; slots kept with the
+# users; the image holds none of its files' words.
+CRYPT_ROOT64_LOG = $(BUILD_DIR)/crypt-root64.log
+crypt-root64-test: export TFSTOOL_USER = ann
+crypt-root64-test: export TFSTOOL_PASSWORD_FILE = $(CRYPT_ROOT64_LOG).pw
+# tfstool-rs: it builds tfstool and pkgtool, which make this disk with
+# --encrypt=users and the user's password (an older tfstool, left by
+# another tree, takes "users" for a key slot's name, and wants a key).
+crypt-root64-test: iso64 cprogs64 tfstool-rs
+	@printf 'sesame-ann-7\n' > $(CRYPT_ROOT64_LOG).pw
+	$(call make-test-disk,$(CRYPT_ROOT64_LOG).disk,,,--encrypt=users)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/crypt-root-test.sh $(ISO64_IMG) $(CRYPT_ROOT64_LOG).disk $(CRYPT_ROOT64_LOG)
+	@rm -f $(CRYPT_ROOT64_LOG).pw
+	@echo "crypt-root64-test passed"
+
 # Files while the disk's driver is stopped as hung (K186): written and
 # timed in the background, the driver silent until init replaces it,
 # every file and its time checked (scripts/stall-test.sh), on both CPUs.
@@ -2367,6 +2402,7 @@ kernel64-test:
 	cd ssh && cargo test --release --features audited
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited
+	cd users && cargo test
 	cd tools/pkgtool && cargo test
 	cd tools/mkiso && cargo test
 	cd syslog && cargo test
@@ -5639,6 +5675,8 @@ TEST64_PARTS = \
 	memmanager64-test \
 	keyring64-test \
 	aarch64-keyring-test \
+	users64-test \
+	crypt-root64-test \
 	stall64-test \
 	aarch64-stall-test \
 	std64-test \

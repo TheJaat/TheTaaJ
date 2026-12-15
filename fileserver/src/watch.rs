@@ -15,7 +15,11 @@
 //! not of what happens inside its subdirectories.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use crate::view::View;
+use crate::Store;
 
 use crate::protocol::event;
 
@@ -159,6 +163,66 @@ pub struct Watcher {
     pub key: u64,
     /// An event found the channel full: OVERFLOWED goes first.
     pub overflowed: bool,
+    /// Asked through a user's view (K108): it hears only of what the
+    /// view shows (`seen`).
+    pub view: Option<Arc<View>>,
+}
+
+impl Watcher {
+    /// How a hold keeps it (K146): 1 for a directory or 0, with VIEWED
+    /// added if it has a view; the path; then, with a view, a 0 byte and
+    /// the view's home (no path holds a 0).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = alloc::vec![u8::from(self.directory) | if self.view.is_some() { VIEWED } else { 0 }];
+        bytes.extend_from_slice(self.path.as_bytes());
+        if let Some(view) = &self.view {
+            bytes.push(0);
+            bytes.extend_from_slice(view.describe().as_bytes());
+        }
+        bytes
+    }
+
+    /// A watch a hold kept, on `channel` under `key`: None if the bytes
+    /// are not one.
+    pub fn restore(store: &mut impl Store, bytes: &[u8], channel: u64, key: u64) -> Option<Watcher> {
+        let (&first, rest) = bytes.split_first()?;
+        if first & !(1 | VIEWED) != 0 {
+            return None;
+        }
+        // A view's record cut before its home, or a home that is no
+        // home: dropped, never a watch that hears of more.
+        let (path, home) = match (rest.iter().position(|&b| b == 0), first & VIEWED != 0) {
+            (Some(at), true) => (&rest[..at], Some(core::str::from_utf8(&rest[at + 1..]).ok()?)),
+            (None, false) => (rest, None),
+            _ => return None,
+        };
+        let path = String::from(core::str::from_utf8(path).ok()?);
+        let view = match home {
+            Some(home) => Some(View::restore(store, home)?),
+            None => None,
+        };
+        Some(Watcher { channel, path, directory: first & 1 == 1, key, overflowed: false, view })
+    }
+}
+
+/// A held watch's first byte (`Watcher::to_bytes`): it has a view.
+const VIEWED: u8 = 2;
+
+/// `change` as a view sees it (K108): what goes out of sight is removed
+/// for it, what comes into sight is made, and the rest it never hears of
+/// - so a watch through a view is not told another's names, nor where
+/// a file of its own was moved to outside the view.
+pub fn seen(view: &View, change: &Change) -> Option<Change> {
+    let from = view.visible(&change.path);
+    match (change.what, change.to.as_deref()) {
+        (What::Renamed, Some(to)) => match (from, view.visible(to)) {
+            (true, true) => Some(change.clone()),
+            (true, false) => Some(Change::new(What::Removed, &change.path)),
+            (false, true) => Some(Change::new(What::Made, to)),
+            (false, false) => None,
+        },
+        _ => from.then(|| change.clone()),
+    }
 }
 
 /// The service's watches (J69). Each one's channel wakes the service
@@ -229,7 +293,17 @@ impl Watchers {
             let mut index = 0;
             while index < self.list.len() {
                 let watcher = &mut self.list[index];
-                let keep = match event(&watcher.path, watcher.directory, change) {
+                let change = match &watcher.view {
+                    Some(view) => match seen(view, change) {
+                        Some(change) => change,
+                        None => {
+                            index += 1;
+                            continue;
+                        }
+                    },
+                    None => change.clone(),
+                };
+                let keep = match event(&watcher.path, watcher.directory, &change) {
                     Some(bytes) => tell_one(watcher, &bytes, channels),
                     None => true,
                 };
@@ -344,7 +418,7 @@ mod tests {
 
     fn watch(watchers: &mut Watchers, channels: &mut Pretend, channel: u64, path: &str) {
         channels.held.push(channel + 1000);
-        watchers.add(Watcher { channel, path: String::from(path), directory: true, key: channel + 1000, overflowed: false }, channels);
+        watchers.add(Watcher { channel, path: String::from(path), directory: true, key: channel + 1000, overflowed: false, view: None }, channels);
     }
 
     /// watch-sweep-1 (MaK-WSL): a watch on a quiet directory, closed, is

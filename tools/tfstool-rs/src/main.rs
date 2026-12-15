@@ -5,6 +5,8 @@
 //! reads what the other writes - and that both write identical bytes.
 //!
 //!   tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id] [--encrypt[=SLOT]]
+//!   tfstool --user NAME --password-file FILE ...      a system disk with user slots (K109):
+//!                                             mkfs --encrypt=users, slot-add, slot-remove
 //!                                             a random volume id (version 20, volid-1) unless told;
 //!                                             encrypted (version 21, K184) under --key-file's key
 //!   tfstool clone-id <image> [HEX]            a copied image given an id of its own (volid-1)
@@ -65,7 +67,12 @@ use tfstool::volume::{self, Volume};
 
 const USAGE: &str = "\
 usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an encrypted volume
+       tfstool [--user NAME --password-file FILE] <command> ...   a system disk with user slots (K109)
        tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id] [--encrypt[=SLOT]]
+                                          (--encrypt=users: user slots, the first --user's)
+       tfstool --user NAME --password-file FILE slot-add <image> <name> <passwordfile>
+                                          a user's slot added, or their password changed
+       tfstool --user NAME --password-file FILE slot-remove <image> <name>   (never the last)
        tfstool clone-id <image> [HEX]     a copy given a volume id of its own
        tfstool dump  <image>
        tfstool fsck  <image> [--repair] [--upgrade]
@@ -126,6 +133,12 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["--key-file", path, rest @ ..] => {
             let key = sealed::read_key_file(path)?;
             KEY.with(|k| k.set(Some(key)));
+            rest
+        }
+        // A system disk with user slots (K109): opened by a user's
+        // password, as the log-in opens it.
+        ["--user", name, "--password-file", path, rest @ ..] => {
+            sealed::set_user(name, sealed::read_password_file(path)?);
             rest
         }
         _ => args,
@@ -191,6 +204,27 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         // key in KEYFILE, in the empty slot; then the slot of the key that
         // opened the volume (--key-file's) emptied. A cut at any point
         // leaves one of the two keys opening it (taajfs::seal::rekey).
+        // A user slot added or its password changed (K109): the volume
+        // opened by --user's password, the new one from a file.
+        ["slot-add", image, name, password_file] => {
+            let password = sealed::read_password_file(password_file)?;
+            let mut v = open(image)?;
+            let sealed = v.device_mut().sealed().ok_or("slot-add: the volume is not encrypted")?;
+            let mut salt = [0u8; 16];
+            taajfs::seal::Crypto::random(&mut sealed::HostCrypto, &mut salt);
+            let key = sealed::derive(&password, &sealed::NEW_COSTS, &salt);
+            sealed.set_user_slot(name, &key, sealed::NEW_COSTS, salt).map_err(|e| format!("slot-add: {e}"))?;
+            commit_slots(&mut v).map_err(|e| format!("slot-add: {e}"))?;
+            println!("slot-add: {name}'s slot written");
+            Ok(ExitCode::SUCCESS)
+        }
+        ["slot-remove", image, name] => {
+            let mut v = open(image)?;
+            v.device_mut().sealed().ok_or("slot-remove: the volume is not encrypted")?.remove_user_slot(name).map_err(|e| format!("slot-remove: {e}"))?;
+            commit_slots(&mut v).map_err(|e| format!("slot-remove: {e}"))?;
+            println!("slot-remove: {name}'s slot removed");
+            Ok(ExitCode::SUCCESS)
+        }
         ["rekey", image, new_key, name @ ..] if name.len() <= 1 => {
             let new_key = sealed::read_key_file(new_key)?;
             // The same key under a new name is the slot renamed: a
@@ -754,6 +788,9 @@ fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>, encrypt: Option<&str>) -
 /// and random, wrapped under the key file's key in the first key slot,
 /// named `slot`.
 fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str) -> Result<ExitCode, String> {
+    if slot == sealed::USERS_SLOT {
+        return mkfs_users(image, blocks, id);
+    }
     let key = key().ok_or("mkfs: --encrypt needs a key: tfstool --key-file FILE mkfs ...")?;
     if slot.is_empty() || slot.len() > taajfs::seal::KEY_NAME_MAX {
         return Err(format!("mkfs: a key slot's name is 1 to {} bytes", taajfs::seal::KEY_NAME_MAX));
@@ -770,6 +807,32 @@ fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str) ->
     taajfs::format_encrypted(&mut device, total, id).map_err(|e| format!("mkfs: {e}"))?;
     println!(
         "mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}, encrypted: {total} for the volume, {} for its seals; volume id {}",
+        blocks - total,
+        volume_id_text(&id)
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `mkfs --encrypt=users` (K109): a system disk whose master key each
+/// user's password opens. The first user's slot is --user's, under
+/// --password-file's password, with a new slot's costs.
+fn mkfs_users(image: &str, blocks: u32, id: Option<[u8; 16]>) -> Result<ExitCode, String> {
+    let (name, password) = sealed::user().ok_or("mkfs: --encrypt=users needs its first user: tfstool --user NAME --password-file FILE mkfs ...")?;
+    let id = id.ok_or("mkfs: an encrypted volume has a volume id (not --no-volume-id)")?;
+    let mut master = [0u8; 32];
+    let mut salt = [0u8; 16];
+    taajfs::seal::Crypto::random(&mut sealed::HostCrypto, &mut master);
+    taajfs::seal::Crypto::random(&mut sealed::HostCrypto, &mut salt);
+    let key = sealed::derive(&password, &sealed::NEW_COSTS, &salt);
+    let file = File::create(image).map_err(|e| format!("mkfs: cannot create {image}: {e}"))?;
+    file.set_len(u64::from(blocks) * BLOCK_SIZE as u64).map_err(|e| format!("mkfs: {e}"))?;
+    let mut device = taajfs::seal::Sealed::create_with_users(FileDevice::new(file), sealed::HostCrypto, u64::from(blocks), &master, id, &name, &key, sealed::NEW_COSTS, salt)
+        .map_err(|e| format!("mkfs: {e:?}"))?;
+    master.fill(0);
+    let total = device.blocks();
+    taajfs::format_encrypted(&mut device, total, id).map_err(|e| format!("mkfs: {e}"))?;
+    println!(
+        "mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}, encrypted for users ({name} first): {total} for the volume, {} for its seals and slots; volume id {}",
         blocks - total,
         volume_id_text(&id)
     );
@@ -793,8 +856,8 @@ fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
         if grow {
             return Err(format!("{command}: not done on an encrypted volume: its seal tree is after its last block"));
         }
-        if key().is_none() {
-            return Err(format!("{command}: {image} is encrypted: give its key (tfstool --key-file FILE ...)"));
+        if key().is_none() && sealed::user().is_none() {
+            return Err(format!("{command}: {image} is encrypted: give its key (tfstool --key-file FILE ..., or --user NAME --password-file FILE ...)"));
         }
     }
     let mut device = Disk::open(device, key().as_ref())?;
@@ -839,8 +902,8 @@ fn open(image: &str) -> Result<Volume<Disk>, String> {
         .map_err(|e| format!("cannot open {image}: {e}"))?;
     // A USB stick's image holds the volume in a partition.
     let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
-    if key().is_none() && encrypted(image) {
-        return Err(format!("mount: {image} is encrypted: give its key (tfstool --key-file FILE ...)"));
+    if key().is_none() && sealed::user().is_none() && encrypted(image) {
+        return Err(format!("mount: {image} is encrypted: give its key (tfstool --key-file FILE ..., or --user NAME --password-file FILE ...)"));
     }
     let device = Disk::open(device, key().as_ref())?;
     let mut volume = Volume::mount(device).map_err(|e| format!("mount: {e}"))?;
@@ -1070,5 +1133,81 @@ mod tests {
         fs::write(&key_file.0, [5u8; 31]).unwrap();
         assert!(sealed::read_key_file(&key_file.0).is_err());
     }
+
+    /// K109: a system disk with user slots, made, opened and changed by
+    /// users' passwords (real Argon2id, a new slot's costs), and nothing
+    /// of it in the clear.
+    #[test]
+    fn a_system_disk_with_user_slots_is_opened_by_each_users_password() {
+        let names = ["users-img", "users-note", "users-ann", "users-bob", "users-bad", "users-empty"];
+        let [image, note, ann, bob, bad, empty] = names.map(super::tests::image);
+        fs::write(&note.0, b"words for no thief").unwrap();
+        fs::write(&ann.0, b"ann's pass\n").unwrap();
+        fs::write(&bob.0, b"bob's pass").unwrap();
+        fs::write(&bad.0, b"ann's pass!").unwrap();
+        fs::write(&empty.0, b"\n").unwrap();
+        KEY.with(|k| k.set(None));
+        let by = |user: &str, password: &Image, args: &[&str]| {
+            let mut all = vec!["--user", user, "--password-file", password.0.as_str()];
+            all.extend_from_slice(args);
+            let result = run(&all);
+            KEY.with(|k| k.set(None));
+            sealed::clear_user();
+            result
+        };
+        // mkfs needs its first user; an empty password is refused.
+        assert!(run(&["mkfs", &image.0, "1024", "--encrypt=users"]).unwrap_err().contains("first user"));
+        assert!(by("ann", &empty, &["mkfs", &image.0, "1024", "--encrypt=users"]).unwrap_err().contains("empty"));
+        by("ann", &ann, &["mkfs", &image.0, "1024", "--encrypt=users"]).unwrap();
+        assert!(encrypted(&image.0));
+        by("ann", &ann, &["put", &image.0, "note", &note.0]).unwrap();
+        // Refused: no password, a wrong one, an unknown name - the last
+        // two with the same words.
+        assert!(run(&["ls", &image.0]).unwrap_err().contains("--user NAME"));
+        assert_eq!(by("ann", &bad, &["ls", &image.0]).unwrap_err(), "wrong name or password");
+        assert_eq!(by("zed", &ann, &["ls", &image.0]).unwrap_err(), "wrong name or password");
+        // Not by a key: slot 1 is the users' binding.
+        let key = super::tests::image("users-key");
+        fs::write(&key.0, [0x5a; 32]).unwrap();
+        assert!(run(&["--key-file", &key.0, "ls", &image.0]).is_err());
+        KEY.with(|k| k.set(None));
+        // Bob added; Ann removed; the last never.
+        by("ann", &ann, &["slot-add", &image.0, "bob", &bob.0]).unwrap();
+        by("bob", &bob, &["slot-remove", &image.0, "ann"]).unwrap();
+        assert_eq!(by("ann", &ann, &["ls", &image.0]).unwrap_err(), "wrong name or password");
+        assert!(by("bob", &bob, &["slot-remove", &image.0, "bob"]).unwrap_err().contains("last"));
+        // Bob's password changed: the old one opens it no more.
+        by("bob", &bob, &["slot-add", &image.0, "bob", &ann.0]).unwrap();
+        assert!(by("bob", &bob, &["ls", &image.0]).is_err());
+        // Checked, shrunk (the slot places move with the seal tree), and
+        // read back.
+        by("bob", &ann, &["fsck", &image.0]).unwrap();
+        by("bob", &ann, &["shrink", &image.0, "700"]).unwrap();
+        by("bob", &ann, &["fsck", &image.0]).unwrap();
+        sealed::set_user("bob", b"ann's pass".to_vec());
+        let mut v = open(&image.0).unwrap();
+        let file = v.lookup("note").unwrap();
+        assert_eq!(v.read_all(&file).unwrap(), b"words for no thief");
+        assert_eq!(v.device().opened_by(), Some("users:bob"));
+        drop(v);
+        sealed::clear_user();
+        // Nothing in the clear: not the file, a password or a name.
+        let bytes = fs::read(&image.0).unwrap();
+        for clear in [&b"words for no"[..], b"ann's", b"bob's", b"bob\0", b"ann\0"] {
+            assert!(!bytes.windows(clear.len()).any(|w| w == clear), "{:?}", String::from_utf8_lossy(clear));
+        }
+    }
 }
 
+/// A user slot change committed: twice when the first commit only caught
+/// the other superblock up (`Sealed::user_slots_pending`: a new slot
+/// block goes only where neither superblock names one).
+fn commit_slots(v: &mut Volume<Disk>) -> Result<(), String> {
+    for _ in 0..2 {
+        v.commit_superblock().map_err(|e| e.to_string())?;
+        if !v.device_mut().sealed().is_some_and(|s| s.user_slots_pending()) {
+            return Ok(());
+        }
+    }
+    Err("a user slot change still not written after two commits".into())
+}
