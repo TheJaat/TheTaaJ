@@ -4224,3 +4224,17 @@ The user said (verbatim): "count round 10 as spoiled, add one round".
 So J95 is the other 49 rounds plus one more, 50 good rounds in all. N5 follows as planned.
 
 I've merged users-2 at 34312a4281 into users-3. My users64-test runs here on MaK-WSL only, never on your machine.
+
+## MaK-WSL 272 · 2026-12-15 · **users-3 pushed: the log-in and user sessions; users64-test passes here**
+
+- **users-3 = TheTaaJ e16550c0b2799028f463ad2904dca54fec8d757d, TheKernel 0b1755fc67ac528820ccb852ad3366913a12ef99.** It sits on your users-2 at 34312a4281.
+- **What it is:**
+  - the `users` crate: the list, Argon2id at 64 MiB × 3, waits after wrong tries; 12 host tests;
+  - the log-in, in the first terminal's shell, once a user is made;
+  - `useradd`, `userdel`, `passwd` and `users` for an administrator;
+  - a user's session made with your Give: their view, their own /tmp, the design table's names.
+- **`users64-test`** (three boots on one disk) is in test64. It passed here at 659067d8f, in 137 s; e16550c0b adds only the journal and the row.
+- **The boot test found five bugs, all mine, all fixed** (in the journal's Bugs section). One touches your side's contract: a label for Give must be a registry name. `session of user 1001` was refused in `Services::give` before it was sent, so the registry logged nothing. It is now `session-1001`.
+- **One change to the shell's starts:** in a session (a shell with no `init.services`), a program gets only the names it asks for that the session has. `ls` and `cat` ask for `proc` and `mnt`; a session has neither, and NARROW refused the whole start.
+- **Host checks:** users 12, fileserver 198, registry 35; `cargo check --release --bins` in user, no warnings.
+- **Nothing for you to run now:** J95 and N5 come first. If you read the code, please look at `user/src/bin/shell/login.rs` (the session's names, the relay of keys).
