@@ -1,5 +1,9 @@
-//! `play FILE`: a WAV, FLAC, Ogg Opus or Ogg Vorbis file on the sound
-//! card (TheTaaJ K48's first half; FLAC, Opus and Vorbis K238). Vorbis
+//! `play FILE`: a WAV, FLAC, Ogg Opus, Ogg Vorbis or MP3 file on the
+//! sound card (TheTaaJ K48's first half; FLAC, Opus, Vorbis and MP3
+//! K238). MP3 (the `mp3` crate, k238-3): MPEG-1, 2 and 2.5 Layer III,
+//! known by its frame sync or an ID3v2 tag before it (stepped over, as
+//! a tag before FLAC is), LAME's gapless delay and padding trimmed; a
+//! damaged frame plays as silence, as the decoder makes it. Vorbis
 //! (the `vorbis` crate, k238-3): any rate, one to eight channels,
 //! decoded a packet at a time as its pages come. Ogg's channels of
 //! more than two are in Vorbis's order (L C R ...), put in the WAVE and
@@ -161,6 +165,95 @@ fn start_ogg(card: &Audio, rate: u32, channels: usize) -> Result<usize, AudioErr
     Ok(kept)
 }
 
+/// An MP3 file being played (k238-3).
+struct Mp3 {
+    decoder: mp3::Decoder,
+    /// The file's bytes not yet given to the decoder.
+    pending: Vec<u8>,
+    decoded: Vec<i16>,
+    out: Vec<u8>,
+    /// The first frame's format: the card is started for it.
+    rate: u32,
+    channels: usize,
+    frames: u64,
+    damaged: u64,
+}
+
+impl Mp3 {
+    /// Gives the decoder what it takes of `pending`, decodes every frame
+    /// it can, and sends what they gave a message at a time (all of it,
+    /// the decoder told the file is over, if `last`).
+    fn pump(&mut self, card: &Audio, last: bool) -> Result<(), State> {
+        let mut used = 0;
+        loop {
+            if last && used == self.pending.len() {
+                self.decoder.finish();
+            }
+            self.decoded.clear();
+            match self.decoder.next_i16(&mut self.decoded) {
+                Ok(Some(frame)) => {
+                    if self.channels == 0 {
+                        self.rate = frame.sample_rate;
+                        self.channels = frame.channels;
+                        card.start(frame.sample_rate, frame.channels as u8).map_err(State::CardFailed)?;
+                    } else if (frame.sample_rate, frame.channels) != (self.rate, self.channels) {
+                        // One stream to the mixer, one format: a file
+                        // that changes it (two files joined) stops there.
+                        return Err(State::Failed("its frames change their rate or channels"));
+                    }
+                    self.frames += frame.samples as u64;
+                    self.damaged += u64::from(frame.damaged);
+                    for &sample in &self.decoded {
+                        self.out.extend_from_slice(&sample.to_le_bytes());
+                    }
+                    let whole = self.out.len() - self.out.len() % SAMPLES_MAX;
+                    if whole > 0 {
+                        card.samples(&self.out[..whole]).map_err(State::CardFailed)?;
+                        self.out.drain(..whole);
+                    }
+                }
+                Ok(None) if self.decoder.finished() => break,
+                Ok(None) => {
+                    let taken = self.decoder.push(&self.pending[used..]);
+                    used += taken;
+                    if taken == 0 && !(last && used == self.pending.len()) {
+                        break;
+                    }
+                }
+                Err(mp3::Error::NotMp3) => return Err(State::Failed("not a WAV, FLAC, Ogg or MP3 file")),
+                Err(mp3::Error::Unsupported(what)) => return Err(State::Failed(what)),
+            }
+        }
+        self.pending.drain(..used);
+        if last {
+            card.samples(&self.out).map_err(State::CardFailed)?;
+            self.out.clear();
+            if self.channels == 0 {
+                return Err(State::Failed("no MP3 frame in it"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The length of an ID3v2 tag that starts `bytes` (its ten bytes of
+/// header, the size they give - syncsafe, seven bits a byte - and a
+/// footer if it says it has one), if it is one.
+fn id3_length(bytes: &[u8]) -> Option<u64> {
+    let h = bytes.get(..10)?;
+    if &h[..3] != b"ID3" || h[6..10].iter().any(|&b| b & 0x80 != 0) {
+        return None;
+    }
+    let size = h[6..10].iter().fold(0u64, |n, &b| n << 7 | u64::from(b));
+    Some(10 + size + if h[5] & 0x10 != 0 { 10 } else { 0 })
+}
+
+/// Whether `bytes` start with an MPEG audio frame's sync and a header
+/// that could be Layer III's (the decoder checks the rest).
+fn mp3_sync(bytes: &[u8]) -> bool {
+    matches!(bytes, [0xFF, b, ..] if b & 0xE0 == 0xE0 && (b >> 1) & 3 == 1 && (b >> 3) & 3 != 1)
+}
+
 /// An Ogg Vorbis file being played (k238-3).
 struct Vorbis {
     decoder: vorbis::Decoder,
@@ -305,6 +398,11 @@ enum State {
     OpusHeader(Vec<u8>),
     Opus(alloc::boxed::Box<Opus>),
     Vorbis(alloc::boxed::Box<Vorbis>),
+    /// An ID3v2 tag being stepped over: `skip` bytes of it still to
+    /// come, then what follows gathered in `next` until it says FLAC
+    /// or MP3 (k238-3).
+    Tag { skip: u64, next: Vec<u8> },
+    Mp3(alloc::boxed::Box<Mp3>),
     Done,
     Failed(&'static str),
     CardFailed(AudioError),
@@ -331,16 +429,55 @@ fn main() -> i64 {
     let mut format = None;
     let read = files.read(name, |piece| {
         let mut piece = piece;
-        // A FLAC file, by its first bytes ("ID3": a tag some programs
-        // put before "fLaC"); a WAV file starts "RIFF".
+        // A FLAC file, by its first bytes; an MP3 file by its frame sync
+        // (k238-3); either may have an ID3v2 tag first, stepped over
+        // here; a WAV file starts "RIFF".
         if let State::Header(bytes) = &mut state {
-            if bytes.is_empty() && (piece.starts_with(b"fLaC") || piece.starts_with(b"ID3")) {
+            if bytes.is_empty() && piece.starts_with(b"fLaC") {
                 state = State::FlacHeader(Vec::new());
+            } else if bytes.is_empty() && piece.starts_with(b"ID3") {
+                match id3_length(piece) {
+                    Some(skip) => state = State::Tag { skip, next: Vec::new() },
+                    None => {
+                        state = State::Failed("an ID3 tag that is not right, or a first piece too short to tell");
+                        return;
+                    }
+                }
+            } else if bytes.is_empty() && mp3_sync(piece) {
+                state = State::Mp3(alloc::boxed::Box::new(Mp3 { decoder: mp3::Decoder::new(), pending: Vec::new(), decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, frames: 0, damaged: 0 }));
             } else if bytes.is_empty() && piece.starts_with(b"OggS") {
                 // An Ogg file: Opus, if its first page says OpusHead;
                 // else Vorbis (k238-3).
                 state = State::OpusHeader(Vec::new());
             }
+        }
+        if let State::Tag { skip, next } = &mut state {
+            let stepped = (*skip).min(piece.len() as u64) as usize;
+            *skip -= stepped as u64;
+            piece = &piece[stepped..];
+            // The four bytes after the tag (`next` is shorter until then).
+            let taken = (4 - next.len()).min(piece.len());
+            next.extend_from_slice(&piece[..taken]);
+            piece = &piece[taken..];
+            if next.len() < 4 {
+                return;
+            }
+            let start = core::mem::take(next);
+            if start.starts_with(b"fLaC") {
+                state = State::FlacHeader(start);
+            } else if mp3_sync(&start) {
+                state = State::Mp3(alloc::boxed::Box::new(Mp3 { decoder: mp3::Decoder::new(), pending: start, decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, frames: 0, damaged: 0 }));
+            } else {
+                state = State::Failed("an ID3 tag, then neither FLAC nor MP3");
+                return;
+            }
+        }
+        if let State::Mp3(m) = &mut state {
+            m.pending.extend_from_slice(piece);
+            if let Err(failed) = m.pump(&card, false) {
+                state = failed;
+            }
+            return;
         }
         if let State::OpusHeader(bytes) = &mut state {
             if bytes.len() + piece.len() > OPUS_PENDING_MOST {
@@ -511,6 +648,17 @@ fn main() -> i64 {
             Err(failed) => state = failed,
         }
     }
+    // An MP3 file: what is left of it.
+    let mut mp3_played = None;
+    if let State::Mp3(m) = &mut state {
+        match m.pump(&card, true) {
+            Ok(()) => {
+                mp3_played = Some((m.frames, m.rate, m.channels, m.damaged));
+                state = State::Done;
+            }
+            Err(failed) => state = failed,
+        }
+    }
     // A Vorbis file: what is left of it.
     let mut vorbis_played = None;
     if let State::Vorbis(v) = &mut state {
@@ -552,6 +700,10 @@ fn main() -> i64 {
             eprintln!("play: {name}: it ends in its FLAC metadata");
             return 1;
         }
+        State::Tag { .. } => {
+            eprintln!("play: {name}: it ends in its ID3 tag");
+            return 1;
+        }
         State::OpusHeader(_) => {
             eprintln!("play: {name}: it ends in its first Ogg page");
             return 1;
@@ -564,11 +716,17 @@ fn main() -> i64 {
             eprintln!("play: {}", why.describe());
             return 1;
         }
-        State::Samples { .. } | State::Flac(_) | State::Opus(_) | State::Vorbis(_) => unreachable!(),
+        State::Samples { .. } | State::Flac(_) | State::Opus(_) | State::Vorbis(_) | State::Mp3(_) => unreachable!(),
     }
     if let Err(why) = card.drain() {
         eprintln!("play: {}", why.describe());
         return 1;
+    }
+    if let Some((frames, rate, channels, damaged)) = mp3_played {
+        let rate = u64::from(rate);
+        let damaged = if damaged > 0 { alloc::format!(", {damaged} damaged frame(s) played as silence") } else { alloc::string::String::new() };
+        println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), MP3{damaged}, played", (frames * 1000 + rate / 2) / rate);
+        return 0;
     }
     if let Some((frames, rate, channels)) = vorbis_played {
         let rate = u64::from(rate);

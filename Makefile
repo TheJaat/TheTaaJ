@@ -2452,6 +2452,9 @@ kernel64-test:
 	@# Vorbis (K238, k238-3): 16 files from libvorbisenc, matched against
 	@# libvorbis's own decoding (vorbis/tools/vorbis-fixtures.py made them).
 	cd vorbis && cargo test --release
+	@# MP3 (K238, k238-3): 17 files from LAME, matched against libmpg123's
+	@# decoding (mp3/tools/mp3-fixtures.py made them).
+	cd mp3 && cargo test --release
 	cd wav && cargo test
 	$(MAKE) libc-test
 

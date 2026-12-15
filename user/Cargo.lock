@@ -152,6 +152,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mp3"
+version = "0.1.0"
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [
@@ -285,6 +289,7 @@ dependencies = [
  "input",
  "keyring",
  "lineedit",
+ "mp3",
  "net",
  "ntfs",
  "nvme",

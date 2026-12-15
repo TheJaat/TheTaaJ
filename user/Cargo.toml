@@ -38,6 +38,7 @@ flac = { path = "../flac" }
 # K238: Opus and Ogg Opus, for play.
 opus = { path = "../opus" }
 vorbis = { path = "../vorbis" }
+mp3 = { path = "../mp3" }
 wav = { path = "../wav" }
 script = { path = "../script" }
 heap = { path = "../heap" }
