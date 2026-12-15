@@ -46,6 +46,13 @@ pub struct Window {
     sectors: u32,
 }
 
+// SAFETY: a window's memory is mapped for it alone and unmapped when it
+// is dropped; `base` is copied nowhere, so whichever thread has the
+// window is the only one using that memory. Moving it to another thread
+// of the same process (one address space) changes nothing: fs's unlock
+// (K109) runs on a thread of its own, with the disk's region.
+unsafe impl Send for Window {}
+
 impl Window {
     /// A window big enough for `sectors` sectors (up to SECTORS_MAX).
     pub fn new(sectors: u32) -> Result<Window, Error> {

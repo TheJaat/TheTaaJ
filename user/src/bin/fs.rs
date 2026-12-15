@@ -65,8 +65,10 @@
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 
 use alloc::vec::Vec;
 
@@ -75,6 +77,7 @@ use fileserver::{DiskStore, LostStore, RamStore};
 use protocols::files_unlock as wire;
 use taaj::disk::{Disk, DiskError, Region, Window};
 use taaj::sealed::TaajCrypto;
+use taaj::sync::Mutex;
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
 use taajfs::format::BLOCK_SIZE;
@@ -350,7 +353,7 @@ fn main() -> i64 {
                 hold.keep(SERVED, &[], &[]);
             }
             println!("[fs] the disk is encrypted: every request is answered Locked until a log-in unlocks it (K109)");
-            let mut unlocking = Unlocking { names: names.clone(), device: Some(region), opened: None };
+            let mut unlocking = Unlocking::new(names.clone(), region);
             // Locked: every request refused, the watchdog's ping answered,
             // and files.unlock heard on the same loop. (No suspends held:
             // nothing is written.)
@@ -363,7 +366,7 @@ fn main() -> i64 {
             match DiskStore::mount(Cache::new(sealed, cache_blocks())) {
                 Ok(store) => match ready(store, sectors, discards, true) {
                     Ok(store) => {
-                        let mut unlocked = Unlocked(unlocking.names);
+                        let mut unlocked = Unlocked(unlocking.names.clone());
                         return serve_disk(store, started, hold.as_ref(), requests, look, &mut unlocked);
                     }
                     Err(why) => why,
@@ -522,21 +525,179 @@ impl<S> serve::Extra<S> for Plain {
     }
 }
 
+/// What an unlock leaves: the disk opened, or why not and the device
+/// back.
+type Opened = Result<Sealed<DiskDevice, TaajCrypto>, (u8, Option<&'static str>, DiskDevice)>;
+
+/// One unlock's place, shared with the thread that runs it.
+enum Run {
+    /// Not taken yet: the device, the name and the password.
+    Asked(DiskDevice, String, Vec<u8>),
+    /// Done.
+    Done(Opened),
+    Taken,
+}
+
+/// The longest queue of log-ins waiting for a run (one is normal: two
+/// terminals at once at most).
+const WAITING_MAX: usize = 4;
+
 /// The disk locked: Unlock on files.unlock opens it - once.
+///
+/// Argon2id at 64 MiB and 3 passes runs on a thread of its own: on this
+/// loop it would leave the watchdog's ping unanswered for as long as it
+/// takes - under emulation (TCG, every AArch64 run) near the 4 s fs is
+/// given before it is stopped and started again, locked, and the log-in
+/// would see only "could not be unlocked". The loop answers every
+/// request meanwhile (Locked), and hears the thread's end on a channel of
+/// its own, the last of `channels`.
 struct Unlocking {
     names: LockNames,
-    /// The disk, while no log-in has opened it.
+    /// The names' channels, then `done`'s receiving end.
+    channels: Vec<Handle>,
+    /// Where a run's thread says it is done (None: no channel - each
+    /// unlock runs on the loop, as it would without threads).
+    done: Option<(Handle, Handle)>,
+    /// The disk, while no log-in has opened it and no run has it.
     device: Option<DiskDevice>,
+    /// The run under way: its thread, its place, and the reply channels
+    /// of the log-in that asked.
+    running: Option<(taaj::thread::JoinHandle, Arc<Mutex<Run>>, Vec<Handle>)>,
+    /// Log-ins that asked during a run: their reply channels, names and
+    /// passwords (wiped once used).
+    waiting: VecDeque<(Vec<Handle>, String, Vec<u8>)>,
     /// It, opened: what the next loop serves.
     opened: Option<Sealed<DiskDevice, TaajCrypto>>,
 }
 
+impl Unlocking {
+    fn new(names: LockNames, device: DiskDevice) -> Unlocking {
+        let done = taaj::channel_create().ok();
+        let channels = names.list.iter().copied().chain(done.map(|(_, receiving)| receiving)).collect();
+        Unlocking { names, channels, done, device: Some(device), running: None, waiting: VecDeque::new(), opened: None }
+    }
+
+    /// Starts the unlock a log-in asked for, or puts it in the queue
+    /// behind the run under way. True if the disk is open now (an
+    /// unlock run on the loop).
+    fn ask(&mut self, reply: Vec<Handle>, name: String, password: Vec<u8>) -> bool {
+        if self.running.is_some() {
+            if self.waiting.len() < WAITING_MAX {
+                self.waiting.push_back((reply, name, password));
+            } else {
+                let mut password = password;
+                password.fill(0);
+                answer(&reply, lock::LOCKED, &[]);
+            }
+            return false;
+        }
+        let Some(device) = self.device.take() else {
+            let mut password = password;
+            password.fill(0);
+            answer(&reply, lock::DAMAGED, &[]);
+            return false;
+        };
+        let place = Arc::new(Mutex::new(Run::Asked(device, name, password)));
+        if let Some((sending, _)) = self.done {
+            let theirs = place.clone();
+            // 256 KiB: block buffers of 4 KiB beside Argon2id's own (its
+            // 64 MiB is on the heap); reserved, paid for only as touched.
+            let thread = taaj::thread::spawn_with(256 * 1024, move || {
+                let run = core::mem::replace(&mut *theirs.lock(), Run::Taken);
+                if let Run::Asked(device, name, password) = run {
+                    let opened = unlock_with(device, &name, password);
+                    *theirs.lock() = Run::Done(opened);
+                }
+                let _ = taaj::send(sending, &[1], &[]);
+            });
+            if let Ok(thread) = thread {
+                self.running = Some((thread, place, reply));
+                return false;
+            }
+        }
+        // No thread (or no channel to hear it): on the loop. The work
+        // given to a spawn that failed is dropped, but the device is in
+        // the place, not in it.
+        let run = core::mem::replace(&mut *place.lock(), Run::Taken);
+        let Run::Asked(device, name, password) = run else { return false };
+        let opened = unlock_with(device, &name, password);
+        self.finish(reply, opened)
+    }
+
+    /// A run's end: its log-in answered, and the next one waiting
+    /// started. True if the disk is open.
+    fn finish(&mut self, reply: Vec<Handle>, opened: Opened) -> bool {
+        match opened {
+            Ok(sealed) => {
+                println!("[fs] a log-in unlocked the disk");
+                self.opened = Some(sealed);
+                answer(&reply, lock::OK, &[]);
+                // Those waiting: the disk is open - REFUSED, which the
+                // log-in takes as "unlocked meanwhile", and goes on to
+                // the user list's own check.
+                for (reply, _, mut password) in self.waiting.drain(..) {
+                    password.fill(0);
+                    answer(&reply, lock::REFUSED, &[]);
+                }
+                true
+            }
+            Err((status, why, device)) => {
+                self.device = Some(device);
+                if let Some(why) = why {
+                    println!("[fs] the disk's user slots: {why}");
+                }
+                println!("[fs] a log-in did not unlock the disk: {}", lock::describe(status));
+                answer(&reply, status, &[]);
+                match self.waiting.pop_front() {
+                    Some((reply, name, password)) => self.ask(reply, name, password),
+                    None => false,
+                }
+            }
+        }
+    }
+}
+
+/// One Argon2id run, whatever the name (64 MiB of this service's
+/// memory, for the time it takes), then the password wiped. The name is
+/// not logged.
+fn unlock_with(device: DiskDevice, name: &str, mut password: Vec<u8>) -> Opened {
+    let opened = lock::unlock(device, TaajCrypto, name, &password, taaj::sealed::derive);
+    password.fill(0);
+    opened
+}
+
+impl Drop for Unlocking {
+    fn drop(&mut self) {
+        if let Some((sending, receiving)) = self.done {
+            let _ = taaj::close(sending);
+            let _ = taaj::close(receiving);
+        }
+    }
+}
+
 impl<S> serve::Extra<S> for Unlocking {
     fn channels(&self) -> &[Handle] {
-        &self.names.list
+        &self.channels
     }
 
     fn served(&mut self, _: &mut S, index: usize, message: &[u8], handles: &[Handle]) -> bool {
+        // The run's thread, done.
+        if index == self.names.list.len() {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+            let Some((thread, place, reply)) = self.running.take() else { return false };
+            thread.join();
+            let run = core::mem::replace(&mut *place.lock(), Run::Taken);
+            return match run {
+                Run::Done(opened) => self.finish(reply, opened),
+                // Never: the thread leaves Done before it says so.
+                _ => {
+                    answer(&reply, lock::DAMAGED, &[]);
+                    false
+                }
+            };
+        }
         let request = wire::Request::decode(message);
         if common(&request, handles, lock::STATE_LOCKED) {
             return false;
@@ -548,29 +709,7 @@ impl<S> serve::Extra<S> for Unlocking {
             answer(handles, status, &[]);
             return false;
         };
-        let Some(device) = self.device.take() else {
-            answer(handles, lock::DAMAGED, &[]);
-            return false;
-        };
-        // One Argon2id run, whatever the name (64 MiB of this service's
-        // memory, for the time it takes). The name is not logged.
-        match lock::unlock(device, TaajCrypto, unlock.name, unlock.password, taaj::sealed::derive) {
-            Ok(sealed) => {
-                println!("[fs] a log-in unlocked the disk");
-                self.opened = Some(sealed);
-                answer(handles, lock::OK, &[]);
-                true
-            }
-            Err((status, why, device)) => {
-                self.device = Some(device);
-                if let Some(why) = why {
-                    println!("[fs] the disk's user slots: {why}");
-                }
-                println!("[fs] a log-in did not unlock the disk: {}", lock::describe(status));
-                answer(handles, status, &[]);
-                false
-            }
-        }
+        self.ask(handles.to_vec(), String::from(unlock.name), unlock.password.to_vec())
     }
 }
 
