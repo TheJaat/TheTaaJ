@@ -699,9 +699,12 @@ fn parent(arguments: &[String]) -> i64 {
         println!("netescape: init or the network service would not be asked for");
         return 2;
     };
-    let file = taaj::command_line().file.unwrap_or_else(|| String::from("/netescape"));
-    let Some(image) = read(&files, file.trim_start_matches('/')) else {
-        println!("netescape: cannot read {file}");
+    // Its own file: as the command line names it, or where a package
+    // puts it (J100: bin/NAME), or at the root.
+    let named = taaj::command_line().file;
+    let tried = named.iter().cloned().chain([String::from("/bin/netescape"), String::from("/netescape")]);
+    let Some((file, image)) = tried.into_iter().find_map(|file| read(&files, file.trim_start_matches('/')).map(|image| (file, image))) else {
+        println!("netescape: cannot read its own file ({named:?}, /bin/netescape, /netescape)");
         return 2;
     };
     let net = Net::new(requests);
