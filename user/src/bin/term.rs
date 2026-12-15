@@ -145,15 +145,35 @@ static mut NAMES: Option<taaj::Handle> = None;
 /// there. Only the main thread touches it.
 static mut SETTINGS: Option<taaj::Handle> = None;
 
-/// How long the terminal waits, as it starts, for the settings service
-/// to say what zoom was kept: a quarter of a second. It may be reading
-/// its file still; past that the terminal starts as it would have
-/// without, and says so, rather than keep the screen waiting.
-const SETTING_WAIT: u64 = abi::TICKS_PER_SECOND / 4;
+/// How long the terminal waits for the settings service's first answer,
+/// as it starts: 5 s. The service is started near the terminal and must
+/// wait for the file service and read its file first; under load that
+/// took more than the quarter second this once was, and the terminal
+/// opened with one pane and the bitmap font for the whole session
+/// (term-wait-1, J95 round 18). Its channel is there before it is, so
+/// the request waits in it. Past 5 s the terminal starts as it would
+/// have without, and says so.
+const SETTING_FIRST_WAIT: u64 = 5 * abi::TICKS_PER_SECOND;
+
+/// Once the service has answered: how long each later ask may take.
+const SETTING_WAIT: u64 = abi::TICKS_PER_SECOND;
+
+/// The settings service at this start: 0 not asked yet, 1 it answered, 2
+/// it did not answer in SETTING_FIRST_WAIT - then nothing more is asked,
+/// so that the waits do not add up (a layout's every pane asks). Only
+/// the main thread touches it.
+static mut SETTINGS_ANSWERED: u8 = 0;
 
 /// A setting, from the settings service (term-13, 15): Ok(None) if none
-/// is kept, Err if the service did not answer within SETTING_WAIT.
+/// is kept, Err if the service did not answer (SETTING_FIRST_WAIT the
+/// first time, SETTING_WAIT after).
 fn setting(settings: Handle, name: &str) -> Result<Option<alloc::string::String>, &'static str> {
+    // SAFETY: SETTINGS_ANSWERED is touched by the main thread only.
+    let answered = unsafe { *(&raw const SETTINGS_ANSWERED) };
+    if answered == 2 {
+        return Err("no answer from the settings service");
+    }
+    let wait = if answered == 1 { SETTING_WAIT } else { SETTING_FIRST_WAIT };
     let (answer, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
     let mut request = alloc::vec![abi::settings::GET];
     request.extend_from_slice(name.as_bytes());
@@ -163,8 +183,19 @@ fn setting(settings: Handle, name: &str) -> Result<Option<alloc::string::String>
         return Err("the settings service did not take the request");
     }
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
-    let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + SETTING_WAIT);
+    let started = taaj::ticks();
+    let got = taaj::receive_until(answer, &mut reply, &mut [], started + wait);
     let _ = taaj::close(answer);
+    let state = if got.is_ok() { 1 } else { 2 };
+    if answered == 0 {
+        let took = (taaj::ticks() - started) * 1000 / abi::TICKS_PER_SECOND;
+        // Said when it was slow, so a late service shows in the log.
+        if state == 1 && took >= 250 {
+            println!("[term] the settings service answered after {took} ms");
+        }
+    }
+    // SAFETY: as above.
+    unsafe { *(&raw mut SETTINGS_ANSWERED) = state };
     match got {
         // Not UTF-8 is as good as nothing: the readers refuse it.
         Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => Ok(Some(alloc::string::String::from(core::str::from_utf8(&reply[1..n]).unwrap_or("\u{fffd}")))),

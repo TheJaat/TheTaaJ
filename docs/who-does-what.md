@@ -302,6 +302,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-15: `aslr-c-1` on `users-3` - K25's last part for C: the C programs and libc built position-independent and put at random as the Rust programs are; the kernel's debug op IMAGES gives the load bias, and debugserver answers gdb's `qOffsets` with it; stepcheck and clib check both (journal NNN-aslr-c-1) | `aslr-c-1` |
 | MaK-WSL/sched, 2026-12-15: `cow-race-1` on `main` - a read of a program's own data while another thread's write copied the page (K87) killed the program, "not mapped": `threads` in 5 of 100 runs of `aarch64-thread-test`; the fault on a user page mapped meanwhile now runs again; threadcheck checks it (journal NNN-cow-race-1) | `cow-race-1` |
 | MaK-WSL, 2026-12-15: `cow-audit-1` on `main` - copy-on-write audited for a Dirty COW (CVE-2016-5195): every write into a page shared with a file or object - the program's, the kernel's for a system call, the debugger's, mprotect, discard - goes to a private copy or is refused; one hardening: `map_memory` never maps a private mapping writable (no caller asked; the plain branch would have) (journal NNN-cow-audit-1) | `cow-audit-1` |
+| MaK-WSL, 2026-12-15: `term-wait-1` on `main` - the terminal waits up to 5 s for the settings service's first answer, not 250 ms (a slow start lost the kept layout and zoom for the session: J95 round 18, TheJat-WSL mail 179); settingsd's test-only start delay; gui-test's layout boot starts it 1.5 s late (journal NNN-term-wait-1) | `term-wait-1` |
 
 ### Now: TheJat-WSL
 

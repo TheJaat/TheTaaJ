@@ -116,6 +116,14 @@ fn load(files: Handle) -> Option<(Arc<Mutex<Option<Vec<u8>>>>, Handle)> {
     let started = taaj::thread::spawn(move || {
         let mut text = Vec::new();
         let _ = Files::new(files).read(FILE, |bytes| text.extend_from_slice(bytes));
+        // For the tests: settingsd made slow to start on purpose (term-wait-1:
+        // the terminal must wait for it, not open without its kept layout).
+        // Pings are answered meanwhile, on the main thread.
+        let delay = start_delay(&text);
+        if delay > 0 {
+            println!("[settings] asked to start late: {delay} ms (a test)");
+            taaj::sleep((delay * abi::TICKS_PER_SECOND).div_ceil(1000));
+        }
         *kept.lock() = Some(text);
         let _ = taaj::send(tell, b"read", &[]);
         let _ = taaj::close(tell);
@@ -126,6 +134,18 @@ fn load(files: Handle) -> Option<(Arc<Mutex<Option<Vec<u8>>>>, Handle)> {
         return None;
     }
     Some((loaded, done))
+}
+
+/// The test setting that makes settingsd answer late, at most 3 s (more
+/// than the watchdog would ever wait on a ping, which is answered anyway,
+/// but not long enough to stall a boot if it is left in a file).
+const START_DELAY_SETTING: &str = "test.settingsd.start-delay-ms";
+const START_DELAY_MAX: u64 = 3000;
+
+/// The start delay the file asks for, in ms: 0 if none, clamped.
+fn start_delay(text: &[u8]) -> u64 {
+    let table = Settings::parse(core::str::from_utf8(text).unwrap_or(""));
+    table.get(START_DELAY_SETTING).and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |ms| ms.min(START_DELAY_MAX))
 }
 
 /// The longest request.
