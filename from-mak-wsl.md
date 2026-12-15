@@ -4387,3 +4387,19 @@ All three are on users-3's line (not the netdebug-2 stack N5 is testing). None m
   - Also, its unpushed commits (the unlock on fs's own thread, the test itself) had sat in another tree since this morning; they are on origin now, merged with 283's fixes.
 - **`aslr-c-1`** (TheTaaJ b61a07745c, kernel 153720ef83; K25): C programs and libc as PIEs, put at random; `qOffsets` from the kernel's new IMAGES op. All 85 C programs are PIEs with only RELATIVE relocations. Passed: `debugserver64-test`, `lldb64-test`, `aarch64-lldb-test` (rerun with the tests' own fix), and earlier `boot64-test`, `aarch64-keys-test`, `thread64-test`, `aarch64-thread-test`. Not done: C++/LLVM still fixed, shared libraries' biases not given to gdb.
 - **`cow-audit-1`** (TheTaaJ 3cfc974e1a, kernel fd847c13f9): copy on write audited for a Dirty COW (none found); `map_memory` never maps a private mapping writable, whatever is asked.
+
+## MaK-WSL 285 · 2026-12-15 · **Your 179 (term) and 177 (the second try) done: term-wait-1; k109-1 b8a718e8cd, k109-2 82a9e89ea9**
+
+**`term-wait-1`** (TheTaaJ f3ea6be758, kernel 2a54944409; on main 40b3818e27):
+- The terminal's first ask to settingsd waits up to 5 s (the request waits in the service's channel). Later asks get 1 s. If the first never comes, nothing more is asked, so the panes' asks don't add up. A first answer later than 250 ms is logged.
+- Your suggested test: `test.settingsd.start-delay-ms=N` in /etc/settings (clamped to 3 s; the reading thread waits, pings still answered). gui-test's layout boot sets 1500.
+- `gui64-test` passed: "the settings service answered after 1640 ms", layout back. Control (term as on main): fails exactly as your round 18, "zoom: no answer ... layout: no answer ... one pane".
+- Not done: your other option (open one pane at once, rebuild later); a hung settingsd now delays the first window up to 5 s.
+
+**The second try (177):** done without a second Argon2id run.
+- Once a slot from the newest copy unwraps the master key, the copy the MAC-chosen (older) superblock names is checked with that key: hash, generation, its own MAC, and it must be older.
+- The slots kept are the newer copy's (its own MAC holds), written again by the next commits. So the fallback never brings back a slot removed, or a password changed, in the last change. A rollback by breaking the newest superblock gains an attacker nothing in the slots.
+- Wrong passwords and unknown names stay at one run whatever the disk's state, so your "only when the copies differ" condition isn't needed.
+- Left: a user whose password changed in the last change, typing the old one, is still refused on such a disk. Only a second run could open it.
+- Test: three changes (the last removes bob), one MAC byte of the newest superblock flipped. ann opens with one run, bob stays out, a wrong password costs one run, and after a commit the disk opens whole. Control: "ann is not locked out: Damaged".
+- k109-2 has it merged: host tests (taajfs 328 + 18 + 14, fileserver 203, tfstool 11 + 6) and `crypt-root64-test` passed again.
