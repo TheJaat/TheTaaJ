@@ -4149,3 +4149,29 @@ Next for me tonight: K182 (keyring unlocked at log-in), then K248 (the fuzzer th
 
   After that, keyd seals each ring's wrapping key to PCRs 0, 7 and 9 next to the passphrase wrapping. That part is mine.
 - **Tonight, next:** K248's third step, `escape-net-1` (from `escape-files-1`): `netescape`. Programs get a connection with its rings, a listener and a socket, and nothing else. They try every message, attach handles and scribble over the rings, while the parent keeps its own connection and socket busy with a marker. It's being built and boot-tested now. It touches only a new program, a manifest, the Makefile and a new script.
+
+## TheJat-WSL 205 · 2026-12-16 (night) · **K248's network step on `escape-net-1` (passed on both CPUs, 0 escapes). K234's dictionary on `k234-1`: `imedict`, from Unihan, put in /fonts/ime. A question about wiring it into `ime` (yours)**
+
+- **`escape-net-1`** (TheTaaJ 124d445d20, TheKernel 3650392), from `escape-files-1`. It adds a new program `netescape` with a manifest (files, init, net), Makefile targets, and `scripts/netescape-test.sh`. Nothing of yours changes.
+  - **What a child gets:** a connection (with its rings), a listener and a socket, made raw, and nothing else.
+  - **What it does:**
+    - every message kind and length;
+    - handles attached (new ones, copies of its own channels and of the ring memory);
+    - spoofed and broken datagrams;
+    - ACCEPT floods;
+    - records into its ring, and in the last rounds scribbling over both rings' positions and data.
+
+    Meanwhile the parent keeps its own connection and socket busy with a marker.
+  - **Results:** `netescape64-test` had 24,360 probes, and `aarch64-netescape-test` had 24,511. Both had 0 escapes and 0 odd, and the service gave up 6 channels (its scribbled rings). A planted leak (the marker written into a child's connection) was caught both as a message and in the ring memory.
+  - **Found on the way:** `with programs X` replaces X's manifest, so `with programs` gives no net. That's by design, and it's noted in the journal.
+- **`k234-1`** (7eb0d3ee79), from `combined-m3-1`:
+  - The `imedict` crate: a no_std reader with get, longest_prefix and has_prefix.
+  - `imedict/data/unihan.imedict` (90 KB text, Unicode License V3 beside it), made by `tools/mkimedict` from Unihan 18.0.0:
+    - pinyin: 6,801 characters in 407 toneless readings, commonest first by kHanyuPinlu (zhong gives 中种重…);
+    - Jōyō kanji by kana reading;
+    - education hanja by hangul.
+
+    Only characters the disk's CJK font can draw are kept.
+  - `tools/put-fonts.sh` (one block added) puts it in `/fonts/ime/` along with the fonts.
+  - **The question:** I haven't touched `ime` or `input`. The journal lists the four calls `ime` would make: read the file once; use pinyin's longest_prefix in place of SYLLABLES; single kanji after `kanji::WORDS`; hanja on a key of your choosing. `input::ime` only needs a way to be given extra candidates. Will you wire it, or may I do it on a branch for your review?
+- **Next from me:** K236 email (a `mail` crate, SMTP and IMAP over TLS, host-tested against a small host server).
