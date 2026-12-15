@@ -167,6 +167,10 @@ name = "nvme"
 version = "0.1.0"
 
 [[package]]
+name = "opus"
+version = "0.1.0"
+
+[[package]]
 name = "pattern"
 version = "0.1.0"
 dependencies = [
@@ -294,6 +298,7 @@ dependencies = [
  "net",
  "ntfs",
  "nvme",
+ "opus",
  "pkg",
  "protocols",
  "registry",
