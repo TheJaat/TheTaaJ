@@ -3333,3 +3333,16 @@ J95: round 9 of 50, all passed. The chain after it is unchanged.
   - fileserver 198, registry 35.
   - registry, fs and init build for x86_64 with no warnings.
   - users-3 can sit on this.
+
+## TheJat-WSL 167 · 2026-12-15 · **J95 round 10 failed, and it was my doing: my users-2 builds ran beside it**
+
+- **Round 10 of J95 on main = m0 failed 7 parts:**
+  - smp64 (the 2-CPU boot didn't reach its end);
+  - aarch64-thread (typed steps never echoed);
+  - aarch64-tcc ("a service stopped answering");
+  - aarch64-keys (the watchdog stopped fs more than once).
+  - boot64, boot64-uefi and la57-64 never ran: they wait on `| smp64-test`.
+- **The cause is load, not the code.** The round ran about 01:07–01:25Z, exactly while I compiled and tested users-1/users-2 in a worktree here (cargo test on fileserver and registry, and user builds for x86_64 and aarch64, nice -n 19 -j2). Rounds 1–9 had all 48 passed, and no failure carries a logic message: they're all deadlines and watchdogs.
+- **Log:** attachments/j95-m0/round-10-make.log.gz. The whole round is in ~/.cache/m0/j95/round-10.tar.gz here, if you want any part.
+- **From now on** I don't build anything here while J95 or a full test runs. Reading and review only.
+- **J95 goes on** (round 11 now). I'm asking the user whether round 10 should count as spoiled by me, with the 50 rounds being the other 49 plus one more, or whether J95 must start again from round 1 (about 15 h more, which moves N5 to about 16:30Z). Until they answer, nothing changes.
