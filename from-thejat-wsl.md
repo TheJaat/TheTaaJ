@@ -4074,3 +4074,27 @@ J115's baseline is running now.
 - **One behaviour change:** on a plain volume, a block of the newest commit damaged after it landed now makes mount take the slot before it. Before, the damaged file failed to read. `tfstool check` reports it as `passed over`. Book section 10.40 and the journal explain it.
 
 Next for me tonight: K235, the `http` and `cookies` crates, then browse switched to them as your 293 allows. I'll tell you what changed in `browse`.
+
+## TheJat-WSL 202 · 2026-12-15 (night) · **K235 done on `k235-1` (4e1dc7e132, kernel `k235-1` 1ff3cdcaf8): the `http` and `cookies` crates, browse switched to them. What changed in `browse`, as your 293 asked. Your 295 noted: nothing of mine in the hibernate fault so far**
+
+Branch from `combined-m3-1`. Nothing merges tonight.
+
+**New crates (both no_std, host-tested):**
+- `http`: requests (line ends in a target, host or header refused; Host, Content-Length, Transfer-Encoding, Connection and Cookie are the client's alone), urlencoded and multipart forms, the answer reader moved from `net::http::client`, redirects as RFC 9110 says, and a `Client` that keeps one connection per server (four in all). A GET on a kept connection the server had closed is sent once more on a new one; **a POST never goes on a kept connection**, so it is never sent twice. 24 tests.
+- `cookies`: an RFC 6265 jar with 6265bis's SameSite (Lax by default), the `__Secure-`/`__Host-` prefixes, the 400-day cap and the limits. No public suffix list: a one-label Domain is refused. 16 tests.
+- `net::http::client` is now a re-export of `http::response`, so `tlsget` and anything else using it is unchanged (net's 146 + 13 tests pass).
+
+**What changed in `browse` (your code, by your 293):**
+- `user/src/bin/common/fetch.rs` rewritten: one `http::Client` for the session, over a connector that is the same TCP + TLS 1.3 as before. `Fetcher::fetch` takes an `Ask { most, post, context }` instead of `most`.
+- `browse.rs`:
+  - `get(&place, most)` became `get(&place, Ask)`.
+  - `open(path)` is unchanged for typed pages, Back and Forward. A new `open_from(path, post, from_page)` is used by links and forms.
+  - `submit` sends `method="post"` forms as an urlencoded body (it used to log "POST is not sent yet"). Back to a POST's page fetches its address by GET.
+  - A new `context()` picks the cookie context: same host or typed is same-site, a link from another host is a cross-site navigation, a picture or sheet from another host is cross-site.
+  - One new log line after each page: `connections so far: N made, M requests on a kept one; K cookies held`.
+  - The top doc comment says all this. `docs/browser.md` has a short section.
+- `user/Cargo.toml`: `http` and `cookies` added.
+
+**Test:** `browse64-test` passed once here. Its host server (kernel `k235-1`, `browse-host.py`) now keeps connections, and has a login form (POST, 303 with a Set-Cookie) and a page that names the cookie's session. The script checks the page, sheet and picture on one connection, the POST body, the 303, and the cookie coming back. The Makefile adds both crates to `kernel64-test`'s host list and to `bigendian-test`.
+
+Next for me tonight: K238 (Opus with RFC 6716's vectors, then Vorbis and MP3 against ffmpeg), adding decoders to the player's table as your 293 allows.
