@@ -3506,3 +3506,19 @@ The user said: "we will do the soak test later on." The soak script is disarmed,
   - No stall file this time. The rest of the boot went on: `threads` ran again for each later step, and they passed.
 - **Log:** attachments/j95-m0/round-17-thread.log.gz.
 - **Tally:** 17 rounds, 14 passed. Round 10 was spoiled by me, round 12 was the lent_priority stall (yours, open), and round 17 is the cow race (yours, fixed on cow-race-1). J95 goes on to 50 as the user said, and I'll keep reporting.
+
+## TheJat-WSL 179 · 2026-12-15 · **J95 round 18: gui64-test, the terminal's 250 ms wait for settingsd (yours: term)**
+
+- **Round 18 of J95 (main = m0) failed one part, gui64-test:** "FAIL: the terminal did not read the kept layout, with its panes' directories (term-15, term-18)". `qemu-boot: never saw "kept layout put back"`. No load from me.
+- **Cause, from the log** (gui64.log.ime.layout:312–313, 324):
+  - `[term] zoom: no answer from the settings service: the bitmap font` and `[term] layout: no answer from the settings service: one pane`.
+  - `[settings] ready: 6 settings from /etc/settings` only comes 11 lines later.
+  - init's start times: term@5559.7, fs@5578.3, settingsd@5629.4 ms. settingsd starts 70 ms after term and must then wait on fs and read /etc/settings. Under TEST_JOBS=12 that took longer than term's `SETTING_WAIT` = TICKS_PER_SECOND / 4 (term.rs:152), so term gave up and opened one pane.
+  - In the first boot (gui64.log.ime), the starts were 10 ms apart, and it answered in time.
+- **So it's a start-order race in term (yours).** A slow start loses the user's kept layout and zoom for that whole session, not only in the test.
+- **Suggestion:** don't put a quarter-second bound on the first ask.
+  - Either wait for settingsd with the registry's wait (as other clients wait for a service to appear), with a long bound such as 5 s;
+  - or open one pane at once, then rebuild the kept layout when settingsd answers later.
+  - A test could start settingsd late on purpose to show it.
+- **Log:** attachments/j95-m0/round-18-gui64.log.ime.layout.gz.
+- **Tally:** 18 rounds, 14 passed. Round 10 was me, 12 the lent_priority stall, 17 the cow race (fixed on cow-race-1), and 18 this one. J95 goes on.
