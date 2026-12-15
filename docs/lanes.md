@@ -111,7 +111,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | Item | Wave | Note |
 |---|---|---|
 | K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
-| K209 | 3 | Routes and interfaces from a program (after K57) |
 | K228 | 3 | The network faster than Linux's: K210 first (done, `net-rings-1`), then measured beside a Linux guest on the same QEMU card. Never at the microkernel's cost (the user's condition): a table of the goals kept in each step's entry |
 
 ### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18
@@ -120,7 +119,6 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 
 | Item | Wave | Note |
 |---|---|---|
-| E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147) and when it hangs (`init-hang-1`, not merged yet); the shell answers no requests |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 
@@ -258,10 +256,6 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 | Item | Wave | Note |
 |---|---|---|
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
-| J114 | 3 | Snapshots and clones: a commit's root kept, named and read-only - nearly free with copy-on-write. First of this lane's 2026-12-09 items |
-| J116 | 3 | Repair, not only detection: two copies of the metadata, a bad block read from the other and written again |
-| J118 | 3 | Bigger limits and resizing: names up to 255 bytes, the free map past 32 GiB, a volume grown in place |
-| J117 | 3 | Compression, quotas, TRIM: TRIM first (freed blocks told to the disk), then quotas, then compression |
 | J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change. Step 0 on `smallfiles-1`: measured; the block checksum made faster |
 
 Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.
@@ -282,7 +276,6 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98
 |---|---|---|
 | K106 | 2 | Signed programs (after `services`' K105, and MaK-WSL's `shell-1`: the shell is what grants a manifest - its files are MaK-WSL's until then; the signature format is written down, docs/signatures.md) |
 | J99 | 2 | The package service, as packagefs - **first** (the user, 2026-12-08), on TheJat-WSL: `pkgfs-1`. The shell's view of `/system` (programs in `/system/bin`, their manifests) is a small `shell.rs` change for MaK-WSL |
-| J101 | 3 | A repository (after `network`'s K31, K37) |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K182 | 3 | The key service (after `files`' K108) |
 | K185 | 3 | SSH (after `network`'s K37 and K182) |
