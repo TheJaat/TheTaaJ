@@ -1263,6 +1263,13 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     }
 }
 
+/// The slot block a superblock names (K109), from its plaintext: where
+/// its two places are and which is current. None on any other
+/// superblock. What it says is checked only by opening the volume.
+pub fn user_slot_binding(superblock: &[u8]) -> Option<Binding> {
+    binding_of(superblock)
+}
+
 /// Whether `device` holds an encrypted volume opened by users' passwords
 /// (K109): by its superblocks' plaintext, with no key and no Argon2id. A
 /// file service at start: locked until a log-in, then `try_open_user`.

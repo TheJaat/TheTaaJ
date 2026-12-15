@@ -52,6 +52,18 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             }
         }
         writeln!(out)?;
+        // A system disk's user slots (K109): where the slot block this
+        // superblock names is - as it says, before any key checks it.
+        if let Some(binding) = valid.then(|| taajfs::seal::user_slot_binding(&block)).flatten() {
+            writeln!(
+                out,
+                "          user slot block at {} (places {} and {}), generation {}",
+                binding.place(),
+                binding.places[0],
+                binding.places[1],
+                binding.generation
+            )?;
+        }
 
         if valid && live.is_none_or(|(_, current)| sb.generation > current.generation) {
             live = Some((letter, sb));

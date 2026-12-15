@@ -2583,8 +2583,14 @@ impl Shell {
         // keys and the screen: its own come as its standard input and
         // output (K?-more-terminals).
         let listed = if matches!(grant, Grant::Shell) { self.services.list().unwrap_or_default() } else { Vec::new() };
-        let shell_names: Vec<(&str, &str)> =
-            listed.iter().map(String::as_str).filter(|&name| name != "keys" && name != "display").map(|name| (name, name)).collect();
+        // Nor files.unlock (K109): the log-in's alone - an administrator's
+        // session keeps users' slots (files.slots), but never unlocks.
+        let shell_names: Vec<(&str, &str)> = listed
+            .iter()
+            .map(String::as_str)
+            .filter(|&name| name != "keys" && name != "display" && name != "files.unlock")
+            .map(|name| (name, name))
+            .collect();
         let names: &[(&str, &str)] = match grant {
             Grant::Terminal => &[("windows", "windows")],
             Grant::Shell => &shell_names,

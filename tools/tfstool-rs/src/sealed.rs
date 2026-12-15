@@ -46,8 +46,30 @@ pub fn clear_user() {
     USER.with(|u| *u.borrow_mut() = None);
 }
 
+/// The user `--user` named; or else, from the environment, the one
+/// `TFSTOOL_USER` and `TFSTOOL_PASSWORD_FILE` name - which the Makefile's
+/// test disks are made with (crypt-root64-test: one recipe of many
+/// tfstool, pkgtool and script lines). From the environment it is used
+/// only on an image that holds user slots (`Disk::open`), so a variable
+/// left set changes nothing for any other image.
 pub fn user() -> Option<(String, Vec<u8>)> {
-    USER.with(|u| u.borrow().clone())
+    USER.with(|u| u.borrow().clone()).or_else(environment_user)
+}
+
+fn environment_user() -> Option<(String, Vec<u8>)> {
+    let name = std::env::var("TFSTOOL_USER").ok().filter(|name| !name.is_empty())?;
+    let path = std::env::var("TFSTOOL_PASSWORD_FILE").ok()?;
+    match read_password_file(&path) {
+        Ok(password) => Some((name, password)),
+        Err(why) => {
+            eprintln!("TFSTOOL_USER is set, but {why}");
+            None
+        }
+    }
+}
+
+fn given_user() -> bool {
+    USER.with(|u| u.borrow().is_some())
 }
 
 /// A password from a file: its bytes, without one line end at the end.
@@ -139,7 +161,10 @@ pub enum Disk {
 impl Disk {
     /// The volume on `device`: sealed if it is encrypted, given `key`.
     pub fn open(device: FileDevice, key: Option<&[u8; 32]>) -> Result<Disk, String> {
-        if let (None, Some((name, password))) = (key, user()) {
+        let mut device = device;
+        // A user from the environment opens only what holds user slots.
+        let user = user().filter(|_| given_user() || taajfs::seal::holds_user_slots(&mut device));
+        if let (None, Some((name, password))) = (key, user) {
             let opened = Sealed::open_user(device, HostCrypto, &name, NEW_COSTS, |costs, salt| derive(&password, costs, salt));
             return match opened {
                 Ok(sealed) => Ok(Disk::Sealed(Box::new(sealed), format!("{USERS_SLOT}:{name}"))),

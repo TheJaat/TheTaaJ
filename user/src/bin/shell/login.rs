@@ -18,8 +18,20 @@
 //! and nothing is echoed for them.
 
 use super::*;
+use fileserver::unlock as lock;
+use protocols::files_unlock as wire;
 use taaj::files::Status;
 use users::{Attempt, Logins, Read, Start, User};
+
+/// How long an answer about the system disk's lock is waited for: an
+/// Unlock or SlotAdd runs Argon2id at 64 MiB in the file service, which
+/// emulated (TCG) takes some seconds.
+const LOCK_PATIENCE_TICKS: u64 = 120 * abi::TICKS_PER_SECOND;
+/// After a log-in the disk refused: 1 s, twice as long each time, a
+/// minute at most - as users-3's waits, but for every name (the list
+/// that keeps them per name is on the locked disk).
+const UNLOCK_WAIT_MS: u64 = 1000;
+const UNLOCK_WAIT_MOST_MS: u64 = 60_000;
 
 /// How long the start waits for the file service to answer about the
 /// user list, at most, before taking a list it cannot read as damaged
@@ -130,14 +142,162 @@ impl Shell {
         }
     }
 
+    // ---- the system disk's lock (K109, idl/files_unlock.idl) --------
+
+    /// A request on files.unlock or files.slots (`name`), and its answer:
+    /// the status and data. None if there is no such name or no answer.
+    /// The request's bytes - a password among them - are wiped once sent.
+    fn lock_ask(&self, name: &str, request: &mut [u8]) -> Option<(u8, Vec<u8>)> {
+        let asked = (|| {
+            let channel = self.services.lookup(name).ok()?;
+            let Ok((ours, theirs)) = taaj::channel_create() else {
+                let _ = taaj::close(channel);
+                return None;
+            };
+            let sent = taaj::send(channel, request, &[theirs]);
+            let _ = taaj::close(channel);
+            if sent.is_err() {
+                let _ = taaj::close(theirs);
+                let _ = taaj::close(ours);
+                return None;
+            }
+            let mut reply = [0u8; 128];
+            let got = taaj::receive_until(ours, &mut reply, &mut [], taaj::ticks() + LOCK_PATIENCE_TICKS);
+            let _ = taaj::close(ours);
+            let (n, _) = got.ok()?;
+            let answer = wire::Answer::decode(&reply[..n])?;
+            Some((answer.status, answer.data.to_vec()))
+        })();
+        crypto::ct::wipe(request);
+        asked
+    }
+
+    /// What the system disk is: lock::STATE_PLAIN, _LOCKED or _UNLOCKED.
+    /// Plain if the file service has no lock to ask (an older system, a
+    /// test without it).
+    fn disk_state(&self) -> u8 {
+        let mut request = [0u8; 4];
+        let Some(n) = wire::State.encode(&mut request) else { return lock::STATE_PLAIN };
+        match self.lock_ask("files.unlock", &mut request[..n]) {
+            Some((lock::OK, data)) if data.len() == 1 => data[0],
+            _ => lock::STATE_PLAIN,
+        }
+    }
+
+    /// A request carrying a name and a password, on `on`: its status.
+    fn lock_with_password(&self, on: &str, slot_add: bool, name: &str, password: &str) -> u8 {
+        let mut request = alloc::vec![0u8; 16 + name.len() + password.len()];
+        let encoded = if slot_add {
+            wire::SlotAdd { name, password: password.as_bytes() }.encode(&mut request)
+        } else {
+            wire::Unlock { name, password: password.as_bytes() }.encode(&mut request)
+        };
+        let Some(n) = encoded else {
+            crypto::ct::wipe(&mut request);
+            return lock::BAD;
+        };
+        let status = self.lock_ask(on, &mut request[..n]).map_or(lock::DISK, |(status, _)| status);
+        crypto::ct::wipe(&mut request);
+        status
+    }
+
+    /// A slot change for `command` on an encrypted system disk: its
+    /// status, or None on a plain disk (nothing to keep). Said on the
+    /// screen if it failed.
+    fn slot_add(&self, command: &str, name: &str, password: &str) -> Option<u8> {
+        if self.disk_state() != lock::STATE_UNLOCKED {
+            return None;
+        }
+        let status = self.lock_with_password("files.slots", true, name, password);
+        if status != lock::OK {
+            println!("[login] {command}: the disk's user slot was not written: {}", lock::describe(status));
+            say!(self, "{command}: the disk's user slot: {}: nothing changed\n", lock::describe(status));
+        }
+        Some(status)
+    }
+
+    /// `name`'s slot removed on an encrypted system disk; None on a
+    /// plain one.
+    fn slot_remove(&self, name: &str) -> Option<u8> {
+        if self.disk_state() != lock::STATE_UNLOCKED {
+            return None;
+        }
+        let mut request = alloc::vec![0u8; 8 + name.len()];
+        let n = wire::SlotRemove { name }.encode(&mut request)?;
+        Some(self.lock_ask("files.slots", &mut request[..n]).map_or(lock::DISK, |(status, _)| status))
+    }
+
+    /// The disk locked: a name and a password asked for and sent to the
+    /// file service, until one opens it (Some, with what was typed) or the
+    /// shell is ending (None). A refused one waits, longer each time.
+    fn unlock_disk(&self, wait_ms: &mut u64) -> Option<(Secret, Secret)> {
+        loop {
+            if signals::ending() {
+                return None;
+            }
+            self.set_mode(abi::display::MODE_SIGNALS);
+            self.screen_only(b"\nTheTaaJ login: ");
+            println!("[login] the disk is locked - asking for a name");
+            let Some(name) = self.read_typed(true) else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            println!("[login] asking for the password");
+            self.screen_only(b"Password: ");
+            let Some(password) = self.read_typed(false) else { continue };
+            self.screen_only(b"\n");
+            let status = self.lock_with_password("files.unlock", false, &name, &password);
+            match status {
+                lock::OK => {
+                    println!("[login] the disk unlocked");
+                    *wait_ms = UNLOCK_WAIT_MS;
+                    return Some((name, password));
+                }
+                // Unlocked meanwhile (another terminal's log-in): the list
+                // checks this one.
+                lock::REFUSED if self.disk_state() == lock::STATE_UNLOCKED => return Some((name, password)),
+                lock::WRONG | lock::BAD => {
+                    println!("[login] the disk refused the log-in; the next try in {} ms", *wait_ms);
+                    say!(self, "Wrong name or password. Try again in {} s.\n", wait_ms.div_ceil(1000));
+                }
+                other => {
+                    println!("[login] the disk could not be unlocked: {}", lock::describe(other));
+                    say!(self, "The disk could not be unlocked: {}.\n", lock::describe(other));
+                }
+            }
+            drop(password); // wiped (Secret)
+            taaj::sleep(*wait_ms * abi::TICKS_PER_SECOND / 1000);
+            *wait_ms = (*wait_ms * 2).min(UNLOCK_WAIT_MOST_MS);
+        }
+    }
+
     /// Before the prompt: if users were ever made, the log-in, until the
     /// session ends (SIGTERM) - true. False if none were: the shell goes
     /// on as it always has.
+    ///
+    /// An encrypted system disk (K109) is unlocked first, by the name and
+    /// password typed: then the list is read and checks them as always,
+    /// with one difference - the slot that opened the disk decides
+    /// (TheJat-WSL's point 4): a list whose hash disagrees, left so by a
+    /// cut between `passwd`'s slot and its list, has the hash written
+    /// again from the password just used.
     pub(super) fn log_in(&self) -> bool {
         let mut logins = Logins::new(users::NEW_PARAMS);
         let mut first = true;
+        let mut wait_ms = UNLOCK_WAIT_MS;
         loop {
+            let unlocked = if self.disk_state() == lock::STATE_LOCKED {
+                match self.unlock_disk(&mut wait_ms) {
+                    Some(typed) => Some(typed),
+                    None => return true,
+                }
+            } else {
+                None
+            };
             let (users, from_old) = match self.users_start() {
+                // (A disk just unlocked with no list yet - made on the host
+                // with a first slot - is open too: as any disk with no
+                // users made, until `useradd`.)
                 Start::Open if first => return false,
                 // Made meanwhile, from an administrator's session that
                 // ended: the next turn finds them.
@@ -158,18 +318,47 @@ impl Shell {
                 println!("[login] the user list is damaged or gone: its previous version is used");
                 self.write(b"(The list of users was damaged: its previous version is used. An administrator should check it.)\n");
             }
-            self.set_mode(abi::display::MODE_SIGNALS);
-            self.screen_only(b"\nTheTaaJ login: ");
-            println!("[login] ready - asking for a name");
-            let Some(name) = self.read_typed(true) else { continue };
-            if name.is_empty() {
-                continue;
-            }
-            println!("[login] asking for the password");
-            self.screen_only(b"Password: ");
-            let Some(password) = self.read_typed(false) else { continue };
+            let by_slot = unlocked.is_some();
+            let (name, password) = match unlocked {
+                Some(typed) => typed,
+                None => {
+                    self.set_mode(abi::display::MODE_SIGNALS);
+                    self.screen_only(b"\nTheTaaJ login: ");
+                    println!("[login] ready - asking for a name");
+                    let Some(name) = self.read_typed(true) else { continue };
+                    if name.is_empty() {
+                        continue;
+                    }
+                    println!("[login] asking for the password");
+                    self.screen_only(b"Password: ");
+                    let Some(password) = self.read_typed(false) else { continue };
+                    (name, password)
+                }
+            };
             let now = taaj::monotonic_ns() / 1_000_000;
-            let attempt = logins.attempt(&users, &name, password.as_bytes(), now);
+            let mut attempt = logins.attempt(&users, &name, password.as_bytes(), now);
+            // The slot decides a log-in that unlocked the disk (point 4):
+            // its password is right, whatever the list says - a list left
+            // on the old password by a cut in `passwd` is written again
+            // from it. A slot whose name the list has not (a cut in
+            // `useradd`, between the slot and the list) logs no one in.
+            if by_slot && !matches!(attempt, Attempt::Welcome(_)) {
+                match users.iter().position(|user| user.name == *name) {
+                    Some(at) => {
+                        let mut again = users.clone();
+                        let written = !from_old
+                            && users::set_password(&mut again, &name, password.as_bytes(), Self::salt(), users::NEW_PARAMS)
+                            && self.files.as_ref().is_some_and(|files| self.write_users(files, &again).is_ok());
+                        println!(
+                            "[login] user {}'s entry in the list did not take the password their disk slot took: {}",
+                            users[at].number,
+                            if written { "written again from it" } else { "not written again (the list could not be)" }
+                        );
+                        attempt = Attempt::Welcome(at);
+                    }
+                    None => println!("[login] the disk was unlocked by a slot of no user in the list: no session"),
+                }
+            }
             // A password kept with less work than a new one gets: written
             // again now, while it is known (TheJat-WSL's point 7). Not
             // from the old list, which is for getting in, not to keep.
@@ -397,6 +586,12 @@ impl Shell {
                     Err(users::AddError::NoPassword) => return self.write(b"useradd: a password is needed\n"),
                     Err(users::AddError::Full) => return self.write(b"useradd: no more users can be made\n"),
                 };
+                // An encrypted system disk (K109): the slot first, then
+                // the list - a cut between them leaves a slot no list
+                // line logs in with.
+                if self.slot_add("useradd", name, &password).is_some_and(|status| status != lock::OK) {
+                    return;
+                }
                 if self.write_users(files, &users).is_err() {
                     return;
                 }
@@ -418,6 +613,17 @@ impl Shell {
             }
             ("userdel", [name]) => match users::remove(&mut users, name) {
                 Ok(user) => {
+                    // The slot first (K109): a cut before the list leaves a
+                    // list line whose disk slot is gone - it logs in only
+                    // once the disk is open, as the list alone did.
+                    match self.slot_remove(name) {
+                        // No slot (made before the disk was encrypted): the list only.
+                        None | Some(lock::OK | lock::NO_SUCH) => {}
+                        Some(status) => {
+                            println!("[login] userdel: the disk's user slot was not removed: {}", lock::describe(status));
+                            return say!(self, "userdel: the disk's user slot: {}: nothing changed\n", lock::describe(status));
+                        }
+                    }
                     if self.write_users(files, &users).is_ok() {
                         println!("[login] user {} taken out", user.number);
                         say!(self, "userdel: {name} taken out; /{} is kept\n", user.home());
@@ -431,7 +637,15 @@ impl Shell {
                     return self.write(b"passwd: no such user\n");
                 }
                 let Some(password) = self.new_password() else { return };
-                if users::set_password(&mut users, name, password.as_bytes(), Self::salt(), users::NEW_PARAMS) && self.write_users(files, &users).is_ok() {
+                if !users::set_password(&mut users, name, password.as_bytes(), Self::salt(), users::NEW_PARAMS) {
+                    return;
+                }
+                // The slot first (K109); a cut before the list: the slot
+                // decides the next log-in, and the list is written again.
+                if self.slot_add("passwd", name, &password).is_some_and(|status| status != lock::OK) {
+                    return;
+                }
+                if self.write_users(files, &users).is_ok() {
                     say!(self, "passwd: {name}'s password changed\n");
                 }
             }

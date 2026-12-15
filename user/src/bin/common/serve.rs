@@ -321,6 +321,8 @@ fn make_copy(store: &mut impl Store, path: &str, offset: u64, want: u64, size: u
 /// Everything the service keeps between requests.
 struct Service<'a, S: Store> {
     name: &'a str,
+    /// The service's own channels beside the files' (K109).
+    extra: Option<&'a mut dyn Extra<S>>,
     /// Where each request's time goes, if asked (smallfiles-2).
     times: Times,
     /// The power.watch channel this service holds suspends on, if any
@@ -425,6 +427,8 @@ const WAITER: u64 = 5 << 32;
 /// The power.watch channel: an event from power (fs-suspend-1). (6:
 /// fs-suspend-1 took 5, which locks-2's WAITER has - night-b13.)
 const POWER: u64 = 6 << 32;
+/// One of the `Extra` channels (K109): the low half is its index.
+const EXTRA: u64 = 7 << 32;
 /// The power watch's name in the hold (K146).
 const POWER_HOLD: &str = "power";
 /// Power not there yet: asked again after this many ticks (a second),
@@ -493,6 +497,20 @@ const TOP: usize = 8;
 const CLOSED: u8 = 0xFF;
 /// The exit code of a service whose store could not write its disk.
 pub const CANNOT_WRITE: i64 = 3;
+/// What `serve_extra` returns when its `Extra` said to end (K109: the
+/// disk unlocked, to be served from then on as itself).
+pub const EXTRA_END: i64 = 5;
+
+/// Channels a service serves beside its files' (K109: `files.unlock` and
+/// `files.slots`), on the same loop, so that neither waits for the other
+/// and the watchdog's ping is answered all along.
+pub trait Extra<S> {
+    /// The channels (each is read with the store's requests, in turn).
+    fn channels(&self) -> &[Handle];
+    /// A message on `channels()[index]`, with the handles it brought,
+    /// which this answers and closes. True: serving ends, `EXTRA_END`.
+    fn served(&mut self, store: &mut S, index: usize, message: &[u8], handles: &[Handle]) -> bool;
+}
 
 impl Times {
     fn new(on: bool) -> Times {
@@ -621,8 +639,11 @@ fn bind(channel: Handle, key: u64) {
 /// next request comes only after its answer, and a group of one is a
 /// commit of one, as before. Many programs at once share commits, and
 /// each costs the disk far less (journal entry 226).
+// (dev's: fs serves through serve_extra, K109. Each program that takes
+// this file in uses one or the other.)
+#[allow(dead_code)]
 pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
-    serve_with(name, store, requests, look, None)
+    serve_extra(name, store, requests, look, None, None)
 }
 
 /// `serve`, holding suspends (fs-suspend-1): before each, what is held
@@ -632,7 +653,17 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
 /// is served by init only after the services it starts early - the file
 /// service among them - so it is asked again once a second (POWER_TRY),
 /// up to POWER_TRIES times, until it is there.
-pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>, find_power: Option<fn() -> Option<Handle>>) -> i64 {
+///
+/// And `extra`'s channels served on the same loop (K109: the system
+/// disk's lock, `files.unlock` and `files.slots`).
+pub fn serve_extra<'a, S: Store>(
+    name: &'a str,
+    store: &'a mut S,
+    requests: Handle,
+    look: Option<Handle>,
+    find_power: Option<fn() -> Option<Handle>>,
+    extra: Option<&'a mut dyn Extra<S>>,
+) -> i64 {
     let nodes = Nodes::new(store);
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(NO_DEFER_FILE).is_err();
@@ -651,6 +682,7 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
     }
     let mut service = Service {
         name,
+        extra,
         times,
         power: None,
         must_commit: false,
@@ -693,6 +725,11 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
     bind(requests, REQUESTS);
     if let Some(look) = look {
         bind(look, LOOK);
+    }
+    if let Some(extra) = service.extra.as_ref() {
+        for (index, &channel) in extra.channels().iter().enumerate() {
+            bind(channel, EXTRA | index as u64);
+        }
     }
     // What the last process left in the hold (K146), once the port is
     // there to bind them to: its open nodes and watches, served again -
@@ -1000,6 +1037,11 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
         tell_lives(&mut service.lives, service.store, &changes, service.hold.as_ref());
         service.times.lap(UPKEEP);
         if let Some(code) = end {
+            if code == EXTRA_END {
+                // Served on by the caller, on a port of the next loop's:
+                // this one's goes, with every binding on it.
+                let _ = taaj::close(port);
+            }
             return code;
         }
         // A scrub goes on between groups too: a service kept busy still
@@ -1057,6 +1099,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         ROOM => return Served::Nothing,
         // Power: a suspend coming, or the wake after one (fs-suspend-1).
         POWER => return power_events(service),
+        EXTRA => return extra_message(service, (key & !KIND) as usize),
         // A watch's channel: its client gone, the watch goes now - not
         // at the next change it would hear of (watch-sweep-1).
         WATCH => {
@@ -1535,6 +1578,34 @@ fn answer_waiters<S: Store>(locks: &mut Locks, nodes: &Nodes, store: &mut S, wai
 
 /// The waiter `token`'s answer channel, taken from the list and no longer
 /// watched.
+/// A message on one of the `Extra` channels (K109): given to it, and the
+/// channel bound again - unless its last sender is gone. Ended by it:
+/// the group's answers go, and `serve_extra` returns EXTRA_END.
+fn extra_message<S: Store>(service: &mut Service<S>, index: usize) -> Served {
+    let Some(extra) = service.extra.as_mut() else { return Served::Nothing };
+    let Some(&channel) = extra.channels().get(index) else { return Served::Nothing };
+    let mut handles = [0; 4];
+    match taaj::receive(channel, &mut service.message, &mut handles) {
+        Ok((n, count)) => {
+            let ends = extra.served(service.store, index, &service.message[..n], &handles[..count]);
+            service.message[..n].fill(0);
+            bind(channel, EXTRA | index as u64);
+            if ends { Served::Fail(EXTRA_END) } else { Served::Nothing }
+        }
+        // Its last sender gone: never woken for it again.
+        Err(taaj::Error::PeerClosed) => {
+            let _ = taaj::port_unbind(port(), EXTRA | index as u64);
+            Served::Nothing
+        }
+        // Too long, or too many handles: the kernel keeps nothing of it
+        // (as for a request, above). Bound again for the next.
+        Err(_) => {
+            bind(channel, EXTRA | index as u64);
+            Served::Nothing
+        }
+    }
+}
+
 fn take_waiter(waiters: &mut Vec<(u64, Handle)>, token: u64) -> Option<Handle> {
     let at = waiters.iter().position(|(waiting, _)| *waiting == token)?;
     let (_, channel) = waiters.remove(at);

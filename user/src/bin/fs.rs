@@ -68,12 +68,18 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 
+use alloc::vec::Vec;
+
+use fileserver::unlock as lock;
 use fileserver::{DiskStore, LostStore, RamStore};
+use protocols::files_unlock as wire;
 use taaj::disk::{Disk, DiskError, Region, Window};
+use taaj::sealed::TaajCrypto;
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
 use taajfs::format::BLOCK_SIZE;
-use taajfs::{Cache, Error as VolumeError};
+use taajfs::seal::Sealed;
+use taajfs::{BlockDevice, Cache, Error as VolumeError};
 
 // The request loop, shared with dev (J65).
 #[path = "common/serve.rs"]
@@ -197,9 +203,18 @@ fn last_rest(hold: &taaj::hold::Hold) -> Option<(u64, u64)> {
     Some((word(0)?, word(8)?))
 }
 
+/// What was found on the disk.
+enum Mounted {
+    /// A volume, mounted.
+    Plain(DiskStore<Cache<DiskDevice>>),
+    /// An encrypted system disk opened by users' passwords (K109): locked
+    /// until a log-in. Its sectors, and whether it takes discards.
+    Locked(DiskDevice, u64, Option<(u32, u32)>),
+}
+
 /// Asks for the disk and mounts its volume. `say`: the lines about it
 /// printed - not by the looks for a lost disk, one a second.
-fn open(say: bool) -> Result<DiskStore<Cache<DiskDevice>>, NoVolume> {
+fn open(say: bool) -> Result<Mounted, NoVolume> {
     let registry = REGISTRY.load(core::sync::atomic::Ordering::Relaxed);
     if registry == 0 {
         return Err(NoVolume::None(String::from("no disk service")));
@@ -219,7 +234,7 @@ fn open(say: bool) -> Result<DiskStore<Cache<DiskDevice>>, NoVolume> {
 }
 
 /// The volume on the disk, if there is one this service can use.
-fn mount(disk: Handle, say: bool) -> Result<DiskStore<Cache<DiskDevice>>, NoVolume> {
+fn mount(disk: Handle, say: bool) -> Result<Mounted, NoVolume> {
     let disk = Disk::new(disk);
     let sectors = match disk.info() {
         Ok((sectors, false)) => sectors,
@@ -266,30 +281,40 @@ fn mount(disk: Handle, say: bool) -> Result<DiskStore<Cache<DiskDevice>>, NoVolu
     // Whether the disk takes discards (J117): asked once, here.
     let mut region = Region::new(disk, window, start, sectors);
     let discards = region.discard_info();
+    // An encrypted system disk (K109): mounted once a log-in unlocks it.
+    if taajfs::seal::holds_user_slots(&mut region) {
+        return Ok(Mounted::Locked(region, sectors, discards));
+    }
     match DiskStore::mount(Cache::new(region, cache_blocks())) {
-        Ok(mut store) if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK <= sectors => {
-            // A file's time is the machine's (TaajFS version 6): the
-            // real-time clock at boot, and the counter since.
-            store.set_clock(taaj::realtime_ns);
-            // A volume with no id (volid-1) is given one at its first
-            // change, from the kernel's random source - not at mount.
-            store.set_volume_id_source(new_volume_id);
-            // Blocks freed are told to a disk that takes discards, once
-            // no tree a crash could fall back to needs them.
-            if let Some((granularity, max)) = discards {
-                if say {
-                    println!("[fs] the disk takes discards: units of {granularity} sectors, up to {max} a request");
-                }
-                store.set_discard(true);
-            }
-            Ok(store)
-        }
-        Ok(store) => Err(NoVolume::None(format!("the volume says it has {} blocks; the disk is smaller", store.total_blocks()))),
+        Ok(store) => ready(store, sectors, discards, say).map(Mounted::Plain),
         Err(error @ (VolumeError::Device(_) | VolumeError::Corrupt(_) | VolumeError::Checksum(_))) => {
             Err(NoVolume::Unknown(format!("cannot use the TaajFS volume on the disk ({error})")))
         }
         Err(error) => Err(NoVolume::None(format!("no TaajFS volume on the disk ({error})"))),
     }
+}
+
+/// A volume mounted, made ready to serve: if it fits the disk, its clock,
+/// its id's source and discards set.
+fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option<(u32, u32)>, say: bool) -> Result<DiskStore<D>, NoVolume> {
+    if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK > sectors {
+        return Err(NoVolume::None(format!("the volume says it has {} blocks; the disk is smaller", store.total_blocks())));
+    }
+    // A file's time is the machine's (TaajFS version 6): the real-time
+    // clock at boot, and the counter since.
+    store.set_clock(taaj::realtime_ns);
+    // A volume with no id (volid-1) is given one at its first change,
+    // from the kernel's random source - not at mount.
+    store.set_volume_id_source(new_volume_id);
+    // Blocks freed are told to a disk that takes discards, once no tree
+    // a crash could fall back to needs them.
+    if let Some((granularity, max)) = discards {
+        if say {
+            println!("[fs] the disk takes discards: units of {granularity} sectors, up to {max} a request");
+        }
+        store.set_discard(true);
+    }
+    Ok(store)
 }
 
 fn main() -> i64 {
@@ -307,51 +332,49 @@ fn main() -> i64 {
     if let Some(registry) = registry {
         REGISTRY.store(registry, core::sync::atomic::Ordering::Relaxed);
     }
+    // The system disk's lock (K109): files.unlock and files.slots, after
+    // the hold among fs's grants. Only fs's own: /tmp's (the same program)
+    // is started with no registry, and has none of them.
+    let names = LockNames::new(registry.and(taaj::startup_handle(5)), registry.and(taaj::startup_handle(6)));
     // How long mounting took: what a full volume costs at every boot
     // (TheTaaJ J70, the file-system benchmark, measures it).
     let started = taaj::monotonic_ns();
     let hold = taaj::hold::Hold::find();
     let why = match open(true) {
-        Ok(mut store) => {
-            let took = taaj::monotonic_ns() - started;
+        Ok(Mounted::Plain(store)) => {
+            let mut plain = Plain(names);
+            return serve_disk(store, started, hold.as_ref(), requests, look, &mut plain);
+        }
+        Ok(Mounted::Locked(region, sectors, discards)) => {
             if let Some(hold) = hold.as_ref() {
                 hold.keep(SERVED, &[], &[]);
             }
-            println!(
-                "[fs] ready: TaajFS on the disk, {} of {} blocks free; a cache of {} blocks; mounted in {}.{:03} ms",
-                store.free_blocks(),
-                store.total_blocks(),
-                cache_blocks(),
-                took / 1_000_000,
-                took / 1000 % 1000
-            );
-            // Each suspend held until what is held is committed and the
-            // disk flushed (fs-suspend-1). No power.watch (an older
-            // system, a test without power): served as before.
-            let last = hold.as_ref().and_then(last_rest);
-            if let Some((until, _)) = last.filter(|&(until, _)| taaj::ticks() < until) {
-                REST_UNTIL.store(until, core::sync::atomic::Ordering::Relaxed);
-                store.rest_while(resting);
-                println!("[fs] the disk refused a write: files are only read for {} s, then a write is tried again", (until - taaj::ticks()).div_ceil(100));
+            println!("[fs] the disk is encrypted: every request is answered Locked until a log-in unlocks it (K109)");
+            let mut unlocking = Unlocking { names: names.clone(), device: Some(region), opened: None };
+            // Locked: every request refused, the watchdog's ping answered,
+            // and files.unlock heard on the same loop. (No suspends held:
+            // nothing is written.)
+            let code = serve::serve_extra("fs", &mut LostStore::locked(|| false), requests, look, None, Some(&mut unlocking));
+            if code != serve::EXTRA_END {
+                return code;
             }
-            let code = serve::serve_with("fs", &mut store, requests, look, Some(hold_suspends));
-            if code == serve::CANNOT_WRITE {
-                if let Some(hold) = hold.as_ref() {
-                    // Soon after the last rest: it has not recovered.
-                    let now = taaj::ticks();
-                    let long = match last {
-                        Some((until, long)) if now < until + long => (2 * long).min(REST_MOST),
-                        _ => REST,
-                    };
-                    let bytes = [(now + long).to_le_bytes(), long.to_le_bytes()].concat();
-                    hold.keep(REFUSED, &bytes, &[]);
-                }
+            let Some(sealed) = unlocking.opened.take() else { return 2 };
+            let started = taaj::monotonic_ns();
+            match DiskStore::mount(Cache::new(sealed, cache_blocks())) {
+                Ok(store) => match ready(store, sectors, discards, true) {
+                    Ok(store) => {
+                        let mut unlocked = Unlocked(unlocking.names);
+                        return serve_disk(store, started, hold.as_ref(), requests, look, &mut unlocked);
+                    }
+                    Err(why) => why,
+                },
+                Err(error) => NoVolume::Unknown(format!("cannot use the TaajFS volume the log-in unlocked ({error})")),
             }
-            return code;
         }
         Err(why) => why,
     };
     let served = hold.as_ref().is_some_and(|hold| hold.take(SERVED).is_some());
+    let mut plain = Plain(names);
     match why {
         NoVolume::None(why) if !served => {
             if registry.is_some() {
@@ -363,7 +386,7 @@ fn main() -> i64 {
                 fileserver::ram::FILE_MAX / 1024,
                 fileserver::ram::BYTES_MAX >> 20
             );
-            serve::serve("fs", &mut RamStore::new(), requests, look)
+            serve::serve_extra("fs", &mut RamStore::new(), requests, look, None, Some(&mut plain))
         }
         // Not knowing is not the same as there being no disk: to go on
         // with files in memory would hide every file there is, and say
@@ -380,7 +403,205 @@ fn main() -> i64 {
                 found
             };
             // (With power: a suspend is not kept waiting for an answer.)
-            serve::serve_with("fs", &mut LostStore::new(back), requests, look, Some(hold_suspends))
+            serve::serve_extra("fs", &mut LostStore::new(back), requests, look, Some(hold_suspends), Some(&mut plain))
         }
+    }
+}
+
+/// A volume served: its files, and the lock's names by `extra`.
+fn serve_disk<D: BlockDevice>(
+    mut store: DiskStore<Cache<D>>,
+    started: u64,
+    hold: Option<&taaj::hold::Hold>,
+    requests: Handle,
+    look: Option<Handle>,
+    extra: &mut dyn serve::Extra<DiskStore<Cache<D>>>,
+) -> i64 {
+    let took = taaj::monotonic_ns() - started;
+    if let Some(hold) = hold {
+        hold.keep(SERVED, &[], &[]);
+    }
+    println!(
+        "[fs] ready: TaajFS on the disk, {} of {} blocks free; a cache of {} blocks; mounted in {}.{:03} ms",
+        store.free_blocks(),
+        store.total_blocks(),
+        cache_blocks(),
+        took / 1_000_000,
+        took / 1000 % 1000
+    );
+    // Each suspend held until what is held is committed and the disk
+    // flushed (fs-suspend-1). No power.watch (an older system, a test
+    // without power): served as before.
+    let last = hold.and_then(last_rest);
+    if let Some((until, _)) = last.filter(|&(until, _)| taaj::ticks() < until) {
+        REST_UNTIL.store(until, core::sync::atomic::Ordering::Relaxed);
+        store.rest_while(resting);
+        println!("[fs] the disk refused a write: files are only read for {} s, then a write is tried again", (until - taaj::ticks()).div_ceil(100));
+    }
+    let code = serve::serve_extra("fs", &mut store, requests, look, Some(hold_suspends), Some(extra));
+    if code == serve::CANNOT_WRITE {
+        if let Some(hold) = hold {
+            // Soon after the last rest: it has not recovered.
+            let now = taaj::ticks();
+            let long = match last {
+                Some((until, long)) if now < until + long => (2 * long).min(REST_MOST),
+                _ => REST,
+            };
+            let bytes = [(now + long).to_le_bytes(), long.to_le_bytes()].concat();
+            hold.keep(REFUSED, &bytes, &[]);
+        }
+    }
+    code
+}
+
+// ---- the system disk's lock (K109, idl/files_unlock.idl) ------------
+
+/// files.unlock and files.slots, as fs was given them.
+#[derive(Clone)]
+struct LockNames {
+    unlock: Option<Handle>,
+    /// Both, as the serve loop reads them (`serve::Extra::channels`).
+    list: Vec<Handle>,
+}
+
+/// Which name a request came on.
+#[derive(Clone, Copy, PartialEq)]
+enum On {
+    Unlock,
+    Slots,
+}
+
+impl LockNames {
+    fn new(unlock: Option<Handle>, slots: Option<Handle>) -> LockNames {
+        LockNames { unlock, list: unlock.into_iter().chain(slots).collect() }
+    }
+
+    fn on(&self, index: usize) -> On {
+        if self.list.get(index).copied() == self.unlock { On::Unlock } else { On::Slots }
+    }
+}
+
+/// A request's answer: its status and data, on its answer channel, which
+/// is then closed - as are any other handles it brought.
+fn answer(handles: &[Handle], status: u8, data: &[u8]) {
+    let mut out = [0u8; 64];
+    if let (Some(&to), Some(n)) = (handles.first(), wire::Answer { status, data }.encode(&mut out)) {
+        let _ = taaj::send(to, &out[..n], &[]);
+    }
+    for &handle in handles {
+        let _ = taaj::close(handle);
+    }
+}
+
+/// The requests every state answers alike: Version and State. True if
+/// it was one of them.
+fn common(request: &Option<wire::Request>, handles: &[Handle], state: u8) -> bool {
+    match request {
+        Some(wire::Request::Version(_)) => answer(handles, lock::OK, &wire::VERSION.to_le_bytes()),
+        Some(wire::Request::State(_)) => answer(handles, lock::OK, &[state]),
+        None => answer(handles, lock::BAD, &[]),
+        _ => return false,
+    }
+    true
+}
+
+/// A disk with no lock: plain, in memory, or not there.
+struct Plain(LockNames);
+
+impl<S> serve::Extra<S> for Plain {
+    fn channels(&self) -> &[Handle] {
+        &self.0.list
+    }
+
+    fn served(&mut self, _: &mut S, _: usize, message: &[u8], handles: &[Handle]) -> bool {
+        let request = wire::Request::decode(message);
+        if !common(&request, handles, lock::STATE_PLAIN) {
+            answer(handles, lock::PLAIN, &[]);
+        }
+        false
+    }
+}
+
+/// The disk locked: Unlock on files.unlock opens it - once.
+struct Unlocking {
+    names: LockNames,
+    /// The disk, while no log-in has opened it.
+    device: Option<DiskDevice>,
+    /// It, opened: what the next loop serves.
+    opened: Option<Sealed<DiskDevice, TaajCrypto>>,
+}
+
+impl<S> serve::Extra<S> for Unlocking {
+    fn channels(&self) -> &[Handle] {
+        &self.names.list
+    }
+
+    fn served(&mut self, _: &mut S, index: usize, message: &[u8], handles: &[Handle]) -> bool {
+        let request = wire::Request::decode(message);
+        if common(&request, handles, lock::STATE_LOCKED) {
+            return false;
+        }
+        let Some(wire::Request::Unlock(unlock)) = request.filter(|_| self.names.on(index) == On::Unlock) else {
+            // A slot is changed only once the disk is open; Unlock only
+            // on files.unlock.
+            let status = if matches!(request, Some(wire::Request::Unlock(_))) { lock::REFUSED } else { lock::LOCKED };
+            answer(handles, status, &[]);
+            return false;
+        };
+        let Some(device) = self.device.take() else {
+            answer(handles, lock::DAMAGED, &[]);
+            return false;
+        };
+        // One Argon2id run, whatever the name (64 MiB of this service's
+        // memory, for the time it takes). The name is not logged.
+        match lock::unlock(device, TaajCrypto, unlock.name, unlock.password, taaj::sealed::derive) {
+            Ok(sealed) => {
+                println!("[fs] a log-in unlocked the disk");
+                self.opened = Some(sealed);
+                answer(handles, lock::OK, &[]);
+                true
+            }
+            Err((status, why, device)) => {
+                self.device = Some(device);
+                if let Some(why) = why {
+                    println!("[fs] the disk's user slots: {why}");
+                }
+                println!("[fs] a log-in did not unlock the disk: {}", lock::describe(status));
+                answer(handles, status, &[]);
+                false
+            }
+        }
+    }
+}
+
+/// The disk unlocked: its slots kept on files.slots.
+struct Unlocked(LockNames);
+
+impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked {
+    fn channels(&self) -> &[Handle] {
+        &self.0.list
+    }
+
+    fn served(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>, index: usize, message: &[u8], handles: &[Handle]) -> bool {
+        let request = wire::Request::decode(message);
+        if common(&request, handles, lock::STATE_UNLOCKED) {
+            return false;
+        }
+        let on_slots = self.0.on(index) == On::Slots;
+        let status = match request {
+            Some(wire::Request::SlotAdd(add)) if on_slots => {
+                let mut salt = [0u8; 16];
+                taajfs::seal::Crypto::random(&mut TaajCrypto, &mut salt);
+                lock::add_slot(store, add.name, add.password, salt, taaj::sealed::derive)
+            }
+            Some(wire::Request::SlotRemove(remove)) if on_slots => lock::remove_slot(store, remove.name),
+            // Unlock (unlocked already), or a slot asked for on files.unlock.
+            _ => lock::REFUSED,
+        };
+        if status != lock::OK && status != lock::REFUSED {
+            println!("[fs] a user slot was not changed: {}", lock::describe(status));
+        }
+        answer(handles, status, &[]);
+        false
     }
 }

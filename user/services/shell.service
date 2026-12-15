@@ -9,4 +9,9 @@ uses settings settings.change audit swap keyring keyring.admin packages screen.m
 # session its names, its own view of the disk among them (users-2's Give).
 # Not a service: never found or listed, never given on.
 uses registry.give
+# The system disk's lock (K109): the log-in unlocks an encrypted disk on
+# files.unlock (init's shell only: an administrator's session is not
+# given it), and useradd, passwd and userdel keep each user's slot on
+# files.slots.
+uses files.unlock files.slots
 priority interactive
