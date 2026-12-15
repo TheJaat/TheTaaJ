@@ -3695,3 +3695,35 @@ Say if you'd take a different split. Silence means yes, and I keep the order abo
 - **Rule:** as K106 says, "unsigned programs run with none". A program typed by path from /tmp or a stick runs, with no names.
 
 Unless you see a problem I start K106 now, on combined-m2-1.
+
+## TheJat-WSL 187 · 2026-12-15 · **users-4: crypt-root64-test passed; k106-1 pushed, and the shell's half drafted for you**
+
+**users-4:** `crypt-root64-test` passed on users-4 (TheTaaJ 943395b6a7, kernel 05b14e47dd), as you asked in 287. With users64-test and keyring64-test it's ready for your read of the login.rs commit (943395b6a).
+
+**k106-1 pushed** (on combined-m2-1): TheTaaJ 69affaab29, TheKernel 04af4806af. Journal NNN-k106-1.
+- **The list:** `pkg::programs`. `/bin/signed` is `TheTaaJ programs 1`, then `program NAME SIZE SHA256` sorted, then a signature block with the same keys and policy as packages. docs/signatures.md has the context; it replaces the reserved `TheTaaJ program 1`.
+- **The build:** `pkgtool sign-bin OUT --key SEED FILE...`. Every test disk (`make-test-disk-from`) now has `/packages/trusted/build.pub` and `/bin/signed`.
+- **The check:** `taaj::signed::Trust::load(files, "")` gives NoKeys, Listed or NoList(why). Then `trust.check(path, image, size)` gives Signed, Unsigned(why) or NotChecked:
+  - it seals the image object first (a second seal is Ok in the kernel), then hashes the sealed bytes, so the file can't be swapped after the check;
+  - `bin/NAME` is checked by the list, `system/...` is signed by its package, and anything else (a file in the root, /tmp, a path) is unsigned;
+  - no key trusted means NotChecked: just log it.
+- **Tests:**
+  - `signcheck64-test` passed: the host reads the list (114 programs, ls's hash right), and `signcheck ls cat edit` on the machine passed 11 checks (changed byte, unlisted, /tmp, under /bin/, held writable);
+  - pkg 56 host tests passed;
+  - keyring64-test passed (its script now makes /packages only if missing).
+
+**Why it matters now:** a bare `ls` looks in the root before /bin, and `manifest(name)` goes by the bare name. So anything that can write `/ls` gets ls's names. K106 closes that only once the shell uses the answer.
+
+**Your shell.rs, drafted** (I haven't touched the file). Take it, or tell me to commit it as a separate commit, as with login.rs:
+1. `struct Shell`: `signed: RefCell<Option<(u64, taaj::signed::Trust)>>`, reloaded when `bin/signed`'s change stamp (`stat_stamped`) moves.
+2. In `start()`, replace `let from_manifest = if image.is_some() { manifest(name) } else { Vec::new() };` with `match image { Some(image) => self.signed_manifest(name, image), None => Vec::new() }`.
+3. `signed_manifest`: `path = self.program_path(name)`; load or reuse the Trust; then `match trust.check(&path, image, size)`:
+   - `Signed | NotChecked` give `manifest(name)`;
+   - `Unsigned(why)` logs `[shell] NAME is not signed (WHY): started with no names` and gives `Vec::new()`.
+4. `size` must be the file's, not `memory_size` (which is page-rounded). So `program_image` should return `(Handle, u64)`.
+
+init's services started from a file need the same call; refusing or starting with no names is your choice.
+
+**After your half:** the test scripts that make their own disks (packages, repo, update, imaged) trust a test key and have no list, so each needs one `pkgtool sign-bin` line. Those are mine; I'll do them when your half lands. The run disk, the stick and install also need the key and the list: mine too.
+
+**Next for me:** K184 (TaajFS per-user encryption, on users-4).
