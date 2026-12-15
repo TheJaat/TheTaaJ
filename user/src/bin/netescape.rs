@@ -2,7 +2,10 @@
 //! program handed only a TCP connection, a listener and a UDP socket
 //! tries every way past them.
 //!
-//!   with programs netescape [CHILDREN [ROUNDS [SEED|random]]]
+//!   netescape [CHILDREN [ROUNDS [SEED|random]]]
+//!
+//! (Its manifest gives it the files, init and the network: `with` would
+//! give it the first two only.)
 //!
 //! `escape` (escape-1) asks whether a program can do more than its
 //! handles let it; `viewescape` (escape-files-1) asks it of the file
@@ -689,7 +692,7 @@ fn parent(arguments: &[String]) -> i64 {
         None => 1,
     };
     let (Some(services), Some(files)) = (taaj::services(), taaj::file_service()) else {
-        println!("netescape: it starts programs: run it as `with programs netescape`");
+        println!("netescape: it needs the files and init: run it by its name, as its manifest says");
         return 2;
     };
     let (Ok(init), Ok(requests)) = (services.lookup("init"), services.lookup("net")) else {
