@@ -16,3 +16,6 @@ rtl8168 = { path = "../rtl8168" }
 usb = { path = "../usb" }
 hda = { path = "../hda" }
 aml = { path = "../aml" }
+
+[dev-dependencies]
+acpi = { path = "../acpi" }

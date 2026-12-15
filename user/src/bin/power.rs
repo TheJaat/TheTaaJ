@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
+use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -980,10 +980,23 @@ fn pressed(_events: &acpi::Events) -> bool {
 const SAID: u64 = 20;
 
 /// Does what was asked; returns only if it did not work - why.
-fn act(way: &Way, request: u8) -> &'static str {
+fn act(way: &Way, firmware: Option<&mut Firmware>, request: u8) -> &'static str {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = firmware; // AArch64's way is PSCI, through the kernel: no AML
     match (way, request) {
         #[cfg(target_arch = "x86_64")]
         (Way::Acpi(controls, Ok(types), _), power::OFF) => {
+            // "Prepare to sleep", S5 (K13): ACPI has the OS run \_PTS
+            // before it enters any sleep state, off included - firmware
+            // saves state or sets a LED there. Its failure is said and
+            // does not stop the switch off.
+            if let Some(f) = firmware {
+                match acpi_sleep::prepare(&mut f.aml, &mut f.machine, 5) {
+                    acpi_sleep::Prepared::Ran => println!("[power] switching off: \\_PTS(5) run"),
+                    acpi_sleep::Prepared::Failed(error) => println!("[power] switching off: \\_PTS(5) failed ({error:?}) - going on"),
+                    acpi_sleep::Prepared::NotThere => {}
+                }
+            }
             println!("[power] switching off: sleep type {}/{} into PM1 control (ACPI S5)", types.0, types.1);
             taaj::sleep(SAID);
             acpi::switch_off(&mut Ports, controls, *types)
@@ -1323,6 +1336,25 @@ fn main() -> i64 {
             return 2;
         }
     };
+    // \_S5 and \_S3 as the interpreter evaluates them (K13): a method,
+    // names in the package, an SSDT's - what the byte scan of the DSDT
+    // cannot read. The scan's answer is kept where the interpreter has
+    // none, and a disagreement is said: the interpreter's is used.
+    let (way, s3) = match way {
+        Way::Acpi(controls, scanned, button) => {
+            let mut by_aml = |state| firmware.as_mut().map_or(Err("no AML"), |f| acpi_sleep::sleep_types(&mut f.aml, &mut f.machine, state));
+            let (types, said) = acpi_sleep::choose(by_aml(5), scanned);
+            if let Some(text) = said {
+                println!("[power] \\_S5: {text}");
+            }
+            let (s3, said) = acpi_sleep::choose(by_aml(3), s3.ok_or("no \\_S3"));
+            if let Some(text) = said {
+                println!("[power] \\_S3: {text}");
+            }
+            (Way::Acpi(controls, types, button), s3.ok())
+        }
+        other => (other, s3),
+    };
     match &way {
         Way::Acpi(controls, types, button) => {
             let off = match types {
@@ -1612,7 +1644,7 @@ fn main() -> i64 {
             let _ = taaj::send(requests, bytes.as_ref().map_or(&[][..], |b| &b[..]), &[]);
             continue;
         }
-        let why = act(&way, if n == 1 { message[0] } else { 0 });
+        let why = act(&way, firmware.as_mut(), if n == 1 { message[0] } else { 0 });
         println!("[power] could not: {why}");
         let _ = taaj::send(requests, why.as_bytes(), &[]);
     }

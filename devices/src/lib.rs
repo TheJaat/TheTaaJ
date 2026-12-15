@@ -36,6 +36,7 @@ pub mod acpi_ec;
 pub mod acpi_gpe;
 pub mod acpi_lid;
 pub mod acpi_power;
+pub mod acpi_sleep;
 pub mod acpi_thermal;
 pub mod suspend_hold;
 pub mod pin_retry;

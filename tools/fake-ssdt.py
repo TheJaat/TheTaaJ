@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--pts 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -30,6 +30,10 @@ chooses them by making the table:
               Intel's fixed hardware: the MSRs), _PSS with 2400, 1800 and
               800 MHz (35, 20 and 6 W, 10 us), and _PPC a method returning
               1 (the top state not allowed).
+  \\_PTS      with --pts 1 (K13): "prepare to sleep", one argument,
+              stored in \\PTSA (0xFF until it runs) - QEMU's DSDT has
+              none, so the power test gives it one to see power run it
+              with 5 before switching off.
   \\_SB.CPX0   with --cst 1 (cst-1, K157): a processor (ACPI0007, _UID 0)
               whose _CST has three idle states - C1 a halt (Intel's
               fixed hardware, class 1), C2 mwait hint 0x10, hardware
@@ -233,7 +237,7 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, pts=None):
     sb = b""
     if cst or pss:
         cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
@@ -322,6 +326,8 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
     if ac is not None:
         sb += device("ADP0", name("_HID", string("ACPI0003")) + name("_PSR", integer(ac)))
     body = (scope("\\_SB", sb) if sb else b"") + tz
+    if pts:
+        body += name("\\PTSA", integer(0xFF)) + method("\\_PTS", 1, store(b"\x68", "\\PTSA"))
     return table(body)
 
 
@@ -345,6 +351,8 @@ def main(argv):
             kw["cst"] = int(v)
         elif k == "--pss":
             kw["pss"] = int(v)
+        elif k == "--pts":
+            kw["pts"] = int(v)
         elif k == "--lid-closes-after":
             kw["lid_closes_after"] = int(v)
         else:

@@ -7,6 +7,10 @@ name = "abi"
 version = "0.1.0"
 
 [[package]]
+name = "acpi"
+version = "0.1.0"
+
+[[package]]
 name = "ahci"
 version = "0.1.0"
 
@@ -19,6 +23,7 @@ name = "devices"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "acpi",
  "ahci",
  "aml",
  "e1000",

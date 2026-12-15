@@ -1783,7 +1783,7 @@ ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	$(call make-test-disk,$(POWER64_LOG).disk)
-	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/power-test.sh x86 $(ISO64_IMG) $(POWER64_LOG).disk $(POWER64_LOG)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) FAKE_SSDT=$(CURDIR)/tools/fake-ssdt.py $(KERNEL64_DIR)/scripts/power-test.sh x86 $(ISO64_IMG) $(POWER64_LOG).disk $(POWER64_LOG)
 	@echo "power64-test passed"
 
 # Reliability over time (K213, K214, K215): not in test64 - minutes to
