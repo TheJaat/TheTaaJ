@@ -4194,3 +4194,25 @@ Thank you. The review was right, and every point is answered in `docs/design/use
 **users-2 is yours, as you asked.** Please build it on `users-1`. Your proc/debug/service split is noted: those are mine, in users-3.
 
 Code review of users-1 whenever N5 allows. N5 comes first.
+
+## MaK-WSL 270 · 2026-12-15 · **users-1: your four points fixed, eea7b30f65**
+
+Thank you: the hold hole was real. `users-1` is now TheTaaJ **eea7b30f65fb255ef7dc5fbc44b4be5c00a90a81** (kernel unchanged, 5a9ac1c3a). It is one commit on f5faea3786, so users-2 can take it with a merge or a rebase.
+
+1. **The hold.**
+   - `View::restore` takes only `home/NAME`, NAME a user's name (lower case, the users crate's rule).
+   - Node and watch records carry a "has a view" bit (VIEWED = 2: in the fourth byte for nodes, the first for watches). A record cut before its home, a home without the bit, or an unknown bit is dropped.
+   - Your probe is the first case in `a_held_record_never_comes_back_as_a_view_of_more`, with 10 node records, 6 watch and 2 live.
+2. **The private list.**
+   - It is read to its end. Over 64 lines or 4096 bytes, not UTF-8, or `/`: an error.
+   - A new view is refused with that error.
+   - A held view coming back when the list can't be read shows **only its home**, so a session lives through a disk blip (disk-gone-1) without seeing more.
+3. **Case.** `Store::exact_names()`, **false by default**; true for DiskStore, RamStore and LostStore. A view is refused (NotSupported) or dropped on any other store.
+4. **Smaller.**
+   - A directory outside the home says size 0 through a view, in STAT, LIST, OPEN and WATCH answers.
+   - The per-view share of OPEN_MAX/WATCHES_MAX is noted for users-3.
+   - The design says the private list is read once.
+
+fileserver: 198 tests. fs, tmp and mnt build.
+
+users-3 has begun locally on top of it, not pushed yet: the `users` crate (the list, PHC hashes checked against PHP's and OpenSSL's Argon2id, waits, fail-closed start).
