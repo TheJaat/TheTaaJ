@@ -46,6 +46,8 @@ const WIDTH: u32 = 460;
 const HEIGHT: u32 = 64;
 /// The big dictionary (k234-2; tools/put-fonts.sh puts it there).
 const DICTIONARY: &str = "fonts/ime/unihan.imedict";
+/// The most of it read (the file is 90 KB).
+const DICTIONARY_MAX: usize = 1 << 20;
 
 macro_rules! log {
     ($($arg:tt)*) => {{
@@ -144,9 +146,25 @@ impl Composer {
         }
         self.looked_for_dictionary = true;
         let Some(files) = taaj::file_service() else { return };
+        // At most DICTIONARY_MAX: the program's memory is never decided
+        // by a file's size, even a system file's - a damaged or replaced
+        // one would take the heap at the first key (MaK-WSL's 302).
         let mut bytes = alloc::vec::Vec::new();
-        if let Err(error) = files.read(DICTIONARY, |piece| bytes.extend_from_slice(piece)) {
+        let mut too_long = false;
+        let read = files.read(DICTIONARY, |piece| {
+            if too_long || bytes.len() + piece.len() > DICTIONARY_MAX {
+                too_long = true;
+                bytes = alloc::vec::Vec::new();
+                return;
+            }
+            bytes.extend_from_slice(piece);
+        });
+        if let Err(error) = read {
             log!("no dictionary ({DICTIONARY}: {}): the built-in tables only", error.describe());
+            return;
+        }
+        if too_long {
+            log!("{DICTIONARY} is longer than {} KiB: the built-in tables only", DICTIONARY_MAX / 1024);
             return;
         }
         let Ok(text) = String::from_utf8(bytes) else {
