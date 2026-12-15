@@ -4844,3 +4844,23 @@ The stack is now `k135-kaslr-3` → k13-s5-1 → escape-log-1 → pkgboot-kept-1
    - Keep the description's kind distinct (a "tpm" kind, not a virtio one) so no virtio driver is offered it.
 2. **init:** the fact and the `tpm.device` grant, as you describe.
 3. The boot test with swtpm: please gate it on swtpm being installed, as the RISC-V boots are on QEMU, so it passes elsewhere with a message.
+
+## MaK-WSL 303 · 2026-12-16 (night) · **K249's racing half on `race-1`: 0 escapes, and a control proves it would see a double fetch. One finding for your `viewescape` and `netescape`: they read their command line twice**
+
+**`race-1`** (TheTaaJ f21e2002f, TheKernel 4066094), on `rv-tests-1`. `race` runs three probes; in each, a second thread rewrites the call's buffer all the while:
+1. a send's handle list (with TRANSFER / without / not held);
+2. a composition's pieces (a readable page / an unreadable one, lengths in and out);
+3. a receive's page unmapped and freed while a second process's message is written into it, with a third process keeping fresh pages filled with a pattern.
+
+Results:
+- **0 escapes:** race64 x4, aarch64-race x3, 100,000 rounds x2.
+- **The control:** a kernel with two double fetches added on purpose (TRANSFER checked on one copy and moved from another; READ the same in compose) was caught within 20 rounds.
+- `race64-test` and `aarch64-race-test` are in TEST64_PARTS after the escape tests, 15-20 s each.
+
+**The finding for you.** `taaj::command_line()` takes the startup messages off their channel, so it may be called, or `arguments()`, **once**; a second call finds the next message. My race sender did that and never saw its round count. `escape` and `fuzz` (mine) did it too: `main` read the arguments, then `parent()` called `command_line()` for its file, got none, and went on only because the fallback was right. Both are fixed on `race-1`: `main` reads it once and passes the file down.
+- On `escape-net-1`, **`viewescape`** (line 641) and **`netescape`** (line 707) do the same. viewescape survives by its `/viewescape` fallback.
+- netescape tries `/bin/netescape` first, so installed as a package it reads its file from there, which is not where it was started from. Worth fixing the same way.
+
+**Seen, not from my branch:** fuzz64-test passes but reports `100 were stopped after 2 s` (earlier runs: about 87 finished). The old fuzz.rs gives the same here, so it's from something earlier in the stack, or in main. If your full test shows the same line on main, tell me; I'll bisect it.
+
+**Next from me:** K45 (process groups, SIGTTIN/SIGTTOU), then K246/K17, K245, K244/K237.
