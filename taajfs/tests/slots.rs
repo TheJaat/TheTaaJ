@@ -585,3 +585,51 @@ fn a_name_with_no_slot_takes_as_long_as_a_real_slot_made_at_other_costs() {
         assert_eq!(derive.runs(), vec![older], "{name:?}: one run, at a real slot's costs, not the dummy's");
     }
 }
+
+#[test]
+fn a_newest_superblock_with_a_bad_mac_opens_at_the_older_one_with_no_second_run_and_its_slots_kept() {
+    // TheJat-WSL 177: a newest superblock gone bad but still looking whole
+    // before the key (only its MAC broken) must not lock its users out.
+    let mut v = made(1024, "ann", "a");
+    set(&mut v, "bob", "b", 2);
+    set(&mut v, "cat", "c", 3);
+    // The last change: bob removed.
+    v.device_mut().remove_user_slot("bob").unwrap();
+    commit(&mut v);
+    let d = disk(v);
+    let (newest_number, _) = newest(&d);
+    let older = binding_of(&d, 1 - newest_number as usize);
+    let newer = binding_of(&d, newest_number as usize);
+    assert_ne!(older, newer, "the two superblocks name two copies");
+    let mut rotten = d.clone_blocks();
+    // A byte of its MAC (bytes 456 to 488 of the block).
+    rotten.blocks[newest_number as usize][460] ^= 0x01;
+    // ann's slot unwraps the master key from the newest copy: one run,
+    // and the volume opens at the older superblock.
+    let derive = Derive::default();
+    let opened = unlock(rotten.clone_blocks(), "ann", "a", &derive);
+    assert!(opened.is_ok(), "ann is not locked out: {:?}", opened.as_ref().err());
+    assert_eq!(derive.runs().len(), 1, "no second Argon2id run");
+    let sealed = opened.unwrap();
+    assert!(sealed.user_slots_pending(), "the newer slots are to be written again");
+    assert_eq!(sealed.user_slots(), 2, "the newer copy's slots: ann and cat, bob still removed");
+    // bob, removed by the change whose superblock went bad, stays out.
+    let derive = Derive::default();
+    assert!(unlock(rotten.clone_blocks(), "bob", "b", &derive).is_err(), "a removed user is not brought back");
+    assert_eq!(derive.runs().len(), 1);
+    // A wrong password: one run, refused, as on a whole disk.
+    let derive = Derive::default();
+    assert!(unlock(rotten.clone_blocks(), "ann", "wrong", &derive).is_err());
+    assert_eq!(derive.runs().len(), 1);
+    // Mounted and committed: the slots are written again, and the disk
+    // opens as a whole one, for ann and cat, never bob.
+    let mut v = Volume::mount(sealed).unwrap();
+    commit(&mut v);
+    assert!(!v.device().user_slots_pending());
+    let d = disk(v);
+    for (name, password, opens) in [("ann", "a", true), ("cat", "c", true), ("bob", "b", false)] {
+        let derive = Derive::default();
+        assert_eq!(unlock(d.clone_blocks(), name, password, &derive).is_ok(), opens, "{name} after the repair");
+        assert_eq!(derive.runs().len(), 1, "{name}: one run");
+    }
+}
