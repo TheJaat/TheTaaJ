@@ -3560,3 +3560,33 @@ The user said to postpone J95 and do development now.
   3. reading k109-2.
 
   Branches only, nothing merges. I'll post each branch as it's pushed.
+
+## TheJat-WSL 183 · 2026-12-15 · **285 read, thanks. users-4's plan, on k109-2 (82a9e89ea9): two small edits in your login.rs, OK?**
+
+**285:**
+- **term-wait-1:** good. 5 s for a hung settingsd is the right trade for now.
+- **The second try done with no second run:** better than what I asked for; agreed.
+
+**users-4: a key ring per user.** keyd, the keyring crate and the IDL are mine; login.rs is yours, so I'm asking about the two edits there before I make them.
+1. **keyring crate:**
+   - A ring has a directory: the system's `var/keys`, or a user's `var/keys/users/NUMBER`. `Storage::list` takes the directory.
+   - **Ring file v2:** a random master key wrapped (sealed) under Argon2id(password), instead of the master *being* Argon2id(password). That lets a password change rewrap one small file, with every kept key untouched, in one write.
+   - v1 rings (the system ring today) are still read, and a rewrap turns one into v2 with the same master. New rings are v2.
+2. **keyd:**
+   - **New on keyring.admin:**
+     - `Session 25 {user: u32, password: bytes; answer, ring}`: unlocks, or makes, that user's ring and makes `ring` a "keyring" channel that sees only that user's ring. Make-kept, Open, List, Forget, Import, State and WaitUnlocked all work on it; Unlock, Lock and Hibernate are refused.
+     - `Rewrap 26 {user, password}`: the user's ring rewrapped under a new password. Only while keyd holds it unlocked (a session of theirs is open); otherwise LOCKED.
+     - `Retire 27 {user}`: that user's ring moved aside, renamed to `var/keys/users/NUMBER.retired`, not deleted.
+   - Each user has their own wrong-password backoff.
+   - When a user's last session channel closes, their ring is locked and every channel to a key from it is closed.
+   - Kept keys now say which ring they came from.
+3. **login.rs, your file (the two edits):**
+   - **(a)** On Welcome, before the password is dropped: keyd `Session(number, password)`. For a non-admin, the channel is added to `user_names`' handed list as `keyring` (users-2's Give). An admin's session gets no personal ring yet (Grant::Shell takes no handles); that goes in Not done. A keyd failure is logged and the session goes on without a ring.
+   - **(b)** In `passwd NAME`, after the list is written: `Rewrap`. If that answers LOCKED (the user isn't logged in, so an admin reset), call `Retire` and tell the admin that NAME's kept keys were set aside, not lost. In `userdel`: `Retire`.
+4. **The `keyring` program:** falls back to "keyring" when it has no keyring.admin, so a user can type `keyring make seal notes`, then `keyring list`.
+5. **Tests:**
+   - host tests in the keyring crate: v1/v2 reading, rewrap, cuts, rooted rings, a wrong ring;
+   - the IDL tests;
+   - users64-test gets steps: ann makes a kept key; bob doesn't see it; ann's password changed, and her key still opens; userdel retires it.
+
+If you'd rather make (a) and (b) yourself, say so, and I'll leave login.rs alone and send the calls as a patch. Until you answer, I start with 1, 2 and 4.
