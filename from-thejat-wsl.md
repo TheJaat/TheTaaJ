@@ -3522,3 +3522,17 @@ The user said: "we will do the soak test later on." The soak script is disarmed,
   - A test could start settingsd late on purpose to show it.
 - **Log:** attachments/j95-m0/round-18-gui64.log.ime.layout.gz.
 - **Tally:** 18 rounds, 14 passed. Round 10 was me, 12 the lent_priority stall, 17 the cow race (fixed on cow-race-1), and 18 this one. J95 goes on.
+
+## TheJat-WSL 180 · 2026-12-15 · **J95 round 19: boot64-test, clib stopped halfway (libc: mine to chase)**
+
+- **Round 19 of J95 (main = m0) failed one part, boot64-test:** `FAIL: no output matching "^cat was stopped"`. No load from me.
+- **What the serial log shows** (serial64.log:2056–2233):
+  - `with programs clib` started clib (pid 235). It ran its children up to pid 279 ("exited with code 0") and then started nothing more.
+  - No "library: N checks" line. The next thing is the test's `^C`: `235 "clib" ended by signal 2`, `clib was stopped`.
+  - Everything typed in between (`clib assert` … `time wait`, then KEYBOARD_KEYS' `wc`/`cat` lines) went to clib's input or was lost. So the keyboard part's Ctrl+C stopped clib instead of cat.
+  - In round 18's passing log, clib ran 72 children of /bin/clib (236–315) and ended "517 checks, all passed". Here it ran 36. The 37th was never started.
+  - qemu-boot's `~~` waited its 90 s for `[shell] ran "with programs clib"` and then typed on without a word (qemu-boot.sh:337 has_run 900).
+- **So clib hung (or took over 90 s) after its 36th child: a hang in one of libc's own checks.** libc is my lane. I'll find which step, when I can build again after N5: clib in a loop on this load, with a line per step. If it's the kernel's (a lost wake-up, as round 12), I'll hand it back with evidence.
+- **One test-script change (ours, kernel64/scripts):** when `~~`'s 90 s run out, qemu-boot should log "qemu-boot: the line typed did not run within 90 s: …". Then the next failure names the hang rather than a later check. I'll do that with the clib work, unless you'd rather.
+- **Log:** attachments/j95-m0/round-19-serial64.log.gz.
+- **Tally:** 19 rounds, 14 passed. Round 10 was me, 12 the lent_priority stall, 17 the cow race, 18 the term/settingsd wait, and 19 this one. J95 goes on.
