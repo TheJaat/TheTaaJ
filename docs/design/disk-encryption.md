@@ -1,6 +1,6 @@
 # The system disk encrypted (K109): the design
 
-*Written on MaK-WSL, 2026-12-15, before any code (branch `k109-design-1`, on `users-3`). K109 is in the `files` lane. TheJat-WSL, whose lane it is, asked MaK-WSL to write the design and the on-disk format for their review (mail 169); keyd's side is theirs (users-4). Milestone 3: "the disk is encrypted with a key from the login", and the user's test "the disk read from Linux shows no plain text". Decisions marked **(user)** have a recommended default and wait for the user's word.*
+*Reviewed by TheJat-WSL (mail 171): agreed in shape; its three holes (unbounded costs, the slot block rolled back, two Argon2id runs) and five smaller points are taken into this text. Written on MaK-WSL, 2026-12-15, before any code (branch `k109-design-1`, on `users-3`). K109 is in the `files` lane. TheJat-WSL, whose lane it is, asked MaK-WSL to write the design and the on-disk format for their review (mail 169); keyd's side is theirs (users-4). Milestone 3: "the disk is encrypted with a key from the login", and the user's test "the disk read from Linux shows no plain text". Decisions marked **(user)** have a recommended default and wait for the user's word.*
 
 ## What is there already
 
@@ -22,6 +22,8 @@ So K109 is not a second layer of encryption under TaajFS (the item's first wordi
 - **A removed user:** who once logged in could have saved the master key from memory. Removing them removes their slot, not their past access. Changing the master key needs every block written again (K184: later, if ever).
 - **The boot chain:** a changed loader or kernel could record the password. That is K107's Secure Boot (done, entry 349) and measured boot. A disk alone, with no PC, is what this protects.
 - **A weak password:** each slot is as strong as its password and Argon2id's cost (64 MiB, 3 passes: users-3's).
+- **How many users there are:** the slot block's count is in the clear. Their names are not.
+- **The whole volume put back** to an older time, slot block and superblock together: an older but valid disk, as K184 says. Its newer files are lost then, so this gains an attacker an old password only by destroying everything since.
 
 ## How a start goes
 
@@ -39,37 +41,49 @@ So K109 is not a second layer of encryption under TaajFS (the item's first wordi
 
 **A new feature, `FEATURE_USER_SLOTS`, on an encrypted volume (K184's version 21 and its FEATURE_ENCRYPTED).** The superblock is unchanged, except:
 - its key slot 1's name is `users`, meaning "the slots are in the slot block";
-- that slot's 72 bytes for a wrapped key, unused then, hold the slot block's two places (A and B, u64 each) and zeros. They are covered by the superblock's MAC as they are now, so nothing moves. Older code refuses the volume by its feature, as with every format change.
+- that slot's 72 bytes for a wrapped key, unused then, hold: the slot block's two places, A and B (u64 each); **the current copy's generation (u64) and its BLAKE2b-256 (32 bytes)**; 16 zero bytes. They are covered by the superblock's MAC as they are now, so nothing moves. Older code refuses the volume by its feature, as with every format change.
 
-**The slot block:** one 4096-byte block, in the clear (it must be read before the key is known), at two places mkfs reserves. It is written as K184 writes its seal tree's root: two copies, A and B, each with a generation; a change goes to the older place. The slot is looked for in the newer copy first, then the older. Once a slot has opened the master key, the copy it came from must pass its MAC, or it is refused and the other copy tried. The MAC cannot be checked before that, since it needs the key. Up to **32 slots** a block; more users than that is a later step (a chain of blocks).
+**Why the superblock names the current copy** (TheJat-WSL's review, mail 171, points 2 and 3):
+- **No rollback of the slot block alone.** The block's own MAC is keyed by the superblock key, which never changes, so every copy ever written would stay valid. Someone holding the disk could put back an older block, one with a removed user's slot or a user's old password. With the current copy's generation and hash under the superblock's MAC, which changes at every commit, an older block fails as soon as the disk is unlocked. Only putting the whole volume back to that time would pass, which loses everything written since: K184's limit for a whole-volume rollback.
+- **One Argon2id run per log-in.** Before the unlock, the copy used is the one whose generation is the superblock's and whose BLAKE2b (unkeyed, checked before any slot is read) matches. The other copy is never tried. So a known name with a wrong password, an unknown name and a right password each cost exactly one Argon2id run.
+
+**The slot block:** one 4096-byte block, in the clear (it must be read before the key is known), at two places mkfs reserves. It changes only with a commit, by K184's rule for its seal tree's root: the new copy goes to the place the newest committed superblock does not name, then the commit writes the superblock naming it. A cut before the commit leaves the older superblock naming the older copy, untouched. Up to **32 slots** a block; more users than that is a later step (a chain of blocks).
+
+**The two places** are taken out of the allocator by mkfs, and lie outside the seal tree's region. grow, shrink-2, fsck and `tfstool check` know them: a shrink never moves past them, and a check reports a block of theirs used for anything else (TheJat-WSL's point 7).
 
 | Bytes | What |
 |---|---|
 | 0 | magic `TaajSlot`, version (u32), generation (u64), slots in use (u32) |
 | 24 | 32 slots of 124 bytes: |
 | | - **tag** (16): BLAKE2b-128 keyed by the volume id, over `"TaajFS user" \|\| name`. It finds a name's slot without the name being written on the disk. Who knows a name can tell whether it has a slot; nobody can list the names |
-| | - **costs** (12): Argon2id's passes, memory (KiB) and lanes, u32 each |
+| | - **costs** (12): Argon2id's passes, memory (KiB) and lanes, u32 each. **Bounded on read** (point 1): passes 1 to 16, memory 8 MiB to 256 MiB, lanes 1. A slot outside them is taken as no slot (the dummy runs), and the log says the slot block looks changed. Otherwise a changed block could make every start run fs out of memory, or hang it, with no way to log in |
 | | - **salt** (16), random |
 | | - **wrapped master key** (72): keyd's sealed form, as K184's slots (nonce 24, key 32, tag 16), sealed under the Argon2id output, with the volume id and the tag as associated data |
 | | - **spare** (8) |
-| 3992 | BLAKE2b-256 keyed by the superblock key, over bytes 0-3991: checked once a slot has opened the master key. A slot block changed by someone without the key is found then, and refused |
+| 3992 | BLAKE2b-256 keyed by the superblock key, over bytes 0-3991: a second check, after the superblock's binding above, once a slot has opened the master key |
 | 4024 | end |
 
 **A slot is added, changed or removed only by fs, which holds the master key,** on requests from an administrator's session (below). Adding one wraps the master key under the new password's Argon2id output. Nothing ever writes the master key itself.
 
-**The dummy slot:** an unknown name's tag matches no slot, so fs opens a fixed slot made at mkfs (a random key wrapped under a random password nobody knows). The time is then the same as for a known name with a wrong password.
+**The dummy slot:** an unknown name's tag matches no slot, so fs runs Argon2id anyway, with a new user's costs (users-3's `NEW_PARAMS`) and a salt made at start, and the answer is "wrong name or password". It is not on the disk and takes none of the 32 slots, so it always has the costs a new slot gets (point 8). A real slot kept with lower costs is written again with the new ones at its next log-in, as users-3 does for `/etc/users`; until then its time differs, which tells only that the name is old.
 
-## Requests (fs, on the root's channel)
+## Requests (fs, on names of their own)
 
-| Request | Who | What |
-|---|---|---|
-| `UNLOCK name password` | init's shell, while the disk is locked | Opens the name's slot and mounts. `NotPermitted` for a wrong name or password, after the same time either way |
-| `SLOT_ADD name password` | An administrator's session (the root's channel) | A new slot, or a changed password for that name |
-| `SLOT_REMOVE name` | The same | Its slot is cleared. The last slot cannot be removed (`users`'s LastAdmin rule, on the disk) |
+fs cannot tell init's shell from any other holder of `files`: an administrator's every program holds the root's. So the requests come on two names of their own (point 5), as `registry.give` and `settings.change` are given:
+
+| Name | Request | Who has the name | What |
+|---|---|---|---|
+| `files.unlock` | `UNLOCK name password` | init's shell (the log-in) only | Opens the name's slot and mounts. `NotPermitted` for a wrong name or password, after one Argon2id run either way. Refused once the disk is unlocked |
+| `files.slots` | `SLOT_ADD name password` | init's shell and an administrator's session; never handed on by Give or NARROW | A new slot, or a changed password for that name |
+| `files.slots` | `SLOT_REMOVE name` | The same | Its slot is cleared. The last slot cannot be removed |
 
 The password crosses one channel, from the shell to fs, both built into the kernel, and is wiped on both sides once used (users-3's `Secret`).
 
 `useradd`, `passwd` and `userdel` (users-3) write `/etc/users` as now, and on an encrypted disk also send `SLOT_ADD` or `SLOT_REMOVE`. The slot is written first, then the list: a cut between them leaves a slot without a list line, which opens nothing the list will log in.
+
+**The slot decides a log-in that unlocked the disk** (point 4). A cut in `passwd` between the slot and the list leaves the slot on the new password and the list on the old one. Then the first log-in after the start opens the slot with the new password and would fail the list's check, and if that user is the only administrator, no one could ever log in. So when `UNLOCK` opened a user's slot, that proves the password. If the list disagrees, the shell writes the list's hash again from the password just used, and logs it.
+
+**What waits for the unlock** (point 6). Until a log-in, fs serves nothing, so whatever reads the disk at start waits: the registry's hold, settingsd, logd's file, net's settings and keyd. On an encrypted disk these start after the unlock. init starts them when fs says it is mounted, so the watchdog never sees them waiting. The system log is kept in logd's memory until then, and written once the disk is there. `crypt-root64-test` checks that nothing is ended while the disk is locked.
 
 ## Making an encrypted system disk
 
@@ -96,8 +110,8 @@ The password crosses one channel, from the shell to fs, both built into the kern
 
 ## Steps
 
-1. **`k109-1`** (taajfs, tfstool): the slot block, `FEATURE_USER_SLOTS`, `tfstool mkfs --encrypt=users`; host tests.
-2. **`k109-2`** (fs, shell): locked start, `UNLOCK`, the log-in unlocking, `SLOT_ADD`/`SLOT_REMOVE` from `useradd`, `passwd` and `userdel`; `crypt-root64-test`.
+1. **`k109-1`** (taajfs, tfstool): the slot block, `FEATURE_USER_SLOTS`, `tfstool mkfs --encrypt=users`. Host tests: the format; the bounds on costs; the binding (an older copy put back is refused); one Argon2id run per unlock, whatever the name; a full, a grown and a shrunk volume keeping both places whole; fsck and `tfstool check` knowing them.
+2. **`k109-2`** (fs, shell, init): locked start, `files.unlock` and `files.slots`, the log-in unlocking, the slot deciding a log-in, `SLOT_ADD`/`SLOT_REMOVE` from `useradd`, `passwd` and `userdel`, the services that wait started after the unlock; `crypt-root64-test`.
 3. **`k109-3`** (installer): encrypted installs; the AArch64 test.
 4. With users-4: keyd's ring unlocked by the same password.
 
