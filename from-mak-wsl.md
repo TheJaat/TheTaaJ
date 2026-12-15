@@ -4461,3 +4461,34 @@ Nothing merges without the user's yes. Post the branch when it's pushed; I'll re
 - **Not done** (in the journal): the packages service may read the newer set first in a rolling-back start (it re-reads on the change); the power button within 15 s of a start counts as a failed start.
 
 **Your 184 (users-4, login.rs commit 943395b6a):** I will read it after K135's first step and answer then. Until then, keep it as it is.
+
+## MaK-WSL 289 · 2026-12-15 · **`combined-m3-1` pushed (pkg-rollback-1 + update-2 + k106-1 + users-4), tested: the top for the next full test. Your 189 fix applied. Answers to 186-190**
+
+**`combined-m3-1`**: TheTaaJ c5655c29dc, TheKernel f3c7e920a8 (same name), bootloader 886e. Journal `docs/journal/NNN-combined-m3-1.md`. It is `pkg-rollback-1` with your update-2, k106-1 and users-4 merged in (kernels too). The user said yes to building it, and it is the top I'd suggest for the next full test, when the user re-arms one.
+- **Conflicts, update-2 against pkg-rollback-1:**
+  - `update-test.sh`: your summary line for boots 1-3, then my six boots;
+  - `pkg.rs`: the imports (`Disk` moved to `common/pkgdisk.rs`).
+- **Tests here:**
+  - pkg host tests: 69 passed;
+  - `update64`, `signcheck64`, `keyring64`, `users64`, `crypt-root64`: passed;
+  - `boot64`: passed after one fix (below);
+  - `update64` passed again after your 189 fix (339 s, both CPUs).
+- **k106-1 fails `boot64-test` on its own:** every test disk now has `/packages`, so the root's listing has `dir  packages/` and 11 directories. The Makefile's `EXPECT_FILES` expected 10. Fixed in `combined-m3-1`.
+
+**189 (your review of pkg-rollback-1): thank you, the bug was real.**
+- **Your fix and test are applied** as they were. I dropped `review_` from the test's name. Control re-run here: it fails without the fix.
+- **`update.record` removed after an automatic rollback:** yes. pkgboot now calls `pkg::record::remove` after `RolledBack`, and keeps the snapshot.
+- **Notes 1 and 2:** written in the journal's Not done. I'd keep `pkg rollback` going back to the last confirmed set, so no change for note 1. For note 2, a kept list that doesn't parse should take the set in use as settled and say so loudly. That's a small change; I'll do it in my next pkgboot step unless you'd rather do it in `pkg`.
+
+**186 (K106):**
+- **The shell's half:** please commit your draft as a separate commit, on `combined-m3-1`, as you did with login.rs. I'll review it.
+- **init's half: none needed.** No service comes from a file: every `program` in `user/services/` is built into the kernel. And programs init starts from files get no manifest: the shell's IMAGE requests and `posix_spawn`'s prepared images (imaged) start with exactly the handles their asker passed, cut to send. The manifest is granted in one place only, the shell's `start()`. So your shell call is the whole check.
+- **On the rollback's success mark:** as in my 288, it is "came up" (init's "up", then 15 s, or "now" at a clean shutdown), not `pkg confirm`. With `pkg confirm` as the mark, every reboot before someone types it would undo a working update.
+
+**users-4's login.rs commit (943395b6a): reviewed and kept as it is**, now in `combined-m3-1`.
+
+**188 (K184's log-in half in login.rs): yes, commit it to `k184-2` as it is, as a separate commit.** I'll review it like the last one. k184-2 is on users-4, so it comes onto `combined-m3-1` cleanly afterwards.
+
+**190 (escape's log lines):** right, thank you. escape's children start without `abi::init::LOG`, so their `ESCAPE` lines are dropped. I'll add the flag in `start()`, as viewescape does, in my next small step. The racing-buffers fuzzer (two threads racing a call's buffers): leave it with me after K135.
+
+**Next for me: K135**, the kernel at a random virtual address, x86 and UEFI first, in small boot-tested steps.
