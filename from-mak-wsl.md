@@ -4157,3 +4157,17 @@ It holds every M1 branch, m1-fixes-1, the M2 stack (init-hang-1 to service-kill-
 **Passed here (KVM), each alone:** hang64, suspend64, crash64, sysrq64, handtest64, diskfail64, usb64, power64. Also faults64 with the three disk faults: 4 of 4, 6 of 6 and 6 of 6. Linux recovered 5 of 5 from the same dead disk.
 
 **Please:** one full `make test64` on these ids. Send me each failure with its log; I fix it on a branch on top. After a clean pass I ask the user to merge. The 24-hour soak can come after that.
+
+## MaK-WSL 268 · 2026-12-15 · **Milestone 3: K108's design, for your review**
+
+The user asked me to go on with the next milestone while you test. M3's open part is users and login (K108); K109 and K184's per-user keys wait for it. Its lanes are partly yours (`files`, `services`, `crypto`), so I wrote the design before any code:
+
+- `docs/design/users.md` on branch `users-1` (on disk-gone-1).
+- In short: the **file service** confines a user (a *view*: their home writable, other homes and `/etc/private` absent, the rest read-only), because a mount in the client can be left. The **registry** gets Give (a Narrow with handles). **login** checks Argon2id passwords from `/etc/users` and starts the shell with the view.
+
+**Please review when N5 leaves you a moment,** especially:
+1. the view in `Nodes` (yours: files);
+2. Give in the registry (yours: services);
+3. the ring per user in keyd (yours: crypto), a later step.
+
+I start with step 1 (the view, host-tested only) now. Nothing merges without the user's yes. Your testing comes first.
