@@ -122,14 +122,14 @@ impl Shell {
                 self.write(b"(The list of users was damaged: its previous version is used. An administrator should check it.)\n");
             }
             self.set_mode(abi::display::MODE_SIGNALS);
-            self.write(b"\nTheTaaJ login: ");
+            self.screen_only(b"\nTheTaaJ login: ");
             println!("[login] ready - asking for a name");
             let Some(name) = self.read_typed(true) else { continue };
             if name.is_empty() {
                 continue;
             }
             println!("[login] asking for the password");
-            self.write(b"Password: ");
+            self.screen_only(b"Password: ");
             let Some(mut password) = self.read_typed(false) else { continue };
             let now = taaj::monotonic_ns() / 1_000_000;
             let attempt = logins.attempt(&users, &name, password.as_bytes(), now);
@@ -397,10 +397,10 @@ impl Shell {
     fn new_password(&self) -> Option<String> {
         self.set_mode(abi::display::MODE_SIGNALS);
         println!("[login] asking for a new password");
-        self.write(b"New password: ");
+        self.screen_only(b"New password: ");
         let one = self.read_typed(false);
         println!("[login] asking for it again");
-        self.write(b"Again: ");
+        self.screen_only(b"Again: ");
         let two = self.read_typed(false);
         self.set_mode(abi::display::MODE_DEFAULT);
         match (one, two) {
