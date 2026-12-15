@@ -526,8 +526,9 @@ impl<S> serve::Extra<S> for Plain {
 }
 
 /// What an unlock leaves: the disk opened, or why not and the device
-/// back.
-type Opened = Result<Sealed<DiskDevice, TaajCrypto>, (u8, Option<&'static str>, DiskDevice)>;
+/// back; and how long it took, in ms (logged: how near the watchdog's
+/// 4 s a run on the loop would have come).
+type Opened = (Result<Sealed<DiskDevice, TaajCrypto>, (u8, Option<&'static str>, DiskDevice)>, u64);
 
 /// One unlock's place, shared with the thread that runs it.
 enum Run {
@@ -626,10 +627,10 @@ impl Unlocking {
 
     /// A run's end: its log-in answered, and the next one waiting
     /// started. True if the disk is open.
-    fn finish(&mut self, reply: Vec<Handle>, opened: Opened) -> bool {
+    fn finish(&mut self, reply: Vec<Handle>, (opened, ms): Opened) -> bool {
         match opened {
             Ok(sealed) => {
-                println!("[fs] a log-in unlocked the disk");
+                println!("[fs] a log-in unlocked the disk (in {ms} ms, the loop answering meanwhile)");
                 self.opened = Some(sealed);
                 answer(&reply, lock::OK, &[]);
                 // Those waiting: the disk is open - REFUSED, which the
@@ -646,7 +647,7 @@ impl Unlocking {
                 if let Some(why) = why {
                     println!("[fs] the disk's user slots: {why}");
                 }
-                println!("[fs] a log-in did not unlock the disk: {}", lock::describe(status));
+                println!("[fs] a log-in did not unlock the disk: {} (in {ms} ms)", lock::describe(status));
                 answer(&reply, status, &[]);
                 match self.waiting.pop_front() {
                     Some((reply, name, password)) => self.ask(reply, name, password),
@@ -661,9 +662,10 @@ impl Unlocking {
 /// memory, for the time it takes), then the password wiped. The name is
 /// not logged.
 fn unlock_with(device: DiskDevice, name: &str, mut password: Vec<u8>) -> Opened {
+    let started = taaj::monotonic_ns();
     let opened = lock::unlock(device, TaajCrypto, name, &password, taaj::sealed::derive);
     password.fill(0);
-    opened
+    (opened, (taaj::monotonic_ns() - started) / 1_000_000)
 }
 
 impl Drop for Unlocking {
