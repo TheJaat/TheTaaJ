@@ -22,6 +22,11 @@ impl<F: FnMut() -> bool> LostStore<F> {
 }
 
 impl<F: FnMut() -> bool> Store for LostStore<F> {
+    /// K108's views: it stands for the system disk (TaajFS) while that is gone: a held view lives through it.
+    fn exact_names(&self) -> bool {
+        true
+    }
+
     fn list(&mut self, _: &str, _: usize, _: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
         Err(Status::DiskError)
     }

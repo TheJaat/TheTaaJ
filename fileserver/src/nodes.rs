@@ -306,6 +306,7 @@ impl Nodes {
                 let found = store.query(&path, text)?;
                 crate::query_answer(found.iter().filter(|found| view.visible(&join(&path, found))), request.number, out)
             }
+            (protocol::STAT, Some(view)) => self.dispatch(store, &path, access, &request, None, out).inspect(|_| hide_size(view, &path, out)),
             _ => self.dispatch(store, &path, access, &request, renamed_to.as_deref(), out),
         };
         if self.watching && answered.is_ok() {
@@ -455,6 +456,9 @@ impl Nodes {
         let view = self.view(id);
         let node = Node { path, kind, access, may_touch, removed: false, gone: false, view };
         let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
+        if let Some(view) = &node.view {
+            hide_size(view, &node.path, out);
+        }
         Ok((length, self.insert(node)))
     }
 
@@ -469,19 +473,16 @@ impl Nodes {
         if id != ROOT || flags & !(open::VIEW | open::DIRECTORY | open::READ | open::WRITE) != 0 || flags & open::DIRECTORY == 0 {
             return Err(Status::BadRequest);
         }
-        let parts: Vec<&str> = names(name).collect();
-        if !matches!(parts[..], ["home", user] if crate::valid_name(user)) {
-            return Err(Status::BadName);
-        }
-        if store.stat(name)?.0 != Kind::Directory {
+        let view = View::open(store, name)?;
+        if store.stat(&view.home)?.0 != Kind::Directory {
             return Err(Status::NotDirectory);
         }
         if self.open_count() >= protocol::OPEN_MAX {
             return Err(Status::Busy);
         }
         let access = if flags & open::WRITE != 0 && !store.read_only() { Access::ReadWrite } else { Access::ReadOnly };
-        let view = View::new(store, name);
         let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: "", number: 0, data: &[] }, out, None)?;
+        hide_size(&view, "", out);
         let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, removed: false, gone: false, view: Some(view) };
         Ok((length, self.insert(node)))
     }
@@ -574,6 +575,9 @@ impl Nodes {
                     kind => kind == Kind::Directory,
                 };
                 let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &path, number: 0, data: &[] }, &mut reply[1..], None)?;
+                if let Some(view) = self.view(id) {
+                    hide_size(&view, &path, &mut reply[1..]);
+                }
                 Ok((length, path, directory))
             });
         match answer {
@@ -635,7 +639,11 @@ impl Nodes {
         }
         let node = self.slots.get(id)?.as_ref()?;
         let mut bytes = Vec::with_capacity(4 + node.path.len());
-        bytes.extend_from_slice(&[node.kind as u8, u8::from(node.access == Access::ReadOnly), u8::from(node.may_touch), u8::from(node.removed)]);
+        // The fourth byte: 1 if removed, and VIEWED if it has a view - so a
+        // view's record cut before its home is refused, not taken for a
+        // node of the root (TheJat-WSL, mail 164).
+        let flags = u8::from(node.removed) | if node.view.is_some() { VIEWED } else { 0 };
+        bytes.extend_from_slice(&[node.kind as u8, u8::from(node.access == Access::ReadOnly), u8::from(node.may_touch), flags]);
         bytes.extend_from_slice(node.path.as_bytes());
         // A view's home after a 0 byte, which no path holds (K108): a
         // node kept without it would come back seeing everything.
@@ -652,10 +660,15 @@ impl Nodes {
     /// channel closing. With a disk that cannot say (`LostStore`), it is
     /// kept as described: the file may well be there when the disk is.
     pub fn restore(&mut self, store: &mut impl Store, bytes: &[u8]) -> Option<NodeId> {
-        let (&[kind, read_only, may_touch, removed], rest) = (bytes.first_chunk::<4>()?, bytes.get(4..)?);
-        let (path, home) = match rest.iter().position(|&b| b == 0) {
-            Some(at) => (&rest[..at], Some(core::str::from_utf8(&rest[at + 1..]).ok()?)),
-            None => (rest, None),
+        let (&[kind, read_only, may_touch, flags], rest) = (bytes.first_chunk::<4>()?, bytes.get(4..)?);
+        if flags & !(1 | VIEWED) != 0 {
+            return None;
+        }
+        let removed = flags & 1;
+        let (path, home) = match (rest.iter().position(|&b| b == 0), flags & VIEWED != 0) {
+            (Some(at), true) => (&rest[..at], Some(core::str::from_utf8(&rest[at + 1..]).ok()?)),
+            (None, false) => (rest, None),
+            _ => return None,
         };
         let path = String::from(core::str::from_utf8(path).ok()?);
         let kind = Kind::from_u8(kind);
@@ -665,7 +678,10 @@ impl Nodes {
             _ => return None,
         }
         let access = if read_only == 1 { Access::ReadOnly } else { Access::ReadWrite };
-        let view = home.map(|home| View::new(store, home));
+        let view = match home {
+            Some(home) => Some(View::restore(store, home)?),
+            None => None,
+        };
         let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false, view };
         Some(self.insert(node))
     }
@@ -871,11 +887,24 @@ fn list_seen(store: &mut impl Store, dir: &str, from: u64, out: &mut [u8], view:
         out[at] = name.len() as u8;
         out[at + 1..at + 1 + name.len()].copy_from_slice(name.as_bytes());
         out[at + 1 + name.len()] = kind as u8;
+        let size = if kind == Kind::Directory && !view.mine(&join(dir, name)) { 0 } else { size };
         out[at + 2 + name.len()..at + entry].copy_from_slice(&size.to_le_bytes());
         at += entry;
         true
     })?;
     Ok(at)
+}
+
+/// A node's record (`describe`) has a view: a bit of its fourth byte.
+const VIEWED: u8 = 2;
+
+/// STAT's payload in `out`, of `path`, as `view` may see it: a directory
+/// outside the home says no size, for `home`'s would tell how many users
+/// there are (TheJat-WSL, mail 164).
+fn hide_size(view: &View, path: &str, out: &mut [u8]) {
+    if out.get(8) == Some(&(Kind::Directory as u8)) && !view.mine(path) {
+        out[..8].fill(0);
+    }
 }
 
 #[cfg(test)]
@@ -1837,5 +1866,75 @@ mod tests {
         assert_eq!(write(nodes, store, d, "made", b"m"), Status::Ok);
         let root_view = view_of(nodes, store, "home/ann", true);
         assert_eq!(ask(nodes, store, root_view, protocol::CHOWN, "", 0, &[]).0, Status::ReadOnly, "the root, through its view");
+    }
+
+    #[test]
+    fn a_held_record_never_comes_back_as_a_view_of_more() {
+        // TheJat-WSL's probe (mail 164): path "", a 0, home "" - and the
+        // other ways a record may be cut or damaged.
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        let dir = Kind::Directory as u8;
+        for bad in [
+            &[dir, 0, 0, VIEWED, 0][..],                      // home ""
+            &[dir, 0, 0, 0, 0],                               // a home with no flag: home ""
+            &[dir, 0, 0, VIEWED],                             // the flag, cut before the home
+            b"\x01\x00\x00\x02home/ann",                      // the flag, no 0 byte
+            b"\x01\x00\x00\x00\x00home/ann",                  // a home, no flag
+            b"\x01\x00\x00\x02\x00home",                      // no user
+            b"\x01\x00\x00\x02\x00home/ann/x",
+            b"\x01\x00\x00\x02\x00home/Ann",
+            b"\x01\x00\x00\x02\x00etc",
+            b"\x01\x00\x00\x06\x00home/ann",                  // a flag no record has
+        ] {
+            assert_eq!(nodes.restore(store, bad), None, "{bad:?}");
+        }
+        let good = b"\x01\x00\x00\x02\x00home/ann";
+        let back = nodes.restore(store, good).unwrap();
+        assert!(!nodes.view(back).unwrap().visible("home/bob/notes"));
+        // A watch's and a live query's records the same.
+        use crate::watch::Watcher;
+        for bad in [&b"\x03\x00"[..], b"\x01home\x00", b"\x03home\x00home/Ann", b"\x03home", b"\x01home\x00home/ann", b"\x05home"] {
+            assert!(Watcher::restore(store, bad, 1, 1).is_none(), "{bad:?}");
+        }
+        assert!(Watcher::restore(store, b"\x03home\x00home/ann", 1, 1).is_some_and(|w| w.view.is_some() && w.directory));
+        for bad in [&b"\xffhome\x00\x00rating > 3"[..], b"\xff\x00\x00rating > 3"] {
+            assert!(crate::live::Live::restore(store, bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_view_does_not_count_the_users() {
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        for n in 0..5 {
+            store.make_directory(&alloc::format!("home/u{n}")).unwrap();
+        }
+        let ann = view_of(nodes, store, "home/ann", true);
+        let size = |payload: &[u8]| u64::from_le_bytes(payload[..8].try_into().unwrap());
+        let (status, root_says) = ask(nodes, store, ROOT, protocol::STAT, "home", 0, &[]);
+        assert_eq!(status, Status::Ok);
+        let (status, view_says) = ask(nodes, store, ann, protocol::STAT, "home", 0, &[]);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(size(&view_says), 0, "the root says {}", size(&root_says));
+        assert_eq!(view_says[8], Kind::Directory as u8);
+        // Listed at the root, nor in an OPEN's or a WATCH's answer.
+        let (_, listing) = ask(nodes, store, ann, protocol::LIST, "", 0, &[]);
+        for (name, kind, size) in protocol::entries(&listing) {
+            if kind == Kind::Directory {
+                assert_eq!(size, 0, "{name}");
+            }
+        }
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = Request::new(protocol::OPEN, "home", open::DIRECTORY | open::READ).encode(&mut message).unwrap();
+        assert!(nodes.open(store, ann, &message[..n], &mut reply).1.is_some());
+        assert_eq!(size(&reply[1..]), 0);
+        let n = Request::new(protocol::WATCH, "home", 0).encode(&mut message).unwrap();
+        assert!(nodes.watch(store, ann, &message[..n], &mut reply).1.is_some());
+        assert_eq!(size(&reply[1..]), 0);
+        // Its own home's, and the files', it is told.
+        let (_, mine) = ask(nodes, store, ann, protocol::STAT, "home/ann/mine", 0, &[]);
+        assert_eq!(size(&mine), 5);
     }
 }

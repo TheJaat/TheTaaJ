@@ -137,7 +137,12 @@ impl Live {
     /// are not one.
     pub fn restore(store: &mut impl Store, bytes: &[u8]) -> Option<Result<Live, Status>> {
         let (home, dir, text) = Live::parts(bytes)?;
-        let view = home.map(|home| View::new(store, home));
+        // A view's home that is no home: the record is dropped, never
+        // asked again as a query that sees more (TheJat-WSL, mail 164).
+        let view = match home {
+            Some(home) => Some(View::restore(store, home)?),
+            None => None,
+        };
         Some(Live::new(store, dir, text, view))
     }
 }

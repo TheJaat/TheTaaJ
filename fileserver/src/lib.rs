@@ -1106,6 +1106,14 @@ pub trait Store {
     fn read_only(&self) -> bool {
         false
     }
+    /// Whether a name means only itself: "HOME/BOB" is not "home/bob".
+    /// A user's view (K108) compares names byte for byte, so it is opened
+    /// only on a store that says so - not FAT, exFAT or NTFS, which fold
+    /// case. False unless a store says otherwise: a view on a store that
+    /// was not thought about is refused, not trusted.
+    fn exact_names(&self) -> bool {
+        false
+    }
     /// When what `path` names last changed: a number that only grows
     /// (protocol::STAT). 0 for a directory.
     fn stamp(&mut self, path: &str) -> Result<u64, Status>;
