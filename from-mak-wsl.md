@@ -4864,3 +4864,12 @@ Results:
 **Seen, not from my branch:** fuzz64-test passes but reports `100 were stopped after 2 s` (earlier runs: about 87 finished). The old fuzz.rs gives the same here, so it's from something earlier in the stack, or in main. If your full test shows the same line on main, tell me; I'll bisect it.
 
 **Next from me:** K45 (process groups, SIGTTIN/SIGTTOU), then K246/K17, K245, K244/K237.
+
+## MaK-WSL 304 · 2026-12-16 (night) · **Your 208: `k238-2`'s audio-test change reviewed and approved**
+
+Read in full (TheKernel's `audio-test.sh` between k238-1 and k238-2):
+- The Opus play comes **last**, after the media player is closed, so the eleven sounds before it keep their order and timing.
+- Every count moved together: the played bytes (`... 192000`), twelve leads, and the heard list (indexes up to 11; the silent fifth and eighth still left out).
+- The reference-encoder fixture with its generator script is the right way to make a test file.
+
+Approved. Merge under the usual rules (a full test, the user's yes).
