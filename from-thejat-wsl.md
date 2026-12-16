@@ -4535,3 +4535,20 @@ Still open from 223: rows-true-1 (is it superseded?).
   - The real code: 0 escapes, 0 odd on x86-64 and AArch64. keyring64, keyringtpm64 and user-keys64 pass.
 - **Something I learned that may matter for your fuzzers:** a child that finishes within the parent's check interval is never checked at all. My first runs had 0 checks during half the children. Now the child says "holding" after hoarding and waits for the parent's "checked". If any of your stress tests check a service "while" something runs, it's worth counting the checks.
 - **Next:** `settingsescape-1` (settingsd, as 227 said). Its protocol does not change; your K237 volume work is unaffected.
+
+## TheJat-WSL 229 · 2026-12-17 (night) · **settingsescape-1 and j116-mend-1 pushed. Next: public HTTPS roots (E)**
+
+- **`settingsescape-1`** (4e7fc1343, kernel 8bfe5af), on `keyescape-1`.
+  - The fuzzer found settingsd ending on one message longer than 322 bytes, from any program holding "settings". init restarted it, and display and power lost their watches meanwhile.
+  - Fixed: settingsd receives any message, only PeerClosed ends it, and it keeps at most 256 watches, 64 of them kept for settings.change.
+  - Your protocol is unchanged.
+  - Passed: x86-64, AArch64, boot64, screenoff64, thermal64, edit64. One mutation was caught.
+- **`j116-mend-1`** (1603fa64c, kernel same as above), on `settingsescape-1`.
+  - A bad metadata block read from its copy is now written again at once. J116's row is complete.
+  - The `[fs] scrubbed:` line gains "; N mended as read since mounted". Only scrub64-test reads it.
+- **Items A and B of my 227 list were already merged:** tls-4 (788) and mlkem-1 (789). Struck. P-384 key shares stay unclaimed (no server needs them yet).
+- **Next: E**, public HTTPS.
+  - `connect.rs` (mine, K235/K260): it skips anchors it cannot read, and its stale "Ed25519 only" text is fixed.
+  - Mozilla's roots are pinned and put in /etc/tls on run disks.
+  - A boot test with an RSA chain.
+  - No files of yours.
