@@ -57,6 +57,9 @@ struct Server {
     client_init: Vec<u8>,
     session_id: [u8; 32],
     strict: bool,
+    /// What it signs the exchange with (`HOST_SEED`; changed to test a
+    /// host key that changes in a later exchange).
+    host_seed: [u8; 32],
 }
 
 const SERVER_VERSION: &str = "SSH-2.0-Made_up_for_tests";
@@ -75,6 +78,7 @@ impl Server {
             client_init: Vec::new(),
             session_id: [0; 32],
             strict: false,
+            host_seed: HOST_SEED,
         };
         server.output.extend_from_slice(server.options.preamble.as_bytes());
         server.output.extend_from_slice(SERVER_VERSION.as_bytes());
@@ -82,21 +86,37 @@ impl Server {
         if server.options.stray {
             server.packet(&[IGNORE, 0, 0, 0, 0]);
         }
-        let mut init = alloc::vec![KEXINIT];
-        init.extend_from_slice(&[0x44; 16]);
-        let methods = if server.options.strict { alloc::format!("{},{}", server.options.methods, kex::STRICT_SERVER) } else { String::from(server.options.methods) };
-        for list in [methods.as_str(), "ssh-ed25519", server.options.ciphers, server.options.ciphers, "hmac-sha2-256-etm@openssh.com", "hmac-sha2-256-etm@openssh.com", "none", "none", "", ""] {
-            wire::string(&mut init, list.as_bytes());
-        }
-        wire::boolean(&mut init, false);
-        wire::u32(&mut init, 0);
+        let init = server.kexinit(0x44, server.options.strict);
         server.packet(&init);
         server.server_init = init;
         server
     }
 
+    /// Its KEXINIT, the cookie `cookie`'s bytes; the strict marker only
+    /// if `strict`.
+    fn kexinit(&self, cookie: u8, strict: bool) -> Vec<u8> {
+        let mut init = alloc::vec![KEXINIT];
+        init.extend_from_slice(&[cookie; 16]);
+        let methods = if strict { alloc::format!("{},{}", self.options.methods, kex::STRICT_SERVER) } else { String::from(self.options.methods) };
+        for list in [methods.as_str(), "ssh-ed25519", self.options.ciphers, self.options.ciphers, "hmac-sha2-256-etm@openssh.com", "hmac-sha2-256-etm@openssh.com", "none", "none", "", ""] {
+            wire::string(&mut init, list.as_bytes());
+        }
+        wire::boolean(&mut init, false);
+        wire::u32(&mut init, 0);
+        init
+    }
+
     fn packet(&mut self, payload: &[u8]) {
         self.send.seal(payload, &mut self.random, &mut self.output);
+    }
+
+    /// A KEXINIT after the first, as sshd sends one at its RekeyLimit: a
+    /// new cookie, the same lists - but no strict marker, which OpenSSH
+    /// sends in its first KEXINIT only. Strict or not stays the first's.
+    fn rekey(&mut self) {
+        let init = self.kexinit(0x45, false);
+        self.packet(&init);
+        self.server_init = init;
     }
 
     /// The client's packets that have come whole.
@@ -145,15 +165,19 @@ impl Server {
             wire::mpint(&mut k, &k_cl);
             (x25519_public.to_vec(), k)
         };
-        let host_public = Ours::ed25519_public(&HOST_SEED);
+        let host_public = Ours::ed25519_public(&self.host_seed);
         let host_blob = keys::blob(&host_public);
         let h = kex::exchange_hash::<Ours>(&self.client_version, SERVER_VERSION.as_bytes(), client_init, &self.server_init, &host_blob, &share, &server_share, &k);
-        self.session_id = h;
+        // The first exchange's H is the session id, for good (4253 7.2).
+        if self.session_id == [0; 32] {
+            self.session_id = h;
+        }
+        let session_id = self.session_id;
         let mut signed = h;
         if self.options.bad_signature {
             signed[0] ^= 1;
         }
-        let signature = Ours::ed25519_sign(&HOST_SEED, &signed);
+        let signature = Ours::ed25519_sign(&self.host_seed, &signed);
         let mut blob = Vec::new();
         wire::string(&mut blob, b"ssh-ed25519");
         wire::string(&mut blob, &signature);
@@ -169,8 +193,8 @@ impl Server {
         let make = |letters: [u8; 2]| {
             let mut iv = [0u8; 12];
             let mut key = [0u8; 64];
-            kex::derive::<Ours>(&k, &h, letters[0], &h, &mut iv[..cipher.iv_length()]);
-            kex::derive::<Ours>(&k, &h, letters[1], &h, &mut key[..cipher.key_length()]);
+            kex::derive::<Ours>(&k, &h, letters[0], &session_id, &mut iv[..cipher.iv_length()]);
+            kex::derive::<Ours>(&k, &h, letters[1], &session_id, &mut key[..cipher.key_length()]);
             match cipher {
                 Cipher::ChaCha => Keys::chacha(&key),
                 Cipher::Gcm => Keys::Gcm { key: key[..32].try_into().unwrap(), iv },
@@ -484,10 +508,99 @@ fn rekeying_unknown_and_out_of_place_messages() {
     open(&mut other, &mut other_server, 100, 100);
     other_server.packet(&channel_message(CHANNEL_EOF, |m| wire::u32(m, 1)));
     assert_eq!(other.receive(&other_server.take()), Err(Error::Malformed));
-    // A KEXINIT now: re-keying, not done yet.
-    let init = server.server_init.clone();
-    server.packet(&init);
-    assert_eq!(client.receive(&server.take()), Err(Error::Rekey));
+    // A KEXINIT now: a new exchange begins - our KEXINIT and share.
+    server.rekey();
+    client.receive(&server.take()).unwrap();
+    let packets = server.packets(&client.take_output());
+    assert_eq!((packets.len(), packets[0][0], packets[1][0]), (2, KEXINIT, KEX_ECDH_INIT));
+}
+
+/// A later exchange the server begins, to its reply: our KEXINIT and
+/// share come back, nothing else.
+fn rekey_begun(client: &mut Client<Ours>, server: &mut Server) -> (Keys, Keys) {
+    server.rekey();
+    client.receive(&server.take()).unwrap();
+    let packets = server.packets(&client.take_output());
+    let kinds: Vec<u8> = packets.iter().map(|p| p[0]).collect();
+    assert_eq!(kinds, [KEXINIT, KEX_ECDH_INIT]);
+    assert_ne!(packets[0], server.client_init, "a new KEXINIT, its own cookie");
+    server.reply(&packets[0], &packets[1])
+}
+
+/// The reply taken: the client's NEWKEYS in the old keys, then what it
+/// sent after, opened in the new.
+fn rekey_finished(client: &mut Client<Ours>, server: &mut Server, keys: (Keys, Keys)) -> Vec<Vec<u8>> {
+    let (out, into) = keys;
+    server.newkeys_out(out);
+    client.receive(&server.take()).unwrap();
+    server.input.extend_from_slice(&client.take_output());
+    let (newkeys, used) = server.receive.open(&server.input).unwrap().unwrap();
+    assert_eq!(newkeys, [NEWKEYS]);
+    server.input.drain(..used);
+    server.newkeys_in(into);
+    server.packets(&[])
+}
+
+#[test]
+fn a_new_exchange_when_the_server_asks_with_every_method_and_cipher() {
+    for methods in ["mlkem768x25519-sha256", "curve25519-sha256"] {
+        for ciphers in ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"] {
+            for strict in [true, false] {
+                let options = Options { methods, ciphers, strict, ..Options::default() };
+                let (mut client, mut server) = connect(options, "echo hello").unwrap();
+                open(&mut client, &mut server, 1 << 20, 1 << 15);
+                server.packet(&data(CHANNEL_DATA, b"before "));
+                client.receive(&server.take()).unwrap();
+                for round in 0..2 {
+                    let keys = rekey_begun(&mut client, &mut server);
+                    // Typed in the middle: held until our NEWKEYS.
+                    client.write(b"typed");
+                    if round == 1 {
+                        client.close_input();
+                    }
+                    assert!(client.take_output().is_empty(), "nothing but the exchange before NEWKEYS");
+                    let after = rekey_finished(&mut client, &mut server, keys);
+                    let kinds: Vec<u8> = after.iter().map(|p| p[0]).collect();
+                    assert_eq!(kinds, if round == 1 { &[CHANNEL_DATA, CHANNEL_EOF][..] } else { &[CHANNEL_DATA][..] }, "{methods} {ciphers} {strict}");
+                    assert!(after[0].ends_with(b"typed"));
+                    server.packet(&data(CHANNEL_DATA, b"after "));
+                    client.receive(&server.take()).unwrap();
+                    assert_eq!(client.rekeys(), round + 1);
+                }
+                assert_eq!(client.take_stdout(), b"before after after ");
+                assert!(client.is_running());
+                assert_eq!(client.negotiated().unwrap().strict, strict, "strict from the first exchange");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_exchange_signed_by_another_host_key_ends_it() {
+    let (mut client, mut server) = session();
+    server.host_seed = [0x12; 32];
+    let _keys = rekey_begun(&mut client, &mut server);
+    assert_eq!(client.receive(&server.take()), Err(Error::HostKeyChanged));
+    let packets = server.packets(&client.take_output());
+    let kinds: Vec<u8> = packets.iter().map(|p| p[0]).collect();
+    assert_eq!(kinds, [DISCONNECT], "told why, in the old keys - no NEWKEYS");
+}
+
+#[test]
+fn nothing_but_the_exchange_from_the_server_in_the_middle_of_one() {
+    let (mut client, mut server) = session();
+    server.rekey();
+    client.receive(&server.take()).unwrap();
+    let _ = server.packets(&client.take_output());
+    // Data where the reply should be.
+    server.packet(&data(CHANNEL_DATA, b"too soon"));
+    assert_eq!(client.receive(&server.take()), Err(Error::Unexpected(CHANNEL_DATA)));
+    let (mut client, mut server) = session();
+    server.rekey();
+    client.receive(&server.take()).unwrap();
+    let _ = server.packets(&client.take_output());
+    server.rekey();
+    assert_eq!(client.receive(&server.take()), Err(Error::Unexpected(KEXINIT)));
 }
 
 #[test]
@@ -660,7 +773,7 @@ fn every_error_says_what_it_is() {
         Error::ChannelRefused { reason: 1, text: String::from("no") },
         Error::ExecRefused,
         Error::Window,
-        Error::Rekey,
+        Error::HostKeyChanged,
         Error::Ended,
     ];
     let said: std::collections::HashSet<String> = errors.iter().map(Error::describe).collect();

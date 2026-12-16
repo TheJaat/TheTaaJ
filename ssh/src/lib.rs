@@ -12,7 +12,9 @@
 //!
 //!   - **key exchange**: mlkem768x25519-sha256 (ML-KEM-768 and X25519,
 //!     OpenSSH 9.9's default) and curve25519-sha256, in that order; the
-//!     strict key exchange against Terrapin (kex.rs);
+//!     strict key exchange against Terrapin (kex.rs); a new exchange
+//!     whenever the server asks for one (RFC 4253 9: `Rekey`), the same
+//!     host key required;
 //!   - **ciphers**: chacha20-poly1305@openssh.com and
 //!     aes256-gcm@openssh.com (packet.rs);
 //!   - **host keys**: ssh-ed25519;
@@ -25,9 +27,9 @@
 //!
 //! What it does not: being a server; terminals (pty-req) and shells;
 //! forwarding of agents, ports or X11; other key types, keys under a
-//! passphrase; passwords and keyboard-interactive; re-keying (a server's
-//! KEXINIT after the first ends the connection: `Error::Rekey`); more
-//! than one channel. The cryptography is a `crypto::Suite`'s.
+//! passphrase; passwords and keyboard-interactive; asking for a new key
+//! exchange itself (the server asks: OpenSSH's RekeyLimit); more than one
+//! channel. The cryptography is a `crypto::Suite`'s.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -124,8 +126,9 @@ pub enum Error {
     ExecRefused,
     /// More data than the window had room for.
     Window,
-    /// The server asked to exchange keys again: not done yet.
-    Rekey,
+    /// In a later key exchange, the server signed with another host key
+    /// than the one trusted at the first.
+    HostKeyChanged,
     /// This side ended it (`Client::disconnect`).
     Ended,
 }
@@ -148,10 +151,17 @@ impl Error {
             Error::ChannelRefused { reason, text } => format!("the server would not open a session: {text} (reason {reason})"),
             Error::ExecRefused => String::from("the server would not run the command"),
             Error::Window => String::from("the server sent more than the window allows"),
-            Error::Rekey => String::from("the server asked for a new key exchange, which this ssh cannot do yet"),
+            Error::HostKeyChanged => String::from("the server's host key changed in a new key exchange"),
             Error::Ended => String::from("ended"),
         }
     }
+}
+
+/// Whether a message of kind `kind` may go out between our KEXINIT and
+/// our NEWKEYS in a later exchange (RFC 4253 7.1): the transport's own
+/// (DISCONNECT, IGNORE, UNIMPLEMENTED, DEBUG) and the exchange's.
+fn exchanges(kind: u8) -> bool {
+    matches!(kind, DISCONNECT..=DEBUG | KEXINIT | NEWKEYS | 30..=49)
 }
 
 /// How the command ended.
@@ -187,6 +197,18 @@ enum State {
     Failed,
 }
 
+/// A key exchange after the first, which the server began (RFC 4253 9):
+/// where it is. The connection's own `State` stays as it was meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rekey {
+    None,
+    /// Our KEXINIT and share sent, the server's reply awaited. Nothing
+    /// but the exchange's own messages goes out (7.1): the rest is held.
+    Reply,
+    /// Our NEWKEYS sent, the server's awaited.
+    NewKeys,
+}
+
 pub struct Client<S: Suite> {
     config: Config,
     state: State,
@@ -205,6 +227,11 @@ pub struct Client<S: Suite> {
     next_keys: Option<(Keys, Keys)>,
     session_id: Option<[u8; 32]>,
     host_key: Option<[u8; 32]>,
+    rekey: Rekey,
+    /// What was to go out while `Rekey::Reply`, in order, for the new keys.
+    held: Vec<Vec<u8>>,
+    /// Exchanges after the first, done.
+    rekeys: u32,
     stray: bool,
     skip_next: bool,
     banner: String,
@@ -245,6 +272,9 @@ impl<S: Suite> Client<S> {
             next_keys: None,
             session_id: None,
             host_key: None,
+            rekey: Rekey::None,
+            held: Vec::new(),
+            rekeys: 0,
             stray: false,
             skip_next: false,
             banner: String::new(),
@@ -324,6 +354,12 @@ impl<S: Suite> Client<S> {
     }
 
     /// The command runs.
+    /// How many key exchanges after the first were done: one each time
+    /// the server asked (its RekeyLimit).
+    pub fn rekeys(&self) -> u32 {
+        self.rekeys
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self.state, State::Running | State::Closed)
     }
@@ -400,6 +436,10 @@ impl<S: Suite> Client<S> {
     }
 
     fn packet(&mut self, payload: &[u8]) {
+        if self.rekey == Rekey::Reply && !exchanges(payload[0]) {
+            self.held.push(payload.to_vec());
+            return;
+        }
         self.send.seal(payload, &mut self.random, &mut self.output);
     }
 
@@ -480,6 +520,27 @@ impl<S: Suite> Client<S> {
             UNIMPLEMENTED => return Err(Error::Unimplemented),
             _ => {}
         }
+        if !self.in_first_exchange() {
+            match (self.rekey, kind) {
+                (Rekey::None, KEXINIT) => return self.rekey_init(payload),
+                (Rekey::Reply, KEX_ECDH_REPLY) => return self.rekey_reply(&mut r),
+                (Rekey::NewKeys, NEWKEYS) => {
+                    r.end()?;
+                    let (_, into) = self.next_keys.take().expect("keys made with the reply");
+                    self.receive.keys = into;
+                    if self.strict() {
+                        self.receive.sequence = 0;
+                    }
+                    self.rekey = Rekey::None;
+                    self.rekeys += 1;
+                    return Ok(());
+                }
+                // Nothing else from the server between its KEXINIT and
+                // its NEWKEYS (7.1).
+                (Rekey::Reply | Rekey::NewKeys, _) => return Err(Error::Unexpected(kind)),
+                _ => {}
+            }
+        }
         match (self.state, kind) {
             (State::KexInit, KEXINIT) => self.kexinit(payload),
             (State::Reply, KEX_ECDH_REPLY) => self.reply(&mut r),
@@ -497,7 +558,6 @@ impl<S: Suite> Client<S> {
                 Ok(())
             }
             (_, _) if self.in_first_exchange() => Err(Error::Unexpected(kind)),
-            (_, KEXINIT) => Err(Error::Rekey),
             (State::Service | State::Auth, EXT_INFO) => Ok(()),
             (State::Service, SERVICE_ACCEPT) => {
                 if r.string()? != b"ssh-userauth" {
@@ -575,6 +635,29 @@ impl<S: Suite> Client<S> {
         if negotiated.strict && self.stray {
             return Err(Error::Unexpected(IGNORE));
         }
+        self.share(negotiated, payload);
+        self.state = State::Reply;
+        Ok(())
+    }
+
+    /// The server's KEXINIT after the first exchange: ours again, with a
+    /// new cookie, then our share.
+    fn rekey_init(&mut self, payload: &[u8]) -> Result<(), Error> {
+        let mut negotiated = kex::negotiate(payload)?;
+        // Strict or not is the first exchange's to say (OpenSSH's
+        // PROTOCOL): the marker means nothing in a later KEXINIT.
+        negotiated.strict = self.strict();
+        self.client_init = kex::kexinit(&self.random.array());
+        let init = self.client_init.clone();
+        self.packet(&init);
+        self.share(negotiated, payload);
+        self.rekey = Rekey::Reply;
+        Ok(())
+    }
+
+    /// `negotiated` from the server's KEXINIT `payload`, kept; our share
+    /// of the exchange sent.
+    fn share(&mut self, negotiated: Negotiated, payload: &[u8]) {
         self.negotiated = Some(negotiated);
         self.skip_next = negotiated.skip_guess;
         self.server_init = payload.to_vec();
@@ -587,11 +670,43 @@ impl<S: Suite> Client<S> {
         wire::string(&mut out, &ephemeral.share());
         self.ephemeral = Some(ephemeral);
         self.packet(&out);
-        self.state = State::Reply;
-        Ok(())
     }
 
     fn reply(&mut self, r: &mut Reader) -> Result<(), Error> {
+        let host_key = self.exchange(r)?;
+        self.host_key = Some(host_key);
+        self.state = State::Trust;
+        Ok(())
+    }
+
+    /// The server's reply in a later exchange: the host key must be the
+    /// one trusted at the first - nobody is asked again. Our NEWKEYS, then
+    /// what was held, in the new keys.
+    fn rekey_reply(&mut self, r: &mut Reader) -> Result<(), Error> {
+        let host_key = self.exchange(r)?;
+        if self.host_key != Some(host_key) {
+            self.next_keys = None;
+            return Err(Error::HostKeyChanged);
+        }
+        self.packet(&[NEWKEYS]);
+        let (out, into) = self.next_keys.take().expect("keys made with the reply");
+        self.send.keys = out;
+        if self.strict() {
+            self.send.sequence = 0;
+        }
+        self.next_keys = Some((Keys::Plain, into));
+        self.rekey = Rekey::NewKeys;
+        for mut payload in core::mem::take(&mut self.held) {
+            self.send.seal(&payload, &mut self.random, &mut self.output);
+            ct::wipe(&mut payload);
+        }
+        Ok(())
+    }
+
+    /// The exchange's reply checked - the host key's signature on H - and
+    /// the next keys made (`next_keys`), the session id kept from the
+    /// first; the host key.
+    fn exchange(&mut self, r: &mut Reader) -> Result<[u8; 32], Error> {
         let host_blob = r.string()?;
         let server_share = r.string()?;
         let signature = r.string()?;
@@ -630,9 +745,7 @@ impl<S: Suite> Client<S> {
         };
         self.next_keys = Some((keys(*b"AC", negotiated.out), keys(*b"BD", negotiated.into)));
         ct::wipe(&mut k);
-        self.host_key = Some(host_key);
-        self.state = State::Trust;
-        Ok(())
+        Ok(host_key)
     }
 
     /// publickey with our Ed25519 key, signed at once (no query first).

@@ -3,7 +3,9 @@
 //!   ssh [-v] [-i KEY] [-p PORT] [-o OPTION=VALUE]... USER@HOST COMMAND...
 //!
 //! -v says what was agreed with the server: its version, the key
-//! exchange method and the ciphers.
+//! exchange method and the ciphers; and at the end, how many bytes the
+//! command's output had and how many new key exchanges the server asked
+//! for on the way (its RekeyLimit).
 //!
 //! KEY is an OpenSSH Ed25519 private key without a passphrase
 //! (`ssh-keygen -t ed25519 -N ''`), by default $HOME/.ssh/id_ed25519.
@@ -32,7 +34,7 @@ use ssh::keys::{self, Known};
 use ssh::{Client, Config, Exit};
 use taaj::files::{FileError, Files};
 use taaj::net::{Ipv4, Net};
-use taaj::{eprint, eprintln, print};
+use taaj::{eprint, eprintln};
 
 extern crate alloc;
 
@@ -180,6 +182,8 @@ fn main() -> i64 {
 
     let mut buffer = [0u8; 8192];
     let mut started = false;
+    // The command's output, counted for -v's last line.
+    let mut output_bytes = 0u64;
     loop {
         if let Some(key) = client.host_key() {
             let refuse = match keys::known(&known_hosts, host, port, &key) {
@@ -224,13 +228,17 @@ fn main() -> i64 {
             started = true;
             client.close_input();
         }
+        // The command's bytes as they came: not text a piece at a time,
+        // which turned a character cut between two packets, or anything
+        // not UTF-8, into U+FFFD (ssh-rekey-1).
         let out = client.take_stdout();
         if !out.is_empty() {
-            print!("{}", String::from_utf8_lossy(&out));
+            output_bytes += out.len() as u64;
+            let _ = taaj::write(&out);
         }
         let err = client.take_stderr();
         if !err.is_empty() {
-            eprint!("{}", String::from_utf8_lossy(&err));
+            let _ = taaj::write_error(&err);
         }
         let banner = client.take_banner();
         if !banner.is_empty() {
@@ -268,6 +276,9 @@ fn main() -> i64 {
     }
     client.disconnect(ssh::BY_APPLICATION, "disconnected by user");
     let _ = stream.write(&client.take_output());
+    if verbose {
+        eprintln!("ssh: {output_bytes} bytes of output, {} new key exchanges the server asked for", client.rekeys());
+    }
     match client.exit() {
         Some(Exit::Status(status)) => i64::from(*status),
         Some(Exit::Signal(signal)) => {
