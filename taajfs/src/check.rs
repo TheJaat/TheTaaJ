@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use crate::device::BlockDevice;
 use crate::query::Indexed;
 use crate::format::{
-    block_check, dir_meta, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
+    CommitRecord, block_check, dir_meta, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
     valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
@@ -995,6 +995,11 @@ pub struct Report {
     pub fallback: Option<usize>,
     /// Whether the volume keeps quotas (J117).
     pub quotas: bool,
+    /// The newer slot, if it was passed over because its commit's record
+    /// does not hold (version 22, `live_slot`): a commit cut short by a
+    /// power cut - or a block it wrote damaged since, which this cannot
+    /// tell apart. Not a problem: the live slot is whole; but said.
+    pub passed_over: Option<usize>,
 }
 
 impl Report {
@@ -1003,8 +1008,44 @@ impl Report {
     }
 }
 
+/// Whether a slot's commit landed whole (version 22, j115-3): its record
+/// (`CommitRecord`) is what its pointer says, was written for its
+/// generation, and every block it lists holds what it says. A slot with
+/// no record has nothing to show: true. (A commit of a volume that keeps
+/// copies has none: see `Volume::commit_now`.)
+pub fn record_holds<D: BlockDevice>(device: &mut D, sb: &Superblock) -> bool {
+    let Some((number, check)) = sb.record() else {
+        return true;
+    };
+    let mut block = empty_block();
+    if number >= sb.total_blocks || device.read_block(number, &mut block).is_err() || block_check(&block) != check {
+        return false;
+    }
+    let Some(record) = CommitRecord::parse(&block) else {
+        return false;
+    };
+    record.generation == sb.generation
+        && record.blocks.iter().all(|&(number, check)| {
+            number < sb.total_blocks && number != SUPER_A && number != SUPER_B && device.read_block(number, &mut block).is_ok() && block_check(&block) == check
+        })
+}
+
+/// Which of two valid slots a mount takes: the newer whose commit landed
+/// whole (`record_holds`); on a tie, slot A. If neither did - damage, not
+/// a commit cut short, which leaves the slot before it whole - the newer.
+pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> usize {
+    let (newer, older) = if b.generation > a.generation { (1, 0) } else { (0, 1) };
+    let sbs = [a, b];
+    if record_holds(device, sbs[newer]) || !record_holds(device, sbs[older]) {
+        newer
+    } else {
+        older
+    }
+}
+
 /// Reads both superblock slots, and which is live: the newest valid
-/// one (on a tie, slot A, as a mount takes). Err: no valid one.
+/// one whose commit landed whole (`live_slot`; on a tie, slot A, as a
+/// mount takes). Err: no valid one.
 pub fn slots<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize), String> {
     let mut slots = [Slot { letter: 'A', number: SUPER_A, sb: None }, Slot { letter: 'B', number: SUPER_B, sb: None }];
     for slot in slots.iter_mut() {
@@ -1014,7 +1055,7 @@ pub fn slots<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2],
         }
     }
     match (slots[0].sb, slots[1].sb) {
-        (Some(a), Some(b)) => Ok((slots, if b.generation > a.generation { 1 } else { 0 })),
+        (Some(a), Some(b)) => Ok((slots, live_slot(device, &a, &b))),
         (Some(_), None) => Ok((slots, 0)),
         (None, Some(_)) => Ok((slots, 1)),
         (None, None) => Err("no valid superblock in either slot".to_string()),
@@ -1059,6 +1100,10 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
     }
     reached.set(SUPER_A as usize, true);
     reached.set(SUPER_B as usize, true);
+    // The live commit's record (version 22): the map keeps it used.
+    if let Some((record, _)) = sb.record() {
+        reached.set(record as usize, true);
+    }
     let mut in_use = u64::from(reached.count());
 
     // The free map against the tree.
@@ -1139,6 +1184,10 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
         reached,
         fallback,
         quotas,
+        passed_over: match (slots[0].sb, slots[1].sb) {
+            (Some(a), Some(b)) => Some(if b.generation > a.generation { 1 } else { 0 }).filter(|&newer| newer != live),
+            _ => None,
+        },
     })
 }
 

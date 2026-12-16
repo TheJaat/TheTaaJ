@@ -173,8 +173,14 @@ pub const VERSION_VOLUME_ID: u32 = 20;
 /// docs/design/taajfs-encryption.md). Code of 20 would read ciphertext
 /// as the tree; it refuses the volume by its version.
 pub const VERSION_ENCRYPTED: u32 = 21;
+/// Version 22 (J115, j115-3): a commit may carry a record of what it
+/// wrote (`FEATURE_RECORD`, `CommitRecord`), so its superblock goes to
+/// the disk with its tree, not after a flush: a slot whose record does
+/// not hold is not mounted. Code of 21 would trust such a slot's tree
+/// before all of it landed; it refuses the volume by its version.
+pub const VERSION_RECORD: u32 = 22;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_ENCRYPTED;
+pub const VERSION_NEWEST: u32 = VERSION_RECORD;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -184,7 +190,12 @@ pub const FEATURE_QUOTAS: u32 = 2;
 /// for them (COMPRESS_ATTRIBUTE).
 pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED | FEATURE_USER_SLOTS;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED | FEATURE_USER_SLOTS | FEATURE_RECORD;
+/// A version-22 feature (j115-3): this superblock's commit has a record
+/// (`CommitRecord`) at the pointer after the crypto header
+/// (`RECORD_AT`). The slot is mounted only if every block the record
+/// lists holds what it says. (128 is K184's FEATURE_USER_KEYS.)
+pub const FEATURE_RECORD: u32 = 256;
 /// A version-21 feature: the volume is encrypted (K184). It needs a
 /// volume id, which every seal is bound to.
 pub const FEATURE_ENCRYPTED: u32 = 32;
@@ -201,10 +212,12 @@ pub const FEATURE_INLINE: u32 = 8;
 
 /// The features a volume of `version` may say.
 pub const fn features_of(version: u32) -> u32 {
-    if version >= VERSION_ENCRYPTED {
+    if version >= VERSION_RECORD {
         FEATURES_KNOWN
+    } else if version >= VERSION_ENCRYPTED {
+        FEATURES_KNOWN & !FEATURE_RECORD
     } else if version >= VERSION_VOLUME_ID {
-        FEATURES_KNOWN & !FEATURE_ENCRYPTED & !FEATURE_USER_SLOTS
+        FEATURES_KNOWN & !FEATURE_ENCRYPTED & !FEATURE_USER_SLOTS & !FEATURE_RECORD
     } else if version >= VERSION_INLINE {
         FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE
     } else if version >= VERSION_QUOTAS {
@@ -649,6 +662,10 @@ pub struct Superblock {
     /// Version 20 (volid-1): the volume's id, if its features say it has
     /// one; all zeros if not.
     pub volume_id: [u8; VOLUME_ID_SIZE],
+    /// Version 22 (j115-3): the commit's record (`CommitRecord`), as a
+    /// pointer, if its features say it has one (`FEATURE_RECORD`); 0, 0
+    /// if not.
+    pub record: (u32, u32),
 }
 
 /// A version-8 superblock's bytes: the old 36, then the root and the
@@ -661,6 +678,77 @@ pub const SUPER8_SIZE: usize = SUPER_SIZE + 2 * POINTER + 8 + 4;
 pub const VOLUME_ID_AT: usize = SUPER8_SIZE;
 pub const VOLUME_ID_SIZE: usize = 16;
 pub const SUPER20_SIZE: usize = VOLUME_ID_AT + VOLUME_ID_SIZE + 4;
+/// Where a version-22 superblock keeps its commit's record (j115-3): a
+/// pointer (12 bytes) after where an encrypted volume keeps its crypto
+/// header (92..488, `seal.rs`; such a volume keeps no records, but the
+/// two never share a byte), then a CRC32 of the generation and the
+/// pointer (`record_crc`) - all in the first sector, which a disk
+/// writes whole or not at all. A plain volume leaves 92..488 zero.
+pub const RECORD_AT: usize = 488;
+pub const SUPER22_SIZE: usize = RECORD_AT + POINTER + 4;
+
+/// The CRC32 a version-22 slot keeps after its record's pointer: of the
+/// slot's generation (bytes 16..20) and the pointer.
+fn record_crc(block: &[u8]) -> u32 {
+    let mut bytes = [0u8; 4 + POINTER];
+    bytes[..4].copy_from_slice(&block[16..20]);
+    bytes[4..].copy_from_slice(&block[RECORD_AT..RECORD_AT + POINTER]);
+    block_check(&bytes)
+}
+
+/// What a commit wrote (version 22, j115-3): every block of the tree and
+/// the free map that the commit wrote and its map still uses, each with
+/// the CRC32 of what was written there. Its superblock points to it, so
+/// the superblock can go to the disk together with the tree instead of
+/// after a flush: a slot is mounted only if every block listed holds
+/// what the record says, and otherwise the other slot is - whose tree no
+/// commit since has overwritten.
+///
+/// ```text
+///  [ magic ][ generation ][ count ][ (block, check) x count ... ][ CRC32 of all before, at 4092 ]
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRecord {
+    /// The superblock's generation it was written for.
+    pub generation: u32,
+    pub blocks: Vec<(u32, u32)>,
+}
+
+/// "TFCR".
+pub const RECORD_MAGIC: u32 = 0x5243_4654;
+/// The most blocks one record lists: a commit that wrote more puts its
+/// superblock after a flush, as before version 22, with an empty record.
+pub const RECORD_MAX: usize = (BLOCK_SIZE - 16) / 8;
+
+impl CommitRecord {
+    pub fn to_block(&self) -> Block {
+        assert!(self.blocks.len() <= RECORD_MAX, "a record of more than RECORD_MAX blocks");
+        let mut block = empty_block();
+        put_u32(&mut block, 0, RECORD_MAGIC);
+        put_u32(&mut block, 4, self.generation);
+        put_u32(&mut block, 8, self.blocks.len() as u32);
+        for (n, &(number, check)) in self.blocks.iter().enumerate() {
+            put_u32(&mut block, 12 + 8 * n, number);
+            put_u32(&mut block, 16 + 8 * n, check);
+        }
+        let check = block_check(&block[..BLOCK_SIZE - 4]);
+        put_u32(&mut block, BLOCK_SIZE - 4, check);
+        block
+    }
+
+    /// The record a block holds, if it is a whole one.
+    pub fn parse(block: &Block) -> Option<CommitRecord> {
+        if get_u32(block, 0) != RECORD_MAGIC || get_u32(block, BLOCK_SIZE - 4) != block_check(&block[..BLOCK_SIZE - 4]) {
+            return None;
+        }
+        let count = get_u32(block, 8) as usize;
+        if count > RECORD_MAX {
+            return None;
+        }
+        let blocks = (0..count).map(|n| (get_u32(block, 12 + 8 * n), get_u32(block, 16 + 8 * n))).collect();
+        Some(CommitRecord { generation: get_u32(block, 4), blocks })
+    }
+}
 
 impl Superblock {
     /// A new superblock, already sealed with its checksum.
@@ -677,6 +765,7 @@ impl Superblock {
             map_check: 0,
             checksum: 0,
             volume_id: [0; VOLUME_ID_SIZE],
+            record: (0, 0),
         }
         .sealed()
     }
@@ -716,7 +805,16 @@ impl Superblock {
                 Some(id) if version >= VERSION_VOLUME_ID && get_u32(bytes, 28) & FEATURE_VOLUME_ID != 0 => id.try_into().expect("16 bytes"),
                 _ => [0; VOLUME_ID_SIZE],
             },
+            record: match bytes.len() >= SUPER22_SIZE && version >= VERSION_RECORD && get_u32(bytes, 28) & FEATURE_RECORD != 0 {
+                true => get_pointer(bytes, RECORD_AT).unwrap_or((0, 0)),
+                false => (0, 0),
+            },
         }
+    }
+
+    /// The commit's record (version 22), if it has one: its pointer.
+    pub fn record(&self) -> Option<(u32, u32)> {
+        (self.features() & FEATURE_RECORD != 0).then_some(self.record)
     }
 
     /// The volume's id (version 20), if it has one.
@@ -754,6 +852,14 @@ impl Superblock {
             && (sb.version < VERSION_CHECKSUMS || Self::extension_holds(block))
             && (sb.volume_id().is_none()
                 || (block.len() >= SUPER20_SIZE && get_u32(block, VOLUME_ID_AT + VOLUME_ID_SIZE) == block_check(&block[..VOLUME_ID_AT + VOLUME_ID_SIZE])))
+            // The record's pointer, checked on its own, and never block
+            // 0: a slot whose pointer is not what was written is not
+            // trusted (the record itself is checked at mount).
+            && (sb.record().is_none()
+                || (block.len() >= SUPER22_SIZE
+                    && get_u64(block, RECORD_AT) != 0
+                    && get_pointer(block, RECORD_AT).is_some()
+                    && get_u32(block, RECORD_AT + POINTER) == record_crc(block)))
     }
 
     /// Encodes the superblock exactly as it goes on disk.
@@ -782,6 +888,13 @@ impl Superblock {
                 block[VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].copy_from_slice(&id);
                 let check = block_check(&block[..VOLUME_ID_AT + VOLUME_ID_SIZE]);
                 put_u32(&mut block, VOLUME_ID_AT + VOLUME_ID_SIZE, check);
+            }
+            // The record (version 22), after where an encrypted volume's
+            // device puts its header.
+            if let Some((number, check)) = self.record() {
+                put_pointer(&mut block, RECORD_AT, number, check);
+                let crc = record_crc(&block);
+                put_u32(&mut block, RECORD_AT + POINTER, crc);
             }
         } else {
             block[..SUPER_SIZE].copy_from_slice(&self.to_bytes());

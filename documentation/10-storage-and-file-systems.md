@@ -3583,13 +3583,62 @@ pub const SUPER20_SIZE: usize = VOLUME_ID_AT + VOLUME_ID_SIZE + 4;
 
 - Entry 483, volid-1: a volume id, version 20 ([the journal's list](../docs/journal/README.md))
 
+## 10.40 Version 22: a commit's record, one flush a commit
+
+### The idea
+
+A commit wrote its tree, flushed, wrote the superblock, and flushed again: the first flush so that a superblock never reaches the disk before the blocks it points to. Each flush is a round trip to the driver and a wait for the disk, and a small file's create is one commit. A **commit record** makes the first flush unnecessary: the commit writes, next to its tree, a list of every block it wrote with each block's CRC32, and the superblock points to that list. The superblock then goes to the disk together with its tree, and a mount checks the list. If any block on it did not land, the commit was cut short, and the slot before it is used instead.
+
+### An analogy
+
+A parcel with a packing list taped inside the lid. You no longer wait for the parcel to be packed before writing the label: whoever opens it checks the list, and an incomplete parcel is sent back.
+
+### How TheTaaJ does it
+
+j115-3 added version 22.
+- **The record:** one block, holding "TFCR", the generation it was written for, the count, then (block, CRC32) pairs, and a CRC32 of the whole block at its end. A record lists up to 510 blocks: every block written since the last commit that the new free map keeps used, data included. A commit that wrote more writes an empty record and flushes before its superblock, as below version 22.
+- **The superblock:** feature bit 256 says it has a record. The pointer is at byte 488, with a CRC32 of the generation and the pointer, all in the first sector.
+- **Mount:** of the two slots, it takes the newer one whose record holds. If neither holds, that is damage, not a cut (a cut leaves the slot before it whole), so it takes the newer one as before. `tfstool check` says when a slot was passed over.
+- **Kept used:** the committed record, until the next commit lands, so a cut commit can still be told from a whole one.
+- **Not used:** on an encrypted volume, whose device already flushes before each superblock to seal it, and on a volume that keeps copies. There a block that does not match its pointer is read from its copy, and a record could not tell that apart from a block that never landed.
+- **Raised:** by the file service at a volume's first change, once both slots are version 8 or above. A volume only mounted or only read keeps its version.
+
+`taajfs/src/format.rs:681-688`
+
+```rust
+/// Where a version-22 superblock keeps its commit's record (j115-3): a
+/// pointer (12 bytes) after where an encrypted volume keeps its crypto
+/// header (92..488, `seal.rs`; such a volume keeps no records, but the
+/// two never share a byte), then a CRC32 of the generation and the
+/// pointer (`record_crc`) - all in the first sector, which a disk
+/// writes whole or not at all. A plain volume leaves 92..488 zero.
+pub const RECORD_AT: usize = 488;
+```
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| What is checked | Each block's CRC32, listed | The tree walked at mount: as slow as the volume is big |
+| Which blocks | Those written since the last commit that the new map keeps used | All written: a block freed again could be overwritten by the next commit, and a whole commit would then look cut |
+| A bad block in the newest commit | The slot before it, said by `tfstool check` | Refusing to mount: a cut commit is normal after a power cut |
+| Volumes with copies | Two flushes, no record | A record that accepts either copy: a cut commit would leave one copy only until a scrub, and fsck would call it damage |
+
+### See it work
+
+`cargo test` in `taajfs/` cuts the power at every request of two commits, on a disk that writes its cache out in any order. Each time a different part of the cache reaches the disk: the superblocks only, nothing, everything, or one of 197 seeded random halves, half of them with the superblocks always among it. The volume mounts with the old state or the new, and fsck finds nothing wrong. The same runs through the block cache. A record that lists only half its blocks fails these tests. The host's smallfiles example counts one flush per commit, where it counted two.
+
+### Read more
+
+- j115-3: commit records, version 22 ([the journal's list](../docs/journal/README.md))
+
 ---
 
 ## Summary
 
 - A disk is numbered sectors; TaajFS uses 4 KiB blocks through the `BlockDevice` trait, so the same code runs on a real disk, an image file and a disk in memory.
 - Bulk data moves to and from the disk driver in memory objects lent with each request, up to 128 KiB per request and up to four requests in flight; the driver keeps nothing between requests.
-- The block cache answers repeated reads from memory and holds writes until the volume flushes, then writes them in sorted runs. The two flushes around every superblock write keep the order that crash safety needs.
+- The block cache answers repeated reads from memory and holds writes until the volume flushes, then writes them in sorted runs. The two flushes around every superblock write keep the order that crash safety needs. From version 22 a commit's record (the blocks it wrote, each with its CRC32) lets the superblock go with its tree, in one flush; a mount passes over a slot whose record does not hold.
 - The file system is a program, `fs`, not part of the kernel. Each request carries its own reply channel. `fs` never formats a disk, and init restarts it; open files and watches survive the restart.
 - TaajFS is copy-on-write: a committed block is never written; a change writes new blocks, then one superblock into the slot that is not live, with a higher generation. A torn superblock fails its checksum and the other slot wins.
 - Crash safety is tested by cutting the power at every write of every operation, on a plain disk and on one whose cache reorders writes.

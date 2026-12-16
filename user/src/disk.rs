@@ -12,6 +12,7 @@
 //! messages.
 
 use abi::block;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{Error, Handle};
 
@@ -334,6 +335,56 @@ pub struct Region {
     discard: Option<Option<(u32, u32)>>,
 }
 
+/// The time `fs` waits for the disk, by kind of request (J115): a read,
+/// a write (a run of blocks in flight together, or one), a flush. Kept
+/// only while `time_waits(true)` - the file service's timings (`etc/
+/// fs-times`) - since a clock read costs about 0.4 us; read with
+/// `waits()`. One file service per process, so one set for the process.
+pub struct Wait;
+
+static TIMING: AtomicBool = AtomicBool::new(false);
+/// Per kind: nanoseconds waited, and how many requests.
+static WAITED: [(AtomicU64, AtomicU64); 3] = [
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+];
+
+impl Wait {
+    pub const READ: usize = 0;
+    pub const WRITE: usize = 1;
+    pub const FLUSH: usize = 2;
+
+    /// Times what follows until it is dropped, if timing is on.
+    fn start(kind: usize) -> Option<WaitTimer> {
+        TIMING.load(Ordering::Relaxed).then(|| WaitTimer { kind, since: crate::monotonic_ns() })
+    }
+}
+
+struct WaitTimer {
+    kind: usize,
+    since: u64,
+}
+
+impl Drop for WaitTimer {
+    fn drop(&mut self) {
+        let (waited, count) = &WAITED[self.kind];
+        waited.fetch_add(crate::monotonic_ns().saturating_sub(self.since), Ordering::Relaxed);
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Starts or stops keeping the disk's waits.
+pub fn time_waits(on: bool) {
+    TIMING.store(on, Ordering::Relaxed);
+}
+
+/// The disk's waits so far, per kind (`Wait::READ`, `WRITE`, `FLUSH`):
+/// (nanoseconds, requests).
+pub fn waits() -> [(u64, u64); 3] {
+    core::array::from_fn(|kind| (WAITED[kind].0.load(Ordering::Relaxed), WAITED[kind].1.load(Ordering::Relaxed)))
+}
+
 /// The most requests a Region keeps in flight at once.
 const IN_FLIGHT: usize = 4;
 
@@ -461,6 +512,7 @@ impl taajfs::BlockDevice for Region {
     }
 
     fn read_block(&mut self, number: u32, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        let _wait = Wait::start(Wait::READ);
         let first = self.first_sector(number)?;
         self.disk.read_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk read"))?;
         buffer.copy_from_slice(&self.window.bytes()[..taajfs::format::BLOCK_SIZE]);
@@ -471,6 +523,7 @@ impl taajfs::BlockDevice for Region {
     /// flight at once (J78), as `write_runs` writes them; each copied out
     /// in order as its answer comes. Every request sent is waited for.
     fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), taajfs::DeviceError> {
+        let _wait = Wait::start(Wait::READ);
         const BLOCK: usize = taajfs::format::BLOCK_SIZE;
         let per_request = (self.window.sectors() as usize * block::SECTOR / BLOCK).max(1);
         let mut pieces = alloc::vec::Vec::new();
@@ -530,6 +583,7 @@ impl taajfs::BlockDevice for Region {
     }
 
     fn write_block(&mut self, number: u32, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        let _wait = Wait::start(Wait::WRITE);
         let first = self.first_sector(number)?;
         self.window.bytes()[..taajfs::format::BLOCK_SIZE].copy_from_slice(buffer);
         self.disk.write_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk write"))
@@ -548,6 +602,7 @@ impl taajfs::BlockDevice for Region {
     /// not: a window is not reused, nor this returned from, while the
     /// driver may still read it.
     fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
+        let _wait = Wait::start(Wait::WRITE);
         const BLOCK: usize = taajfs::format::BLOCK_SIZE;
         let per = self.window.sectors() as usize / BLOCK_SECTORS as usize * BLOCK;
         if per == 0 {
@@ -607,6 +662,7 @@ impl taajfs::BlockDevice for Region {
     }
 
     fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
+        let _wait = Wait::start(Wait::FLUSH);
         self.disk.flush().map_err(device_error("disk flush"))
     }
 }

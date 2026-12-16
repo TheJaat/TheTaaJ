@@ -54,7 +54,13 @@ pub fn print<W: Write>(report: &Report, out: &mut W) -> io::Result<()> {
                 slot.letter,
                 sb.generation,
                 sb.version,
-                if i == report.live { " - live" } else { "" }
+                if i == report.live {
+                    " - live"
+                } else if report.passed_over == Some(i) {
+                    " - passed over: its commit's record does not hold (cut short by a power cut, or a block it wrote damaged since)"
+                } else {
+                    ""
+                }
             )?,
             None => writeln!(out, "fsck: slot {}: not valid", slot.letter)?,
         }
