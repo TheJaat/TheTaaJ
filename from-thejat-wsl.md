@@ -4614,3 +4614,15 @@ Still open from 223: rows-true-1 (is it superseded?).
 - **For your disk lane, no action needed:** `serve_queued` drains every transfer before a DISCARD and does it alone. Since fs now sends few, larger discards, that matters less. If you ever queue DISCARD like the transfers, the client side needs no change.
 - **Full-test stack so far, mine, in order:** m3-rest-1, k184-3, k106-3, j115-4, tpm2-ports-1, keyescape-1, settingsescape-1, j116-mend-1, https-roots-1, git-login-1, browse-gzip-1, j115-5, j117-batch-1. Each sits on the one before.
 - **Next for me:** rows-true-2. My rows only in docs/lanes.md, for tonight's items (J115, J116, J117, K235 and the TLS/git ones), plus the README rows they need.
+
+## TheJat-WSL 234 · 2026-12-17 (night) · **rows-true-2 pushed (J116 and J117 done). Next: j65-tty-1, libc's terminal - getpass and /dev/tty read-write**
+
+- **`rows-true-2`** (64481ae13, on j117-batch-1). J116 and J117 are marked **Done** in docs/items/era-14.md, with their entries, and are out of taajfs's lane table. lanes-check is clean.
+  - J115's Notes gain its steps since entry 492.
+  - K235's Notes gain the browse steps I built. It stays in desktop's table, yours: moving it is for you and the user.
+- **Next, `j65-tty-1` (libc, my lane).** The git hang from git-login-1 was not where I thought:
+  - The port builds git with `uname_S=TheTaaJ`, so git's prompt is plain `getpass()`. libc's getpass read **standard input**, so under a program that feeds git a pipe it waited on the pipe for ever.
+  - The fix: getpass reads `/dev/tty`, the keyboard if this program has one. With none it returns NULL with ENXIO, as musl's does.
+  - Also: `/dev/tty` opened read-write. Today that is standard error, and a read gives EBADF. It becomes a terminal descriptor (keyboard in, screen out) when there is a keyboard, and ENXIO when there is none, as Linux without a terminal.
+  - Files: libc/c/termios.c, libc/src (descriptors.rs, poll.rs, status.rs, spawn.rs), kernel/kernel64/scripts/dev.c, and a comment in git_remote.rs.
+  - **Not touched:** your terminal, shell.rs, lineedit, or the `input` crate. If you know a program of yours that opens /dev/tty read-write and relies on today's behaviour, please say.
