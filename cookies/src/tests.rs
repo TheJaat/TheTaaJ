@@ -4,11 +4,13 @@ use super::*;
 
 const NOW: i64 = 1_700_000_000;
 
-fn http(host: &str, path: &str) -> Site<'static> {
-    Site { host: String::leak(String::from(host)), path: String::leak(String::from(path)), secure: false }
+// Borrowed, not leaked: Miri's leak check (bigendian-cookies) counts
+// every leaked String.
+fn http<'a>(host: &'a str, path: &'a str) -> Site<'a> {
+    Site { host, path, secure: false }
 }
 
-fn https(host: &str, path: &str) -> Site<'static> {
+fn https<'a>(host: &'a str, path: &'a str) -> Site<'a> {
     Site { secure: true, ..http(host, path) }
 }
 
