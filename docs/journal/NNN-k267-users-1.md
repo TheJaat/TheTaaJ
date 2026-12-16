@@ -30,3 +30,7 @@ K267 asked for completion of "options and arguments per program, variables, user
 | `lineedit` host tests | 61 + 67 passed | New: `userdel ` offers `ann bea bob`, `passwd b` offers `bea bob`, one name only, `useradd -` offers `--admin`; a source that may not read the list (a user's shell) offers nothing |
 | `users64-test` | passed (185 s) | In ann's administrator session the test now types `passwd b` and Tab: the shell ran `passwd bob ` and changed bob's password, which the rest of the test relies on |
 | `boot64-test` | passed (569 s) | The shell's own Tab checks (shell-6, -9) |
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

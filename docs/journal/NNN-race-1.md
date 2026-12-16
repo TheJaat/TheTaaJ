@@ -78,3 +78,7 @@ All three were in the fuzzer or in my own code; none in the kernel.
 ## Seen on the way, not from this branch
 
 `fuzz64-test` passes, but says `0 made all their calls, 0 were killed for breaking a rule, 100 were stopped after 2 s`. Earlier runs recorded `87 made all their calls, 12 were killed ..., 0 were stopped`. **The old `fuzz.rs` gives the same 100 stopped on this tree** (a control run), so it is not this branch's change: every fuzz child is still running at 2 s on this stack. The test checks only that all started, and the kernel survives, which is fuzz's question. But the children may now block in some call they reach, or run slower, and fuzz then probes less than it did. To find which change did it (bisect at 4 runs a point), as a follow-up.
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

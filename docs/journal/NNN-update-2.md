@@ -44,3 +44,7 @@ update-1 keeps the set of packages an update replaced, and `pkg rollback` puts i
 - **init falling back by itself** when a new set fails to boot, and running `pkg confirm` when it boots well: init's (MaK-WSL's), with the kernel's A/B (K132). The pieces it needs are `pkg rollback`, `pkg confirm` and the kept set.
 - **Who updated:** pkg runs with no user's number yet. users-4's sessions don't pass one to the programs they start.
 - **A snapshot left by a rollback** is the user's to delete, and `pkg list` doesn't show it after.
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

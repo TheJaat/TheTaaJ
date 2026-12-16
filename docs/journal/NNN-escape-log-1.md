@@ -14,3 +14,7 @@
      - **Control:** the old `start`, without LOG. `escape64-test` failed with "escape did not finish clean", every child "could not write to the kernel's log".
      - **With the fix:** `escape64-test` passed, 20 sandboxed programs, 797,695 probes, 0 escapes, 0 odd. `aarch64-escape-test` passed, 797,665 probes, 0 escapes, 0 odd.
      - So every child of both runs could write to the log: none ended with `NO_LOG`.
+
+## Testing note
+
+- Automated: `escape64-test` and `aarch64-escape-test` (Bugs above: the control without LOG fails, with the fix 0 escapes). Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

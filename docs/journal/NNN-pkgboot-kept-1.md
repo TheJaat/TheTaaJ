@@ -19,3 +19,7 @@
      - **Control:** with the new check taken out, it fails: `tried_first false: Trying(...)`, the old behaviour.
      - `pkg` host tests: 68 passed. The cut-at-every-step tests treat `KeptUnreadable` as a failure, and none of their cuts produces it.
      - `update64-test`: passed (380 s), its automatic rollback boots included.
+
+## Testing note
+
+- Automated: `pkg`'s host tests and `update64-test` with its automatic rollback boots (Bugs above). Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

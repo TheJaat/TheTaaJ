@@ -85,3 +85,7 @@ TheJat-WSL's mail 186 asked for one call in init too: "a service started from a 
 - **A rollback goes back past a set that came up** if an update was made in that set's session: the set kept is the one before (the last confirmed). Mail 189, note 1; changing it would make `pkg rollback` by hand go back one step only.
 - **The shell's half of K106** is TheJat-WSL's draft, to come as a separate commit for my review (mail 289). Until then, a program written into the root (`/ls`) still gets the real `ls`'s names.
 - The test scripts that make their own disks need a `pkgtool sign-bin` line once the shell checks; TheJat-WSL's, after the shell's half.
+
+## Testing note
+
+- Automated: as in "How I checked it" above, on the combined tree. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

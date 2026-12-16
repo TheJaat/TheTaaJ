@@ -30,3 +30,7 @@
      - `hibernate64-test` on `combined-m3-1` with the fix: **6 of 6 passed**. Without it, the same tree: 5 of 7 failed (2 of 2, then 3 of 4 with an unrelated pkgboot change). At 1 in 4 passing, 6 in a row would be a 1-in-4,000 chance.
      - `suspend64-test` (the S3 wake goes through the same `context_resume`): passed, with 1 CPU and with 4.
      - Only x86-64 has hibernation; the other architectures have no such path.
+
+## Testing note
+
+- Automated: `hibernate64-test`, 4 or more runs per point, because it failed 3 runs in 4 (Bugs above). Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

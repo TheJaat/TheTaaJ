@@ -39,3 +39,7 @@ None.
 | `riscv64-disk-test`, `riscv64-pci-test`, alone | passed (42 s, 26 s) | As they run today |
 | As test64 runs them | passed (167 s, shared builds included) | `kernel-riscv64 riscv64-disk` built first; then `make -j3 -o kernel-riscv64 -o riscv64-disk -o user-riscv64 riscv64-test riscv64-disk-test riscv64-pci-test`, the three in parallel |
 | `make test64-list` | lists the three RISC-V parts | |
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

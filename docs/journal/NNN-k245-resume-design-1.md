@@ -49,3 +49,7 @@ hibernate-key-1 seals a lid's (and now a flat battery's, battery-critical-1) hib
 ## Bugs
 
 None (no code).
+
+## Testing note
+
+- A design only, with nothing built and no test. The boot test it will need (a `hibernate-test` disk) is in its steps above.

@@ -50,3 +50,7 @@ power reads the batteries (battery-1) and tells watchers the charge (K159). When
 | `cargo test --lib acpi_battery` (devices) | 10 passed (5 new) | warn, act, off in order; called off by mains and armed again; off and nothing have no second step; no action without the battery as source or a known charge; the setting's words |
 | `thermal64-test`, first run | **failed** | The test bug above |
 | `thermal64-test`, after the fix | passed (344 s, 8 boots) | Boot 8: the setting said; `battery critical: 3% on battery - hibernate in 30 s unless plugged in`; 30 s on, `asking init to hibernate`; init: `power asks to hibernate: hibernate ended with code 3 - no image, staying on` (nobody logged in: the keyring locked); 30 s on, `switching off, through init (still on battery 30 s after: hibernate)`; ACPI S5. Boots 1-7 unchanged (boot 3, a battery at 66%, now also says the setting, and nothing else is done) |
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

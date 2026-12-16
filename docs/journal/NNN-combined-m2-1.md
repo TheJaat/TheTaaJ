@@ -30,3 +30,7 @@ Also checked: every branch above and every branch's kernel commit is an ancestor
 ## Next
 
 The full `make -k test64` of this top, on TheJat-WSL, when the user re-arms it. Each branch keeps its own journal entry; this one only says how they were put together. Nothing merges into `main` without the user's yes.
+
+## Testing note
+
+- Automated: the checks in "How I checked it" above (kernel64-test, netdebug64-test, crypt-root64-test and the rest), on the combined tree. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

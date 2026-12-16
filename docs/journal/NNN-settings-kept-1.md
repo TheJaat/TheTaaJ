@@ -52,3 +52,7 @@ It then reads and watches `audio.volume` (`LEVEL` or `LEVEL muted`) as the displ
 | `screenoff64-test`, control: the write in `set_blank` disabled | **failed**, as it must | `FAIL: the time display blank set was not kept in settingsd`: the test sees a time that is not kept |
 | `screenoff64-test`, restored | passed (56 s) | |
 | `boot64-test` | passed (644 s) | the display's main loop with the second watch, through the whole desktop boot |
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

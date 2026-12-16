@@ -77,3 +77,7 @@ To run at another virtual address, the kernel must be linked position-independen
 - **The loader does not choose a virtual move yet:** it applies the relocations for 0. That is the step after, with a test that two boots run the kernel at two virtual addresses.
 - **The BIOS loader and AArch64** do not move the kernel virtually.
 - gdb with a moved kernel will need the move (`qOffsets`, as the programs' PIEs use since aslr-c-1) once the kernel moves.
+
+## Testing note
+
+- Automated: as in "The test" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

@@ -47,3 +47,7 @@ All on MaK-WSL under KVM:
 | `aarch64-power-test` | passed | `power` still builds and switches off through PSCI |
 | `suspend64-test` | passed | `\_S3` now comes from the interpreter |
 | `thermal64-test` | passed | SSDTs loaded beside the change |
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

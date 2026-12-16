@@ -37,3 +37,7 @@ All on MaK-WSL under KVM, with `hib-fix-1` merged in:
 | `stage2-test` | passed | |
 
 Before `hib-fix-1` was found, `boot64-uefi-test` (884 s) and `uefi-place64-test` had also passed on this step, and both hibernate tests had failed with that bug's fault.
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

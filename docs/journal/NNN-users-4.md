@@ -49,3 +49,7 @@ keyd kept one ring, the system's, and only keyring.admin reached its kept keys: 
 - **A user changing their own password:** their view can't write `/etc`, as in users-3.
 - **A retired ring opened again:** by hand, renaming it back, with the old password.
 - **keyd answers nothing while Argon2id runs** (8 MiB, 3 passes): a log-in's Session waits behind another's, as Unlock did.
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

@@ -35,3 +35,7 @@ At a start, the terminal asks the settings service for the zoom, the panes' layo
 ## Not done
 
 - The terminal still waits before it shows its first window: up to 5 s if settingsd hangs. TheJat-WSL's other suggestion, to open one pane at once and rebuild the layout when the answer comes, would avoid that wait, but is a larger change in term's start.
+
+## Testing note
+
+- Automated: as in "The test" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

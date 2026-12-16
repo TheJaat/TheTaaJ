@@ -19,3 +19,7 @@
 | before (TheJat-WSL, mail 193) | `imaged64-test` fails at `no empty PT_DYNAMIC`, before any boot |
 | `imaged64-test` | **passed**, 135 s: not dynamic, sealed image, refused; through posix_spawn the static chello, chello-interp from its image, the libc.so programs, the missing library refused |
 | `aarch64-imaged-test` | **passed**, 104 s, the same |
+
+## Testing note
+
+- Automated: `imaged64-test` and `aarch64-imaged-test` ("How I checked it" above). Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

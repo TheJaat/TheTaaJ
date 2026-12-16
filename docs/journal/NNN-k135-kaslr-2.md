@@ -73,3 +73,7 @@ Boot 1, with no option, must now run at `0xffffffff80100000` and not say it was 
 - **The move is not the default:** the last step makes `slide=random` the UEFI loader's default (with a way to turn it off for debugging), so `boot64-uefi-test` and every UEFI boot run moved.
 - **The BIOS loader and AArch64** still run the kernel at its linked addresses.
 - **gdb with a moved kernel:** the stub answers `qOffsets` (host-tested), but `gdb64-test` boots the BIOS way, unmoved. A moved gdb boot comes with the default.
+
+## Testing note
+
+- Automated: as in "The test" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

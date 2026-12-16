@@ -54,3 +54,7 @@ They expected rip at `0xffffffff80xxxxxx` and broke at the linked address read f
 - **`netdebug-test.sh`:** its gdb commands are fixed before the boot, so the slide isn't known yet. The breakpoint goes by name (`set language c`, `break *'kernel64::devices::offer'`), moved by gdb. After the run, the kernel's own line gives where `devices::offer` must be, and rip at the stop must be exactly that.
 
 These were the only x86 checks that expected linked addresses. A search of every script found the others are AArch64's (not slid) or already accept either (`log-test.sh`'s peek: "not allowed" or "nothing there").
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

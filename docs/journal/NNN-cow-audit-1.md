@@ -30,3 +30,7 @@ All of it rests on one invariant: **a frame shared with a file or an object is n
 ## Not done
 
 - No test asks `map_memory` for both, since no caller can. The private-mapping tests show the hardening changes nothing that is used.
+
+## Testing note
+
+- An audit: no test of its own. The Dirty COW property is checked by the escape fuzzer (`escape64-test`, `aarch64-escape-test`) and `cow-race-1`'s test, as "What was checked" says. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

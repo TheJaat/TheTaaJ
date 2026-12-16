@@ -51,3 +51,7 @@ No new kernel object, no number anyone can name. The libc's `getpgrp`/`setpgid`/
 |---|---|---|
 | `boot64-test`, first run | **failed** | The new part worked; `fg` gave no keyboard back (Bug 2) |
 | `boot64-test`, after the fix | passed (609 s) | `[1]+ stopped  cat > ttinf` (Ctrl+Z); after `bg`, the SIGTTIN line and the kernel's `stopped by SIGTTIN`; `jobs`: `[1]+ stopped (wants input)  cat > ttinf`; after `fg`, `ttinword` typed reached it: the disk's `ttinf` holds `ttinword` (check-boot.sh). Every other check of the boot (the earlier job-control steps among them) unchanged |
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.

@@ -45,3 +45,7 @@ A new session's first choice starts in its home, and after that the folder last 
 ## Not done here
 
 - **Two sessions at once** (a log-in on two terminals) share the one chooser. The file says the last one to start. That fails safe while a user's session is the latest, and over-grants in one case: an administrator logs in after a user, and the user's still-open programs choose through the whole disk. A chooser per session (started by the log-in, holding the session's `files`) would end that; it needs the display to route choices by session. Written up as a follow-up for the desktop lane.
+
+## Testing note
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `NNN-full-test-fixes-1.md`), with the parts that failed run again.
