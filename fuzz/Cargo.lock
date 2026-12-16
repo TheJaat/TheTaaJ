@@ -29,6 +29,10 @@ name = "crypto"
 version = "0.1.0"
 
 [[package]]
+name = "e1000"
+version = "0.1.0"
+
+[[package]]
 name = "ext4"
 version = "0.1.0"
 
@@ -63,11 +67,14 @@ dependencies = [
  "hid",
  "image",
  "kernel64",
+ "mp3",
  "net",
+ "opus",
  "pattern",
  "ssh",
  "taajfs",
  "usb",
+ "vorbis",
  "wav",
 ]
 
@@ -89,9 +96,14 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "console",
+ "e1000",
  "heap",
  "virtio",
 ]
+
+[[package]]
+name = "mp3"
+version = "0.1.0"
 
 [[package]]
 name = "net"
@@ -102,6 +114,10 @@ dependencies = [
 
 [[package]]
 name = "ntfs"
+version = "0.1.0"
+
+[[package]]
+name = "opus"
 version = "0.1.0"
 
 [[package]]
@@ -132,6 +148,10 @@ version = "0.1.0"
 
 [[package]]
 name = "virtio"
+version = "0.1.0"
+
+[[package]]
+name = "vorbis"
 version = "0.1.0"
 
 [[package]]

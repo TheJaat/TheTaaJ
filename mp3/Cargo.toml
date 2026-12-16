@@ -1,0 +1,8 @@
+[package]
+name = "mp3"
+version = "0.1.0"
+edition = "2021"
+description = "An MP3 decoder (K238): MPEG-1/2/2.5 Audio Layer III from untrusted bytes to PCM, no_std - tested on the host against libmpg123's decoding of LAME's files, and fuzzed (fuzz/)"
+publish = false
+
+[dependencies]

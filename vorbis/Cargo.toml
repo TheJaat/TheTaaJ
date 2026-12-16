@@ -1,0 +1,16 @@
+[package]
+name = "vorbis"
+version = "0.1.0"
+edition = "2021"
+description = "Vorbis I audio in Ogg files decoded to samples, no_std"
+publish = false
+
+[dependencies]
+
+# The host tests run in release (cargo test --release) but keep the
+# checks of a debug build: an overflow on hostile input should fail a
+# test, not wrap silently. Only this crate's own tests see this; a
+# crate that depends on it uses its own profile.
+[profile.release]
+overflow-checks = true
+debug-assertions = true

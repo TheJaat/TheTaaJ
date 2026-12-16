@@ -1,0 +1,8 @@
+[package]
+name = "opus"
+version = "0.1.0"
+edition = "2021"
+description = "Opus audio (RFC 6716) and Ogg Opus files (RFC 7845) decoded to samples, no_std"
+publish = false
+
+[dependencies]

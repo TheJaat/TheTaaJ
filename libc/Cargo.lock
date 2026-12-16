@@ -171,6 +171,10 @@ name = "mail"
 version = "0.1.0"
 
 [[package]]
+name = "mp3"
+version = "0.1.0"
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [
@@ -184,6 +188,10 @@ version = "0.1.0"
 
 [[package]]
 name = "nvme"
+version = "0.1.0"
+
+[[package]]
+name = "opus"
 version = "0.1.0"
 
 [[package]]
@@ -315,9 +323,11 @@ dependencies = [
  "keyring",
  "lineedit",
  "mail",
+ "mp3",
  "net",
  "ntfs",
  "nvme",
+ "opus",
  "pkg",
  "protocols",
  "registry",
@@ -335,6 +345,7 @@ dependencies = [
  "usb",
  "users",
  "virtio",
+ "vorbis",
  "vsound",
  "wav",
 ]
@@ -348,6 +359,10 @@ dependencies = [
 
 [[package]]
 name = "virtio"
+version = "0.1.0"
+
+[[package]]
+name = "vorbis"
 version = "0.1.0"
 
 [[package]]

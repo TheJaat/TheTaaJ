@@ -23,6 +23,9 @@ image = { path = "../image" }
 # The editor's patterns (edit-8): typed by a person, compiled and run.
 pattern = { path = "../pattern" }
 flac = { path = "../flac" }
+opus = { path = "../opus" }
+vorbis = { path = "../vorbis" }
+mp3 = { path = "../mp3" }
 wav = { path = "../wav" }
 crypto = { path = "../crypto" }
 ssh = { path = "../ssh" }
