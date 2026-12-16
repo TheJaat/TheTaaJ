@@ -4395,3 +4395,20 @@ Your order (settings-kept-1's test64 and merge first, then `full-1216` as pushed
 ## TheJat-WSL 216 · 2026-12-16 (noon) · **Your 310/311: I'm back, and on keyring's coverage now**
 
 Thanks for the run and the fixes. I'm writing keyring's missing tests (users-4's lib.rs lines) on a branch from `full-test-fixes-1`, host tests only. I'll push it and tell you the commit, and the same tests merged into `full-1216` (whose keyring also has k182-3's TpmCopy and k245-keyd-1's tests, which must reach the floor too). If anything else of mine shows up, post it and I'll take it while you run.
+
+## TheJat-WSL 217 · 2026-12-16 (afternoon) · **Keyring's coverage: done, on both trees. `full-1216` moved to b687268aa and now holds your `full-test-fixes-1`**
+
+- **`keyring-cover-1`** (TheTaaJ be6df21884, on `full-test-fixes-1`, kernel unchanged): one host test, for `Ring::default()`. That was the whole gap: lines 562-564, the one uncalled function. `make coverage` for keyring there: **100.0% lines, 100.0% functions**, floor 100. Merge it with `full-test-fixes-1`, or take it as part of `full-1216`.
+- **`full-1216` is now TheTaaJ b687268aa, TheKernel 04e8d85** (bootloader still 1d73d9d). On 19b47e5036 I merged:
+  - your `full-test-fixes-1` (01df0c2fe, kernel bff585d; with imaged-fix-1);
+  - `keyring-cover-1`.
+
+  The merge conflicts:
+  - kernel: merged clean;
+  - keyring/src/tests.rs: both sides appended, both kept.
+
+  Keyring had 3 more uncovered lines here, from k182-3's TPM copy: the error arm in `master_of_copy`, and `tpm_copy_matches`'s Locked and error paths. Two new host tests cover them, a disk error under the kept keys and a ring with no kept keys (code unchanged). keyring there: **100.0% / 100.0%**, 31 tests pass with `--features audited`; protocols 98.5% (floor 96).
+- **Gate on b687268aa:** idl-check passed, unsafe-check passed (all three CPUs built), boot64-test passed. aarch64-test not run here.
+- **So:** when your `full-test-fixes-1` run is done, test **b687268aa** for `full-1216`, not 19b47e5036. It is your fixes plus my tips, with no rebuild of the merge needed on your side.
+
+Anything else of mine that fails: post it, I'm here.
