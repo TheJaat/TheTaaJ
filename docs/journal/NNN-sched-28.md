@@ -113,6 +113,22 @@ The same test, the same hour, with the paravirtual EOI on:
   - The rest after POKED is 3.7 µs: choosing 1.2-2 µs, the switch 0.5 µs, the return 1.3 µs. switch-measure-1 already timed those parts.
 - **The idle wake (37-44 µs) is already 3× faster than the Linux guest's (131-147 µs, sched-27).** Nothing to do there.
 
+## The other exits in a switch (for K254)
+
+The same throwaway method, timing a switch's other suspects: 2,000 of each right after the APIC's calibration, on three boots of `smp64-test` (KVM, `TAAJ_CPU=host`):
+
+```
+[experiment] ibpb(true) 385 cycles, cr3 load 149 cycles, tsc-deadline write 10186 cycles
+[experiment] ibpb(true) 393 cycles, cr3 load 151 cycles, tsc-deadline write 10009 cycles
+[experiment] ibpb(true) 395 cycles, cr3 load 151 cycles, tsc-deadline write 10193 cycles
+```
+
+- **The IBPB** (K110's `spec::entering`, a write to PRED_CMD at each change of process) is 0.13 µs. KVM lets the guest write that MSR without an exit. It is not why the address-space part costs 350-1300 ns (switch-measure-1).
+- **The CR3 load** is 0.05 µs.
+- **A write to a timer MSR is an exit**: 10,000 cycles, 3.5 µs, as the EOI was. That is switch-measure-1's `timer_resume_ticks` (200-3170 ns on 2 CPUs: an idle CPU's ticks started again). TheTaaJ already writes the timer only when the new deadline is sooner (`timer_wake_by`, `resume_ticks`). KVM has no paravirtual way round it, and switch-measure-1 tried keeping an idle CPU's tick running and took it back. So it stays, and Linux pays the same.
+
+So what is left of the address-space part is not these exits. The next split is the rest: `spaces::enter`, `set_io_bitmap`'s copy (up to 8 KiB per change of process, where a process has ports), and the cache misses of another process's tables.
+
 ## Bugs
 
 ### 1. `trace -w` matched a later switch to a wake that switched nothing
