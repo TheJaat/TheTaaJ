@@ -1,0 +1,4 @@
+# mail: email (K236) - its settings and /etc/tls from the files, the
+# servers through the network.
+uses files
+uses net

@@ -19,9 +19,14 @@
 //!     whether the output is the screen), and 3 and up (a file by its
 //!     name, offset and flags; a pipe's end as a handle, both in a
 //!     channel of their own, abi::startup::DESCRIPTORS, which libc's
-//!     start reads into the new program's table, descriptors.rs). No
-//!     standard input, though, unless a file action gives it one: a
-//!     keyboard is read by whoever asked for the line;
+//!     start reads into the new program's table, descriptors.rs). And
+//!     this program's standard input, if it is a pipe or a file - not
+//!     if it is the keyboard, which is read by whoever asked for the
+//!     line: a keyboard is handed on only by a file action. (Until
+//!     k260-1 no standard input was handed on at all, and git's remote
+//!     helper, started by `git remote-http` with the pipe git gave it,
+//!     read nothing.) Bytes this program has read from it and not yet
+//!     used stay here, as a stdio buffer's do on Unix;
 //!   - this program's services;
 //!   - this program's namespace: each directory it mounted, at the same
 //!     place (J62, namespace.rs), with the descriptors;
@@ -626,8 +631,10 @@ enum Source {
     Output,
     Error,
     /// A channel end: a pipe's, or a stream opened for the new program;
-    /// `reads` for one to read from.
-    Channel { handle: Handle, reads: bool },
+    /// `reads` for one to read from. A pipe's read end keeps its
+    /// reader: bytes it took from the channel and has not handed out
+    /// go to the new program first (`forwarded`).
+    Channel { handle: Handle, reads: bool, reader: Option<crate::pipes::ReadEnd> },
     /// A file: its channel (with the descriptors that share it), the
     /// name it was opened by, the place, open's flags.
     File { file: crate::descriptors::SharedFile, offset: u64, flags: c_int },
@@ -694,11 +701,13 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let mut table: Vec<(c_int, Source, bool)> = Vec::new();
         for (fd, open) in state.table.iter().enumerate() {
             let source = match open {
-                Some(Open::Input) => None,
+                // This program's own standard input: handed on as Unix's
+                // exec leaves descriptor 0 - but not a keyboard (above).
+                Some(Open::Input) => (!taaj::input_is_keyboard()).then_some(Source::Input),
                 Some(Open::Output) => Some(Source::Output),
                 Some(Open::Error) => Some(Source::Error),
-                Some(Open::PipeRead(end)) => Some(Source::Channel { handle: end.channel.0, reads: true }),
-                Some(Open::PipeWrite(end)) => Some(Source::Channel { handle: end.channel.0, reads: false }),
+                Some(Open::PipeRead(end)) => Some(Source::Channel { handle: end.channel.0, reads: true, reader: Some(end.clone()) }),
+                Some(Open::PipeWrite(end)) => Some(Source::Channel { handle: end.channel.0, reads: false, reader: None }),
                 Some(Open::File(shared)) => {
                     let (offset, flags) = {
                         let file = shared.lock();
@@ -768,7 +777,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     };
                     let stream = stream.map_err(reason)?;
                     opened.push(stream);
-                    set(&mut table, *descriptor, Some(Source::Channel { handle: stream, reads }));
+                    set(&mut table, *descriptor, Some(Source::Channel { handle: stream, reads, reader: None }));
                 }
             }
         }
@@ -786,7 +795,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 };
                 let stream = stream.map_err(reason)?;
                 streams.push(stream);
-                *source = Source::Channel { handle: stream, reads };
+                *source = Source::Channel { handle: stream, reads, reader: None };
             }
         }
         opened.extend(streams);
@@ -796,12 +805,20 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let find = |fd: c_int| table.iter().find(|(n, _, _)| *n == fd).map(|(_, source, _)| source.clone());
         let screen = matches!(find(1), Some(Source::Output)) && taaj::output_is_screen();
         // A handle of the new program's own for what `source` is.
-        let copy = |source: &Source| -> Result<Option<(Handle, bool)>, c_int> {
+        let copy = |fd: c_int, source: &Source| -> Result<Option<(Handle, bool)>, c_int> {
             let (handle, reads) = match source {
                 Source::Input => (taaj::stdin(), true),
                 Source::Output => (taaj::stdout(), false),
                 Source::Error => (taaj::stderr(), false),
-                Source::Channel { handle, reads } => (Some(*handle), *reads),
+                // Only as standard input: the hand-off of a stream this
+                // program has begun to read. An end merely inherited (3
+                // and up) is still this program's to read - git's own
+                // sideband pipe is, while its unpack-objects runs - and
+                // a forwarder would take it away.
+                Source::Channel { reader: Some(reader), .. } if fd == 0 && reader.has_held() => {
+                    return forwarded(reader).map(|handle| Some((handle, true))).map_err(|_| EPERM);
+                }
+                Source::Channel { handle, reads, .. } => (Some(*handle), *reads),
                 Source::File { .. } => return Ok(None),
             };
             // A standard handle this program was not given: the new one
@@ -809,11 +826,18 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
             // keyboard: typed lines go to whoever asked) is refused.
             let Some(handle) = handle else { return Ok(None) };
             let rights = if reads { RECEIVE } else { SEND };
-            taaj::duplicate(handle, rights | DUPLICATE | TRANSFER).map(|copy| Some((copy, reads))).map_err(|_| EPERM)
+            match taaj::duplicate(handle, rights | DUPLICATE | TRANSFER) {
+                Ok(copy) => Ok(Some((copy, reads))),
+                // Standard input handed on only because it is there: if
+                // it cannot be, the new program starts without it, as
+                // before k260-1, rather than not at all.
+                Err(_) if matches!(source, Source::Input) => Ok(None),
+                Err(_) => Err(EPERM),
+            }
         };
         let mut standard = Standard { input: None, output: None, error: None, screen, rest: Vec::new() };
         for (fd, source, _) in &table {
-            let made = match copy(source) {
+            let made = match copy(*fd, source) {
                 Ok(made) => made,
                 Err(code) => {
                     standard.close();
@@ -855,6 +879,50 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let _ = taaj::close(handle);
     }
     made
+}
+
+/// A pipe's read end for a new program's standard input when this
+/// program has already taken bytes from its channel and not handed
+/// them out: a channel message is taken whole, so `read(fd, buf, 12)`
+/// of a 16 KiB message keeps the rest here, where a Unix pipe would
+/// have left it in the pipe for whoever reads next. (git's fetch reads a pack's 12-byte
+/// header and starts `git unpack-objects` on the same pipe for the
+/// rest: K260 found it, "early EOF".) The new program gets a pipe of
+/// its own, and a thread here writes into it the bytes held, then
+/// everything that comes on the old channel, until it ends - so this
+/// program must outlive the reading, as one that waits for its child
+/// does. Only then: an end with nothing held is handed on itself.
+fn forwarded(reader: &crate::pipes::ReadEnd) -> Result<Handle, taaj::Error> {
+    let (tx, rx) = taaj::channel_create()?;
+    let held = reader.take_held();
+    let reader = reader.clone();
+    let work = move || {
+        let mut ok = held.is_empty() || taaj::write_to_stream(tx, &held).is_ok();
+        // On the heap: write_to_stream has a message's room on the stack
+        // too (the first try's 32 KiB stack overflowed).
+        let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        while ok {
+            match taaj::receive(reader.channel.0, &mut message, &mut []) {
+                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
+                    ok = taaj::write_to_stream(tx, &message[1..length]).is_ok();
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = taaj::close(tx);
+    };
+    match taaj::thread::spawn_with(128 * 1024, work) {
+        // Not joined: it ends with the stream, and holds nothing else.
+        Ok(thread) => {
+            core::mem::forget(thread);
+            Ok(rx)
+        }
+        Err(error) => {
+            let _ = taaj::close(rx);
+            Err(error)
+        }
+    }
 }
 
 /// The new program's descriptors beyond 0, 1 and 2 as a channel to hand

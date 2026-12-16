@@ -850,7 +850,7 @@ PACKAGE_VERSION = 0.1.0
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(shell date -u +%Y-%m-%d))
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive mail tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -2389,7 +2389,7 @@ tools-check:
 # miri`) it says so and passes.
 BIGENDIAN_TARGET = s390x-unknown-linux-gnu
 BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
-BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme sdhci usb bluetooth registry syslog acpi heap input hid console gfx gui script
+BIGENDIAN_WHOLE  = kernel/abi net http cookies gitwire virtio ahci e1000 nvme sdhci usb bluetooth registry syslog acpi heap input hid console gfx gui script
 BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto aml)
 HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
 .PHONY: bigendian-test $(BIGENDIAN_PARTS)
@@ -2448,6 +2448,10 @@ kernel64-test:
 	cd protocols && cargo test
 	cd ring && cargo test --release
 	cd net && cargo test
+	cd http && cargo test
+	cd cookies && cargo test
+	cd gitwire && cargo test
+	cd mail && cargo test
 	cd gdbremote && cargo test
 	cd wifi && cargo test
 	cd tls && cargo test --features audited
@@ -4298,6 +4302,30 @@ git64-test: iso64 git64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-test.sh x86_64 $(ISO64_IMG) $(GIT64_LOG).disk $(GIT64_LOG) $(GIT_X86_DIR)/git
 	@echo "git64-test passed"
+else
+	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
+# over SMTP, both TLS from the first byte, to the host's mail-host.py;
+# the message sent comes back and is read again (scripts/mail-test.sh).
+.PHONY: mail64-test
+MAIL64_LOG = $(BUILD_DIR)/mail64.log
+mail64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MAIL64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/mail-test.sh $(ISO64_IMG) $(MAIL64_LOG).disk $(MAIL64_LOG)
+	@echo "mail64-test passed"
+
+# githttp64-test (K260): git on TheTaaJ clones, pushes and fetches over
+# HTTP and HTTPS through git-remote-http, TheTaaJ's own remote helper
+# (user/src/bin/common/git_remote.rs, the gitwire crate), from the
+# host's `git http-backend` (kernel64/scripts/git-http-test.sh).
+.PHONY: githttp64-test
+GITHTTP64_LOG = $(BUILD_DIR)/githttp64.log
+githttp64-test: iso64 git64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-http-test.sh $(ISO64_IMG) $(GITHTTP64_LOG).disk $(GITHTTP64_LOG) $(GIT_X86_DIR)/git $(USER_BIN)
+	@echo "githttp64-test passed"
 else
 	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
 endif

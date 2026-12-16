@@ -1,0 +1,8 @@
+[package]
+name = "mail"
+version = "0.1.0"
+edition = "2021"
+description = "Email (K236): messages written and read (RFC 5322, MIME), sent by SMTP and read by IMAP, over any transport"
+publish = false
+
+[dependencies]

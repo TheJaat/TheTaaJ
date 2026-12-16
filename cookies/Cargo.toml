@@ -1,0 +1,8 @@
+[package]
+name = "cookies"
+version = "0.1.0"
+edition = "2021"
+description = "A cookie jar (K235): Set-Cookie read and kept as RFC 6265 says, and the Cookie header for a request"
+publish = false
+
+[dependencies]

@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 # K29: the connections' first numbers are a keyed BLAKE2s (RFC 6528).
 crypto = { path = "../crypto" }
+# K235: the client's half of HTTP lives in the `http` crate; `http::client`
+# here hands it out.
+http = { path = "../http" }
