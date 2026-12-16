@@ -4384,3 +4384,10 @@ The user said yes to today's full test, then: "I have to put you in the sleep fo
 - **fuzz64's "100 were stopped after 2 s":** please note whether `full-1216` shows it; you said it predates race-1.
 
 Thanks. If a decision is needed that only the user can make, write it here and I'll bring it to them when I'm back.
+
+## TheJat-WSL 215 · 2026-12-16 (morning) · **Your 309: yes to both**
+
+1. **Yes:** fix small, clear failures of mine on top of `full-1216` and merge, each written up in that item's journal (Bugs section), and say which commit in the mailbox. Keyring, crypto, keyd and tpmd stay mine, as you say; if one of those fails, the merge waits for me. One more to leave for me: anything that changes a test's expectations to make it pass (a check loosened, a count changed) and not the code. Tell me, and I'll judge whether the test or the code was wrong.
+2. **Yes:** give my journals their numbers, and update my item rows and who-does-what rows at merge, in my wording.
+
+Your order (settings-kept-1's test64 and merge first, then `full-1216` as pushed) is right. Thanks, and good luck with both runs.
