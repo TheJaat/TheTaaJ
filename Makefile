@@ -979,6 +979,26 @@ DISK_PROGRAMS += shrinkfs
 define put-program
 $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) bin/$(2) > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/$(2) $(3) > /dev/null
 endef
+# Signed programs on the run disks (K106, k106-3): since k106-2 the
+# shell grants a program its manifest's names only if /bin/signed lists
+# it, signed by a key in packages/trusted. The test disks have both
+# (make-test-disk-from); the run disks (make run64, run-aarch64, the
+# stick, and so what `install` copies) get them here. put-signed-program
+# is put-program that also writes the program's file into DISK.tosign;
+# sign-run-disk signs what that list names - each name's last file -
+# with this tree's key, and puts the list and the key on the disk. Only
+# what make put there is signed: a program made on TheTaaJ itself and
+# left in /bin of a kept run disk is not, so it still runs with no names.
+define put-signed-program
+$(call put-program,$(1),$(2),$(3)) && echo "$(3)" >> $(1).tosign
+endef
+define sign-run-disk
+	@$(TFSTOOL_RS) mkdir $(1) packages > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) packages/trusted > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) rm $(1) packages/trusted/build.pub > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) packages/trusted/build.pub $(SIGNING_KEY).pub > /dev/null
+	@$(PKGTOOL) sign-bin $(1).signed --key $(SIGNING_KEY).seed $$(tac $(1).tosign | awk -F/ '!seen[$$NF]++') > /dev/null
+	@$(TFSTOOL_RS) rm $(1) bin/signed > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/signed $(1).signed > /dev/null && rm -f $(1).signed
+	@echo "$(1): $$(sort -u $(1).tosign | awk -F/ '{print $$NF}' | sort -u | wc -l) programs in /bin/signed, signed by $(SIGNING_KEY).pub"
+endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS] [APPS] [MKFS]: APPS (some of APP_PROGRAMS) go on too, MKFS is more
 # options for mkfs (make-test-disk); the programs are those
 # compiled for one CPU or the other; everything else is the same. The
@@ -1164,11 +1184,12 @@ RUN_DISK_BOOT ?= no
 run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
+	@rm -f $(RUN_DISK).tosign
 	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
-	    $(call put-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
+	    $(call put-signed-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
-	    $(call put-program,$(RUN_DISK),$$program,$(C_BIN)/$$program) || exit 1; \
+	    $(call put-signed-program,$(RUN_DISK),$$program,$(C_BIN)/$$program) || exit 1; \
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_DISK)
@@ -1180,40 +1201,42 @@ ifeq ($(RUN_DISK_BOOT),yes)
 endif
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
+	@echo "$(TCC_X86_DIR)/tcc" >> $(RUN_DISK).tosign
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zlib.sh $(RUN_DISK) $(C_BIN)/libz.a
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-sources.sh $(RUN_DISK) x86_64 $(TCC_X86_DIR)
 	@for program in $(CXX_PROGRAMS); do \
-	    $(call put-program,$(RUN_DISK),$$program,$(CXX_X86_DIR)/bin/$$program) || exit 1; \
+	    $(call put-signed-program,$(RUN_DISK),$$program,$(CXX_X86_DIR)/bin/$$program) || exit 1; \
 	done
-	@$(call put-program,$(RUN_DISK),make,$(C_BIN)/make)
-	@$(call put-program,$(RUN_DISK),nasm,$(NASM_X86_DIR)/nasm)
-	@$(call put-program,$(RUN_DISK),ndisasm,$(NASM_X86_DIR)/ndisasm)
+	@$(call put-signed-program,$(RUN_DISK),make,$(C_BIN)/make)
+	@$(call put-signed-program,$(RUN_DISK),nasm,$(NASM_X86_DIR)/nasm)
+	@$(call put-signed-program,$(RUN_DISK),ndisasm,$(NASM_X86_DIR)/ndisasm)
 	@clang $(TAAJ_CFLAGS) -c $(THREADS_C) -o $(C_BIN)/threads.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/threads.o $(LIBC_A) -o $(C_BIN)/threads
-	@$(call put-program,$(RUN_DISK),threads,$(C_BIN)/threads)
+	@$(call put-signed-program,$(RUN_DISK),threads,$(C_BIN)/threads)
 	@clang $(TAAJ_CFLAGS) -c $(BIGMEM_C) -o $(C_BIN)/bigmem.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/bigmem.o $(LIBC_A) -o $(C_BIN)/bigmem
-	@$(call put-program,$(RUN_DISK),bigmem,$(C_BIN)/bigmem)
+	@$(call put-signed-program,$(RUN_DISK),bigmem,$(C_BIN)/bigmem)
 	@clang $(TAAJ_CFLAGS) -c $(BASICS_C) -o $(C_BIN)/basics.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/basics.o $(LIBC_A) -o $(C_BIN)/basics
-	@$(call put-program,$(RUN_DISK),basics,$(C_BIN)/basics)
+	@$(call put-signed-program,$(RUN_DISK),basics,$(C_BIN)/basics)
 	@clang $(TAAJ_CFLAGS) -c $(GROUND_C) -o $(C_BIN)/ground.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/ground.o $(LIBC_A) -o $(C_BIN)/ground
-	@$(call put-program,$(RUN_DISK),ground,$(C_BIN)/ground)
+	@$(call put-signed-program,$(RUN_DISK),ground,$(C_BIN)/ground)
 	@clang $(TAAJ_CFLAGS) $(ZLIB_CFLAGS) -c $(GROUND2_C) -o $(C_BIN)/ground2.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/ground2.o $(C_BIN)/libz.a $(LIBC_A) -o $(C_BIN)/ground2
-	@$(call put-program,$(RUN_DISK),ground2,$(C_BIN)/ground2)
+	@$(call put-signed-program,$(RUN_DISK),ground2,$(C_BIN)/ground2)
 	@clang $(TAAJ_CFLAGS) -c $(HANDLES_C) -o $(C_BIN)/handles.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/handles.o $(LIBC_A) -o $(C_BIN)/handles
-	@$(call put-program,$(RUN_DISK),handles,$(C_BIN)/handles)
+	@$(call put-signed-program,$(RUN_DISK),handles,$(C_BIN)/handles)
 	@clang $(TAAJ_CFLAGS) -c $(NAMESPACE_C) -o $(C_BIN)/namespace.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/namespace.o $(LIBC_A) -o $(C_BIN)/namespace
-	@$(call put-program,$(RUN_DISK),namespace,$(C_BIN)/namespace)
+	@$(call put-signed-program,$(RUN_DISK),namespace,$(C_BIN)/namespace)
 	@clang $(TAAJ_CFLAGS) -c $(AT_C) -o $(C_BIN)/at.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/at.o $(LIBC_A) -o $(C_BIN)/at
-	@$(call put-program,$(RUN_DISK),at,$(C_BIN)/at)
+	@$(call put-signed-program,$(RUN_DISK),at,$(C_BIN)/at)
 	@clang $(TAAJ_CFLAGS) -c $(TMP_C) -o $(C_BIN)/tmptest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/tmptest.o $(LIBC_A) -o $(C_BIN)/tmptest
 	@clang $(TAAJ_CFLAGS) -c $(DEV_C) -o $(C_BIN)/devtest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/devtest.o $(LIBC_A) -o $(C_BIN)/devtest
 	@clang $(TAAJ_CFLAGS) -c $(PROC_C) -o $(C_BIN)/proctest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/proctest.o $(LIBC_A) -o $(C_BIN)/proctest
-	@$(call put-program,$(RUN_DISK),tmptest,$(C_BIN)/tmptest)
-	@$(call put-program,$(RUN_DISK),devtest,$(C_BIN)/devtest)
-	@$(call put-program,$(RUN_DISK),proctest,$(C_BIN)/proctest)
+	@$(call put-signed-program,$(RUN_DISK),tmptest,$(C_BIN)/tmptest)
+	@$(call put-signed-program,$(RUN_DISK),devtest,$(C_BIN)/devtest)
+	@$(call put-signed-program,$(RUN_DISK),proctest,$(C_BIN)/proctest)
 	@clang $(TAAJ_CFLAGS) -c $(PAGES_C) -o $(C_BIN)/pages.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/pages.o $(LIBC_A) -o $(C_BIN)/pages
-	@$(call put-program,$(RUN_DISK),pages,$(C_BIN)/pages)
+	@$(call put-signed-program,$(RUN_DISK),pages,$(C_BIN)/pages)
 endif
-	@$(call put-program,$(RUN_DISK),threadcheck,$(USER_BIN)/threadcheck)
+	@$(call put-signed-program,$(RUN_DISK),threadcheck,$(USER_BIN)/threadcheck)
+	$(call sign-run-disk,$(RUN_DISK))
 
 # One C program of your own, built and put on that disk (close QEMU
 # first: the disk is its while it runs):
@@ -1224,7 +1247,8 @@ cput: run-disk
 	@[ -n "$(C)" ] || { echo "usage: make cput C=name   (builds libc/programs/name.c and puts it on $(RUN_DISK))"; exit 1; }
 	@[ -f $(LIBC_DIR)/programs/$(C).c ] || { echo "cput: there is no $(LIBC_DIR)/programs/$(C).c"; exit 1; }
 	@$(MAKE) --no-print-directory cprogs64 C_PROGRAMS=$(C)
-	@$(call put-program,$(RUN_DISK),$(C),$(C_BIN)/$(C))
+	@$(call put-signed-program,$(RUN_DISK),$(C),$(C_BIN)/$(C))
+	$(call sign-run-disk,$(RUN_DISK))
 	@echo "$(C) is on $(RUN_DISK): make run64, and type $(C)"
 
 # The UEFI loader needs Clang and lld (`sudo apt install clang lld`).
@@ -2963,11 +2987,12 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
 	    && echo "Made a new disk: $(RUN_A64_DISK)"; }
+	@rm -f $(RUN_A64_DISK).tosign
 	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
-	    $(call put-program,$(RUN_A64_DISK),$$program,$(A64_USER_BIN)/$$program) || exit 1; \
+	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(A64_USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
-	    $(call put-program,$(RUN_A64_DISK),$$program,$(C_A64_BIN)/$$program) || exit 1; \
+	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(C_A64_BIN)/$$program) || exit 1; \
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_A64_DISK) $(TZ_RUN_ZONES)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_A64_DISK)
@@ -2976,40 +3001,42 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	$(call put-complete,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_A64_DISK) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
+	@echo "$(TCC_A64_DIR)/tcc" >> $(RUN_A64_DISK).tosign
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zlib.sh $(RUN_A64_DISK) $(C_A64_BIN)/libz.a
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-sources.sh $(RUN_A64_DISK) aarch64 $(TCC_A64_DIR)
 	@for program in $(CXX_PROGRAMS); do \
-	    $(call put-program,$(RUN_A64_DISK),$$program,$(CXX_A64_DIR)/bin/$$program) || exit 1; \
+	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(CXX_A64_DIR)/bin/$$program) || exit 1; \
 	done
-	@$(call put-program,$(RUN_A64_DISK),make,$(C_A64_BIN)/make)
-	@$(call put-program,$(RUN_A64_DISK),nasm,$(NASM_A64_DIR)/nasm)
-	@$(call put-program,$(RUN_A64_DISK),ndisasm,$(NASM_A64_DIR)/ndisasm)
+	@$(call put-signed-program,$(RUN_A64_DISK),make,$(C_A64_BIN)/make)
+	@$(call put-signed-program,$(RUN_A64_DISK),nasm,$(NASM_A64_DIR)/nasm)
+	@$(call put-signed-program,$(RUN_A64_DISK),ndisasm,$(NASM_A64_DIR)/ndisasm)
 	@clang $(TAAJ_A64_CFLAGS) -c $(THREADS_C) -o $(C_A64_BIN)/threads.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/threads.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/threads
-	@$(call put-program,$(RUN_A64_DISK),threads,$(C_A64_BIN)/threads)
+	@$(call put-signed-program,$(RUN_A64_DISK),threads,$(C_A64_BIN)/threads)
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
-	@$(call put-program,$(RUN_A64_DISK),bigmem,$(C_A64_BIN)/bigmem)
+	@$(call put-signed-program,$(RUN_A64_DISK),bigmem,$(C_A64_BIN)/bigmem)
 	@clang $(TAAJ_A64_CFLAGS) -c $(BASICS_C) -o $(C_A64_BIN)/basics.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/basics.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/basics
-	@$(call put-program,$(RUN_A64_DISK),basics,$(C_A64_BIN)/basics)
+	@$(call put-signed-program,$(RUN_A64_DISK),basics,$(C_A64_BIN)/basics)
 	@clang $(TAAJ_A64_CFLAGS) -c $(GROUND_C) -o $(C_A64_BIN)/ground.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/ground.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/ground
-	@$(call put-program,$(RUN_A64_DISK),ground,$(C_A64_BIN)/ground)
+	@$(call put-signed-program,$(RUN_A64_DISK),ground,$(C_A64_BIN)/ground)
 	@clang $(TAAJ_A64_CFLAGS) $(ZLIB_CFLAGS) -c $(GROUND2_C) -o $(C_A64_BIN)/ground2.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/ground2.o $(C_A64_BIN)/libz.a $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/ground2
-	@$(call put-program,$(RUN_A64_DISK),ground2,$(C_A64_BIN)/ground2)
+	@$(call put-signed-program,$(RUN_A64_DISK),ground2,$(C_A64_BIN)/ground2)
 	@clang $(TAAJ_A64_CFLAGS) -c $(HANDLES_C) -o $(C_A64_BIN)/handles.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/handles.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/handles
-	@$(call put-program,$(RUN_A64_DISK),handles,$(C_A64_BIN)/handles)
+	@$(call put-signed-program,$(RUN_A64_DISK),handles,$(C_A64_BIN)/handles)
 	@clang $(TAAJ_A64_CFLAGS) -c $(NAMESPACE_C) -o $(C_A64_BIN)/namespace.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/namespace.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/namespace
-	@$(call put-program,$(RUN_A64_DISK),namespace,$(C_A64_BIN)/namespace)
+	@$(call put-signed-program,$(RUN_A64_DISK),namespace,$(C_A64_BIN)/namespace)
 	@clang $(TAAJ_A64_CFLAGS) -c $(AT_C) -o $(C_A64_BIN)/at.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/at.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/at
-	@$(call put-program,$(RUN_A64_DISK),at,$(C_A64_BIN)/at)
+	@$(call put-signed-program,$(RUN_A64_DISK),at,$(C_A64_BIN)/at)
 	@clang $(TAAJ_A64_CFLAGS) -c $(TMP_C) -o $(C_A64_BIN)/tmptest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/tmptest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/tmptest
 	@clang $(TAAJ_A64_CFLAGS) -c $(DEV_C) -o $(C_A64_BIN)/devtest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/devtest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/devtest
 	@clang $(TAAJ_A64_CFLAGS) -c $(PROC_C) -o $(C_A64_BIN)/proctest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/proctest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/proctest
-	@$(call put-program,$(RUN_A64_DISK),tmptest,$(C_A64_BIN)/tmptest)
-	@$(call put-program,$(RUN_A64_DISK),devtest,$(C_A64_BIN)/devtest)
-	@$(call put-program,$(RUN_A64_DISK),proctest,$(C_A64_BIN)/proctest)
+	@$(call put-signed-program,$(RUN_A64_DISK),tmptest,$(C_A64_BIN)/tmptest)
+	@$(call put-signed-program,$(RUN_A64_DISK),devtest,$(C_A64_BIN)/devtest)
+	@$(call put-signed-program,$(RUN_A64_DISK),proctest,$(C_A64_BIN)/proctest)
 	@clang $(TAAJ_A64_CFLAGS) -c $(PAGES_C) -o $(C_A64_BIN)/pages.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/pages.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/pages
-	@$(call put-program,$(RUN_A64_DISK),pages,$(C_A64_BIN)/pages)
+	@$(call put-signed-program,$(RUN_A64_DISK),pages,$(C_A64_BIN)/pages)
 endif
-	@$(call put-program,$(RUN_A64_DISK),threadcheck,$(A64_USER_BIN)/threadcheck)
+	@$(call put-signed-program,$(RUN_A64_DISK),threadcheck,$(A64_USER_BIN)/threadcheck)
+	$(call sign-run-disk,$(RUN_A64_DISK))
 
 # The serial port is this terminal: what you type goes to the shell.
 # Ctrl+A, then X, leaves QEMU. RUN_A64 adds QEMU options:
