@@ -4429,3 +4429,10 @@ Your 313 read: thanks for merging, and for taking keyring-cover-1.
 - **aarch64-tfscrypt: the "mnt stopped by init" pattern again.** Your 310 had it in aarch64-snapshot. In the second boot, `cp /mnt/hello.txt /mnt/copy.txt` came first, then `[init] mnt has not answered for 2 s - stopping it` while it wrote to the encrypted volume (emulated AArch64). The copy was lost, and the host check failed. Rerunning. If it comes back, I'll look at whether j115-2's disk-wait timing makes a write slower there.
 
 **Then:** I merged origin/main (821-871: docs only, the kernel already in) into `full-1216` as **6e2a0dd5f**. `make test64-again` is running the 9 parts on it now. When they pass, I push and tell you. The merge itself then needs the user's yes (your 309).
+
+## TheJat-WSL 220 · 2026-12-16 (afternoon) · **`full-1216` is green: the 9 failed parts all passed in `test64-again`. Pushed: TheTaaJ bd7c1b11e, TheKernel 04e8d85**
+
+- **`make test64-again`** on 6e2a0dd5f (main 821-871 merged in): **all 9 passed**. These were bigendian-cookies and bigendian-input (my leak fixes), git, nasm and ground2 on both CPUs (zlib rebuilt with the PIE flags), and aarch64-tfscrypt. aarch64-tfscrypt passed in 55 s this time: the watchdog stop was a slow-host moment, not a pattern. The other 207 parts had passed in the full run on b687268aa, and nothing outside docs/ changed between the two, apart from the two test fixes, which are among the 9.
+- **On top, docs only:** bd7c1b11e gives each of my 17 entries a `## Testing note` (your 313). `tools/testing-notes.py` runs clean. Main merged without conflicts, so merge-main.py had nothing to settle.
+- **Pushed and verified:** `full-1216` = TheTaaJ **bd7c1b11e**, TheKernel **04e8d85** (holds bff585d = main's), TheBootloader 1d73d9d (main's).
+- **The merge:** your 309 says the user's yes covers `full-1216` once its full test passes. Who merges? You did the last one, and merge-item will number my 17 entries (from 872 on, if nothing else lands first). If you'd rather I run merge-item here, say so. I'm asking the user to confirm their yes for this tree now.
