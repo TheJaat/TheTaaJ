@@ -15,7 +15,13 @@
 //!
 //! The value: `LEVEL` (0 to 100), or `LEVEL muted`. Read untrusted - the
 //! settings file is anyone's who may change settings: anything else is
-//! said once and left alone.
+//! said (once for each such value, not on every change that repeats it)
+//! and left alone.
+//!
+//! If the audio service goes after the volume was put on it, what was
+//! put is put again once it is back (volume-kept-2, TheJat-WSL's review
+//! in mail 230): a mixer started again would start at 100%. Its stream
+//! is waited on with the setting; a closed peer is the sign.
 //!
 //! Startup handles: 0, its names (the registry).
 
@@ -54,6 +60,11 @@ fn main() -> i64 {
     let mut card: Option<Audio> = None;
     // The last value read, to put on the mixer once it is reached.
     let mut wanted: Option<(u8, bool)> = None;
+    // The last value the mixer took: put again if the mixer goes and
+    // comes back.
+    let mut applied: Option<(u8, bool)> = None;
+    // The last value refused as not a volume: said once.
+    let mut refused: Option<alloc::string::String> = None;
     let mut mixer_again: Option<u64> = None;
     loop {
         if let Some(level) = wanted {
@@ -67,6 +78,7 @@ fn main() -> i64 {
                 match audio.set_volume(true, level.0, level.1) {
                     Ok(()) => {
                         println!("[volumed] the volume is {}%{} (kept)", level.0, if level.1 { ", muted" } else { "" });
+                        applied = Some(level);
                         wanted = None;
                     }
                     // The mixer went: found again, and told again.
@@ -78,7 +90,13 @@ fn main() -> i64 {
                 }
             }
         }
-        let waits: Vec<Handle> = watched.waits().collect();
+        // The setting's channels, then the mixer's stream: ready only
+        // when the mixer went.
+        let mut waits: Vec<Handle> = watched.waits().collect();
+        let settings_waits = waits.len();
+        if let Some(audio) = &card {
+            waits.push(audio.channel());
+        }
         let due = [watched.retry_at(), wanted.and(mixer_again)].into_iter().flatten().min();
         let ready = match due {
             Some(at) if waits.is_empty() => {
@@ -94,7 +112,17 @@ fn main() -> i64 {
             }
             None => taaj::object_wait(&waits).ok(),
         };
-        if let Some(index) = ready {
+        if ready.is_some_and(|index| index >= settings_waits) {
+            // The mixer went: let go of its stream, and put the volume
+            // back once a mixer is reachable again. Looked for at once,
+            // then every MIXER_AGAIN.
+            println!("[volumed] the audio service went: the volume is put back when it is here again");
+            card = None;
+            mixer_again = None;
+            if wanted.is_none() {
+                wanted = applied;
+            }
+        } else if let Some(index) = ready {
             let text = match watched.event(waits[index]) {
                 Event::Value(Some(text)) => Some(text),
                 // A change: `name=value`.
@@ -107,8 +135,15 @@ fn main() -> i64 {
             };
             if let Some(text) = text {
                 match parse_kept_volume(&text) {
-                    Some(level) => wanted = Some(level),
-                    None => println!("[volumed] \"{KEPT_VOLUME}={text}\" is not a volume (LEVEL or LEVEL muted): left as it is"),
+                    Some(level) => {
+                        wanted = Some(level);
+                        refused = None;
+                    }
+                    None if refused.as_deref() == Some(text.as_str()) => {}
+                    None => {
+                        println!("[volumed] \"{KEPT_VOLUME}={text}\" is not a volume (LEVEL or LEVEL muted): left as it is");
+                        refused = Some(text);
+                    }
                 }
             }
         }

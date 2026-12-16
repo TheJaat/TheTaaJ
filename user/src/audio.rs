@@ -105,6 +105,13 @@ impl Audio {
         }
     }
 
+    /// The channel to the audio service, to wait on (volume-kept-2): it
+    /// is ready when the service went (a closed peer), since answers
+    /// come on channels of their own and nothing else is sent on it.
+    pub fn channel(&self) -> Handle {
+        self.driver
+    }
+
     /// One request, its answer's status, and the answer's payload in
     /// `reply` (its length).
     fn ask(&self, request: &[u8], reply: &mut [u8; 160]) -> Result<usize, AudioError> {
