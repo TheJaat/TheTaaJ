@@ -1059,11 +1059,11 @@ impl Found {
 /// check (before version 8) are not kept.
 ///
 /// A miss reads and parses a whole chain of directory blocks: once the
-/// same version of a directory is read a second time, every name in the
-/// chain is kept, not only the one asked for (`BULK_MAX` at most, and
-/// only if they fit), so a directory's names cost one parse, not one
-/// each - and a create's or a removal's single look, just before the
-/// directory changes, costs no more than before.
+/// same version of a directory is read a second time for a name it has,
+/// every name in the chain is kept, not only the one asked for
+/// (`BULK_MAX` at most, and only if they fit), so a directory's names
+/// cost one parse, not one each - and a create's or a removal's look,
+/// just before the directory changes, costs no more than before.
 #[derive(Default)]
 struct NameCache {
     dirs: BTreeMap<Ptr, BTreeMap<Vec<u8>, Option<Found>>>,
@@ -1729,10 +1729,14 @@ impl<D: BlockDevice> Volume<D> {
         // Every name the chain read has, kept: one parse for them all -
         // once this version of the directory is read a second time (a
         // create's or a removal's one look, before it changes the
-        // directory, would drop them all at once), and if they fit, so a
-        // big directory never pushes out the rest.
+        // directory, would drop them all at once), for a name it has,
+        // and if they fit, so a big directory never pushes out the rest.
+        // Names kept answer only names that are there, and a miss is
+        // most often a create's look - the second of its version when
+        // nothing changed the directory since the last file was opened
+        // (a 0 B file's open(O_CREAT) paid this parse each time: j115-6).
         let again = self.names.dirs.contains_key(&first);
-        if again && chain.len() <= BULK_MAX && self.names.has_room(chain.len() + 1) {
+        if again && found.is_some() && chain.len() <= BULK_MAX && self.names.has_room(chain.len() + 1) {
             for entry in &chain {
                 self.names.put_bytes(first, entry.name_bytes(), Some(*entry));
             }
@@ -15196,6 +15200,31 @@ mod tests {
         v.roll_back("s").unwrap();
         assert_eq!(v.lookup("a").unwrap().size, 6);
         assert!(matches!(v.lookup("b"), Err(Error::NotFound)));
+    }
+
+    /// The second read of one version of a directory keeps all its
+    /// names if the name looked for is there - a reader's look - and only
+    /// its own answer if not: most misses are a create's look, and the
+    /// directory changes next, dropping them all (j115-6: each 0 B file
+    /// made paid a parse of the whole chain).
+    #[test]
+    fn a_second_read_keeps_every_name_only_when_it_finds_its_name() {
+        let mut v = served();
+        v.make_directory("d").unwrap();
+        for n in 0..5 {
+            v.put(&format!("d/f{n}"), b"x").unwrap();
+        }
+        let d = v.lookup("d").unwrap();
+        assert!(v.hashed_index((d.inode, d.check)).unwrap().is_none(), "one chain, not buckets");
+        v.lookup("d/f0").unwrap();
+        let kept = v.names.count;
+        assert!(matches!(v.lookup("d/absent"), Err(Error::NotFound)));
+        assert_eq!(v.names.count, kept + 1, "a miss keeps its own answer, nothing more");
+        v.lookup("d/f1").unwrap();
+        assert!(v.names.count >= kept + 5, "a second read that finds its name keeps the chain's");
+        let (_, misses) = v.name_cache_counts();
+        assert_eq!(v.lookup("d/f4").unwrap().size, 1);
+        assert_eq!(v.name_cache_counts().1, misses, "answered from the names kept");
     }
 
     #[test]

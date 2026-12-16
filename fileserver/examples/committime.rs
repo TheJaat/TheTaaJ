@@ -12,10 +12,17 @@
 //! 90th percentile of a file's time, in µs, for the first files and the
 //! last.
 //!
+//!   FS=1 cargo run --release --example committime [FILES]
+//!
+//! does each file as `fs` does for a program's open(O_CREAT), write and
+//! close: the changes held (`hold`), OPEN's stat, an empty write that
+//! makes the file and the stat answered; then the WRITE and the commit of
+//! what was held - each part timed apart.
+//!
 //!   PROFILE=OUT RUSTFLAGS="-C force-frame-pointers=yes" \
 //!       cargo run --release --example committime 20000
 //!
-//! (x86_64 Linux only) also samples where the time goes: SIGPROF every
+//! (x86_64 Linux only) PROFILE also samples where the time goes: SIGPROF every
 //! 200 µs of CPU, the interrupted instruction and the return addresses up
 //! the frame pointers, written to OUT a sample a line ("S rip ret ret
 //! ...", hexadecimal) after the program's name and base, for
@@ -50,6 +57,14 @@ fn main() {
         sampler::start();
     }
     let blocks = BLOCKS.max((files as u32) * 4);
+    if std::env::var("FS").is_ok() {
+        as_fs_does(files, blocks);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(out) = profile {
+            sampler::stop_and_write(&out);
+        }
+        return;
+    }
     println!("| File | made (µs, median / p90), files 0-100 | files {}-{} |", files - 100, files);
     println!("|---|---|---|");
     for size in [0usize, 100, 4096] {
@@ -72,6 +87,39 @@ fn main() {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(out) = profile {
         sampler::stop_and_write(&out);
+    }
+}
+
+/// Each file as `fs` makes it for open(O_CREAT), write, close (FS=1).
+fn as_fs_does(files: usize, blocks: u32) {
+    use fileserver::protocol::APPEND;
+    println!("| File | OPEN with CREATE (µs, median / p90), last 100 | WRITE and the commit, last 100 |");
+    println!("|---|---|---|");
+    for size in [0usize, 100, 4096] {
+        let mut device = MemDevice::new(blocks);
+        ok(taajfs::volume::format(&mut device, blocks), "format");
+        let mut store = ok(DiskStore::mount(Cache::new(device, CACHE_BLOCKS)), "mount");
+        ok(store.make_directory("small"), "mkdir small");
+        let data = vec![b'x'; size];
+        let (mut opens, mut writes) = (Vec::with_capacity(files), Vec::with_capacity(files));
+        for n in 0..files {
+            let name = format!("small/f{n:05}");
+            let start = Instant::now();
+            store.hold();
+            assert!(store.stat(&name).is_err(), "{name} is new");
+            ok(store.write(&name, APPEND, &[]), "the empty write that makes it");
+            ok(store.stat(&name), "OPEN's answer");
+            let opened = Instant::now();
+            if size > 0 {
+                ok(store.write(&name, 0, &data), "WRITE");
+            }
+            ok(store.commit_held(), "the commit");
+            opens.push((opened - start).as_secs_f64() * 1e6);
+            writes.push(opened.elapsed().as_secs_f64() * 1e6);
+        }
+        let (open_median, open_p90) = spread(&mut opens[files - 100..].to_vec());
+        let (write_median, write_p90) = spread(&mut writes[files - 100..].to_vec());
+        println!("| {size} B | {open_median:.1} / {open_p90:.1} | {write_median:.1} / {write_p90:.1} |");
     }
 }
 
