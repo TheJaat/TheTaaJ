@@ -339,9 +339,26 @@ const IN_FLIGHT: usize = 4;
 
 const BLOCK_SECTORS: u64 = (taajfs::format::BLOCK_SIZE / block::SECTOR) as u64;
 
+/// Whether a request of this process found the driver gone (its channel
+/// closed): the driver died, and init starts another. fs reads it when a
+/// write failed (`driver_stopped`): a driver that stopped is not a disk
+/// that refuses writes, and is no reason to leave the disk alone (K215's
+/// rest after a refused write, disk-gone-1; found by kill64-test).
+static DRIVER_STOPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether a request of this process found the disk's driver gone.
+pub fn driver_stopped() -> bool {
+    DRIVER_STOPPED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn device_error(what: &'static str) -> impl Fn(DiskError) -> taajfs::DeviceError {
     move |error| taajfs::DeviceError {
-        what,
+        what: {
+            if error == DiskError::Unreachable(Error::PeerClosed) {
+                DRIVER_STOPPED.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
+            what
+        },
         code: match error {
             DiskError::Refused(status) => Some(i64::from(status)),
             DiskError::Unreachable(_) => None,

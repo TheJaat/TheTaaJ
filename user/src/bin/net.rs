@@ -728,11 +728,13 @@ impl Service {
     fn take_back(&mut self) {
         let Some(hold) = self.hold.take() else { return };
         let (mut sockets, mut listeners, mut lost) = (0, 0, 0);
-        let taken = |name: &str| {
-            let kept = hold.take(name);
-            hold.forget(name);
-            kept
-        };
+        // A copy: what is kept stays kept, as it is, for the next. Taken,
+        // forgotten and kept again, it was 24 keeps at once while init
+        // started this service; init's queue filled, the keeps were
+        // refused, and the sockets were gone after the next crash
+        // (e1000-64-tcp-test, the full test of 2026-12-16). Only what is
+        // not served again is forgotten, below.
+        let taken = |name: &str| hold.take(name);
         let mut held = alloc::vec::Vec::new();
         for name in hold.list("udp.") {
             held.extend(taken(&name).map(|kept| (true, name, kept)));
@@ -749,7 +751,6 @@ impl Service {
                         Some(slot) => {
                             let socket = Socket { port, channel, six: six == 1 };
                             self.sockets[slot] = Some(socket);
-                            keep_socket(Some(&hold), &socket);
                             sockets += 1;
                             true
                         }
@@ -762,7 +763,6 @@ impl Service {
                         Some(slot) => {
                             let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1 };
                             self.listeners[slot] = Some(listener);
-                            keep_listener(Some(&hold), &listener);
                             listeners += 1;
                             true
                         }
@@ -775,6 +775,7 @@ impl Service {
                 for handle in handles {
                     let _ = taaj::close(handle);
                 }
+                hold.forget(&name);
                 lost += 1;
             }
         }

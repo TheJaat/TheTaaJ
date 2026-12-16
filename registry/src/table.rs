@@ -723,6 +723,22 @@ mod tests {
         assert_eq!(table.release(), vec![74]);
     }
 
+    #[test]
+    fn two_names_for_one_given_handle_keep_one_copy() {
+        // A session narrowed with two names for its view: the handle is
+        // kept once, and both names say "#0".
+        let mut table = with_login();
+        table.give(2, "ann", vec![("files", 50, 1)], &[], 300).unwrap();
+        table.narrow(3, "two", &[("files", "files"), ("home", "files")], 301).unwrap();
+        assert_eq!(table.given_of(4), [&50]);
+        let two = table.describe(4).unwrap();
+        assert_eq!(two.split(|&b| b == 0).filter(|word| *word == b"#0").count(), 2);
+        let mut again = with_login();
+        assert_eq!(again.restore_given(&two, 400, vec![(70, 1)]), Ok(()));
+        assert_eq!(again.lookup(3, "home"), Ok((&70, 1)));
+        assert_eq!(again.lookup(3, "files"), Ok((&70, 1)));
+    }
+
     /// K78: a stick's name withdrawn when it is pulled out, and given
     /// again when it is put back. The table hands the old handle back
     /// (for the registry to close its copy), clients' namespaces keep

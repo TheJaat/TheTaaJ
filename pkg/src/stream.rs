@@ -112,12 +112,12 @@ impl Check {
         self.digest.finish_into(&mut digest);
         let signer = signature::check_block::<S>(CONTEXT, &digest, block, trusted, policy).map_err(Error::Signature)?;
         let mut reader = Reader { bytes: &self.front };
-        let (header, manifest, rows) = match table(&mut reader) {
-            // Cut off by FRONT_MAX, not by the package's end: more than
-            // this format allows before the files.
-            Err(Error::Truncated) if self.front.len() == FRONT_MAX && self.signed > FRONT_MAX as u64 => return Err(Error::TooBig),
-            other => other?,
-        };
+        // FRONT_MAX is the most every field may be, added up, so a table
+        // the format allows is never cut off by it: what table() refuses
+        // here, open refuses the same way. (It once answered TooBig for
+        // Truncated past FRONT_MAX - reached only by a table whose sizes
+        // add up past u64, where open says Truncated; full-test-fixes-1.)
+        let (header, manifest, rows) = table(&mut reader)?;
         let start = (self.front.len() - reader.bytes.len()) as u64;
         if data_length(&rows)? != self.signed - start {
             return Err(Error::Truncated);
@@ -283,5 +283,30 @@ mod tests {
         bytes.extend_from_slice(&signature::sign::<Ours>(CONTEXT, &unsigned, &key(), &[0; 32]));
         assert_eq!(index::<Ours>(&bytes, &[public()], HYBRID), Err(Error::TooBig));
         assert_eq!(open::<Ours>(&bytes, &[public()], HYBRID).err(), Some(Error::TooBig));
+    }
+
+    #[test]
+    fn sizes_past_u64_past_front_max() {
+        // Two files whose sizes add up past u64, and more bytes than
+        // FRONT_MAX after them: refused as open refuses it.
+        let mut unsigned = MAGIC.to_vec();
+        let text = "package a\nversion 1.0.0\n";
+        unsigned.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        unsigned.extend_from_slice(text.as_bytes());
+        unsigned.extend_from_slice(&0u32.to_le_bytes());
+        unsigned.extend_from_slice(&2u32.to_le_bytes());
+        for (path, size) in [("a", u64::MAX), ("b", 1)] {
+            unsigned.push(1);
+            unsigned.extend_from_slice(&0o644u16.to_le_bytes());
+            unsigned.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            unsigned.extend_from_slice(path.as_bytes());
+            unsigned.extend_from_slice(&size.to_le_bytes());
+            unsigned.extend_from_slice(&[0; 32]);
+        }
+        unsigned.resize(FRONT_MAX + 100, 0);
+        let mut bytes = unsigned.clone();
+        bytes.extend_from_slice(&signature::sign::<Ours>(CONTEXT, &unsigned, &key(), &[0; 32]));
+        assert_eq!(open::<Ours>(&bytes, &[public()], HYBRID).err(), Some(Error::Truncated));
+        assert_eq!(index::<Ours>(&bytes, &[public()], HYBRID), Err(Error::Truncated));
     }
 }

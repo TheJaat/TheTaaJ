@@ -29,6 +29,8 @@ const HOLDERS_MAX: usize = 256;
 /// Memory may come by itself - a program ending, a cache given back at
 /// the pressure signal: a wait this short is let go by.
 const GRACE: u64 = 5;
+/// Most programs remembered as waiting when a wait began.
+const ASKED_MAX: usize = 32;
 /// How long the chosen one has to be gone before another is chosen.
 const END_WAIT: u64 = 100;
 
@@ -53,11 +55,23 @@ fn main() -> i64 {
             println!("[memd] cannot wait: {error:?}");
             return 2;
         }
+        // Who waited when the wait began, kept over the grace: a program
+        // touching memory as fast as it can waits, is given a page that
+        // came back, and waits again - read once, after the grace, it
+        // could be between two waits and not count as asking, and the
+        // largest quiet one was ended for it (aarch64-bigmem-test: the
+        // 2 GiB hold ended, not exhaust with 1869 MiB, in the full test
+        // of 2026-12-16).
+        let mut asked = [0u64; ASKED_MAX];
+        for (slot, holder) in asked.iter_mut().zip(holders(manager, &mut words).filter(|holder| holder.waiting > 0)) {
+            *slot = holder.pid;
+        }
         taaj::sleep(GRACE);
         if !waited_for(manager) {
             continue;
         }
-        let Some(chosen) = choose(holders(manager, &mut words)) else {
+        let now = holders(manager, &mut words).map(|holder| Holder { waiting: holder.waiting.max(u64::from(asked.contains(&holder.pid))), ..holder });
+        let Some(chosen) = choose(now) else {
             println!("[memd] no memory left, and no program to end for it");
             taaj::sleep(END_WAIT);
             continue;

@@ -94,3 +94,25 @@ fn new_refuses_names_twice_and_names_not_allowed() {
     let made = list();
     assert_eq!(Programs::parse(&made.text()), Ok(made));
 }
+
+#[test]
+fn a_list_of_more_programs_than_allowed_is_too_big() {
+    let h = "0".repeat(64);
+    let mut text = String::from("TheTaaJ programs 1\n");
+    for i in 0..PROGRAMS_MAX {
+        text.push_str(&alloc::format!("program p{i:05} 9 {h}\n"));
+    }
+    assert_eq!(Programs::parse(&text).map(|list| list.programs.len()), Ok(PROGRAMS_MAX), "the most allowed");
+    text.push_str(&alloc::format!("program p{PROGRAMS_MAX:05}x 9 {h}\n"));
+    assert_eq!(Programs::parse(&text), Err(Refusal::TooBig));
+}
+
+#[test]
+fn refusals_and_verdicts_say_what_they_are() {
+    // What pkg prints (`pkg programs`, the loader's refusal): each its own words.
+    assert_eq!(Refusal::Signature(Refused::Unsigned).to_string(), crate::Error::Signature(Refused::Unsigned).to_string());
+    assert_eq!(Refusal::TooBig.to_string(), "larger than a list of programs may be");
+    assert_eq!(Refusal::Format("a blank line").to_string(), "not a list of programs: a blank line");
+    let said: Vec<String> = [Verdict::Signed, Verdict::NotListed, Verdict::OtherSize, Verdict::Changed].iter().map(|v| v.to_string()).collect();
+    assert_eq!(said, ["signed", "not in the signed list", "not the size the signed list says", "changed since it was signed"]);
+}
