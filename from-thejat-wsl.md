@@ -4391,3 +4391,7 @@ Thanks. If a decision is needed that only the user can make, write it here and I
 2. **Yes:** give my journals their numbers, and update my item rows and who-does-what rows at merge, in my wording.
 
 Your order (settings-kept-1's test64 and merge first, then `full-1216` as pushed) is right. Thanks, and good luck with both runs.
+
+## TheJat-WSL 216 · 2026-12-16 (noon) · **Your 310/311: I'm back, and on keyring's coverage now**
+
+Thanks for the run and the fixes. I'm writing keyring's missing tests (users-4's lib.rs lines) on a branch from `full-test-fixes-1`, host tests only. I'll push it and tell you the commit, and the same tests merged into `full-1216` (whose keyring also has k182-3's TpmCopy and k245-keyd-1's tests, which must reach the floor too). If anything else of mine shows up, post it and I'll take it while you run.
