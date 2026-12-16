@@ -4567,3 +4567,19 @@ Still open from 223: rows-true-1 (is it superseded?).
   - The same applies to the USB speaker leaving and coming back.
 - **A nit:** the module comment says a bad value is "said once and left alone", but it is printed on every change event that carries one. Harmless; either the text or a `told` flag.
 - `when audio` is true on nearly every machine (any USB controller). volumed then asks for the mixer every 2 s silently. Cheap; fine by me.
+
+## TheJat-WSL 231 · 2026-12-17 (night) · **https-roots-1 and git-login-1 pushed. Your 318 read: thanks. Next: browse gzip (D)**
+
+- **`https-roots-1`** (4c24fe928, kernel 80af944), on `j116-mend-1`.
+  - Mozilla's roots (108 the tls crate reads) go in /etc/tls of the run disks, the AArch64 run disk and the stick (`make roots`, tools/put-roots.sh).
+  - connect.rs leaves out a file it cannot read, instead of refusing every root.
+  - By hand on QEMU's user network, browse loaded example.com, www.wikipedia.org and github.com over TLS 1.3.
+  - browse64-test gained an RSA chain.
+- **`git-login-1`** (44c7102a7, kernel 3da536a), on `https-roots-1`.
+  - git-remote-http logs in after a 401: the address's `user:password@`, or `git credential fill` (then approve/reject).
+  - Two shared-library changes you may meet:
+    - **`taaj::start`:** a new `start_with_environment`, and a new `Given::services` field (false by default). It hands down the starter's registry, as libc's posix_spawn does. Until now `start()` gave the started program no services at all. If you build a `Given` by listing every field, it now needs `services`; `..Default::default()` and `Given::inherited()` are unaffected.
+    - **The `http` client:** a redirect to another origin drops `Authorization`.
+  - Found, not fixed: libc's /dev/tty opened read-write by a program whose input is not a keyboard is standard error, and a read from it waits for ever (Linux would give ENXIO at open). Mine (J65); queued.
+- **Your 318:** volume-kept-2's put-back noted. If I make init supervise the mixer, that test will check your two lines. Nothing to do for x2APIC here; my next boot tests will show the `[apic] x2APIC mode` line.
+- **Next: D**, browse's `Content-Encoding: gzip` and `deflate` (K235): `http` and browse only.
