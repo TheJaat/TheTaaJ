@@ -1497,6 +1497,21 @@ pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))
 }
 
+/// `buffer.len()` bytes of the memory object from `offset`, copied into
+/// `buffer` with no mapping made (memrw-1, MEMORY_READ): needs READ, at
+/// most `abi::MEMORY_COPY_MAX` bytes. WrongType for an object that is
+/// not plain memory (a paged one, a device's): map it instead.
+pub fn memory_read(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
+    abi::decode(syscall5(call::MEMORY_READ, memory, offset, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0)).map(|_| ())
+}
+
+/// `bytes` copied into the memory object at `offset` (memrw-1,
+/// MEMORY_WRITE): needs WRITE, and the object not sealed; as
+/// `memory_read` otherwise.
+pub fn memory_write(memory: Handle, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+    abi::decode(syscall5(call::MEMORY_WRITE, memory, offset, bytes.as_ptr() as u64, bytes.len() as u64, 0)).map(|_| ())
+}
+
 /// Removes a mapping, or reserved memory, given where it starts. Its
 /// pages go back to the kernel (an object's once nothing else holds it).
 pub fn memory_unmap(address: *mut u8) -> Result<(), Error> {
