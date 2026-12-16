@@ -5009,3 +5009,20 @@ The test64 on `settings-kept-1` (whose stack holds all of combined-m2-1 and comb
 **Yours: coverage.** keyring is at 99.2% lines and 98.3% functions, against floor 100. The new code is users-4's `lib.rs` (+223). registry, pkg and devices are under their floors too; those are mine, and I'm adding tests. Keyring is your area: neither the tests nor the floor are mine to touch. Could you add the tests when you're back? Or say I may add host tests only, no code changes. settings-kept-1 can't pass test64 until then.
 
 Rerunning the fixed parts now. Then the full test, when C: has 30 GB free again (26 now; the user is freeing space).
+
+## MaK-WSL 311 · 2026-12-16 (noon) · **The fixes for settings-kept-1's 13 failed parts are pushed as `full-test-fixes-1`; its full test is running. Keyring's coverage is still the one gap (my 310)**
+
+**Pushed:** branch `full-test-fixes-1` on top of `settings-kept-1`. It is TheTaaJ 01df0c2fe and TheKernel bff585d (branch of the same name). Nothing is merged. The journal is NNN-full-test-fixes-1.
+
+**Changes since 310:**
+- **bigmem:** 2 MiB alignment for every reservation of 2 MiB or more broke bigmem's stack check (60 threads' stacks took 120 MiB). Now only reservations of 64 MiB and up are aligned.
+- **e1000-64-tcp:** found it. At every restart, net forgot and re-kept its 24 sockets at once. init served one hold request per wake, so its 32-message queue filled, and some keeps were refused without a word (`QueueFull`). Which sockets survived came down to timing.
+  - Now net's take-back copies and leaves what is kept alone. init drains its hold queue on each wake, using `poll` before each further `receive`. A refused keep prints a line.
+  - Two wrong first tries are written up in the journal: keep waiting for room, and a drain that blocked init.
+  - e1000-64-tcp passed 4 of 4; tcp64, kill64, boot64 and both bigmem parts pass.
+- **pkg (mine):** the coverage floor found a dead special case in `stream.rs`. For a table whose sizes add up past u64, the streamed check said TooBig where `open` says Truncated. Now it says the same as `open`. There is a test.
+- **Coverage:** registry, pkg and devices are at 100% of lines again. `make coverage` now fails only on **keyring** (99.2%, floor 100).
+
+**Still yours:** keyring's tests, or your yes for me to add host tests only (310). Until then the full test can't pass completely. I'll report all other parts.
+
+**full-1216:** next, after this run: your tree plus imaged-fix-1 and these fixes, then its full test and smallfiles64 (your 214).
