@@ -44,6 +44,10 @@ taaj::program!(main);
 
 const WIDTH: u32 = 460;
 const HEIGHT: u32 = 64;
+/// The big dictionary (k234-2; tools/put-fonts.sh puts it there).
+const DICTIONARY: &str = "fonts/ime/unihan.imedict";
+/// The most of it read (the file is 90 KB).
+const DICTIONARY_MAX: usize = 1 << 20;
 
 macro_rules! log {
     ($($arg:tt)*) => {{
@@ -63,6 +67,9 @@ struct Composer {
     /// The methods held, F8's order (ime-5).
     methods: Methods,
     glyphs: Option<gui::glyphs::Glyphs>,
+    /// The big dictionary (k234-2) has been looked for: read once, at
+    /// the first key while on - never on the way of a key after.
+    looked_for_dictionary: bool,
 }
 
 impl Composer {
@@ -89,6 +96,12 @@ impl Composer {
         let hangul = self.ime.method() == Method::Hangul;
         if hangul && !composition.is_empty() {
             let _ = write!(line, "space or Enter: {}", self.ime.preview());
+            // The hanja (k234-2): offered, or to be asked for.
+            if self.ime.hanja() {
+                let _ = write!(line, "   Esc: back");
+            } else if self.ime.hanja_known() {
+                let _ = write!(line, "   F9: hanja");
+            }
         }
         // Kana (ime-4): the kana as typed above, and what commits them.
         let kana = self.ime.method() == Method::Kana;
@@ -124,6 +137,51 @@ impl Composer {
         self.window.damage(bounds);
     }
 
+    /// The big dictionary read from the disk (k234-2), once: given to
+    /// the method for as long as the program runs (so leaked, to be
+    /// `'static` as candidates are). Without it, the built-in tables.
+    fn look_for_dictionary(&mut self) {
+        if self.looked_for_dictionary {
+            return;
+        }
+        self.looked_for_dictionary = true;
+        let Some(files) = taaj::file_service() else { return };
+        // At most DICTIONARY_MAX: the program's memory is never decided
+        // by a file's size, even a system file's - a damaged or replaced
+        // one would take the heap at the first key (MaK-WSL's 302).
+        let mut bytes = alloc::vec::Vec::new();
+        let mut too_long = false;
+        let read = files.read(DICTIONARY, |piece| {
+            if too_long || bytes.len() + piece.len() > DICTIONARY_MAX {
+                too_long = true;
+                bytes = alloc::vec::Vec::new();
+                return;
+            }
+            bytes.extend_from_slice(piece);
+        });
+        if let Err(error) = read {
+            log!("no dictionary ({DICTIONARY}: {}): the built-in tables only", error.describe());
+            return;
+        }
+        if too_long {
+            log!("{DICTIONARY} is longer than {} KiB: the built-in tables only", DICTIONARY_MAX / 1024);
+            return;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            log!("{DICTIONARY} is not UTF-8: the built-in tables only");
+            return;
+        };
+        let text: &'static str = alloc::boxed::Box::leak(text.into_boxed_str());
+        match imedict::Dictionary::parse(text) {
+            Ok(dictionary) => {
+                let count = |name| dictionary.section(name).map_or(0, |s| s.len());
+                log!("dictionary: {} pinyin, {} kana, {} hangul readings", count(imedict::PINYIN), count(imedict::KANA), count(imedict::HANGUL));
+                self.ime.set_dictionary(alloc::boxed::Box::leak(alloc::boxed::Box::new(dictionary)));
+            }
+            Err(error) => log!("{DICTIONARY} refused ({error:?}): the built-in tables only"),
+        }
+    }
+
     fn commit(&self, text: &[u8]) {
         if !text.is_empty() {
             self.window.commit(text);
@@ -154,7 +212,7 @@ fn main() -> i64 {
         None => gui::glyphs::Glyphs::new(TEXT_SCALE as usize),
     };
     let theme = Theme::new(window.format());
-    let mut ime = Composer { window, theme, looks: Looks::default(), ime: Ime::new(method), methods, glyphs };
+    let mut ime = Composer { window, theme, looks: Looks::default(), ime: Ime::new(method), methods, glyphs, looked_for_dictionary: false };
     ime.window.input_method();
     ime.draw();
     if methods.several() {
@@ -193,6 +251,9 @@ fn main() -> i64 {
                 ime.draw();
             }
             Event::Key(bytes) => {
+                if !matches!(ime.ime.method(), Method::Devanagari) {
+                    ime.look_for_dictionary();
+                }
                 let outcome = match input::ime::key_of(bytes) {
                     Some(key) => ime.ime.key(key),
                     None => Outcome::Pass,

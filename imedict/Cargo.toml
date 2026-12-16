@@ -1,0 +1,8 @@
+[package]
+name = "imedict"
+version = "0.1.0"
+edition = "2021"
+description = "The input methods' big dictionary (K234): readings to characters, from Unicode's Unihan, read from the disk"
+publish = false
+
+[dependencies]

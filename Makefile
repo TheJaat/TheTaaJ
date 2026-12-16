@@ -2482,6 +2482,9 @@ kernel64-test:
 	@# MP3 (K238, k238-3): 17 files from LAME, matched against libmpg123's
 	@# decoding (mp3/tools/mp3-fixtures.py made them).
 	cd mp3 && cargo test --release
+	@# The input methods' dictionary (K234) and its generator.
+	cd imedict && cargo test
+	cd tools/mkimedict && cargo test
 	cd wav && cargo test
 	$(MAKE) libc-test
 
@@ -4139,6 +4142,8 @@ gui64-test: iso64 cprogs64 tfstool-rs
 	@# free of the 160 asked for (night-b5's journal entry).
 	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
+	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
+	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 

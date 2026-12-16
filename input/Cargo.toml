@@ -8,3 +8,5 @@ publish = false
 [dependencies]
 abi = { path = "../kernel/abi" }
 script = { path = "../script" }
+# The big dictionary (K234, imedict): read by `ime` from the disk and given here.
+imedict = { path = "../imedict" }

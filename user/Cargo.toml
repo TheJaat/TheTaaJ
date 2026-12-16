@@ -13,6 +13,7 @@ test = false
 [dependencies]
 abi = { path = "../kernel/abi" }
 input = { path = "../input" }
+imedict = { path = "../imedict" }
 # The line editor at the keyboard shell's prompt (J83).
 lineedit = { path = "../lineedit" }
 gfx = { path = "../gfx" }

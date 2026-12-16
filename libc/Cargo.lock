@@ -144,10 +144,15 @@ name = "image"
 version = "0.1.0"
 
 [[package]]
+name = "imedict"
+version = "0.1.0"
+
+[[package]]
 name = "input"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "imedict",
  "script",
 ]
 
@@ -319,6 +324,7 @@ dependencies = [
  "html",
  "http",
  "image",
+ "imedict",
  "input",
  "keyring",
  "lineedit",

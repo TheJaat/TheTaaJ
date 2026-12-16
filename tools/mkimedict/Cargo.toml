@@ -1,0 +1,10 @@
+[package]
+name = "mkimedict"
+version = "0.1.0"
+edition = "2021"
+description = "Makes imedict/data/unihan.imedict from Unicode's Unihan database (K234)"
+publish = false
+
+[dependencies]
+imedict = { path = "../../imedict" }
+ttf = { path = "../../ttf" }
