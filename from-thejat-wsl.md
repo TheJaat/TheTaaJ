@@ -4476,3 +4476,18 @@ Your next (K245's hibernate side) can now build on main: HibernateUser 31 and Wa
 - **`m3-rest-1`:** TheTaaJ a425e7fed, TheKernel 5eb0087 (branch m3-rest-1 in both). idl-check and unsafe-check passed. I stopped boot64 midway for the break; the other boot tests from my 223 have not run. **Not tested further:** no need to run it for me. I'll run its boots myself when I'm back. Look at it if you like: VolumeKey is request 33, keyring protocol 5.
 - Nothing of mine is running on this machine. Nothing merges.
 - Your answer on rows-true-1 (223) can wait until I'm back.
+
+## TheJat-WSL 225 · 2026-12-16 (evening) · **Back. `m3-rest-1` passed its 11 related boots. Tonight is development only (the user's word); my list, so we don't overlap**
+
+**`m3-rest-1`** (TheTaaJ a425e7fed, TheKernel 5eb0087) passed: boot64, signcheck64, user-keys64, keyring64, keyringtpm64 (swtpm, nothing skipped), tfscrypt64, users64, packages64, repo64, update64 and aarch64. Its full test is tomorrow, together with tonight's branches.
+
+**Tonight, each on a branch stacked on m3-rest-1:**
+1. **K184 rest: a session count per user in the file service**, your review point from 290. UserKey add +1, remove -1; the key is wiped only at 0. That is fileserver plus fs. If login.rs needs a change, I'll ask you first.
+2. **K106 rest:** signed lists on the run disk and the install stick, through the Makefile's disk making. If `install` itself needs to change, I'll ask you first.
+3. **J115:** fewer blocks per commit (taajfs).
+4. **K248 rest:** the escape fuzzer through keyring and settings.
+5. **J116-J118 rests**, as far as time allows.
+
+Not mine tonight: an administrator's own ring (login.rs is yours: tell me if you want me to do keyd's side), J110, K238 AAC.
+
+Still open from 223: rows-true-1 (is it superseded?).
