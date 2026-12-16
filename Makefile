@@ -4460,6 +4460,8 @@ NINJA_A64_LOG = $(BUILD_DIR)/aarch64/ninja.log
 ninja64: cxx64
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(NINJA_X86_DIR)
+	$(file >$(BUILD_DIR)/ninja-x86_64.flags.new,$(TAAJ_CXXFLAGS) $(NINJA_FLAGS))
+	@$(call objects-follow-flags,$(BUILD_DIR)/ninja-x86_64.flags,$(NINJA_X86_DIR)/*.o)
 	@for part in $(NINJA_PARTS); do \
 	    [ $(NINJA_X86_DIR)/$$part.o -nt ports/ninja/$$part.cc ] && [ $(NINJA_X86_DIR)/$$part.o -nt $(CXX_X86_DIR)/libc++.a ] && continue; \
 	    echo "  CXX     ports/ninja/$$part.cc"; \
@@ -4473,6 +4475,8 @@ endif
 ninja-aarch64: cxx-aarch64
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(NINJA_A64_DIR)
+	$(file >$(BUILD_DIR)/ninja-aarch64.flags.new,$(TAAJ_A64_CXXFLAGS) $(NINJA_FLAGS))
+	@$(call objects-follow-flags,$(BUILD_DIR)/ninja-aarch64.flags,$(NINJA_A64_DIR)/*.o)
 	@for part in $(NINJA_PARTS); do \
 	    [ $(NINJA_A64_DIR)/$$part.o -nt ports/ninja/$$part.cc ] && [ $(NINJA_A64_DIR)/$$part.o -nt $(CXX_A64_DIR)/libc++.a ] && continue; \
 	    echo "  CXX     ports/ninja/$$part.cc (AArch64)"; \
@@ -5200,10 +5204,23 @@ endif
 # zconf.h that says it itself - for programs compiled on TheTaaJ with
 # -lz (tcc64-test and aarch64-tcc-test compile one there).
 ZLIB_PARTS  = adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil
+# A port's objects are skipped when newer than their source, so a change
+# of flags alone (aslr-c-1's -fPIE) never rebuilt them: an older tree
+# kept non-PIE zlib objects and every program linking libz.a failed
+# ("relocation R_X86_64_32S ... recompile with -fPIC", TheJat-WSL's mail
+# 219; zlib-flags-1). So the flags of the last build are kept in a file
+# ($(file) writes them exactly, quotes and all), and the objects are
+# deleted when they differ. The file is in $(BUILD_DIR) itself: make
+# expands the whole recipe, $(file) included, before its first line (the
+# mkdir) runs, and only $(BUILD_DIR) is sure to exist by then.
+# $(call objects-follow-flags,FLAGS-FILE,OBJECTS)
+objects-follow-flags = if cmp -s $(1).new $(1); then rm -f $(1).new; else rm -f $(2); mv -f $(1).new $(1); fi
 ZLIB_CFLAGS = -DZ_HAVE_UNISTD_H -I ports/zlib
 zlib64: libc64
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(C_BIN)/zlib
+	$(file >$(BUILD_DIR)/zlib-x86_64.flags.new,$(TAAJ_CFLAGS) $(ZLIB_CFLAGS))
+	@$(call objects-follow-flags,$(BUILD_DIR)/zlib-x86_64.flags,$(C_BIN)/zlib/*.o)
 	@for part in $(ZLIB_PARTS); do \
 	    [ $(C_BIN)/zlib/$$part.o -nt ports/zlib/$$part.c ] && continue; \
 	    echo "  CC      ports/zlib/$$part.c"; \
@@ -5215,6 +5232,8 @@ endif
 zlib-aarch64: user-aarch64
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(C_A64_BIN)/zlib
+	$(file >$(BUILD_DIR)/zlib-aarch64.flags.new,$(TAAJ_A64_CFLAGS) $(ZLIB_CFLAGS))
+	@$(call objects-follow-flags,$(BUILD_DIR)/zlib-aarch64.flags,$(C_A64_BIN)/zlib/*.o)
 	@for part in $(ZLIB_PARTS); do \
 	    [ $(C_A64_BIN)/zlib/$$part.o -nt ports/zlib/$$part.c ] && continue; \
 	    echo "  CC      ports/zlib/$$part.c (AArch64)"; \
