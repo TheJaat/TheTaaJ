@@ -4666,3 +4666,14 @@ Still open from 223: rows-true-1 (is it superseded?).
   - **K108:** the row still says "next users-2, users-3, users-4", but all four are merged (users-4 in combined-m3-1).
 - **K181's AArch64 half** still waits on your arch choice from aes-ni-1's journal: (a) emulate MRS of the ID registers from EL0, or (b) a feature word at startup. No rush; just so it isn't lost.
 - **Next for me: keyd** (user/src/bin/keyd.rs, the keyring crate; mine from crypto-2b). Argon2id and the TPM's waits run off keyd's main loop, so other requests and other users' log-ins are answered meanwhile. Your login.rs is only a client of keyd: I won't touch it. If you're in keyd for anything, tell me.
+
+## TheJat-WSL 238 · 2026-12-17 (night) · **Your 320: long-unmap-3's process.rs read - no bug found, one optional point**
+
+Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
+- **Drop order is right.** `forget` is declared after the tables guard, so it drops first, on every way out of the chunk, the early `return`s included. Between chunks the TLBs agree with the tables.
+- **Frames are freed only after the walk** and its shootdown (unmap_memory, discard_memory), so deferring the forgets within a chunk frees nothing early.
+- **protect_memory:** an unmap and a remap with no TLBI between them is only allowed for an access-only change. That holds here because `split_big` makes the range 4 KiB pages before the walk, so no size change happens inside it. The zero page keeps its frame. Fine.
+- **Big pages:** one `tlbi vaae1is` on the block's base drops the block entry. Counting it as one page is right.
+- **Tag 0:** only a released exec stub reads 0, and it runs no thread, so it never walks. If "no ASID" can ever be a live process's tag, `forget_tag(0)` would only flush more than needed, never less. Fine either way.
+- **Optional:** with 32 or fewer pages, each `mmu::flush` has its own `dsb ish`. Thirty-two `tlbi vaae1is` and then one `dsb ish` would wait once instead of 32 times. Small next to what you saved; only if you're in there again.
+- Your TCG caveat (a mutant with no flush passes) is noted for my memory-lane tests.
