@@ -65,35 +65,64 @@ fn a_sealed_secret_goes_to_bytes_and_back() {
 // ---- against swtpm, if it is installed ----
 
 /// swtpm on a port of its own, its state in a directory of its own.
+///
+/// Started one at a time in this program: tests run on parallel
+/// threads, and swtpm takes two ports, its server's and its control's.
+/// Each test's pair used to be picked apart from the others', and only
+/// the first looked at, so one's control port could be another's server
+/// port, and their swtpms crossed ("Connection reset by peer", 1 run in
+/// 10). Now the pair is picked, and swtpm waited for until it answers on
+/// both, under one lock; once bound, no other pick can return them.
 pub(crate) struct Swtpm {
     child: Child,
     pub(crate) port: u16,
     state: std::path::PathBuf,
 }
 
+static ONE_SWTPM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Two ports next to each other that were both free just now.
+fn two_free_ports() -> Option<u16> {
+    for _ in 0..100 {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = first.local_addr().ok()?.port();
+        if port < u16::MAX && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+            return Some(port);
+        }
+    }
+    None
+}
+
 impl Swtpm {
     fn start(state: &std::path::Path) -> Option<Swtpm> {
+        // A test that failed holding it poisons it; the next may still run.
+        let _one = ONE_SWTPM.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         std::fs::create_dir_all(state).ok()?;
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-            l.local_addr().ok()?.port()
-        };
-        let child = Process::new("swtpm")
-            .args(["socket", "--tpm2", "--tpmstate"])
-            .arg(format!("dir={}", state.display()))
-            .args(["--server", &format!("type=tcp,port={port},bindaddr=127.0.0.1")])
-            .args(["--ctrl", &format!("type=tcp,port={},bindaddr=127.0.0.1", port + 1)])
-            .args(["--flags", "not-need-init,startup-clear"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let me = Swtpm { child, port, state: state.to_path_buf() };
-        for _ in 0..50 {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Some(me);
+        // Another program may take a port between the look and swtpm's
+        // bind: then swtpm ends, and the pair is picked again.
+        for _ in 0..3 {
+            let port = two_free_ports()?;
+            let mut child = Process::new("swtpm")
+                .args(["socket", "--tpm2", "--tpmstate"])
+                .arg(format!("dir={}", state.display()))
+                .args(["--server", &format!("type=tcp,port={port},bindaddr=127.0.0.1")])
+                .args(["--ctrl", &format!("type=tcp,port={},bindaddr=127.0.0.1", port + 1)])
+                .args(["--flags", "not-need-init,startup-clear"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            for _ in 0..50 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+                if TcpStream::connect(("127.0.0.1", port)).is_ok() && TcpStream::connect(("127.0.0.1", port + 1)).is_ok() {
+                    return Some(Swtpm { child, port, state: state.to_path_buf() });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = child.kill();
+            let _ = child.wait();
         }
         None
     }
