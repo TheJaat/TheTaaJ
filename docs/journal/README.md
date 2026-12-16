@@ -879,6 +879,23 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 869 | [The screen-off time kept across boots (settings-kept-1: K244), and why the volume is not yet (K237)](869-settings-kept-1.md) | written | `e363acbc` (TheKernel `bff585d`) |
 | 870 | [The imaged tests' chello linked at a fixed address again (imaged-fix-1)](870-imaged-fix-1.md) | written | `358286f5` (TheKernel `bff585d`) |
 | 871 | [What the full test of the night stack found (full-test-fixes-1)](871-full-test-fixes-1.md) | written | `756f4f8f` (TheKernel `bff585d`) |
+| 872 | [What a name was found to be, kept under the bytes it was read from: lookups and reads twice as fast (j115-1)](872-j115-1.md) | written | `85300dd0` (TheKernel `04e8d85`) |
+| 873 | [The disk's waits in the file service's timings: a commit is two writes at ~180 µs and two flushes at ~50 (j115-2)](873-j115-2.md) | written | `04f21251` (TheKernel `04e8d85`) |
+| 874 | [A commit's record: the superblock goes with its tree, one flush a commit, not two (j115-3)](874-j115-3.md) | written | `7e9deb76` (TheKernel `04e8d85`) |
+| 875 | [The browser's protocol in crates: `http` (POST, forms, keep-alive, redirects) and `cookies` (RFC 6265); browse switched to them (k235-1)](875-k235-1.md) | written | `4e1dc7e1` (TheKernel `04e8d85`) |
+| 876 | [Git over HTTP and HTTPS: `git-remote-http`, TheTaaJ's own remote helper; the `gitwire` crate; the `http` client streams (k260-1)](876-k260-1.md) | written | `c038c508` (TheKernel `04e8d85`) |
+| 877 | [Email: the `mail` crate and the `mail` program - SMTP and IMAP over TLS (k236-1, K236)](877-k236-1.md) | written | `49670e2c` (TheKernel `04e8d85`) |
+| 878 | [Opus: the `opus` crate (RFC 6716 with RFC 8251, Ogg Opus by RFC 7845), checked against the RFC's test vectors; `play` plays Ogg Opus files (k238-1)](878-k238-1.md) | written | `1df90e22` (TheKernel `04e8d85`) |
+| 879 | [Opus in the boot test: audio-test.sh's last step plays an Ogg Opus file (k238-2, K238)](879-k238-2.md) | written | `df77da1b` (TheKernel `04e8d85`) |
+| 880 | [Vorbis and MP3: two decoders, and `play` plays both (k238-3, K238)](880-k238-3.md) | written | `3aee2460` (TheKernel `04e8d85`) |
+| 881 | [The input methods' big dictionary: `imedict`, made from Unicode's Unihan (k234-1, K234)](881-k234-1.md) | written | `7eb0d3ee` (TheKernel `04e8d85`) |
+| 882 | [The input methods use the big dictionary: `ime` reads `imedict` (k234-2, K234)](882-k234-2.md) | written | `39f5e3b4` (TheKernel `04e8d85`) |
+| 883 | [The sandbox-escape fuzzer's file step: a user's view, tried every way out (escape-files-1, K248)](883-escape-files-1.md) | written | `12a5fa94` (TheKernel `04e8d85`) |
+| 884 | [The sandbox-escape fuzzer's network step: a connection, a listener and a socket, tried every way out (escape-net-1, K248)](884-escape-net-1.md) | written | `9f7c98b5` (TheKernel `04e8d85`) |
+| 885 | [TPM 2.0 sealing: the `tpm2` crate - a secret sealed to PCR values, tested against swtpm (k182-2)](885-k182-2.md) | written | `2f471096` (TheKernel `04e8d85`) |
+| 886 | [The TPM, driven: ACPI's TPM2 to `tpmd` and a sealed secret (tpmd-1, K182)](886-tpmd-1.md) | written | `d9e72144` (TheKernel `04e8d85`) |
+| 887 | [The system keyring sealed to the TPM (k182-3, K182)](887-k182-3.md) | written | `21e324d6` (TheKernel `04e8d85`) |
+| 888 | [keyd's part of K245's resume after log-in (k245-keyd-1)](888-k245-keyd-1.md) | written | `bd7c1b11` (TheKernel `04e8d85`) |
 
 ## How to run what the entries describe
 

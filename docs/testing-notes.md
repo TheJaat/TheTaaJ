@@ -14737,3 +14737,174 @@ On night-b8, boot64-test's `cexec` check passes. On a base without cexec-path-1 
 
 - Automated: the parts above, then a full `make test64`, then `make test64-again` for the parts that failed.
 - Three self-tests should tolerate a host stall rather than be rerun: the serial self-test's 50-tick limit, logspace's flood and audio64's recording. They are open in MaK-WSL's list.
+
+---
+
+## 872 · What a name was found to be, kept under the bytes it was read from: lookups and reads twice as fast (j115-1)
+
+[The entry](journal/872-j115-1.md)
+
+- `cd taajfs && cargo test cache`: the name cache's tests.
+- `make smallfiles64-test QUICK=1 TIMES=1`: the small-file benchmark (1000 files).
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 873 · The disk's waits in the file service's timings: a commit is two writes at ~180 µs and two flushes at ~50 (j115-2)
+
+[The entry](journal/873-j115-2.md)
+
+- `make smallfiles64-test QUICK=1 TIMES=1`: the disk wait's timing shows in its numbers.
+- `cd taajfs && cargo test`.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 874 · A commit's record: the superblock goes with its tree, one flush a commit, not two (j115-3)
+
+[The entry](journal/874-j115-3.md)
+
+- `cd taajfs && cargo test`: commit records (TaajFS version 22, feature bit 256): written, replayed after a crash, refused when torn.
+- `make smallfiles64-test QUICK=1 TIMES=1`: one flush for each commit. `make test64` covers the rest of the file system's boots.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 875 · The browser's protocol in crates: `http` (POST, forms, keep-alive, redirects) and `cookies` (RFC 6265); browse switched to them (k235-1)
+
+[The entry](journal/875-k235-1.md)
+
+- `cd http && cargo test`, `cd cookies && cargo test`. `make bigendian-cookies`: the cookie jar under Miri as s390x.
+- `make browse64-test`: browse fetches pages, posts a form and keeps cookies, all through the crates.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 876 · Git over HTTP and HTTPS: `git-remote-http`, TheTaaJ's own remote helper; the `gitwire` crate; the `http` client streams (k260-1)
+
+[The entry](journal/876-k260-1.md)
+
+- `cd gitwire && cargo test`; `cd http && cargo test`.
+- `make githttp64-test`: git clone, fetch and push over HTTP(S) to a server on the host. Also `make pipe64-test git64-test make64-test libc-test` (posix_spawn's stdin).
+- By hand: run `git-http-host.py` (the boot test's host side, `git http-backend` behind it), then on TheTaaJ `git clone` its URL, commit, `git push`, `git fetch`.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 877 · Email: the `mail` crate and the `mail` program - SMTP and IMAP over TLS (k236-1, K236)
+
+[The entry](journal/877-k236-1.md)
+
+- `cd mail && cargo test`: messages, headers and MIME parts.
+- `make mail64-test`: the mail program sends over SMTP and reads over IMAP, both over TLS, to servers on the host (`scripts/mail-host.py`, the tls crate's test chain for taaj.test).
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 878 · Opus: the `opus` crate (RFC 6716 with RFC 8251, Ogg Opus by RFC 7845), checked against the RFC's test vectors; `play` plays Ogg Opus files (k238-1)
+
+[The entry](journal/878-k238-1.md)
+
+- `cd opus && cargo test --release`, with `OPUS_VECTORS=` naming the RFC 8251 vectors (`tools/opus-vectors.sh` fetches them) for all 12.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 879 · Opus in the boot test: audio-test.sh's last step plays an Ogg Opus file (k238-2, K238)
+
+[The entry](journal/879-k238-2.md)
+
+- `make audio64-test`: the Opus step is the last one, after the media player is closed (a 1 s tone).
+- By hand: `play song.opus`.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 880 · Vorbis and MP3: two decoders, and `play` plays both (k238-3, K238)
+
+[The entry](journal/880-k238-3.md)
+
+- `cd vorbis && cargo test --release`, `cd mp3 && cargo test --release`: 16 and 17 files, matched against libvorbis's and libmpg123's own decoding.
+- `make audio64-test`: 14 sounds now, the Ogg Vorbis and MP3 steps after Opus.
+- By hand: `play song.ogg`, `play song.mp3`.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 881 · The input methods' big dictionary: `imedict`, made from Unicode's Unihan (k234-1, K234)
+
+[The entry](journal/881-k234-1.md)
+
+- `cd imedict && cargo test` and `cd tools/mkimedict && cargo test`: the dictionary's format and its generator from Unihan.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 882 · The input methods use the big dictionary: `ime` reads `imedict` (k234-2, K234)
+
+[The entry](journal/882-k234-2.md)
+
+- `cd input && cargo test`: ime with the dictionary (pinyin, kana pages, F9 hanja). `make bigendian-input`: the same under Miri as s390x.
+- `make gui64-test`: types `echo 你好拽` and `衆가か日本中` through ime.
+- By hand: in the terminal, switch the input method on (Ctrl+Space), type `zhuai`, pick 拽.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 883 · The sandbox-escape fuzzer's file step: a user's view, tried every way out (escape-files-1, K248)
+
+[The entry](journal/883-escape-files-1.md)
+
+- `make viewescape64-test` and `make aarch64-viewescape-test`: the fuzzer tries every way out of a user's view; it passes with 0 escapes, and a leak planted on purpose is caught.
+- By hand: log in as a user and try `cat` on another home or a path in `etc/private`: no word, no name, not even whether it exists.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 884 · The sandbox-escape fuzzer's network step: a connection, a listener and a socket, tried every way out (escape-net-1, K248)
+
+[The entry](journal/884-escape-net-1.md)
+
+- `make netescape64-test` and `make aarch64-netescape-test`: the fuzzer's network step (a program given only some of the network's rights); it passes with 0 escapes. A planted leak is caught.
+- `make viewescape64-test`: run again after the command-line fix (both programs read their command line once).
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 885 · TPM 2.0 sealing: the `tpm2` crate - a secret sealed to PCR values, tested against swtpm (k182-2)
+
+[The entry](journal/885-k182-2.md)
+
+- `cd tpm2 && cargo test`: the TPM 2.0 commands and sealing to PCRs, against swtpm when the host has it (otherwise those tests say they were skipped). The test is also in `make kernel64-test`'s host list.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 886 · The TPM, driven: ACPI's TPM2 to `tpmd` and a sealed secret (tpmd-1, K182)
+
+[The entry](journal/886-tpmd-1.md)
+
+- `make tpm64-test` (needs swtpm): tpmd starts and answers; `tpmcheck` gets random bytes and the PCRs.
+- Superseded by k182-3's allow-list: test it through k182-3.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 887 · The system keyring sealed to the TPM (k182-3, K182)
+
+[The entry](journal/887-k182-3.md)
+
+- `cd keyring && cargo test` (and `--features audited`): the TPM copy's format and its checks.
+- `make tpm64-test` and `make keyringtpm64-test`: they need swtpm (otherwise they pass with a "skipped" line, which does not count). keyringtpm64 boots four times; the third uses `-bios bios.bin`, so PCR 0 changes and the copy must be refused.
+- By hand, with swtpm: `keyring tpm seal`, `reboot`: the ring unlocks without a passphrase. `tpmcheck` lists the PCRs, and the refusals for what it may not ask.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 888 · keyd's part of K245's resume after log-in (k245-keyd-1)
+
+[The entry](journal/888-k245-keyd-1.md)
+
+- `cd keyring && cargo test`: a user's hibernation key is their ring's alone.
+- `make keyring64-test users64-test hibernate64-test`. The new requests (HibernateUser, WaitUser) are booted only once MaK-WSL's `hibernate resume --keyring` uses them.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.

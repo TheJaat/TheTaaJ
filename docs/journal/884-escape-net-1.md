@@ -1,6 +1,6 @@
 # The sandbox-escape fuzzer's network step: a connection, a listener and a socket, tried every way out (escape-net-1, K248)
 
-*Journal entry #NNN · TheJat-WSL, the night of 2026-12-15 to 16. On `escape-files-1`. Milestone 3. After escape-1 (entry 387: handles and rights) and escape-files-1 (a user's view of the disk).*
+*Journal entry #884 · TheJat-WSL, the night of 2026-12-15 to 16. On `escape-files-1`. Milestone 3. After escape-1 (entry 387: handles and rights) and escape-files-1 (a user's view of the disk).*
 
 ## Why
 

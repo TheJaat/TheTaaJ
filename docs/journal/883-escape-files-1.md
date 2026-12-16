@@ -1,6 +1,6 @@
 # The sandbox-escape fuzzer's file step: a user's view, tried every way out (escape-files-1, K248)
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-15. On `combined-m2-1`. Milestone 3. After escape-1 (entry 387, K248's first step: handles and rights) and users-1 (K108's views).*
+*Journal entry #883 · TheJat-WSL, 2026-12-15. On `combined-m2-1`. Milestone 3. After escape-1 (entry 387, K248's first step: handles and rights) and users-1 (K108's views).*
 
 ## Why
 
