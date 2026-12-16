@@ -410,7 +410,9 @@ pub mod protocol {
     pub const ROLLBACK_NO_KEEP: u64 = 1;
     /// Per-user keys (K184, k184-2), by `number`: USER_KEY_ADD (`data` the
     /// user's number, u16 LE, then their 32-byte key - from their key ring,
-    /// keyd's VolumeKey), USER_KEY_REMOVE (`data` the number), USER_KEY_SET
+    /// keyd's VolumeKey; since k184-3 counted, one a session, a second
+    /// session's key the same as the first's or Exists), USER_KEY_REMOVE
+    /// (`data` the number; the key let go when the last session ends), USER_KEY_SET
     /// (`name` an empty directory, `data` the number; 0 takes its key
     /// away), USER_KEY_VOLUME (the payload: the volume's 16-byte id, which
     /// the user's key is derived for). As SNAPSHOT: only on the root

@@ -978,13 +978,32 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// as theirs are sealed with it. The data key used is made from it,
     /// bound to the volume id and the user's number.
     pub fn add_user_key(&mut self, user: u16, key: &[u8; 32]) {
+        let data_key = self.user_data_key(user, key);
+        self.user_keys.insert(user, data_key);
+    }
+
+    /// The key `user`'s blocks are sealed with on this volume, from the
+    /// key their ring gives (keyd's VolumeKey).
+    fn user_data_key(&mut self, user: u16, key: &[u8; 32]) -> [u8; 32] {
         let mut input = [0u8; 20 + VOLUME_ID_SIZE + 2];
         input[..20].copy_from_slice(b"TaajFS user data key");
         input[20..20 + VOLUME_ID_SIZE].copy_from_slice(&self.volume_id);
         input[20 + VOLUME_ID_SIZE..].copy_from_slice(&user.to_le_bytes());
         let mut data_key = [0u8; 32];
         self.crypto.blake2b(&mut data_key, key, &input);
-        self.user_keys.insert(user, data_key);
+        data_key
+    }
+
+    /// Whether `key` is the one loaded for `user` (k184-3: a second
+    /// session of theirs brings it again). Compared in constant time, and
+    /// the copies wiped. None if none is loaded for them.
+    pub fn user_key_matches(&mut self, user: u16, key: &[u8; 32]) -> Option<bool> {
+        let mut loaded = *self.user_keys.get(&user)?;
+        let mut offered = self.user_data_key(user, key);
+        let differ = offered.iter().zip(loaded.iter()).fold(0u8, |d, (a, b)| d | (a ^ b));
+        offered.fill(0);
+        loaded.fill(0);
+        Some(core::hint::black_box(differ) == 0)
     }
 
     /// `user`'s key let go: their blocks read as KEY_ABSENT from now on.
@@ -1669,6 +1688,13 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
 
     fn drop_user_key(&mut self, user: u16) -> bool {
         self.remove_user_key(user)
+    }
+
+    fn user_key_is(&mut self, user: u16, key: &[u8; 32]) -> Option<bool> {
+        if !self.user_keys_on {
+            return None;
+        }
+        self.user_key_matches(user, key)
     }
 
     fn blocks(&mut self) -> Option<u32> {

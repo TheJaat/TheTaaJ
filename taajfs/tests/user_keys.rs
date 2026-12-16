@@ -263,3 +263,25 @@ fn through_a_cache_a_users_blocks_are_forgotten_with_their_key() {
     v.device_mut().device_mut().add_user_key(ANN, &ANN_KEY);
     assert_eq!(v.read_all(&note).unwrap(), b"SHORT and keyed");
 }
+
+/// Whether a key is the one loaded for a user (k184-3): the file
+/// service's second session of a user must bring the same one.
+#[test]
+fn a_loaded_users_key_is_told_from_another() {
+    let crypto = crypto();
+    let mut v = made(&crypto, true);
+    let (ann, bob) = (1001u16, 1002u16);
+    assert_eq!(v.device_mut().user_key_is(ann, &[0xA1; 32]), None, "none loaded for her yet");
+    assert!(v.device_mut().load_user_key(ann, &[0xA1; 32]));
+    assert_eq!(v.device_mut().user_key_is(ann, &[0xA1; 32]), Some(true));
+    assert_eq!(v.device_mut().user_key_is(ann, &[0xA2; 32]), Some(false));
+    let mut one_bit = [0xA1; 32];
+    one_bit[31] ^= 1;
+    assert_eq!(v.device_mut().user_key_is(ann, &one_bit), Some(false), "one bit off");
+    assert_eq!(v.device_mut().user_key_is(bob, &[0xA1; 32]), None, "hers says nothing of his");
+    assert!(v.device_mut().drop_user_key(ann));
+    assert_eq!(v.device_mut().user_key_is(ann, &[0xA1; 32]), None);
+    // A volume without per-user keys: None, always.
+    let mut plain = made(&crypto, false);
+    assert_eq!(plain.device_mut().user_key_is(ann, &[0xA1; 32]), None);
+}

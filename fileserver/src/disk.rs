@@ -33,6 +33,12 @@ pub struct DiskStore<D: BlockDevice> {
     trim: Option<taajfs::Trim>,
     /// Whether changes are refused for now (`rest_while`).
     resting: Option<fn() -> bool>,
+    /// Per-user keys (K184, k184-3): how many sessions of each user hold
+    /// their key here. USER_KEY_ADD counts one up, USER_KEY_REMOVE one
+    /// down; the key is let go only when the last one ends, so a user
+    /// logged in on two terminals who logs out of one keeps their files
+    /// on the other.
+    sessions: alloc::collections::BTreeMap<u16, u32>,
 }
 
 /// What a TaajFS error means to a client.
@@ -125,7 +131,7 @@ impl<D: BlockDevice> DiskStore<D> {
         volume.set_record_raise(true);
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        Ok(DiskStore { volume, scrub: None, trim: None, resting: None })
+        Ok(DiskStore { volume, scrub: None, trim: None, resting: None, sessions: alloc::collections::BTreeMap::new() })
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -636,19 +642,50 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         Ok(keep)
     }
 
+    /// A session of `user`'s more (k184-3). The first loads their key; a
+    /// later one must bring the same key (Exists if not, and nothing
+    /// counted), since a second key for one user would seal their files
+    /// with two.
     fn user_key_add(&mut self, user: u16, key: &[u8; 32]) -> Result<(), Status> {
-        if !self.volume.has_user_keys() || !self.volume.device_mut().load_user_key(user, key) {
+        if !self.volume.has_user_keys() {
             return Err(Status::NotSupported);
         }
+        let held = self.sessions.get(&user).copied().unwrap_or(0);
+        if held > 0 {
+            match self.volume.device_mut().user_key_is(user, key) {
+                Some(true) => {
+                    self.sessions.insert(user, held.saturating_add(1));
+                    return Ok(());
+                }
+                Some(false) => return Err(Status::Exists),
+                // Counted but not loaded: not possible while this store
+                // is the only one to load and let go - loaded again below.
+                None => {}
+            }
+        }
+        if !self.volume.device_mut().load_user_key(user, key) {
+            return Err(Status::NotSupported);
+        }
+        self.sessions.insert(user, 1);
         Ok(())
     }
 
-    /// What is waiting to be written of theirs goes first, sealed with
-    /// their key; then what the cache holds opened is forgotten, and the
-    /// key let go.
+    /// A session of `user`'s ended (k184-3). While another holds their
+    /// key, nothing else happens. When the last one ends, what is waiting
+    /// to be written of theirs goes first, sealed with their key; then
+    /// what the cache holds opened is forgotten, and the key let go.
     fn user_key_remove(&mut self, user: u16) -> Result<(), Status> {
         if !self.volume.has_user_keys() {
             return Err(Status::NotSupported);
+        }
+        match self.sessions.get(&user).copied() {
+            Some(held) if held > 1 => {
+                self.sessions.insert(user, held - 1);
+                return Ok(());
+            }
+            _ => {
+                self.sessions.remove(&user);
+            }
         }
         self.volume.device_mut().flush().map_err(|_| Status::DiskError)?;
         self.volume.device_mut().forget_cached();

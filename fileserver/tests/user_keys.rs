@@ -122,3 +122,34 @@ fn user_key_is_refused_where_it_may_not_be_asked_or_means_nothing() {
         assert_eq!(admin(&mut plain, true, "", number, &data).0, Status::NotSupported);
     }
 }
+
+/// Two sessions of one user (k184-3, MaK-WSL's review in mailbox 290):
+/// the first to end keeps the key for the other; only the last takes it
+/// back. A second session with another key is refused and not counted.
+#[test]
+fn a_users_key_stays_until_their_last_session_ends() {
+    let mut store = made(true);
+    assert_eq!(ask(&mut store, protocol::MKDIR, "home", &[]).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::MKDIR, "home/ann", &[]).0, Status::Ok);
+    assert_eq!(admin(&mut store, true, "home/ann", protocol::USER_KEY_SET, &ANN.to_le_bytes()).0, Status::Ok);
+    // Two terminals: two log-ins, the same key.
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &ANN_KEY)).0, Status::Ok);
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &ANN_KEY)).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::WRITE, "home/ann/notes", b"from the first terminal").0, Status::Ok);
+    // Another key for her: refused, and not a session more.
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &[0xEE; 32])).0, Status::Exists);
+    assert_eq!(ask(&mut store, protocol::READ, "home/ann/notes", &[]).1, b"from the first terminal", "the loaded key is still hers");
+    // One terminal logs out: the other still reads and writes.
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_REMOVE, &ANN.to_le_bytes()).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::READ, "home/ann/notes", &[]).1, b"from the first terminal");
+    assert_eq!(ask(&mut store, protocol::WRITE, "home/ann/more", b"from the second").0, Status::Ok);
+    // The last one: locked, the refused key having counted for nothing.
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_REMOVE, &ANN.to_le_bytes()).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::READ, "home/ann/notes", &[]).0, Status::Locked);
+    assert_eq!(ask(&mut store, protocol::READ, "home/ann/more", &[]).0, Status::Locked);
+    // A remove with no session left changes nothing, and is not an error.
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_REMOVE, &ANN.to_le_bytes()).0, Status::Ok);
+    // Back: one log-in opens both files.
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &ANN_KEY)).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::READ, "home/ann/more", &[]).1, b"from the second");
+}

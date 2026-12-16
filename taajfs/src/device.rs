@@ -84,6 +84,13 @@ pub trait BlockDevice {
         false
     }
 
+    /// Per-user keys (K184, k184-3): whether `key` is the one loaded for
+    /// `user` - a second session of theirs must bring the same key. None
+    /// where none is loaded for them, or the device has no per-user keys.
+    fn user_key_is(&mut self, _user: u16, _key: &[u8; 32]) -> Option<bool> {
+        None
+    }
+
     /// Blocks `first`, `first + 1`, ... into `buffer`, whose length is a
     /// whole number of blocks. One block at a time unless a device can
     /// do better - a disk, in one request (journal entry 080).
@@ -398,6 +405,9 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     }
     fn drop_user_key(&mut self, user: u16) -> bool {
         self.0.drop_user_key(user)
+    }
+    fn user_key_is(&mut self, user: u16, key: &[u8; 32]) -> Option<bool> {
+        self.0.user_key_is(user, key)
     }
 }
 

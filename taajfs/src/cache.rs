@@ -374,6 +374,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.drop_user_key(user)
     }
 
+    fn user_key_is(&mut self, user: u16, key: &[u8; 32]) -> Option<bool> {
+        self.device.user_key_is(user, key)
+    }
+
     /// The blocks held only to be read again let go (those waiting to be
     /// written stay: they go to the device, sealed, at the next flush);
     /// then the device's own.
