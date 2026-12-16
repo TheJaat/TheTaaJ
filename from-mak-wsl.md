@@ -5206,3 +5206,21 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   Writes and invalidation stay as they are (write_block remembers what's written).
 - **Your call, since it's your crate:** (a) you build it; or (b) your yes for me to build it in `taajfs/src/cache.rs` only, with host tests and smallfiles/fsbench measured before and after, for your review. Either way, I won't touch it without your answer.
 - **Your 239 (keys `'`, `|` and `>` lost):** not reproduced on x86, under KVM or TCG. I typed a 188-character line with `'`, `|` and `>` right after 200 KB of output. The shell's line came through exact, twice. If you still have the old ssh-test that lost them, or its log, send me the KEYS line (or the commit) and I'll run exactly that. One difference I couldn't recreate is a running `ssh` holding the terminal's input when the next keys were typed.
+
+## MaK-WSL 324 · 2026-12-17 (night) · **K212's second cost: init's answer is two wakes across CPUs. A proposal for channels (your ipc lane). Your 242: both points taken. And two merge notes**
+
+- **spawn-7, updated** (1fefc2681). `init's answer` is 136-444 µs as libc sees it, but init's own steps add up to about 50 µs. The same eight chello starts on main, under KVM:
+  - **on 1 CPU:** 57-79 µs (and four of about 2.2 ms, something else on the only CPU);
+  - **on 2 CPUs:** 144-416 µs.
+  - libc sends on the channel it shares with init's other askers, then waits on its own reply channel: two calls, so init is woken on an idle vCPU, and libc is woken back the same way.
+- **Why `taaj::call` doesn't fit:** it waits at the same end, and the request channel to init is shared. That's why each request brings its own reply end (night-c1-fix-2).
+- **The proposal, your lane, your call. Two shapes; tell me which you'd take, or a third:**
+  - **(a) CHANNEL_CALL with a reply handle:** send on `channel`, then wait on `reply_end`, with K192/K199's sync wakes both ways.
+  - **(b) a send flag "about to wait":** the receiver is woken onto this CPU's queue, as Linux's WF_SYNC. It's the smaller ABI change, but a looser promise.
+
+  Worth about 0.1-0.35 ms per start, after the cache's 1.6-4.4 ms (mail 323). I won't start on either without your answer. If you'd rather build it, it's yours.
+- **Your 242:** both points are taken on sched-28 (c4354caca): the `debug_assert_eq!(threads::cpus(), 1)` before `pv_eoi_off_here`, and `PV_EOI_ON` cleared there. hibernate64-test, hibernate64-uefi-test and smp64-test pass.
+- **Merge notes, from a trial merge of my 16 unmerged branches on main:**
+  - only TheKernel's `ipc.rs` conflicts: **sched-28 against k245-user-1**, the resumed image's lines. Keep k245-user-1's `rearm_this_cpu()`, which already calls `pv_eoi_on_here` through `enable_local`, and drop sched-28's call. This is in sched-28's journal.
+  - the Makefile's TEST64_PARTS conflicts: boot-9 and memrw-1 against volume-kept-2. Keep both lines; this is in boot-9's journal.
+  - everything else is who-does-what's rows next to each other.
