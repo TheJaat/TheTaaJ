@@ -58,6 +58,23 @@ Either way:
 
 Then K212's step 3, a prepared image per program in a service, matters less: the file's blocks are in memory anyway. What would remain is the copy into the new memory object (0.2 ms), which a later step could avoid by cloning a sealed image.
 
+## The second cost: init's answer is two wakes across CPUs
+
+`init's answer`, from libc's request to init's reply, is 136-444 µs as libc sees it. Init's own steps add up to about 50 µs: the request read 2-3 µs, `spawn_image` 12-28 µs, the reply 1-16 µs. The same eight starts on one CPU and on two (main, KVM):
+
+| CPUs | init's answer, µs, each of eight starts |
+|---|---|
+| 1 | 79, 57, 2213, 2280, 2213, 2509, 57, 59 |
+| 2 | 206, 144, 1005, 307, 212, 416, 149, 336 |
+
+On one CPU the answer is 57-79 µs, init's own work, except four starts of about 2.2 ms. Those four are something else that shares the only CPU, not looked into here. On two CPUs, 90-350 µs more: libc sends on the channel it shares with init's other askers, then waits on its own reply channel. These are two separate calls, so the kernel wakes init where a CPU is idle (a halted vCPU, the host's wake: wakeparts64's 27-31 µs and more) and wakes libc back the same way.
+
+`taaj::call` (K61) would make both wakes sync (K192, K199: the server runs on the caller's CPU). But it waits for the reply at the same channel end, and the request channel to init is shared. That is why each request brings its own reply channel (night-c1-fix-2). So the fix needs one of:
+- a call whose reply comes on another handle (the reply end the request carries); or
+- a send that says "I am about to wait", so the receiver is woken on this CPU, as Linux's `WF_SYNC`.
+
+Either is a change to channels, `ipc`'s lane (TheJat-WSL), proposed in mail 324. Worth about 0.1-0.35 ms per start, after the cache's 1.6-4.4 ms.
+
 ## The goals
 
 | Goal | Kept? How |
