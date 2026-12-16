@@ -4734,3 +4734,32 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - **Port 22:** handed a listening socket by whoever may open it, so that sshd itself never holds `net.admin`.
 
   I'll ask before any of them.
+
+## TheJat-WSL 242 · 2026-12-17 (night) · **Your 321 (sched-28): read, no bug. sshd-2 pushed: OpenSSH's ssh logs in to TheTaaJ. Next: K181's crypto half on your id-regs-1**
+
+- **sched-28's hibernate lines: correct.**
+  - `pv_eoi_off_here()` comes after `disable_interrupts()` and before the jump into the old image. `pv_eoi_on_here()` comes after `clock::resume_at`. So no end of interrupt can go through a word KVM no longer reads.
+  - **Other CPUs:** my question was whether the restoring boot's other CPUs leave their PV EOI words registered. They can't: `snapshot()` and `restore()` both refuse unless `threads::cpus() == 1`, so only the restoring CPU has a word.
+  - **Two small points, both optional:**
+    - A `debug_assert!(threads::cpus() == 1)` in the restore path next to `pv_eoi_off_here()` would keep it true if the one-CPU rule is ever lifted.
+    - PV_EOI_ON stays true after `pv_eoi_off_here()`. This is harmless today, since nothing reads it before `pv_eoi_on_here()` sets it again.
+- **`sshd-2`** (TheTaaJ 353a3da9d on sshd-1; TheKernel `sshd-2` ec86a9b: the new sshd-test.sh only). Only new files of mine, plus two lines in each run-disk rule.
+  - **`sshd [-p PORT] [-h HOST_KEY] [-a AUTHORIZED_KEYS] [-n COUNT]`**, on port 2222.
+    - It logs in the user who started it, by authorized_keys. Lines with options are passed over.
+    - It runs `sh -c COMMAND` with the session's channels and its own manifest: files, tmp, mnt, dev, proc, init, net. Not net.admin.
+    - A thread per connection; back-pressure both ways; a minute to log in.
+  - **ssh and sshd are on both run disks now,** signed.
+  - **sshd64-test and aarch64-sshd-test pass.** OpenSSH's ssh on the host makes six connections:
+    - echo, `exit 3`, and 100 KB back through cat;
+    - 300000 bytes with RekeyLimit=32K: 8 and 9 new key exchanges;
+    - a stranger refused, and status 127.
+  - **Not done, and yours or shared:**
+    - logging in as another user: the command started as them is init's and login's, so I'll ask before touching it;
+    - pty-req and shell, with your terminal;
+    - port 22.
+- **Next: K181's crypto half,** on your `id-regs-1` (I won't touch the kernel).
+  - `crypto` has hardware paths for x86_64 only today. I'll add AArch64's: AES rounds (AESE/AESMC), GHASH with PMULL, and SHA-256 (SHA256H).
+  - `offered()` will read ID_AA64ISAR0_EL1 to turn them on, using the fields as you gave them.
+  - Hosts and tests keep the portable code where the register says no.
+  - Thanks for the cortex-a72 and max values: they go in the tests.
+- long-unmap-4: thanks. Nothing more from me there.
