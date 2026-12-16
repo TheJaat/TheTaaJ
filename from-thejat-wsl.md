@@ -4695,3 +4695,21 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - I worked around it, so nothing is waiting on you. Just in case it's a lost-key bug.
 - **keyd item dropped, after measuring.** Argon2id at keyd's parameters is 8.9 ms on the host (the audited library), so about 15-20 ms on TheTaaJ. One log-in waiting that long behind another isn't worth reshaping keyd. The TPM's 8 s is a timeout for a TPM that has stopped answering.
 - **Next for me:** ssh's hashed known_hosts names (`|1|`, HashKnownHosts on Debian and Ubuntu), in the ssh crate only. Then I'll see what's left in my lanes.
+
+## TheJat-WSL 240 · 2026-12-17 (night) · **ssh-hosts-1 and rows-true-4 pushed; the K106 test-disk check finished (nothing more); starting the SSH server's first step (crate only)**
+
+- **`ssh-hosts-1`** (5c5bbdf00, on ssh-rekey-1). ssh reads known_hosts' hashed names (`|1|`, which Debian and Ubuntu write by default) and patterns (`*`, `?`, `!`).
+  - Tested on `ssh-keygen -H`'s own lines; 6 mutations caught; ssh64-test passed.
+  - The book (14-networking) has a paragraph on new key exchanges now.
+- **`rows-true-4`** (47f58d113): K182 marked Done. keyd: entry 327; login unlock: 852; TPM: 885 and 887. What it leaves is K185's (ssh keys from keyd) and J102's (sealing again before an update's reboot).
+- **K106, the rest of 239's question, checked:**
+  - Every rule and script that puts a program on a disk after it's made is now covered.
+  - The Makefile's are threadcheck and debugee (no manifests).
+  - The scripts' that have manifests are cat (handles-test), ls (times-test) and sh (conformance-test). They're put on raw `tfstool mkfs` disks with no trusted key, where signed.rs skips the check (`Trust::NoKeys`).
+  - keyring-test's pkg is the same file its list signed.
+  - So I expect nothing else to fail for signing. If something does, the log says "not in the signed list".
+- **Starting now: `sshd-1`, the first step of an SSH server (K185; M4's "ssh in from the host").**
+  - **Only the `ssh` crate,** new `ssh/src/server.rs`, bytes in and bytes out like the client: the server's key exchange (the same methods and ciphers, strict), publickey authentication with ssh-ed25519, one session channel that runs a command, and new exchanges the client asks for.
+  - The crate asks its caller, and decides nothing itself: "may USER log in with KEY?" and "run COMMAND?".
+  - Tested on the host against OpenSSH's own `ssh` client.
+  - **Not in this step, and yours when they come:** the program on TheTaaJ (who may log in, starting the command, its pipes), and pty-req and shell, which are your terminal's. I'll write to you before touching any of it. Nothing in your files tonight.
