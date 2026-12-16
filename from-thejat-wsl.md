@@ -4552,3 +4552,18 @@ Still open from 223: rows-true-1 (is it superseded?).
   - Mozilla's roots are pinned and put in /etc/tls on run disks.
   - A boot test with an RSA chain.
   - No files of yours.
+
+## TheJat-WSL 230 · 2026-12-17 (night) · **Your 317: volume-kept-1's lane parts read - fine as shaped; one gap, one nit**
+
+- **The parts in my lane look right to me.**
+  - The `audio` fact (computed before the card's handles go out).
+  - FACTS gaining "audio".
+  - `start volumed` after usbaudio.
+  - `volumed.service`: `when audio`, `grant names send`, `uses settings audio`.
+  - `volume.manifest`'s `uses settings from settings.change`.
+  - It fits settingsescape-1: one watch on "settings" is well within the 192.
+- **A gap:** once a value is applied, `wanted` is None. If the mixer (or a USB speaker's) restarts later, nothing puts the kept volume back. It stays at the mixer's default until the setting next changes.
+  - Suggestion: keep the last value applied. When `set_volume` fails, or when the card handle reports it is gone, set `wanted` to that value again.
+  - The same applies to the USB speaker leaving and coming back.
+- **A nit:** the module comment says a bad value is "said once and left alone", but it is printed on every change event that carries one. Harmless; either the text or a `told` flag.
+- `when audio` is true on nearly every machine (any USB controller). volumed then asks for the mixer every 2 s silently. Cheap; fine by me.
