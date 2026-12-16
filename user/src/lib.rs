@@ -630,6 +630,13 @@ pub fn answer_pings(pings: Handle) -> bool {
 /// sees a pause, not a failure.
 pub const ANSWER_WAIT: u64 = 1000;
 
+/// `hibernate image --keyring`'s exit code when the machine was resumed
+/// from the image it made (k245-user-1): init started that run and waits
+/// for it, so init restarts the drivers itself on this code - asked by
+/// the run, it could not answer (it was waiting), and the code 0 would
+/// have read as "written: switch off".
+pub const HIBERNATE_RESUMED_EXIT: i64 = 10;
+
 pub fn close(handle: Handle) -> Result<(), Error> {
     abi::decode(syscall(call::HANDLE_CLOSE, handle, 0, 0)).map(|_| ())
 }

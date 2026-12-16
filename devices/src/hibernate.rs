@@ -24,6 +24,14 @@
 //! passphrase (`Header::opens_with`). Version 2 (a passphrase) still
 //! reads as before.
 //!
+//! Version 4 (k245-user-1): the key from one user's own ring (users-4),
+//! keyd's HibernateUser - an image of that user's session, which only
+//! their log-in opens. Byte 52 says so (3), and bytes 54 to 58 hold the
+//! user's number, covered by the tag as the rest: an image changed to
+//! name another user, or the system ring, fails its check before any key
+//! could open it. The number says only that someone was logged in, which
+//! /var/session on the same disk says anyway.
+//!
 //! The key is the user's passphrase through Argon2id with a fresh salt
 //! each image: nothing that opens it is on the disk (as K183's swap,
 //! whose key is never stored - but a hibernated machine's must be found
@@ -39,6 +47,8 @@ pub const MAGIC: [u8; 8] = *b"TAAJHIBR";
 pub const VERSION: u32 = 2;
 /// A keyring image's version (hibernate-key-1).
 pub const VERSION_KEYRING: u32 = 3;
+/// A user's ring's image (k245-user-1).
+pub const VERSION_USER: u32 = 4;
 /// keyd's HKDF label for the hibernate key: HKDF's info is this, then
 /// the image's salt.
 pub const LABEL: &[u8] = b"taaj hibernate v1";
@@ -49,8 +59,10 @@ pub const LABEL_VERSION: u8 = 1;
 pub enum Source {
     /// Argon2id of a passphrase (version 2).
     Passphrase,
-    /// keyd's HKDF of the ring's master key (version 3).
+    /// keyd's HKDF of the system ring's master key (version 3).
     Keyring,
+    /// keyd's HKDF of user N's own ring's master key (version 4).
+    User(u32),
 }
 
 impl Source {
@@ -58,7 +70,14 @@ impl Source {
         match self {
             Source::Passphrase => 1,
             Source::Keyring => 2,
+            Source::User(_) => 3,
         }
+    }
+
+    /// Whether the key comes from a keyring (the system's or a user's):
+    /// keyd's label then, and no Argon2id.
+    pub fn from_keyring(self) -> bool {
+        self != Source::Passphrase
     }
 }
 /// The kernel's resume words in the header (kernel64::hibernate's
@@ -125,16 +144,23 @@ impl Header {
     fn body(&self) -> [u8; HEADER_USED] {
         let mut b = [0u8; HEADER_USED];
         b[..8].copy_from_slice(&MAGIC);
-        let version = if self.source == Source::Keyring { VERSION_KEYRING } else { VERSION };
+        let version = match self.source {
+            Source::Passphrase => VERSION,
+            Source::Keyring => VERSION_KEYRING,
+            Source::User(_) => VERSION_USER,
+        };
         b[8..12].copy_from_slice(&version.to_le_bytes());
         b[12..28].copy_from_slice(&self.salt);
         b[28..32].copy_from_slice(&self.memory_kib.to_le_bytes());
         b[32..36].copy_from_slice(&self.passes.to_le_bytes());
         b[36..44].copy_from_slice(&self.count.to_le_bytes());
         b[44..52].copy_from_slice(&self.frames.to_le_bytes());
-        if self.source == Source::Keyring {
-            b[52] = Source::Keyring.byte();
+        if self.source.from_keyring() {
+            b[52] = self.source.byte();
             b[53] = LABEL_VERSION;
+        }
+        if let Source::User(user) = self.source {
+            b[54..58].copy_from_slice(&user.to_le_bytes());
         }
         b
     }
@@ -144,7 +170,7 @@ impl Header {
     fn covered(&self) -> ([u8; HEADER_USED + LABEL.len()], usize) {
         let mut a = [0u8; HEADER_USED + LABEL.len()];
         a[..HEADER_USED].copy_from_slice(&self.body());
-        if self.source == Source::Keyring {
+        if self.source.from_keyring() {
             a[HEADER_USED..].copy_from_slice(LABEL);
             (a, a.len())
         } else {
@@ -154,7 +180,8 @@ impl Header {
 
     /// Whether a key from `source` may open this image: only its own.
     /// A keyring image is never opened with a passphrase (no downgrade),
-    /// nor a passphrase image with the keyring.
+    /// nor a passphrase image with the keyring; a user's image only with
+    /// that user's ring - never the system's, nor another user's.
     pub fn opens_with(&self, source: Source) -> bool {
         self.source == source
     }
@@ -208,6 +235,7 @@ impl Header {
         let source = match (word(8), b[52], b[53]) {
             (VERSION, _, _) => Source::Passphrase,
             (VERSION_KEYRING, 2, LABEL_VERSION) => Source::Keyring,
+            (VERSION_USER, 3, LABEL_VERSION) => Source::User(word(54)),
             _ => return None,
         };
         if b[..8] != MAGIC {
@@ -493,6 +521,53 @@ mod tests {
         mixed[HEADER + RECORD..HEADER + 2 * RECORD].copy_from_slice(&other[HEADER + RECORD..HEADER + 2 * RECORD]);
         assert_eq!(check(&mixed, 9), Err("record"));
         assert_eq!(Header::peek(b"not an image at all, not at all, no, not one bit, nor a header"), None);
+    }
+
+    #[test]
+    fn a_users_image_names_them_and_opens_only_with_their_ring() {
+        // k245-user-1: version 4, user 1001's ring.
+        let header = Header { salt: [4; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::User(1001) };
+        let words = [1, 2, 3, 4, 5, 6];
+        let bytes = header.encode_resume(&Toy(7), &words);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_USER);
+        assert_eq!((bytes[52], bytes[53]), (3, LABEL_VERSION));
+        assert_eq!(u32::from_le_bytes(bytes[54..58].try_into().unwrap()), 1001);
+        let read = Header::peek(&bytes).unwrap();
+        assert_eq!(read, header);
+        assert!(read.verify(&bytes, &Toy(7)) && read.resume(&bytes, &Toy(7)) == Some(words));
+        // Only that user's ring: not another user's, not the system's,
+        // not a passphrase.
+        assert!(read.opens_with(Source::User(1001)));
+        for other in [Source::User(1002), Source::User(0), Source::Keyring, Source::Passphrase] {
+            assert!(!read.opens_with(other), "{other:?}");
+        }
+        assert!(Source::User(1001).from_keyring() && Source::Keyring.from_keyring() && !Source::Passphrase.from_keyring());
+        // The number changed to another user's: read as theirs, but the
+        // tag (made over user 1001's number) fails with any key.
+        let mut theirs = bytes;
+        theirs[54] ^= 3;
+        let as_other = Header::peek(&theirs).unwrap();
+        assert_eq!(as_other.source, Source::User(1001 ^ 3));
+        assert!(!as_other.verify(&theirs, &Toy(7)) && as_other.resume(&theirs, &Toy(7)).is_none());
+        // Made to say "the system ring" (version 3, byte 2): its tag fails.
+        let mut system = bytes;
+        system[8] = 3;
+        system[52] = 2;
+        let as_system = Header::peek(&system).unwrap();
+        assert_eq!(as_system.source, Source::Keyring);
+        assert!(!as_system.verify(&system, &Toy(7)));
+        // Version 4 with another source byte, or another label version:
+        // not an image.
+        let mut odd = bytes;
+        odd[52] = 2;
+        assert_eq!(Header::peek(&odd), None);
+        let mut odd = bytes;
+        odd[53] = LABEL_VERSION + 1;
+        assert_eq!(Header::peek(&odd), None);
+        // The same image's records: sealed and opened as any other.
+        let mut record = [0u8; RECORD];
+        seal_record(&header, 0, 77, &[0x5a; PAGE], &Toy(7), &mut record);
+        assert_eq!(open_record(0, &read, &mut record, &Toy(7), None), Ok(77));
     }
 
     #[test]
