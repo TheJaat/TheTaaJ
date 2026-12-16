@@ -1434,6 +1434,21 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             let how = if new < old { "shrunk" } else { "grown" };
             println!("[{name}] the volume {how}: {old} -> {new} blocks");
         }
+        // A user's key let go (K184): the MAP cache's copies of their files
+        // must not outlive it - every copy forgotten, as after a roll back.
+        if message[0] == protocol::USER_KEY && reply[0] == Status::Ok as u8 {
+            let request = Request::decode(&message[..n]);
+            let user = request.as_ref().and_then(|r| r.data.get(..2)).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+            match request.map(|r| r.number) {
+                Some(protocol::USER_KEY_REMOVE) => {
+                    let_go(service.maps.cache.clear());
+                    println!("[{name}] user {user}'s key let go: their files are locked until they log in again");
+                }
+                Some(protocol::USER_KEY_ADD) => println!("[{name}] user {user}'s key loaded: their files open"),
+                Some(protocol::USER_KEY_SET) => println!("[{name}] a directory given user {user}'s key"),
+                _ => {}
+            }
+        }
         // A roll back (snap-3) changed every file at once, behind the
         // changes the MAP cache follows: every copy it keeps forgotten.
         if message[0] == protocol::ROLLBACK && reply[0] == Status::Ok as u8 {

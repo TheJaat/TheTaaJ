@@ -1946,6 +1946,19 @@ crypt-root64-test: iso64 cprogs64 tfstool-rs
 	@rm -f $(CRYPT_ROOT64_LOG).pw
 	@echo "crypt-root64-test passed"
 
+# Per-user keys (K184, k184-2): a system disk made with
+# --encrypt=users --user-keys as ann's; bob's home sealed with a key from
+# his own key ring, given for his session only (scripts/user-keys-test.sh).
+USER_KEYS64_LOG = $(BUILD_DIR)/user-keys64.log
+user-keys64-test: export TFSTOOL_USER = ann
+user-keys64-test: export TFSTOOL_PASSWORD_FILE = $(USER_KEYS64_LOG).pw
+user-keys64-test: iso64 cprogs64 tfstool-rs
+	@printf 'sesame-ann-7\n' > $(USER_KEYS64_LOG).pw
+	$(call make-test-disk,$(USER_KEYS64_LOG).disk,,,--encrypt=users --user-keys)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/user-keys-test.sh $(ISO64_IMG) $(USER_KEYS64_LOG).disk $(USER_KEYS64_LOG)
+	@rm -f $(USER_KEYS64_LOG).pw
+	@echo "user-keys64-test passed"
+
 # Files while the disk's driver is stopped as hung (K186): written and
 # timed in the background, the driver silent until init replaces it,
 # every file and its time checked (scripts/stall-test.sh), on both CPUs.

@@ -56,6 +56,34 @@ pub trait BlockDevice {
     /// host, a disk in memory has nothing to do.
     fn flush(&mut self) -> Result<(), DeviceError>;
 
+    /// Per-user keys (K184): the next write of block `number` is sealed
+    /// with `user`'s key (0: the volume's). Only an encrypted device with
+    /// per-user keys does anything; layers between pass it on.
+    fn key_block(&mut self, _number: u32, _user: u16) {}
+
+    /// Per-user keys (K184): whether `user`'s key is loaded, so that blocks
+    /// can be sealed with it - None where the device has no per-user keys.
+    fn user_key(&self, _user: u16) -> Option<bool> {
+        None
+    }
+
+    /// Per-user keys (K184): every block opened and kept above the disk
+    /// forgotten - a user's key was let go, and their blocks must not be
+    /// read from memory after. Blocks waiting to be written stay.
+    fn forget_cached(&mut self) {}
+
+    /// Per-user keys (K184): `user`'s key loaded on the encrypted device
+    /// below. False where there is none with per-user keys.
+    fn load_user_key(&mut self, _user: u16, _key: &[u8; 32]) -> bool {
+        false
+    }
+
+    /// Per-user keys (K184): `user`'s key let go below. Whether it was
+    /// loaded.
+    fn drop_user_key(&mut self, _user: u16) -> bool {
+        false
+    }
+
     /// Blocks `first`, `first + 1`, ... into `buffer`, whose length is a
     /// whole number of blocks. One block at a time unless a device can
     /// do better - a disk, in one request (journal entry 080).
@@ -358,6 +386,18 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     }
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.0.cache_counts()
+    }
+    fn user_key(&self, user: u16) -> Option<bool> {
+        self.0.user_key(user)
+    }
+    fn forget_cached(&mut self) {
+        self.0.forget_cached()
+    }
+    fn load_user_key(&mut self, user: u16, key: &[u8; 32]) -> bool {
+        self.0.load_user_key(user, key)
+    }
+    fn drop_user_key(&mut self, user: u16) -> bool {
+        self.0.drop_user_key(user)
     }
 }
 

@@ -402,7 +402,13 @@ impl Shell {
                     // Not the name either: what was typed at the log-in is
                     // nobody's business but the log-in's. The number is.
                     println!("[login] user {} logged in{}", user.number, if user.admin { " (an administrator)" } else { "" });
+                    // Their files' key (K184) given to the file service
+                    // for the session, and taken back after it.
+                    let keyed = ring.is_some() && self.user_key_give(user);
                     self.session(user, ring);
+                    if keyed {
+                        self.user_key_take(user);
+                    }
                     println!("[login] user {}'s session ended", user.number);
                     if signals::ending() {
                         return true;
@@ -596,9 +602,69 @@ impl Shell {
         // A disk with no /home yet: the first home makes it.
         let _ = files.make_directory("/home");
         match files.make_directory(&home) {
-            Ok(()) => files.set_owner(&home, user.number, user.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set"),
+            Ok(()) => {
+                self.home_keyed(&home, user.number, user.admin);
+                files.set_owner(&home, user.number, user.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set")
+            }
             Err(FileError::Refused(Status::Exists)) => Ok(()),
             Err(_) => Err("the home could not be made"),
+        }
+    }
+
+    /// Per-user keys (K184): a new, empty home of a user who is not an
+    /// administrator given their key, on a disk made with them - what is
+    /// made in it is sealed with it. Elsewhere nothing changes.
+    fn home_keyed(&self, home: &str, number: u32, admin: bool) {
+        let (Some(files), false, Ok(user)) = (self.files.as_ref(), admin, u16::try_from(number)) else { return };
+        match files.user_key_set(home, user) {
+            Ok(()) => println!("[login] user {number}'s home is sealed with their own key"),
+            Err(FileError::Refused(Status::NotSupported)) => {}
+            Err(error) => println!("[login] user {number}'s home: their key not set: {}", error.describe()),
+        }
+    }
+
+    /// Per-user keys (K184): the key user's files are sealed with, from
+    /// their ring just unlocked (keyd's VolumeKey, for the system disk's
+    /// id), given to the file service - and wiped here. Whether it was:
+    /// on a disk made without per-user keys, false and nothing said.
+    fn user_key_give(&self, user: &User) -> bool {
+        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return false };
+        let volume = match files.user_key_volume("/") {
+            Ok(volume) => volume,
+            Err(FileError::Refused(Status::NotSupported)) => return false,
+            Err(error) => {
+                println!("[login] user {}'s files' key: the disk's id: {}", user.number, error.describe());
+                return false;
+            }
+        };
+        let Some(admin) = self.keyring_admin() else { return false };
+        let mut key = match admin.volume_key(user.number, &volume) {
+            Ok(key) => key,
+            Err(error) => {
+                println!("[login] user {}'s files' key: keyd: {}", user.number, error.describe());
+                return false;
+            }
+        };
+        let given = files.user_key_add("/", number, &key);
+        crypto::ct::wipe(&mut key);
+        match given {
+            Ok(()) => {
+                println!("[login] user {}'s files' key given to the file service", user.number);
+                true
+            }
+            Err(error) => {
+                println!("[login] user {}'s files' key: the file service: {}", user.number, error.describe());
+                false
+            }
+        }
+    }
+
+    /// Their files' key taken back at the session's end: locked again.
+    fn user_key_take(&self, user: &User) {
+        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return };
+        match files.user_key_remove("/", number) {
+            Ok(()) => println!("[login] user {}'s files locked again", user.number),
+            Err(error) => println!("[login] user {}'s files' key: not taken back: {}", user.number, error.describe()),
         }
     }
 
@@ -724,7 +790,12 @@ impl Shell {
                 // A disk with no /home yet: the first user's makes it.
                 let _ = files.make_directory("/home");
                 let made = match files.make_directory(&home) {
-                    Ok(()) | Err(FileError::Refused(Status::Exists)) => files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700)),
+                    // A new home: given their key (K184), while empty.
+                    Ok(()) => {
+                        self.home_keyed(&home, number, admin);
+                        files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700))
+                    }
+                    Err(FileError::Refused(Status::Exists)) => files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700)),
                     Err(error) => Err(error),
                 };
                 if let Err(error) = made {

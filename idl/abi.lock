@@ -454,3 +454,33 @@ keyring 4 WaitUnlocked 24 name:text8 &answer
 keyring 4 Answer reply status:u8 data:bytes
 keyring 4 HibernateUser 31 salt:bytes8 user:u32 &answer
 keyring 4 WaitUser 32 user:u32 &answer
+files 2 UserKey 113 name:text16 number:u64 data:bytes &answer
+keyring 5 Version 0 version:u16 &answer
+keyring 5 Ping 1 &answer
+keyring 5 Make 2 kind:u8 name:text &answer &key
+keyring 5 Open 3 name:text &answer &key
+keyring 5 List 4 &answer
+keyring 5 Forget 5 name:text &answer
+keyring 5 Unlock 6 passphrase:bytes &answer
+keyring 5 Lock 7 &answer
+keyring 5 State 8 &answer
+keyring 5 Hibernate 9 salt:bytes8 &answer
+keyring 5 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 5 WaitUser 32 user:u32 &answer
+keyring 5 Seal 16 aad:bytes8 data:bytes &answer
+keyring 5 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 5 Sign 18 data:bytes &answer
+keyring 5 Public 19 &answer
+keyring 5 Derive 20 kind:u8 context:bytes &answer &key
+keyring 5 Describe 21 &answer
+keyring 5 SignBlock 22 context:text8 digest:bytes &answer
+keyring 5 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 5 Session 25 user:u32 password:bytes &answer &ring
+keyring 5 Rewrap 26 user:u32 password:bytes &answer
+keyring 5 Retire 27 user:u32 &answer
+keyring 5 TpmSeal 28 &answer
+keyring 5 TpmForget 29 &answer
+keyring 5 TpmUnlock 30 &answer
+keyring 5 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 5 WaitUnlocked 24 name:text8 &answer
+keyring 5 Answer reply status:u8 data:bytes

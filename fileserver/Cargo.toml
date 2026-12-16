@@ -17,3 +17,5 @@ ntfs = { path = "../ntfs" }
 protocols = { path = "../protocols" }
 # exFAT volumes for ExFatStore's tests, made by the fat crate's builder.
 fat = { path = "../fat", features = ["make"] }
+# Sealed volumes for the per-user keys' test (K184, k184-2).
+crypto = { path = "../crypto" }

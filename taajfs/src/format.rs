@@ -190,7 +190,7 @@ pub const FEATURE_QUOTAS: u32 = 2;
 /// for them (COMPRESS_ATTRIBUTE).
 pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED | FEATURE_USER_SLOTS | FEATURE_RECORD;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID | FEATURE_ENCRYPTED | FEATURE_USER_SLOTS | FEATURE_USER_KEYS | FEATURE_RECORD;
 /// A version-22 feature (j115-3): this superblock's commit has a record
 /// (`CommitRecord`) at the pointer after the crypto header
 /// (`RECORD_AT`). The slot is mounted only if every block the record
@@ -204,6 +204,12 @@ pub const FEATURE_ENCRYPTED: u32 = 32;
 /// (`slots.rs`, docs/design/disk-encryption.md). Only with
 /// FEATURE_ENCRYPTED. Code that knows no such feature refuses the volume.
 pub const FEATURE_USER_SLOTS: u32 = 64;
+/// A version-21 feature (K184, k184-2): per-user keys. A file's data is
+/// sealed with its owner's key where its inode names one (`Meta::key`,
+/// the two bytes after its mode), and each block's seal says which key
+/// sealed it (`seal.rs`). Only with FEATURE_ENCRYPTED, and only from
+/// mkfs: a volume made without it has seals that say nothing of keys.
+pub const FEATURE_USER_KEYS: u32 = 128;
 /// A version-20 feature: the superblock holds a volume id (volid-1).
 pub const FEATURE_VOLUME_ID: u32 = 16;
 /// A version-19 feature: files of at most INLINE_MAX bytes kept in their
@@ -217,7 +223,7 @@ pub const fn features_of(version: u32) -> u32 {
     } else if version >= VERSION_ENCRYPTED {
         FEATURES_KNOWN & !FEATURE_RECORD
     } else if version >= VERSION_VOLUME_ID {
-        FEATURES_KNOWN & !FEATURE_ENCRYPTED & !FEATURE_USER_SLOTS & !FEATURE_RECORD
+        FEATURES_KNOWN & !FEATURE_ENCRYPTED & !FEATURE_USER_SLOTS & !FEATURE_USER_KEYS & !FEATURE_RECORD
     } else if version >= VERSION_INLINE {
         FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE
     } else if version >= VERSION_QUOTAS {
@@ -396,6 +402,11 @@ pub struct Meta {
     /// When it was last read (`atime`): kept only if the volume is told
     /// to (it costs a write for every read); else 0.
     pub accessed: u64,
+    /// Whose key seals the file's data (K184, FEATURE_USER_KEYS): a user's
+    /// number, 0 for none - the volume's own key. In the two bytes after
+    /// the mode, which were 0 before: every older file has none. A
+    /// directory's is what files and directories made in it take.
+    pub key: u16,
 }
 
 /// The modes a file and a directory get when nothing said otherwise.
@@ -407,10 +418,11 @@ pub const MODE_SYMLINK: u16 = 0o777;
 
 impl Meta {
     pub const fn new(mode: u16) -> Meta {
-        Meta { owner: 0, group: 0, mode, changed: 0, accessed: 0 }
+        Meta { owner: 0, group: 0, mode, changed: 0, accessed: 0, key: 0 }
     }
 
-    /// At `at`: owner, group, mode (u16, then 2 spare), the two times.
+    /// At `at`: owner, group, mode (u16), key (u16, K184; spare and 0
+    /// before), the two times.
     fn parse(bytes: &[u8], at: usize) -> Meta {
         Meta {
             owner: get_u32(bytes, at),
@@ -418,13 +430,14 @@ impl Meta {
             mode: (get_u32(bytes, at + 8) & 0xFFFF) as u16,
             changed: get_u64(bytes, at + 12),
             accessed: get_u64(bytes, at + 20),
+            key: (get_u32(bytes, at + 8) >> 16) as u16,
         }
     }
 
     fn write(&self, bytes: &mut [u8], at: usize) {
         put_u32(bytes, at, self.owner);
         put_u32(bytes, at + 4, self.group);
-        put_u32(bytes, at + 8, u32::from(self.mode));
+        put_u32(bytes, at + 8, u32::from(self.mode) | u32::from(self.key) << 16);
         put_u64(bytes, at + 12, self.changed);
         put_u64(bytes, at + 20, self.accessed);
     }
@@ -957,6 +970,8 @@ impl Superblock {
             // User slots (K109) open an encrypted volume's key: on a
             // plain one they would mean nothing, so the pair is damage.
             && (self.features() & FEATURE_USER_SLOTS == 0 || self.features() & FEATURE_ENCRYPTED != 0)
+            // So do user keys (K184): seals are what carry them.
+            && (self.features() & FEATURE_USER_KEYS == 0 || self.features() & FEATURE_ENCRYPTED != 0)
             && self.checksum == self.compute_checksum()
     }
 }
@@ -2699,7 +2714,7 @@ mod tests {
             DirEntry::new(&"x".repeat(39), 12, 1, TYPE_SYMLINK).checked(3),
             DirEntry::new(&"y".repeat(40), 13, 2, TYPE_FILE).checked(4),
         ];
-        let meta = Meta { owner: 1000, group: 100, mode: 0o750, changed: 123, accessed: 0 };
+        let meta = Meta { owner: 1000, group: 100, mode: 0o750, changed: 123, accessed: 0, key: 1001 };
         let dir = DirBlock::new8(entries.clone(), 99, 0xBEEF, Some((meta, 456)));
         assert_eq!(dir.count, 1 + 2 + 1 + 2);
         let block = dir.to_block();
@@ -2716,7 +2731,7 @@ mod tests {
 
     #[test]
     fn a_version_8_inode_round_trips() {
-        let meta = Meta { owner: 7, group: 8, mode: 0o600, changed: 9, accessed: 10 };
+        let meta = Meta { owner: 7, group: 8, mode: 0o600, changed: 9, accessed: 10, key: 65535 };
         // Direct, one level of index, two levels.
         for (count, depth) in [(5u64, 0u16), (INODE8_POINTERS as u64 + 1, 1), (INODE8_POINTERS as u64 * INDEX8_POINTERS as u64 + 1, 2)] {
             let pointers: Vec<(u32, u32)> = (0..Inode::pointers8(count, depth) as u32).map(|n| (100 + n, 0x5000 + n)).collect();

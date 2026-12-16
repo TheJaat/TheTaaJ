@@ -55,6 +55,7 @@ pub const OP_READ_INTO_AT: u8 = 108;
 pub const OP_SNAPSHOT: u8 = 109;
 pub const OP_CLONE: u8 = 110;
 pub const OP_ROLLBACK: u8 = 111;
+pub const OP_USER_KEY: u8 = 113;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1826,6 +1827,43 @@ impl<'a> Rollback<'a> {
     }
 }
 
+/// Per-user keys on the volume `name` is on (K184, k184-2), by `number`: 0 add - `data` a user's number (u16 LE) then their 32-byte key, from their key ring (keyring's VolumeKey) - and their files open; 1 remove - `data` the number - what waits to be written of theirs written first, then what is cached of it forgotten and the key let go; 2 set - `name` an empty directory, `data` the number (0: none) - every file and directory made in it takes that key; 3 the volume's 16-byte id, which a user's key is derived for, as the Answer's payload. A file whose user's key is not loaded is refused Locked (29). Refused as Snapshot is; NotSupported on a volume made without per-user keys. (113: 112 is snap-3's, spare.)
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserKey<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> UserKey<'a> {
+    pub const OP: u8 = 113;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(UserKey { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -2018,6 +2056,7 @@ pub enum Request<'a> {
     Snapshot(Snapshot<'a>),
     Clone(Clone<'a>),
     Rollback(Rollback<'a>),
+    UserKey(UserKey<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -2072,6 +2111,7 @@ impl<'a> Request<'a> {
             Snapshot::OP => Snapshot::decode(message).map(Request::Snapshot),
             Clone::OP => Clone::decode(message).map(Request::Clone),
             Rollback::OP => Rollback::decode(message).map(Request::Rollback),
+            UserKey::OP => UserKey::decode(message).map(Request::UserKey),
             _ => None,
         }
     }
@@ -2277,6 +2317,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Rollback::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Rollback(sent)));
+        let sent = UserKey { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(UserKey::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::UserKey(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

@@ -153,6 +153,20 @@ A cut between the commits leaves a volume either key opens. The data is not touc
 
 **Per-user keys (K108, later).** fscrypt's shape: a directory gets its own key, a user's, derived and wrapped like the volume's, and the blocks under it are sealed with it instead of the data key. The seal tree stays one tree. The volume's key still authenticates the structure, so a user's files are secret from other users and still tamper-evident to all.
 
+**Per-user keys, as built in k184-2 (2026-12-15, after users-4):**
+- **Which key sealed a block** is in its seal. On a volume made with the feature `FEATURE_USER_KEYS` (128), a nonce's first byte is 0 for the volume's data key, with the other 15 drawn as before (120 bits). It is 1 for a user's key, with the user's number in the next two bytes and 13 drawn (104 bits). Reading needs no hint: the seal names the key.
+  - A block whose key is not loaded reads as `KEY_ABSENT`, the volume's `Error::Locked` (the file service's `Locked`, C's EACCES), never as a seal failure. So neither the copies' fallback nor the scrub takes it for damage.
+  - Volumes made before keep their random first byte and have no user keys. The feature is chosen at mkfs only (`Sealed::start_user_keys` before the first write, then `format_encrypted_with`), and every commit keeps it.
+- **Which key seals a block written:** the volume says. `Meta::key`, the two bytes after the mode (0 before, so every older file has none), is the user whose key seals a file's data; 0 is the volume's. The volume passes it with each data block it writes (`BlockDevice::key_block`, through the cache to `Sealed`), and every other write passes 0, so a block number reused for anything else is never sealed with a user's key by a hint left from before. Every other block (directories, inodes, indexes, the free map, the seal tree) is the volume's.
+  - A file or directory made in a directory with a key takes that key, as with fscrypt's inheritance.
+  - `Volume::set_key` gives an empty directory a key.
+  - A file with a key is never kept inline: its inode is a volume block.
+- **Without the key:** a file's data cannot be read or written (Locked), and nothing can be made in its directory. Its name, size and times can still be seen.
+- **The keys:** each user's is 32 bytes. `Sealed::add_user_key` makes its data key from it (keyed BLAKE2b over "TaajFS user data key", the volume id and the user's number), so each user's is their own and bound to this volume. `remove_user_key` lets it go, and `forget_cached` drops what the cache holds opened.
+  - Still to build: the key is to come from the user's key ring (a derived key, "TaajFS user key" and the volume id), given to the file service at log-in by a new admin request, and removed at their last session's end.
+- **What it gives:** an administrator, or anyone with the volume's key (the system disk's passphrase), sees a user's file names and sizes but not their contents. A user's own files open only while their key is loaded.
+- **Contents only, in this slice.** Names in a user's directories stay under the volume key. Sealing a keyed directory's blocks with its key, as fscrypt encrypts names, is the next step.
+
 ## Interactions
 
 - **Scrub without the key (user):** the structure is sealed, so without the key there is nothing to walk. The superblock's plaintext fields are the only things checked. **Default: no scrub without the key;** `fsck` and scrub ask for it. ZFS keeps its pointers in the clear so that scrubs and resilvers run locked. The price here is that a locked volume cannot be scrubbed, which on TheTaaJ, where the file service mounts it, costs little.

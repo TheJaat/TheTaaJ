@@ -59,7 +59,7 @@ use crate::format::{
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
     OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, Quota,
-    FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, FEATURE_ENCRYPTED, VERSION_ENCRYPTED, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
+    FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_KEYS, VERSION_ENCRYPTED, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
 };
 use crate::btree::{self, Record, Tree};
@@ -117,6 +117,9 @@ pub enum Error {
     /// A symbolic link, where only a file will do: the volume does not
     /// follow links (version 8) - whoever resolves paths does.
     IsLink,
+    /// Sealed with a user's key that is not loaded (K184): the file opens
+    /// only while its user is logged in.
+    Locked,
     /// Not a symbolic link, where only one will do (`read_link`).
     NotLink,
     /// Not a query (J112): why.
@@ -160,6 +163,7 @@ impl fmt::Display for Error {
             Error::IntoItself => f.write_str("a directory cannot be moved into itself"),
             Error::Corrupt(what) => write!(f, "volume is damaged: {what}"),
             Error::IsLink => f.write_str("is a symbolic link"),
+            Error::Locked => f.write_str("is sealed with a user's key that is not loaded: its user is not logged in"),
             Error::NotLink => f.write_str("not a symbolic link"),
             Error::Query(why) => write!(f, "not a query: {why}"),
             Error::NotIndexed => f.write_str("no index answers the query"),
@@ -340,6 +344,9 @@ pub struct Metadata {
     /// How many names it has: 1 for a file (no hard links yet), 2 for a
     /// directory (its name, and "." in it).
     pub links: u16,
+    /// Whose key seals its data (K184): a user's number, 0 for none. A
+    /// directory's is what is made in it takes.
+    pub key: u16,
 }
 
 impl Metadata {
@@ -358,6 +365,7 @@ impl Metadata {
             accessed: or_modified(meta.accessed),
             stamp,
             links,
+            key: meta.key,
         }
     }
 }
@@ -506,6 +514,16 @@ pub fn format<D: BlockDevice>(device: &mut D, total_blocks: u32) -> Result<()> {
 /// (`Sealed::blocks`), with its volume id: version 17's limits, no
 /// copies (`allow_copies` asks for them).
 pub fn format_encrypted<D: BlockDevice>(device: &mut D, total_blocks: u32, volume_id: [u8; VOLUME_ID_SIZE]) -> Result<()> {
+    format_encrypted_with(device, total_blocks, volume_id, 0)
+}
+
+/// `format_encrypted`, with `features` besides: FEATURE_USER_KEYS (K184)
+/// for per-user keys - the device told first (`Sealed::start_user_keys`),
+/// before this writes the root's block.
+pub fn format_encrypted_with<D: BlockDevice>(device: &mut D, total_blocks: u32, volume_id: [u8; VOLUME_ID_SIZE], features: u32) -> Result<()> {
+    if features & !FEATURE_USER_KEYS != 0 {
+        return Err(Error::Corrupt(String::from("an encrypted volume is made with no other features")));
+    }
     if !(8..=max_blocks(VERSION_ENCRYPTED)).contains(&total_blocks) {
         return Err(Error::BadSize);
     }
@@ -516,7 +534,7 @@ pub fn format_encrypted<D: BlockDevice>(device: &mut D, total_blocks: u32, volum
     device.write_block(FIRST_DATA, &root)?;
     device.flush()?;
     let mut sb = Superblock { version: VERSION_ENCRYPTED, root_check: block_check(&root), volume_id, ..Superblock::new(total_blocks, 1, FIRST_DATA) };
-    sb.reserved[1] = FEATURE_ENCRYPTED | FEATURE_VOLUME_ID;
+    sb.reserved[1] = FEATURE_ENCRYPTED | FEATURE_VOLUME_ID | features;
     device.write_block(SUPER_A, &sb.sealed().to_block())?;
     device.write_block(SUPER_B, &empty_block())?;
     device.flush()?;
@@ -529,6 +547,8 @@ pub fn format_encrypted<D: BlockDevice>(device: &mut D, total_blocks: u32, volum
 fn sealed_error(number: u32, error: DeviceError) -> Error {
     if error.what == crate::seal::SEAL_FAILED {
         Error::Checksum(number)
+    } else if error.what == crate::seal::KEY_ABSENT {
+        Error::Locked
     } else {
         Error::Device(error)
     }
@@ -929,6 +949,9 @@ pub struct Volume<D: BlockDevice> {
     compression: bool,
     /// Whether small files are kept in their inodes (version 19).
     inline: bool,
+    /// The key a file's inode made new takes (K184, `write_file_inode`):
+    /// set only around that write.
+    new_file_key: u16,
     /// Whether the first write that would keep a file in its inode may
     /// raise the volume to 19 for it (`set_inline_raise`): the file
     /// service's, not the host's tool's.
@@ -1238,6 +1261,7 @@ impl<D: BlockDevice> Volume<D> {
             over_quota_allowed: false,
             compression: false,
             inline: false,
+            new_file_key: 0,
             inline_raise: false,
             record_raise: false,
             id_source: None,
@@ -1305,6 +1329,67 @@ impl<D: BlockDevice> Volume<D> {
         self.sb.features() & FEATURE_ENCRYPTED != 0
     }
 
+    /// Whether this volume has per-user keys (K184, FEATURE_USER_KEYS).
+    pub fn has_user_keys(&self) -> bool {
+        self.sb.features() & FEATURE_USER_KEYS != 0
+    }
+
+    /// The key a file's data is written with (K184): `inode`'s, or for a
+    /// file made new `parent`'s - 0 on a volume without per-user keys.
+    /// Locked if it is a user's whose key is not loaded: nothing of theirs
+    /// is written sealed with the volume's key instead.
+    fn file_key(&self, inode: Option<&Inode>, parent: u16) -> Result<u16> {
+        if !self.has_user_keys() {
+            return Ok(0);
+        }
+        let key = match inode {
+            Some(inode) if inode.is_v8() => inode.meta.key,
+            Some(_) => 0,
+            None => parent,
+        };
+        if key != 0 && self.device.user_key(key) != Some(true) {
+            return Err(Error::Locked);
+        }
+        Ok(key)
+    }
+
+    /// The key of the directory `dirs` names (K184): what is made in it
+    /// takes. 0 on a volume without per-user keys.
+    fn dir_key(&mut self, dirs: &[&str]) -> Result<u16> {
+        if !self.has_user_keys() {
+            return Ok(0);
+        }
+        Ok(self.metadata(&dirs.join("/"))?.key)
+    }
+
+    /// A file's inode, written (`write_inode`): one made new (`old` None)
+    /// takes `key` (K184).
+    fn write_file_inode(&mut self, size: u64, blocks: Vec<Ptr>, old: Option<&Inode>, key: u16) -> Result<Ptr> {
+        self.new_file_key = key;
+        let written = self.write_inode(size, TYPE_FILE, blocks, old);
+        self.new_file_key = 0;
+        written
+    }
+
+    /// Gives the empty directory `path` `user`'s key (K184): every file
+    /// and directory made in it from now on takes it, and their data is
+    /// sealed with it - readable only while the user's key is loaded. 0
+    /// takes the key away. Only on a volume with per-user keys, and only
+    /// while the directory is empty: what is in it already would keep the
+    /// key it has.
+    pub fn set_key(&mut self, path: &str, user: u16) -> Result<()> {
+        if !self.has_user_keys() {
+            return Err(Error::Corrupt(String::from("this volume has no per-user keys (made without them)")));
+        }
+        if self.metadata(path)?.kind != TYPE_DIR {
+            return Err(Error::NotDirectory);
+        }
+        if !self.list_in(path)?.is_empty() {
+            return Err(Error::NotEmpty);
+        }
+        self.set_meta(path, true, |meta, _, _| meta.key = user)
+    }
+
     /// A block read through a pointer: checked against the CRC32 the
     /// pointer carries, if it carries one (J74).
     ///
@@ -1353,6 +1438,15 @@ impl<D: BlockDevice> Volume<D> {
     /// parent that will point to it (`written`); returns the sum, or 0
     /// below version 8, where no parent carries one.
     fn write(&mut self, number: u32, block: &Block) -> Result<u32> {
+        self.write_keyed(number, block, 0)
+    }
+
+    /// `write`, the block sealed with `key`'s user key (K184; 0: the
+    /// volume's). Every write says its key, so that a block number used
+    /// for a keyed file's data and then for anything else is never sealed
+    /// with a user's key by a hint left from before.
+    fn write_keyed(&mut self, number: u32, block: &Block, key: u16) -> Result<u32> {
+        self.device.key_block(number, key);
         self.device.write_block(number, block)?;
         if self.sb.version < VERSION_CHECKSUMS {
             return Ok(0);
@@ -1366,6 +1460,14 @@ impl<D: BlockDevice> Volume<D> {
     fn write_new(&mut self, block: &Block) -> Result<Ptr> {
         let number = self.allocate()?;
         let check = self.write(number, block)?;
+        Ok((number, check))
+    }
+
+    /// A new block of a file's data, sealed with `key`'s user key (K184; 0:
+    /// the volume's): its number and its check.
+    fn write_data(&mut self, block: &Block, key: u16) -> Result<Ptr> {
+        let number = self.allocate()?;
+        let check = self.write_keyed(number, block, key)?;
         Ok((number, check))
     }
 
@@ -1383,7 +1485,9 @@ impl<D: BlockDevice> Volume<D> {
     fn write_meta_at(&mut self, number: u32, block: &Block) -> Result<Ptr> {
         let check = self.write(number, block)?;
         if self.copies {
-            self.device.write_block(copy_of(self.sb.total_blocks, number), block)?;
+            let copy = copy_of(self.sb.total_blocks, number);
+            self.device.key_block(copy, 0);
+            self.device.write_block(copy, block)?;
         }
         Ok((number, check))
     }
@@ -2027,12 +2131,14 @@ impl<D: BlockDevice> Volume<D> {
         Ok(match (first_read && block_check(&first) == check, second_read && block_check(&second) == check) {
             (true, true) => Some(first),
             (true, false) => {
+                self.device.key_block(copy, 0);
                 self.device.write_block(copy, &first)?;
                 scrub.counts.mended += 1;
                 *wrote = true;
                 Some(first)
             }
             (false, true) => {
+                self.device.key_block(number, 0);
                 self.device.write_block(number, &second)?;
                 scrub.counts.mended += 1;
                 *wrote = true;
@@ -3071,7 +3177,7 @@ impl<D: BlockDevice> Volume<D> {
     /// The data blocks of the file of `inode`, for a change that leaves
     /// it bigger than an inode holds: an inline file's bytes written out
     /// to blocks first (a block of zeros a hole), others' as they are.
-    fn file_blocks_out(&mut self, inode: &Inode) -> Result<Vec<Ptr>> {
+    fn file_blocks_out(&mut self, inode: &Inode, key: u16) -> Result<Vec<Ptr>> {
         let Some(data) = &inode.inline else { return self.file_blocks(inode) };
         let mut blocks = Vec::with_capacity(data.len().div_ceil(BLOCK_SIZE));
         for chunk in data.chunks(BLOCK_SIZE) {
@@ -3081,7 +3187,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             let mut block = empty_block();
             block[..chunk.len()].copy_from_slice(chunk);
-            blocks.push(self.write_new(&block)?);
+            blocks.push(self.write_data(&block, key)?);
         }
         Ok(blocks)
     }
@@ -3137,7 +3243,7 @@ impl<D: BlockDevice> Volume<D> {
     /// A cluster's `data`, whole blocks, written: compressed if `compress`
     /// and that saves a block at least; else block by block, a block of
     /// zeros a hole. Its slots.
-    fn store_cluster(&mut self, data: &[u8], compress: bool) -> Result<Vec<Ptr>> {
+    fn store_cluster(&mut self, data: &[u8], compress: bool, key: u16) -> Result<Vec<Ptr>> {
         let slots = data.len() / BLOCK_SIZE;
         if compress && data.iter().any(|&b| b != 0) {
             if let Some(raw) = cluster_packed(data, slots) {
@@ -3145,7 +3251,7 @@ impl<D: BlockDevice> Volume<D> {
                 for chunk in raw.chunks(BLOCK_SIZE) {
                     let mut block = empty_block();
                     block.copy_from_slice(chunk);
-                    out.push(self.write_new(&block)?);
+                    out.push(self.write_data(&block, key)?);
                 }
                 let m = out.len();
                 out.resize(slots, marker(m));
@@ -3159,7 +3265,7 @@ impl<D: BlockDevice> Volume<D> {
             } else {
                 let mut block = empty_block();
                 block.copy_from_slice(chunk);
-                out.push(self.write_new(&block)?);
+                out.push(self.write_data(&block, key)?);
             }
         }
         Ok(out)
@@ -3172,7 +3278,7 @@ impl<D: BlockDevice> Volume<D> {
     /// changed, and written again whole. So is a compressed cluster at
     /// the old end that the file now grows past: its markers stay last
     /// in it, which is how it is known.
-    fn write_clusters(&mut self, blocks: &mut Vec<Ptr>, offset: u64, data: &[u8], compress: bool) -> Result<()> {
+    fn write_clusters(&mut self, blocks: &mut Vec<Ptr>, offset: u64, data: &[u8], compress: bool, key: u16) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -3205,7 +3311,7 @@ impl<D: BlockDevice> Volume<D> {
                     }
                     let mut new = if blocks[i].0 != 0 { self.read_checked(blocks[i])? } else { empty_block() };
                     new[(s - at) as usize..(e - at) as usize].copy_from_slice(&data[(s - offset) as usize..(e - offset) as usize]);
-                    blocks[i] = self.write_new(&new)?;
+                    blocks[i] = self.write_data(&new, key)?;
                 }
                 continue;
             }
@@ -3214,7 +3320,7 @@ impl<D: BlockDevice> Volume<D> {
             if start < stop {
                 bytes[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
             }
-            let new = self.store_cluster(&bytes, compress)?;
+            let new = self.store_cluster(&bytes, compress, key)?;
             blocks[range].copy_from_slice(&new);
         }
         Ok(())
@@ -3506,6 +3612,10 @@ impl<D: BlockDevice> Volume<D> {
             // Version 21: encrypted from mkfs on, for good.
             if version >= VERSION_ENCRYPTED && self.encrypted() {
                 reserved[1] |= FEATURE_ENCRYPTED;
+            }
+            // So are per-user keys (K184): every seal since mkfs says its key.
+            if version >= VERSION_ENCRYPTED && self.encrypted() && self.has_user_keys() {
+                reserved[1] |= FEATURE_USER_KEYS;
             }
             reserved[1] &= !FEATURE_RECORD;
         }
@@ -4109,6 +4219,11 @@ impl<D: BlockDevice> Volume<D> {
             if total > self.sb.total_blocks {
                 return Err(Error::Encrypted("not grown: its seal tree is after its last block, and moving it out is not done"));
             }
+            // Per-user keys (K184): moving a user's blocks would need their
+            // key, and must keep it; not done.
+            if self.has_user_keys() {
+                return Err(Error::Encrypted("not made smaller: it has per-user keys, and moving a user's blocks is not done"));
+            }
             // Checked before anything moves (`resize_now` tells the device).
             let most = self.device.shrinks_to().unwrap_or(u32::MAX);
             if total > most {
@@ -4645,7 +4760,7 @@ impl<D: BlockDevice> Volume<D> {
         let time = self.time_now();
         let stamp = self.next_stamp();
         let old = old.filter(|inode| inode.is_v8());
-        let mut meta = old.map_or(Meta::new(MODE_FILE), |inode| inode.meta);
+        let mut meta = old.map_or(Meta { key: self.new_file_key, ..Meta::new(MODE_FILE) }, |inode| inode.meta);
         meta.changed = time;
         let links = old.map_or(1, |inode| inode.links);
         let attributes = old.map_or((0, 0), |inode| inode.attributes);
@@ -6451,8 +6566,9 @@ impl<D: BlockDevice> Volume<D> {
         }
 
         self.allow_name(name)?;
+        let key = self.dir_key(&dirs)?;
         self.change(|v| {
-            let inode = v.write_inode(0, TYPE_FILE, Vec::new(), None)?;
+            let inode = v.write_file_inode(0, Vec::new(), None, key)?;
             let root = v.rewrite_path(&dirs, name, Some(DirEntry::new(name, inode.0, 0, TYPE_FILE).checked(inode.1)))?;
             v.commit(root)
         })
@@ -6501,6 +6617,7 @@ impl<D: BlockDevice> Volume<D> {
 
         self.allow_directories()?;
         self.allow_name(name)?;
+        let key = self.dir_key(&dirs)?;
         self.change(|v| {
             // An empty directory is one block with no entries - as the
             // root of a fresh volume is. On a volume of version 8 that
@@ -6508,7 +6625,8 @@ impl<D: BlockDevice> Volume<D> {
             // mode, and made now.
             let block = if v.checksumming() {
                 let time = v.time_seen();
-                let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
+                // A directory made in one with a user's key takes it (K184).
+                let meta = Meta { changed: time, key, ..Meta::new(MODE_DIR) };
                 DirBlock::new8(Vec::new(), 0, 0, Some((meta, time)))
             } else {
                 DirBlock::new(Vec::new(), 0)
@@ -6615,10 +6733,12 @@ impl<D: BlockDevice> Volume<D> {
 
         self.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
+            let key = v.file_key(Some(&inode), 0)?;
             let new_size = file.size.max(end);
             // Small enough for its inode (version 19): the whole file,
-            // changed, in a new one - no data block.
-            if v.inlined(new_size) {
+            // changed, in a new one - no data block. Not a file with a
+            // user's key (K184): its inode is sealed with the volume's.
+            if v.inlined(new_size) && key == 0 {
                 let mut bytes = v.file_head(&file, new_size)?;
                 bytes[offset as usize..end as usize].copy_from_slice(data);
                 let new_inode = v.write_inline(&bytes, Some(&inode))?;
@@ -6627,13 +6747,13 @@ impl<D: BlockDevice> Volume<D> {
                 v.commit(root)?;
                 return Ok(data.len());
             }
-            let mut blocks = v.file_blocks_out(&inode)?;
+            let mut blocks = v.file_blocks_out(&inode, key)?;
             let mut done = 0;
             // A volume that may hold compressed clusters: written a
             // cluster at a time (J117).
             if v.compression {
                 let compress = v.wants_compression(&inode)?;
-                v.write_clusters(&mut blocks, offset, data, compress)?;
+                v.write_clusters(&mut blocks, offset, data, compress, key)?;
                 done = data.len();
             }
 
@@ -6653,7 +6773,7 @@ impl<D: BlockDevice> Volume<D> {
 
                 // ...and write the result somewhere NEW. The old block is
                 // untouched: the committed tree still points at it.
-                let new = v.write_new(&block)?;
+                let new = v.write_data(&block, key)?;
 
                 if index < blocks.len() {
                     blocks[index] = new;
@@ -6736,10 +6856,14 @@ impl<D: BlockDevice> Volume<D> {
             None => false,
         };
         self.inline_first_use(end)?;
+        // A file made new takes its directory's key (K184).
+        let parent_key = self.dir_key(&dirs)?;
+        let key = self.file_key(old.as_ref(), parent_key)?;
 
         self.change(|v| {
-            // Small enough for its inode (version 19).
-            if v.inlined(end) {
+            // Small enough for its inode (version 19) - unless it has a
+            // user's key (K184).
+            if v.inlined(end) && key == 0 {
                 let mut bytes = vec![0u8; end as usize];
                 bytes[offset as usize..].copy_from_slice(data);
                 let inode = v.write_inline(&bytes, old.as_ref())?;
@@ -6749,7 +6873,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             let mut blocks = Vec::with_capacity(count as usize);
             if compress {
-                v.write_clusters(&mut blocks, offset, data, true)?;
+                v.write_clusters(&mut blocks, offset, data, true, key)?;
                 blocks.resize(count as usize, (0, 0));
             }
             for i in blocks.len() as u64..count {
@@ -6762,10 +6886,10 @@ impl<D: BlockDevice> Volume<D> {
                 let (start, stop) = (from.max(offset), to.min(end));
                 let mut block = empty_block();
                 block[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
-                blocks.push(v.write_new(&block)?);
+                blocks.push(v.write_data(&block, key)?);
             }
 
-            let inode = v.write_inode(end, TYPE_FILE, blocks, old.as_ref())?;
+            let inode = v.write_file_inode(end, blocks, old.as_ref(), key)?;
             let entry = DirEntry::new(name, inode.0, end, TYPE_FILE).checked(inode.1);
             let root = v.rewrite_path(&dirs, name, Some(entry))?;
             v.commit(root)
@@ -6799,16 +6923,18 @@ impl<D: BlockDevice> Volume<D> {
         self.inline_first_use(length)?;
         self.spending(spending, |v| v.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
+            let key = v.file_key(Some(&inode), 0)?;
             // Small enough for its inode (version 19): what it keeps,
-            // zeros after, in a new one. (A file cut small moves in.)
-            if v.inlined(length) {
+            // zeros after, in a new one. (A file cut small moves in -
+            // unless it has a user's key, K184.)
+            if v.inlined(length) && key == 0 {
                 let bytes = v.file_head(&file, length)?;
                 let new_inode = v.write_inline(&bytes, Some(&inode))?;
                 let entry = DirEntry::new(&file.name, new_inode.0, length, TYPE_FILE).checked(new_inode.1);
                 let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
                 return v.commit(root);
             }
-            let mut blocks = v.file_blocks_out(&inode)?;
+            let mut blocks = v.file_blocks_out(&inode, key)?;
             // A compressed cluster (J117) the cut falls in, or the file
             // grows past the end of: read whole, cut, written again.
             let old_count = blocks.len();
@@ -6823,7 +6949,7 @@ impl<D: BlockDevice> Volume<D> {
                     let keep = (length - (range.start * BLOCK_SIZE) as u64).min(bytes.len() as u64) as usize;
                     bytes[keep..].fill(0);
                     let compress = v.wants_compression(&inode)?;
-                    cluster = Some((range, v.store_cluster(&bytes, compress)?));
+                    cluster = Some((range, v.store_cluster(&bytes, compress, key)?));
                 }
             }
             blocks.truncate(count);
@@ -6835,7 +6961,7 @@ impl<D: BlockDevice> Volume<D> {
                 if let Some(&last) = blocks.get(count - 1).filter(|p| p.0 != 0) {
                     let mut block = v.read_checked(last)?;
                     block[tail..].fill(0);
-                    blocks[count - 1] = v.write_new(&block)?;
+                    blocks[count - 1] = v.write_data(&block, key)?;
                 }
             }
             while blocks.len() < count {
@@ -10028,7 +10154,7 @@ mod tests {
         // An inode written again keeps the owner, group and mode of the
         // one it replaces (no call sets them yet: set here by hand).
         let mut old = inode.clone();
-        old.meta = Meta { owner: 7, group: 8, mode: 0o600, changed: 1, accessed: 2 };
+        old.meta = Meta { owner: 7, group: 8, mode: 0o600, changed: 1, accessed: 2, key: 0 };
         let blocks = v.file_blocks(&old).unwrap();
         let new = v.write_inode(1, TYPE_FILE, blocks, Some(&old)).unwrap();
         let again = v.read_inode(new).unwrap();

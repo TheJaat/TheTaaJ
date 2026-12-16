@@ -594,16 +594,19 @@ fn the_hibernate_key_comes_from_the_master_key_and_the_salt_only_while_unlocked(
 }
 
 #[test]
-fn the_hibernate_key_is_the_only_key_derived_from_the_master_key() {
+fn the_hibernate_and_volume_keys_are_the_only_keys_derived_from_the_master_key() {
     // The source, without this test's own words: one `derive` on the
-    // master key (inside `derive_from_master`), and that called once.
-    // A second derivation from the master key must be a decision, made
-    // in review, with this count changed (`Ring::hibernate_key`).
+    // master key (inside `derive_from_master`), and that called twice -
+    // `hibernate_key` (kind seal) and `volume_key` (kind derive, k184-2,
+    // decided in review). A third derivation from the master key must be
+    // a decision, made in review, with this count changed.
     let source = include_str!("lib.rs");
     let code: String = source.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
     assert_eq!(code.matches("derive::<S>(self.master()").count(), 1, "a derive straight from the master key");
     assert_eq!(code.matches("derive::<S>(master").count(), 0, "a derive from the master key under another name");
-    assert_eq!(code.matches("self.derive_from_master::<").count(), 1, "derive_from_master called more than once");
+    assert_eq!(code.matches("self.derive_from_master::<").count(), 2, "derive_from_master called by more than hibernate_key and volume_key");
+    assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Seal").count(), 1, "the hibernate key alone is derived as a seal key");
+    assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Derive").count(), 1, "the volume key alone is derived as a derive key");
 }
 
 // ---- hybrid signing keys (keyring-pq-1) ----
@@ -959,4 +962,26 @@ fn a_ring_with_no_kept_keys_is_unlocked_by_its_copy_alone() {
     assert_eq!(by_passphrase.open_kept::<Ours>("after", &mut disk).unwrap().1.bytes(), made.bytes());
     // Locked, a copy is not asked whether it matches.
     assert_eq!(Ring::new().tpm_copy_matches::<Ours>(&key(0x71), &copy, &mut disk), Err(Error::Locked));
+#[test]
+fn a_users_volume_key_is_the_same_at_every_unlock_and_another_for_each_volume_and_ring() {
+    let mut disk = Disk::default();
+    let mut random = Counter(0);
+    let mut ring = Ring::of_user(1001);
+    ring.unlock::<Ours>(b"ann's password", &mut disk, &mut random).unwrap();
+    let id = [7u8; VOLUME_ID];
+    let key = ring.volume_key::<Ours>(&id).unwrap();
+    assert_ne!(key.bytes(), ring.volume_key::<Ours>(&[8u8; VOLUME_ID]).unwrap().bytes(), "another volume, another key");
+    assert_ne!(key.bytes(), ring.hibernate_key::<Ours>(&[7u8; HIBERNATE_SALT]).unwrap().bytes(), "not the hibernate key");
+    assert_eq!(ring.volume_key::<Ours>(&[7u8; 15]).map(|_| ()), Err(Error::Length));
+    // Rewrapped under a new password: the same master key, so the same key.
+    ring.rewrap::<Ours>(b"ann's new password", &mut disk, &mut random).unwrap();
+    let mut again = Ring::of_user(1001);
+    again.unlock::<Ours>(b"ann's new password", &mut disk, &mut random).unwrap();
+    assert_eq!(again.volume_key::<Ours>(&id).unwrap().bytes(), key.bytes());
+    // Bob's ring, another key for the same volume.
+    let mut bob = Ring::of_user(1002);
+    bob.unlock::<Ours>(b"bob's password", &mut disk, &mut random).unwrap();
+    assert_ne!(bob.volume_key::<Ours>(&id).unwrap().bytes(), key.bytes());
+    ring.lock();
+    assert_eq!(ring.volume_key::<Ours>(&id).map(|_| ()), Err(Error::Locked));
 }

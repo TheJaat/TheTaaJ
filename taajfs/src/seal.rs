@@ -55,7 +55,7 @@ use crate::device::{BlockDevice, DeviceError};
 use crate::volume::Volume;
 use crate::format::{
     block_check, empty_block, Block, Superblock, BLOCK_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_SLOTS, POINTER, SUPER8_SIZE, SUPER_SIZE,
-    VERSION_ENCRYPTED, VOLUME_ID_AT, VOLUME_ID_SIZE,
+    FEATURE_USER_KEYS, VERSION_ENCRYPTED, VOLUME_ID_AT, VOLUME_ID_SIZE,
 };
 use crate::slots::{self, Binding, Costs, Slot, SlotBlock, SLOTS_MAX, USERS_KEY_NAME};
 
@@ -77,6 +77,11 @@ pub trait Crypto {
 /// What a block that is not what was sealed there reads as: the
 /// volume's checksum error (`volume::Error::Checksum`).
 pub const SEAL_FAILED: &str = "a block is not what was sealed there";
+
+/// What a block sealed with a user's key reads as while that key is not
+/// loaded (K184): the volume's `Error::Locked`, never a seal failure - no
+/// copy is read in its place and no scrub takes it for damage.
+pub const KEY_ABSENT: &str = "a block is sealed with a user's key that is not loaded";
 
 /// The crypto header's version, and the algorithm: ChaCha20-Poly1305
 /// with a BLAKE2b key per block. Version 1 (tfs-crypt-2): one copy of
@@ -286,6 +291,16 @@ pub struct Sealed<D: BlockDevice, C: Crypto> {
     shrinking: Option<u32>,
     /// The user slots (K109), on a volume that has them.
     users: Option<Users>,
+    /// Per-user keys (K184, FEATURE_USER_KEYS): whether each seal's nonce
+    /// says which key sealed its block - its first byte 0 for the
+    /// volume's data key, 1 for a user's, whose number is the next two.
+    /// Set from the superblock, when one is read or written.
+    user_keys_on: bool,
+    /// The users' data keys loaded, by user number (`add_user_key`).
+    user_keys: BTreeMap<u16, [u8; 32]>,
+    /// Blocks to be sealed with a user's key when next written
+    /// (`BlockDevice::key_block`, from the volume): taken by the write.
+    keyed: BTreeMap<u32, u16>,
 }
 
 /// The seal tree's pieces read with their copies, and what was done
@@ -407,6 +422,9 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             copies,
             mended: SealCounts::default(),
             shrinking: None,
+            user_keys_on: false,
+            user_keys: BTreeMap::new(),
+            keyed: BTreeMap::new(),
             users: None,
         };
         sealed.mount_id = sealed.new_mount_id(&[0; 16]);
@@ -515,9 +533,13 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             copies,
             mended: SealCounts::default(),
             shrinking: None,
+            user_keys_on: false,
+            user_keys: BTreeMap::new(),
+            keyed: BTreeMap::new(),
             users: None,
         };
         sealed.mount_id = sealed.new_mount_id(&last);
+        sealed.user_keys_on = sb.features() & FEATURE_USER_KEYS != 0;
         Ok(sealed)
     }
 
@@ -832,6 +854,11 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         self.inner
     }
 
+    /// The disk under the seal, to look at (the tests: what is on it).
+    pub fn inner_ref(&self) -> &D {
+        &self.inner
+    }
+
     /// This mount's id: hashed from random bytes, never the last one's.
     fn new_mount_id(&mut self, last: &[u8; 16]) -> [u8; 16] {
         loop {
@@ -852,7 +879,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// A nonce never used before: 32 random bytes hashed with this
     /// mount's id and a count of nonces in it - distinct even if the
     /// random source is not.
-    fn nonce(&mut self) -> [u8; 16] {
+    fn nonce(&mut self, user: u16) -> [u8; 16] {
         let mut random = [0u8; 32];
         self.crypto.random(&mut random);
         self.count += 1;
@@ -862,33 +889,120 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         input[48..].copy_from_slice(&self.count.to_le_bytes());
         let mut nonce = [0u8; 16];
         self.crypto.blake2b(&mut nonce, &[], &input);
+        // Per-user keys: which key, in the nonce the leaf keeps (the rest,
+        // 120 or 104 bits, as drawn).
+        if self.user_keys_on {
+            if user == 0 {
+                nonce[0] = 0;
+            } else {
+                nonce[0] = 1;
+                nonce[1..3].copy_from_slice(&user.to_le_bytes());
+            }
+        }
         nonce
     }
 
-    /// The key that seals one block: made from its nonce.
-    fn block_key(&mut self, nonce: &[u8; 16]) -> [u8; 32] {
+    /// Whose key a seal's nonce says sealed its block: 0 for the volume's.
+    /// None: not a mark this code makes.
+    fn nonce_user(&self, nonce: &[u8; 16]) -> Option<u16> {
+        if !self.user_keys_on {
+            return Some(0);
+        }
+        match nonce[0] {
+            0 => Some(0),
+            1 => Some(u16::from_le_bytes([nonce[1], nonce[2]])).filter(|&user| user != 0),
+            _ => None,
+        }
+    }
+
+    /// The key that seals one block: made from its nonce, keyed by the
+    /// data key its nonce names - the volume's, or a user's (K184). Err:
+    /// a user's that is not loaded (KEY_ABSENT), or a mark not known
+    /// (SEAL_FAILED).
+    fn block_key(&mut self, nonce: &[u8; 16]) -> Result<[u8; 32], DeviceError> {
+        let data_key = match self.nonce_user(nonce) {
+            Some(0) => self.data_key,
+            Some(user) => *self.user_keys.get(&user).ok_or(DeviceError::new(KEY_ABSENT))?,
+            None => return Err(DeviceError::new(SEAL_FAILED)),
+        };
         let mut input = [0u8; 12 + 16];
         input[..12].copy_from_slice(b"TaajFS block");
         input[12..].copy_from_slice(nonce);
         let mut key = [0u8; 32];
-        let data_key = self.data_key;
         self.crypto.blake2b(&mut key, &data_key, &input);
-        key
+        Ok(key)
     }
 
-    /// `block` sealed as `number`: in place; its seal.
-    fn seal_block(&mut self, number: u64, block: &mut [u8]) -> Seal {
-        let nonce = self.nonce();
-        let key = self.block_key(&nonce);
+    /// `block` sealed as `number` with `user`'s key (0: the volume's): in
+    /// place; its seal. A user's key not loaded seals with the volume's -
+    /// the volume asked for a key it was never given, and losing the
+    /// write would be worse; `key_block` refuses such hints first.
+    fn seal_block(&mut self, number: u64, user: u16, block: &mut [u8]) -> Seal {
+        let user = if user != 0 && self.user_keys_on && self.user_keys.contains_key(&user) { user } else { 0 };
+        let nonce = self.nonce(user);
+        let key = self.block_key(&nonce).expect("a key loaded or the volume's");
         let tag = self.crypto.seal(&key, &aad(&self.volume_id, number), block);
         Seal { nonce, tag, place: 0 }
     }
 
-    /// `block` opened as `number` with `seal`: in place; false if the tag
-    /// does not hold.
-    fn open_block(&mut self, number: u64, seal: &Seal, block: &mut [u8]) -> bool {
-        let key = self.block_key(&seal.nonce);
-        self.crypto.open(&key, &aad(&self.volume_id, number), block, &seal.tag)
+    /// `block` opened as `number` with `seal`: in place. Ok(false) if the
+    /// tag does not hold; Err(KEY_ABSENT) if its user's key is not loaded.
+    fn open_block(&mut self, number: u64, seal: &Seal, block: &mut [u8]) -> Result<bool, DeviceError> {
+        let key = match self.block_key(&seal.nonce) {
+            Ok(key) => key,
+            Err(error) if error.what == KEY_ABSENT => return Err(error),
+            Err(_) => return Ok(false),
+        };
+        Ok(self.crypto.open(&key, &aad(&self.volume_id, number), block, &seal.tag))
+    }
+
+    /// Per-user keys from the first block written (mkfs's, before the
+    /// volume's first write: the superblock that says FEATURE_USER_KEYS
+    /// comes after the root's block). Refused once anything is written:
+    /// seals made before say nothing of keys.
+    pub fn start_user_keys(&mut self) -> Result<(), &'static str> {
+        if self.root.written() || !self.nodes.is_empty() {
+            return Err("per-user keys are chosen when a volume is made");
+        }
+        self.user_keys_on = true;
+        Ok(())
+    }
+
+    /// Whether this volume has per-user keys (FEATURE_USER_KEYS).
+    pub fn has_user_keys(&self) -> bool {
+        self.user_keys_on
+    }
+
+    /// `user`'s key loaded (K184): 32 bytes their key ring derived for this
+    /// volume. Their blocks open from now on, and blocks the volume marks
+    /// as theirs are sealed with it. The data key used is made from it,
+    /// bound to the volume id and the user's number.
+    pub fn add_user_key(&mut self, user: u16, key: &[u8; 32]) {
+        let mut input = [0u8; 20 + VOLUME_ID_SIZE + 2];
+        input[..20].copy_from_slice(b"TaajFS user data key");
+        input[20..20 + VOLUME_ID_SIZE].copy_from_slice(&self.volume_id);
+        input[20 + VOLUME_ID_SIZE..].copy_from_slice(&user.to_le_bytes());
+        let mut data_key = [0u8; 32];
+        self.crypto.blake2b(&mut data_key, key, &input);
+        self.user_keys.insert(user, data_key);
+    }
+
+    /// `user`'s key let go: their blocks read as KEY_ABSENT from now on.
+    /// Whoever caches opened blocks above this device forgets them too
+    /// (`BlockDevice::forget_cached`). Whether it was loaded.
+    pub fn remove_user_key(&mut self, user: u16) -> bool {
+        match self.user_keys.remove(&user) {
+            Some(mut key) => {
+                key.fill(0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `user`'s key is loaded.
+    pub fn user_key_loaded(&self, user: u16) -> bool {
+        self.user_keys.contains_key(&user)
     }
 
     /// Where a leaf (level 0) or node is: its two places, in each copy.
@@ -959,7 +1073,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                 continue;
             }
             let mut bytes = sealed.clone();
-            if self.open_block(number, seal, &mut bytes) {
+            if self.open_block(number, seal, &mut bytes).unwrap_or(false) {
                 if good.is_none() {
                     good = Some((sealed, bytes));
                 }
@@ -1086,7 +1200,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             buffer.fill(0);
             return Ok(());
         }
-        if !self.open_block(u64::from(number), &seal, buffer) {
+        if !self.open_block(u64::from(number), &seal, buffer)? {
             return Err(DeviceError::new(SEAL_FAILED));
         }
         Ok(())
@@ -1218,7 +1332,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                     None => 0,
                 };
                 let mut bytes = node.bytes.clone();
-                let mut seal = self.seal_block(tree_number(level, index, place), &mut bytes);
+                let mut seal = self.seal_block(tree_number(level, index, place), 0, &mut bytes);
                 seal.place = place;
                 for copy in 0..self.copies {
                     let at = self.place_of(level, index, place, copy);
@@ -1461,7 +1575,8 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         }
         self.check_number(number)?;
         let mut sealed = buffer.clone();
-        let seal = self.seal_block(u64::from(number), &mut sealed);
+        let user = self.keyed.remove(&number).unwrap_or(0);
+        let seal = self.seal_block(u64::from(number), user, &mut sealed);
         self.set_block_seal(number, &seal)?;
         self.inner.write_block(number, &sealed)
     }
@@ -1501,7 +1616,8 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.check_number(first + count - 1)?;
         let mut sealed = buffer.to_vec();
         for (n, part) in sealed.chunks_exact_mut(BLOCK_SIZE).enumerate() {
-            let seal = self.seal_block(u64::from(first + n as u32), part);
+            let user = self.keyed.remove(&(first + n as u32)).unwrap_or(0);
+            let seal = self.seal_block(u64::from(first + n as u32), user, part);
             self.set_block_seal(first + n as u32, &seal)?;
         }
         self.inner.write_blocks(first, &sealed)
@@ -1527,6 +1643,32 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
 
     fn discards(&mut self) -> bool {
         self.discarding && self.inner.discards()
+    }
+
+    /// Taken by the block's next write; a hint for a user whose key is
+    /// not loaded, or on a volume without per-user keys, is not kept.
+    fn key_block(&mut self, number: u32, user: u16) {
+        if user == 0 || !self.user_keys_on || !self.user_keys.contains_key(&user) {
+            self.keyed.remove(&number);
+        } else {
+            self.keyed.insert(number, user);
+        }
+    }
+
+    fn user_key(&self, user: u16) -> Option<bool> {
+        self.user_keys_on.then(|| self.user_keys.contains_key(&user))
+    }
+
+    fn load_user_key(&mut self, user: u16, key: &[u8; 32]) -> bool {
+        if !self.user_keys_on || user == 0 {
+            return false;
+        }
+        self.add_user_key(user, key);
+        true
+    }
+
+    fn drop_user_key(&mut self, user: u16) -> bool {
+        self.remove_user_key(user)
     }
 
     fn blocks(&mut self) -> Option<u32> {
