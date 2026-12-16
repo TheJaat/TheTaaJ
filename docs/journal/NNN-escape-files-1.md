@@ -60,3 +60,9 @@ K248 asks for security to be measured, not claimed. escape-1 measured the kernel
 - WATCH events through a view when the hidden things change (the status of a WATCH on them is checked; events from a parent changing them meanwhile are not).
 - Two threads racing a request's buffers (K248's other next step).
 - The network as a handed service.
+
+## Testing note
+
+- `make viewescape64-test` and `make aarch64-viewescape-test`: the fuzzer tries every way out of a user's view; it passes with 0 escapes, and a leak planted on purpose is caught.
+- By hand: log in as a user and try `cat` on another home or a path in `etc/private`: no word, no name, not even whether it exists.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.

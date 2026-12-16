@@ -93,3 +93,9 @@ With no TPM, the name `tpm` still exists (init makes the pair either way) but no
 - **No parameter encryption or salted sessions** (k182-2's Limits). The secret crosses the bus in the clear when it is unsealed.
 - K182's use of it, sealing the disk's key at install and unsealing it at boot, is the next step. `tpmcheck` shows the path works end to end.
 - `tpm64-test` is not in TEST64_PARTS. That is for MaK-WSL to decide, with the review.
+
+## Testing note
+
+- `make tpm64-test` (needs swtpm): tpmd starts and answers; `tpmcheck` gets random bytes and the PCRs.
+- Superseded by k182-3's allow-list: test it through k182-3.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.

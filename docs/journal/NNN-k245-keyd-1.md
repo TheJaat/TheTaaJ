@@ -28,3 +28,9 @@ The keyring crate needed nothing new: `Ring::hibernate_key` already works on a u
 - **Not boot-tested through these requests.** keyring.hibernate is init's alone, so nothing from the shell can ask them. Their test is MaK-WSL's `hibernate resume --keyring`, with `devices::hibernate` version 4 and init's part.
 - **A Retire loses the key.** If an admin resets a locked user's password, users-4 sets their ring aside, and their image's key with it. HibernateUser then gives the new ring's key, and the image's tag does not open. `hibernate resume` should say the key is gone and drop the image (TheJat-WSL's point 3 in 211, MaK-WSL's to build).
 - A user's ring is locked when their last session ends. An image is therefore written while their session is open (the lid, a flat battery), as the design says.
+
+## Testing note
+
+- `cd keyring && cargo test`: a user's hibernation key is their ring's alone.
+- `make keyring64-test users64-test hibernate64-test`. The new requests (HibernateUser, WaitUser) are booted only once MaK-WSL's `hibernate resume --keyring` uses them.
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.

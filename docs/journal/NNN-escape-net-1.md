@@ -74,3 +74,9 @@ Both runs used 6 programs, 20 rounds and seed 1. An earlier x86_64 run, before t
   - two threads of one program racing one call's buffers (escape-1's next);
   - IPv6 sockets;
   - a program given net.admin.
+
+## Testing note
+
+- `make netescape64-test` and `make aarch64-netescape-test`: the fuzzer's network step (a program given only some of the network's rights); it passes with 0 escapes. A planted leak is caught.
+- `make viewescape64-test`: run again after the command-line fix (both programs read their command line once).
+- Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
