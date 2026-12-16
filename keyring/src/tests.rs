@@ -736,3 +736,145 @@ fn hybrid_keys_derived_and_kept() {
     disk.files.insert("var/keys/h.key".to_string(), file);
     assert!(ring.open_kept::<Ours>("h", &mut disk).is_ok());
 }
+
+/// The TPM's copy (k182-3), with the TPM played by the test: what it
+/// "seals" is the random key, and `sealed` is any bytes - this crate only
+/// keeps them.
+#[test]
+fn the_tpms_copy_unlocks_the_system_ring_and_only_with_its_key() {
+    let mut disk = Disk::default();
+    let mut random = Counter(500);
+    let mut ring = Ring::new();
+    let tpm_key = key(0x71);
+    // Locked: no copy kept.
+    assert_eq!(ring.keep_tpm_copy::<Ours>(&tpm_key, b"sealed", &mut disk, &mut random), Err(Error::Locked));
+    assert_eq!(ring.unlock::<Ours>(b"pass", &mut disk, &mut random), Ok(Unlocked::Made));
+    let kept = ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.tpm_copy(&mut disk), Ok(None));
+    // Lengths: a key of 32 bytes, a sealed object of 1 to TPM_SEALED_MAX.
+    assert_eq!(ring.keep_tpm_copy::<Ours>(&tpm_key, b"", &mut disk, &mut random), Err(Error::Length));
+    assert_eq!(ring.keep_tpm_copy::<Ours>(&tpm_key, &vec![1; TPM_SEALED_MAX + 1], &mut disk, &mut random), Err(Error::Length));
+    // As long as tpm2's Sealed is - longer than AAD_MAX, as on the
+    // machine (the first boot test found the object put in the additional
+    // data whole, refused as too long).
+    let object = vec![0x3C; 400];
+    ring.keep_tpm_copy::<Ours>(&tpm_key, &object, &mut disk, &mut random).unwrap();
+    // Nothing secret in the copy's file: neither the master key's bytes
+    // nor the TPM's key.
+    let file = disk.files[TPM_FILE].clone();
+    assert!(!file.windows(32).any(|w| w == ring.master().unwrap().bytes() || w == tpm_key.bytes()));
+    let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    assert_eq!(copy.sealed, object);
+    assert!(ring.tpm_copy_matches::<Ours>(&tpm_key, &copy, &mut disk).unwrap());
+
+    // A new keyd: unlocked by the copy, the same kept key opens.
+    let mut later = Ring::new();
+    assert_eq!(later.unlock_by_tpm::<Ours>(&key(0x72), &copy, &mut disk), Err(Error::Forged), "another key");
+    assert!(!later.is_unlocked());
+    later.unlock_by_tpm::<Ours>(&tpm_key, &copy, &mut disk).unwrap();
+    assert_eq!(later.open_kept::<Ours>("disk", &mut disk).unwrap().1.bytes(), kept.bytes());
+
+    // The file damaged anywhere: refused, never unlocked.
+    for at in 0..file.len() {
+        let mut bad = file.clone();
+        bad[at] ^= 0x10;
+        disk.files.insert(TPM_FILE.to_string(), bad);
+        let result = Ring::new().tpm_copy(&mut disk).and_then(|copy| match copy {
+            Some(copy) => Ring::new().unlock_by_tpm::<Ours>(&tpm_key, &copy, &mut disk),
+            None => Err(Error::NoSuch),
+        });
+        assert!(matches!(result, Err(Error::Damaged) | Err(Error::Forged)), "byte {at}: {result:?}");
+    }
+    disk.files.insert(TPM_FILE.to_string(), file.clone());
+    let mut longer = file.clone();
+    longer.push(0);
+    disk.files.insert(TPM_FILE.to_string(), longer);
+    assert_eq!(Ring::new().tpm_copy(&mut disk), Err(Error::Damaged));
+    disk.files.insert(TPM_FILE.to_string(), file.clone());
+
+    // Forgotten: no copy; forgetting again says there was none.
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(true));
+    assert_eq!(ring.tpm_copy(&mut disk), Ok(None));
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(false));
+
+    // A copy without its ring's file is not unlocked by.
+    disk.files.insert(TPM_FILE.to_string(), file);
+    disk.files.remove(RING_FILE);
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&tpm_key, &copy, &mut disk), Err(Error::Damaged));
+}
+
+#[test]
+fn a_copy_wrapping_another_master_key_opens_no_kept_key_and_is_refused() {
+    // Someone who could write /var/keys and use the TPM writes a copy of
+    // their own: a master key of theirs, under a key of theirs.
+    let mut disk = Disk::default();
+    let mut random = Counter(600);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
+    ring.keep_tpm_copy::<Ours>(&key(0x71), b"ours", &mut disk, &mut random).unwrap();
+    let ours = ring.tpm_copy(&mut disk).unwrap().unwrap();
+
+    let mut elsewhere = Disk::default();
+    let mut theirs = Ring::new();
+    theirs.unlock::<Ours>(b"theirs", &mut elsewhere, &mut random).unwrap();
+    theirs.keep_tpm_copy::<Ours>(&key(0x99), b"theirs", &mut elsewhere, &mut random).unwrap();
+    disk.files.insert(TPM_FILE.to_string(), elsewhere.files[TPM_FILE].clone());
+    let planted = ring.tpm_copy(&mut disk).unwrap().unwrap();
+
+    // Their key opens their copy, but its master key opens no kept key here.
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&key(0x99), &planted, &mut disk), Err(Error::Forged));
+    // After the passphrase, the planted copy is told as not this ring's,
+    // and ours as this ring's.
+    assert!(!ring.tpm_copy_matches::<Ours>(&key(0x99), &planted, &mut disk).unwrap());
+    assert!(ring.tpm_copy_matches::<Ours>(&key(0x71), &ours, &mut disk).unwrap());
+}
+
+#[test]
+fn a_users_ring_is_never_kept_by_the_tpm() {
+    let mut disk = Disk::default();
+    let mut random = Counter(700);
+    let mut ring = Ring::of_user(1000);
+    ring.unlock::<Ours>(b"password", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.keep_tpm_copy::<Ours>(&key(0x71), b"sealed", &mut disk, &mut random), Err(Error::WrongKind));
+    assert_eq!(ring.tpm_copy(&mut disk), Ok(None));
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Err(Error::WrongKind));
+    // A system copy on the disk is not this ring's to unlock by.
+    let mut system = Ring::new();
+    system.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    system.keep_tpm_copy::<Ours>(&key(0x71), b"sealed", &mut disk, &mut random).unwrap();
+    let copy = system.tpm_copy(&mut disk).unwrap().unwrap();
+    let mut user = Ring::of_user(1000);
+    assert_eq!(user.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut disk), Err(Error::WrongKind));
+}
+
+/// K245's resume after log-in (k245-keyd-1): an image of a user's session
+/// is sealed with a key from their own ring - the same at each log-in,
+/// unlike any other user's or the system's, and none while locked.
+#[test]
+fn a_users_hibernation_key_is_their_rings_alone() {
+    let mut disk = Disk::default();
+    let mut random = Counter(800);
+    let salt = [9u8; HIBERNATE_SALT];
+    let mut system = Ring::new();
+    system.unlock::<Ours>(b"system", &mut disk, &mut random).unwrap();
+    let mut ann = Ring::of_user(1001);
+    assert_eq!(ann.hibernate_key::<Ours>(&salt).map(|_| ()), Err(Error::Locked), "no key before her log-in");
+    ann.unlock::<Ours>(b"ann's password", &mut disk, &mut random).unwrap();
+    let mut bob = Ring::of_user(1002);
+    bob.unlock::<Ours>(b"bob's password", &mut disk, &mut random).unwrap();
+    let theirs = [system.hibernate_key::<Ours>(&salt).unwrap(), ann.hibernate_key::<Ours>(&salt).unwrap(), bob.hibernate_key::<Ours>(&salt).unwrap()];
+    assert_ne!(theirs[0].bytes(), theirs[1].bytes());
+    assert_ne!(theirs[1].bytes(), theirs[2].bytes());
+    assert_ne!(theirs[0].bytes(), theirs[2].bytes());
+    // Her next log-in, and after her password is changed (Rewrap keeps the
+    // master key): the same key, so her image still opens.
+    ann.lock();
+    let mut again = Ring::of_user(1001);
+    again.unlock::<Ours>(b"ann's password", &mut disk, &mut random).unwrap();
+    assert_eq!(again.hibernate_key::<Ours>(&salt).unwrap().bytes(), theirs[1].bytes());
+    again.rewrap::<Ours>(b"ann's new password", &mut disk, &mut random).unwrap();
+    let mut after = Ring::of_user(1001);
+    after.unlock::<Ours>(b"ann's new password", &mut disk, &mut random).unwrap();
+    assert_eq!(after.hibernate_key::<Ours>(&salt).unwrap().bytes(), theirs[1].bytes());
+}

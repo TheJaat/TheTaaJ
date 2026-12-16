@@ -21,6 +21,8 @@ gui = { path = "../gui" }
 # The screen lock's passphrase, hashed (K125); swap's pages sealed by the
 # audited library (K183, the Era's rule for real secrets).
 crypto = { path = "../crypto", features = ["audited"] }
+# TPM 2.0 commands and the FIFO interface (K182; tpmd-1: tpmd, tpmcheck).
+tpm2 = { path = "../tpm2" }
 # Packages (J98): /system's service checks them and `pkg` adds them (J99).
 pkg = { path = "../pkg", features = ["audited"] }
 # Pictures: the image viewer and the file manager (K121, K122).

@@ -26,6 +26,17 @@
 //! keyd's memory, while unlocked. Everything but the channels is the
 //! `keyring` crate, host-tested. Real secrets: the audited library
 //! (Era 29's rule), through `crypto::Audited`.
+//!
+//! **The TPM's copy** (k182-3, K182): where there is a TPM (tpmd's "tpm",
+//! startup handle 4) and keyring.admin asks (TpmSeal), the system ring's
+//! master key is kept a second time, in /var/keys/ring.tpm, wrapped under
+//! a random key the TPM seals to PCRs 0, 7 and 9 - the firmware, Secure
+//! Boot's state, TheTaaJ's kernel. At its start keyd asks tpmd for random
+//! bytes, without waiting; when tpmd answers, it unseals the copy and the
+//! ring is unlocked with no passphrase. If those PCRs changed - a new
+//! kernel - the TPM refuses, the passphrase unlocks the ring, and the copy
+//! is sealed again to the PCRs as they are. Users' rings are never kept
+//! by the TPM.
 
 #![no_std]
 #![no_main]
@@ -39,6 +50,11 @@ use keyring::{Error, Kind, Random, Ring, Secret, Storage, Unlocked};
 use protocols::keyring as protocol;
 use taaj::files::{FileError, Files, Kind as FileKind, Status};
 use taaj::{println, Handle};
+use tpm2::Tpm;
+
+#[path = "common/tpm_service.rs"]
+mod tpm_service;
+use tpm_service::{no_tpm, Service};
 
 taaj::program!(main);
 
@@ -72,6 +88,19 @@ const ADMIN: u64 = u64::MAX - 1;
 /// keyring.hibernate's (keyd-hibernate-1): the hibernation image's key,
 /// and nothing else, asked by the one `hibernate` run init starts.
 const HIBERNATE: u64 = u64::MAX - 2;
+/// tpmd's answer to the random bytes asked at the start (k182-3): it is
+/// there, and the TPM's copy can be unsealed.
+const TPM_PROBE: u64 = u64::MAX - 3;
+/// The PCRs the TPM's copy is sealed to: the firmware (0), Secure Boot's
+/// state (7), TheTaaJ's kernel as boot-4 measures it (9).
+const TPM_PCRS: [u8; 3] = [0, 7, 9];
+/// How long keyd waits for each TPM command: within init's patience for
+/// keyd (keyd.service's watch, 10 s), as keyd answers nothing meanwhile.
+/// The primary key is an ECC one: fast, even on a real TPM.
+const TPM_WAIT: u64 = 8 * abi::TICKS_PER_SECOND;
+/// TPM2_GetRandom of 8 bytes, as tpm2 would write it: the start's probe,
+/// sent without waiting for the answer.
+const TPM_PROBE_COMMAND: [u8; 12] = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x7B, 0, 8];
 const INDEX_BITS: u32 = 16;
 
 fn port_key(index: usize, generation: u32) -> u64 {
@@ -225,8 +254,56 @@ struct Key {
     generation: u32,
 }
 
+/// Why the TPM's copy did not do what was asked (k182-3).
+enum TpmFailed {
+    /// The ring's part: locked, no copy (NO_SUCH), a copy damaged or not
+    /// this ring's (FORGED).
+    Ring(Error),
+    /// No TPM: no "tpm" granted, or tpmd silent.
+    NoTpm,
+    /// The TPM refused, or tpmd could not carry a command: why.
+    Tpm(String),
+}
+
+impl TpmFailed {
+    fn of(error: tpm2::Error) -> TpmFailed {
+        if no_tpm(&error) {
+            TpmFailed::NoTpm
+        } else {
+            TpmFailed::Tpm(error.describe())
+        }
+    }
+
+    /// The answer: the ring's status; FORGED with why for the TPM's
+    /// refusal (the PCRs are not what they were); REFUSED for no TPM.
+    fn reply(&self, reply: &mut Vec<u8>) {
+        match self {
+            TpmFailed::Ring(error) => reply.push(status(*error)),
+            TpmFailed::NoTpm => {
+                reply.push(REFUSED);
+                reply.extend_from_slice(b"no TPM answers");
+            }
+            TpmFailed::Tpm(why) => {
+                reply.push(status(Error::Forged));
+                reply.extend_from_slice(why.as_bytes());
+            }
+        }
+    }
+
+    fn log(&self, when: &str) {
+        match self {
+            TpmFailed::Ring(Error::NoSuch) => {}
+            TpmFailed::Ring(error) => println!("[keyd] the TPM's copy ({when}): {}", error.describe()),
+            TpmFailed::NoTpm => println!("[keyd] the TPM's copy ({when}): no TPM answers"),
+            TpmFailed::Tpm(why) => println!("[keyd] the TPM would not unseal the ring's copy ({when}: {why}): the passphrase unlocks it"),
+        }
+    }
+}
+
 struct Keyd {
     port: Handle,
+    /// tpmd's "tpm" (startup handle 4), if keyd.service grants it.
+    tpm: Option<Handle>,
     ring: Ring,
     disk: Disk,
     /// Room for KEYS_MAX from the start: a Vec that grew would move the
@@ -383,13 +460,19 @@ impl Keyd {
         });
     }
 
-    /// A request on keyring.hibernate (keyd-hibernate-1, K245): only
-    /// Hibernate - the image's key for its salt, while unlocked. Init
+    /// A request on keyring.hibernate (keyd-hibernate-1, K245). Init
     /// holds this channel's sending end alone and hands a copy to the
-    /// one `hibernate` run it starts, so whoever asks here is that run.
-    /// The key is put in the answer only, wiped from it after the send
-    /// (the loop below), and never logged.
-    fn hibernate(&mut self, message: &[u8], reply: &mut Vec<u8>) {
+    /// one `hibernate` run it starts, so whoever asks here is that run:
+    /// - Hibernate: the image's key for its salt, from the system ring,
+    ///   while unlocked;
+    /// - HibernateUser (k245-keyd-1): the same from user N's own ring,
+    ///   while they have a session - an image of their session, which
+    ///   only their log-in opens;
+    /// - WaitUser (k245-keyd-1): answered when user N's ring is unlocked,
+    ///   at their log-in - `answer` kept until then (true returned).
+    /// A key is put in the answer only, wiped from it after the send (the
+    /// loop below), and never logged.
+    fn hibernate(&mut self, message: &[u8], answer: Option<Handle>, reply: &mut Vec<u8>) -> bool {
         match protocol::Request::decode(message) {
             Some(protocol::Request::Hibernate(protocol::Hibernate { salt })) => match self.ring.hibernate_key::<Audited>(salt) {
                 Ok(key) => {
@@ -398,11 +481,50 @@ impl Keyd {
                 }
                 Err(error) => reply.push(status(error)),
             },
+            Some(protocol::Request::HibernateUser(protocol::HibernateUser { salt, user })) => {
+                // A user with no entry has no session: their ring is locked.
+                let key = match self.parts(Scope::User(user)) {
+                    Some((ring, _)) => ring.hibernate_key::<Audited>(salt),
+                    None => Err(Error::Locked),
+                };
+                match key {
+                    Ok(key) => {
+                        reply.push(OK);
+                        reply.extend_from_slice(key.bytes());
+                    }
+                    Err(error) => reply.push(status(error)),
+                }
+            }
+            Some(protocol::Request::WaitUser(protocol::WaitUser { user })) => {
+                if self.waited_for("", Scope::User(user)) {
+                    reply.push(OK);
+                } else {
+                    self.waiters.retain(|&(waiting, _, _)| {
+                        let gone = gone(waiting);
+                        if gone {
+                            let _ = taaj::close(waiting);
+                        }
+                        !gone
+                    });
+                    match answer {
+                        Some(answer) if self.waiters.len() < WAITERS_MAX => {
+                            println!("[keyd] a resume waits for user {user}'s log-in");
+                            self.waiters.push((answer, String::new(), Scope::User(user)));
+                            return true;
+                        }
+                        _ => {
+                            reply.push(REFUSED);
+                            reply.extend_from_slice(b"as many waiting as keyd keeps");
+                        }
+                    }
+                }
+            }
             _ => {
                 reply.push(REFUSED);
-                reply.extend_from_slice(b"only the hibernation key is asked on this channel");
+                reply.extend_from_slice(b"only hibernation keys, and waiting for a user, are asked on this channel");
             }
         }
+        false
     }
 
     /// Whether a WaitUnlocked for `name` is answered now: the ring
@@ -549,6 +671,7 @@ impl Keyd {
                             reply.push(if how == Unlocked::Made { MADE } else { OK });
                             println!("[keyd] unlocked{}", if how == Unlocked::Made { ": a new ring made" } else { "" });
                             woken = true;
+                            self.tpm_check_copy();
                         }
                         Err(error) => {
                             if error == Error::Forged {
@@ -576,6 +699,35 @@ impl Keyd {
                     None => reply.push(REFUSED),
                 }
             }
+            Some(protocol::Request::TpmSeal(_)) if admin => match self.tpm_seal() {
+                Ok(()) => {
+                    println!("[keyd] the ring's master key sealed to the TPM (PCRs 0, 7, 9)");
+                    reply.push(OK);
+                }
+                Err(failed) => {
+                    failed.log("sealing");
+                    failed.reply(reply);
+                }
+            },
+            Some(protocol::Request::TpmForget(_)) if admin => match self.ring.forget_tpm_copy(&mut self.disk) {
+                Ok(true) => {
+                    println!("[keyd] the TPM's copy forgotten: the passphrase alone unlocks the ring");
+                    reply.push(OK);
+                }
+                Ok(false) => reply.push(NO_SUCH),
+                Err(error) => reply.push(status(error)),
+            },
+            Some(protocol::Request::TpmUnlock(_)) if admin => match self.tpm_unlock() {
+                Ok(()) => {
+                    println!("[keyd] unlocked by the TPM");
+                    reply.push(OK);
+                    woken = true;
+                }
+                Err(failed) => {
+                    failed.log("asked");
+                    failed.reply(reply);
+                }
+            },
             Some(protocol::Request::Rewrap(protocol::Rewrap { user, password })) if admin => self.rewrap(user, password, reply),
             Some(protocol::Request::Retire(protocol::Retire { user })) if admin => self.retire(user, reply),
             Some(_) => {
@@ -597,6 +749,62 @@ impl Keyd {
             self.wake();
         }
         kept_answer
+    }
+
+    /// The TPM, through tpmd, if keyd.service grants "tpm".
+    fn tpm(&self) -> Result<Tpm<Service>, TpmFailed> {
+        let handle = self.tpm.ok_or(TpmFailed::NoTpm)?;
+        Ok(Tpm::new(Service { handle, wait: TPM_WAIT }))
+    }
+
+    /// The system ring unlocked by the TPM's copy (k182-3).
+    fn tpm_unlock(&mut self) -> Result<(), TpmFailed> {
+        let copy = self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.ok_or(TpmFailed::Ring(Error::NoSuch))?;
+        let sealed = tpm2::Sealed::from_bytes(&copy.sealed).map_err(|_| TpmFailed::Ring(Error::Damaged))?;
+        let mut bytes = self.tpm()?.unseal(&sealed).map_err(TpmFailed::of)?;
+        let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
+        crypto::ct::wipe(&mut bytes);
+        let key = key.ok_or(TpmFailed::Ring(Error::Damaged))?;
+        self.ring.unlock_by_tpm::<Audited>(&key, &copy, &mut self.disk).map_err(TpmFailed::Ring)
+    }
+
+    /// The unlocked system ring's master key kept by the TPM: a new random
+    /// key sealed to TPM_PCRS as they are, the master key wrapped under it.
+    fn tpm_seal(&mut self) -> Result<(), TpmFailed> {
+        if !self.ring.is_unlocked() {
+            return Err(TpmFailed::Ring(Error::Locked));
+        }
+        let mut tpm = self.tpm()?;
+        let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
+        let sealed = tpm.seal(key.bytes(), &TPM_PCRS).map_err(TpmFailed::of)?;
+        self.ring.keep_tpm_copy::<Audited>(&key, &sealed.to_bytes(), &mut self.disk, &mut TaajRandom).map_err(TpmFailed::Ring)
+    }
+
+    /// After a passphrase unlock of the system ring: if there is a TPM
+    /// copy and a TPM, the copy must unseal to this ring's master key -
+    /// if the PCRs changed (a new kernel), or the copy is not this ring's,
+    /// it is sealed again to the PCRs as they are now.
+    fn tpm_check_copy(&mut self) {
+        let Ok(Some(copy)) = self.ring.tpm_copy(&mut self.disk) else { return };
+        let Ok(mut tpm) = self.tpm() else { return };
+        let why = match tpm2::Sealed::from_bytes(&copy.sealed).map_err(|_| TpmFailed::Ring(Error::Damaged)).and_then(|sealed| tpm.unseal(&sealed).map_err(TpmFailed::of)) {
+            Ok(mut bytes) => {
+                let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
+                crypto::ct::wipe(&mut bytes);
+                match key.map(|key| self.ring.tpm_copy_matches::<Audited>(&key, &copy, &mut self.disk)) {
+                    Some(Ok(true)) => return,
+                    _ => "it is not this ring's",
+                }
+            }
+            // No TPM answering: the copy is left for when there is.
+            Err(TpmFailed::NoTpm) => return,
+            Err(TpmFailed::Tpm(_)) => "the TPM would not unseal it: the PCRs changed",
+            Err(TpmFailed::Ring(_)) => "it is damaged",
+        };
+        match self.tpm_seal() {
+            Ok(()) => println!("[keyd] the TPM's copy sealed again ({why}), to PCRs 0, 7, 9 as they are now"),
+            Err(failed) => failed.log("sealed again"),
+        }
     }
 
     /// For the log: whose ring, if a user's. The number, never a name.
@@ -809,6 +1017,7 @@ fn main() -> i64 {
     };
     let mut keyd = Keyd {
         port,
+        tpm: taaj::startup_handle(4),
         ring: Ring::new(),
         disk: Disk(Files::new(files)),
         keys: Vec::with_capacity(KEYS_MAX),
@@ -828,6 +1037,23 @@ fn main() -> i64 {
         keyd.bind(channel, HIBERNATE);
     }
     let there = keyd.disk.read(keyring::RING_FILE).map(|ring| ring.is_some());
+    // The TPM's copy (k182-3): tpmd asked for random bytes, the answer not
+    // waited for - with no TPM nothing ever answers - and the copy
+    // unsealed when it comes. Asked if there is a copy, or the disk cannot
+    // be read yet to tell.
+    let probe = match (keyd.tpm, keyd.disk.read(keyring::TPM_FILE)) {
+        (Some(tpm), Ok(Some(_)) | Err(_)) => taaj::channel_create().ok().and_then(|(answer, theirs)| {
+            if taaj::send(tpm, &TPM_PROBE_COMMAND, &[theirs]).is_ok() {
+                keyd.bind(answer, TPM_PROBE);
+                Some(answer)
+            } else {
+                let _ = taaj::close(theirs);
+                let _ = taaj::close(answer);
+                None
+            }
+        }),
+        _ => None,
+    };
     println!(
         "[keyd] ready: locked; {}",
         match there {
@@ -844,6 +1070,24 @@ fn main() -> i64 {
     loop {
         let Ok(Some(count)) = taaj::port_wait(port, &mut ready, None) else { return 3 };
         for &which in &ready[..count] {
+            if which == TPM_PROBE {
+                // tpmd answered: the TPM's copy unsealed, if the ring is
+                // not unlocked already.
+                if let Some(answer) = probe {
+                    let _ = taaj::receive(answer, &mut message, &mut []);
+                    let _ = taaj::close(answer);
+                }
+                if !keyd.ring.is_unlocked() {
+                    match keyd.tpm_unlock() {
+                        Ok(()) => {
+                            println!("[keyd] unlocked by the TPM (PCRs 0, 7, 9 as when it was sealed)");
+                            keyd.wake();
+                        }
+                        Err(failed) => failed.log("at the start"),
+                    }
+                }
+                continue;
+            }
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
             let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which & SESSION_BIT != 0;
             let (channel, scope) = match which {
@@ -900,7 +1144,12 @@ fn main() -> i64 {
                             answer = None;
                         }
                     }
-                    HIBERNATE => keyd.hibernate(&message[..length], &mut reply),
+                    HIBERNATE => {
+                        // Kept to be answered later (WaitUser).
+                        if keyd.hibernate(&message[..length], answer, &mut reply) {
+                            answer = None;
+                        }
+                    }
                     _ => keyd.use_key(slot, &message[..length], &handles[..given], &mut reply),
                 }
             }

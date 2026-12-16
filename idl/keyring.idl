@@ -1,5 +1,5 @@
-# The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
-protocol keyring 3
+# The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+protocol keyring 4
 
 # Init's watchdog asks: answered Answer with OK.
 request Ping 1
@@ -43,6 +43,17 @@ request State 8
 # On keyring.hibernate only, the channel init alone holds the sending end of and hands one `hibernate` run (keyd-hibernate-1, K245): the key a hibernation image is sealed with, for its 16-byte `salt` - derived from the master key as Derive derives (HKDF-SHA256, kind seal, "taaj hibernate v1" then the salt). Answered Answer with its 32 bytes, or LOCKED; the answer channel is closed after.
 request Hibernate 9
     salt: bytes8
+    handle answer
+
+# Since version 4 (k245-keyd-1). On keyring.hibernate only: as Hibernate, but from user `user`'s own ring (users-4) - the key an image of their session is sealed with, so that only their log-in opens it. Answered Answer with its 32 bytes, or LOCKED if their ring is not unlocked (no session of theirs); the answer channel is closed after.
+request HibernateUser 31
+    salt: bytes8
+    user: u32
+    handle answer
+
+# Since version 4 (k245-keyd-1). On keyring.hibernate only: answered Answer with OK once user `user`'s own ring is unlocked - when they log in - and at once if it is already. keyd keeps `answer` until then: what a resume waits on, so that another user's log-in never opens the image.
+request WaitUser 32
+    user: u32
     handle answer
 
 # On a seal key's channel: `data` sealed, bound to `aad`. Answered Answer with the sealed bytes (24 of nonce, the data, 16 of tag).
@@ -106,6 +117,18 @@ request Rewrap 26
 # Since version 3 (users-4). keyring.admin's: user `user`'s ring set aside - its directory renamed `USER.retired` (one kept; an older one is removed), not deleted - when the user is removed, or their password reset with their ring locked. Their channels are closed first. NO_SUCH if they have no ring. Answered Answer.
 request Retire 27
     user: u32
+    handle answer
+
+# Since version 4 (k182-3). keyring.admin's, the system ring unlocked: its master key kept a second time, in /var/keys/ring.tpm - wrapped under a new random key that the TPM seals to PCRs 0, 7 and 9 as they are now (the firmware, Secure Boot's state, TheTaaJ's kernel). From then on keyd unlocks the ring at its start, without the passphrase, while those PCRs are the same; the passphrase still unlocks it, and after a passphrase unlock the TPM's copy is sealed again if it would not unseal. Replaces an older copy. REFUSED with why if there is no TPM, or it would not seal. Answered Answer.
+request TpmSeal 28
+    handle answer
+
+# Since version 4 (k182-3). keyring.admin's: /var/keys/ring.tpm removed - the ring unlocked by its passphrase alone from then on. NO_SUCH if there is none. Answered Answer.
+request TpmForget 29
+    handle answer
+
+# Since version 4 (k182-3). keyring.admin's: the system ring unlocked by the TPM's copy, as keyd's start does. NO_SUCH if there is none; FORGED if the TPM would not unseal it (the PCRs are not what they were); REFUSED with why if no TPM answers. Answered Answer.
+request TpmUnlock 30
     handle answer
 
 # Since version 2 (K184). Answered Answer with OK once the ring is unlocked and, if `name` is not empty, a key is kept by that name - at once if that is so already. keyd keeps `answer` until then: what mnt waits on before it mounts a volume whose key is in the ring. On "keyring" `name` must be empty (REFUSED): which keys are kept is keyring.admin's to know.

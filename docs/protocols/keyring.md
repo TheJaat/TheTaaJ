@@ -1,8 +1,8 @@
 # The `keyring` protocol
 
-*Version 3. Written by `tools/idl` from `idl/keyring.idl`.*
+*Version 4. Written by `tools/idl` from `idl/keyring.idl`.*
 
-The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -110,6 +110,29 @@ On keyring.hibernate only, the channel init alone holds the sending end of and h
 |---|---|---|
 | 0 | (what it is) | u8 = 9 |
 | 1 | salt | bytes8 |
+
+Handles, in order: answer.
+
+## HibernateUser (request 31)
+
+Since version 4 (k245-keyd-1). On keyring.hibernate only: as Hibernate, but from user `user`'s own ring (users-4) - the key an image of their session is sealed with, so that only their log-in opens it. Answered Answer with its 32 bytes, or LOCKED if their ring is not unlocked (no session of theirs); the answer channel is closed after.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 31 |
+| 1 | salt | bytes8 |
+| after | user | u32 |
+
+Handles, in order: answer.
+
+## WaitUser (request 32)
+
+Since version 4 (k245-keyd-1). On keyring.hibernate only: answered Answer with OK once user `user`'s own ring is unlocked - when they log in - and at once if it is already. keyd keeps `answer` until then: what a resume waits on, so that another user's log-in never opens the image.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 32 |
+| 1 | user | u32 |
 
 Handles, in order: answer.
 
@@ -237,6 +260,36 @@ Since version 3 (users-4). keyring.admin's: user `user`'s ring set aside - its d
 |---|---|---|
 | 0 | (what it is) | u8 = 27 |
 | 1 | user | u32 |
+
+Handles, in order: answer.
+
+## TpmSeal (request 28)
+
+Since version 4 (k182-3). keyring.admin's, the system ring unlocked: its master key kept a second time, in /var/keys/ring.tpm - wrapped under a new random key that the TPM seals to PCRs 0, 7 and 9 as they are now (the firmware, Secure Boot's state, TheTaaJ's kernel). From then on keyd unlocks the ring at its start, without the passphrase, while those PCRs are the same; the passphrase still unlocks it, and after a passphrase unlock the TPM's copy is sealed again if it would not unseal. Replaces an older copy. REFUSED with why if there is no TPM, or it would not seal. Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 28 |
+
+Handles, in order: answer.
+
+## TpmForget (request 29)
+
+Since version 4 (k182-3). keyring.admin's: /var/keys/ring.tpm removed - the ring unlocked by its passphrase alone from then on. NO_SUCH if there is none. Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 29 |
+
+Handles, in order: answer.
+
+## TpmUnlock (request 30)
+
+Since version 4 (k182-3). keyring.admin's: the system ring unlocked by the TPM's copy, as keyd's start does. NO_SUCH if there is none; FORGED if the TPM would not unseal it (the PCRs are not what they were); REFUSED with why if no TPM answers. Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 30 |
 
 Handles, in order: answer.
 

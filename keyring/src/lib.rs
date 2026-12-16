@@ -543,6 +543,63 @@ fn argon2_key<S: Suite>(passphrase: &[u8], ring: &RingFile, info: &[u8]) -> Resu
     Ok(key)
 }
 
+/// The TPM's copy of the system ring's master key (k182-3): its file.
+pub const TPM_FILE: &str = "var/keys/ring.tpm";
+const TPM_MAGIC: &[u8; 8] = b"TAAJTPM1";
+const TPM_AAD: &[u8] = b"TheTaaJ keyring tpm 1";
+/// The most a TPM's sealed object may take in the copy's file: tpm2's
+/// `Sealed` is a few hundred bytes.
+pub const TPM_SEALED_MAX: usize = 2048;
+
+/// The wrapping's additional data: TPM_AAD and the sealed object's
+/// SHA-256 (the object itself is longer than AAD_MAX), so that the two
+/// are kept together - an object changed or put beside another copy's
+/// wrapping opens nothing.
+fn tpm_aad<S: Suite>(sealed: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(TPM_AAD.len() + 32);
+    aad.extend_from_slice(TPM_AAD);
+    aad.extend_from_slice(&S::sha256(sealed));
+    aad
+}
+
+/// The TPM's copy of the master key (k182-3), as its file holds it:
+/// `sealed`, what the TPM gave when it sealed a random key to PCRs
+/// (tpm2's `Sealed`, as bytes: this crate does not read it), and the
+/// master key wrapped under that random key. Only the TPM, with the PCRs
+/// as they were, gives the key back; the wrapping is authenticated, so a
+/// key that is not that one opens nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TpmCopy {
+    pub sealed: Vec<u8>,
+    wrapped: Vec<u8>,
+}
+
+impl TpmCopy {
+    /// "TAAJTPM1", the sealed object's length (u16, little-endian) and
+    /// bytes, then the wrapped master key.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + 2 + self.sealed.len() + self.wrapped.len());
+        out.extend_from_slice(TPM_MAGIC);
+        out.extend_from_slice(&(self.sealed.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.sealed);
+        out.extend_from_slice(&self.wrapped);
+        out
+    }
+
+    /// Read strictly: the magic, a sealed object of 1 to TPM_SEALED_MAX
+    /// bytes, and exactly a wrapped key after it.
+    fn decode(bytes: &[u8]) -> Result<TpmCopy, Error> {
+        if bytes.len() < 10 || &bytes[..8] != TPM_MAGIC {
+            return Err(Error::Damaged);
+        }
+        let length = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        if length == 0 || length > TPM_SEALED_MAX || bytes.len() != 10 + length + WRAPPED_LENGTH {
+            return Err(Error::Damaged);
+        }
+        Ok(TpmCopy { sealed: bytes[10..10 + length].to_vec(), wrapped: bytes[10 + length..].to_vec() })
+    }
+}
+
 /// How an unlock went.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unlocked {
@@ -642,6 +699,103 @@ impl Ring {
         let master = self.master()?;
         let ring = RingFile::wrapping::<S>(master, passphrase, &self.directory, random)?;
         storage.write(&self.ring_file(), &ring.encode())
+    }
+
+    /// Whether this is the system's ring - the only one the TPM may keep
+    /// a copy of: a user's ring opened without their password would be
+    /// no ring of theirs.
+    fn is_system(&self) -> bool {
+        self.directory == DIRECTORY
+    }
+
+    /// The master key kept a second time (k182-3): wrapped under `key`,
+    /// 32 random bytes the TPM has sealed - `sealed`, what it gave - and
+    /// written to TPM_FILE, replacing an older copy. The system ring only
+    /// (WRONG_KIND for a user's), unlocked.
+    pub fn keep_tpm_copy<S: Suite>(&self, key: &Secret, sealed: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        let master = self.master()?;
+        if key.bytes().len() != 32 || sealed.is_empty() || sealed.len() > TPM_SEALED_MAX {
+            return Err(Error::Length);
+        }
+        let wrapped = seal::<S>(key, &tpm_aad::<S>(sealed), master.bytes(), random)?;
+        storage.write(TPM_FILE, &TpmCopy { sealed: sealed.to_vec(), wrapped }.encode())
+    }
+
+    /// The TPM's copy, if there is one: None for a user's ring, or with
+    /// no file. DAMAGED if the file is not one keyd wrote.
+    pub fn tpm_copy(&self, storage: &mut dyn Storage) -> Result<Option<TpmCopy>, Error> {
+        if !self.is_system() {
+            return Ok(None);
+        }
+        storage.read(TPM_FILE)?.map(|bytes| TpmCopy::decode(&bytes)).transpose()
+    }
+
+    /// The TPM's copy removed (a damaged one too): false if there was
+    /// none. The system ring only.
+    pub fn forget_tpm_copy(&self, storage: &mut dyn Storage) -> Result<bool, Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        if storage.read(TPM_FILE)?.is_none() {
+            return Ok(false);
+        }
+        storage.remove(TPM_FILE)?;
+        Ok(true)
+    }
+
+    /// The master key `copy` holds, under `key` (what the TPM unsealed):
+    /// FORGED if `key` is not the one it was wrapped under. And it must be
+    /// this ring's: where kept keys are, it must open the first of them
+    /// (by name) - a copy written by someone who could write /var/keys
+    /// and use the TPM, wrapping a master key of their own, opens no key
+    /// of this ring's (FORGED). See the journal's Limits for a ring with
+    /// no kept keys.
+    fn master_of_copy<S: Suite>(&self, key: &Secret, copy: &TpmCopy, storage: &mut dyn Storage) -> Result<Secret, Error> {
+        let mut bytes = open::<S>(key, &tpm_aad::<S>(&copy.sealed), &copy.wrapped)?;
+        let master = if bytes.len() == 32 { Secret::of(&bytes).ok_or(Error::Damaged) } else { Err(Error::Damaged) };
+        crypto::ct::wipe(&mut bytes);
+        let master = master?;
+        let trial = Ring { master: Some(master), directory: self.directory.clone() };
+        let first = storage.list(&self.directory)?.into_iter().filter_map(|file| file.strip_suffix(".key").filter(|name| valid_name(name)).map(String::from)).min();
+        if let Some(name) = first {
+            match trial.open_kept::<S>(&name, storage) {
+                Ok(_) => {}
+                Err(Error::Damaged) => return Err(Error::Forged),
+                Err(error) => return Err(error),
+            }
+        }
+        trial.master.ok_or(Error::Locked)
+    }
+
+    /// The system ring unlocked by the TPM's copy (k182-3): `key` is what
+    /// the TPM unsealed from `copy.sealed`. The ring's own file must be
+    /// there (a copy without a ring is DAMAGED). FORGED, the ring left as
+    /// it was, if the key or the master key is not this ring's.
+    pub fn unlock_by_tpm<S: Suite>(&mut self, key: &Secret, copy: &TpmCopy, storage: &mut dyn Storage) -> Result<(), Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        if !self.exists(storage)? {
+            return Err(Error::Damaged);
+        }
+        let master = self.master_of_copy::<S>(key, copy, storage)?;
+        self.master = Some(master);
+        Ok(())
+    }
+
+    /// Whether `copy`, under `key`, holds this unlocked ring's master key -
+    /// asked after a passphrase unlock: a copy that unseals to another
+    /// master key is not this ring's, and is to be sealed again.
+    pub fn tpm_copy_matches<S: Suite>(&self, key: &Secret, copy: &TpmCopy, storage: &mut dyn Storage) -> Result<bool, Error> {
+        let master = self.master()?;
+        Ok(match self.master_of_copy::<S>(key, copy, storage) {
+            Ok(theirs) => crypto::ct::equal(theirs.bytes(), master.bytes()),
+            Err(Error::Forged) | Err(Error::Damaged) => false,
+            Err(error) => return Err(error),
+        })
     }
 
     /// The key a hibernation image is sealed with (keyd-hibernate-1, K245):

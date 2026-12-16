@@ -27,6 +27,14 @@
 //!                                  tfstool) kept as NAME (K184); FILE
 //!                                  can then go (rm it)
 //!
+//!   keyring tpm seal               the system ring's master key kept a
+//!                                  second time, sealed to the TPM's PCRs
+//!                                  0, 7 and 9: unlocked at the start with
+//!                                  no passphrase while they are the same
+//!                                  (k182-3)
+//!   keyring tpm forget             that copy removed
+//!   keyring tpm unlock             the ring unlocked by that copy
+//!
 //! A sign-hybrid key (keyring-pq-1) is Ed25519 and ML-DSA-65; it signs
 //! blocks only, version 2, both halves over the same message.
 //!
@@ -43,7 +51,7 @@
 
 extern crate alloc;
 
-use taaj::keyring::{KeyError, Keyring, Kind, DIGEST, PASSPHRASE_MAX};
+use taaj::keyring::{KeyError, Keyring, Kind, DIGEST, FORGED, NO_SUCH, PASSPHRASE_MAX};
 use taaj::{eprintln, print, println};
 
 taaj::program!(main);
@@ -80,7 +88,7 @@ fn read_passphrase(out: &mut [u8; PASSPHRASE_MAX + 2]) -> Option<usize> {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: keyring state | unlock [shown] | lock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|derive NAME FILE");
+    eprintln!("usage: keyring state | unlock [shown] | lock | tpm seal|forget|unlock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|derive NAME FILE");
     2
 }
 
@@ -157,6 +165,24 @@ fn main() -> i64 {
             result.map(|made| println!("keyring: unlocked{}", if made { " (a new ring, made with this passphrase)" } else { "" }))
         }
         ["lock"] => ring.lock().map(|()| println!("keyring: locked")),
+        ["tpm", what @ ("seal" | "forget" | "unlock")] => {
+            let done = match what {
+                "seal" => ring.tpm_seal().map(|()| println!("keyring: the master key sealed to the TPM (PCRs 0, 7, 9): the ring unlocks at the start without the passphrase")),
+                "forget" => ring.tpm_forget().map(|()| println!("keyring: the TPM's copy forgotten: the passphrase alone unlocks the ring")),
+                _ => ring.tpm_unlock().map(|()| println!("keyring: unlocked by the TPM")),
+            };
+            match done {
+                Err(error) if error.status() == Some(NO_SUCH) => {
+                    eprintln!("keyring: no TPM copy (keyring tpm seal makes one)");
+                    return 1;
+                }
+                Err(error) if what == "unlock" && error.status() == Some(FORGED) => {
+                    eprintln!("keyring: the TPM would not unseal it ({}): unlock with the passphrase", error.describe());
+                    return 1;
+                }
+                done => done,
+            }
+        }
         ["list"] => ring.list().map(|names| {
             for name in names {
                 println!("{name}");
