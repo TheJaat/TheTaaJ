@@ -10,6 +10,10 @@
 //!   trace -e 100     the last 100 events
 //!   trace -c         and the round trips by channel_call it saw, taken
 //!                    apart (K251): each step's median, caller and server
+//!   trace -w         and the threads woken onto another CPU, taken
+//!                    apart (K252): from the waker's system call to the
+//!                    woken thread back in its program, each step's
+//!                    median
 //!
 //! Tracing is on only while it records: off, each trace point costs the
 //! kernel one load.
@@ -19,20 +23,33 @@
 
 extern crate alloc;
 
-use abi::trace::{kind, round_trip, Event, Trace};
+use abi::trace::{cross_wake, kind, round_trip, Event, Trace};
 use abi::ProcessEntry;
 use alloc::vec::Vec;
 use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-const KINDS: [u16; 10] = [kind::SYSCALL, kind::SEND, kind::RECEIVE, kind::SWITCH, kind::FAULT, kind::INTERRUPT, kind::SAMPLE, kind::IPC, kind::SYSCALL_END, kind::CHOSEN];
+const KINDS: [u16; 12] = [
+    kind::SYSCALL,
+    kind::SEND,
+    kind::RECEIVE,
+    kind::SWITCH,
+    kind::FAULT,
+    kind::INTERRUPT,
+    kind::SAMPLE,
+    kind::IPC,
+    kind::SYSCALL_END,
+    kind::CHOSEN,
+    kind::POKE,
+    kind::POKED,
+];
 
 /// The span's events, counted.
 #[derive(Default)]
 struct Counts {
     events: u64,
-    by_kind: [u64; 10],
+    by_kind: [u64; 12],
     by_cpu: Vec<u64>,
     by_pid: Vec<(u32, u64)>,
 }
@@ -57,17 +74,21 @@ impl Counts {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: trace [-s SECONDS] [-e EVENTS] [-c]");
+    eprintln!("usage: trace [-s SECONDS] [-e EVENTS] [-c] [-w]");
     2
 }
 
 fn main() -> i64 {
-    let (mut seconds, mut shown, mut calls) = (1u64, 20usize, false);
+    let (mut seconds, mut shown, mut calls, mut wakes) = (1u64, 20usize, false, false);
     let arguments = taaj::arguments();
     let mut words = arguments.iter();
     while let Some(word) = words.next() {
         if word == "-c" {
             calls = true;
+            continue;
+        }
+        if word == "-w" {
+            wakes = true;
             continue;
         }
         let number = words.next().and_then(|n| n.parse::<u64>().ok());
@@ -105,14 +126,16 @@ fn main() -> i64 {
     let mut last: alloc::collections::VecDeque<Event> = alloc::collections::VecDeque::new();
     let mut lost = 0;
     let mut batch: Vec<Event> = Vec::new();
-    // -c: what a round trip is made of, kept for the end.
+    // -c: what a round trip is made of, kept for the end; -w: what a
+    // wake onto another CPU is.
     let mut kept: Vec<Event> = Vec::new();
+    let mut kept_wakes: Vec<Event> = Vec::new();
     let start = taaj::monotonic_ns();
     trace.set_on(true);
-    // -c keeps every event of a round trip: the rings read every tick,
-    // not every tenth of a second - a burst (a program started, its
-    // pages filled) must not overrun them.
-    let (reads, ticks) = if calls { (seconds * abi::TICKS_PER_SECOND, 1) } else { (seconds * 10, 10) };
+    // -c and -w keep every event of what they take apart: the rings read
+    // every tick, not every tenth of a second - a burst (a program
+    // started, its pages filled) must not overrun them.
+    let (reads, ticks) = if calls || wakes { (seconds * abi::TICKS_PER_SECOND, 1) } else { (seconds * 10, 10) };
     for read in 0..=reads {
         if read == reads {
             trace.set_on(false);
@@ -125,6 +148,10 @@ fn main() -> i64 {
         if calls {
             const STEPS_OF_A_CALL: [u16; 7] = [kind::SYSCALL, kind::SYSCALL_END, kind::IPC, kind::CHOSEN, kind::SWITCH, kind::SEND, kind::RECEIVE];
             kept.extend(batch.iter().filter(|e| STEPS_OF_A_CALL.contains(&e.kind)));
+        }
+        if wakes {
+            const STEPS_OF_A_WAKE: [u16; 7] = [kind::SYSCALL, kind::SYSCALL_END, kind::IPC, kind::CHOSEN, kind::SWITCH, kind::POKE, kind::POKED];
+            kept_wakes.extend(batch.iter().filter(|e| STEPS_OF_A_WAKE.contains(&e.kind)));
         }
         for event in &batch {
             counts.add(event, trace.cpus());
@@ -193,7 +220,43 @@ fn main() -> i64 {
     if calls {
         show_round_trips(&mut kept, lost);
     }
+    if wakes {
+        show_cross_wakes(&mut kept_wakes, lost);
+    }
     0
+}
+
+/// The threads woken onto another CPU among `events`, taken apart
+/// (K252): onto a busy CPU and onto an idle one apart - each step's
+/// median and 99th percentile, and the whole.
+fn show_cross_wakes(events: &mut [Event], lost: u64) {
+    events.sort_by_key(|e| (e.time, e.cpu, e.number));
+    let mut wakes: Vec<cross_wake::Wake> = Vec::new();
+    let mut seen = 0;
+    for start in 0..events.len() {
+        if cross_wake::starts(&events[start]) {
+            seen += 1;
+            wakes.extend(cross_wake::take_apart(events, start));
+        }
+    }
+    println!("trace: wakes onto another CPU: {seen} seen, {} taken apart ({lost} events lost)", wakes.len());
+    let spread = |times: &mut Vec<u64>| {
+        times.sort_unstable();
+        (times[times.len() / 2], times[times.len() * 99 / 100])
+    };
+    for (busy, what) in [(true, "a busy"), (false, "an idle")] {
+        let these: Vec<&cross_wake::Wake> = wakes.iter().filter(|w| w.onto_busy == busy).collect();
+        println!("trace: onto {what} CPU: {}", these.len());
+        if these.is_empty() {
+            continue;
+        }
+        for (step, name) in cross_wake::NAMES.iter().enumerate() {
+            let (median, p99) = spread(&mut these.iter().map(|w| w.times[step]).collect());
+            println!("trace:   {name:<58} median {median:>6} ns, 99% {p99:>7} ns");
+        }
+        let (median, p99) = spread(&mut these.iter().map(|w| w.times.iter().sum()).collect());
+        println!("trace:   the whole wake, the waker's call to the woken program  median {median:>6} ns, 99% {p99:>7} ns");
+    }
 }
 
 /// The round trips by channel_call among `events`, taken apart: each
