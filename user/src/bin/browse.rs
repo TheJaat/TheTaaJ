@@ -669,8 +669,8 @@ fn main() -> i64 {
         values: Vec::new(),
     };
     if Url::parse(&path).is_some() {
-        let (names, trusted) = browser.fetcher.known();
-        log!("window {} open, {}x{}; from the web: {names} name(s) in /etc/hosts, {trusted} certificate(s) trusted", browser.window.id(), WIDTH, HEIGHT);
+        let (names, trusted, unread) = browser.fetcher.known();
+        log!("window {} open, {}x{}; from the web: {names} name(s) in /etc/hosts, {trusted} certificate(s) trusted, {unread} left out", browser.window.id(), WIDTH, HEIGHT);
     } else {
         log!("window {} open, {}x{}; the site's root is {}", browser.window.id(), WIDTH, HEIGHT, if browser.root.is_empty() { "/" } else { &browser.root });
     }

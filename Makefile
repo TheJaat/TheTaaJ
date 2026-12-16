@@ -1178,10 +1178,24 @@ RUN_USB      ?= no
 ifeq ($(RUN_USB),yes)
 RUN_USB_ARGS ?= $(if $(filter usb,$(RUN_DISK_BUS)),,-device qemu-xhci,id=xhci) -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
 endif
+# The public web's roots (https-roots-1): Mozilla's, as the host's
+# ca-certificates gave them (tls/roots/README), each the tls crate reads
+# and current today written as DER by its example `roots`; put in
+# /etc/tls of the run disks (tools/put-roots.sh), which browse and git's
+# HTTPS trust.
+ROOTS_PEM = tls/roots/mozilla.pem
+ROOTS_DIR = $(BUILD_DIR)/roots
+$(ROOTS_DIR)/.made: $(ROOTS_PEM) tls/examples/roots.rs tls/src/x509.rs
+	@rm -rf $(ROOTS_DIR) && mkdir -p $(ROOTS_DIR)
+	@cd tls && cargo run -q --release --example roots -- $(CURDIR)/$(ROOTS_PEM) $(CURDIR)/$(ROOTS_DIR)
+	@touch $@
+roots: $(ROOTS_DIR)/.made
+.PHONY: roots
+
 # RUN_DISK_BOOT=yes (the stick sets it): /boot too (put-boot), the
 # loader and kernel `install` puts on a disk (K12). It needs iso64 built.
 RUN_DISK_BOOT ?= no
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1193,6 +1207,7 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs $(if $(
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_DISK)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
 	$(call put-site,$(RUN_DISK))
 	$(call put-complete,$(RUN_DISK))
@@ -2982,7 +2997,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 tfstool-rs
+run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 tfstool-rs roots
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -2995,6 +3010,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(C_A64_BIN)/$$program) || exit 1; \
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_A64_DISK) $(TZ_RUN_ZONES)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_A64_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_A64_DISK)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_A64_DISK)
 	$(call put-site,$(RUN_A64_DISK))

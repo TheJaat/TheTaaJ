@@ -45,7 +45,7 @@ impl Fetcher {
     }
 
     /// How many names and trusted certificates it has, for the log.
-    pub fn known(&self) -> (usize, usize) {
+    pub fn known(&self) -> (usize, usize, usize) {
         self.client.borrow().connector.known()
     }
 

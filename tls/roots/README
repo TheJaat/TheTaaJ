@@ -1,0 +1,17 @@
+mozilla.pem - the public web's root certificates, as Mozilla's CA
+program includes them for TLS servers: the Ubuntu ca-certificates
+package's bundle (/etc/ssl/certs/ca-certificates.crt), version
+20261130ubuntu0.26.04.1, copied whole and unchanged (https-roots-1).
+Mozilla's certdata is under the Mozilla Public License 2.0.
+
+`make roots` writes each one the tls crate reads, current at the time
+of the build and a CA, as DER in build/roots (tls/examples/roots.rs),
+and the run disks get them in /etc/tls (tools/put-roots.sh).
+
+Of the 112, four are left out today and said so by `make roots`: three
+roots self-signed with SHA-1 (ACCVRAIZ1, Certum Trusted Network CA,
+TWCA Root Certification Authority - the crate reads no SHA-1
+signatures) and one with a P-521 key (e-Szigno TLS Root CA 2023).
+
+To refresh: copy a newer bundle over mozilla.pem, set the version
+above, and run `make roots` to see what is kept.

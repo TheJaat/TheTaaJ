@@ -1,10 +1,10 @@
 //! Connections for the `http` crate's client (K235, K260): the network
 //! service's TCP (`taaj::net`), as `tlsget`'s is, and for HTTPS the
 //! `tls` crate's TLS 1.3 over it, the server's chain checked up to an
-//! anchor this machine trusts - the DER certificates in `/etc/tls`
-//! (Ed25519 ones: what the crate checks today, so a site of the public
-//! web, whose chains are RSA or ECDSA, is refused, not trusted
-//! blindly). Shared by `browse` and `git-remote-http`.
+//! anchor this machine trusts - the DER certificates in `/etc/tls`: the
+//! public web's roots (Mozilla's, put on a disk by tools/put-roots.sh,
+//! https-roots-1), and any a user adds. Chains of Ed25519, ECDSA on P-256
+//! and P-384, and RSA (tls-2). Shared by `browse` and `git-remote-http`.
 //!
 //! Names: `/etc/hosts` first (ADDRESS NAME...), then the name server
 //! (`Net::resolve`). The system's resolver has no hosts file yet; this
@@ -34,6 +34,8 @@ pub struct Network {
     net: OnceCell<Option<Net>>,
     hosts: Vec<(String, Ipv4)>,
     anchors: Vec<Vec<u8>>,
+    /// Files in /etc/tls left out: not a certificate the crate reads.
+    unread: usize,
 }
 
 impl Network {
@@ -58,21 +60,28 @@ impl Network {
                 names.push(format!("{TRUST}/{name}"));
             }
         });
+        // Each one read here, and one the crate cannot read left out:
+        // `Anchors::new` refuses a set with any such, and one file (a
+        // P-521 root, say) must not take away every other's trust.
         let mut anchors = Vec::new();
+        let mut unread = 0;
         for name in names {
             let mut der = Vec::new();
-            if files.read(&name, |piece| der.extend_from_slice(piece)).is_ok() {
+            if files.read(&name, |piece| der.extend_from_slice(piece)).is_ok() && tls::x509::Certificate::parse(&der).is_ok() {
                 anchors.push(der);
+            } else {
+                unread += 1;
             }
         }
-        Network { net: OnceCell::new(), hosts, anchors }
+        Network { net: OnceCell::new(), hosts, anchors, unread }
     }
 
-    /// How many names and trusted certificates it has, for a log
-    /// (browse's; git-remote-http says nothing until something fails).
+    /// How many names and trusted certificates it has, and how many
+    /// files in /etc/tls it left out, for a log (browse's;
+    /// git-remote-http says nothing until something fails).
     #[allow(dead_code)]
-    pub fn known(&self) -> (usize, usize) {
-        (self.hosts.len(), self.anchors.len())
+    pub fn known(&self) -> (usize, usize, usize) {
+        (self.hosts.len(), self.anchors.len(), self.unread)
     }
 
     fn address(&self, net: &Net, host: &str) -> Result<Ipv4, String> {
@@ -94,7 +103,7 @@ impl Network {
         if self.anchors.is_empty() {
             return Err(format!("no certificate this machine trusts ({TRUST})"));
         }
-        let anchors = Anchors::new(self.anchors.clone()).map_err(|_| format!("a certificate in {TRUST} it cannot trust (Ed25519, DER)"))?;
+        let anchors = Anchors::new(self.anchors.clone()).map_err(|_| format!("a certificate in {TRUST} it cannot read"))?;
         let mut random = [0u8; CLIENT_RANDOM];
         taaj::random(&mut random).map_err(|_| "no random numbers from the kernel")?;
         let now = (taaj::realtime_ns() / 1_000_000_000) as i64;
