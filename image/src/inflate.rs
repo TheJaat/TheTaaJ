@@ -1,5 +1,7 @@
 //! DEFLATE (RFC 1951), and the zlib stream around it (RFC 1950): what a
-//! PNG's image data is compressed with.
+//! PNG's image data is compressed with. And the gzip member around it
+//! (RFC 1952): what a web server sends with `Content-Encoding: gzip`
+//! (browse-gzip-1, K235).
 //!
 //! The decoder is the plain one, as Mark Adler's `puff` (zlib's own
 //! reference) is: bits read least significant first; each block stored,
@@ -113,6 +115,13 @@ pub(crate) const DISTANCE_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4,
 
 /// Raw DEFLATE data, at most `max` bytes of it.
 pub fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    inflate_to_end(data, max).map(|(out, _)| out)
+}
+
+/// `inflate`, and where in `data` the DEFLATE data ended: the byte after
+/// its last block's (the bits left in that byte are padding) - where a
+/// gzip member's trailer starts.
+fn inflate_to_end(data: &[u8], max: usize) -> Result<(Vec<u8>, usize), Error> {
     let mut bits = Bits::new(data);
     let mut out = Vec::new();
     loop {
@@ -130,7 +139,7 @@ pub fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
             _ => return Err(Error::Corrupt("a DEFLATE block of type 3")),
         }
         if last {
-            return Ok(out);
+            return Ok((out, bits.at));
         }
     }
 }
@@ -259,6 +268,96 @@ pub fn zlib(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// A gzip member (RFC 1952), at most `max` bytes of it: its header
+/// read (each optional field it says it has skipped, its header CRC
+/// checked if it has one), the DEFLATE data inflated, and the trailer
+/// after it checked - the CRC-32 and the length of what came out. What
+/// follows the member (a second one, or padding) is not read: an HTTP
+/// body is one member.
+pub fn gzip(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    const FHCRC: u8 = 0x02;
+    const FEXTRA: u8 = 0x04;
+    const FNAME: u8 = 0x08;
+    const FCOMMENT: u8 = 0x10;
+    let header = data.get(..10).ok_or(Error::Truncated)?;
+    if header[0] != 0x1F || header[1] != 0x8B {
+        return Err(Error::NotThisFormat);
+    }
+    if header[2] != 8 {
+        return Err(Error::Unsupported("a gzip method other than DEFLATE"));
+    }
+    let flags = header[3];
+    if flags & 0xE0 != 0 {
+        return Err(Error::Corrupt("gzip flags that are reserved"));
+    }
+    let mut at = 10;
+    if flags & FEXTRA != 0 {
+        let length = data.get(at..at + 2).ok_or(Error::Truncated)?;
+        at += 2 + usize::from(u16::from_le_bytes([length[0], length[1]]));
+    }
+    // The file's name and a comment: each up to its zero byte.
+    for flag in [FNAME, FCOMMENT] {
+        if flags & flag != 0 {
+            let zero = data.get(at..).ok_or(Error::Truncated)?.iter().position(|&b| b == 0).ok_or(Error::Truncated)?;
+            at += zero + 1;
+        }
+    }
+    if flags & FHCRC != 0 {
+        let kept = data.get(at..at + 2).ok_or(Error::Truncated)?;
+        if crc32(&data[..at]) & 0xFFFF != u32::from(u16::from_le_bytes([kept[0], kept[1]])) {
+            return Err(Error::Corrupt("the gzip header's CRC does not match"));
+        }
+        at += 2;
+    }
+    let rest = data.get(at..).ok_or(Error::Truncated)?;
+    let (out, used) = inflate_to_end(rest, max)?;
+    let trailer = rest.get(used..used + 8).ok_or(Error::Truncated)?;
+    let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+    if crc32(&out) != crc {
+        return Err(Error::Corrupt("the gzip CRC-32 does not match"));
+    }
+    // The length, modulo 2^32 as gzip keeps it.
+    if out.len() as u32 != size {
+        return Err(Error::Corrupt("the gzip length does not match"));
+    }
+    Ok(out)
+}
+
+/// What HTTP calls `deflate` (RFC 9110, 8.4.1.2): a zlib stream - but
+/// some servers have always sent raw DEFLATE under that name, so data
+/// without a zlib header is taken as that.
+pub fn http_deflate(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    match zlib(data, max) {
+        Err(Error::Corrupt("not a zlib stream's header")) => inflate(data, max),
+        other => other,
+    }
+}
+
+/// CRC-32 (ISO 3309, as gzip and PNG use it: reflected, 0xEDB88320).
+pub fn crc32(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut n = 0;
+        while n < 256 {
+            let mut c = n as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                k += 1;
+            }
+            table[n] = c;
+            n += 1;
+        }
+        table
+    };
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc = TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
 pub fn adler32(bytes: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for chunk in bytes.chunks(5552) {
@@ -270,6 +369,90 @@ pub fn adler32(bytes: &[u8]) -> u32 {
         b %= 65521;
     }
     b << 16 | a
+}
+
+#[cfg(test)]
+mod gzip_tests {
+    use super::*;
+
+    /// gzip.compress(b"TheTaaJ reads gzip. " * 40 + b"The end.\n", 9,
+    /// mtime=0), Python's: no optional fields.
+    const PLAIN: [u8; 55] = [
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x0b, 0xc9, 0x48, 0x0d, 0x49, 0x4c, 0xf4, 0x52, 0x28, 0x4a, 0x4d, 0x4c, 0x29, 0x56, 0x48, 0xaf, 0xca, 0x2c, 0xd0, 0x53, 0x08, 0x19, 0x15, 0x1b, 0x15, 0x1b,
+        0x15, 0x83, 0x89, 0x29, 0xa4, 0xe6, 0xa5, 0xe8, 0x71, 0x01, 0x00, 0xfe, 0x86, 0x15, 0x65, 0x29, 0x03, 0x00, 0x00,
+    ];
+    /// "every field\n" with every optional field: FEXTRA (4 bytes),
+    /// FNAME "name.txt", FCOMMENT "a comment" and FHCRC - made by hand
+    /// around zlib's raw DEFLATE, and read by Python's gzip.
+    const FULL: [u8; 59] = [
+        0x1f, 0x8b, 0x08, 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x04, 0x00, 0x61, 0x62, 0x00, 0x00, 0x6e, 0x61, 0x6d, 0x65, 0x2e, 0x74, 0x78, 0x74, 0x00, 0x61, 0x20, 0x63, 0x6f, 0x6d, 0x6d, 0x65, 0x6e, 0x74, 0x00,
+        0xf9, 0x59, 0x4b, 0x2d, 0x4b, 0x2d, 0xaa, 0x54, 0x48, 0xcb, 0x4c, 0xcd, 0x49, 0xe1, 0x02, 0x00, 0x34, 0x59, 0x74, 0xae, 0x0c, 0x00, 0x00, 0x00,
+    ];
+    /// zlib.compress(b"deflate, the zlib way\n").
+    const DEFLATE_ZLIB: [u8; 30] = [
+        0x78, 0x9c, 0x4b, 0x49, 0x4d, 0xcb, 0x49, 0x2c, 0x49, 0xd5, 0x51, 0x28, 0xc9, 0x48, 0x55, 0xa8, 0xca, 0xc9, 0x4c, 0x52, 0x28, 0x4f, 0xac, 0xe4, 0x02, 0x00, 0x5b, 0xe8, 0x07, 0xaf,
+    ];
+    /// Raw DEFLATE of b"deflate, the raw way\n".
+    const DEFLATE_RAW: [u8; 23] = [0x4b, 0x49, 0x4d, 0xcb, 0x49, 0x2c, 0x49, 0xd5, 0x51, 0x28, 0xc9, 0x48, 0x55, 0x28, 0x4a, 0x2c, 0x57, 0x28, 0x4f, 0xac, 0xe4, 0x02, 0x00];
+
+    fn plain_text() -> Vec<u8> {
+        let mut text = b"TheTaaJ reads gzip. ".repeat(40);
+        text.extend_from_slice(b"The end.\n");
+        text
+    }
+
+    #[test]
+    fn crc32_is_the_one_gzip_uses() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn a_gzip_member_is_read_with_or_without_its_optional_fields() {
+        assert_eq!(gzip(&PLAIN, 1 << 20).unwrap(), plain_text());
+        assert_eq!(gzip(&FULL, 1 << 20).unwrap(), b"every field\n");
+        // What follows the member is not read.
+        let mut more = PLAIN.to_vec();
+        more.extend_from_slice(b"\0\0trailing");
+        assert_eq!(gzip(&more, 1 << 20).unwrap(), plain_text());
+    }
+
+    #[test]
+    fn a_damaged_or_cut_gzip_member_is_an_error_not_a_wrong_page() {
+        let damaged = |at: usize| {
+            let mut bytes = PLAIN.to_vec();
+            bytes[at] ^= 0x01;
+            gzip(&bytes, 1 << 20)
+        };
+        assert_eq!(damaged(0), Err(Error::NotThisFormat));
+        assert_eq!(damaged(2), Err(Error::Unsupported("a gzip method other than DEFLATE")));
+        let mut reserved = PLAIN.to_vec();
+        reserved[3] = 0x20;
+        assert_eq!(gzip(&reserved, 1 << 20), Err(Error::Corrupt("gzip flags that are reserved")));
+        // The trailer: its CRC, then its length.
+        assert_eq!(damaged(PLAIN.len() - 8), Err(Error::Corrupt("the gzip CRC-32 does not match")));
+        assert_eq!(damaged(PLAIN.len() - 4), Err(Error::Corrupt("the gzip length does not match")));
+        // The header's own CRC.
+        let mut header = FULL.to_vec();
+        header[12] ^= 0x01;
+        assert_eq!(gzip(&header, 1 << 20), Err(Error::Corrupt("the gzip header's CRC does not match")));
+        for cut in [0, 5, 9, 12, 20, 33, FULL.len() - 1] {
+            assert!(gzip(&FULL[..cut], 1 << 20).is_err(), "cut at {cut}");
+        }
+        assert_eq!(gzip(&PLAIN[..PLAIN.len() - 3], 1 << 20), Err(Error::Truncated));
+        // Bigger than allowed: refused before it is made.
+        assert_eq!(gzip(&PLAIN, 100), Err(Error::TooBig));
+    }
+
+    #[test]
+    fn http_deflate_takes_a_zlib_stream_and_raw_deflate() {
+        assert_eq!(http_deflate(&DEFLATE_ZLIB, 1 << 20).unwrap(), b"deflate, the zlib way\n");
+        assert_eq!(http_deflate(&DEFLATE_RAW, 1 << 20).unwrap(), b"deflate, the raw way\n");
+        let mut bad = DEFLATE_ZLIB.to_vec();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert_eq!(http_deflate(&bad, 1 << 20), Err(Error::Corrupt("the zlib checksum does not match")));
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,11 @@
 //! answered by 303 is fetched again by GET).
 //!
 //! The connections are `connect.rs`'s: TCP, and TLS 1.3 for HTTPS.
+//!
+//! Bodies may come compressed (browse-gzip-1): browse asks for gzip and
+//! deflate, and undoes them here (the image crate's inflate, which a
+//! fuzzer has read), what comes out no bigger than the body could be -
+//! a few kilobytes that say gigabytes are refused, as a page too big is.
 
 use alloc::format;
 use alloc::string::String;
@@ -65,7 +70,10 @@ impl Fetcher {
             Some((kind, body)) => Request::post(&url.target, kind, body),
             None => Request::get(&url.target),
         };
-        let request = request.with("User-Agent", "TheTaaJ-browse/4").with("Accept", "text/html, text/css, image/png, image/jpeg, */*;q=0.5");
+        let request = request
+            .with("User-Agent", "TheTaaJ-browse/4")
+            .with("Accept", "text/html, text/css, image/png, image/jpeg, */*;q=0.5")
+            .with("Accept-Encoding", "gzip, deflate");
         let deadline = taaj::ticks() + TIMEOUT;
         let now = (taaj::realtime_ns() / 1_000_000_000) as i64;
         let join = |from: &Address, location: &str| {
@@ -78,6 +86,38 @@ impl Fetcher {
             e => e.describe(),
         })?;
         let at = Url::parse(&format!("{at}")).ok_or_else(|| format!("{at}: an address it cannot read back"))?;
-        Ok((at, answer))
+        Ok((at, decoded(answer, ask.most)?))
     }
+}
+
+/// The body as the server meant it: each of its Content-Encoding's
+/// codings undone, the last applied first (RFC 9110, 8.4) - gzip (and
+/// its old name x-gzip) and deflate; identity is none. At most `most`
+/// bytes out of each. Another coding (br, zstd: not asked for) is
+/// refused in words, not shown as text.
+fn decoded(mut answer: Response, most: usize) -> Result<Response, String> {
+    let Some(codings) = answer.header("content-encoding").map(str::to_ascii_lowercase) else { return Ok(answer) };
+    let codings: Vec<&str> = codings.split(',').map(str::trim).filter(|coding| !coding.is_empty() && *coding != "identity").collect();
+    // An empty body (a redirect's, a HEAD's) has nothing to undo.
+    if codings.is_empty() || answer.body.is_empty() {
+        return Ok(answer);
+    }
+    if codings.len() > 2 {
+        return Err(format!("sent in {} encodings, one inside another", codings.len()));
+    }
+    let mut body = core::mem::take(&mut answer.body);
+    for &coding in codings.iter().rev() {
+        let undone = match coding {
+            "gzip" | "x-gzip" => image::inflate::gzip(&body, most),
+            "deflate" => image::inflate::http_deflate(&body, most),
+            other => return Err(format!("sent in an encoding browse cannot read ({other})")),
+        };
+        body = undone.map_err(|error| match error {
+            image::Error::TooBig => String::from("larger than this reader takes"),
+            error => format!("its {coding} body is damaged ({})", error.describe()),
+        })?;
+    }
+    answer.body = body;
+    answer.headers.retain(|(name, _)| name != "content-encoding" && name != "content-length");
+    Ok(answer)
 }

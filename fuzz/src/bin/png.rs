@@ -7,4 +7,7 @@ fuzz::fuzz_target!(|data: &[u8]| {
     let _ = image::png::decode(data, image::Limits { side: 1024, pixels: 1 << 20 });
     let _ = image::inflate::zlib(data, 1 << 20);
     let _ = image::inflate::inflate(data, 1 << 20);
+    // An HTTP body (browse-gzip-1): Content-Encoding gzip and deflate.
+    let _ = image::inflate::gzip(data, 1 << 20);
+    let _ = image::inflate::http_deflate(data, 1 << 20);
 });

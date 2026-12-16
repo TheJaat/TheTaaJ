@@ -21,7 +21,7 @@ fuzz::fuzz_target!(|data: &[u8]| {
     // As raw packets: the first byte says the channels and how to cut
     // the rest (two-byte lengths), so one input is a run of packets into
     // one decoder, mode switches and losses (empty packets) included.
-    let Some((&first, mut rest)) = data.split_first() else { return };
+    let Some((&first, mut rest)) = data.split_first() else { return 0 };
     let mut mono = opus::Decoder::new(1 + usize::from(first & 1));
     let mut mapping = [255u8; 255];
     mapping[..4].copy_from_slice(&[0, 1, 2, 255]);
