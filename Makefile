@@ -3993,6 +3993,8 @@ SSH64_LOG     = $(BUILD_DIR)/ssh64.log
 SSH_A64_LOG   = $(BUILD_DIR)/aarch64/ssh.log
 SSHD64_LOG    = $(BUILD_DIR)/sshd64.log
 SSHD_A64_LOG  = $(BUILD_DIR)/aarch64/sshd.log
+HWCRYPTO64_LOG   = $(BUILD_DIR)/hwcrypto64.log
+HWCRYPTO_A64_LOG = $(BUILD_DIR)/aarch64/hwcrypto.log
 ssh64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SSH64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ssh)
 	@$(KERNEL64_DIR)/scripts/ssh-test.sh x86_64 $(ISO64_IMG) $(SSH64_LOG).disk $(SSH64_LOG)
@@ -4024,6 +4026,25 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(SSHD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),sshd)
 	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/sshd-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSHD_A64_LOG).disk $(SSHD_A64_LOG)
 	@echo "aarch64-sshd-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# The CPU's cryptographic instructions against the portable code on
+# TheTaaJ itself (K181, k181-a64-1): hwcrypto on x86_64's max, and on
+# AArch64's cortex-a72 (no SHA512) and max - the AArch64 routines, and
+# ID_AA64ISAR0_EL1 as the kernel answers it.
+hwcrypto64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(HWCRYPTO64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),hwcrypto)
+	@$(KERNEL64_DIR)/scripts/hwcrypto-test.sh x86_64 $(ISO64_IMG) $(HWCRYPTO64_LOG).disk $(HWCRYPTO64_LOG)
+	@echo "hwcrypto64-test passed"
+
+aarch64-hwcrypto-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(HWCRYPTO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),hwcrypto)
+	@$(KERNEL64_DIR)/scripts/hwcrypto-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HWCRYPTO_A64_LOG).disk $(HWCRYPTO_A64_LOG)
+	@echo "aarch64-hwcrypto-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -6049,6 +6070,8 @@ TEST64_PARTS = \
 	aarch64-ssh-test \
 	sshd64-test \
 	aarch64-sshd-test \
+	hwcrypto64-test \
+	aarch64-hwcrypto-test \
 	ipv6-64-test \
 	aarch64-ipv6-test \
 	mnt64-test \

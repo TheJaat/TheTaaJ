@@ -76,6 +76,12 @@ fn the_cpu_is_asked_and_the_knob_works() {
         assert_eq!(offered.sha256, cpuinfo("sha_ni"));
         // (Linux 6.6's /proc/cpuinfo has no flag for SHA512 yet: asked
         // of CPUID itself in the tests below.)
+    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        // (Linux's names for ID_AA64ISAR0_EL1's fields.)
+        assert_eq!(offered.aes, cpuinfo("aes"));
+        assert_eq!(offered.clmul, cpuinfo("pmull"));
+        assert_eq!(offered.sha256, cpuinfo("sha2"));
+        assert_eq!(offered.sha512, cpuinfo("sha512"));
     } else {
         assert_eq!(offered, Features::default());
     }
@@ -84,6 +90,26 @@ fn the_cpu_is_asked_and_the_knob_works() {
     assert_eq!(features().describe(), "portable");
     set_portable(false);
     assert_eq!(features(), offered);
+}
+
+/// ID_AA64ISAR0_EL1 decoded (k181-a64-1), on any CPU: the values a
+/// program on TheTaaJ reads under QEMU (id-regs-1's journal), and each
+/// field's steps.
+#[test]
+fn isar0_is_decoded() {
+    let all = Features { aes: true, clmul: true, sha256: true, sha512: true };
+    // cortex-a72: AES 2 (with PMULL), SHA1 1, SHA2 1, CRC32 1.
+    assert_eq!(Features::from_isar0(0x11120), Features { sha512: false, ..all });
+    // max: AES 2, SHA2 2 (SHA-512 too), and much more.
+    assert_eq!(Features::from_isar0(0x1021_1111_1031_2120), all);
+    assert_eq!(Features::from_isar0(0), Features::default());
+    // AES without PMULL; SHA1 alone (bits 11:8) is not SHA-256.
+    assert_eq!(Features::from_isar0(0x10), Features { aes: true, ..Features::default() });
+    assert_eq!(Features::from_isar0(0x100), Features::default());
+    // Fields past what is defined have what the lower values have.
+    assert_eq!(Features::from_isar0(0x3030), all);
+    // Fields around them (CRC32 at 19:16, SHA3 at 35:32) change nothing.
+    assert_eq!(Features::from_isar0(0xF_000F_0000), Features::default());
 }
 
 #[test]

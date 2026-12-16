@@ -14,8 +14,8 @@ use crate::Error;
 /// the field's polynomial is x^128 + x^7 + x^2 + x + 1 (0xe1 at the
 /// top, bits reflected).
 fn multiply(x: u128, y: u128) -> u128 {
-    // PCLMULQDQ where the CPU has it (K181, crate::hw).
-    #[cfg(target_arch = "x86_64")]
+    // PCLMULQDQ or PMULL where the CPU has it (K181, crate::hw).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::hw::ghash() {
         return crate::hw::gf128_multiply(x, y);
     }

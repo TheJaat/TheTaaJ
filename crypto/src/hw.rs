@@ -1,10 +1,12 @@
-//! The CPU's own cryptographic instructions (K181, aes-ni-1): AES-NI for
-//! AES, PCLMULQDQ for GCM's GHASH, the SHA extensions for SHA-256, and
-//! the SHA512 instructions for SHA-512 - used where the CPU has them,
-//! with the same answers as the portable code, which stays as it is.
+//! The CPU's own cryptographic instructions (K181, aes-ni-1, k181-a64-1):
+//! AES-NI for AES, PCLMULQDQ for GCM's GHASH, the SHA extensions for
+//! SHA-256, and the SHA512 instructions for SHA-512 - on AArch64,
+//! ARMv8's AES (AESE, AESD), PMULL, SHA256 and SHA512 (ARMv8.2) - used
+//! where the CPU has them, with the same answers as the portable code,
+//! which stays as it is.
 //!
 //! **Chosen once.** The first call that asks (`features`) reads CPUID
-//! and keeps the answer; `set_portable(true)` - the knob, for tests and
+//! (ID_AA64ISAR0_EL1 on AArch64) and keeps the answer; `set_portable(true)` - the knob, for tests and
 //! for comparing - turns every one off from then on, and `false` asks the
 //! CPU again. A choice between two correct implementations of the same
 //! function, so a call made while the choice changes gets one or the
@@ -18,18 +20,22 @@
 //! with the System V convention: the vector registers are the callee's to
 //! use, and each routine clears the ones it used before it returns, so
 //! no key or message is left in one. The kernel saves the vector
-//! registers of every program on a switch (XSAVE, sched-6).
+//! registers of every program on a switch (XSAVE, sched-6). AArch64's
+//! are written the same way, for the same promise (an intrinsic leaves
+//! the registers to the compiler): AAPCS64, v0-v7 and v16-v31 the
+//! callee's, v8-v15's low halves kept (SHA-512 needs all 32, and saves
+//! them); the kernel saves q0-q31 on a switch.
 //!
 //! **Constant time.** AES-NI does a round in one instruction, with no
 //! table: the point of it (the portable AES computes its S-box for the
 //! same reason, slowly). PCLMULQDQ multiplies without branches or
 //! tables. The routines' only branches count blocks and rounds.
 //!
-//! **AArch64** (ARMv8's AES, PMULL and SHA2/SHA512 instructions): not
-//! yet. A program there cannot learn what the CPU has - reading
-//! ID_AA64ISAR0_EL1 at EL0 traps, and TheTaaJ's kernel neither emulates
-//! the read nor passes the CPU's features on - so the portable code runs
-//! (the journal entry has the request).
+//! **AArch64: what the CPU has** is ID_AA64ISAR0_EL1, read with `mrs`
+//! as on Linux. At EL0 the read traps and the kernel answers it -
+//! TheTaaJ's since id-regs-1 (K181's kernel half, MaK-WSL's), with each
+//! field the lowest of every CPU, Linux's since 4.11. On another system
+//! the portable code runs.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -45,13 +51,14 @@ static CHOSEN: AtomicU8 = AtomicU8::new(0);
 /// Which of the CPU's instructions the crate uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Features {
-    /// AES-NI: AES's rounds.
+    /// AES-NI (AArch64: AESE, AESD): AES's rounds.
     pub aes: bool,
-    /// PCLMULQDQ: GCM's GHASH.
+    /// PCLMULQDQ (AArch64: PMULL): GCM's GHASH.
     pub clmul: bool,
-    /// SHA-NI: SHA-256's rounds.
+    /// SHA-NI (AArch64: SHA256H): SHA-256's rounds.
     pub sha256: bool,
-    /// The SHA512 instructions (with AVX2): SHA-512's rounds.
+    /// The SHA512 instructions (x86 with AVX2; AArch64's SHA512H):
+    /// SHA-512's rounds.
     pub sha512: bool,
 }
 
@@ -60,17 +67,55 @@ impl Features {
         Features { aes: bits & AES != 0, clmul: bits & CLMUL != 0, sha256: bits & SHA256 != 0, sha512: bits & SHA512 != 0 }
     }
 
+    /// What ID_AA64ISAR0_EL1's value offers: its AES field (bits 7:4 - 1
+    /// AESE and AESD, 2 PMULL too) and SHA2 field (bits 15:12 - 1
+    /// SHA256H, 2 SHA512H too); a higher value has what the lower ones
+    /// have. On any CPU, for tests (what a program on AArch64 reads,
+    /// decoded anywhere).
+    pub fn from_isar0(isar0: u64) -> Features {
+        Features::from_bits(isar0_bits(isar0))
+    }
+
     /// What each algorithm runs on, for a program to say.
     pub fn describe(&self) -> &'static str {
-        match (self.aes && self.clmul, self.sha256, self.sha512) {
-            (true, true, true) => "AES-NI and PCLMULQDQ, SHA-NI, SHA512",
-            (true, true, false) => "AES-NI and PCLMULQDQ, SHA-NI, SHA-512 portable",
-            (true, false, false) => "AES-NI and PCLMULQDQ, SHA-256 and SHA-512 portable",
-            (false, false, false) => "portable",
+        // The names are C strings (`taaj_crypto_engine` hands them out),
+        // all ASCII.
+        self.name().to_str().unwrap_or("some of the CPU's instructions")
+    }
+
+    /// `describe`, as a C string.
+    pub(crate) fn name(&self) -> &'static core::ffi::CStr {
+        let aarch64 = cfg!(target_arch = "aarch64");
+        match (self.aes && self.clmul, self.sha256, self.sha512, aarch64) {
+            (true, true, true, false) => c"AES-NI and PCLMULQDQ, SHA-NI, SHA512",
+            (true, true, false, false) => c"AES-NI and PCLMULQDQ, SHA-NI, SHA-512 portable",
+            (true, false, false, false) => c"AES-NI and PCLMULQDQ, SHA-256 and SHA-512 portable",
+            (true, true, true, true) => c"AES and PMULL, SHA256, SHA512 (ARMv8)",
+            (true, true, false, true) => c"AES and PMULL, SHA256 (ARMv8), SHA-512 portable",
+            (true, false, false, true) => c"AES and PMULL (ARMv8), SHA-256 and SHA-512 portable",
+            (false, false, false, _) => c"portable",
             // Odd mixes (a CPU or a hypervisor that offers some).
-            _ => "some of the CPU's instructions",
+            _ => c"some of the CPU's instructions",
         }
     }
+}
+
+fn isar0_bits(isar0: u64) -> u8 {
+    let (aes, sha2) = ((isar0 >> 4) & 0xF, (isar0 >> 12) & 0xF);
+    let mut bits = 0;
+    if aes >= 1 {
+        bits |= AES;
+    }
+    if aes >= 2 {
+        bits |= CLMUL;
+    }
+    if sha2 >= 1 {
+        bits |= SHA256;
+    }
+    if sha2 >= 2 {
+        bits |= SHA512;
+    }
+    bits
 }
 
 /// What the CPU offers, asked now: CPUID's AES (leaf 1 ECX 25), PCLMULQDQ
@@ -128,13 +173,32 @@ fn detect() -> u8 {
     bits
 }
 
-/// Nothing on other CPUs (AArch64: see the top).
-#[cfg(not(target_arch = "x86_64"))]
+/// What the CPU offers, asked now: ID_AA64ISAR0_EL1 (see the top) -
+/// where the system answers a program's read of it: TheTaaJ (`none`)
+/// and Linux.
+#[cfg(all(target_arch = "aarch64", any(target_os = "none", target_os = "linux")))]
+pub fn offered() -> Features {
+    Features::from_bits(detect())
+}
+
+#[cfg(all(target_arch = "aarch64", any(target_os = "none", target_os = "linux")))]
+#[cold]
+#[inline(never)]
+fn detect() -> u8 {
+    let isar0: u64;
+    // SAFETY: a read of an ID register, which changes nothing; at EL0
+    // the kernel answers it (TheTaaJ's since id-regs-1, Linux's).
+    unsafe { core::arch::asm!("mrs {0}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags)) };
+    isar0_bits(isar0)
+}
+
+/// Nothing on other CPUs and systems.
+#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", any(target_os = "none", target_os = "linux")))))]
 pub fn offered() -> Features {
     Features::default()
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", any(target_os = "none", target_os = "linux")))))]
 fn detect() -> u8 {
     0
 }
@@ -161,26 +225,26 @@ pub fn set_portable(portable: bool) {
     CHOSEN.store(if portable { DECIDED } else { detect() | DECIDED }, Ordering::Relaxed);
 }
 
-// (Used on x86_64 only, until AArch64's are written.)
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// (Not used where there are no routines.)
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn aes() -> bool {
     bits() & AES != 0
 }
 
-// (Used on x86_64 only, until AArch64's are written.)
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// (Not used where there are no routines.)
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn ghash() -> bool {
     bits() & (AES | CLMUL) == AES | CLMUL
 }
 
-// (Used on x86_64 only, until AArch64's are written.)
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// (Not used where there are no routines.)
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn sha256() -> bool {
     bits() & SHA256 != 0
 }
 
-// (Used on x86_64 only, until AArch64's are written.)
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// (Not used where there are no routines.)
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn sha512() -> bool {
     bits() & SHA512 != 0
 }
@@ -203,7 +267,7 @@ static SWAP64: [u8; 32] = [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
 
 /// AES-encrypts `blocks` in place (four at a time) with the round keys
 /// of an `Aes`. Only where `aes()` said so.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn aes_encrypt(keys: &[[u8; 16]; 15], rounds: usize, blocks: &mut [[u8; 16]]) {
     debug_assert!(aes() && matches!(rounds, 10 | 12 | 14));
     // SAFETY: the CPU has AES-NI (the caller asked `aes`); `keys` holds
@@ -214,7 +278,7 @@ pub(crate) fn aes_encrypt(keys: &[[u8; 16]; 15], rounds: usize, blocks: &mut [[u
 
 /// AES-decrypts one block: the equivalent inverse cipher, its round
 /// keys made by AESIMC as it goes.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn aes_decrypt(keys: &[[u8; 16]; 15], rounds: usize, block: &mut [u8; 16]) {
     debug_assert!(aes() && matches!(rounds, 10 | 12 | 14));
     // SAFETY: as for `aes_encrypt`, one block.
@@ -222,7 +286,7 @@ pub(crate) fn aes_decrypt(keys: &[[u8; 16]; 15], rounds: usize, block: &mut [u8;
 }
 
 /// x * y in GCM's GF(2^128), its bits reflected (gcm.rs's `multiply`):
-/// PCLMULQDQ's four 64-bit products, then the reduction here.
+/// PCLMULQDQ's (PMULL's) four 64-bit products, then the reduction here.
 ///
 /// For reflected operands the carry-less product, shifted left by one,
 /// is the 256-bit product reflected: its top half the terms x^0..x^127,
@@ -230,7 +294,7 @@ pub(crate) fn aes_decrypt(keys: &[[u8; 16]; 15], rounds: usize, block: &mut [u8;
 /// x^7); multiplying by x is a shift right. What that pushes past x^127
 /// (from the shifts by 1, 2 and 7) is folded once more, and then there
 /// is nothing left over (degree at most 6 + 7).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn gf128_multiply(x: u128, y: u128) -> u128 {
     debug_assert!(ghash());
     let mut parts = [0u128; 3];
@@ -249,23 +313,41 @@ pub(crate) fn gf128_multiply(x: u128, y: u128) -> u128 {
 }
 
 /// SHA-256's compression of `blocks` (64 bytes each) into `state`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn sha256_compress(state: &mut [u32; 8], blocks: &[u8]) {
     debug_assert!(sha256() && blocks.len() % 64 == 0);
     // SAFETY: the CPU has SHA-NI, SSSE3 and SSE4.1 (`sha256`); `state`
     // is 32 bytes, `blocks` whole blocks, K256 64 words, the mask 16
     // bytes.
-    unsafe { taaj_hw_sha256(state.as_mut_ptr(), blocks.as_ptr(), blocks.len() / 64, crate::sha2::K256.as_ptr(), SWAP32.as_ptr()) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        taaj_hw_sha256(state.as_mut_ptr(), blocks.as_ptr(), blocks.len() / 64, crate::sha2::K256.as_ptr(), SWAP32.as_ptr())
+    };
+    // SAFETY: the CPU has ARMv8's SHA256 (`sha256`); `state` is 32
+    // bytes, `blocks` whole blocks, K256 64 words.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        taaj_hw_sha256(state.as_mut_ptr(), blocks.as_ptr(), blocks.len() / 64, crate::sha2::K256.as_ptr())
+    };
 }
 
 /// SHA-512's compression of `blocks` (128 bytes each) into `state`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn sha512_compress(state: &mut [u64; 8], blocks: &[u8]) {
     debug_assert!(sha512() && blocks.len() % 128 == 0);
     // SAFETY: the CPU has SHA512 and AVX2, and the kernel saves YMM
     // (`sha512`); `state` is 64 bytes, `blocks` whole blocks, K512 80
     // words, the mask 32 bytes.
-    unsafe { taaj_hw_sha512(state.as_mut_ptr(), blocks.as_ptr(), blocks.len() / 128, crate::sha2::K512.as_ptr(), SWAP64.as_ptr()) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        taaj_hw_sha512(state.as_mut_ptr(), blocks.as_ptr(), blocks.len() / 128, crate::sha2::K512.as_ptr(), SWAP64.as_ptr())
+    };
+    // SAFETY: the CPU has ARMv8.2's SHA512 (`sha512`); `state` is 64
+    // bytes, `blocks` whole blocks, K512 80 words.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        taaj_hw_sha512(state.as_mut_ptr(), blocks.as_ptr(), blocks.len() / 128, crate::sha2::K512.as_ptr())
+    };
 }
 
 // The routines. System V: arguments in rdi, rsi, rdx, rcx, r8; every
@@ -582,5 +664,326 @@ core::arch::global_asm!(
     "    vmovdqu [rdi + 32], ymm2",
     // Every vector register zeroed, the upper halves too.
     "    vzeroall",
+    "    ret",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn taaj_hw_aes_encrypt(keys: *const u8, rounds: usize, blocks: *mut u8, count: usize);
+    fn taaj_hw_aes_decrypt(keys: *const u8, rounds: usize, block: *mut u8);
+    fn taaj_hw_clmul(a: *const u128, b: *const u128, out: *mut [u128; 3]);
+    fn taaj_hw_sha256(state: *mut u32, blocks: *const u8, count: usize, k: *const u32);
+    fn taaj_hw_sha512(state: *mut u64, blocks: *const u8, count: usize, k: *const u64);
+}
+
+// AArch64's routines (k181-a64-1). AAPCS64: arguments in x0-x3; x4, x5,
+// v0-v7 and v16-v31 free to use; v8-v15's low halves the caller's, so
+// SHA-512, which needs every register, keeps them on the stack. Bytes
+// are loaded as bytes (`.16b`): a block may start anywhere. (In
+// `global_asm!`, `{{` and `}}` are a brace.)
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".arch_extension aes",
+    ".arch_extension sha2",
+    ".arch_extension sha3",
+    // ---- AES: x0 round keys, x1 rounds (10, 12 or 14), x2 blocks, x3
+    // how many. AESE is AddRoundKey, SubBytes and ShiftRows, AESMC
+    // MixColumns: rounds - 1 of both, AESE with the next to last key, an
+    // EOR with the last. Four blocks at a time, then one at a time.
+    ".text",
+    ".p2align 4",
+    ".globl taaj_hw_aes_encrypt",
+    ".hidden taaj_hw_aes_encrypt",
+    "taaj_hw_aes_encrypt:",
+    "    cbz x3, .Ltaaj_a64_aes_done",
+    "    cmp x3, #4",
+    "    b.lo .Ltaaj_a64_aes_block",
+    ".Ltaaj_a64_aes_four:",
+    "    ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [x2]",
+    "    mov x4, x0",
+    "    sub x5, x1, #1",
+    ".Ltaaj_a64_aes_four_round:",
+    "    ld1 {{v4.16b}}, [x4], #16",
+    "    aese v0.16b, v4.16b",
+    "    aesmc v0.16b, v0.16b",
+    "    aese v1.16b, v4.16b",
+    "    aesmc v1.16b, v1.16b",
+    "    aese v2.16b, v4.16b",
+    "    aesmc v2.16b, v2.16b",
+    "    aese v3.16b, v4.16b",
+    "    aesmc v3.16b, v3.16b",
+    "    subs x5, x5, #1",
+    "    b.ne .Ltaaj_a64_aes_four_round",
+    "    ld1 {{v4.16b, v5.16b}}, [x4]",
+    "    aese v0.16b, v4.16b",
+    "    eor v0.16b, v0.16b, v5.16b",
+    "    aese v1.16b, v4.16b",
+    "    eor v1.16b, v1.16b, v5.16b",
+    "    aese v2.16b, v4.16b",
+    "    eor v2.16b, v2.16b, v5.16b",
+    "    aese v3.16b, v4.16b",
+    "    eor v3.16b, v3.16b, v5.16b",
+    "    st1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [x2], #64",
+    "    sub x3, x3, #4",
+    "    cmp x3, #4",
+    "    b.hs .Ltaaj_a64_aes_four",
+    "    cbz x3, .Ltaaj_a64_aes_done",
+    ".Ltaaj_a64_aes_block:",
+    "    ld1 {{v0.16b}}, [x2]",
+    "    mov x4, x0",
+    "    sub x5, x1, #1",
+    ".Ltaaj_a64_aes_round:",
+    "    ld1 {{v4.16b}}, [x4], #16",
+    "    aese v0.16b, v4.16b",
+    "    aesmc v0.16b, v0.16b",
+    "    subs x5, x5, #1",
+    "    b.ne .Ltaaj_a64_aes_round",
+    "    ld1 {{v4.16b, v5.16b}}, [x4]",
+    "    aese v0.16b, v4.16b",
+    "    eor v0.16b, v0.16b, v5.16b",
+    "    st1 {{v0.16b}}, [x2], #16",
+    "    subs x3, x3, #1",
+    "    b.ne .Ltaaj_a64_aes_block",
+    ".Ltaaj_a64_aes_done:",
+    "    movi v0.16b, #0",
+    "    movi v1.16b, #0",
+    "    movi v2.16b, #0",
+    "    movi v3.16b, #0",
+    "    movi v4.16b, #0",
+    "    movi v5.16b, #0",
+    "    ret",
+    // ---- AES decryption of one block: x0 round keys, x1 rounds, x2 the
+    // block. AESD is AddRoundKey, InvSubBytes and InvShiftRows, AESIMC
+    // InvMixColumns: AESD with the last key; then for each key back to
+    // the second, InvMixColumns of the state and AESD with that key's
+    // InvMixColumns (the equivalent inverse cipher); an EOR with the
+    // first.
+    ".p2align 4",
+    ".globl taaj_hw_aes_decrypt",
+    ".hidden taaj_hw_aes_decrypt",
+    "taaj_hw_aes_decrypt:",
+    "    add x4, x0, x1, lsl #4",
+    "    ld1 {{v0.16b}}, [x2]",
+    "    ld1 {{v4.16b}}, [x4]",
+    "    aesd v0.16b, v4.16b",
+    "    sub x5, x1, #1",
+    ".Ltaaj_a64_aes_dec_round:",
+    "    sub x4, x4, #16",
+    "    ld1 {{v4.16b}}, [x4]",
+    "    aesimc v4.16b, v4.16b",
+    "    aesimc v0.16b, v0.16b",
+    "    aesd v0.16b, v4.16b",
+    "    subs x5, x5, #1",
+    "    b.ne .Ltaaj_a64_aes_dec_round",
+    "    ld1 {{v4.16b}}, [x0]",
+    "    eor v0.16b, v0.16b, v4.16b",
+    "    st1 {{v0.16b}}, [x2]",
+    "    movi v0.16b, #0",
+    "    movi v4.16b, #0",
+    "    ret",
+    // ---- The four carry-less products of two 128-bit values: x0 a, x1
+    // b, x2 out: a0 b0, a0 b1 + a1 b0, a1 b1 (each value's low half in
+    // lane 0, as it is in memory).
+    ".p2align 4",
+    ".globl taaj_hw_clmul",
+    ".hidden taaj_hw_clmul",
+    "taaj_hw_clmul:",
+    "    ld1 {{v0.16b}}, [x0]",
+    "    ld1 {{v1.16b}}, [x1]",
+    "    ext v2.16b, v1.16b, v1.16b, #8",
+    "    pmull v16.1q, v0.1d, v1.1d",
+    "    pmull2 v18.1q, v0.2d, v1.2d",
+    "    pmull v3.1q, v0.1d, v2.1d",
+    "    pmull2 v17.1q, v0.2d, v2.2d",
+    "    eor v17.16b, v17.16b, v3.16b",
+    "    st1 {{v16.16b, v17.16b, v18.16b}}, [x2]",
+    "    movi v0.16b, #0",
+    "    movi v1.16b, #0",
+    "    movi v2.16b, #0",
+    "    movi v3.16b, #0",
+    "    movi v16.16b, #0",
+    "    movi v17.16b, #0",
+    "    movi v18.16b, #0",
+    "    ret",
+    // ---- SHA-256: x0 state (a..h), x1 blocks, x2 how many, x3 K. v0 =
+    // a b c d, v1 = e f g h, as they are in memory; v2, v3 the state the
+    // block began with. Four rounds use four message words plus their
+    // constants (v7) and the state's first half as it was (v6); the
+    // message's 16 words are v16-v19, each replaced by the next four
+    // once used: SHA256SU0 with the four after it, SHA256SU1 with the
+    // last eight.
+    ".macro taaj_a64_sha256_rounds m",
+    "    ld1 {{v7.4s}}, [x4], #16",
+    "    add v7.4s, v\\m\\().4s, v7.4s",
+    "    mov v6.16b, v0.16b",
+    "    sha256h q0, q1, v7.4s",
+    "    sha256h2 q1, q6, v7.4s",
+    ".endm",
+    ".macro taaj_a64_sha256_schedule a, b, c, d",
+    "    sha256su0 v\\a\\().4s, v\\b\\().4s",
+    "    sha256su1 v\\a\\().4s, v\\c\\().4s, v\\d\\().4s",
+    ".endm",
+    ".p2align 4",
+    ".globl taaj_hw_sha256",
+    ".hidden taaj_hw_sha256",
+    "taaj_hw_sha256:",
+    "    cbz x2, .Ltaaj_a64_sha256_none",
+    "    ld1 {{v0.4s, v1.4s}}, [x0]",
+    ".Ltaaj_a64_sha256_block:",
+    "    ld1 {{v16.16b, v17.16b, v18.16b, v19.16b}}, [x1], #64",
+    "    rev32 v16.16b, v16.16b",
+    "    rev32 v17.16b, v17.16b",
+    "    rev32 v18.16b, v18.16b",
+    "    rev32 v19.16b, v19.16b",
+    "    mov v2.16b, v0.16b",
+    "    mov v3.16b, v1.16b",
+    "    mov x4, x3",
+    "    taaj_a64_sha256_rounds 16",
+    "    taaj_a64_sha256_rounds 17",
+    "    taaj_a64_sha256_rounds 18",
+    "    taaj_a64_sha256_rounds 19",
+    "    .rept 3",
+    "    taaj_a64_sha256_schedule 16, 17, 18, 19",
+    "    taaj_a64_sha256_rounds 16",
+    "    taaj_a64_sha256_schedule 17, 18, 19, 16",
+    "    taaj_a64_sha256_rounds 17",
+    "    taaj_a64_sha256_schedule 18, 19, 16, 17",
+    "    taaj_a64_sha256_rounds 18",
+    "    taaj_a64_sha256_schedule 19, 16, 17, 18",
+    "    taaj_a64_sha256_rounds 19",
+    "    .endr",
+    "    add v0.4s, v0.4s, v2.4s",
+    "    add v1.4s, v1.4s, v3.4s",
+    "    subs x2, x2, #1",
+    "    b.ne .Ltaaj_a64_sha256_block",
+    "    st1 {{v0.4s, v1.4s}}, [x0]",
+    "    movi v0.16b, #0",
+    "    movi v1.16b, #0",
+    "    movi v2.16b, #0",
+    "    movi v3.16b, #0",
+    "    movi v6.16b, #0",
+    "    movi v7.16b, #0",
+    "    movi v16.16b, #0",
+    "    movi v17.16b, #0",
+    "    movi v18.16b, #0",
+    "    movi v19.16b, #0",
+    ".Ltaaj_a64_sha256_none:",
+    "    ret",
+    // ---- SHA-512: x0 state (a..h), x1 blocks, x2 how many, x3 K. Two
+    // rounds at a time: SHA512H and SHA512H2 on the state in pairs (ab,
+    // cd, ef, gh), which move one place through five registers, v0-v4,
+    // each two rounds - back where they began after 80 (the plan of
+    // Linux's sha512-ce-core.S). v8-v11 the state the block began
+    // with; the message's 16 words v12-v19 in pairs; the constants'
+    // pairs in v20-v31, the first four loaded once, the rest as the
+    // rounds go. i0-i4: the five state registers this time; rc0 this
+    // pair's constants, rc1 the register to load four pairs ahead (none
+    // near the end); in0 this pair's message words, replaced by the
+    // pair eight on (SHA512SU0 with in1, SHA512SU1 with in2 and W[t-7]
+    // W[t-6] from in3 and in4) - none for the last 16 rounds.
+    ".macro taaj_a64_sha512_dround i0, i1, i2, i3, i4, rc0, rc1, in0, in1, in2, in3, in4",
+    "    .ifnb \\rc1",
+    "    ld1 {{v\\rc1\\().2d}}, [x4], #16",
+    "    .endif",
+    "    add v5.2d, v\\rc0\\().2d, v\\in0\\().2d",
+    "    ext v6.16b, v\\i2\\().16b, v\\i3\\().16b, #8",
+    "    ext v5.16b, v5.16b, v5.16b, #8",
+    "    ext v7.16b, v\\i1\\().16b, v\\i2\\().16b, #8",
+    "    add v\\i3\\().2d, v\\i3\\().2d, v5.2d",
+    "    .ifnb \\in1",
+    "    ext v5.16b, v\\in3\\().16b, v\\in4\\().16b, #8",
+    "    sha512su0 v\\in0\\().2d, v\\in1\\().2d",
+    "    .endif",
+    "    sha512h q\\i3, q6, v7.2d",
+    "    .ifnb \\in1",
+    "    sha512su1 v\\in0\\().2d, v\\in2\\().2d, v5.2d",
+    "    .endif",
+    "    add v\\i4\\().2d, v\\i1\\().2d, v\\i3\\().2d",
+    "    sha512h2 q\\i3, q\\i1, v\\i0\\().2d",
+    ".endm",
+    ".p2align 4",
+    ".globl taaj_hw_sha512",
+    ".hidden taaj_hw_sha512",
+    "taaj_hw_sha512:",
+    "    cbz x2, .Ltaaj_a64_sha512_none",
+    "    stp d8, d9, [sp, #-64]!",
+    "    stp d10, d11, [sp, #16]",
+    "    stp d12, d13, [sp, #32]",
+    "    stp d14, d15, [sp, #48]",
+    "    ld1 {{v8.2d, v9.2d, v10.2d, v11.2d}}, [x0]",
+    "    ld1 {{v20.2d, v21.2d, v22.2d, v23.2d}}, [x3], #64",
+    ".Ltaaj_a64_sha512_block:",
+    "    ld1 {{v12.16b, v13.16b, v14.16b, v15.16b}}, [x1], #64",
+    "    ld1 {{v16.16b, v17.16b, v18.16b, v19.16b}}, [x1], #64",
+    "    rev64 v12.16b, v12.16b",
+    "    rev64 v13.16b, v13.16b",
+    "    rev64 v14.16b, v14.16b",
+    "    rev64 v15.16b, v15.16b",
+    "    rev64 v16.16b, v16.16b",
+    "    rev64 v17.16b, v17.16b",
+    "    rev64 v18.16b, v18.16b",
+    "    rev64 v19.16b, v19.16b",
+    "    mov x4, x3",
+    "    mov v0.16b, v8.16b",
+    "    mov v1.16b, v9.16b",
+    "    mov v2.16b, v10.16b",
+    "    mov v3.16b, v11.16b",
+    "    taaj_a64_sha512_dround 0, 1, 2, 3, 4, 20, 24, 12, 13, 19, 16, 17",
+    "    taaj_a64_sha512_dround 3, 0, 4, 2, 1, 21, 25, 13, 14, 12, 17, 18",
+    "    taaj_a64_sha512_dround 2, 3, 1, 4, 0, 22, 26, 14, 15, 13, 18, 19",
+    "    taaj_a64_sha512_dround 4, 2, 0, 1, 3, 23, 27, 15, 16, 14, 19, 12",
+    "    taaj_a64_sha512_dround 1, 4, 3, 0, 2, 24, 28, 16, 17, 15, 12, 13",
+    "    taaj_a64_sha512_dround 0, 1, 2, 3, 4, 25, 29, 17, 18, 16, 13, 14",
+    "    taaj_a64_sha512_dround 3, 0, 4, 2, 1, 26, 30, 18, 19, 17, 14, 15",
+    "    taaj_a64_sha512_dround 2, 3, 1, 4, 0, 27, 31, 19, 12, 18, 15, 16",
+    "    taaj_a64_sha512_dround 4, 2, 0, 1, 3, 28, 24, 12, 13, 19, 16, 17",
+    "    taaj_a64_sha512_dround 1, 4, 3, 0, 2, 29, 25, 13, 14, 12, 17, 18",
+    "    taaj_a64_sha512_dround 0, 1, 2, 3, 4, 30, 26, 14, 15, 13, 18, 19",
+    "    taaj_a64_sha512_dround 3, 0, 4, 2, 1, 31, 27, 15, 16, 14, 19, 12",
+    "    taaj_a64_sha512_dround 2, 3, 1, 4, 0, 24, 28, 16, 17, 15, 12, 13",
+    "    taaj_a64_sha512_dround 4, 2, 0, 1, 3, 25, 29, 17, 18, 16, 13, 14",
+    "    taaj_a64_sha512_dround 1, 4, 3, 0, 2, 26, 30, 18, 19, 17, 14, 15",
+    "    taaj_a64_sha512_dround 0, 1, 2, 3, 4, 27, 31, 19, 12, 18, 15, 16",
+    "    taaj_a64_sha512_dround 3, 0, 4, 2, 1, 28, 24, 12, 13, 19, 16, 17",
+    "    taaj_a64_sha512_dround 2, 3, 1, 4, 0, 29, 25, 13, 14, 12, 17, 18",
+    "    taaj_a64_sha512_dround 4, 2, 0, 1, 3, 30, 26, 14, 15, 13, 18, 19",
+    "    taaj_a64_sha512_dround 1, 4, 3, 0, 2, 31, 27, 15, 16, 14, 19, 12",
+    "    taaj_a64_sha512_dround 0, 1, 2, 3, 4, 24, 28, 16, 17, 15, 12, 13",
+    "    taaj_a64_sha512_dround 3, 0, 4, 2, 1, 25, 29, 17, 18, 16, 13, 14",
+    "    taaj_a64_sha512_dround 2, 3, 1, 4, 0, 26, 30, 18, 19, 17, 14, 15",
+    "    taaj_a64_sha512_dround 4, 2, 0, 1, 3, 27, 31, 19, 12, 18, 15, 16",
+    "    taaj_a64_sha512_dround 1, 4, 3, 0, 2, 28, 24, 12, 13, 19, 16, 17",
+    "    taaj_a64_sha512_dround 0, 1, 2, 3, 4, 29, 25, 13, 14, 12, 17, 18",
+    "    taaj_a64_sha512_dround 3, 0, 4, 2, 1, 30, 26, 14, 15, 13, 18, 19",
+    "    taaj_a64_sha512_dround 2, 3, 1, 4, 0, 31, 27, 15, 16, 14, 19, 12",
+    "    taaj_a64_sha512_dround 4, 2, 0, 1, 3, 24, 28, 16, 17, 15, 12, 13",
+    "    taaj_a64_sha512_dround 1, 4, 3, 0, 2, 25, 29, 17, 18, 16, 13, 14",
+    "    taaj_a64_sha512_dround 0, 1, 2, 3, 4, 26, 30, 18, 19, 17, 14, 15",
+    "    taaj_a64_sha512_dround 3, 0, 4, 2, 1, 27, 31, 19, 12, 18, 15, 16",
+    "    taaj_a64_sha512_dround 2, 3, 1, 4, 0, 28, 24, 12",
+    "    taaj_a64_sha512_dround 4, 2, 0, 1, 3, 29, 25, 13",
+    "    taaj_a64_sha512_dround 1, 4, 3, 0, 2, 30, 26, 14",
+    "    taaj_a64_sha512_dround 0, 1, 2, 3, 4, 31, 27, 15",
+    "    taaj_a64_sha512_dround 3, 0, 4, 2, 1, 24, , 16",
+    "    taaj_a64_sha512_dround 2, 3, 1, 4, 0, 25, , 17",
+    "    taaj_a64_sha512_dround 4, 2, 0, 1, 3, 26, , 18",
+    "    taaj_a64_sha512_dround 1, 4, 3, 0, 2, 27, , 19",
+    "    add v8.2d, v8.2d, v0.2d",
+    "    add v9.2d, v9.2d, v1.2d",
+    "    add v10.2d, v10.2d, v2.2d",
+    "    add v11.2d, v11.2d, v3.2d",
+    "    subs x2, x2, #1",
+    "    b.ne .Ltaaj_a64_sha512_block",
+    "    st1 {{v8.2d, v9.2d, v10.2d, v11.2d}}, [x0]",
+    // Every register used cleared (v8-v15 whole), then v8-v15's low
+    // halves given back.
+    "    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31",
+    "    movi v\\n\\().16b, #0",
+    "    .endr",
+    "    ldp d14, d15, [sp, #48]",
+    "    ldp d12, d13, [sp, #32]",
+    "    ldp d10, d11, [sp, #16]",
+    "    ldp d8, d9, [sp], #64",
+    ".Ltaaj_a64_sha512_none:",
     "    ret",
 );

@@ -141,8 +141,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 fn compress256(state: &mut [u32; 8], block: &[u8; 64]) {
-    // SHA-NI where the CPU has it (K181, crate::hw).
-    #[cfg(target_arch = "x86_64")]
+    // SHA-NI or ARMv8's SHA256 where the CPU has it (K181, crate::hw).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::hw::sha256() {
         return crate::hw::sha256_compress(state, block);
     }
@@ -223,8 +223,8 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
 }
 
 fn compress512(state: &mut [u64; 8], block: &[u8; 128]) {
-    // The SHA512 instructions where the CPU has them (K181, crate::hw).
-    #[cfg(target_arch = "x86_64")]
+    // The SHA512 instructions (x86's or ARMv8.2's) where the CPU has them (K181, crate::hw).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::hw::sha512() {
         return crate::hw::sha512_compress(state, block);
     }

@@ -109,7 +109,7 @@ impl Aes {
     /// Encrypts blocks in place - with AES-NI four at a time, where
     /// the CPU has it.
     pub fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if crate::hw::aes() {
             return crate::hw::aes_encrypt(&self.keys, self.rounds, blocks);
         }
@@ -120,7 +120,7 @@ impl Aes {
 
     /// Encrypts one block in place.
     pub fn encrypt(&self, block: &mut [u8; 16]) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if crate::hw::aes() {
             return crate::hw::aes_encrypt(&self.keys, self.rounds, core::slice::from_mut(block));
         }
@@ -163,7 +163,7 @@ impl Aes {
     /// Decrypts one block in place: the rounds of `encrypt` undone, in
     /// the opposite order.
     pub fn decrypt(&self, block: &mut [u8; 16]) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if crate::hw::aes() {
             return crate::hw::aes_decrypt(&self.keys, self.rounds, block);
         }

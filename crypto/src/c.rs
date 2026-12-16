@@ -365,17 +365,11 @@ pub unsafe extern "C" fn taaj_equal(a: *const u8, b: *const u8, length: usize) -
 }
 
 /// What ours runs on (K181): "portable", or the CPU's instructions it
-/// uses ("AES-NI and PCLMULQDQ, SHA-NI, SHA512"), as a C string.
+/// uses ("AES-NI and PCLMULQDQ, SHA-NI, SHA512"; on AArch64 "AES and
+/// PMULL, SHA256, SHA512 (ARMv8)"), as a C string.
 #[no_mangle]
 pub extern "C" fn taaj_crypto_engine() -> *const core::ffi::c_char {
-    let text: &'static core::ffi::CStr = match crate::hw::features().describe() {
-        "AES-NI and PCLMULQDQ, SHA-NI, SHA512" => c"AES-NI and PCLMULQDQ, SHA-NI, SHA512",
-        "AES-NI and PCLMULQDQ, SHA-NI, SHA-512 portable" => c"AES-NI and PCLMULQDQ, SHA-NI, SHA-512 portable",
-        "AES-NI and PCLMULQDQ, SHA-256 and SHA-512 portable" => c"AES-NI and PCLMULQDQ, SHA-256 and SHA-512 portable",
-        "portable" => c"portable",
-        _ => c"some of the CPU's instructions",
-    };
-    text.as_ptr()
+    crate::hw::features().name().as_ptr()
 }
 
 /// The knob from C: nonzero - the portable code from now on; 0 - the
