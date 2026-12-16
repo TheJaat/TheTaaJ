@@ -3414,7 +3414,8 @@ fn main() -> i64 {
                 println!("[init] woke from S3: {restarted}");
                 continue;
             }
-            // The lid asks to hibernate (suspend-1). Nobody is there to
+            // power asks to hibernate: the lid closed (suspend-1), or the
+            // batteries critical (K17/K246, battery-critical-1). Nobody is there to
             // type a passphrase, so the image is sealed with the
             // keyring's key (hibernate-key-1): `hibernate image
             // --keyring`, given keyring.hibernate. Written, the machine
@@ -3428,11 +3429,11 @@ fn main() -> i64 {
                 alive_at = 0;
                 match hibernate_by_keyring(launcher, &handed, b"image") {
                     Some(0) => {
-                        println!("[init] the lid asks to hibernate: the image is written - switching off");
+                        println!("[init] power asks to hibernate: the image is written - switching off");
                         shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
                     }
-                    Some(code) => println!("[init] the lid asks to hibernate: hibernate ended with code {code} - no image, staying on"),
-                    None => println!("[init] the lid asks to hibernate: hibernate could not be started or did not end in time - staying on"),
+                    Some(code) => println!("[init] power asks to hibernate: hibernate ended with code {code} - no image, staying on"),
+                    None => println!("[init] power asks to hibernate: hibernate could not be started or did not end in time - staying on"),
                 }
                 continue;
             }

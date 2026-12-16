@@ -75,7 +75,9 @@ pub fn button_from_setting(line: &str) -> Option<Option<Action>> {
     read_setting(line, BUTTON_SETTING, BUTTON_DEFAULT)
 }
 
-fn read_setting(line: &str, setting: &str, default: Action) -> Option<Option<Action>> {
+/// One of the action settings' lines read (the lid's, the button's, the
+/// battery's `power.critical`, `acpi_battery`).
+pub fn read_setting(line: &str, setting: &str, default: Action) -> Option<Option<Action>> {
     let (name, value) = line.split_once('=')?;
     if name != setting {
         return None;

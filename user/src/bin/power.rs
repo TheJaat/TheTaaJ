@@ -120,6 +120,10 @@ struct Firmware {
     /// does (`lid ACTION`).
     lids: alloc::vec::Vec<(alloc::string::String, acpi_lid::Watch)>,
     lid_action: acpi_lid::Action,
+    /// What the batteries running down does (`power.critical`, K17/K246),
+    /// and how far that has gone (`acpi_battery::Critical`, host-tested).
+    critical_action: acpi_lid::Action,
+    critical: acpi_battery::Critical,
     /// Devices with power methods or a wake GPE (devpower-2): to D3 and
     /// their wake armed before a sleep, back to D0 after.
     powered: alloc::vec::Vec<acpi_power::Powered>,
@@ -175,6 +179,12 @@ type Machine = acpi_ec::Board<BytePorts>;
 
 /// How often the thermal zones, batteries and adapters are read: every 2 s.
 const LOOK_TICKS: u64 = 200;
+
+/// The batteries critical (K17/K246): how long from the warning to the
+/// action, and from the action to switching off if the machine is still
+/// on a flat battery. Half a minute: time to plug in or to save, and well
+/// within what a battery at 5% has left (a laptop's is minutes).
+const CRITICAL_GRACE: u64 = 30 * abi::TICKS_PER_SECOND;
 
 impl Firmware {
     /// The tables (the DSDT first) loaded; None if none loads.
@@ -239,6 +249,8 @@ impl Firmware {
             lids,
             powered,
             lid_action: acpi_lid::Action::DEFAULT,
+            critical_action: acpi_battery::CRITICAL_DEFAULT,
+            critical: acpi_battery::Critical::default(),
             wants_suspend: false,
             can_suspend: false,
             told: alloc::vec::Vec::new(),
@@ -520,7 +532,65 @@ impl Firmware {
         for (kind, value) in acpi_battery::changes(self.summary.as_ref(), &summary) {
             self.told.push((kind, value, event_text(kind, value, &summary)));
         }
+        self.act_on_charge(&summary);
         self.summary = Some(summary);
+    }
+
+    /// What `critical` says on this machine: the action, and what it
+    /// then does here.
+    fn critical_setting(&self) -> alloc::string::String {
+        use acpi_lid::Action;
+        let what = match self.critical_action {
+            Action::Nothing => "nothing is done",
+            Action::Suspend if self.can_suspend => "the machine is suspended to RAM (ACPI S3), switched off if still on a flat battery after",
+            Action::Suspend => "this machine cannot suspend: switched off instead",
+            Action::Hibernate => "init is asked to hibernate (with the keyring's key), switched off if no image is written",
+            Action::SwitchOff => "the machine is switched off, through init",
+        };
+        alloc::format!("at {}% on battery: {} - {what}", power::BATTERY_CRITICAL, self.critical_action.word())
+    }
+
+    /// The batteries run down (K17, K246): warned, then after
+    /// CRITICAL_GRACE (time to plug in or save) the action of
+    /// `power.critical`, and switched off if the machine is still on a flat
+    /// battery CRITICAL_GRACE after that. The order is
+    /// `acpi_battery::Critical`'s, tested on the host.
+    fn act_on_charge(&mut self, summary: &acpi_battery::Summary) {
+        use acpi_battery::CriticalStep;
+        use acpi_lid::Action;
+        let action = self.critical_action;
+        let Some(step) = self.critical.step(taaj::ticks(), summary, action, CRITICAL_GRACE) else { return };
+        let percent = summary.percent;
+        let seconds = CRITICAL_GRACE / abi::TICKS_PER_SECOND;
+        match step {
+            CriticalStep::Warn(Action::Nothing) => println!("[power] battery critical: {percent}% on battery - power.critical is nothing: nothing will be done"),
+            CriticalStep::Warn(action) => {
+                // The watchers were told the charge as it fell to the
+                // level ("critical: save your work", `changes`) - not
+                // told twice.
+                println!("[power] battery critical: {percent}% on battery - {} in {seconds} s unless plugged in", action.word());
+            }
+            CriticalStep::CalledOff => println!("[power] battery critical: called off - {}", if summary.source == 2 { "charged over the level" } else { "on mains" }),
+            CriticalStep::Act(Action::Suspend) if self.can_suspend => {
+                println!("[power] battery critical: {percent}% - suspending");
+                self.wants_suspend = true;
+            }
+            CriticalStep::Act(Action::Hibernate) => {
+                println!("[power] battery critical: {percent}% - asking init to hibernate");
+                self.to_init.push(power::HIBERNATE);
+            }
+            // Off as asked; or a suspend this machine cannot do; or
+            // still on a flat battery after the action - each through
+            // init, as the power button, so services stop and the disks
+            // finish their writes.
+            CriticalStep::Act(_) | CriticalStep::Escalate => {
+                println!(
+                    "[power] battery critical: {percent}% - switching off, through init{}",
+                    if step == CriticalStep::Escalate { alloc::format!(" (still on battery {seconds} s after: {})", action.word()) } else { alloc::string::String::new() }
+                );
+                self.to_init.push(power::BUTTON);
+            }
+        }
     }
 
     /// The state as it is (K159), for a new watcher: each lid, the
@@ -1092,7 +1162,7 @@ impl Settings {
             println!("[power] settingsd did not answer the watch of {}* in time", acpi_lid::PREFIX);
         }
         let mut firmware = firmware;
-        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING] {
+        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING] {
             if let Some(value) = ask_settings(settings, abi::settings::GET, name, None) {
                 let line = alloc::format!("{name}={}", core::str::from_utf8(&value).unwrap_or(""));
                 // Said once by the caller, as it then is.
@@ -1120,6 +1190,19 @@ impl Settings {
                     }
                 }
                 None => println!("[power] lid: {line:?} {NO_ACTION}: kept at {}", f.lid_action.word()),
+            }
+        } else if let Some(critical) = acpi_battery::critical_from_setting(line) {
+            // As the lid's: read on every machine, used where there are
+            // batteries.
+            let Some(f) = firmware.filter(|f| !f.batteries.is_empty()) else { return };
+            match critical {
+                Some(action) => {
+                    f.critical_action = action;
+                    if say {
+                        println!("[power] battery: {} - {}", acpi_battery::CRITICAL_SETTING, f.critical_setting());
+                    }
+                }
+                None => println!("[power] battery: {line:?} {NO_ACTION}: kept at {}", f.critical_action.word()),
             }
         } else if let Some(button) = acpi_lid::button_from_setting(line) {
             match button {
@@ -1423,7 +1506,7 @@ fn main() -> i64 {
     // `power.lid` and `power.button` in settingsd, read now and watched -
     // on a machine with a lid or a button.
     let mut settings = Settings::new();
-    if button.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty()) {
+    if button.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty() || !f.batteries.is_empty()) {
         if !settings.watch(firmware.as_mut()) {
             println!("[power] no settings service: the defaults");
         }
@@ -1432,6 +1515,9 @@ fn main() -> i64 {
         }
         if button.is_some() {
             println!("[power] button: {} - on a press: {}", acpi_lid::BUTTON_SETTING, settings.button.word());
+        }
+        if let Some(f) = firmware.as_ref().filter(|f| !f.batteries.is_empty()) {
+            println!("[power] battery: {} - {}", acpi_battery::CRITICAL_SETTING, f.critical_setting());
         }
     }
     // When the machine last woke (power-setting-2: the press that woke it).

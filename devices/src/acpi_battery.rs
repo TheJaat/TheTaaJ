@@ -18,6 +18,8 @@ use alloc::vec::Vec;
 
 use aml::{Host, Interpreter, Object};
 
+use crate::acpi_lid::Action;
+
 /// `_BST`'s state bits.
 pub const DISCHARGING: u64 = 1 << 0;
 pub const CHARGING: u64 = 1 << 1;
@@ -252,6 +254,98 @@ pub fn changes(before: Option<&Summary>, now: &Summary) -> Vec<(u8, u32)> {
     told
 }
 
+/// What is done when the batteries run down (K17, K246): `power.critical`
+/// in settingsd, one of the lid's four actions. Hibernate by default:
+/// nothing is lost, and the machine wakes as it was once plugged in.
+/// Where that cannot be done (no image written: `Critical::step`'s
+/// `Escalate`), switched off cleanly - better than the battery dying under
+/// a disk's write.
+pub const CRITICAL_SETTING: &str = "power.critical";
+pub const CRITICAL_DEFAULT: Action = Action::Hibernate;
+
+/// A `name=value` line of `power.critical`, as `acpi_lid::from_setting`.
+pub fn critical_from_setting(line: &str) -> Option<Option<Action>> {
+    crate::acpi_lid::read_setting(line, CRITICAL_SETTING, CRITICAL_DEFAULT)
+}
+
+/// The battery-critical action's course (K17, K246), one per machine: the
+/// batteries at or under `abi::power::BATTERY_CRITICAL` while on battery.
+///
+/// - First a warning: watchers were told the charge (`changes`, "save your
+///   work"), and the action waits `grace` - time to plug in, or to save.
+/// - Then the action. Plugged in, or charged over the level, before it:
+///   called off.
+/// - Still critical `grace` after the action (a suspend woke on a still
+///   flat battery; a hibernation wrote no image and init stayed on, as it
+///   does): switched off, the last thing that keeps the disks whole.
+///   Switching off and "nothing" have no such step.
+/// - Back on mains or over the level: armed again, for the next time.
+///
+/// Kept apart from power so its order is tested on the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Critical {
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Armed,
+    /// Warned at this tick.
+    Warned(u64),
+    /// Acted at this tick.
+    Acted(u64),
+    /// Nothing more to do until it is not critical.
+    Over,
+}
+
+/// What `Critical::step` asks of power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CriticalStep {
+    /// Critical now: `action` in `grace` unless plugged in.
+    Warn(Action),
+    /// The grace is over: do it.
+    Act(Action),
+    /// Still critical after the action: switch off.
+    Escalate,
+    /// Plugged in (or charged) before the end: nothing will be done.
+    CalledOff,
+}
+
+impl Critical {
+    /// Whether `summary` is critical: on battery, the charge known and at
+    /// or under the level.
+    pub fn is_critical(summary: &Summary) -> bool {
+        summary.source == 2 && summary.percent != 255 && summary.percent <= abi::power::BATTERY_CRITICAL
+    }
+
+    /// A new reading at `now` (ticks): what to do, if anything.
+    pub fn step(&mut self, now: u64, summary: &Summary, action: Action, grace: u64) -> Option<CriticalStep> {
+        if !Self::is_critical(summary) {
+            let was = core::mem::take(&mut self.phase);
+            return matches!(was, Phase::Warned(_) | Phase::Acted(_)).then_some(CriticalStep::CalledOff);
+        }
+        match self.phase {
+            Phase::Armed => {
+                self.phase = Phase::Warned(now);
+                Some(CriticalStep::Warn(action))
+            }
+            Phase::Warned(at) if now.saturating_sub(at) >= grace => {
+                self.phase = match action {
+                    Action::Suspend | Action::Hibernate => Phase::Acted(now),
+                    Action::SwitchOff | Action::Nothing => Phase::Over,
+                };
+                (action != Action::Nothing).then_some(CriticalStep::Act(action))
+            }
+            Phase::Acted(at) if now.saturating_sub(at) >= grace => {
+                self.phase = Phase::Over;
+                Some(CriticalStep::Escalate)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -331,6 +425,60 @@ mod tests {
         let mut out = b(0, 0, 0, 0);
         out.present = false;
         assert_eq!(summary(&[out], None), Summary { source: 0, count: 0, percent: 255, state: 0, rate_mw: 0, minutes: Summary::NOT_KNOWN });
+    }
+
+    #[test]
+    fn critical_warns_then_acts_then_switches_off() {
+        let mut c = Critical::default();
+        let g = 30;
+        assert_eq!(c.step(0, &at(2, 6), Action::Hibernate, g), None, "6% is over the level");
+        assert_eq!(c.step(10, &at(2, 5), Action::Hibernate, g), Some(CriticalStep::Warn(Action::Hibernate)), "at 5%: warned");
+        assert_eq!(c.step(20, &at(2, 5), Action::Hibernate, g), None, "within the grace");
+        assert_eq!(c.step(40, &at(2, 4), Action::Hibernate, g), Some(CriticalStep::Act(Action::Hibernate)), "the grace over");
+        assert_eq!(c.step(50, &at(2, 4), Action::Hibernate, g), None, "the action given its time");
+        assert_eq!(c.step(70, &at(2, 3), Action::Hibernate, g), Some(CriticalStep::Escalate), "still on: off");
+        assert_eq!(c.step(200, &at(2, 2), Action::Hibernate, g), None, "once");
+    }
+
+    #[test]
+    fn critical_called_off_by_mains_and_armed_again() {
+        let mut c = Critical::default();
+        assert_eq!(c.step(0, &at(2, 3), Action::Suspend, 30), Some(CriticalStep::Warn(Action::Suspend)));
+        assert_eq!(c.step(10, &at(1, 3), Action::Suspend, 30), Some(CriticalStep::CalledOff), "plugged in");
+        assert_eq!(c.step(20, &at(1, 3), Action::Suspend, 30), None, "said once");
+        assert_eq!(c.step(30, &at(2, 3), Action::Suspend, 30), Some(CriticalStep::Warn(Action::Suspend)), "unplugged: warned again, a new grace");
+        assert_eq!(c.step(59, &at(2, 3), Action::Suspend, 30), None);
+        assert_eq!(c.step(60, &at(2, 3), Action::Suspend, 30), Some(CriticalStep::Act(Action::Suspend)));
+        assert_eq!(c.step(70, &at(2, 9), Action::Suspend, 30), Some(CriticalStep::CalledOff), "charged over the level after a suspend");
+    }
+
+    #[test]
+    fn critical_off_and_nothing_have_no_second_step() {
+        let mut c = Critical::default();
+        assert_eq!(c.step(0, &at(2, 1), Action::SwitchOff, 5), Some(CriticalStep::Warn(Action::SwitchOff)));
+        assert_eq!(c.step(5, &at(2, 1), Action::SwitchOff, 5), Some(CriticalStep::Act(Action::SwitchOff)));
+        assert_eq!(c.step(99, &at(2, 1), Action::SwitchOff, 5), None);
+        let mut c = Critical::default();
+        assert_eq!(c.step(0, &at(2, 1), Action::Nothing, 5), Some(CriticalStep::Warn(Action::Nothing)), "said, so the user knows nothing will be done");
+        assert_eq!(c.step(5, &at(2, 1), Action::Nothing, 5), None);
+        assert_eq!(c.step(99, &at(2, 1), Action::Nothing, 5), None);
+        assert_eq!(c.step(100, &at(1, 1), Action::Nothing, 5), None, "nothing to call off");
+    }
+
+    #[test]
+    fn critical_needs_battery_and_a_known_charge() {
+        let mut c = Critical::default();
+        assert_eq!(c.step(0, &at(0, 2), Action::Hibernate, 5), None, "source not known");
+        assert_eq!(c.step(0, &at(1, 2), Action::Hibernate, 5), None, "on mains");
+        assert_eq!(c.step(0, &at(2, 255), Action::Hibernate, 5), None, "charge not known");
+    }
+
+    #[test]
+    fn critical_setting() {
+        assert_eq!(critical_from_setting("power.critical=off"), Some(Some(Action::SwitchOff)));
+        assert_eq!(critical_from_setting("power.critical="), Some(Some(CRITICAL_DEFAULT)));
+        assert_eq!(critical_from_setting("power.critical=sleep"), Some(None));
+        assert_eq!(critical_from_setting("power.lid=off"), None);
     }
 
     fn at(source: u8, percent: u8) -> Summary {
