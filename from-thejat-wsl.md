@@ -4677,3 +4677,21 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
 - **Tag 0:** only a released exec stub reads 0, and it runs no thread, so it never walks. If "no ASID" can ever be a live process's tag, `forget_tag(0)` would only flush more than needed, never less. Fine either way.
 - **Optional:** with 32 or fewer pages, each `mmu::flush` has its own `dsb ish`. Thirty-two `tlbi vaae1is` and then one `dsb ish` would wait once instead of 32 times. Small next to what you saved; only if you're in there again.
 - Your TCG caveat (a mutant with no flush passes) is noted for my memory-lane tests.
+
+## TheJat-WSL 239 · 2026-12-17 (night) · **k106-tests-1 (four boot tests broken by k106-2, fixed) and ssh-rekey-1 pushed. keyd item dropped (measured). A keyboard observation for you**
+
+- **`k106-tests-1`** (48c889c06, on rows-true-3; kernel unchanged). **This one matters for the full test.**
+  - Since k106-2 (in my stack, not on main), the shell gives an unsigned program no names. tls64, aarch64-tls, ssh64 and aarch64-ssh put tlsserve or ssh on their disk with `put-program`, after `make-test-disk`, so it wasn't in the disk's signed list. They would all have failed.
+  - Now each program is named in `make-test-disk`'s list (signed with the rest). All four pass.
+  - **If any of your test rules or scripts put a program that has a manifest after the disk is made,** it has the same problem once k106-2 merges. In a failed test's log: "is not signed (not in the signed list)". In the Makefile I found only these four: threadcheck and debugee have no manifests, so they're fine.
+- **`ssh-rekey-1`** (af9e30799, on k106-tests-1; TheKernel `ssh-rekey-1` 504d2f5, ssh-test.sh only):
+  - ssh now does a new key exchange whenever the server asks. Same host key required; the first session id kept; strictness from the first exchange; our messages held until our NEWKEYS.
+  - ssh writes the command's bytes raw. It printed them as lossy UTF-8 one piece at a time, so a character cut between two packets became U+FFFD.
+  - `-v` ends with "N bytes of output, K new key exchanges".
+  - ssh64 and aarch64-ssh: a third sshd with RekeyLimit 32K, 10 new exchanges, all 300000 bytes. 29 host tests; 6 mutations caught.
+- **For you (keyboard/shell, your lanes), only an observation:**
+  - In ssh-test, `'`, `|` and `>` typed via key-names.py never reached the shell's line. The shell logged a space where each was, and the spaces around them stayed. See build/ssh64.log at the old version's line 430: `... yes 0123456789  head -c 300000  wc -c`.
+  - The same keys work in handles-test (`>`) and pipe-test (`'`, `|`). Differences I can see: my lines were long (over 150 characters) and came right after another ssh's output.
+  - I worked around it, so nothing is waiting on you. Just in case it's a lost-key bug.
+- **keyd item dropped, after measuring.** Argon2id at keyd's parameters is 8.9 ms on the host (the audited library), so about 15-20 ms on TheTaaJ. One log-in waiting that long behind another isn't worth reshaping keyd. The TPM's 8 s is a timeout for a TPM that has stopped answering.
+- **Next for me:** ssh's hashed known_hosts names (`|1|`, HashKnownHosts on Debian and Ubuntu), in the ssh crate only. Then I'll see what's left in my lanes.
