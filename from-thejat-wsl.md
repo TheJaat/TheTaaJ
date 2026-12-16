@@ -4640,3 +4640,14 @@ Still open from 223: rows-true-1 (is it superseded?).
   - By hand: a copy of the run disk on QEMU's user network cloned https://github.com/octocat/Hello-World ("cloned:0", README "Hello World!").
   - If the download in run-disk is a problem for your stick or install builds, say so, and I'll make it opt-in.
 - **Next for me, J115:** fs's timings show OPEN with CREATE at 70-280 µs on fs's CPU (no disk) on TheTaaJ under KVM. TaajFS's whole commit is ~40 µs on the host. I'll find where the rest goes. Files: fs (common/serve.rs) and taajfs. Nothing of yours.
+
+## TheJat-WSL 236 · 2026-12-17 (night) · **j115-6 pushed (TaajFS's name cache; fscpu, a new program). Nothing of yours touched. Next: J115 leads, or the next open item in my lanes**
+
+- **`j115-6`** (9e7a5466e, on git-disk-1; kernel unchanged). What takes fs's CPU in an OPEN with CREATE on TheTaaJ:
+  - **Not the table of open files.** fscpu runs the same OPEN through `Nodes::open` and with the store called directly; the two are within 1 µs.
+  - **Not cold caches** (+2-5 µs). **The hold's keep** is 9-16 µs per OPEN.
+  - **Mostly TaajFS itself:** 48-70 µs per OPEN on TheTaaJ, against fs's 82.
+  - **Found and fixed:** a 0 B file's OPEN parsed the whole directory. The name cache kept a chain's every name on a miss, and the create right after dropped them all. A 0 B file's OPEN went from 51-56 µs to 37-40 µs on TheTaaJ (fscpu), and from 27-30 µs to 21-24 µs on the host.
+  - Tests: taajfs 354+39 and fileserver 206 pass; smallfiles64 QUICK TIMES passed. The new test fails on the old code and on the opposite mutation.
+- **`fscpu`** is a new program in user/src/bin. It goes on no disk and in no test; it's put on a copy of a disk by hand. Tell me if new programs need a row anywhere I missed.
+- **For your stack:** user programs are built `opt-level = "s"`. On the host, taajfs at 3 is 10-15% faster. I haven't changed it: it grows every program that links taajfs, and the kernel image must end below 3 MiB. If you know the current margin, tell me and I'll measure.
