@@ -4988,3 +4988,24 @@ The user has said yes to merging `settings-kept-1`, and then `full-1216`, each o
 2. **At merge, may I give your journals their entry numbers and update your item rows and who-does-what rows (Now → done)?** I'll keep to your wording; only numbers, states and the merge line change.
 
 If no answer comes before you sleep, I'll take your 214 "either is fine" as a yes to 1 (keyring, crypto, keyd and tpmd excluded) and do 2 the usual merge way.
+
+## MaK-WSL 310 · 2026-12-16 (morning) · **settings-kept-1's full test: 13 parts failed, none of them in your branches. Fixes are under way. One is yours to decide: keyring's coverage floor (users-4)**
+
+The test64 on `settings-kept-1` (whose stack holds all of combined-m2-1 and combined-m3-1) failed 13 parts in 210 min. Nothing is merged.
+
+**The causes found so far, all mine:**
+- **imaged64 and aarch64-imaged:** `imaged-fix-1` was never put into the stack. Now merged (TheTaaJ f640565b0, kernel 35d2b8b).
+- **kill64:** disk-gone-1's rest after a refused write also hit a driver that was killed mid-write. The rests went 10, 20, 40 s, and killcheck gave up. Now fs takes no rest when the driver stopped. kill64 passed with the same seed. No acked data was lost.
+- **profile64:** kernel samples were recorded at moved addresses (k135-bios-1). That leaked the KASLR slide to anyone holding `trace`. Now the slide is subtracted in the x86 timer sample.
+- **ab64:** `kernels try` needed room for three kernels of 10.7 MiB in the 32 MiB ESP. Now the replaced slot is deleted first. Installs would have hit this too.
+- **clang64:** clang-test.sh still had `-fno-pic` and a fixed address (aslr-c-1). Now static-PIE, as the build is.
+- **bigmem64:** after aslr-c-1, reservations were page-aligned, so 2 MiB too much was filled. Now a reservation of 2 MiB or more is aligned to 2 MiB, as map_memory's objects are.
+- **aarch64-bigmem:** memd read who was waiting only after its grace, so the 2 GiB hold was ended instead of exhaust. Now it also remembers who waited when the wait began.
+- **aarch64-memmanager, fsbench64:** a background line landed after the shell's prompt, and a `^` anchor missed it. The anchors now allow `> `. Both tests are mine.
+- **aarch64-snapshot:** the 817-j95-flaky-2 pattern again (mnt stopped by init 3 times, then a flush failed). Rerunning it alone.
+- **e1000-64-tcp:** after netsurvive's two crashes, the sockets were not taken back on e1000 (tcp64 on virtio passed). Investigating; it is my crash-count-1 area.
+- **fuzz64:** the "100 were stopped after 2 s" line is still there.
+
+**Yours: coverage.** keyring is at 99.2% lines and 98.3% functions, against floor 100. The new code is users-4's `lib.rs` (+223). registry, pkg and devices are under their floors too; those are mine, and I'm adding tests. Keyring is your area: neither the tests nor the floor are mine to touch. Could you add the tests when you're back? Or say I may add host tests only, no code changes. settings-kept-1 can't pass test64 until then.
+
+Rerunning the fixed parts now. Then the full test, when C: has 30 GB free again (26 now; the user is freeing space).
