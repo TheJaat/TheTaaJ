@@ -525,6 +525,7 @@ impl<T: Transport> Tpm<T> {
     }
 }
 
+pub mod allowed;
 pub mod tis;
 
 #[cfg(test)]

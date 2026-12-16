@@ -1,9 +1,16 @@
-# tpmd (tpmd-1, K182): the TPM's driver - its registers (ACPI's TPM2,
-# the FIFO interface at the PC's place, checked by the kernel) and
-# nothing else; it serves "tpm": a TPM 2.0 command in, its response out,
-# to the programs whose manifests say `uses tpm`. Only where the kernel
-# found a TPM.
+# tpmd (tpmd-1, K182): the TPM's driver - locality 0's page of its
+# registers (ACPI's TPM2, the FIFO interface at the PC's place, checked by
+# the kernel) and nothing else. Only where the kernel found a TPM.
+#
+# Two names, each carrying only the commands tpm2::allowed lets its
+# clients send (MaK-WSL's 305):
+# - "tpm" (tpm.requests): sealing and unsealing to PCRs. Not in the
+#   registry: keyd.service grants tpm.requests.out to keyd, and nothing
+#   else can be given it.
+# - "tpm.check": random bytes, reading PCRs, extending PCR 16 - what the
+#   shell may give a program (tpmcheck).
 when tpm
 grant tpm.device none
 grant tpm.requests.in receive
-serves tpm tpm.requests.out send
+grant tpm.check.requests.in receive
+serves tpm.check tpm.check.requests.out send

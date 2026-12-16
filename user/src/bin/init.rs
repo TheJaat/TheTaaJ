@@ -2101,8 +2101,11 @@ fn main() -> i64 {
     // and the screens it makes, to init.
     let Ok((bochs_requests_in, bochs_requests_out)) = keeper.pair("bochs.requests") else { return 2 };
     let Ok((bochs_told_rx, bochs_told_tx)) = keeper.pair("bochs.told") else { return 2 };
-    // The TPM's commands, to tpmd (tpmd-1): "tpm" is served on the out end.
+    // The TPM's commands, to tpmd (tpmd-1): "tpm" - keyd's alone, granted
+    // by keyd.service, never in the registry - and "tpm.check", served,
+    // with fewer commands (MaK-WSL's 305).
     let Ok((tpm_requests_in, tpm_requests_out)) = keeper.pair("tpm.requests") else { return 2 };
+    let Ok((tpm_check_in, tpm_check_out)) = keeper.pair("tpm.check.requests") else { return 2 };
     let bochs_handle = bochs_device.as_ref().map_or(0, |(_, [device, _, _], _)| *device);
     // "init.power" (K28): switching off and resetting, asked - and, if
     // they cannot be done, answered - here alone. The shell keeps it for
@@ -2289,7 +2292,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 168] = [
+    let named: [(&str, Handle); 170] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2454,6 +2457,8 @@ fn main() -> i64 {
         ("tpm.device", tpm_device),
         ("tpm.requests.in", tpm_requests_in),
         ("tpm.requests.out", tpm_requests_out),
+        ("tpm.check.requests.in", tpm_check_in),
+        ("tpm.check.requests.out", tpm_check_out),
         // Tracing's rings (K139) and the kernel's symbols (K140).
         ("trace.memory", trace_memory),
         ("trace.symbols", trace_symbols),

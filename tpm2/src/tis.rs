@@ -43,8 +43,11 @@ pub const DATA_FIFO: usize = 0x24;
 pub const INTERFACE_ID: usize = 0x30;
 pub const DID_VID: usize = 0xF00;
 
-/// The whole interface: five localities of 0x1000 bytes.
-pub const SIZE: usize = 0x5000;
+/// What a driver maps: locality 0's page. The interface has five, of
+/// 0x1000 bytes each; localities 1 to 3 are for dynamic launch and
+/// trusted code, and this driver uses locality 0 alone - the kernel hands
+/// out nothing more (MaK-WSL's 305). Every register above is in it.
+pub const SIZE: usize = 0x1000;
 /// Where a PC has it.
 pub const PC_ADDRESS: u64 = 0xFED4_0000;
 

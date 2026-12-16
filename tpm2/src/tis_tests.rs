@@ -64,6 +64,7 @@ impl<T: Transport> Model<T> {
 
 impl<T: Transport> Registers for Model<T> {
     fn read8(&mut self, offset: usize) -> u8 {
+        assert!(offset < SIZE, "a register outside locality 0's page: {offset:#x}");
         match offset {
             ACCESS => ACCESS_VALID | if self.active { ACCESS_ACTIVE } else { 0 },
             DATA_FIFO if self.active && self.state == State::Completion => self.output.pop_front().unwrap_or(0xFF),
@@ -72,6 +73,7 @@ impl<T: Transport> Registers for Model<T> {
     }
 
     fn write8(&mut self, offset: usize, value: u8) {
+        assert!(offset < SIZE, "a register outside locality 0's page: {offset:#x}");
         match offset {
             ACCESS if value == ACCESS_REQUEST_USE && !self.faults.no_locality => self.active = true,
             ACCESS if value == ACCESS_ACTIVE => self.active = false,
@@ -85,6 +87,7 @@ impl<T: Transport> Registers for Model<T> {
     }
 
     fn read32(&mut self, offset: usize) -> u32 {
+        assert!(offset < SIZE, "a register outside locality 0's page: {offset:#x}");
         if offset != STS || !self.active {
             return if offset == DID_VID { 0x0001_1014 } else { 0xFFFF_FFFF };
         }
@@ -109,6 +112,7 @@ impl<T: Transport> Registers for Model<T> {
     }
 
     fn write32(&mut self, offset: usize, value: u32) {
+        assert!(offset < SIZE, "a register outside locality 0's page: {offset:#x}");
         if offset != STS || !self.active {
             return;
         }

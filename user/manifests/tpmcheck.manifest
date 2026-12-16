@@ -1,3 +1,3 @@
-# tpmcheck: the "tpm" service used as sealing will use it (tpmd-1,
-# K182): random bytes, seal and unseal to PCR 16.
-uses tpm
+# tpmcheck: the TPM through "tpm.check" (tpmd-1, K182; MaK-WSL's 305):
+# random bytes, the PCRs read, PCR 16 extended - and what tpmd refuses.
+uses tpm.check

@@ -1,22 +1,27 @@
-//! tpmcheck (tpmd-1, K182): the "tpm" service used as K182's sealing
-//! will use it - tpm2's commands over a Transport that is the service:
-//! each command sent with a channel for its answer.
+//! tpmcheck (tpmd-1, K182): the TPM through "tpm.check", the name the
+//! shell may give a program (MaK-WSL's 305) - tpm2's commands over a
+//! Transport that is tpmd's service, each command sent with a channel for
+//! its answer.
 //!
-//! It asks for 16 random bytes, seals a secret to PCR 16 (the debug PCR:
-//! no measurement of the boot is touched), unseals it, extends PCR 16 and
-//! checks the TPM now refuses to unseal. Each step is printed; it ends
-//! with "tpmcheck: sealed, unsealed, refused after PCR 16 changed".
-//!
-//! `tpmcheck extend PCR` extends one PCR and nothing else (k182-3's test:
-//! a kernel changed, as the TPM sees it).
+//!   tpmcheck          random bytes; PCRs 0, 7, 9 and 16 read; PCR 16
+//!                     extended and read again; then what tpmd must refuse
+//!                     here: extending PCR 9, TPM2_Clear, and sealing (a
+//!                     primary key made) - keyd's alone. It ends with
+//!                     "tpmcheck: random bytes, PCRs read, PCR 16
+//!                     extended; PCR 9, Clear and sealing refused".
+//!   tpmcheck pcrs     PCRs 0, 7, 9 and 16, each a line - what the
+//!                     keyring's TPM copy is sealed to (k182-3), and the
+//!                     debug PCR.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::string::String;
+
 use taaj::{eprintln, println};
-use tpm2::Tpm;
+use tpm2::{Tpm, Transport};
 
 #[path = "common/tpm_service.rs"]
 mod tpm_service;
@@ -24,53 +29,50 @@ use tpm_service::{no_tpm, Service};
 
 taaj::program!(main);
 
+/// The PCRs printed: the keyring copy's three, and the debug PCR.
+const SHOWN: [u8; 4] = [0, 7, 9, 16];
+
+/// TPM2_Clear under the lockout hierarchy, its header and handle only: it
+/// must never reach the TPM (and without its authorization area the TPM
+/// would refuse it as malformed, if it did).
+const CLEAR: [u8; 14] = [0x80, 0x02, 0, 0, 0, 14, 0, 0, 0x01, 0x26, 0x40, 0, 0, 0x0A];
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for b in bytes {
+        out.push_str(&alloc::format!("{b:02x}"));
+    }
+    out
+}
+
+/// Whether `result` is tpmd's refusal.
+fn refused<T>(result: &Result<T, tpm2::Error>) -> bool {
+    matches!(result, Err(tpm2::Error::Transport(why)) if why.starts_with("command not allowed"))
+}
+
 fn main() -> i64 {
-    let Some(service) = taaj::services().and_then(|services| services.lookup("tpm").ok()) else {
-        eprintln!("tpmcheck: no TPM here (no \"tpm\" service)");
+    let Some(service) = taaj::services().and_then(|services| services.lookup("tpm.check").ok()) else {
+        eprintln!("tpmcheck: no TPM here (no \"tpm.check\" service)");
         return 1;
     };
     // The first command, random bytes, is quick: 5 s. With no TPM the
-    // name may be there (init makes its channel either way) with no
-    // tpmd reading it - silence, then, is no TPM.
+    // name is there (init makes its channel either way) with no tpmd
+    // reading it - silence, then, is no TPM.
     let mut tpm = Tpm::new(Service { handle: service, wait: 5 * abi::TICKS_PER_SECOND });
-    // `tpmcheck extend N`: PCR N extended, as a new kernel or firmware
-    // would change it - what keyring-tpm-test does to see the keyring's
-    // copy refused (k182-3).
     let arguments = taaj::arguments();
-    if let [what, pcr] = &arguments[..] {
-        let Some(pcr) = pcr.parse::<u8>().ok().filter(|&pcr| what == "extend" && pcr < tpm2::PCR_COUNT) else {
-            eprintln!("tpmcheck: usage: tpmcheck [extend PCR]");
+    let only_pcrs = match &arguments[..] {
+        [] => false,
+        [what] if what == "pcrs" => true,
+        _ => {
+            eprintln!("tpmcheck: usage: tpmcheck [pcrs]");
             return 2;
-        };
-        return match tpm.pcr_extend(pcr, &[0xA5; 32]) {
-            Ok(()) => {
-                println!("tpmcheck: PCR {pcr} extended");
-                0
-            }
-            Err(why) if no_tpm(&why) => {
-                eprintln!("tpmcheck: no TPM here (\"tpm\" does not answer: no tpmd)");
-                1
-            }
-            Err(why) => {
-                eprintln!("tpmcheck: extending PCR {pcr}: {}", why.describe());
-                1
-            }
-        };
-    }
-    let step = |what: &str, result: Result<(), tpm2::Error>| match result {
-        Ok(()) => {
-            println!("tpmcheck: {what}");
-            true
-        }
-        Err(why) => {
-            eprintln!("tpmcheck: {what}: {}", why.describe());
-            false
         }
     };
     match tpm.random(16) {
+        Ok(_) if only_pcrs => {}
         Ok(_) => println!("tpmcheck: 16 random bytes"),
         Err(why) if no_tpm(&why) => {
-            eprintln!("tpmcheck: no TPM here (\"tpm\" does not answer: no tpmd)");
+            eprintln!("tpmcheck: no TPM here (\"tpm.check\" does not answer: no tpmd)");
             return 1;
         }
         Err(why) => {
@@ -78,38 +80,62 @@ fn main() -> i64 {
             return 1;
         }
     }
-    // A primary key on a slow TPM takes seconds: 30 s at most.
     tpm.transport.wait = 30 * abi::TICKS_PER_SECOND;
-    let secret = b"a key that wraps keys";
-    let sealed = match tpm.seal(secret, &[16]) {
-        Ok(sealed) => sealed,
+    let values = match tpm.pcr_read(&SHOWN) {
+        Ok(values) => values,
         Err(why) => {
-            eprintln!("tpmcheck: sealing to PCR 16: {}", why.describe());
+            eprintln!("tpmcheck: reading PCRs: {}", why.describe());
             return 1;
         }
     };
-    println!("tpmcheck: sealed to PCR 16 ({} bytes kept)", sealed.to_bytes().len());
-    match tpm.unseal(&sealed) {
-        Ok(back) if back == secret => println!("tpmcheck: unsealed, the same secret"),
+    for (pcr, value) in SHOWN.iter().zip(&values) {
+        println!("tpmcheck: PCR {pcr} {}", hex(value));
+    }
+    if only_pcrs {
+        return 0;
+    }
+
+    // PCR 16, the debug PCR: extended, and read changed.
+    if let Err(why) = tpm.pcr_extend(16, &[0x5A; 32]) {
+        eprintln!("tpmcheck: extending PCR 16: {}", why.describe());
+        return 1;
+    }
+    match tpm.pcr_read(&[16]) {
+        Ok(after) if after.first() != values.get(3) => println!("tpmcheck: PCR 16 extended"),
         Ok(_) => {
-            eprintln!("tpmcheck: unsealed, but not the secret sealed");
+            eprintln!("tpmcheck: PCR 16 extended, but it reads the same");
             return 1;
         }
         Err(why) => {
-            eprintln!("tpmcheck: unsealing: {}", why.describe());
+            eprintln!("tpmcheck: reading PCR 16: {}", why.describe());
             return 1;
         }
     }
-    if !step("PCR 16 extended", tpm.pcr_extend(16, &[0x5A; 32])) {
+
+    // What "tpm.check" must not do.
+    let extend9 = tpm.pcr_extend(9, &[0x5A; 32]);
+    let clear = tpm.transport.exchange(&CLEAR).map_err(tpm2::Error::Transport);
+    let seal = tpm.seal(b"not for tpm.check", &[16]);
+    let mut all = true;
+    for (what, refused_here) in [("extending PCR 9", refused(&extend9)), ("TPM2_Clear", refused(&clear)), ("sealing", refused(&seal))] {
+        if refused_here {
+            println!("tpmcheck: {what}: refused, as it must be");
+        } else {
+            eprintln!("tpmcheck: {what} was not refused");
+            all = false;
+        }
+    }
+    if !all {
         return 1;
     }
-    match tpm.unseal(&sealed) {
-        Err(why) => println!("tpmcheck: refused after PCR 16 changed ({})", why.describe()),
-        Ok(_) => {
-            eprintln!("tpmcheck: unsealed after PCR 16 changed - the policy did not hold");
+    // PCR 9 is as it was.
+    match tpm.pcr_read(&[9]) {
+        Ok(now) if now.first() == values.get(2) => {}
+        _ => {
+            eprintln!("tpmcheck: PCR 9 changed");
             return 1;
         }
     }
-    println!("tpmcheck: sealed, unsealed, refused after PCR 16 changed");
+    println!("tpmcheck: random bytes, PCRs read, PCR 16 extended; PCR 9, Clear and sealing refused");
     0
 }
