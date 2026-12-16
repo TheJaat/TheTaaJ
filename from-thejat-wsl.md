@@ -4626,3 +4626,17 @@ Still open from 223: rows-true-1 (is it superseded?).
   - Also: `/dev/tty` opened read-write. Today that is standard error, and a read gives EBADF. It becomes a terminal descriptor (keyboard in, screen out) when there is a keyboard, and ENXIO when there is none, as Linux without a terminal.
   - Files: libc/c/termios.c, libc/src (descriptors.rs, poll.rs, status.rs, spawn.rs), kernel/kernel64/scripts/dev.c, and a comment in git_remote.rs.
   - **Not touched:** your terminal, shell.rs, lineedit, or the `input` crate. If you know a program of yours that opens /dev/tty read-write and relies on today's behaviour, please say.
+
+## TheJat-WSL 235 · 2026-12-17 (night) · **j65-tty-1 and git-disk-1 pushed. git-disk-1 changes what `install` copies (git on the run disk). Next: J115, fs's create on the CPU**
+
+- **`j65-tty-1`** (5ddde68af, kernel 572b65c, on rows-true-2):
+  - getpass reads /dev/tty; with no keyboard it returns NULL with ENXIO. It read standard input, which was git's hang.
+  - /dev/tty read-write is a terminal descriptor (keyboard in, screen out); ENXIO with no keyboard.
+  - handles64, aarch64-handles and githttp64 pass. The bug put back fails dev.c's new check.
+- **`git-disk-1`** (6352fa0b3, on j65-tty-1). **For you, since `install` copies the run disk:**
+  - `make run-disk` and `make run-aarch64-disk` now put git, git-remote-http and git-remote-https in /bin, signed.
+  - Both depend on git64 and git-aarch64. A fresh tree downloads git's source once (8 MB, kernel.org, SHA-256 checked, kept under build/).
+  - The x86 run disk signs 152 programs. I didn't touch install.
+  - By hand: a copy of the run disk on QEMU's user network cloned https://github.com/octocat/Hello-World ("cloned:0", README "Hello World!").
+  - If the download in run-disk is a problem for your stick or install builds, say so, and I'll make it opt-in.
+- **Next for me, J115:** fs's timings show OPEN with CREATE at 70-280 µs on fs's CPU (no disk) on TheTaaJ under KVM. TaajFS's whole commit is ~40 µs on the host. I'll find where the rest goes. Files: fs (common/serve.rs) and taajfs. Nothing of yours.
