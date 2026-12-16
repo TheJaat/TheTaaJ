@@ -67,14 +67,33 @@ const STORAGE: u8 = 10;
 const MADE: u8 = 12;
 
 /// The most keys open at once: a program that leaks its channels runs
-/// into this, not keyd into the end of its memory.
-const KEYS_MAX: usize = 1024;
+/// into this, not keyd into the end of its memory - nor of its handles
+/// (below).
+const KEYS_MAX: usize = 768;
+/// Of them, the most for the moment - made on "keyring", or derived from
+/// one that was. Any program may be given "keyring"; one that makes all
+/// it can must leave room for the kept keys the log-in and mnt open
+/// (keyescape-1, K248: it took all 1024, then keyd's every handle).
+const MOMENT_MAX: usize = 512;
 /// WaitUnlocked answers keyd keeps at once (K184): mnt's, a few more.
 const WAITERS_MAX: usize = 32;
+/// Of them, the most asked on "keyring": the rest are keyring.admin's
+/// and the sessions' (mnt's, the log-in's) however many a program asks.
+const PLAIN_WAITERS_MAX: usize = 16;
 /// Users' session channels held open at once (users-4), and the users
 /// keyd keeps a ring or a wrong-password count for.
 const SESSIONS_MAX: usize = 64;
 const USERS_MAX: usize = 64;
+/// Handles keyd holds besides those: its startup handles, its port, the
+/// files it has open, tpmd's answer, a key being handed.
+const OWN_HANDLES_MAX: usize = 64;
+// A process holds at most HANDLES_MAX handles; past them a message with
+// handles in it cannot be received - it stays at the head of the queue -
+// and every request after it waits behind it. keyd never comes near:
+// each key, wait and session is a handle, and a request brings up to
+// MESSAGE_HANDLES_MAX more.
+const _: () = assert!(KEYS_MAX + WAITERS_MAX + SESSIONS_MAX + abi::MESSAGE_HANDLES_MAX as usize + OWN_HANDLES_MAX <= abi::HANDLES_MAX);
+const _: () = assert!(MOMENT_MAX < KEYS_MAX && PLAIN_WAITERS_MAX < WAITERS_MAX);
 /// A session channel's port key: this bit, with its slot's index and
 /// generation as a key's (`port_key`, which never reaches it).
 const SESSION_BIT: u64 = 1 << 56;
@@ -330,6 +349,10 @@ impl Keyd {
     /// `secret` handed out on `channel`; or `channel` closed, if keyd
     /// holds as many keys as it may, or cannot listen to it.
     fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin) -> Result<(), &'static str> {
+        if origin == Origin::Moment && self.keys.iter().flatten().filter(|key| key.origin == Origin::Moment).count() >= MOMENT_MAX {
+            let _ = taaj::close(channel);
+            return Err("keyd holds as many keys for the moment as it may");
+        }
         let index = match self.keys.iter().position(Option::is_none) {
             Some(index) => index,
             None if self.keys.len() < KEYS_MAX => {
@@ -621,8 +644,9 @@ impl Keyd {
                         }
                         !gone
                     });
+                    let plain = self.waiters.iter().filter(|&&(_, _, scope)| scope == Scope::Plain).count();
                     match handles.first() {
-                        Some(&answer) if self.waiters.len() < WAITERS_MAX => {
+                        Some(&answer) if self.waiters.len() < WAITERS_MAX && (scope != Scope::Plain || plain < PLAIN_WAITERS_MAX) => {
                             self.waiters.push((answer, String::from(name), scope));
                             kept_answer = true;
                         }
@@ -1089,6 +1113,8 @@ fn main() -> i64 {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let mut ready = [0u64; 16];
     let mut reply = Vec::with_capacity(abi::MESSAGE_MAX as usize);
+    // A request that could not be received was said (once).
+    let mut told = false;
     loop {
         let Ok(Some(count)) = taaj::port_wait(port, &mut ready, None) else { return 3 };
         for &which in &ready[..count] {
@@ -1154,7 +1180,19 @@ fn main() -> i64 {
                 }
                 // Nobody holds the request channels' other ends: init
                 // holds them for good, so this is the end.
-                Err(_) => return 0,
+                Err(taaj::Error::PeerClosed) => return 0,
+                // Anything else is the request's, not the channel's end:
+                // it must not end keyd, and every program's keys with it
+                // (keyescape-1: a full handle table did, at once). Said,
+                // and asked again a tick later rather than at once.
+                Err(error) => {
+                    if !core::mem::replace(&mut told, true) {
+                        println!("[keyd] a request on {} could not be received: {error:?}", if which == ADMIN { "keyring.admin" } else { "keyring" });
+                    }
+                    taaj::sleep(1);
+                    keyd.bind(channel, which);
+                    continue;
+                }
             };
             reply.clear();
             let mut answer = handles[..given].first().copied();

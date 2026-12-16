@@ -1,0 +1,7 @@
+# keyescape: K248's keyring step. It reads its own file and starts
+# copies of itself (files, init), hands them "keyring" alone, and
+# checks on keyring.admin that keyd still serves the others.
+uses files
+uses init
+uses keyring
+uses keyring.admin

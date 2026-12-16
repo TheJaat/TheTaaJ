@@ -907,7 +907,7 @@ DISK_PROGRAMS += tpmcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
-DISK_PROGRAMS += keyring keycheck
+DISK_PROGRAMS += keyring keycheck keyescape
 # K106: signed programs, checked from a program.
 DISK_PROGRAMS += signcheck
 # Attributes (J111): a file's named, typed values.
@@ -5126,6 +5126,30 @@ else
 	@echo "NOTE: aarch64-viewescape-test skipped - it needs qemu-system-aarch64"
 endif
 
+# The keyring-escape fuzzer (K248's keyring step, keyescape-1):
+# programs handed only "keyring" send every request, on it and on the
+# keys they make, attach handles and hoard keys and waits, while the
+# parent checks on keyring.admin that a kept key still opens and a wait
+# is still kept (scripts/keyescape-test.sh). How many programs, rounds
+# and the first seed: KEYESCAPE_ARGS.
+KEYESCAPE64_LOG   = $(BUILD_DIR)/keyescape64.log
+KEYESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/keyescape.log
+KEYESCAPE_ARGS   ?= 6 20 1
+keyescape64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(KEYESCAPE64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/keyescape-test.sh x86_64 $(ISO64_IMG) $(KEYESCAPE64_LOG).disk $(KEYESCAPE64_LOG) $(KEYESCAPE_ARGS)
+	@echo "keyescape64-test passed"
+
+aarch64-keyescape-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(KEYESCAPE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/keyescape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYESCAPE_A64_LOG).disk $(KEYESCAPE_A64_LOG) $(KEYESCAPE_ARGS)
+	@echo "aarch64-keyescape-test passed"
+else
+	@echo "NOTE: aarch64-keyescape-test skipped - it needs qemu-system-aarch64"
+endif
+
 # The network-escape fuzzer (K248's network step, escape-net-1):
 # programs handed only a connection with its rings, a listener and a
 # socket send every message, attach handles and scribble over the rings
@@ -5881,6 +5905,8 @@ TEST64_PARTS = \
 	aarch64-race-test \
 	viewescape64-test \
 	aarch64-viewescape-test \
+	keyescape64-test \
+	aarch64-keyescape-test \
 	smp64-test \
 	big64-test \
 	stage2-test \
