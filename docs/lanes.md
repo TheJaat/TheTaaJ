@@ -119,7 +119,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 
 | Item | Wave | Note |
 |---|---|---|
-| E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147) and when it hangs (`init-hang-1`, not merged yet); the shell answers no requests |
+| - | - | Nothing open: E3, its last item, done (entry 826, rows-true-3) |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 
@@ -258,7 +258,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 |---|---|---|
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
-| J119 | 3 | Other systems' disks: exFAT first, a service of its own as FAT is; then ext4 and NTFS read-only |
 
 ### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)
 
