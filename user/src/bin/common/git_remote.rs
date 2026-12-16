@@ -264,9 +264,10 @@ impl Remote {
         let error = taaj::duplicate(theirs_out, rights).ok();
         let given = taaj::start::Given { input: Some(theirs_in), output: Some(theirs_out), error, no_log: true, services: true, ..Default::default() };
         // git's, but never a prompt on the terminal: its input here is
-        // this program's channel, not a keyboard, and a prompt would wait
-        // for ever (libc's /dev/tty, opened to read and write, is
-        // standard error). The address's login, or a helper's, it is.
+        // this program's channel, not a keyboard. (libc's getpass reads
+        // the terminal since j65-tty-1, so a prompt fails at once rather
+        // than waiting on that channel for ever; and none is wanted.)
+        // The address's login, or a helper's, it is.
         let mut environment: Vec<&str> = self.environment.iter().map(String::as_str).filter(|variable| !variable.starts_with("GIT_TERMINAL_PROMPT=")).collect();
         environment.push("GIT_TERMINAL_PROMPT=0");
         let process = match taaj::start::start_with_environment("git", &["credential", operation], &environment, given) {

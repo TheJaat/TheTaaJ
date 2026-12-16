@@ -76,6 +76,10 @@ pub(crate) enum Open {
     Input,
     Output,
     Error,
+    /// /dev/tty opened to read and write (j65-tty-1): the keyboard read,
+    /// as standard input is when it is the keyboard, and the screen
+    /// written, as standard error is.
+    Terminal,
     /// Shared with the descriptors `dup` made of it: one offset, moved
     /// by a read through any of them - POSIX's "open file description".
     File(SharedFile),
@@ -502,7 +506,9 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
 ///     0, 1, 2 or N (EBADF if that one is closed);
 ///   - tty, the terminal: the keyboard to read (ENXIO if this program
 ///     has none: its input is a file or another program), the screen to
-///     write - standard error's, which is always the screen.
+///     write - standard error's, which is always the screen - or both
+///     (j65-tty-1: ENXIO with no keyboard, as Linux's with no terminal;
+///     it was the screen alone, and a read of it EBADF).
 /// None for any other name.
 fn standard_device(state: &State, shown: &str, flags: c_int) -> Option<Result<Open, c_int>> {
     let own_fd = format!("/proc/{}/fd/", taaj::process_id());
@@ -511,9 +517,10 @@ fn standard_device(state: &State, shown: &str, flags: c_int) -> Option<Result<Op
         "/dev/stdout" => 1,
         "/dev/stderr" => 2,
         _ if shown.starts_with(&own_fd) => shown[own_fd.len()..].parse::<c_int>().ok()?,
-        "/dev/tty" if flags & O_ACCMODE != O_RDONLY => return Some(Ok(Open::Error)),
-        "/dev/tty" if taaj::input_is_keyboard() => return Some(Ok(Open::Input)),
-        "/dev/tty" => return Some(Err(ENXIO)),
+        "/dev/tty" if flags & O_ACCMODE == O_WRONLY => return Some(Ok(Open::Error)),
+        "/dev/tty" if !taaj::input_is_keyboard() => return Some(Err(ENXIO)),
+        "/dev/tty" if flags & O_ACCMODE == O_RDONLY => return Some(Ok(Open::Input)),
+        "/dev/tty" => return Some(Ok(Open::Terminal)),
         _ => return None,
     };
     Some(copy_of(state, fd))
@@ -568,7 +575,7 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
     let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     // The table is let go: what is read now may wait (see STATE).
     match open {
-        Open::Input => read_input(out) as isize,
+        Open::Input | Open::Terminal => read_input(out) as isize,
         Open::Socket(socket) => socket.lock().read(out),
         Open::PipeRead(end) => end.read_as_asked(out),
         Open::File(file) => {
@@ -613,7 +620,7 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -
     // The table is let go: a write may wait for room (see STATE).
     match open {
         Open::Output => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
-        Open::Error => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
+        Open::Error | Open::Terminal => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
         Open::Socket(socket) => socket.lock().write(bytes),
         Open::PipeWrite(end) => crate::pipes::write(&end, bytes),
         Open::File(file) => {
@@ -1132,7 +1139,7 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
     let no = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
         Some(Open::Output) if taaj::output_is_screen() => 0,
         Some(Open::Input) if taaj::input_is_keyboard() => 0,
-        Some(Open::Error) => 0,
+        Some(Open::Error | Open::Terminal) => 0,
         Some(_) => ENOTTY,
         None => EBADF,
     });
@@ -1439,6 +1446,7 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             (F_GETFL, Open::File(file)) => file.lock().flags,
             (F_GETFL, Open::Input) => O_RDONLY,
             (F_GETFL, Open::Output | Open::Error) => O_WRONLY,
+            (F_GETFL, Open::Terminal) => 2, // O_RDWR
             (F_GETFL, Open::Socket(socket)) => 2 | if socket.lock().nonblocking { O_NONBLOCK } else { 0 }, // O_RDWR
             // A pipe's ends: one way each, and O_NONBLOCK kept on the
             // end, for every descriptor of it (pipes.rs).

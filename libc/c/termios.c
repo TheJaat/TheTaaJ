@@ -3,6 +3,7 @@
  * - three switches, canonical, echo and signals - and its size. */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
 #include <termios.h>
 #include <unistd.h>
@@ -175,31 +176,41 @@ int tcsetpgrp(int fd, pid_t group)
 /* The longest password getpass keeps. */
 #define PASSWORD_MAX 127
 
+/* A password, asked of the person at the keyboard: read from the
+ * terminal, /dev/tty, never from standard input when that is a file or
+ * another program (j65-tty-1). With no keyboard, NULL and ENXIO, as
+ * musl's: it read standard input, and git's prompt (git credential,
+ * started with a pipe for its input) waited on that pipe for ever. The
+ * prompt goes to the screen, standard error's. */
 char *getpass(const char *prompt)
 {
     static char line[PASSWORD_MAX + 1];
+    int tty = open("/dev/tty", O_RDONLY | O_CLOEXEC);
+    if (tty < 0)
+        return NULL;
     struct termios was;
-    int quiet = tcgetattr(STDIN_FILENO, &was) == 0;
+    int quiet = tcgetattr(tty, &was) == 0;
     if (quiet) {
         struct termios silent = was;
         silent.c_lflag &= ~(tcflag_t)ECHO;
-        quiet = tcsetattr(STDIN_FILENO, TCSAFLUSH, &silent) == 0;
+        quiet = tcsetattr(tty, TCSAFLUSH, &silent) == 0;
     }
     if (prompt != NULL)
         write(STDERR_FILENO, prompt, strlen(prompt));
     size_t length = 0;
     long got;
     char byte;
-    while ((got = read(STDIN_FILENO, &byte, 1)) == 1 && byte != '\n') {
+    while ((got = read(tty, &byte, 1)) == 1 && byte != '\n') {
         if (length < PASSWORD_MAX)
             line[length++] = byte;
     }
     line[length] = '\0';
     if (quiet) {
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &was);
+        tcsetattr(tty, TCSAFLUSH, &was);
         /* The new line typed was not shown. */
         write(STDERR_FILENO, "\n", 1);
     }
+    close(tty);
     /* Nothing at all before the end, or a failed read: no line. */
     if (got < 0 || (got == 0 && length == 0))
         return NULL;

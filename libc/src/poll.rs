@@ -73,6 +73,11 @@ fn now(fd: c_int) -> Now {
             Some((state, handle)) => Now { revents: readable(state), wait_on: handle.map(|h| [h, abi::wait::READY]), unknown: false },
             None => Now { revents: 0, wait_on: None, unknown: true },
         },
+        // The keyboard's state, and the screen always writable.
+        Some(Open::Terminal) => match input_ready() {
+            Some((state, handle)) => Now { revents: readable(state) | WRITE, wait_on: handle.map(|h| [h, abi::wait::READY]), unknown: false },
+            None => Now { revents: WRITE, wait_on: None, unknown: true },
+        },
         Some(Open::PipeRead(end)) => match end.ready() {
             Some(state) => Now { revents: readable(state), wait_on: Some([end.channel.0, abi::wait::READY]), unknown: false },
             // Being read: its channel still says when something comes.

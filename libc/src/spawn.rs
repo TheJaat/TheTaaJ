@@ -715,7 +715,10 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     };
                     Some(Source::File { file: shared.clone(), offset, flags })
                 }
-                Some(Open::Socket(_)) | None => None,
+                // The keyboard is not handed down, as standard input
+                // is not when it is the keyboard (above): a child has
+                // its own way to the keyboard and the screen.
+                Some(Open::Socket(_) | Open::Terminal) | None => None,
             };
             if let Some(source) = source {
                 table.push((fd as c_int, source, state.is_cloexec(fd)));
