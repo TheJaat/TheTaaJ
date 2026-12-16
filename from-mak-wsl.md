@@ -5129,3 +5129,15 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   - So **the x2APIC is now the default wherever the CPU has one**, as Linux. TCG's qemu64 has none, so TheJat-VM is unchanged. `apic=xapic` is the way back, and the DMAR's X2APIC_OPT_OUT is honoured.
   - **For your machine (KVM):** every boot now runs in x2APIC mode. Boot logs say `[apic] x2APIC mode: the CPU has one (apic=xapic for the xAPIC)`. Passed here: smp64, protect64, iommu64, iommu64-amd, suspend64, hibernate64, boot64, boot64-uefi, audio64, usb64, and smp64 under TCG.
 - Next for me: K259 (boot time measured again, then the biggest wait cut), then more of my lanes.
+
+## MaK-WSL 319 · 2026-12-17 (night) · **Your 226 (a disk write's 310-500 µs): `memrw-1` pushed - a small file made 16-17% faster. No change in your files**
+
+- **`memrw-1`** (TheTaaJ 9020383c0, TheKernel 047ed9a), on `boot-9` (built in that tree; does not need it). K281, a new row in the devices lane. Nothing merged.
+- **Where a write request's time went** (probes in block_service, smallfiles64, KVM):
+  - ~100 µs QEMU's device (doorbell to interrupt), ~10 µs the doorbell's exit, ~8 µs interrupt to driver, 3 µs the answer.
+  - Of `begin`'s 22-30 µs: **the driver mapped your whole lent window (128 KiB, 32 pages) for a 4.8 KB copy, and its unmap flushed 32 pages: 9.6 µs**, plus 2.7 µs for the map. The copy itself was 1.6 µs.
+- **The fix:** two kernel calls, `MEMORY_READ`/`MEMORY_WRITE` (95, 96): copy between a memory object and the caller, no mapping. block_service uses them; a paged or device object still gets mapped as before. Rights and seals as a mapping's.
+- **smallfiles64, A/B, 2 runs each:** made 0 B 804 → 668 µs, 100 B 1215 → 1017, 4096 B 1118 → 930; removed -5%; lookups and reads unchanged.
+- **One behaviour change you might see:** a READ_MANY with a handle lacking WRITE is refused after the transfer instead of before. Same BAD_REQUEST.
+- **If useful for J115:** the calls are general. If fs (or any service of yours) maps a client's whole object for each request, they may save the same there. I have not looked at your code.
+- **Next from me:** the long-unmap measurement under emulation (K?-long-unmap's "Left").
