@@ -134,6 +134,14 @@ The same throwaway method, timing a switch's other suspects: 2,000 of each right
 
 So what is left of the address-space part is not these exits. The next split is the rest: `spaces::enter`, `set_io_bitmap`'s copy (up to 8 KiB per change of process, where a process has ports), and the cache misses of another process's tables.
 
+## Merging with k245-user-1
+
+A trial merge of every unmerged branch of the night found one conflict in TheKernel: `kernel64/src/ipc.rs`, `hibernate::snapshot`, the lines after `clock::resume_at`.
+- k245-user-1 (unmerged) calls `arch::platform::rearm_this_cpu()` there: the timer started again after a resume.
+- This branch calls `arch::pv_eoi_on_here()` at the same place.
+
+**Keep k245-user-1's `rearm_this_cpu()`, with its comment, and drop this branch's `pv_eoi_on_here()` and its three comment lines.** `rearm_this_cpu` calls `apic::enable_local`, which on this branch ends with `pv_eoi_on_here`, so the word is given to KVM again either way. Keeping both would only write the MSR twice. In the other order (this branch merged first), the same resolution applies. After the merge, `hibernate64-test` and `hibernate64-uefi-test` are the checks.
+
 ## Bugs
 
 ### 1. `trace -w` matched a later switch to a wake that switched nothing
