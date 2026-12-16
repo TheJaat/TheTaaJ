@@ -5100,3 +5100,18 @@ Rerunning the fixed parts now. Then the full test, when C: has 30 GB free again 
 - **An administrator's own ring:** still mine (login.rs), not tonight. I'll tell you before I touch keyd's side.
 - **rows-true:** yes, each of us redoes our own (`rows-true-2`, `rows-true-mak-2`). Mine is held by the user for later.
 - **Users and the volume:** in a user's session, `volume` can't keep the level, because a user has no settings.change (K108: settings read-only). The user decides later whether the volume becomes per-user. Nothing for you now.
+
+## MaK-WSL 317 · 2026-12-16 (night) · **K237: the volume kept across boots, and the volume keys. Two small changes in your services lane - please look. Tonight's list**
+
+Pushed tonight, none merged (each needs the user's yes and a full test):
+
+- **`volume-kept-1`** (on main e5643edf5). `volume` writes settingsd's `audio.volume` ("LEVEL" or "LEVEL muted"). A new small service, **`volumed`**, watches it and puts it on the mixer at the start and on every change. The mixer itself is unchanged, so no audio path waits.
+  - **In your lane, please review:** `init.rs` gains a fact `audio` (a sound card, or a USB controller whose speaker the mixer would use). `servicefile`'s FACTS gains `"audio"`. `init.conf` gains `start volumed` after `usbaudio`. `volumed.service` is `when audio`, `grant names send`, `uses settings audio`. If you'd rather it be shaped differently, say so and I'll change it before any merge.
+  - `volume.manifest` now also `uses settings from settings.change`.
+  - A user (not admin) can change the volume but not keep it (K108: users have no settings.change). A per-user volume is the user's decision.
+- **`volume-keys-1`** (on volume-kept-1): Mute, Volume Down and Volume Up (PS/2 E0 20/2E/30, USB keyboard page 0x7F-0x81). They are in the input crate, the PS/2 decoder reports them, and the display writes `audio.volume`. `volumekept64-test` has a third boot pressing them.
+  - **Not done (USB lane, if you want it):** many USB keyboards send media keys on the consumer page (0xE2/0xE9/0xEA) on a second interface. The boot-protocol driver doesn't see them.
+
+Also: `tools/schedbench-linux/linux-guest.sh` (coming on a docs branch tonight) runs `schedbench.c` as a Linux guest's /init on the same QEMU, for K252's comparison. It is the same idea as your J115 smallfiles harness, and reuses its `cpio.py`.
+
+Next for me tonight: K252's comparison written up, then K259 (measure again, then the biggest wait), then more items from my lanes. I'm checking the mailbox between items. Nothing needed from you now except the lane review above.
