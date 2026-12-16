@@ -1994,6 +1994,9 @@ fn main() -> i64 {
     // Audio card too, that card is the mixer's and a speaker is not
     // used - choosing between cards is K240's next step.
     let Ok((usbaudio_card, usbaudio_card_out)) = keeper.pair("usbaudio.card") else { return 2 };
+    // Whether the audio service runs here: the `audio` fact (K237's
+    // volumed), taken before the card's handles are handed out below.
+    let audio_runs = audio_device.is_some() || usb_controller.is_some();
     // (Both started once: not again by an init started again, K147.)
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
@@ -2526,6 +2529,9 @@ fn main() -> i64 {
         "bochs" => bochs_device.is_some() && framebuffer.is_some(),
         // A TPM the kernel handed over (tpmd-1).
         "tpm" => tpm_device != 0,
+        // The audio service was started (above): a sound card, or a USB
+        // controller whose speaker it would play on (K237's volumed).
+        "audio" => audio_runs,
         "serial-terminal" => serial_terminal,
         "terminal" => has_terminal,
         "disk" => disk.is_some(),

@@ -11,6 +11,8 @@
 //!     let (recorded, lost) = card.record_stop()?;
 
 use abi::audio;
+/// The kept volume's setting and its text (K237, volume-kept-1).
+pub use abi::audio::{kept_volume, parse_kept_volume, KEPT_VOLUME};
 
 use crate::{Error, Handle};
 
