@@ -37,7 +37,7 @@ Every check held: fair and nice shares, the pinning, the real-time classes. **No
 
 - **Yield: 228 → 361 ns, about 1.2 ns per CPU.** `sched::choose` looks at every other CPU's published queue head (one atomic load each) at every choice, so that a thread waiting anywhere is taken by the first CPU free (journal 153's design). At 256 CPUs that would be about 0.3 µs a switch. Linux avoids such a scan by balancing within scheduling domains. A bitmap of non-empty queues would make the scan cheaper, but every queue change would then write a line that every CPU shares. Not worth it at this size; worth measuring again if the limit goes past 256.
 - **Thread create: 29 → 54 µs. It is the host, not TheTaaJ.** A throwaway experiment (undone) counted the shootdowns during `schedbench`'s create step alone (200 threads made and joined), at 16 and 128 CPUs:
-  - **kernel shootdowns:** none at either size, so the heap trim's every-CPU shootdown was not it;
+  - **kernel shootdowns:** fewer than 50 since boot at either size (the counter printed at every 50th, and never did), so not one per thread made: the heap trim's every-CPU shootdown was not it;
   - **process shootdowns:** 400 at each size, which asked **no other CPU** (0 in all: no other CPU was running the process's tables) and cost 3,943 and 4,226 cycles each, on the calling CPU alone.
 
   The step itself varied from 35-37 µs at 16 CPUs to 53, 57 and 125 µs in three runs at 128. Each thread made and joined is two wakes across CPUs: the new thread placed on an idle CPU, then the joiner woken. At 128 vCPUs on 16 host threads, a halted vCPU waits for the host to run it again. That grows with overcommit, not with anything TheTaaJ does per CPU.
