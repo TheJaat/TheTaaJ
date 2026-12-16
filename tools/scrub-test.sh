@@ -1,11 +1,14 @@
 #!/bin/sh
-# scrub-test.sh - a scrub on TheTaaJ (J116, copies-2): a disk made with
-# copies of its metadata (tfstool copies), and two of its blocks damaged
-# on the host before the boot - the directory block of d, and the inode
-# of d/kept.txt. Typed at the shell:
+# scrub-test.sh - a scrub on TheTaaJ (J116, copies-2, j116-mend-1): a
+# disk made with copies of its metadata (tfstool copies), and three of
+# its blocks damaged on the host before the boot - the directory block
+# of d, the inode of d/kept.txt, and the inode of d/unread.txt. Typed at
+# the shell:
 #
-#   cat d/kept.txt      read whole: each damaged block read from its copy
-#   scrub               the file service mends both: "2 mended"
+#   cat d/kept.txt      read whole: each damaged block read from its copy,
+#                       and written again from it as it is read
+#   scrub               the file service mends the one not read: "1
+#                       mended", and says 2 were mended as read
 #
 # After the boot, on the host: tfstool fsck is clean, and each damaged
 # block equals its copy again.
@@ -39,15 +42,17 @@ done
 "$TFSTOOL" mkdir "$DISK" d > /dev/null || fail "cannot make d"
 printf '%s\n' "$TEXT" > "$DISK.kept"
 "$TFSTOOL" put "$DISK" d/kept.txt "$DISK.kept" > /dev/null || fail "cannot put kept.txt"
+"$TFSTOOL" put "$DISK" d/unread.txt "$DISK.kept" > /dev/null || fail "cannot put unread.txt"
 rm -f "$DISK.kept"
 "$TFSTOOL" copies "$DISK" > /dev/null || fail "cannot give the volume copies"
 
-# The two blocks, from tfstool dump: d's directory block, kept.txt's inode.
+# The three blocks, from tfstool dump: d's directory block, the two inodes.
 "$TFSTOOL" dump "$DISK" > "$DISK.dump" || fail "cannot dump $DISK"
 dir=$(awk '/^    d\/$/ { getline; sub(":", "", $3); print $3; exit }' "$DISK.dump")
 inode=$(awk '/kept.txt/ { for (i = 1; i < NF; i++) if ($i == "inode") { print $(i + 1); exit } }' "$DISK.dump")
+unread=$(awk '/unread.txt/ { for (i = 1; i < NF; i++) if ($i == "inode") { print $(i + 1); exit } }' "$DISK.dump")
 rm -f "$DISK.dump"
-[ -n "$dir" ] && [ -n "$inode" ] || fail "cannot find d's block ($dir) or kept.txt's inode ($inode)"
+[ -n "$dir" ] && [ -n "$inode" ] && [ -n "$unread" ] || fail "cannot find d's block ($dir), kept.txt's inode ($inode) or unread.txt's ($unread)"
 
 # copy_of (taajfs/src/format.rs), and a block compared with its copy.
 pair() { # pair IMAGE BLOCK -> "same" or "differ"
@@ -61,7 +66,7 @@ copy = 2 + ((n - 2) % span + span // 2) % span
 print("same" if data[n * 4096:(n + 1) * 4096] == data[copy * 4096:(copy + 1) * 4096] else "differ")
 ' "$1" "$2"
 }
-for block in "$dir" "$inode"; do
+for block in "$dir" "$inode" "$unread"; do
     python3 -I -c '
 import sys
 with open(sys.argv[1], "r+b") as f:
@@ -72,7 +77,7 @@ with open(sys.argv[1], "r+b") as f:
 ' "$DISK" "$block" || fail "cannot damage block $block"
     [ "$(pair "$DISK" "$block")" = differ ] || fail "block $block is not damaged"
 done
-echo "Damaged block $dir (d's directory) and block $inode (kept.txt's inode); booting (log: $LOG)..."
+echo "Damaged block $dir (d's directory), block $inode (kept.txt's inode) and block $unread (unread.txt's); booting (log: $LOG)..."
 
 KEYS="$(line 'cat d/kept.txt') $(line 'scrub') $(line 'echo == end ==')"
 KEYS="$KEYS" SMP=2 QEMU_ARGS="-drive file=$DISK,format=raw,if=none,cache=unsafe,id=d0 -device virtio-blk-pci,drive=d0" \
@@ -81,15 +86,19 @@ KEYS="$KEYS" SMP=2 QEMU_ARGS="-drive file=$DISK,format=raw,if=none,cache=unsafe,
 grep -aq '== end ==' "$LOG" || fail "the commands did not all run (log: $LOG)"
 grep -aE 'FAILED|KERNEL PANIC|CPU EXCEPTION|panicked' "$LOG" && fail "something failed (log: $LOG)"
 grep -aqF "$TEXT" "$LOG" || fail "d/kept.txt was not read whole (log: $LOG)"
-grep -aq 'scrub: [0-9]* metadata blocks read with their copies; 2 mended, 0 lost, 0 unknown' "$LOG" \
-    || { grep -a 'scrub' "$LOG"; fail "scrub did not say 2 mended (log: $LOG)"; }
+grep -aq 'scrub: [0-9]* metadata blocks read with their copies; 1 mended, 0 lost, 0 unknown' "$LOG" \
+    || { grep -a 'scrub' "$LOG"; fail "scrub did not say 1 mended (log: $LOG)"; }
 said=$(grep -ao '\[fs\] scrubbed: .*' "$LOG" | head -1)
 [ -n "$said" ] || fail "the file service did not say it scrubbed (log: $LOG)"
+case "$said" in
+    *"; 2 mended as read since mounted"*) ;;
+    *) fail "the file service did not say 2 were mended as read: $said (log: $LOG)" ;;
+esac
 "$TFSTOOL" fsck "$DISK" > "$DISK.fsck" 2>&1 || { cat "$DISK.fsck"; fail "fsck found the volume damaged"; }
 grep -q "fsck: clean" "$DISK.fsck" || { cat "$DISK.fsck"; fail "fsck is not clean"; }
-for block in "$dir" "$inode"; do
+for block in "$dir" "$inode" "$unread"; do
     [ "$(pair "$DISK" "$block")" = same ] || fail "block $block still differs from its copy"
 done
-echo "scrub: d/kept.txt read whole through two damaged blocks; scrub mended both; fsck clean, each equal to its copy"
+echo "scrub: d/kept.txt read whole through two damaged blocks, both mended as read; scrub mended the third; fsck clean, each equal to its copy"
 echo "scrub: $said"
 rm -f "$DISK" "$DISK.fsck"

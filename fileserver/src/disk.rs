@@ -528,6 +528,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         Ok(Some([counts.pairs, counts.mended, counts.lost, counts.unknown]))
     }
 
+    fn mended_on_reads(&self) -> u64 {
+        self.volume.mended_on_reads()
+    }
+
     /// One trim at a time; none on a disk that takes no discards (its
     /// count would be of blocks nothing was told of).
     fn trim_start(&mut self) -> Result<(), Status> {

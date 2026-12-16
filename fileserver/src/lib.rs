@@ -1345,6 +1345,12 @@ pub trait Store {
     fn scrub_step(&mut self, _budget: usize) -> Result<Option<[u64; 4]>, Status> {
         Err(Status::NotSupported)
     }
+    /// Metadata blocks found bad when read, and written again from their
+    /// copies, since the store was opened (J116, j116-mend-1). A store
+    /// with no copies: 0.
+    fn mended_on_reads(&self) -> u64 {
+        0
+    }
     /// Starts a whole-volume trim (fstools-1, TRIM). A store with no disk
     /// that takes discards: NotSupported.
     fn trim_start(&mut self) -> Result<(), Status> {

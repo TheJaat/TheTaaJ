@@ -870,6 +870,10 @@ pub struct Volume<D: BlockDevice> {
     /// Which blocks the committed tree uses. Derived, never stored.
     used: Bitmap,
     used_count: u32,
+    /// Metadata blocks mended when read (`mend`), and whether reads mend
+    /// now: not during the test build's walks, which check, not change.
+    mended: u64,
+    mending: bool,
     /// Blocks handed out since the last commit: the ones the new tree
     /// does not use are free again once it is committed.
     fresh: Vec<u32>,
@@ -1237,6 +1241,8 @@ impl<D: BlockDevice> Volume<D> {
             slot,
             lowest,
             used: Bitmap::new(0),
+            mended: 0,
+            mending: true,
             used_count: 0,
             fresh: Vec::new(),
             holding: false,
@@ -1404,12 +1410,46 @@ impl<D: BlockDevice> Volume<D> {
             Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
                 let copy = copy_of(self.sb.total_blocks, number);
                 match self.read(copy) {
-                    Ok(block) if block_check(&block) == check => Ok(block),
+                    Ok(block) if block_check(&block) == check => {
+                        self.mend(number, copy, &block);
+                        Ok(block)
+                    }
                     _ => Err(error),
                 }
             }
             result => result,
         }
+    }
+
+    /// Metadata block `number`, found bad and read whole from its copy
+    /// at `copy`, written again from it (j116-mend-1, J116: "a bad block
+    /// read from the other and written again"): mended when it is read,
+    /// not left bad until a scrub. The bytes are the ones the committed
+    /// tree's pointer says, so the write changes no tree, and a crash in
+    /// it leaves the block bad or mended - read from its copy either way.
+    ///
+    /// Only a block the committed tree uses, whose copy's place it uses
+    /// too, and that nothing since the last commit was handed or written:
+    /// a pointer from before a commit could name a block since given to a
+    /// file's data, whose copy's place still holds the old metadata - and
+    /// that must not be written over it. A device that will not write (a
+    /// read-only one) is left as it is: the next read finds the copy again.
+    fn mend(&mut self, number: u32, copy: u32, block: &Block) {
+        let ours = |n: u32| self.used.get(n as usize) == Some(true);
+        if !self.mending || !ours(number) || !ours(copy) || self.written.contains_key(&number) || self.fresh.contains(&number) {
+            return;
+        }
+        // Metadata is sealed with the volume's key, at its own place.
+        self.device.key_block(number, 0);
+        if self.device.write_block(number, block).is_ok() {
+            self.mended += 1;
+        }
+    }
+
+    /// How many metadata blocks were found bad when read and written
+    /// again from their copies since the volume was mounted (J116).
+    pub fn mended_on_reads(&self) -> u64 {
+        self.mended
     }
 
     /// Blocks of metadata read through `pointers`, in order, as
@@ -2670,7 +2710,11 @@ impl<D: BlockDevice> Volume<D> {
         // true after it (a production commit never walks), so it is put
         // back, and the tests see the cache as the service does.
         let names = core::mem::take(&mut self.names);
+        // Nor does it mend what it reads (j116-mend-1): a damaged block
+        // stays for the test to find.
+        let mending = core::mem::replace(&mut self.mending, false);
         let result = self.check_against_walk_now(what);
+        self.mending = mending;
         let (hits, misses) = (self.names.hits, self.names.misses);
         self.names = names;
         self.names.hits += hits;
@@ -12413,11 +12457,23 @@ mod tests {
         for &number in &damaged {
             flip(&mut v, number);
         }
-        // Read as if nothing happened.
+        // Read as if nothing happened - and each mended as it was read
+        // (j116-mend-1): the block is its copy again.
         assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7));
         assert_eq!(read(&mut v, "d/f9"), bytes(109, 9));
         assert_eq!(v.attribute("big", "rating").unwrap(), Some(int("rating", 4)));
-        // The check says each, to mend; repair writes each again.
+        for &number in &damaged {
+            assert_eq!(v.device.blocks[number as usize], v.device.blocks[copy_of(total, number) as usize], "block {number} mended when read");
+        }
+        assert_eq!(v.mended_on_reads(), damaged.len() as u64);
+        // Read again: nothing more to mend.
+        assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7));
+        assert_eq!(v.mended_on_reads(), damaged.len() as u64);
+        // Damaged again, not read: the check says each, to mend; repair
+        // writes each again.
+        for &number in &damaged {
+            flip(&mut v, number);
+        }
         let mut device = v.into_device();
         let report = check(&mut device).unwrap();
         let mut mends: Vec<u32> = report.problems.iter().map(|p| match p.kind {
@@ -12448,6 +12504,72 @@ mod tests {
         // at the damage.)
         let report = check(&mut device).unwrap();
         assert!(report.problems.iter().any(|p| p.kind == Kind::Damaged && p.block == Some(inode_block) && p.what.contains("and so is its copy")), "{:?}", report.problems);
+    }
+
+    /// A free block whose copy's place the tree does use: only the
+    /// check that the block itself is the tree's keeps it from a mend.
+    fn unused_with_used_copy(v: &Volume<MemDevice>) -> (u32, u32) {
+        let total = v.superblock().total_blocks;
+        (FIRST_DATA..total)
+            .map(|n| (n, copy_of(total, n)))
+            .find(|&(n, copy)| copy != n && v.used.get(n as usize) == Some(false) && v.used.get(copy as usize) == Some(true))
+            .expect("a free block whose copy's place is used")
+    }
+
+    #[test]
+    fn a_block_the_tree_does_not_use_is_read_from_its_copy_but_not_written() {
+        let mut v = with_copies();
+        let (number, copy) = unused_with_used_copy(&v);
+        // A pointer to it, as one from before a commit could be, and a
+        // copy that is what the pointer says.
+        let mut old = empty_block();
+        old[100] = 7;
+        let check = block_check(&old);
+        v.device.blocks[copy as usize] = old;
+        let mut garbage = empty_block();
+        garbage[100] = 9;
+        v.device.blocks[number as usize] = garbage;
+        assert_eq!(v.read_checked((number, check)).unwrap(), old);
+        assert_eq!(v.device.blocks[number as usize], garbage, "not the tree's: left as it was");
+        assert_eq!(v.mended_on_reads(), 0);
+    }
+
+    #[test]
+    fn a_block_given_to_data_is_not_written_over_from_an_old_copy() {
+        let mut v = with_copies();
+        let total = v.superblock().total_blocks;
+        // A block the tree uses whose copy's place it does not: a file's
+        // data, given a block metadata had before a commit.
+        let (number, copy) = (FIRST_DATA..total)
+            .map(|n| (n, copy_of(total, n)))
+            .find(|&(n, copy)| copy != n && v.used.get(n as usize) == Some(true) && v.used.get(copy as usize) == Some(false))
+            .expect("a used block whose copy's place is free");
+        let data = v.device.blocks[number as usize];
+        // The old metadata still at its copy's place, and a pointer to it.
+        let mut old = empty_block();
+        old[200] = 3;
+        let check = block_check(&old);
+        v.device.blocks[copy as usize] = old;
+        assert_ne!(block_check(&data), check);
+        let _ = v.read_checked((number, check));
+        assert_eq!(v.device.blocks[number as usize], data, "the data is not written over");
+        assert_eq!(v.mended_on_reads(), 0);
+        clean(v);
+    }
+
+    #[test]
+    fn a_device_that_will_not_write_is_still_read_from_the_copy() {
+        let mut v = with_copies();
+        let total = v.superblock().total_blocks;
+        let dir = v.lookup("d").unwrap().inode;
+        let device = v.into_device();
+        let mut v = Volume::mount(MemDevice { blocks: device.blocks, writes_left: Some(0) }).unwrap();
+        flip(&mut v, dir);
+        let bad = v.device.blocks[dir as usize];
+        assert_eq!(read(&mut v, "d/f9"), bytes(109, 9));
+        assert_eq!(v.device.blocks[dir as usize], bad, "not written: the device refused");
+        assert_ne!(v.device.blocks[dir as usize], v.device.blocks[copy_of(total, dir) as usize]);
+        assert_eq!(v.mended_on_reads(), 0);
     }
 
     #[test]
@@ -14058,9 +14180,11 @@ mod tests {
         assert_eq!(&device.blocks[copy as usize][80..101], b"copied with its inode");
         let mut v = Volume::mount(device).unwrap();
         assert_eq!(read(&mut v, "c"), b"copied with its inode", "read from the copy");
+        // Mended as it was read (j116-mend-1): the scrub finds it whole.
+        assert_eq!(v.mended_on_reads(), 1);
         let mut scrub = v.scrub_start().unwrap();
         while !v.scrub_step(&mut scrub, 8).unwrap() {}
-        assert_eq!(scrub.counts().mended, 1);
+        assert_eq!(scrub.counts().mended, 0);
         // Quotas: an inline file is its inode alone.
         v.set_quota(0, 0, 0).unwrap();
         let before = use_of(&v, 0);
@@ -14803,9 +14927,11 @@ mod tests {
         device.blocks[file.inode as usize][200] ^= 0x10;
         let mut v = Volume::mount(device).unwrap();
         assert_eq!(contents(&mut v, "c"), b"copied with its inode");
+        // Mended as it was read (j116-mend-1): the scrub finds it whole.
+        assert_eq!(v.mended_on_reads(), 1);
         let mut scrub = v.scrub_start().unwrap();
         while !v.scrub_step(&mut scrub, 8).unwrap() {}
-        assert_eq!(scrub.counts().mended, 1);
+        assert_eq!(scrub.counts().mended, 0);
         fsck_clean(&mut v.into_device(), "after the scrub");
     }
 

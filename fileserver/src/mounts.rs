@@ -437,6 +437,10 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.scrub_step(budget)
     }
 
+    fn mended_on_reads(&self) -> u64 {
+        self.base.mended_on_reads()
+    }
+
     fn trim_start(&mut self) -> Result<(), Status> {
         self.base.trim_start()
     }

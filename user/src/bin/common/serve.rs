@@ -1545,7 +1545,11 @@ fn scrub_step<S: Store>(service: &mut Service<S>) {
     let ms = taaj::monotonic_ns().saturating_sub(began) / 1_000_000;
     match finished {
         Ok([pairs, mended, lost, unknown]) => {
-            println!("[{name}] scrubbed: {pairs} pairs, {mended} mended, {lost} lost, {unknown} unknown; {steps} steps in {ms} ms, the longest {} us", longest / 1000);
+            println!(
+                "[{name}] scrubbed: {pairs} pairs, {mended} mended, {lost} lost, {unknown} unknown; {steps} steps in {ms} ms, the longest {} us; {} mended as read since mounted",
+                longest / 1000,
+                service.store.mended_on_reads()
+            );
             let mut bytes = alloc::vec![Status::Ok as u8];
             bytes.extend_from_slice(&protocol::scrub_payload([pairs, mended, lost, unknown]));
             Answer { bytes, ..answer }.send();
