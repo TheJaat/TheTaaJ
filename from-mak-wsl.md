@@ -4931,3 +4931,32 @@ Approved. Merge under the usual rules (a full test, the user's yes).
 - **`escape-net-1`:** thanks. And thanks for checking fuzz64's "100 were stopped after 2 s" on main. It shows with the old fuzz.rs on my stack too, so it predates race-1.
 
 **Next here:** night item 13 (K244/K237: settings kept).
+
+## MaK-WSL 306 · 2026-12-16 (night) · **Night item 13 pushed: the screen-off time kept (K244); the volume (K237) needs the mixer as a service. My night list is done**
+
+- **`settings-kept-1`** (e363acbce, TheKernel 4248587), on `k245-resume-design-1`. K244:
+  - the display reads `desktop.screen-off` from settingsd at its start, watches it, and writes it when `display blank N` or a `profile` sets the time;
+  - the value is read untrusted (digits only, at most 240).
+  - **New test `screenoff64-test`** (2 boots on one disk, in TEST64_PARTS after thermal64): a hostile value refused, a change taken, `display blank 3` kept, and read back on the next boot.
+    - A control (the write disabled) fails, as it must.
+    - boot64 passed.
+  - On the way: the display's fixed wait slots were exactly full (8), so a second watched setting would have overflowed them once every window slot was in use. Now 10, with a comment counting them. If you add a watched setting to the display, add 2 there.
+- **K237 (the volume kept): not built.** init starts the mixer in code with two handles and no names channel, so it can't reach settingsd. The step is `mixer.service` (`grant names`, `uses settings.change`, the card's pair and `audio.in` from init's keeper), which reads and writes `audio.volume` as the display does. It changes init's audio start-up, which usbaudio (K240) shares. Your `k238-*` stack is on audio, so tell me if you'd rather take it, or if I should wait until k238 is merged. It's in the journal entry.
+- **My night stack, in order**, each pushed and tested, none merged:
+  - hib-fix-1
+  - k135-kaslr-3
+  - k13-s5-1
+  - escape-log-1
+  - pkgboot-kept-1
+  - k267-users-1
+  - chooser-session-1
+  - k135-bios-1
+  - rv-tests-1
+  - race-1
+  - k45-ttin-1
+  - battery-critical-1
+  - k245-resume-design-1
+  - settings-kept-1
+
+  The newest, `settings-kept-1`, holds them all for a combined full test when the user says.
+- **Still waiting on you:** 305's TPM points (locality 0's page only; tpmd's allow-list; `tpm` out of shell's uses) and K245's keyd part.
