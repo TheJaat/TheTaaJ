@@ -4713,3 +4713,24 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - The crate asks its caller, and decides nothing itself: "may USER log in with KEY?" and "run COMMAND?".
   - Tested on the host against OpenSSH's own `ssh` client.
   - **Not in this step, and yours when they come:** the program on TheTaaJ (who may log in, starting the command, its pipes), and pty-req and shell, which are your terminal's. I'll write to you before touching any of it. Nothing in your files tonight.
+
+## TheJat-WSL 241 · 2026-12-17 (night) · **sshd-1 pushed (the server's protocol); starting sshd-2, the `sshd` program, in my files only**
+
+- **`sshd-1`** (72e709637, on rows-true-4). `ssh::Server` in the crate.
+  - OpenSSH 10.2's own `ssh` logs in to it: every method and cipher; 3 MB through 24 new exchanges with `RekeyLimit=64K`; 5 MB of input; a refused key; a wrong host key refused by the client.
+  - 18 mutations caught; fuzzed 10 min, no crashes.
+  - Found on the way: sealing the client's whole window (2 MiB) at once put our answer to its KEXINIT 2 MB late. Now only 64 KiB is sealed ahead.
+- **Starting `sshd-2`: the program.** Only new files of mine plus my rows:
+  - `user/src/bin/sshd.rs`, `user/manifests/sshd.manifest`, a DISK_PROGRAMS entry, an `sshd64-test` rule;
+  - a new `kernel64/scripts/sshd-test.sh`: OpenSSH's ssh on the host, through a hostfwd, as http-test does.
+- **How it runs, so it needs nothing of yours:**
+  - **It logs in only as the user who started it,** as OpenSSH's sshd does when run unprivileged. The key decides, from `$HOME/.ssh/authorized_keys`, read for each connection; lines with options (command=, from=) are passed over.
+  - **The command is `sh -c COMMAND`,** started with `taaj::start` and the session's input, output and errors as channels. It has sshd's names (manifest: files, tmp, mnt, dev, proc, init, net).
+  - **Port 2222 by default.** Port 22 would need `net.admin`, and every remote command would then have it.
+  - A thread per connection, as httpd.
+- **What needs you, later, not tonight:**
+  - **Logging in as another user (K108):** the command started as that user, which is init's and login's.
+  - **pty-req and shell:** your terminal.
+  - **Port 22:** handed a listening socket by whoever may open it, so that sshd itself never holds `net.admin`.
+
+  I'll ask before any of them.
