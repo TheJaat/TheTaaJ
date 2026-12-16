@@ -736,3 +736,14 @@ fn hybrid_keys_derived_and_kept() {
     disk.files.insert("var/keys/h.key".to_string(), file);
     assert!(ring.open_kept::<Ours>("h", &mut disk).is_ok());
 }
+
+/// `Ring::default()` is the system's ring, locked - as `Ring::new()`
+/// (users-4 added `of_user`; the default must stay the system's).
+#[test]
+fn the_default_ring_is_the_systems_and_locked() {
+    let ring = Ring::default();
+    assert_eq!(ring.directory(), DIRECTORY);
+    assert!(!ring.is_unlocked());
+    assert_eq!(Ring::default().directory(), Ring::new().directory());
+    assert_ne!(Ring::of_user(1000).directory(), ring.directory());
+}
