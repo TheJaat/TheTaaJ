@@ -14292,3 +14292,448 @@ On night-b8, boot64-test's `cexec` check passes. On a base without cexec-path-1 
 [The entry](journal/820-mem-count-1.md)
 
 - No check of its own in `make test64`. By hand: `mem` on `make run-aarch64-screen` says 512 MiB in all.
+
+---
+
+## 821 · The system is on the disk it was started from (boot-stick-1: K1, K12)
+
+[The entry](journal/821-boot-stick-1.md)
+
+- Automated: `make stickinstall64-test` (in `make test64`), four machines; `cd usb && cargo test`.
+- `[init] not started from an internal disk: the system's disk is the USB stick, ...` is right on a machine started from a stick, and wrong on any other.
+- By hand: `docs/milestones/real-pc-list.md`, steps 2 and 3.
+
+---
+
+## 822 · Two USB controllers, and more than 8 devices on each (usb-two-1: K76)
+
+[The entry](journal/822-usb-two-1.md)
+
+- Automated: `make usbtwo64-test` (in `make test64`), three machines at once: `both` (twelve devices on the second controller, hubs in a row, a serial and a network adapter, each driver restarted), `silent` (the second driver stopped), `system` (started from a stick on the second). Host: `cd usb && cargo test` (`two_controllers_devices_are_told_apart` has every message), `cd devices && cargo test`.
+- "port 101" and up in `[usbhid]`, `[usbstorage]` and `[usbserial]` lines is the second controller's port 1 and up.
+- By hand: on a real PC, a keyboard in every port in turn (`docs/milestones/real-pc-list.md`).
+
+---
+
+## 823 · Any disk on a SATA controller can be the system's (sata-disks-1: K9, K12)
+
+[The entry](journal/823-sata-disks-1.md)
+
+- Automated: `make satainstall64-test` (in `make test64`): `stickinstall64-test`'s four machines with both disks on a q35's SATA controller, and the driver stalled and started again. Host: `cd ahci && cargo test` (`any_of_the_disks_can_be_the_first`, and the count in `a_controller_with_no_disk_is_told_by_reading_alone`), `cd usb && cargo test`.
+- `[init] the system's disk is number N on its SATA controller` counts from 1, and is said only when it is not the first.
+
+---
+
+## 824 · Big disks: mounted in time, and a commit's work is what it changed (big-mount-1: K259, J118)
+
+[The entry](journal/824-big-mount-1.md)
+
+- Automated: `cd taajfs && cargo test --release` (the test builds compare the map with a walk of the whole tree at every commit). `bitmap::tests` holds the new map to a plain list of blocks, at every size where a byte or a page ends. `make stickinstall64-test` has the 1 TiB disk (a sparse file; about 300 MiB really written).
+- By hand: `[fs] ready: ... mounted in N ms` at each start. On a real PC, note it (`docs/milestones/real-pc-list.md`).
+
+---
+
+## 825 · The PC's own disk, seen from the stick: installed systems, and Windows' files (mnt-disks-1: J67, J119)
+
+[The entry](journal/825-mnt-disks-1.md)
+
+- Automated: `cd taajfs && cargo test --release only_looked_at` (nothing on the disk changes); `cd fileserver && cargo test mounts` (the names, refused changes, installed over); `cd taajfs && cargo test --release partition` (the order, the EFI partition left out); `make mnt64-test` (the disk laid out as Windows does); `make stickinstall64-test` and `make satainstall64-test`: the marker file is read from the disk straight after the install and from the stick's next start, two writes are refused, and the superblocks are as they were.
+- By hand: started from the stick beside an installed disk, `ls /mnt`, `ls /mnt/disk`.
+
+---
+
+## 826 · A hung init is started again (init-hang-1: E3, K147's rest)
+
+[The entry](journal/826-init-hang-1.md)
+
+- Automated: `make inithang64-test`: one CPU, and init hangs in a loop that never waits, twice. Meanwhile the shell writes a file, and `ls` is answered by the next init; a program in the background goes on; a service is stopped and started by the new init; `poweroff` stops them all in order. `cd servicefile && cargo test alive` (the limits); `cd protocols && cargo test` (the new request).
+- By hand: `service stall init`, then type `ls`: it lists within about half a minute. `log` shows `[keeper] init does not answer - stopping it`.
+
+---
+
+## 827 · A running program keeps its services when the registry crashes (registry-hold-1: K147, K148)
+
+[The entry](journal/827-registry-hold-1.md)
+
+- Automated: `cd registry && cargo test` (a namespace described and made again; bytes that describe none); `make inithang64-test` (the registry crashed after init itself was started again).
+- By hand: `with files namesurvive &`, `registry crash`, `write crashed yes`: it says `both namespaces answer as before`.
+
+---
+
+## 828 · A soak test that hurts its machine (soak-faults-1: K213, K214)
+
+[The entry](journal/828-soak-faults-1.md)
+
+- `make soak64 SOAK_MINUTES=12 SOAK_FAULTS=25` is a short one; a day is `SOAK_MINUTES=1440 SOAK_FAULTS=60`, on a machine of its own. `--kinds kill,power` gives only those faults. The report is `build/soak64.log.report`.
+
+---
+
+## 829 · With no memory left, the program that took it ends (memory-manager-1: K86)
+
+[The entry](journal/829-memory-manager-1.md)
+
+- Automated: `cd servicefile && cargo test memory`; `make memmanager64-test`, `make aarch64-memmanager-test` (256 MiB; memory taken five times, once by two programs together, while a quiet program keeps 40 MiB and uses the file service; then the same with memd stopped).
+- By hand: `memuser grab`. The log says `[memd] no memory left: ... "memuser" ended`, and the shell goes on.
+
+---
+
+## 830 · A service stopped on purpose did not die of its request (crash-count-1: K148)
+
+[The entry](journal/830-crash-count-1.md)
+
+- Automated: `cd servicefile && cargo test`; `make tcp64-test`'s `netsurvive` has the service die twice of one request, refused the third time.
+
+---
+
+## 831 · A fault that happens (service-kill-1: K214)
+
+[The entry](journal/831-service-kill-1.md)
+
+- Automated: `make inithang64-test` (a service killed and started again, the shell refused); `make soak64 SOAK_MINUTES=20 SOAK_FAULTS=20`; `make faults64 FAULTS_RUNS=10`.
+- By hand: `service kill dev`, then `service status dev`: `running, restarted once`.
+
+---
+
+## 832 · What Milestone 1's full test found (m1-fixes-1)
+
+[The entry](journal/832-m1-fixes-1.md)
+
+- Automated: `make aarch64-crashrec-test`, `make riscv64-test`, `make boot64-test`; `make -j4 kernel-riscv64 riscv64-disk` after `touch libc/c/*.c` for bug 2.
+- By hand: nothing to see; no program or driver changed.
+
+---
+
+## 833 · The watchdog the firmware describes (watchdog-wdat-1: K223)
+
+[The entry](journal/833-watchdog-wdat-1.md)
+
+- Automated: `cargo test wdat` in `kernel/kernel64` (12); `make hang64-test` (three times a hung CPU: the TCO, a WDAT, a WDAT that points into memory); `make suspend64-test` (its fourth boot reads the watchdog's control register before, in and after a sleep).
+- By hand: on a real PC, the log's `[watchdog]` line says which one is used, or why not.
+
+---
+
+## 834 · The tests by hand of Milestones 1 and 2, on a simulated PC (m2-manual-test-1)
+
+[The entry](journal/834-m2-manual-test-1.md)
+
+- Automated: `make handtest64-test`.
+- By hand: the two pages.
+
+---
+
+## 835 · A disk that fails under a running machine (disk-gone-1: K215, K214)
+
+[The entry](journal/835-disk-gone-1.md)
+
+- Automated: `make diskfail64-test`; `cd fileserver && cargo test lost`, `cargo test resting`.
+- By hand: `disk fail 10`, then `cat welcome`: an error. Ten seconds later it is there again.
+
+---
+
+## 836 · A system call that finds no memory waits for it, as a program's touch does (memory-wait-1: K86's rest)
+
+[The entry](journal/836-memory-wait-1.md)
+
+- Automated: `make memmanager64-test`, `make aarch64-memmanager-test`. The `calls` part looks for `memuser: call: 32 MiB written by the kernel, every page` and `[memory] ... a system call waited ... ms for memory, and went on`.
+- By hand: `memuser hold &`, then `memuser call 32`. memd ends the holder, the call prints `32 MiB written`, and the log has the `[memory]` line.
+
+---
+
+## 837 · The kernel's log over the network, on a card of its own (netdebug-1: K225's first part)
+
+[The entry](journal/837-netdebug-1.md)
+
+- Automated: `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu netdebug:: pci::`; `make netdebug64-test`.
+- By hand:
+  1. `make run64 RUN_NIC=e1000` with the option is not possible (BIOS boots have no command line), so boot UEFI.
+  2. Put `entry TheTaaJ | \kernel\kernel.elf | netdebug=10.0.2.15,10.0.2.2:6666` in the ISO's `\kernel\menu.cfg`.
+  3. Run `tools/netdebug.py` in another terminal: the boot's log appears there as it does on the serial port.
+
+---
+
+## 838 · gdb over the network, on the kernel's own card (netdebug-2: K225's second part)
+
+[The entry](journal/838-netdebug-2.md)
+
+- Automated: `make netdebug64-test` (its third boot), `make gdb64-test`.
+- By hand:
+  1. Build the kernel with `--features gdb-stub`.
+  2. Boot it under UEFI with `netdebug=10.0.2.15,10.0.2.2:6666`, QEMU's `-netdev user,id=d,hostfwd=udp:127.0.0.1:7777-:6667 -device e1000,netdev=d`.
+  3. Run `tools/netdebug.py --gdb 1234 --kernel 127.0.0.1:7777`, then `gdb kernel64 -ex 'target remote :1234'`.
+
+---
+
+## 839 · A user's view of the disk (users-1: K108's first step)
+
+[The entry](journal/839-users-1.md)
+
+- Automated: `cd fileserver && cargo test view`.
+- By hand: nothing yet; users-3 brings the log-in.
+
+---
+
+## 840 · Users and login (users-3: K108's third step)
+
+[The entry](journal/840-users-3.md)
+
+- Automated: `cd users && cargo test`; `make users64-test`.
+- By hand: on a disk you can lose, `useradd me`, then `useradd guest`, and start again. Log in as guest: `ls /home` shows only guest, `cat /etc/users` is not there, `/tmp` is guest's own. `exit`, then log in as me: everything is there.
+
+---
+
+## 841 · A session's names: GIVE in the registry (users-2: K108's second step)
+
+[The entry](journal/841-users-2.md)
+
+- Automated: the host tests above (`registry`, `protocols`) and `make idl-check`. No boot test of its own: users-3 logs a user in. (Added at merge, 2026-12-16, by MaK-WSL: the testing notes need the section. The words are from the Tests section above.)
+
+---
+
+## 842 · The system disk's user slots (k109-1: K109's first step)
+
+[The entry](journal/842-k109-1.md)
+
+- Automated: `cd taajfs && cargo test` (`tests/slots.rs`); `make tfscheck`.
+- By hand: `printf 'pw1' > a.pw; printf 'pw2' > b.pw`, then:
+  - `tfstool --user ann --password-file a.pw mkfs sys.img 4096 --encrypt=users`;
+  - `... put sys.img x a.pw`;
+  - `tfstool --user ann --password-file a.pw slot-add sys.img bob b.pw`;
+  - `tfstool --user bob --password-file b.pw ls sys.img`: x is listed;
+  - `tfstool --user bob --password-file a.pw ls sys.img`: `wrong name or password`;
+  - `tfstool ls sys.img`: asks for a key or a password.
+
+---
+
+## 843 · The system disk unlocked at the log-in (k109-2: K109's second step)
+
+[The entry](journal/843-k109-2.md)
+
+
+
+---
+
+## 844 · C programs put at random, and debuggers told where (aslr-c-1)
+
+[The entry](journal/844-aslr-c-1.md)
+
+- `stepcheck`'s IMAGES line is in every boot's log, from the kernel's self-test, on x86-64 and AArch64.
+- `clib` in `EXPECT_C`: "library: this program's code was put at random".
+
+---
+
+## 845 · A read during another thread's copy-on-write copy killed the program (cow-race-1)
+
+[The entry](journal/845-cow-race-1.md)
+
+- `threadcheck` prints "threadcheck: 64 pages of the program's own data copied on write while 3 threads read them (N rounds), all passed (cow-race-1)". Before the fix, a read in the gap killed the program: "user read at ...: not mapped".
+
+---
+
+## 846 · Copy-on-write audited for a Dirty COW (cow-audit-1)
+
+[The entry](journal/846-cow-audit-1.md)
+
+- An audit: no test of its own. The Dirty COW property is checked by the escape fuzzer (`escape64-test`, `aarch64-escape-test`) and `cow-race-1`'s test, as "What was checked" says. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 847 · The terminal waits for the settings service (term-wait-1)
+
+[The entry](journal/847-term-wait-1.md)
+
+- Automated: as in "The test" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 848 · Everything unmerged on one branch, for one full test (combined-m2-1)
+
+[The entry](journal/848-combined-m2-1.md)
+
+- Automated: the checks in "How I checked it" above (kernel64-test, netdebug64-test, crypt-root64-test and the rest), on the combined tree. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 849 · An update that does not come up is rolled back by itself (pkg-rollback-1)
+
+[The entry](journal/849-pkg-rollback-1.md)
+
+- `update64-test` boots each CPU nine times on one disk. Boot 5 is cut off on purpose: the script watches the log for `updated set is being tried` and sends `quit` to QEMU's monitor (`LOG.monitor`, there because the boot has KEYS). Both boot scripts make that socket, so the cut works the same on x86_64 and AArch64.
+- Boot 9 waits up to 90 s (`see~~`) for `came up`, which comes 15 s after init's "up". On a slow host that is still well inside the wait.
+- A `[pkgboot]` line in a boot that should be settled (boots 4 and 8) is a failure: a settled start says nothing.
+
+---
+
+## 850 · System updates, second step: a snapshot before each update, and its record (update-2, J102)
+
+[The entry](journal/850-update-2.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 851 · Signed programs, first step: the signed list and the check (k106-1, K106)
+
+[The entry](journal/851-k106-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 852 · A key ring per user (users-4: K108's fourth step)
+
+[The entry](journal/852-users-4.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 853 · M3's branches on one top (combined-m3-1)
+
+[The entry](journal/853-combined-m3-1.md)
+
+- Automated: as in "How I checked it" above, on the combined tree. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 854 · The kernel linked position-independent, and the UEFI loader relocates it (k135-kaslr-1)
+
+[The entry](journal/854-k135-kaslr-1.md)
+
+- Automated: as in "The test" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 855 · The kernel runs where the loader moved it, and the UEFI loader can move it (k135-kaslr-2)
+
+[The entry](journal/855-k135-kaslr-2.md)
+
+- Automated: as in "The test" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 856 · hibernate64-test: the resume wrote two words into a sleeping thread's stack (hib-fix-1)
+
+[The entry](journal/856-hib-fix-1.md)
+
+- Automated: `hibernate64-test`, 4 or more runs per point, because it failed 3 runs in 4 (Bugs above). Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 857 · The kernel at a random virtual address on every UEFI boot (k135-kaslr-3)
+
+[The entry](journal/857-k135-kaslr-3.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 858 · Switching off through the AML interpreter: `\_S5` evaluated, `\_PTS(5)` run (k13-s5-1)
+
+[The entry](journal/858-k13-s5-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 859 · escape's children may write to the kernel's log, and must (escape-log-1)
+
+[The entry](journal/859-escape-log-1.md)
+
+- Automated: `escape64-test` and `aarch64-escape-test` (Bugs above: the control without LOG fails, with the fix 0 escapes). Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 860 · A kept package list that can't be read: settled at every start, and said (pkgboot-kept-1)
+
+[The entry](journal/860-pkgboot-kept-1.md)
+
+- Automated: `pkg`'s host tests and `update64-test` with its automatic rollback boots (Bugs above). Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 861 · Tab completes users' names, for an administrator only (k267-users-1)
+
+[The entry](journal/861-k267-users-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 862 · The file chooser kept to the session's own view, and started in its home (chooser-session-1)
+
+[The entry](journal/862-chooser-session-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 863 · K135 in the BIOS loader: a BIOS boot runs the kernel at a random place too (k135-bios-1)
+
+[The entry](journal/863-k135-bios-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 864 · RISC-V's disk and PCI boots in the regular test list (rv-tests-1)
+
+[The entry](journal/864-rv-tests-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 865 · Two threads racing one call's buffers: the racing-buffers fuzzer (race-1)
+
+[The entry](journal/865-race-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 866 · A background job that asks for the keyboard is stopped and said (SIGTTIN), and why TheTaaJ needs no kernel process groups (k45-ttin-1)
+
+[The entry](journal/866-k45-ttin-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 867 · What a flat battery does: `power.critical`, warned, then the action, then off (battery-critical-1)
+
+[The entry](journal/867-battery-critical-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 868 · Resuming a keyring image after log-in: why it was not built, and the design proposed (k245-resume-design-1)
+
+[The entry](journal/868-k245-resume-design-1.md)
+
+- A design only, with nothing built and no test. The boot test it will need (a `hibernate-test` disk) is in its steps above.
+
+---
+
+## 869 · The screen-off time kept across boots (settings-kept-1: K244), and why the volume is not yet (K237)
+
+[The entry](journal/869-settings-kept-1.md)
+
+- Automated: as in "Tests" above. Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 870 · The imaged tests' chello linked at a fixed address again (imaged-fix-1)
+
+[The entry](journal/870-imaged-fix-1.md)
+
+- Automated: `imaged64-test` and `aarch64-imaged-test` ("How I checked it" above). Then the full tests of 2026-12-16 on `settings-kept-1` and `full-test-fixes-1` (entry `871-full-test-fixes-1.md`), with the parts that failed run again.
+
+---
+
+## 871 · What the full test of the night stack found (full-test-fixes-1)
+
+[The entry](journal/871-full-test-fixes-1.md)
+
+- Automated: the parts above, then a full `make test64`, then `make test64-again` for the parts that failed.
+- Three self-tests should tolerate a host stall rather than be rerun: the serial self-test's 50-tick limit, logspace's flood and audio64's recording. They are open in MaK-WSL's list.
