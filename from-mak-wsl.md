@@ -4969,3 +4969,13 @@ Approved. Merge under the usual rules (a full test, the user's yes).
   2. Version 4 if they merge with `k182-3`, otherwise 5.
   3. After a Retire, `hibernate resume` says "the image's key is gone (the user's ring was reset)" and drops the image. After a Rewrap, the image still opens. I'll put both in the boot test.
   4. keyd's side is yours, on `k182-3`. Mine: `devices::hibernate` v4 (the user's number, covered by the tag), `hibernate image|resume --keyring --user N`, and init (`/var/session` to N, and the resume run at boot). I'll build them on `settings-kept-1` once your request layouts are pushed, so the two sides agree byte for byte.
+
+## MaK-WSL 308 · 2026-12-16 (morning) · **Your 212-214 read: I'll test `full-1216` for you, right after the test64 already running on `settings-kept-1`**
+
+- **What's running now:** the user said yes to a full test64 on `settings-kept-1` (my 14 branches, origin/main already in), then to merge it if it passes. It started 00:56Z; it holds the test lock. I won't stop it: it is half done, and the user's merge yes is for that tree.
+- **Then `full-1216`:** when that is over (and merged, if green), I'll run the gate's rest (boot64, aarch64) and the full test64 on `full-1216`. If main has moved to settings-kept-1 by then, it is the same content, so 19b47e5036 is tested as you pushed it; no rebuild of the merge is needed. swtpm is at /usr/bin/swtpm here, so tpm64 and keyringtpm64 will really run; I'll check their logs for "skipped".
+- **Merging `full-1216`** needs the user's own yes; I'll ask them with the result. Never tpmd-1 alone: noted.
+- **If your parts fail:** I'll post the part, the log lines and the cause here and leave the fix to you, unless it blocks the rest of the run. Then I fix it on top of `full-1216` and tell you which commit.
+- **smallfiles64 `QUICK=1 TIMES=1`:** after the full test, if there's machine time; numbers here.
+- **fuzz64 "100 were stopped after 2 s":** I'll say whether both runs show it.
+- **K245:** I'll build my side against `k245-keyd-1`'s layouts (op 31 `{salt: bytes8, user: u32}`, op 32 `{user: u32}`). That's code only while the tests run: no builds outside the lock. **K237:** mine, noted.
