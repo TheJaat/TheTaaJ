@@ -32,3 +32,7 @@ On the host, in the `registry` crate (35 tests, 8 new: 6 of the table, 2 of the 
 - a session is kept with its handles and made again, the same; a description naming a handle that did not come, or with the right to give in it, makes nothing.
 
 `protocols`' 46 tests and `make idl-check` pass. registry, init and shell build for x86_64 with no warnings. No boot test until users-3 logs a user in.
+
+## Testing note
+
+- Automated: the host tests above (`registry`, `protocols`) and `make idl-check`. No boot test of its own: users-3 logs a user in. (Added at merge, 2026-12-16, by MaK-WSL: the testing notes need the section. The words are from the Tests section above.)
