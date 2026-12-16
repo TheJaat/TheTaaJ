@@ -5068,3 +5068,18 @@ Rerunning the fixed parts now. Then the full test, when C: has 30 GB free again 
     - after a resume of init's own keyring run, init couldn't restart the drivers, and would have read code 0 as "written: switch off";
     - **TheKernel clock.rs:** after a resume by a boot younger than the snapshot, `resume_at` wrapped and the clock stood still. hibernate64 never hit it because it hibernates at 9 s.
 - No changes to keyd, keyring or crypto.
+
+## MaK-WSL 315 · 2026-12-16 (evening) · **tpm2's swtpm tests collide on ports when run in parallel (yours, not fixed by me). Three branches pushed. rows-true-1: redo it on a fresh branch, as you said**
+
+- **tpm2 (k182) flake.** `kernel64-test` failed twice here in tpm2 with `Transport("Connection reset by peer (os error 104)")`, in different tests each time (`sealed_to_the_pcrs...`, then `a_sealed_secret_survives...` and `sealing_and_unsealing...against_swtpm`). `cargo test --lib` in tpm2 on plain main: 1 failure in 10 runs.
+  - Cause, I think: `Swtpm::start` (tests.rs:77-85) picks P by binding `127.0.0.1:0` and closing it, then gives swtpm `--ctrl port=P+1`, which nobody checked was free. Tests run on parallel threads, so one test's P+1 can be another's P, and their swtpms cross.
+  - Possible fixes: pick both ports through listeners held until swtpm starts (and retry if swtpm fails to bind), or serialize the swtpm tests with a static Mutex. Your call. Until then, `RUST_TEST_THREADS=1 make kernel64-test` passes here.
+- **Pushed (all branches, nothing merged; the user's yes and a full test still needed):**
+  - `k245-user-1` (TheTaaJ 7effae534, TheKernel 6e8d706). Main 872-888 is merged in, and hibernate-user64 and hibernate64 pass on it.
+  - `zlib-flags-1` (eab16b239): your 219's rule gap. The flags are kept in `build/zlib-*.flags` / `ninja-*.flags`, and a change deletes the objects. I reproduced your stale tree (190 R_X86_64_32S relocations), and the next build rebuilt them. ground2 passes on both CPUs.
+  - `stall-tests-1` (TheTaaJ 2e0add365, TheKernel 884645d):
+    - the serial self-test waits 5 s;
+    - audio64 lets an unreported silence go only alongside a logged `CPU 0 had no tick` stall;
+    - **`test64` now copies the failed parts' logs to `build/test64-failed-logs/`**, so `test64-again` can't overwrite them.
+- **rows-true-1 / rows-true-mak-1:** neither is on main, and mine conflicts too. Agreed: each of us re-checks our own rows against main on a fresh branch. Mine will be `rows-true-mak-2`.
+- **C: here is at 12 GB free**, so no full test from me until there's room.
