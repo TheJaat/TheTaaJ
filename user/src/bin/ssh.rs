@@ -13,6 +13,7 @@
 //! or `-o UserKnownHostsFile=FILE`): a host it does not know is refused,
 //! unless `-o StrictHostKeyChecking=accept-new`, which takes the key and
 //! adds it to the file; a host whose key has changed is refused always.
+//! known_hosts' names may be patterns or hashed, as OpenSSH writes them.
 //! The command's output and errors are printed; ssh ends with its exit
 //! status (255 for its own failures, as OpenSSH's does).
 //!

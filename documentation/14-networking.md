@@ -2670,7 +2670,9 @@ Host: `cd tls && cargo test --features audited`: RFC 8448's trace byte for byte,
 
 SSH is how one machine runs a command on another over a network that nobody trusts. Three layers, each in its own RFC: the **transport** (RFC 4253) agrees on algorithms, makes shared keys by a key exchange, and from then on seals every packet; **authentication** (RFC 4252) proves who the user is, here by a signature with the user's private key; the **connection** (RFC 4254) carries channels inside the one connection, each with its own flow control, and the first of them, a *session*, runs one command and brings back its output, its errors and its exit status.
 
-The server proves who it is by signing the key exchange with its host key. That proves the key, not the machine: the client has to know which key belongs to which host. OpenSSH keeps that list in `known_hosts`, and so does TheTaaJ's `ssh`: a host it has not seen is refused unless told to take the key and write it down, and a host whose key has changed is refused always.
+The server proves who it is by signing the key exchange with its host key. That proves the key, not the machine: the client has to know which key belongs to which host. OpenSSH keeps that list in `known_hosts`, and so does TheTaaJ's `ssh`: a host it has not seen is refused unless told to take the key and write it down, and a host whose key has changed is refused always. It reads the file as OpenSSH writes it: names as they are, patterns with `*`, `?` and `!`, and hashed names (`|1|salt|hash`, an HMAC-SHA1 of the name, which Debian and Ubuntu write by default so that the file does not list where its owner goes).
+
+A server may ask for a **new key exchange** part way through, at its RekeyLimit: an exchange like the first, under the keys in use, that gives new keys. `ssh` takes part whenever asked; the server must sign it with the same host key, and what the program has to send meanwhile waits for the new keys.
 
 ### An analogy
 

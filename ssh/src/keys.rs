@@ -1,14 +1,17 @@
 //! Keys as OpenSSH keeps them in files: an Ed25519 private key
 //! (`ssh-keygen -t ed25519`'s "OPENSSH PRIVATE KEY", PROTOCOL.key), a
 //! public key's line (`ssh-ed25519 AAAA... comment`), and known_hosts
-//! (sshd(8), "SSH_KNOWN_HOSTS FILE FORMAT") - the plain form, a line per
-//! host. Not here: keys with a passphrase (bcrypt-pbkdf), other key
-//! types, known_hosts' hashed names (`|1|`) and patterns with `*`/`?`/`!`.
+//! (sshd(8), "SSH_KNOWN_HOSTS FILE FORMAT"): a line per host, its names
+//! as they are, as patterns with `*`, `?` and `!`, or hashed
+//! (`|1|`, HashKnownHosts; ssh-hosts-1). Not here: keys with a
+//! passphrase (bcrypt-pbkdf) and other key types.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crypto::hmac::hmac;
+use crypto::sha1::Sha1;
 use crypto::{ct, Suite};
 
 use crate::wire::{self, Reader};
@@ -237,7 +240,7 @@ pub fn known(file: &str, host: &str, port: u16, key: &[u8; 32]) -> Known {
             let Some(next) = words.next() else { continue };
             first = next;
         }
-        if !first.split(',').any(|pattern| pattern.eq_ignore_ascii_case(&name)) {
+        if !names(first, &name) {
             continue;
         }
         let (Some(kind), Some(data)) = (words.next(), words.next()) else { continue };
@@ -254,6 +257,64 @@ pub fn known(file: &str, host: &str, port: u16, key: &[u8; 32]) -> Known {
     } else {
         Known::Unknown
     }
+}
+
+/// Whether a known_hosts line's first field names `name` (`host_name`'s
+/// form). A hashed field is one name: `|1|SALT|HASH`, HASH being
+/// HMAC-SHA1 keyed with SALT of the name in lower case, both base64 and
+/// 20 bytes. Otherwise a list of patterns, split by commas: the name
+/// matches one, and no pattern with `!` before it.
+fn names(field: &str, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if let Some(rest) = field.strip_prefix("|1|") {
+        let Some((salt, hash)) = rest.split_once('|') else { return false };
+        let (Some(salt), Some(hash)) = (unbase64(salt), unbase64(hash)) else { return false };
+        if salt.len() != 20 || hash.len() != 20 {
+            return false;
+        }
+        let mut ours = [0u8; 20];
+        hmac::<Sha1>(&salt, name.as_bytes(), &mut ours);
+        return ours[..] == hash[..];
+    }
+    let mut yes = false;
+    for pattern in field.split(',') {
+        match pattern.strip_prefix('!') {
+            Some(not) if like(not.as_bytes(), name.as_bytes()) => return false,
+            Some(_) => {}
+            None => yes |= like(pattern.as_bytes(), name.as_bytes()),
+        }
+    }
+    yes
+}
+
+/// A pattern against a name, in ASCII case: `*` any run of characters,
+/// `?` any one.
+fn like(pattern: &[u8], name: &[u8]) -> bool {
+    // The last `*` and where in the name it was tried: on a mismatch it
+    // takes one more character. Linear in practice, never exponential.
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&name[n]) => {
+                p += 1;
+                n += 1;
+            }
+            _ => match star {
+                Some((at, from)) => {
+                    star = Some((at, from + 1));
+                    p = at + 1;
+                    n = from + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
 }
 
 /// The line to add for a host's key.
@@ -299,5 +360,69 @@ mod tests {
         let line = known_line("10.0.2.2", 2222, &key);
         assert_eq!(known(&line, "10.0.2.2", 2222, &key), Known::Yes);
         assert!(line.starts_with("[10.0.2.2]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"));
+    }
+
+    /// Lines OpenSSH 10.2's `ssh-keygen -H` hashed, of "example.org" and
+    /// "[10.0.2.2]:2222".
+    #[test]
+    fn hashed_names_as_openssh_writes_them() {
+        const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGQOjCQsx17RgcmP4ieWlLJgpMkLen+tQPfJLyR3/jG6";
+        let key = from_blob(&unbase64(&KEY[12..]).unwrap()).unwrap();
+        let file = alloc::format!(
+            "|1|HzyJAEh4qPXoNZctbTfkB6i9hlQ=|M1jfYaS2KxuyESoGoqWKgOTiQkE= {KEY}\n|1|qSxLGhNKV0AzmZeJvyUYQw4E8Do=|tdtP5yWr36N1uT+o0VatL/yt2dw= {KEY}\n"
+        );
+        assert_eq!(known(&file, "example.org", 22, &key), Known::Yes);
+        assert_eq!(known(&file, "Example.ORG", 22, &key), Known::Yes);
+        assert_eq!(known(&file, "example.org", 22, &[7; 32]), Known::Changed);
+        assert_eq!(known(&file, "10.0.2.2", 2222, &key), Known::Yes);
+        assert_eq!(known(&file, "10.0.2.2", 22, &key), Known::Unknown);
+        assert_eq!(known(&file, "example.net", 22, &key), Known::Unknown);
+        // A hash one bit off, a short salt, a field cut short, a list:
+        // none of them names anything.
+        for field in [
+            "|1|HzyJAEh4qPXoNZctbTfkB6i9hlQ=|M1jfYaS2KxuyESoGoqWKgOTiQkI=",
+            "|1|HzyJAEh4qPXoNZctbTfkB6i9hg==|M1jfYaS2KxuyESoGoqWKgOTiQkE=",
+            "|1|HzyJAEh4qPXoNZctbTfkB6i9hlQ=",
+            "|1|HzyJAEh4qPXoNZctbTfkB6i9hlQ=|M1jfYaS2KxuyESoGoqWKgOTiQkE=,example.org",
+        ] {
+            assert!(!names(field, "example.org"), "{field}");
+        }
+    }
+
+    #[test]
+    fn patterns_with_stars_questions_and_nots() {
+        let key = [7u8; 32];
+        let file = alloc::format!(
+            "*.example.org,!bad.example.org {}\n10.0.2.? {}\n[10.0.2.2]:* {}\n",
+            public_line(&key),
+            public_line(&key),
+            public_line(&key)
+        );
+        assert_eq!(known(&file, "www.example.org", 22, &key), Known::Yes);
+        assert_eq!(known(&file, "WWW.Example.org", 22, &key), Known::Yes);
+        assert_eq!(known(&file, "example.org", 22, &key), Known::Unknown);
+        assert_eq!(known(&file, "bad.example.org", 22, &key), Known::Unknown);
+        assert_eq!(known(&file, "10.0.2.9", 22, &key), Known::Yes);
+        assert_eq!(known(&file, "10.0.2.10", 22, &key), Known::Unknown);
+        assert_eq!(known(&file, "10.0.2.2", 2222, &key), Known::Yes);
+        assert_eq!(known(&file, "10.0.2.3", 2222, &key), Known::Unknown);
+        for (pattern, name, yes) in [
+            ("*", "", true),
+            ("", "", true),
+            ("", "a", false),
+            ("a*", "a", true),
+            ("*a", "ba", true),
+            ("*a", "ab", false),
+            ("a*b*c", "aXbYbZc", true),
+            ("a*b*c", "aXbYbZ", false),
+            ("**?", "x", true),
+            ("?", "", false),
+            ("a?c", "abc", true),
+            ("*.*.*", "a..", true),
+        ] {
+            assert_eq!(like(pattern.as_bytes(), name.as_bytes()), yes, "{pattern} {name}");
+        }
+        // Only `!` patterns: nothing is named.
+        assert!(!names("!bad", "good"));
     }
 }
