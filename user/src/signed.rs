@@ -67,6 +67,60 @@ pub fn trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
     (keys, policy)
 }
 
+/// A number that changes whenever anything `Trust::load` reads changes:
+/// /bin/signed, the policy file, and each file in the trusted directory
+/// (its name, size and change stamp - a key added, removed or replaced).
+/// A TaajFS stamp is the commit's generation, so it only grows, and a
+/// file replaced under the same name has a new one. None when that
+/// cannot be told - a file with no stamp (a store that keeps none), or a
+/// request refused for a reason other than its absence: then the caller
+/// loads again every time, never keeping an answer it cannot vouch for.
+/// Taken before `load`, so a change between the two shows next time.
+pub fn fingerprint(files: &Files, root: &str) -> Option<u64> {
+    // FNV-1a, 64-bit: a change detector, not a defence - whoever can
+    // change these files can change what they say, which `load` checks.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for path in [alloc::format!("{root}{}", programs::LIST), alloc::format!("{root}{}", active::POLICY)] {
+        match files.stat_stamped(&path) {
+            Ok((_, _, 0)) => return None,
+            Ok((_, size, stamp)) => {
+                mix(&[1]);
+                mix(&size.to_le_bytes());
+                mix(&stamp.to_le_bytes());
+            }
+            Err(FileError::Refused(Status::NotFound)) => mix(&[0]),
+            Err(_) => return None,
+        }
+    }
+    let directory = alloc::format!("{root}{}", active::TRUSTED);
+    let mut names = Vec::new();
+    match files.list(&directory, |name, _, _| names.push(String::from(name))) {
+        Ok(_) => {}
+        Err(FileError::Refused(Status::NotFound)) => {
+            mix(&[2]);
+            return Some(hash);
+        }
+        Err(_) => return None,
+    }
+    names.sort();
+    for name in names {
+        let (_, size, stamp) = files.stat_stamped(&alloc::format!("{directory}/{name}")).ok()?;
+        if stamp == 0 {
+            return None;
+        }
+        mix(name.as_bytes());
+        mix(&[0]);
+        mix(&size.to_le_bytes());
+        mix(&stamp.to_le_bytes());
+    }
+    Some(hash)
+}
+
 /// What the machine checks programs against.
 pub enum Trust {
     /// No key is trusted: nothing can be checked.

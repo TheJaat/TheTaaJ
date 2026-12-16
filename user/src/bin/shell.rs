@@ -335,6 +335,10 @@ struct Shell {
     /// The file service again, by its read-only channel: what the shell
     /// itself uses - it only ever reads the programs it runs.
     look: Option<Files>,
+    /// Signed programs (K106, k106-2): the keys trusted and /bin/signed,
+    /// loaded at the first program from a file and again whenever
+    /// /bin/signed's change stamp moves.
+    signed: RefCell<Option<(u64, taaj::signed::Trust)>>,
     disk: Option<Disk>,
     /// The current directory: a resolved path from the root, "" for the
     /// root. Only a name - whether it is still there is found out when
@@ -2404,6 +2408,36 @@ impl Shell {
         }
     }
 
+    /// The manifest's names for the program `name`, read into `image`
+    /// (sealed by `program_image`), only if it is signed (K106,
+    /// `taaj::signed`): an unsigned one gets none, said in the log and on
+    /// the screen. A disk with no key trusted checks nothing, as before.
+    /// The size is the file's, asked again: had the file changed since it
+    /// was read, the size or the hash no longer matches the list, and the
+    /// program is not signed - the check fails closed.
+    fn signed_manifest(&self, name: &str, image: Handle) -> Vec<(&'static str, &'static str)> {
+        let path = self.program_path(name);
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return Vec::new() };
+        // Loaded again whenever anything it reads changed - /bin/signed,
+        // the policy, a trusted key added or removed - or when that
+        // cannot be told (no fingerprint): never an old answer kept.
+        let print = taaj::signed::fingerprint(files, "");
+        let mut cached = self.signed.borrow_mut();
+        if print.is_none() || cached.as_ref().is_none_or(|(was, _)| Some(*was) != print) {
+            *cached = Some((print.unwrap_or(0), taaj::signed::Trust::load(files, "")));
+        }
+        let Some((_, trust)) = cached.as_ref() else { return Vec::new() };
+        let size = files.size(&path).unwrap_or(0);
+        match trust.check(&path, image, size) {
+            taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => manifest(name),
+            taaj::signed::Answer::Unsigned(why) => {
+                println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
+                tell!(self, "{name}: not signed ({why}): started with no names\n");
+                Vec::new()
+            }
+        }
+    }
+
     /// The file a program's name means, as a path from the root without
     /// the '/' in front ("" is the root): a name with a '/' in it is a
     /// path from here; a bare name is a file in the root, or else one in
@@ -2606,7 +2640,12 @@ impl Shell {
         // that can only read. (A manifest is for a program from a file:
         // "ls" built into the kernel image would be another program of
         // the same name.)
-        let from_manifest = if image.is_some() { manifest(name) } else { Vec::new() };
+        // Only for a program that is signed (K106): one whose image is
+        // not as the signed list says runs with no names but its own.
+        let from_manifest = match image {
+            Some(image) => self.signed_manifest(name, image),
+            None => Vec::new(),
+        };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
         // output (K?-more-terminals).
@@ -4869,6 +4908,7 @@ fn main() -> i64 {
         command_watches: RefCell::new(Vec::new()),
         disk: service("disk.look").map(Disk::new),
         look: service("files.look").map(|look| taaj::with_mounts(Files::new(look), mount, true)),
+        signed: RefCell::new(None),
         directory: RefCell::new(String::new()),
         redirection: RefCell::new(Redirection::default()),
         jobs: RefCell::new(Vec::new()),
