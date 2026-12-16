@@ -31,6 +31,13 @@
 //! the file service is the only process holding the disk's read-write
 //! channel, so it is.
 //!
+//! A block read with a check (`read_checked_block`) is summed once: the
+//! check it matched is kept with it until its bytes change here (a write)
+//! or it is let go, and a read with the same check sums nothing (J115).
+//! A block let go and read again from the device is summed again - the
+//! check is for what the device holds, and this cache keeps only what it
+//! read, unchanged, or what was written here.
+//!
 //! When full, the block used longest ago makes room (LRU: least
 //! recently used). An index by last use finds it without looking at
 //! every entry (smallfiles-2: the file service's cache grew from 256
@@ -43,7 +50,7 @@ use core::alloc::Layout;
 use core::ptr::NonNull;
 
 use crate::device::{BlockDevice, DeviceError};
-use crate::format::{Block, BLOCK_SIZE};
+use crate::format::{block_check, Block, BLOCK_SIZE};
 
 struct Entry {
     /// Where its bytes are in the arena.
@@ -52,6 +59,10 @@ struct Entry {
     used: u64,
     /// Written here, and not yet to the device.
     dirty: bool,
+    /// The check these bytes were seen to match (`read_checked_block`),
+    /// or were written with (`write_checked_block`): none once they
+    /// change.
+    checked: Option<u32>,
 }
 
 /// The longest run of blocks written in one request: 64 blocks, 256 KiB.
@@ -145,13 +156,21 @@ pub struct Cache<D: BlockDevice> {
     clock: u64,
     hits: u64,
     misses: u64,
+    /// Checked reads answered by a check kept, nothing summed.
+    sums_saved: u64,
 }
 
 impl<D: BlockDevice> Cache<D> {
     /// A cache of up to `capacity` blocks (at least one) over `device`.
     pub fn new(device: D, capacity: usize) -> Cache<D> {
         let capacity = capacity.max(1);
-        Cache { device, blocks: BTreeMap::new(), arena: Arena::new(capacity), order: BTreeMap::new(), capacity, clock: 0, hits: 0, misses: 0 }
+        Cache { device, blocks: BTreeMap::new(), arena: Arena::new(capacity), order: BTreeMap::new(), capacity, clock: 0, hits: 0, misses: 0, sums_saved: 0 }
+    }
+
+    /// Checked reads answered without summing the block: its check kept
+    /// from an earlier read or write (J115).
+    pub fn sums_saved(&self) -> u64 {
+        self.sums_saved
     }
 
     /// Reads answered from memory, and reads that went to the device.
@@ -186,6 +205,7 @@ impl<D: BlockDevice> Cache<D> {
             entry.used = self.clock;
             self.order.insert(self.clock, number);
             entry.dirty |= dirty;
+            entry.checked = None; // new bytes: not yet checked
             return Ok(());
         }
         if self.blocks.len() >= self.capacity {
@@ -204,7 +224,7 @@ impl<D: BlockDevice> Cache<D> {
         // writing them all back makes sure of.)
         let slot = self.arena.take().ok_or_else(|| DeviceError::new("the block cache is full of blocks held to be written"))?;
         self.arena.put(slot, data);
-        self.blocks.insert(number, Entry { slot, used: self.clock, dirty });
+        self.blocks.insert(number, Entry { slot, used: self.clock, dirty, checked: None });
         self.order.insert(self.clock, number);
         Ok(())
     }
@@ -303,6 +323,33 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
             self.device.read_blocks(first + n as u32, &mut buffer[n * size..end * size])?;
             self.misses += (end - n) as u64;
             n = end;
+        }
+        Ok(())
+    }
+
+    /// From memory, a check kept for these bytes answers without
+    /// summing them; else they are summed, and a match is kept. A block
+    /// not here is read from the device and kept, as `read_block` does.
+    fn read_checked_block(&mut self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+        self.read_block(number, buffer)?;
+        let entry = self.blocks.get_mut(&number);
+        if entry.as_ref().is_some_and(|entry| entry.checked == Some(check)) {
+            self.sums_saved += 1;
+            return Ok(true);
+        }
+        let good = block_check(buffer) == check;
+        if let (true, Some(entry)) = (good, entry) {
+            entry.checked = Some(check);
+        }
+        Ok(good)
+    }
+
+    /// Held, as `write_block`, with its check kept: read back, it is not
+    /// summed again.
+    fn write_checked_block(&mut self, number: u32, buffer: &Block, check: u32) -> Result<(), DeviceError> {
+        self.remember(number, buffer, true)?;
+        if let Some(entry) = self.blocks.get_mut(&number) {
+            entry.checked = Some(check);
         }
         Ok(())
     }
@@ -860,5 +907,75 @@ mod tests {
             consistent(&cache);
             assert!(cache.arena.fresh <= 5);
         }
+    }
+
+    // ---- J115: a check kept with the bytes it was seen to match ------------
+
+    #[test]
+    fn a_check_is_kept_only_for_the_bytes_it_matched() {
+        let mut cache = Cache::new(Counting::new(16), 4);
+        let mut block = empty_block();
+        let (one, two) = (filled(1), filled(2));
+        cache.write_block(3, &one).unwrap();
+        cache.flush().unwrap();
+        // Summed once; then kept.
+        assert!(cache.read_checked_block(3, &mut block, block_check(&one)).unwrap());
+        assert_eq!(cache.sums_saved(), 0);
+        assert!(cache.read_checked_block(3, &mut block, block_check(&one)).unwrap());
+        assert_eq!((cache.sums_saved(), block), (1, one));
+        // Another check is not what was kept: summed, and refused - each
+        // time it is asked (a mismatch is never kept).
+        assert!(!cache.read_checked_block(3, &mut block, block_check(&two)).unwrap());
+        assert!(!cache.read_checked_block(3, &mut block, block_check(&two)).unwrap());
+        // New bytes forget the check: the old one no longer matches.
+        cache.write_block(3, &two).unwrap();
+        assert!(!cache.read_checked_block(3, &mut block, block_check(&one)).unwrap());
+        assert!(cache.read_checked_block(3, &mut block, block_check(&two)).unwrap());
+        // A write with its check: read back, nothing summed.
+        let saved = cache.sums_saved();
+        cache.write_checked_block(5, &one, block_check(&one)).unwrap();
+        assert!(cache.read_checked_block(5, &mut block, block_check(&one)).unwrap());
+        assert_eq!(cache.sums_saved(), saved + 1);
+        // And a plain write over it forgets that check too.
+        cache.write_block(5, &two).unwrap();
+        assert!(!cache.read_checked_block(5, &mut block, block_check(&one)).unwrap());
+    }
+
+    #[test]
+    fn a_block_let_go_is_summed_again_from_what_the_device_holds() {
+        // Kept, it is what was read; let go and read again, it is what the
+        // device holds now - damaged underneath, it must fail its check.
+        let mut cache = Cache::new(Counting::new(16), 2);
+        let mut block = empty_block();
+        let good = filled(7);
+        cache.write_block(1, &good).unwrap();
+        cache.flush().unwrap();
+        assert!(cache.read_checked_block(1, &mut block, block_check(&good)).unwrap());
+        cache.device_mut().inner.write_block(1, &filled(8)).unwrap();
+        // Still kept: the bytes read, and their check.
+        assert!(cache.read_checked_block(1, &mut block, block_check(&good)).unwrap());
+        // Two others push it out (a cache of two).
+        cache.read_block(2, &mut block).unwrap();
+        cache.read_block(3, &mut block).unwrap();
+        assert!(!cache.read_checked_block(1, &mut block, block_check(&good)).unwrap(), "damage on the device is found");
+        assert!(!cache.read_checked_block(1, &mut block, block_check(&good)).unwrap(), "and again, from the damaged bytes kept");
+        // So for read_medium (a scrub) and forget_cached (a key let go).
+        // (The damaged bytes read are kept, as read_block keeps them: the
+        // device mended underneath, they are let go first.)
+        cache.device_mut().inner.write_block(1, &good).unwrap();
+        cache.discard(1, 1).unwrap();
+        for forget in [0, 1] {
+            assert!(cache.read_checked_block(1, &mut block, block_check(&good)).unwrap());
+            cache.device_mut().inner.write_block(1, &filled(9)).unwrap();
+            if forget == 0 {
+                cache.read_medium(1, &mut block).unwrap();
+            } else {
+                cache.forget_cached();
+            }
+            assert!(!cache.read_checked_block(1, &mut block, block_check(&good)).unwrap());
+            cache.device_mut().inner.write_block(1, &good).unwrap();
+            cache.discard(1, 1).unwrap();
+        }
+        consistent(&cache);
     }
 }

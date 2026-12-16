@@ -13,7 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::format::{empty_block, Block};
+use crate::format::{block_check, empty_block, Block};
 
 /// What a device reports when a block cannot be read or written: what
 /// failed, and a number the device chose (an OS error code, a disk
@@ -55,6 +55,25 @@ pub trait BlockDevice {
     /// sends a FLUSH, an image file on the host may leave it to the
     /// host, a disk in memory has nothing to do.
     fn flush(&mut self) -> Result<(), DeviceError>;
+
+    /// Block `number` read into `buffer`, and whether its bytes sum to
+    /// `check` (`block_check`) - a metadata block's pointer's check. A
+    /// device that keeps blocks (`Cache`) remembers a check it saw match
+    /// for as long as it keeps those bytes unchanged, and answers again
+    /// without summing them (J115: summing was half of a small file's
+    /// commit on the CPU, most of it on blocks read again from memory).
+    fn read_checked_block(&mut self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+        self.read_block(number, buffer)?;
+        Ok(block_check(buffer) == check)
+    }
+
+    /// `write_block`, from a writer that has summed `buffer` already:
+    /// `check` is `block_check(buffer)`. A device that keeps blocks may
+    /// remember it, so that reading the block back sums nothing.
+    fn write_checked_block(&mut self, number: u32, buffer: &Block, check: u32) -> Result<(), DeviceError> {
+        let _ = check;
+        self.write_block(number, buffer)
+    }
 
     /// Per-user keys (K184): the next write of block `number` is sealed
     /// with `user`'s key (0: the volume's). Only an encrypted device with
@@ -384,6 +403,9 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     }
     fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.0.read_blocks(first, buffer)
+    }
+    fn read_checked_block(&mut self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+        self.0.read_checked_block(number, buffer, check)
     }
     fn blocks(&mut self) -> Option<u32> {
         self.0.blocks()

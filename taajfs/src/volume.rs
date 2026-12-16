@@ -1405,7 +1405,18 @@ impl<D: BlockDevice> Volume<D> {
     /// block has no copy: the block there is another, and its check is
     /// not this one's.)
     fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
-        let primary = self.read(number).and_then(|block| verify(number, check, &block).map(|()| block));
+        let primary = if check == 0 {
+            self.read(number)
+        } else {
+            // The device sums it, or knows it summed these bytes before
+            // (the cache: J115).
+            let mut block = empty_block();
+            match self.device.read_checked_block(number, &mut block, check) {
+                Ok(true) => Ok(block),
+                Ok(false) => Err(Error::Checksum(number)),
+                Err(error) => Err(sealed_error(number, error)),
+            }
+        };
         match primary {
             Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
                 let copy = copy_of(self.sb.total_blocks, number);
@@ -1487,11 +1498,14 @@ impl<D: BlockDevice> Volume<D> {
     /// with a user's key by a hint left from before.
     fn write_keyed(&mut self, number: u32, block: &Block, key: u16) -> Result<u32> {
         self.device.key_block(number, key);
-        self.device.write_block(number, block)?;
         if self.sb.version < VERSION_CHECKSUMS {
+            self.device.write_block(number, block)?;
             return Ok(0);
         }
+        // Summed before it is written, so that the cache keeps the check
+        // with the block and a read of it sums nothing (J115).
         let check = block_check(block);
+        self.device.write_checked_block(number, block, check)?;
         self.written.insert(number, check);
         Ok(check)
     }
@@ -1554,6 +1568,19 @@ impl<D: BlockDevice> Volume<D> {
     /// no slot says less (see `raise_version`).
     fn checksumming(&self) -> bool {
         self.lowest >= VERSION_CHECKSUMS
+    }
+
+    /// The check of `block`, just written by `write` (or `write_meta_at`),
+    /// which gave `summed`: that, where `write` sums what it writes (the
+    /// volume keeps checks), else summed here - a commit's first at
+    /// version 8 may write before the superblock says 8 (J115: the free
+    /// map's blocks were summed twice in every commit).
+    fn written_check(&self, summed: u32, block: &Block) -> u32 {
+        if self.sb.version >= VERSION_CHECKSUMS {
+            summed
+        } else {
+            block_check(block)
+        }
     }
 
     /// The committed tree's root, with the check the superblock carries.
@@ -3961,8 +3988,8 @@ impl<D: BlockDevice> Volume<D> {
             let bits = bits_now(&used, chunk);
             let (number, check) = match moved[chunk - 1] {
                 Some(number) => {
-                    self.write_meta_at(number, &bits)?;
-                    (number, if eight { block_check(&*bits) } else { 0 })
+                    let (_, summed) = self.write_meta_at(number, &bits)?;
+                    (number, if eight { self.written_check(summed, &bits) } else { 0 })
                 }
                 None => old.map(|on_disk| (on_disk.chunks[chunk - 1].0, on_disk.chunks[chunk - 1].1)).expect("an unmoved chunk is on the disk"),
             };
@@ -3973,8 +4000,8 @@ impl<D: BlockDevice> Volume<D> {
                     let group = (chunk - 1) / MAP9_GROUP;
                     let pointer = match moved_groups[group] {
                         Some(number) => {
-                            self.write_meta_at(number, &group_block)?;
-                            (number, block_check(&group_block))
+                            let (_, summed) = self.write_meta_at(number, &group_block)?;
+                            (number, self.written_check(summed, &group_block))
                         }
                         None => old.map(|on_disk| on_disk.groups[group]).expect("an unmoved group is on the disk"),
                     };
@@ -3991,10 +4018,10 @@ impl<D: BlockDevice> Volume<D> {
         }
         let header = if eight { MAP8_HEADER } else { MAP_HEADER };
         used.bits_of(chunk_range(eight, 0), &mut index_block[header..]);
-        self.write_meta_at(index, &index_block)?;
+        let (_, summed) = self.write_meta_at(index, &index_block)?;
         // The superblock's check of it: wanted from the first commit of
         // version 8, which may still write the older layout.
-        let check = block_check(&index_block);
+        let check = self.written_check(summed, &index_block);
         Ok(WrittenMap { index, check, eight, chunks: written, groups: written_groups, used, count })
     }
 
@@ -15190,5 +15217,56 @@ mod tests {
         }
         let (hits, misses) = v.name_cache_counts();
         assert!(hits > misses, "the cache was hardly used: {hits} hits, {misses} misses");
+    }
+
+    // ---- J115: sums made once ---------------------------------------------
+
+    /// Every block written kept, the latest of each number; and every
+    /// superblock written, with the sum of its free map's index as it
+    /// was when that superblock was written.
+    struct Recording {
+        inner: MemDevice,
+        latest: BTreeMap<u32, Block>,
+        supers: Vec<(Superblock, Option<u32>)>,
+    }
+
+    impl BlockDevice for Recording {
+        fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+            self.inner.read_block(number, buffer)
+        }
+        fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+            if number == SUPER_A || number == SUPER_B {
+                let sb = Superblock::parse(&buffer[..]);
+                let index = self.latest.get(&sb.free_map()).map(|block| block_check(block));
+                self.supers.push((sb, index));
+            }
+            self.latest.insert(number, *buffer);
+            self.inner.write_block(number, buffer)
+        }
+        fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn every_superblock_of_version_8_checks_its_free_map_even_in_the_commit_that_raises_it() {
+        // The first commit raising a volume to version 8 writes its free
+        // map while the superblock it replaces still says 7, so `write`
+        // sums nothing; the map's check must be summed anyway (J115:
+        // `written_check`), or that superblock leaves its map unchecked.
+        let mut device = MemDevice::new(4096);
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(Recording { inner: device, latest: BTreeMap::new(), supers: Vec::new() }).unwrap();
+        v.allow_free_map().unwrap();
+        v.put("before", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.allow_checksums().unwrap();
+        v.put("after", &bytes(2 * BLOCK_SIZE, 2)).unwrap();
+        let recording = v.into_device();
+        let eights: Vec<&(Superblock, Option<u32>)> = recording.supers.iter().filter(|(sb, _)| sb.version >= VERSION_CHECKSUMS).collect();
+        assert!(eights.len() >= 3, "{} superblocks of version 8", eights.len());
+        for (sb, index) in eights {
+            assert_ne!(sb.map_check, 0, "a superblock of version {} with its free map unchecked", sb.version);
+            assert_eq!(Some(sb.map_check), *index, "its check is its index's, as written before it");
+        }
     }
 }
