@@ -82,6 +82,11 @@ TheTaaJ's version:
   - So `hibernate::restore` calls `pv_eoi_off_here` (MSR 0) just before the jump, with interrupts off.
   - The resumed image calls `pv_eoi_on_here` again, right after `clock::resume_at`. It registers its own word and zeroes it, since the MSR it inherits from the restoring boot is off.
   - Only x86 hibernates (`arch::hibernate` is x86's), and a restore needs one CPU, so this CPU's word is the only one.
+- TheJat-WSL read these lines and found them correct (mail 242). Two optional points were taken:
+  - a `debug_assert` of the one-CPU rule next to `pv_eoi_off_here`;
+  - `pv_eoi_off_here` turns the global flag off, so the APIC is written until the next `pv_eoi_on_here`. The resumed image therefore logs the "on" line again.
+
+  hibernate64-test, hibernate64-uefi-test and smp64-test passed again with both.
 - The boot log says `[apic] KVM's paravirtual end of interrupt: on (no VM exit to end an interrupt)` once, under KVM. TCG (`TCGTCGTCGTCG`), VMware and real PCs say nothing and write the APIC as before.
 - The host test `kvm_pv_eoi_only_where_kvm_offers_it` checks the decoding: KVM with the bit set, KVM without it, no hypervisor bit, another hypervisor with the same bit set, and a KVM without its leaf of features.
 
