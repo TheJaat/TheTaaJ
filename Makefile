@@ -1985,6 +1985,14 @@ sysinfo64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh x86_64 $(ISO64_IMG) $(SYSINFO64_LOG).disk $(SYSINFO64_LOG).uefi $(OVMF)
 	@echo "sysinfo64-test passed"
 
+# The screen-off time kept (K244, settings-kept-1): read from settingsd,
+# watched, written by `display blank N`, and read again on the next boot.
+SCREENOFF64_LOG = $(BUILD_DIR)/screenoff64.log
+screenoff64-test: iso64 tfstool-rs
+	$(call make-test-disk,$(SCREENOFF64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/screenoff-test.sh $(ISO64_IMG) $(SCREENOFF64_LOG).disk $(SCREENOFF64_LOG)
+	@echo "screenoff64-test passed"
+
 # ACPI thermal zones (K243, thermal-1): fake ones given to QEMU in an
 # SSDT (tools/fake-ssdt.py, -acpitable) - a warm zone's fan and passive
 # cooling, a critical one's clean switch-off through init.
@@ -5663,6 +5671,7 @@ TEST64_PARTS = \
 	sysinfo64-test \
 	aarch64-sysinfo-test \
 	thermal64-test \
+	screenoff64-test \
 	suspend64-test \
 	trace64-test \
 	aarch64-trace-test \

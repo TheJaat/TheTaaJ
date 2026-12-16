@@ -758,6 +758,10 @@ struct Server {
     /// alone, settingsd starting after the display - and watched again
     /// when settingsd is started again (`taaj::settings::Watched`).
     reduce_setting: Option<taaj::settings::Watched>,
+    /// The screen-off time in settingsd (`desktop.screen-off`, K244), the
+    /// same way: read and watched, never waited for. Until it answers the
+    /// default holds (a screen staying on a little longer loses nothing).
+    blank_setting: Option<taaj::settings::Watched>,
     /// A touchscreen's fingers, read as gestures (K232).
     gestures: Gestures,
     /// Super is down and no other key has been since (K233): let go, it
@@ -1530,6 +1534,52 @@ impl Server {
         self.reduce_setting = Some(watched);
     }
 
+    /// Asks settingsd for the screen-off time as kept (K244), and to be
+    /// told when it changes: the answers come in the loop.
+    fn ask_screen_off(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] the screen-off time: no settings to keep it in");
+            return;
+        };
+        let name = gui::idle::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] the screen-off time: asked settingsd ({name})");
+        }
+        self.blank_setting = Some(watched);
+    }
+
+    /// Something from settingsd for the screen-off time: kept, changed,
+    /// none kept (the default), or refused as untrusted text - the time
+    /// left as it is, and said.
+    fn blank_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.blank_setting.as_mut() else { return };
+        let name = gui::idle::SETTING;
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((gui::idle::read_minutes(&text), text)),
+            taaj::settings::Event::Value(None) => {
+                println!("[display] the screen-off time: none kept - {} minutes", gui::idle::DEFAULT_MINUTES);
+                None
+            }
+            taaj::settings::Event::Changed(text) => gui::idle::changed_minutes(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
+                println!("[display] the screen-off time: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
+                None
+            }
+            taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(minutes), _)) => {
+                println!("[display] the screen-off time: {name} says {minutes}");
+                self.set_blank(minutes, false);
+            }
+            Some((Err(why), text)) => println!("[display] the screen-off time: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
     /// Something from settingsd on `channel`: the read's answer, read
     /// untrusted (none kept: animations; not on or off: motion stays
     /// off), a watched change read the same way, or settingsd gone.
@@ -1566,6 +1616,11 @@ impl Server {
     /// settingsd looked for again, when due: watched again, and the value
     /// read back (its answer an event).
     fn setting_retry(&mut self, now: u64) {
+        if let Some(watched) = self.blank_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] the screen-off time: settingsd asked again ({} watched, read back)", gui::idle::SETTING);
+            }
+        }
         let Some(watched) = self.reduce_setting.as_mut() else { return };
         if watched.retry(now) {
             println!("[display] reduce motion: settingsd asked again ({} watched, read back)", animation::REDUCE_MOTION_SETTING);
@@ -1607,8 +1662,19 @@ impl Server {
 
     /// How long without input before the screen goes off, in minutes:
     /// 0 never, at most gui::idle::MOST_MINUTES (K244). Counted from now.
-    fn set_blank(&mut self, minutes: u8) {
+    /// Kept in settingsd when a window asked (`keep`), not when settingsd
+    /// said it.
+    fn set_blank(&mut self, minutes: u8, keep: bool) {
         let minutes = minutes.min(gui::idle::MOST_MINUTES);
+        if keep {
+            if let Some(watched) = self.blank_setting.as_mut() {
+                // The user's choice wins over a read still on its way.
+                watched.forget_read();
+                if !watched.set(&format!("{}={minutes}", gui::idle::SETTING)) {
+                    println!("[display] the screen-off time: settingsd did not take it - not kept");
+                }
+            }
+        }
         self.blanker.set(gui::idle::ticks(minutes, abi::TICKS_PER_SECOND), taaj::ticks());
         if minutes == 0 {
             println!("[display] the screen never goes off by itself");
@@ -3427,6 +3493,7 @@ fn main() -> i64 {
         animated_at: 0,
         reduce_motion: false,
         reduce_setting: None,
+        blank_setting: None,
         gestures: Gestures::default(),
         super_alone: false,
         copy_asked: None,
@@ -3476,6 +3543,7 @@ fn main() -> i64 {
     // in the loop. Startup handle 10, the display's names (its service
     // file's last grant).
     server.ask_reduce_motion(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_screen_off(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The file chooser's channel (K279), its service file's grant after
     // the names.
     server.chooser = taaj::startup_handle(11);
@@ -3522,10 +3590,15 @@ fn main() -> i64 {
         Decisions,
         Pings,
         Setting,
+        BlankSetting,
         Client(usize),
         Choice(usize),
     }
-    const FIXED: usize = 8;
+    // The waits before the windows': messages, keys, windows, the link,
+    // the manager's decisions, pings, and two each for the two settings
+    // watched (a watch's changes and a read's answer): reduce motion and
+    // the screen-off time (K244).
+    const FIXED: usize = 10;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -3554,6 +3627,11 @@ fn main() -> i64 {
         if let Some(watched) = &server.reduce_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::Setting);
+            }
+        }
+        if let Some(watched) = &server.blank_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::BlankSetting);
             }
         }
         for (slot, client) in server.clients.iter().enumerate() {
@@ -3586,6 +3664,7 @@ fn main() -> i64 {
         let due = if server.animations.is_empty() { due } else { due.min(taaj::ticks() + 1) };
         // And settingsd looked for again, if it went.
         let due = server.reduce_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.blank_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
@@ -3664,6 +3743,8 @@ fn main() -> i64 {
                 From::Pings => break,
                 // Reduce motion, as kept or as changed (K231).
                 From::Setting => server.setting_event(waited[ready]),
+                // The screen-off time, as kept or as changed (K244).
+                From::BlankSetting => server.blank_setting_event(waited[ready]),
                 From::Client(slot) => {
                     let choices = server.choices.len();
                     if !server.request(slot) {
@@ -3706,7 +3787,7 @@ fn main() -> i64 {
                 // The screen off when idle (K244): minutes, 0 never.
                 abi::display::BLANK => {
                     println!("[display] a window asked for a setting: {kind} {value}");
-                    server.set_blank(value);
+                    server.set_blank(value, true);
                     continue;
                 }
                 _ => continue,
@@ -3971,7 +4052,7 @@ impl Server {
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             // The screen off when idle (K244): `display blank N`.
-            [abi::display::BLANK, minutes] => self.set_blank(minutes),
+            [abi::display::BLANK, minutes] => self.set_blank(minutes, true),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {
                 mouse.acceleration.set_level(level);
                 self.acceleration = level;

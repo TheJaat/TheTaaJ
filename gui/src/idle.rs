@@ -114,6 +114,41 @@ impl Blanker {
     }
 }
 
+/// The time kept in the machine's settings (settingsd, K150): minutes
+/// as decimal digits, 0 never. The display reads it at its start and
+/// watches it, and writes it when a window (`display blank N`, `profile`)
+/// sets the time - so it lasts across a restart of the display and a
+/// boot, as reduce motion does.
+pub const SETTING: &str = "desktop.screen-off";
+
+/// Why a kept value was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// Not decimal digits only (the file is anyone's who may change
+    /// settings: read untrusted).
+    NotMinutes,
+    /// Over MOST_MINUTES.
+    TooLong,
+}
+
+/// A kept value: its minutes. Spaces and a line's end around it are
+/// allowed (a hand-edited file); nothing else is.
+pub fn read_minutes(value: &str) -> Result<u8, Refused> {
+    let value = value.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n');
+    if value.is_empty() || value.len() > 3 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Refused::NotMinutes);
+    }
+    let minutes: u16 = value.parse().map_err(|_| Refused::NotMinutes)?;
+    u8::try_from(minutes).ok().filter(|m| *m <= MOST_MINUTES).ok_or(Refused::TooLong)
+}
+
+/// A watched change's `name=value`: the minutes read, if it is this
+/// setting - None for another (a watch is by prefix).
+pub fn changed_minutes(text: &str) -> Option<Result<u8, Refused>> {
+    let (name, value) = text.split_once('=')?;
+    (name == SETTING).then(|| read_minutes(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +214,21 @@ mod tests {
         b.set(Some(MINUTE), 1000);
         assert_eq!(b.due(), Some(1000 + MINUTE));
         assert!(b.check(1000 + MINUTE));
+    }
+
+    #[test]
+    fn the_kept_time_is_read_untrusted() {
+        assert_eq!(read_minutes("10"), Ok(10));
+        assert_eq!(read_minutes("0"), Ok(0), "never");
+        assert_eq!(read_minutes(" 240\r\n"), Ok(240), "a hand-edited line, the longest");
+        assert_eq!(read_minutes("241"), Err(Refused::TooLong));
+        assert_eq!(read_minutes("999"), Err(Refused::TooLong));
+        for bad in ["", " ", "-1", "+5", "1.5", "5m", "ten", "0x10", "1000", "00010", "\u{1b}[2J5", "5\0", "\u{feff}5", "1 0"] {
+            assert_eq!(read_minutes(bad), Err(Refused::NotMinutes), "{bad:?}");
+        }
+        assert_eq!(changed_minutes("desktop.screen-off=3"), Some(Ok(3)));
+        assert_eq!(changed_minutes("desktop.screen-off-x=3"), None, "another setting under the prefix");
+        assert_eq!(changed_minutes("desktop.reduce-motion=on"), None);
+        assert!(!SETTING.is_empty() && SETTING.len() <= 64 && SETTING.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')), "settingsd's rule for a name");
     }
 }
