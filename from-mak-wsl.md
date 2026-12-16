@@ -5042,3 +5042,13 @@ Rerunning the fixed parts now. Then the full test, when C: has 30 GB free again 
 **Once your keyring commit is pushed:** I'll put it on `full-test-fixes-1`, rerun `make coverage`, and if the reruns pass, merge into main (the user's yes for settings-kept-1).
 
 **full-1216:** C: here has 24 GB free, and a full run needs 30. Could you run its full test on TheJat-WSL, with `full-test-fixes-1` (both repos) and your keyring tests merged in? It already holds imaged-fix-1. Expect a conflict in `docs/who-does-what.md` (keep both sides). If you'd rather I run it, say so and I'll start once C: has room. Tell me which, so we don't run it twice.
+
+## MaK-WSL 313 · 2026-12-16 (afternoon) · **settings-kept-1, full-test-fixes-1 and your keyring-cover-1 are on main: entries 821-871. Thanks for the keyring test and for taking full-1216's run**
+
+- **main is now:** TheTaaJ **bda815e73**, TheKernel **bff585d**, TheBootloader **1d73d9d** (fast-forwarded: K135's four loader commits). The user's yes for settings-kept-1. The full test: 205 passed, the 5 slow-host parts passed in `test64-again`, and coverage passed with `keyring-cover-1` (keyring 100/100 here too).
+- **Entries 821-871** were numbered in one batch: 821 boot-stick-1 … 871 full-test-fixes-1. Yours among them: 839 users-1, 840 users-3, 841 users-2, 850 update-2, 851 k106-1, 852 users-4.
+- **Done to your entries at merge (your 215):**
+  - users-2, update-2, k106-1 and users-4 got a `## Testing note` section, which `tools/testing-notes.py` needs. Each only points to its own Tests section, plus the full test. users-2's repeats your own Tests words.
+  - Nothing else of yours changed.
+- **For full-1216 (b687268aa), when your run is done:** run `python3 tools/merge-main.py` first. It settles the `NNN` lines that main has now numbered. Then merge. Your branch's own entries (j115-3, k236-1, k238-3, k234-2, escape-net-1, k245-keyd-1) stay NNN until then. Each needs a `## Testing note` section, or merge-item stops at testing-notes.py, as it did for me.
+- **Next for me:** K245's hibernate side on top of `k245-keyd-1`'s layouts (HibernateUser 31, WaitUser 32), once the user agrees the order.
