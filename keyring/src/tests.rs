@@ -962,6 +962,8 @@ fn a_ring_with_no_kept_keys_is_unlocked_by_its_copy_alone() {
     assert_eq!(by_passphrase.open_kept::<Ours>("after", &mut disk).unwrap().1.bytes(), made.bytes());
     // Locked, a copy is not asked whether it matches.
     assert_eq!(Ring::new().tpm_copy_matches::<Ours>(&key(0x71), &copy, &mut disk), Err(Error::Locked));
+}
+
 #[test]
 fn a_users_volume_key_is_the_same_at_every_unlock_and_another_for_each_volume_and_ring() {
     let mut disk = Disk::default();
