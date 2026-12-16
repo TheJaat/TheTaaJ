@@ -36,6 +36,12 @@ pub struct Given {
     /// Not to pass on the right to write the kernel's log (K111), which
     /// the program is otherwise given if this one has it.
     pub no_log: bool,
+    /// This program's names (its channel to the registry,
+    /// startup::SERVICES) handed down, so the new one has the services
+    /// this one has and no more - as libc's posix_spawn does. Without
+    /// it, it gets none (git-login-1: git started for its credentials
+    /// needs its files and /dev).
+    pub services: bool,
 }
 
 impl Given {
@@ -45,7 +51,7 @@ impl Given {
         let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
         let copy = |handle: Option<Handle>| handle.and_then(|handle| crate::duplicate(handle, rights).ok());
         let output = copy(crate::stdout());
-        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), stopped: false, no_log: false }
+        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), stopped: false, no_log: false, services: false }
     }
 }
 
@@ -54,6 +60,15 @@ impl Given {
 /// `given` are handed over: they are not this program's any more,
 /// whether it started or not.
 pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, String> {
+    start_with_environment(name, arguments, &[], given)
+}
+
+/// `start`, the program given `environment` too - `NAME=value` words
+/// (abi::init::ENVIRONMENT), which C programs read as their environ:
+/// git-remote-http hands git's own on to the `git credential` it starts
+/// (git-login-1), so that `git -c credential.helper=...` holds there.
+/// None at all is no environment, as `start` gives.
+pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&str], given: Given) -> Result<Handle, String> {
     let close_given = || {
         for handle in [given.output, given.input, given.error].into_iter().flatten() {
             let _ = crate::close(handle);
@@ -98,15 +113,28 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
         }
     };
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];
-    let Some(length) = abi::arguments::encode(arguments.iter().copied(), &mut encoded) else {
+    let Some(mut length) = abi::arguments::encode(arguments.iter().copied(), &mut encoded) else {
         let _ = crate::close(image);
         close_given();
         return Err(String::from("arguments too long"));
     };
+    if !environment.is_empty() {
+        let mut words = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        let mut packed = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        let packed_length = abi::arguments::encode(environment.iter().copied(), &mut words)
+            .and_then(|words_length| abi::init::pack(&encoded[..length], &words[..words_length], &mut packed));
+        let Some(packed_length) = packed_length else {
+            let _ = crate::close(image);
+            close_given();
+            return Err(String::from("arguments and environment too long"));
+        };
+        encoded[..packed_length].copy_from_slice(&packed[..packed_length]);
+        length = packed_length;
+    }
     let mut flags = 0u64;
-    // The handles in the flags' order (STDOUT, STDIN, STDERR, GROUP), after the
-    // image; the reply's last. SCREEN brings no handle: it says what the
-    // output is.
+    // The handles in the flags' order (STDOUT, SERVICES, STDIN, STDERR,
+    // GROUP), after the image; the reply's last. SCREEN brings no
+    // handle: it says what the output is.
     let mut handles: Vec<Handle> = alloc::vec![image];
     if let Some(output) = given.output {
         flags |= abi::startup::STDOUT;
@@ -114,6 +142,13 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
             flags |= abi::startup::SCREEN;
         }
         handles.push(output);
+    }
+    if given.services {
+        let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
+        if let Some(registry) = crate::services().and_then(|services| crate::duplicate(services.handle(), rights).ok()) {
+            flags |= abi::startup::SERVICES;
+            handles.push(registry);
+        }
     }
     if let Some(input) = given.input {
         flags |= abi::startup::STDIN;
@@ -138,7 +173,8 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
         kind: abi::init::IMAGE
             | abi::init::REPLY
             | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 }
-            | if given.stopped { abi::init::STOPPED } else { 0 },
+            | if given.stopped { abi::init::STOPPED } else { 0 }
+            | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT },
         flags: flags as u16,
         name,
         directory: "",

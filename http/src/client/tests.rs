@@ -239,6 +239,26 @@ fn a_307_sends_the_same_post_again_where_it_points() {
 }
 
 #[test]
+fn a_login_goes_with_a_redirect_only_within_its_origin() {
+    let login = |c: &mut Client<Fake>, url: &str| {
+        let request = Request::get("/repo").with("Authorization", "Basic bWU6c2VjcmV0");
+        c.fetch(at(url), request, 1 << 20, Context::SameSite, 0, NOW, &join, &mut |_| {}).unwrap();
+    };
+    // The same origin: kept.
+    let (mut c, world) = client(vec![answer("301 Moved\r\nLocation: /repo/", ""), ok("")]);
+    login(&mut c, "https://h.org/repo");
+    assert!(world.borrow().seen[1].1.contains("\r\nAuthorization: Basic bWU6c2VjcmV0\r\n"), "{}", world.borrow().seen[1].1);
+    // Another host, another port, or down to plain HTTP: left out.
+    for location in ["https://other.org/repo", "https://h.org:8443/repo", "http://h.org/repo"] {
+        let (mut c, world) = client(vec![answer(&format!("302 Found\r\nLocation: {location}"), ""), ok("")]);
+        login(&mut c, "https://h.org/repo");
+        let world = world.borrow();
+        assert!(world.seen[0].1.contains("Authorization:"), "the first request has it");
+        assert!(!world.seen[1].1.contains("Authorization"), "{location}: {}", world.seen[1].1);
+    }
+}
+
+#[test]
 fn too_many_redirects_and_a_place_it_cannot_join_are_errors() {
     let loops: Vec<Step> = (0..=REDIRECTS_MAX).map(|_| answer("302 Found\r\nLocation: /again", "")).collect();
     let (mut c, _) = client(loops);

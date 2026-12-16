@@ -4426,9 +4426,9 @@ mail64-test: iso64 cprogs64 tfstool-rs
 # host's `git http-backend` (kernel64/scripts/git-http-test.sh).
 .PHONY: githttp64-test
 GITHTTP64_LOG = $(BUILD_DIR)/githttp64.log
-githttp64-test: iso64 git64 tfstool-rs
+githttp64-test: iso64 git64 cprogs64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-http-test.sh $(ISO64_IMG) $(GITHTTP64_LOG).disk $(GITHTTP64_LOG) $(GIT_X86_DIR)/git $(USER_BIN)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-http-test.sh $(ISO64_IMG) $(GITHTTP64_LOG).disk $(GITHTTP64_LOG) $(GIT_X86_DIR)/git $(USER_BIN) $(C_BIN)/sh
 	@echo "githttp64-test passed"
 else
 	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1

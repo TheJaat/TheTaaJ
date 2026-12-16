@@ -192,8 +192,15 @@ impl<C: Connector> Client<C> {
             let answer = self.exchange(&to, &request, most, context, deadline, now)?;
             let Some(location) = answer.location() else { return Ok((to, answer)) };
             let next = join(&to, location).ok_or_else(|| Error::Location(String::from(location)))?;
-            let Some(again) = redirect::follow(&request, answer.status, &next.target) else { return Ok((to, answer)) };
+            let Some(mut again) = redirect::follow(&request, answer.status, &next.target) else { return Ok((to, answer)) };
             log(&format!("{to} redirects ({}) to {next}", answer.status));
+            // A login is for the origin it was given to: not sent on to
+            // another host or port, nor from HTTPS to plain HTTP (git-login-1,
+            // as curl does - a redirect must not hand it to whoever the
+            // Location names).
+            if next.origin() != to.origin() {
+                again.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+            }
             // Led to another host: as far as its cookies can tell, the
             // request comes from another site (RFC 6265bis, 5.2.1: a
             // redirect chain is as cross-site as its most).
