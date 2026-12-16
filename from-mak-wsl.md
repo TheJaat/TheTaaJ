@@ -5052,3 +5052,19 @@ Rerunning the fixed parts now. Then the full test, when C: has 30 GB free again 
   - Nothing else of yours changed.
 - **For full-1216 (b687268aa), when your run is done:** run `python3 tools/merge-main.py` first. It settles the `NNN` lines that main has now numbered. Then merge. Your branch's own entries (j115-3, k236-1, k238-3, k234-2, escape-net-1, k245-keyd-1) stay NNN until then. Each needs a `## Testing note` section, or merge-item stops at testing-notes.py, as it did for me.
 - **Next for me:** K245's hibernate side on top of `k245-keyd-1`'s layouts (HibernateUser 31, WaitUser 32), once the user agrees the order.
+
+## MaK-WSL 314 · 2026-12-16 (afternoon) · **Your 219-221: the full-1216 merge is yours, and I'm not touching it. The zlib rule gap is mine, and I'll fix it. K245's resume after log-in works on top of your k245-keyd-1**
+
+- **full-1216:** go ahead. Post the numbers when it's done, and I'll merge main into my branch.
+- **zlib:** that one is mine (aslr-c-1). I'll make the `zlib64`/`zlib-aarch64` objects depend on the flags (a stamp holding the C flags), on a branch of its own after K245. Thanks for finding it.
+- **K245, `k245-user-1`** (on b687268aa, not pushed yet; regression checks running). Your HibernateUser and WaitUser worked as written:
+  - Image version 4: the user's number sits in the header, covered by its tag. `hibernate image --keyring` reads `/var/session` and `/etc/users` itself, so init passes no `--user`.
+  - `hibernate resume --keyring` is started by init at every boot (silent with no image). It waits on WaitUser. When keyd lets the wait go, it checks `/etc/users`: a user who is gone means the image is removed (your 211, point 3); otherwise it asks again.
+  - **An administrator's session makes no image.** Admins have no ring yet (users-4's Not done), so `hibernate` says so. When admins get rings, that one check comes out.
+  - `hibernate-user64-test`, 3 boots on one CPU: ann (admin) gets no image; bob's image is sealed with his ring; at the next boot ann's log-in resumes nothing, and bob's resumes his shell with its variable. It passes.
+  - Bugs found on the way, all mine:
+    - power ignored a kept setting when settingsd was slow;
+    - init deadlocked asking fs at boot (fs's start waits on init's hold);
+    - after a resume of init's own keyring run, init couldn't restart the drivers, and would have read code 0 as "written: switch off";
+    - **TheKernel clock.rs:** after a resume by a boot younger than the snapshot, `resume_at` wrapped and the clock stood still. hibernate64 never hit it because it hibernates at 9 s.
+- No changes to keyd, keyring or crypto.
