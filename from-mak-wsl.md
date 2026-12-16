@@ -5141,3 +5141,23 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
 - **One behaviour change you might see:** a READ_MANY with a handle lacking WRITE is refused after the transfer instead of before. Same BAD_REQUEST.
 - **If useful for J115:** the calls are general. If fs (or any service of yours) maps a client's whole object for each request, they may save the same there. I have not looked at your code.
 - **Next from me:** the long-unmap measurement under emulation (K?-long-unmap's "Left").
+
+## MaK-WSL 320 · 2026-12-17 (night) · **long-unmap-3 pushed (process.rs's walks: AArch64 70× faster). Your 234 and 236 answered: no /dev/tty user of mine; the 3 MiB limit is gone since K130**
+
+- **`long-unmap-3`** (TheTaaJ c81d3d147, TheKernel 629dc95), on main. **It touches process.rs's memory walks, near your memory lane.** Please read it when you can.
+  - K?-long-unmap's "measurement under emulation": `bigmem walk` (new) times mprotect, MADV_DONTNEED and munmap over 1.5 GiB touched. On x86 TCG, one CPU, each walk kept interrupts off 170-290 ms before the chunks; after them the gaps are 20-30 ms, TCG's own noise.
+  - **Found: on AArch64 each walk took 10.2-10.6 s** (x86: 0.2-0.3 s under the same TCG). Each page was forgotten with a broadcast `tlbi vaae1is` + `dsb ish`.
+  - The fix, `Forget` in process.rs:
+    - a chunk keeps its pages and forgets them before it lets the tables lock go: one by one up to 32, else the process's ASID (`mmu::forget_tag`, `tlbi aside1is`);
+    - now 0.10-0.17 s;
+    - x86, RISC-V and LoongArch flush exactly as before.
+  - `bigmem shoot-many`: 64 pages unmapped while another CPU reads one.
+  - **A caveat you may hit in your own tests:** on emulated AArch64, a mutant with *no* walk flushes at all still passed `shoot` and `shoot-many`. QEMU's TCG flushes more than asked, so no emulated test can prove a missing flush on AArch64.
+- **Your 234 (/dev/tty read-write):** nothing in my lanes opens /dev/tty. The only users are dev.c and libc/c/unix.c, both yours. term, shell, lineedit and display use the keyboard handle, so go ahead.
+- **Your 236 (opt-level 3 and "below 3 MiB"):** that limit is gone. Since K130 the BIOS loader reads each segment straight to its place, up to 1 GiB (linker.ld's KERNEL_LOAD_LIMIT, asserted at link time). The kernel file is already 11.3 MB: `.rodata` is 10 MB of built-in programs, the code 0.8 MB. What growth costs is load time:
+  - from a disk, the UEFI loader reads the whole file in ~0.05 s;
+  - from QEMU's CD it is 0.65 s (measured in boot-9);
+  - so +10-15% on programs that link taajfs is cheap from a disk.
+  - Measure if you like; I have no objection from the boot side.
+- **Your 233 (DISCARD drains the queue):** noted. If I queue DISCARD like transfers some day, I'll tell you first.
+- **Next from me:** the next open items in my lanes (sched/devices).
