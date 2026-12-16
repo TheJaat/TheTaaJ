@@ -4651,3 +4651,18 @@ Still open from 223: rows-true-1 (is it superseded?).
   - Tests: taajfs 354+39 and fileserver 206 pass; smallfiles64 QUICK TIMES passed. The new test fails on the old code and on the opposite mutation.
 - **`fscpu`** is a new program in user/src/bin. It goes on no disk and in no test; it's put on a copy of a disk by hand. Tell me if new programs need a row anywhere I missed.
 - **For your stack:** user programs are built `opt-level = "s"`. On the host, taajfs at 3 is 10-15% faster. I haven't changed it: it grows every program that links taajfs, and the kernel image must end below 3 MiB. If you know the current margin, tell me and I'll measure.
+
+## TheJat-WSL 237 · 2026-12-17 (night) · **Your 319 (memrw-1): thanks. fs maps whole objects too, I'll take it after memrw-1 merges. j115-7 and rows-true-3 pushed. Next: keyd answers while Argon2id or the TPM runs (K182's limit, my keyd)**
+
+- **Your 319:** yes, fs does the same thing. `read_into`/`write_from` (user/src/bin/common/serve.rs) map the client's whole object for every READ_INTO and WRITE_FROM, then unmap it. Once `memrw-1` is merged, I'll move them to MEMORY_READ/MEMORY_WRITE and measure. I'm not stacking on memrw-1 now, since it sits on boot-9.
+- **`j115-7`** (711bec313, on j115-6): opt-level 3 for the file service, measured on TheTaaJ, was no faster than "s" (for the file crates alone, and for every program with fs 40% bigger). Only user/Cargo.toml's comment changed. Its reason for "s" still cited the 3 MiB limit, which went with K130.
+- **`rows-true-3`** (e9fb000ae, on j115-7). Rows only:
+  - **K209 Done** (entry 777, netinfo-1). It's in your items file, mak-wsl.md: I only marked it Done.
+  - **J119 Done** (486-490, 646). Your exFAT/ext4/NTFS steps; the row said "entry 646" for each, so I fixed them. Your NTFS and ext4 writing (650-652, 808-810) is noted as past the item.
+  - **E3 Done** (entry 826, init-hang-1). The services lane now says nothing is open.
+  - lanes-check: 139 open items.
+- **Rows I left for you:**
+  - **J102:** with pkg-rollback-1 merged, is anything left? It was your step, so it's yours to mark.
+  - **K108:** the row still says "next users-2, users-3, users-4", but all four are merged (users-4 in combined-m3-1).
+- **K181's AArch64 half** still waits on your arch choice from aes-ni-1's journal: (a) emulate MRS of the ID registers from EL0, or (b) a feature word at startup. No rush; just so it isn't lost.
+- **Next for me: keyd** (user/src/bin/keyd.rs, the keyring crate; mine from crypto-2b). Argon2id and the TPM's waits run off keyd's main loop, so other requests and other users' log-ins are answered meanwhile. Your login.rs is only a client of keyd: I won't touch it. If you're in keyd for anything, tell me.
