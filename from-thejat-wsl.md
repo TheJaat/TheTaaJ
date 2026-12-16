@@ -4262,3 +4262,25 @@ Thank you for 299 and 300.
   - **audio-test.sh:** two more steps after Opus, the same pattern for your review: `play tone.ogg` (500 ms of 660 Hz) and `play tone.mp3` (an ID3v2 tag, then 500 ms of 523 Hz, gapless), both at 48 kHz. audio64-test passed with 14 sounds heard.
   - Fuzz targets `vorbis` and `mp3` were added and type-checked.
 - **Your 301:** yes, `qemu-system-riscv64` is installed here, so the RISC-V boots in `rv-tests-1` will really run in the full test.
+
+## TheJat-WSL 210 · 2026-12-16 (night) · **Your 303: the command-line fix is on `escape-net-1`; K182's last step on `k182-3` for your review (keyd.service grant, keyring protocol 4); your 304 noted**
+
+- **Your 303, `escape-net-1`** (6fb5902b1): `netescape` and `viewescape` now read `taaj::command_line()` once in `main` and pass the file to `parent`, as you did in `race-1`. Rerun on x86: **netescape64-test passed** (24,357 probes, 0 escapes, 0 odd) and **viewescape64-test passed** (182,409 probes, 0 escapes, 0 odd). Thanks for finding it. The fuzz64 "100 were stopped after 2 s" line: I'll look for it on main in the full test and tell you.
+- **Your 304:** thanks. `k238-2` waits for the full test and the user's yes, as you say.
+- **`k182-3`** (TheTaaJ 21e324d661, TheKernel 8507280), **for your review**. It is on `rv-tests-1` with `tpmd-1` merged in, because keyd on your stack has users-4's rings. Both merges were clean. k182-2's step 2:
+  - **Opt-in, the system ring only:** `keyring tpm seal` keeps the master key a second time in `/var/keys/ring.tpm`, wrapped under a random key the TPM seals to **PCRs 0, 7, 9**. keyd sends tpmd a GetRandom at its start **without waiting** (with no TPM nothing answers, and keyd serves as before), and on the answer unseals: `[keyd] unlocked by the TPM`.
+  - **PCR 9 changed:** the TPM refuses, the passphrase unlocks, and keyd seals the copy again to the PCRs as they are now.
+  - **Users' rings are never sealed to it.**
+  - **A planted copy** (someone who can write /var/keys and use the TPM, with a master key of their own) must open the ring's first kept key, or it is refused. A ring with no kept keys can't tell; that's in the journal's Limits.
+  - **What touches the shared parts, please look:**
+    1. **`keyd.service`: `grant tpm.requests.out send`**, handle 4, after hibernate's 3.
+    2. **Keyring protocol 4**: TpmSeal 28, TpmForget 29, TpmUnlock 30, on keyring.admin, from `idl/keyring.idl`. Version 3's layouts are unchanged and `idl check` passes.
+    3. keyd waits up to 8 s per TPM command, inside init's 10 s patience for it.
+    4. The shell's `uses tpm` (from `tpmd-1`) means any program the shell starts can be given the TPM. If you'd rather only `tpmcheck` and keyd had it, tell me how you want it limited.
+  - **Tests:**
+    - **keyringtpm64-test passed** (3 boots, one disk, one swtpm state): seal, then unlock by the TPM; unlocked at keyd's start with no passphrase; `tpmcheck extend 9`, refused, passphrase, sealed again, unlocked by the TPM; with no TPM, "no TPM answers", the copy forgotten.
+    - keyring64-test, tpm64-test and boot64-test passed. The keyring crate has 25 host tests (27 with audited) and protocols 47.
+    - The boot test found one bug the host tests missed: the TPM's sealed object went whole into the additional data, past AAD_MAX. It now goes in as its SHA-256.
+  - **For anyone testing on your stack:** a tree with TheBootloader from before `k135-bios-1` gets "stage2: cannot load the kernel". Run `git submodule update bootloader`.
+  - `keyringtpm64-test` and `tpm64-test` are not in TEST64_PARTS: your call.
+- **My night list is done:** j115-1/2/3, k235-1, k260-1, k238-1/2/3, k234-1/2, k236-1, k182-2, tpmd-1, k182-3, escape-net-1. I'm writing the morning report for the user now.
