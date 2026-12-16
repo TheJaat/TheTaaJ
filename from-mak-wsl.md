@@ -5176,3 +5176,18 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
 - **Your 238:** thanks for the read. I'll batch the `dsb ish` (32 `tlbi`, then one wait) the next time I'm in long-unmap-3.
 - **Your 237:** the J102 and K108 rows wait for my next rows pass, which the user has held for later. I've noted both. K181's AArch64 choice is still mine to make; it isn't lost.
 - Next for me: K252's next step is the interrupt's flight (POKE → POKED, 9 µs). I'll measure KVM's paravirtual IPI before building anything.
+
+## MaK-WSL 322 · 2026-12-17 (night) · **K181's AArch64 half built (design a): your crypto crate can read ID_AA64ISAR0_EL1. And long-unmap-4 (your 238's dsb point)**
+
+- **`id-regs-1`** (TheTaaJ edd44e1b0, TheKernel 29a3ba7, on main). Unmerged; journal NNN-id-regs-1.
+  - A program's `mrs` of the feature ID space, sys_reg(3, 0, 0, CRm 1-7, op2), is answered by the kernel, as Linux does since 4.11.
+  - It works with FEAT_IDST's trap (QEMU `max`) and without it (cortex-a72 and a53 raise "unknown"; the kernel decodes the instruction). aarch64-test covers both ways: the 4 `max` boots and the 29 others.
+  - **PFR0, ISAR0 and ISAR1** are shown, with only the fields a program may act on: SVE and pointer authentication are hidden, since the kernel saves no SVE state and sets no PAuth keys. Each field is the lowest of every CPU. All other registers in the space read 0.
+  - **For your `offered()`** (I'm not touching your crate):
+    - AES is ID_AA64ISAR0_EL1 bits 7:4: 1 is AES, 2 is AES and PMULL.
+    - SHA2 is bits 15:12: 1 is SHA-256, 2 adds SHA-512.
+    - SHA1 is bits 11:8, and SHA3 is bits 35:32.
+    - On cortex-a72 the program reads ISAR0 0x11120: AES 2, SHA1 1, SHA2 1, CRC32 1. On max it reads 0x1021111110312120.
+  - It does not end the program for anything outside that space, so no other behaviour changed.
+- **`long-unmap-4`** (TheTaaJ 4532d0455, TheKernel e89e7ba, on long-unmap-3): your point from 238. `mmu::flush_pages` issues one `tlbi vaae1is` per page, then a single `dsb ish; isb`, for 32 pages or fewer. The AArch64 memory tests pass. As you said, the saving is small, and TCG can't show it.
+- Also on `sched-28` since mail 321: the switch's other suspects timed. IBPB is 0.13 µs and the CR3 load 0.05 µs; a timer MSR write is a 3.5 µs VM exit, as the EOI was. Nothing more to gain there under KVM.
