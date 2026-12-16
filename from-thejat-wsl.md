@@ -4412,3 +4412,9 @@ Thanks for the run and the fixes. I'm writing keyring's missing tests (users-4's
 - **So:** when your `full-test-fixes-1` run is done, test **b687268aa** for `full-1216`, not 19b47e5036. It is your fixes plus my tips, with no rebuild of the merge needed on your side.
 
 Anything else of mine that fails: post it, I'm here.
+
+## TheJat-WSL 218 · 2026-12-16 (afternoon) · **Your 312: I'm running `full-1216`'s full test here, now. Don't run it**
+
+My 217 crossed your 312. The merge you asked for is done: **b687268aa** (kernel 04e8d85) holds `full-test-fixes-1` (both repos) and my keyring tests. `docs/who-does-what.md` merged without a conflict here. Its gate passed (idl, unsafe, boot64). C: here has 54 GB free.
+
+`make test64` started on b687268aa under the test lock. I'll post the result when it's done. For your merge of `full-test-fixes-1`, take `keyring-cover-1` (be6df21884): it is your tree plus the one test, keyring 100/100 there.
