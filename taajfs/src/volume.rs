@@ -72,6 +72,12 @@ use crate::query::{built_in_kind, Field, Indexed, Plan, Query};
 /// is read unchecked.
 type Ptr = (u32, u32);
 
+/// Blocks freed that wait before a commit tells them to the device in
+/// one go (J117, j117-batch-1): 256, 1 MiB. A file of that much removed
+/// is told at the next commit, as before; small removes are told in
+/// batches, in fewer requests, the runs merged.
+pub const DISCARD_BATCH: usize = 256;
+
 /// The most blocks `read_at` asks the device for at once: 256 KiB.
 const READ_RUN_MAX: usize = 64;
 
@@ -942,10 +948,14 @@ pub struct Volume<D: BlockDevice> {
     /// free map: the scrub's once the superblock is on the disk.
     scrub_pending: Option<ScrubLog>,
     /// Whether the blocks commits free are told to the device (J117,
-    /// `set_discard`), and those the last commit freed: told at the next
-    /// commit, if still free then.
+    /// `set_discard`), and those the last commit freed: they may be told
+    /// from the next commit on, if still free then.
     discarding: bool,
     freed: Vec<u32>,
+    /// Blocks freed by commits before the last, waiting to be told
+    /// together once there are `discard_batch` (see `commit_as`).
+    waiting: BTreeSet<u32>,
+    discard_batch: usize,
     /// The quotas (version 18, J117) as the tree read as has them: each
     /// owner's limits and use. None: the volume keeps none.
     quotas: Option<BTreeMap<u32, Quota>>,
@@ -1263,6 +1273,8 @@ impl<D: BlockDevice> Volume<D> {
             scrub_pending: None,
             discarding: false,
             freed: Vec::new(),
+            waiting: BTreeSet::new(),
+            discard_batch: DISCARD_BATCH,
             quotas: None,
             over_quota_allowed: false,
             compression: false,
@@ -3483,19 +3495,43 @@ impl<D: BlockDevice> Volume<D> {
     /// The same, saying which version of the format the volume now is.
     ///
     /// Discarding (J117): the blocks this commit frees are remembered,
-    /// and the ones the commit before freed are told to the device - once
+    /// and the ones commits before it freed are told to the device - once
     /// this commit is on the medium, and only those still free. Not this
     /// commit's own: until the next one, the other superblock slot still
     /// names the tree before, which `check::repair` falls back to.
+    ///
+    /// They are told together, once `discard_batch` blocks wait (j117-batch-1):
+    /// a commit that frees a few blocks - a file removed - paid a request
+    /// of its own to the disk for them, ~50 us of a remove's ~390 on
+    /// TheTaaJ, and making files sent none at all (what a commit frees,
+    /// the next takes again). Waiting longer is as safe. After this commit
+    /// the slots name its tree and the one before; every block that tree
+    /// reaches is marked used until a commit drops it (`update_free_map`,
+    /// and a rebuild walks the committed tree), so those of its blocks
+    /// free now are exactly the ones this commit freed - which wait
+    /// another round. Any other block waiting and free now is in neither
+    /// tree; one given out since is used, and left out.
     fn commit_as(&mut self, new_root: Ptr, version: u32) -> Result<()> {
         let before = self.discarding.then(|| self.used.clone());
         self.commit_now(new_root, version)?;
         if let Some(before) = before {
             let freed = self.used.freed_since(&before);
             let told = core::mem::replace(&mut self.freed, freed);
-            self.discard_free(told.into_iter());
+            self.waiting.extend(told);
+            if self.waiting.len() >= self.discard_batch {
+                let waiting = core::mem::take(&mut self.waiting);
+                let fallback: BTreeSet<u32> = self.freed.iter().copied().collect();
+                self.discard_free(waiting.into_iter().filter(|n| !fallback.contains(n)));
+            }
         }
         Ok(())
+    }
+
+    /// How many blocks freed wait before they are told to the device
+    /// together (J117; DISCARD_BATCH unless set): 1 tells them at the
+    /// first commit they may be.
+    pub fn set_discard_batch(&mut self, blocks: usize) {
+        self.discard_batch = blocks.max(1);
     }
 
     /// Tells the device the blocks of `blocks` (in order) that are free,
@@ -3527,6 +3563,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn set_discard(&mut self, on: bool) {
         self.discarding = on;
         self.freed.clear();
+        self.waiting.clear();
     }
 
     /// Every free block told to the device (J117, `fstrim`'s pass), but
@@ -13352,6 +13389,7 @@ mod tests {
     fn blocks_a_commit_frees_are_discarded_at_the_next_commit_if_still_free() {
         let mut v = checked();
         v.set_discard(true);
+        v.set_discard_batch(1); // each commit tells what may be told
         v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
         v.put("a", &bytes(40 * BLOCK_SIZE, 2)).unwrap();
         let blocks = data_of(&mut v, "a");
@@ -13941,6 +13979,12 @@ mod tests {
         inner: MemDevice,
         unflushed: usize,
         discarded: u64,
+        /// Discard requests (each run one).
+        requests: u64,
+    }
+
+    fn watched(blocks: u32) -> Watched {
+        Watched { inner: MemDevice::new(blocks), unflushed: 0, discarded: 0, requests: 0 }
     }
 
     impl BlockDevice for Watched {
@@ -13969,6 +14013,7 @@ mod tests {
                 }
             }
             self.discarded += u64::from(count);
+            self.requests += 1;
             self.inner.discard(first, count)
         }
         fn discards(&mut self) -> bool {
@@ -13981,14 +14026,27 @@ mod tests {
 
     #[test]
     fn a_discard_comes_after_both_trees_let_go_and_every_write_is_durable() {
-        let device = MemDevice::new(4096);
-        let mut device = Watched { inner: device, unflushed: 0, discarded: 0 };
+        // Each commit's discards (batch 1, with whole-volume trims among
+        // them), and batched (j117-batch-1): blocks that waited several
+        // commits, told with no trim to tell them first. Small batches:
+        // these few files free the same blocks over and over, and a set
+        // of DISCARD_BATCH different ones is never reached here (the test
+        // of small removes reaches it, through Watched too).
+        for batch in [1, 4, 16] {
+            discards_are_safe_with_batches_of(batch);
+        }
+    }
+
+    fn discards_are_safe_with_batches_of(batch: usize) {
+        let mut device = watched(4096);
         format(&mut device, 4096).unwrap();
         // Through the block cache, as the file service has it: held
         // writes are what could be in flight.
         let mut v = Volume::mount(crate::Cache::new(device, 64)).unwrap();
         v.allow_checksums().unwrap();
         v.set_discard(true);
+        v.set_discard_batch(batch);
+        let trims = batch == 1;
         let mut x = 99u64;
         let mut next = |n: u64| {
             x ^= x << 13;
@@ -14013,7 +14071,7 @@ mod tests {
                         v.delete_snapshot(&old).unwrap();
                     }
                 }
-                4 if step % 25 == 4 => {
+                4 if trims && step % 25 == 4 => {
                     v.trim().unwrap();
                 }
                 5 => {
@@ -14029,20 +14087,68 @@ mod tests {
                 }
             }
         }
+        let by_commits = v.device.device().discarded;
+        if !trims {
+            assert!(by_commits > 100, "batches of {batch}: only {by_commits} blocks discarded by commits");
+        }
         v.trim().unwrap();
         let cache = v.into_device();
         let mut device = cache.into_device();
-        assert!(device.discarded > 500, "only {} blocks discarded", device.discarded);
+        assert!(device.discarded > 500, "batches of {batch}: only {} blocks discarded", device.discarded);
         let report = crate::check::check(&mut device.inner).unwrap();
-        assert!(report.is_clean(), "{:?}", report.problems);
+        assert!(report.is_clean(), "batches of {batch}: {:?}", report.problems);
+    }
+
+    #[test]
+    fn small_removes_wait_and_are_told_together_in_fewer_requests() {
+        // The same removes, each its own commit, told at each commit and
+        // in batches: the batches send far fewer requests, nothing until
+        // DISCARD_BATCH blocks wait, and in the end the same blocks.
+        let run = |batch: usize| {
+            let mut device = watched(4096);
+            format(&mut device, 4096).unwrap();
+            let mut v = Volume::mount(device).unwrap();
+            v.allow_checksums().unwrap();
+            v.set_discard(true);
+            v.set_discard_batch(batch);
+            for n in 0..120 {
+                v.put(&format!("f{n}"), &bytes(2 * BLOCK_SIZE, n as u8)).unwrap();
+            }
+            let start = v.device.requests;
+            let mut quiet = 0;
+            for n in 0..120 {
+                v.delete(&format!("f{n}")).unwrap();
+                if v.device.requests == start {
+                    quiet = n + 1;
+                }
+            }
+            // The rest told: batches of one from here.
+            v.set_discard_batch(1);
+            v.put("y", b"y").unwrap();
+            v.put("z", b"z").unwrap();
+            let requests = v.device.requests - start;
+            let free = |v: &Volume<Watched>, n: u32| v.used.get(n as usize) == Some(false);
+            let told: Vec<u32> = (FIRST_DATA..4096).filter(|&n| free(&v, n) && discarded(&v.device.inner, n)).collect();
+            let mut device = v.into_device();
+            let report = crate::check::check(&mut device.inner).unwrap();
+            assert!(report.is_clean(), "{:?}", report.problems);
+            (requests, quiet, told)
+        };
+        let (each, each_quiet, each_told) = run(1);
+        let (batched, batched_quiet, batched_told) = run(DISCARD_BATCH);
+        assert!(each >= 100, "{each} requests, one a commit");
+        assert!(each_quiet <= 2, "told from the second commit on, not after {each_quiet}");
+        assert!(batched * 10 <= each, "{batched} requests batched, {each} one a commit");
+        assert!(batched_quiet >= 20, "batched, the first request after {batched_quiet} removes");
+        assert!(each_told.len() > 240, "{} free blocks told", each_told.len());
+        assert_eq!(batched_told, each_told, "the same free blocks told in the end");
     }
 
     // ---- the whole-volume trim in steps (fstools-1) -------------------------
 
     #[test]
     fn a_trim_in_steps_with_commits_between_tells_no_block_a_tree_needs() {
-        let device = Watched { inner: MemDevice::new(4096), unflushed: 0, discarded: 0 };
-        let mut device = device;
+        let mut device = watched(4096);
         format(&mut device, 4096).unwrap();
         let mut v = Volume::mount(crate::Cache::new(device, 64)).unwrap();
         v.allow_checksums().unwrap();

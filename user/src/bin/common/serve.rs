@@ -478,9 +478,9 @@ struct Times {
     /// Per operation (in the order of `kinds`): the disk's waits while
     /// serving it, per kind (read, write, flush: `taaj::disk::Wait`), as
     /// (nanoseconds, requests) (j115-2).
-    waits: Vec<[(u64, u64); 3]>,
+    waits: Vec<[(u64, u64); taaj::disk::WAIT_KINDS]>,
     /// The disk's waits when the current request began.
-    waited: [(u64, u64); 3],
+    waited: [(u64, u64); taaj::disk::WAIT_KINDS],
     count: u64,
 }
 
@@ -521,7 +521,7 @@ pub trait Extra<S> {
 impl Times {
     fn new(on: bool) -> Times {
         taaj::disk::time_waits(on);
-        Times { on, op: 0, mark: 0, current: [0; STEPS], kinds: Vec::new(), early: Vec::new(), answered_early: false, misses: Vec::new(), missed: 0, reads: Vec::new(), read: 0, waits: Vec::new(), waited: [(0, 0); 3], count: 0 }
+        Times { on, op: 0, mark: 0, current: [0; STEPS], kinds: Vec::new(), early: Vec::new(), answered_early: false, misses: Vec::new(), missed: 0, reads: Vec::new(), read: 0, waits: Vec::new(), waited: [(0, 0); taaj::disk::WAIT_KINDS], count: 0 }
     }
 
     /// The clock starts: a step begins now.
@@ -553,7 +553,7 @@ impl Times {
         let new_reads = (hits + missed).saturating_sub(core::mem::replace(&mut self.read, hits + missed));
         let waited = taaj::disk::waits();
         let before = core::mem::replace(&mut self.waited, waited);
-        let new_waits: [(u64, u64); 3] = core::array::from_fn(|kind| (waited[kind].0.saturating_sub(before[kind].0), waited[kind].1.saturating_sub(before[kind].1)));
+        let new_waits: [(u64, u64); taaj::disk::WAIT_KINDS] = core::array::from_fn(|kind| (waited[kind].0.saturating_sub(before[kind].0), waited[kind].1.saturating_sub(before[kind].1)));
         let (op, current) = (self.op, core::mem::replace(&mut self.current, [0; STEPS]));
         if current.iter().all(|&spent| spent == 0) {
             // Not a request: the first lap, or a wake for nothing.
@@ -566,7 +566,7 @@ impl Times {
                 self.early.push(0);
                 self.misses.push(0);
                 self.reads.push(0);
-                self.waits.push([(0, 0); 3]);
+                self.waits.push([(0, 0); taaj::disk::WAIT_KINDS]);
                 self.kinds.len() - 1
             }
         };
@@ -614,7 +614,7 @@ impl Times {
             // The disk's waits within those steps, per request served:
             // microseconds, and requests to the driver (tenths).
             let mut line = alloc::format!("[{name}] times, {} x{count}, the disk:", op_name(op));
-            for (kind, (waited, requests)) in ["read", "write", "flush"].iter().zip(waits) {
+            for (kind, (waited, requests)) in ["read", "write", "flush", "discard"].iter().zip(waits) {
                 let tenths = waited / 100 / count;
                 let per = requests * 10 / count;
                 line.push_str(&alloc::format!(" {kind} {}.{} us ({}.{})", tenths / 10, tenths % 10, per / 10, per % 10));

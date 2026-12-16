@@ -344,16 +344,23 @@ pub struct Wait;
 
 static TIMING: AtomicBool = AtomicBool::new(false);
 /// Per kind: nanoseconds waited, and how many requests.
-static WAITED: [(AtomicU64, AtomicU64); 3] = [
+static WAITED: [(AtomicU64, AtomicU64); WAIT_KINDS] = [
+    (AtomicU64::new(0), AtomicU64::new(0)),
     (AtomicU64::new(0), AtomicU64::new(0)),
     (AtomicU64::new(0), AtomicU64::new(0)),
     (AtomicU64::new(0), AtomicU64::new(0)),
 ];
 
+/// How many kinds of wait are kept: read, write, flush, discard.
+pub const WAIT_KINDS: usize = 4;
+
 impl Wait {
     pub const READ: usize = 0;
     pub const WRITE: usize = 1;
     pub const FLUSH: usize = 2;
+    /// A DISCARD (J117), one per request: a commit's, for the blocks
+    /// the commit before it freed.
+    pub const DISCARD: usize = 3;
 
     /// Times what follows until it is dropped, if timing is on.
     fn start(kind: usize) -> Option<WaitTimer> {
@@ -379,9 +386,9 @@ pub fn time_waits(on: bool) {
     TIMING.store(on, Ordering::Relaxed);
 }
 
-/// The disk's waits so far, per kind (`Wait::READ`, `WRITE`, `FLUSH`):
-/// (nanoseconds, requests).
-pub fn waits() -> [(u64, u64); 3] {
+/// The disk's waits so far, per kind (`Wait::READ`, `WRITE`, `FLUSH`,
+/// `DISCARD`): (nanoseconds, requests).
+pub fn waits() -> [(u64, u64); WAIT_KINDS] {
     core::array::from_fn(|kind| (WAITED[kind].0.load(Ordering::Relaxed), WAITED[kind].1.load(Ordering::Relaxed)))
 }
 
@@ -516,6 +523,7 @@ impl taajfs::BlockDevice for Region {
             return Err(taajfs::DeviceError::new("discard past the end of the disk"));
         }
         for (at, sectors) in taajfs::discard_pieces(self.start, BLOCK_SECTORS, first, count, granularity, max) {
+            let _wait = Wait::start(Wait::DISCARD);
             match self.disk.discard(at, sectors) {
                 Ok(()) => {}
                 Err(DiskError::Refused(block::UNSUPPORTED)) => {
