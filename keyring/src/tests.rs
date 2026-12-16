@@ -847,3 +847,34 @@ fn a_users_ring_is_never_kept_by_the_tpm() {
     let mut user = Ring::of_user(1000);
     assert_eq!(user.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut disk), Err(Error::WrongKind));
 }
+
+/// K245's resume after log-in (k245-keyd-1): an image of a user's session
+/// is sealed with a key from their own ring - the same at each log-in,
+/// unlike any other user's or the system's, and none while locked.
+#[test]
+fn a_users_hibernation_key_is_their_rings_alone() {
+    let mut disk = Disk::default();
+    let mut random = Counter(800);
+    let salt = [9u8; HIBERNATE_SALT];
+    let mut system = Ring::new();
+    system.unlock::<Ours>(b"system", &mut disk, &mut random).unwrap();
+    let mut ann = Ring::of_user(1001);
+    assert_eq!(ann.hibernate_key::<Ours>(&salt).map(|_| ()), Err(Error::Locked), "no key before her log-in");
+    ann.unlock::<Ours>(b"ann's password", &mut disk, &mut random).unwrap();
+    let mut bob = Ring::of_user(1002);
+    bob.unlock::<Ours>(b"bob's password", &mut disk, &mut random).unwrap();
+    let theirs = [system.hibernate_key::<Ours>(&salt).unwrap(), ann.hibernate_key::<Ours>(&salt).unwrap(), bob.hibernate_key::<Ours>(&salt).unwrap()];
+    assert_ne!(theirs[0].bytes(), theirs[1].bytes());
+    assert_ne!(theirs[1].bytes(), theirs[2].bytes());
+    assert_ne!(theirs[0].bytes(), theirs[2].bytes());
+    // Her next log-in, and after her password is changed (Rewrap keeps the
+    // master key): the same key, so her image still opens.
+    ann.lock();
+    let mut again = Ring::of_user(1001);
+    again.unlock::<Ours>(b"ann's password", &mut disk, &mut random).unwrap();
+    assert_eq!(again.hibernate_key::<Ours>(&salt).unwrap().bytes(), theirs[1].bytes());
+    again.rewrap::<Ours>(b"ann's new password", &mut disk, &mut random).unwrap();
+    let mut after = Ring::of_user(1001);
+    after.unlock::<Ours>(b"ann's new password", &mut disk, &mut random).unwrap();
+    assert_eq!(after.hibernate_key::<Ours>(&salt).unwrap().bytes(), theirs[1].bytes());
+}

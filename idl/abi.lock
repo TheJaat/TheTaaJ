@@ -452,3 +452,5 @@ keyring 4 TpmForget 29 &answer
 keyring 4 TpmUnlock 30 &answer
 keyring 4 WaitUnlocked 24 name:text8 &answer
 keyring 4 Answer reply status:u8 data:bytes
+keyring 4 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 4 WaitUser 32 user:u32 &answer

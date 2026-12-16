@@ -460,13 +460,19 @@ impl Keyd {
         });
     }
 
-    /// A request on keyring.hibernate (keyd-hibernate-1, K245): only
-    /// Hibernate - the image's key for its salt, while unlocked. Init
+    /// A request on keyring.hibernate (keyd-hibernate-1, K245). Init
     /// holds this channel's sending end alone and hands a copy to the
-    /// one `hibernate` run it starts, so whoever asks here is that run.
-    /// The key is put in the answer only, wiped from it after the send
-    /// (the loop below), and never logged.
-    fn hibernate(&mut self, message: &[u8], reply: &mut Vec<u8>) {
+    /// one `hibernate` run it starts, so whoever asks here is that run:
+    /// - Hibernate: the image's key for its salt, from the system ring,
+    ///   while unlocked;
+    /// - HibernateUser (k245-keyd-1): the same from user N's own ring,
+    ///   while they have a session - an image of their session, which
+    ///   only their log-in opens;
+    /// - WaitUser (k245-keyd-1): answered when user N's ring is unlocked,
+    ///   at their log-in - `answer` kept until then (true returned).
+    /// A key is put in the answer only, wiped from it after the send (the
+    /// loop below), and never logged.
+    fn hibernate(&mut self, message: &[u8], answer: Option<Handle>, reply: &mut Vec<u8>) -> bool {
         match protocol::Request::decode(message) {
             Some(protocol::Request::Hibernate(protocol::Hibernate { salt })) => match self.ring.hibernate_key::<Audited>(salt) {
                 Ok(key) => {
@@ -475,11 +481,50 @@ impl Keyd {
                 }
                 Err(error) => reply.push(status(error)),
             },
+            Some(protocol::Request::HibernateUser(protocol::HibernateUser { salt, user })) => {
+                // A user with no entry has no session: their ring is locked.
+                let key = match self.parts(Scope::User(user)) {
+                    Some((ring, _)) => ring.hibernate_key::<Audited>(salt),
+                    None => Err(Error::Locked),
+                };
+                match key {
+                    Ok(key) => {
+                        reply.push(OK);
+                        reply.extend_from_slice(key.bytes());
+                    }
+                    Err(error) => reply.push(status(error)),
+                }
+            }
+            Some(protocol::Request::WaitUser(protocol::WaitUser { user })) => {
+                if self.waited_for("", Scope::User(user)) {
+                    reply.push(OK);
+                } else {
+                    self.waiters.retain(|&(waiting, _, _)| {
+                        let gone = gone(waiting);
+                        if gone {
+                            let _ = taaj::close(waiting);
+                        }
+                        !gone
+                    });
+                    match answer {
+                        Some(answer) if self.waiters.len() < WAITERS_MAX => {
+                            println!("[keyd] a resume waits for user {user}'s log-in");
+                            self.waiters.push((answer, String::new(), Scope::User(user)));
+                            return true;
+                        }
+                        _ => {
+                            reply.push(REFUSED);
+                            reply.extend_from_slice(b"as many waiting as keyd keeps");
+                        }
+                    }
+                }
+            }
             _ => {
                 reply.push(REFUSED);
-                reply.extend_from_slice(b"only the hibernation key is asked on this channel");
+                reply.extend_from_slice(b"only hibernation keys, and waiting for a user, are asked on this channel");
             }
         }
+        false
     }
 
     /// Whether a WaitUnlocked for `name` is answered now: the ring
@@ -1099,7 +1144,12 @@ fn main() -> i64 {
                             answer = None;
                         }
                     }
-                    HIBERNATE => keyd.hibernate(&message[..length], &mut reply),
+                    HIBERNATE => {
+                        // Kept to be answered later (WaitUser).
+                        if keyd.hibernate(&message[..length], answer, &mut reply) {
+                            answer = None;
+                        }
+                    }
                     _ => keyd.use_key(slot, &message[..length], &handles[..given], &mut reply),
                 }
             }

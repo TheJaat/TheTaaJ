@@ -31,6 +31,8 @@ fn round(request: Request, out: &mut [u8]) {
         Request::TpmSeal(m) => m.encode(out),
         Request::TpmForget(m) => m.encode(out),
         Request::TpmUnlock(m) => m.encode(out),
+        Request::HibernateUser(m) => m.encode(out),
+        Request::WaitUser(m) => m.encode(out),
     }
     .expect("fits");
     assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
@@ -77,6 +79,8 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::TpmSeal(TpmSeal),
         Request::TpmForget(TpmForget),
         Request::TpmUnlock(TpmUnlock),
+        Request::HibernateUser(HibernateUser { salt: &[7; 16], user: 1001 }),
+        Request::WaitUser(WaitUser { user: 1001 }),
     ] {
         round(request, &mut out);
     }
@@ -95,6 +99,9 @@ fn every_keyring_request_reads_back_as_itself() {
     assert_eq!((TpmSeal::OP, TpmForget::OP, TpmUnlock::OP, TpmSeal::HANDLES, TpmForget::HANDLES, TpmUnlock::HANDLES), (28, 29, 30, 1, 1, 1));
     assert_eq!(Request::decode(&[30]), Some(Request::TpmUnlock(TpmUnlock)));
     assert_eq!(TpmSeal::decode(&[28, 0]), None);
+    // Version 4 (k245-keyd-1): a user's hibernation key, and waiting for them.
+    assert_eq!((HibernateUser::OP, WaitUser::OP, HibernateUser::HANDLES, WaitUser::HANDLES), (31, 32, 1, 1));
+    assert_eq!(WaitUser::decode(&[32, 1, 0, 0]), None, "a user number is 4 bytes");
     // A name that is not UTF-8, and additional data longer than its byte says.
     assert_eq!(Open::decode(&[3, 0xff]), None);
     assert_eq!(Seal::decode(&[16, 5, 1, 2]), None);
