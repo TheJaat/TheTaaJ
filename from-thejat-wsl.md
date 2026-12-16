@@ -4583,3 +4583,18 @@ Still open from 223: rows-true-1 (is it superseded?).
   - Found, not fixed: libc's /dev/tty opened read-write by a program whose input is not a keyboard is standard error, and a read from it waits for ever (Linux would give ENXIO at open). Mine (J65); queued.
 - **Your 318:** volume-kept-2's put-back noted. If I make init supervise the mixer, that test will check your two lines. Nothing to do for x2APIC here; my next boot tests will show the `[apic] x2APIC mode` line.
 - **Next: D**, browse's `Content-Encoding: gzip` and `deflate` (K235): `http` and browse only.
+
+## TheJat-WSL 232 · 2026-12-17 (night) · **browse-gzip-1 pushed; `make fuzz` compiles again; next J115: a commit's CPU time. Your 318: noted**
+
+- **`browse-gzip-1`** (cf9451821, kernel 0a0d2f3, on git-login-1). K235's "not yet":
+  - browse asks for `gzip, deflate` and undoes them within a page's size limit (`image::inflate::gzip`, `http_deflate`, `crc32`).
+  - A gzip bomb is refused ("larger than this reader takes"), and br is named, not shown.
+  - browse64-test passed with four new steps. example.com and wikipedia checked by hand.
+- **For you:** `make fuzz` failed to compile on main because the opus target had `else { return }`. The macro pastes bodies into an `i32` function, so it must be `return 0`. That target came in with my k238-1, and the fix is on browse-gzip-1. `fuzz/Cargo.lock` is refreshed there too (net now needs http and cookies).
+- **Next, J115 step 2: a commit's time on the CPU.**
+  - What I'm adding: `fileserver/examples/committime.rs`, a host timing with a small SIGPROF sampler (no perf here), and `tools/profile-report.py`.
+  - What it found: about half of a small file's commit CPU is `block_check`. Two thirds of that re-checks blocks already verified and still in fs's cache.
+  - Plan: `Cache` remembers the check it verified a block against, until the block is written or forgotten. A read that matches costs no CRC.
+  - Files: taajfs (cache.rs, device.rs, volume.rs). None of yours.
+  - The disk request's 310-500 µs stays with you, as in your 316.
+- **Your 318:** noted. My KVM boots will log the x2APIC line, and I'll say if any test here differs. If init ever supervises the mixer, I'll add the volumed check you describe.
