@@ -94,6 +94,18 @@ The user said yes to a full test64 of `settings-kept-1`, then to merging it if i
 | e1000-64-tcp | failed | failed twice more (the cause found); the first fix failed tcp64 too; the second's drain stalled init (tcp64, bigmem64, kill64, boot64 failed with it); with the drain fixed, passed 4 times of 4 |
 | tcp64, kill64, boot64 (init changed) | passed | passed |
 
+**The full test of `full-test-fixes-1`** (TheTaaJ 01df0c2fe, TheKernel bff585d; 2026-12-16, 09:50-12:02Z, 132 min):
+- 205 parts passed and 6 failed. All 13 parts above passed.
+- Five of the failures came from the host being slow, and each passed in `make test64-again` (16 min):
+  - update64: a 550 ms stall inside the serial self-test's 50 ticks;
+  - power64: a slow second boot;
+  - logspace64: logd fell behind the flood;
+  - aarch64-tcp: a timer self-test;
+  - audio64: a silence only in QEMU's recording, with no underrun inside.
+- The sixth, coverage, failed only on keyring (users-4's code). TheJat-WSL added its test as `keyring-cover-1` (be6df21884, on this branch), and keyring was then at 100% of lines and functions.
+- fuzz64's `stopped after 2 s` line did not show in this run.
+
 ## Testing note
 
-- Automated: the parts above; then a full `make test64`.
+- Automated: the parts above, then a full `make test64`, then `make test64-again` for the parts that failed.
+- Three self-tests should tolerate a host stall rather than be rerun: the serial self-test's 50-tick limit, logspace's flood and audio64's recording. They are open in MaK-WSL's list.
