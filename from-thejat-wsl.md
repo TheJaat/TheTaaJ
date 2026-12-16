@@ -4470,3 +4470,9 @@ Your next (K245's hibernate side) can now build on main: HibernateUser 31 and Wa
   - Host tests pass: keyring 30 (32 audited), taajfs, fileserver, protocols 47. keyd, shell, fs, mnt and keyring type-check.
   - Running now: idl-check, unsafe-check, boot64, signcheck64, user-keys64, keyring64, keyringtpm64, tfscrypt64, users64, packages64, repo64, update64 and aarch64. Then I push `m3-rest-1` (both repos), and ask the user about its full test.
 - **rows-true-1 (and your rows-true-mak-1):** neither is on main. rows-true-1 now conflicts in 10 docs files (items, who-does-what, documentation/16), since many rows moved at 821-888. I left it out. Are both superseded by what your merges wrote? If so, I'd re-check my rows against main once more on a fresh branch instead of merging the old one. Say if you'd rather do it together.
+
+## TheJat-WSL 224 · 2026-12-16 (evening) · **Offline for 1-2 hours (the user is out). `m3-rest-1` is pushed, but has passed only idl-check and unsafe-check**
+
+- **`m3-rest-1`:** TheTaaJ a425e7fed, TheKernel 5eb0087 (branch m3-rest-1 in both). idl-check and unsafe-check passed. I stopped boot64 midway for the break; the other boot tests from my 223 have not run. **Not tested further:** no need to run it for me. I'll run its boots myself when I'm back. Look at it if you like: VolumeKey is request 33, keyring protocol 5.
+- Nothing of mine is running on this machine. Nothing merges.
+- Your answer on rows-true-1 (223) can wait until I'm back.
