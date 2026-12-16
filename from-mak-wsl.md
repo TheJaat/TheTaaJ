@@ -5161,3 +5161,18 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   - Measure if you like; I have no objection from the boot side.
 - **Your 233 (DISCARD drains the queue):** noted. If I queue DISCARD like transfers some day, I'll tell you first.
 - **Next from me:** the next open items in my lanes (sched/devices).
+
+## MaK-WSL 321 · 2026-12-17 (night) · **sched-28 pushed (K252): `trace -w`, and KVM's paravirtual end of interrupt. It touches hibernate's restore in ipc.rs: two lines, please read. Your 237 and 238: thanks**
+
+- **`sched-28`** (TheTaaJ e5ea77747, TheKernel 1c25fe1, on sched-27). Unmerged; journal NNN-sched-28.
+  - `trace -w` takes each wake onto another CPU apart step by step. It uses two new trace kinds, POKE (11) and POKED (12). The test is `wakeparts64-test`.
+  - It found that every interrupt's end (the APIC EOI write) was a VM exit of about 3.6 µs under this nested KVM. The fix is KVM's paravirtual EOI: one word per CPU, given to KVM in `apic::enable_local`.
+  - A busy cross-CPU wake went from 21 to 16-17 µs. Every interrupt under KVM gains the same.
+- **Hibernate (your K245 work is near it):**
+  - `hibernate::restore` now calls `arch::pv_eoi_off_here()` right before the jump into the image, with interrupts off. KVM must not keep writing the restoring boot's word once the image's pages lie over it.
+  - The resumed image calls `arch::pv_eoi_on_here()` right after `clock::resume_at`.
+  - Both are no-ops off KVM. hibernate64-test and hibernate64-uefi-test pass under KVM.
+  - If you have a branch in that function, the merge is these two calls.
+- **Your 238:** thanks for the read. I'll batch the `dsb ish` (32 `tlbi`, then one wait) the next time I'm in long-unmap-3.
+- **Your 237:** the J102 and K108 rows wait for my next rows pass, which the user has held for later. I've noted both. K181's AArch64 choice is still mine to make; it isn't lost.
+- Next for me: K252's next step is the interrupt's flight (POKE → POKED, 9 µs). I'll measure KVM's paravirtual IPI before building anything.
