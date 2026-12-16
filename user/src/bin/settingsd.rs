@@ -51,6 +51,39 @@ fn save(files: &Files, text: &[u8]) -> Result<(), &'static str> {
 /// How many requests are kept while the settings are read (beyond
 /// pings): past that, the channels are not read until they are.
 const PENDING_MAX: usize = 64;
+/// The most watchers kept at once, and of them the most asked for on the
+/// channel any program reading the settings is given: the rest are
+/// settings.change's (settingsescape-1, K248: one program asking without
+/// end took every handle settingsd may hold, and then it ended).
+const WATCHERS_MAX: usize = 256;
+const LOOK_WATCHERS_MAX: usize = 192;
+/// Handles settingsd holds besides its watchers: its channels, the files,
+/// a request's, the pending requests' while the settings are read.
+const OWN_HANDLES_MAX: usize = 64;
+const _: () = assert!(WATCHERS_MAX + PENDING_MAX * abi::MESSAGE_HANDLES_MAX as usize + OWN_HANDLES_MAX <= abi::HANDLES_MAX);
+const _: () = assert!(LOOK_WATCHERS_MAX < WATCHERS_MAX);
+
+/// A request received from `channel` into `message` and `handles`, which
+/// hold the largest message and the most handles there may be: one that
+/// did not fit would stay at the head of the queue, refused again
+/// forever. None if there was none to receive; Err(()) if the channel
+/// has no sender left - init holds them for good, so that is the end.
+/// Any other failure must not end settingsd (it did: one message longer
+/// than a request may be, from any program, ended it - settingsescape-1):
+/// it is said, once, and tried again a tick later.
+fn receive(channel: Handle, message: &mut [u8], handles: &mut [u64], told: &mut bool) -> Result<Option<(usize, usize)>, ()> {
+    match taaj::receive(channel, message, handles) {
+        Ok(got) => Ok(Some(got)),
+        Err(taaj::Error::PeerClosed) => Err(()),
+        Err(error) => {
+            if !core::mem::replace(told, true) {
+                println!("[settings] a request could not be received: {error:?}");
+            }
+            taaj::sleep(1);
+            Ok(None)
+        }
+    }
+}
 
 fn main() -> i64 {
     let (Some(look), Some(change), Some(files)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
@@ -67,6 +100,8 @@ fn main() -> i64 {
     let text = match load(files) {
         Some((loaded, done)) => {
             let mut pending: Vec<(Handle, Vec<u8>, Vec<u64>)> = Vec::new();
+            let mut told = false;
+            let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
             loop {
                 let waiting: &[Handle] = if pending.len() < PENDING_MAX { &[done, look, change] } else { &[done] };
                 let Ok(index) = taaj::object_wait(waiting) else { return 2 };
@@ -74,9 +109,12 @@ fn main() -> i64 {
                     break;
                 }
                 let channel = waiting[index];
-                let mut message = [0u8; MESSAGE_MAX];
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-                let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return 0 };
+                let (n, count) = match receive(channel, &mut message, &mut handles, &mut told) {
+                    Ok(Some(got)) => got,
+                    Ok(None) => continue,
+                    Err(()) => return 0,
+                };
                 if matches!(settings::Request::decode(&message[..n]), Some(settings::Request::Ping(_))) {
                     if let Some(&answer) = handles[..count].first() {
                         let _ = taaj::send(answer, &[OK], &[]);
@@ -148,13 +186,12 @@ fn start_delay(text: &[u8]) -> u64 {
     table.get(START_DELAY_SETTING).and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |ms| ms.min(START_DELAY_MAX))
 }
 
-/// The longest request.
-const MESSAGE_MAX: usize = 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX;
-
 /// The settings and who watches them.
 struct Service {
     table: Settings,
-    watchers: Vec<(String, Handle)>,
+    /// Each its prefix, its channel, and whether it was asked for on
+    /// settings.change.
+    watchers: Vec<(String, Handle, bool)>,
     files: Files,
     change: Handle,
 }
@@ -167,6 +204,8 @@ impl Service {
     }
 
     fn run(mut self, look: Handle, change: Handle) -> i64 {
+        let mut told = false;
+        let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         loop {
             // The watchers' channels too: one is ready when its watcher has
             // gone (nobody sends on them), and is closed at once. Kept until
@@ -175,17 +214,20 @@ impl Service {
             // again did (night-b8: boot64-test's count of channels). As many
             // as one wait takes; the rest go at a change, as before.
             let mut waiting: Vec<Handle> = alloc::vec![look, change];
-            waiting.extend(self.watchers.iter().map(|&(_, watcher)| watcher).take(abi::WAIT_HANDLES_MAX as usize - 2));
+            waiting.extend(self.watchers.iter().map(|&(_, watcher, _)| watcher).take(abi::WAIT_HANDLES_MAX as usize - 2));
             let Ok(index) = taaj::object_wait(&waiting) else { return 2 };
             if index >= 2 {
-                let (_, gone) = self.watchers.remove(index - 2);
+                let (_, gone, _) = self.watchers.remove(index - 2);
                 let _ = taaj::close(gone);
                 continue;
             }
             let channel = waiting[index];
-            let mut message = [0u8; MESSAGE_MAX];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-            let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return 0 };
+            let (n, count) = match receive(channel, &mut message, &mut handles, &mut told) {
+                Ok(Some(got)) => got,
+                Ok(None) => continue,
+                Err(()) => return 0,
+            };
             self.serve(channel, &message[..n], &handles[..count]);
         }
     }
@@ -229,8 +271,23 @@ impl Service {
             // Only what can be waited on is kept: `run` waits on every
             // watcher, and one bad handle would end that wait for all.
             Some(settings::Request::Watch(settings::Watch { prefix })) if count >= 2 => {
-                if taaj::poll(&handles[1..2]).is_ok() {
-                    watchers.push((String::from(prefix), handles[1]));
+                // Room made first by those whose watcher has gone.
+                watchers.retain(|&(_, watcher, _)| {
+                    let gone = matches!(taaj::object_wait_until(&[watcher], taaj::ticks()), Ok(Some(_)));
+                    if gone {
+                        let _ = taaj::close(watcher);
+                    }
+                    !gone
+                });
+                let changes = channel == change;
+                let on_look = watchers.iter().filter(|&&(_, _, changes)| !changes).count();
+                let room = watchers.len() < WATCHERS_MAX && (changes || on_look < LOOK_WATCHERS_MAX);
+                if !room {
+                    let _ = taaj::close(handles[1]);
+                    reply.push(REFUSED);
+                    reply.extend_from_slice(b"as many watching as settingsd keeps");
+                } else if taaj::poll(&handles[1..2]).is_ok() {
+                    watchers.push((String::from(prefix), handles[1], changes));
                     reply.push(OK);
                 } else {
                     let _ = taaj::close(handles[1]);
@@ -249,7 +306,7 @@ impl Service {
                         println!("{}", log_line(name, value));
                         let mut event = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
                         let length = settings::Changed { text }.encode(&mut event).unwrap_or(0);
-                        watchers.retain(|(prefix, watcher)| {
+                        watchers.retain(|(prefix, watcher, _)| {
                             !name.starts_with(prefix.as_str()) || taaj::send(*watcher, &event[..length], &[]).is_ok() || {
                                 let _ = taaj::close(*watcher);
                                 false

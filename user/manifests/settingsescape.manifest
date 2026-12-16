@@ -1,0 +1,7 @@
+# settingsescape: K248's settings step. It reads its own file and starts
+# copies of itself (files, init), hands them "settings" alone, and sets
+# its marker on settings.change to check settingsd still serves others.
+uses files
+uses init
+uses settings
+uses settings.change

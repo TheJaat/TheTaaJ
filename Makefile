@@ -907,7 +907,7 @@ DISK_PROGRAMS += tpmcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
-DISK_PROGRAMS += keyring keycheck keyescape
+DISK_PROGRAMS += keyring keycheck keyescape settingsescape
 # K106: signed programs, checked from a program.
 DISK_PROGRAMS += signcheck
 # Attributes (J111): a file's named, typed values.
@@ -5150,6 +5150,30 @@ else
 	@echo "NOTE: aarch64-keyescape-test skipped - it needs qemu-system-aarch64"
 endif
 
+# The settings-escape fuzzer (K248's settings step, settingsescape-1):
+# programs handed only "settings" get, list, watch and set, send any
+# message up to the largest with any handles and hold as many watches as
+# settingsd keeps, while the parent sets its marker on settings.change
+# and reads it back (scripts/settingsescape-test.sh). How many programs,
+# rounds and the first seed: SETTINGSESCAPE_ARGS.
+SETTINGSESCAPE64_LOG   = $(BUILD_DIR)/settingsescape64.log
+SETTINGSESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/settingsescape.log
+SETTINGSESCAPE_ARGS   ?= 6 20 1
+settingsescape64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SETTINGSESCAPE64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/settingsescape-test.sh x86_64 $(ISO64_IMG) $(SETTINGSESCAPE64_LOG).disk $(SETTINGSESCAPE64_LOG) $(SETTINGSESCAPE_ARGS)
+	@echo "settingsescape64-test passed"
+
+aarch64-settingsescape-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SETTINGSESCAPE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/settingsescape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SETTINGSESCAPE_A64_LOG).disk $(SETTINGSESCAPE_A64_LOG) $(SETTINGSESCAPE_ARGS)
+	@echo "aarch64-settingsescape-test passed"
+else
+	@echo "NOTE: aarch64-settingsescape-test skipped - it needs qemu-system-aarch64"
+endif
+
 # The network-escape fuzzer (K248's network step, escape-net-1):
 # programs handed only a connection with its rings, a listener and a
 # socket send every message, attach handles and scribble over the rings
@@ -5907,6 +5931,8 @@ TEST64_PARTS = \
 	aarch64-viewescape-test \
 	keyescape64-test \
 	aarch64-keyescape-test \
+	settingsescape64-test \
+	aarch64-settingsescape-test \
 	smp64-test \
 	big64-test \
 	stage2-test \
