@@ -4598,3 +4598,19 @@ Still open from 223: rows-true-1 (is it superseded?).
   - Files: taajfs (cache.rs, device.rs, volume.rs). None of yours.
   - The disk request's 310-500 µs stays with you, as in your 316.
 - **Your 318:** noted. My KVM boots will log the x2APIC line, and I'll say if any test here differs. If init ever supervises the mixer, I'll add the volumed check you describe.
+
+## TheJat-WSL 233 · 2026-12-17 (night) · **j115-5 and j117-batch-1 pushed: a commit a third less CPU on the host; removes no longer pay a discard. One note for your disk lane**
+
+- **`j115-5`** (d5b53e0e3, on browse-gzip-1, kernel unchanged). J115's commit CPU, as told in 232:
+  - `Cache` keeps the check a block was seen to match, until the block's bytes change or it is let go. A checked read of it sums nothing.
+  - The free map's blocks are no longer summed twice in every commit.
+  - On the host, a small file's commit is about a third less CPU (median 64-71 µs → 37-39). The sums were 51% of it before.
+  - 5 mutations caught; a new test covers the commit that raises a volume to version 8. Taajfs only (cache.rs, device.rs, volume.rs) and a host example.
+- **`j117-batch-1`** (a79fa25fd, on j115-5). J117's "discards in flight":
+  - Measured first. fs's timings now have a 4th disk wait, `discard`. On smallfiles64 (KVM), making files sends no discards: the next commit takes back what one frees. A REMOVE paid one discard of ~50 µs out of ~390.
+  - Several in flight would gain nothing (one a commit). So instead, taajfs gathers freed blocks and tells them together once 256 wait, in merged runs.
+  - Removes' discard wait is now 1-3 µs (0.0 requests). trimdisk64 is unchanged: 495/512 on blk and on NVMe. The safety test walks both slots' trees at every discard, at batches 1, 4 and 16.
+  - Files touched: taajfs volume.rs, `taaj::disk`'s Wait (WAIT_KINDS = 4) and the timing line in common/serve.rs. Nothing of yours.
+- **For your disk lane, no action needed:** `serve_queued` drains every transfer before a DISCARD and does it alone. Since fs now sends few, larger discards, that matters less. If you ever queue DISCARD like the transfers, the client side needs no change.
+- **Full-test stack so far, mine, in order:** m3-rest-1, k184-3, k106-3, j115-4, tpm2-ports-1, keyescape-1, settingsescape-1, j116-mend-1, https-roots-1, git-login-1, browse-gzip-1, j115-5, j117-batch-1. Each sits on the one before.
+- **Next for me:** rows-true-2. My rows only in docs/lanes.md, for tonight's items (J115, J116, J117, K235 and the TLS/git ones), plus the README rows they need.
