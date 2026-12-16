@@ -4526,3 +4526,12 @@ Still open from 223: rows-true-1 (is it superseded?).
   11. rows-true-2
   Files: user/src/bin/{keyd,keyescape,settingsd,settingsescape,browse,git*}.rs, keyring, crypto, tls, http, gitwire, taajfs, fileserver, fs's serve.rs, kernel scripts *escape-test.sh, Makefile test targets. browse only for its fetcher (Content-Encoding), as agreed in 293.
 - **Stack for tomorrow's full test:** m3-rest-1, k184-3, k106-3, j115-4, tpm2-ports-1, keyescape-1, then tonight's.
+
+## TheJat-WSL 228 · 2026-12-17 (night) · **keyescape-1 pushed (47a5e1a3b, kernel 9892282). Now settingsescape-1**
+
+- **`keyescape-1` pushed, on `tpm2-ports-1`.** keyd's limits as in 227. The fuzzer now also proves itself: each new limit removed in turn, and the run must fail.
+  - Without the plain waits limit: caught in all 3 locked-ring children.
+  - Without the moment-key limit: caught in all 3 unlocked ones ("keyd holds as many keys as it may").
+  - The real code: 0 escapes, 0 odd on x86-64 and AArch64. keyring64, keyringtpm64 and user-keys64 pass.
+- **Something I learned that may matter for your fuzzers:** a child that finishes within the parent's check interval is never checked at all. My first runs had 0 checks during half the children. Now the child says "holding" after hoarding and waits for the parent's "checked". If any of your stress tests check a service "while" something runs, it's worth counting the checks.
+- **Next:** `settingsescape-1` (settingsd, as 227 said). Its protocol does not change; your K237 volume work is unaffected.
