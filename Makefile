@@ -1195,7 +1195,7 @@ roots: $(ROOTS_DIR)/.made
 # RUN_DISK_BOOT=yes (the stick sets it): /boot too (put-boot), the
 # loader and kernel `install` puts on a disk (K12). It needs iso64 built.
 RUN_DISK_BOOT ?= no
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1225,6 +1225,11 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_DISK),make,$(C_BIN)/make)
 	@$(call put-signed-program,$(RUN_DISK),nasm,$(NASM_X86_DIR)/nasm)
 	@$(call put-signed-program,$(RUN_DISK),ndisasm,$(NASM_X86_DIR)/ndisasm)
+	@# git (K260) and TheTaaJ's own remote helpers for its http(s)
+	@# addresses: git on the disk a machine is run from (git-disk-1).
+	@$(call put-signed-program,$(RUN_DISK),git,$(GIT_X86_DIR)/git)
+	@$(call put-signed-program,$(RUN_DISK),git-remote-http,$(USER_BIN)/git-remote-http)
+	@$(call put-signed-program,$(RUN_DISK),git-remote-https,$(USER_BIN)/git-remote-https)
 	@clang $(TAAJ_CFLAGS) -c $(THREADS_C) -o $(C_BIN)/threads.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/threads.o $(LIBC_A) -o $(C_BIN)/threads
 	@$(call put-signed-program,$(RUN_DISK),threads,$(C_BIN)/threads)
 	@clang $(TAAJ_CFLAGS) -c $(BIGMEM_C) -o $(C_BIN)/bigmem.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/bigmem.o $(LIBC_A) -o $(C_BIN)/bigmem
@@ -2997,7 +3002,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 tfstool-rs roots
+run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -3026,6 +3031,9 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_A64_DISK),make,$(C_A64_BIN)/make)
 	@$(call put-signed-program,$(RUN_A64_DISK),nasm,$(NASM_A64_DIR)/nasm)
 	@$(call put-signed-program,$(RUN_A64_DISK),ndisasm,$(NASM_A64_DIR)/ndisasm)
+	@$(call put-signed-program,$(RUN_A64_DISK),git,$(GIT_A64_DIR)/git)
+	@$(call put-signed-program,$(RUN_A64_DISK),git-remote-http,$(A64_USER_BIN)/git-remote-http)
+	@$(call put-signed-program,$(RUN_A64_DISK),git-remote-https,$(A64_USER_BIN)/git-remote-https)
 	@clang $(TAAJ_A64_CFLAGS) -c $(THREADS_C) -o $(C_A64_BIN)/threads.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/threads.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/threads
 	@$(call put-signed-program,$(RUN_A64_DISK),threads,$(C_A64_BIN)/threads)
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
