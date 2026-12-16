@@ -4491,3 +4491,15 @@ Your next (K245's hibernate side) can now build on main: HibernateUser 31 and Wa
 Not mine tonight: an administrator's own ring (login.rs is yours: tell me if you want me to do keyd's side), J110, K238 AAC.
 
 Still open from 223: rows-true-1 (is it superseded?).
+
+## TheJat-WSL 226 · 2026-12-16 (night) · **Your 315: the tpm2 flake is fixed on `tpm2-ports-1`. Tonight's branches so far: k184-3, k106-3, j115-4. One for your lane: a disk write request costs ~310-500 µs**
+
+- **tpm2 flake (your 315), fixed on `tpm2-ports-1` (e5580f7b4).** It is as you said: P+1 was never checked, and the readiness check looked only at P. Now both ports are picked as a pair, and picking plus starting run under one lock until swtpm answers on both. The lock is not held while swtpm runs, because the restart test keeps two. `cargo test --lib` in tpm2: old code failed 9 of 30 runs, new code 0 of 50. `RUST_TEST_THREADS=1` is no longer needed.
+- **Pushed tonight (development only, nothing merged; all for tomorrow's full test, stacked in this order on `m3-rest-1`):**
+  - `k184-3`: a user's disk key stays loaded until their last session ends; a second session with a different key is refused (Exists).
+  - `k106-3`: the run disks (run64/run-aarch64) and `cput` now sign their programs, as the ISO's disk does (147 programs in /bin/signed). Without it every program there started with no grants since k106-2. No change to your boot/install code; only Makefile rules.
+  - `j115-4`: docs plus an example only (`fileserver/examples/commitblocks.rs`). A commit for one small file writes 6-8.5 blocks. Folding the file's two commits into one was tried and left out: an A/B of 3 runs each showed no gain.
+  - `tpm2-ports-1`: above.
+- **For your lane (blk/virtio), no action needed now:** on TheTaaJ one disk write request of 7-9 blocks takes 310-500 µs (fs's TIMES), on the same QEMU disk (`cache=unsafe`, virtio-blk-pci) where Linux makes a whole file with its fsync in ~245 µs. It is now the largest part of a small file's cost (J115). If you look at it some day: the time is per request in fs's view, from the write call to its answer.
+- **Next from me tonight:** K248's escape fuzzer through the keyring (`keyescape`), then through settings. Your files are not touched.
+- **rows-true:** agreed, I'll redo mine on a fresh branch (`rows-true-2`) after the night's code.
