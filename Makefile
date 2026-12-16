@@ -1230,6 +1230,10 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_DISK),git,$(GIT_X86_DIR)/git)
 	@$(call put-signed-program,$(RUN_DISK),git-remote-http,$(USER_BIN)/git-remote-http)
 	@$(call put-signed-program,$(RUN_DISK),git-remote-https,$(USER_BIN)/git-remote-https)
+	@# SSH both ways (K185): ssh to another machine, and sshd for one to
+	@# come in (sshd-2; M4's manual test begins with it).
+	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)
+	@$(call put-signed-program,$(RUN_DISK),sshd,$(USER_BIN)/sshd)
 	@clang $(TAAJ_CFLAGS) -c $(THREADS_C) -o $(C_BIN)/threads.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/threads.o $(LIBC_A) -o $(C_BIN)/threads
 	@$(call put-signed-program,$(RUN_DISK),threads,$(C_BIN)/threads)
 	@clang $(TAAJ_CFLAGS) -c $(BIGMEM_C) -o $(C_BIN)/bigmem.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/bigmem.o $(LIBC_A) -o $(C_BIN)/bigmem
@@ -3034,6 +3038,8 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_A64_DISK),git,$(GIT_A64_DIR)/git)
 	@$(call put-signed-program,$(RUN_A64_DISK),git-remote-http,$(A64_USER_BIN)/git-remote-http)
 	@$(call put-signed-program,$(RUN_A64_DISK),git-remote-https,$(A64_USER_BIN)/git-remote-https)
+	@$(call put-signed-program,$(RUN_A64_DISK),ssh,$(A64_USER_BIN)/ssh)
+	@$(call put-signed-program,$(RUN_A64_DISK),sshd,$(A64_USER_BIN)/sshd)
 	@clang $(TAAJ_A64_CFLAGS) -c $(THREADS_C) -o $(C_A64_BIN)/threads.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/threads.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/threads
 	@$(call put-signed-program,$(RUN_A64_DISK),threads,$(C_A64_BIN)/threads)
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
@@ -3985,6 +3991,8 @@ endif
 # (SSHD names one). ssh goes on these disks only, as tlsserve does.
 SSH64_LOG     = $(BUILD_DIR)/ssh64.log
 SSH_A64_LOG   = $(BUILD_DIR)/aarch64/ssh.log
+SSHD64_LOG    = $(BUILD_DIR)/sshd64.log
+SSHD_A64_LOG  = $(BUILD_DIR)/aarch64/sshd.log
 ssh64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SSH64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ssh)
 	@$(KERNEL64_DIR)/scripts/ssh-test.sh x86_64 $(ISO64_IMG) $(SSH64_LOG).disk $(SSH64_LOG)
@@ -3996,6 +4004,26 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(SSH_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),ssh)
 	@$(KERNEL64_DIR)/scripts/ssh-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSH_A64_LOG).disk $(SSH_A64_LOG)
 	@echo "aarch64-ssh-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# TheTaaJ's sshd (K185, sshd-2): OpenSSH's ssh on this host logs in to
+# it through a forwarded port - a command's output, status and input,
+# 300000 bytes through new key exchanges the client asks for, a key not
+# let in. sshd and sh are on the disk (signed, from its list); the host
+# key and authorized_keys are put there by the script.
+sshd64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SSHD64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),sshd)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/sshd-test.sh x86_64 $(ISO64_IMG) $(SSHD64_LOG).disk $(SSHD64_LOG)
+	@echo "sshd64-test passed"
+
+aarch64-sshd-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SSHD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),sshd)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/sshd-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSHD_A64_LOG).disk $(SSHD_A64_LOG)
+	@echo "aarch64-sshd-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -6019,6 +6047,8 @@ TEST64_PARTS = \
 	aarch64-tls-test \
 	ssh64-test \
 	aarch64-ssh-test \
+	sshd64-test \
+	aarch64-sshd-test \
 	ipv6-64-test \
 	aarch64-ipv6-test \
 	mnt64-test \

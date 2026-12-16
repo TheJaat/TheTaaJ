@@ -1,0 +1,12 @@
+# sshd: what a command a client runs gets - it has sshd's names. What
+# sh has (files, tmp, dev, proc, init: to start what it is told), the
+# mounted disks, and the network to listen on. Not net.admin: a port
+# below 1024 would need it, and then every command run here would have
+# it too (sshd-2).
+uses files
+uses tmp
+uses mnt
+uses dev
+uses proc
+uses init
+uses net
