@@ -113,12 +113,22 @@ impl Cipher {
 
 /// Our KEXINIT's payload, with its 16 random bytes.
 pub fn kexinit(cookie: &[u8; 16]) -> Vec<u8> {
+    init(cookie, STRICT_CLIENT)
+}
+
+/// The server's KEXINIT (sshd-1): the same lists, the server's strict
+/// marker.
+pub fn server_kexinit(cookie: &[u8; 16]) -> Vec<u8> {
+    init(cookie, STRICT_SERVER)
+}
+
+fn init(cookie: &[u8; 16], strict: &str) -> Vec<u8> {
     let mut out = Vec::new();
     wire::byte(&mut out, KEXINIT);
     out.extend_from_slice(cookie);
     let mut methods = Vec::from(KEX_METHODS.as_bytes());
     methods.push(b',');
-    methods.extend_from_slice(STRICT_CLIENT.as_bytes());
+    methods.extend_from_slice(strict.as_bytes());
     wire::string(&mut out, &methods);
     wire::string(&mut out, HOST_KEYS.as_bytes());
     for list in [CIPHERS, CIPHERS, MACS, MACS, "none", "none", "", ""] {
@@ -132,38 +142,74 @@ pub fn kexinit(cookie: &[u8; 16]) -> Vec<u8> {
 /// The server's KEXINIT against ours. NoCommon names what the two
 /// have no method of in common.
 pub fn negotiate(theirs: &[u8]) -> Result<Negotiated, Error> {
-    let mut r = Reader::new(theirs);
-    if r.byte()? != KEXINIT {
-        return Err(Error::Malformed);
-    }
-    r.bytes(16)?;
-    let methods = r.names()?;
-    let host_keys = r.names()?;
-    let ciphers_out = r.names()?;
-    let ciphers_in = r.names()?;
-    let _macs_out = r.names()?;
-    let _macs_in = r.names()?;
-    let compression_out = r.names()?;
-    let compression_in = r.names()?;
-    let _languages_out = r.names()?;
-    let _languages_in = r.names()?;
-    let follows = r.boolean()?;
-    let _reserved = r.u32()?;
-    r.end()?;
+    let lists = Lists::read(theirs)?;
+    // Ours are the client's: in our order.
+    let choose = |ours: &'static str, theirs: &str| wire::choose(ours, theirs);
+    agree(&lists, choose, STRICT_SERVER)
+}
 
-    let method = match wire::choose(KEX_METHODS, methods).ok_or(Error::NoCommon("key exchange method"))? {
+/// The client's KEXINIT against the server's (sshd-1): the same
+/// methods, but in the client's order of preference - the first of its
+/// list that the server has (RFC 4253 7.1).
+pub fn negotiate_server(theirs: &[u8]) -> Result<Negotiated, Error> {
+    let lists = Lists::read(theirs)?;
+    let choose = |ours: &'static str, theirs: &str| theirs.split(',').find_map(|name| ours.split(',').find(|our| *our == name));
+    agree(&lists, choose, STRICT_CLIENT)
+}
+
+/// The lists of a KEXINIT, as the other side sent them.
+struct Lists<'a> {
+    methods: &'a str,
+    host_keys: &'a str,
+    ciphers_out: &'a str,
+    ciphers_in: &'a str,
+    compression_out: &'a str,
+    compression_in: &'a str,
+    follows: bool,
+}
+
+impl<'a> Lists<'a> {
+    fn read(theirs: &'a [u8]) -> Result<Lists<'a>, Error> {
+        let mut r = Reader::new(theirs);
+        if r.byte()? != KEXINIT {
+            return Err(Error::Malformed);
+        }
+        r.bytes(16)?;
+        let methods = r.names()?;
+        let host_keys = r.names()?;
+        let ciphers_out = r.names()?;
+        let ciphers_in = r.names()?;
+        let _macs_out = r.names()?;
+        let _macs_in = r.names()?;
+        let compression_out = r.names()?;
+        let compression_in = r.names()?;
+        let _languages_out = r.names()?;
+        let _languages_in = r.names()?;
+        let follows = r.boolean()?;
+        let _reserved = r.u32()?;
+        r.end()?;
+        Ok(Lists { methods, host_keys, ciphers_out, ciphers_in, compression_out, compression_in, follows })
+    }
+}
+
+/// What two KEXINITs agree on, `choose` picking from one of our lists
+/// and theirs in the client's order; strict if theirs has `strict`, the
+/// other side's marker.
+fn agree(lists: &Lists, choose: impl Fn(&'static str, &str) -> Option<&'static str>, strict: &str) -> Result<Negotiated, Error> {
+    let Lists { methods, host_keys, ciphers_out, ciphers_in, compression_out, compression_in, follows } = *lists;
+    let method = match choose(KEX_METHODS, methods).ok_or(Error::NoCommon("key exchange method"))? {
         MLKEM768X25519 => Method::MlKem768X25519,
         _ => Method::Curve25519,
     };
-    let host_key = wire::choose(HOST_KEYS, host_keys).ok_or(Error::NoCommon("host key type (this ssh knows ssh-ed25519 only)"))?;
-    let cipher = |list| match wire::choose(CIPHERS, list) {
+    let host_key = choose(HOST_KEYS, host_keys).ok_or(Error::NoCommon("host key type (this ssh knows ssh-ed25519 only)"))?;
+    let cipher = |list| match choose(CIPHERS, list) {
         Some(CHACHA) => Ok(Cipher::ChaCha),
         Some(_) => Ok(Cipher::Gcm),
         None => Err(Error::NoCommon("cipher")),
     };
     let (out, into) = (cipher(ciphers_out)?, cipher(ciphers_in)?);
     for list in [compression_out, compression_in] {
-        wire::choose("none", list).ok_or(Error::NoCommon("compression (this ssh compresses nothing)"))?;
+        choose("none", list).ok_or(Error::NoCommon("compression (this ssh compresses nothing)"))?;
     }
     // A guess is right only if it is both lists' first.
     fn first(list: &str) -> &str {
@@ -171,8 +217,49 @@ pub fn negotiate(theirs: &[u8]) -> Result<Negotiated, Error> {
     }
     let guessed = first(methods) == method.name() || (method == Method::Curve25519 && first(methods) == CURVE25519_LIBSSH);
     let skip_guess = follows && !(guessed && first(host_keys) == host_key);
-    let strict = methods.split(',').any(|name| name == STRICT_SERVER);
+    let strict = methods.split(',').any(|name| name == strict);
     Ok(Negotiated { method, out, into, strict, skip_guess })
+}
+
+/// The server's half of the exchange (sshd-1), from the client's Q_C:
+/// its Q_S, and K encoded as the hash takes it. `x25519` and `mlkem`
+/// are random. BadShare for a share of the wrong length, an ML-KEM key
+/// that is not one, or an X25519 key that makes the all-zero secret.
+pub fn server_share<S: Suite>(method: Method, theirs: &[u8], x25519: &[u8; 32], mlkem: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let public = S::x25519_public(x25519);
+    let mut k = Vec::new();
+    match method {
+        Method::Curve25519 => {
+            let theirs: &[u8; 32] = theirs.try_into().map_err(|_| Error::BadShare)?;
+            let mut shared = S::x25519_shared(x25519, theirs).map_err(|_| Error::BadShare)?;
+            wire::mpint(&mut k, &shared);
+            ct::wipe(&mut shared);
+            Ok((public.to_vec(), k))
+        }
+        Method::MlKem768X25519 => {
+            if theirs.len() != EK + 32 {
+                return Err(Error::BadShare);
+            }
+            let (ek, their_x25519) = theirs.split_at(EK);
+            let ek: &[u8; EK] = ek.try_into().expect("EK bytes");
+            let their_x25519: &[u8; 32] = their_x25519.try_into().expect("32 bytes");
+            let mut both = [0u8; 64];
+            both[32..].copy_from_slice(&S::x25519_shared(x25519, their_x25519).map_err(|_| Error::BadShare)?);
+            let (mut k_pq, ciphertext) = S::mlkem768_encapsulate(ek, mlkem).map_err(|_| {
+                ct::wipe(&mut both);
+                Error::BadShare
+            })?;
+            both[..32].copy_from_slice(&k_pq);
+            ct::wipe(&mut k_pq);
+            let mut hashed = S::sha256(&both);
+            ct::wipe(&mut both);
+            wire::string(&mut k, &hashed);
+            ct::wipe(&mut hashed);
+            let mut share = ciphertext.to_vec();
+            share.extend_from_slice(&public);
+            Ok((share, k))
+        }
+    }
 }
 
 /// The client's half of the exchange, until the server's reply.
@@ -310,6 +397,32 @@ mod tests {
         assert!(negotiate(&server_init("diffie-hellman-group14-sha256,curve25519-sha256", CHACHA, true)).unwrap().skip_guess);
         assert!(negotiate(&server_init("ecdh-sha2-nistp256", CHACHA, false)) == Err(Error::NoCommon("key exchange method")));
         assert!(negotiate(&server_init(CURVE25519, "aes128-ctr", false)) == Err(Error::NoCommon("cipher")));
+    }
+
+    /// The server's choice (sshd-1): the client's first that it has,
+    /// whatever the server's own order; strict if the client's marker.
+    #[test]
+    fn the_server_chooses_in_the_clients_order() {
+        let client = |methods: &str, ciphers: &str| {
+            let mut out = alloc::vec![KEXINIT];
+            out.extend_from_slice(&[0; 16]);
+            for list in [methods, "rsa-sha2-512,ssh-ed25519", ciphers, ciphers, "hmac-sha2-256", "hmac-sha2-256", "zlib@openssh.com,none", "none", "", ""] {
+                wire::string(&mut out, list.as_bytes());
+            }
+            wire::boolean(&mut out, false);
+            wire::u32(&mut out, 0);
+            out
+        };
+        let n = negotiate_server(&client("curve25519-sha256,mlkem768x25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com", "aes256-gcm@openssh.com,chacha20-poly1305@openssh.com")).unwrap();
+        assert_eq!(n, Negotiated { method: Method::Curve25519, out: Cipher::Gcm, into: Cipher::Gcm, strict: true, skip_guess: false });
+        // The server's marker from a client means nothing.
+        let n = negotiate_server(&client("mlkem768x25519-sha256,kex-strict-s-v00@openssh.com", CHACHA)).unwrap();
+        assert_eq!((n.method, n.strict), (Method::MlKem768X25519, false));
+        assert_eq!(negotiate_server(&client("ecdh-sha2-nistp256", CHACHA)), Err(Error::NoCommon("key exchange method")));
+        // Our own KEXINITs agree with each other, strict both ways.
+        let n = negotiate_server(&kexinit(&[1; 16])).unwrap();
+        assert!(n.strict);
+        assert!(negotiate(&server_kexinit(&[1; 16])).unwrap().strict);
     }
 
     #[test]

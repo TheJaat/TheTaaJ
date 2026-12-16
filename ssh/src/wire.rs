@@ -66,6 +66,11 @@ impl<'a> Reader<'a> {
         core::str::from_utf8(list).map_err(|_| Error::Malformed)
     }
 
+    /// How far it has read.
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
     pub fn rest(&mut self) -> &'a [u8] {
         let rest = &self.data[self.at..];
         self.at = self.data.len();

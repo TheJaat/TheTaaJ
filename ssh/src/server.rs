@@ -1,0 +1,883 @@
+//! The server's side (K185; sshd-1): the transport, public-key
+//! authentication and one session channel that runs a command - bytes
+//! in and bytes out, as the client is. Whoever uses it gives it the host
+//! key, 32 random bytes and the bytes that come; sends the bytes it has;
+//! and answers its questions (`Server::question`):
+//!
+//!   - `Question::Login`: may this user log in with this key? Asked
+//!     first when the client only asks whether a key would do, then
+//!     again once it has signed with it - the signature already checked;
+//!   - `Question::Run`: run this command for the user who logged in?
+//!
+//! Nothing is decided here about who may do what: that is the caller's,
+//! who knows the users and their authorized keys. Until a question is
+//! answered nothing more of what came is read.
+//!
+//! The command's input comes from `take_input` (and `input_closed`
+//! once the client sent EOF); its output goes to `write` and
+//! `write_error`, and `exit` ends it: EOF, the exit status and the
+//! channel's close follow the last of its output. The window both ways,
+//! as the client's: no more is sent than the client has room for, and
+//! the room the client has is given back as the caller takes input.
+//!
+//! What it speaks is the client's (lib.rs): the same key exchange
+//! methods, the strict one against Terrapin, ciphers and host key type;
+//! a new key exchange whenever the client asks; publickey with
+//! ssh-ed25519. What it does not: asking for a new exchange itself;
+//! other methods (password, keyboard-interactive); terminals (pty-req)
+//! and shells; subsystems (sftp); forwarding; more than one channel.
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crypto::{ct, Suite};
+
+use crate::kex::{self, Cipher, Negotiated, KEXINIT, KEX_ECDH_INIT, KEX_ECDH_REPLY, NEWKEYS};
+use crate::keys::{self, Identity};
+use crate::packet::{Direction, Keys, Random};
+use crate::wire::{self, Reader};
+use crate::*;
+
+/// SSH_MSG_USERAUTH_PK_OK (RFC 4252 7): the key would do; sign with it.
+pub const USERAUTH_PK_OK: u8 = 60;
+
+// Disconnection reasons and channel open failures (RFC 4250 4.2.2, 4.3).
+pub const SERVICE_NOT_AVAILABLE: u32 = 7;
+pub const NO_MORE_AUTH_METHODS_AVAILABLE: u32 = 14;
+pub const ADMINISTRATIVELY_PROHIBITED: u32 = 1;
+pub const UNKNOWN_CHANNEL_TYPE: u32 = 3;
+
+/// How much of the command's output is sealed before the caller takes
+/// what is ready (`take_output`): the rest waits unsealed in `pending`.
+/// Sealing all the client's window at once (2 MiB from OpenSSH) put that
+/// much ahead of anything else the server had to say - its answer to a
+/// new key exchange came 2 MB late - and kept it in memory twice.
+pub const AHEAD: usize = 64 * 1024;
+
+/// Refused attempts to log in before the connection is ended: OpenSSH's
+/// MaxAuthTries. A key only asked about and refused counts as one.
+pub const AUTH_TRIES_MAX: u32 = 6;
+
+pub struct ServerConfig {
+    /// The host key, which signs each key exchange.
+    pub host: Identity,
+    /// The seed of every random byte the connection uses.
+    pub random: [u8; 32],
+}
+
+/// What the server waits for its caller to answer (`Server::answer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Question {
+    /// May `user` log in with `key`? `signed`: the client signed with
+    /// it, and the signature is good; otherwise it only asks whether
+    /// the key would do, and signs next if told yes.
+    Login { user: String, key: [u8; 32], signed: bool },
+    /// Run `command` (bytes, as the client sent them) for the user who
+    /// logged in?
+    Run { command: Vec<u8> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Version,
+    KexInit,
+    /// The client's KEX_ECDH_INIT awaited.
+    Ecdh,
+    /// Our reply and NEWKEYS sent; the client's NEWKEYS awaited.
+    NewKeys,
+    Service,
+    Auth,
+    /// Logged in: global requests and the channel.
+    Connected,
+    Closed,
+    Failed,
+}
+
+/// A key exchange after the first, which the client began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rekey {
+    None,
+    /// Our KEXINIT sent, the client's KEX_ECDH_INIT awaited. Nothing but
+    /// the exchange's own messages goes out (7.1): the rest is held.
+    Ecdh,
+    /// Our NEWKEYS sent, the client's awaited.
+    NewKeys,
+}
+
+pub struct Server<S: Suite> {
+    config: ServerConfig,
+    state: State,
+    error: Option<Error>,
+    random: Random<S>,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    send: Direction<S>,
+    receive: Direction<S>,
+    client_version: String,
+    client_init: Vec<u8>,
+    server_init: Vec<u8>,
+    negotiated: Option<Negotiated>,
+    /// The client's keys, made with our reply, taken at its NEWKEYS.
+    next_receive: Option<Keys>,
+    session_id: Option<[u8; 32]>,
+    rekey: Rekey,
+    held: Vec<Vec<u8>>,
+    rekeys: u32,
+    stray: bool,
+    skip_next: bool,
+    question: Option<Question>,
+    /// The user the client named first: it may not change (as OpenSSH).
+    user: Option<String>,
+    logged_in: bool,
+    failures: u32,
+    // The channel: whether it was opened, the client's number for it,
+    // the room each side has, what is waiting.
+    opened: bool,
+    channel: u32,
+    their_window: u32,
+    their_max: u32,
+    our_window: u32,
+    asked_to_run: bool,
+    /// Whether `exec` wanted a reply.
+    run_reply: bool,
+    started: bool,
+    input_data: Vec<u8>,
+    input_closed: bool,
+    /// Output waiting for room in the client's window, in order: the
+    /// stream (0 output, 1 errors) and its bytes.
+    pending: VecDeque<(u32, Vec<u8>)>,
+    exit: Option<u32>,
+    close_sent: bool,
+    close_received: bool,
+}
+
+impl<S: Suite> Server<S> {
+    /// A connection, its first bytes (our version and KEXINIT) ready.
+    pub fn new(config: ServerConfig) -> Server<S> {
+        let mut random = Random::new(config.random);
+        let server_init = kex::server_kexinit(&random.array());
+        let mut server = Server {
+            config,
+            state: State::Version,
+            error: None,
+            random,
+            input: Vec::new(),
+            output: Vec::new(),
+            send: Direction::default(),
+            receive: Direction::default(),
+            client_version: String::new(),
+            client_init: Vec::new(),
+            server_init,
+            negotiated: None,
+            next_receive: None,
+            session_id: None,
+            rekey: Rekey::None,
+            held: Vec::new(),
+            rekeys: 0,
+            stray: false,
+            skip_next: false,
+            question: None,
+            user: None,
+            logged_in: false,
+            failures: 0,
+            opened: false,
+            channel: 0,
+            their_window: 0,
+            their_max: 0,
+            our_window: WINDOW,
+            asked_to_run: false,
+            run_reply: false,
+            started: false,
+            input_data: Vec::new(),
+            input_closed: false,
+            pending: VecDeque::new(),
+            exit: None,
+            close_sent: false,
+            close_received: false,
+        };
+        server.output.extend_from_slice(VERSION.as_bytes());
+        server.output.extend_from_slice(b"\r\n");
+        let init = server.server_init.clone();
+        server.packet(&init);
+        server
+    }
+
+    /// What to send: what is ready, and up to `AHEAD` more bytes of the
+    /// command's output. Called again once that is sent, and what came
+    /// in between read first.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.flush();
+        core::mem::take(&mut self.output)
+    }
+
+    /// The client's version line, without its CR LF.
+    pub fn client_version(&self) -> &str {
+        &self.client_version
+    }
+
+    pub fn negotiated(&self) -> Option<Negotiated> {
+        self.negotiated
+    }
+
+    /// What it waits for the caller to answer, if anything.
+    pub fn question(&self) -> Option<&Question> {
+        self.question.as_ref()
+    }
+
+    /// The answer to `question`, and what had come after it handled.
+    /// No question: nothing happens.
+    pub fn answer(&mut self, yes: bool) -> Result<(), Error> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        let Some(question) = self.question.take() else { return Ok(()) };
+        let result = match question {
+            Question::Login { key, signed, .. } => self.login(key, signed, yes),
+            Question::Run { .. } => {
+                self.run(yes);
+                Ok(())
+            }
+        };
+        let result = result.and_then(|()| self.process());
+        self.after(result)
+    }
+
+    /// The user who logged in.
+    pub fn user(&self) -> Option<&str> {
+        self.user.as_deref().filter(|_| self.logged_in)
+    }
+
+    /// How many key exchanges after the first were done.
+    pub fn rekeys(&self) -> u32 {
+        self.rekeys
+    }
+
+    /// The command's input that came; the client is given the room back.
+    pub fn take_input(&mut self) -> Vec<u8> {
+        let input = core::mem::take(&mut self.input_data);
+        self.grant();
+        input
+    }
+
+    /// The client sent EOF: no more input comes.
+    pub fn input_closed(&self) -> bool {
+        self.input_closed
+    }
+
+    /// The command's output, sent as the client's window allows.
+    pub fn write(&mut self, data: &[u8]) {
+        self.queue(0, data);
+    }
+
+    /// The command's errors (extended data, stream 1).
+    pub fn write_error(&mut self, data: &[u8]) {
+        self.queue(1, data);
+    }
+
+    /// Output not sent yet for want of room: a caller stops reading the
+    /// command's output while this is large.
+    pub fn pending(&self) -> usize {
+        self.pending.iter().map(|(_, data)| data.len()).sum()
+    }
+
+    /// The command ended with `status`: after the last of its output,
+    /// EOF, the status and the channel's close.
+    pub fn exit(&mut self, status: u32) {
+        if self.exit.is_none() {
+            self.exit = Some(status);
+            self.flush();
+        }
+    }
+
+    /// The channel was closed by the client, or the connection ended: a
+    /// command still running should be stopped.
+    pub fn is_closed(&self) -> bool {
+        self.close_received || matches!(self.state, State::Closed | State::Failed)
+    }
+
+    /// Nothing more to do: the channel closed both ways, or the
+    /// connection ended.
+    pub fn is_finished(&self) -> bool {
+        (self.close_sent && self.close_received) || matches!(self.state, State::Closed | State::Failed)
+    }
+
+    pub fn error(&self) -> Option<&Error> {
+        self.error.as_ref()
+    }
+
+    /// Tells the client the connection ends, and why.
+    pub fn disconnect(&mut self, reason: u32, text: &str) {
+        if self.state == State::Version || matches!(self.state, State::Closed | State::Failed) {
+            self.state = State::Closed;
+            return;
+        }
+        let mut out = alloc::vec![DISCONNECT];
+        wire::u32(&mut out, reason);
+        wire::string(&mut out, text.as_bytes());
+        wire::string(&mut out, b"");
+        // Never held: it ends a new exchange as well.
+        self.send.seal(&out, &mut self.random, &mut self.output);
+        self.state = State::Closed;
+    }
+
+    /// Bytes from the client. An error ends the connection (the client
+    /// is told why, where it can be), and is given again for anything
+    /// after. The client's DISCONNECT ends it without an error.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if matches!(self.state, State::Closed) {
+            return Ok(());
+        }
+        self.input.extend_from_slice(bytes);
+        let result = self.process();
+        self.after(result)
+    }
+
+    fn after(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        let Err(error) = result else { return Ok(()) };
+        let (reason, text) = match &error {
+            Error::Forged => (MAC_ERROR, "MAC error"),
+            Error::NoCommon(_) | Error::BadShare => (KEY_EXCHANGE_FAILED, "key exchange failed"),
+            Error::TooManyAttempts => (NO_MORE_AUTH_METHODS_AVAILABLE, "too many authentication failures"),
+            Error::ServiceRefused => (SERVICE_NOT_AVAILABLE, "no such service"),
+            _ => (PROTOCOL_ERROR, "protocol error"),
+        };
+        self.disconnect(reason, text);
+        self.state = State::Failed;
+        self.error = Some(error.clone());
+        self.question = None;
+        self.input.clear();
+        Err(error)
+    }
+
+    fn strict(&self) -> bool {
+        self.negotiated.is_some_and(|n| n.strict)
+    }
+
+    fn packet(&mut self, payload: &[u8]) {
+        if self.rekey == Rekey::Ecdh && !exchanges(payload[0]) {
+            self.held.push(payload.to_vec());
+            return;
+        }
+        self.send.seal(payload, &mut self.random, &mut self.output);
+    }
+
+    fn process(&mut self) -> Result<(), Error> {
+        loop {
+            if self.question.is_some() {
+                return Ok(());
+            }
+            match self.state {
+                State::Version => {
+                    let Some(end) = self.input.iter().position(|&b| b == b'\n') else {
+                        if self.input.len() > VERSION_LINE_MAX {
+                            return Err(Error::Version);
+                        }
+                        return Ok(());
+                    };
+                    let line: Vec<u8> = self.input.drain(..=end).collect();
+                    let line = line.strip_suffix(b"\n").unwrap_or(&line);
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    // The client's first line is its version (4.2): no
+                    // lines before it, as a server may send.
+                    if line.len() > VERSION_LINE_MAX || !(line.starts_with(b"SSH-2.0-") || line.starts_with(b"SSH-1.99-")) {
+                        return Err(Error::Version);
+                    }
+                    self.client_version = String::from_utf8(line.to_vec()).map_err(|_| Error::Version)?;
+                    self.state = State::KexInit;
+                }
+                State::Closed | State::Failed => return Ok(()),
+                _ => {
+                    let sequence = self.receive.sequence;
+                    let Some((payload, used)) = self.receive.open(&self.input)? else {
+                        return Ok(());
+                    };
+                    self.input.drain(..used);
+                    let result = self.handle(&payload, sequence);
+                    let mut payload = payload;
+                    ct::wipe(&mut payload);
+                    result?;
+                }
+            }
+        }
+    }
+
+    fn in_first_exchange(&self) -> bool {
+        self.session_id.is_none() || matches!(self.state, State::KexInit | State::Ecdh | State::NewKeys)
+    }
+
+    fn handle(&mut self, payload: &[u8], sequence: u32) -> Result<(), Error> {
+        let kind = payload[0];
+        let mut r = Reader::new(&payload[1..]);
+        if self.skip_next {
+            self.skip_next = false;
+            return Ok(());
+        }
+        match kind {
+            DISCONNECT => {
+                self.state = State::Closed;
+                return Ok(());
+            }
+            IGNORE | DEBUG | UNIMPLEMENTED if self.in_first_exchange() => {
+                if self.strict() {
+                    return Err(Error::Unexpected(kind));
+                }
+                self.stray = true;
+                return if kind == UNIMPLEMENTED { Err(Error::Unimplemented) } else { Ok(()) };
+            }
+            IGNORE | DEBUG => return Ok(()),
+            UNIMPLEMENTED => return Err(Error::Unimplemented),
+            _ => {}
+        }
+        if !self.in_first_exchange() {
+            match (self.rekey, kind) {
+                (Rekey::None, KEXINIT) => return self.rekey_init(payload),
+                (Rekey::Ecdh, KEX_ECDH_INIT) => {
+                    self.exchange(&mut r)?;
+                    self.rekey = Rekey::NewKeys;
+                    for mut held in core::mem::take(&mut self.held) {
+                        self.send.seal(&held, &mut self.random, &mut self.output);
+                        ct::wipe(&mut held);
+                    }
+                    self.flush();
+                    return Ok(());
+                }
+                (Rekey::NewKeys, NEWKEYS) => {
+                    r.end()?;
+                    self.take_receive_keys();
+                    self.rekey = Rekey::None;
+                    self.rekeys += 1;
+                    return Ok(());
+                }
+                // Nothing else from the client between its KEXINIT and
+                // its NEWKEYS (7.1).
+                (Rekey::Ecdh | Rekey::NewKeys, _) => return Err(Error::Unexpected(kind)),
+                _ => {}
+            }
+        }
+        match (self.state, kind) {
+            (State::KexInit, KEXINIT) => {
+                let negotiated = kex::negotiate_server(payload)?;
+                if negotiated.strict && self.stray {
+                    return Err(Error::Unexpected(IGNORE));
+                }
+                self.agreed(negotiated, payload);
+                self.state = State::Ecdh;
+                Ok(())
+            }
+            (State::Ecdh, KEX_ECDH_INIT) => {
+                self.exchange(&mut r)?;
+                self.state = State::NewKeys;
+                Ok(())
+            }
+            (State::NewKeys, NEWKEYS) => {
+                r.end()?;
+                self.take_receive_keys();
+                self.state = State::Service;
+                Ok(())
+            }
+            (_, _) if self.in_first_exchange() => Err(Error::Unexpected(kind)),
+            (State::Service, SERVICE_REQUEST) => {
+                if r.string()? != b"ssh-userauth" {
+                    return Err(Error::ServiceRefused);
+                }
+                r.end()?;
+                let mut out = alloc::vec![SERVICE_ACCEPT];
+                wire::string(&mut out, b"ssh-userauth");
+                self.packet(&out);
+                self.state = State::Auth;
+                Ok(())
+            }
+            (State::Auth, USERAUTH_REQUEST) => self.authenticate(payload),
+            // After success, further requests are passed over (4252 5.1).
+            (State::Connected, USERAUTH_REQUEST) => Ok(()),
+            (State::Connected, GLOBAL_REQUEST) => {
+                let _name = r.string()?;
+                if r.boolean()? {
+                    self.packet(&[REQUEST_FAILURE]);
+                }
+                Ok(())
+            }
+            (State::Connected, CHANNEL_OPEN) => self.open(&mut r),
+            (State::Connected, CHANNEL_WINDOW_ADJUST..=CHANNEL_FAILURE) => {
+                if !self.opened || self.close_received || r.u32()? != 0 {
+                    return Err(Error::Unexpected(kind));
+                }
+                self.channel_message(kind, &mut r)
+            }
+            (_, DISCONNECT..=USERAUTH_REQUEST) | (_, USERAUTH_FAILURE..=CHANNEL_FAILURE) => Err(Error::Unexpected(kind)),
+            _ => {
+                let mut out = alloc::vec![UNIMPLEMENTED];
+                wire::u32(&mut out, sequence);
+                self.packet(&out);
+                Ok(())
+            }
+        }
+    }
+
+    /// The client's KEXINIT agreed with: kept, and a guess passed over.
+    fn agreed(&mut self, negotiated: Negotiated, payload: &[u8]) {
+        self.negotiated = Some(negotiated);
+        self.skip_next = negotiated.skip_guess;
+        self.client_init = payload.to_vec();
+    }
+
+    /// The client's KEXINIT after the first exchange: ours again, with a
+    /// new cookie. Strict or not stays the first exchange's.
+    fn rekey_init(&mut self, payload: &[u8]) -> Result<(), Error> {
+        let mut negotiated = kex::negotiate_server(payload)?;
+        negotiated.strict = self.strict();
+        self.server_init = kex::server_kexinit(&self.random.array());
+        let init = self.server_init.clone();
+        self.packet(&init);
+        self.agreed(negotiated, payload);
+        self.rekey = Rekey::Ecdh;
+        Ok(())
+    }
+
+    /// The client's share: ours, H signed with the host key, then our
+    /// NEWKEYS and our new keys; the client's kept for its NEWKEYS. The
+    /// session id is the first exchange's H, for good (7.2).
+    fn exchange(&mut self, r: &mut Reader) -> Result<(), Error> {
+        let client_share = r.string()?;
+        r.end()?;
+        let negotiated = self.negotiated.expect("negotiated with KEXINIT");
+        let mut x25519 = self.random.array::<32>();
+        let mut mlkem = self.random.array::<32>();
+        let shared = kex::server_share::<S>(negotiated.method, client_share, &x25519, &mlkem);
+        ct::wipe(&mut x25519);
+        ct::wipe(&mut mlkem);
+        let (server_share, mut k) = shared?;
+        let host_blob = keys::blob(&self.config.host.public);
+        let h = kex::exchange_hash::<S>(self.client_version.as_bytes(), VERSION.as_bytes(), &self.client_init, &self.server_init, &host_blob, client_share, &server_share, &k);
+        let session_id = *self.session_id.get_or_insert(h);
+        let mut signature = Vec::new();
+        wire::string(&mut signature, keys::ED25519.as_bytes());
+        wire::string(&mut signature, &S::ed25519_sign(&self.config.host.seed, &h));
+        let mut reply = alloc::vec![KEX_ECDH_REPLY];
+        wire::string(&mut reply, &host_blob);
+        wire::string(&mut reply, &server_share);
+        wire::string(&mut reply, &signature);
+        self.packet(&reply);
+        let keys = |letters: [u8; 2], cipher: Cipher| {
+            let mut iv = [0u8; 12];
+            let mut key = [0u8; 64];
+            kex::derive::<S>(&k, &h, letters[0], &session_id, &mut iv[..cipher.iv_length()]);
+            kex::derive::<S>(&k, &h, letters[1], &session_id, &mut key[..cipher.key_length()]);
+            let made = match cipher {
+                Cipher::ChaCha => Keys::chacha(&key),
+                Cipher::Gcm => Keys::Gcm { key: key[..32].try_into().expect("32 bytes"), iv },
+            };
+            ct::wipe(&mut key);
+            ct::wipe(&mut iv);
+            made
+        };
+        // A and C are the client's to us (`out`, as the client names
+        // its own direction); B and D ours to it.
+        let ours = keys(*b"BD", negotiated.into);
+        self.next_receive = Some(keys(*b"AC", negotiated.out));
+        ct::wipe(&mut k);
+        self.packet(&[NEWKEYS]);
+        self.send.keys = ours;
+        if self.strict() {
+            self.send.sequence = 0;
+        }
+        Ok(())
+    }
+
+    fn take_receive_keys(&mut self) {
+        self.receive.keys = self.next_receive.take().expect("keys made with our reply");
+        if self.strict() {
+            self.receive.sequence = 0;
+        }
+    }
+
+    /// USERAUTH_REQUEST (RFC 4252): publickey with an Ed25519 key, its
+    /// signature checked here, the key's worth asked of the caller; any
+    /// other method refused.
+    fn authenticate(&mut self, payload: &[u8]) -> Result<(), Error> {
+        let mut r = Reader::new(&payload[1..]);
+        let user = r.string()?;
+        let service = r.string()?;
+        let method = r.string()?;
+        let Ok(user) = core::str::from_utf8(user) else { return self.refuse() };
+        match &self.user {
+            Some(first) if first != user => return Err(Error::Unexpected(USERAUTH_REQUEST)),
+            Some(_) => {}
+            None => self.user = Some(String::from(user)),
+        }
+        if service != b"ssh-connection" {
+            return Err(Error::ServiceRefused);
+        }
+        match method {
+            // The client asking which methods there are: not an attempt.
+            b"none" => {
+                self.failure();
+                Ok(())
+            }
+            b"publickey" => {
+                let signed = r.boolean()?;
+                let algorithm = r.string()?;
+                let blob = r.string()?;
+                let key = if algorithm == keys::ED25519.as_bytes() { keys::from_blob(blob) } else { None };
+                let Some(key) = key else { return self.refuse() };
+                if signed {
+                    // The reader started after the message's kind.
+                    let before = 1 + r.position();
+                    let signature = r.string()?;
+                    r.end()?;
+                    // What the client signed (7): the session id, then
+                    // the request up to its signature.
+                    let mut data = Vec::new();
+                    wire::string(&mut data, &self.session_id.expect("the exchange made it"));
+                    data.extend_from_slice(&payload[..before]);
+                    let mut s = Reader::new(signature);
+                    let good = s.string().ok() == Some(keys::ED25519.as_bytes())
+                        && s.fixed::<64>().ok().filter(|_| s.end().is_ok()).is_some_and(|signature| S::ed25519_verify(&key, &data, &signature).is_ok());
+                    if !good {
+                        return self.refuse();
+                    }
+                } else {
+                    r.end()?;
+                }
+                self.question = Some(Question::Login { user: String::from(user), key, signed });
+                Ok(())
+            }
+            _ => self.refuse(),
+        }
+    }
+
+    /// The caller's answer about a key.
+    fn login(&mut self, key: [u8; 32], signed: bool, yes: bool) -> Result<(), Error> {
+        match (yes, signed) {
+            (false, _) => self.refuse(),
+            (true, false) => {
+                let mut out = alloc::vec![USERAUTH_PK_OK];
+                wire::string(&mut out, keys::ED25519.as_bytes());
+                wire::string(&mut out, &keys::blob(&key));
+                self.packet(&out);
+                Ok(())
+            }
+            (true, true) => {
+                self.packet(&[USERAUTH_SUCCESS]);
+                self.logged_in = true;
+                self.state = State::Connected;
+                Ok(())
+            }
+        }
+    }
+
+    /// An attempt refused: counted, and the client told what may work.
+    fn refuse(&mut self) -> Result<(), Error> {
+        self.failures += 1;
+        if self.failures >= AUTH_TRIES_MAX {
+            return Err(Error::TooManyAttempts);
+        }
+        self.failure();
+        Ok(())
+    }
+
+    fn failure(&mut self) {
+        let mut out = alloc::vec![USERAUTH_FAILURE];
+        wire::string(&mut out, b"publickey");
+        wire::boolean(&mut out, false);
+        self.packet(&out);
+    }
+
+    /// CHANNEL_OPEN: one session, the first; any other refused.
+    fn open(&mut self, r: &mut Reader) -> Result<(), Error> {
+        let kind = r.string()?;
+        let theirs = r.u32()?;
+        let window = r.u32()?;
+        let max = r.u32()?;
+        let refused = if kind != b"session" {
+            Some((UNKNOWN_CHANNEL_TYPE, "only sessions"))
+        } else if self.opened {
+            Some((ADMINISTRATIVELY_PROHIBITED, "one session a connection"))
+        } else {
+            None
+        };
+        if let Some((reason, text)) = refused {
+            let mut out = alloc::vec![CHANNEL_OPEN_FAILURE];
+            wire::u32(&mut out, theirs);
+            wire::u32(&mut out, reason);
+            wire::string(&mut out, text.as_bytes());
+            wire::string(&mut out, b"");
+            self.packet(&out);
+            return Ok(());
+        }
+        r.end()?;
+        self.opened = true;
+        self.channel = theirs;
+        self.their_window = window;
+        self.their_max = max.max(1);
+        let mut out = alloc::vec![CHANNEL_OPEN_CONFIRMATION];
+        wire::u32(&mut out, theirs);
+        wire::u32(&mut out, 0);
+        wire::u32(&mut out, WINDOW);
+        wire::u32(&mut out, MAX_DATA);
+        self.packet(&out);
+        Ok(())
+    }
+
+    fn channel_message(&mut self, kind: u8, r: &mut Reader) -> Result<(), Error> {
+        match kind {
+            CHANNEL_WINDOW_ADJUST => {
+                self.their_window = self.their_window.checked_add(r.u32()?).ok_or(Error::Window)?;
+                self.flush();
+            }
+            CHANNEL_DATA | CHANNEL_EXTENDED_DATA => {
+                let stream = if kind == CHANNEL_EXTENDED_DATA { Some(r.u32()?) } else { None };
+                let data = r.string()?;
+                if self.input_closed {
+                    return Err(Error::Unexpected(kind));
+                }
+                if data.len() > self.our_window as usize || data.len() > MAX_DATA as usize {
+                    return Err(Error::Window);
+                }
+                self.our_window -= data.len() as u32;
+                // Extended data from a client means nothing to a command:
+                // counted against the window, passed over.
+                if stream.is_none() {
+                    self.input_data.extend_from_slice(data);
+                } else {
+                    self.grant();
+                }
+            }
+            CHANNEL_EOF => self.input_closed = true,
+            CHANNEL_CLOSE => {
+                self.close_received = true;
+                self.pending.clear();
+                if !self.close_sent {
+                    self.close();
+                }
+            }
+            CHANNEL_REQUEST => {
+                let name = r.string()?;
+                let want_reply = r.boolean()?;
+                if name == b"exec" && !self.asked_to_run && !self.close_sent {
+                    let command = r.string()?.to_vec();
+                    r.end()?;
+                    self.asked_to_run = true;
+                    self.run_reply = want_reply;
+                    self.question = Some(Question::Run { command });
+                } else if want_reply {
+                    // env, pty-req, shell, subsystem, a second exec, ...
+                    let mut out = alloc::vec![CHANNEL_FAILURE];
+                    wire::u32(&mut out, self.channel);
+                    self.packet(&out);
+                }
+            }
+            // We ask nothing that wants a reply.
+            _ => return Err(Error::Unexpected(kind)),
+        }
+        Ok(())
+    }
+
+    /// The caller's answer about the command: refused, the channel is
+    /// closed too - a client that wanted no reply would wait on it.
+    fn run(&mut self, yes: bool) {
+        if self.close_received {
+            return;
+        }
+        if self.run_reply {
+            let mut out = alloc::vec![if yes { CHANNEL_SUCCESS } else { CHANNEL_FAILURE }];
+            wire::u32(&mut out, self.channel);
+            self.packet(&out);
+        }
+        if yes {
+            self.started = true;
+            self.flush();
+        } else {
+            self.close();
+        }
+    }
+
+    fn close(&mut self) {
+        let mut out = alloc::vec![CHANNEL_CLOSE];
+        wire::u32(&mut out, self.channel);
+        self.packet(&out);
+        self.close_sent = true;
+    }
+
+    fn queue(&mut self, stream: u32, data: &[u8]) {
+        if data.is_empty() || self.exit.is_some() || self.close_sent || self.close_received {
+            return;
+        }
+        self.pending.push_back((stream, data.to_vec()));
+        self.flush();
+    }
+
+    /// Output, as the client's window allows; then, once the command
+    /// exited and all of it went, EOF, its status and the close.
+    fn flush(&mut self) {
+        // In a new exchange the output waits unsealed for the new keys.
+        if !self.started || self.close_sent || self.close_received || !matches!(self.state, State::Connected) || self.rekey == Rekey::Ecdh {
+            return;
+        }
+        while self.their_window > 0 && self.output.len() < AHEAD {
+            let Some((stream, data)) = self.pending.front_mut() else { break };
+            let stream = *stream;
+            let n = data.len().min(self.their_window as usize).min(self.their_max.min(MAX_DATA) as usize);
+            let mut out = alloc::vec![if stream == 0 { CHANNEL_DATA } else { CHANNEL_EXTENDED_DATA }];
+            wire::u32(&mut out, self.channel);
+            if stream != 0 {
+                wire::u32(&mut out, stream);
+            }
+            wire::string(&mut out, &data[..n]);
+            data.drain(..n);
+            if data.is_empty() {
+                self.pending.pop_front();
+            }
+            self.their_window -= n as u32;
+            self.packet(&out);
+        }
+        if let (true, Some(status)) = (self.pending.is_empty(), self.exit) {
+            let mut out = alloc::vec![CHANNEL_EOF];
+            wire::u32(&mut out, self.channel);
+            self.packet(&out);
+            let mut out = alloc::vec![CHANNEL_REQUEST];
+            wire::u32(&mut out, self.channel);
+            wire::string(&mut out, b"exit-status");
+            wire::boolean(&mut out, false);
+            wire::u32(&mut out, status);
+            self.packet(&out);
+            self.close();
+        }
+    }
+
+    /// Gives the client back the room the caller made by taking input,
+    /// once that is at least half the window.
+    fn grant(&mut self) {
+        if !self.opened || self.close_sent || self.close_received {
+            return;
+        }
+        let room = WINDOW.saturating_sub(self.input_data.len() as u32);
+        if room > self.our_window && room - self.our_window >= WINDOW / 2 {
+            let mut out = alloc::vec![CHANNEL_WINDOW_ADJUST];
+            wire::u32(&mut out, self.channel);
+            wire::u32(&mut out, room - self.our_window);
+            self.packet(&out);
+            self.our_window = room;
+        }
+    }
+}
+
+/// An error as the server's side says it: lib.rs's `describe` speaks of
+/// "the server" from the client's side.
+pub fn describe(error: &Error) -> String {
+    match error {
+        Error::Version => String::from("not an SSH 2 client"),
+        Error::Unimplemented => String::from("the client did not understand a message"),
+        Error::Window => String::from("the client sent more than the window allows"),
+        Error::BadShare => String::from("the client's key exchange share is not one"),
+        Error::NoCommon(what) => alloc::format!("no {what} in common with the client"),
+        other => other.describe(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

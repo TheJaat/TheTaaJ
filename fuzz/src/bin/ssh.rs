@@ -1,7 +1,10 @@
 //! SSH's readers of what a server sends (ssh/, ssh-1): the client from
 //! its first byte (version lines, the packets in the clear, KEXINIT),
 //! a sealed packet's reader under each cipher, and the files it reads -
-//! a private key, known_hosts.
+//! a private key, known_hosts. And of what a client sends (sshd-1),
+//! which anyone may send before logging in: the server from its first
+//! byte, and after a good version line - the client's KEXINIT and its
+//! share of the exchange (an ML-KEM key of its choosing).
 #![no_main]
 use crypto::Suite;
 fuzz::fuzz_target!(|data: &[u8]| {
@@ -14,6 +17,17 @@ fuzz::fuzz_target!(|data: &[u8]| {
         }
     }
     let _ = ssh::kex::negotiate(data);
+    let _ = ssh::kex::negotiate_server(data);
+    for start in [&b""[..], b"SSH-2.0-fuzz\r\n"] {
+        let host = ssh::keys::Identity { seed: [7; 32], public: crypto::Ours::ed25519_public(&[7; 32]), comment: String::new() };
+        let mut server = ssh::Server::<crypto::Ours>::new(ssh::ServerConfig { host, random: [8; 32] });
+        let _ = server.receive(start);
+        for piece in data.chunks(89) {
+            if server.receive(piece).is_err() || server.question().is_some() {
+                break;
+            }
+        }
+    }
     for keys in [ssh::packet::Keys::chacha(&[3; 64]), ssh::packet::Keys::Gcm { key: [4; 32], iv: [5; 12] }] {
         let mut direction = ssh::packet::Direction::<crypto::Ours>::default();
         direction.keys = keys;

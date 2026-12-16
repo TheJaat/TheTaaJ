@@ -1,6 +1,7 @@
 //! SSH 2 (K185; ssh-1): a client - the transport (RFC 4253), public-key
 //! authentication (RFC 4252) and one session channel that runs a command
-//! (RFC 4254) - as bytes in and bytes out, as the `tls` crate is: no
+//! (RFC 4254) - and the server's side of the same (sshd-1, server.rs),
+//! as bytes in and bytes out, as the `tls` crate is: no
 //! channels, no clock, no randomness of its own. Whoever uses it gives
 //! it 32 random bytes to start with and the bytes that come, sends the
 //! bytes it has, and decides whether the server's host key is the one
@@ -25,7 +26,7 @@
 //!     back as the caller takes the output), and this side no more than
 //!     the server's.
 //!
-//! What it does not: being a server; terminals (pty-req) and shells;
+//! What it does not: terminals (pty-req) and shells;
 //! forwarding of agents, ports or X11; other key types, keys under a
 //! passphrase; passwords and keyboard-interactive; asking for a new key
 //! exchange itself (the server asks: OpenSSH's RekeyLimit); more than one
@@ -38,6 +39,7 @@ extern crate alloc;
 pub mod kex;
 pub mod keys;
 pub mod packet;
+pub mod server;
 pub mod wire;
 
 use alloc::string::String;
@@ -50,6 +52,7 @@ use packet::{Direction, Keys, Random};
 use wire::Reader;
 
 pub use keys::{Known, KeyError};
+pub use server::{Question, Server, ServerConfig};
 
 // Message numbers (RFC 4250 4.1).
 pub const DISCONNECT: u8 = 1;
@@ -131,6 +134,10 @@ pub enum Error {
     HostKeyChanged,
     /// This side ended it (`Client::disconnect`).
     Ended,
+    /// To a server: too many refused attempts to log in.
+    TooManyAttempts,
+    /// To a server: a service other than ssh-userauth asked for.
+    ServiceRefused,
 }
 
 impl Error {
@@ -153,6 +160,8 @@ impl Error {
             Error::Window => String::from("the server sent more than the window allows"),
             Error::HostKeyChanged => String::from("the server's host key changed in a new key exchange"),
             Error::Ended => String::from("ended"),
+            Error::TooManyAttempts => String::from("too many refused attempts to log in"),
+            Error::ServiceRefused => String::from("a service other than ssh-userauth asked for"),
         }
     }
 }

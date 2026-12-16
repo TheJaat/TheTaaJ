@@ -2,7 +2,7 @@
 name = "ssh"
 version = "0.1.0"
 edition = "2021"
-description = "SSH 2 (K185, ssh-1): the client's transport (RFC 4253), public-key authentication (RFC 4252) and one session channel running a command (RFC 4254); bytes in and bytes out, no machine needed - tested on the host, against OpenSSH's sshd where there is one"
+description = "SSH 2 (K185, ssh-1, sshd-1): the transport (RFC 4253), public-key authentication (RFC 4252) and one session channel running a command (RFC 4254), as a client and as a server; bytes in and bytes out, no machine needed - tested on the host, against OpenSSH's sshd and ssh where they are"
 publish = false
 
 [features]

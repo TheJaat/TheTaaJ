@@ -1,0 +1,732 @@
+//! The server's side (sshd-1): its rules one message at a time, with
+//! plain packets (no exchange has made keys: `at`); a new exchange the
+//! client asks for, done by hand as a client would; and this crate's
+//! client against it, in memory. tests/openssh_server.rs has OpenSSH's
+//! client against it.
+
+use alloc::vec;
+
+use super::*;
+use crate::kex::Ephemeral;
+use crate::{Client, Config, Exit};
+use crypto::Ours;
+
+const HOST_SEED: [u8; 32] = [0x21; 32];
+const USER_SEED: [u8; 32] = [0x31; 32];
+const OTHER_SEED: [u8; 32] = [0x41; 32];
+const SESSION: [u8; 32] = [0x5a; 32];
+
+fn identity(seed: [u8; 32]) -> Identity {
+    Identity { seed, public: Ours::ed25519_public(&seed), comment: String::new() }
+}
+
+fn server() -> Server<Ours> {
+    Server::new(ServerConfig { host: identity(HOST_SEED), random: [9; 32] })
+}
+
+/// A server past the key exchange, at `state`: no exchange made keys,
+/// so its packets both ways are plain.
+fn at(state: State) -> Server<Ours> {
+    let mut server = server();
+    server.output.clear();
+    server.state = state;
+    server.session_id = Some(SESSION);
+    server
+}
+
+/// What it sent, as payloads (plain).
+fn sent(server: &mut Server<Ours>) -> Vec<Vec<u8>> {
+    let output = server.take_output();
+    let mut from = Direction::<Ours>::default();
+    let (mut at, mut payloads) = (0, Vec::new());
+    while let Some((payload, used)) = from.open(&output[at..]).unwrap() {
+        payloads.push(payload);
+        at += used;
+    }
+    assert_eq!(at, output.len());
+    payloads
+}
+
+/// One plain packet to it.
+fn feed(server: &mut Server<Ours>, payload: &[u8]) -> Result<(), Error> {
+    let mut wire = Vec::new();
+    Direction::<Ours>::default().seal(payload, &mut Random::new([1; 32]), &mut wire);
+    server.receive(&wire)
+}
+
+fn message(kind: u8, fields: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut out = vec![kind];
+    fields(&mut out);
+    out
+}
+
+/// A publickey request for `seed`'s key; signed with `signer` (over
+/// `session`), or only asking.
+fn publickey(user: &str, seed: [u8; 32], signer: Option<([u8; 32], [u8; 32])>) -> Vec<u8> {
+    let mut request = message(USERAUTH_REQUEST, |out| {
+        wire::string(out, user.as_bytes());
+        wire::string(out, b"ssh-connection");
+        wire::string(out, b"publickey");
+        wire::boolean(out, signer.is_some());
+        wire::string(out, keys::ED25519.as_bytes());
+        wire::string(out, &keys::blob(&Ours::ed25519_public(&seed)));
+    });
+    if let Some((signer, session)) = signer {
+        let mut data = Vec::new();
+        wire::string(&mut data, &session);
+        data.extend_from_slice(&request);
+        let mut blob = Vec::new();
+        wire::string(&mut blob, keys::ED25519.as_bytes());
+        wire::string(&mut blob, &Ours::ed25519_sign(&signer, &data));
+        wire::string(&mut request, &blob);
+    }
+    request
+}
+
+/// A publickey request with its fields given: `signed`'s flag, and the
+/// signature's blob as it is (none: the field left out).
+fn publickey_raw(signed: bool, signature: Option<&[u8]>) -> Vec<u8> {
+    message(USERAUTH_REQUEST, |out| {
+        for field in ["bob", "ssh-connection", "publickey"] {
+            wire::string(out, field.as_bytes());
+        }
+        wire::boolean(out, signed);
+        wire::string(out, keys::ED25519.as_bytes());
+        wire::string(out, &keys::blob(&Ours::ed25519_public(&USER_SEED)));
+        if let Some(signature) = signature {
+            wire::string(out, signature);
+        }
+    })
+}
+
+fn none(user: &str) -> Vec<u8> {
+    message(USERAUTH_REQUEST, |out| {
+        wire::string(out, user.as_bytes());
+        wire::string(out, b"ssh-connection");
+        wire::string(out, b"none");
+    })
+}
+
+fn failure() -> Vec<u8> {
+    message(USERAUTH_FAILURE, |out| {
+        wire::string(out, b"publickey");
+        wire::boolean(out, false);
+    })
+}
+
+fn disconnect_reason(payload: &[u8]) -> u32 {
+    assert_eq!(payload[0], DISCONNECT);
+    Reader::new(&payload[1..]).u32().unwrap()
+}
+
+#[test]
+fn a_signed_key_is_asked_about_then_let_in() {
+    let mut server = at(State::Auth);
+    feed(&mut server, &publickey("bob", USER_SEED, Some((USER_SEED, SESSION)))).unwrap();
+    assert_eq!(server.question(), Some(&Question::Login { user: String::from("bob"), key: Ours::ed25519_public(&USER_SEED), signed: true }));
+    assert!(sent(&mut server).is_empty());
+    assert_eq!(server.user(), None);
+    server.answer(true).unwrap();
+    assert_eq!(sent(&mut server), vec![vec![USERAUTH_SUCCESS]]);
+    assert_eq!(server.user(), Some("bob"));
+    assert_eq!(server.question(), None);
+}
+
+#[test]
+fn a_key_only_asked_about_gets_pk_ok_then_is_asked_about_signed() {
+    let mut server = at(State::Auth);
+    feed(&mut server, &publickey("bob", USER_SEED, None)).unwrap();
+    assert!(matches!(server.question(), Some(Question::Login { signed: false, .. })));
+    server.answer(true).unwrap();
+    let ok = message(USERAUTH_PK_OK, |out| {
+        wire::string(out, keys::ED25519.as_bytes());
+        wire::string(out, &keys::blob(&Ours::ed25519_public(&USER_SEED)));
+    });
+    assert_eq!(sent(&mut server), vec![ok]);
+    assert_eq!(server.user(), None);
+    feed(&mut server, &publickey("bob", USER_SEED, Some((USER_SEED, SESSION)))).unwrap();
+    assert!(matches!(server.question(), Some(Question::Login { signed: true, .. })));
+}
+
+#[test]
+fn a_bad_signature_is_refused_without_asking() {
+    // Signed by another key; over another session's id; a signature
+    // blob of another type, and one with a byte more.
+    let mut other_type = Vec::new();
+    wire::string(&mut other_type, b"ssh-rsa");
+    wire::string(&mut other_type, &[0; 64]);
+    let good = publickey("bob", USER_SEED, Some((USER_SEED, SESSION)));
+    let mut r = Reader::new(&good[1..]);
+    for _ in 0..3 {
+        r.string().unwrap();
+    }
+    r.boolean().unwrap();
+    r.string().unwrap();
+    r.string().unwrap();
+    let mut longer = r.string().unwrap().to_vec();
+    longer.push(0);
+    for request in [
+        publickey("bob", USER_SEED, Some((OTHER_SEED, SESSION))),
+        publickey("bob", USER_SEED, Some((USER_SEED, [0x5b; 32]))),
+        publickey_raw(true, Some(&other_type)),
+        publickey_raw(true, Some(&longer)),
+    ] {
+        let mut server = at(State::Auth);
+        feed(&mut server, &request).unwrap();
+        assert_eq!(server.question(), None);
+        assert_eq!(sent(&mut server), vec![failure()]);
+    }
+    // Said to be signed, with no signature.
+    let mut server = at(State::Auth);
+    assert_eq!(feed(&mut server, &publickey_raw(true, None)), Err(Error::Malformed));
+}
+
+#[test]
+fn other_methods_and_key_types_are_refused() {
+    let mut server = at(State::Auth);
+    let password = message(USERAUTH_REQUEST, |out| {
+        for field in ["bob", "ssh-connection", "password"] {
+            wire::string(out, field.as_bytes());
+        }
+        wire::boolean(out, false);
+        wire::string(out, b"secret");
+    });
+    feed(&mut server, &password).unwrap();
+    let rsa = message(USERAUTH_REQUEST, |out| {
+        for field in ["bob", "ssh-connection", "publickey"] {
+            wire::string(out, field.as_bytes());
+        }
+        wire::boolean(out, false);
+        wire::string(out, b"rsa-sha2-512");
+        wire::string(out, b"not a key");
+    });
+    feed(&mut server, &rsa).unwrap();
+    assert_eq!(sent(&mut server), vec![failure(), failure()]);
+    assert_eq!(server.question(), None);
+}
+
+#[test]
+fn the_sixth_refusal_ends_it_and_none_is_not_one() {
+    let mut server = at(State::Auth);
+    for _ in 0..10 {
+        feed(&mut server, &none("bob")).unwrap();
+    }
+    assert_eq!(sent(&mut server).len(), 10);
+    for _ in 1..AUTH_TRIES_MAX {
+        feed(&mut server, &publickey("bob", USER_SEED, None)).unwrap();
+        server.answer(false).unwrap();
+        assert_eq!(sent(&mut server), vec![failure()]);
+    }
+    feed(&mut server, &publickey("bob", USER_SEED, None)).unwrap();
+    assert_eq!(server.answer(false), Err(Error::TooManyAttempts));
+    let sent = sent(&mut server);
+    assert_eq!(disconnect_reason(sent.last().unwrap()), NO_MORE_AUTH_METHODS_AVAILABLE);
+    assert!(server.is_finished());
+    assert_eq!(feed(&mut server, &none("bob")), Err(Error::TooManyAttempts));
+}
+
+#[test]
+fn the_user_and_the_service_may_not_change() {
+    let mut server = at(State::Auth);
+    feed(&mut server, &none("bob")).unwrap();
+    assert_eq!(feed(&mut server, &none("alice")), Err(Error::Unexpected(USERAUTH_REQUEST)));
+
+    let mut server = at(State::Auth);
+    let other = message(USERAUTH_REQUEST, |out| {
+        for field in ["bob", "ssh-agent", "none"] {
+            wire::string(out, field.as_bytes());
+        }
+    });
+    assert_eq!(feed(&mut server, &other), Err(Error::ServiceRefused));
+    assert_eq!(disconnect_reason(sent(&mut server).last().unwrap()), SERVICE_NOT_AVAILABLE);
+
+    let mut server = at(State::Service);
+    let request = message(SERVICE_REQUEST, |out| wire::string(out, b"ssh-connection"));
+    assert_eq!(feed(&mut server, &request), Err(Error::ServiceRefused));
+    let mut server = at(State::Service);
+    feed(&mut server, &message(SERVICE_REQUEST, |out| wire::string(out, b"ssh-userauth"))).unwrap();
+    assert_eq!(sent(&mut server), vec![message(SERVICE_ACCEPT, |out| wire::string(out, b"ssh-userauth"))]);
+}
+
+#[test]
+fn nothing_but_authentication_before_it() {
+    for kind in [CHANNEL_OPEN, CHANNEL_DATA, GLOBAL_REQUEST] {
+        let mut server = at(State::Auth);
+        assert_eq!(feed(&mut server, &[kind, 0, 0, 0, 0]), Err(Error::Unexpected(kind)));
+    }
+    let mut server = at(State::Service);
+    assert_eq!(feed(&mut server, &none("bob")), Err(Error::Unexpected(USERAUTH_REQUEST)));
+}
+
+fn open(kind: &str, theirs: u32, window: u32, max: u32) -> Vec<u8> {
+    message(CHANNEL_OPEN, |out| {
+        wire::string(out, kind.as_bytes());
+        wire::u32(out, theirs);
+        wire::u32(out, window);
+        wire::u32(out, max);
+    })
+}
+
+fn request(name: &str, want_reply: bool, more: &[u8]) -> Vec<u8> {
+    message(CHANNEL_REQUEST, |out| {
+        wire::u32(out, 0);
+        wire::string(out, name.as_bytes());
+        wire::boolean(out, want_reply);
+        out.extend_from_slice(more);
+    })
+}
+
+fn exec(command: &str) -> Vec<u8> {
+    let mut more = Vec::new();
+    wire::string(&mut more, command.as_bytes());
+    request("exec", true, &more)
+}
+
+fn to_them(kind: u8, theirs: u32, fields: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    message(kind, |out| {
+        wire::u32(out, theirs);
+        fields(out);
+    })
+}
+
+fn data(theirs: u32, bytes: &[u8]) -> Vec<u8> {
+    to_them(CHANNEL_DATA, theirs, |out| wire::string(out, bytes))
+}
+
+/// Logged in, a session open as the client's channel 7 with `window`
+/// and `max`, and `command` let run.
+fn running(command: &str, window: u32, max: u32) -> Server<Ours> {
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, window, max)).unwrap();
+    feed(&mut server, &exec(command)).unwrap();
+    assert_eq!(server.question(), Some(&Question::Run { command: command.as_bytes().to_vec() }));
+    server.answer(true).unwrap();
+    let sent = sent(&mut server);
+    assert_eq!(sent.last().unwrap(), &to_them(CHANNEL_SUCCESS, 7, |_| {}));
+    server
+}
+
+#[test]
+fn one_session_and_nothing_else() {
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, 100, 50)).unwrap();
+    let confirmed = to_them(CHANNEL_OPEN_CONFIRMATION, 7, |out| {
+        wire::u32(out, 0);
+        wire::u32(out, WINDOW);
+        wire::u32(out, MAX_DATA);
+    });
+    assert_eq!(sent(&mut server), vec![confirmed]);
+    for (kind, reason) in [("session", ADMINISTRATIVELY_PROHIBITED), ("direct-tcpip", UNKNOWN_CHANNEL_TYPE), ("x11", UNKNOWN_CHANNEL_TYPE)] {
+        feed(&mut server, &open(kind, 8, 100, 50)).unwrap();
+        let sent = sent(&mut server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][0], CHANNEL_OPEN_FAILURE);
+        let mut r = Reader::new(&sent[0][1..]);
+        assert_eq!((r.u32().unwrap(), r.u32().unwrap()), (8, reason));
+    }
+    // A channel of ours other than 0, and a message before one is open.
+    assert_eq!(feed(&mut server, &to_them(CHANNEL_EOF, 1, |_| {})), Err(Error::Unexpected(CHANNEL_EOF)));
+    let mut server = at(State::Connected);
+    assert_eq!(feed(&mut server, &data(0, b"x")), Err(Error::Unexpected(CHANNEL_DATA)));
+}
+
+#[test]
+fn only_exec_once_and_the_rest_refused() {
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, 100, 50)).unwrap();
+    sent(&mut server);
+    let mut env = Vec::new();
+    wire::string(&mut env, b"LANG");
+    wire::string(&mut env, b"C");
+    feed(&mut server, &request("env", false, &env)).unwrap();
+    assert!(sent(&mut server).is_empty());
+    feed(&mut server, &request("env", true, &env)).unwrap();
+    feed(&mut server, &request("pty-req", true, b"")).unwrap();
+    feed(&mut server, &request("shell", true, b"")).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {}); 3]);
+    feed(&mut server, &exec("date")).unwrap();
+    server.answer(true).unwrap();
+    feed(&mut server, &exec("date again")).unwrap();
+    assert_eq!(server.question(), None);
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_SUCCESS, 7, |_| {}), to_them(CHANNEL_FAILURE, 7, |_| {})]);
+}
+
+#[test]
+fn a_command_refused_closes_the_channel() {
+    for want_reply in [true, false] {
+        let mut server = at(State::Connected);
+        feed(&mut server, &open("session", 7, 100, 50)).unwrap();
+        sent(&mut server);
+        let mut more = Vec::new();
+        wire::string(&mut more, b"rm -rf /");
+        feed(&mut server, &request("exec", want_reply, &more)).unwrap();
+        server.answer(false).unwrap();
+        let mut expected = vec![to_them(CHANNEL_CLOSE, 7, |_| {})];
+        if want_reply {
+            expected.insert(0, to_them(CHANNEL_FAILURE, 7, |_| {}));
+        }
+        assert_eq!(sent(&mut server), expected);
+        server.write(b"never");
+        server.exit(0);
+        assert!(sent(&mut server).is_empty());
+        feed(&mut server, &to_them(CHANNEL_CLOSE, 0, |_| {})).unwrap();
+        assert!(server.is_finished());
+        assert!(sent(&mut server).is_empty());
+    }
+}
+
+#[test]
+fn output_as_the_window_allows_then_eof_status_and_close() {
+    let mut server = running("count", 5, 3);
+    server.write(b"abcd");
+    server.write_error(b"EF");
+    server.write(b"gh");
+    let err = |bytes: &[u8]| {
+        to_them(CHANNEL_EXTENDED_DATA, 7, |out| {
+            wire::u32(out, 1);
+            wire::string(out, bytes);
+        })
+    };
+    assert_eq!(sent(&mut server), vec![data(7, b"abc"), data(7, b"d"), err(b"E")]);
+    assert_eq!(server.pending(), 3);
+    server.exit(4);
+    assert!(sent(&mut server).is_empty());
+    feed(&mut server, &to_them(CHANNEL_WINDOW_ADJUST, 0, |out| wire::u32(out, 10))).unwrap();
+    let status = to_them(CHANNEL_REQUEST, 7, |out| {
+        wire::string(out, b"exit-status");
+        wire::boolean(out, false);
+        wire::u32(out, 4);
+    });
+    assert_eq!(sent(&mut server), vec![err(b"F"), data(7, b"gh"), to_them(CHANNEL_EOF, 7, |_| {}), status, to_them(CHANNEL_CLOSE, 7, |_| {})]);
+    assert!(!server.is_finished());
+    feed(&mut server, &to_them(CHANNEL_CLOSE, 0, |_| {})).unwrap();
+    assert!(server.is_finished());
+    // A window that would pass 2^32 is the client's error.
+    let mut server = running("count", u32::MAX, 3);
+    assert_eq!(feed(&mut server, &to_them(CHANNEL_WINDOW_ADJUST, 0, |out| wire::u32(out, 1))), Err(Error::Window));
+}
+
+#[test]
+fn no_more_than_ahead_sealed_before_it_is_taken() {
+    let mut server = running("count", WINDOW, MAX_DATA);
+    let big = vec![0x63u8; 4 * AHEAD];
+    server.write(&big);
+    let mut taken = 0;
+    for _ in 0..4 {
+        let packets = sent(&mut server);
+        let bytes: usize = packets.iter().map(|p| p.len() - 9).sum();
+        assert!(bytes > 0 && bytes <= AHEAD, "{bytes} bytes sealed at once");
+        taken += bytes;
+        assert_eq!(server.pending(), big.len() - taken);
+    }
+    assert_eq!(taken, big.len());
+}
+
+#[test]
+fn input_within_our_window_given_back_as_it_is_taken() {
+    let mut server = running("cat", 100, 50);
+    let piece = vec![0x61u8; MAX_DATA as usize];
+    let pieces = (WINDOW / MAX_DATA / 2) as usize;
+    for _ in 0..pieces {
+        feed(&mut server, &data(0, &piece)).unwrap();
+    }
+    assert!(sent(&mut server).is_empty());
+    assert_eq!(server.take_input().len(), pieces * piece.len());
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_WINDOW_ADJUST, 7, |out| wire::u32(out, (pieces * piece.len()) as u32))]);
+    // More than a packet may hold; more than the window has room for.
+    assert_eq!(feed(&mut server, &data(0, &vec![0; MAX_DATA as usize + 1])), Err(Error::Window));
+    let mut server = running("cat", 100, 50);
+    for _ in 0..WINDOW / MAX_DATA {
+        feed(&mut server, &data(0, &piece)).unwrap();
+    }
+    assert_eq!(feed(&mut server, &data(0, b"x")), Err(Error::Window));
+    // Nothing after EOF.
+    let mut server = running("cat", 100, 50);
+    feed(&mut server, &to_them(CHANNEL_EOF, 0, |_| {})).unwrap();
+    assert!(server.input_closed());
+    assert_eq!(feed(&mut server, &data(0, b"x")), Err(Error::Unexpected(CHANNEL_DATA)));
+}
+
+#[test]
+fn the_client_closing_first_drops_the_output() {
+    let mut server = running("sleep", 2, 50);
+    server.write(b"abcdef");
+    sent(&mut server);
+    feed(&mut server, &to_them(CHANNEL_CLOSE, 0, |_| {})).unwrap();
+    assert!(server.is_closed() && server.is_finished());
+    assert_eq!(server.pending(), 0);
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_CLOSE, 7, |_| {})]);
+    server.write(b"more");
+    server.exit(0);
+    assert!(sent(&mut server).is_empty());
+}
+
+#[test]
+fn global_requests_refused_and_disconnect_ends_it_quietly() {
+    let mut server = at(State::Connected);
+    let keepalive = message(GLOBAL_REQUEST, |out| {
+        wire::string(out, b"keepalive@openssh.com");
+        wire::boolean(out, true);
+    });
+    feed(&mut server, &keepalive).unwrap();
+    let no_more = message(GLOBAL_REQUEST, |out| {
+        wire::string(out, b"no-more-sessions@openssh.com");
+        wire::boolean(out, false);
+    });
+    feed(&mut server, &no_more).unwrap();
+    assert_eq!(sent(&mut server), vec![vec![REQUEST_FAILURE]]);
+    // Unknown kinds: UNIMPLEMENTED with their sequence number.
+    feed(&mut server, &[200]).unwrap();
+    let sent_now = sent(&mut server);
+    assert_eq!(sent_now[0][0], UNIMPLEMENTED);
+    let bye = message(DISCONNECT, |out| {
+        wire::u32(out, BY_APPLICATION);
+        wire::string(out, b"bye");
+        wire::string(out, b"");
+    });
+    feed(&mut server, &bye).unwrap();
+    assert!(server.is_finished() && server.is_closed());
+    assert!(sent(&mut server).is_empty());
+}
+
+/// The client's KEXINIT, strict or not, from `kex::kexinit`'s lists.
+fn client_init(strict: bool) -> Vec<u8> {
+    let init = kex::kexinit(&[3; 16]);
+    if strict {
+        return init;
+    }
+    let mut r = Reader::new(&init[17..]);
+    let methods = r.names().unwrap();
+    let rest = r.rest();
+    let mut out = init[..17].to_vec();
+    wire::string(&mut out, methods.replace(&alloc::format!(",{}", kex::STRICT_CLIENT), "").as_bytes());
+    out.extend_from_slice(rest);
+    out
+}
+
+#[test]
+fn a_stray_message_before_a_strict_kexinit_ends_it() {
+    for (strict, ends) in [(true, true), (false, false)] {
+        let mut server = server();
+        let mut bytes = b"SSH-2.0-Test_client\r\n".to_vec();
+        let mut wire = Direction::<Ours>::default();
+        let mut random = Random::<Ours>::new([2; 32]);
+        wire.seal(&[IGNORE, 0, 0, 0, 0], &mut random, &mut bytes);
+        wire.seal(&client_init(strict), &mut random, &mut bytes);
+        let result = server.receive(&bytes);
+        assert_eq!(result.is_err(), ends, "strict: {strict}");
+        assert_eq!(server.client_version(), "SSH-2.0-Test_client");
+    }
+    // In the strict exchange, nothing but its own messages.
+    let mut server = server();
+    let mut bytes = b"SSH-2.0-Test_client\r\n".to_vec();
+    let mut wire = Direction::<Ours>::default();
+    let mut random = Random::<Ours>::new([2; 32]);
+    wire.seal(&client_init(true), &mut random, &mut bytes);
+    wire.seal(&[IGNORE, 0, 0, 0, 0], &mut random, &mut bytes);
+    assert_eq!(server.receive(&bytes), Err(Error::Unexpected(IGNORE)));
+}
+
+#[test]
+fn a_client_version_that_is_not_ssh_2_ends_it() {
+    for line in [&b"SSH-1.5-old\r\n"[..], b"hello\r\nSSH-2.0-x\r\n", &[b'a'; 300]] {
+        let mut server = server();
+        assert_eq!(server.receive(line), Err(Error::Version));
+        assert_eq!(describe(&Error::Version), "not an SSH 2 client");
+    }
+}
+
+/// The client's half of a new exchange, done by hand: its KEXINIT, the
+/// server's answer, its share; the server's reply checked and its keys
+/// made as the client makes them. `strict`: the first exchange's.
+#[test]
+fn a_new_exchange_the_client_asks_for_holds_our_output_until_newkeys() {
+    for strict in [true, false] {
+        let mut server = running("count", 1000, 100);
+        server.negotiated = Some(kex::negotiate_server(&client_init(strict)).unwrap());
+        assert_eq!(server.strict(), strict);
+        // Input enough that taking it owes the client half the window.
+        let piece = vec![0x62u8; MAX_DATA as usize];
+        let pieces = (WINDOW / MAX_DATA / 2) as usize;
+        for _ in 0..pieces {
+            feed(&mut server, &data(0, &piece)).unwrap();
+        }
+        assert!(sent(&mut server).is_empty());
+        server.receive.sequence = 9;
+        server.send.sequence = 9;
+        let init = client_init(false);
+        feed(&mut server, &init).unwrap();
+        let answered = sent(&mut server);
+        assert_eq!(answered.len(), 1);
+        assert_eq!(answered[0][0], KEXINIT);
+        // Strictness stays the first exchange's, whatever this one says.
+        assert_eq!(server.strict(), strict);
+        // Held until our NEWKEYS - the output, and the room owed for the
+        // input taken; and nothing but the exchange from the client.
+        server.write(b"held");
+        assert_eq!(server.take_input().len(), pieces * piece.len());
+        assert!(sent(&mut server).is_empty());
+        let mut early = running("count", 1000, 100);
+        early.negotiated = server.negotiated;
+        feed(&mut early, &init).unwrap();
+        assert_eq!(feed(&mut early, &data(0, b"x")), Err(Error::Unexpected(CHANNEL_DATA)));
+
+        let ephemeral = Ephemeral::new::<Ours>(kex::Method::MlKem768X25519, [0x77; 32], &[0x78; 64]);
+        let share = ephemeral.share();
+        feed(&mut server, &message(KEX_ECDH_INIT, |out| wire::string(out, &share))).unwrap();
+        let output = server.take_output();
+        let mut plain = Direction::<Ours>::default();
+        let (reply, used) = plain.open(&output).unwrap().unwrap();
+        let (newkeys, used2) = plain.open(&output[used..]).unwrap().unwrap();
+        assert_eq!(newkeys, vec![NEWKEYS]);
+        let mut r = Reader::new(&reply[1..]);
+        let host_blob = r.string().unwrap();
+        assert_eq!(keys::from_blob(host_blob), Some(Ours::ed25519_public(&HOST_SEED)));
+        let server_share = r.string().unwrap();
+        let mut k = ephemeral.shared::<Ours>(server_share).unwrap();
+        let h = kex::exchange_hash::<Ours>(b"", VERSION.as_bytes(), &init, &answered[0], host_blob, &share, server_share, &k);
+        let mut s = Reader::new(r.string().unwrap());
+        s.string().unwrap();
+        Ours::ed25519_verify(&Ours::ed25519_public(&HOST_SEED), &h, &s.fixed::<64>().unwrap()).unwrap();
+        // Keys from the first exchange's session id, not this H.
+        let make = |letters: [u8; 2]| {
+            let mut key = [0u8; 64];
+            kex::derive::<Ours>(&k, &h, letters[1], &SESSION, &mut key);
+            Keys::chacha(&key)
+        };
+        // Our KEXINIT, the reply and NEWKEYS went as 9, 10 and 11.
+        let mut theirs = Direction::<Ours>::default();
+        theirs.keys = make(*b"BD");
+        theirs.sequence = if strict { 0 } else { 12 };
+        let (adjust, used3) = theirs.open(&output[used + used2..]).unwrap().unwrap();
+        assert_eq!(adjust, to_them(CHANNEL_WINDOW_ADJUST, 7, |out| wire::u32(out, (pieces * piece.len()) as u32)));
+        let held = theirs.open(&output[used + used2 + used3..]).unwrap().unwrap();
+        assert_eq!(held.0, data(7, b"held"));
+        assert_eq!(used + used2 + used3 + held.1, output.len());
+        // Their NEWKEYS, still plain; then their packets in their new keys.
+        feed(&mut server, &[NEWKEYS]).unwrap();
+        assert_eq!(server.rekeys(), 1);
+        let mut ours = Direction::<Ours>::default();
+        ours.keys = make(*b"AC");
+        ours.sequence = if strict { 0 } else { 12 };
+        let mut wire = Vec::new();
+        ours.seal(&data(0, b"in new keys"), &mut Random::new([4; 32]), &mut wire);
+        server.receive(&wire).unwrap();
+        assert_eq!(server.take_input(), b"in new keys");
+        ct::wipe(&mut k);
+    }
+}
+
+/// This crate's client against this server, in memory, until the
+/// client is done: the server lets in `USER_SEED`'s key and runs what
+/// `run` does with the command and the input so far.
+fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], mut run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
+    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from(command), identity: identity(user), random: [0x61; 32] });
+    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED), random: [0x62; 32] });
+    client.write(input);
+    client.close_input();
+    let mut stdout = Vec::new();
+    for _ in 0..100_000 {
+        if client.receive(&server.take_output()).is_err() {
+            break;
+        }
+        if let Some(key) = client.host_key() {
+            assert_eq!(key, Ours::ed25519_public(&HOST_SEED));
+            let _ = client.trust_host_key();
+        }
+        stdout.extend_from_slice(&client.take_stdout());
+        if client.is_finished() || client.error().is_some() {
+            break;
+        }
+        let _ = server.receive(&client.take_output());
+        match server.question().cloned() {
+            Some(Question::Login { key, user, .. }) => {
+                let _ = server.answer(user == "bob" && key == Ours::ed25519_public(&USER_SEED));
+            }
+            Some(Question::Run { command: asked }) => {
+                assert_eq!(asked, command.as_bytes());
+                let _ = server.answer(command != "refused");
+            }
+            None => {}
+        }
+        if server.user().is_some() && server.question().is_none() && !server.is_closed() {
+            run(&mut server, command.as_bytes());
+        }
+    }
+    // The client's last word (its CLOSE, its DISCONNECT) to the server.
+    let _ = server.receive(&client.take_output());
+    (client, server, stdout)
+}
+
+fn session<C: Suite, S: Suite>() {
+    // Output, errors and the status.
+    let mut done = false;
+    let (mut client, server, stdout) = talk::<C, S>(USER_SEED, "greet", b"", |server, _| {
+        if !done {
+            server.write(b"hello\n");
+            server.write_error(b"to stderr\n");
+            server.exit(3);
+            done = true;
+        }
+    });
+    assert_eq!(client.error(), None);
+    assert_eq!(client.exit(), Some(&Exit::Status(3)));
+    assert_eq!(stdout, b"hello\n");
+    assert_eq!(client.take_stderr(), b"to stderr\n");
+    assert!(server.is_finished());
+    assert_eq!(server.user(), Some("bob"));
+
+    // More output than the window, and more input than the server's: all of it, in order.
+    let big: Vec<u8> = (0..3 * WINDOW as usize + 17).map(|i| (i % 251) as u8).collect();
+    let input: Vec<u8> = (0..WINDOW as usize + 5).map(|i| (i % 241) as u8).collect();
+    let mut taken = Vec::new();
+    let mut written = 0;
+    let (client, _server, stdout) = talk::<C, S>(USER_SEED, "copy", &input, |server, _| {
+        taken.extend_from_slice(&server.take_input());
+        while written < big.len() && server.pending() < 65536 {
+            let n = (big.len() - written).min(10_000);
+            server.write(&big[written..written + n]);
+            written += n;
+        }
+        if written == big.len() && server.input_closed() {
+            server.exit(0);
+        }
+    });
+    assert_eq!(client.error(), None);
+    assert_eq!(client.exit(), Some(&Exit::Status(0)));
+    assert_eq!(taken, input);
+    assert!(stdout == big, "the output came whole and in order");
+
+    // A key the server does not let in; a command it will not run.
+    let (client, server, _) = talk::<C, S>(OTHER_SEED, "greet", b"", |_, _| {});
+    assert_eq!(client.error(), Some(&Error::Refused(String::from("publickey"))));
+    assert_eq!(server.user(), None);
+    let (client, _, _) = talk::<C, S>(USER_SEED, "refused", b"", |_, _| {});
+    assert_eq!(client.error(), Some(&Error::ExecRefused));
+    // A client whose signature is not its key's: refused before asking.
+    let mut liar = identity(OTHER_SEED);
+    liar.public = Ours::ed25519_public(&USER_SEED);
+    let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from("x"), identity: liar, random: [0x63; 32] });
+    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED), random: [0x64; 32] });
+    for _ in 0..20 {
+        let _ = client.receive(&server.take_output());
+        if client.host_key().is_some() {
+            let _ = client.trust_host_key();
+        }
+        let _ = server.receive(&client.take_output());
+        assert_eq!(server.question(), None);
+    }
+    assert_eq!(client.error(), Some(&Error::Refused(String::from("publickey"))));
+}
+
+#[test]
+fn our_client_and_server() {
+    session::<Ours, Ours>();
+}
+
+#[cfg(feature = "audited")]
+#[test]
+fn our_client_and_server_with_the_audited_suite_on_either_side() {
+    session::<crypto::Audited, Ours>();
+    session::<Ours, crypto::Audited>();
+}
