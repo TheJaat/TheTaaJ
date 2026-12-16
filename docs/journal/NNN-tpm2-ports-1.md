@@ -19,6 +19,6 @@
 
 ## Testing note
 
-- `cd tpm2 && cargo test --lib`, run 30 times on the old code: 9 runs failed. On the new code 50 times: 0 failed (15 tests each time, swtpm 0.9 installed).
+- `cd tpm2 && cargo test --lib`, run 30 times on the old code: 9 runs failed. On the new code 50 times: 0 failed (15 tests each time, swtpm 0.10.1 installed).
 - Without swtpm installed the tests are skipped as before.
 - Automated: `kernel64-test` runs these tests; `RUST_TEST_THREADS=1` is no longer needed.
