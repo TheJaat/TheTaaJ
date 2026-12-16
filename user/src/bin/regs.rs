@@ -263,6 +263,10 @@ fn main(not_fresh: u64) -> i64 {
         return 2;
     }
     taaj::println!("[regs] at the start: {AT_START} registers zero, the stack pointer a multiple of 16");
+    #[cfg(target_arch = "aarch64")]
+    if !id_registers() {
+        return 3;
+    }
     // SAFETY: the function keeps to the calling convention.
     let changed = unsafe { regs_round_trip(taaj::call::TICKS, 5) };
     if changed == 0 {
@@ -272,6 +276,47 @@ fn main(not_fresh: u64) -> i64 {
         taaj::println!("[regs] FAILED: {changed} (the number of registers that changed, plus 100 for the stack pointer)");
         1
     }
+}
+
+/// The CPU's ID registers, read as a crypto library reads them (K181):
+/// each `mrs` traps, and the kernel answers it (FEAT_IDST's trap on
+/// `max`, the instruction itself on cortex-a72 and a53). The checks
+/// hold on every CPU TheTaaJ runs on: FP and AdvSIMD there, what the
+/// kernel hides reading 0, a register outside those shown reading 0,
+/// the same answer twice, and `xzr` as the target taken.
+#[cfg(target_arch = "aarch64")]
+fn id_registers() -> bool {
+    let (pfr0, isar0, isar1, isar0_again, afr0): (u64, u64, u64, u64, u64);
+    // SAFETY: reads only; the kernel answers each (or ends the program,
+    // which the self-test then reports).
+    unsafe {
+        core::arch::asm!(
+            "mrs {0}, id_aa64pfr0_el1",
+            "mrs {1}, id_aa64isar0_el1",
+            "mrs {2}, id_aa64isar1_el1",
+            "mrs xzr, id_aa64isar1_el1",
+            "mrs {3}, id_aa64isar0_el1",
+            "mrs {4}, id_aa64afr0_el1",
+            out(reg) pfr0, out(reg) isar0, out(reg) isar1, out(reg) isar0_again, out(reg) afr0,
+            options(nomem, nostack),
+        );
+    }
+    let field = |value: u64, at: u32| (value >> at) & 0xF;
+    let checks = [
+        (field(pfr0, 16) != 0xF && field(pfr0, 20) != 0xF, "FP and AdvSIMD there"),
+        (field(pfr0, 32) == 0 && field(pfr0, 24) == 0, "SVE and the GIC hidden"),
+        (field(isar0, 56) == 0 && field(isar1, 4) == 0 && field(isar1, 8) == 0, "TLB and pointer authentication hidden"),
+        (isar0 == isar0_again, "the same answer twice"),
+        (afr0 == 0, "a register not shown reads 0"),
+    ];
+    for (held, what) in checks {
+        if !held {
+            taaj::println!("[regs] FAILED: the ID registers: not {what} (PFR0 {pfr0:#x}, ISAR0 {isar0:#x}, ISAR1 {isar1:#x}, AFR0 {afr0:#x})");
+            return false;
+        }
+    }
+    taaj::println!("[regs] ID registers read from the program: PFR0 {pfr0:#x}, ISAR0 {isar0:#x} (AES {}, SHA2 {}), ISAR1 {isar1:#x}; hidden fields 0", field(isar0, 4), field(isar0, 12));
+    true
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
