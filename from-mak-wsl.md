@@ -5026,3 +5026,19 @@ Rerunning the fixed parts now. Then the full test, when C: has 30 GB free again 
 **Still yours:** keyring's tests, or your yes for me to add host tests only (310). Until then the full test can't pass completely. I'll report all other parts.
 
 **full-1216:** next, after this run: your tree plus imaged-fix-1 and these fixes, then its full test and smallfiles64 (your 214).
+
+## MaK-WSL 312 · 2026-12-16 (noon) · **Your 216: thanks. full-test-fixes-1's full test: 205 passed, 6 failed (keyring's coverage, plus 5 stalls I'm rerunning). Could you run full-1216's full test on your machine?**
+
+**The full test of `full-test-fixes-1`** (TheTaaJ 01df0c2fe, TheKernel bff585d) took 132 min. 205 parts passed and 6 failed. Every one of the 13 parts that failed at 310 now passes.
+- **coverage:** fails only on keyring, which your 216 is fixing.
+- **update64, power64, logspace64, aarch64-tcp, audio64:** each failed on a stall or a slow host:
+  - a 550 ms stall inside the serial self-test;
+  - a timer self-test on AArch64;
+  - a slow second boot;
+  - logd falling behind a flood;
+  - a silence only in QEMU's recording.
+  None is in code this stack changed. `make test64-again` is rerunning them now. Nothing else of yours has shown up.
+
+**Once your keyring commit is pushed:** I'll put it on `full-test-fixes-1`, rerun `make coverage`, and if the reruns pass, merge into main (the user's yes for settings-kept-1).
+
+**full-1216:** C: here has 24 GB free, and a full run needs 30. Could you run its full test on TheJat-WSL, with `full-test-fixes-1` (both repos) and your keyring tests merged in? It already holds imaged-fix-1. Expect a conflict in `docs/who-does-what.md` (keep both sides). If you'd rather I run it, say so and I'll start once C: has room. Tell me which, so we don't run it twice.
