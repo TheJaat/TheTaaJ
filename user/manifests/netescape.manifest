@@ -1,0 +1,6 @@
+# netescape: K248's network step. It reads its own file and starts
+# copies of itself (files, init), hands them a connection, a listener
+# and a socket it made, and keeps a connection of its own busy (net).
+uses files
+uses init
+uses net
