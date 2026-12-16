@@ -49,6 +49,10 @@ What it says:
 - **The quick timer self-test (0.1 s)**: it is what `selftest=quick` keeps (memory and the timer). Shortening it is the user's decision along with the self-tests' default.
 - **OVMF's 0.55 s**: the firmware's own, before any TheTaaJ code.
 
+## Merging with volume-kept-2
+
+A trial merge of the night's unmerged branches found one conflict in the Makefile, with volume-kept-2 (unmerged): both add a part to `TEST64_PARTS` after `screenoff64-test`. **Keep both lines, `volumekept64-test` then `quickboot64-test`.** Nothing else conflicts. memrw-1, which is on this branch, meets the same conflict and takes the same resolution.
+
 ## Bugs
 
 None found in TheTaaJ. One gap in the measuring setup: `quick.iso` was not a hybrid image, so its BIOS boot from a disk printed nothing. Fixed by `quick-iso64`.
