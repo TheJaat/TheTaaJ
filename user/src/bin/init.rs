@@ -3358,7 +3358,24 @@ fn main() -> i64 {
         if index >= holds_from {
             let service = &services[which[index]];
             if let Some(hold) = service.hold {
-                serve_hold(&keeper, service.file.name, hold);
+                // Every request waiting, not one a wake: a service keeps
+                // its sockets in bursts (net's take-back keeps 24 at once),
+                // and with one a wake the hold's queue filled - its keeps
+                // were refused (QueueFull) and the sockets lost at the next
+                // crash (e1000-64-tcp-test, the full test of 2026-12-16).
+                // At most a queue's worth, so the others are not starved.
+                // After the first (the wake said one is there), only what
+                // poll says is waiting: receive waits on an empty queue,
+                // and init stood still in it until keeper stopped it
+                // (the first try of this fix, journal bug 9).
+                for round in 0..abi::CHANNEL_QUEUE_MAX {
+                    if round > 0 && !matches!(taaj::poll(&[hold]), Ok(Some(_))) {
+                        break;
+                    }
+                    if !serve_hold(&keeper, service.file.name, hold) {
+                        break;
+                    }
+                }
             }
             continue;
         }
@@ -3876,10 +3893,11 @@ fn let_go_of_hold(keeper: &Keeper, service: &str) {
 /// is kept with keeper, as "held.SERVICE.NAME", so that it outlives an
 /// init started again too - and the service's own process, which is the
 /// point.
-fn serve_hold(keeper: &Keeper, service: &str, hold: Handle) {
+/// Whether there was one (false: nothing waiting, or the service gone).
+fn serve_hold(keeper: &Keeper, service: &str, hold: Handle) -> bool {
     let mut message = [0u8; 2 + abi::keeper::NAME_MAX + abi::keeper::DATA_MAX];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-    let Ok((n, count)) = taaj::receive(hold, &mut message, &mut handles) else { return };
+    let Ok((n, count)) = taaj::receive(hold, &mut message, &mut handles) else { return false };
     let message = &message[..n];
     let length = usize::from(message.get(1).copied().unwrap_or(0));
     let name = message.get(2..2 + length).and_then(|name| core::str::from_utf8(name).ok()).unwrap_or("");
@@ -3928,6 +3946,7 @@ fn serve_hold(keeper: &Keeper, service: &str, hold: Handle) {
         }
         _ => close(&handles[..count]),
     }
+    true
 }
 
 /// init's end of the audit log's channel (K113): 0 until made.

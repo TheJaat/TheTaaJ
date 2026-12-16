@@ -251,3 +251,21 @@ fn signed_from_a_digest() {
     }
     assert!(!valid_context(&"x".repeat(CONTEXT_MAX + 1)));
 }
+
+#[test]
+fn a_block_not_the_length_its_tail_says_is_refused() {
+    // check_block is given the block alone (a streamed package, J99): one
+    // with bytes before it, or cut short, is not a block.
+    let digest = Ours::sha256(b"some bytes");
+    for key in [classic(), hybrid(9)] {
+        let trusted = [key.public::<Ours>()];
+        let block = sign::<Ours>(CONTEXT, b"some bytes", &key, &[3; 32]);
+        assert!(check_block::<Ours>(CONTEXT, &digest, &block, &trusted, Policy::AcceptClassic).is_ok());
+        let longer = [&[0u8][..], &block].concat();
+        assert_eq!(check_block::<Ours>(CONTEXT, &digest, &longer, &trusted, Policy::AcceptClassic), Err(Refused::Unsigned));
+        if block.len() > BLOCK {
+            let shorter = &block[1..];
+            assert_eq!(check_block::<Ours>(CONTEXT, &digest, shorter, &trusted, Policy::AcceptClassic), Err(Refused::Unsigned));
+        }
+    }
+}

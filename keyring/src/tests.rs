@@ -878,3 +878,85 @@ fn a_users_hibernation_key_is_their_rings_alone() {
     after.unlock::<Ours>(b"ann's new password", &mut disk, &mut random).unwrap();
     assert_eq!(after.hibernate_key::<Ours>(&salt).unwrap().bytes(), theirs[1].bytes());
 }
+
+/// `Ring::default()` is the system's ring, locked - as `Ring::new()`
+/// (users-4 added `of_user`; the default must stay the system's).
+#[test]
+fn the_default_ring_is_the_systems_and_locked() {
+    let ring = Ring::default();
+    assert_eq!(ring.directory(), DIRECTORY);
+    assert!(!ring.is_unlocked());
+    assert_eq!(Ring::default().directory(), Ring::new().directory());
+    assert_ne!(Ring::of_user(1000).directory(), ring.directory());
+}
+
+/// A storage whose kept keys cannot be read (the disk failing under
+/// them): every other file as the disk has it.
+struct KeysUnreadable<'a>(&'a mut Disk);
+
+impl Storage for KeysUnreadable<'_> {
+    fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, Error> {
+        if path.ends_with(".key") {
+            Err(Error::Storage)
+        } else {
+            self.0.read(path)
+        }
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.0.write(path, bytes)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), Error> {
+        self.0.remove(path)
+    }
+    fn list(&mut self, directory: &str) -> Result<Vec<String>, Error> {
+        self.0.list(directory)
+    }
+    fn make_directory(&mut self, path: &str) -> Result<(), Error> {
+        self.0.make_directory(path)
+    }
+}
+
+/// The TPM's copy when the first kept key cannot be read (k182-3): the
+/// disk's error, not FORGED - nothing is told about the copy - and the
+/// ring left locked; after a passphrase unlock, the same error, and the
+/// copy is not called someone else's (so not sealed again over a disk
+/// error).
+#[test]
+fn a_disk_error_under_the_kept_keys_is_not_taken_for_a_planted_copy() {
+    let mut disk = Disk::default();
+    let mut random = Counter(900);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
+    ring.keep_tpm_copy::<Ours>(&key(0x71), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    let mut later = Ring::new();
+    assert_eq!(later.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut KeysUnreadable(&mut disk)), Err(Error::Storage));
+    assert!(!later.is_unlocked());
+    assert_eq!(ring.tpm_copy_matches::<Ours>(&key(0x71), &copy, &mut KeysUnreadable(&mut disk)), Err(Error::Storage));
+    // With the disk well again, both as before.
+    assert!(ring.tpm_copy_matches::<Ours>(&key(0x71), &copy, &mut disk).unwrap());
+    later.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut disk).unwrap();
+}
+
+/// A ring with no kept keys is unlocked by its copy with nothing to try
+/// the master key on - the limit k182-3's journal writes down - and the
+/// master key is still the ring's: a key made after opens under a
+/// passphrase unlock.
+#[test]
+fn a_ring_with_no_kept_keys_is_unlocked_by_its_copy_alone() {
+    let mut disk = Disk::default();
+    let mut random = Counter(950);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.keep_tpm_copy::<Ours>(&key(0x71), &[0x3C; 300], &mut disk, &mut random).unwrap();
+    let copy = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    let mut later = Ring::new();
+    later.unlock_by_tpm::<Ours>(&key(0x71), &copy, &mut disk).unwrap();
+    let made = later.make_kept::<Ours>("after", Kind::Seal, &mut disk, &mut random).unwrap();
+    let mut by_passphrase = Ring::new();
+    by_passphrase.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    assert_eq!(by_passphrase.open_kept::<Ours>("after", &mut disk).unwrap().1.bytes(), made.bytes());
+    // Locked, a copy is not asked whether it matches.
+    assert_eq!(Ring::new().tpm_copy_matches::<Ours>(&key(0x71), &copy, &mut disk), Err(Error::Locked));
+}

@@ -149,9 +149,19 @@ fn try_kernel(file: &str) -> Result<(), String> {
     let mut esp = esp()?;
     let state = read_state(&mut esp)?;
     let other = if state.good == b'a' { b'b' } else { b'a' };
+    // The slot being replaced goes first, and the state stops trying it:
+    // the partition then needs room for two kernels, not three. With the
+    // old one kept until the rename, three kernels of 10.7 MiB did not
+    // fit in the 32 MiB partition (ab64-test: "no room left"), and an
+    // install's partition is that size too. The good kernel is never
+    // touched; a write that fails leaves it, and the state says it.
+    if state.trying == other {
+        write_state(&mut esp, State { good: state.good, trying: b'-', left: 0 })?;
+    }
+    let _ = esp.remove(slot_path(other));
     // Written to a new file first, then put in the slot's place: a
-    // partition that fills up, or a disk that fails, leaves the old
-    // kernel - and the state still says the good one.
+    // partition that fills up, or a disk that fails, leaves the good
+    // kernel - and the state still says it.
     let new = "kernel/new.elf";
     let _ = esp.remove(new);
     esp.write(new, 0, &data).map_err(|e| format!("copying {file} to the EFI system partition: {e}"))?;

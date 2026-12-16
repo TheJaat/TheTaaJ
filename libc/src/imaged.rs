@@ -401,8 +401,9 @@ mod tests {
 
     #[test]
     fn a_static_program_with_the_empty_dynamic_header_never_asks() {
-        // As every static program TheTaaJ links today: LOADs and an
-        // empty PT_DYNAMIC.
+        // As a program linked at a fixed address: LOADs and an empty
+        // PT_DYNAMIC (every C program until aslr-c-1; the imaged tests'
+        // chello-fixed still). A static PIE is the next test.
         let file = elf(&[(1, 0x1000), (1, 0x200), (2, 0)]);
         let mut imaged = Pretend { answer: Some((IMAGE, "", Some(7))), ..Default::default() };
         let mut reason = [0; REASON_MAX];

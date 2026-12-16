@@ -193,6 +193,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pts_that_fails_is_told() {
+        // Method (\_PTS, 1) { Store (Arg0, NOPE) } - NOPE is nowhere: the
+        // error comes back, and the caller sleeps all the same.
+        let mut inner = b"\\_PTS".to_vec();
+        inner.push(1);
+        inner.extend_from_slice(&[0x70, 0x68]);
+        inner.extend_from_slice(b"NOPE");
+        let mut aml = loaded(&with_length(0x14, &inner));
+        assert!(matches!(prepare(&mut aml, &mut Nothing, 5), Prepared::Failed(_)));
+    }
+
+    #[test]
     fn the_interpreter_wins_and_a_disagreement_is_told() {
         assert_eq!(choose(Ok((5, 0)), Ok((5, 0))), (Ok((5, 0)), None));
         let (types, said) = choose(Ok((7, 0)), Ok((5, 0)));

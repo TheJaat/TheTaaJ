@@ -50,6 +50,9 @@ impl Hold {
     pub fn keep(&self, name: &str, data: &[u8], handles: &[Handle]) {
         let copies: Vec<Handle> = handles.iter().filter_map(|&handle| crate::duplicate(handle, crate::rights_of(handle)).ok()).collect();
         if self.request(KEEP, name, data, &copies).is_err() {
+            // Said, not dropped without a word (e1000-64-tcp-test, the
+            // full test of 2026-12-16: net's keeps refused, QueueFull).
+            crate::println!("[hold] {name} could not be kept: init's queue is full");
             for copy in copies {
                 let _ = crate::close(copy);
             }

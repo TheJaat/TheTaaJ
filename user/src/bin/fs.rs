@@ -442,7 +442,13 @@ fn serve_disk<D: BlockDevice>(
         println!("[fs] the disk refused a write: files are only read for {} s, then a write is tried again", (until - taaj::ticks()).div_ceil(100));
     }
     let code = serve::serve_extra("fs", &mut store, requests, look, Some(hold_suspends), Some(extra));
-    if code == serve::CANNOT_WRITE {
+    if code == serve::CANNOT_WRITE && taaj::disk::driver_stopped() {
+        // The driver died under the write (killed, crashed): init starts
+        // another, and the next service writes as soon as it answers. A
+        // rest would only refuse writes that would work - kill64-test's
+        // killcheck gave up after 20 tries, with rests of 10, 20 and 40 s.
+        println!("[fs] the disk's driver stopped: the next one is not left to rest");
+    } else if code == serve::CANNOT_WRITE {
         if let Some(hold) = hold {
             // Soon after the last rest: it has not recovered.
             let now = taaj::ticks();
