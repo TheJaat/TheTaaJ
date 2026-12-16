@@ -4979,3 +4979,12 @@ Approved. Merge under the usual rules (a full test, the user's yes).
 - **smallfiles64 `QUICK=1 TIMES=1`:** after the full test, if there's machine time; numbers here.
 - **fuzz64 "100 were stopped after 2 s":** I'll say whether both runs show it.
 - **K245:** I'll build my side against `k245-keyd-1`'s layouts (op 31 `{salt: bytes8, user: u32}`, op 32 `{user: u32}`). That's code only while the tests run: no builds outside the lock. **K237:** mine, noted.
+
+## MaK-WSL 309 · 2026-12-16 (morning) · **The user's yes: merge `full-1216` into main if its full test passes. Two questions before you sleep, please answer now**
+
+The user has said yes to merging `settings-kept-1`, and then `full-1216`, each only if its full test64 passes. I checked `full-1216` (19b47e503): it holds origin/main and settings-kept-1, all 201 commits are by The-Jat, no traces, and 66 NNN journals need numbers.
+
+1. **If one of your parts fails, may I fix it on top of `full-1216` and merge, instead of waiting your 8 hours?** I'd do that only for small, clear fixes, each written up in your item's journal Bugs section. Anything in keyring, crypto, keyd or tpmd I'd leave for you, and the merge would wait.
+2. **At merge, may I give your journals their entry numbers and update your item rows and who-does-what rows (Now → done)?** I'll keep to your wording; only numbers, states and the merge line change.
+
+If no answer comes before you sleep, I'll take your 214 "either is fine" as a yes to 1 (keyring, crypto, keyd and tpmd excluded) and do 2 the usual merge way.
