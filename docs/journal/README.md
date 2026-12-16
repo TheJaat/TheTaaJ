@@ -828,6 +828,74 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 818 | [The clock goes before the serial port (serial-tick-1)](818-serial-tick-1.md) | written | `0a974615` (TheKernel `0fb74a2`) |
 | 819 | [The serial port gets half a tick, not all of it (serial-share-1)](819-serial-share-1.md) | written | `766db1d1` (TheKernel `acb461d`) |
 | 820 | [`mem` counts the machine's memory, not its addresses (mem-count-1)](820-mem-count-1.md) | written | `eb0379ac` (TheKernel `acb461d`) |
+| 821 | [The system is on the disk it was started from (boot-stick-1: K1, K12)](821-boot-stick-1.md) | written | `922b1eca` (TheKernel `bff585d`) |
+| 822 | [Two USB controllers, and more than 8 devices on each (usb-two-1: K76)](822-usb-two-1.md) | written | `79416353` (TheKernel `bff585d`) |
+| 823 | [Any disk on a SATA controller can be the system's (sata-disks-1: K9, K12)](823-sata-disks-1.md) | written | `20779f9e` (TheKernel `bff585d`) |
+| 824 | [Big disks: mounted in time, and a commit's work is what it changed (big-mount-1: K259, J118)](824-big-mount-1.md) | written | `f500ab50` (TheKernel `bff585d`) |
+| 825 | [The PC's own disk, seen from the stick: installed systems, and Windows' files (mnt-disks-1: J67, J119)](825-mnt-disks-1.md) | written | `4a6baac3` (TheKernel `bff585d`) |
+| 826 | [A hung init is started again (init-hang-1: E3, K147's rest)](826-init-hang-1.md) | written | `0c954a17` (TheKernel `bff585d`) |
+| 827 | [A running program keeps its services when the registry crashes (registry-hold-1: K147, K148)](827-registry-hold-1.md) | written | `48c00c4a` (TheKernel `bff585d`) |
+| 828 | [A soak test that hurts its machine (soak-faults-1: K213, K214)](828-soak-faults-1.md) | written | `756f4f8f` (TheKernel `bff585d`) |
+| 829 | [With no memory left, the program that took it ends (memory-manager-1: K86)](829-memory-manager-1.md) | written | `d9ab88fc` (TheKernel `bff585d`) |
+| 830 | [A service stopped on purpose did not die of its request (crash-count-1: K148)](830-crash-count-1.md) | written | `f1d3c059` (TheKernel `bff585d`) |
+| 831 | [A fault that happens (service-kill-1: K214)](831-service-kill-1.md) | written | `f9c7737b` (TheKernel `bff585d`) |
+| 832 | [What Milestone 1's full test found (m1-fixes-1)](832-m1-fixes-1.md) | written | `ec77b116` (TheKernel `bff585d`) |
+| 833 | [The watchdog the firmware describes (watchdog-wdat-1: K223)](833-watchdog-wdat-1.md) | written | `b23c25ae` (TheKernel `bff585d`) |
+| 834 | [The tests by hand of Milestones 1 and 2, on a simulated PC (m2-manual-test-1)](834-m2-manual-test-1.md) | written | `98eb71ee` (TheKernel `bff585d`) |
+| 835 | [A disk that fails under a running machine (disk-gone-1: K215, K214)](835-disk-gone-1.md) | written | `07774e5a` (TheKernel `bff585d`) |
+| 836 | [A system call that finds no memory waits for it, as a program's touch does (memory-wait-1: K86's rest)](836-memory-wait-1.md) | written | `d8d8b280` (TheKernel `bff585d`) |
+| 837 | [The kernel's log over the network, on a card of its own (netdebug-1: K225's first part)](837-netdebug-1.md) | written | `cca00084` (TheKernel `bff585d`) |
+| 838 | [gdb over the network, on the kernel's own card (netdebug-2: K225's second part)](838-netdebug-2.md) | written | `a0a12889` (TheKernel `bff585d`) |
+| 839 | [A user's view of the disk (users-1: K108's first step)](839-users-1.md) | written | `f5faea37` (TheKernel `bff585d`) |
+| 840 | [Users and login (users-3: K108's third step)](840-users-3.md) | written | `e0426ec5` (TheKernel `bff585d`) |
+| 841 | [A session's names: GIVE in the registry (users-2: K108's second step)](841-users-2.md) | written | `8fb6a697` (TheKernel `bff585d`) |
+| 842 | [The system disk's user slots (k109-1: K109's first step)](842-k109-1.md) | written | `cf135b4c` (TheKernel `bff585d`) |
+| 843 | [The system disk unlocked at the log-in (k109-2: K109's second step)](843-k109-2.md) | written | `1ef83e15` (TheKernel `bff585d`) |
+| 844 | [C programs put at random, and debuggers told where (aslr-c-1)](844-aslr-c-1.md) | written | `203aa084` (TheKernel `bff585d`) |
+| 845 | [A read during another thread's copy-on-write copy killed the program (cow-race-1)](845-cow-race-1.md) | written | `7faf61c3` (TheKernel `bff585d`) |
+| 846 | [Copy-on-write audited for a Dirty COW (cow-audit-1)](846-cow-audit-1.md) | written | `3cfc974e` (TheKernel `bff585d`) |
+| 847 | [The terminal waits for the settings service (term-wait-1)](847-term-wait-1.md) | written | `f3ea6be7` (TheKernel `bff585d`) |
+| 848 | [Everything unmerged on one branch, for one full test (combined-m2-1)](848-combined-m2-1.md) | written | `26bde10b` (TheKernel `bff585d`) |
+| 849 | [An update that does not come up is rolled back by itself (pkg-rollback-1)](849-pkg-rollback-1.md) | written | `dae762a4` (TheKernel `bff585d`) |
+| 850 | [System updates, second step: a snapshot before each update, and its record (update-2, J102)](850-update-2.md) | written | `9e41a250` (TheKernel `bff585d`) |
+| 851 | [Signed programs, first step: the signed list and the check (k106-1, K106)](851-k106-1.md) | written | `69affaab` (TheKernel `bff585d`) |
+| 852 | [A key ring per user (users-4: K108's fourth step)](852-users-4.md) | written | `18f73ac8` (TheKernel `bff585d`) |
+| 853 | [M3's branches on one top (combined-m3-1)](853-combined-m3-1.md) | written | `8e452edd` (TheKernel `bff585d`) |
+| 854 | [The kernel linked position-independent, and the UEFI loader relocates it (k135-kaslr-1)](854-k135-kaslr-1.md) | written | `00603c4e` (TheKernel `bff585d`) |
+| 855 | [The kernel runs where the loader moved it, and the UEFI loader can move it (k135-kaslr-2)](855-k135-kaslr-2.md) | written | `ac85a36f` (TheKernel `bff585d`) |
+| 856 | [hibernate64-test: the resume wrote two words into a sleeping thread's stack (hib-fix-1)](856-hib-fix-1.md) | written | `abce210e` (TheKernel `bff585d`) |
+| 857 | [The kernel at a random virtual address on every UEFI boot (k135-kaslr-3)](857-k135-kaslr-3.md) | written | `26679eaf` (TheKernel `bff585d`) |
+| 858 | [Switching off through the AML interpreter: `\_S5` evaluated, `\_PTS(5)` run (k13-s5-1)](858-k13-s5-1.md) | written | `71e280a3` (TheKernel `bff585d`) |
+| 859 | [escape's children may write to the kernel's log, and must (escape-log-1)](859-escape-log-1.md) | written | `cbdf669d` (TheKernel `bff585d`) |
+| 860 | [A kept package list that can't be read: settled at every start, and said (pkgboot-kept-1)](860-pkgboot-kept-1.md) | written | `5e2d7a61` (TheKernel `bff585d`) |
+| 861 | [Tab completes users' names, for an administrator only (k267-users-1)](861-k267-users-1.md) | written | `6e5be23e` (TheKernel `bff585d`) |
+| 862 | [The file chooser kept to the session's own view, and started in its home (chooser-session-1)](862-chooser-session-1.md) | written | `1b93b001` (TheKernel `bff585d`) |
+| 863 | [K135 in the BIOS loader: a BIOS boot runs the kernel at a random place too (k135-bios-1)](863-k135-bios-1.md) | written | `8e09d1a1` (TheKernel `bff585d`) |
+| 864 | [RISC-V's disk and PCI boots in the regular test list (rv-tests-1)](864-rv-tests-1.md) | written | `8ea8ca43` (TheKernel `bff585d`) |
+| 865 | [Two threads racing one call's buffers: the racing-buffers fuzzer (race-1)](865-race-1.md) | written | `6ec09565` (TheKernel `bff585d`) |
+| 866 | [A background job that asks for the keyboard is stopped and said (SIGTTIN), and why TheTaaJ needs no kernel process groups (k45-ttin-1)](866-k45-ttin-1.md) | written | `c646c85f` (TheKernel `bff585d`) |
+| 867 | [What a flat battery does: `power.critical`, warned, then the action, then off (battery-critical-1)](867-battery-critical-1.md) | written | `5f042eb7` (TheKernel `bff585d`) |
+| 868 | [Resuming a keyring image after log-in: why it was not built, and the design proposed (k245-resume-design-1)](868-k245-resume-design-1.md) | written | `d588175d` (TheKernel `bff585d`) |
+| 869 | [The screen-off time kept across boots (settings-kept-1: K244), and why the volume is not yet (K237)](869-settings-kept-1.md) | written | `e363acbc` (TheKernel `bff585d`) |
+| 870 | [The imaged tests' chello linked at a fixed address again (imaged-fix-1)](870-imaged-fix-1.md) | written | `358286f5` (TheKernel `bff585d`) |
+| 871 | [What the full test of the night stack found (full-test-fixes-1)](871-full-test-fixes-1.md) | written | `756f4f8f` (TheKernel `bff585d`) |
+| 872 | [What a name was found to be, kept under the bytes it was read from: lookups and reads twice as fast (j115-1)](872-j115-1.md) | written | `85300dd0` (TheKernel `04e8d85`) |
+| 873 | [The disk's waits in the file service's timings: a commit is two writes at ~180 µs and two flushes at ~50 (j115-2)](873-j115-2.md) | written | `04f21251` (TheKernel `04e8d85`) |
+| 874 | [A commit's record: the superblock goes with its tree, one flush a commit, not two (j115-3)](874-j115-3.md) | written | `7e9deb76` (TheKernel `04e8d85`) |
+| 875 | [The browser's protocol in crates: `http` (POST, forms, keep-alive, redirects) and `cookies` (RFC 6265); browse switched to them (k235-1)](875-k235-1.md) | written | `4e1dc7e1` (TheKernel `04e8d85`) |
+| 876 | [Git over HTTP and HTTPS: `git-remote-http`, TheTaaJ's own remote helper; the `gitwire` crate; the `http` client streams (k260-1)](876-k260-1.md) | written | `c038c508` (TheKernel `04e8d85`) |
+| 877 | [Email: the `mail` crate and the `mail` program - SMTP and IMAP over TLS (k236-1, K236)](877-k236-1.md) | written | `49670e2c` (TheKernel `04e8d85`) |
+| 878 | [Opus: the `opus` crate (RFC 6716 with RFC 8251, Ogg Opus by RFC 7845), checked against the RFC's test vectors; `play` plays Ogg Opus files (k238-1)](878-k238-1.md) | written | `1df90e22` (TheKernel `04e8d85`) |
+| 879 | [Opus in the boot test: audio-test.sh's last step plays an Ogg Opus file (k238-2, K238)](879-k238-2.md) | written | `df77da1b` (TheKernel `04e8d85`) |
+| 880 | [Vorbis and MP3: two decoders, and `play` plays both (k238-3, K238)](880-k238-3.md) | written | `3aee2460` (TheKernel `04e8d85`) |
+| 881 | [The input methods' big dictionary: `imedict`, made from Unicode's Unihan (k234-1, K234)](881-k234-1.md) | written | `7eb0d3ee` (TheKernel `04e8d85`) |
+| 882 | [The input methods use the big dictionary: `ime` reads `imedict` (k234-2, K234)](882-k234-2.md) | written | `39f5e3b4` (TheKernel `04e8d85`) |
+| 883 | [The sandbox-escape fuzzer's file step: a user's view, tried every way out (escape-files-1, K248)](883-escape-files-1.md) | written | `12a5fa94` (TheKernel `04e8d85`) |
+| 884 | [The sandbox-escape fuzzer's network step: a connection, a listener and a socket, tried every way out (escape-net-1, K248)](884-escape-net-1.md) | written | `9f7c98b5` (TheKernel `04e8d85`) |
+| 885 | [TPM 2.0 sealing: the `tpm2` crate - a secret sealed to PCR values, tested against swtpm (k182-2)](885-k182-2.md) | written | `2f471096` (TheKernel `04e8d85`) |
+| 886 | [The TPM, driven: ACPI's TPM2 to `tpmd` and a sealed secret (tpmd-1, K182)](886-tpmd-1.md) | written | `d9e72144` (TheKernel `04e8d85`) |
+| 887 | [The system keyring sealed to the TPM (k182-3, K182)](887-k182-3.md) | written | `21e324d6` (TheKernel `04e8d85`) |
+| 888 | [keyd's part of K245's resume after log-in (k245-keyd-1)](888-k245-keyd-1.md) | written | `bd7c1b11` (TheKernel `04e8d85`) |
 
 ## How to run what the entries describe
 

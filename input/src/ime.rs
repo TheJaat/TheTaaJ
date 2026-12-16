@@ -1605,9 +1605,11 @@ mod tests {
     }
 
     /// A small dictionary, as `ime` gives one (k234-2).
+    // Kept in a static, not leaked: Miri's leak check (bigendian-input)
+    // counts leaked boxes, not what a static still holds.
     fn dictionary() -> &'static imedict::Dictionary<'static> {
-        let text: &'static str = Box::leak(String::from("imedict 1\n@pinyin\nzhong\t中忠钟\nzhuai\t拽\n@kana\nちゅう\t中虫\nなか\t中仲\n@hangul\n중\t中重衆\n").into_boxed_str());
-        Box::leak(Box::new(imedict::Dictionary::parse(text).unwrap()))
+        static DICTIONARY: std::sync::OnceLock<imedict::Dictionary<'static>> = std::sync::OnceLock::new();
+        DICTIONARY.get_or_init(|| imedict::Dictionary::parse("imedict 1\n@pinyin\nzhong\t中忠钟\nzhuai\t拽\n@kana\nちゅう\t中虫\nなか\t中仲\n@hangul\n중\t中重衆\n").unwrap())
     }
 
     #[test]
@@ -1654,8 +1656,10 @@ mod tests {
     #[test]
     fn kana_pages_turn_when_there_are_more() {
         let many: String = (0x4E00u32..0x4E00 + 20).filter_map(char::from_u32).collect();
-        let text: &'static str = Box::leak(format!("imedict 1\n@kana\nなか\t{many}\n").into_boxed_str());
-        let d: &'static imedict::Dictionary<'static> = Box::leak(Box::new(imedict::Dictionary::parse(text).unwrap()));
+        static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static D: std::sync::OnceLock<imedict::Dictionary<'static>> = std::sync::OnceLock::new();
+        let text: &'static str = TEXT.get_or_init(|| format!("imedict 1\n@kana\nなか\t{many}\n"));
+        let d: &'static imedict::Dictionary<'static> = D.get_or_init(|| imedict::Dictionary::parse(text).unwrap());
         let mut ime = Ime::new(Method::Kana);
         ime.set_dictionary(d);
         typed(&mut ime, "naka");

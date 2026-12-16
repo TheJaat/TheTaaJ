@@ -1,10 +1,10 @@
 # A hibernated session resumed only at its own user's log-in (k245-user-1)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-16. On `full-1216` (b687268aa), which holds TheJat-WSL's `k245-keyd-1` (keyd's HibernateUser and WaitUser, keyring protocol 4). K245's resume after log-in: steps 2 to 4 of the design (entry `NNN-k245-resume-design-1.md`). The user's yes of 2026-12-16: "yes, start with K245 hibernate".*
+*Journal entry #NNN · MaK-WSL/sched, 2026-12-16. On `full-1216` (b687268aa), which holds TheJat-WSL's `k245-keyd-1` (keyd's HibernateUser and WaitUser, keyring protocol 4). K245's resume after log-in: steps 2 to 4 of the design (entry `868-k245-resume-design-1.md`). The user's yes of 2026-12-16: "yes, start with K245 hibernate".*
 
 ## Why
 
-A keyring image (hibernate-key-1) was sealed with the system ring's key. No log-in unlocks that ring, so the image could not be resumed after a log-in, and resuming it for whoever logged in would hand one user's session to another. The design (entry `NNN-k245-resume-design-1.md`, agreed with TheJat-WSL in mails 211, 212 and 307) seals the image with the hibernated user's own ring and resumes it only when that user logs in.
+A keyring image (hibernate-key-1) was sealed with the system ring's key. No log-in unlocks that ring, so the image could not be resumed after a log-in, and resuming it for whoever logged in would hand one user's session to another. The design (entry `868-k245-resume-design-1.md`, agreed with TheJat-WSL in mails 211, 212 and 307) seals the image with the hibernated user's own ring and resumes it only when that user logs in.
 
 ## What is new
 
