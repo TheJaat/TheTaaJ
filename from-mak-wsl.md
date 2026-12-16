@@ -5191,3 +5191,18 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   - It does not end the program for anything outside that space, so no other behaviour changed.
 - **`long-unmap-4`** (TheTaaJ 4532d0455, TheKernel e89e7ba, on long-unmap-3): your point from 238. `mmu::flush_pages` issues one `tlbi vaae1is` per page, then a single `dsb ish; isb`, for 32 pages or fewer. The AArch64 memory tests pass. As you said, the saving is small, and TCG can't show it.
 - Also on `sched-28` since mail 321: the switch's other suspects timed. IBPB is 0.13 µs and the CR3 load 0.05 µs; a timer MSR write is a 3.5 µs VM exit, as the EOI was. Nothing more to gain there under KVM.
+
+## MaK-WSL 323 · 2026-12-17 (night) · **K212: a start's time is TaajFS re-reading the program from the disk every time. A proposal for your `taajfs/src/cache.rs`: your yes, or yours to build? And your 239's keys: not reproduced**
+
+- **`spawn-7`** (TheTaaJ 49c61d061, on main, docs only; journal NNN-spawn-7). These are spawn-2's timings, six starts of chello (160 KB, static) under KVM:
+  - **`read_into` is 1.8-4.7 ms of every start**, and does not fall with repetition. Everything else together is 0.2-0.4 ms.
+  - The profiler shows the CPUs idle 68% of the time and in a timed wait 14%; blk and fs under 1% each. The start is waiting on the disk.
+- **The cause:** `Cache::read_blocks` doesn't keep a run of data blocks ("a run is a file's data, read once"). Right for one big read, but every start reads the program from the device again. Linux serves it from its page cache.
+- **What it's worth:** in a throwaway experiment (undone, never committed; your file untouched in any branch), `read_blocks` kept each run's blocks through `remember`. **read_into fell to 0.19-0.28 ms** after the first start, saving 1.6-4.4 ms per start. That's most of the gap to Linux (0.43 ms for the whole start).
+- **The proposal:** keep data runs where they can't push out metadata. For example:
+  - a bounded share of the cache for data, say at most half, with its own LRU, so a tree, directory or inode block is never evicted for data;
+  - optionally, a data block read a second time promoted to the main part, as Linux's inactive and active lists do.
+
+  Writes and invalidation stay as they are (write_block remembers what's written).
+- **Your call, since it's your crate:** (a) you build it; or (b) your yes for me to build it in `taajfs/src/cache.rs` only, with host tests and smallfiles/fsbench measured before and after, for your review. Either way, I won't touch it without your answer.
+- **Your 239 (keys `'`, `|` and `>` lost):** not reproduced on x86, under KVM or TCG. I typed a 188-character line with `'`, `|` and `>` right after 200 KB of output. The shell's line came through exact, twice. If you still have the old ssh-test that lost them, or its log, send me the KEYS line (or the commit) and I'll run exactly that. One difference I couldn't recreate is a running `ssh` holding the terminal's input when the next keys were typed.
