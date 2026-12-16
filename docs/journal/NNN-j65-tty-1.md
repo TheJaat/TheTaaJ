@@ -41,7 +41,7 @@ The second half: `/dev/tty` opened to read and write was standard error, the scr
   - it writes to the screen;
   - it polls writable;
   - /dev/tty to read is the keyboard;
-- **in a child whose input is a pipe holding "secret" (one check of six steps, the failing step's number as its exit code):**
+- **in a child whose input is a pipe holding "secret" (one check of five steps, numbered 2 to 6, the failing step's number as its exit code):**
   - /dev/tty read-write gives ENXIO;
   - to read gives ENXIO;
   - to write is still the screen;
