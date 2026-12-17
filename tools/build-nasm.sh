@@ -68,6 +68,13 @@ case $ARCH in
 esac
 
 mkdir -p "$OUT/obj"
+# One build of this directory at a time (build-lock-1): make test64
+# builds it for a part while another part's own `$(MAKE) run-disk`
+# (stick64-test, llvm64-test) builds it in a second make, in the same
+# directory - one run's rm took what the other was copying (full-1217:
+# git64 and git-aarch64 failed, and the four git tests never ran).
+exec 8> "$OUT/.build.lock"
+flock 8
 OBJ=$OUT/obj
 # The flags are part of what an object is made from.
 echo "$CC $FLAGS" > "$OBJ/flags.new"

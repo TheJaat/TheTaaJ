@@ -54,6 +54,13 @@ esac
 
 mkdir -p "$ROOT/host-tools" "$OUT"
 OUT=$(cd "$OUT" && pwd)
+# One build of this directory at a time (build-lock-1): make test64
+# builds it for a part while another part's own `$(MAKE) run-disk`
+# (stick64-test, llvm64-test) builds it in a second make, in the same
+# directory - one run's rm took what the other was copying (full-1217:
+# git64 and git-aarch64 failed, and the four git tests never ran).
+exec 8> "$OUT/.build.lock"
+flock 8
 SRC=$OUT/git-$VERSION
 # One at a time: make -j builds it for both CPUs at once, and the two
 # downloaded into the same .part - the first mv took it from under the
