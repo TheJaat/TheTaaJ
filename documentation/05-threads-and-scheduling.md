@@ -1772,7 +1772,7 @@ Bug 2 of entry 308: a fast path that copies a message straight into a waiting re
 
 The loan is given back when the server has no request left that carries one (`serve_at` and `served`, `threads.rs:683-734`).
 
-**Entry 314 (K192, K199): the call on the caller's CPU.** The `wake_by_sync` above puts the first woken server thread on **this** CPU (`enqueue_sync`, `sched.rs:1149-1161`), where the client is about to wait. `SYNC_WOKEN` remembers it. When the client then blocks waiting for the answer, the CPU runs the server at once. If the client does not block soon, `sync_release` (`sched.rs:1167-1179`) lets the server go to another CPU after all, at the latest at the next tick (`RELEASE_NOW`/`RELEASE_NEXT`, `threads.rs:443-445`). `Thread::serving` records which client a server thread is working for.
+**Entry 314 (K192, K199): the call on the caller's CPU.** The `wake_by_sync` above puts the first woken server thread on **this** CPU (`enqueue_sync`, `sched.rs:1149-1161`), where the client is about to wait. `SYNC_WOKEN` remembers it. When the client then blocks waiting for the answer, the CPU runs the server at once. If the client does not block soon, `sync_release` (`sched.rs:1167-1179`) lets the server go to another CPU after all, at the latest at the next tick (`RELEASE_NOW`/`RELEASE_HELD` in `threads.rs`). A server's answer holds its caller a little longer: until the end of the first system call made 10 us after it (`SYNC_HOLD_NS`; until sched-30, the end of the very next call, which a server that closed a channel before waiting reached too soon). `Thread::serving` records which client a server thread is working for.
 
 Entry 314 measured `channel_call` on 2 CPUs: 38-58 us before, 7-9 us after, the same as on 1 CPU.
 
