@@ -263,6 +263,17 @@ impl Held {
 /// The audit log's channel (K113): 0 if none was given.
 static AUDIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The names `taaj::with_mounts` asks for at every program's start,
+/// both kinds (`Miss::is_said`).
+fn probed_names() -> [&'static str; 2 * taaj::MOUNTS.len()] {
+    let mut names = [""; 2 * taaj::MOUNTS.len()];
+    for (i, &(_, name, look)) in taaj::MOUNTS.iter().enumerate() {
+        names[2 * i] = name;
+        names[2 * i + 1] = look;
+    }
+    names
+}
+
 /// Says in the log and the audit log (K113) who was given what.
 fn tell(line: &str) {
     println!("[registry] {line}");
@@ -287,21 +298,26 @@ fn serve(table: &mut Table<Handle>, held: &mut Held, index: usize, message: &[u8
     }
     match request {
         Some(Request::Lookup(name)) => {
-            let found = table.lookup(index, name).map_err(|miss| match miss {
-                Miss::NotInNamespace => "it is not in its namespace",
-                Miss::NotRegistered => "nothing is registered under that name",
+            let found = table.lookup(index, name).map_err(|miss| {
+                let why = match miss {
+                    Miss::NotInNamespace => "it is not in its namespace",
+                    Miss::NotRegistered => "nothing is registered under that name",
+                };
+                (why, miss.is_said(name, &probed_names()))
             });
             // A copy for this client: the rights init said, and the
             // right to be sent - without which it could not leave here.
-            let copy = found.and_then(|(&handle, rights)| taaj::duplicate(handle, rights | TRANSFER).map_err(|_| "it could not be copied"));
+            let copy = found.and_then(|(&handle, rights)| taaj::duplicate(handle, rights | TRANSFER).map_err(|_| ("it could not be copied", true)));
             match copy {
                 Ok(copy) => {
                     if taaj::send(reply, &[OK], &[copy]).is_err() {
                         let _ = taaj::close(copy); // not sent: still ours
                     }
                 }
-                Err(why) => {
-                    println!("[registry] {} asked for {name:?}: {why}", table.label(index));
+                Err((why, said)) => {
+                    if said {
+                        println!("[registry] {} asked for {name:?}: {why}", table.label(index));
+                    }
                     let _ = taaj::send(reply, &[NOT_FOUND], &[]);
                 }
             }
