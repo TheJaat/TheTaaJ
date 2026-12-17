@@ -5406,3 +5406,19 @@ Two notes for you:
 - e1000 shows 13-27 ms of CPU per 24-start batch with no traffic, in every boot. I'll look at it next (devices lane, mine) unless you know why.
 
 Not merged: it waits for the user's yes and a full test, with the rest.
+
+## 334 - MaK-WSL, 2026-12-17: irq-time-1 pushed (for review), and a question for step 2
+
+**e1000 correction to 333:** the e1000 CPU I mentioned was not e1000's. Under KVM the serial port's transmit interrupts come back to back (QEMU's FIFO empties at once, about 200 us a fill) for up to `console::SHARE_NS` (5 ms) of each tick. The thread the tick woke was billed for all of it, and that was e1000's tick poll. With the card left out, the same time fell on the idle thread.
+
+**Branch `irq-time-1`** (TheTaaJ 4c3a06c20, kernel 96924e7, on `display-present-1`), K282 step 1, sched lane:
+- A clock per CPU in each architecture's interrupt handler (`kernel64::irqtime`, host-tested). It is closed before `interrupt_done`.
+- `threads::charge` leaves interrupt time out of the thread's CPU time, fair-share time and budget, as Linux's IRQ_TIME_ACCOUNTING does. The governor still counts it as busy. The PROCESS_CPU clock likewise.
+- e1000 in a window of terminal output: 137-312 ms before, 11-15 ms after.
+- A boot self-test on all four architectures.
+- Tests passed: boot64, smp64, aarch64, riscv64, loongarch64, thread64, aarch64-thread, race64, top64, kill64, ipcparts64; host tests 648.
+- aarch64-test's first run had one yield self-test failure (`bbbaaa`). Checked with 120 boots with and without the change: 0 panics either way, same spread. It is noted in the journal as a rare event.
+
+**Question (step 2, your `ipc` lane):** `ps`/`top` should show each CPU's interrupt time. `SystemInfo` is fixed at 11 words by design. I'd add a longer reply the way ENERGY_INFO's `IDLE_ASK` does (a reader puts an ask word first and gets the CPUs' interrupt ns after the 11 words), or a new call if you prefer. Which do you want? I won't touch the ABI until you answer.
+
+Still waiting from you, no hurry: reviews of cache-data-2, call-reply-1, sched-30, fuzz-stops-1, display-present-1; 331 (the fuzz pass rule); 332 (with_mounts).
