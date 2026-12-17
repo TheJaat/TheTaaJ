@@ -397,7 +397,7 @@ fn checked(files: &Files, bytes: &[u8]) -> Result<(Index, [u8; 32]), String> {
     if trust.keys.is_empty() {
         return Err(alloc::format!("no keys trusted in /{}: no index can be taken", active::TRUSTED));
     }
-    let index = repo::open::<crypto::Audited>(bytes, &trust.keys, trust.policy).map_err(|why| alloc::format!("the index: {why}"))?;
+    let index = repo::open::<crypto::Chosen>(bytes, &trust.keys, trust.policy).map_err(|why| alloc::format!("the index: {why}"))?;
     let digest = crypto::sha2::sha256(bytes);
     index.fresh(seen(files, &index.repository)?, &digest, now()).map_err(|why| alloc::format!("{}'s index: {why}", index.repository))?;
     Ok((index, digest))

@@ -24,8 +24,8 @@
 //!
 //! Kept keys are sealed under a ring's master key, which nothing keeps but
 //! keyd's memory, while unlocked. Everything but the channels is the
-//! `keyring` crate, host-tested. Real secrets: the audited library
-//! (Era 29's rule), through `crypto::Audited`.
+//! `keyring` crate, host-tested. Real secrets, through `crypto::Chosen`
+//! (Era 29's rule, K180).
 //!
 //! **The TPM's copy** (k182-3, K182): where there is a TPM (tpmd's "tpm",
 //! startup handle 4) and keyring.admin asks (TpmSeal), the system ring's
@@ -45,7 +45,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use crypto::Audited;
+use crypto::Chosen;
 use keyring::{Error, Kind, Random, Ring, Secret, Storage, Unlocked};
 use protocols::keyring as protocol;
 use taaj::files::{FileError, Files, Kind as FileKind, Status};
@@ -497,7 +497,7 @@ impl Keyd {
     /// loop below), and never logged.
     fn hibernate(&mut self, message: &[u8], answer: Option<Handle>, reply: &mut Vec<u8>) -> bool {
         match protocol::Request::decode(message) {
-            Some(protocol::Request::Hibernate(protocol::Hibernate { salt })) => match self.ring.hibernate_key::<Audited>(salt) {
+            Some(protocol::Request::Hibernate(protocol::Hibernate { salt })) => match self.ring.hibernate_key::<Chosen>(salt) {
                 Ok(key) => {
                     reply.push(OK);
                     reply.extend_from_slice(key.bytes());
@@ -507,7 +507,7 @@ impl Keyd {
             Some(protocol::Request::HibernateUser(protocol::HibernateUser { salt, user })) => {
                 // A user with no entry has no session: their ring is locked.
                 let key = match self.parts(Scope::User(user)) {
-                    Some((ring, _)) => ring.hibernate_key::<Audited>(salt),
+                    Some((ring, _)) => ring.hibernate_key::<Chosen>(salt),
                     None => Err(Error::Locked),
                 };
                 match key {
@@ -602,7 +602,7 @@ impl Keyd {
                     (None, _) => Err(Error::WrongKind),
                     (Some(kind), _) if name.is_empty() => keyring::make_for(kind, &mut TaajRandom).map(|secret| (kind, secret, Origin::Moment)),
                     (Some(_), None) => Err(Error::Locked),
-                    (Some(kind), Some((ring, disk))) => ring.make_kept::<Audited>(name, kind, disk, &mut TaajRandom).map(|secret| (kind, secret, origin)),
+                    (Some(kind), Some((ring, disk))) => ring.make_kept::<Chosen>(name, kind, disk, &mut TaajRandom).map(|secret| (kind, secret, origin)),
                 };
                 used_key = self.handed(made, key_channel, reply);
                 if used_key && !name.is_empty() {
@@ -617,7 +617,7 @@ impl Keyd {
                     (_, _, None) => Err(Error::Locked),
                     (Some(kind), Ok(bytes), Some((ring, disk))) => {
                         let secret = Secret::new(bytes);
-                        ring.import_kept::<Audited>(name, kind, &secret, disk, &mut TaajRandom)
+                        ring.import_kept::<Chosen>(name, kind, &secret, disk, &mut TaajRandom)
                     }
                 };
                 match imported {
@@ -659,7 +659,7 @@ impl Keyd {
             }
             Some(protocol::Request::Open(protocol::Open { name })) if key_channel.is_some() && keeps => {
                 let opened = match self.parts(scope) {
-                    Some((ring, disk)) => ring.open_kept::<Audited>(name, disk).map(|(kind, secret)| (kind, secret, origin)),
+                    Some((ring, disk)) => ring.open_kept::<Chosen>(name, disk).map(|(kind, secret)| (kind, secret, origin)),
                     None => Err(Error::Locked),
                 };
                 used_key = self.handed(opened, key_channel, reply);
@@ -689,7 +689,7 @@ impl Keyd {
                     reply.push(REFUSED);
                     reply.extend_from_slice(b"too soon after a wrong passphrase");
                 } else {
-                    match self.ring.unlock::<Audited>(passphrase, &mut self.disk, &mut TaajRandom) {
+                    match self.ring.unlock::<Chosen>(passphrase, &mut self.disk, &mut TaajRandom) {
                         Ok(how) => {
                             self.failures = 0;
                             reply.push(if how == Unlocked::Made { MADE } else { OK });
@@ -790,7 +790,7 @@ impl Keyd {
         let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
         crypto::ct::wipe(&mut bytes);
         let key = key.ok_or(TpmFailed::Ring(Error::Damaged))?;
-        self.ring.unlock_by_tpm::<Audited>(&key, &copy, &mut self.disk).map_err(TpmFailed::Ring)
+        self.ring.unlock_by_tpm::<Chosen>(&key, &copy, &mut self.disk).map_err(TpmFailed::Ring)
     }
 
     /// The unlocked system ring's master key kept by the TPM: a new random
@@ -802,7 +802,7 @@ impl Keyd {
         let mut tpm = self.tpm()?;
         let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
         let sealed = tpm.seal(key.bytes(), &TPM_PCRS).map_err(TpmFailed::of)?;
-        self.ring.keep_tpm_copy::<Audited>(&key, &sealed.to_bytes(), &mut self.disk, &mut TaajRandom).map_err(TpmFailed::Ring)
+        self.ring.keep_tpm_copy::<Chosen>(&key, &sealed.to_bytes(), &mut self.disk, &mut TaajRandom).map_err(TpmFailed::Ring)
     }
 
     /// After a passphrase unlock of the system ring: if there is a TPM
@@ -816,7 +816,7 @@ impl Keyd {
             Ok(mut bytes) => {
                 let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
                 crypto::ct::wipe(&mut bytes);
-                match key.map(|key| self.ring.tpm_copy_matches::<Audited>(&key, &copy, &mut self.disk)) {
+                match key.map(|key| self.ring.tpm_copy_matches::<Chosen>(&key, &copy, &mut self.disk)) {
                     Some(Ok(true)) => return,
                     _ => "it is not this ring's",
                 }
@@ -859,7 +859,7 @@ impl Keyd {
             return false;
         }
         let user = &mut self.users[at];
-        match user.ring.unlock::<Audited>(password, &mut self.disk, &mut TaajRandom) {
+        match user.ring.unlock::<Chosen>(password, &mut self.disk, &mut TaajRandom) {
             Ok(how) => {
                 user.failures = 0;
                 match self.add_session(channel, number) {
@@ -900,7 +900,7 @@ impl Keyd {
     fn rewrap(&mut self, number: u32, password: &[u8], reply: &mut Vec<u8>) {
         let at = self.users.iter().position(|user| user.number == number);
         match at.map(|at| &self.users[at].ring) {
-            Some(ring) if ring.is_unlocked() => match ring.rewrap::<Audited>(password, &mut self.disk, &mut TaajRandom) {
+            Some(ring) if ring.is_unlocked() => match ring.rewrap::<Chosen>(password, &mut self.disk, &mut TaajRandom) {
                 Ok(()) => {
                     println!("[keyd] user {number}'s ring wrapped under their new password");
                     reply.push(OK);
@@ -921,7 +921,7 @@ impl Keyd {
     fn volume_key(&mut self, number: u32, volume: &[u8], reply: &mut Vec<u8>) {
         let at = self.users.iter().position(|user| user.number == number);
         match at.map(|at| &self.users[at].ring) {
-            Some(ring) if ring.is_unlocked() => match ring.volume_key::<Audited>(volume) {
+            Some(ring) if ring.is_unlocked() => match ring.volume_key::<Chosen>(volume) {
                 Ok(key) => {
                     reply.push(OK);
                     reply.extend_from_slice(key.bytes());
@@ -994,20 +994,20 @@ impl Keyd {
         let (kind, origin) = (key.kind, key.origin);
         let new_channel = handles.get(1).copied();
         let result: Result<Vec<u8>, Error> = match protocol::Request::decode(message) {
-            Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Audited>(&key.secret, aad, data, &mut TaajRandom),
-            Some(protocol::Request::Unseal(protocol::Unseal { aad, sealed })) if kind == Kind::Seal => keyring::open::<Audited>(&key.secret, aad, sealed),
-            Some(protocol::Request::Sign(protocol::Sign { data })) if kind == Kind::Sign => Ok(keyring::sign::<Audited>(&key.secret, data).to_vec()),
-            Some(protocol::Request::Public(_)) if matches!(kind, Kind::Sign | Kind::SignHybrid) => keyring::public_key::<Audited>(&key.secret, kind),
+            Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Chosen>(&key.secret, aad, data, &mut TaajRandom),
+            Some(protocol::Request::Unseal(protocol::Unseal { aad, sealed })) if kind == Kind::Seal => keyring::open::<Chosen>(&key.secret, aad, sealed),
+            Some(protocol::Request::Sign(protocol::Sign { data })) if kind == Kind::Sign => Ok(keyring::sign::<Chosen>(&key.secret, data).to_vec()),
+            Some(protocol::Request::Public(_)) if matches!(kind, Kind::Sign | Kind::SignHybrid) => keyring::public_key::<Chosen>(&key.secret, kind),
             // keyring-pq-1: a block of docs/signatures.md, by either kind
             // of signing key - a sign-hybrid key signs only these.
             Some(protocol::Request::SignBlock(protocol::SignBlock { context, digest })) if matches!(kind, Kind::Sign | Kind::SignHybrid) => {
-                keyring::sign_block::<Audited>(&key.secret, kind, context.as_bytes(), digest, &mut TaajRandom)
+                keyring::sign_block::<Chosen>(&key.secret, kind, context.as_bytes(), digest, &mut TaajRandom)
             }
             Some(protocol::Request::Describe(_)) => Ok([kind as u8, (origin != Origin::Moment) as u8].to_vec()),
             Some(protocol::Request::Derive(protocol::Derive { kind: wanted, context })) if kind == Kind::Derive && new_channel.is_some() => {
                 let derived = Kind::from_u8(wanted)
                     .ok_or(Error::WrongKind)
-                    .and_then(|wanted| keyring::derive::<Audited>(&key.secret, wanted, context).map(|secret| (wanted, secret, origin)));
+                    .and_then(|wanted| keyring::derive::<Chosen>(&key.secret, wanted, context).map(|secret| (wanted, secret, origin)));
                 // `handed` answers, and closes the channel if it is not
                 // the new key's.
                 if !self.handed(derived, new_channel, reply) {

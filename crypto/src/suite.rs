@@ -7,8 +7,9 @@
 //! The Era's rule (the user's decision, 2026-11-26): real secrets use
 //! `Audited` until ours has passed the differential tests (K178) and the
 //! constant-time checks (K179), and takes over one algorithm at a time
-//! (K180). The C names follow it too: `taaj_*` are ours, `taaj_audited_*`
-//! the audited ones (c.rs).
+//! (K180). Real secrets now use the third, `Chosen` (k180-1): each
+//! algorithm from the library its table names. The C names: `taaj_*`
+//! are ours, `taaj_audited_*` the audited ones (c.rs).
 //!
 //! Every function means what the same-named one in its module means,
 //! with the same refusals: see `sha2`, `blake2`, `hmac`, `hkdf`,

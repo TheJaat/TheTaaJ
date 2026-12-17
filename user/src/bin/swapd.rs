@@ -19,7 +19,7 @@
 //! a page it waits for holds a program up.
 //!
 //! Every page is encrypted before it is written (K183): ChaCha20-Poly1305,
-//! by the audited library (the Era's rule for real secrets, K177), with a
+//! through `crypto::Chosen` (the Era's rule for real secrets, K180), with a
 //! key made at boot and never stored - what a program had in memory is
 //! not on the disk for whoever takes it after. Each page is sealed with
 //! a nonce that is never used twice (a count of pages sealed) and its
@@ -35,7 +35,7 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crypto::{Audited, Suite};
+use crypto::{Chosen, Suite};
 use protocols::swap;
 use taaj::files::Files;
 use taaj::{println, Handle};
@@ -83,14 +83,14 @@ impl Sealer {
     fn seal(&mut self, at: u64, page: &mut [u8]) -> Seal {
         let nonce = self.sealed;
         self.sealed += 1;
-        let tag = Audited::chacha20poly1305_seal(&self.key, &nonce_bytes(nonce), &at.to_le_bytes(), page);
+        let tag = Chosen::chacha20poly1305_seal(&self.key, &nonce_bytes(nonce), &at.to_le_bytes(), page);
         Seal { nonce, tag }
     }
 
     /// Decrypts `page`, read from `at`: false - and `page` not to be
     /// used - if it is not what was sealed there.
     fn open(&self, at: u64, page: &mut [u8], seal: &Seal) -> bool {
-        Audited::chacha20poly1305_open(&self.key, &nonce_bytes(seal.nonce), &at.to_le_bytes(), page, &seal.tag).is_ok()
+        Chosen::chacha20poly1305_open(&self.key, &nonce_bytes(seal.nonce), &at.to_le_bytes(), page, &seal.tag).is_ok()
     }
 }
 

@@ -26,7 +26,7 @@ pub fn get(host: &str, port: u16, anchors: &[Vec<u8>], path: &str, body: &mut dy
     taaj::random(&mut random).map_err(|_| String::from("no random numbers from the kernel"))?;
     let now = (taaj::realtime_ns() / 1_000_000_000) as i64;
     let config = ClientConfig { name: String::from(host), trust: Trust::Anchors(anchors), now, random };
-    let mut tls = Connection::<crypto::Audited>::client(config).ok_or_else(|| alloc::format!("{host} is not a name a certificate can have"))?;
+    let mut tls = Connection::<crypto::Chosen>::client(config).ok_or_else(|| alloc::format!("{host} is not a name a certificate can have"))?;
 
     let net = Net::find().ok_or_else(|| String::from("no network for this program"))?;
     let address = match net.resolve(host, None) {

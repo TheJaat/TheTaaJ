@@ -16,7 +16,7 @@
 extern crate alloc;
 
 use alloc::vec;
-use crypto::{Audited, Suite};
+use crypto::{Chosen, Suite};
 use pkg::signature::{BLOCK, BLOCK_HYBRID, PUBLIC_HYBRID};
 use taaj::keyring::{Key, KeyError, Keyring, Kind, BAD_NAME, DATA_MAX, EXISTS, FORGED, LENGTH, LOCKED, NO_SUCH, REFUSED, WRONG_KIND};
 use taaj::println;
@@ -79,9 +79,9 @@ fn hybrid(checks: &mut Checks, ring: &Keyring, seal: &Key, signer: &Key) {
     checks.check(hybrid.describe().ok() == Some((Kind::SignHybrid, false)), "a hybrid key describes itself");
     let public = hybrid.public_key().expect("its public key");
     checks.check(public.len() == PUBLIC_HYBRID, "a hybrid public key is 1984 bytes");
-    let id = Audited::sha256(&[&b"TheTaaJ hybrid key 1\0"[..], &public].concat());
+    let id = Chosen::sha256(&[&b"TheTaaJ hybrid key 1\0"[..], &public].concat());
     // Its blocks: version 2, algorithm 2, its id.
-    let digest = Audited::sha256(b"a package's bytes");
+    let digest = Chosen::sha256(b"a package's bytes");
     let block = hybrid.sign_block(PACKAGE, &digest).expect("a block");
     let tail = &block[block.len().saturating_sub(BLOCK)..];
     checks.check(block.len() == BLOCK_HYBRID && tail[..6] == *b"TSIG\x02\x02" && tail[6..38] == id, "a hybrid key's block is version 2's, with its id");
@@ -100,8 +100,8 @@ fn hybrid(checks: &mut Checks, ring: &Keyring, seal: &Key, signer: &Key) {
     let block = signer.sign_block(PACKAGE, &digest).expect("an Ed25519 key's block");
     let message = [PACKAGE.as_bytes(), &[0], &digest].concat();
     let signature: [u8; 64] = block[38..].try_into().unwrap_or([0; 64]);
-    checks.check(block.len() == BLOCK && block[..6] == *b"TSIG\x01\x01" && block[6..38] == Audited::sha256(&ed), "an Ed25519 key's block is version 1's, with its id");
-    checks.check(Audited::ed25519_verify(&ed, &message, &signature).is_ok(), "and its signature is over pkg's message");
+    checks.check(block.len() == BLOCK && block[..6] == *b"TSIG\x01\x01" && block[6..38] == Chosen::sha256(&ed), "an Ed25519 key's block is version 1's, with its id");
+    checks.check(Chosen::ed25519_verify(&ed, &message, &signature).is_ok(), "and its signature is over pkg's message");
     // Derived: the same hybrid key each time for the same context.
     let root = ring.make(Kind::Derive).expect("a deriving key");
     let one = root.derive(Kind::SignHybrid, b"hybrid").expect("a derived hybrid key");
@@ -133,12 +133,12 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     checks.check(refused(seal.sign(b"x"), WRONG_KIND), "a sealing key does not sign");
     checks.check(refused(seal.derive(Kind::Seal, b"x"), WRONG_KIND), "a sealing key does not derive");
 
-    // Signing: verified here, with the audited library, by its public key.
+    // Signing: verified here, through `crypto::Chosen`, by its public key.
     let signer = ring.make(Kind::Sign).expect("a signing key");
     let public = signer.public().expect("its public key");
     let signature = signer.sign(b"a package's bytes").expect("a signature");
-    checks.check(Audited::ed25519_verify(&public, b"a package's bytes", &signature).is_ok(), "a signature verifies with its public key");
-    checks.check(Audited::ed25519_verify(&public, b"another's bytes", &signature).is_err(), "and not for other bytes");
+    checks.check(Chosen::ed25519_verify(&public, b"a package's bytes", &signature).is_ok(), "a signature verifies with its public key");
+    checks.check(Chosen::ed25519_verify(&public, b"another's bytes", &signature).is_err(), "and not for other bytes");
     checks.check(refused(signer.seal(b"", b"x"), WRONG_KIND), "a signing key does not seal");
     hybrid(checks, ring, &seal, &signer);
 

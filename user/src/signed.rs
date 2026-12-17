@@ -27,7 +27,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crypto::Audited;
+use crypto::Chosen;
 use fileserver::protocol::{Kind, Status};
 use pkg::active;
 use pkg::programs::{self, Verdict};
@@ -162,7 +162,7 @@ impl Trust {
         });
         match read {
             Ok(_) if too_long => Trust::NoList(String::from("/bin/signed is larger than a list of programs may be")),
-            Ok(_) => match programs::open::<Audited>(&bytes, &keys, policy) {
+            Ok(_) => match programs::open::<Chosen>(&bytes, &keys, policy) {
                 Ok(list) => Trust::Listed(list),
                 Err(why) => Trust::NoList(alloc::format!("/bin/signed: {why}")),
             },

@@ -612,3 +612,45 @@ fn mldsa65_against<A: Suite>() {
         same("a change refused", ours, Err(Error::Forged))
     });
 }
+
+/// K180: `Chosen` takes each algorithm from the library its table names.
+/// Where the two give the same answers that cannot be seen from outside
+/// (and needs no test: the answers are the same); where they differ, it
+/// is ours or the audited one's, as the table says.
+#[test]
+fn chosen_takes_each_algorithm_from_its_table() {
+    use crypto::Chosen;
+    knob();
+    // BLAKE2s: neither audited library has it, and Chosen says so too.
+    let mut out = [0u8; 32];
+    assert_eq!(Ours::blake2s(&mut out, b"", b"abc"), Ok(()));
+    assert_eq!(Audited::blake2s(&mut out, b"", b"abc"), Err(Error::Unsupported));
+    assert_eq!(Chosen::blake2s(&mut out, b"", b"abc"), Err(Error::Unsupported));
+    // Ed25519: ours. A public key that is no point: ours says BadKey,
+    // the audited Forged.
+    let signature = Ours::ed25519_sign(&[1; 32], b"m");
+    let no_point = (2u8..=255)
+        .map(|y| {
+            let mut key = [0u8; 32];
+            key[0] = y;
+            key
+        })
+        .find(|key| Ours::ed25519_verify(key, b"m", &signature) == Err(Error::BadKey))
+        .expect("a y with no x");
+    assert_eq!(Audited::ed25519_verify(&no_point, b"m", &signature), Err(Error::Forged));
+    assert_eq!(Chosen::ed25519_verify(&no_point, b"m", &signature), Err(Error::BadKey));
+    // The rest give the same answers as both: a few, through Chosen.
+    let mut r = Random(seed());
+    for _ in 0..50 {
+        let key: [u8; 32] = core::array::from_fn(|_| r.next() as u8);
+        let mut data = vec![0u8; (r.next() % 300) as usize];
+        data.iter_mut().for_each(|b| *b = r.next() as u8);
+        assert_eq!(Chosen::sha256(&data), Audited::sha256(&data));
+        assert_eq!(Chosen::hmac_sha512(&key, &data), Audited::hmac_sha512(&key, &data));
+        let (mut a, mut b) = (data.clone(), data.clone());
+        assert_eq!(Chosen::aes_gcm_seal(&key, &[7; 12], b"ad", &mut a), Audited::aes_gcm_seal(&key, &[7; 12], b"ad", &mut b));
+        assert_eq!(a, b);
+        assert_eq!(Chosen::x25519_public(&key), Audited::x25519_public(&key));
+        assert_eq!(Chosen::ed25519_sign(&key, &data), Audited::ed25519_sign(&key, &data));
+    }
+}

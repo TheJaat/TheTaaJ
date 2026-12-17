@@ -57,6 +57,8 @@ pub mod blake2;
 #[allow(unsafe_code)]
 pub mod c;
 pub mod chacha20;
+#[cfg(feature = "audited")]
+pub mod chosen;
 pub mod ccm;
 pub mod chacha20poly1305;
 pub mod cmac;
@@ -90,6 +92,8 @@ pub mod x25519;
 
 #[cfg(feature = "audited")]
 pub use audited::Audited;
+#[cfg(feature = "audited")]
+pub use chosen::Chosen;
 pub use suite::{Ours, Suite};
 
 /// What can go wrong.

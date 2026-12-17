@@ -29,7 +29,7 @@
 //!
 //! The protocol is the `ssh` crate's `Server` (sshd-1); this is the
 //! program around it: the files, the network, the command, the loop.
-//! The audited suite's cryptography. Not yet: logging in as another
+//! `crypto::Chosen`'s cryptography (K180). Not yet: logging in as another
 //! user (K108's users: the command started as them, by init), terminals
 //! and shells (pty-req), port 22.
 
@@ -45,7 +45,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crypto::{ct, Audited};
+use crypto::{ct, Chosen};
 use fileserver::protocol::Status;
 use ssh::keys::{self, Identity};
 use ssh::{Question, Server, ServerConfig};
@@ -155,7 +155,7 @@ fn main() -> i64 {
         return 1;
     };
     let host = match read(&files, &host_path, 64 * 1024) {
-        Ok(Some(text)) => match core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::private_key::<Audited>) {
+        Ok(Some(text)) => match core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::private_key::<Chosen>) {
             Ok(identity) => identity,
             Err(error) => {
                 eprintln!("sshd: {host_path}: {}", error.describe());
@@ -235,7 +235,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         eprintln!("sshd: {from}: no random numbers");
         return;
     }
-    let mut server = Server::<Audited>::new(ServerConfig { host: shared.host(), random: seed });
+    let mut server = Server::<Chosen>::new(ServerConfig { host: shared.host(), random: seed });
     ct::wipe(&mut seed);
     let allowed = match read(&shared.files, &shared.authorized_path, AUTHORIZED_MAX) {
         Ok(Some(text)) => authorized(&String::from_utf8_lossy(&text)),
@@ -422,7 +422,7 @@ impl Command {
     /// Input to the command as its channel has room, its output and
     /// errors to the client as the server has room; its end told once
     /// all of its output came.
-    fn step(&mut self, server: &mut Server<Audited>) {
+    fn step(&mut self, server: &mut Server<Chosen>) {
         // Taken from the server - which gives the client its window back
         // - only as the command takes it: one that does not read keeps
         // the client waiting, not this side's memory growing.

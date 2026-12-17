@@ -5,7 +5,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crypto::Audited;
+use crypto::Chosen;
 use fileserver::protocol::READ_MAX;
 use pkg::signature::{Policy, PublicKey, BLOCK, BLOCK_MAX};
 use pkg::stream::{Check, Index};
@@ -52,7 +52,7 @@ pub fn check(file: &File, size: u64, trust: &Trust) -> Result<Index, String> {
     let mut block = [0u8; BLOCK_MAX];
     let block = &mut block[..(size - check.signed()) as usize];
     read_exactly(file, check.signed(), block)?;
-    check.finish::<Audited>(block, &trust.keys, trust.policy).map_err(|error| alloc::format!("{error}"))
+    check.finish::<Chosen>(block, &trust.keys, trust.policy).map_err(|error| alloc::format!("{error}"))
 }
 
 /// The keys trusted - each file in `packages/trusted` whose name ends

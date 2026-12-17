@@ -10,8 +10,8 @@
 //! `tls` crate reads them); PATH: what to ask for, "/" if not
 //! said. The answer is printed as it comes, then what the connection was.
 //!
-//! The cryptography is the audited libraries' (K177: `crypto::Audited`),
-//! as the Era's rule says real secrets' must be.
+//! The cryptography is `crypto::Chosen`, the suite the Era's rule gives
+//! real secrets (K180: each algorithm from the library that earned it).
 
 #![no_std]
 #![no_main]
@@ -81,7 +81,7 @@ fn main() -> i64 {
     }
     let now = (taaj::realtime_ns() / 1_000_000_000) as i64;
     let config = ClientConfig { name: String::from(name), trust: Trust::Anchors(anchors), now, random };
-    let Some(mut tls) = Connection::<crypto::Audited>::client(config) else {
+    let Some(mut tls) = Connection::<crypto::Chosen>::client(config) else {
         eprintln!("tlsget: {name} is not a name a certificate can have");
         return 2;
     };

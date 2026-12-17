@@ -99,7 +99,7 @@ impl Network {
 
     /// TLS 1.3 begun on `stream` with the server `name`, up to the end
     /// of the handshake.
-    fn secure(&self, stream: &mut TcpStream, name: &str, deadline: u64) -> Result<Box<tls::Connection<crypto::Audited>>, String> {
+    fn secure(&self, stream: &mut TcpStream, name: &str, deadline: u64) -> Result<Box<tls::Connection<crypto::Chosen>>, String> {
         if self.anchors.is_empty() {
             return Err(format!("no certificate this machine trusts ({TRUST})"));
         }
@@ -108,7 +108,7 @@ impl Network {
         taaj::random(&mut random).map_err(|_| "no random numbers from the kernel")?;
         let now = (taaj::realtime_ns() / 1_000_000_000) as i64;
         let config = ClientConfig { name: String::from(name), trust: Trust::Anchors(anchors), now, random };
-        let mut tls = Box::new(tls::Connection::<crypto::Audited>::client(config).ok_or("not a name a certificate can have")?);
+        let mut tls = Box::new(tls::Connection::<crypto::Chosen>::client(config).ok_or("not a name a certificate can have")?);
         let mut buffer = alloc::vec![0u8; PIECE];
         loop {
             let out = tls.take_output();
@@ -159,7 +159,7 @@ impl Connector for Network {
 /// A connection to a server: TCP, and TLS over it for HTTPS.
 pub struct Link {
     stream: TcpStream,
-    tls: Option<Box<tls::Connection<crypto::Audited>>>,
+    tls: Option<Box<tls::Connection<crypto::Chosen>>>,
     /// TLS's records as they come, before they are opened.
     raw: Vec<u8>,
 }

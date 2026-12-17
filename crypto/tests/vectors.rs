@@ -44,6 +44,8 @@ macro_rules! for_each_suite {
         $test::<Ours>();
         #[cfg(feature = "audited")]
         $test::<crypto::Audited>();
+        #[cfg(feature = "audited")]
+        $test::<crypto::Chosen>();
     };
 }
 
@@ -58,6 +60,7 @@ macro_rules! for_each_pq_build {
         {
             use crypto::audited::{avx2_usable, AuditedOn, AVX2, BASELINE};
             $test::<AuditedOn<BASELINE>>();
+            $test::<crypto::Chosen>();
             if avx2_usable() {
                 $test::<AuditedOn<AVX2>>();
             } else {

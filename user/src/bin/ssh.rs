@@ -27,7 +27,7 @@
 //!
 //! The work is the `ssh` crate's (the transport, the key exchange, the
 //! channel); this is the program around it: the files, the network, the
-//! loop. The audited suite's cryptography. No terminal and no shell:
+//! loop. `crypto::Chosen`'s cryptography (K180). No terminal and no shell:
 //! the step after.
 
 #![no_std]
@@ -37,7 +37,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crypto::Audited;
+use crypto::Chosen;
 use fileserver::protocol::Status;
 use ssh::keys::{self, Known};
 use ssh::{Client, Config, Exit};
@@ -152,7 +152,7 @@ fn main() -> i64 {
     };
     let identity = match read(&files, &key_path) {
         Ok(Some(mut text)) => {
-            let identity = core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::private_key::<Audited>);
+            let identity = core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::private_key::<Chosen>);
             crypto::ct::wipe(&mut text);
             match identity {
                 Ok(identity) => identity,
@@ -198,7 +198,7 @@ fn main() -> i64 {
         eprintln!("ssh: no random numbers");
         return FAILED;
     }
-    let mut client = Client::<Audited>::new(Config { user, command, identity, random });
+    let mut client = Client::<Chosen>::new(Config { user, command, identity, random });
     crypto::ct::wipe(&mut random);
     let mut stream = match net.tcp_connect(to, port) {
         Ok(stream) => stream,

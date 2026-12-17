@@ -265,6 +265,7 @@ fn suite<S: Suite>(budget: Duration, name: &str) {
     let message = [7u8; 64];
     let mut sink = 0u8;
     measure("HMAC-SHA-256, the key", name, budget, |key| sink ^= S::hmac_sha256(key, &message)[0]);
+    measure("HMAC-SHA-512, the key (k180-1)", name, budget, |key| sink ^= S::hmac_sha512(key, &message)[0]);
     measure("BLAKE2b keyed, the key", name, budget, |key| {
         let mut out = [0u8; 32];
         let _ = S::blake2b(&mut out, key, &message);
@@ -290,6 +291,22 @@ fn suite<S: Suite>(budget: Duration, name: &str) {
     });
     measure("X25519, the scalar", name, budget, |scalar| sink ^= S::x25519(scalar, &[9; 32])[0]);
     measure("Ed25519 sign, the seed", name, budget, |seed| sink ^= S::ed25519_sign(seed, &message)[0]);
+    // P-256 (k180-1). A scalar of zeros is refused at once, which would
+    // time as a leak that is none: its first byte is 0x7f in both
+    // classes, so each is a scalar from 1 to n - 1, the fixed one with
+    // nearly every bit clear.
+    let peer = crypto::ecdsa::public_p256(&[0x42; 32]).expect("a key");
+    let scalar = |secret: &[u8; 32]| {
+        let mut scalar = *secret;
+        scalar[0] = 0x7f;
+        scalar
+    };
+    measure("P-256 ECDH, the secret (k180-1)", name, budget, |secret| {
+        sink ^= S::p256_ecdh(&scalar(secret), &peer).map_or(0, |shared| shared[0]);
+    });
+    measure("ECDSA P-256 sign, the private key (k180-1)", name, budget, |secret| {
+        sink ^= S::ecdsa_p256_sign(&scalar(secret), &[3; 32], crypto::rsa::Digest::Sha256).map_or(0, |signature| signature[0]);
+    });
     core::hint::black_box(sink);
 }
 

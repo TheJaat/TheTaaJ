@@ -9,8 +9,8 @@
 //! DER (tls::keyfile); CERTIFICATE...: the chain's files, DER, the leaf
 //! first - whose key must be KEY's.
 //!
-//! The cryptography is the audited libraries' (K177: `crypto::Audited`),
-//! as tlsget's is: the key is a real secret.
+//! The cryptography is `crypto::Chosen` (K180), as tlsget's is: the key
+//! is a real secret.
 
 #![no_std]
 #![no_main]
@@ -31,7 +31,7 @@ const PAGE: &[u8] = b"HTTP/1.0 200 ok\r\nContent-Type: text/plain\r\n\r\nhello o
 
 /// One connection: the handshake, a request, the page, close_notify.
 fn serve(stream: &mut TcpStream, config: ServerConfig) -> Result<(), String> {
-    let mut tls = Connection::<crypto::Audited>::server(config).ok_or("the key is not the leaf certificate's")?;
+    let mut tls = Connection::<crypto::Chosen>::server(config).ok_or("the key is not the leaf certificate's")?;
     let deadline = taaj::ticks() + PATIENCE;
     let mut buffer = [0u8; 4096];
     let mut request = Vec::new();
