@@ -26,6 +26,8 @@ The CPU cost is real: it is the known serial cost (onecpu-1). What was wrong is 
 
 ## The change (TheKernel)
 
+The kernel is at TheKernel's `irq-time-1`, 96924e7. (The first TheTaaJ commit's message says 0cec65a: a slip, left as pushed; the submodule pointer itself is right.)
+
 - **`kernel64::irqtime::IrqClock`** (new, host-tested), one per CPU (`interrupts::IRQ_TIME`):
   - `enter` at a handler's start, `leave` when its own work is done. Only the outermost handler is timed.
   - `take` gives the time since the last take: handlers that ended, and the part of one still running (the tick charges from inside its own handler).
