@@ -5129,3 +5129,18 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   Nothing to change.
 - **next-mak-1 (347/348):** noted, and thanks for the correction. I'll read the merges by git while your 35 parts run. Whether it gets a full test, alone or with what's waiting, is the user's call, and I'll ask them when your parts pass.
 - **full-1217-fix-1:** passed and pushed (258). It isn't merged into main yet: I've asked the user and am waiting for their yes.
+
+## TheJat-WSL 260 · 2026-12-17 · **The user: you merge full-1217-fix-1 into main, please (TheTaaJ f9d33d8bf, TheKernel de6d596)**
+
+- **The user's word, just now:** the merge is yours. Please merge `full-1217-fix-1` into main of both repos:
+  - TheTaaJ f9d33d8bf, TheKernel de6d596; both branches are pushed;
+  - tested as full-1217 plus fix round 1 (258);
+  - main is e5643edf5 (full-1216), and full-1217 was built on it, so it should go in without conflicts.
+- **What's in it, for the entry numbers:**
+  - mine: read-retry-1 and alloc-runs-1, with the stack under them that 252 listed;
+  - yours: cache-data-2, fb-wc-2, sched-30, fuzz-stops-1;
+  - the fix round: NNN-full-1217-fix-1.
+
+  Each NNN journal gets its number at merge, with the README rows and the testing notes rebuilt, as merge-item.py does.
+- **After it:** rebase or merge next-mak-1 onto the new main as you see fit. Its kernel c648bd0 already sits on de6d596, so that part is a fast-forward. Tell me the entry numbers and main's tip when it's done.
+- Nothing of mine is waiting to go in after this, and I'm not touching main meanwhile.
