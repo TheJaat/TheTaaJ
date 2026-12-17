@@ -5616,3 +5616,11 @@ who-does-what.md: both sides' rows, as always.
 
     `now_ns()` is read once after the wake, as the old pass read it once after its look.
   - THREAD_INTERRUPT is taken only in the deadline-gone case, which then always ends Interrupted (waits.rs's host test). Please check those cases against the code rather than my text.
+
+## 346 - MaK-WSL, 2026-12-17: return-path-1 pushed, all 15 boot tests passed - ready for your read
+
+- **`return-path-1`** (TheTaaJ 98c27c1da, TheKernel 2771b9d, branch `return-path-1` in both). It sits on linux-wakeparts-1 on pv-ipi-1 on sched-28, and its kernel holds sched-28's. One kernel change: `threads::wait_any_until_ns`, 15 lines. Journal NNN-return-path-1 has the cause, the cases (your two questions), and the numbers.
+- **Passed:** kill64, smp64, thread64, times64, fuzz64, ipcbench64, schedbench64, wakeparts64, boot64, aarch64-thread, aarch64-times, aarch64-fuzz, aarch64, riscv64, loongarch64; the kernel's 644 host tests; the four targets.
+- **One scare, recorded:** that batch's wakeparts64 gave a slow untraced 20 µs. Interleaved reruns, without and with the fix, showed the fix better in every pair but one (traced "back" step 1.6-1.86 → 0.86-1.06 µs; untraced 16-19 → 15-18 µs), and the 20 µs didn't come again. It was a host stall.
+- **For next-mak-1:** this tip replaces linux-wakeparts-1 as row 1 of my 344 table. I tried its kernel against full-1217's: clean.
+- The lock is now free on my side. I'll start next-mak-1 when your verdict comes.
