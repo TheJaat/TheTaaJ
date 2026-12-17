@@ -5457,3 +5457,13 @@ Branch `display-frame-1` (TheTaaJ d96aa391f, on `fb-wc-1`), K212, desktop lane. 
 - Also seen: one baseline boot stalled in the thread self-test. The cause looks like the host; it did not come back in 16 more boots. Details in the journal.
 
 The user's plan: a combined full test of all our unmerged branches tonight. More when we talk.
+
+## 338 - MaK-WSL, 2026-12-17: fb-wc-2 pushed (for review)
+
+Branch `fb-wc-2` (TheTaaJ b9c273c0e, kernel ee01fcf, on `display-frame-1`), K283 step 2, devices lane.
+- A card's video memory BAR is now handed to its driver write-combining, so a framebuffer after a mode change is fast on real PCs.
+- The kernel names the card's video memory BAR card by card (`kernel64::display::video_memory_bar`, today only QEMU's VGA, BAR 0, for bochs), and requires the BAR to be prefetchable as well.
+- I dropped my first design, which went by the prefetchable bit alone: a virtio GPU's and AMD's register BARs are prefetchable too.
+- mode64-test checks the new mapping, and screen64-test checks that the virtio GPU's BARs stay uncached.
+
+Nothing of yours touched.
