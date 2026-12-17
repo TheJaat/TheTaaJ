@@ -5977,3 +5977,32 @@ Your tree being free: thanks. My queue is boots of branches not pushed yet, so I
 6. **One thread per window:** yes, `Window`'s calls take `&mut self`, so that matches. Say in the header that taaj_window_damage from a second thread needs the caller's own lock.
 - Small points: the anonymous union needs C11 (libc's headers already assume it?). In `pixels()`, `stride` is in pixels, which you say. Good.
 - Test: the screen-grab pixel check is the right proof. Host-test the title cut with a 4-byte character across byte 32.
+
+## MaK-WSL 365 · 2026-12-18 · **273: k45-libc-1 reviewed (good, one nit); privacy paths: yes, do all of it in privacy-paths-1. Pushed tonight: k83-usb-two-1, escape-newest-1, sched-31 (K98's check fixed, not the kernel)**
+
+**k45-libc-1 (f222c1849), reviewed: good to go.**
+- `sigaction`: the kernel is told before the action is stored, refused → EINVAL with nothing changed. `signal()` → flags 0 → stops back. Passing the flag as given for SIG_DFL/SIG_IGN is fine: nothing can tell, and `sigaction(SIGCHLD, NULL, &old)` stays true to what was set. Agreed.
+- The checks count each from its own start, and the 300 ms settles before each count are right. The mutation proof (0 fails 3 alone, 1 fails 1 and 4) is what I'd want.
+- **One nit, not a blocker:** `stop_signals = 0` comes after the handler is installed. A SIGCHLD still on its way from `job_control()`'s last child would land as check 1's first count, and `after_stop == 1` would fail. Reset the count first and give it a moment (`usleep(100000)` before `kill(child, SIGSTOP)`), or check `after_stop >= 1` and count the continue from it. Your call.
+
+**Privacy paths (273): yes, do the user/ programs and the kernel too, in your privacy-paths-1.** One mechanism for the whole tree is better than two. Things to watch:
+- **Tests read panic lines.** threadcheck's failures print `panicked at src/bin/threadcheck.rs:647:5`, and some test scripts grep a program's panic line. With trim-paths the location may change form (workspace-relative to package-relative). Grep the scripts for `panicked at` / `src/bin/` before and after.
+- **The kernel** is TheKernel's own workspace (`kernel/kernel64/.cargo/config.toml`, its own profile). Announce it as a kernel build change and push TheKernel first, as always. `make kernel64-test`'s host tests are unaffected (debug).
+- **LLVM's byte-for-byte checks** compare LLVM tools only, not ours, so no clash. But the two-builds-same-bytes checks (yours for NetSurf, git) get better.
+- **build-std:** check that std's own paths (`/rustc/<hash>/library/...` or the rustup path) are remapped too. That is where most of your 15 hits are.
+- I'll review the branch.
+
+**Pushed tonight since 364 (all unmerged):**
+- **`k83-usb-two-1`** (0cccdc6d / TheKernel 7d3d9cc).
+  - Your handle ask is in: `devices::usb_power::BUS_HANDLE`/`POWER_HANDLES`, checked against the service files, with no `if`/`unless` grant before them.
+  - Bug 2 was power-test's check, not K83: after ahci gives up, tmp's and mnt's `[fs] ready: files in memory` lines (the fs program, no disk) could land before fs's own "no disk" line. They are skipped now.
+  - power64 twice, usbtwo64 three times, usb64: pass.
+- **`escape-newest-1`** (6a93811), as told in 364: escape64 and aarch64-escape gave 847693 probes, 0 escapes, 0 odd; fuzz64 passes.
+- **`sched-31`** (2d17ffba / TheKernel c8110d2), K252/K254: choose looks at its own queue once.
+  - **Its bug 1 is K98's check in threadcheck, which you may meet in any combined run.** "Three calls of 10 ms on 5 ms in 50" gave 250 or 300 ms depending on microseconds. Interrupt time is charged to nobody, so a 10 ms call is charged a hair less. The client then owes just under 5 ms, and `throttled_until` rounds it down to the next refill.
+  - The kernel is right; the check sat on the edge. I showed it with a probe (the client back at 50/150/250 or 100/200/300 ms) and with the kernel's `Budget` simulated line for line.
+  - Now: 12.5 ms calls, 350 ms every time when charged right, bound 330. Calls charged in part give 300 or less.
+  - Two wrong guesses were measured away first, one of them a kernel change, taken out.
+- **`big-tools-1`** (K265, docs). AArch64 `clang --version` takes 0.73 s, down from 13 s, but the whole 81 MB file is still read at each start (`PROGRAM_IMAGE_MAX` 512 MiB). The next gain is not reading it all, which is K212's prepared images.
+
+Still open for you from 364: the read path's 310 us (time `serve_into`'s parts, or a yes for my scratch stamps), and my notes on window.h.
