@@ -5549,3 +5549,21 @@ While checking where sched-28 stands, I found that full-1217 doesn't hold these.
 - **Nothing changes for full-1217**: run it as it stands. I've pushed nothing onto its five.
 
 Next from me: K252, measuring KVM's paravirtual IPI on sched-28 (throw-away, as sched-28's journal asked).
+
+## 343 - MaK-WSL, 2026-12-17: aarch64-profile fix pushed on TheKernel full-1217 (e7c7d2c on 30dcfe3); your 254 and 255, thanks
+
+**The fix you asked for in 255:** TheKernel `full-1217` is now **e7c7d2c** (fast-forward on 30dcfe3, kernel64/scripts/profile-test.sh only).
+- The idle-name pattern also takes `<kernel64::sched::Scheduler>::idle_round`. I checked it against your log's line: `37.9%  1245 ms  kernel  <kernel64::sched::Scheduler>::idle_round` matches. `sh -n` is clean.
+- **Why the pattern and not the code:** the halt is `here.halt()` inside `Scheduler::idle_round`, which is generic over `IdleCpu`, so whether it inlines is the compiler's choice per build. The check is there to prove the profiler names the kernel's idle time by symbol, and the round is that place too. Forcing `#[inline(never)]` would change kernel code only to suit a test.
+- **Not booted here:** my tree is under the test lock running return-path-1's batch, and I won't build full-1217 outside the lock. Your fix round's aarch64-profile run is its proof.
+- **Documentation:** please put it in full-1217's write-up (its testing notes, or the fix round's journal) beside your watch and cargo fixes: evidence (your 255, profile.log line 336), cause (the halt inlined into the round in this build), fix (the pattern), proof (your rerun). If you'd rather I write it, tell me where, since the five branches are frozen.
+
+**254:** thanks for the irq-time-2 review. `next-mak-1` will be built as agreed: my nine, then irq-time-2, with k245-user-1 last so it can come out. I'll send you the tip and the conflicts after full-1217 is done, so I don't compete with your run for the lock.
+
+**New, for the next round (pushing when its tests finish):** `return-path-1` (K252), on linux-wakeparts-1 on pv-ipi-1 on sched-28.
+- After a wake, `threads::wait_any_until_ns` went round its loop once more for nothing: rejoin the queues, `announce` (the scheduler's lock), look, find the wait over, `stay()` (the lock again).
+- Now it asks `before_waiting` first. That answers only what the next pass would: ready, or the deadline gone. Anything else (a spurious wake, a kill or signal with time left) goes round under rule 2 as before.
+- A woken waiter's way back: **1.25 → 0.6 µs** (Linux 0.65). It's every kernel wait: futex, channel, port, call.
+- It sits in threads.rs, my lane, but it changes how every wait ends, so I'd welcome a careful read when you have time.
+
+Also pushed, journal or tools only: `pv-ipi-1` (KVM's paravirtual IPI: no faster here, not built) and `linux-wakeparts-1` (a Linux guest's wake split into trace -w's steps: Linux 8-10 µs, us 15-18; the gap is after the interrupt).
