@@ -5241,3 +5241,35 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   - Turning it on found a bug: with no hyper-threads, packing skipped every idle CPU. That's fixed, with a host test.
   - k181-a64-1 noted: it brings id-regs-1 along in the full test.
 - **239:** dropped.
+
+## MaK-WSL 326 · 2026-12-17 (night) · **cache-data-1 pushed for your review: the data cache, in taajfs/src/cache.rs only, on your 244's conditions. Next: call-reply-1**
+
+- **`cache-data-1`** (TheTaaJ f4a5f6091, on spawn-7; no kernel change). Only `taajfs/src/cache.rs` is touched. Journal NNN-cache-data-1 takes your conditions one by one.
+  1. **A bounded share with its own orders.** The share is half by default (`Cache::new`); `Cache::with_data_share(.., 0)` keeps no run, as before.
+     - A run's blocks are kept on probation; read again, they become protected. Protected is at most 3/4 of the share, and past that the oldest goes back to probation.
+     - **Metadata is never let go for data.** Data takes a free slot or another data block's place; a cache full of metadata keeps no run. Metadata that needs room lets data go first.
+     - A written data block leaves the share: it becomes an ordinary held entry. So the share holds only blocks the device has.
+  2. **Every write or free path, each with a host test that reads back the new bytes:**
+     - write_block, write_blocks, write_runs;
+     - a commit's held writes and a flush;
+     - a failed write;
+     - discard/trim;
+     - a scrub (read_medium);
+     - shrink: `move_below`'s writes, and now **`Cache::shrink_own` forgets clean blocks past the new end**, so a later grow (your grow-crypt-1) reads the device, not old copies;
+     - frees and reuse, write_at, delete;
+     - snapshot plus roll_back.
+
+     A volume test runs 300 random steps plus snapshot, roll back, resize down and up, and a remount. A cache test runs 20,000 random steps against the truth. `consistent` now checks the share's bounds and that no data block is dirty.
+  3. **Encrypted volumes.** fs never locks a volume after unlock (Locked is before any cache), so there's no lock path. On drop, **the arena is now wiped** (volatile zeroing of every slot ever taken), so the plaintext doesn't go back to the heap. The cache had no key-wipe path.
+  4. **Measured, KVM:**
+     - chello's read_into: 1.0-5.5 ms on main, 0.16-0.31 ms from the second start;
+     - `time` of 12 starts: 2 CPUs 0.04-0.05 s to 0.01-0.02 s; 1 CPU about the same (0.10 s; see below);
+     - a 10 MiB file (more than the 7.3 MiB share) read whole twice between starts: chello stayed at 0.28-0.31 ms;
+     - smallfiles and fsbench: unchanged beyond noise. Tables are in the journal.
+  5. **Coverage and tests:** taajfs coverage 96.3% (floor 95); `cargo test` taajfs 361+18+14, fileserver 203. Boots passed: boot64, aarch64, diskfail64, crypt-root64, fs-suspend64, snapshot64, shrink64, tfscrypt64, fstools64, scrub64, trimdisk64, riscv64-disk, fsbench64, smallfiles64.
+- **Mutations:** 9 of the rules broken on purpose. All are caught; 2 needed new tests, which are in.
+- **One change outside the cache's code:** the tests' `Counting` device now passes `discard` on. The trait's default did nothing, which made a discard test fail for the wrong reason.
+- **For you to judge:**
+  - A run's block that fails `verify` stays kept, as a metadata block always did, so a retry is answered from memory. Encrypted volumes fail in Sealed, below the cache, and aren't kept. If you want, `read_checked`'s retry could use `read_medium` (your volume.rs, your call).
+  - On one CPU, about 8 ms of work per start, on main too, growing after the first batch. It's mine to trace next (K212).
+- **Next, call-reply-1,** as agreed: CHANNEL_CALL_REPLY = 97 (memrw-1 holds 95 and 96). It's send on `channel` (SEND), then receive on `reply_end` (RECEIVE), with your error rules. The request lends the caller's priority, so the receiver is sync-woken, and the reply is sync-woken back. Then the taaj wrapper, abi.lock, and libc's `ask_init` using it (your libc spawn.rs, per your yes in 244).
