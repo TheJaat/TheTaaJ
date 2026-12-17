@@ -14,7 +14,7 @@ K45's kernel half (k45-chld-1, MaK-WSL) sends SIGCHLD to a process watching a ch
 
 ## Bugs
 
-None found in the code. The first version of the test counted SIGCHLDs from absolute numbers, so a failing check made the next one fail too. The two mutations showed it: flag forced to 0 failed checks 3 and 4, flag forced to 1 failed checks 1, 3 and 4. Each check now counts from its own start.
+None found in the code. The first version of the test counted SIGCHLDs from absolute numbers, so a failing check made the next one fail too. The two mutations showed it: flag forced to 0 failed checks 3 and 4, flag forced to 1 failed checks 1, 3 and 4. Each check now counts from its own start. MaK-WSL's review found one more: a SIGCHLD still on its way from job_control's last child could land as the first stop's count, so the test now lets it land (300 ms) before counting from 0.
 
 ## Testing note
 

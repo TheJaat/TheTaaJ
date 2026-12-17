@@ -2094,6 +2094,10 @@ static void child_stop_signals(void)
     struct sigaction action = {0}, old, now;
     action.sa_handler = on_stop_signal;
     sigaction(SIGCHLD, &action, &old);
+    /* A SIGCHLD still on its way from job_control's last child would be
+     * counted as the first stop's (MaK-WSL's review): let it land, then
+     * count from 0. */
+    usleep(300000);
     stop_signals = 0;
 
     /* Each check counts from its own start, and lets the count settle
