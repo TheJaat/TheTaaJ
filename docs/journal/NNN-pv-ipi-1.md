@@ -36,6 +36,10 @@ That is 4-12 µs at this guest's 2.9 GHz.
 - The Linux guest's 9 µs on the same QEMU pays the same exit, so the gap is not in the send. What sched-28 did not take apart is what remains: how the Linux guest's woken thread gets there sooner after the interrupt. That is the next step for K252: the same split for the Linux guest (tools/schedbench-linux, sched-27), with ftrace's `sched_wakeup` → `sched_switch` and the IPI's entry, to compare step by step.
 - One thing to try from these numbers: a wake whose target CPU is busy and has a tick due very soon could skip the IPI, letting the tick pick the thread up. That trades latency for exits, so it's only for the saver profile, if ever. Not taken further.
 
+## Bugs
+
+None found. This is a journal-only measurement; the throw-away code was taken out.
+
 ## Testing note
 
 - Measurement only; the code was taken out. `wakeparts-test.sh` run by hand with `TAAJ_ACCEL=kvm TAAJ_CPU=qemu64,kvm-pv-ipi=on`, on ISOs built from `sched-28` with and without `TAAJ_PV_IPI=1`, three rounds interleaved. Every run passed its own checks.

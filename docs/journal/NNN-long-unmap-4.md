@@ -27,6 +27,10 @@ None worth stating. The path is taken only by chunks of 32 pages or fewer, which
 - `aarch64-bigmem-test`, `aarch64-pages-test`, `aarch64-test`, `pages64-test`: all passed.
 - Kernel builds for x86_64, aarch64, riscv64 and loongarch64 with no new warning.
 
+## Bugs
+
+None found. TheJat-WSL read long-unmap-3's process.rs (mail 238) and found none either. Its order of `Drop` against the tables guard is the one "Correctness" relies on.
+
 ## Testing note
 
 The AArch64 memory tests (bigmem's walk and shoot modes, the pages test) cover the changed path. As long-unmap-3 says, under TCG they show that nothing breaks, not that the flush is needed.

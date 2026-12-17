@@ -55,6 +55,10 @@
 
 Each step can now be checked against Linux with `TRACE=1 tools/schedbench-linux/linux-guest.sh` on the same machine.
 
+## Bugs
+
+None found. The tools are new (a trace mode in the Linux guest's init, `TRACE=1`, `wakeparts.py`), and TheTaaJ's code is unchanged.
+
 ## Testing note
 
 - `TRACE=1 sh tools/schedbench-linux/linux-guest.sh KERNEL WORK LOG 2 4`, with the host's WSL kernel (6.6.114.1, which has CONFIG_FTRACE_SYSCALLS), three times, each guest finishing and its trace taken apart (196-199 busy wakes per guest). Once without TRACE as before: unchanged. `wakeparts.py` takes 0.07 s on a guest's 10,000 lines.

@@ -61,6 +61,15 @@ So it answers only what the waiting path's next pass would have answered, in the
 
 No case returns something the old loop could not have returned at the same moment.
 
+## Bugs
+
+### 1. Every woken waiter set up and undid a second wait before returning
+
+- **Evidence:** linux-wakeparts-1's split. From the switch to the woken thread to its program, TheTaaJ took 1.7 µs (traced) against Linux's 0.5 µs. The throw-away stamps put 0.65 µs of it in `wait_any_until_ns` ("Measured" above).
+- **Cause:** after a wake the loop went round again. It joined the queues, announced the wait under the scheduler's lock, found the condition over, `stay()`ed under that lock again, and left the queues ("The cause").
+- **Fix:** the check `before_waiting` makes is made right after a wake, so a woken waiter returns at once ("The fix"). A kill or a signal around the check: see TheJat-WSL's question above.
+- **Proof:** the way back 1.25 → 0.6 µs, and the interleaved runs in the testing note, below. The busy wake's 20 µs in one batch was host noise, not a bug: the interleaved rerun shows it.
+
 ## Testing note
 
 - Host: the kernel's 644 tests (`before_waiting`'s own among them). The four targets build; x86_64 has only the known `set_energy_saving` warning (it gets used on sched-29).

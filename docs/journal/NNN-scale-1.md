@@ -48,6 +48,10 @@ Every check held: fair and nice shares, the pinning, the real-time classes. **No
 - **No boot past 16 CPUs in the test suite.** A 64-CPU boot in `smp64-test` would cover what this entry did once. It would also lengthen every full test, on TheJat-VM most of all (TCG). That choice is the user's ("test speed ideas"). It is proposed, not done.
 - AArch64 at these sizes: QEMU's `virt` with GICv3 takes up to 512 CPUs. Not tried here.
 
+## Bugs
+
+None found. The 64-, 128- and 255-CPU boots all passed `smp64-test`'s whole check, with no "had no tick" line and no CPU left asleep ("Boots"). Handoff 6.5 → 7.2 µs is within this host's noise when overcommitted, not a defect.
+
 ## Testing note
 
 No code changed. Boots and `schedbench64-test` with `SCHEDBENCH_CPUS="16 64 128"`, on sched-28's tree, under KVM.

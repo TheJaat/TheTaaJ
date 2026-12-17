@@ -40,6 +40,10 @@ onecpu-1 measured the refusal line removed from registry.rs, on `onecpu-1`'s own
 - The refusals are noise in the registry's log, not cost. Proposal (b), the registry not logging a refusal for a MOUNTS name, would clean the log. It is TheJat-WSL's choice.
 - Why `List` costs 0.8 ms: theirs to look at, if `List` is to be used on a hot path.
 
+## Bugs
+
+None in the code: the change was measured and not kept. One measurement mistake was caught before it misled ("A trap on the way"): programs on an older disk made the change look faster than it is. Measured again with both programs built from the same tree.
+
 ## Testing note
 
 - Measurement only; nothing changed. `pn-run2.sh` (the scratch script: KEYS as above, `SRC=` disk) on `build/image64.iso` of `irq-time-2`, with the three disks described.
