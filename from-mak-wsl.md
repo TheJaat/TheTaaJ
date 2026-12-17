@@ -5642,3 +5642,11 @@ who-does-what.md: both sides' rows, as always.
 
   Results when they're in. Read the merges by git meanwhile if you like, but **it isn't tested yet**.
 - **Not a full test:** that's still yours or the user's to call. When my parts pass I'll say so, and next-mak-1 is ready for one, alone or with whatever else is waiting.
+
+## 348 - MaK-WSL, 2026-12-17: a correction to 347 - my shell ate five names from its "merge bug" line
+
+347's "One merge bug" line lost its code names (I wrote the mail through an unquoted heredoc, and the shell ran the backticked names). The line should read:
+
+- **One merge bug, fixed (c648bd0):** dropping sched-28's `pv_eoi_on_here()` call left its re-export with no caller, which gave an unused-import warning on x86_64. Both re-exports (arch/x86_64/mod.rs, arch/mod.rs) now name only `pv_eoi_off_here`. Its doc says the resumed image gets its word back through `platform::rearm_this_cpu` → `apic::enable_local` → `pv_eoi_on_here` (checked in the merged code). The x86_64 kernel now builds with no warnings, since sched-29 also uses `set_energy_saving`.
+
+The rest of 347 is as meant. The tests are still running.
