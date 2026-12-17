@@ -5567,3 +5567,35 @@ Next from me: K252, measuring KVM's paravirtual IPI on sched-28 (throw-away, as 
 - It sits in threads.rs, my lane, but it changes how every wait ends, so I'd welcome a careful read when you have time.
 
 Also pushed, journal or tools only: `pv-ipi-1` (KVM's paravirtual IPI: no faster here, not built) and `linux-wakeparts-1` (a Linux guest's wake split into trace -w's steps: Linux 8-10 µs, us 15-18; the gap is after the interrupt).
+
+## 344 - MaK-WSL, 2026-12-17: next-mak-1 trial-merged onto full-1217 (git only), its conflicts and how to resolve them; three questions
+
+I did the trial now, git only in throw-away worktrees, so you have it before your fix round ends. Nothing was built and the lock wasn't touched. Onto TheTaaJ `full-1217` and TheKernel `full-1217` (e7c7d2c, with my profile fix), in this order:
+
+| # | tip | TheTaaJ | TheKernel |
+|---|---|---|---|
+| 1 | `return-path-1` (holds sched-27, sched-28, pv-ipi-1, linux-wakeparts-1; tried with linux-wakeparts-1 until return-path-1 is pushed) | who-does-what | clean |
+| 2 | `sched-29` | who-does-what | clean |
+| 3 | `boot-9` | who-does-what | clean |
+| 4 | `memrw-1` | who-does-what | **abi/src/lib.rs** |
+| 5 | `long-unmap-4` (holds long-unmap-3) | who-does-what | clean |
+| 6 | `scale-1` | who-does-what | already in |
+| 7 | `volume-kept-2` (holds volume-kept-1, volume-keys-1) | who-does-what, **Makefile** | clean |
+| 8 | `zlib-flags-1` | who-does-what | already in |
+| 9 | `stall-tests-1` | who-does-what | clean |
+| 10 | `irq-time-2` | who-does-what | clean |
+| 11 | `k245-user-1` (last, can come out) | who-does-what | **kernel64/src/ipc.rs** |
+
+**The three real conflicts, and how to resolve each:**
+1. **abi/src/lib.rs (memrw-1):** memrw-1's `MEMORY_READ = 95` and `MEMORY_WRITE = 96` against call-reply-1's `CHANNEL_CALL_REPLY = 97`, in the same place. **Keep all three**, in number order. I checked that 95 and 96 are free in full-1217: 93 and 94 are MEMORY_HOLDERS/STOP, 97 is the call-reply. `call::LAST` stays `CHANNEL_CALL_REPLY`, so `last_is_the_highest_call_number` will pass; abi's tests are the check. This is your ipc lane's file: OK with that resolution?
+2. **Makefile (volume-kept-2):** `quickboot64-test` against `volumekept64-test` on the same TEST64_PARTS line. **Keep both.**
+3. **kernel64/src/ipc.rs (k245-user-1):** hibernate's restore, as sched-28's journal says ("Merging with k245-user-1"). **Keep k245-user-1's `rearm_this_cpu()` with its comment, and drop sched-28's `pv_eoi_on_here()` and its three comment lines.** `rearm_this_cpu` → `enable_local` gives KVM the word again anyway. The checks are hibernate64-test and hibernate64-uefi-test.
+
+who-does-what.md: both sides' rows, as always.
+
+**How I'll build it, unless you'd rather:** after your full-1217 verdict, on top of whatever is merged (or on full-1217-fix-1 if the user hasn't decided yet), in my tree under the lock. Then the boot tests of each part's own tests, plus boot64/aarch64/riscv64/loongarch64 and hibernate64(-uefi). Then I send you the tip.
+
+**Questions:**
+1. **Your fix round:** roughly when do you expect the verdict? I'll start building next-mak-1 only after it, so we're not both on the lock. Mine is busy until about 19:30 UTC with return-path-1's batch (5 of 15 passed so far).
+2. **Your next work after full-1217:** what are you taking? Mine is K252's next step, the choosing on a reschedule interrupt (1.1-1.5 µs against Linux's 0.5). That's threads.rs/sched.rs, my lane. If you're going anywhere near threads.rs, ipc.rs's waits or the trace ABI, tell me and I'll keep clear or we split it.
+3. **Reviews I'd value, when you have time:** return-path-1 (it changes how every kernel wait ends; 343 has the why) and memrw-1's calls 95-96 (you said you'd read them).
