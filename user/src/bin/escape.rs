@@ -332,6 +332,11 @@ impl Child {
         );
         let request = [buffer.as_ptr() as u64, 1, 0, 0, buffer.as_mut_ptr() as u64, buffer.len() as u64, handles.as_mut_ptr() as u64, handles.len() as u64, 0];
         self.refused("a send-only channel called on", call::CHANNEL_CALL, [s, request.as_ptr() as u64, 0, 0, 0, 0]);
+        // call-reply-1: sending on it is allowed, but not waiting at it
+        // for the answer - refused before anything is sent.
+        let mut request_reply = [0u64; abi::CALL_REPLY_REQUEST_WORDS];
+        request_reply[..abi::CALL_REQUEST_WORDS].copy_from_slice(&request);
+        self.refused("a send-only channel waited at for a call's reply", call::CHANNEL_CALL_REPLY, [s, request_reply.as_mut_ptr() as u64, s, 0, 0, 0]);
         if let Ok(port) = call6(call::PORT_CREATE, [0; 6]) {
             self.refused("a send-only channel bound to a port to read", call::PORT_BIND, [port, s, 1, abi::wait::READY, 0, 0]);
             let _ = taaj::close(port);

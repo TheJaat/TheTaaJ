@@ -69,7 +69,7 @@ const RARE: [u64; 12] = [
 /// time in 4096: in a child's 3000 calls, about one child in eight
 /// meets one. A child
 /// that waits is stopped after its two seconds, which is a fine end too.
-const WAITING: [u64; 11] = [
+const WAITING: [u64; 13] = [
     abi::call::SLEEP,
     // A send waits while the channel's queue is full - and the channels
     // a child makes itself fill, with nobody reading.
@@ -86,10 +86,18 @@ const WAITING: [u64; 11] = [
     // A port's wait (K?-port); PORT_CREATE and PORT_BIND are drawn as
     // any other call.
     abi::call::PORT_WAIT,
+    // A wait for several processes' events (K218), and a call's request
+    // with its answer at another end (call-reply-1).
+    abi::call::PROCESS_WAIT_EVENTS,
+    abi::call::CHANNEL_CALL_REPLY,
 ];
 /// Call numbers are drawn below this: every call there is, and some that
-/// are not (the kernel must refuse an unknown number too).
-const NUMBERS: u64 = 80;
+/// are not (the kernel must refuse an unknown number too). It was 80 from
+/// K104 until call-reply-1, while calls went on being added past it:
+/// 80 to 94 (IDLE_STATES to MEMORY_STOP) were never drawn. Raise it with
+/// each new call - the check below names the newest.
+const NUMBERS: u64 = 104;
+const _: () = assert!(NUMBERS > abi::call::CHANNEL_CALL_REPLY + 4, "fuzz: NUMBERS must stay past the newest call");
 
 fn main() -> i64 {
     // Read once: the command line comes off its channel, and a second

@@ -1458,16 +1458,28 @@ fn ask_init(
         return Err(ENOMEM);
     };
     given.push(theirs);
-    let sent = taaj::send(init, &message[..size], &given);
-    let _ = taaj::close(init);
-    if sent.is_err() {
-        close_given(&given); // not sent: still ours
-        let _ = taaj::close(mine);
-        return Err(EIO);
-    }
+    // One call for the request and its answer (call-reply-1, K212): init
+    // is woken onto this CPU and the answer back, where a send and then
+    // a receive woke each across CPUs (spawn-7). The request goes on the
+    // channel every asker shares; the answer comes at `mine`, whose far
+    // end the request carries. (How much a start gains depends on init
+    // waiting soon after it answers: call-reply-1's journal.)
     let mut answer = [0u8; 128];
     let mut process = [0u64; 1];
-    let reply = taaj::receive(mine, &mut answer, &mut process);
+    let reply = match taaj::call_reply(init, &message[..size], &given, mine, &mut answer, &mut process, None) {
+        Ok(reply) => Ok(reply),
+        Err(failed) if !failed.sent => {
+            let _ = taaj::close(init);
+            close_given(&given); // not sent: still ours
+            let _ = taaj::close(mine);
+            return Err(EIO);
+        }
+        // Sent, the wait broken off (a signal's handler ran): the answer
+        // still comes to `mine` - waited for there, never asked twice.
+        Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
+        Err(failed) => Err(failed.error),
+    };
+    let _ = taaj::close(init);
     let _ = taaj::close(mine);
     match reply {
         Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),
