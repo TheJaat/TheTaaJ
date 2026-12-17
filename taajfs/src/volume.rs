@@ -1421,6 +1421,12 @@ impl<D: BlockDevice> Volume<D> {
     /// believed only if it is what the pointer's check says. (A data
     /// block has no copy: the block there is another, and its check is
     /// not this one's.)
+    ///
+    /// Before the copy, a block whose check failed is read once more
+    /// from the medium itself (read-retry-1): the cache keeps a block
+    /// that failed, so without this every later read would fail from
+    /// memory, and a read the device got wrong once (a cable, a bus) is
+    /// not a bad block. `read_medium` forgets the cached bytes first.
     fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
         let primary = if check == 0 {
             self.read(number)
@@ -1433,6 +1439,16 @@ impl<D: BlockDevice> Volume<D> {
                 Ok(false) => Err(Error::Checksum(number)),
                 Err(error) => Err(sealed_error(number, error)),
             }
+        };
+        let primary = match primary {
+            Err(Error::Checksum(_)) if check != 0 => {
+                let mut again = empty_block();
+                match self.device.read_medium(number, &mut again) {
+                    Ok(()) if block_check(&again) == check => Ok(again),
+                    _ => Err(Error::Checksum(number)),
+                }
+            }
+            result => result,
         };
         match primary {
             Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
@@ -12592,6 +12608,59 @@ mod tests {
         // at the damage.)
         let report = check(&mut device).unwrap();
         assert!(report.problems.iter().any(|p| p.kind == Kind::Damaged && p.block == Some(inode_block) && p.what.contains("and so is its copy")), "{:?}", report.problems);
+    }
+
+    /// A disk in memory that gives one block's bytes wrong at its next
+    /// read: a read gone wrong once (a cable, a bus), the medium good.
+    struct Garbles(MemDevice, std::rc::Rc<core::cell::Cell<Option<u32>>>);
+
+    impl BlockDevice for Garbles {
+        fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+            self.0.read_block(number, buffer)?;
+            if self.1.get() == Some(number) {
+                self.1.set(None);
+                buffer[100] ^= 0x40;
+            }
+            Ok(())
+        }
+        fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+            self.0.write_block(number, buffer)
+        }
+        fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn a_block_read_wrong_once_is_read_again_from_the_medium_not_mended() {
+        // read-retry-1: the cache keeps the bytes it read, wrong ones
+        // too. Without the second read from the medium the check would
+        // fail from memory at every read, and the copy would be written
+        // over a block that was never bad.
+        for with_copy in [true, false] {
+            let mut v = if with_copy { with_copies() } else { checked() };
+            if !with_copy {
+                v.make_directory("d").unwrap();
+                for i in 0..40 {
+                    v.put(&format!("d/f{i}"), &bytes(100 + i, i as u8)).unwrap();
+                }
+            }
+            let dir = v.lookup("d").unwrap().inode;
+            let device = v.into_device();
+            let before = device.blocks[dir as usize];
+            // The directory's block, read through the cache: wrong at its
+            // first read, wherever that is (the test build's mount walks
+            // the tree).
+            let garble = std::rc::Rc::new(core::cell::Cell::new(Some(dir)));
+            let mut v = Volume::mount(crate::Cache::new(Garbles(device, garble.clone()), 64)).unwrap();
+            assert_eq!(read(&mut v, "d/f9"), bytes(109, 9), "with a copy: {with_copy}");
+            assert_eq!(garble.get(), None, "the wrong read happened");
+            assert_eq!(v.mended_on_reads(), 0, "nothing to mend: the medium was good");
+            // Read again: from the cache, right.
+            assert_eq!(read(&mut v, "d/f3"), bytes(103, 3));
+            let device = v.into_device().into_device().0;
+            assert_eq!(device.blocks[dir as usize], before, "the block not written");
+        }
     }
 
     /// A free block whose copy's place the tree does use: only the
