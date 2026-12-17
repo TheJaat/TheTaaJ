@@ -28,7 +28,10 @@ netdebug-1 (entry 837) and netdebug-2 (838) send the kernel's log, its last word
 - **Builds:** the kernel checks for x86_64 and AArch64 with no warning. The check was run with empty stand-ins for the embedded programs in this scratch worktree, so the whole crate was type-checked and did not stop at the first `include_bytes!`.
 - **Origin searched first:** no branch had netdebug on AArch64 (`git log --all --grep netdebug`, and `-S "mod netcons"`).
 
-**Boot tests:** BOOTS_TBD
+**Boot tests** (f583412a8, TheKernel a932630; this machine, under the test lock):
+- `aarch64-netdebug-test` passed in 117 s. In the first boot, the card says `[netdebug] 00:01.0 82540EM kept by the kernel, 52:54:00:12:34:56 at 10.0.2.15: the log goes to 10.0.2.2:41968 too (UDP)`, and the host's listener has the same lines as the serial log. The second boot's tree has no `dma-coherent`, and its kernel leaves the card alone: `[netdebug] 00:01.0 82540EM: the PCI bus does not see the caches (no dma-coherent) - not used`.
+- `netdebug64-test` passed in 66 s: the PC's netdebug is unchanged.
+- `aarch64-net-test` passed in 41 s: with no `netdebug=` the e1000 is still init's and the network's.
 
 ## Bugs
 
