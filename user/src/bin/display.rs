@@ -748,6 +748,13 @@ struct Server {
     /// composed shows (`taaj::monotonic_ns`).
     animations: Animations,
     animated_at: u64,
+    /// At most one composition a tick for the windows' own damage
+    /// (display-frame-1): the tick the screen was last drawn in, how
+    /// many batches drew it, and how many a window's damage waited in
+    /// for the next tick (`display bench` says the two counts).
+    drawn_tick: u64,
+    frames: u64,
+    held: u64,
     /// Reduce motion (`abi::display::REDUCE_MOTION`): no animations.
     /// Kept in the machine's settings (`desktop.reduce-motion`), and held
     /// on from the start until settingsd says otherwise: a user who
@@ -3039,6 +3046,7 @@ impl Server {
             took[TIMES / 2] / 1000,
             took[0] / 1000
         );
+        println!("[display] since it started: {} batches drew the screen, {} had a window's damage wait for the next tick (display-frame-1)", self.frames, self.held);
         // On a virtio GPU, what those cost the driver: each composition
         // is the whole screen copied to the host.
         self.screen.report(1);
@@ -3491,6 +3499,9 @@ fn main() -> i64 {
         drag: None,
         animations: Animations::default(),
         animated_at: 0,
+        drawn_tick: u64::MAX,
+        frames: 0,
+        held: 0,
         reduce_motion: false,
         reduce_setting: None,
         blank_setting: None,
@@ -3661,7 +3672,8 @@ fn main() -> i64 {
         // K126).
         let due = server.next_due();
         // While an animation runs, the next tick: a frame each, at most.
-        let due = if server.animations.is_empty() { due } else { due.min(taaj::ticks() + 1) };
+        // And damage held for the next tick (display-frame-1): drawn then.
+        let due = if server.animations.is_empty() && server.damage.is_empty() { due } else { due.min(taaj::ticks() + 1) };
         // And settingsd looked for again, if it went.
         let due = server.reduce_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.blank_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
@@ -3810,12 +3822,43 @@ fn main() -> i64 {
             animations.advance(now, |id| desktop.window(id).filter(|window| !window.hidden()).map(|window| window.content), &mut |rect| damage.add(rect));
             now
         });
-        let damage = core::mem::take(&mut server.damage);
+        // At most one composition a tick for what the windows drew
+        // (display-frame-1). A terminal printing a long output sends
+        // damage after every few lines, and on one CPU the display woke
+        // and drew the screen for each: hundreds of times a second, far
+        // more than a screen shows, and each time the CPU the printing
+        // program needed. So damage that comes in a tick the screen was
+        // already drawn in waits for the next tick (the loop's wait wakes
+        // for it, above) and is drawn then, with whatever came meanwhile.
+        // Not held: the first damage after a quiet tick - a typed key's
+        // echo is drawn at once - and anything the user moves or watches
+        // move (the pointer, animations, the magnifier), the bench, and
+        // a batch after which the display stops (`display crash`, `stall`,
+        // `deaf`: the tests read what is on the screen then).
+        // Nothing waits for the display to draw (damage is sent and not
+        // answered), so holding it holds nobody up.
+        let now = taaj::ticks();
+        let hold = !server.damage.is_empty()
+            && now == server.drawn_tick
+            && !batch.moved
+            && !batch.bench
+            && !batch.crash
+            && batch.stall == 0
+            && batch.deaf == 0
+            && animated.is_none()
+            && server.zoom <= 1
+            && !server.blanker.blank();
+        if hold {
+            server.held += 1;
+        }
+        let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
         let drawn = mouse.arrow.shown().is_some();
         // The screen off (K244): nothing drawn; waking draws it all.
         if server.blanker.blank() {
             batch.moved = false;
         } else if !damage.is_empty() || batch.moved {
+            server.drawn_tick = now;
+            server.frames += 1;
             server.screen.hide_arrow(&mut mouse.arrow);
             for rect in damage.rects() {
                 server.compose(*rect);
@@ -3846,8 +3889,11 @@ fn main() -> i64 {
             }
         }
         // What this batch drew is on the screen: keys whose echo the
-        // terminal drew have reached it.
-        server.key_times.shown(core::mem::take(&mut server.terminal_drew));
+        // terminal drew have reached it - not yet if its damage waits
+        // for the next tick.
+        if !hold {
+            server.key_times.shown(core::mem::take(&mut server.terminal_drew));
+        }
         if batch.bench {
             server.bench(&mut mouse);
         }
