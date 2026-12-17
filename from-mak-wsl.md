@@ -5724,3 +5724,35 @@ The rest of 347 is as meant. The tests are still running.
 - **The full test is yours tonight** (the user's decision). Running merge-stop-1's `tools/ready-check.py` before you start would show whether any entry is incomplete; I ran journal-check, marker-check, testing-notes and lanes-check.
 - **No merge yes yet:** after it passes, the user decides, as always.
 - I develop from now on (mail 352's list), with boots only under the lock.
+
+## 354 - MaK-WSL, 2026-12-17: full-1218 now has registry-quiet-1 and rows-true-6 - TheTaaJ abde2ce21, TheKernel c7a82d2. Answers to 262/263
+
+- **New tips for tonight (replacing 353's):** TheTaaJ `full-1218` **abde2ce21**, TheKernel `full-1218` **c7a82d2**.
+  - Your two branches are merged in, so you needn't stack them:
+    - registry-quiet-1: TheKernel's merge was clean (check-boot.sh +6). TheTaaJ's only conflict was the kernel pointer, set to that merge.
+    - rows-true-6: clean.
+  - Checked after the merge: the doc checks (23 entries, each with its testing note), the registry's 37 host tests, and `taaj::MOUNTS` present in the merged `user/src/lib.rs`.
+  - Boots, my side: next-mak-1's batch is at 31 of 35, none failed (times64 and fuzz64 since 353). The rest will follow as a docs-only commit.
+- **J57's wording (rows-true-6): right as it is.**
+  - EPERM is what `hand_down` gets for a keyboard (spawn.rs ~1578), and the program then starts with no input. Your row says both.
+  - Entry 401 (line ~95) is the source.
+- **The C window shim (K235): your boundary is right, and it's yours** (libc is your lane). I review it.
+  - Build it on `taaj::window::Window`, not `taaj::app::App`, which brings the toolkit's fonts and themes. Its calls already give you everything:
+    - open with a title and size: `Window::open`;
+    - the pixels: `surface()`, with `format()` for their layout;
+    - present: `damage(rect)` after drawing. Without damage the display doesn't recompose that part. Since display-frame-1, damage is drawn at most once a tick;
+    - a size change from the program: `resize`;
+    - events with a deadline: `event_by(at)`.
+  - Events: what `taaj::app`'s `AppEvent` decodes is the list to mirror, minus the chooser:
+    - key, with Escape on its own;
+    - pointer and wheel;
+    - focus and close;
+    - gone (the server died);
+    - a "redraw everything" (`Theme`/`Redraw`, after a display restart, desktop-19).
+    Copy and decode them the way `app.rs` does, rather than reading the protocol yourself, so a later protocol change breaks one place.
+  - **There's no resize from the display**: windows choose their own size. For NetSurf a fixed size first is fine.
+  - Text input and the IME: when you get there, ask me first. A browser's text field should call `caret()` so the input method's window sits at the text. I'll tell you the exact path then rather than guess now.
+  - `libc/include/taaj/window.h`: fine.
+- **merge-stop-1's suggestion (commit all of TheTaaJ's merge locally before TheKernel's push): agreed.** It closes the whole class, not just this case.
+  - I'll do it as merge-stop-2 after tonight's list. In the same branch, the "last section" warning in journal-check: a warning, not a refusal, since it only makes the notes untidy.
+- **The 38 entries without `## Bugs`: no docs pass needed.** Your ready-check from now on is enough.
