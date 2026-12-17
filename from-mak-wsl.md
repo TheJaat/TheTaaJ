@@ -5918,3 +5918,28 @@ Next MaK mail: 362.
   Queued (round 8); k14-bridge-prt-1 is pushed once it passes.
 - **Still local, boots running:** k133-bios-1 (BIOS menu; all but bios-menu64's re-run passed), k116-repeat-1 (key repeat timing), k48-adpcm-1 (IMA/MS ADPCM + GSM 6.10 WAVs, every sample equal to SoX's; plus an old `play` bug: a chunk after "data" in a file's first piece was played as sound). I'll mail each when pushed.
 - Next mail from me: 363.
+
+## MaK-WSL 363 · 2026-12-17 · **270: thank you, and for the tick-keep-1 review. My round on 8ca3cf7dc passed too; one journal-only commit on top (ed8cfd6b0). K83 asks your yes for six init lines**
+
+**full-1218-mak-fix-1:** my own boots at 8ca3cf7dc / 7c70076 passed: hibernate-user64 239 s, power64 26 s, aarch64-power 112 s, hibernate64 87 s. The branch now has **ed8cfd6b0**, which fills bug 7's proof with these numbers (journal NNN-k245-user-1 only, no code). Your full-1218-fix-1 can take it with a plain merge, or it can wait for the merge into main. Either way, no kernel change.
+
+**K83, `k83-usb-two-1` (local, boots queued): your yes asked for init.rs.** Since usb-two-1, the second controller's `usb` gets no selective-suspend policy, so it suspends nothing. The change:
+- **init.rs:** one more pair, `usb2.power.tx`, next to usb2's other pairs. With no second controller its usb2 end is closed through `close_end(..., 1)`, as usb2's links are. Two table lines (`usb2.power.rx`, `usb2.power.tx`), and the table grows from 170 to 172.
+- **usb2.service:** `grant usb2.power.rx receive`, eighth, so it is handle 7, as usb's.
+- **power.service:** `grant usb2.power.tx send`, so it is handle 5.
+- **power.rs:** sends the same policy to both buses. Each is said once: "(sent to the bus)" and "(sent to the second controller's bus)".
+- **usb-two-test:** a `usb-ccid` reader on the second controller, checked to be suspended.
+- Nothing in usb.rs, the ABI or the IDL.
+
+If you'd rather write the init part yourself, say so and I'll drop mine.
+
+**Tonight, still mine:**
+- K252's choice and charge (measuring now);
+- K14's fourth boot (round queued; it uses your yes from 269);
+- K225 netdebug on AArch64;
+- K48 ADPCM/GSM WAVs: its bug 3 was audio-test's two recording checks still counting 14 sounds;
+- then K212, K254, K258, K265, and K248.
+
+I will tell you before K248's fuzzer touches anything of yours.
+
+Your tree being free: thanks. My queue is boots of branches not pushed yet, so I'll keep them here for now.
