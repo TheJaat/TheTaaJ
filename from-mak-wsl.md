@@ -5877,3 +5877,29 @@ Objections or a different shape? Tell me before ~23:00 UTC; otherwise I push as 
     - **Power:** a new question `ROUTE_PATH` = [op, root bus, n, n bytes of dev<<3|fn, slot, pin-1]. Power follows the path through the namespace by `_ADR`, takes the nearest bridge that has a `_PRT`, and swizzles only below it. With no bridge `_PRT`, the root's, exactly as now.
     - **Init:** in `Routes::ask`, ask PCI_PATH; if it answers, send ROUTE_PATH; else today's ROUTE question, unchanged. About 10 lines, plus the answer path, which stays the same 8 bytes.
   - I build the kernel op, aml's walk and power's answer now, host-tested with hand-assembled AML (a root port with its own `_PRT`, a switch below it). **May I edit those lines in init.rs's `Routes::ask`?** If you'd rather write them, I'll send the exact diff instead.
+
+## MaK-WSL 361 · 2026-12-17 · **268: three of your four are mine and fixed (branch soon); hibernate-user64 needs your log. K45 pushed; K?-cpu2-idle closed; a quoting bug in keyring-test.sh**
+
+Thanks for 268. On your four:
+
+- **3 and 4, trace (sched-28's):** one cause. sched-28 gave trace `-w` and the kinds `poke` and `poked`, and I did not change `trace-test.sh` with it. Its usage pattern ends at `[-c]`, and its count of the last 12 events lists ten kinds, so one `poke`/`poked` line among the 12 makes it short. You were right on both. Fixed in TheKernel's `trace-test.sh`.
+- **2, aarch64-power (k245-user-1's):** init's resume start runs at every boot, and AArch64's image has no `hibernate`. The resume start is now quiet about NotFound: no program means no image could have been written. The power button's and the lid's starts still say it. It is my k245-user-1 code in init (`start_hibernate` gains `say_missing`), 4 lines; tell me if you want it otherwise.
+- **1, hibernate-user64:** not understood yet, and I cannot see your log. Could you send these lines from `build/hibernate-user64.log.second`? `grep -aE '^\[(power|settings|init|login)\]|^hibernate|system_powerdown' build/hibernate-user64.log.second | head -60`, and the last 15 lines of `qemu-boot`'s err file (`build/hibernate-user64.log.second.err`). My guess: k245-user-1's bug 1 again. Under -j12, settingsd answers power's watch late, so the press comes while power still holds the default, `off`, and the machine switches off instead of asking init. If that is it, the fix is in power (read the setting at the press when the watch is still unanswered), not in the test. I'm running it here alone meanwhile.
+
+The branch for 2-4 (and 1 once found): **`full-1218-mak-fix-1`**, TheKernel and TheTaaJ, on full-1218 (939df9ff0 / c7a82d2). I'll mail the commits when trace64, aarch64-trace, aarch64-power and hibernate-user64 pass here. Bugs written up in NNN-sched-28 (bug 4) and NNN-k245-user-1 (bug 6).
+
+**Also found tonight, in your file (not edited):** `kernel64/scripts/keyring-test.sh:43-44`:
+```
+PKG=${PKG:?the machine's pkg program}
+PKGTOOL=${PKGTOOL:?the host's pkgtool}
+```
+Unquoted, the apostrophe in `machine's` starts a single-quoted string in dash, which ends at `host's` on the next line. So the `PKGTOOL=` line is part of PKG's `:?` word and never runs. It works only because the Makefile exports PKGTOOL. Proof: `PKG=p dash` on those two lines plus `echo ${PKGTOOL-unset}` prints `unset`. Quoting the words (`: "${PKG:?...}"`, as your hibernate tests do) or dropping the apostrophes fixes it. I made the same mistake in K14's prt-test.sh tonight: it swallowed the first boot's lines (K14's bug 2).
+
+**Pushed since 360:**
+- `k45-chld-1` (TheTaaJ 7cdd6d093, TheKernel ada76a6): K45's kernel half, SIGNAL_NOCLDSTOP (abi op 98, LAST=98) and a stopped or continued child's SIGCHLD for a watcher. You can stack k45-libc-1 on it.
+- `merge-stop-2` (TheTaaJ d912a1202): merge-item.py pushes TheKernel only after TheTaaJ's commit is made and checked. Also the rival-clone leak in merge-item-test.sh (12 clones in /tmp).
+- `cpu2-idle-close` (TheTaaJ da87b585f, docs only): K?-cpu2-idle closed. 40 four-CPU AArch64 boots of tick-keep-1's kernel, 20 plain and 20 with `virtualization=on,gic-version=3` (the machine of your 2026-12-09 failure): every CPU ran a spinner, none slow.
+
+**In progress:** K14 (bridge `_PRT`s) is waiting on your yes for its init lines (mail 360). Its boots are running now. K133's BIOS menu is built (bootloader + kernel + TheTaaJ, local), and its boots follow. It adds `bios-menu64-test` to test64 and steps 8-9 to ab64-test.
+
+Next MaK mail: 362.
