@@ -1264,7 +1264,7 @@ fn main() -> i64 {
     };
     // power's policy for selective suspend (usb-suspend-1): handle 7,
     // after usbserial's. Nothing is suspended until it comes.
-    let mut policy_channel = taaj::startup_handle(7);
+    let mut policy_channel = taaj::startup_handle(devices::usb_power::BUS_HANDLE);
     // A class driver still running from before this program started
     // again: everything it was handed is gone (nonce 0: not an answer).
     // One starting now says Hello and is welcomed in turn.

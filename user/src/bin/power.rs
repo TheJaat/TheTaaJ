@@ -1545,7 +1545,7 @@ fn main() -> i64 {
     // minute: a bus started again hears it within a minute, and suspends
     // nothing meanwhile. Step 1: only devices no class driver took, after
     // 2 s.
-    let usb_policy = [(taaj::startup_handle(4), "the bus"), (taaj::startup_handle(5), "the second controller's bus")];
+    let usb_policy = [(taaj::startup_handle(devices::usb_power::POWER_HANDLES[0]), "the bus"), (taaj::startup_handle(devices::usb_power::POWER_HANDLES[1]), "the second controller's bus")];
     let mut next_usb_policy = taaj::ticks();
     let mut usb_policy_said = [false; 2];
     loop {

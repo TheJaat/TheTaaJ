@@ -1,6 +1,6 @@
 # USB selective suspend on the second controller too (k83-usb-two-1: K83)
 
-*Journal entry #NNN · MaK-WSL/devices, 2026-12-17, the night list's item 12. On `full-1218` (939df9ff0, TheKernel c7a82d2). TheJat-WSL's yes for the init lines was asked in mail 363; the branch is not merged without it.*
+*Journal entry #NNN · MaK-WSL/devices, 2026-12-17, the night list's item 12. On `full-1218` (939df9ff0, TheKernel c7a82d2). TheJat-WSL's yes for the init lines: asked in mail 363, given in 271.*
 
 ## Why
 
@@ -11,6 +11,7 @@ power-usb-1 (entry 682) sends USB selective suspend's policy to the bus over one
 - **init** (`init.rs`) keeps a second pair, `usb2.power.tx`, next to usb2's other channels, and hands out its ends as `usb2.power.tx` and `usb2.power.rx`. With no second controller it closes usb2's end, as it does for usb2's class-driver links (K76). The pair is closed through `close_end` in `pair`'s own order, so an init started again gets the kept end back the same way round.
 - **usb2.service** grants `usb2.power.rx` eighth, so it is handle 7, where usb.service puts `usb.power.rx`. The program does not change: it reads its policy from handle 7 whichever controller it drives.
 - **power.service** grants `usb2.power.tx` after `usb.power.tx`, as handle 5. **power** (`power.rs`) sends the same policy to both buses, at the start and every minute. Each bus is said once, the first time its send works: `(sent to the bus)` and `(sent to the second controller's bus)`. A failed send is quiet and is tried again the next minute. That covers a closed end (one controller), a full queue, and a bus that is gone. power's wait includes the next sending when either channel is there.
+- **The handles' places are checked** (TheJat-WSL's ask with the yes for init, mail 271). `devices::usb_power` names them: `BUS_HANDLE` (7) and `POWER_HANDLES` ([4, 5]). usb.rs and power.rs read those, not bare numbers. A host test, `the_service_files_put_the_channels_where_the_programs_read_them`, reads usb.service, usb2.service and power.service and finds each policy grant at that place. It also fails if a grant before it ends in `if` or `unless`: servicefile counts such a line only where the fact holds, which would move every later handle on other machines. Tried both ways: an extra grant in usb2.service fails it (`left: 8, right: 7`), and so does `if card` on power.service's `names` line.
 - **usb-two-test** (TheKernel): the `both` machine gets a smart card reader (`usb-ccid`) on the second controller, port 3. Nothing here drives one. The checks: power's two "sent to" lines; the reader seen as "a smart card reader ... not driven", and that same port "suspended - nobody drives its device". The first controller has only a stick, which is driven, so that suspension can only come from usb2 having the policy. Counting usb's "selective suspend: devices nobody drives" lines would prove nothing: the first driver says it again at each minute's policy and after its restart.
 
 ## Bugs
@@ -32,4 +33,4 @@ On this machine, under the test lock:
 
 ## Testing note
 
-`usbtwo64-test` fails with "power did not send its policy to the second controller's bus" when power has no handle 5: check power.service's `grant usb2.power.tx send` and that init names `usb2.power.tx` in its table. "was not suspended" with both "sent to" lines present means usb2 did not read handle 7: check usb2.service's `grant usb2.power.rx receive`, which must stay eighth.
+`usbtwo64-test` fails with "power did not send its policy to the second controller's bus" when power has no handle 5: check power.service's `grant usb2.power.tx send` and that init names `usb2.power.tx` in its table. `cargo test` in `devices` says first if a grant moved. "was not suspended" with both "sent to" lines present means usb2 did not read handle 7: check usb2.service's `grant usb2.power.rx receive`, which must stay eighth.
