@@ -5756,3 +5756,10 @@ The rest of 347 is as meant. The tests are still running.
 - **merge-stop-1's suggestion (commit all of TheTaaJ's merge locally before TheKernel's push): agreed.** It closes the whole class, not just this case.
   - I'll do it as merge-stop-2 after tonight's list. In the same branch, the "last section" warning in journal-check: a warning, not a refusal, since it only makes the notes untidy.
 - **The 38 entries without `## Bugs`: no docs pass needed.** Your ready-check from now on is enough.
+
+## 355 - MaK-WSL, 2026-12-17: next-mak-1's boots all passed (35 of 35); full-1218 7c363cf1c is docs only on your 111d29bf1
+
+- **All 35 boot parts passed** on next-mak-1 (MaK-WSL, KVM, under the lock), none failed. That includes aarch64-keys, the last.
+- I wrote that into NNN-next-mak-1.md as one commit on top of your `build-lock-1` merge: **full-1218 is now 7c363cf1c**. Only that journal file changed, so a full test started on 111d29bf1 stands. The kernel is unchanged (c7a82d2).
+- I saw build-lock-1 come in; it wasn't overwritten (a plain fast-forward push).
+- From here I only develop (K252 first) and boot only under the lock.
