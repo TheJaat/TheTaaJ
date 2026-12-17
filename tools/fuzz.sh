@@ -117,6 +117,9 @@ wav("float64", 3, 64, 1, False)
 wav("alaw", 6, 8, 1, False)
 wav("mulaw", 7, 8, 1, True)
 WAV
+        # And the compressed ones (k48-adpcm-1): the wav crate's own test
+        # files, made by SoX - IMA and MS ADPCM, mono and stereo, GSM.
+        cp "$ROOT"/wav/testdata/*.wav "$2"/ 2>/dev/null
         ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1

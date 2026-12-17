@@ -2338,7 +2338,13 @@ The `hda` crate (entry 265) is in the shape of `e1000` and `nvme`: written again
 
 (The doc comment above `poll` still says "a quarter of the ring"; the code keeps `SILENCE_TICKS`, 3 ticks, capped at a quarter of the ring.) Another bug: a DRAIN stopped the stream as soon as the controller passed the last byte, but QEMU's codec holds an 8 KiB buffer of its own, and stopping dropped it: the end of every sound was cut off. The driver now plays 8 KiB's worth of silence, plus a tick, before it stops.
 
-The driver `audio` polls every tick while a stream runs (no interrupt), and serves `abi::audio`: INFO, START, SAMPLES (answered once the samples are in the ring, which keeps a program at the sound's pace), DRAIN, STOP. The programs `beep` and `play` (16-bit PCM WAV files, one or two channels) are its clients.
+The driver `audio` polls every tick while a stream runs (no interrupt), and serves `abi::audio`: INFO, START, SAMPLES (answered once the samples are in the ring, which keeps a program at the sound's pace), DRAIN, STOP. The programs `beep` and `play` are its clients.
+
+**What `play` reads.** WAV files are read by the `wav` crate (`wav/src/lib.rs`, host-tested): PCM of 8 to 32 bits, 32 and 64-bit float, A-law and mu-law (sound-4, sound-5), and since k48-adpcm-1 the three compressed encodings old recorders and telephones wrote:
+- **IMA ADPCM** (tag 0x11) and **Microsoft ADPCM** (tag 2), `wav/src/adpcm.rs`: 4 bits a sample, in blocks of `nBlockAlign` bytes. Each block starts with a header per channel (the first sample, and the step or the predictor's coefficients), so a block decodes on its own: a file read in pieces is decoded one whole block at a time.
+- **GSM 6.10** (tag 0x31, "WAV49"), `wav/src/gsm.rs`: telephone speech at 8 kHz, two 20 ms frames in each 65-byte block. Its filters carry on from frame to frame, so one `wav::Converter` decodes a file's blocks in order.
+
+The last block is padded; the file's `fact` chunk says how many frames are real, and `play` stops there. The decoders do the reference decoders' integer arithmetic step for step, and the host tests compare every sample with SoX's decode of the same files (`wav/testdata/`). SoX's GSM is libgsm.
 
 **The microphone** (entry 292, K48): `find_input` finds an ADC with an input-capable, connected pin before it; `Recorder` has its own BDL and 64 KiB ring in the second half of the driver's DMA memory (34 pages in all). If the program takes too late, the oldest samples are given up, down to half the ring, and counted as lost, so what is recorded is never ring-old sound. The program `record FILE MS [RATE [CHANNELS]]` writes a WAV file.
 

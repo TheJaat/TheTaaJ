@@ -11,7 +11,7 @@
 //! crate): 48 kHz, one to eight channels (more than two sent all, if
 //! what plays them takes them, else the first two), its pre-skip and
 //! end trimmed, its output gain applied. WAV: PCM of 8 to 32 bits, 32 or 64-bit
-//! float, A-law and mu-law (the `wav` crate, which makes them 16 or
+//! float, A-law and mu-law, IMA and MS ADPCM and GSM 6.10 (the `wav` crate, which makes them 16 or
 //! 32-bit PCM for the mixer); FLAC: 4 to 32 bits. One to eight channels, at any rate to 192 kHz: the mixer
 //! makes it 48 kHz stereo (K242: its resampler, 5.1 and 7.1 folded to
 //! two). A FLAC file of more than 16 bits, or more than two channels,
@@ -390,9 +390,11 @@ impl Opus {
 enum State {
     Header(Vec<u8>),
     /// A WAV file's samples: `left` bytes of the data chunk still to
-    /// come, `partial` the start of a frame not all here yet, and
-    /// `pending` what was converted from whole frames, still to send.
-    Samples { left: u64, format: wav::Format, partial: Vec<u8>, pending: Vec<u8> },
+    /// come, `partial` the start of a frame (or of a block, ADPCM's and
+    /// GSM's) not all here yet, and `pending` what was converted from
+    /// whole ones, still to send. The converter keeps GSM's filters
+    /// from block to block, and the frames `fact` allows (k48-adpcm-1).
+    Samples { left: u64, format: wav::Format, converter: alloc::boxed::Box<wav::Converter>, partial: Vec<u8>, pending: Vec<u8> },
     FlacHeader(Vec<u8>),
     Flac(alloc::boxed::Box<Flac>),
     OpusHeader(Vec<u8>),
@@ -597,19 +599,27 @@ fn main() -> i64 {
                         return;
                     }
                     format = Some(found);
-                    // The samples that came with the header, taken below.
-                    let partial = bytes.split_off(start);
-                    state = State::Samples { left: found.length, format: found, partial, pending: Vec::new() };
+                    // The samples that came with the header, taken below -
+                    // no more than the data chunk holds, as for every
+                    // later piece. (Until k48-adpcm-1 all of the rest
+                    // was kept: a small file read in one piece, with a
+                    // chunk after "data" (LIST, as editors write), played
+                    // that chunk's bytes as sound, and `left` went below
+                    // zero - bug 2 of its journal.)
+                    let mut partial = bytes.split_off(start);
+                    partial.truncate((partial.len() as u64).min(found.length) as usize);
+                    let converter = alloc::boxed::Box::new(wav::Converter::new(&found));
+                    state = State::Samples { left: found.length, format: found, converter, partial, pending: Vec::new() };
                     piece = &[];
                 }
             }
         }
-        if let State::Samples { left, format, partial, pending } = &mut state {
+        if let State::Samples { left, format, converter, partial, pending } = &mut state {
             // No more than the data chunk says (a file may go on after
             // it), converted in whole frames.
             partial.extend_from_slice(&piece[..(piece.len() as u64).min(*left) as usize]);
             let whole = partial.len() - partial.len() % format.frame();
-            wav::convert(format, &partial[..whole], pending);
+            converter.convert(&partial[..whole], pending);
             partial.drain(..whole);
             *left -= whole as u64;
             // Sent a full message at a time; the last, short one once
@@ -622,9 +632,13 @@ fn main() -> i64 {
                 }
             }
             pending.drain(..full);
-            if *left < format.frame() as u64 {
-                // The data chunk is all here (but a cut-off last frame,
-                // which is not played).
+            // `left` counts what has not come yet as well as `partial`.
+            // Less than a frame to go: the end - a cut-off last frame is
+            // not played. A cut-off last block (ADPCM) is played as far
+            // as it goes, so for blocks the end waits until all of it
+            // has come.
+            if *left < format.frame() as u64 && (!format.in_blocks() || partial.len() as u64 >= *left) {
+                converter.finish(partial, pending);
                 if let Err(why) = card.samples(pending) {
                     state = State::CardFailed(why);
                     return;
@@ -682,8 +696,10 @@ fn main() -> i64 {
         }
     }
     // A file that ends before its data chunk does (cut short): what
-    // came, in whole frames, played.
-    if let State::Samples { pending, .. } = &state {
+    // came, in whole frames, played - and a block cut short (ADPCM) as
+    // far as it goes.
+    if let State::Samples { converter, partial, pending, .. } = &mut state {
+        converter.finish(partial, pending);
         if let Err(why) = card.samples(pending) {
             state = State::CardFailed(why);
         } else {

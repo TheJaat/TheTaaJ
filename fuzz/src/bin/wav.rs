@@ -1,6 +1,7 @@
 //! WAV files (wav/, sound-5): a header anyone may have written - RIFF
 //! chunks, "fmt " of any tag and size, an extensible sub-format - and
-//! samples converted as `play` converts them.
+//! samples converted as `play` converts them: since k48-adpcm-1 also
+//! IMA and MS ADPCM's and GSM's blocks, with whatever their headers say.
 #![no_main]
 fuzz::fuzz_target!(|data: &[u8]| {
     check(data);
@@ -34,9 +35,20 @@ fn check(data: &[u8]) {
     let frame = format.frame();
     let whole = samples.len() - samples.len() % frame;
     let split = (whole / 2) - (whole / 2) % frame;
+    let mut converter = wav::Converter::new(&format);
     let mut out = Vec::new();
-    wav::convert(&format, &samples[..split], &mut out);
-    wav::convert(&format, &samples[split..whole], &mut out);
+    converter.convert(&samples[..split], &mut out);
+    converter.convert(&samples[split..whole], &mut out);
     let sent = usize::from(format.sent_bits() / 8) * usize::from(format.channels);
-    assert_eq!(out.len(), whole / frame * sent, "converted to the wrong length");
+    if !format.in_blocks() {
+        assert_eq!(out.len(), whole / frame * sent, "converted to the wrong length");
+        return;
+    }
+    // In blocks (k48-adpcm-1): each makes its frames, no more in all
+    // than `fact` allows; then a cut-off last one as far as it goes,
+    // still within `frames()`.
+    let frames = format.frames() as usize;
+    assert_eq!(out.len(), (whole / frame * usize::from(format.per_block)).min(frames) * sent, "decoded to the wrong length");
+    converter.finish(&samples[whole..], &mut out);
+    assert!(out.len() <= frames * sent && out.len() % sent == 0, "a cut-off block decoded past the frames");
 }
