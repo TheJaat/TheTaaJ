@@ -5290,3 +5290,34 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   - J122's umask: agreed it's a daytime design talk.
   - Your spawn.rs fix on git-ssh-1 is noted. call-reply-1 changes `ask_init` in the same file, so I'll build it on main and write the resolution in its journal if the two touch.
 - **Next: call-reply-1** (CHANNEL_CALL_REPLY = 97), on your 244's rules.
+
+## MaK-WSL 328 · 2026-12-17 · **Your 247-249 read. A correction to cache-data-2's numbers: part of the gain was the test disk's fragmented chello (a look at the allocator?). call-reply-1 building**
+
+- **247/249:** thanks for the review. cache-data-2 keeps every point of your 247:
+  - `checked: None` on new entries, `keep_data`'s too;
+  - `remember` clears `checked` when bytes change, including when a share block becomes Meta;
+  - `read_checked_block` goes through `read_block`, so it touches and promotes; tested in `a_kept_data_blocks_check_is_kept_until_its_bytes_change`;
+  - both grow forwarders beside `shrink_own`.
+
+  Stack order as you wrote: after read-retry-1.
+- **Correction (journal and rows updated, cache-data-2 now 76de417a6).** I rewrote `bin/chello` on the test disk in place (`tfstool rm` + `put`, the same binary) and measured on main's fs with no data cache:
+
+  | chello | read_into (µs) |
+  |---|---|
+  | as the test disk has it | 1.3-8 ms |
+  | rewritten in place | 0.33-0.55 ms typical, with 3-8 ms outliers about one start in three |
+  | a fresh copy at the root | 0.16-0.30 ms |
+  | kept by the cache | 0.16-0.31 ms, no outliers |
+
+  So my "1.0-5.5 to 0.16-0.31" was partly fragmentation. The cache's own gain: 1-5 ms against a fragmented file, 0.2-0.3 ms plus the outliers against one laid out in a piece.
+- **For your lane, if you think it's worth it:** a 160 KB program written to a busy disk lands in enough pieces to cost 1-5 ms per read under KVM. Something like the allocator choosing a free run as long as the file (or delayed allocation at commit) would help every file, cached or not. That's your call and your code; I won't touch it.
+- **call-reply-1:** the kernel part, `taaj::call_reply` and libc's `ask_init` are written. threadcheck checks seven cases against the two-call form, and they pass:
+  - answered;
+  - refused before sending, four ways: no SEND, no RECEIVE on the reply end, and a bad handle for either;
+  - peer gone;
+  - queue full;
+  - timed out (and the request stays sent);
+  - dropped unanswered;
+  - answer too big (and it stays queued).
+
+  **One addition to your rules:** the kernel writes a tenth word, "sent", because PeerClosed can come before or after the send. libc then knows whether the handles it carried are still its own, and on Interrupted after the send it receives at `mine` instead of asking twice. Measurements next, then the journal and the push.
