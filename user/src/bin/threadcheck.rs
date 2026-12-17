@@ -23,9 +23,9 @@
 //! - a thread on a scheduling context of 2 ms in 10 gets about a
 //!   quarter of what a thread beside it with no budget gets (20% to
 //!   80%); contexts more important than the ceiling are refused;
-//! - a client on a context of 5 ms in 50 that calls a server doing 10
-//!   ms of work per call pays for it: three calls take about 300 ms,
-//!   where without the context they take 30 (K98).
+//! - a client on a context of 5 ms in 50 that calls a server doing 12.5
+//!   ms of work per call pays for it: three calls take 350 ms, where
+//!   without the context they take 38 (K98).
 //!
 //! Then the program's own data copied on write under readers
 //! (cow-race-1): 64 pages of an initialised static - its file's pages
@@ -586,16 +586,16 @@ fn classes() {
     println!("threadcheck: classes and budgets, all passed");
 }
 
-/// Busy for `ms` by the clock.
-fn busy_for(ms: u64) {
-    let until = taaj::monotonic_ns() + ms * 1_000_000;
+/// Busy for `us` microseconds by the clock.
+fn busy_for_us(us: u64) {
+    let until = taaj::monotonic_ns() + us * 1_000;
     while taaj::monotonic_ns() < until {
         core::hint::spin_loop();
     }
 }
 
 /// K98: see the top of the file. How long three calls take, from a
-/// thread on `context` (or none), to a server doing 10 ms for each.
+/// thread on `context` (or none), to a server doing `SERVED_US` for each.
 fn three_calls(context: Option<taaj::Handle>) -> u64 {
     let (client, server_end) = taaj::channel_create().expect("a channel");
     let server = taaj::thread::spawn(move || {
@@ -605,7 +605,7 @@ fn three_calls(context: Option<taaj::Handle>) -> u64 {
             if request[0] == b'Q' {
                 break;
             }
-            busy_for(10);
+            busy_for_us(SERVED_US);
             taaj::send(server_end, &request[..length], &[]).expect("an answer");
         }
     })
@@ -634,17 +634,39 @@ fn three_calls(context: Option<taaj::Handle>) -> u64 {
     took.load(Ordering::SeqCst)
 }
 
+/// The server's work for each of the three calls: 12.5 ms, on a client's
+/// budget of 5 ms in 50.
+///
+/// Not 10. A budget is paid in whole periods: the client, back from a
+/// call, waits until the refill that pays what it owes and leaves it
+/// something (`policy::Budget::throttled_until`, owed / capacity rounded
+/// down). Interrupt time is not charged to anyone (`threads::charge`), so
+/// a call of 10 ms is charged a few us less: the client owes just under
+/// 5 ms, is let out at the next refill, and the three calls took 250 ms
+/// where a call charged 10 ms exactly gave 300. Which one depended on
+/// microseconds, and the bound of 270 failed now and then with every
+/// call charged right (sched-31's bug 1, measured: back at 50, 150, 250
+/// ms on the context's clock, or at 100, 200, 300). A call of 12.5 ms
+/// leaves 7.5 ms owed, half way between two refills: charged anywhere
+/// from 12.0 to 12.6 ms, the three calls take 350 ms every time, and a
+/// call charged three quarters or less of its work brings them down to
+/// 300 or less (the kernel's Budget simulated for every mix: the
+/// journal entry).
+const SERVED_US: u64 = 12_500;
+
 fn client_pays() {
     let free = three_calls(None);
     let context = taaj::sched_context_create(0, 5_000_000, 50_000_000).expect("a scheduling context");
     let paying = three_calls(Some(context));
     taaj::close(context).expect("closed");
-    println!("threadcheck: three calls of 10 ms of a server's work: {free} ms; from a client on 5 ms in 50: {paying} ms (about 300)");
-    assert!(free < 150, "three calls of 10 ms took {free} ms with no budget");
-    // 30 ms of the server's work on 5 ms in 50: six periods, about 300
-    // ms. At least 270: each call charged whole - with 150 the bound let
-    // a call charged in part, or not at all, through (test-day-fixes).
-    assert!(paying >= 270, "a client on 5 ms in 50 made three calls of 10 ms in {paying} ms: the server's time was not all charged to it (K98)");
+    println!("threadcheck: three calls of 12.5 ms of a server's work: {free} ms; from a client on 5 ms in 50: {paying} ms (350)");
+    assert!(free < 150, "three calls of 12.5 ms took {free} ms with no budget");
+    // 37.5 ms of the server's work on 5 ms in 50: back at 100, 250 and
+    // 350 ms. At least 330: with any call charged three quarters of its
+    // work or less, 300 at most (SERVED_US). 150 at first let a call
+    // charged in part through; 270 (test-day-fixes) failed now and then
+    // on calls charged right.
+    assert!(paying >= 330, "a client on 5 ms in 50 made three calls of 12.5 ms in {paying} ms: the server's time was not all charged to it (K98)");
     println!("threadcheck: a server's time is charged to its client's budget, all passed");
 }
 

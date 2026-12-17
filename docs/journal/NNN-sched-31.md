@@ -41,7 +41,25 @@ No change on two CPUs, and a small one on four. The other CPU's `head` changes a
 
 ## Bugs
 
-None found by review or by the tests below.
+1. **K98's check failed now and then with every call charged right** (threadcheck's, not this change's: the measure on the base was the same).
+   - **Evidence:** the first `thread64-test` at this branch: `a client on 5 ms in 50 made three calls of 10 ms in 250 ms: the server's time was not all charged to it (K98)` (the bound is 270). The same 250 is in sched-7's entry 371 and test-day-fixes' night logs. Six reruns gave 300 (three here, three on tick-keep-1).
+   - **Looking:** a throw-away probe (never pushed) logged when the client started and when each call came back, on the context's clock. Round 19, 4 quiet runs and 4 with all 16 host CPUs busy:
+     - the client always started 17-81 us after the context was made: not the start;
+     - it came back at 100, 200, 300 ms, or at 50, 150, 250, or a mix (50, 200, 300; 100, 200, 250), quiet or loaded.
+   - **Two wrong guesses, measured away:**
+     - The start delay before the clock: the probe above.
+     - The answer waking the client before the server's last work was charged (at its next receive, `served`). A kernel change charging a serving thread before it sends (never pushed) changed nothing: still 50 on 4 of 10 runs, once 252 in all. Taken out again.
+   - **Cause:** the kernel is right; the check sat on an edge.
+     - A budget is paid in whole periods. A client back from a call waits until the refill that pays what it owes and leaves it something (`Budget::throttled_until`: owed / capacity, rounded down).
+     - Interrupt time is charged to nobody (`threads::charge`), so a call of 10 ms of work is charged a few us less. The client owes just under 5 ms, is let out at the next refill, and the three calls take 250 ms. Charged 10 ms or a hair more, they take 300.
+     - The kernel's `Budget`, line for line in Python, with threadcheck's three calls: charged 10.000 ms each, back at 100/200/300; 1 us less, at 50/150/250 - the probe's two patterns exactly.
+   - **Fix** (threadcheck): the server's work is 12.5 ms a call (`SERVED_US`), and the bound 330 ms.
+     - 7.5 ms is owed after each call, half way between two refills.
+     - The same simulation, every mix of three calls: charged anywhere from 12.0 to 12.6 ms each, 350 ms every time.
+     - Any call charged three quarters of its work or less: 300 ms or less.
+     - With 10 ms no bound could tell the two apart: calls charged right gave 250-300, and one charged half also reached 250.
+     - The comment above `SERVED_US` says why it is not 10.
+   - **Proof:** the boots below - `thread64-test` and `aarch64-thread-test`, each run several times, say 350 every time.
 
 ## What is still missing
 
