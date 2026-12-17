@@ -791,6 +791,15 @@ size_t strftime(char *to, size_t size, const char *format, const struct tm *t)
                 break;
             case 'R': snprintf(piece, sizeof piece, "%02d:%02d", t->tm_hour, t->tm_min); break;
             case 'S': snprintf(piece, sizeof piece, "%02d", t->tm_sec); break;
+            /* Seconds since the epoch (a GNU and BSD extension, in POSIX
+             * 2024): the time `t` names as local time, as mktime reads
+             * it - on a copy, `t` being const (netsurf-1: NetSurf's
+             * utils/time.c writes times so). */
+            case 's': {
+                struct tm copy = *t;
+                snprintf(piece, sizeof piece, "%lld", (long long)mktime(&copy));
+                break;
+            }
             case 't': text = "\t"; break;
             case 'T': case 'X': snprintf(piece, sizeof piece, "%02d:%02d:%02d", t->tm_hour, t->tm_min, t->tm_sec); break;
             case 'u': snprintf(piece, sizeof piece, "%d", t->tm_wday == 0 ? 7 : t->tm_wday); break;

@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <strings.h>
+#include <limits.h>
 
 char *strptime(const char *restrict s, const char *restrict f, struct tm *restrict tm)
 {
@@ -114,6 +115,24 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			s = strptime(s, "%H:%M", tm);
 			if (!s) return 0;
 			break;
+		case 's': {
+			/* Seconds since the epoch, made local time (glibc's and
+			 * the BSDs' extension, in POSIX 2024; netsurf-1: NetSurf's
+			 * utils/time.c reads times so). An optional sign, then
+			 * digits; one past what time_t holds fails. */
+			int neg = 0;
+			long long v = 0;
+			if (*s == '-' || *s == '+') neg = *s++ == '-';
+			if (!isdigit((unsigned char)*s)) return 0;
+			for (; isdigit((unsigned char)*s); s++) {
+				int d = *s - '0';
+				if (v > (LLONG_MAX - d) / 10) return 0;
+				v = v * 10 + d;
+			}
+			time_t when = neg ? -v : v;
+			if (!localtime_r(&when, tm)) return 0;
+			break;
+		}
 		case 'S':
 			dest = &tm->tm_sec;
 			min = 0;
