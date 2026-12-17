@@ -61,6 +61,21 @@ pub enum Miss {
     NotRegistered,
 }
 
+impl Miss {
+    /// Whether the registry says this miss in the log. Every program
+    /// asks at its start for the services `taaj::with_mounts` mounts
+    /// (/tmp, /mnt, /dev, /system, /proc), given or not: `probed` are
+    /// their names. A probed name outside the namespace is the program
+    /// finding out it was not given that one, said for every program
+    /// started, so it is not said (MaK-WSL's mail 341, (b)). Any other
+    /// name outside it is a program asking for what it was not given,
+    /// and is said; so is a name inside it that nothing answers to, even
+    /// a probed one - a service that did not start.
+    pub fn is_said(self, name: &str, probed: &[&str]) -> bool {
+        !(self == Miss::NotInNamespace && probed.contains(&name))
+    }
+}
+
 pub struct Table<H> {
     services: Vec<Service<H>>,
     /// The handles given with GIVE (K108), each under a name of the
@@ -369,6 +384,17 @@ impl<H> Table<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_probed_name_not_given_is_not_said_but_every_other_miss_is() {
+        let probed = ["tmp", "tmp.look", "mnt", "mnt.look", "dev", "packages", "proc"];
+        assert!(!Miss::NotInNamespace.is_said("mnt", &probed));
+        assert!(!Miss::NotInNamespace.is_said("packages", &probed));
+        assert!(Miss::NotInNamespace.is_said("disk", &probed), "not a probe: a program asking for what it was not given");
+        assert!(Miss::NotInNamespace.is_said("mnt.lookx", &probed), "only the names themselves");
+        assert!(Miss::NotRegistered.is_said("mnt", &probed), "given, and nothing answers: a service that did not start");
+        assert!(Miss::NotInNamespace.is_said("mnt", &[]));
+    }
 
     /// A table as init would fill it: handles are numbers here.
     fn filled() -> Table<u32> {
