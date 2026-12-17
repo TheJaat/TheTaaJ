@@ -31,10 +31,10 @@
 
 use crate::pointer::Report;
 
-/// HID usage IDs (the keyboard page) 0x00-0x67, as Linux's key codes -
+/// HID usage IDs (the keyboard page) 0x00-0x81, as Linux's key codes -
 /// Linux's own table (hid-input.c), for the keys a PC keyboard has. 0:
 /// no such key here.
-const KEYS: [u8; 0x68] = [
+const KEYS: [u8; 0x82] = [
     0, 0, 0, 0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, // 0x00: -, -, -, -, a-l
     50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44, 2, 3, // 0x10: m-z, 1, 2
     4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26, // 0x20: 3-0, Enter, Esc, Backspace, Tab, Space, - = [
@@ -42,6 +42,9 @@ const KEYS: [u8; 0x68] = [
     65, 66, 67, 68, 87, 88, 99, 70, 119, 110, 102, 104, 111, 107, 109, 106, // 0x40: F8-F12, PrtSc, ScrLk, Pause, Ins, Home, PgUp, Del, End, PgDn, Right
     105, 108, 103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, // 0x50: Left, Down, Up, NumLock, KP / * - + Enter 1-7
     72, 73, 82, 83, 86, 127, 116, 117, // 0x60: KP 8 9 0 ., 102nd, Compose, Power, KP =
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x68: F13-F24, Execute-Menu: no key here yet
+    0, 0, 0, 0, 0, 0, 0, 113, // 0x78: Select-Find; Mute (K237)
+    115, 114, // 0x80: Volume Up, Volume Down (K237)
 ];
 
 /// The modifier bits, in order, as Linux's key codes: left Ctrl, Shift,

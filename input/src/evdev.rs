@@ -47,6 +47,11 @@ pub fn scancode(code: u16, pressed: bool) -> Option<([u8; 2], usize)> {
         109 => 0x51, // KEY_PAGEDOWN
         110 => 0x52, // KEY_INSERT
         111 => 0x53, // KEY_DELETE
+        // The volume keys (K237): a multimedia keyboard's, and a laptop's
+        // Fn keys as their firmware sends them.
+        113 => 0x20, // KEY_MUTE
+        114 => 0x2E, // KEY_VOLUMEDOWN
+        115 => 0x30, // KEY_VOLUMEUP
         125 => 0x5B, // KEY_LEFTMETA: the left Super (Windows) key
         126 => 0x5C, // KEY_RIGHTMETA
         127 => 0x5D, // KEY_COMPOSE: the menu key
@@ -77,6 +82,10 @@ pub fn from_scancode(extended: bool, code: u8) -> Option<u16> {
         0x51 => 109,
         0x52 => 110,
         0x53 => 111,
+        // The volume keys (K237).
+        0x20 => 113,
+        0x2E => 114,
+        0x30 => 115,
         // The Super keys and the menu key (K233): the display snaps
         // windows with Super and the arrows.
         0x5B => 125,
@@ -88,6 +97,32 @@ pub fn from_scancode(extended: bool, code: u8) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_volume_keys_have_codes_both_ways() {
+        // K237: a PS/2 keyboard's E0 20 / E0 2E / E0 30, Linux's 113-115,
+        // and a USB keyboard's usages 0x7F, 0x81, 0x80 - one key each.
+        for (code, set1, usage) in [(113u16, 0x20u8, 0x7Fu8), (114, 0x2E, 0x81), (115, 0x30, 0x80)] {
+            assert_eq!(super::scancode(code, true), Some(([0xE0, set1], 2)));
+            assert_eq!(super::scancode(code, false), Some(([0xE0, set1 | 0x80], 2)));
+            assert_eq!(super::from_scancode(true, set1), Some(code));
+            assert_eq!(crate::usb::key_code(usage), Some(code));
+        }
+        // Without the prefix those bytes are D, '.' and B, as ever.
+        assert_eq!(super::from_scancode(false, 0x20), Some(0x20));
+        assert_eq!(crate::usb::key_code(0x68), None, "F13: not a key here yet");
+        // And the PS/2 decoder reports them, so their codes reach the
+        // display: a press and a release each, no character.
+        let mut decoder = crate::Decoder::default();
+        for set1 in [0x20u8, 0x2E, 0x30] {
+            assert_eq!(decoder.feed(0xE0), None);
+            let down = decoder.feed(set1).expect("a volume key's press is an event");
+            assert!(down.pressed && matches!(down.key, crate::Key::Unknown(_)));
+            assert_eq!(decoder.code(), super::from_scancode(true, set1).unwrap());
+            assert_eq!(decoder.feed(0xE0), None);
+            assert!(!decoder.feed(set1 | 0x80).expect("and its release").pressed);
+        }
+    }
+
 
     #[test]
     fn ctrl_alt_sysrq_is_the_dump_and_nothing_less() {

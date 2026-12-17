@@ -1,0 +1,7 @@
+# The whole sound's volume kept across boots (K237, volume-kept-1):
+# settingsd's audio.volume, put on the audio service at the start and
+# whenever it changes. The mixer itself cannot wait on the registry; this
+# small service can. Only read: the volume command writes the setting.
+when audio
+grant names send
+uses settings audio

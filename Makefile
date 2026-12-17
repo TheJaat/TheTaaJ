@@ -2100,6 +2100,17 @@ sysinfo64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh x86_64 $(ISO64_IMG) $(SYSINFO64_LOG).disk $(SYSINFO64_LOG).uefi $(OVMF)
 	@echo "sysinfo64-test passed"
 
+# The volume kept across boots (K237, volume-kept-1): `volume` writes
+# settingsd's audio.volume, volumed puts it on the mixer at the next start
+# and whenever it changes (scripts/volumekept-test.sh), two boots with an
+# HD Audio card whose sound goes nowhere.
+VOLUMEKEPT64_LOG = $(BUILD_DIR)/volumekept64.log
+.PHONY: volumekept64-test
+volumekept64-test: iso64 tfstool-rs
+	$(call make-test-disk,$(VOLUMEKEPT64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/volumekept-test.sh $(ISO64_IMG) $(VOLUMEKEPT64_LOG).disk $(VOLUMEKEPT64_LOG)
+	@echo "volumekept64-test passed"
+
 # The screen-off time kept (K244, settings-kept-1): read from settingsd,
 # watched, written by `display blank N`, and read again on the next boot.
 SCREENOFF64_LOG = $(BUILD_DIR)/screenoff64.log
@@ -6013,6 +6024,7 @@ TEST64_PARTS = \
 	thermal64-test \
 	screenoff64-test \
 	quickboot64-test \
+	volumekept64-test \
 	suspend64-test \
 	trace64-test \
 	aarch64-trace-test \

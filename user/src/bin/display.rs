@@ -769,6 +769,15 @@ struct Server {
     /// same way: read and watched, never waited for. Until it answers the
     /// default holds (a screen staying on a little longer loses nothing).
     blank_setting: Option<taaj::settings::Watched>,
+    /// settingsd's audio.volume, watched (K237, volume-keys-1): the
+    /// volume keys change it, and `volumed` puts it on the mixer.
+    volume_setting: Option<taaj::settings::Watched>,
+    /// The volume as last kept or set here: `(level, muted)`. A key
+    /// press counts from it, so presses in a row add up before
+    /// settingsd's change comes back. None until settingsd first
+    /// answers: a press counted from a guess would overwrite what is
+    /// kept (a kept 30 turned into 95 by the first Volume Down).
+    volume: Option<(u8, bool)>,
     /// A touchscreen's fingers, read as gestures (K232).
     gestures: Gestures,
     /// Super is down and no other key has been since (K233): let go, it
@@ -899,6 +908,14 @@ const KEY_RIGHT: u16 = 106;
 const KEY_DOWN: u16 = 108;
 const KEY_F10: u16 = 68;
 const KEY_DELETE: u16 = 111;
+
+/// The volume keys, as Linux numbers them (K237): a PS/2 keyboard's
+/// E0 20, E0 2E, E0 30, a USB keyboard's 0x7F, 0x81, 0x80.
+const KEY_MUTE: u16 = 113;
+const KEY_VOLUMEDOWN: u16 = 114;
+const KEY_VOLUMEUP: u16 = 115;
+/// How much one press of Volume Down or Up changes the volume, in percent.
+const VOLUME_STEP: u8 = 5;
 
 /// Key codes followed: as `input::keyboard`'s.
 const KEY_CODES: usize = 0x300;
@@ -1056,6 +1073,10 @@ impl Server {
             }
         } else if down {
             self.super_alone = false;
+        }
+        // The volume keys (K237), the system's too.
+        if self.volume_key(code, down, repeat) {
+            return;
         }
         // The system's keys (K125, K127), before any window is told.
         if self.system_key(code, down, repeat, bytes.as_ref().map(|bytes| bytes.as_bytes())) {
@@ -1557,6 +1578,71 @@ impl Server {
         self.blank_setting = Some(watched);
     }
 
+    /// Asks settingsd for the volume as kept (K237), and to be told when
+    /// it changes: the volume keys count from it.
+    fn ask_volume(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else { return };
+        let name = abi::audio::KEPT_VOLUME;
+        self.volume_setting = Some(taaj::settings::Watched::start(settings, name, name));
+    }
+
+    /// Something from settingsd for the volume: kept or changed, read
+    /// untrusted (what is not a volume leaves the last one known).
+    fn volume_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.volume_setting.as_mut() else { return };
+        let text = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some(text),
+            // None kept: the mixer's own start, as volumed leaves it.
+            taaj::settings::Event::Value(None) => {
+                self.volume = Some((100, false));
+                None
+            }
+            taaj::settings::Event::Changed(text) => text.split_once('=').map(|(_, value)| String::from(value)),
+            taaj::settings::Event::Gone | taaj::settings::Event::Nothing => None,
+        };
+        match text.as_deref().map(abi::audio::parse_kept_volume) {
+            Some(Some(volume)) => self.volume = Some(volume),
+            // Not a volume (volumed says so, and leaves the mixer): the
+            // keys count from the mixer's start, so that they still work.
+            Some(None) if self.volume.is_none() => self.volume = Some((100, false)),
+            _ => {}
+        }
+    }
+
+    /// The volume keys (K237): Mute, Volume Down and Volume Up, whatever
+    /// window has the focus - the system's, as on every desktop. Each
+    /// writes audio.volume, which `volumed` puts on the mixer: one place
+    /// says what the volume is. Down and Up step by `VOLUME_STEP` and
+    /// repeat while held; Up unmutes. True if `code` was one of them.
+    fn volume_key(&mut self, code: u16, down: bool, repeat: bool) -> bool {
+        if !matches!(code, KEY_MUTE | KEY_VOLUMEDOWN | KEY_VOLUMEUP) {
+            return false;
+        }
+        if !down || (repeat && code == KEY_MUTE) {
+            return true;
+        }
+        let Some((level, muted)) = self.volume else {
+            println!("[display] volume key: the volume is not known yet (settingsd has not answered): ignored");
+            return true;
+        };
+        let (level, muted) = match code {
+            KEY_MUTE => (level, !muted),
+            KEY_VOLUMEDOWN => (level.saturating_sub(VOLUME_STEP), muted),
+            _ => (level.saturating_add(VOLUME_STEP).min(100), false),
+        };
+        let mut value = [0u8; 10];
+        let text = format!("{}={}", abi::audio::KEPT_VOLUME, abi::audio::kept_volume(level, muted, &mut value));
+        let set = self.volume_setting.as_ref().is_some_and(|watched| watched.set(&text));
+        // Counted from only if settingsd took it: otherwise the mixer
+        // still has the old volume, and so does the display.
+        if set {
+            self.volume = Some((level, muted));
+        }
+        println!("[display] volume key: {level}%{}{}", if muted { ", muted" } else { "" }, if set { "" } else { " (no settings service: not set)" });
+        true
+    }
+
     /// Something from settingsd for the screen-off time: kept, changed,
     /// none kept (the default), or refused as untrusted text - the time
     /// left as it is, and said.
@@ -1623,6 +1709,9 @@ impl Server {
     /// settingsd looked for again, when due: watched again, and the value
     /// read back (its answer an event).
     fn setting_retry(&mut self, now: u64) {
+        if let Some(watched) = self.volume_setting.as_mut() {
+            watched.retry(now);
+        }
         if let Some(watched) = self.blank_setting.as_mut() {
             if watched.retry(now) {
                 println!("[display] the screen-off time: settingsd asked again ({} watched, read back)", gui::idle::SETTING);
@@ -3505,6 +3594,8 @@ fn main() -> i64 {
         reduce_motion: false,
         reduce_setting: None,
         blank_setting: None,
+        volume_setting: None,
+        volume: None,
         gestures: Gestures::default(),
         super_alone: false,
         copy_asked: None,
@@ -3555,6 +3646,7 @@ fn main() -> i64 {
     // file's last grant).
     server.ask_reduce_motion(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_screen_off(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_volume(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The file chooser's channel (K279), its service file's grant after
     // the names.
     server.chooser = taaj::startup_handle(11);
@@ -3602,6 +3694,7 @@ fn main() -> i64 {
         Pings,
         Setting,
         BlankSetting,
+        VolumeSetting,
         Client(usize),
         Choice(usize),
     }
@@ -3645,6 +3738,11 @@ fn main() -> i64 {
                 wait_on(channel, From::BlankSetting);
             }
         }
+        if let Some(watched) = &server.volume_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::VolumeSetting);
+            }
+        }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
@@ -3677,6 +3775,7 @@ fn main() -> i64 {
         // And settingsd looked for again, if it went.
         let due = server.reduce_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.blank_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
@@ -3757,6 +3856,8 @@ fn main() -> i64 {
                 From::Setting => server.setting_event(waited[ready]),
                 // The screen-off time, as kept or as changed (K244).
                 From::BlankSetting => server.blank_setting_event(waited[ready]),
+                // The volume, as kept or as changed (K237).
+                From::VolumeSetting => server.volume_setting_event(waited[ready]),
                 From::Client(slot) => {
                     let choices = server.choices.len();
                     if !server.request(slot) {

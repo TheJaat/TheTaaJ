@@ -349,6 +349,9 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-17: `long-unmap-3` on main - K?-long-unmap measured under emulation (`bigmem walk`: gaps of 170-290 ms before the chunks, 20-30 ms after); AArch64's walks of 1.5 GiB from 10 s to 0.1-0.2 s (a chunk's TLB invalidations together, past 32 by the ASID); `bigmem shoot-many` (journal NNN-long-unmap-3) | `long-unmap-3` |
 | MaK-WSL, 2026-12-17: `long-unmap-4` on long-unmap-3 - a chunk's AArch64 TLB flushes of 32 pages or fewer wait once (`mmu::flush_pages`: the `tlbi`s, then one `dsb ish`), TheJat-WSL's point in mail 238 (journal NNN-long-unmap-4) | `long-unmap-4` |
 | MaK-WSL, 2026-12-17: `scale-1` on sched-28 - K258 measured: 64, 128 and 255 CPUs boot and pass smp64's check (KVM); schedbench at 16/64/128 CPUs, nothing breaks; what grows and why; docs only (journal NNN-scale-1) | `scale-1` |
+| MaK-WSL, 2026-12-16: `volume-kept-1` on main - K237: the volume kept across boots - `volume` writes settingsd's `audio.volume`, a small `volumed` service puts it on the mixer at the start and on every change (the mixer unchanged); `audio` fact; `volumekept64-test` (journal NNN-volume-kept-1) | `volume-kept-1` |
+| MaK-WSL, 2026-12-16: `volume-keys-1` on `volume-kept-1` - K237: Mute, Volume Down and Volume Up (PS/2 E0 20/2E/30, USB usages 0x7F-0x81) write audio.volume from the display; the PS/2 decoder reports them; volumekept64-test's third boot (journal NNN-volume-keys-1) | `volume-keys-1` |
+| MaK-WSL, 2026-12-17: `volume-kept-2` on `volume-keys-1` - K237, TheJat-WSL's review (mail 230): volumed puts the last volume back when the mixer goes and returns (waits on its stream); a bad value said once (journal NNN-volume-kept-2) | `volume-kept-2` |
 
 ### Now: TheJat-WSL
 
