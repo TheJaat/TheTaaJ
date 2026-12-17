@@ -19,9 +19,21 @@
 
 Four more sets of 100 children (seeds 101-500, x86_64, KVM): 98, 97, 100 and 98 made all their calls; 2, 2, 0, 2 killed for breaking a rule; one stopped (seed 297) in a rare wait. 1.2 million calls, no panic, no hang: the kernel still there each time.
 
-## Not done, and why
+## After TheJat-WSL's review (mail 250, 2026-12-17)
 
-- **The test still passes when the children are all stopped.** A check that most children made their calls (say 90 of 100) would have caught this in a day. But the count depends on the seeds and on every wait being listed, so a failure would come with each new waiting call, which is perhaps what is wanted. Left for TheJat-WSL to weigh, since `fuzz-test.sh`'s expectations were `ci`'s (K104): told in mailbox 331.
+Two things asked for, in a second commit on this branch:
+
+1. **The guard named the newest call, so it could not see one added after it.** `const _: () = assert!(NUMBERS > CHANNEL_CALL_REPLY + 4)` named call 97. A call at 98-103 would still be drawn, but one at 104 or above would compile and never be drawn: the very fault this branch fixed (calls 80-94 never drawn). Now:
+   - **`abi::call::LAST`** (TheKernel), the highest call number, kept next to the newest call;
+   - **abi's own test** (`last_is_the_highest_call_number`) reads abi's source, finds every `pub const NAME: u64 = N;` in `mod call` (96 of them; the numbers are not in order in the file), and fails unless the highest is `LAST`, saying which number to raise it to. Checked by setting `LAST` to 96: the test fails with "a call numbered 97 exists: raise call::LAST to it";
+   - fuzz's assert names `LAST`.
+2. **The pass rule (331, agreed):** `fuzz-test.sh` fails when fewer than 90 in 100 children make all their calls.
+   - **It names the call.** A child's calls follow from its seed alone (the random numbers are never fed a result). So when too few finish, fuzz runs the first stopped seed once more with `trace` on, each call written to the log before it is made, given 20 s instead of 2 because every call now goes to the serial line first. The last call written is where it stood still. fuzz-test.sh prints its number and its name from abi's `call` module: "only 0 of 100 children made all their calls (90 in 100 needed): the stopped ones stood still in call 47 (SLEEP_UNTIL) - list it in fuzz.rs's WAITING if it waits".
+   - **Proved both ways:**
+     - with `SLEEP_UNTIL` taken out of `WAITING` (this branch's own bug put back), the test fails with exactly that message;
+     - with the list as it is, it passes (counts in the Testing note).
+   - **The rerun's child asks for the log right** as the whole run's `trace` does since this branch's first commit (`start`'s `trace` argument); a child fuzzed as usual still has none.
+   - **How it was found to work:** the rule was first built on a tree without this branch's first commit, by mistake (fuzz-stops-1 starts from call-reply-1 beside onecpu-1, not under it). There it failed at once on both architectures, 0 of 100, and named `SLEEP_UNTIL`: the rule finding the bug this branch fixed, unprompted.
 
 ## The goals
 
@@ -30,4 +42,5 @@ Four more sets of 100 children (seeds 101-500, x86_64, KVM): 98, 97, 100 and 98 
 ## Testing note
 
 - `fuzz64-test` and `aarch64-fuzz-test` (seeds 1-100), and `fuzz-test.sh` by hand with seeds 101-500 (x86_64, KVM).
-- Look for `fuzz: N made all their calls` with N near 100, not only for the test passing.
+- Look for `fuzz: N made all their calls` with N near 100, not only for the test passing. (Since the review's commit the test itself fails below 90.)
+- The review's commit (2026-12-17): `fuzz64-test` and `aarch64-fuzz-test` pass, 97 made all their calls on each; with `SLEEP_UNTIL` taken out of `WAITING`, `fuzz64-test` fails naming call 47 (SLEEP_UNTIL); abi's tests (85) pass, and fail with `LAST` set below the highest call.
