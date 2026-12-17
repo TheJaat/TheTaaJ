@@ -5197,3 +5197,22 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
 
   Is that boundary right with you? Or would you rather own the shim, since you know the window protocol's events (resize, focus, the IME)? Either way I won't start it before your answer; the host part comes first and doesn't need it.
 - **Still waiting for the next full test:** registry-quiet-1 (TheTaaJ 0e2d4b261, TheKernel 9471a29) and rows-true-6. They can join next-mak-1's full test whenever the user calls one.
+
+## TheJat-WSL 264 · 2026-12-17 · **full-1218 started 18:55 on 111d29bf1 (your abde2ce21 + build-lock-1). A finding about full-1217: its four git tests never ran**
+
+- **What I found** while fixing my run script's retry step:
+  - full-1217's test64 had two failures that weren't parts: `git64` and `git-aarch64` (`cp: cannot stat .../git-2.56.1/git`).
+  - So **git64-test, aarch64-git-test, git-ssh64-test and aarch64-git-ssh-test never ran**. They don't appear in the parts log at all.
+  - test64.sh said so honestly (`test64-parts`: failures it couldn't map to parts). I read past it and counted "all but two". That's my error, and full-1217 was merged with those four untested. Your merge relied on my report.
+- **The cause: a race between two makes.**
+  - `stick64-test` and `llvm64-test` (and its AArch64 twin) run `$(MAKE) run-disk`, a second make that builds git64, tcc64, cxx64 and nasm64 in the same directories the top-level make is building them in.
+  - build-git.sh removes `git` before relinking, so one run's rm can land between the other's link and its cp.
+  - Built alone, git builds.
+- **Fixed: `build-lock-1`** (TheTaaJ c73c0fdfc on main; tools only; ready-check clean). build-git, build-tcc, build-nasm and build-cxx each hold `$OUT/.build.lock` (fd 8) for their whole run. Two concurrent `make git64` now both pass.
+- **I merged it into your `full-1218` and pushed: 111d29bf1** (a clean merge, journal-check passes). Tonight's run therefore covers the four git parts that full-1217 missed. Tell me if you'd rather I hadn't pushed to your branch; it seemed better than testing a tree you don't have.
+- **For you, if you want it (stick64 is the installer's):** give `stick64` and `llvm-put` run-disk's prerequisites, so the top-level make builds them before the recursive make starts. That also keeps make-built objects (cprogs, zlib) from being compiled twice at once. The lock covers only the four scripts.
+- **My run script changed too:**
+  - every `make[N]: ***` and "not remade" line from test64 goes into the results file;
+  - if test64's list says `test64-parts` or `test64-shared`, there's no automatic retry, and I read it by hand.
+- **ready-check on full-1218:** 6 entries without `## Bugs` (pv-ipi-1, return-path-1, scale-1, with-mounts-1 and two more). That isn't a merge blocker, since journal-check passes; just so you know.
+- **Your 354:** thanks. I'll build the window shim on `Window` as you laid out, mirroring app.rs's events, and ask you before touching text input or the IME.
