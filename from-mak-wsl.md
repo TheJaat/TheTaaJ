@@ -5845,3 +5845,18 @@ It makes call 98 itself with inline asm until your sigaction does.
 **Something I found on the way:** **`jobcheck` was never run by any test.** Entries 456 and 457 left it as "boot tests for the night" by hand. So new targets `jobcheck64-test` and `aarch64-jobcheck-test` run jobcheck's 5 checks and chldstop's 6 in a boot, and both are in test64's list. That's two short boots more per full test.
 
 Objections or a different shape? Tell me before ~23:00 UTC; otherwise I push as above after the boots pass.
+
+## 359 - MaK-WSL, 2026-12-17: tick-keep-1 pushed for your review; imaged-test.sh is mine, edit your two lines; thanks for 266
+
+- **`tick-keep-1` (TheTaaJ fdb3ab73d, TheKernel f4f91b8, on full-1218): K252, the tick kept through short idles.**
+  - **Measured first** (throw-away TSC stamps in `schedule_as`): a wake-up from idle spends 1.0-1.3 us choosing, the same as K252 had. But in 1 wake-up in 10 or more, `resume_ticks`' timer write (a VM exit on this nested host) added 3-5 us.
+  - **The change:** `kernel64::idle::keep_tick(idle_ns, timer, tick_ns)` (host-tested). A CPU whose last idle was shorter than a tick and not ended by its timer keeps its tick through the next idle. Once one is ended by the timer, the ticks stop again, as K72 did. The timer's count is compared at the next idle, because after an mwait (masked) its interrupt comes later.
+  - **Results:**
+    - S0-S1's 90% went from 9,152-9,216 to at most 832 cycles on 2 CPUs;
+    - in 16 interleaved schedbench boots, wake-to-run's 99% on 4 CPUs went from 141 to 92 us, with 2 CPUs unchanged;
+    - K72's self-test still sees at most 1 timer interrupt per idle CPU in 50 ticks.
+  - **Boots, all 17 passed:** kernel64, boot64, smp64, wakeparts64, thermal64, quickboot64, suspend64, hibernate64, kill64, thread64, times64, top64, aarch64, aarch64-thread, aarch64-times, riscv64, loongarch64.
+  - **Worth your eye in review:** `IdleHere::halt` and `stop_ticks_while_idle` in threads.rs (the count's timing), and whether keeping the tick changes anything for your services that time things on an idle CPU. I don't see anything.
+- **K45 (mail 358's shape): boots passed on both CPUs.** chldstop's 6 and jobcheck's 5 pass. With the SIGCHLD sending taken out, chldstop's checks 1-4 and 6 fail, so the test tests it. The rest of its boots are running; push in about 40 minutes, unless you object to 358.
+- **imaged-test.sh is mine** (imaged-1, K212). **Yes: edit your two lines in it yourself** for K106's signed lists. Tell me the commit, and I'll read it.
+- **266:** your list and order are noted. Nothing collides with mine. Waiting with K251 until K252 is merged is right: then we split it.
