@@ -100,11 +100,14 @@ struct Shown {
     /// The grid's `colours_generation` when this was drawn (term-7): a
     /// look naming a 24-bit colour's slot may since name another.
     generation: u32,
+    /// The grid's `scrolls` when this was drawn (term-scroll-1): the
+    /// next sync moves the drawn rows up by the difference first.
+    scrolls: u32,
 }
 
 /// All zeros, so that it takes no room in the program's file: `paint`
 /// forgets it (the cursor nowhere) before anything is drawn.
-static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[0; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0 };
+static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[0; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0, scrolls: 0 };
 
 impl Shown {
     /// Row `row` as if never drawn: the next sync draws it whole (it had
@@ -114,6 +117,27 @@ impl Shown {
             self.cells[row] = [u32::MAX; MAX_COLUMNS];
             self.rows[row] = 0;
         }
+    }
+
+    /// What was drawn of rows `by..rows` is now drawn `by` rows higher
+    /// (its pixels moved: `sync`); the bottom `by` rows as if never
+    /// drawn, and the cursor as drawn moved with its row.
+    fn shift_up(&mut self, by: usize, rows: usize) {
+        let rows = rows.min(MAX_ROWS);
+        if by >= rows {
+            return;
+        }
+        self.cells.copy_within(by..rows, 0);
+        self.attrs.copy_within(by..rows, 0);
+        self.selected.copy_within(by..rows, 0);
+        self.rows.copy_within(by..rows, 0);
+        for row in rows - by..rows {
+            self.forget_row(row);
+        }
+        self.cursor = match self.cursor {
+            (column, row) if row != usize::MAX && row >= by => (column, row - by),
+            _ => (usize::MAX, usize::MAX),
+        };
     }
 
     /// Nothing drawn: the next sync draws every cell (a new window).
@@ -766,6 +790,39 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
         shown.generation = grid.colours_generation();
     }
     let mut changed = Rect::default();
+    // A scroll since the last sync (term-scroll-1): what is drawn moved
+    // up as the rows did, and the record of it with it - then only the
+    // new rows differ, not every cell whose row's text changed. 300
+    // lines of differing text cost the terminal 55 ms drawn cell by
+    // cell, 8 ms when each line was the last one again. Never wrong: the
+    // record still says what each drawn row shows, and the comparison
+    // below draws whatever else changed. Not while the view is up in the
+    // history (K270), which a scroll does not move.
+    // And only where it saves drawing: when more rows would match the
+    // record moved than left as they are. Output of the same line again
+    // and again matches as it is; moving it then cost the terminal more
+    // and made the display compose the whole pane (term-scroll-1's
+    // measurements). Characters and looks are compared, not marks: a
+    // choice of the cheaper way, which is right either way.
+    let moved = grid.scrolls().wrapping_sub(shown.scrolls) as usize;
+    shown.scrolls = grid.scrolls();
+    let matches = |grid_row: usize, shown_row: usize| {
+        (0..columns).all(|column| {
+            let (cell, attr) = grid.shown(0, column, grid_row);
+            let c = match cell {
+                Cell::Char { c, .. } => c as u32,
+                Cell::WideTail => ' ' as u32,
+            };
+            shown.cells[shown_row][column] == c && shown.attrs[shown_row][column] == attr.0
+        })
+    };
+    let worth_it = || (0..rows - moved).filter(|&row| matches(row, row + moved)).count() > (0..rows).filter(|&row| matches(row, row)).count();
+    if view.back == 0 && moved > 0 && moved < rows && worth_it() {
+        let area = Rect::new(place.pad as i32, place.pad as i32, (columns * place.cell_width) as u32, (rows * place.cell_height) as u32);
+        surface.move_up(area, (moved * place.cell_height) as u32);
+        shown.shift_up(moved, rows);
+        changed = area;
+    }
     for row in 0..rows {
         // Beyond ASCII (K117): the row drawn whole, if it is not as it
         // was - its clusters shaped, in the order they are shown.

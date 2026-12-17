@@ -970,6 +970,54 @@ pub fn call(
     Ok(((packed & 0xffff_ffff) as usize, (packed >> 32) as usize))
 }
 
+/// What a `call_reply` that failed had done: whether its request was
+/// sent (its handles then moved with it, and the answer still to come
+/// at the reply end) - so that a caller neither sends it again nor
+/// closes handles it no longer holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallReplyError {
+    pub error: Error,
+    pub sent: bool,
+}
+
+/// Sends a request on `channel` and waits for the next message at
+/// `reply_end`, in one call (CHANNEL_CALL_REPLY, call-reply-1): as
+/// `send`, then `receive` at another end - for a server many share a
+/// channel to, the request carrying the far end of `reply_end`'s
+/// channel. The server is woken onto this CPU, and the answer back
+/// (K192, K199). Until `deadline`, if there is one. Not restarted after
+/// a signal: an error with `sent` says to wait with `receive` instead.
+pub fn call_reply(
+    channel: Handle,
+    request: &[u8],
+    handles: &[Handle],
+    reply_end: Handle,
+    reply: &mut [u8],
+    reply_handles: &mut [Handle],
+    deadline: Option<u64>,
+) -> Result<(usize, usize), CallReplyError> {
+    let mut words: [u64; abi::CALL_REPLY_REQUEST_WORDS] = [
+        request.as_ptr() as u64,
+        request.len() as u64,
+        handles.as_ptr() as u64,
+        handles.len() as u64,
+        reply.as_mut_ptr() as u64,
+        reply.len() as u64,
+        reply_handles.as_mut_ptr() as u64,
+        reply_handles.len() as u64,
+        deadline.unwrap_or(abi::wait::FOREVER),
+        0,
+    ];
+    let made = syscall(call::CHANNEL_CALL_REPLY, channel, words.as_mut_ptr() as u64, reply_end);
+    // The kernel wrote the last word; read it as memory it changed.
+    // SAFETY: a live local array, in bounds.
+    let sent = unsafe { core::ptr::read_volatile(&words[abi::CALL_REQUEST_WORDS]) } == 1;
+    match abi::decode(made) {
+        Ok(packed) => Ok(((packed & 0xffff_ffff) as usize, (packed >> 32) as usize)),
+        Err(error) => Err(CallReplyError { error, sent }),
+    }
+}
+
 /// As `object_wait_until` (or `object_wait`, with no deadline), but a
 /// signal that runs a handler ends the wait: `Err(Interrupted)`, after
 /// the handler ran. For the calls POSIX says fail with EINTR whatever

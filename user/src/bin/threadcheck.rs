@@ -94,10 +94,144 @@ fn main() -> i64 {
     // must not hide it.
     shared_futexes();
     robust_lists();
+    call_reply();
     lent_priority();
     classes();
     client_pays();
     0
+}
+
+/// CHANNEL_CALL_REPLY (call-reply-1): a request on a channel every
+/// client shares, its answer at an end of the caller's own whose far end
+/// the request carries - as libc asks init. Every way it can end, each
+/// against what a send and then a receive would do (TheJat-WSL's rules,
+/// mailbox 244): a send that fails waits for nothing and leaves the
+/// handles with the caller; a request sent stays sent whatever the wait
+/// does, and says so.
+fn call_reply() {
+    use taaj::{CallReplyError as Failed, Error};
+    let ticks = || taaj::ticks();
+    // Nothing waiting at `end`, now.
+    let empty = |end: taaj::Handle| matches!(taaj::object_wait_until(&[end], ticks()), Ok(None));
+    let (shared, server) = taaj::channel_create().expect("the shared channel");
+    let mut reply = [0u8; 16];
+    let mut got = [0u64; 1];
+
+    // 1. Answered: the server takes the request and its handle, and
+    // answers on that handle.
+    let serving = taaj::thread::spawn(move || {
+        let mut request = [0u8; 16];
+        let mut handles = [0u64; 1];
+        for _ in 0..2 {
+            let (n, count) = taaj::receive(server, &mut request, &mut handles).expect("a request");
+            assert_eq!((&request[..n], count), (&b"Q"[..], 1), "the request and its answer channel");
+            taaj::send(handles[0], b"A", &[]).expect("the answer");
+            taaj::close(handles[0]).expect("closed");
+        }
+    })
+    .expect("the server");
+    let (mine, theirs) = taaj::channel_create().expect("an answer channel");
+    assert_eq!(taaj::call_reply(shared, b"Q", &[theirs], mine, &mut reply, &mut got, None), Ok((1, 0)));
+    assert_eq!(reply[0], b'A');
+    // The same through a send and a receive.
+    let (mine2, theirs2) = taaj::channel_create().expect("an answer channel");
+    taaj::send(shared, b"Q", &[theirs2]).expect("sent");
+    assert_eq!(taaj::receive(mine2, &mut reply, &mut got), Ok((1, 0)));
+    assert_eq!(reply[0], b'A', "a send and a receive answered the same");
+    serving.join();
+    taaj::close(mine2).expect("closed");
+
+    // 2. Refused before anything is sent: a channel without SEND, a reply
+    // end without RECEIVE, a number that is no handle. The handle the
+    // request would carry is still the caller's, and the server has
+    // nothing.
+    // (Case 1's handle went with its request: a new pair here.)
+    let (mine, theirs) = taaj::channel_create().expect("an answer channel");
+    let receive_only = taaj::duplicate(shared, taaj::rights::RECEIVE).expect("a copy that cannot send");
+    let send_only = taaj::duplicate(mine, taaj::rights::SEND).expect("a copy that cannot receive");
+    for (what, channel, end, error) in [
+        ("a channel it cannot send on", receive_only, mine, Error::AccessDenied),
+        ("a reply end it cannot receive at", shared, send_only, Error::AccessDenied),
+        ("a channel that is no handle", 0x7777_0001, mine, Error::InvalidHandle),
+        ("a reply end that is no handle", shared, 0x7777_0001, Error::InvalidHandle),
+    ] {
+        let made = taaj::call_reply(channel, b"Q", &[theirs], end, &mut reply, &mut got, None);
+        assert_eq!(made, Err(Failed { error, sent: false }), "{what}");
+        assert!(empty(server), "{what}: a request was left behind");
+    }
+    // The two-call form: the send fails the same way...
+    assert_eq!(taaj::send(receive_only, b"Q", &[]), Err(Error::AccessDenied));
+    // ...but a reply end that cannot receive is found only after the
+    // send there; call_reply finds it first, and sends nothing.
+    taaj::close(receive_only).expect("closed");
+    taaj::close(send_only).expect("closed");
+
+    // 3. The server gone: PeerClosed, not sent, as a send's.
+    let (gone, far) = taaj::channel_create().expect("a channel");
+    taaj::close(far).expect("closed");
+    assert_eq!(taaj::send(gone, b"Q", &[]), Err(Error::PeerClosed));
+    assert_eq!(taaj::call_reply(gone, b"Q", &[theirs], mine, &mut reply, &mut got, None), Err(Failed { error: Error::PeerClosed, sent: false }));
+    taaj::close(gone).expect("closed");
+
+    // 4. The server's queue full: QueueFull, not sent.
+    let (full, far) = taaj::channel_create().expect("a channel");
+    while taaj::send(full, b"x", &[]).is_ok() {}
+    assert_eq!(taaj::send(full, b"Q", &[]), Err(Error::QueueFull));
+    assert_eq!(taaj::call_reply(full, b"Q", &[theirs], mine, &mut reply, &mut got, None), Err(Failed { error: Error::QueueFull, sent: false }));
+    taaj::close(full).expect("closed");
+    taaj::close(far).expect("closed");
+    // After all the refusals the handle is still the caller's, and works.
+    taaj::send(theirs, b"still mine", &[]).expect("the handle a refused call would have carried");
+    assert_eq!(taaj::receive(mine, &mut reply, &mut got), Ok((10, 0)));
+
+    // 5. No answer by the deadline: TimedOut, sent - and the request is
+    // there for the server, with its handle.
+    assert_eq!(taaj::call_reply(shared, b"Q", &[theirs], mine, &mut reply, &mut got, Some(ticks() + 3)), Err(Failed { error: Error::TimedOut, sent: true }));
+    let mut request = [0u8; 16];
+    let mut carried = [0u64; 1];
+    assert_eq!(taaj::receive_until(server, &mut request, &mut carried, ticks()), Ok((1, 1)), "the request stayed sent");
+    // Answered late: the answer waits at the reply end, received there.
+    taaj::send(carried[0], b"late", &[]).expect("a late answer");
+    assert_eq!(taaj::receive(mine, &mut reply, &mut got), Ok((4, 0)));
+    // The same through a send and a receive with a deadline.
+    taaj::send(shared, b"Q", &[carried[0]]).expect("sent");
+    assert_eq!(taaj::receive_until(mine, &mut reply, &mut got, ticks() + 3), Err(Error::TimedOut));
+    assert_eq!(taaj::receive_until(server, &mut request, &mut carried, ticks()), Ok((1, 1)));
+
+    // 6. The server takes the request and drops its answer channel:
+    // PeerClosed, sent.
+    let dropping = taaj::thread::spawn(move || {
+        let mut request = [0u8; 16];
+        let mut handles = [0u64; 1];
+        taaj::receive(server, &mut request, &mut handles).expect("a request");
+        taaj::close(handles[0]).expect("dropped, unanswered");
+    })
+    .expect("a server that drops it");
+    let (lone, lone_far) = taaj::channel_create().expect("an answer channel");
+    assert_eq!(taaj::call_reply(shared, b"Q", &[lone_far], lone, &mut reply, &mut got, None), Err(Failed { error: Error::PeerClosed, sent: true }));
+    dropping.join();
+    taaj::close(lone).expect("closed");
+
+    // 7. An answer bigger than the buffer: BufferTooSmall, sent - and the
+    // answer stays, for a receive with room.
+    let big = taaj::thread::spawn(move || {
+        let mut request = [0u8; 16];
+        let mut handles = [0u64; 1];
+        taaj::receive(server, &mut request, &mut handles).expect("a request");
+        taaj::send(handles[0], &[7u8; 64], &[]).expect("a big answer");
+        taaj::close(handles[0]).expect("closed");
+    })
+    .expect("a server with a big answer");
+    let mut small = [0u8; 8];
+    assert_eq!(taaj::call_reply(shared, b"Q", &[carried[0]], mine, &mut small, &mut got, None), Err(Failed { error: Error::BufferTooSmall, sent: true }));
+    big.join();
+    let mut room = [0u8; 64];
+    assert_eq!(taaj::receive(mine, &mut room, &mut got), Ok((64, 0)), "the answer kept");
+
+    taaj::close(mine).expect("closed");
+    taaj::close(shared).expect("closed");
+    taaj::close(server).expect("closed");
+    println!("threadcheck: call_reply - answered, refused before sending (4 ways), peer gone, queue full, timed out, dropped, too big: all as a send and a receive, all passed");
 }
 
 /// The pages of `COW`: a program's initialised data, in its file.

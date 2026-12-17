@@ -297,6 +297,24 @@ impl<'a> Surface<'a> {
         &mut self.pixels[start..start + count as usize]
     }
 
+    /// The part of `rect` on the surface moved up by `by` rows, within
+    /// itself: each row takes the pixels of the row `by` below it. The
+    /// bottom `by` rows keep what they had - the caller draws them. A
+    /// terminal's scroll (term-scroll-1): a line's pixels moved, not
+    /// drawn again glyph by glyph. Nothing if `by` is not less than the
+    /// part's height.
+    pub fn move_up(&mut self, rect: Rect, by: u32) {
+        let area = rect.clip(&self.bounds());
+        if area.is_empty() || by >= area.height {
+            return;
+        }
+        let (x, width) = (area.x as usize, area.width as usize);
+        for y in area.y as usize..(area.y as usize + (area.height - by) as usize) {
+            let from = (y + by as usize) * self.stride + x;
+            self.pixels.copy_within(from..from + width, y * self.stride + x);
+        }
+    }
+
     /// Fills the part of `rect` that is on the surface.
     pub fn fill(&mut self, rect: Rect, pixel: u32) {
         let area = rect.clip(&self.bounds());
@@ -390,6 +408,15 @@ impl<'a> Surface<'a> {
     /// part of a desktop (K127's zoom), or `copy_scaled`'s.
     pub fn copy_scaled_at(&mut self, source: &Image, from: Rect, scale: u32, x: i32, y: i32) {
         let scale = scale.max(1);
+        // Scale 1 - every screen but a HiDPI one - is a plain copy: whole
+        // rows at a time (`copy`), not a pixel and two divisions at a
+        // time. The display presents through here: a 1024x768 screen
+        // took about 2 ms the slow way, under 0.4 ms this way
+        // (display-present-1).
+        if scale == 1 {
+            self.copy(source, from, x, y);
+            return;
+        }
         // How far everything moves, from the rectangle as asked (as
         // `copy`): a corner off the source does not move the rest.
         let (fx, fy) = (from.x, from.y);
@@ -405,12 +432,22 @@ impl<'a> Surface<'a> {
             from.height.saturating_mul(scale),
         );
         let to = landed.clip(&self.bounds());
+        // Where a row starts in the source, and how far into that first
+        // source pixel's `scale` copies: `to` is cut from `landed`, so
+        // never left of it. Then a count, not a division, per pixel.
+        let skipped = i64::from(to.x) - i64::from(landed.x);
+        let (first, into) = ((i64::from(from.x) + skipped / s) as usize, (skipped % s) as u32);
         for py in to.y..to.y + to.height as i32 {
             let sy = (i64::from(from.y) + (i64::from(py) - i64::from(landed.y)) / s) as usize;
-            let line = self.row(to.x, py, to.width);
-            for (n, pixel) in line.iter_mut().enumerate() {
-                let sx = (i64::from(from.x) + (i64::from(to.x) + n as i64 - i64::from(landed.x)) / s) as usize;
-                *pixel = source.pixels[sy * source.stride + sx];
+            let source_row = &source.pixels[sy * source.stride..];
+            let (mut sx, mut copies) = (first, into);
+            for pixel in self.row(to.x, py, to.width) {
+                *pixel = source_row[sx];
+                copies += 1;
+                if copies == scale {
+                    copies = 0;
+                    sx += 1;
+                }
             }
         }
     }
@@ -1010,6 +1047,81 @@ mod tests {
         // A glyph of no width (a space): nothing drawn.
         surface.coverage_rgb(0, 0, 0, &[], 0xFFFFFF, &xrgb);
         assert_eq!(pixels, [0xFF0000, 0x0000FF]);
+    }
+
+    /// What `copy_scaled_at` does, pixel by pixel: the destination's
+    /// (px, py) shows the source's pixel (px - landed.x) / scale along
+    /// from the rectangle's corner - the definition the fast paths keep
+    /// to (display-present-1).
+    fn scaled_reference(pixels: &mut [u32], width: u32, height: u32, source: &Image, from: Rect, scale: u32, x: i32, y: i32) {
+        let s = i64::from(scale);
+        for py in 0..height as i64 {
+            for px in 0..width as i64 {
+                let (ox, oy) = (px - i64::from(x), py - i64::from(y));
+                if ox < 0 || oy < 0 || ox >= i64::from(from.width) * s || oy >= i64::from(from.height) * s {
+                    continue;
+                }
+                let (sx, sy) = (i64::from(from.x) + ox / s, i64::from(from.y) + oy / s);
+                if sx < 0 || sy < 0 || sx >= i64::from(source.width) || sy >= i64::from(source.height) {
+                    continue;
+                }
+                pixels[(py * i64::from(width) + px) as usize] = source.pixels[sy as usize * source.stride + sx as usize];
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_copies_match_the_pixel_by_pixel_definition() {
+        // A 7x5 source in a wider stride; rectangles inside it, across
+        // its edges and off it; landing inside the 11x9 surface, across
+        // its edges and off it; scales 1 to 4.
+        let source_pixels: Vec<u32> = (1..=9 * 5).collect();
+        let source = Image::new(&source_pixels, 7, 5, 9).unwrap();
+        let mut cases = 0;
+        for scale in 1..=4u32 {
+            for &(fx, fy, fw, fh) in &[(0, 0, 7, 5), (2, 1, 3, 3), (-2, -1, 4, 3), (5, 3, 4, 4), (1, 4, 6, 1), (9, 9, 2, 2)] {
+                for &(x, y) in &[(0, 0), (3, 2), (-5, -3), (8, 7), (-1, 6), (12, 0)] {
+                    let from = Rect::new(fx, fy, fw, fh);
+                    let mut want = vec![99u32; 11 * 9];
+                    scaled_reference(&mut want, 11, 9, &source, from, scale, x, y);
+                    let mut pixels = vec![99u32; 11 * 9];
+                    let mut surface = Surface::new(&mut pixels, 11, 9, 11).unwrap();
+                    surface.copy_scaled_at(&source, from, scale, x, y);
+                    assert_eq!(pixels, want, "scale {scale}, from {from:?}, to ({x}, {y})");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 4 * 6 * 6);
+    }
+
+    #[test]
+    fn moving_up_takes_each_row_from_below_within_the_rectangle() {
+        // A 4x5 surface (stride 5), rows numbered by tens, columns by ones.
+        let mut pixels: Vec<u32> = (0..5 * 5).map(|n| (n / 5) * 10 + n % 5).collect();
+        let mut surface = Surface::new(&mut pixels, 4, 5, 5).unwrap();
+        // Columns 1-2 of rows 1-4, up by 2: rows 1-2 take rows 3-4.
+        surface.move_up(Rect::new(1, 1, 2, 4), 2);
+        #[rustfmt::skip]
+        let want = [
+             0,  1,  2,  3,  4,
+            10, 31, 32, 13, 14,
+            20, 41, 42, 23, 24,
+            30, 31, 32, 33, 34,
+            40, 41, 42, 43, 44,
+        ];
+        assert_eq!(pixels, want);
+        // Cut to the surface (the stride's fifth column is not on it);
+        // as tall a move as the part, or taller: nothing.
+        let mut pixels: Vec<u32> = (0..5 * 5).map(|n| (n / 5) * 10 + n % 5).collect();
+        let before = pixels.clone();
+        let mut surface = Surface::new(&mut pixels, 4, 5, 5).unwrap();
+        surface.move_up(Rect::new(0, 0, 9, 3), 3);
+        surface.move_up(Rect::new(0, 3, 4, 9), 5);
+        assert_eq!(pixels, before);
+        let mut surface = Surface::new(&mut pixels, 4, 5, 5).unwrap();
+        surface.move_up(Rect::new(2, -1, 9, 3), 1);
+        assert_eq!(&pixels[..5], &[0, 1, 12, 13, 4]);
     }
 
     #[test]

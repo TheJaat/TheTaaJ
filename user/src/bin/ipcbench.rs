@@ -58,6 +58,13 @@ const CALLS: u8 = b'C';
 /// with a pool of that many (K73), until POOL_END.
 const POOL: u8 = b'P';
 const POOL_END: u8 = b'X';
+/// A channel end comes with it, shared as init's request channel is:
+/// each request on it carries the end to answer on (call-reply-1). The
+/// server closes that end as soon as it has answered, as init does.
+const ANSWERS: u8 = b'A';
+/// The same, but each answered end is closed only after the next wait:
+/// the wait is the server's next system call (call-reply-1's journal).
+const ANSWERS_WAIT_FIRST: u8 = b'W';
 
 /// Clients at once, and each one's requests, for the pool.
 const CLIENTS: usize = 4;
@@ -98,6 +105,8 @@ fn serve(requests: Handle, replies: Handle) {
                 let _ = send(replies, &sum.to_le_bytes(), &[]);
             }
             Some(CALLS) if count == 1 => serve_calls(handles[0]),
+            Some(ANSWERS) if count == 1 => serve_answers(handles[0], false),
+            Some(ANSWERS_WAIT_FIRST) if count == 1 => serve_answers(handles[0], true),
             Some(POOL) if length == 2 && count > 0 => {
                 pool = serve_pool(&handles[..count], message[1] as usize);
                 let _ = send(replies, b"ok", &[]);
@@ -216,6 +225,64 @@ fn serve_calls(channel: Handle) {
     let _ = taaj::close(channel);
 }
 
+/// Answers each request on `shared` on the channel end it carries, as
+/// init answers a start: waited for as init waits (OBJECT_WAIT, then
+/// the receive), until `shared` closes. `wait_first`: the answered end
+/// is closed after the next wait, not before it. The kernel holds a
+/// caller on the server's CPU only until the end of the server's next
+/// system call after the answer (K199): a close there lets the caller
+/// go to another CPU before the server waits.
+fn serve_answers(shared: Handle, wait_first: bool) {
+    let mut message = [0u8; 16];
+    let mut carried = [0u64; 1];
+    let mut answered: Option<Handle> = None;
+    while matches!(taaj::object_wait_until(&[shared], abi::wait::FOREVER), Ok(Some(_))) {
+        if let Some(end) = answered.take() {
+            let _ = taaj::close(end);
+        }
+        match taaj::receive(shared, &mut message, &mut carried) {
+            Ok((length, 1)) => {
+                let _ = send(carried[0], &message[..length], &[]);
+                if wait_first {
+                    answered = Some(carried[0]);
+                } else {
+                    let _ = taaj::close(carried[0]);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    if let Some(end) = answered {
+        let _ = taaj::close(end);
+    }
+    let _ = taaj::close(shared);
+}
+
+/// Round trips of 16 bytes in init's shape (call-reply-1): a channel of
+/// the caller's own made for each, its far end sent with the request on
+/// `shared`, the answer received at the near end - as a send and then a
+/// receive, or as one channel_call_reply (`one`). Their times in ns.
+fn answered(shared: Handle, one: bool) -> Option<Vec<u64>> {
+    let mut request = [0u8; 16];
+    request[0] = ROUND_TRIP;
+    let mut reply = [0u8; 16];
+    let mut times = Vec::with_capacity(ROUND_TRIPS);
+    for _ in 0..ROUND_TRIPS {
+        let start = taaj::monotonic_ns();
+        let (mine, theirs) = taaj::channel_create().ok()?;
+        if one {
+            taaj::call_reply(shared, &request, &[theirs], mine, &mut reply, &mut [], None).ok()?;
+        } else {
+            send(shared, &request, &[theirs]).ok()?;
+            taaj::receive(mine, &mut reply, &mut []).ok()?;
+        }
+        let _ = taaj::close(mine);
+        times.push(taaj::monotonic_ns() - start);
+    }
+    Some(times)
+}
+
 /// Round trips of 16 bytes on one channel as channel_call's (K61); their
 /// times in ns.
 fn calls(channel: Handle) -> Option<Vec<u64>> {
@@ -325,6 +392,30 @@ fn all() -> i64 {
         _ => println!("ipcbench: the round trips on one channel failed"),
     }
     let _ = taaj::close(mine);
+
+    // 1c. In init's shape (call-reply-1): a shared request channel, an
+    // answer channel of the caller's own each time - a send and a
+    // receive, then one channel_call_reply; with a server that closes
+    // the answered end at once, then one that waits first.
+    for (kind, server) in [(ANSWERS, "closes, then waits"), (ANSWERS_WAIT_FIRST, "waits, then closes")] {
+        let Ok((shared, theirs)) = taaj::channel_create() else {
+            eprintln!("ipcbench: no channels");
+            return 1;
+        };
+        if send(to_it, &[kind], &[theirs]).is_err() {
+            eprintln!("ipcbench: the shared channel could not be sent");
+            return 1;
+        }
+        match (answered(shared, false), answered(shared, true)) {
+            (Some(mut two), Some(mut one)) => {
+                let (two_median, two_p99) = spread(&mut two);
+                let (median, p99) = spread(&mut one);
+                println!("ipcbench: round trip, two programs, init's shape (an answer channel each; the server {server}): send and receive median {two_median} ns, 99% {two_p99} ns; channel_call_reply median {median} ns, 99% {p99} ns");
+            }
+            _ => println!("ipcbench: the round trips in init's shape failed"),
+        }
+        let _ = taaj::close(shared);
+    }
 
     // 2. Round trips, to a thread of this program.
     let (Ok((to_thread, thread_requests)), Ok((thread_replies, from_thread))) = (taaj::channel_create(), taaj::channel_create()) else {
