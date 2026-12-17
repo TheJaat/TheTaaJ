@@ -85,6 +85,23 @@ All of it is in `taajfs/src/cache.rs`.
 
 On two CPUs, starts are 2-3 times faster. On one CPU, about the same: that machine is busy the whole time on main too ("the one CPU worked for 0.10 s in all"), so the disk wait was hidden behind other work. See "Found, not fixed".
 
+**A correction: how much of this is the cache (measured after the first push, 2026-12-17).** The chello on the test disk (`build/serial64.log.disk`, `bin/chello`, a disk many tests have written) is laid out in pieces. The same binary, taken out and written back in place with `tfstool rm` and `put`, on main's file service with no data cache (2 CPUs, six starts each):
+
+| chello on the disk | read_into (µs) |
+|---|---|
+| as the test disk has it | 1279, 2310, 8180, 1472, 3794, 2166 |
+| rewritten in place, boot 1 | 451, 3351, 553, 332, 5213, 417 |
+| rewritten in place, boot 2 | 507, 6693, 8029, 7846, 391, 533 |
+| a fresh copy at the disk's root | 160-300 from the first start |
+| kept by this cache (from the second start) | 160-310 |
+
+So "1.0-5.5 ms on main" above was partly the file's layout.
+- Against a fragmented file, the cache saves 1-5 ms a start.
+- Against one laid out in a piece, it saves the 0.2-0.3 ms of the read itself, and the reads of 3-8 ms that came about one start in three under KVM. Those never come from memory.
+- On a real disk each request costs more than in this host's page cache, so the gain there should lie between the two.
+
+That a program written to a busy disk lands in so many pieces is itself worth a look: TaajFS's allocator (TheJat-WSL's, told in mail 328).
+
 **The big read:** a 10 MiB file (more than the 7.3 MiB share of that boot's 3732-block cache), read whole by `wc -c` twice between chello starts, on 2 CPUs:
 - chello's read_into: 1.26 ms cold, then 0.28, 0.31, 0.28 ms, the last two each after a whole 10 MiB read;
 - the program read twice stayed protected. The host test `a_big_read_once_does_not_push_out_a_program_read_twice` checks the same.
