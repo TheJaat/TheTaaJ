@@ -43,6 +43,15 @@ These figures are estimates; this machine cannot measure them (below).
 
 sched-28 named `set_io_bitmap`'s copy as a suspect in a switch's address-space part. Under QEMU the virtio disk's ports are at 0xc000, so blk's bitmap is 6160 bytes, copied at each switch to it and filled at each switch away. Timed in a boot, throw-away patch, one CPU, KVM: 12,339 calls during boot, three batches of 24 starts and two `cat`s of 94 KB. Nearly all moved bytes: a mean of 387-482 cycles, 0.13-0.17 µs. About 2 ms in all, next to disk requests of hundreds of µs. Not worth a change; noted here so it is not measured again.
 
+## Bugs
+
+### 1. The PAT checks failed AArch64's typed session (found in review)
+
+- **Found by:** TheJat-WSL's review, mail 250, by reading. The two PAT lines added to `check-boot.sh` sat among the checks every architecture runs, after the PC-only block. Only x86's kernel prints `PAT: entry 1 write-combining`, so `aarch64-keys-test` (the AArch64 typed session, which runs `check-boot.sh` with `ARCH=aarch64`) would fail with "the kernel did not set its PAT". The full test would have failed.
+- **Why the tests here missed it:** this branch's list had `aarch64-test`, which does not run the typed session. `aarch64-keys-test` is a separate target.
+- **Fix (committed on `fb-wc-2`, the top of this line of branches, 2026-12-17):** the two checks inside `if [ "$ARCH" = pc ]`.
+- **Proof:** aarch64-keys-test passes with it; boot64-test and smp64-test still check the PAT on the PC.
+
 ## Goals kept
 
 | goal | how |

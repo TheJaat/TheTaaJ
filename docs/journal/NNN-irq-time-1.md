@@ -62,6 +62,13 @@ The self-test in the boots: 5 timer interrupts in 41-42 ms took 55-444 us in the
 - **Fix:** the self-test says "not timed - the clock has not started" when `clock::started()` is false, and loongarch64-test accepts that line. The other three architectures must still give the timed line.
 - **Proof:** loongarch64-test passed; aarch64-test and riscv64-test passed again with the change.
 
+### 2. A handler begun before the clock started counted the whole uptime (found in review)
+
+- **Found by:** TheJat-WSL's review, mail 250: on LoongArch an interrupt can begin while `clock::monotonic` still reads 0 (the self-tests run before the clock starts, bug 1) and end after it has started. Its interrupt time was then `now - 0`, the whole uptime.
+- **Effect:** at most one interval, clamped (`charge` takes `interrupted.min(busy)`): a thread loses that interval's CPU time once. `irq_ns` is not shown yet, but step 2 (`ps`) would show it.
+- **Fix (committed on `fb-wc-2`, the top of this line of branches, 2026-12-17):** `IrqClock` treats a start of 0 as "began before the clock started": that stretch counts nothing (`elapsed`), and a `take` during it times the rest from a real reading.
+- **Proof:** the host test `a_handler_begun_before_the_clock_started_counts_nothing_of_that_stretch` (5 s begun at 0 counts 0; a take at 6000 then a leave at 6040 counts 40); loongarch64-test.
+
 ### Seen, not this branch's: a yield self-test failure on AArch64
 
 aarch64-test's first run failed one boot (fault-nx's): `yield did not hand over the CPU: [98, 98, 98, 97, 97, 97]` (`bbbaaa`). This change touches the virtual time a yield decides by, so it was checked rather than passed over. The AArch64 kernel was booted 120 times, 8 at once, with and without this change:
