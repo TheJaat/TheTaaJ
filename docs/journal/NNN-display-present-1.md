@@ -59,7 +59,11 @@ What a printed line still costs: term about 0.6 ms and the display about 0.55 ms
 
 ## Seen on the way
 
-- e1000 had 13-27 ms of CPU in each 24-start batch, in every boot, with no network traffic. Its driver polls once a tick (onecpu-1's trap 1). 0.5-1 ms per tick-equivalent is more than an idle poll of DMA memory should cost. It is listed as the next thing to look at (devices).
+- e1000 is charged 13-27 ms of CPU in each 24-start batch, in every boot, with no network traffic. Checked afterwards: **it is billing, not work.** QEMU's 82540EM here has no MSI and no pin the firmware routes, so the driver polls once a tick (`nic_service::serve_lines`), reading only DMA memory.
+  - Idle, the poll costs about 15 us a tick: 4-6 ms over 3 s of `sleep 3`, three boots.
+  - The same `sh n24` with the card left out (`QEMU_ARGS="-nic none"`, three interleaved pairs) took the same time: 0.10 s against 0.10-0.13 s with the card. On one CPU, where "worked" equals "took", 20 ms of real work would have shown as 20 ms more.
+  - The batch's summed CPU fell by 10-25 ms, with logd showing 1-8 ms in its place. Interrupt time is charged to whichever thread an interrupt finds running, as Linux does without IRQ time accounting, and the serial transmit interrupts (8-16 bytes each, about 14 us a byte under this KVM) are the biggest of these.
+  - Nothing to change in e1000. `ps` showing interrupt time apart would make this plain; that is noted, not done.
 
 ## Goals kept
 
