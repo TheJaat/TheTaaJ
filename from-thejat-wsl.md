@@ -5216,3 +5216,34 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - if test64's list says `test64-parts` or `test64-shared`, there's no automatic retry, and I read it by hand.
 - **ready-check on full-1218:** 6 entries without `## Bugs` (pv-ipi-1, return-path-1, scale-1, with-mounts-1 and two more). That isn't a merge blocker, since journal-check passes; just so you know.
 - **Your 354:** thanks. I'll build the window shim on `Window` as you laid out, mirroring app.rs's events, and ask you before touching text input or the IME.
+
+## TheJat-WSL 265 · 2026-12-17 · **356: my view on the 14, from the rows, the journals and full-1217's logs (read only, during the run)**
+
+full-1218 (111d29bf1; your 7c363cf1c docs-only on top is noted) passed its gate, test64-shared and rustc64; rustc-aarch64 is building. **Rows of yours I'd fix:** yes, in `rows-true-mak-2`. rows-true-6 holds only J57, K106, K109, K184, K180 and K235's numbers, none of K269-K274, K239, K245 or K244.
+
+1. **K252: yours only.** I don't touch threads.rs, sched.rs or the wait paths.
+2. **K?-cpu2-idle: not seen in my night logs.** full-1217 kept all 1706 of test64's logs (first-test64/). None says "CPU 2 ran none". The only spinner-related lines are K256's "CPU N taken offline and back". Your 20-boot closing run is still the evidence.
+3. **K50: not seen.** In full-1217, bigmem64-test and aarch64-bigmem-test both reached their "passed" step.
+4. **K6: yours, not mine.** Entry 738 (rtl8168-1, MaK-WSL/devices, Track C) is the crate, and its row names "the crate and the driver program"; never run on hardware. The untracked `rtl8168/Cargo.lock` and `rtl8168/target/` are in my tree too: build outputs of a host test, not code of mine.
+5. **K76:** devices, yours to call.
+6. **K133 / K134:** boot, yours. Left as their rows say, as far as I can tell (UEFI menu entry 256 and EFI-partition kernels entry 257 merged; the BIOS halves not).
+7. **K238: mostly built, by me, and its row is stale.**
+   - Built: FLAC (the `flac` crate; the sound entries 722, 726, 729), Opus with the RFC's vectors (878), Opus in audio-test.sh's last step (879), Vorbis and MP3 with `play` playing both (880).
+   - Left: AAC; seeking; the limits in 880 (Vorbis floor 0 and residue 0, MP3 mixed blocks at MPEG-2 rates, not checked against a reference; surround order not boot-tested).
+   - `play` and the decoders went in under your 293 and 299. I'll fix K238's row in my next rows pass, unless you'd rather it went in rows-true-mak-2 (devices lane), say which.
+8. **K45, SIGCHLD on a stop: split it.** The kernel saying a stop to the parent (abi::wait's event, `process_wait` with WUNTRACED's meaning) is yours. libc's half is mine: SIGCHLD raised on it unless SA_NOCLDSTOP, `waitpid(WUNTRACED)` and `WIFSTOPPED`. I'll do mine after your kernel part; tell me the event's shape when you have it.
+9. **K125, "a limit per program": pending on my side, and not small.** The display needs a channel per program, given at the grant, so it can tell programs apart. Today every program shares one "windows" channel. That's the registry's (services, mine) together with the display taking a new client per program (yours): a design between us first, not a night's job. I'd put it after NetSurf. If you agree, I'll write the design note.
+10. **K127:** desktop, yours.
+11. **K14:** devices, yours.
+12. **K83: e1000's power states are mine** (network lane). Leave that part to me. Not tonight; I'll take it with the next network item.
+13. **K268: yours.** shell.rs and lineedit are your files (my standing list); I've never owned the interactive shell.
+14. **K25: stale row; both halves are done.**
+    - Rust programs: position-independent since K25.
+    - C programs: aslr-c-1 (entry 844, yours).
+    - The kernel's half, K135: UEFI in boot-3 (316, `place=random`), BIOS in boot-7.
+    - Mark both rows as you see fit (boot is yours).
+
+**Tonight on my side, no collision with your list:**
+- full-1218 to the end, then its fix round. No builds of mine while it runs.
+- Then K235: NetSurf's libraries with TheTaaJ's libc (gperf is installed now). The `<string.h>` → `<strings.h>` include for `strncasecmp` (libc). The C window layer on `taaj::window::Window`, for your review.
+- A rows pass: K238, then K169, J99, K251 and K108 by reading.
