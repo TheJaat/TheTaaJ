@@ -36,6 +36,8 @@ taaj::program!(main);
 
 /// Ticks a child may run: two seconds, at 100 ticks a second.
 const CHILD_TICKS: u64 = 200;
+/// How long the traced run of a stopped seed is given (20 s).
+const TRACED_TICKS: u64 = 2_000;
 /// What a child may use of memory: random reservations must not take
 /// the machine's, which other programs need (and the test is of the
 /// kernel, not of running out).
@@ -69,7 +71,7 @@ const RARE: [u64; 12] = [
 /// time in 4096: in a child's 3000 calls, about one child in eight
 /// meets one. A child
 /// that waits is stopped after its two seconds, which is a fine end too.
-const WAITING: [u64; 13] = [
+const WAITING: [u64; 17] = [
     abi::call::SLEEP,
     // A send waits while the channel's queue is full - and the channels
     // a child makes itself fill, with nobody reading.
@@ -90,14 +92,26 @@ const WAITING: [u64; 13] = [
     // with its answer at another end (call-reply-1).
     abi::call::PROCESS_WAIT_EVENTS,
     abi::call::CHANNEL_CALL_REPLY,
+    // Sleeps and waits to a deadline in nanoseconds (K24, K191, K?-shared-
+    // futex): a random deadline is most often years away. SLEEP_UNTIL was
+    // missing from K24 (entry 128) to fuzz-stops-1: drawn as any call, one
+    // of a child's 3000 almost always was, and every child slept until it
+    // was stopped at 2 s, its other calls never made.
+    abi::call::SLEEP_UNTIL,
+    abi::call::FUTEX_WAIT_NS,
+    abi::call::FUTEX_WAIT_SHARED,
+    abi::call::OBJECT_WAIT_FOR_NS,
 ];
 /// Call numbers are drawn below this: every call there is, and some that
 /// are not (the kernel must refuse an unknown number too). It was 80 from
 /// K104 until call-reply-1, while calls went on being added past it:
 /// 80 to 94 (IDLE_STATES to MEMORY_STOP) were never drawn. Raise it with
-/// each new call - the check below names the newest.
+/// each new call. The check below names `abi::call::LAST`, which abi's
+/// own test keeps at the highest call number: it named the newest call
+/// (97) itself, and could not see one added after it (TheJat-WSL's
+/// review, mail 250).
 const NUMBERS: u64 = 104;
-const _: () = assert!(NUMBERS > abi::call::CHANNEL_CALL_REPLY + 4, "fuzz: NUMBERS must stay past the newest call");
+const _: () = assert!(NUMBERS > abi::call::LAST + 4, "fuzz: NUMBERS must stay past the last call (abi::call::LAST)");
 
 fn main() -> i64 {
     // Read once: the command line comes off its channel, and a second
@@ -241,7 +255,7 @@ fn parent(arguments: &[String], file: String) -> i64 {
     let mut slow = Vec::new();
     for n in 0..children {
         let seed = base + n;
-        let Some(process) = start(init, image, &file, seed, calls) else {
+        let Some(process) = start(init, image, &file, seed, calls, false) else {
             endings.not_started += 1;
             continue;
         };
@@ -277,6 +291,30 @@ fn parent(arguments: &[String], file: String) -> i64 {
         let seeds: Vec<String> = slow.iter().map(|s| alloc::format!("{s}")).collect();
         println!("fuzz: still running when stopped: seeds {}", seeds.join(" "));
     }
+    // Too few finished (fuzz-test.sh's rule: 90 in 100): a call that
+    // waits is drawn as often as the rest, and is missing from WAITING.
+    // Which one: a child's calls follow from its seed alone (the random
+    // numbers are never fed a result), so the first stopped seed is run
+    // again with each call written to the log before it is made - the
+    // last one written is where it stood still (TheJat-WSL's mail 250).
+    if finished * 10 < children * 9 {
+        if let Some(&seed) = slow.first() {
+            println!("fuzz: too few made all their calls - seed {seed} again, each call written; the last written is where it stood still");
+            if let Some(process) = start(init, image, &file, seed, calls, true) {
+                // Longer than CHILD_TICKS: each call is written to the
+                // serial line first, slow under a hypervisor (a 3,000-call
+                // trace is ~200 KB), and the child must get as far as it
+                // did before.
+                let ended = matches!(taaj::object_wait_until(&[process], taaj::ticks() + TRACED_TICKS), Ok(Some(_)));
+                if !ended {
+                    let _ = taaj::kill(process);
+                }
+                let _ = taaj::wait_any(&[process]);
+                let _ = taaj::close(process);
+                println!("fuzz: seed {seed} again: {}", if ended { "it finished this time" } else { "stopped again" });
+            }
+        }
+    }
     // A child that was killed or stopped said nothing of how far it got;
     // those that finished made all CALLS.
     println!("fuzz: done - {children} programs with no handles, {} calls from those that finished, the kernel still here", finished * calls);
@@ -298,17 +336,22 @@ fn read(files: &taaj::files::Files, path: &str) -> Option<Handle> {
 
 /// Asks init to start `fuzz child SEED CALLS` from `image`, with no
 /// handles: flags 0, and nothing but the image and the reply channel.
-fn start(init: Handle, image: Handle, file: &str, seed: u64, calls: u64) -> Option<Handle> {
+fn start(init: Handle, image: Handle, file: &str, seed: u64, calls: u64, trace: bool) -> Option<Handle> {
+    // Traced: the whole run's `trace`, or the rerun of a stopped seed.
+    let trace = trace || TRACE.load(core::sync::atomic::Ordering::Relaxed);
     let lent = taaj::duplicate(image, rights::READ | rights::TRANSFER).ok()?;
     let (reply, theirs) = taaj::channel_create().ok()?;
     let mut words = alloc::vec![String::from("child"), alloc::format!("{seed}"), alloc::format!("{calls}")];
-    if TRACE.load(core::sync::atomic::Ordering::Relaxed) {
+    if trace {
         words.push(String::from("trace"));
     }
     let mut encoded = [0u8; 64];
     let length = abi::arguments::encode(words.iter().map(String::as_str), &mut encoded)?;
     let request = abi::init::Run {
-        kind: abi::init::IMAGE | abi::init::REPLY,
+        // `trace` writes each call to the kernel's log, which needs its
+        // right since K111: asked for then, and only then - a child
+        // fuzzed as usual has no right at all (journal NNN-fuzz-stops-1).
+        kind: abi::init::IMAGE | abi::init::REPLY | if trace { abi::init::LOG } else { 0 },
         flags: 0,
         name: "fuzz",
         directory: "",
