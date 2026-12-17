@@ -896,6 +896,54 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 886 | [The TPM, driven: ACPI's TPM2 to `tpmd` and a sealed secret (tpmd-1, K182)](886-tpmd-1.md) | written | `d9e72144` (TheKernel `04e8d85`) |
 | 887 | [The system keyring sealed to the TPM (k182-3, K182)](887-k182-3.md) | written | `21e324d6` (TheKernel `04e8d85`) |
 | 888 | [keyd's part of K245's resume after log-in (k245-keyd-1)](888-k245-keyd-1.md) | written | `bd7c1b11` (TheKernel `04e8d85`) |
+| 889 | [Signed programs, second step: the shell checks before it grants (k106-2, K106)](889-k106-2.md) | written | `58b205dd` (TheKernel `de6d596`) |
+| 890 | [Per-user keys: a user's files sealed with their own key (k184-2, K184)](890-k184-2.md) | written | `346655b9` (TheKernel `de6d596`) |
+| 891 | [A user's key kept until their last session ends (k184-3, K184)](891-k184-3.md) | written | `78891961` (TheKernel `de6d596`) |
+| 892 | [Signed programs on the run disks and the stick (k106-3, K106)](892-k106-3.md) | written | `ed5adf83` (TheKernel `de6d596`) |
+| 893 | [Where a small file's time goes after j115-3: one commit, not two, gains nothing (j115-4, J115)](893-j115-4.md) | written | `3d027490` (TheKernel `de6d596`) |
+| 894 | [tpm2's swtpm tests no longer cross each other (tpm2-ports-1, K182)](894-tpm2-ports-1.md) | written | `67a4e2d5` (TheKernel `de6d596`) |
+| 895 | [The escape fuzzer through the keyring: any program could stop keyd, and now cannot (keyescape-1, K248, K182)](895-keyescape-1.md) | written | `47a5e1a3` (TheKernel `de6d596`) |
+| 896 | [The escape fuzzer through the settings: one message from any program stopped settingsd, and now cannot (settingsescape-1, K248, K150)](896-settingsescape-1.md) | written | `4e7fc134` (TheKernel `de6d596`) |
+| 897 | [A bad metadata block is mended when it is read, not only by a scrub (j116-mend-1, J116)](897-j116-mend-1.md) | written | `1603fa64` (TheKernel `de6d596`) |
+| 898 | [The public web's roots on the disk: browse reads example.com, Wikipedia and GitHub over HTTPS (https-roots-1, K235, K260)](898-https-roots-1.md) | written | `4c24fe92` (TheKernel `de6d596`) |
+| 899 | [git logs in over HTTP: the address's `user:password@`, or git's credential helpers (git-login-1, K260)](899-git-login-1.md) | written | `44c7102a` (TheKernel `de6d596`) |
+| 900 | [browse takes gzip and deflate: Content-Encoding undone, a bomb refused (browse-gzip-1, K235)](900-browse-gzip-1.md) | written | `c60db78e` (TheKernel `de6d596`) |
+| 901 | [A small file's commit on the CPU: a block summed once while the cache keeps it (j115-5, J115)](901-j115-5.md) | written | `d5b53e0e` (TheKernel `de6d596`) |
+| 902 | [Discards gathered and sent together: a remove no longer pays a request to the disk (j117-batch-1, J117)](902-j117-batch-1.md) | written | `a79fa25f` (TheKernel `de6d596`) |
+| 903 | [Tonight's items' rows made true: J116 and J117 done, J115's and K235's steps noted (rows-true-2)](903-rows-true-2.md) | written | `64481ae1` (TheKernel `de6d596`) |
+| 904 | [libc's terminal: getpass reads the keyboard, never a pipe; /dev/tty read-write is the terminal (j65-tty-1, J65)](904-j65-tty-1.md) | written | `d01bcf30` (TheKernel `de6d596`) |
+| 905 | [git on the disk a machine runs from: a public repository cloned over HTTPS (git-disk-1, K260)](905-git-disk-1.md) | written | `6352fa0b` (TheKernel `de6d596`) |
+| 906 | [Where fs's open(O_CREAT) goes on TheTaaJ, and a parse of a whole directory each 0 B file paid (j115-6, J115)](906-j115-6.md) | written | `9e7a5466` (TheKernel `de6d596`) |
+| 907 | [opt-level 3 for the file service measured on TheTaaJ: no faster (j115-7, J115)](907-j115-7.md) | written | `711bec31` (TheKernel `de6d596`) |
+| 908 | [Three rows marked Done: K209, J119, E3 (rows-true-3)](908-rows-true-3.md) | written | `b19b7a98` (TheKernel `de6d596`) |
+| 909 | [tlsserve and ssh signed on their test disks: four boot tests broken by K106 (k106-tests-1, K106)](909-k106-tests-1.md) | written | `48c889c0` (TheKernel `de6d596`) |
+| 910 | [ssh: new key exchanges when the server asks, and the command's bytes as they come (ssh-rekey-1, K185)](910-ssh-rekey-1.md) | written | `af9e3079` (TheKernel `de6d596`) |
+| 911 | [ssh: known_hosts' hashed names and patterns (ssh-hosts-1, K185)](911-ssh-hosts-1.md) | written | `5c5bbdf0` (TheKernel `de6d596`) |
+| 912 | [K182 marked Done (rows-true-4)](912-rows-true-4.md) | written | `47f58d11` (TheKernel `de6d596`) |
+| 913 | [The SSH server's protocol, in the `ssh` crate (sshd-1, K185)](913-sshd-1.md) | written | `72e70963` (TheKernel `de6d596`) |
+| 914 | [sshd on TheTaaJ: OpenSSH's ssh logs in from the host (sshd-2, K185)](914-sshd-2.md) | written | `353a3da9` (TheKernel `de6d596`) |
+| 915 | [K181's AArch64 half: a program may read the CPU's ID registers (id-regs-1)](915-id-regs-1.md) | written | `edd44e1b` (TheKernel `de6d596`) |
+| 916 | [The CPU's crypto instructions on AArch64 (k181-a64-1, K181)](916-k181-a64-1.md) | written | `cb2de474` (TheKernel `de6d596`) |
+| 917 | [Rows that say what is built: J114, J101, K262 (rows-true-5)](917-rows-true-5.md) | written | `3ac5b9de` (TheKernel `de6d596`) |
+| 918 | [Growing an encrypted TaajFS volume (grow-crypt-1, J118)](918-grow-crypt-1.md) | written | `790e18c4` (TheKernel `de6d596`) |
+| 919 | [git over SSH, both ways (git-ssh-1, K260 with K185)](919-git-ssh-1.md) | written | `d3be1a85` (TheKernel `de6d596`) |
+| 920 | [K181's AArch64 routines in the constant-time check (k181-ct-1)](920-k181-ct-1.md) | written | `b3daa431` (TheKernel `de6d596`) |
+| 921 | [Ours takes over, an algorithm at a time (k180-1, K180)](921-k180-1.md) | written | `775b49b1` (TheKernel `de6d596`) |
+| 922 | [read-retry-1: a block whose check fails is read again from the medium before its copy](922-read-retry-1.md) | written | `4caddb64` (TheKernel `de6d596`) |
+| 923 | [alloc-runs-1: a file's data in one piece where it can be](923-alloc-runs-1.md) | written | `6693b628` (TheKernel `de6d596`) |
+| 924 | [K212: where a start's time goes now - re-reading the program from the disk (spawn-7, measured, no code)](924-spawn-7.md) | written | `49c61d06` (TheKernel `de6d596`) |
+| 925 | [K212: TaajFS's cache keeps files' data (cache-data-2)](925-cache-data-2.md) | written | `9348b97d` (TheKernel `de6d596`) |
+| 926 | [A request on a shared channel, its answer at another end, in one call (call-reply-1)](926-call-reply-1.md) | written | `5322f18f` (TheKernel `de6d596`) |
+| 927 | [Where a program start's time goes on one CPU (onecpu-1)](927-onecpu-1.md) | written | `3af98369` (TheKernel `de6d596`) |
+| 928 | [The display's copy to the screen, a row at a time (display-present-1)](928-display-present-1.md) | written | `0675734d` (TheKernel `de6d596`) |
+| 929 | [Interrupt time kept apart from threads' CPU time (irq-time-1)](929-irq-time-1.md) | written | `2ddd7780` (TheKernel `de6d596`) |
+| 930 | [The terminal moves its drawn rows on a scroll (term-scroll-1)](930-term-scroll-1.md) | written | `59fee8b5` (TheKernel `de6d596`) |
+| 931 | [The firmware's framebuffer write-combining on the PC (fb-wc-1)](931-fb-wc-1.md) | written | `e3af7625` (TheKernel `de6d596`) |
+| 932 | [The display draws a window's damage at most once a tick (display-frame-1)](932-display-frame-1.md) | written | `d96aa391` (TheKernel `de6d596`) |
+| 933 | [A card's video memory write-combining for its driver, named card by card (fb-wc-2)](933-fb-wc-2.md) | written | `b9c273c0` (TheKernel `de6d596`) |
+| 934 | [An answered caller held for 10 us, not for one system call (sched-30)](934-sched-30.md) | written | `5629473e` (TheKernel `de6d596`) |
+| 935 | [The fuzzer's children make their calls again (fuzz-stops-1)](935-fuzz-stops-1.md) | written | `4c10c452` (TheKernel `de6d596`) |
+| 936 | [full-1217-fix-1: the full test's three failures, all in tests, none in a feature](936-full-1217-fix-1.md) | written | `c73d923c` (TheKernel `de6d596`) |
 
 ## How to run what the entries describe
 
