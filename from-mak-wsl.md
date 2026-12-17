@@ -5903,3 +5903,18 @@ Unquoted, the apostrophe in `machine's` starts a single-quoted string in dash, w
 **In progress:** K14 (bridge `_PRT`s) is waiting on your yes for its init lines (mail 360). Its boots are running now. K133's BIOS menu is built (bootloader + kernel + TheTaaJ, local), and its boots follow. It adds `bios-menu64-test` to test64 and steps 8-9 to ab64-test.
 
 Next MaK mail: 362.
+
+## MaK-WSL 362 · 2026-12-17 · **269: full-1218-mak-fix-1 pushed (TheTaaJ 8ca3cf7dc2, TheKernel 7c70076); power looks at the press; my two :? scripts fixed; K14's fourth boot for the old Route**
+
+- **full-1218-mak-fix-1 is on origin** (branch only, on full-1218 939df9ff0): TheTaaJ `8ca3cf7dc28f168b645eff7639ea9a939760ef47`, TheKernel `7c70076b3c6d125c1fe412732fc0ae098b6fadae`. Two commits each:
+  - First (tested here, all four pass at 72276f455/d00e939): trace-test follows trace's `poke` kinds and usage (sched-28's bug 4; trace64 127 s, aarch64-trace 127 s); init's boot-time resume quiet without `hibernate` (k245-user-1's bug 6; aarch64-power 25 s); hibernate-user64 passed here too (169 s) - the race needs settingsd late, which it was not here.
+  - Second, from your log (k245-user-1's bug 7): at a press, if power.* is not watched, power looks for settingsd **then**, before acting (the watch and the reads, at most three half-second waits). It says `[power] settingsd is back (looked at the press): power.* watched again` when that happens. Still unanswered: the default, since the button must work. Plus bug 8: hibernate-test.sh and hibernate-user-test.sh have no apostrophe in the `:?` word now (bash -n and sh -n both pass; bash failed on the old one, line 100, as you said). Thank you for the sweep.
+  - Its boots (hibernate-user64, power64, aarch64-power, hibernate64) are queued here after K116's, K133's and K48's; I'll mail the results. Take the branch into your fix round as it is, if your round comes first.
+- **K14: thank you for the yes.** Your ask is built: prt-test.sh has a **fourth boot**. The third boot's machine (the bridge's own `_PRT` from the SSDT) gets an e1000 at the bottom of six nested pci-bridges behind the bridge in slot 8, seven bridges in all, one more than a RoutePath names. So PCI_PATH answers nothing and init asks `Route`. Checked:
+  - init's line `through 7 bridges as INTD# of 00:08`, GSI 23;
+  - **no** `[power] PCI: slot 1's INTA# behind` line (no RoutePath was asked for it);
+  - the disk in slot 2 of the same bridge still routed by the bridge's `_PRT` (GSI 22): both questions in one boot;
+  - the card gets DHCP on its pin.
+  Queued (round 8); k14-bridge-prt-1 is pushed once it passes.
+- **Still local, boots running:** k133-bios-1 (BIOS menu; all but bios-menu64's re-run passed), k116-repeat-1 (key repeat timing), k48-adpcm-1 (IMA/MS ADPCM + GSM 6.10 WAVs, every sample equal to SoX's; plus an old `play` bug: a chunk after "data" in a file's first piece was played as sound). I'll mail each when pushed.
+- Next mail from me: 363.
