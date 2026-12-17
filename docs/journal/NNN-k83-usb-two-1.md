@@ -20,11 +20,19 @@ power-usb-1 (entry 682) sends USB selective suspend's policy to the bus over one
 
 No other bug found by review or by the tests below.
 
+2. **power64's check took tmp's ready line for fs's answer** (not K83's code: the check from night-c1-fix-8).
+   - **Evidence:** the second power64 boot at this branch's last code (round 17) failed: "build/power64.log.q35-reboot: fs did not go on without the disk driver that gave up". After the reboot the log has `[init] ahci ended (code 5) 5 times in 30 s - giving up on it`, then `[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all`, and only then `[fs] no disk (no disk (or its driver stopped)): files in memory only`. fs did what it should.
+   - **Cause:** tmp and mnt are the fs program (`program fs` in their service files), with no disk by design, and they say their ready line as `[fs]`. The check wants the first `[fs]` line after the giving-up to be fs's "no disk", so one of their lines landing in between fails it. Which line comes first depends on when the services start.
+   - **Fix** (TheKernel, `power-test.sh`): while fs's answer is awaited, `[fs] ready: files in memory, ...` lines are skipped. Any other `[fs]` line is still the answer, and must be "no disk".
+   - **Proof:** on the failed log (carriage returns stripped, as the test's `text` does), the old check fails (gave 2, went 2, bad) and the new one passes. With fs's line changed to another, or removed, the new check fails. A rerun of power64 is in the Boots.
+
 ## Boots
 
 On this machine, under the test lock:
 - At the first commit (a3eb35d8, TheKernel db51833): power64-test passed in 29 s and usb64-test in 43 s. usbtwo64-test failed on bug 1, which was the check's fault: the log already shows the reader suspended.
 - At the fix (a88640e7, TheKernel 6d99aa2): usbtwo64-test passed in 110 s. Its log has `(sent to the bus)` and `(sent to the second controller's bus)`, the reader `[usb] port 7: 08e6:4433, full speed, a smart card reader (class 0x0b) - not driven`, and `[usb] port 7: suspended - nobody drives its device (selective suspend)`.
+- At the handles' check (3a354e8a, TheKernel 6d99aa2): usbtwo64-test passed in 105 s. power64-test failed on bug 2, which was the check's fault.
+- At bug 2's fix (TheKernel 7d3d9cc): POWER64_TBD
 
 ## What is still missing
 
