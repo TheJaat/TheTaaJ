@@ -1,0 +1,52 @@
+NetSurf 3.11, the web browser (https://www.netsurf-browser.org), by the
+NetSurf developers, under the GNU GPL version 2 with an exception for
+linking OpenSSL (netsurf/COPYING in the release); the libraries it is
+made of, and the buildsystem they share, under the MIT licence (each
+one's COPYING; libutf8proc's LICENSE.md, which also carries Unicode's
+data licence).
+
+  from     https://download.netsurf-browser.org/netsurf/releases/source-full/netsurf-all-3.11.tar.gz
+           sha256 4dea880ff3c2f698bfd62c982b259340f9abcd7f67e6c8eb2b32c61f71644b7b
+           (9,080,781 bytes; the site publishes no checksum, so this is
+           the file's SHA-256 as first downloaded, on 2026-12-17: trust
+           on first use)
+
+Not copied into this repository: the release is 87 MB unpacked, the
+browser and every library of it with their tests and documentation.
+tools/build-netsurf.sh downloads it once into host-tools/, checks it,
+unpacks it into the build directory, applies what is here, and builds
+with each library's own Makefile and then NetSurf's:
+
+  netsurf-taaj.patch   TheTaaJ's change to the release (a diff of the
+                       unpacked tree):
+                       - libnsfb/src/surface/taaj.c, a surface "taaj"
+                         (-f taaj): ram.c's pixels in memory, but its
+                         input sleeps for the time it is given (100 ms
+                         at most a call) and says quit after
+                         NSFB_TAAJ_SECONDS (30), and it writes the screen
+                         to NSFB_TAAJ_DUMP as a binary PPM when it ends;
+                         libnsfb.h's NSFB_SURFACE_TAAJ and the line that
+                         builds it
+                       - netsurf/tools/taaj-testament.h and the rule in
+                         netsurf/tools/Makefile that copies it: a fixed
+                         testament, as git-testament.pl's names the
+                         builder's user, host and directory
+                       - netsurf/content/fetch.c includes the curl
+                         fetcher's header only with curl, as its other
+                         uses are: without curl there is no <curl/curl.h>
+  Makefile.config      NetSurf's Makefile told what TheTaaJ has (copied
+                       to netsurf/Makefile.config, which NetSurf reads
+                       after its defaults): no curl or OpenSSL, BMP and
+                       GIF the only images, no JavaScript, SVG, PDF or
+                       video, the font built in, resources in
+                       /share/netsurf, the fixed testament
+
+Built: buildsystem, libnslog, libwapcaplet, libparserutils, libcss,
+libhubbub, libdom (without its expat binding), libnsbmp, libnsgif,
+libnsutils, libutf8proc, libnspsl, libnsfb, then netsurf's framebuffer
+front end. Not built: libsvgtiny, librosprite, librufl, libpencil and
+nsgenbind.
+
+The program is one file, netsurf (the release calls it nsfb), with the
+libraries linked in; what it reads at run time (Messages, default.css
+and the rest) is the build directory's res/.

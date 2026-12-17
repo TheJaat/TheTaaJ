@@ -4486,6 +4486,8 @@ GIT_X86_DIR   = $(BUILD_DIR)/git/x86_64
 GIT_A64_DIR   = $(BUILD_DIR)/git/aarch64
 GIT64_LOG     = $(BUILD_DIR)/git64.log
 GIT_A64_LOG   = $(BUILD_DIR)/aarch64/git.log
+# NetSurf (netsurf64, below) is built the same way, beside git.
+NETSURF_X86_DIR = $(BUILD_DIR)/netsurf/x86_64
 git64: libc64 zlib64
 ifeq ($(HAVE_CC),yes)
 	+@AR=$(LLVM_AR) tools/build-git.sh x86_64 $(GIT_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
@@ -4506,6 +4508,20 @@ ifeq ($(HAVE_CC),yes)
 	@echo "git64-test passed"
 else
 	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# NetSurf 3.11 (ports/netsurf, K235): the framebuffer browser and the
+# libraries it is made of, built by their own Makefiles for TheTaaJ -
+# downloaded once into host-tools/, checked by its SHA-256 and changed by
+# ports/netsurf/netsurf-taaj.patch (TheTaaJ's surface "taaj", a fixed
+# testament). One static program, $(NETSURF_X86_DIR)/netsurf, and the
+# files it reads, $(NETSURF_X86_DIR)/res. tools/build-netsurf.sh says how.
+.PHONY: netsurf64
+netsurf64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-netsurf.sh x86_64 $(NETSURF_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no NetSurf (sudo apt install clang lld)"
 endif
 
 # mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
