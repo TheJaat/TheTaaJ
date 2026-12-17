@@ -123,8 +123,8 @@ FUNCTIONS = {
     "mldsa sign_mu": "5mldsa7sign_mu",
 }
 
-# The CPU's own instructions (K181, aes-ni-1): crypto/src/hw.rs's
-# assembly, by its labels, on x86_64 (AArch64 has none yet). Its only
+# The CPU's own instructions (K181): crypto/src/hw.rs's assembly, by its
+# labels - x86_64's (aes-ni-1) and AArch64's (k181-a64-1). Its only
 # branches should count blocks and rounds.
 HW_ASM = ["taaj_hw_aes_encrypt", "taaj_hw_aes_decrypt", "taaj_hw_clmul", "taaj_hw_sha256", "taaj_hw_sha512"]
 
@@ -282,7 +282,7 @@ def counts(target):
                 break
             count += bool(CONDITIONAL[target].match(line))
         found[name] = count
-    if target.startswith("x86_64"):
+    if True:
         for name in HW_ASM:
             start = next((i for i, line in enumerate(lines) if line.strip() == f"{name}:"), None)
             if start is None:

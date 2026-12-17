@@ -1,12 +1,12 @@
 # branches.py's reviewed counts: TARGET COUNT FUNCTION. Each function's
 # conditional branches were read and are on lengths, loop counters or
 # public values. Change only after reading the new ones.
-aarch64-unknown-none-softfloat 6 Aes::decrypt
-aarch64-unknown-none-softfloat 0 Aes::encrypt
-aarch64-unknown-none-softfloat 2 Aes::encrypt_blocks
+aarch64-unknown-none-softfloat 9 Aes::decrypt
+aarch64-unknown-none-softfloat 3 Aes::encrypt
+aarch64-unknown-none-softfloat 5 Aes::encrypt_blocks
 aarch64-unknown-none-softfloat 4 Aes::encrypt_portable
 aarch64-unknown-none-softfloat 10 Aes::new
-aarch64-unknown-none-softfloat 14 AesGcm::ctr
+aarch64-unknown-none-softfloat 17 AesGcm::ctr
 aarch64-unknown-none-softfloat 8 AesGcm::tag
 aarch64-unknown-none-softfloat 2 Fe::pow
 aarch64-unknown-none-softfloat 3 Fe::to_bytes
@@ -19,6 +19,11 @@ aarch64-unknown-none-softfloat 6 ct::equal
 aarch64-unknown-none-softfloat 1 ecdsa Nonces::next
 aarch64-unknown-none-softfloat 1 ecdsa sign_with
 aarch64-unknown-none-softfloat 1 ed25519 Point::multiply
+aarch64-unknown-none-softfloat 1 hw asm taaj_hw_aes_decrypt
+aarch64-unknown-none-softfloat 7 hw asm taaj_hw_aes_encrypt
+aarch64-unknown-none-softfloat 0 hw asm taaj_hw_clmul
+aarch64-unknown-none-softfloat 2 hw asm taaj_hw_sha256
+aarch64-unknown-none-softfloat 2 hw asm taaj_hw_sha512
 aarch64-unknown-none-softfloat 13 mldsa Expanded::new
 aarch64-unknown-none-softfloat 2 mldsa SigningKey::from_bytes
 aarch64-unknown-none-softfloat 92 mldsa check
