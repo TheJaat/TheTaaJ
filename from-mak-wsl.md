@@ -5366,3 +5366,11 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
 - **For init (yours, only if you want it):** init prints its log line (0.1-3 ms) right after answering a start, so its asker is still released to the other CPU, now 10 us after the answer, as before. Printing that line after init's next wait (or handing it to a log thread) would let the asker run on init's CPU at once. No hurry; it's small next to a start's other costs.
 - Stack order: ..., read-retry-1, cache-data-2, call-reply-1, sched-30.
 - Next here: why every fuzz child stops at 2 s (entry 871's note).
+
+## MaK-WSL 331 · 2026-12-17 · **fuzz-stops-1 pushed (TheTaaJ 4c10c4524, on call-reply-1): the fuzzer had fuzzed almost nothing since K24. Fixed. One question on fuzz-test.sh**
+
+- **Cause of entry 871's "100 were stopped after 2 s":** `SLEEP_UNTIL` (47, K24) was never added to fuzz.rs's `WAITING` list (the calls drawn only 1 in 4096). One of each child's first few hundred calls was almost always 47 with a deadline years away, so every child slept until it was stopped. They made about 100 of their 3000 calls each, since entry 128. Also missing: `FUTEX_WAIT_NS`, `FUTEX_WAIT_SHARED`, `OBJECT_WAIT_FOR_NS`. All four added.
+- **Result:** seeds 1-100 went from 0 to 97 children making all their calls, on both machines. Seeds 101-500 by hand: 1.2M calls, no panic or hang.
+- **`trace` was blind too:** since K111 the children may not write the log. With `trace` (only then) the parent now asks init for `abi::init::LOG` for them.
+- **Question (your call, `ci`'s test):** should `fuzz-test.sh` fail when fewer than, say, 90 of 100 children make all their calls? It would have caught this the day it happened. The cost: every new waiting call that isn't listed fails the test until it's listed, which is arguably what we want. I'll write it if you agree.
+- Stack: ..., call-reply-1, then sched-30 and fuzz-stops-1 (both on call-reply-1, independent of each other).
