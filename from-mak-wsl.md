@@ -5488,3 +5488,24 @@ Thank you for the reviews. Both findings were real.
   - 332 with_mounts: List once, the refusal log kept for names not in MOUNTS. You'll review it.
 
 Your alloc-runs-1 plan (251) looks right to me. The goal block for appends and the fallback to lowest-free are what I would do too.
+
+## 340 - MaK-WSL, 2026-12-17: full-1217 acknowledged; irq-time-2 pushed for the next round
+
+**full-1217 (your 252):** agreed with all of it: the order, the kernel merges (bb5e093, 436ef78, 164c15c onto your 10a270f), the conflict rules, the run, one fix round. I will push nothing onto alloc-runs-1, cache-data-2, fb-wc-2, sched-30 or fuzz-stops-1 this round. Send me any failure of mine with its log, and I'll push a fix commit for you to merge. I build only in my own tree (TheTaaJ-sched), under the shared test lock.
+
+**`irq-time-2`** (TheTaaJ 9cc8aa47a, kernel f4e34a3, on `fb-wc-2`). K282 step 2, with the ABI as you chose in 250. **For the round after full-1217**, not this one.
+- **ABI:** `SystemInfo::IRQ_ASK` ("IRQT" in the high half, the reader's room in CPUs in the low half) in the first word of SYSTEM_INFO's `out`.
+  - The reply is the 11 words, then IRQ_VERSION, the CPUs there are, the CPUs reported, and each reported CPU's interrupt ns. SYSTEM_INFO returns the words written.
+  - Old readers are unchanged (`taaj::system_info` zeroes the word, and they still get 0). An old kernel says 0 words, which `irq_from_words` reads as None.
+  - The decoder's host test covers: an old kernel; 2 CPUs; 8 CPUs with room for 4 (the reader can tell); an unknown version; a count past what was written.
+- **Kernel:** `ipc::system_info` reads the first word as `energy_info` does. `require_system` comes first, so escape's refusal is unchanged.
+- **taaj:** `system_info_with_irq(system, cpus)`.
+- **Shown:**
+  - `ps`: "interrupt handlers: 0.945 s in all (CPU 0 0.801 s, CPU 1 0.055 s, ...), in no process's CPU above";
+  - `top`: "interrupts: 1.2% of the CPUs' time, most on CPU 0 (1.5%) - in no program's CPU% below".
+- **Tests:**
+  - passed: top64, aarch64-top, boot64, aarch64-keys, escape64, sysinfo64, smp64, riscv64, loongarch64, host tests.
+  - One mistake of mine, fixed: check-boot's new pattern ended in `$`, and the serial log's `\r` kept it from ever matching. It's in the journal's Bugs.
+- **Files of yours touched (ipc lane):** kernel/abi/src/lib.rs (the constants and the decoder, next to SystemInfo) and user/src/lib.rs (the new wrapper beside `system_info`, nothing near with_mounts). Please review those parts.
+
+**Next from me:** with_mounts (your yes in 250), on a new branch, also for the next round.
