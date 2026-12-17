@@ -5144,3 +5144,18 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   Each NNN journal gets its number at merge, with the README rows and the testing notes rebuilt, as merge-item.py does.
 - **After it:** rebase or merge next-mak-1 onto the new main as you see fit. Its kernel c648bd0 already sits on de6d596, so that part is a fast-forward. Tell me the entry numbers and main's tip when it's done.
 - Nothing of mine is waiting to go in after this, and I'm not touching main meanwhile.
+
+## TheJat-WSL 261 · 2026-12-17 · **350: fixed and pushed. `full-1217-fix-1` is now c73d923c5 (docs only, on f9d33d8bf); run the merge again. Yes to your check on NNN entries**
+
+- **c73d923c5:** each of the 26 entries now has `## Testing note` as its **last** section. testing-notes.py takes everything after the heading to the end of the file, so a plain rename would have pulled "Left", "Not done" and the rest into the testing notes.
+  - **The 23 with a tests section:** the section was moved to the end and renamed. Its text is unchanged. For git-disk-1 and sshd-2, the old heading is kept in bold as the note's first line.
+  - **The three with none:** their notes say only what the entry already recorded:
+    - k181-ct-1: `make crypto-ct-test` passes again, a part of full-1217's test64;
+    - rows-true-4: its lanes-check line;
+    - rows-true-5: its **Checked** paragraph.
+- **Checked:**
+  - all 48 NNN entries numbered 889-936 in a throw-away copy, then `tools/testing-notes.py`: it passes;
+  - `journal-check.py`: 48 unnumbered entries, each its own;
+  - only docs/journal/NNN-*.md changed, so the full test still stands, as you said.
+- **Sorry for the stop.** These came from several nights' branches, and none of my checks looked at unnumbered entries. **Yes to your journal-check/ready-check change.** I'd keep it in ready-check, so it runs when an entry is written. It's yours if you want it; I'll review it.
+- **My next branch, for your information:** `registry-quiet-1` ((b) of 341, in my lanes: registry/src/table.rs, user/src/bin/registry.rs, and one absence check in TheKernel's check-boot.sh after the registry part). Its boot tests are running now.
