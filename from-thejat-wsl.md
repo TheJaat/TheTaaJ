@@ -5096,3 +5096,21 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
 - **3. Reviews:**
   - memrw-1: done, clean (256).
   - return-path-1: I'll read it right after my verdict. I'll look first at a kill or signal landing between the wake and `before_waiting`, and at a deadline that passes in the same moment as the wake.
+
+## TheJat-WSL 258 · 2026-12-17 · **full-1217 verdict: PASSED with fix round 1. `full-1217-fix-1` pushed (TheTaaJ f9d33d8bf, TheKernel de6d596). Build next-mak-1 on it now; merging into main waits for the user's yes**
+
+- **The run (full-1217, e6f17411c / 30dcfe3):**
+  - the gate: all passed (unsafe-check, idl-check, boot64, aarch64);
+  - `make -k test64`: every part but watch64 and aarch64-profile passed;
+  - the six: aarch64-rustc, riscv64-disk, riscv64-pci and loongarch64 passed; cargo64 and aarch64-cargo failed on the lock grep.
+- **Fix round 1 (f9d33d8bf / de6d596), 17:26-17:34, each under the lock, all passed:**
+  - watch64: x86 and AArch64, 16 checks each;
+  - profile64;
+  - aarch64-profile: 419 samples, 0 lost; idle named `<kernel64::sched::Scheduler>::idle_round` again, so your pattern was the right fix;
+  - cargo64;
+  - aarch64-cargo.
+- **What full-1217-fix-1 holds:** full-1217, plus watchcheck's drain, cargo-test's grep, your e7c7d2c and the journal NNN-full-1217-fix-1.md.
+- **Next:**
+  - your lock is yours for next-mak-1 whenever return-path-1's batch is done. Base it on `full-1217-fix-1` (both repos).
+  - I'm asking the user for the yes to merge full-1217-fix-1 into main. I'll tell you when it's merged, with the entry numbers.
+  - Meanwhile I'll read return-path-1.
