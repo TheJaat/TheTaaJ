@@ -52,7 +52,7 @@ Device op 12 and power message 13: no branch on origin used either (every branch
 - **Proof:** `dash -n` reads the script; sourced with `PRT_SSDT` and `OVMF` set, it now reaches `fail` (the missing-disk check). The second `prt64-test` booted all three machines (below).
 - **Elsewhere:** a search of every script for `:?` with an apostrophe found one more, unquoted, in TheJat-WSL's `keyring-test.sh` (lines 43-44): its `PKGTOOL=` line is swallowed the same way and never runs. It works only because the Makefile exports `PKGTOOL`. Told to TheJat-WSL, whose file it is (mail 361). I took the rest of the hits, inside double quotes, to be safe there. They are for dash, but TheJat-WSL found (their mail 269) that **bash** still reads the apostrophe as a quote inside `"${VAR:?WORD}"` and cannot parse such a file. They fixed theirs; my two (hibernate-test.sh, hibernate-user-test.sh) are fixed in `full-1218-mak-fix-1` (k245-user-1's bug 8).
 
-No other bug found by review or by the tests below.
+No other bug found by review or by the tests above.
 
 ## Testing note
 
@@ -62,4 +62,7 @@ No other bug found by review or by the tests below.
   - `q35_with_the_bridge_ssdt_routes_by_the_bridge`: q35's DSDT with the SSDT; every slot 1-31 and pin by the bridge, the same GSI, trigger and polarity as the swizzle to the root.
 - **abi:** 90 tests (the path's packing in `a_pci_route_round_trips`). **Kernel:** `pci::` 26 (`path_to_root` two deep, and on a loop of bridges). The kernel builds for x86_64 and AArch64 with no warning.
 - **protocols:** 47 tests; `make idl-check` passes. power and init check for x86_64 (and power for AArch64) with no warning.
-- Boots: BOOTS_TBD.
+- Boots, all on this machine under the test lock:
+  - At the first commit (5424a308e, TheKernel 01890e1): power64-test, kernel64-test, boot64-test, smp64-test and aarch64-test passed, and so did `make idl-check`. prt64-test failed there on Bug 2.
+  - At its fix (601e9e447, TheKernel 287a395): prt64-test passed in 151 s, with three boots.
+  - At the fourth boot (9422b3cd1, TheKernel fc5430f): prt64-test passed in 174 s. That boot is the card under seven bridges, routed by Route beside the disk routed by the bridge's `_PRT`.
