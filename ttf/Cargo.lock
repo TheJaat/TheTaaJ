@@ -7,10 +7,15 @@ name = "abi"
 version = "0.1.0"
 
 [[package]]
+name = "imedict"
+version = "0.1.0"
+
+[[package]]
 name = "input"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "imedict",
  "script",
 ]
 

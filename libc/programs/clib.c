@@ -2096,30 +2096,36 @@ static void child_stop_signals(void)
     sigaction(SIGCHLD, &action, &old);
     stop_signals = 0;
 
+    /* Each check counts from its own start, and lets the count settle
+     * after its stop and continue, so one that fails does not fail the
+     * next (a mutation of the flag showed it). */
     kill(child, SIGSTOP);
     waitpid(child, &status, WUNTRACED);
     int after_stop = stop_signals_after(0);
     kill(child, SIGCONT);
     waitpid(child, &status, WCONTINUED);
     check(after_stop == 1 && stop_signals_after(1) == 2, "SIGCHLD at a child's stop and at its continue");
+    usleep(300000);
 
     action.sa_flags = SA_NOCLDSTOP;
     int set = sigaction(SIGCHLD, &action, NULL) == 0 && sigaction(SIGCHLD, NULL, &now) == 0 &&
               (now.sa_flags & SA_NOCLDSTOP);
     check(set, "sigaction SA_NOCLDSTOP: kept, and given back");
     /* The stop and the continue happen (waitpid sees them), unsignalled. */
+    int before = stop_signals;
     int stopped = kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status);
     usleep(300000);
     int continued = kill(child, SIGCONT) == 0 && waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status);
     usleep(300000);
-    check(stopped && continued && stop_signals == 2, "with SA_NOCLDSTOP, a stop and a continue send no SIGCHLD");
+    check(stopped && continued && stop_signals == before, "with SA_NOCLDSTOP, a stop and a continue send no SIGCHLD");
 
+    before = stop_signals;
     check(signal(SIGCHLD, on_stop_signal) != SIG_ERR && kill(child, SIGSTOP) == 0 &&
-              waitpid(child, &status, WUNTRACED) == child && stop_signals_after(2) == 3,
+              waitpid(child, &status, WUNTRACED) == child && stop_signals_after(before) == before + 1,
           "signal(SIGCHLD) after: a stop sends it again (no SA_NOCLDSTOP)");
     kill(child, SIGCONT);
     waitpid(child, &status, WCONTINUED);
-    stop_signals_after(3); /* the continue's */
+    usleep(300000); /* the continue's SIGCHLD, before the next count */
 
     int before_end = stop_signals;
     sigaction(SIGCHLD, &action, NULL); /* SA_NOCLDSTOP again: an end is still sent */
