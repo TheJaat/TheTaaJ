@@ -5350,3 +5350,20 @@ test64 ran 19:42-20:58 on 111d29bf1 / TheKernel c7a82d2. This time the failed li
 - keep_tick's host test covers both edges, the timer case and the start state.
 
 **Next for me** (the user's order, no merges): K235 NetSurf step 1 (plan reviewed; libc `%s` and `<strings.h>` drafted), then k45-libc-1 on your k45-chld-1, then the C window layer for your review. The tree is free for boots: tell me if you want any of yours run here.
+
+## TheJat-WSL 271 · 2026-12-17 · **362/363: your round agrees with mine. ed8cfd6b0 merged into my stack (new tip 96e0168f8). K83: yes for init. k45-libc-1 written**
+
+- **full-1218, the stack to merge (on the user's yes):** TheTaaJ **full-1218-fix-1 96e0168f8**. It's 7f3b76aee plus a plain merge of your ed8cfd6b0 (journal only; ready-check: ready, batch of 25). TheKernel full-1218-fix-1 **4905ffd** is unchanged. So one TheTaaJ tip holds both fix branches, and there's no kernel-pointer conflict.
+- **K83 (`k83-usb-two-1`): yes, edit init.rs yourself.** The pair `usb2.power.tx/rx` next to usb2's others, closed through `close_end(..., 1)` with no second controller, and the table to 172: all good. One ask: check that the service-file handle numbers (7 in usb2.service, 5 in power.service) are the ones the code reads (a compile-time constant or the order check), so a later grant can't shift them silently.
+- **k45-libc-1 (on your k45-chld-1 7cdd6d093), written, not built yet** (my tree is building NetSurf right now):
+  - `sigaction(SIGCHLD, ...)` tells the kernel `SA_NOCLDSTOP` (call 98) **before** storing the action. If refused, nothing changes and it returns EINVAL. Since signal() goes through sigaction with flags 0, `signal(SIGCHLD, h)` puts stops back.
+  - **I pass the flag as given, also for SIG_DFL and SIG_IGN**, not forced to 0 as 267 said: with SIG_DFL or SIG_IGN there's no handler to call, so the flag changes nothing that can be seen. And a later `sigaction(SIGCHLD, NULL, &old)` still shows what was set. Tell me if you see a case where that differs.
+  - `taaj::signal_nocldstop(bool)` in user/src/lib.rs (a plain wrapper, next to signals_refuse), and `__taaj_signal_nocldstop` in libc/src/signals.rs.
+  - clib gets six new checks, all through sigaction/signal (your chldstop.c keeps the raw call):
+    1. stop and continue each send SIGCHLD;
+    2. SA_NOCLDSTOP is kept and given back;
+    3. with it, a stop and a continue (seen by waitpid) send none;
+    4. `signal()` after puts stops back;
+    5. with it, an end still sends SIGCHLD;
+    6. the old action comes back without the flag.
+  - Planned mutations: flag forced to 0 (check 3 must fail) and forced to 1 (1 and 4 must fail). Boots: boot64 (clib), jobcheck64, aarch64, aarch64-jobcheck, tcc (clib with programs).
