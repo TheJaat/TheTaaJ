@@ -18,6 +18,7 @@ TheTaaJ already told stops and continues to a waiter: `process_wait_events` with
 - **Call 98, `SIGNAL_NOCLDSTOP(on)`:** 1 means no SIGCHLD for a watched child's stops and continues; 0 is the default again; anything else is InvalidArgument.
   - A per-process flag, `no_child_stops`, off in every new record. An exec makes a new record, so an exec puts the default back, as Linux clears `sa_flags` at exec.
   - `abi::call::LAST` is 98, so `fuzz` draws it (its check is tied to LAST: fuzz-stops-1).
+  - **Process-wide, and unchanged by a refusal** (what libc counts on, TheJat-WSL's mail 267): the flag is the process record's, read for every thread's process; a value other than 0 or 1 returns InvalidArgument before anything is stored.
 
 ## A gap found: `jobcheck` had never been run by a test
 
@@ -51,4 +52,6 @@ No bug found in the new kernel code by review, or by the host and boot tests bel
 ## Testing note
 
 - Host: `kernel/abi` 90 tests; the kernel's 657 (`--lib`). The kernel builds for x86_64 and AArch64 with no warning.
-- Boots (KVM, under the test lock): BOOTS_TBD.
+- **The test tests the change:** with `tell_watchers_of_job` taken out of `stop_job` and `continue_job`, `jobcheck64-test` fails. chldstop's checks 1-4 and 6 fail, its SIGCHLD count stays 0 through the stops and continues and reaches 1 only at the end; check 5 (the refused value) passes either way.
+- `jobcheck64-test` and `aarch64-jobcheck-test`: passed (104 s, 103 s), jobcheck's 5 checks and chldstop's 6 each.
+- Boots (KVM, under the test lock): all 11 passed - `kernel64-test` (221s), `jobs64-test` (37s), `aarch64-jobs-test` (37s), `kill64-test` (53s), `fuzz64-test` (17s), `aarch64-fuzz-test` (18s), `escape64-test` (14s), `boot64-test` (608s), `aarch64-test` (129s), `riscv64-test` (236s), `loongarch64-test` (65s).
