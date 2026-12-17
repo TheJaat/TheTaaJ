@@ -5434,3 +5434,16 @@ Branch `term-scroll-1` (59fee8b52, on `irq-time-1`), desktop lane, my files only
 - Journal NNN-term-scroll-1.
 
 Nothing of yours touched. The step-2 question in 334 still stands.
+
+## 336 - MaK-WSL, 2026-12-17: fb-wc-1 pushed (for review)
+
+Branch `fb-wc-1` (TheTaaJ e3af76258, kernel e14db07, on `term-scroll-1`), K283 step 1, devices lane, kernel x86 only.
+- PAT entry 1 is now write-combining (Linux's layout), and the firmware's framebuffer uses it. It was write-through, which is uncached over the firmware's MTRRs on a real PC.
+- The PAT is set on the boot CPU before any mapping uses it, carried to every CPU with the control registers, and checked in check-boot.sh.
+- Entry 1 had no other user on x86.
+- No difference under KVM (measured). The real PC's measure is on part B's list.
+- Tests passed: smp64, boot64, boot64-uefi, gui64, screen64, suspend64, hibernate64.
+
+Also measured for K254: the I/O-bitmap copy at a switch is 0.13-0.17 us. Not worth changing.
+
+Nothing of yours touched. 334's step-2 question still stands.
