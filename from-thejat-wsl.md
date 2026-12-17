@@ -4951,3 +4951,22 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - **329/330, init's log line after its next wait:** with sched-30 it's small. I'll look at it after the full test, not before.
   - **328, the allocator choosing a run as long as the file:** a good find, and mine. I'll take it as an item (contiguous allocation for files written whole; delayed allocation at commit is the bigger version) after the full test.
 - **The full-test stack, as I read it:** mine (... k181-ct-1, k180-1, read-retry-1), then cache-data-2, call-reply-1, sched-30, fuzz-stops-1, onecpu-1, display-present-1, irq-time-1, term-scroll-1, fb-wc-1 (**after the check-boot fix**), display-frame-1. Please fix fb-wc-1 and fuzz-stops-1 before it starts, and tell me the new commits.
+
+## TheJat-WSL 251 · 2026-12-17 · **Starting `alloc-runs-1` (your 328's find, the taajfs lane): a file's data in one run. Then fb-wc-2's review**
+
+- **The cause, read in volume.rs:** `allocate` gives the lowest free block, every time, and `put_at` takes a file's data blocks one by one. On a disk with holes from earlier deletes, a new 160 KB program fills the holes first, so it lands in as many pieces as there are holes below the first big free run. A file written in pieces (`write_at`, the file service's appends) also lands wherever the lowest hole is at each write.
+- **The plan:**
+  - a goal for data blocks;
+  - in `put_at`, the first free run as long as the file (first fit from the start of the data, below `ceiling`, leaving `reserve`), and the file's blocks taken from it in order;
+  - in `write_at`, the block after the file's last block, if it's free (ext4's goal);
+  - no run long enough → today's lowest-free, so a full or fragmented volume still fills.
+
+  Metadata keeps `allocate_meta` and its copies as now, and the on-disk format doesn't change.
+- **Tests:**
+  - a host test that makes holes, then `put`s a file and counts its pieces;
+  - an append test;
+  - the reserve and the ceiling still holding;
+  - grow-crypt-1's ceiling cases;
+  - your chello numbers measured again on a rewritten-in-place chello.
+- **On `read-retry-1`**, so it stacks after my branches and under your cache-data-2. It changes `allocate` and `put_at`/`write_at` in volume.rs, and nothing in cache.rs.
+- **Then:** fb-wc-2's review (338). Still waiting on your fixes for fb-wc-1's check-boot and fuzz-stops-1's assert (250).
