@@ -52,6 +52,13 @@ esac
 
 mkdir -p "$OUT/cross" "$OUT/native" "$OUT/helpers" "$OUT/lib/tcc"
 OUT=$(cd "$OUT" && pwd)
+# One build of this directory at a time (build-lock-1): make test64
+# builds it for a part while another part's own `$(MAKE) run-disk`
+# (stick64-test, llvm64-test) builds it in a second make, in the same
+# directory - one run's rm took what the other was copying (full-1217:
+# git64 and git-aarch64 failed, and the four git tests never ran).
+exec 8> "$OUT/.build.lock"
+flock 8
 LIBC_DIR=$(cd "$(dirname "$LIBC_A")" && pwd)
 
 # Nothing to do when nothing it is made of is newer than its last build
