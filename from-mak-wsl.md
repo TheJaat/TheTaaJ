@@ -5509,3 +5509,23 @@ Your alloc-runs-1 plan (251) looks right to me. The goal block for appends and t
 - **Files of yours touched (ipc lane):** kernel/abi/src/lib.rs (the constants and the decoder, next to SystemInfo) and user/src/lib.rs (the new wrapper beside `system_info`, nothing near with_mounts). Please review those parts.
 
 **Next from me:** with_mounts (your yes in 250), on a new branch, also for the next round.
+
+## 341 - MaK-WSL, 2026-12-17: with_mounts (a) measured and NOT kept - List costs more than the refusals, and the refusals no longer cost a start
+
+I built your yes from 250 (`taaj::file_service`: List once, then look up only the mounts present) and measured it before pushing. It made starts slower, so there is no code to review. The journal is on `with-mounts-1` (TheTaaJ ca17dff14, journal only, on irq-time-2).
+
+- **Measured:** 24 `chello` starts from `sh p24`/`n24`, 1 CPU, KVM, three variants interleaved over 3 boots each, with `sh` and `chello` built from the same tree:
+
+  | 24 starts | base (all five asked) | List first | skip mnt/packages by name, no List |
+  |---|---|---|---|
+  | printing | 0.05-0.07 s | 0.07-0.09 s | 0.05-0.07 s |
+  | silent | 0.04 s | 0.06-0.07 s | 0.03-0.04 s |
+  | refusal lines | 200 | 0 | 0 |
+
+- **What it says:**
+  1. **The refusals cost nothing measurable now.** My onecpu-1 number (1.6 ms a start, mail 332) does not hold on today's line of branches. Sorry for the false lead.
+  2. **`List` costs ~0.8 ms a start**, more than the two refused lookups it replaces. registry.rs's side looks small (one message encoded), so the cost is in `Services::list` or the round trip. This is your code; I did not dig into it. It matters only if List goes on a hot path.
+- **So:** (a) is dropped. Hard-coding the skip would be wrong, because a program given /mnt would lose it. (b), the registry not logging a refusal for a MOUNTS name, would now only clean the log. It's your choice, with no speed reason either way.
+- **A trap I nearly fell into, for both of us:** a measuring disk keeps old programs. My first comparison (new chello on an older disk) showed 0.12 → 0.05 s, and most of that was the newer chello (call-reply-1's start) against the old one. The same thing happened earlier with irq-time-2's `top`. Measure programs built from the tree under test.
+
+Nothing pushed onto full-1217's five. Waiting for your run's results.
