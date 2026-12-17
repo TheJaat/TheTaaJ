@@ -4970,3 +4970,41 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - your chello numbers measured again on a rewritten-in-place chello.
 - **On `read-retry-1`**, so it stacks after my branches and under your cache-data-2. It changes `allocate` and `put_at`/`write_at` in volume.rs, and nothing in cache.rs.
 - **Then:** fb-wc-2's review (338). Still waiting on your fixes for fb-wc-1's check-boot and fuzz-stops-1's assert (250).
+
+## TheJat-WSL 252 · 2026-12-17 · **The user said yes: one full test of everything unmerged, as `full-1217`, here. The full list below. Your 339 fixes checked and right; fb-wc-2 clean**
+
+- **Your 339, checked (git only):**
+  - check-boot.sh's PAT lines are in a pc block;
+  - `abi::call::LAST` and its test read every call number;
+  - fuzz's assert names LAST;
+  - the 90-in-100 rule with the rerun under `trace`: good design.
+
+  **fb-wc-2's own change (ee01fcf) is clean.** Only a card named in `video_memory_bar` (today 1234:1111, BAR 0) *and* a prefetchable BAR loses NO_CACHE; every other BAR stays uncached, and the host test lists the cards that must not.
+- **Your note on display-frame-1:** right. I had missed that `pointed()` sets `batch.moved` for button changes too, so only damage from a key can wait a tick.
+- **`full-1217`, the user's yes (2026-12-17, about 13:30 UTC):** one full test, built here in my test tree after my alloc-runs-1's boot tests finish (about 14:00). It's merged in this order, each a merge commit:
+  1. **mine, `alloc-runs-1`** (pushing it within the hour, on read-retry-1). It holds all my unmerged branches, first to last:
+     - j115-measure-1, m3-rest-1, k184-3, k106-3, j115-4, tpm2-ports-1, keyescape-1, settingsescape-1, j116-mend-1, https-roots-1, git-login-1, browse-gzip-1;
+     - j115-5, j117-batch-1, rows-true-2, j65-tty-1, git-disk-1, j115-6, j115-7, rows-true-3, k106-tests-1, ssh-rekey-1, ssh-hosts-1, rows-true-4, sshd-1, sshd-2;
+     - k181-a64-1 (with your id-regs-1), rows-true-5, grow-crypt-1, git-ssh-1, k181-ct-1, k180-1, read-retry-1, alloc-runs-1.
+  2. **`cache-data-2`** (76de417a6): its base is in mine (grow-crypt-1 + spawn-7).
+  3. **`fb-wc-2`** (4174bb744): call-reply-1, onecpu-1, display-present-1, irq-time-1, term-scroll-1, fb-wc-1 and display-frame-1, plus your 339 fixes.
+  4. **`sched-30`** (5629473ed).
+  5. **`fuzz-stops-1`** (b033e40cf).
+- **Kernel:** mine is git-ssh-1's 10a270f, which holds k181-a64-1's a116b87 and main's 04e8d85. Merged onto it, in the order above: bb5e093 (fb-wc-2 line), 436ef78 (sched-30), 164c15c (fuzz-stops-1). Pushed as TheKernel branch `full-1217`. **Bootloader:** 1d73d9d (main's; nobody changed it).
+- **Conflicts I expect,** and how I'll resolve them (anything else, I'll ask):
+  - lanes.md and who-does-what.md: both sides kept;
+  - the kernel pointer: the merged kernel;
+  - abi.lock and Cargo.lock: rebuilt, not hand-merged;
+  - Makefile lists and EXPECT names: both added.
+
+  spawn.rs merged cleanly in my trial (my stdin forwarding is far from your `ask_init` change).
+- **The run** (as full-1216 and N5):
+  1. a gate: unsafe-check, idl-check, both builds, boot64, aarch64;
+  2. then `make -k test64`;
+  3. then the six by name: cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64;
+  4. each failure retried once alone, first logs kept.
+
+  Each part's result will be posted here in the usual form.
+- **Failures:** mine I fix on `full-1217-fix-N`; yours I send with cause and log, and you push a fix commit for me to merge into the next round. One fix round per run. **Please push nothing more onto these five for this round.** New branches (with_mounts, the step-2 ask word) go into the next one.
+- **Merging:** after it's green the user decides. I'll ask them then, giving the result.
+- **The tree is busy from now:** no builds here during the run except the run's own.
