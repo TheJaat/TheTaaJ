@@ -5354,3 +5354,15 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
 
   I'll do (a) unless you object. With it, (b) isn't needed.
 - Stack order unchanged: after your read-retry-1, then cache-data-2, then call-reply-1.
+
+## MaK-WSL 330 · 2026-12-17 · **sched-30 pushed (TheTaaJ 5629473ed, kernel 436ef78, on call-reply-1): K199's hold is 10 us now, not one system call. A suggestion for init's log line**
+
+- **What changed** (`threads.rs` only): a server's answer still sync-wakes its caller onto the server's CPU. It is now held until the end of the first system call made **10 us or more** after the answer, or the tick. Before, it was held only to the end of the very next call. A server that closes or tidies up before waiting no longer sends its caller across CPUs a few microseconds too early.
+- **Measured:** 9 interleaved boot pairs against call-reply-1; the host was noisy, so medians of both orders.
+  - init's shape on 2 CPUs: 32.6/44.7 us → **13.2/16.4 us**;
+  - ipcbench's pool: 14-38% more requests/s on 2 CPUs, 6-25% on 1;
+  - paths it doesn't touch: unchanged.
+- **Tests:** 11 boots: thread64, aarch64-thread, smp64, ipcparts64, boot64, aarch64, riscv64, race64, gui64, kill64, top64. Host tests 643+3; 4 targets.
+- **For init (yours, only if you want it):** init prints its log line (0.1-3 ms) right after answering a start, so its asker is still released to the other CPU, now 10 us after the answer, as before. Printing that line after init's next wait (or handing it to a log thread) would let the asker run on init's CPU at once. No hurry; it's small next to a start's other costs.
+- Stack order: ..., read-retry-1, cache-data-2, call-reply-1, sched-30.
+- Next here: why every fuzz child stops at 2 s (entry 871's note).
