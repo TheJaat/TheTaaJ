@@ -10,9 +10,10 @@
 //!   - **the layout**, chosen while running (`display layout dvorak`);
 //!   - **repeat**: a held key repeats after half a second, then 25 times
 //!     a second (`usb::REPEAT_DELAY`, `REPEAT_INTERVAL`), whatever the
-//!     keyboard. A keyboard's own repeats - a key going down that is
-//!     already down - are dropped, so a PS/2 key does not repeat twice
-//!     as fast as a virtio one;
+//!     keyboard - or as the machine's settings say (`keyboard.repeat`,
+//!     `RepeatTiming`: K116's last part). A keyboard's own repeats - a
+//!     key going down that is already down - are dropped, so a PS/2 key
+//!     does not repeat twice as fast as a virtio one;
 //!   - **the bytes** a terminal sends for each press (`terminal_bytes`).
 //!
 //! The drivers still make bytes too: for the serial terminal, where
@@ -26,6 +27,104 @@ use crate::{evdev, terminal_bytes, Decoder, Layout, TerminalBytes};
 /// Key codes kept track of: Linux's go up to 0x2FF (KEY_MAX); the
 /// keyboards here send codes below 112.
 const KEYS: usize = 0x300;
+
+/// The repeat's timing in the machine's settings (K116, K150): kept by
+/// settingsd, read and watched by the display. `DELAY,RATE` - the
+/// milliseconds before a held key first repeats, then repeats a second
+/// (`500,25`, the default) - or `off`. One word, so that `setting set
+/// keyboard.repeat 250,30` takes it.
+pub const REPEAT_SETTING: &str = "keyboard.repeat";
+
+/// How a held key repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatTiming {
+    /// Keys do not repeat: held is pressed once.
+    Off,
+    /// The first repeat after `delay_ms`, then `rate` a second.
+    After { delay_ms: u16, rate: u8 },
+}
+
+/// What a PS/2 keyboard does by itself, and the display did before the
+/// setting: half a second, then 25 a second (`usb::REPEAT_DELAY`,
+/// `REPEAT_INTERVAL` at 100 ticks a second).
+pub const REPEAT_DEFAULT: RepeatTiming = RepeatTiming::After { delay_ms: 500, rate: 25 };
+
+/// The delays taken, in milliseconds: shorter repeats a key a person
+/// meant to press once; longer is no repeat in practice (X's `xset r
+/// rate` and the desktops' sliders span about this).
+pub const REPEAT_DELAY_MS: core::ops::RangeInclusive<u16> = 100..=2000;
+/// The rates taken, repeats a second. The display's clock ticks 100 a
+/// second, so rates above 50 would be 50 anyway.
+pub const REPEAT_RATE: core::ops::RangeInclusive<u8> = 1..=50;
+
+/// Why a value of `keyboard.repeat` was not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatRefused {
+    /// Not `DELAY,RATE` in digits, nor `off`.
+    NotTiming,
+    /// A delay or a rate outside `REPEAT_DELAY_MS`, `REPEAT_RATE`.
+    OutOfRange,
+}
+
+/// Digits only, at most five (so no overflow); None otherwise.
+fn small_number(text: &str) -> Option<u32> {
+    if text.is_empty() || text.len() > 5 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// A value of `keyboard.repeat`, read untrusted.
+pub fn read_repeat(value: &str) -> Result<RepeatTiming, RepeatRefused> {
+    if value == "off" {
+        return Ok(RepeatTiming::Off);
+    }
+    let (delay, rate) = value.split_once(',').ok_or(RepeatRefused::NotTiming)?;
+    let delay = small_number(delay).ok_or(RepeatRefused::NotTiming)?;
+    let rate = small_number(rate).ok_or(RepeatRefused::NotTiming)?;
+    let delay_ms = u16::try_from(delay).map_err(|_| RepeatRefused::OutOfRange)?;
+    let rate = u8::try_from(rate).map_err(|_| RepeatRefused::OutOfRange)?;
+    if !REPEAT_DELAY_MS.contains(&delay_ms) || !REPEAT_RATE.contains(&rate) {
+        return Err(RepeatRefused::OutOfRange);
+    }
+    Ok(RepeatTiming::After { delay_ms, rate })
+}
+
+/// A watched change, `name=value`: the timing read if it is
+/// `keyboard.repeat`'s (a watch is by prefix, so longer names come too),
+/// None for another name.
+pub fn changed_repeat(text: &str) -> Option<Result<RepeatTiming, RepeatRefused>> {
+    let (name, value) = text.split_once('=')?;
+    (name == REPEAT_SETTING).then(|| read_repeat(value))
+}
+
+impl RepeatTiming {
+    /// In ticks at `ticks_per_second`: the delay rounded up (never
+    /// sooner than asked), the interval rounded to the nearest, at least
+    /// one tick each; None for no repeat.
+    pub fn ticks(self, ticks_per_second: u64) -> (u64, Option<u64>) {
+        match self {
+            // The delay is never waited out: nothing repeats.
+            RepeatTiming::Off => (crate::usb::REPEAT_DELAY, None),
+            RepeatTiming::After { delay_ms, rate } => {
+                let delay = (u64::from(delay_ms) * ticks_per_second).div_ceil(1000).max(1);
+                let rate = u64::from(rate.max(1));
+                let interval = ((ticks_per_second + rate / 2) / rate).max(1);
+                (delay, Some(interval))
+            }
+        }
+    }
+}
+
+impl core::fmt::Display for RepeatTiming {
+    /// As the setting writes it.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            RepeatTiming::Off => f.write_str("off"),
+            RepeatTiming::After { delay_ms, rate } => write!(f, "{delay_ms},{rate}"),
+        }
+    }
+}
 
 /// What a key going down or up, or repeating, comes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +162,13 @@ fn repeats(code: u16) -> bool {
 impl Keyboard {
     pub const fn new() -> Keyboard {
         Keyboard { decoder: Decoder::new(), down: [0; KEYS / 64], repeat: Repeat::new(), repeating: None }
+    }
+
+    /// How a held key repeats from now on (`keyboard.repeat`), the
+    /// display's clock ticking `ticks_per_second`.
+    pub fn set_repeat(&mut self, timing: RepeatTiming, ticks_per_second: u64) {
+        let (delay, interval) = timing.ticks(ticks_per_second);
+        self.repeat.set_timing(delay, interval);
     }
 
     pub fn set_layout(&mut self, layout: Layout) {
@@ -292,5 +398,86 @@ mod tests {
         // A key with no set-1 code: told down and up, with no bytes.
         let press = keyboard.key(0x160, true, 0).unwrap();
         assert!(press.down && press.bytes.is_none());
+    }
+    #[test]
+    fn the_repeat_setting_reads_a_delay_and_a_rate_or_off() {
+        assert_eq!(read_repeat("500,25"), Ok(REPEAT_DEFAULT));
+        assert_eq!(read_repeat("250,30"), Ok(RepeatTiming::After { delay_ms: 250, rate: 30 }));
+        assert_eq!(read_repeat("100,1"), Ok(RepeatTiming::After { delay_ms: 100, rate: 1 }));
+        assert_eq!(read_repeat("2000,50"), Ok(RepeatTiming::After { delay_ms: 2000, rate: 50 }));
+        assert_eq!(read_repeat("off"), Ok(RepeatTiming::Off));
+        for bad in ["", "500", "500,", ",25", "500,25,1", " 500,25", "500, 25", "-5,25", "500,+25", "5e2,25", "Off", "on", "500;25", "0x1f4,25", "500,25\0"] {
+            assert_eq!(read_repeat(bad), Err(RepeatRefused::NotTiming), "{bad:?}");
+        }
+        for far in ["99,25", "2001,25", "500,0", "500,51", "65536,25", "500,256", "99999,25", "00000,25"] {
+            assert_eq!(read_repeat(far), Err(RepeatRefused::OutOfRange), "{far:?}");
+        }
+        // Too many digits is no number at all (no overflow reached).
+        assert_eq!(read_repeat("123456,25"), Err(RepeatRefused::NotTiming));
+        // Leading zeros are digits: 0500 is 500.
+        assert_eq!(read_repeat("0500,025"), Ok(REPEAT_DEFAULT));
+    }
+
+    #[test]
+    fn a_watched_change_is_read_only_for_its_own_name() {
+        assert_eq!(changed_repeat("keyboard.repeat=250,30"), Some(Ok(RepeatTiming::After { delay_ms: 250, rate: 30 })));
+        assert_eq!(changed_repeat("keyboard.repeat=fast"), Some(Err(RepeatRefused::NotTiming)));
+        assert_eq!(changed_repeat("keyboard.repeat-extra=250,30"), None);
+        assert_eq!(changed_repeat("keyboard.layout=de"), None);
+        assert_eq!(changed_repeat("no equals sign"), None);
+        // The setting's own words, written back, read the same.
+        for timing in [REPEAT_DEFAULT, RepeatTiming::Off, RepeatTiming::After { delay_ms: 100, rate: 50 }] {
+            assert_eq!(read_repeat(&format!("{timing}")), Ok(timing));
+        }
+    }
+
+    #[test]
+    fn the_timing_in_ticks() {
+        // The default is what the display did before the setting.
+        assert_eq!(REPEAT_DEFAULT.ticks(100), (REPEAT_DELAY, Some(REPEAT_INTERVAL)));
+        // The delay rounded up, never sooner than asked: 255 ms is 26 ticks.
+        assert_eq!(RepeatTiming::After { delay_ms: 255, rate: 25 }.ticks(100).0, 26);
+        // The interval to the nearest tick: 30 a second is 3 ticks (33.3), 40 is 3 (2.5 rounds up), 50 is 2.
+        assert_eq!(RepeatTiming::After { delay_ms: 500, rate: 30 }.ticks(100).1, Some(3));
+        assert_eq!(RepeatTiming::After { delay_ms: 500, rate: 40 }.ticks(100).1, Some(3));
+        assert_eq!(RepeatTiming::After { delay_ms: 500, rate: 50 }.ticks(100).1, Some(2));
+        assert_eq!(RepeatTiming::After { delay_ms: 500, rate: 1 }.ticks(100).1, Some(100));
+        // A slow clock still repeats, at least a tick apart.
+        assert_eq!(RepeatTiming::After { delay_ms: 100, rate: 50 }.ticks(10), (1, Some(1)));
+        assert_eq!(RepeatTiming::Off.ticks(100).1, None);
+    }
+
+    #[test]
+    fn a_set_repeat_changes_when_a_held_key_repeats() {
+        let mut keyboard = Keyboard::new();
+        keyboard.set_repeat(RepeatTiming::After { delay_ms: 250, rate: 50 }, 100);
+        keyboard.key(30, true, 1000);
+        assert_eq!(keyboard.next(), Some(1025));
+        assert_eq!(keyboard.due(1024), None);
+        assert!(keyboard.due(1025).is_some_and(|press| press.repeat && press.code == 30));
+        assert_eq!(keyboard.next(), Some(1027));
+        // Changed while held: the planned repeat stays, then the new interval.
+        keyboard.set_repeat(RepeatTiming::After { delay_ms: 1000, rate: 10 }, 100);
+        assert!(keyboard.due(1027).is_some());
+        assert_eq!(keyboard.next(), Some(1037));
+        // A new key waits the new delay.
+        keyboard.key(30, false, 1040);
+        keyboard.key(48, true, 1050);
+        assert_eq!(keyboard.next(), Some(1150));
+    }
+
+    #[test]
+    fn with_repeat_off_a_held_key_is_pressed_once() {
+        let mut keyboard = Keyboard::new();
+        keyboard.set_repeat(RepeatTiming::Off, 100);
+        assert!(keyboard.key(30, true, 0).is_some_and(|press| press.down && !press.repeat));
+        // Nothing to wake for, and nothing due however long it is held.
+        assert_eq!(keyboard.next(), None);
+        for now in [0, 50, 1000, 100_000] {
+            assert_eq!(keyboard.due(now), None);
+        }
+        // Back on: the key held repeats again, from the delay it had.
+        keyboard.set_repeat(REPEAT_DEFAULT, 100);
+        assert_eq!(keyboard.next(), Some(REPEAT_DELAY));
     }
 }

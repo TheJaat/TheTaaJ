@@ -1514,9 +1514,19 @@ A key code is a seat number in a theatre; the character is the name of whoever s
     }
 ```
 
-The `down` field is a bit set: one bit per key code, 0x300 codes in an array of `u64`. A key going down while it is already down is the keyboard's own repeat, and is dropped (`return None`). The newest key that is not a modifier repeats: after 50 ticks (half a second) and then every 4 ticks (25 a second), the values `usb::Repeat` already used. `Option<Press>` is Rust's way to say "maybe a value": `Some(press)` or `None`. The `?` in `evdev::scancode(code, down)?` returns `None` early if the code has no scancode.
+The `down` field is a bit set: one bit per key code, 0x300 codes in an array of `u64`. A key going down while it is already down is the keyboard's own repeat, and is dropped (`return None`). The newest key that is not a modifier repeats: after 50 ticks (half a second) and then every 4 ticks (25 a second), the values `usb::Repeat` already used. Since entry NNN the timing is a setting, `keyboard.repeat` (see below). `Option<Press>` is Rust's way to say "maybe a value": `Some(press)` or `None`. The `?` in `evdev::scancode(code, down)?` returns `None` early if the code has no scancode.
 
-Layouts are an enum, `input::Layout`, with `Us` and `Dvorak` (Dvorak because it is ASCII only, like the bitmap font). `display layout NAME` switches while running; a layout with letters beyond ASCII (German, French) and AltGr wait for later.
+Layouts are an enum, `input::Layout`, with `Us` and `Dvorak` (Dvorak because it is ASCII only, like the bitmap font). `display layout NAME` switches while running. Layouts with letters beyond ASCII and AltGr came later: German and French (desktop-5), then the UK, Spain and Italy (layouts-1), both K234 and described further on.
+
+**The repeat's timing as a setting (entry NNN, journal NNN-k116-repeat-1).** People type at different speeds. Some need a longer delay, or no repeat at all, so that a key held a moment too long does not type twice. Desktops offer a delay and a rate, and so does TheTaaJ, in the machine's settings (K150): `keyboard.repeat` is `DELAY,RATE`, the milliseconds before the first repeat and then repeats a second, or `off`.
+
+```
+setting set keyboard.repeat 250,30
+```
+
+The display reads it at its start and watches it, like the screen-off time. A change takes effect at once, with no restart. The default, with nothing kept, is `500,25`: what the display always did. `input::keyboard::read_repeat` reads the value as untrusted text. It takes digits only, a delay of 100 to 2000 ms and a rate of 1 to 50 a second. Anything else is refused and said, and the timing stays as it was. The display's clock ticks 100 times a second, so the delay is rounded up to the next tick (never sooner than asked) and the interval to the nearest. 30 a second becomes every 3 ticks, which is 33 a second. `usb::Repeat` takes its delay and interval as fields now, with `None` for no repeat. A key held while the setting changes keeps its next planned repeat and then follows the new interval.
+
+The setting is the display's, so it reaches every keyboard on the desktop. usbhid's own repeat, for the text console when there is no display, keeps the fixed default.
 
 **Who hears a key.** The display's `press` keeps the modifiers, lets the system take its keys, then sends the key code to the right window. A key's down goes to the window with the focus; its up goes to the window that heard its down, and nowhere else (`key_window`). Before this rule, the Enter that started `counter` went down in the terminal, `counter` opened and took the focus, and `counter` was told "key 28 up" for a key it never saw go down:
 
@@ -1636,6 +1646,7 @@ xkb's fourth level, AltGr with Shift, is not kept: these layouts need it only fo
 | Layout, repeat and bytes | In the display, once for every keyboard (the user's decision, entry 157) | Each driver with a shared setting: three places to keep in step, no switch while running |
 | An up whose down a window did not see | Held back: the up goes to the window told of the down (the user's decision, entry 157) | Every up passed on: true but surprising |
 | Which key repeats | The newest non-modifier; its up ends it; an older key still held does not start again | Repeating modifiers: holding Shift is not pressing it again and again |
+| The repeat's setting | One value, `keyboard.repeat=DELAY,RATE` or `off` (entry NNN) | Two settings, a delay and a rate: two reads and two watches that can disagree for a moment, and `setting set` takes one word, so a space-separated pair would not go through it |
 
 ### See it work
 
@@ -1643,12 +1654,15 @@ xkb's fourth level, AltGr with Shift, is not kept: these layouts need it only fo
 
 At the shell: `display layout` prints `usage: display layout NAME - the layouts: us dvorak`; `display layout dvorak` switches (the display logs `[display] keyboard layout: dvorak`).
 
-On the host, `cd input && cargo test` includes `keyboard::tests::the_layout_decides_the_characters` (the keys of "hello" type `d.nnr` on Dvorak) and `keyboard::tests::modifiers_do_not_repeat`.
+Since entry NNN the same tests set `keyboard.repeat` in the terminal. With `off`, `c` held 1.2 s reaches the shell once (`[shell] line: "c"`). With `100,50`, `d` held 1.2 s comes 25 to 130 times, more than the default can give. The default is then put back. The display says each one: `[display] key repeat: keyboard.repeat says 100,50 - after 100 ms, then 50 a second`.
+
+On the host, `cd input && cargo test` includes `keyboard::tests::the_layout_decides_the_characters` (the keys of "hello" type `d.nnr` on Dvorak) and `keyboard::tests::modifiers_do_not_repeat`, and the repeat setting's `the_repeat_setting_reads_a_delay_and_a_rate_or_off`, `the_timing_in_ticks`, `a_set_repeat_changes_when_a_held_key_repeats` and `with_repeat_off_a_held_key_is_pressed_once`.
 
 ### Read more
 
 - [151 Keys, not only bytes: a window is told when Shift goes down](../docs/journal/151-key-events.md)
 - [157 Real keys: one keyboard, its layout and its repeat, in the display](../docs/journal/157-real-keys.md)
+- Journal NNN-k116-repeat-1: the repeat's timing as a setting
 
 ## Keys held, not dropped, and keys during a display replacement
 

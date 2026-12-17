@@ -131,20 +131,41 @@ impl BootKeyboard {
 }
 
 /// A held key repeats after DELAY ticks, then every INTERVAL: half a
-/// second, then 25 a second - what a PS/2 keyboard does by default.
+/// second, then 25 a second - what a PS/2 keyboard does by default. The
+/// display's repeat can be set otherwise (`keyboard.repeat`, K116:
+/// `Repeat::set_timing`); usbhid's own, for the text console, keeps
+/// these.
 pub const REPEAT_DELAY: u64 = 50;
 pub const REPEAT_INTERVAL: u64 = 4;
 
 /// When a held key next repeats.
-#[derive(Default)]
 pub struct Repeat {
     key: Option<u16>,
     at: u64,
+    /// Ticks from a key going down to its first repeat.
+    delay: u64,
+    /// Ticks between repeats; None: keys do not repeat.
+    interval: Option<u64>,
+}
+
+impl Default for Repeat {
+    fn default() -> Repeat {
+        Repeat::new()
+    }
 }
 
 impl Repeat {
     pub const fn new() -> Repeat {
-        Repeat { key: None, at: 0 }
+        Repeat { key: None, at: 0, delay: REPEAT_DELAY, interval: Some(REPEAT_INTERVAL) }
+    }
+
+    /// The delay and the interval in ticks (at least 1 each), or no
+    /// repeat (`interval` None). A key held now goes on with its next
+    /// repeat as planned, and the new interval after it; a key pressed
+    /// from now on waits the new delay.
+    pub fn set_timing(&mut self, delay: u64, interval: Option<u64>) {
+        self.delay = delay.max(1);
+        self.interval = interval.map(|ticks| ticks.max(1));
     }
 
     /// After a report, at time `now`: the key now held (from
@@ -152,22 +173,24 @@ impl Repeat {
     pub fn held(&mut self, key: Option<u16>, now: u64) {
         if key != self.key {
             self.key = key;
-            self.at = now + REPEAT_DELAY;
+            self.at = now + self.delay;
         }
     }
 
-    /// When to look again, if a key is held.
+    /// When to look again, if a key is held and keys repeat.
     pub fn next(&self) -> Option<u64> {
+        self.interval?;
         self.key.map(|_| self.at)
     }
 
     /// The key to press again, if its time has come at `now`.
     pub fn due(&mut self, now: u64) -> Option<u16> {
+        let interval = self.interval?;
         let key = self.key?;
         if now < self.at {
             return None;
         }
-        self.at = now + REPEAT_INTERVAL;
+        self.at = now + interval;
         Some(key)
     }
 }

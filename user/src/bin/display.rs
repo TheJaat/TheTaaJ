@@ -769,6 +769,9 @@ struct Server {
     /// same way: read and watched, never waited for. Until it answers the
     /// default holds (a screen staying on a little longer loses nothing).
     blank_setting: Option<taaj::settings::Watched>,
+    /// The key repeat's timing in settingsd (`keyboard.repeat`, K116's
+    /// last part), read and watched: none kept, the default.
+    repeat_setting: Option<taaj::settings::Watched>,
     /// settingsd's audio.volume, watched (K237, volume-keys-1): the
     /// volume keys change it, and `volumed` puts it on the mixer.
     volume_setting: Option<taaj::settings::Watched>,
@@ -1578,6 +1581,52 @@ impl Server {
         self.blank_setting = Some(watched);
     }
 
+    /// Asks settingsd for the key repeat's timing as kept (K116), and to
+    /// be told when it changes: the answers come in the loop. Until the
+    /// first, keys repeat as they always did (`REPEAT_DEFAULT`).
+    fn ask_repeat(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else { return };
+        let name = input::keyboard::REPEAT_SETTING;
+        self.repeat_setting = Some(taaj::settings::Watched::start(settings, name, name));
+    }
+
+    /// Something from settingsd for the key repeat: kept, changed, none
+    /// kept (the default), or refused as untrusted text - the timing left
+    /// as it is, and said.
+    fn repeat_setting_event(&mut self, channel: Handle) {
+        use input::keyboard::{changed_repeat, read_repeat, RepeatTiming, REPEAT_DEFAULT, REPEAT_SETTING};
+        let Some(watched) = self.repeat_setting.as_mut() else { return };
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((read_repeat(&text), text)),
+            taaj::settings::Event::Value(None) => {
+                self.keyboard.set_repeat(REPEAT_DEFAULT, abi::TICKS_PER_SECOND);
+                println!("[display] key repeat: none kept - {REPEAT_DEFAULT} (after half a second, then 25 a second)");
+                None
+            }
+            taaj::settings::Event::Changed(text) => changed_repeat(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
+                println!("[display] key repeat: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
+                None
+            }
+            taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(timing), _)) => {
+                self.keyboard.set_repeat(timing, abi::TICKS_PER_SECOND);
+                match timing {
+                    RepeatTiming::Off => println!("[display] key repeat: {REPEAT_SETTING} says off - a held key is pressed once"),
+                    RepeatTiming::After { delay_ms, rate } => {
+                        println!("[display] key repeat: {REPEAT_SETTING} says {timing} - after {delay_ms} ms, then {rate} a second")
+                    }
+                }
+            }
+            Some((Err(why), text)) => println!("[display] key repeat: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
     /// Asks settingsd for the volume as kept (K237), and to be told when
     /// it changes: the volume keys count from it.
     fn ask_volume(&mut self, names: Option<Handle>) {
@@ -1715,6 +1764,11 @@ impl Server {
         if let Some(watched) = self.blank_setting.as_mut() {
             if watched.retry(now) {
                 println!("[display] the screen-off time: settingsd asked again ({} watched, read back)", gui::idle::SETTING);
+            }
+        }
+        if let Some(watched) = self.repeat_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] key repeat: settingsd asked again ({} watched, read back)", input::keyboard::REPEAT_SETTING);
             }
         }
         let Some(watched) = self.reduce_setting.as_mut() else { return };
@@ -3594,6 +3648,7 @@ fn main() -> i64 {
         reduce_motion: false,
         reduce_setting: None,
         blank_setting: None,
+        repeat_setting: None,
         volume_setting: None,
         volume: None,
         gestures: Gestures::default(),
@@ -3646,6 +3701,7 @@ fn main() -> i64 {
     // file's last grant).
     server.ask_reduce_motion(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_screen_off(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_repeat(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_volume(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The file chooser's channel (K279), its service file's grant after
     // the names.
@@ -3694,15 +3750,20 @@ fn main() -> i64 {
         Pings,
         Setting,
         BlankSetting,
+        RepeatSetting,
         VolumeSetting,
         Client(usize),
         Choice(usize),
     }
     // The waits before the windows': messages, keys, windows, the link,
-    // the manager's decisions, pings, and two each for the two settings
-    // watched (a watch's changes and a read's answer): reduce motion and
-    // the screen-off time (K244).
-    const FIXED: usize = 10;
+    // the manager's decisions, pings, and two each for the settings
+    // watched (a watch's changes and a read's answer): reduce motion, the
+    // screen-off time (K244), the volume (K237) and the key repeat
+    // (K116). It said 10 when the volume's watch made it 12 (k116-repeat-1,
+    // bug 1): with every window and choice in use, a full wait list would
+    // have run past its arrays.
+    const SETTINGS_WATCHED: usize = 4;
+    const FIXED: usize = 6 + 2 * SETTINGS_WATCHED;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -3736,6 +3797,11 @@ fn main() -> i64 {
         if let Some(watched) = &server.blank_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::BlankSetting);
+            }
+        }
+        if let Some(watched) = &server.repeat_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::RepeatSetting);
             }
         }
         if let Some(watched) = &server.volume_setting {
@@ -3775,6 +3841,7 @@ fn main() -> i64 {
         // And settingsd looked for again, if it went.
         let due = server.reduce_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.blank_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.repeat_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
@@ -3856,6 +3923,8 @@ fn main() -> i64 {
                 From::Setting => server.setting_event(waited[ready]),
                 // The screen-off time, as kept or as changed (K244).
                 From::BlankSetting => server.blank_setting_event(waited[ready]),
+                // The key repeat's timing, as kept or as changed (K116).
+                From::RepeatSetting => server.repeat_setting_event(waited[ready]),
                 // The volume, as kept or as changed (K237).
                 From::VolumeSetting => server.volume_setting_event(waited[ready]),
                 From::Client(slot) => {
