@@ -4962,6 +4962,20 @@ ipcparts64-test: iso64 user64 cprogs64 user-aarch64 cprogs-aarch64 kernel-aarch6
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/ipcparts-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(IPCPARTS64_LOG).disk $(IPCPARTS64_LOG).a64disk \
 	    $(IPCPARTS64_LOG) $(USER_BIN)/ipcbench $(A64_USER_BIN)/ipcbench
 	@echo "ipcparts64-test passed"
+# A thread woken onto another CPU taken apart (K252): `trace -w` records
+# while `schedbench split` wakes threads onto idle and busy CPUs, on 2
+# and 4 CPUs (KVM where there is one); each step's median in
+# build/wakeparts64.log.summary (scripts/wakeparts-test.sh).
+WAKEPARTS64_LOG = $(BUILD_DIR)/wakeparts64.log
+wakeparts64-test: iso64 user64 libc64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call make-test-disk,$(WAKEPARTS64_LOG).disk)
+	@clang $(TAAJ_CFLAGS) -c $(SCHEDBENCH_C) -o $(C_BIN)/schedbench.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/schedbench.o $(LIBC_A) -o $(C_BIN)/schedbench
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/wakeparts-test.sh $(ISO64_IMG) $(WAKEPARTS64_LOG).disk $(WAKEPARTS64_LOG) $(C_BIN)/schedbench
+	@echo "wakeparts64-test passed"
+else
+	@echo "FAIL: the wake-up parts need clang and lld (sudo apt install clang lld)"; exit 1
+endif
 
 # libc-test, the musl project's suite (ports/libc-test), on TheTaaJ (J89,
 # journal entry 197): every test built for it (tools/conformance.py), run
@@ -6140,6 +6154,7 @@ TEST64_PARTS = \
 	schedbench64-test \
 	ipcbench64-test \
 	ipcparts64-test \
+	wakeparts64-test \
 	fsbench64-test \
 	attrs64-test \
 	query64-test \
