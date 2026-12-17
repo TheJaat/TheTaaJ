@@ -869,6 +869,35 @@ struct WrittenMap {
 
 // ---- the mounted volume ---------------------------------------------
 
+/// Where a file's data blocks go while it is written (alloc-runs-1).
+///
+/// `allocate` gives out the lowest free block, which is right for
+/// metadata - it packs the tree low - but scattered files: on a volume
+/// whose deletes left holes, a program written whole filled every hole
+/// below the first free stretch long enough for it, and was read back in
+/// as many pieces (MaK-WSL's 328: 1-5 ms a start for a 160 KB program
+/// under KVM, against 0.2-0.3 ms for the same file in one piece). So a
+/// file's data is given a stretch of free blocks as long as what is
+/// written, found before it is written, and taken from in order.
+#[derive(Clone, Copy, Debug)]
+struct DataRun {
+    /// The next block to give out, and the end of the stretch found.
+    next: u32,
+    end: u32,
+    /// Blocks still to be written past the stretch: another is found
+    /// for them when it runs out.
+    left: u32,
+}
+
+/// The longest stretch one search asks for: 256 blocks, 1 MiB. A bigger
+/// file is written a stretch at a time, so that a search never looks at
+/// more than this many blocks' bits per stretch it passes.
+const RUN_MOST: u32 = 256;
+
+/// How many stretches of free blocks one search looks at before it
+/// settles for the longest it saw.
+const RUN_TRIES: usize = 1024;
+
 pub struct Volume<D: BlockDevice> {
     device: D,
     /// The live superblock, and which slot it came from.
@@ -893,6 +922,9 @@ pub struct Volume<D: BlockDevice> {
     /// Which change is asking for blocks, and so how many it must leave
     /// (`allocate`, `reserve`).
     spending: Spending,
+    /// Where the data of the file being written goes next
+    /// (alloc-runs-1): see `DataRun`. None: lowest free, as metadata.
+    data_run: Option<DataRun>,
     /// While holding: the root of the newest tree, changed and not yet
     /// committed - what the volume reads as. None: nothing changed yet.
     pending: Option<Ptr>,
@@ -1262,6 +1294,7 @@ impl<D: BlockDevice> Volume<D> {
             fresh: Vec::new(),
             holding: false,
             spending: Spending::Change,
+            data_run: None,
             pending: None,
             lost: None,
             map: None,
@@ -1553,7 +1586,7 @@ impl<D: BlockDevice> Volume<D> {
     /// A new block of a file's data, sealed with `key`'s user key (K184; 0:
     /// the volume's): its number and its check.
     fn write_data(&mut self, block: &Block, key: u16) -> Result<Ptr> {
-        let number = self.allocate()?;
+        let number = self.allocate_data()?;
         let check = self.write_keyed(number, block, key)?;
         Ok((number, check))
     }
@@ -2504,10 +2537,98 @@ impl<D: BlockDevice> Volume<D> {
         if index >= self.ceiling as usize {
             return Err(Error::Full);
         }
+        Ok(self.take(index))
+    }
+
+    /// Block `index`, free, given out.
+    fn take(&mut self, index: usize) -> u32 {
         self.used.set(index, true);
         self.used_count += 1;
         self.fresh.push(index as u32);
-        Ok(index as u32)
+        index as u32
+    }
+
+    /// A block for a file's data: the next of its stretch (`DataRun`),
+    /// if it has one and that block is still free; else as `allocate`.
+    /// The same reserve is left, and nothing at or past `ceiling` is
+    /// taken.
+    fn allocate_data(&mut self) -> Result<u32> {
+        if self.free_blocks() <= self.reserve(self.spending) {
+            return Err(Error::Full);
+        }
+        if let Some(mut run) = self.data_run {
+            if run.next >= run.end && run.left > 0 {
+                // The stretch used up: one for what is left, from where
+                // it ended.
+                let end = run.end;
+                run = self.goal_run(end, run.left).or_else(|| self.find_run(end, run.left, 0)).unwrap_or(DataRun { next: 0, end: 0, left: 0 });
+            }
+            let next = run.next as usize;
+            if run.next < run.end && next < self.ceiling as usize && self.used.get(next) == Some(false) {
+                self.data_run = Some(DataRun { next: run.next + 1, ..run });
+                return Ok(self.take(next));
+            }
+            // Taken meanwhile (metadata written between data blocks may
+            // take a block of the stretch), or none found: the rest as
+            // metadata.
+            self.data_run = None;
+        }
+        self.allocate()
+    }
+
+    /// The free blocks from `goal` on, as a stretch for `want` blocks:
+    /// None if `goal` itself is taken (or 0: no goal). However short, a
+    /// stretch that goes on from where the file ends keeps it in one
+    /// piece.
+    fn goal_run(&self, goal: u32, want: u32) -> Option<DataRun> {
+        let below = (self.ceiling as usize).min(self.sb.total_blocks as usize);
+        if goal == 0 || want == 0 || (goal as usize) < self.first_place() || goal as usize >= below || self.used.get(goal as usize) != Some(false) {
+            return None;
+        }
+        let (start, len) = self.used.free_run(goal as usize, below, want.min(RUN_MOST) as usize, 1)?;
+        Some(DataRun { next: start as u32, end: (start + len) as u32, left: want - len as u32 })
+    }
+
+    /// A stretch for `want` blocks of a file's data, looked for from
+    /// block `from` on and then from the start of the data: the first
+    /// long enough, or the longest of the first `RUN_TRIES` (as much of
+    /// the file in one piece as can be found cheaply). It is asked to be
+    /// `ahead` long if that is more - room for a file that grows to
+    /// grow into, though only `want` is taken now. At most `RUN_MOST` at
+    /// once; `left` says what is still to come.
+    fn find_run(&self, from: u32, want: u32, ahead: u32) -> Option<DataRun> {
+        if want == 0 {
+            return None;
+        }
+        let ask = want.max(ahead).min(RUN_MOST) as usize;
+        let below = (self.ceiling as usize).min(self.sb.total_blocks as usize);
+        let first = self.first_place();
+        let from = (from as usize).max(first);
+        let found = self.used.free_run(from, below, ask, RUN_TRIES);
+        let found = match found {
+            Some((_, len)) if len >= ask => found,
+            // Not from `from`: from the start, the better of the two.
+            _ => match self.used.free_run(first, below, ask, RUN_TRIES) {
+                Some(other) if found.is_none_or(|(_, len)| other.1 > len) => Some(other),
+                _ => found,
+            },
+        };
+        let (start, len) = found?;
+        Some(DataRun { next: start as u32, end: (start + len) as u32, left: want.saturating_sub(len as u32) })
+    }
+
+    /// Runs `operation`, which writes `want` blocks of a file's data,
+    /// with a stretch found for them (`DataRun`): the free blocks from
+    /// `goal` on, if `goal` is free (the block after the file's last,
+    /// for a file that grows); else a stretch looked for from there,
+    /// `ahead` long if that is more (`find_run`). The stretch is
+    /// forgotten after, whatever happened.
+    fn with_data_run<T>(&mut self, goal: u32, want: u32, ahead: u32, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = self.data_run.take();
+        self.data_run = self.goal_run(goal, want).or_else(|| self.find_run(goal, want, ahead));
+        let result = operation(self);
+        self.data_run = before;
+        result
     }
 
     /// Where allocation looks first: the start of the data, or (a test
@@ -6897,47 +7018,72 @@ impl<D: BlockDevice> Volume<D> {
             }
             let mut blocks = v.file_blocks_out(&inode, key)?;
             let mut done = 0;
-            // A volume that may hold compressed clusters: written a
-            // cluster at a time (J117).
-            if v.compression {
-                let compress = v.wants_compression(&inode)?;
-                v.write_clusters(&mut blocks, offset, data, compress, key)?;
-                done = data.len();
-            }
-
-            while done < data.len() {
-                let at = offset + done as u64;
-                let index = (at / BLOCK_SIZE as u64) as usize;
-                let within = (at % BLOCK_SIZE as u64) as usize;
-                let chunk = (BLOCK_SIZE - within).min(data.len() - done);
-
-                // Start from the old contents, so the bytes of the block
-                // this write does not touch survive...
-                let mut block = match blocks.get(index) {
-                    Some(&old) if old.0 != 0 => v.read_checked(old)?,
-                    _ => empty_block(),
-                };
-                block[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
-
-                // ...and write the result somewhere NEW. The old block is
-                // untouched: the committed tree still points at it.
-                let new = v.write_data(&block, key)?;
-
-                if index < blocks.len() {
-                    blocks[index] = new;
-                } else {
-                    // A write past the end can leave a gap: holes on a
-                    // volume of version 8, else real zeroed blocks
-                    // (`gap_block`).
-                    let gap_start = blocks.len();
-                    blocks.resize(index + 1, (0, 0));
-                    blocks[index] = new;
-                    for slot in gap_start..index {
-                        blocks[slot] = v.gap_block()?;
-                    }
+            // The blocks written in one stretch, looked for first just
+            // past the file's block before them (alloc-runs-1): a file
+            // that grows a write at a time stays in one piece where it
+            // can.
+            let first = (offset / BLOCK_SIZE as u64) as usize;
+            let want = u32::try_from(end.div_ceil(BLOCK_SIZE as u64) - first as u64).unwrap_or(u32::MAX);
+            let goal = first.checked_sub(1).and_then(|before| blocks.get(before)).map_or(0, |&(number, _)| if number == 0 { 0 } else { number + 1 });
+            // A write at the end of a file with data asks for room to
+            // grow into, as long as the file is (8 blocks at least): a
+            // file that grows a piece at a time then moves to new room
+            // less often. Not a file's first write: a small file stays
+            // where the lowest free blocks are, as written before.
+            let ahead = if first >= blocks.len() && !blocks.is_empty() { (blocks.len() as u32).clamp(8, RUN_MOST) } else { 0 };
+            // A write that starts in a block the file has (a tail filled
+            // in, a change in the middle) writes that block again
+            // somewhere new, and the place after the block before it is
+            // the old block's own: no stretch keeps that in one piece.
+            // There the lowest free block does better, as before - it is
+            // often one the last commit freed beside the file (measured:
+            // 100 small appends, 26 pieces that way, 100 with a stretch).
+            let rewrites = blocks.get(first).is_some_and(|&(number, _)| number != 0);
+            let want = if rewrites { 0 } else { want };
+            v.with_data_run(goal, want, ahead, |v| {
+                // A volume that may hold compressed clusters: written a
+                // cluster at a time (J117).
+                if v.compression {
+                    let compress = v.wants_compression(&inode)?;
+                    v.write_clusters(&mut blocks, offset, data, compress, key)?;
+                    done = data.len();
                 }
-                done += chunk;
-            }
+
+                while done < data.len() {
+                    let at = offset + done as u64;
+                    let index = (at / BLOCK_SIZE as u64) as usize;
+                    let within = (at % BLOCK_SIZE as u64) as usize;
+                    let chunk = (BLOCK_SIZE - within).min(data.len() - done);
+
+                    // Start from the old contents, so the bytes of the block
+                    // this write does not touch survive...
+                    let mut block = match blocks.get(index) {
+                        Some(&old) if old.0 != 0 => v.read_checked(old)?,
+                        _ => empty_block(),
+                    };
+                    block[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
+
+                    // ...and write the result somewhere NEW. The old block is
+                    // untouched: the committed tree still points at it.
+                    let new = v.write_data(&block, key)?;
+
+                    if index < blocks.len() {
+                        blocks[index] = new;
+                    } else {
+                        // A write past the end can leave a gap: holes on a
+                        // volume of version 8, else real zeroed blocks
+                        // (`gap_block`).
+                        let gap_start = blocks.len();
+                        blocks.resize(index + 1, (0, 0));
+                        blocks[index] = new;
+                        for slot in gap_start..index {
+                            blocks[slot] = v.gap_block()?;
+                        }
+                    }
+                    done += chunk;
+                }
+                Ok(())
+            })?;
 
             let new_inode = v.write_inode(new_size, inode.kind, blocks, Some(&inode))?;
 
@@ -7020,22 +7166,28 @@ impl<D: BlockDevice> Volume<D> {
                 return v.commit(root);
             }
             let mut blocks = Vec::with_capacity(count as usize);
-            if compress {
-                v.write_clusters(&mut blocks, offset, data, true, key)?;
-                blocks.resize(count as usize, (0, 0));
-            }
-            for i in blocks.len() as u64..count {
-                let (from, to) = (i * BLOCK_SIZE as u64, (i + 1) * BLOCK_SIZE as u64);
-                if to <= offset {
-                    blocks.push(v.gap_block()?);
-                    continue;
+            // The data in one stretch of free blocks, if one is there
+            // (alloc-runs-1): the blocks before `offset` are holes.
+            let want = u32::try_from(count - (offset / BLOCK_SIZE as u64).min(count)).unwrap_or(u32::MAX);
+            v.with_data_run(0, want, 0, |v| {
+                if compress {
+                    v.write_clusters(&mut blocks, offset, data, true, key)?;
+                    blocks.resize(count as usize, (0, 0));
                 }
-                // The part of `data` in this block.
-                let (start, stop) = (from.max(offset), to.min(end));
-                let mut block = empty_block();
-                block[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
-                blocks.push(v.write_data(&block, key)?);
-            }
+                for i in blocks.len() as u64..count {
+                    let (from, to) = (i * BLOCK_SIZE as u64, (i + 1) * BLOCK_SIZE as u64);
+                    if to <= offset {
+                        blocks.push(v.gap_block()?);
+                        continue;
+                    }
+                    // The part of `data` in this block.
+                    let (start, stop) = (from.max(offset), to.min(end));
+                    let mut block = empty_block();
+                    block[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
+                    blocks.push(v.write_data(&block, key)?);
+                }
+                Ok(())
+            })?;
 
             let inode = v.write_file_inode(end, blocks, old.as_ref(), key)?;
             let entry = DirEntry::new(name, inode.0, end, TYPE_FILE).checked(inode.1);
@@ -12608,6 +12760,208 @@ mod tests {
         // at the damage.)
         let report = check(&mut device).unwrap();
         assert!(report.problems.iter().any(|p| p.kind == Kind::Damaged && p.block == Some(inode_block) && p.what.contains("and so is its copy")), "{:?}", report.problems);
+    }
+
+    /// The pieces a file's data lies in: stretches of blocks one after
+    /// another on the disk (holes left out).
+    fn pieces(v: &mut Volume<MemDevice>, path: &str) -> usize {
+        let inode = inode_of(v, path);
+        let (_, data) = v.file_layout(&inode).unwrap();
+        let numbers: Vec<u32> = data.iter().map(|p| p.0).filter(|&n| n != 0).collect();
+        numbers.windows(2).filter(|w| w[1] != w[0] + 1).count() + usize::from(!numbers.is_empty())
+    }
+
+    /// A volume whose deletes left holes of three blocks everywhere low.
+    fn holey() -> Volume<MemDevice> {
+        let mut v = checked();
+        for i in 0..160 {
+            v.put(&format!("h{i}"), &bytes(3 * BLOCK_SIZE, i as u8)).unwrap();
+        }
+        for i in (0..160).step_by(2) {
+            v.delete(&format!("h{i}")).unwrap();
+        }
+        v
+    }
+
+    #[test]
+    fn a_file_written_whole_lands_in_one_piece_past_the_holes() {
+        // alloc-runs-1 (MaK-WSL's 328): before, a 40-block file filled
+        // the three-block holes and lay in 14 pieces.
+        let mut v = holey();
+        let program = bytes(40 * BLOCK_SIZE, 9);
+        v.put("program", &program).unwrap();
+        assert_eq!(pieces(&mut v, "program"), 1);
+        // Metadata still goes low, into the holes: the tree stays packed.
+        // Written again (a new copy, copy-on-write), still one piece.
+        v.put("program", &bytes(40 * BLOCK_SIZE, 10)).unwrap();
+        assert_eq!(pieces(&mut v, "program"), 1);
+        // Bigger than one search asks for (RUN_MOST): a stretch at a time,
+        // each found from where the last ended.
+        v.put("big", &bytes(700 * BLOCK_SIZE + 5, 3)).unwrap();
+        assert!(pieces(&mut v, "big") <= 3, "{} pieces", pieces(&mut v, "big"));
+        // Past its start (`put_at`): the holes before it take nothing.
+        v.put_at("sparse", 30 * BLOCK_SIZE as u64, &bytes(20 * BLOCK_SIZE, 4)).unwrap();
+        assert_eq!(pieces(&mut v, "sparse"), 1);
+        let mut device = v.into_device();
+        assert!(check(&mut device).unwrap().is_clean());
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(read(&mut v, "program"), bytes(40 * BLOCK_SIZE, 10));
+        assert_eq!(read(&mut v, "big"), bytes(700 * BLOCK_SIZE + 5, 3));
+        let mut sparse = vec![0u8; 30 * BLOCK_SIZE];
+        sparse.extend(bytes(20 * BLOCK_SIZE, 4));
+        assert_eq!(read(&mut v, "sparse"), sparse);
+    }
+
+    /// Blocks `from..to` marked used, as the allocator counts them (not
+    /// committed: for the allocator's own rules only).
+    fn mark(v: &mut Volume<MemDevice>, from: u32, to: u32) {
+        for n in from..to {
+            if v.used.set(n as usize, true) {
+                v.used_count += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn the_data_allocators_rules_each_hold() {
+        // Each rule of alloc-runs-1 on its own, on bits set by hand.
+        let free = |v: &mut Volume<MemDevice>, from: u32, to: u32| {
+            for n in from..to {
+                if v.used.set(n as usize, false) {
+                    v.used_count -= 1;
+                }
+            }
+        };
+        // Every block used, then (`pad`) as many free at the very top as
+        // the reserve keeps and a few more, so that data may be given
+        // out; the stretches each case needs are freed below them.
+        let all_used = || {
+            let mut v = checked();
+            let total = v.superblock().total_blocks;
+            let low = v.first_free().unwrap() as u32;
+            mark(&mut v, low, total);
+            assert_eq!(v.first_free(), None);
+            v
+        };
+        let fresh = || {
+            let mut v = all_used();
+            let total = v.superblock().total_blocks;
+            let pad = v.reserve(Spending::Change) + 4;
+            free(&mut v, total - pad, total);
+            (v, total - pad)
+        };
+        let (mut v, _) = fresh();
+        // 1. The goal first: free blocks from the goal on are taken,
+        //    however few, before a longer stretch elsewhere.
+        free(&mut v, 2000, 2002);
+        free(&mut v, 3000, 3100);
+        let got = v.with_data_run(2000, 1, 8, |v| v.allocate_data()).unwrap();
+        assert_eq!(got, 2000, "the goal, though only two are free there");
+        // Without a free goal: a stretch as long as asked (8 ahead).
+        let got = v.with_data_run(2500, 1, 8, |v| v.allocate_data()).unwrap();
+        assert_eq!(got, 3000, "the stretch of 100, not the lone block at 2001");
+        // 2. From the start when nothing past the goal will do (the pad
+        //    kept out of reach by the ceiling).
+        let (mut v, pad) = fresh();
+        v.ceiling = pad;
+        free(&mut v, 1000, 1010);
+        let run = v.find_run(3500, 10, 0).unwrap();
+        assert_eq!((run.next, run.end, run.left), (1000, 1010, 0), "found from the start");
+        // 3. A block of the stretch taken meanwhile (metadata between
+        //    data blocks) is never given out again: the rest as metadata.
+        let (mut v, _) = fresh();
+        free(&mut v, 1000, 1010);
+        free(&mut v, 1500, 1501);
+        let (first, second) = v.with_data_run(0, 10, 0, |v| {
+            let first = v.allocate_data()?;
+            mark(v, 1001, 1002);
+            let second = v.allocate_data()?;
+            Ok((first, second))
+        }).unwrap();
+        assert_eq!(first, 1000);
+        assert_ne!(second, 1001, "a block already used");
+        assert_eq!(v.used.get(second as usize), Some(true));
+        assert_eq!(second, 1002, "the lowest free, as metadata");
+        // 4. The reserve: never taken for data, stretch or not.
+        let mut v = all_used();
+        let reserve = v.reserve(Spending::Change);
+        free(&mut v, 1000, 1000 + reserve);
+        assert_eq!(v.free_blocks(), reserve);
+        let result = v.with_data_run(1000, 1, 0, |v| v.allocate_data());
+        assert!(matches!(result, Err(Error::Full)), "{result:?}");
+        free(&mut v, 2000, 2001);
+        assert_eq!(v.with_data_run(2000, 1, 0, |v| v.allocate_data()).unwrap(), 2000);
+        // 5. Nothing at or past the ceiling (a grow under way).
+        let (mut v, _) = fresh();
+        free(&mut v, 3000, 3010);
+        v.ceiling = 3005;
+        let got: Vec<u32> = v.with_data_run(3000, 10, 0, |v| (0..5).map(|_| v.allocate_data()).collect()).unwrap();
+        assert_eq!(got, [3000, 3001, 3002, 3003, 3004]);
+        assert!(matches!(v.with_data_run(3000, 10, 0, |v| v.allocate_data()), Err(Error::Full)));
+    }
+
+    #[test]
+    fn a_file_that_grows_a_write_at_a_time_stays_in_few_pieces() {
+        let mut v = holey();
+        v.put("log", b"").unwrap();
+        let mut whole = Vec::new();
+        for i in 0..40 {
+            let piece = bytes(BLOCK_SIZE, i as u8);
+            v.write_at("log", whole.len() as u64, &piece).unwrap();
+            whole.extend(piece);
+        }
+        let count = pieces(&mut v, "log");
+        // Before alloc-runs-1: 17 pieces. Metadata goes low, into the
+        // holes, and leaves the file's room alone.
+        assert!(count <= 2, "{count} pieces");
+        assert_eq!(read(&mut v, "log"), whole);
+        let mut device = v.into_device();
+        assert!(check(&mut device).unwrap().is_clean());
+    }
+
+    #[test]
+    fn appends_on_a_fresh_volume_stay_in_few_pieces() {
+        // On a fresh volume metadata and the file want the same blocks:
+        // each commit's new tree is written past the old, which is freed
+        // behind it.
+        // The most pieces each may take; before alloc-runs-1: 4, 197
+        // and 26 (measured).
+        for (size, most) in [(BLOCK_SIZE, 3), (4 * BLOCK_SIZE, 10), (BLOCK_SIZE + 100, 35)] {
+            let mut v = checked();
+            v.put("log", b"").unwrap();
+            let mut whole = Vec::new();
+            for i in 0..100 {
+                let piece = bytes(size, i as u8);
+                v.write_at("log", whole.len() as u64, &piece).unwrap();
+                whole.extend(piece);
+            }
+            let count = pieces(&mut v, "log");
+            assert!(count <= most, "writes of {size}: {count} pieces of {}", whole.len().div_ceil(BLOCK_SIZE));
+            assert_eq!(read(&mut v, "log"), whole);
+            let mut device = v.into_device();
+            assert!(check(&mut device).unwrap().is_clean());
+        }
+    }
+
+    #[test]
+    fn with_no_stretch_long_enough_a_file_takes_what_there_is() {
+        // Every free block a hole of three: the file is still written,
+        // in the longest stretches there are, to the last block the
+        // reserve allows.
+        let mut v = holey();
+        let mut n = 0;
+        while v.put(&format!("fill{n}"), &bytes(64 * BLOCK_SIZE, 1)).is_ok() {
+            n += 1;
+        }
+        let free = v.free_blocks();
+        let len = (free.saturating_sub(v.reserve(Spending::Change)).saturating_sub(8)) as usize * BLOCK_SIZE;
+        assert!(len > 3 * BLOCK_SIZE, "room for a test: {free} free");
+        v.put("last", &bytes(len, 5)).unwrap();
+        assert_eq!(read(&mut v, "last"), bytes(len, 5));
+        // And full is still full, not a panic or a block past the end.
+        assert!(matches!(v.put("more", &bytes(64 * BLOCK_SIZE, 6)), Err(Error::Full)));
+        let mut device = v.into_device();
+        assert!(check(&mut device).unwrap().is_clean());
     }
 
     /// A disk in memory that gives one block's bytes wrong at its next

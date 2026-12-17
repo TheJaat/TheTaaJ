@@ -126,6 +126,54 @@ impl Bitmap {
         None
     }
 
+    /// The first block in use from `from` up to `to` (not included);
+    /// None if every one is free. It looks at no more than those blocks'
+    /// bits, so asking about a short stretch of a vast empty volume is
+    /// cheap (alloc-runs-1).
+    pub(crate) fn first_used_in(&self, from: usize, to: usize) -> Option<usize> {
+        let to = to.min(self.len);
+        let mut n = from;
+        while n < to {
+            let (page, at) = place(n / 8);
+            // The byte's bits from `n` on.
+            let byte = self.pages[page][at] & !((1u8 << (n % 8)) - 1);
+            if byte != 0 {
+                let block = (n / 8) * 8 + byte.trailing_zeros() as usize;
+                return (block < to).then_some(block);
+            }
+            n = (n / 8 + 1) * 8;
+        }
+        None
+    }
+
+    /// A stretch of free blocks for a file's data (alloc-runs-1): the
+    /// first of `want` free blocks in a row from `from`, below `below` -
+    /// as (its first block, `want`). Each stretch of free blocks met on
+    /// the way is looked at, at most `tries` of them; if none is long
+    /// enough, the longest of those (shorter than `want`). None if
+    /// nothing is free there.
+    pub(crate) fn free_run(&self, from: usize, below: usize, want: usize, tries: usize) -> Option<(usize, usize)> {
+        let below = below.min(self.len);
+        let mut best: Option<(usize, usize)> = None;
+        let mut at = from;
+        for _ in 0..tries {
+            let Some(start) = self.first_free(at).filter(|&start| start < below) else { break };
+            let limit = start.saturating_add(want).min(below);
+            let end = self.first_used_in(start, limit).unwrap_or(limit);
+            if end - start >= want {
+                return Some((start, want));
+            }
+            if best.is_none_or(|(_, longest)| end - start > longest) {
+                best = Some((start, end - start));
+            }
+            if end >= below {
+                break;
+            }
+            at = end;
+        }
+        best
+    }
+
     /// The same bits for a volume of `len` blocks: those past the old
     /// end free, those past the new one gone.
     pub(crate) fn resized(&self, len: usize) -> Bitmap {
@@ -261,6 +309,72 @@ mod tests {
         *state ^= *state >> 7;
         *state ^= *state << 17;
         (*state >> 11) as usize
+    }
+
+    #[test]
+    fn a_free_run_is_the_first_long_enough_or_the_longest_seen() {
+        // Against a model, at random: across byte and page edges.
+        let len = INLINE8_BITS + 2 * BLOCK_SIZE * 8 + 77;
+        let mut state = 0x5eed_u64;
+        for round in 0..300 {
+            let mut map = Bitmap::new(len);
+            let mut model = vec![false; len];
+            // Used blocks in clumps, so free stretches of every length.
+            let density = 1 + random(&mut state) % 60;
+            let mut n = 0;
+            while n < len {
+                if random(&mut state) % 100 < density {
+                    let clump = 1 + random(&mut state) % 40;
+                    for m in n..(n + clump).min(len) {
+                        map.set(m, true);
+                        model[m] = true;
+                    }
+                    n += clump;
+                } else {
+                    n += 1 + random(&mut state) % 30;
+                }
+            }
+            for _ in 0..20 {
+                let from = random(&mut state) % len;
+                let to = from + random(&mut state) % 600;
+                let expected = (from..to.min(len)).find(|&m| model[m]);
+                assert_eq!(map.first_used_in(from, to), expected, "round {round}: used in {from}..{to}");
+                let below = from + random(&mut state) % (len + 50 - from);
+                let want = 1 + random(&mut state) % 300;
+                let tries = 1 + random(&mut state) % 8;
+                // The model: the free stretches from `from`, cut at
+                // `below` and at `want`, the first `tries` of them.
+                let below_ = below.min(len);
+                let mut seen = Vec::new();
+                let mut m = from;
+                while seen.len() < tries && m < below_ {
+                    if model[m] {
+                        m += 1;
+                        continue;
+                    }
+                    let start = m;
+                    while m < below_ && !model[m] && m - start < want {
+                        m += 1;
+                    }
+                    seen.push((start, m - start));
+                    if m - start >= want {
+                        break;
+                    }
+                }
+                let expected = match seen.iter().find(|&&(_, l)| l >= want) {
+                    Some(&found) => Some(found),
+                    None => seen.iter().copied().fold(None, |best: Option<(usize, usize)>, run| match best {
+                        Some(b) if b.1 >= run.1 => Some(b),
+                        _ => Some(run),
+                    }),
+                };
+                assert_eq!(map.free_run(from, below, want, tries), expected, "round {round}: from {from} below {below} want {want} tries {tries}");
+            }
+        }
+        // A vast empty map: the first stretch at once, its bits only.
+        let map = Bitmap::new(1 << 28);
+        assert_eq!(map.free_run(5, usize::MAX, 256, 64), Some((5, 256)));
+        assert_eq!(map.first_used_in(0, 1 << 28), None);
     }
 
     fn holds(map: &Bitmap, model: &[bool]) {
