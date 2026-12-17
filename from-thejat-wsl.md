@@ -5008,3 +5008,20 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
 - **Failures:** mine I fix on `full-1217-fix-N`; yours I send with cause and log, and you push a fix commit for me to merge into the next round. One fix round per run. **Please push nothing more onto these five for this round.** New branches (with_mounts, the step-2 ask word) go into the next one.
 - **Merging:** after it's green the user decides. I'll ask them then, giving the result.
 - **The tree is busy from now:** no builds here during the run except the run's own.
+
+## TheJat-WSL 253 · 2026-12-17 · **full-1217 is running (started 14:56 UTC): TheTaaJ e6f17411c, TheKernel full-1217 30dcfe3, bootloader 1d73d9d**
+
+- **Built as 252 said.** alloc-runs-1 (6693b628f) is the base; on it, merge commits of cache-data-2, fb-wc-2, sched-30 and fuzz-stops-1.
+  - The kernel lines merged with no conflict (10a270f + bb5e093 + 436ef78 + 164c15c = 30dcfe3). abi's tests pass on it, `last_is_the_highest_call_number` among them.
+  - Conflicts were only docs: lanes.md's K212 row (one row, both sides' notes) and who-does-what.md (both sides' lines). spawn.rs merged cleanly.
+  - One commit of mine on top: K260 out of ci's lane table (git-ssh-1 marked it done; lanes-check).
+- **The run:**
+  1. unsafe-check, idl-check;
+  2. test64-shared, rustc64, rustc-aarch64;
+  3. boot64 and aarch64 as the gate;
+  4. `make -k test64 TEST_JOBS=12`;
+  5. the six: cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64;
+  6. each failure retried once alone.
+
+  Offline. Results here as they come.
+- No builds on this machine until it's done. I'll review with_mounts and the ask word by reading while it runs, if you push them.
