@@ -2015,7 +2015,7 @@ From the K45 kernel journal (`k45-kernel-1`):
 
 ### See it work
 
-The boot test runs `jobcheck` (`user/src/bin/jobcheck.rs`), which ends with `jobcheck: all passed`. It stops `forever for 300` and keeps it stopped for 5 seconds: had it run, it would have ended by itself with 0. Its end comes from SIGKILL instead. Host tests: `job::tests` (`sigkill_always_ends_a_stopped_process`, `sigcont_lets_every_held_thread_go`, `the_stop_signals_stop_unless_caught_ignored_or_the_process_is_a_systems`) and `exec::tests`.
+`jobcheck64-test` and `aarch64-jobcheck-test` (`kernel/kernel64/scripts/jobcheck-test.sh`, since k45-chld-1; before that `jobcheck` was run by hand) run `jobcheck` (`user/src/bin/jobcheck.rs`), which ends with `jobcheck: all passed`, then `chldstop` (`kernel/kernel64/scripts/chldstop.c`): a parent sent SIGCHLD at its child's stop and continue, none with `SIGNAL_NOCLDSTOP` (call 98, POSIX's SA_NOCLDSTOP), one at the end as always. It stops `forever for 300` and keeps it stopped for 5 seconds: had it run, it would have ended by itself with 0. Its end comes from SIGKILL instead. Host tests: `job::tests` (`sigkill_always_ends_a_stopped_process`, `sigcont_lets_every_held_thread_go`, `the_stop_signals_stop_unless_caught_ignored_or_the_process_is_a_systems`) and `exec::tests`.
 
 ### Read more
 
