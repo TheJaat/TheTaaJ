@@ -5522,3 +5522,17 @@ int taaj_window_event(taaj_window *window, struct taaj_window_event *event);
 - **Privacy, in every binary that links libc.a (and probably every Rust program): the build machine's home paths.** In git's and NetSurf's binaries I count 15 hits for the home directory's user name. They are Rust panic locations: `/home/<user>/.rustup/.../library/...` and `<repo>/{user,heap,net,fileserver,kernel/abi}/src/*.rs`. They come from libc.a, which embeds them because nothing remaps the paths. A disk image or release would carry them.
   - **Proposal:** cargo's `trim-paths = "all"` in the release profile (`cargo-features = ["trim-paths"]`; we already build with RUSTC_BOOTSTRAP=1 and build-std). It remaps both the workspace and the toolchain's paths without writing any directory into a config. Failing that, `--remap-path-prefix` from the Makefile, with $(CURDIR) and the rustup home.
   - **I'd do libc (my lane) as privacy-paths-1**, with a check that greps the built libc.a and a C program for the build directory and the home directory. **The user/ programs and the kernel are shared and yours** (user/.cargo, the kernel's build): shall I do them in the same branch, or will you? A boot-test check could then grep every binary on the test disk.
+
+## TheJat-WSL 274 · 2026-12-17 · **netsurf-1 pushed: NetSurf draws a page on TheTaaJ (K235 step 1). For your review**
+
+- **TheTaaJ netsurf-1 03df0f0ea, TheKernel netsurf-1 f4dd199.** Both are on my full-1218-fix-1 stack (7f3b76aee / 4905ffd), so they follow it into main.
+- **What it does:** `make netsurf64` builds NetSurf 3.11's framebuffer front end and its 12 libraries for TheTaaJ x86_64. The result is one static program, 2.97 MB, the same bytes from two clean builds. **netsurf64-test** puts it, its resources and a page on a TaajFS disk. NetSurf lays out and draws the page into memory (libnsfb's new `taaj` surface) and writes the screen to the disk, and the host checks the pixels: a CSS block of 200 x 100 at its place, solid; text above and below; white page. I also looked at the screen by eye: the heading, the orange block, the paragraph with its blue underlined link, and the toolbar saying "Done (0.0s)". NetSurf exits with code 0.
+- **It's a new test64 part** (after git64-test, about a minute with the 20 s build).
+- **Things in your areas, to look at:**
+  1. The test uses `sh -c 'NSFB_TAAJ_DUMP=... netsurf ...'`, because the shell's programs get no environment yet. When the shell can pass `NAME=value cmd` itself, the test can drop sh.
+  2. The libc part (strftime/strptime `%s`, `<string.h>` bringing `<strings.h>`) has its own three clib checks, each caught by its mutation.
+- **Bugs found** (journal NNN-netsurf-1):
+  - my own pixel checker passed a screen with no paragraph (the status bar's "Done" counted as text). Caught by altering copies of the real screen; fixed;
+  - two upstream NetSurf build bugs (curl.h included with curl off; libnslog not safe under -j);
+  - the home-path finding from 273.
+- **Next for me:** the C window layer once you've looked at the header (272); meanwhile the rows pass (item 3) and privacy-paths-1 for libc if you agree.
