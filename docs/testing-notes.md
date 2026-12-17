@@ -14908,3 +14908,693 @@ On night-b8, boot64-test's `cexec` check passes. On a base without cexec-path-1 
 - `cd keyring && cargo test`: a user's hibernation key is their ring's alone.
 - `make keyring64-test users64-test hibernate64-test`. The new requests (HibernateUser, WaitUser) are booted only once MaK-WSL's `hibernate resume --keyring` uses them.
 - Automated: Then the full test of 2026-12-16 on `full-1216` (TheJat-WSL), with the parts that failed run again.
+
+---
+
+## 889 · Signed programs, second step: the shell checks before it grants (k106-2, K106)
+
+[The entry](journal/889-k106-2.md)
+
+- `make signcheck64-test`: three boots. A disk whose /bin/ls is another program's bytes, run with no grants; a key trusted while the shell runs (the unsigned ls loses its names); the key removed (the names come back).
+- `make packages64-test repo64-test update64-test keyring64-test`: their disks sign the programs they put in /bin with the key the disk trusts.
+- By hand: `pkgtool sign-bin` a program with a key the machine does not trust, put it in /bin: it runs, but with no grants from its manifest.
+- Automated: then the full test of the branch that brings it to main.
+
+---
+
+## 890 · Per-user keys: a user's files sealed with their own key (k184-2, K184)
+
+[The entry](journal/890-k184-2.md)
+
+- `cd taajfs && cargo test --test user_keys`, `cd fileserver && cargo test --test user_keys`, `cd keyring && cargo test`.
+- `make user-keys64-test`: three boots on one disk. bob's files are sealed with his own key; an administrator sees them but is refused them as locked while he is logged out; on the host, the disk's own key does not open them.
+- By hand: make a user with a home on an encrypted system disk, log in, write a file, log out, and log in as another user: the file is there but cannot be read.
+- Automated: then the full test of the branch that brings it to main.
+
+---
+
+## 891 · A user's key kept until their last session ends (k184-3, K184)
+
+[The entry](journal/891-k184-3.md)
+
+- `cd fileserver && cargo test --test user_keys` and `cd taajfs && cargo test --test user_keys`.
+- `make user-keys64-test`: one session's key given and taken back, as before.
+- By hand (two terminals): log in as one user on both, log out of one; the other still reads the user's files. Log out of the second: they are Locked.
+- Automated: then the full test of the branch that brings it to main.
+
+---
+
+## 892 · Signed programs on the run disks and the stick (k106-3, K106)
+
+[The entry](journal/892-k106-3.md)
+
+- `make run-disk` (or `make run64`): it ends with "build/taaj-disk.img: N programs in /bin/signed".
+- By hand: `make run64`, then `ls /` and `cat /etc/hosts`: programs have their names. A program copied into `/bin` on TheTaaJ itself runs with no names, and the shell says so.
+- `make cput C=NAME`: the program just built is put on the run disk and the list signed again, naming that file (chello, already one of the disk's programs, kept the count at 147 and its entry is the new file's).
+- Automated: then the full test of the branch that brings it to main.
+
+---
+
+## 893 · Where a small file's time goes after j115-3: one commit, not two, gains nothing (j115-4, J115)
+
+[The entry](journal/893-j115-4.md)
+
+- `cd fileserver && cargo run --release --example commitblocks`: the table above. The kinds and their counts should match it on any machine.
+- `make smallfiles64-test QUICK=1` (`TIMES=1` for fs's timings) to compare after a change to fs or TaajFS. Run it three times each way: one run's number varies by up to a fifth.
+- Automated: the example builds with `cargo test` in fileserver (examples are built); the full test of the branch that brings it to main.
+
+---
+
+## 894 · tpm2's swtpm tests no longer cross each other (tpm2-ports-1, K182)
+
+[The entry](journal/894-tpm2-ports-1.md)
+
+- `cd tpm2 && cargo test --lib`, run 30 times on the old code: 9 runs failed. On the new code 50 times: 0 failed (15 tests each time, swtpm 0.10.1 installed).
+- Without swtpm installed the tests are skipped as before.
+- Automated: `kernel64-test` runs these tests; `RUST_TEST_THREADS=1` is no longer needed.
+
+---
+
+## 895 · The escape fuzzer through the keyring: any program could stop keyd, and now cannot (keyescape-1, K248, K182)
+
+[The entry](journal/895-keyescape-1.md)
+
+- `make keyescape64-test` and `make aarch64-keyescape-test` (KEYESCAPE_ARGS, default `6 20 1`): the last line must be `keyescape: done - 6 programs with keyring (3 with the ring locked), ... 0 escapes, 0 odd`, with no ESCAPE line, and keyd must not be started again (`[keyd] ready` once).
+- The final runs, x86-64 and AArch64 alike: 16787 probes (4607 answered Ok, 11020 refused), at most 510 keys held by one child, 0 escapes, 0 odd. Per child: 1 check while an unlocked child ran (at its hold), 10 or 11 while a locked one did.
+- The two mutations above, each run once: caught, as said.
+- `keyring64-test`, `keyringtpm64-test` and `user-keys64-test` pass with the new limits.
+- Automated: both tests are in the test64 list.
+
+---
+
+## 896 · The escape fuzzer through the settings: one message from any program stopped settingsd, and now cannot (settingsescape-1, K248, K150)
+
+[The entry](journal/896-settingsescape-1.md)
+
+- `make settingsescape64-test` and `make aarch64-settingsescape-test` (SETTINGSESCAPE_ARGS, default `6 20 1`): the last line must be `settingsescape: done - 6 programs with settings, ... the marker set N times, 0 escapes, 0 odd`, with no ESCAPE line and no "settingsd ended with code".
+- The final runs. Each child was checked while it held its watches (1 to 3 checks while it ran), with 0 escapes and 0 odd:
+  - x86-64: 15813 probes (4687 answered Ok, 8876 refused, 0 unanswered), at most 191 watches kept for one child, the marker set 18 times;
+  - AArch64: 15819 probes, at most 192, set 25 times. One fewer on x86-64: another program's watch on "settings" held one of the 192, the share per program noted above.
+- **The old settingsd**, with the fuzzer: "settingsd ended with code 0 - restarting it", three times.
+- **One mutation:** the share kept for settings.change taken away (LOOK_WATCHERS_MAX as WATCHERS_MAX). Caught in all six children: "a watch on settings.change was not kept while the child ran: ... as many watching as settingsd keeps".
+- **The tests that use settingsd pass with the fix:** boot64-test (it counts settingsd's channels), screenoff64-test, thermal64-test and edit64-test.
+- Automated: both tests are in the test64 list.
+
+---
+
+## 897 · A bad metadata block is mended when it is read, not only by a scrub (j116-mend-1, J116)
+
+[The entry](journal/897-j116-mend-1.md)
+
+- `cargo test` in taajfs: 349 tests and the 39 integration tests pass. `a_damaged_metadata_block_is_read_from_its_copy_and_mended` now checks that each damaged block equals its copy after a read, that a second read mends none, and that the check and repair still find blocks damaged again afterwards. Two older tests expected the scrub to mend a block they had already read, so now it mends 0 and the read mended 1.
+- **Mutations, each run on its own test:** each one failed its test.
+  - the "tree uses the block" check removed (the test had to pick a free block whose copy's place is in use, so that only this check stops the write);
+  - the "tree uses the copy" check removed;
+  - the mend call removed;
+  - the walks allowed to mend.
+- `tools/coverage.py taajfs`: 95.9%, floor 95.
+- fileserver's 206 tests pass.
+- **`scrub64-test`** now damages three blocks: d's directory block, kept.txt's inode, and the inode of unread.txt, which nothing reads. It expects `cat d/kept.txt` to mend two as they are read, the scrub to mend the third ("1 mended"), the file service to say "2 mended as read since mounted", and fsck to be clean with each block equal to its copy. Passed: "[fs] scrubbed: 29 pairs, 1 mended, 0 lost, 0 unknown; 1 steps in 7 ms, the longest 7940 us; 2 mended as read since mounted".
+- boot64-test passed.
+
+---
+
+## 898 · The public web's roots on the disk: browse reads example.com, Wikipedia and GitHub over HTTPS (https-roots-1, K235, K260)
+
+[The entry](journal/898-https-roots-1.md)
+
+- `make roots` must keep 108 and name the four it leaves out.
+- `make browse64-test` and `make githttp64-test` must pass.
+- By hand, on a run disk with the network: `browse https://example.com/` shows "Example Domain".
+
+---
+
+## 899 · git logs in over HTTP: the address's `user:password@`, or git's credential helpers (git-login-1, K260)
+
+[The entry](journal/899-git-login-1.md)
+
+- **`githttp64-test`.** The HTTPS server keeps `/private/` for the login me / se@cret, answering 401 with `WWW-Authenticate: Basic`. The machine:
+  - clones `https://me:se%40cret@taaj.test:PORT/private/origin.git`. The server saw a 401 without a login, then the fetch with it;
+  - clones with `git -c credential.helper="store --file=/g/creds"`, where git-credential-store runs through /bin/sh, now on the test disk;
+  - with a wrong password: "did not take the login for me", and the server logged "401 wrong login";
+  - with no login and no helper: "asks to log in ... terminal prompts disabled".
+
+  The earlier HTTP and HTTPS clone, pushes and fetch still pass. Passed.
+- `cargo test` in http: 28 tests pass, including the new one.
+- browse never sets Authorization, so the http change does not reach it. browse64-test was not rerun for this branch.
+
+---
+
+## 900 · browse takes gzip and deflate: Content-Encoding undone, a bomb refused (browse-gzip-1, K235)
+
+[The entry](journal/900-browse-gzip-1.md)
+
+- **image:** 4 new tests, 28 in all, pass:
+  - CRC-32's check value (0xCBF43926 for "123456789");
+  - a plain member, and one with every optional field (made by hand, read by Python's gzip);
+  - bytes after the member;
+  - each damage refused: magic, method, reserved flags, header CRC, trailer CRC, length, a cut at 8 places, too big;
+  - deflate both ways.
+
+  Three mutations each failed a test: the CRC check, the length check, and FEXTRA's skip.
+- **`tools/fuzz.sh run 300 png`:** 5 minutes, 3 jobs, 0 crashes.
+- **`browse64-test`:** the host serves:
+  - `/gz`: 46050 bytes of page, gzipped only if asked. browse asked "gzip, deflate" and showed "Gzipped - TheTaaJ", 46050 bytes;
+  - `/deflate`: shown, 11551 bytes;
+  - `/bomb`: 3 MiB of spaces in 3 KiB, refused, "larger than this reader takes";
+  - `/br`: "sent in an encoding browse cannot read (br)".
+
+  Passed, with everything it checked before.
+- **By hand**, example.com and www.wikipedia.org again over the real network: the same pages, 577 and 122176 bytes. Wikipedia's page read in 598 ms against 834 ms before. That fits gzip on the wire, but the log says the bytes after decoding, so this is not proof.
+
+---
+
+## 901 · A small file's commit on the CPU: a block summed once while the cache keeps it (j115-5, J115)
+
+[The entry](journal/901-j115-5.md)
+
+- **taajfs:** 3 new tests, 352 + 39 in all, pass:
+  - `a_check_is_kept_only_for_the_bytes_it_matched`;
+  - `a_block_let_go_is_summed_again_from_what_the_device_holds` (eviction, `read_medium`, `forget_cached`, with the device damaged underneath);
+  - `every_superblock_of_version_8_checks_its_free_map_even_in_the_commit_that_raises_it`.
+
+  The 12 tests of damaged blocks and their copies pass unchanged.
+- **Five mutations, each caught:**
+  1. a check kept over new bytes;
+  2. any kept check answering;
+  3. a mismatch kept;
+  4. the volume taking a failed checked read (12 tests fail);
+  5. `written_check` trusting `write` below version 8.
+- **fileserver:** 206 pass. `make coverage`: every crate at or above its floor.
+
+---
+
+## 902 · Discards gathered and sent together: a remove no longer pays a request to the disk (j117-batch-1, J117)
+
+[The entry](journal/902-j117-batch-1.md)
+
+- **taajfs:** 353 + 39 pass.
+  - **New, `small_removes_wait_and_are_told_together_in_fewer_requests`:** 120 files removed one commit each, told at each commit and then in batches, both on `Watched`, which checks each discard against both slots' trees as `check` walks them. One a commit sent **185 requests**. Batched sent **3**, the first after 72 removes. The same **358** free blocks were told in the end, and the volume checks clean.
+  - **`a_discard_comes_after_both_trees_let_go_and_every_write_is_durable`** runs at batches 1 (with its whole-volume trims), 4 and 16 (without trims, so every discard is a batch's). Each batched run told more than 100 blocks, every one checked. At 256 these few files free the same blocks over and over, and the set never reaches 256 different ones. The test above covers that size.
+  - **`blocks_a_commit_frees_are_discarded_at_the_next_commit_if_still_free`** sets batch 1 and checks what it did.
+- **Four mutations, each caught:**
+  1. blocks the fallback tree has, told (the trees' walk fails);
+  2. the batch ignored, telling at every commit;
+  3. nothing ever told;
+  4. `set_discard_batch` ignored.
+- **fileserver:** 206 pass.
+- **`trimdisk64-test`** passed. On blk and on NVMe, 495 of the pattern's 512 blocks are zeros again, as before (a 2 MiB file is over the batch, so it is told at the next commit), and fsck is clean.
+- **`QUICK=1 TIMES=1 smallfiles64-test`** passed. The discard wait per REMOVE:
+  - files of 0 B: **1.2-3.2 µs (0.0 requests)**, where the run before this change had 46-56 µs (1.0-1.2);
+  - the later phases: 0.6-26 µs (0.0-0.5). Files of data free blocks that stay free, and those batch into more runs.
+
+  I kept only the 0 B lines of the run before, so the other phases have no before-number here. The summary's "removed" went from 439, 441 and 492 µs to 393, 405 and 417 µs. But "made", which involves no discard, moved by up to 15% between the same two runs, so that column alone proves nothing. The discard wait is the direct measure.
+
+---
+
+## 903 · Tonight's items' rows made true: J116 and J117 done, J115's and K235's steps noted (rows-true-2)
+
+[The entry](journal/903-rows-true-2.md)
+
+- `python3 tools/lanes-check.py`: "142 open items; 132 rows in 14 lanes; 22 named as not in a lane", and "every open item is in one lane".
+- Each entry cited was checked against its journal's title.
+
+---
+
+## 904 · libc's terminal: getpass reads the keyboard, never a pipe; /dev/tty read-write is the terminal (j65-tty-1, J65)
+
+[The entry](journal/904-j65-tty-1.md)
+
+`dev.c` (handles-test), 29 checks, 6 new:
+
+- **in the program, started at the shell (the keyboard its input):**
+  - /dev/tty read-write is a terminal with F_GETFL O_RDWR;
+  - it writes to the screen;
+  - it polls writable;
+  - /dev/tty to read is the keyboard;
+- **in a child whose input is a pipe holding "secret" (one check of five steps, numbered 2 to 6, the failing step's number as its exit code):**
+  - /dev/tty read-write gives ENXIO;
+  - to read gives ENXIO;
+  - to write is still the screen;
+  - `getpass` returns NULL with ENXIO;
+  - and "secret" is still in the pipe to be read.
+
+Results:
+
+- **`handles64-test`** passed ("dev: 29 checks, all passed"), and so did **`aarch64-handles-test`**.
+- **`githttp64-test`** passed: logins by address and by helper; a wrong password and none refused.
+- **The bug put back** (getpass reading standard input, `dup(STDIN_FILENO)` for the open): handles64-test failed, "dev: failed: with a pipe for its input: no /dev/tty to read, and getpass reads no pipe (errno: the step) (errno 5)", which is step 5, getpass. Then the change was restored and rebuilt.
+
+---
+
+## 905 · git on the disk a machine runs from: a public repository cloned over HTTPS (git-disk-1, K260)
+
+[The entry](journal/905-git-disk-1.md)
+
+**Tested by hand.**
+
+A copy of the run disk was booted with QEMU's user network, trusting only the roots `make roots` puts on it (https-roots-1). At the shell:
+
+- `git --version`: "git version 2.56.1";
+- `git clone https://github.com/octocat/Hello-World hello; echo cloned:$?`: "Cloning into 'hello'...", then "cloned:0";
+- `cat hello/README`: "Hello World!".
+
+The commit count asked for after it is not in the log: the boot ended first. The script is not a test in the suite, because it needs the internet.
+
+---
+
+## 906 · Where fs's open(O_CREAT) goes on TheTaaJ, and a parse of a whole directory each 0 B file paid (j115-6, J115)
+
+[The entry](journal/906-j115-6.md)
+
+- **A new test:** `a_second_read_keeps_every_name_only_when_it_finds_its_name`.
+  - Before the fix it failed: a miss kept 9 answers, not 5.
+  - A mutation that never keeps the chain fails it too.
+- **Suites:** taajfs 354 + 39 tests pass; fileserver 206 pass.
+- **On TheTaaJ:** smallfiles64-test QUICK TIMES passed, and so did fscpu's runs.
+
+---
+
+## 907 · opt-level 3 for the file service measured on TheTaaJ: no faster (j115-7, J115)
+
+[The entry](journal/907-j115-7.md)
+
+- A comment changed; nothing else. The user programs were built again at "s" (fs 1376576 bytes, as before).
+
+---
+
+## 908 · Three rows marked Done: K209, J119, E3 (rows-true-3)
+
+[The entry](journal/908-rows-true-3.md)
+
+`tools/lanes-check.py`: "139 open items; 129 rows in 14 lanes; 22 named as not in a lane", every open item in one lane.
+
+---
+
+## 909 · tlsserve and ssh signed on their test disks: four boot tests broken by K106 (k106-tests-1, K106)
+
+[The entry](journal/909-k106-tests-1.md)
+
+On this stack, with ssh-rekey-1's changes in the tree: tls64-test, aarch64-tls-test, ssh64-test and aarch64-ssh-test passed.
+
+---
+
+## 910 · ssh: new key exchanges when the server asks, and the command's bytes as they come (ssh-rekey-1, K185)
+
+[The entry](journal/910-ssh-rekey-1.md)
+
+- **Host:** 3 new tests and one changed; 29 tests in all, passing.
+  - **A new exchange, twice in a row,** with every method and cipher that matter, strict or not. Input typed in the middle is held until our NEWKEYS, then sent before EOF in the new keys. The output before, between and after arrives whole.
+  - **A host key that changes** in a later exchange: the connection ends, and the server is told why in the old keys, with no NEWKEYS.
+  - **Out of place:** data from the server in the middle of an exchange, and a second KEXINIT before the first ends.
+  - **The test server now behaves as OpenSSH's does:** its later KEXINIT has no strict marker, and it keeps the first exchange's session id.
+- **Six mutations, all caught:**
+  - nothing held during the exchange;
+  - strictness taken from the later KEXINIT;
+  - the host key not compared;
+  - our sequence numbers not reset at the later NEWKEYS;
+  - theirs not reset;
+  - anything taken in the middle of the exchange.
+- **Boot tests:**
+  - ssh64-test and aarch64-ssh-test gained a third sshd, with `RekeyLimit 32K` and `LogLevel DEBUG` on the first sshd's host key. ssh -v runs a script there that sends 300000 zero bytes.
+  - Both passed: "ssh: 300000 bytes of output, 10 new key exchanges the server asked for". sshd sent 11 KEXINITs.
+  - The test also checks sshd's count: at least three.
+- **By hand, first:** with the same sshd, 300000 bytes of text (`yes`) came through 10 new exchanges, and ssh exited 0. The serial log could not keep up with the console (226272 bytes missing), which is why the test sends zeros, which the console doesn't show.
+- **The fuzz crate** still compiles (`cargo check --all-targets`).
+
+---
+
+## 911 · ssh: known_hosts' hashed names and patterns (ssh-hosts-1, K185)
+
+[The entry](journal/911-ssh-hosts-1.md)
+
+- **Two new tests;** 31 in the crate, all passing.
+  - **OpenSSH's own lines:** `ssh-keygen -H` (OpenSSH 10.2) hashed "example.org" and "[10.0.2.2]:2222" with a new key. Both are found, in any case. The other port, and another host, are not.
+  - **A hash with one bit changed, a short salt, a field cut short, and a hashed field in a list** name nothing. The first version of the test changed only a base64 padding bit, which decodes to the same bytes; it was caught by the test failing and fixed.
+  - **Patterns:** `*.example.org,!bad.example.org`, `10.0.2.?` and `[10.0.2.2]:*` against matching and non-matching hosts. A table of 12 cases checks `*` and `?` directly.
+- **Six mutations, all caught:** the name not lowered before hashing; `!` ignored; no backtracking; trailing `*` not matching empty; `?` not matching any character; the hash not compared.
+- **The image builds;** ssh64-test passed (its known_hosts lines are plain, through the new code).
+
+---
+
+## 912 · K182 marked Done (rows-true-4)
+
+[The entry](journal/912-rows-true-4.md)
+
+lanes-check: 138 open items; 128 rows in 14 lanes; every open item is in one lane.
+
+---
+
+## 913 · The SSH server's protocol, in the `ssh` crate (sshd-1, K185)
+
+[The entry](journal/913-sshd-1.md)
+
+- **The crate's: 51, all passing, also with `--features audited`.** 22 are new in server/tests.rs and one in kex.rs.
+  - **One message at a time,** over plain packets on a server set past the exchange:
+    - a signed key, then let in;
+    - a key asked about (PK_OK), then signed;
+    - bad signatures refused without asking: another key's, another session's, a blob of another type, a byte more;
+    - other methods and key types; the sixth refusal; "none" not counted;
+    - the user and service fixed; nothing before authentication;
+    - one session only; exec once and the rest refused; a refused command closing the channel;
+    - output in the window, then EOF, status and close; the window's overflow;
+    - input given back, too much input, data after EOF; the client closing first;
+    - global requests; DISCONNECT; an unknown kind answered UNIMPLEMENTED;
+    - stray messages before a strict KEXINIT and inside a strict exchange; bad version lines;
+    - `AHEAD`.
+  - **A new exchange done by hand as a client would**, strict and not:
+    - our KEXINIT; the output and a window adjustment held;
+    - the reply's signature checked; the keys derived from the first session id;
+    - the held packets opened in the new keys at the right sequence number (0 under strict, 12 otherwise);
+    - the client's packets taken in its new keys.
+  - **Our client against our server in memory:** a command's output, errors and status; 6 MiB out and 2 MiB in through both windows; a key refused; a command refused; a client whose signature isn't its key's. With the audited suite on either side as well.
+  - kex.rs: the server chooses in the client's order; the server's own marker from a client means nothing; our two KEXINITs agree with each other, strict both ways.
+- **OpenSSH 10.2p1's `ssh` against our server** (tests/openssh_server.rs): the server runs in a thread on a free port, with keys from ssh-keygen. The client checks the host key against a known_hosts holding the server's line (`StrictHostKeyChecking=yes`). With our suite and with the audited one, passed:
+  - **all three methods with both ciphers;**
+  - **an error line and status 7**, as the client shows them;
+  - **3 000 000 bytes with `RekeyLimit=64K`**, every byte in place, through 10 or more new exchanges the client asked for (24 in one run);
+  - **5 MB of input** echoed back whole;
+  - **a key not let in:** "Permission denied (publickey)", status 255;
+  - **a host key not the known one:** the client refuses it.
+
+  The server's accept has a deadline, so a client that never comes fails the test and can't hang it. `SSHD1_VERBOSE=1` runs the client with -vv, which is how the late KEXINIT was found.
+- **18 mutations, all caught by the crate's own tests:**
+  - the signature not checked; the session id not in what is signed;
+  - either direction's sequence number not reset;
+  - a stray message let through; the user allowed to change;
+  - one try more; "none" counted;
+  - nothing held during an exchange; a new session id each exchange; strictness from a later KEXINIT;
+  - no `AHEAD`; the window not checked; the exit before the output;
+  - the server's order chosen; the two directions' keys swapped;
+  - a second session allowed; a refused command left open.
+- **Fuzzing:** the ssh target now feeds a server from the first byte, and after a good version line. That covers the client's KEXINIT and its share, including an ML-KEM key of its choosing. Seeded with OpenSSH's client's first 1610 bytes. `tools/fuzz.sh run 600 ssh` (FUZZ_JOBS=2): 600 s, coverage 1375, a corpus of 608, no crashes.
+
+---
+
+## 914 · sshd on TheTaaJ: OpenSSH's ssh logs in from the host (sshd-2, K185)
+
+[The entry](journal/914-sshd-2.md)
+
+**Test: `sshd64-test` and `aarch64-sshd-test` (kernel64/scripts/sshd-test.sh).**
+
+**Setup:** the disk has sshd from its list. The script puts a host key and authorized_keys on it, made with ssh-keygen. The machine runs `sshd -h /hostkey -a /authorized_keys -n 6`. QEMU forwards a free port on this host to the machine's 2222.
+
+**Six connections from OpenSSH 10.2's ssh,** each with StrictHostKeyChecking=yes against the host key's line. Both passed:
+
+| Connection | Seen |
+|---|---|
+| `echo hello from TheTaaJ` | the line, status 0 |
+| `exit 3` | status 3 |
+| `cat` with 100 KB of random input | the same bytes back |
+| `yes 0123456789 \| head -c 300000`, `-o RekeyLimit=32K` | the same 300000 bytes; sshd: **8 new key exchanges** on x86_64, **9** on AArch64 |
+| a key not in authorized_keys | status 255, "Permission denied (publickey)"; sshd logs it refused |
+| `nosuchprogram` | status 127 |
+
+The log has each login, each command, each end with its status, and "6 connections served".
+
+**Found on the way:**
+- **Refusals weren't logged.** OpenSSH's client first only asks whether a key would do, and sshd logged only signed attempts. Now every refusal is logged.
+- **The test's host side waited for a line from the previous run's log.** It connected before sshd listened: "Connection refused". The script now removes its log first, as http-test does.
+- **Before the first build, three problems** came out of reading the code:
+  - a loop that would spin while the client's window was full;
+  - input that could pile up without limit;
+  - the user name logged as given.
+
+  All three are fixed above.
+
+---
+
+## 915 · K181's AArch64 half: a program may read the CPU's ID registers (id-regs-1)
+
+[The entry](journal/915-id-regs-1.md)
+
+`aarch64-test` covers both ways, as the table shows. It passed on main with every change of this branch, the step fix last. `riscv64-test` and `smp64-test` passed; the kernel host tests passed (646). `riscv64-test` and `smp64-test` show that the shared `regs` program and the x86 build are unchanged. The kernel builds for x86_64, aarch64, riscv64 and loongarch64 with no new warning.
+
+---
+
+## 916 · The CPU's crypto instructions on AArch64 (k181-a64-1, K181)
+
+[The entry](journal/916-k181-a64-1.md)
+
+- **On the host (x86_64):** `cargo test --release --features audited` in crypto passes, every test binary.
+  - hardware.rs's new `isar0_is_decoded` checks the two values a program reads under QEMU, which id-regs-1's journal gives: cortex-a72's 0x11120 and max's 0x1021111110312120. It also checks each field's steps, and that the fields beside them change nothing.
+  - On an AArch64 Linux host, `the_cpu_is_asked_and_the_knob_works` would compare with /proc/cpuinfo's aes, pmull, sha2 and sha512. There's no such host here.
+- **On TheTaaJ: `hwcrypto`** (user/src/bin/hwcrypto.rs) compares the algorithms forced portable and on the CPU's instructions. It is the host's hardware.rs comparison, sized for QEMU's emulated CPUs. The inputs come from a seed it prints. Each algorithm runs both ways:
+  - AES's three key sizes, in runs of 0-12 blocks, and back;
+  - AES-GCM at every length to 99, plus 50 longer ones at random byte offsets, a quarter of them with a byte changed;
+  - SHA-256, SHA-384 and SHA-512, in pieces and whole;
+  - HMAC, CMAC and the key wrap;
+  - plus known answers both ways: FIPS 197's AES-128 (C.1) and AES-256 (C.3, five blocks at once), and 180-2's "abc" for SHA-256 and SHA-512.
+- **hwcrypto64-test and aarch64-hwcrypto-test** (kernel64/scripts/hwcrypto-test.sh): passed.
+
+| CPU | Offered | Checks |
+|---|---|---|
+| x86_64 max | AES-NI, PCLMULQDQ, SHA-NI; this QEMU's max has no SHA512 | 3620, all passed |
+| AArch64 cortex-a72 (the kernel decodes the `mrs`) | AES, PMULL, SHA256; SHA-512 portable | 3710, all passed |
+| AArch64 max (FEAT_IDST's trap) | AES, PMULL, SHA256, SHA512 | 4310, all passed |
+
+The script also checks what each CPU offers, since QEMU's models are fixed. A routine never runs on a CPU that lacks its instructions, and one that has them doesn't fall back to portable code unnoticed.
+
+**Four mutations of the routines were all caught** (scratchpad k181-mutate.py), each by building and booting:
+- the four-block path's last EOR on the fourth block: AES-256's known answer;
+- decryption without the round key's InvMixColumns: AES-128's answer back;
+- SHA-512's last double round taking its constants from the wrong register: SHA-512's known answer (on max);
+- PMULL's a1·b1 in place of a1·b0: AES-GCM's comparison.
+
+---
+
+## 917 · Rows that say what is built: J114, J101, K262 (rows-true-5)
+
+[The entry](journal/917-rows-true-5.md)
+
+**Checked:** each claim against its journal (the checks repo-1 makes, the tests lldb-1 ran on each CPU). `tools/lanes-check.py`: 137 open items, every one in a lane.
+
+---
+
+## 918 · Growing an encrypted TaajFS volume (grow-crypt-1, J118)
+
+[The entry](journal/918-grow-crypt-1.md)
+
+- **taajfs host tests:** 354 unit tests pass, and so do sealed (23), slots (15) and user_keys (8). The new tests:
+  - a grow whose tree is written past the old one: read back whole, scrubbed with nothing mended, checked clean;
+  - a power cut at every write of a grow, both at the least size and at a bigger one. 28 writes each; every cut left the old size or the new, and no block key was used twice;
+  - a grow past a node of the seal tree, so the tree gains a level;
+  - a grow with no room on a device that cannot say its size: refused, nothing written;
+  - copies, one seal copy, a disk with user slots (its slot block moves past the new tree), and per-user keys.
+- **Mutations:** 5 of 6 were caught. The one missed is removing the ceiling during the grow's commit. No test makes an allocation past the old end inside that commit, so the ceiling stays as a guard that no test covers.
+- **Coverage:** TaajFS 95.9% (floor 95).
+- **tfstool** (7 and 11) and **the file service** (203) pass. tfstool's encrypted test shrinks the volume, grows it back to 3000 blocks, and checks the image length against `device_end`.
+- **On TheTaaJ:** shrink64-test and aarch64-shrink-test pass. The encrypted boot now shrinks the volume 7932 -> 4096, is refused a grow to 4106, then runs `growfs /mnt`, which takes it back to 7932. High reads whole, a file written after the grow reads back, fsck is clean on the host, and nothing is on the disk in the clear. fstools64-test (a plain growfs) passes too.
+
+---
+
+## 919 · git over SSH, both ways (git-ssh-1, K260 with K185)
+
+[The entry](journal/919-git-ssh-1.md)
+
+- **`git-ssh64-test` and `aarch64-git-ssh-test`** (kernel64/scripts/git-ssh-test.sh), new; both pass.
+  1. TheTaaJ's git, with TheTaaJ's ssh through `core.sshCommand`, against an OpenSSH sshd the test starts on the host (no root). It clones, makes a commit, pushes it, and fetches the commit the host's post-receive hook made.
+  2. The host's git, with OpenSSH's ssh, against TheTaaJ's `sshd -n 4` running TheTaaJ's git on a bare /srv.git:
+     - a push of two commits, one carrying 300 KB of random bytes (more than one window);
+     - a clone, compared file by file and commit by commit;
+     - `ls-remote`;
+     - `archive --remote` of one file.
+     sshd's log shows each command run as `git receive-pack '/srv.git'`, `git upload-pack ...` or `git upload-archive ...`.
+  3. The host's `git fsck --strict` finds both repositories whole.
+- **Without the libc change,** part 2's push fails as above. With it, it passes.
+- **Not broken:** sshd64-test, ssh64-test, git64-test, githttp64-test (the pipe case of `forwarded`, refactored), pipe64-test (126 checks) and conformance64-test all pass.
+- **`cargo test` in ssh:** 51 and the rest pass.
+
+---
+
+## 920 · K181's AArch64 routines in the constant-time check (k181-ct-1)
+
+[The entry](journal/920-k181-ct-1.md)
+
+`make crypto-ct-test` passes again: branches.py, on both CPUs now. It is a part of test64, which passed in full-1217.
+
+---
+
+## 921 · Ours takes over, an algorithm at a time (k180-1, K180)
+
+[The entry](journal/921-k180-1.md)
+
+- **crypto, host:** every test passes, `--features c,audited`. The vectors (24 tests) and the differential tests (16, with the new `chosen_takes_each_algorithm_from_its_table`) pass both ways, on the CPU's instructions and portable.
+- **`make crypto-ct-test`** passes. **Coverage:** crypto 97.3% (floor 97).
+- **`make crypto-timing`** at 20 s a row (above): no row of any suite above 2.7.
+- **Boot tests, every one whose programs moved to `Chosen`:**
+  - x86_64: tls64, ssh64, sshd64, keyring64, keyringtpm64, swap64, signcheck64 (K106's signed programs), tfscrypt64, crypt-root64, tpm64, hibernate64;
+  - AArch64: aarch64-tls, aarch64-ssh, aarch64-sshd, aarch64-keyring, aarch64-swap, aarch64-tfscrypt.
+  
+  All pass. hibernate64 passing shows keyd on `Chosen` and hibernate on `Audited` agree, as they must: both give the same bytes. No format changed, so a disk, ring or swap sealed before this opens after it.
+
+---
+
+## 922 · read-retry-1: a block whose check fails is read again from the medium before its copy
+
+[The entry](journal/922-read-retry-1.md)
+
+- **New:** `a_block_read_wrong_once_is_read_again_from_the_medium_not_mended`. A test device gives a directory block's bytes wrong at its first read, and the volume is mounted over a cache.
+  - With copies and without, the file reads right and nothing is mended.
+  - The block on the disk is not written.
+  - With the retry taken out, the test fails: the block is mended (1, expected 0).
+- The existing mend tests (`a_damaged_metadata_block_is_read_from_its_copy_and_mended` and the scrub's) still pass: damage on the medium still goes to the copy and is mended.
+- taajfs: 355 unit tests, sealed 23, slots 15, user_keys 8. fileserver: 203 + 3.
+- Boot tests: diskfail64, scrub64, tfscrypt64, smallfiles64 and aarch64-tfscrypt pass (the last two after the machine slept, on 4caddb64e).
+
+---
+
+## 923 · alloc-runs-1: a file's data in one piece where it can be
+
+[The entry](journal/923-alloc-runs-1.md)
+
+- **New:**
+  - `a_free_run_is_the_first_long_enough_or_the_longest_seen` (bitmap): 300 random maps against a model, across byte and page edges, plus a 2^28-block empty map;
+  - `a_file_written_whole_lands_in_one_piece_past_the_holes`: written again, a big file, and `put_at` past the start; a remount reads everything back and the check is clean;
+  - `a_file_that_grows_a_write_at_a_time_stays_in_few_pieces`;
+  - `appends_on_a_fresh_volume_stay_in_few_pieces`: three write sizes, each with its limit;
+  - `with_no_stretch_long_enough_a_file_takes_what_there_is`: written down to the reserve, then Full;
+  - `the_data_allocators_rules_each_hold`: on bits set by hand, the goal first, the search from the start, a block taken in the middle never given out twice, the reserve, and the ceiling.
+- **Mutations:** 8 of the rules broken on purpose, one at a time. All 8 are caught:
+  - the goal first;
+  - room to grow;
+  - rewrites to the lowest free block;
+  - the reserve;
+  - a used block given out;
+  - a stretch renewed;
+  - the second search from the start;
+  - `put` with a stretch.
+
+  Four were caught only after `the_data_allocators_rules_each_hold` was added.
+- **Results:**
+  - taajfs 361 unit tests, sealed 23, slots 15, user_keys 8; fileserver 203 + 3; tfstool 11 + 7, and `make tfscheck` (crosscheck with the C tool, GPT check);
+  - coverage taajfs 95.9% (floor 95).
+- Boot tests, all pass: boot64, smallfiles64, fsbench64, fstools64, shrink64, snapshot64, tfscrypt64, crypt-root64, diskfail64, aarch64-test, aarch64-shrink.
+
+---
+
+## 924 · K212: where a start's time goes now - re-reading the program from the disk (spawn-7, measured, no code)
+
+[The entry](journal/924-spawn-7.md)
+
+No code changed. The measurements are boots of the main tree with `TAAJ_SPAWN_TIMES=1`. The experiment's change to `taajfs/src/cache.rs` was undone, and the ISO rebuilt before any test.
+
+---
+
+## 925 · K212: TaajFS's cache keeps files' data (cache-data-2)
+
+[The entry](journal/925-cache-data-2.md)
+
+taajfs: `cargo test` (371 + 23 + 15 + 8), coverage 95.9% (floor 95). fileserver: `cargo test` (203 + 3). Under KVM on this base: boot64, aarch64, user-keys64, crypt-root64, tfscrypt64, shrink64, aarch64-shrink, snapshot64, fs-suspend64, diskfail64, fstools64, scrub64, trimdisk64, riscv64-disk and smallfiles64. The measurements (fsbench64, smallfiles64, the start times, the big read) were made on cache-data-1.
+
+---
+
+## 926 · A request on a shared channel, its answer at another end, in one call (call-reply-1)
+
+[The entry](journal/926-call-reply-1.md)
+
+- threadcheck's `call_reply` cases (thread64-test, aarch64-thread-test), each against a send and a receive:
+  - answered;
+  - refused before sending in four ways (no SEND; no RECEIVE on the reply end; a bad channel; a bad reply end), with nothing left at the server and the carried handle still the caller's;
+  - the peer gone (PeerClosed, not sent);
+  - the queue full (QueueFull, not sent);
+  - timed out (sent, the request still there for the server);
+  - dropped unanswered (PeerClosed, sent);
+  - an answer too big (BufferTooSmall, sent, the answer kept for a bigger buffer).
+- Mutations, each caught: the RECEIVE check dropped (escape64-test: ESCAPE); "sent" written and never put back on a failed send (thread64-test).
+- Kernel host tests 643 passed, 3 ignored. Builds for x86_64 (main's one warning), aarch64, riscv64, loongarch64 with none new.
+- Under KVM: fuzz64, aarch64-fuzz, escape64, aarch64-escape, thread64, aarch64-thread, boot64, aarch64, riscv64, smp64, ipcparts64 and ipcbench64.
+
+---
+
+## 927 · Where a program start's time goes on one CPU (onecpu-1)
+
+[The entry](journal/927-onecpu-1.md)
+
+Measurement only; nothing changed. The batches and scripts are described above (`p24`, `n24` put on a copy of the test disk, chello and sh rebuilt from this tree).
+
+---
+
+## 928 · The display's copy to the screen, a row at a time (display-present-1)
+
+[The entry](journal/928-display-present-1.md)
+
+- `cd gfx && cargo test`: 20 passed, the new test among them. Two mutations caught (see above).
+- gui64-test, aarch64-gui-test, screen64-test (the magnifier's three pictures, K127), deskbench64-test, edit64-test, aarch64-screen-test, aarch64-edit-test, boot64-test, smp64-test: all passed.
+- Measured under KVM on MaK-WSL, one CPU (`SMP=1`), on onecpu-1's test disk with the new `sh` and `chello` (`p24`, `n24`).
+
+---
+
+## 929 · Interrupt time kept apart from threads' CPU time (irq-time-1)
+
+[The entry](journal/929-irq-time-1.md)
+
+- Kernel host tests: 648 passed (5 new: `irqtime`), 3 ignored.
+- The four targets build (x86 with main's one warning).
+- boot64-test, smp64-test, riscv64-test, loongarch64-test, aarch64-test (second run; the first's one failure above), thread64-test, aarch64-thread-test, race64-test, top64-test, kill64-test, ipcparts64-test: all passed.
+- Measured under KVM on MaK-WSL, one CPU, onecpu-1's test disk with `s300` (300 lines of the same text) added.
+
+---
+
+## 930 · The terminal moves its drawn rows on a scroll (term-scroll-1)
+
+[The entry](journal/930-term-scroll-1.md)
+
+- `cd gfx && cargo test`: 21 passed (1 new). `cd console && cargo test`: 52 passed (1 new), 1 ignored.
+- gui64-test, aarch64-gui-test, screen64-test, aarch64-screen-test, edit64-test, aarch64-edit-test (scrolling regions, the alternate screen), languages64-test, aarch64-languages-test (rows beyond ASCII, drawn whole), boot64-test: all passed.
+- The screenshot comparison above (QEMU's `screendump`, KVM, one CPU).
+
+---
+
+## 931 · The firmware's framebuffer write-combining on the PC (fb-wc-1)
+
+[The entry](journal/931-fb-wc-1.md)
+
+- The four targets build (x86 with main's one warning).
+- smp64-test (20, 2 and 1 CPUs, with K256's CPU offline and back), boot64-test, boot64-uefi-test, gui64-test, screen64-test, suspend64-test, hibernate64-test: all passed. In the 20-CPU boot the PAT line once, 19 CPUs awake, none saying its PAT differs.
+- `display bench` as above. The real PC: on part B's list.
+
+---
+
+## 932 · The display draws a window's damage at most once a tick (display-frame-1)
+
+[The entry](journal/932-display-frame-1.md)
+
+- gui64-test, screen64-test, deskbench64-test, edit64-test, languages64-test, boot64-test, aarch64-gui-test, aarch64-screen-test: all passed.
+- `cat v300` / `cat s300` measured, key to screen and screenshots compared, as above.
+- By hand: run `cat` on a long file in the terminal, and the text scrolls as before; type, and each key appears at once.
+
+---
+
+## 933 · A card's video memory write-combining for its driver, named card by card (fb-wc-2)
+
+[The entry](journal/933-fb-wc-2.md)
+
+- mode64-test, screen64-test, boot64-test, gui64-test, deskbench64-test, aarch64-screen-test, aarch64-test: all passed. The four kernel targets build (x86 with main's one warning).
+- See Tests. By hand: `mode 800x600` in the terminal on a PC with QEMU's standard VGA, and the screen is drawn right at the new size.
+
+---
+
+## 934 · An answered caller held for 10 us, not for one system call (sched-30)
+
+[The entry](journal/934-sched-30.md)
+
+Kernel host tests and the 4 targets' builds. Under KVM, ipcbench (9 pairs against `call-reply-1`, above), thread64, aarch64-thread, smp64, ipcparts64, boot64, aarch64, riscv64, race64, gui64, kill64 and top64.
+
+---
+
+## 935 · The fuzzer's children make their calls again (fuzz-stops-1)
+
+[The entry](journal/935-fuzz-stops-1.md)
+
+- `fuzz64-test` and `aarch64-fuzz-test` (seeds 1-100), and `fuzz-test.sh` by hand with seeds 101-500 (x86_64, KVM).
+- Look for `fuzz: N made all their calls` with N near 100, not only for the test passing. (Since the review's commit the test itself fails below 90.)
+- The review's commit (2026-12-17): `fuzz64-test` and `aarch64-fuzz-test` pass, 97 made all their calls on each; with `SLEEP_UNTIL` taken out of `WAITING`, `fuzz64-test` fails naming call 47 (SLEEP_UNTIL); abi's tests (85) pass, and fail with `LAST` set below the highest call.
+
+---
+
+## 936 · full-1217-fix-1: the full test's three failures, all in tests, none in a feature
+
+[The entry](journal/936-full-1217-fix-1.md)
+
+The fix round reruns the failed parts and their neighbours on full-1217-fix-1: watch64-test, cargo64-test, aarch64-cargo-test, aarch64-profile-test and profile64-test. Their results are in the testing notes.
