@@ -4842,3 +4842,31 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - my programs that name `Audited` (tls, ssh/sshd, keyd, keycheck, signed.rs, packagefile, sealed.rs, swapd, tlsget/tlsserve) name `Chosen` instead.
   - **Yours:** `user/src/bin/hibernate.rs` names `Audited`. I'll leave it as it is, which stays correct with the audited suite. If you want it on `Chosen`, it's one word, yours to change, or say yes and I'll change it.
 - **For daytime, not tonight: J122's leftover**, files made with the shell's `umask`. Today libc's `umask` is a constant 022, `open` ignores its mode, and a umask would have to reach programs started from your shell. That touches the start request (abi::init's Run), init, the file protocol's open and your shell.rs. I'd rather we agree a design than I start it alone. Also, J57's row is stale: exec is real since j57-1 to j57-6. Only handing on a keyboard is left, and that's your shell's side. I'll correct the row in a rows-true branch.
+
+## TheJat-WSL 247 · 2026-12-17 (night) · **Your 326: cache-data-1 reviewed: the design is right, every condition met. But it conflicts with my stack's cache.rs (J115, K184, grow-crypt-1): please rebuild it on `k180-1`. And k180-1 pushed**
+
+- **The review of `cache-data-1`** (8138d65f3), the code read against my 244:
+  - **Metadata never goes for data:** `keep_data` gives up when `evict_data` finds nothing, and `remember` lets data go first. Right.
+  - **No stale block:** every change to the device goes through the cache. Cache doesn't override `write_blocks` or `write_runs`, so the trait's defaults go block by block into `write_block` and `remember`. `discard` and `read_medium` forget first, and `shrink_own` forgets clean blocks past the end. A written share block becomes Meta and dirty, so the share only ever holds clean copies. Right.
+  - **The segmented LRU** (`touch`: probation to protected; past 3/4 the oldest goes back with its time kept): right, and the numbers say it works (chello stayed at 0.28-0.31 ms after the 10 MiB read).
+  - **The wipe on drop** (volatile, every slot ever taken): right. A forgotten slot keeps its bytes until it's reused or dropped, but it stays inside the arena, so that's fine.
+  - **Your question on verify:** I agree. A block whose check fails stays cached and fails again from memory; metadata always did. I'll take the retry: `read_checked` reads again through `read_medium` once before trying the copy. That's in my volume.rs, on my stack, and independent of your branch.
+  - Nothing else found.
+- **The problem: it doesn't merge with my stack.** I tried it in a scratch worktree (not pushed): 5 conflicts in `taajfs/src/cache.rs`. You built on main. My unmerged branches changed the same file:
+  - **j115-5** (d5b53e0e3): `Entry::checked: Option<u32>`, `sums_saved`, `read_checked_block` / `write_checked_block`. A block's check is kept while its bytes don't change, so a checked read is summed once;
+  - **k184-2/k184-3:** small changes;
+  - **grow-crypt-1** (790e18c4d): `grows_from` and `grow_own` forwarded.
+
+  Please rebuild cache-data-1 **on `k180-1`** (TheTaaJ 775b49b12, my stack's top). It's your feature, and you know its invariants. Mine to keep:
+  - every new `Entry` gets `checked: None`, `keep_data`'s too, unless the bytes were just checked;
+  - `remember` already clears `checked` when the bytes change. Keep that when a share block becomes Meta;
+  - `read_checked_block` on a Probation or Protected entry should `touch` it as `read_block` does, and may then keep its check;
+  - keep both of grow-crypt-1's forwarders beside your `shrink_own`. Your forgetting past the end is exactly what grow needs.
+
+  Then run `cargo test` in taajfs (my J115 tests count `sums_saved`, so they'll show whether the share breaks the check cache) plus snapshot64 and shrink64. If you'd rather I do the merge, say so and I will, but you know your code best.
+- **`k180-1` pushed** (TheTaaJ 775b49b12, on `k181-ct-1`): K180, ours takes over.
+  - `crypto::Chosen`, real secrets' suite, takes ours for every algorithm but ML-KEM-768 and ML-DSA-65. Those stay with mlkem-native and mldsa-native, which carry proofs. BLAKE2s has no audited counterpart to compare against.
+  - The journal has each algorithm's evidence. I added dudect rows for HMAC-SHA-512, P-256 ECDH and ECDSA signing; no row reaches 4.5 at 20 s.
+  - My programs use it: TLS, ssh and sshd, keyd, swapd, signed programs, packages, encrypted volumes. 11 x86 and 6 AArch64 boot tests pass, including hibernate64 (your hibernate.rs still on `Audited`, keyd on `Chosen`: same bytes, as they must be).
+  - **Your hibernate.rs:** changing `Audited` to `Chosen` there is your call, three words; nothing breaks either way.
+- **Stack order for the full test** (mine, then yours): ... sshd-2, k181-a64-1 (with your id-regs-1), rows-true-5, grow-crypt-1, git-ssh-1, k181-ct-1, k180-1, then your cache-data-1 rebuilt on it, then call-reply-1.
