@@ -228,7 +228,8 @@ const DIRECT_PROBES: usize = 32;
 /// screen's size while the alternate one is shown. 6 (term-22): the
 /// terminal's own colours, for OSC 10 and 11's answers. 7 (term-23):
 /// the directory a program said (OSC 7). 8 (term-24): links (OSC 8).
-pub const LAYOUT: u32 = 0x5447_0008;
+/// 9 (term-scroll-1): the count of whole-screen scrolls, at the end.
+pub const LAYOUT: u32 = 0x5447_0009;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -792,6 +793,10 @@ pub struct Grid {
     clip: [u8; OSC_CLIPBOARD_MAX],
     clip_length: u32,
     clip_state: u32,
+    /// Lines the whole screen has scrolled up, ever, wrapping
+    /// (term-scroll-1): a terminal that moves its drawn pixels up by as
+    /// many draws only the new lines (`scrolls`). Any value is sound.
+    scrolls: u32,
 }
 
 const CLIP_NONE: u32 = 0;
@@ -993,6 +998,7 @@ impl Grid {
             clip: [0; OSC_CLIPBOARD_MAX],
             clip_length: 0,
             clip_state: CLIP_NONE,
+            scrolls: 0,
         }
     }
 
@@ -1431,6 +1437,16 @@ impl Grid {
     /// colour, underlined.
     pub fn attr(&self, column: usize, row: usize) -> Attr {
         self.look(self.attrs[row][column])
+    }
+
+    /// Lines the whole screen has scrolled up so far, wrapping
+    /// (term-scroll-1). Two readings' difference is how far up every row
+    /// moved in between - unless something else changed the rows too,
+    /// which a terminal finds when it compares the cells: so moving what
+    /// was drawn by that much is never wrong, only sometimes no help.
+    /// A scroll of part of the screen (a region, DECSTBM) is not counted.
+    pub fn scrolls(&self) -> u32 {
+        self.scrolls
     }
 
     /// The layout word a grid found in memory holds (term-7): LAYOUT if
@@ -2432,6 +2448,11 @@ impl Grid {
                 self.keep_line(row);
             }
         }
+        // Counted whatever screen it is (the alternate one too): what is
+        // drawn of it moves the same.
+        if top == 0 && bottom + 1 == self.rows {
+            self.scrolls = self.scrolls.wrapping_add(n as u32);
+        }
         for row in top..top + n {
             self.free_row(row);
         }
@@ -3203,6 +3224,21 @@ mod tests {
         assert_eq!(damage[0], Damage::Scrolled);
         assert_eq!(row_text(&g, 0), "two");
         assert_eq!(row_text(&g, 1), "three");
+    }
+
+    #[test]
+    fn whole_screen_scrolls_are_counted_and_a_region_s_are_not() {
+        let mut g = grid(10, 3);
+        let start = g.scrolls();
+        write(&mut g, "a\nb\nc\nd\ne");
+        assert_eq!(g.scrolls().wrapping_sub(start), 2, "two newlines at the bottom");
+        // A scrolling region of rows 1-2 (DECSTBM), a newline at its
+        // bottom: the screen's top row stays, so not counted.
+        write(&mut g, "\x1b[2;3r\x1b[3;1H\n");
+        assert_eq!(g.scrolls().wrapping_sub(start), 2);
+        // The whole screen again, and CSI S (scroll up) by 2.
+        write(&mut g, "\x1b[r\x1b[2S");
+        assert_eq!(g.scrolls().wrapping_sub(start), 4);
     }
 
     #[test]
