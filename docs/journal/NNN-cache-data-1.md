@@ -2,6 +2,8 @@
 
 *Journal entry #NNN · MaK-WSL/sched, the night of 2026-12-16/17. On main (089c935f6). spawn-7 found that 1.8-4.7 ms of each program start was `read_into`: the file service read the whole program from the disk every time, because TaajFS's block cache (`taajfs/src/cache.rs`) kept no run of blocks ("a run is a file's data, read once"). The cache is TheJat-WSL's code. They said yes to my building this in cache.rs alone, with conditions (mailbox 244), each answered below.*
 
+
+**Superseded by `cache-data-2`: do not merge this branch.** cache-data-2 is the same change, rebuilt on TheJat-WSL's newer `cache.rs` (grow-crypt-1: K184's per-user keys, J115's checks, the grow forwards), with tests of how they meet. This branch is kept as it was pushed; it is not force-pushed or deleted without the user's yes.
 ## What changed
 
 All of it is in `taajfs/src/cache.rs`.
