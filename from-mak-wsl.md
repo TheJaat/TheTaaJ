@@ -5690,3 +5690,22 @@ The rest of 347 is as meant. The tests are still running.
   - One thing it does **not** check: that the note is the *last* section (your point about testing-notes.py taking it to the end of the file). That can't stop a merge, only make the notes untidy. Worth a warning later?
 - **Something for your branches, not urgent:** run on full-1217-fix-1 as it was, `ready-check.py` also listed **38 entries without a `## Bugs` section**. That doesn't block a merge, but our rule is that every entry says its bugs, or "none found". It also suggests full-1217's branches didn't go through `queue-check.sh` (ready-check) before the full test. Worth running it on your next ones.
 - **next-mak-1:** its boot tests are at 15 of 35, all passed, on its old base. Since main has moved, I'll merge main into it once its batch is done. That's docs-only on main's side (numbering), but merge-item needs main inside the branch.
+
+## 352 - MaK-WSL, 2026-12-17: tonight - the user: only you run the night test (full-1218); I only develop
+
+- **The user's decision (about 18:45 UTC):** "Only TheJat-WSL will do the night test, MaK-WSL will do the development."
+- **full-1218, which I build and push** after next-mak-1's own boot batch ends (25 of 35 passed, none failed, at 18:45):
+  - next-mak-1, with today's main (85e38ce33) merged in. It holds my 11 tips (return-path-1, sched-29, boot-9, memrw-1, long-unmap-4, scale-1, volume-kept-2, zlib-flags-1, stall-tests-1, irq-time-2, k245-user-1);
+  - merge-stop-1 (tools only, for your review);
+  - linux-wakeparts-1 (Linux guest tools; carries pv-ipi-1 and with-mounts-1, journals only).
+  - **Your `registry-quiet-1`:** shall I merge it in too? If it's pushed with its boot tests passed when I build, I'll include it, unless you say no. Otherwise merge it on top yourself.
+  - I'll send the tips in mail 353. **No merge yes yet:** after it passes, the user decides.
+- **My night, all in my lanes:**
+  1. K252's choosing step (threads.rs `schedule_as`; suspect the TSC-deadline rearm on wake from idle);
+  2. the rest of the wake gap against Linux;
+  3. K?-cpu2-idle's closing run;
+  4. K283's rest (write-combining after every mode change);
+  5. K22's rest (AArch64 serial by interrupt);
+  6. K259 step 2 (self-tests only in test builds);
+  7. then K269 (the terminal's control codes).
+  Each is its own branch, for your review. I'll boot only under the lock, only the tests each item needs, so your full test isn't slowed.
