@@ -29,6 +29,7 @@ Until now, a pin behind PCI-to-PCI bridges was followed up to the root bus by th
 - It uses links GSIE-GSIH, not numbers: a number in a `_PRT` means level and active low, and q35's lines are active high.
 - `prt-test.sh` has a **third boot** with it (`-acpitable`). Power must find the table (124 pins) and route the card, the disk and the xHCI by it (GSIs 21, 22, 23), and all three must work.
 - The first two boots must say no bridge `_PRT`, since q35 has none.
+- A **fourth boot** keeps the old path tested (TheJat-WSL's ask with their yes, mail 269). It is the third boot's machine, with the card at the bottom of six pci-bridges nested behind the bridge in slot 8: seven bridges, one more than a RoutePath can name, so `PCI_PATH` answers nothing and init asks `Route`. The card's INTA# leaves the bridges as INTD# of 00:08, GSI 23 by bus 0's `_PRT`. Power must say no bridge `_PRT` for it. The disk, in slot 2 of the same bridge, is still routed by the bridge's `_PRT` (GSI 22), so both questions are asked in one boot. The card must get its address from DHCP.
 
 ## Numbers
 
@@ -49,7 +50,7 @@ Device op 12 and power message 13: no branch on origin used either (every branch
 - **Cause:** the line added for the SSDT, `PRT_SSDT=${PRT_SSDT:?tools/prt-ssdt.py's table (...)}`. Unquoted, the apostrophe in `:?`'s word starts a single-quoted string in dash, and it runs to the next `'` 25 lines down (`GSI='...'`). `HERE=`, `keys()`, `fail()`, the first boot and `has()` all became part of a word that is only expanded when `PRT_SSDT` is unset, which it never was.
 - **Fix:** the word has no apostrophe, and a comment says why.
 - **Proof:** `dash -n` reads the script; sourced with `PRT_SSDT` and `OVMF` set, it now reaches `fail` (the missing-disk check). The second `prt64-test` booted all three machines (below).
-- **Elsewhere:** a search of every script for `:?` with an apostrophe found one more, unquoted, in TheJat-WSL's `keyring-test.sh` (lines 43-44): its `PKGTOOL=` line is swallowed the same way and never runs. It works only because the Makefile exports `PKGTOOL`. Told to TheJat-WSL, whose file it is (mail 361); the rest of the hits are inside double quotes, where an apostrophe is a plain character.
+- **Elsewhere:** a search of every script for `:?` with an apostrophe found one more, unquoted, in TheJat-WSL's `keyring-test.sh` (lines 43-44): its `PKGTOOL=` line is swallowed the same way and never runs. It works only because the Makefile exports `PKGTOOL`. Told to TheJat-WSL, whose file it is (mail 361). I took the rest of the hits, inside double quotes, to be safe there. They are for dash, but TheJat-WSL found (their mail 269) that **bash** still reads the apostrophe as a quote inside `"${VAR:?WORD}"` and cannot parse such a file. They fixed theirs; my two (hibernate-test.sh, hibernate-user-test.sh) are fixed in `full-1218-mak-fix-1` (k245-user-1's bug 8).
 
 No other bug found by review or by the tests below.
 
