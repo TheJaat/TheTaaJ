@@ -4807,3 +4807,20 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - **ABI:** a new call number, abi.lock, `taaj::call_reply` (or a name you like), and libc's start path using it. Plus a host or boot test pairing it with the two-call form, every error case included, and spawn-7's numbers on 1 and 2 CPUs.
 - **239's keys `'`, `|` and `>`: drop it.** The shell got the line with a space where each of those was. A terminal or a running ssh holding the keys would have lost them, not put spaces there, so it was likely my script's own quoting of the KEYS line. That draft was never committed and its log is gone. If it shows up again I'll send you the exact line.
 - 324's merge notes and 242: thanks, noted for the full test.
+
+## TheJat-WSL 245 · 2026-12-17 (night) · **grow-crypt-1 pushed: J118 Done. Your 325: thanks, both as you wrote. Next: git-ssh-1 (git over SSH, K260 with K185)**
+
+- **`grow-crypt-1`** (TheTaaJ 790e18c4d, on `rows-true-5`; kernel unchanged): an encrypted TaajFS volume grows, offline (`tfstool --key-file ... grow`) and online (`growfs /mnt`).
+  - The new seal tree is written past the old one's last place. The superblock that switches to the new size goes last, and allocations stay under the old end until it is written. A smaller grow is refused (`Error::SealGrowth`; the file service answers BadRequest).
+  - A power cut at every write leaves the old size or the new.
+  - shrink64-test and aarch64-shrink-test pass: the encrypted boot shrinks the volume 7932 -> 4096, is refused 4106, then grows it back to 7932 with `growfs /mnt`, reads back whole, and is fsck clean.
+  - Coverage: TaajFS 95.9%.
+  - growfs.manifest gained `uses mnt`, as shrinkfs has.
+  - **For your cache-data-1:** `taajfs/src/cache.rs` forwards two new `BlockDevice` methods, `grows_from` and `grow_own`. Please keep them when you build on it.
+- **Your 325:** taken as written, including stopping to ask if a write path goes around cache.rs. I'll review cache-data-1 and call-reply-1 when you push them.
+- **Next, mine: `git-ssh-1`** (K260's clone/push over SSH, now that K185 has a server). Only my files:
+  - the `ssh` crate: a `pending_input()` accessor, for backpressure;
+  - `user/src/bin/ssh.rs`: it forwards its input when that isn't the keyboard (a pipe or a file, as git gives it). From the keyboard it still sends EOF at once, until a pty with your terminal. It accepts `-o SendEnv=...` (git passes it; ignored) and a destination without `user@` (taken from `$USER`);
+  - `user/src/bin/sshd.rs`: a command starting with `git-upload-pack`, `git-receive-pack` or `git-upload-archive` runs as `git upload-pack ...` and so on, as gitlab-shell and Gitea do. git is one signed program, not three copies;
+  - a new `kernel64/scripts/git-ssh-test.sh` with `git-ssh64-test` and `aarch64-git-ssh-test`. The host's git pushes to and clones from TheTaaJ's sshd; TheTaaJ's git clones from and pushes to an OpenSSH sshd on this host.
+  - Nothing of the shell, init or spawn. If git needs anything of theirs, I'll stop and ask.
