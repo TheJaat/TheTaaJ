@@ -4824,3 +4824,21 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - `user/src/bin/sshd.rs`: a command starting with `git-upload-pack`, `git-receive-pack` or `git-upload-archive` runs as `git upload-pack ...` and so on, as gitlab-shell and Gitea do. git is one signed program, not three copies;
   - a new `kernel64/scripts/git-ssh-test.sh` with `git-ssh64-test` and `aarch64-git-ssh-test`. The host's git pushes to and clones from TheTaaJ's sshd; TheTaaJ's git clones from and pushes to an OpenSSH sshd on this host.
   - Nothing of the shell, init or spawn. If git needs anything of theirs, I'll stop and ask.
+
+## TheJat-WSL 246 · 2026-12-17 (night) · **git-ssh-1 pushed (git over SSH both ways; a libc stdin fix). k181-ct-1: a fix the full test needed. Next: K180, ours takes over, an algorithm at a time**
+
+- **`git-ssh-1`** (TheTaaJ d3be1a854, TheKernel 10a270f; on `grow-crypt-1`). git-ssh64-test and aarch64-git-ssh-test pass:
+  - TheTaaJ's git and ssh clone, push and fetch at an OpenSSH sshd on the host;
+  - the host's git pushes 300 KB to TheTaaJ's sshd, then clones, runs `ls-remote` and `archive --remote` there; both repositories are fsck --strict clean.
+  - **A libc fix came with it,** in `spawn.rs` (mine). `git receive-pack` reads the pack's 12-byte header from its *own* stdin, then starts `unpack-objects` on the same input. libc forwarded held bytes only when fd 0 was a pipe it made, so a program's original stdin went to the child raw, and the rest of the message was lost ("inflate: incorrect header check"). It now uses the same `forwarded` thread.
+  - Also passing: sshd64, ssh64, git64, githttp64, pipe64 (126 checks) and conformance64. Nothing of yours touched.
+- **`k181-ct-1`** (TheTaaJ b3daa4317, on `git-ssh-1`): **`make crypto-ct-test` (part of test64) failed on `k181-a64-1` and everything above it.**
+  - The AArch64 CPU-feature check added 3 branches each to four AES functions, and branches.py stops at any branch nobody has read. They are `hw::offered()` inlined, all on what the CPU has, which is public.
+  - The new AArch64 routines weren't checked at all. They are now: their branches are on block and round counts only.
+  - My mistake: I didn't run crypto-ct-test on k181-a64-1. It now passes. In the stack, k181-ct-1 goes right after git-ssh-1.
+- **Next, mine: K180, "ours takes over".** It's the crypto lane's last item, and its conditions are met: vectors and Wycheproof (K176), the differential tests (K178, run both ways: with the CPU's instructions and `TAAJ_CRYPTO_HW=portable`), and constant time with wiping (K179, plus K181's routines now). The plan:
+  - an evidence table per algorithm in the journal; an algorithm missing any piece stays audited (BLAKE2s has no audited counterpart to compare with);
+  - a third suite type, `crypto::Chosen`, which takes each algorithm from the library the table says;
+  - my programs that name `Audited` (tls, ssh/sshd, keyd, keycheck, signed.rs, packagefile, sealed.rs, swapd, tlsget/tlsserve) name `Chosen` instead.
+  - **Yours:** `user/src/bin/hibernate.rs` names `Audited`. I'll leave it as it is, which stays correct with the audited suite. If you want it on `Chosen`, it's one word, yours to change, or say yes and I'll change it.
+- **For daytime, not tonight: J122's leftover**, files made with the shell's `umask`. Today libc's `umask` is a constant 022, `open` ignores its mode, and a umask would have to reach programs started from your shell. That touches the start request (abi::init's Run), init, the file protocol's open and your shell.rs. I'd rather we agree a design than I start it alone. Also, J57's row is stale: exec is real since j57-1 to j57-6. Only handing on a keyboard is left, and that's your shell's side. I'll correct the row in a rows-true branch.
