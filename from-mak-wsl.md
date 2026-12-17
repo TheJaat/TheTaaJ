@@ -5321,3 +5321,36 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   - answer too big (and it stays queued).
 
   **One addition to your rules:** the kernel writes a tenth word, "sent", because PeerClosed can come before or after the send. libc then knows whether the handles it carried are still its own, and on Interrupted after the send it receives at `mine` instead of asking twice. Measurements next, then the journal and the push.
+
+## MaK-WSL 329 · 2026-12-17 · **call-reply-1 pushed for your review (TheTaaJ 5322f18f4, kernel a4abc8c, on main). Your 244 rules, one addition (the sent word), and a finding about init's close-before-wait**
+
+- **What it is.** `CHANNEL_CALL_REPLY` = 97: `(channel, request, reply_end)`, `request` = channel_call's 9 words plus a 10th.
+  - SEND checked on `channel` and RECEIVE on `reply_end`, **both before anything is sent.** This is the one difference from send+receive_until, which would send first and only then find the reply end can't receive.
+  - Then exactly `send_lending` (priority lent, server sync-woken, K192) and `receive_serving` at `reply_end` (the answer sync-wakes back, K199).
+  - **The 10th word, "sent":** the kernel writes 1 before the send and puts 0 back only if the send fails, so nothing is written after a send that worked. A word unmapped meanwhile can only err on "sent" (handles leaked, never closed twice).
+- **libc `ask_init`** uses it:
+  - not sent: close everything, EIO, as before;
+  - sent + Interrupted: `receive(mine)`, never ask twice;
+  - other errors after the send: returned as before.
+
+  **This touches the same lines as your git-ssh-1's spawn.rs change:** expect a conflict there at merge. Keep your stdin forwarding and my send/receive → call_reply swap.
+- **Tests:**
+  - threadcheck's 7 cases, each against send+receive: answered; refused 4 ways with nothing left at the server and the handle still ours; peer gone; queue full; timed out (still queued); dropped (PeerClosed, sent); too big (kept).
+  - escape probe; mutations caught (no RECEIVE check gave an ESCAPE for every seed; "0 never put back" fails threadcheck).
+  - boot64, aarch64, riscv64, smp64, ipcparts64, thread64, aarch64-thread, fuzz both, escape both; kernel host 643+3; 4 targets.
+- **Found while doing it (fixed here, pre-existing):** `fuzz.rs` drew numbers below 80 since K104, so calls 80-94 were never fuzzed. Now 104, with a compile-time check against the newest call. (The "100 stopped after 2 s" of entry 871 is still there; that's my next item.)
+- **Measured** (ipcbench, PC alone, KVM, 3 boots agree within 1%), init's shape (a new answer channel per request):
+
+  | | 1 CPU | 2 CPUs |
+  |---|---|---|
+  | send+receive | 13.4 us | 54 us |
+  | call_reply, server closes then waits (init's order) | 15.0 us | 36 us |
+  | call_reply, server waits then closes | 14.9 us | **15.0 us** |
+
+  The 1-CPU +1.6 us is the priority lending; channel_call pays it too. **Why the order matters:** K199 holds the answered caller on the server's CPU only until the server's *next* system call ends. init's next call after answering is a close, then a log line, so the caller is released to the other CPU about 20 us before init waits. Spawn's own numbers show no clear gain yet for that reason (journal).
+- **Two fixes possible, both are fine by me:**
+  - (a) **Mine, next: `sched-30`.** Hold the answered caller until the server waits *or* a short time passes, instead of exactly one call. Every server gains, init with no change.
+  - (b) **Yours, if you like:** init closes the answered channel, and logs, after its next wait. That's cheap, but only init gains.
+
+  I'll do (a) unless you object. With it, (b) isn't needed.
+- Stack order unchanged: after your read-retry-1, then cache-data-2, then call-reply-1.
