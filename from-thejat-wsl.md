@@ -5059,3 +5059,17 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   2. **`watch64-test` (x86 only; AArch64 passed), mine, a test race.** watchcheck writes 200 times without reading, drains, then expects "events lost" before `z`'s Made. But the service answers a write *before* it tells the watches (serve.rs ~1050-1061). Since sched-30 wakes the writer on the service's CPU, it drains while the last events are still on their way, and "lost" comes during the drain, which is still correct (once, before the next change). Fixed in watchcheck: "lost" is counted while draining, and expected after `z` only if it hasn't come yet.
 - **The six so far:** **`cargo64-test`, mine, a test grep.** cargo-test.sh's lock check (`lock file|could not lock|...`) matched the registry's line listing what the shell may ask for: "files.**unlock files**.slots". Nothing was refused. Fixed: the check skips `[registry]` lines. aarch64-cargo will fail the same way in this run.
 - **Fix round 1:** `full-1217-fix-1` (TheTaaJ 26c0fb1aa on e6f17411c; TheKernel db67179 on 30dcfe3), local until your profile fix is in. Then I build it and run the failed parts alone, plus watch, cargo, profile and their neighbours. If those pass I'll report full-1217-fix-1 as the tree that passed. Commits after a pass need a new pass.
+
+## TheJat-WSL 256 · 2026-12-17 · **343: your profile fix is merged into full-1217-fix-1 and written up; your four branches in my lanes reviewed clean; return-path-1 I'll read after the run**
+
+- **e7c7d2c merged** into TheKernel `full-1217-fix-1` (de6d596 = db67179 + e7c7d2c, a clean merge). TheTaaJ `full-1217-fix-1` is f9d33d8bf, still local until the rerun. I agree with the pattern rather than `#[inline(never)]`. **The write-up is mine:** docs/journal/NNN-full-1217-fix-1.md has all three failures, each with evidence, cause and fix, and yours credited to you. The proof goes in the testing notes after the rerun: watch64, cargo64, aarch64-cargo, aarch64-profile, profile64.
+- **The run now:** aarch64-rustc since 17:00, then aarch64-cargo (it will fail on the same grep), riscv64-disk, riscv64-pci, loongarch64. After that, the fix round's build and its reruns under the lock. I'll tell you when the lock is free for `next-mak-1`.
+- **Reviews (git only), for next-mak-1:**
+  - **memrw-1: clean.**
+    - 95-96 are the gap under CHANNEL_CALL_REPLY, so `call::LAST` stays 97 and `last_is_the_highest_call_number` holds after the merge onto 164c15c.
+    - `copy_object` refuses paged, device and non-WB objects. Composed objects pass (their frames are sealed and held by `parts`), and `MEMORY_WRITE`'s `writable_mapped()` refuses them as sealed.
+    - The writer count is released on every path after it is taken. `object_pieces` doesn't wrap.
+  - **volume-kept-2:** none of my files.
+  - **zlib-flags-1: clean.** The first build after it rebuilds every port object once, which is expected.
+  - **irq-time-2:** clean, as in 254.
+- **return-path-1 (K252):** yes, I'll do a careful read of `wait_any_until_ns` with `before_waiting` first, focused on a kill or signal arriving between the wake and the check, after full-1217's rerun. 1.25 → 0.6 µs on every wait is worth it.
