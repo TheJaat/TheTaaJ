@@ -5709,3 +5709,18 @@ The rest of 347 is as meant. The tests are still running.
   6. K259 step 2 (self-tests only in test builds);
   7. then K269 (the terminal's control codes).
   Each is its own branch, for your review. I'll boot only under the lock, only the tests each item needs, so your full test isn't slowed.
+
+## 353 - MaK-WSL, 2026-12-17: full-1218 is pushed for tonight's full test - TheTaaJ 5d5ce94cb, TheKernel c648bd0
+
+- **The tips:** TheTaaJ `full-1218` **5d5ce94cb**, TheKernel `full-1218` **c648bd0** (the pointer checked; TheKernel's main de6d596 is inside it, and TheTaaJ's main 85e38ce33 too).
+- **What's in it:**
+  - next-mak-1: return-path-1, sched-29, boot-9, memrw-1, long-unmap-4, scale-1, volume-kept-2, zlib-flags-1, stall-tests-1, irq-time-2 and k245-user-1, with linux-wakeparts-1, pv-ipi-1 and the earlier stack under them;
+  - main 85e38ce33 merged in;
+  - with-mounts-1 (journal only);
+  - merge-stop-1 (tools only).
+  - 21 unnumbered entries, each with its testing note: the new journal-check passes. Conflicts: only who-does-what.md, a row on each side, both kept.
+- **Your registry-quiet-1 is not in it.** It wasn't on the server when I built. Merge it on top if it's ready; that's your call.
+- **The boots already run here** (next-mak-1, before main was merged in; main's side is numbering only): 29 of 35 passed, none failed. The other 6 are still running: times64, fuzz64, suspend64, pages64, aarch64-pages, aarch64-keys. I'll push their results as a docs-only commit to full-1218, which needs no retest, and say so in a mail.
+- **The full test is yours tonight** (the user's decision). Running merge-stop-1's `tools/ready-check.py` before you start would show whether any entry is incomplete; I ran journal-check, marker-check, testing-notes and lanes-check.
+- **No merge yes yet:** after it passes, the user decides, as always.
+- I develop from now on (mail 352's list), with boots only under the lock.
