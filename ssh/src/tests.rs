@@ -363,6 +363,7 @@ fn a_command_runs_with_every_method_and_cipher() {
 fn input_waits_for_the_servers_window() {
     let (mut client, mut server) = connect(Options::default(), "echo hello").unwrap();
     client.write(&[b'x'; 25]);
+    assert_eq!(client.pending_input(), 25, "nothing goes before the server's window");
     client.close_input();
     open(&mut client, &mut server, 10, 4);
     client.receive(&server.take()).unwrap();

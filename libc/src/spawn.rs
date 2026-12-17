@@ -810,6 +810,15 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         // A handle of the new program's own for what `source` is.
         let copy = |fd: c_int, source: &Source| -> Result<Option<(Handle, bool)>, c_int> {
             let (handle, reads) = match source {
+                // This program's own input, begun and not read whole: its
+                // held bytes first, as for a pipe below (git-ssh-1: sshd's
+                // `git receive-pack` and its `unpack-objects`).
+                Source::Input if fd == 0 => match crate::descriptors::take_input_held() {
+                    Some((held, channel)) => {
+                        return forwarded(held, channel, None).map(|handle| Some((handle, true))).map_err(|_| EPERM);
+                    }
+                    None => (taaj::stdin(), true),
+                },
                 Source::Input => (taaj::stdin(), true),
                 Source::Output => (taaj::stdout(), false),
                 Source::Error => (taaj::stderr(), false),
@@ -819,7 +828,8 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // sideband pipe is, while its unpack-objects runs - and
                 // a forwarder would take it away.
                 Source::Channel { reader: Some(reader), .. } if fd == 0 && reader.has_held() => {
-                    return forwarded(reader).map(|handle| Some((handle, true))).map_err(|_| EPERM);
+                    let held = reader.take_held();
+                    return forwarded(held, reader.channel.0, Some(reader.clone())).map(|handle| Some((handle, true))).map_err(|_| EPERM);
                 }
                 Source::Channel { handle, reads, .. } => (Some(*handle), *reads),
                 Source::File { .. } => return Ok(None),
@@ -895,17 +905,22 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
 /// everything that comes on the old channel, until it ends - so this
 /// program must outlive the reading, as one that waits for its child
 /// does. Only then: an end with nothing held is handed on itself.
-fn forwarded(reader: &crate::pipes::ReadEnd) -> Result<Handle, taaj::Error> {
+///
+/// The same for this program's own standard input (git-ssh-1), whose
+/// bytes taaj::Input holds as a pipe's Reader does: `held` and the
+/// channel they came from; `end`, a pipe's read end, kept open by the
+/// thread until it is done (standard input is open for the program's
+/// life).
+fn forwarded(held: Vec<u8>, channel: Handle, end: Option<crate::pipes::ReadEnd>) -> Result<Handle, taaj::Error> {
     let (tx, rx) = taaj::channel_create()?;
-    let held = reader.take_held();
-    let reader = reader.clone();
     let work = move || {
+        let _end = end;
         let mut ok = held.is_empty() || taaj::write_to_stream(tx, &held).is_ok();
         // On the heap: write_to_stream has a message's room on the stack
         // too (the first try's 32 KiB stack overflowed).
         let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         while ok {
-            match taaj::receive(reader.channel.0, &mut message, &mut []) {
+            match taaj::receive(channel, &mut message, &mut []) {
                 Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
                     ok = taaj::write_to_stream(tx, &message[1..length]).is_ok();
                 }

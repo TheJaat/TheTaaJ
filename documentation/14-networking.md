@@ -2689,8 +2689,10 @@ The ChaCha20 cipher is OpenSSH's own construction, not RFC 8439's AEAD: two keys
 The channel has its window both ways. The server may send at most 2 MiB that the program has not yet taken; when the program takes its output and at least half the window is free again, the client sends WINDOW_ADJUST. Input goes no faster than the server's window, in pieces no larger than its maximum packet.
 
 ```
-ssh [-v] [-i KEY] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=FILE] USER@HOST COMMAND...
+ssh [-v] [-n] [-i KEY] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=FILE] [-o SendEnv=NAME] [USER@]HOST COMMAND...
 ```
+
+When `ssh`'s input is a file or another program, it goes to the command, and EOF follows its end. When the input is the keyboard, or with `-n`, the command gets EOF at once, because there is no terminal yet. That is enough for **git over SSH** (git-ssh-1). git starts `ssh HOST "git-upload-pack 'PATH'"` with its pack on ssh's input, and passes `-o SendEnv=GIT_PROTOCOL`, which `ssh` accepts and sends nothing for. On the other side, TheTaaJ's `sshd` runs `git-upload-pack`, `git-receive-pack` and `git-upload-archive` as `git upload-pack` and so on, as gitlab-shell and Gitea do, so git stays one program. One fix in the C library came with it. A program that has read part of its own standard input, as `git receive-pack` reads a pack's 12-byte header, passes the bytes it already holds to the program it starts on the same input, as it already did for a pipe.
 
 ### Why this way
 
@@ -2706,6 +2708,8 @@ From the ssh-1 journal entry:
 ### See it work
 
 `make ssh64-test` starts an sshd of its own on the host (no root: a configuration, host key and authorized_keys in a temporary directory, on a free port), and types on the machine an `ssh` to a host it does not know (refused), the same with `-o StrictHostKeyChecking=accept-new` (the key added, `uname -s` run), again now that the key is known, with a key sshd does not have (refused), and to a second sshd whose key is not the one known_hosts has for its port (refused, even with `accept-new`). Without an sshd it says so and passes over.
+
+`make git-ssh64-test` (and `aarch64-git-ssh-test`) does both directions. TheTaaJ's git and `ssh` clone, push and fetch at an OpenSSH sshd on the host. The host's git pushes 300 KB of random bytes to TheTaaJ's `sshd`, then clones, runs `ls-remote` and `archive --remote` there. The host's `git fsck --strict` checks both repositories.
 
 Host: `cd ssh && cargo test --release --features audited`: the client against a server made in the tests from the crate's pieces (every method and cipher, the windows, strictness, refusals, streams changed at random), known answers made by `ssh/tests/make-vectors.py` with Python's `cryptography`, and in `ssh/tests/openssh.rs` the client against sshd.
 

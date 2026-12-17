@@ -173,6 +173,19 @@ pub(crate) fn input_ready() -> Option<((bool, bool), Option<taaj::Handle>)> {
     Some((input.ready(), input.handle()))
 }
 
+/// Standard input's bytes taken from its channel and not yet read, taken
+/// out, with the channel: for spawn.rs, which hands them to a new program
+/// ahead of the channel's (`forwarded`). None if nothing is held - or
+/// while another thread is reading it (it holds them, and waits for the
+/// next message itself), as `Reader::take_held`.
+pub(crate) fn take_input_held() -> Option<(alloc::vec::Vec<u8>, taaj::Handle)> {
+    let mut input = INPUT.try_lock()?;
+    let input = input.as_mut()?;
+    let channel = input.handle()?;
+    let held = input.take_held();
+    (!held.is_empty()).then_some((held, channel))
+}
+
 /// What descriptor `fd` stands for now, if anything.
 pub(crate) fn open_at(fd: c_int) -> Option<Open> {
     with(|state| usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::clone))

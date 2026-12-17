@@ -4489,6 +4489,29 @@ else
 	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# git over SSH, both ways (K260 with K185, git-ssh-1): TheTaaJ's git and
+# ssh clone, push and fetch at an OpenSSH sshd on this host; this host's
+# git pushes, clones, lists and archives at TheTaaJ's sshd, which runs
+# TheTaaJ's git (kernel64/scripts/git-ssh-test.sh).
+.PHONY: git-ssh64-test aarch64-git-ssh-test
+GITSSH64_LOG  = $(BUILD_DIR)/gitssh64.log
+GITSSH_A64_LOG = $(BUILD_DIR)/aarch64/gitssh.log
+git-ssh64-test: iso64 git64 user64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-ssh-test.sh x86_64 $(ISO64_IMG) $(GITSSH64_LOG).disk $(GITSSH64_LOG) $(GIT_X86_DIR)/git $(USER_BIN) $(C_BIN)/sh
+	@echo "git-ssh64-test passed"
+else
+	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+aarch64-git-ssh-test: kernel-aarch64 git-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-ssh-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GITSSH_A64_LOG).disk $(GITSSH_A64_LOG) $(GIT_A64_DIR)/git $(A64_USER_BIN) $(C_A64_BIN)/sh
+	@echo "aarch64-git-ssh-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 git-ssh boot is not run"
+endif
+
 aarch64-git-test: kernel-aarch64 git-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -5980,6 +6003,8 @@ TEST64_PARTS = \
 	aarch64-cmake-cxx-test \
 	git64-test \
 	aarch64-git-test \
+	git-ssh64-test \
+	aarch64-git-ssh-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \

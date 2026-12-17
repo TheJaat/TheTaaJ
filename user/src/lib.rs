@@ -382,6 +382,17 @@ impl Input {
         self.channel
     }
 
+    /// The bytes taken from the channel and not yet handed out, taken
+    /// out: for libc, handing this input on to a new program, which must
+    /// get them before the channel's (git-ssh-1: `git receive-pack`
+    /// reads a pack's 12-byte header and starts `unpack-objects` on the
+    /// same input for the rest).
+    pub fn take_held(&mut self) -> alloc::vec::Vec<u8> {
+        let rest = self.held[self.taken..].to_vec();
+        self.taken = self.held.len();
+        rest
+    }
+
     /// All of it, a piece at a time, until the end.
     pub fn each(&mut self, mut piece: impl FnMut(&[u8])) {
         let mut buffer = [0u8; 1024];

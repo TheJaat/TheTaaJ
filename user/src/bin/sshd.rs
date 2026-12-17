@@ -19,7 +19,10 @@
 //!
 //! **The command** is `sh -c COMMAND`, with the session's input, output
 //! and errors, and sshd's names (its manifest). Its exit status is the
-//! client's.
+//! client's. git's three commands - `git-upload-pack`, `git-receive-pack`
+//! and `git-upload-archive`, what `git clone`, `fetch`, `push` and
+//! `archive` run over SSH - run as `git upload-pack ...` and so on, as
+//! gitlab-shell and Gitea run them (git-ssh-1): git is one program.
 //!
 //! COUNT: serve that many connections, then end (for tests). Several
 //! connections are served at a time, each on its own thread (WORKERS).
@@ -274,7 +277,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
                     yes
                 }
                 Question::Run { command: words } => {
-                    let text = String::from_utf8_lossy(&words).into_owned();
+                    let text = git_command(&String::from_utf8_lossy(&words));
                     match Command::start(&text, &shared.environment) {
                         Ok(started) => {
                             println!("sshd: {from}: running {text:?}");
@@ -349,6 +352,20 @@ struct Command {
     to_input: Vec<u8>,
     ended: Option<i64>,
     reported: bool,
+}
+
+/// git's commands over SSH, as git's own: `git-upload-pack 'path'` is
+/// `git upload-pack 'path'` (git-ssh-1). Only the first word, and only
+/// these three; any other text as it came.
+fn git_command(text: &str) -> String {
+    for name in ["upload-pack", "receive-pack", "upload-archive"] {
+        if let Some(rest) = text.strip_prefix("git-").and_then(|t| t.strip_prefix(name)) {
+            if rest.is_empty() || rest.starts_with(' ') {
+                return format!("git {name}{rest}");
+            }
+        }
+    }
+    String::from(text)
 }
 
 impl Command {

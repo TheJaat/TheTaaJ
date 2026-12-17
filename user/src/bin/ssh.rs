@@ -1,6 +1,8 @@
 //! ssh - runs a command on another machine over SSH (K185; ssh-1):
 //!
-//!   ssh [-v] [-i KEY] [-p PORT] [-o OPTION=VALUE]... USER@HOST COMMAND...
+//!   ssh [-v] [-n] [-i KEY] [-p PORT] [-o OPTION=VALUE]... [USER@]HOST COMMAND...
+//!
+//! USER is $USER when it is not given.
 //!
 //! -v says what was agreed with the server: its version, the key
 //! exchange method and the ciphers; and at the end, how many bytes the
@@ -17,10 +19,16 @@
 //! The command's output and errors are printed; ssh ends with its exit
 //! status (255 for its own failures, as OpenSSH's does).
 //!
+//! **Input** (git-ssh-1): when ssh's input is a file or another program
+//! (a pipe: git's, for `git clone ssh://...`), it goes to the command,
+//! and EOF after its end. From the keyboard, or with -n, the command is
+//! sent EOF at once: no terminal yet. `-o SendEnv=NAME`, which git
+//! passes, is taken and nothing is sent: the server sees no variables.
+//!
 //! The work is the `ssh` crate's (the transport, the key exchange, the
 //! channel); this is the program around it: the files, the network, the
-//! loop. The audited suite's cryptography. No terminal, no input to the
-//! command (it is sent EOF), no shell: the step after.
+//! loop. The audited suite's cryptography. No terminal and no shell:
+//! the step after.
 
 #![no_std]
 #![no_main]
@@ -44,11 +52,15 @@ taaj::program!(main);
 /// How long a silence may last: sixty seconds.
 const PATIENCE: u64 = 6000;
 
+/// Input read ahead of the server's window: past this much, ssh stops
+/// reading its input until the server takes some (git-ssh-1).
+const INPUT_AHEAD: usize = 256 * 1024;
+
 /// ssh's own failures, as OpenSSH's.
 const FAILED: i64 = 255;
 
 fn usage() -> i64 {
-    eprintln!("usage: ssh [-v] [-i KEY] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=FILE] USER@HOST COMMAND...");
+    eprintln!("usage: ssh [-v] [-n] [-i KEY] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=FILE] [-o SendEnv=NAME] [USER@]HOST COMMAND...");
     2
 }
 
@@ -74,6 +86,7 @@ fn read(files: &Files, path: &str) -> Result<Option<Vec<u8>>, String> {
 fn main() -> i64 {
     let line = taaj::command_line();
     let home = line.environment.iter().find_map(|word| word.strip_prefix("HOME=")).map(String::from);
+    let local_user = line.environment.iter().find_map(|word| word.strip_prefix("USER=")).filter(|u| !u.is_empty()).map(String::from);
     let in_home = |name: &str| match &home {
         Some(home) => format!("{}/.ssh/{name}", home.trim_end_matches('/')),
         None => format!(".ssh/{name}"),
@@ -82,12 +95,14 @@ fn main() -> i64 {
     let mut known_path = in_home("known_hosts");
     let mut accept_new = false;
     let mut verbose = false;
+    let mut no_input = false;
     let mut port = 22u16;
     let mut words = line.arguments.iter();
     let mut destination = None;
     while let Some(word) = words.next() {
         match word.as_str() {
             "-v" => verbose = true,
+            "-n" => no_input = true,
             "-i" => match words.next() {
                 Some(path) => key_path = path.clone(),
                 None => return usage(),
@@ -100,6 +115,9 @@ fn main() -> i64 {
                 Some(("StrictHostKeyChecking", "accept-new")) => accept_new = true,
                 Some(("StrictHostKeyChecking", "yes")) => accept_new = false,
                 Some(("UserKnownHostsFile", path)) => known_path = String::from(path),
+                // git's (GIT_PROTOCOL): taken, nothing sent - the server
+                // answers with the protocol it starts with.
+                Some(("SendEnv", _)) => {}
                 _ => return usage(),
             },
             _ if word.starts_with('-') => return usage(),
@@ -114,10 +132,19 @@ fn main() -> i64 {
         return usage();
     };
     let command = command.join(" ");
-    let Some((user, host)) = destination.split_once('@') else {
-        eprintln!("ssh: name the user: USER@HOST");
-        return 2;
+    let (user, host) = match destination.split_once('@') {
+        Some((user, host)) => (String::from(user), host),
+        None => match &local_user {
+            Some(user) => (user.clone(), destination.as_str()),
+            None => {
+                eprintln!("ssh: name the user: USER@HOST (or set USER)");
+                return 2;
+            }
+        },
     };
+    if user.is_empty() || host.is_empty() {
+        return usage();
+    }
 
     let Some(files) = taaj::file_service() else {
         eprintln!("ssh: no files for this program");
@@ -171,7 +198,7 @@ fn main() -> i64 {
         eprintln!("ssh: no random numbers");
         return FAILED;
     }
-    let mut client = Client::<Audited>::new(Config { user: String::from(user), command, identity, random });
+    let mut client = Client::<Audited>::new(Config { user, command, identity, random });
     crypto::ct::wipe(&mut random);
     let mut stream = match net.tcp_connect(to, port) {
         Ok(stream) => stream,
@@ -183,6 +210,12 @@ fn main() -> i64 {
 
     let mut buffer = [0u8; 8192];
     let mut started = false;
+    // ssh's input, when it goes to the command: not the keyboard (no
+    // terminal yet), not with -n. None once it ended and EOF was sent.
+    let mut input = taaj::input();
+    let mut forwarding = !no_input && input.is_given() && !taaj::input_is_keyboard();
+    let mut piece = [0u8; 32 * 1024];
+    let mut heard = taaj::ticks();
     // The command's output, counted for -v's last line.
     let mut output_bytes = 0u64;
     loop {
@@ -227,7 +260,23 @@ fn main() -> i64 {
         }
         if client.is_running() && !started {
             started = true;
-            client.close_input();
+            if !forwarding {
+                client.close_input();
+            }
+        }
+        // Input as it comes, while the server takes it; EOF after the end.
+        while started && forwarding && client.pending_input() < INPUT_AHEAD {
+            match input.ready() {
+                (true, _) => {
+                    let n = input.read(&mut piece);
+                    client.write(&piece[..n]);
+                }
+                (false, true) => {
+                    forwarding = false;
+                    client.close_input();
+                }
+                (false, false) => break,
+            }
         }
         // The command's bytes as they came: not text a piece at a time,
         // which turned a character cut between two packets, or anything
@@ -253,12 +302,17 @@ fn main() -> i64 {
         if client.is_finished() {
             break;
         }
-        match stream.read_until(&mut buffer, taaj::ticks() + PATIENCE) {
+        // The server's bytes already here, or a wait for them - or for
+        // more input, while the server has room for it. Waiting on our
+        // own input is no silence of the server's: the program writing
+        // it may take its time (git's pack-objects), as with OpenSSH.
+        match stream.read_until(&mut buffer, taaj::ticks()) {
             Ok(Some(0)) => {
                 eprintln!("ssh: {host} closed the connection");
                 return FAILED;
             }
             Ok(Some(n)) => {
+                heard = taaj::ticks();
                 if let Err(error) = client.receive(&buffer[..n]) {
                     let _ = stream.write(&client.take_output());
                     eprintln!("ssh: {}", error.describe());
@@ -266,8 +320,17 @@ fn main() -> i64 {
                 }
             }
             Ok(None) => {
-                eprintln!("ssh: no word from {host} in {} seconds", PATIENCE / 100);
-                return FAILED;
+                let reading = started && forwarding && client.pending_input() < INPUT_AHEAD;
+                if !reading && taaj::ticks().saturating_sub(heard) >= PATIENCE {
+                    eprintln!("ssh: no word from {host} in {} seconds", PATIENCE / 100);
+                    return FAILED;
+                }
+                let mut waits = alloc::vec![[stream.channel(), abi::wait::READY]];
+                if let (true, Some(handle)) = (reading, input.handle()) {
+                    waits.push([handle, abi::wait::READY]);
+                }
+                let deadline = if reading { None } else { Some(heard + PATIENCE) };
+                let _ = taaj::object_wait_for(&waits, deadline);
             }
             Err(error) => {
                 eprintln!("ssh: {}", error.describe());

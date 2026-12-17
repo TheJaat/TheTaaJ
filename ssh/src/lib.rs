@@ -405,6 +405,13 @@ impl<S: Suite> Client<S> {
         self.flush();
     }
 
+    /// Input written and not yet sent: what waits for the server's
+    /// window. A caller reading from somewhere stops reading while this
+    /// is large (git-ssh-1), as the server is not taking it.
+    pub fn pending_input(&self) -> usize {
+        self.stdin.len()
+    }
+
     /// No more input: EOF once what was written is sent.
     pub fn close_input(&mut self) {
         self.stdin_closed = true;
