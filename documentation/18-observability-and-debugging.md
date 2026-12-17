@@ -14,10 +14,12 @@ Everything below is one of a few kinds of evidence, each with a place where it l
  program fault      the moment a program breaks     the log ring (REPORT record)   logd -> /var/log/crashes
                     a rule
  debug log          all the time                    serial line + log ring         logd -> /var/log/system.log
+                                                    (+ UDP, with netdebug=)        (tools/netdebug.py)
  trace events       while `trace`/`profile` record  one ring per CPU (memory)      trace, profile
  process counters   all the time (kernel counts)    PROCESS_LIST system call       ps, top, /proc
  a stopped program  when `debug` asks               the kernel's debug state       debug
- a stopped kernel   at boot, or a breakpoint        COM2, gdb's protocol           gdb on another machine
+ a stopped kernel   at boot, or a breakpoint        COM2 or the kernel's card,     gdb on another machine
+                                                    gdb's protocol
 ```
 
 Two ideas run through all of it:
@@ -1232,6 +1234,29 @@ The kernel stops itself with its own `int3`. The exception handler hands kernel 
 
 Not yet (entry 184): tested on a real PC with a cable; AArch64 has no stub; Ctrl+C reaches the kernel only when it is stopped (the stub polls).
 
+### Over the network instead of a serial port (K225)
+
+Many machines have no serial port at all, but nearly all have a network card. With `netdebug=OURS,HOST[:PORT]` on the command line (`netdebug=10.0.2.15,10.0.2.2:6666`), the kernel keeps the first Intel gigabit card for itself (`netcons.rs`; entry 837). That card is never handed to init: the network service uses another card, or none. Every piece of the log then goes to HOST as a UDP datagram as well as to the serial port, and so do a stopping kernel's last words. `tools/netdebug.py` on the host receives them. The card is **polled**, never interrupted for, so it works with interrupts off and with every service dead, which is exactly when it is wanted. This is the idea behind Linux's netconsole and Windows' KDNET.
+
+A `gdb-stub` kernel with `netdebug=` waits for gdb on the card instead of COM2 (entry 838). gdb's packets come to UDP port 6667, and `tools/netdebug.py --gdb PORT` gives gdb a TCP port for them.
+
+**On AArch64** (netdebug-aarch64-1) the log goes the same way, from an e1000 on the PCI Express bus the device tree describes. The kernel places the card's BAR as it would for a driver. It takes the card only where the bus sees the CPUs' caches, because the card's rings are ordinary cached memory:
+
+`kernel64/src/netcons.rs`
+```rust
+    // The rings are cached memory (below): a card that does not see the
+    // CPUs' caches would read old descriptors and write under the caches.
+    #[cfg(target_arch = "aarch64")]
+    if !crate::arch::pci::coherent() {
+        kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches (no dma-coherent) - not used", device.address);
+        return;
+    }
+```
+
+A bridge without `dma-coherent` in the tree is refused with that line, and the card goes to init like any other. AArch64 has no gdb stub yet, over either wire.
+
+`make netdebug64-test` boots a PC three times: the log, a stopping kernel's last words, and gdb over the card. `make aarch64-netdebug-test` boots QEMU virt twice: the log over the e1000, and a tree whose bridge is not `dma-coherent`, where the card must be left alone. Both check that every kernel line after the card's own arrived at the host as the serial port has it.
+
 ### See it work
 
 On the host, with gdb installed:
@@ -1248,6 +1273,7 @@ By hand (from entry 184): a `gdb-stub` kernel in QEMU with `-serial tcp:127.0.0.
 
 - [184 A gdb stub: gdb debugging the kernel through a serial line](../docs/journal/184-gdb-stub.md)
 - [250 Tests that pass under load](../docs/journal/250-sched-under-load.md) (bug 7: gdb ran before QEMU was there)
+- [837 The kernel's log over the network](../docs/journal/837-netdebug-1.md), [838 gdb over the network](../docs/journal/838-netdebug-2.md), and netdebug-aarch64-1's entry (AArch64)
 
 ---
 
