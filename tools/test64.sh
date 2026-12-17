@@ -152,8 +152,31 @@ for part in $last_parts; do
     { $MAKE --no-print-directory $skip "$part" 2>&1 || echo "$part" >> "$FAILED"; } | tee -a "$LOG"
 done
 
+# The failed parts' logs, kept where a rerun does not write: test64-again
+# runs a part again under the same log names, so a pass overwrote the
+# failure's evidence - full-test-fixes-1's logspace64 and audio64 could
+# only be called "the host was slow", never shown (stall-tests-1). Each
+# FAIL line names its log ("(log: build/X.log)", or "(logs: X.first, ...)");
+# that log and its siblings (X.log.*) are copied, but not disk images or
+# anything over 32 MiB.
+keep_failed_logs() {
+    kept=build/test64-failed-logs
+    rm -rf "$kept"
+    mkdir -p "$kept"
+    for log in $(grep -a '^FAIL' "$LOG" | grep -aoE '\(logs?: build/[^ ,)]+' | sed -E 's/^\(logs?: //' | sort -u); do
+        base=${log%%.log*}.log
+        for f in "$base" "$base".*; do
+            [ -f "$f" ] || continue
+            case "$f" in *.disk*|*.img|*.iso|*.qcow2|*.fd|*.vars) continue ;; esac
+            [ "$(wc -c < "$f")" -le 33554432 ] && cp -p "$f" "$kept/"
+        done
+    done
+    echo "test64: the failed parts' logs are kept in $kept ($(ls "$kept" | wc -l) files)"
+}
+
 if [ -s "$FAILED" ]; then
     sort -u "$FAILED" -o "$FAILED"
+    keep_failed_logs
     echo "test64: FAILED: $(echo $(cat "$FAILED")) - after fixing, make test64-again runs only these (if the fix touched only them)"
     exit 1
 fi
