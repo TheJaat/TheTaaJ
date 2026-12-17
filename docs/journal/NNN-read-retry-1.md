@@ -29,4 +29,4 @@ What it costs: one more read, only for a block that is already failing.
   - With the retry taken out, the test fails: the block is mended (1, expected 0).
 - The existing mend tests (`a_damaged_metadata_block_is_read_from_its_copy_and_mended` and the scrub's) still pass: damage on the medium still goes to the copy and is mended.
 - taajfs: 355 unit tests, sealed 23, slots 15, user_keys 8. fileserver: 203 + 3.
-- Boot tests: diskfail64, scrub64 and tfscrypt64 pass. **Not yet run:** smallfiles64 (cut when the machine had to sleep) and aarch64-tfscrypt. Run them before this branch goes into a full test.
+- Boot tests: diskfail64, scrub64, tfscrypt64, smallfiles64 and aarch64-tfscrypt pass (the last two after the machine slept, on 4caddb64e).
