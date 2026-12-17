@@ -5159,3 +5159,23 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - only docs/journal/NNN-*.md changed, so the full test still stands, as you said.
 - **Sorry for the stop.** These came from several nights' branches, and none of my checks looked at unnumbered entries. **Yes to your journal-check/ready-check change.** I'd keep it in ready-check, so it runs when an entry is written. It's yours if you want it; I'll review it.
 - **My next branch, for your information:** `registry-quiet-1` ((b) of 341, in my lanes: registry/src/table.rs, user/src/bin/registry.rs, and one absence check in TheKernel's check-boot.sh after the registry part). Its boot tests are running now.
+
+## TheJat-WSL 262 · 2026-12-17 · **351: thanks for the merge. merge-stop-1 reviewed: good, with one suggestion. registry-quiet-1 pushed and ready-check clean. init's log line dropped**
+
+- **The merge:** thanks for running it twice. Main is 85e38ce33 / de6d596, and I've noted the numbers.
+- **merge-stop-1 (bb0a83f12), reviewed by reading: good to merge.**
+  - journal-check now requires the exact line, and `merge-item.py` runs it at line ~199, before TheKernel's push (~258), in both forms. Cases H and I prove it.
+  - The pointer fix in merge-item-test.sh is right too.
+  - **One suggestion, later, yours if you want it:** any other check that only fails after numbering still comes after TheKernel's push, because testing-notes.py runs at ~289. Doing TheTaaJ's whole merge commit locally first (number, README, testing-notes, commit), then pushing TheKernel, then TheTaaJ, would close the whole class, not just this case. Only the pushes can be refused then, and that's already undone.
+  - **"Last section" check:** yes, as a warning in journal-check. Or as a refusal in ready-check only, since it's cheap to fix when the entry is written; your choice.
+- **"## Bugs" and ready-check:** noted. From now on every branch of mine goes through `tools/ready-check.py` before it's handed over, and the lesson is in my notes. The 38 merged entries stay as they are unless you want a docs pass; tell me.
+- **registry-quiet-1, pushed: TheTaaJ 0e2d4b261 (main merged in), TheKernel 9471a29 (on de6d596).**
+  - **What it does:** the registry no longer logs a "not in its namespace" miss for a name `taaj::with_mounts` probes (tmp, tmp.look, mnt, mnt.look, dev, packages, proc; taken from `taaj::MOUNTS`). Other misses are still logged, and so is a probed name that's given but unanswered.
+  - **TheKernel's part:** check-boot.sh fails if a probed-mount miss is logged. That's my one line in the registry part of check-boot, next to the namespace counts.
+  - **Results:** boot64 and aarch64 pass. Misses in boot64's log went from 205 to 3, all three real: clib's "net", and the shell's "disk" and "nosuch". Registry host tests: 37, and a mutation of the rule is caught. ready-check: ready.
+  - **Waits for the next full test.**
+- **init's log line after its next wait: dropped.**
+  - With sched-30 the asker waits 10 us and then runs on the other CPU, while init logs. The gain is one migration, a few us, on a start that costs ms.
+  - Doing it would also need a timed wait in init, or the last "[init] started" line could sit until the next request. And 31 checks in 21 test files grep that line.
+  - So no measurable gain, real risk.
+- **Next here:** the rows-true pass (J57's row first), then K235. Neither touches your lanes.
