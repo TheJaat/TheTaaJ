@@ -38,6 +38,15 @@ pub extern "C" fn __taaj_signal_setup(entry: u64, caught: u64, ignored: u64, on_
     if taaj::signal_setup(entry, caught, ignored, on_stack).is_ok() { 0 } else { -1 }
 }
 
+/// `__taaj_signal_nocldstop(on)`: SIGCHLD for a child's stops and
+/// continues too (0, the default) or only for its end (1) - sigaction's
+/// SA_NOCLDSTOP on SIGCHLD (K45, abi::call::SIGNAL_NOCLDSTOP). 0, or -1
+/// with nothing changed.
+#[no_mangle]
+pub extern "C" fn __taaj_signal_nocldstop(on: c_int) -> c_int {
+    if taaj::signal_nocldstop(on != 0).is_ok() { 0 } else { -1 }
+}
+
 /// `__taaj_signal_refuse(refuse)`: whether the running thread takes its
 /// process's signals (SIGNALS_REFUSE) - signal.c's hand-off of one
 /// signal to another thread, for a moment.
