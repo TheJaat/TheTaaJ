@@ -916,7 +916,7 @@ const HIBERNATE_SECONDS: u64 = 300;
 /// keyring.hibernate, the files, system.debug, init.services. No
 /// registry channel and no screen.
 fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Option<i64> {
-    let process = start_hibernate(launcher, handed, what)?;
+    let process = start_hibernate(launcher, handed, what, true)?;
     let ended = matches!(taaj::object_wait_until(&[process], taaj::ticks() + HIBERNATE_SECONDS * TICKS_PER_SECOND), Ok(Some(_)));
     let code = if ended {
         taaj::wait_any(&[process]).ok().map(|(_, code)| code)
@@ -929,8 +929,10 @@ fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> 
 }
 
 /// Starts `hibernate WHAT --keyring` as `hibernate_by_keyring` says, and
-/// gives back its process, not waited for.
-fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Option<Handle> {
+/// gives back its process, not waited for. `say_missing`: whether a
+/// system without the program says so - not for the resume tried at
+/// every boot.
+fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8], say_missing: bool) -> Option<Handle> {
     let (arguments_tx, arguments_rx) = taaj::channel_create().ok()?;
     let mut line = [0u8; 32];
     let tail = b"\0--keyring\0";
@@ -943,6 +945,7 @@ fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Optio
     let _ = taaj::close(arguments_rx);
     match started {
         Ok(process) => Some(process),
+        Err(Error::NotFound) if !say_missing => None,
         Err(error) => {
             println!("[init] could not start hibernate: {error:?}");
             None
@@ -958,8 +961,13 @@ fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Optio
 /// service would wait on fs, and fs's own start waits on init (it takes
 /// back what it kept, K146) - both stood still until the question timed
 /// out (the first try of this step).
+///
+/// A system without `hibernate` (AArch64's, so far) can have written no
+/// image, so its absence is no failure and is not said: it was, at every
+/// AArch64 boot, and aarch64-power-test counts "could not start" lines
+/// as failures (full-1218's test64).
 fn resume_if_hibernated(launcher: Handle, handed: &Hibernation) {
-    if let Some(process) = start_hibernate(launcher, handed, b"resume") {
+    if let Some(process) = start_hibernate(launcher, handed, b"resume", false) {
         let _ = taaj::close(process);
     }
 }

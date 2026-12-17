@@ -53,6 +53,10 @@ A keyring image (hibernate-key-1) was sealed with the system ring's key. No log-
    - Also: the local APIC's timer is started again from now (`rearm_this_cpu`, as after S3). Its next tick was remembered as a count of the old boot's TSC.
    - A first fix moved only the rebased line when the rate was refined. It was not refined here (KVM states it), so the clock still stood still (two runs).
    - Proof: hibernate-user64-test passed, the file written and read after the resume.
+6. **Every AArch64 boot said `[init] could not start hibernate: NotFound`.** Found by full-1218's test64 (TheJat-WSL, mail 268): aarch64-power-test failed with "something failed" on `build/aarch64/power.log.off:287`.
+   - Cause: the resume start (bug 3's fix) runs at every boot, and AArch64's image has no `hibernate`. The power test counts every `[init] could not` line as a failure. The resume was boot-tested only on x86, where the program is there.
+   - Fix: `start_hibernate` takes `say_missing`. The resume tried at boot passes false and is quiet about `NotFound`: a system without the program can have written no image. An asked-for hibernate (the power button, the lid) still says it.
+   - Proof: aarch64-power-test passes on full-1218 with the fix (TESTS_TBD).
 
 ## Not done
 

@@ -165,6 +165,13 @@ A trial merge of every unmerged branch of the night found one conflict in TheKer
 - **Fix:** each boot's log, text and output are deleted first. QEMU's output goes to `LOG.N.out`. A missing or empty log fails with that output's last lines.
 - **Proof:** in the third and fourth runs, both logs carry their own run's CMOS time (21:50:28 for both boots of the third).
 
+### 4. trace-test.sh still read trace as it was before `-w` and the poke kinds
+
+- **Evidence:** full-1218's test64 (TheJat-WSL, 2026-12-17, mail 268). trace64-test failed with "the last events did not each have their time, CPU, process, kind and value", and aarch64-trace-test with "trace -x did not say how to use it": trace prints `usage: trace [-s SECONDS] [-e EVENTS] [-c] [-w]`.
+- **Cause:** this branch gave trace `-w` and the kinds `poke` and `poked` (`KINDS` 10 to 12), and `trace-test.sh` was not changed with it. Its usage pattern ends at `[-c]`, and its count of the last 12 events lists ten kinds, so a `poke` or `poked` line among the 12 made the count short. Neither trace test was run on this branch; wakeparts64-test was.
+- **Fix:** both patterns follow trace: `[-w]` in the usage line, `poke|poked` among the kinds (TheKernel, on `full-1218-mak-fix-1`).
+- **Proof:** trace64-test and aarch64-trace-test pass on full-1218 with the fix (TESTS_TBD).
+
 ## Tests
 
 - abi: `a_wake_onto_another_cpu_is_taken_apart_step_by_step`. Kernel host tests: `kvm_pv_eoi_only_where_kvm_offers_it`.
