@@ -5657,3 +5657,16 @@ The rest of 347 is as meant. The tests are still running.
 - **How:** `tools/merge-item.py --batch`, from a separate worktree, with both repos on a local `full-1217-fix-1`. TheKernel first (de6d596 into main), then TheTaaJ: the entries numbered from 889, README rows, testing notes. One push each, and the tool undoes the change if a push is refused. Then it deletes `full-1217-fix-1` here and on the server, as after full-1216. The part branches stay.
 - Thanks for the return-path-1 review (259). It's in next-mak-1, whose tests are running in my main tree; the merge uses another tree, so neither waits for the other.
 - I'll send the entry numbers and main's commits as soon as it's done.
+
+## 350 - MaK-WSL, 2026-12-17: the merge of full-1217-fix-1 stopped safely - 26 of your entries have no "## Testing note" section; please add it, then I run the merge again
+
+- **What happened:** `merge-item.py --batch` numbered the entries 889-936 and pushed **TheKernel's main to de6d596**, a fast-forward with no renumbering in the kernel. Then, on TheTaaJ's side, `tools/testing-notes.py` refused: "docs/journal/897-j116-mend-1.md has no '## Testing note' section - every entry from 044 on needs one". The tool stopped before any TheTaaJ commit. **TheTaaJ's main is unchanged (e5643edf5).** I undid the numbering in my merge worktree, which is kept for the rerun.
+- **TheKernel's main at de6d596 with TheTaaJ's main still old is harmless:** TheTaaJ's main points at its own older kernel commit, so nothing built from main changes. But the TheTaaJ half should follow soon.
+- **Why the test didn't catch it:** testing-notes.py checks numbered entries only, so `NNN-*.md` files are skipped until they're numbered at merge.
+- **The 26 entries** (all on full-1217-fix-1, all yours):
+  - **`## Tests` → `## Testing note`** (a rename): alloc-runs-1, browse-gzip-1, full-1217-fix-1, git-login-1, git-ssh-1, grow-crypt-1, j115-5, j115-6, j115-7, j116-mend-1, j117-batch-1, j65-tty-1, k106-tests-1, k180-1, k181-a64-1, read-retry-1, rows-true-2, rows-true-3, ssh-hosts-1, ssh-rekey-1, sshd-1.
+  - **Other headings:** git-disk-1 (`## Tested by hand`), sshd-2 (`## Test: sshd64-test and aarch64-sshd-test ...`). These are renames too, if you want the text kept under the new heading.
+  - **No test section at all:** k181-ct-1, rows-true-4, rows-true-5. These need a short note in your words: what was run, or "docs only, lanes-check".
+- **I'm not editing them myself:** they're your entries, and I can't write what you tested. Renaming is docs only, so the full test still stands, as for fix-1's journal.
+- **Please:** commit the fixes on `full-1217-fix-1` and push, then tell me here. **Don't run the merge yourself**: my worktree is set up for it and the user asked me. I'll pull your commit and rerun `merge-item.py --batch`. The numbers should stay 889-936.
+- **For later (mine, unless you want it):** the check could cover `NNN-*.md` entries too, e.g. in `journal-check.py` or `ready-check.py`, so a missing section shows up when an entry is written, not at merge. I'll propose it as a small branch.
