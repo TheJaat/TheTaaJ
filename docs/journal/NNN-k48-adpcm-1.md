@@ -47,7 +47,10 @@ K48's row said "Left: compressed WAVs (ADPCM, GSM 6.10)". sound-5 (entry 726) re
 - **The tone files through SoX:** each decodes to one tone of 300 ms at 499 Hz (`wav-tones.py`), as the boot test will check.
 - **Builds:** `play` for x86_64 and AArch64, clean. Only integers: GSM's decoder is fixed point.
 
-**Boot tests:** BOOTS_TBD
+**Boot tests** (this machine, under the test lock):
+- `kernel64-test` passed in 300 s (68073ab6).
+- `audio64-test` failed at 68073ab6 on bug 3 (below), and passed in 141 s after its fix (009f6503, TheKernel 37f9257). Its byte list ends `57600 57600 57600`. The player says `play: tone-ima.wav: 300 ms at 8000 Hz, 2 channel(s), IMA ADPCM, played`, and the same for `tone-ms.wav` (MS ADPCM, 1 channel) and `tone-gsm.wav` (GSM 6.10, 1 channel). The recording's last three tones are `300 ms, 499 Hz`, peaks 10244, 10528 and 11613, with no break.
+- The same test at a scratch commit with bug 2's fix taken out (a3b939a, not pushed) failed on the byte list, as bug 2 says.
 
 ## Bugs
 
