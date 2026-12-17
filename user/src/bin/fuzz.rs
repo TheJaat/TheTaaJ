@@ -69,7 +69,7 @@ const RARE: [u64; 12] = [
 /// time in 4096: in a child's 3000 calls, about one child in eight
 /// meets one. A child
 /// that waits is stopped after its two seconds, which is a fine end too.
-const WAITING: [u64; 13] = [
+const WAITING: [u64; 17] = [
     abi::call::SLEEP,
     // A send waits while the channel's queue is full - and the channels
     // a child makes itself fill, with nobody reading.
@@ -90,6 +90,15 @@ const WAITING: [u64; 13] = [
     // with its answer at another end (call-reply-1).
     abi::call::PROCESS_WAIT_EVENTS,
     abi::call::CHANNEL_CALL_REPLY,
+    // Sleeps and waits to a deadline in nanoseconds (K24, K191, K?-shared-
+    // futex): a random deadline is most often years away. SLEEP_UNTIL was
+    // missing from K24 (entry 128) to fuzz-stops-1: drawn as any call, one
+    // of a child's 3000 almost always was, and every child slept until it
+    // was stopped at 2 s, its other calls never made.
+    abi::call::SLEEP_UNTIL,
+    abi::call::FUTEX_WAIT_NS,
+    abi::call::FUTEX_WAIT_SHARED,
+    abi::call::OBJECT_WAIT_FOR_NS,
 ];
 /// Call numbers are drawn below this: every call there is, and some that
 /// are not (the kernel must refuse an unknown number too). It was 80 from
@@ -308,7 +317,10 @@ fn start(init: Handle, image: Handle, file: &str, seed: u64, calls: u64) -> Opti
     let mut encoded = [0u8; 64];
     let length = abi::arguments::encode(words.iter().map(String::as_str), &mut encoded)?;
     let request = abi::init::Run {
-        kind: abi::init::IMAGE | abi::init::REPLY,
+        // `trace` writes each call to the kernel's log, which needs its
+        // right since K111: asked for then, and only then - a child
+        // fuzzed as usual has no right at all (journal NNN-fuzz-stops-1).
+        kind: abi::init::IMAGE | abi::init::REPLY | if TRACE.load(core::sync::atomic::Ordering::Relaxed) { abi::init::LOG } else { 0 },
         flags: 0,
         name: "fuzz",
         directory: "",
