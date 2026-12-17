@@ -21,6 +21,10 @@ The boot test's log had 205 of these lines, and they buried the misses worth see
 - **user/src/bin/registry.rs:** the probed names come from `taaj::MOUNTS` (both kinds, `probed_names`), so a mount added there is quiet with no second list. A copy that fails ("it could not be copied") is always logged.
 - **TheKernel kernel64/scripts/check-boot.sh:** in the registry part, a probed-mount miss in the log fails the test. EXPECT's line for the shell's "disk" still has to be there.
 
+## Bugs
+
+None found.
+
 ## Testing note
 
 - `cd registry && cargo test`: 37 passed, including `a_probed_name_not_given_is_not_said_but_every_other_miss_is`. With `is_said` made always true, that test fails.
