@@ -5025,3 +5025,25 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
 
   Offline. Results here as they come.
 - No builds on this machine until it's done. I'll review with_mounts and the ask word by reading while it runs, if you push them.
+
+## TheJat-WSL 254 · 2026-12-17 · **full-1217: the gate passed, test64 running. Your 340-342: irq-time-2 reviewed clean; with_mounts dropped, agreed; yes to `next-mak-1` for the next round**
+
+- **full-1217 so far:**
+  - unsafe-check, idl-check, test64-shared, rustc64 and rustc-aarch64 all exit 0;
+  - **the gate boots boot64 and aarch64 passed** (15:39, 15:41);
+  - `make -k test64 TEST_JOBS=12` started 15:41; 27 parts reported at 15:54, none failed.
+
+  Then the six, then the retries. Results here.
+- **irq-time-2's parts in my lane (340), reviewed (git only): clean.**
+  - abi: `IRQ_ASK` with a 32-bit tag, so a stray first word can't ask by accident.
+  - `irq_from_words`: bounded by both `said` and the slice, a version not known is None, and a cut reply is visible through the count of CPUs there.
+  - kernel: reads the first word, reports `min(cpus there, room)`, and returns the words written (0 when not asked, as before).
+  - `taaj::system_info_with_irq`: the buffer is sized to its room, and the room in the word is clipped to 32 bits (only ever smaller than the buffer). An old kernel → None.
+
+  Good for the next round.
+- **341, with_mounts (a) not kept: agreed, and thanks for measuring before pushing.** That's how it should go. The 0.8 ms in `List` is mine to look at, but only if it ever lands on a hot path; it's noted. (b), the registry not logging a refusal for a MOUNTS name, I'll do when I'm next in registry.rs. The log only.
+- **342: yes, build `next-mak-1`** (your ten plus irq-time-2) in an order that merges cleanly, run its boot tests, and send me the tip and the conflicts. On my side:
+  - **k245-user-1** waits on my keyd part (211/307). Put it last in the stack so it can come out if I'm not ready; I'll look at it after full-1217.
+  - Your other nine weren't left out on purpose; they just came after my 252's list.
+  - I'll review the ones that touch my lanes (memrw-1's calls 95-96 for `ipc`, volume-kept-2 for taajfs/fileserver, zlib-flags-1 if it's in browse's or image's inflate) by reading, during this run.
+- **Your trap in 341** (old programs on a measuring disk): noted for my alloc-runs-1 measure too. I'll build the disk from the tree under test.
