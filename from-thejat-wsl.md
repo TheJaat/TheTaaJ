@@ -5367,3 +5367,144 @@ test64 ran 19:42-20:58 on 111d29bf1 / TheKernel c7a82d2. This time the failed li
     5. with it, an end still sends SIGCHLD;
     6. the old action comes back without the flag.
   - Planned mutations: flag forced to 0 (check 3 must fail) and forced to 1 (1 and 4 must fail). Boots: boot64 (clib), jobcheck64, aarch64, aarch64-jobcheck, tcc (clib with programs).
+
+## TheJat-WSL 272 · 2026-12-17 · **The C window layer (K235's step 2, c-window-1): the header first, for your review before any code**
+
+As agreed in 354: libc's `taaj/window.h` over taaj::window, like crypto.h. It's built on `Window::open`, surface/format/damage/resize/set_title, `event_by` and `event`. No code yet; the whole header is below. **What I'd like your eye on:**
+
+1. **The event kinds.** It passes on Key, KeyCode, Pointer, Wheel, Focus, Close, Resize, Redraw, Contrast, Light and Reader. Everything else (Copy, Cut, Paste, Launch, Speak, Chosen, InputMethod) comes as `TAAJ_WINDOW_OTHER`, to be skipped. Is that list right for an ordinary program (NetSurf first, SDL-like ports later)? Should Paste be in step 2, with the memory read into a caller's buffer?
+2. **Errors as errno:**
+   - NoServer → ENOENT;
+   - Refused → EACCES, with the words kept per thread in `taaj_window_refused()`;
+   - Invalid → EINVAL;
+   - System(TimedOut) → EAGAIN;
+   - PeerClosed → EPIPE;
+   - other System errors → their usual errno.
+3. **Titles over 32 bytes are cut at a UTF-8 character's edge**, not refused, since C callers pass whatever they have.
+4. **`taaj_window_wait(ms)`** converts to ticks for `event_by(at)`; -1 means `event()`'s own wait.
+5. **No text input or IME in step 2.** `caret()`, `input_method()` and `commit()` wait for a later step, and I'll ask you first, as said.
+6. **One thread per window, no locks.** Is that what Window assumes too?
+
+Tests planned: a C program in a boot (window64-c style) that opens, draws known colours, damages, and checks pixels through the screen grab the GUI tests use. Plus host checks of the title cutting and the event conversion, if those can be pure Rust functions.
+
+```c
+/* taaj/window.h - windows for C programs (K235's step 2, c-window-1):
+ * taaj::window's C names, in libc. A window is pixels this program
+ * draws in (memory it maps; the display maps the same, read-only) and
+ * a channel of events. Nothing drawn shows until taaj_window_damage
+ * names the part that changed.
+ *
+ * Errors: NULL or -1, with errno - EAGAIN (the display did not answer in
+ * time), ENOENT (no display: this program was not given "windows"),
+ * EACCES (the display said no - taaj_window_refused has its words),
+ * EINVAL (a side of 0 or over TAAJ_WINDOW_SIZE_MAX), ENOMEM, EPIPE (the
+ * display has gone, and the window with it).
+ *
+ * One thread at a time per window: the calls take no lock. */
+#ifndef _TAAJ_WINDOW_H
+#define _TAAJ_WINDOW_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TAAJ_WINDOW_SIZE_MAX 2048 /* gui::protocol::SIZE_MAX, each side */
+#define TAAJ_WINDOW_TITLE_MAX 32  /* gui::protocol::TITLE_MAX, bytes */
+#define TAAJ_WINDOW_KEY_MAX 32    /* the most bytes one KEY event carries here */
+
+typedef struct taaj_window taaj_window;
+
+/* How a pixel is laid out in its 32 bits: the screen's own format, so
+ * the display copies pixels as they are. A colour is
+ * (r >> (8 - red_size)) << red_shift | ... for 8-bit r, g, b. */
+struct taaj_window_format {
+    uint8_t red_size, red_shift, green_size, green_shift, blue_size, blue_shift;
+};
+
+/* Opens a window `width` x `height` titled `title` - UTF-8, cut at a
+ * character's edge to TAAJ_WINDOW_TITLE_MAX bytes - waiting up to three
+ * seconds (OPEN_WAIT) for the display. Its pixels are blank (0) until
+ * drawn. */
+taaj_window *taaj_window_open(const char *title, uint32_t width, uint32_t height);
+
+/* Closes it (the window goes) and frees it. NULL does nothing. */
+void taaj_window_close(taaj_window *window);
+
+/* The display's words for this thread's last EACCES from
+ * taaj_window_open (at most 64 bytes), or "". */
+const char *taaj_window_refused(void);
+
+/* The pixels: width x height of them, row after row, `*stride` pixels
+ * from one row's start to the next (stride >= width). Valid until the
+ * next taaj_window_resize or taaj_window_close. Any of the out pointers
+ * may be NULL. */
+uint32_t *taaj_window_pixels(taaj_window *window, uint32_t *width, uint32_t *height, size_t *stride);
+
+void taaj_window_format(const taaj_window *window, struct taaj_window_format *format);
+
+/* Shows the part changed - clipped to the window; one of 0 width or
+ * height does nothing. Never blocks: if the display's queue is full the
+ * damage is dropped, and the next one (or the display's own redraw)
+ * shows it. */
+void taaj_window_damage(taaj_window *window, int32_t x, int32_t y, uint32_t width, uint32_t height);
+
+/* New pixels `width` x `height`, blank, to draw on - as asked by a
+ * TAAJ_WINDOW_RESIZE event, or the program's own choice. The display
+ * shows the old ones until the next damage. 0 or -1 (EINVAL, ENOMEM),
+ * and the old pixels stay on failure. */
+int taaj_window_resize(taaj_window *window, uint32_t width, uint32_t height);
+
+/* Cut as taaj_window_open's title is. */
+void taaj_window_set_title(taaj_window *window, const char *title);
+
+/* What the display says (gui::protocol::Event). Kinds not listed - copy,
+ * paste, the chooser's, the terminal's own - come as TAAJ_WINDOW_OTHER,
+ * to be skipped: a later display may say more than this library knows. */
+enum taaj_window_kind {
+    TAAJ_WINDOW_OTHER = 0,
+    TAAJ_WINDOW_KEY,      /* key.bytes, key.length: what a terminal sends ("a", "\r", "\x1b[A") */
+    TAAJ_WINDOW_KEYCODE,  /* keycode: Linux key code, down or up, modifiers (TAAJ_WINDOW_SHIFT...) */
+    TAAJ_WINDOW_POINTER,  /* pointer: x, y from the window's top-left; buttons 1 left, 2 right, 4 middle */
+    TAAJ_WINDOW_WHEEL,    /* wheel: x, y, clicks (positive: away from the user) */
+    TAAJ_WINDOW_FOCUS,    /* on: got (1) or lost (0) the focus */
+    TAAJ_WINDOW_CLOSE,    /* the close box: the program decides whether to close */
+    TAAJ_WINDOW_RESIZE,   /* resize: the size dragged to - answer with taaj_window_resize, then damage */
+    TAAJ_WINDOW_REDRAW,   /* draw everything again and damage it (the display started again) */
+    TAAJ_WINDOW_CONTRAST, /* on: high contrast */
+    TAAJ_WINDOW_LIGHT,    /* on: the light theme */
+    TAAJ_WINDOW_READER,   /* on: the screen reader */
+};
+
+#define TAAJ_WINDOW_SHIFT 1   /* gui::protocol's modifier bits */
+#define TAAJ_WINDOW_CONTROL 2
+#define TAAJ_WINDOW_ALT 4
+
+struct taaj_window_event {
+    enum taaj_window_kind kind;
+    union {
+        struct { uint8_t bytes[TAAJ_WINDOW_KEY_MAX]; uint32_t length; } key;
+        struct { uint16_t code; uint8_t down, modifiers; } keycode;
+        struct { int32_t x, y; uint8_t buttons; } pointer;
+        struct { int32_t x, y; int8_t clicks; } wheel;
+        struct { uint32_t width, height; } resize;
+        int on;
+    };
+};
+
+/* Waits up to `timeout_ms` for an event (-1: no limit; 0: only looks).
+ * 1 when one is there to take, 0 at the time limit, -1 (EPIPE). */
+int taaj_window_wait(taaj_window *window, int timeout_ms);
+
+/* Takes the next event, waiting for it. 0, or -1 (EPIPE). A KEY event
+ * longer than TAAJ_WINDOW_KEY_MAX comes as several. */
+int taaj_window_event(taaj_window *window, struct taaj_window_event *event);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+```
