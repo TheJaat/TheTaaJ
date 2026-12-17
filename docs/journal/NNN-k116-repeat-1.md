@@ -29,4 +29,4 @@ No other bug found by review or by the tests below.
 
 - **Host:** `cd input && cargo test`: 141 tests, 0 failed, 5 of them new: `the_repeat_setting_reads_a_delay_and_a_rate_or_off` (refusals: empty, one number, signs, spaces, hex, exponent, a NUL, out of range on both sides, six digits), `a_watched_change_is_read_only_for_its_own_name` (and each timing written by `Display` reads back the same), `the_timing_in_ticks` (the default is exactly the old 50 and 4 ticks; rounding up and to the nearest; a slow clock), `a_set_repeat_changes_when_a_held_key_repeats`, `with_repeat_off_a_held_key_is_pressed_once`.
 - `display` checks for x86_64 and AArch64, and `usbhid` for x86_64, with no warning.
-- Boots: BOOTS_TBD.
+- Boots (MaK-WSL, 2026-12-17, at a01ee67f6 and TheKernel 4f80b8a, KVM): `gui64-test` passed (356 s; repeat off, then 100,50, then 500,25 restored), `aarch64-gui-test` (249 s), `screenoff64-test` (65 s) and `volumekept64-test` (139 s), the two other settings the display watches.
