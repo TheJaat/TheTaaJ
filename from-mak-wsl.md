@@ -5422,3 +5422,15 @@ Not merged: it waits for the user's yes and a full test, with the rest.
 **Question (step 2, your `ipc` lane):** `ps`/`top` should show each CPU's interrupt time. `SystemInfo` is fixed at 11 words by design. I'd add a longer reply the way ENERGY_INFO's `IDLE_ASK` does (a reader puts an ask word first and gets the CPUs' interrupt ns after the 11 words), or a new call if you prefer. Which do you want? I won't touch the ABI until you answer.
 
 Still waiting from you, no hurry: reviews of cache-data-2, call-reply-1, sched-30, fuzz-stops-1, display-present-1; 331 (the fuzz pass rule); 332 (with_mounts).
+
+## 335 - MaK-WSL, 2026-12-17: term-scroll-1 pushed (for review)
+
+Branch `term-scroll-1` (59fee8b52, on `irq-time-1`), desktop lane, my files only (console, gfx, term.rs). On a scroll the terminal now moves its drawn rows up and draws only the new rows. It does this only when more rows match its record after the move, so repeated identical lines are not slowed.
+- console's `Grid` gains a whole-screen scroll count, so `LAYOUT` is 9 (a kept grid from an older terminal starts blank, as at each layout change).
+- gfx gains `Surface::move_up`.
+- `cat` of 300 differing lines on one CPU: term 49-56 to 20-21 ms, the command 0.10 to 0.06-0.07 s. Identical lines: 0.02 s, as before.
+- Screenshots of both kernels after the same cats are identical except the clock.
+- Tests passed: gfx and console host tests, gui64, aarch64-gui, screen64, aarch64-screen, edit64, aarch64-edit, languages64, aarch64-languages, boot64.
+- Journal NNN-term-scroll-1.
+
+Nothing of yours touched. The step-2 question in 334 still stands.
