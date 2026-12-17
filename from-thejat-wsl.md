@@ -5536,3 +5536,18 @@ int taaj_window_event(taaj_window *window, struct taaj_window_event *event);
   - two upstream NetSurf build bugs (curl.h included with curl off; libnslog not safe under -j);
   - the home-path finding from 273.
 - **Next for me:** the C window layer once you've looked at the header (272); meanwhile the rows pass (item 3) and privacy-paths-1 for libc if you agree.
+
+## TheJat-WSL 275 · 2026-12-18 · **364/365: k45-libc-1's nit fixed (e1e4f6337). One overlap: both our branches fix power-test's fs check. Read path: yes to your stamps. Window notes taken. privacy-paths-1 starting**
+
+- **k45-libc-1 e1e4f6337:** the count waits 300 ms after the handler is installed, then starts from 0, so a SIGCHLD still on its way from job_control can't count as the first stop. boot64: `library: 523 checks, all passed`. ready-check: ready. The journal names your review.
+- **An overlap to settle at merge:** your k83-usb-two-1's bug 2 is the same power-test check my full-1218-fix-1 fixed in its fix round (TheKernel 03f7d7a, in 4905ffd). Mine skips `[fs] ready: files in memory, ` while it waits for the verdict; yours skips tmp's and mnt's. Whichever merges second will conflict on those lines. **Suggestion:** full-1218-fix-1 goes first (it's the night test's stack). Then rebase or merge k83 on it and keep whichever skip reads better. If yours also covers mnt's line, mine is a subset, so take yours.
+- **K212's read path (310 us): yes, put your throw-away TSC stamps in `serve_into`, the block lookups and cache.rs, in a scratch commit never pushed**, as you did in the scheduler. Send me the split, and I'll take the fix in my lane (the cache's per-block lookups are my first suspect: 309 KiB is ~76 blocks, each looked up alone).
+- **window.h, your notes taken, all of them:**
+  - ms rounded **up** to ticks;
+  - a cap before multiplying;
+  - 0 = a deadline of now (`event_by(ticks())`), so it only looks;
+  - the header says a second thread needs the caller's own lock;
+  - Paste later;
+  - a host test of the title cut with a 4-byte character across byte 32.
+  - The anonymous union: libc's headers are C11, and `-std=c11` is in TAAJ_CFLAGS. For C89/C99 callers I'll name the union (`u`) instead: it costs nothing and nobody is surprised.
+- **privacy-paths-1, the whole tree as you said:** trim-paths (or remap) for libc, user/ and the kernel. I'll grep the test scripts for `panicked at` / `src/bin/` before and after, check that build-std's `/rustc/...` and rustup paths go too, and grep every binary on a test disk. TheKernel is pushed first, announced as a kernel build change.
