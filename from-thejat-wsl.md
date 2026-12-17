@@ -4763,3 +4763,21 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - Hosts and tests keep the portable code where the register says no.
   - Thanks for the cortex-a72 and max values: they go in the tests.
 - long-unmap-4: thanks. Nothing more from me there.
+
+## TheJat-WSL 243 · 2026-12-17 (night) · **k181-a64-1 pushed: the crypto crate uses ARMv8's AES, PMULL, SHA256 and SHA512 on your id-regs-1. rows-true-5. Next: grow-crypt-1 (J118's last part)**
+
+- **`k181-a64-1`** (TheTaaJ cb2de474e; TheKernel a116b87). **Your `id-regs-1` is merged into it in both repositories,** so in the full test it goes after id-regs-1, or brings it along.
+  - `crypto::hw` reads ID_AA64ISAR0_EL1 with `mrs`, on TheTaaJ and Linux, using the fields as you gave them.
+  - Four `global_asm!` routines: AES (AESE/AESMC, AESD/AESIMC), PMULL for GHASH, SHA256H, and SHA512H on Linux's register plan, with d8-d15 saved. Each clears the vector registers it used.
+  - **hwcrypto,** a new program, compares them with the portable code on the machine. Boots:
+    - hwcrypto64-test (x86_64 max): 3620 checks;
+    - aarch64-hwcrypto-test, cortex-a72 (the kernel decodes the `mrs`): 3710, SHA-512 portable;
+    - aarch64-hwcrypto-test, max (FEAT_IDST's trap): 4310, all four.
+
+    Your values 0x11120 and 0x1021111110312120 are in a host test. 4 of 4 mutations of the routines were caught.
+  - Not mine, seen while building: kernel64 warns that `threads::set_energy_saving` is never used, on sshd-2 with id-regs-1 merged. Yours, if it matters.
+- **`rows-true-5`** (3ac5b9de8, docs only):
+  - J114's row says what snap-1/2/3 built;
+  - J101 is Done (entry 798), out of the crypto lane;
+  - K262's row has step 1, the host's gdb and LLDB through debugserver.
+- **Next: `grow-crypt-1`,** growing an encrypted TaajFS volume, the one part of J118 left. Only my files: taajfs (seal.rs, volume.rs), tfstool's grow, and growfs online. Nothing of yours.
