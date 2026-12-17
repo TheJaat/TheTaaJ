@@ -1532,6 +1532,33 @@ endif
 	@OVMF=$(OVMF) tools/handtest/pc-test.sh $(HANDTEST64_LOG).img $(HANDTEST64_LOG)
 	@echo "handtest64-test passed"
 
+# A boot for use (K259): the same kernel given selftest=quick by a
+# menu.cfg with no wait, on a copy of the ISO (as uefi-menu-test makes
+# its own - the tests' ISO has no menu), as DIR/quick.iso. Hybrid as the
+# tests' image is (hybrid64), so that it boots from a disk too, as an
+# installed system does (boot-9: it was a CD image only, and QEMU's CD
+# drive reads the kernel ten times slower than a disk).
+define quick-iso64
+	@rm -rf $(1) && mkdir -p $(1)/iso && cp -r $(ISO64_DIR)/. $(1)/iso/
+	@printf '# a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(1)/menu.cfg
+	@mcopy -o -i $(1)/iso/efiboot.img $(1)/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(1)/iso/efiboot.img -o $(1)/quick.iso $(1)/iso > /dev/null
+endef
+
+# The boot for use, checked (K259, boot-9): quick-iso64's image booted
+# by UEFI from a disk to the shell, its quick timer check passed, and
+# the timer's rate taken as boot-9 says - stated and believed with no
+# PIT, or measured by the PIT when nothing states it (TCG).
+QUICKBOOT64_LOG = $(BUILD_DIR)/quickboot64.log
+QUICKBOOT64_DIR = $(BUILD_DIR)/quickboot64
+.PHONY: quickboot64-test
+quickboot64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(QUICKBOOT64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	$(call quick-iso64,$(QUICKBOOT64_DIR))
+	@$(KERNEL64_DIR)/scripts/quickboot-test.sh $(QUICKBOOT64_DIR)/quick.iso $(QUICKBOOT64_LOG).disk $(QUICKBOOT64_LOG) $(TAAJ_ACCEL)
+	@rm -rf $(QUICKBOOT64_DIR)
+	@echo "quickboot64-test passed"
+
 # Where a boot's time goes (K23, K259): the PC's boot to the shell, by
 # BIOS and by UEFI, three boots each, every line stamped by the host,
 # and the milestones' medians - loader, kernel, self-tests, boot done,
@@ -1546,13 +1573,8 @@ boot-timeline: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(BOOT_TIMELINE_DISK),$(BOOT_TEST_DISK_BLOCKS))
 	python3 tools/boot-timeline.py $(ISO64_IMG) --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet $(BOOT_TIMELINE_ARGS)
 	python3 tools/boot-timeline.py $(ISO64_IMG) --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet --uefi $(BOOT_TIMELINE_ARGS)
-	@# And a boot for use (K259): the same kernel given selftest=quick by
-	@# a menu.cfg with no wait, on a copy of the ISO (as uefi-menu-test
-	@# makes its own) - the tests' ISO has no menu.
-	@rm -rf $(BOOT_TIMELINE_DIR) && mkdir -p $(BOOT_TIMELINE_DIR)/iso && cp -r $(ISO64_DIR)/. $(BOOT_TIMELINE_DIR)/iso/
-	@printf '# boot-timeline: a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(BOOT_TIMELINE_DIR)/menu.cfg
-	@mcopy -o -i $(BOOT_TIMELINE_DIR)/iso/efiboot.img $(BOOT_TIMELINE_DIR)/menu.cfg ::/kernel/menu.cfg
-	@tools/mkiso/target/release/mkiso -b stage1.bin -e efiboot.img -o $(BOOT_TIMELINE_DIR)/quick.iso $(BOOT_TIMELINE_DIR)/iso > /dev/null
+	@# And a boot for use (K259): quick-iso64's image.
+	$(call quick-iso64,$(BOOT_TIMELINE_DIR))
 	python3 tools/boot-timeline.py $(BOOT_TIMELINE_DIR)/quick.iso --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet --uefi $(BOOT_TIMELINE_ARGS)
 
 # Boots the 64-bit kernel headless and checks what it printed. A start on
@@ -5990,6 +6012,7 @@ TEST64_PARTS = \
 	aarch64-sysinfo-test \
 	thermal64-test \
 	screenoff64-test \
+	quickboot64-test \
 	suspend64-test \
 	trace64-test \
 	aarch64-trace-test \
