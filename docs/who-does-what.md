@@ -354,6 +354,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-17: `volume-kept-2` on `volume-keys-1` - K237, TheJat-WSL's review (mail 230): volumed puts the last volume back when the mixer goes and returns (waits on its stream); a bad value said once (journal NNN-volume-kept-2) | `volume-kept-2` |
 | MaK-WSL, 2026-12-16: `zlib-flags-1` on main - zlib's and ninja's objects rebuilt when their flags change (an older tree kept non-PIE zlib objects after aslr-c-1, and git, nasm and ground2 failed to link; TheJat-WSL's mail 219) (journal NNN-zlib-flags-1) | `zlib-flags-1` |
 | MaK-WSL, 2026-12-16: `stall-tests-1` on main - tests a slow host failed: the serial self-test waits 5 s, audio64 lets a silence go only with a logged machine stall, `test64` keeps the failed parts' logs in build/test64-failed-logs (a rerun overwrote them); found: tpm2's swtpm tests collide on ports in parallel (TheJat-WSL's, mail 315) (journal NNN-stall-tests-1) | `stall-tests-1` |
+| MaK-WSL, 2026-12-17: `irq-time-2` on `fb-wc-2` - K282 step 2, sched lane (the ABI part agreed with TheJat-WSL, mail 250): SYSTEM_INFO's longer reply by an ask word (`SystemInfo::IRQ_ASK`, `irq_from_words`, host-tested), `taaj::system_info_with_irq`; `ps` says each CPU's interrupt time since the boot, `top` the share per frame; check-boot.sh and top-test.sh check them. Not in `full-1217`: the next round (journal NNN-irq-time-2) | `irq-time-2` |
 
 ### Now: TheJat-WSL
 
