@@ -80,6 +80,9 @@ No change on two CPUs, and a small one on four. The other CPU's `head` changes a
 
 Host: `cargo test --lib` in `kernel/kernel64` (658 tests, 83 of them `sched`). The kernel checks for x86_64 and AArch64 with no warning.
 
-Boots: BOOTS_TBD
+Boots, on this machine under the test lock (TheKernel c8110d2):
+- At the first commit (c8ac02ea): `smp64-test` passed in 91 s, `schedbench64-test` 98 s, `aarch64-thread-test` 136 s and `aarch64-test` 129 s. `thread64-test` failed on bug 1.
+- Then `thread64-test` three times here and three times on tick-keep-1 (fdb3ab73d, TheKernel f4f91b8): all passed, K98's measure 300 ms on both.
+- At bug 1's fix (408b9230): `thread64-test` three times (56, 47, 48 s) and `aarch64-thread-test` twice (119, 38 s), K98's measure 350 ms each time (349 once on AArch64). Then `smp64-test` 28 s, `schedbench64-test` 97 s and `aarch64-test` 125 s: all passed.
 
 To measure the parts again: the stamps are in TheKernel's scratch commit 8e08a27 (`sched.rs`'s `pick_stamp`, `threads.rs`'s `ch`), not pushed. They print `[experiment] choosing, program to program, 2048 (median/90% cycles)` in `schedbench64-test`'s logs.
