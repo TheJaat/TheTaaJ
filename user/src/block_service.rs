@@ -120,6 +120,44 @@ fn transfer(device: &mut impl Device, write: bool, sector: u64, count: u32) -> u
     device.transfer(write, sector, count)
 }
 
+/// The first `into.len()` bytes of the client's memory object `lent`,
+/// copied into `into` (a write's data). By MEMORY_READ (memrw-1): no
+/// mapping of the client's whole window made and taken away again - a
+/// 4 KiB write lent a 128 KiB window, and its unmap flushed 32 pages,
+/// 9.6 µs of a request (journal memrw-1). An object the call does not
+/// take (a paged one, WrongType): mapped, copied and unmapped, as
+/// before. BAD_REQUEST if neither works (the handle lacks READ, say).
+fn copy_from_lent(lent: Handle, into: &mut [u8]) -> Result<(), u8> {
+    match crate::memory_read(lent, 0, into) {
+        Ok(()) => return Ok(()),
+        Err(Error::WrongType) => {}
+        Err(_) => return Err(block::BAD_REQUEST),
+    }
+    let theirs = crate::memory_map(lent, false).map_err(|_| block::BAD_REQUEST)?;
+    // SAFETY: `theirs` maps the whole object, at least `into.len()` bytes
+    // (the caller checked its size), until the unmap below. The client
+    // may change the bytes meanwhile; then it writes its own garbage.
+    unsafe { theirs.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
+    let _ = crate::memory_unmap(theirs);
+    Ok(())
+}
+
+/// `from` copied into the start of the client's memory object `lent` (a
+/// read's data): by MEMORY_WRITE, else mapped writable, as
+/// `copy_from_lent`. BAD_REQUEST if the handle lacks WRITE.
+fn copy_to_lent(lent: Handle, from: &[u8]) -> Result<(), u8> {
+    match crate::memory_write(lent, 0, from) {
+        Ok(()) => return Ok(()),
+        Err(Error::WrongType) => {}
+        Err(_) => return Err(block::BAD_REQUEST),
+    }
+    let theirs = crate::memory_map(lent, true).map_err(|_| block::BAD_REQUEST)?;
+    // SAFETY: as in `copy_from_lent`, the other way.
+    unsafe { theirs.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
+    let _ = crate::memory_unmap(theirs);
+    Ok(())
+}
+
 /// READ_MANY or WRITE_MANY: `count` sectors between the disk and the
 /// client's memory object `lent`. Returns a block status.
 fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32, lent: Handle) -> u8 {
@@ -157,28 +195,24 @@ fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32,
             None => {}
         }
     }
-    // Writable only to fill it; refused if the handle lacks the right.
-    let Ok(theirs) = crate::memory_map(lent, !write) else {
-        return block::BAD_REQUEST;
-    };
-    // SAFETY (both copies): `theirs` is a mapping of at least `length`
-    // bytes, checked above, and stays mapped until the unmap below. The
-    // client may change the bytes meanwhile; then it reads or writes
-    // its own garbage, and nothing else.
-    let status = if write {
-        // SAFETY: as above; the device's buffer is ours and holds `length`.
-        unsafe { theirs.copy_to_nonoverlapping(device.data(length).as_mut_ptr(), length) };
+    // Copied through the device's buffer (memrw-1: no mapping).
+    if write {
+        if let Err(status) = copy_from_lent(lent, device.data(length)) {
+            return status;
+        }
         transfer(device, true, sector, count)
     } else {
         let status = transfer(device, false, sector, count);
-        if status == block::OK {
-            // SAFETY: as above, the other way.
-            unsafe { theirs.copy_from_nonoverlapping(device.data(length).as_ptr(), length) };
+        if status != block::OK {
+            return status;
         }
-        status
-    };
-    let _ = crate::memory_unmap(theirs);
-    status
+        // Refused only now if the handle lacks WRITE: a read changes
+        // nothing on the disk, so the answer is the same, if later.
+        match copy_to_lent(lent, device.data(length)) {
+            Ok(()) => block::OK,
+            Err(status) => status,
+        }
+    }
 }
 
 /// Answers one request; returns the reply's length in `reply`. `lent`
@@ -592,9 +626,9 @@ impl<Q: Queued> Device for OneAtATime<'_, Q> {
 enum Answer {
     /// READ: the sector, in the answer.
     Sector,
-    /// READ_MANY: copied into the client's memory, mapped here at this
-    /// address until then.
-    Into(*mut u8, usize),
+    /// READ_MANY: this many bytes copied into the client's memory (its
+    /// lent object, `InFlight::lent`) when the transfer finishes.
+    Into(usize),
     /// READ_MANY or WRITE_MANY straight from or into the client's memory
     /// (K80): the device's mapping of it, closed before the answer.
     Mapped(Handle),
@@ -640,14 +674,11 @@ fn finish(device: &mut impl Queued, slot: usize, flight: InFlight, status: u8) {
             bytes[1..].copy_from_slice(device.slot_data(slot, block::SECTOR));
             length += block::SECTOR;
         }
-        Answer::Into(theirs, size) => {
-            if status == block::OK {
-                // SAFETY: `theirs` is the client's memory object, mapped
-                // writable here for at least `size` bytes (checked when
-                // the request came) and not unmapped until just below.
-                unsafe { theirs.copy_from_nonoverlapping(device.slot_data(slot, size).as_ptr(), size) };
+        Answer::Into(size) if status == block::OK => {
+            // The object's size was checked when the request came.
+            if let Some(Err(refused)) = flight.lent.map(|lent| copy_to_lent(lent, device.slot_data(slot, size))) {
+                bytes[0] = refused;
             }
-            let _ = crate::memory_unmap(theirs);
         }
         // The device reaches the client's pages no more once this
         // returns (the kernel flushes the IOMMU): only then the answer.
@@ -760,16 +791,13 @@ fn begin(
         if let Some(started) = begin_direct(device, slot, write, sector, count, lent) {
             return started;
         }
-        let theirs = crate::memory_map(lent, !write).map_err(|_| block::BAD_REQUEST)?;
         if write {
-            // SAFETY: `theirs` maps at least `length` bytes (checked
-            // above); the slot's buffer holds SECTORS_MAX sectors and is
-            // not the device's while no transfer is in flight in it.
-            unsafe { theirs.copy_to_nonoverlapping(device.slot_data(slot, length).as_mut_ptr(), length) };
-            let _ = crate::memory_unmap(theirs);
+            // The slot's buffer holds SECTORS_MAX sectors and is not the
+            // device's while no transfer is in flight in it.
+            copy_from_lent(lent, device.slot_data(slot, length))?;
             Answer::Status
         } else {
-            Answer::Into(theirs, length)
+            Answer::Into(length)
         }
     } else if write {
         device.slot_data(slot, block::SECTOR).copy_from_slice(&request[block::REQUEST_SIZE..]);
@@ -779,12 +807,7 @@ fn begin(
     };
     match device.start(slot, write, sector, count) {
         block::OK => Ok(answer),
-        status => {
-            if let Answer::Into(theirs, _) = answer {
-                let _ = crate::memory_unmap(theirs);
-            }
-            Err(status)
-        }
+        status => Err(status),
     }
 }
 
