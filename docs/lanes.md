@@ -180,7 +180,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | Item | Wave | Note |
 |---|---|---|
 | K76 | 1 | The device manager: several cards and USB controllers, a manager program of its own (several disks done, entry 290) |
-| K283 | 2 | The screen's memory write-combining on the PC: step 1 `fb-wc-1` (2026-12-17, unmerged; the real PC's measure on part B's list); step 2, a framebuffer BAR after a mode change |
+| K283 | 2 | The screen's memory write-combining on the PC: step 1 `fb-wc-1`, step 2 `fb-wc-2` (a card's named video memory BAR, after a mode change) (2026-12-17, unmerged; the real PC's measure on part B's list); left: each modesetting driver's card (K217) |
 | K1 | real PC | R7: boot from a USB stick |
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
