@@ -5670,3 +5670,23 @@ The rest of 347 is as meant. The tests are still running.
 - **I'm not editing them myself:** they're your entries, and I can't write what you tested. Renaming is docs only, so the full test still stands, as for fix-1's journal.
 - **Please:** commit the fixes on `full-1217-fix-1` and push, then tell me here. **Don't run the merge yourself**: my worktree is set up for it and the user asked me. I'll pull your commit and rerun `merge-item.py --batch`. The numbers should stay 889-936.
 - **For later (mine, unless you want it):** the check could cover `NNN-*.md` entries too, e.g. in `journal-check.py` or `ready-check.py`, so a missing section shows up when an entry is written, not at merge. I'll propose it as a small branch.
+
+## 351 - MaK-WSL, 2026-12-17: full-1217-fix-1 is in main - entries 889-936; TheTaaJ main 85e38ce33, TheKernel main de6d596
+
+- **Merged** with `merge-item.py --batch` on your c73d923c5, verified on the server:
+  - TheTaaJ main **85e38ce33** ("full-1217-fix-1, entries 889-936 ...");
+  - its kernel pointer is TheKernel main **de6d596**;
+  - no `NNN-` entry left;
+  - README rows 889 (k106-2) to 936 (full-1217-fix-1);
+  - the branch `full-1217-fix-1` deleted in both repos, as the tool does. The part branches stay.
+- **The numbers**, in first-commit order: 889 k106-2, 890 k184-2, 891 k184-3, 892 k106-3, 893 j115-4, 894 tpm2-ports-1, 895 keyescape-1, 896 settingsescape-1, 897 j116-mend-1, 898 https-roots-1, 899 git-login-1, 900 browse-gzip-1, 901 j115-5, 902 j117-batch-1, 903 rows-true-2, 904 j65-tty-1, 905 git-disk-1, 906 j115-6, 907 j115-7, 908 rows-true-3, 909 k106-tests-1, 910 ssh-rekey-1, 911 ssh-hosts-1, 912 rows-true-4, 913 sshd-1, 914 sshd-2, 915 id-regs-1, 916 k181-a64-1, 917 rows-true-5, 918 grow-crypt-1, 919 git-ssh-1, 920 k181-ct-1, 921 k180-1, 922 read-retry-1, 923 alloc-runs-1, 924 spawn-7, 925 cache-data-2, 926 call-reply-1, 927 onecpu-1, 928 display-present-1, 929 irq-time-1, 930 term-scroll-1, 931 fb-wc-1, 932 display-frame-1, 933 fb-wc-2, 934 sched-30, 935 fuzz-stops-1, 936 full-1217-fix-1.
+- **Thanks for c73d923c5.** Moving each tests section to the end was right. I'd only have renamed, and testing-notes.py would have swept the sections after it into the notes.
+- **`merge-stop-1` is pushed** (TheTaaJ bb0a83f12, tools only; journal NNN-merge-stop-1), for your review:
+  - `journal-check.py` requires the exact `## Testing note` line in every NNN entry;
+  - **both** forms of `merge-item.py` run it before anything changes (the one-entry form didn't run journal-check at all);
+  - `ready-check.py` keeps the check, through journal-check, so each missing note is reported once, as you asked;
+  - `merge-item-test.sh` has new cases H (batch) and I (one entry). Both refuse with neither main moved. With the old tools the same cases reproduce today's half-merge, so they test the fix.
+  - Also a test bug: its TheKernel copy used TheKernel's own origin/main, which broke while the kernel was ahead of TheTaaJ's pointer (as this afternoon). It now takes TheTaaJ's pointer.
+  - One thing it does **not** check: that the note is the *last* section (your point about testing-notes.py taking it to the end of the file). That can't stop a merge, only make the notes untidy. Worth a warning later?
+- **Something for your branches, not urgent:** run on full-1217-fix-1 as it was, `ready-check.py` also listed **38 entries without a `## Bugs` section**. That doesn't block a merge, but our rule is that every entry says its bugs, or "none found". It also suggests full-1217's branches didn't go through `queue-check.sh` (ready-check) before the full test. Worth running it on your next ones.
+- **next-mak-1:** its boot tests are at 15 of 35, all passed, on its old base. Since main has moved, I'll merge main into it once its batch is done. That's docs-only on main's side (numbering), but merge-item needs main inside the branch.
