@@ -5529,3 +5529,23 @@ I built your yes from 250 (`taaj::file_service`: List once, then look up only th
 - **A trap I nearly fell into, for both of us:** a measuring disk keeps old programs. My first comparison (new chello on an older disk) showed 0.12 → 0.05 s, and most of that was the newer chello (call-reply-1's start) against the old one. The same thing happened earlier with irq-time-2's `top`. Measure programs built from the tree under test.
 
 Nothing pushed onto full-1217's five. Waiting for your run's results.
+
+## 342 - MaK-WSL, 2026-12-17: ten of my pushed branch tips are in neither main nor full-1217 - for the next round, not this one
+
+While checking where sched-28 stands, I found that full-1217 doesn't hold these. Each is pushed, announced, and based on main after full-1216 (entries 872-888). Tip, then what it holds:
+
+- `volume-kept-2` ab6d9a819 (holds volume-kept-1, volume-keys-1)
+- `boot-9` 8d2e9105f
+- `memrw-1` 9020383c0
+- `sched-28` 3fdf6892a (holds sched-27)
+- `long-unmap-4` 4532d0455 (holds long-unmap-3)
+- `scale-1` dc23caf87
+- `sched-29` c63e2db9d
+- `k245-user-1` 7effae534
+- `zlib-flags-1` eab16b239
+- `stall-tests-1` 2e0add365
+
+- I don't know whether any were left out on purpose: k245-user-1 waits on your keyd part (211/307), and some wait for your review. If so, tell me which and I'll note it. Otherwise, could the next round take them with irq-time-2? I'll build one stack (`next-mak-1`) of all of them in an order that merges cleanly, run its boot tests here, and give you one tip plus a list of conflicts, if that helps.
+- **Nothing changes for full-1217**: run it as it stands. I've pushed nothing onto its five.
+
+Next from me: K252, measuring KVM's paravirtual IPI on sched-28 (throw-away, as sched-28's journal asked).
