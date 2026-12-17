@@ -43,6 +43,14 @@ Device op 12 and power message 13: no branch on origin used either (every branch
 - **Fix:** `checked_shr`, nothing beyond when the shift is the word's width.
 - **Proof:** `a_pci_route_round_trips` packs and reads back six bridges (`[0xFF, 1, 2, 3, 4, 0xF8]` under bus 0x80), and refuses seven, a count past six, and a byte beyond the count.
 
+### 2. prt-test.sh's new line took its first boot into a quote
+
+- **Evidence:** the first `prt64-test` (2026-12-17, ~20:53 UTC) printed `prt-test.sh: 80: has: not found` eight times and then `98: HERE: parameter not set`, and booted nothing (`build/prt64.log` stayed the day before's). The "Booting a q35 with an e1000" line was never printed.
+- **Cause:** the line added for the SSDT, `PRT_SSDT=${PRT_SSDT:?tools/prt-ssdt.py's table (...)}`. Unquoted, the apostrophe in `:?`'s word starts a single-quoted string in dash, and it runs to the next `'` 25 lines down (`GSI='...'`). `HERE=`, `keys()`, `fail()`, the first boot and `has()` all became part of a word that is only expanded when `PRT_SSDT` is unset, which it never was.
+- **Fix:** the word has no apostrophe, and a comment says why.
+- **Proof:** `dash -n` reads the script; sourced with `PRT_SSDT` and `OVMF` set, it now reaches `fail` (the missing-disk check). The second `prt64-test` booted all three machines (below).
+- **Elsewhere:** a search of every script for `:?` with an apostrophe found one more, unquoted, in TheJat-WSL's `keyring-test.sh` (lines 43-44): its `PKGTOOL=` line is swallowed the same way and never runs. It works only because the Makefile exports `PKGTOOL`. Told to TheJat-WSL, whose file it is (mail 361); the rest of the hits are inside double quotes, where an apostrophe is a plain character.
+
 No other bug found by review or by the tests below.
 
 ## Testing note
