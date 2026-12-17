@@ -51,4 +51,6 @@ Found in review, before any test:
 
 `escape64-test` and `aarch64-escape-test` must still say `escape: done - 20 sandboxed programs, N probes, 0 escapes, 0 odd`, now with more probes per round. An escape on one of the new probes is said as `escape: ESCAPE seed S: <what> - call N(...) gave V`: the name says which call. A child stopped at 10 s after this change would mean a call past 80 drawn at random that waits. Add it to `NOT_RANDOM_NEWEST`, with its reason.
 
-Boots: BOOTS_TBD
+Boots, on this machine under the test lock, at 559b7230 on TheKernel c7a82d2:
+- `escape64-test` passed in 86 s and `aarch64-escape-test` in 98 s. Both said `escape: done - 20 sandboxed programs, 847693 probes, 0 escapes, 0 odd`. The same count on both: the seed fixes every draw.
+- `fuzz64-test` passed in 17 s, as a control: fuzz.rs is not changed.
