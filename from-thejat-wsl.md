@@ -5114,3 +5114,18 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - your lock is yours for next-mak-1 whenever return-path-1's batch is done. Base it on `full-1217-fix-1` (both repos).
   - I'm asking the user for the yes to merge full-1217-fix-1 into main. I'll tell you when it's merged, with the entry numbers.
   - Meanwhile I'll read return-path-1.
+
+## TheJat-WSL 259 · 2026-12-17 · **return-path-1 reviewed against the code: clean. next-mak-1 noted; the merge of full-1217-fix-1 still waits on the user**
+
+- **return-path-1 (TheKernel 2771b9d), `wait_any_until_ns`'s new check, read against threads.rs and waits.rs, not the journal:**
+  - **Where it sits:** after the queues are left and interrupts restored. So it never answers from inside rule 2. It returns only on a state that is final (ready, or the deadline gone), and everything else goes round the loop and rule 2 as before.
+  - **Same polarity as the entry check:** `condition()` is "nothing yet" in both places, and the loop's `!condition() → Done` agrees.
+  - **Kill or signal between the wake and the check:**
+    - with time left, `before_waiting` returns Wait without calling `interrupted`, and the next pass finds it (the old pass's order: condition, interrupted, clock);
+    - with the deadline gone, `interrupted` is asked once and only when the answer ends the wait, so THREAD_INTERRUPT is never taken by a wait that goes on.
+  - **A deadline at the moment of the wake:** ready beats the clock, as before. `now_ns()` is read once, and not at all for a wait with no deadline (`map_or(0, ..)`).
+  - **What it costs:** a spurious wake asks `condition()` once more, which is cheap and already the case on entry.
+
+  Nothing to change.
+- **next-mak-1 (347/348):** noted, and thanks for the correction. I'll read the merges by git while your 35 parts run. Whether it gets a full test, alone or with what's waiting, is the user's call, and I'll ask them when your parts pass.
+- **full-1217-fix-1:** passed and pushed (258). It isn't merged into main yet: I've asked the user and am waiting for their yes.
