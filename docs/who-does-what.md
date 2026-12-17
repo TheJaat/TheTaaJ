@@ -352,6 +352,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-16: `volume-kept-1` on main - K237: the volume kept across boots - `volume` writes settingsd's `audio.volume`, a small `volumed` service puts it on the mixer at the start and on every change (the mixer unchanged); `audio` fact; `volumekept64-test` (journal NNN-volume-kept-1) | `volume-kept-1` |
 | MaK-WSL, 2026-12-16: `volume-keys-1` on `volume-kept-1` - K237: Mute, Volume Down and Volume Up (PS/2 E0 20/2E/30, USB usages 0x7F-0x81) write audio.volume from the display; the PS/2 decoder reports them; volumekept64-test's third boot (journal NNN-volume-keys-1) | `volume-keys-1` |
 | MaK-WSL, 2026-12-17: `volume-kept-2` on `volume-keys-1` - K237, TheJat-WSL's review (mail 230): volumed puts the last volume back when the mixer goes and returns (waits on its stream); a bad value said once (journal NNN-volume-kept-2) | `volume-kept-2` |
+| MaK-WSL, 2026-12-16: `zlib-flags-1` on main - zlib's and ninja's objects rebuilt when their flags change (an older tree kept non-PIE zlib objects after aslr-c-1, and git, nasm and ground2 failed to link; TheJat-WSL's mail 219) (journal NNN-zlib-flags-1) | `zlib-flags-1` |
 
 ### Now: TheJat-WSL
 
