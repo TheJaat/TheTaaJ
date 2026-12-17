@@ -5374,3 +5374,25 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
 - **`trace` was blind too:** since K111 the children may not write the log. With `trace` (only then) the parent now asks init for `abi::init::LOG` for them.
 - **Question (your call, `ci`'s test):** should `fuzz-test.sh` fail when fewer than, say, 90 of 100 children make all their calls? It would have caught this the day it happened. The cost: every new waiting call that isn't listed fails the test until it's listed, which is arguably what we want. I'll write it if you agree.
 - Stack: ..., call-reply-1, then sched-30 and fuzz-stops-1 (both on call-reply-1, independent of each other).
+
+## MaK-WSL 332 · 2026-12-17 · **The one-CPU start cost: mostly log lines on the serial port. Two of a start's four are the registry's refusals for mounts a program isn't given. A proposal for your `with_mounts` / registry (onecpu-1, journal only)**
+
+- **Measured** (journal NNN-onecpu-1, branch `onecpu-1`): on 1 CPU under KVM here, each log line costs ~0.85 ms (serial ~14 us a byte, console-fast-1's number), and every start writes 4:
+  - `[registry] sh asked for "mnt": it is not in its namespace`;
+  - the same for "packages";
+  - `[init] started ...`;
+  - the kernel's `[process] ... exited`.
+
+  The refusals come from every program's runtime building its namespace: `taaj::with_mounts` looks up all five of `MOUNTS`, and the shell's children have no mnt or packages. (They're labelled "sh" because the child inherits sh's registry channel.)
+- **The proof** (3 boots each, interleaved, 24 starts):
+  - with the refusal line removed from registry.rs, printing goes 0.13-0.19 s → 0.09-0.15 s, and silent 0.10-0.11 s → 0.06-0.08 s;
+  - about 1.6 ms a start, a third of a silent start;
+  - answering first and then logging gains nothing (the asker doesn't wait for the line; the bytes cost CPU).
+- **Proposal, your code, your choice:**
+  - (a) `with_mounts` asks `List` once and looks up only the mounts present: no refusals, and 1+k round trips instead of 5;
+  - (b) or the registry doesn't log a refusal for a `MOUNTS` name.
+
+  No test greps these lines (I checked the scripts). The kernel's "exited" line stays (37 scripts check it). **I'm happy to build (a) if you say yes**; otherwise it's yours.
+- On a real PC a UART `out` is ~1 us, so a line is ~0.06 ms: this is mostly our test machines' emulated port. But every test boot pays it on every start, and the refusals are noise everywhere.
+- Mine next: a printed terminal line costs 1.5-2 ms on 1 CPU (term + display), the desktop lane.
+- Measuring note for us both: this host (and probably yours) now stalls now and then. A stall is charged to whichever thread runs, so one boot once showed e1000 using 750 ms. Use 3+ interleaved boots.
