@@ -1976,6 +1976,14 @@ impl Shell {
         if let Some(info) = self.system_info() {
             say!(self, "{} processes, {} threads, {} channels\n", info.processes, info.threads, info.channels);
         }
+        // The CPUs' time in interrupt handlers since the boot (K282): in
+        // no process's CPU above since irq-time-1, so said here.
+        if let Ok((_, Some((there, per_cpu)))) = taaj::system_info_with_irq(system, 16) {
+            let millis = |ns: u64| alloc::format!("{}.{:03} s", ns / 1_000_000_000, ns / 1_000_000 % 1000);
+            let each: alloc::vec::Vec<alloc::string::String> = per_cpu.iter().enumerate().map(|(cpu, &ns)| alloc::format!("CPU {cpu} {}", millis(ns))).collect();
+            let more = if there as usize > per_cpu.len() { alloc::format!(", and {} more CPUs", there as usize - per_cpu.len()) } else { alloc::string::String::new() };
+            say!(self, "interrupt handlers: {} in all ({}{more}), in no process's CPU above\n", millis(per_cpu.iter().sum()), each.join(", "));
+        }
     }
 
     /// `poweroff`, `reboot`: asks init, which stops every service - this

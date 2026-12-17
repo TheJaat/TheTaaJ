@@ -26,6 +26,15 @@ use taaj::{eprintln, print, println};
 taaj::program!(main);
 
 const MIB: u64 = 1 << 20;
+/// The CPUs whose interrupt time is asked for (K282): the share is shown
+/// for these; a machine with more says so.
+const IRQ_CPUS: usize = 64;
+
+/// Each CPU's interrupt nanoseconds since the boot, or none from a
+/// kernel that does not keep them apart (K282 step 2).
+fn irq_sample(system: taaj::Handle) -> Option<(abi::SystemInfo, Option<(u64, Vec<u64>)>)> {
+    taaj::system_info_with_irq(system, IRQ_CPUS).ok()
+}
 
 fn usage() -> i64 {
     eprintln!("usage: top [-n TIMES] [-d SECONDS]");
@@ -60,6 +69,7 @@ fn main() -> i64 {
         return 1;
     };
     let mut then = taaj::monotonic_ns();
+    let mut irq_before = irq_sample(system).and_then(|(_, irq)| irq).map(|(_, per_cpu)| per_cpu);
     let mut shown = 0;
     while times.is_none_or(|n| shown < n) {
         taaj::sleep(seconds * 100);
@@ -85,7 +95,8 @@ fn main() -> i64 {
         rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.3.cmp(&a.3)).then(b.1.memory.cmp(&a.1.memory)));
         // A clear screen first (as `clear`), then the frame.
         print!("\x0c");
-        match taaj::system_info(system) {
+        let sampled = irq_sample(system);
+        match sampled.as_ref().map(|(info, _)| *info).ok_or(()) {
             Ok(info) => println!(
                 "top: {} processes, {} threads, {} channels; memory {} MiB used of {}; {} CPUs",
                 info.processes,
@@ -97,6 +108,24 @@ fn main() -> i64 {
             ),
             Err(_) => println!("top: {total} processes"),
         }
+        // Time in interrupt handlers over the interval (K282): the CPUs',
+        // in no program's CPU% below since irq-time-1 - said here, or a
+        // busy serial line or disk would be nobody's to see.
+        let irq_now = sampled.and_then(|(_, irq)| irq);
+        if let (Some((there, now_irq)), Some(earlier)) = (&irq_now, &irq_before) {
+            let deltas: Vec<u64> = now_irq.iter().enumerate().map(|(cpu, ns)| ns.saturating_sub(earlier.get(cpu).copied().unwrap_or(*ns))).collect();
+            let all = deltas.iter().sum::<u64>().saturating_mul(1000) / (elapsed * deltas.len().max(1) as u64);
+            let (busiest, most) = deltas.iter().enumerate().max_by_key(|(_, ns)| **ns).map(|(cpu, ns)| (cpu, ns.saturating_mul(1000) / elapsed)).unwrap_or((0, 0));
+            let shown_cpus = if *there as usize > deltas.len() { alloc::format!("the first {} of {there} CPUs'", deltas.len()) } else { alloc::format!("the CPUs'") };
+            println!(
+                "interrupts: {}.{}% of {shown_cpus} time, most on CPU {busiest} ({}.{}%) - in no program's CPU% below",
+                all / 10,
+                all % 10,
+                most / 10,
+                most % 10
+            );
+        }
+        irq_before = irq_now.map(|(_, per_cpu)| per_cpu);
         // The package's power, where the CPU counts it (K247).
         let package_mw = taaj::energy_info(system, abi::energy::KEEP).ok().filter(|w| w[0] != abi::energy::SOURCE_NONE).map(|w| w[4]);
         match package_mw {

@@ -1059,6 +1059,20 @@ pub fn system_info(system: Handle) -> Result<abi::SystemInfo, Error> {
     Ok(abi::SystemInfo::from_words(words))
 }
 
+/// SYSTEM_INFO's longer reply (K282 step 2): the SystemInfo, and the
+/// time each CPU spent in interrupt handlers since the boot, in
+/// nanoseconds - up to `cpus` of them, with how many CPUs there are.
+/// None for the second part from a kernel without it.
+pub fn system_info_with_irq(system: Handle, cpus: usize) -> Result<(abi::SystemInfo, Option<(u64, alloc::vec::Vec<u64>)>), Error> {
+    let mut words = alloc::vec![0u64; abi::SystemInfo::words_with_irq(cpus)];
+    words[0] = abi::SystemInfo::IRQ_ASK | (cpus as u64 & 0xFFFF_FFFF);
+    let said = abi::decode(syscall(call::SYSTEM_INFO, system, words.as_mut_ptr() as u64, 0))?;
+    let mut first = [0u64; abi::SystemInfo::WORDS];
+    first.copy_from_slice(&words[..abi::SystemInfo::WORDS]);
+    let irq = abi::SystemInfo::irq_from_words(&words, said).map(|(there, per_cpu)| (there, per_cpu.to_vec()));
+    Ok((abi::SystemInfo::from_words(first), irq))
+}
+
 /// The CPU's temperature (K243): the header (abi::thermal), and each
 /// CPU's reading in °C (0: none) - up to 64 of them.
 pub fn thermal_info(system: Handle) -> Result<([u64; abi::thermal::HEADER_WORDS], alloc::vec::Vec<u64>), Error> {
