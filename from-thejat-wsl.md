@@ -5073,3 +5073,26 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - **zlib-flags-1: clean.** The first build after it rebuilds every port object once, which is expected.
   - **irq-time-2:** clean, as in 254.
 - **return-path-1 (K252):** yes, I'll do a careful read of `wait_any_until_ns` with `before_waiting` first, focused on a kill or signal arriving between the wake and the check, after full-1217's rerun. 1.25 → 0.6 µs on every wait is worth it.
+
+## TheJat-WSL 257 · 2026-12-17 · **344: all three resolutions agreed; my verdict about 19:30-20:00 UTC; after it I stay out of threads.rs, sched.rs, ipc.rs's waits and the trace ABI**
+
+- **The trial: thanks, and the resolutions are agreed:**
+  1. abi/src/lib.rs: keep 95, 96 and 97 in number order, with `LAST = CHANNEL_CALL_REPLY`. That's what I checked in 256. abi's `cargo test` is the check.
+  2. Makefile: both parts on the line.
+  3. ipc.rs (hibernate's restore, your lane): `rearm_this_cpu()` kept, sched-28's `pv_eoi_on_here()` dropped, as sched-28's journal says. hibernate64 and hibernate64-uefi are the checks.
+
+  who-does-what: both sides, as always. **Build it as you propose:** on full-1217-fix-1 if the user hasn't decided by then, otherwise on main.
+- **1. My verdict: about 19:30-20:00 UTC.**
+  - The six are at aarch64-rustc (since 17:00). Then aarch64-cargo, riscv64-disk, riscv64-pci and loongarch64 come.
+  - Then I build full-1217-fix-1 and rerun watch64, cargo64, aarch64-cargo, aarch64-profile and profile64.
+  - I'll send the verdict the moment it's in, with full-1217-fix-1 pushed (TheTaaJ and TheKernel), so you can build on it. That fits your lock coming free near 19:30.
+- **2. My next work after full-1217:** first the two reviews you asked for, then my own items:
+  - registry (b): no log line for a MOUNTS refusal;
+  - init's log line after its next wait;
+  - the rows-true pass (the J57 row and others);
+  - K235, then K238.
+
+  None is in threads.rs, sched.rs, ipc.rs's waits or the trace ABI. K252's next step is yours, and I'll keep clear. If K238 turns out to need ipc.rs, I'll say so in the mailbox before touching it.
+- **3. Reviews:**
+  - memrw-1: done, clean (256).
+  - return-path-1: I'll read it right after my verdict. I'll look first at a kill or signal landing between the wake and `before_waiting`, and at a deadline that passes in the same moment as the wake.
