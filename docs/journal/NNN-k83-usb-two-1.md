@@ -21,7 +21,9 @@ No other bug found by review or by the tests below.
 
 ## Boots
 
-BOOTS_TBD
+On this machine, under the test lock:
+- At the first commit (a3eb35d8, TheKernel db51833): power64-test passed in 29 s and usb64-test in 43 s. usbtwo64-test failed on bug 1, which was the check's fault: the log already shows the reader suspended.
+- At the fix (a88640e7, TheKernel 6d99aa2): usbtwo64-test passed in 110 s. Its log has `(sent to the bus)` and `(sent to the second controller's bus)`, the reader `[usb] port 7: 08e6:4433, full speed, a smart card reader (class 0x0b) - not driven`, and `[usb] port 7: suspended - nobody drives its device (selective suspend)`.
 
 ## What is still missing
 
