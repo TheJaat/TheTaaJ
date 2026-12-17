@@ -22,7 +22,10 @@
 //! Only the firmware's answer is worked out here; the kernel applies it.
 //! A function behind a PCI-PCI bridge with no `_PRT` of its own reaches
 //! the root through the bridge's own pins, rotated by its slot (the
-//! "swizzle", `swizzle`) - the kernel does that, knowing the bridges.
+//! "swizzle", `swizzle`). A bridge with a `_PRT` of its own - a PC's
+//! PCI Express root port, often - says where its slots' pins go, and
+//! the swizzle stops there (`route_path`, K14's bridges: the bridges
+//! below a root, by `_ADR`, in `Bridge::below`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -46,13 +49,32 @@ pub struct Route {
 }
 
 /// One root bridge's routes: its path, its bus number (`_BBN`, 0 if it
-/// has none), and the routes, or why there are none.
+/// has none), and the routes, or why there are none; and the bridges
+/// below it that have routes of their own, or have such bridges below.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bridge {
     pub path: String,
     pub bus: u8,
     pub routes: Result<Vec<Route>, Error>,
+    pub below: Vec<Below>,
 }
+
+/// A device below a root bridge, as the namespace has it - a PCI-PCI
+/// bridge, by its `_ADR` (device << 16 | function) on the bus above -
+/// with the routes of its own `_PRT` (None: it has none, or it failed:
+/// then the swizzle goes on through it, as Linux does), and the devices
+/// below it. Kept only where a `_PRT` is, at it or below.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Below {
+    pub path: String,
+    pub adr: u32,
+    pub routes: Option<Vec<Route>>,
+    pub below: Vec<Below>,
+}
+
+/// Most levels of bridges below a root looked into: as deep as the
+/// kernel follows a pin (its BRIDGES_MAX); deeper names are left out.
+pub const BELOW_MAX: usize = 8;
 
 /// Every PCI root bridge's routes (HID or CID PNP0A03, or PNP0A08 for
 /// PCI Express), after telling the firmware the APIC is used if it has
@@ -62,8 +84,11 @@ pub fn routes(aml: &mut Interpreter, host: &mut dyn Host) -> Vec<Bridge> {
     if aml.get("\\_PIC").is_some() {
         let _ = aml.evaluate("\\_PIC", &[Object::Integer(1)], host);
     }
-    let roots: Vec<String> = aml
-        .devices(host)
+    let devices = aml.devices(host);
+    // Every present device with an _ADR, for the bridges below the roots.
+    let addressed: Vec<(String, u32)> =
+        devices.iter().filter_map(|d| Some((d.path.clone(), u32::try_from(d.adr?).ok()?))).collect();
+    let roots: Vec<String> = devices
         .into_iter()
         .filter(|d| is_root(d.hid.as_deref()) || d.cids.iter().any(|c| is_root(Some(c))))
         .map(|d| d.path)
@@ -76,9 +101,81 @@ pub fn routes(aml: &mut Interpreter, host: &mut dyn Host) -> Vec<Bridge> {
                 _ => 0,
             };
             let routes = bridge_routes(aml, host, &path);
-            Bridge { path, bus, routes }
+            let below = below(aml, host, &addressed, &path, 1);
+            Bridge { path, bus, routes, below }
         })
         .collect()
+}
+
+/// The devices just below `parent` (one name more in their path) that
+/// have a `_PRT`, or such devices below them.
+fn below(aml: &mut Interpreter, host: &mut dyn Host, addressed: &[(String, u32)], parent: &str, depth: usize) -> Vec<Below> {
+    if depth > BELOW_MAX {
+        return Vec::new();
+    }
+    let children: Vec<(String, u32)> = addressed
+        .iter()
+        .filter(|(path, _)| path.strip_prefix(parent).and_then(|rest| rest.strip_prefix('.')).is_some_and(|seg| !seg.contains('.')))
+        .cloned()
+        .collect();
+    let mut found = Vec::new();
+    for (path, adr) in children {
+        let routes = match aml.get(&alloc::format!("{path}._PRT")) {
+            Some(_) => bridge_routes(aml, host, &path).ok(),
+            None => None,
+        };
+        let deeper = below(aml, host, addressed, &path, depth + 1);
+        if routes.is_some() || !deeper.is_empty() {
+            found.push(Below { path, adr, routes, below: deeper });
+        }
+    }
+    found
+}
+
+/// Where a function's pin arrives, the bridges above it known (K14's
+/// bridges): root bus `bus`; `bridges`, each bridge's (device,
+/// function) from the root down - the first on the root bus, each next
+/// on the bus behind the one before; the function in slot `device` on
+/// the bus behind the last, its pin `pin` (0-3).
+///
+/// From the function up, as Linux's acpi_pci_irq_lookup: the routes of
+/// the bus it is on - a bridge's own `_PRT` - if they have its slot and
+/// pin; else the pin swizzled through that bridge, and the same asked of
+/// the bus above; at the root bus, the root bridge's `_PRT`. A bridge the
+/// namespace does not name, or names without a `_PRT`, is swizzled
+/// through. With no bridge `_PRT` on the way this is exactly the root's
+/// `_PRT` after the whole swizzle, as before.
+///
+/// Also the path of the bridge whose `_PRT` said, None for the root's:
+/// power says which table decided.
+pub fn route_path<'a>(bridges: &'a [Bridge], bus: u8, path: &[(u8, u8)], device: u8, pin: u8) -> Option<(Route, Option<&'a str>)> {
+    let root = bridges.iter().find(|b| b.bus == bus)?;
+    // The namespace's node for each bridge of the path, as far as it
+    // names them.
+    let mut nodes: Vec<&Below> = Vec::new();
+    let mut level = &root.below;
+    for &(d, f) in path {
+        let adr = u32::from(d) << 16 | u32::from(f);
+        match level.iter().find(|n| n.adr == adr) {
+            Some(node) => {
+                nodes.push(node);
+                level = &node.below;
+            }
+            None => break,
+        }
+    }
+    let (mut device, mut pin) = (device, pin);
+    for k in (0..path.len()).rev() {
+        // (device, pin) is on the bus behind bridge k.
+        if let Some(node) = nodes.get(k) {
+            if let Some(route) = node.routes.as_deref().and_then(|routes| find(routes, device, pin)) {
+                return Some((route.clone(), Some(node.path.as_str())));
+            }
+        }
+        pin = swizzle(device, pin);
+        device = path[k].0;
+    }
+    find(root.routes.as_ref().ok()?, device, pin).map(|route| (route.clone(), None))
 }
 
 fn is_root(id: Option<&str>) -> bool {

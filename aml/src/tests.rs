@@ -601,6 +601,145 @@ fn qemus_virt_prt_names_interrupts_directly() {
     assert_eq!(all.len(), 4, "{all:?}");
 }
 
+/// `_PRT` entries wiring each of `pins` of slot `slot` (0xFFFF: any
+/// function) straight to `gsi0 + pin`.
+fn prt_entries(slot: u64, pins: &[u64], gsi0: u64) -> Vec<Vec<u8>> {
+    pins.iter().map(|&p| package(4, &[int(slot << 16 | 0xFFFF), int(p), int(0), int(gsi0 + p)])).collect()
+}
+
+/// K14's bridges: a PC's root complex as many firmwares describe it.
+///
+///   Device (PCI0) { _HID PNP0A08, _BBN 0,
+///     _PRT: slot 1 -> 16-19, slot 0x1C -> 20-23, slot 0x1D -> 24-27
+///     Device (RP01) { _ADR 0x001C0000,           // root port 00:1c.0
+///       _PRT: slot 0 -> 40-43
+///       Device (USP0) { _ADR 0                   // a switch's upstream port
+///         Device (DSP2) { _ADR 0x00020000 } } }  // its downstream port 2
+///     Device (RP02) { _ADR 0x001C0001 }          // root port 00:1c.1, no _PRT
+///     Device (RP03) { _ADR 0x001D0000,           // root port 00:1d.0
+///       _PRT: slot 0 pin INTA# only -> 50 } }
+fn root_ports() -> (Interpreter, Machine) {
+    let root_prt: Vec<Vec<u8>> = [prt_entries(1, &[0, 1, 2, 3], 16), prt_entries(0x1C, &[0, 1, 2, 3], 20), prt_entries(0x1D, &[0, 1, 2, 3], 24)].concat();
+    loaded(&[scope(
+        "\\_SB_",
+        &[device(
+            "PCI0",
+            &[
+                name("_HID", int(eisa("PNP0A08"))),
+                name("_BBN", int(0)),
+                name("_PRT", package(12, &root_prt)),
+                device(
+                    "RP01",
+                    &[
+                        name("_ADR", int(0x001C_0000)),
+                        name("_PRT", package(4, &prt_entries(0, &[0, 1, 2, 3], 40))),
+                        device("USP0", &[name("_ADR", int(0)), device("DSP2", &[name("_ADR", int(0x0002_0000))])]),
+                    ],
+                ),
+                device("RP02", &[name("_ADR", int(0x001C_0001))]),
+                device("RP03", &[name("_ADR", int(0x001D_0000)), name("_PRT", package(1, &prt_entries(0, &[0], 50)))]),
+            ],
+        )],
+    )])
+}
+
+#[test]
+fn a_root_ports_own_prt_routes_what_is_behind_it() {
+    use crate::routing::{self, route_path};
+    let (mut aml, mut m) = root_ports();
+    let bridges = routing::routes(&mut aml, &mut m);
+    assert_eq!(bridges.len(), 1, "{bridges:?}");
+    let root = &bridges[0];
+    assert_eq!(root.routes.as_ref().map(Vec::len), Ok(12));
+    // Kept: the two root ports with a _PRT; not RP02, nor the switch's
+    // ports (no _PRT at them or below).
+    let kept: Vec<(&str, u32, Option<usize>)> = root.below.iter().map(|b| (b.path.as_str(), b.adr, b.routes.as_ref().map(Vec::len))).collect();
+    assert_eq!(kept, [("\\_SB_.PCI0.RP01", 0x001C_0000, Some(4)), ("\\_SB_.PCI0.RP03", 0x001D_0000, Some(1))]);
+    assert!(root.below.iter().all(|b| b.below.is_empty()), "{:?}", root.below);
+    let gsi = |path: &[(u8, u8)], device: u8, pin: u8| route_path(&bridges, 0, path, device, pin).map(|(r, _)| r.gsi);
+    let by = |path: &[(u8, u8)], device: u8, pin: u8| route_path(&bridges, 0, path, device, pin).and_then(|(_, by)| by);
+    // On the root bus: the root's _PRT, as before.
+    assert_eq!(gsi(&[], 1, 2), Some(18));
+    // Behind RP01: its own _PRT, not the swizzle (which would give the
+    // root's slot 0x1C pin 1 + 0 = 21).
+    assert_eq!(gsi(&[(0x1C, 0)], 0, 1), Some(41));
+    // Behind the switch below RP01: swizzled through the downstream port
+    // (slot 2: INTA# becomes INTC#) and the upstream port (slot 0), then
+    // RP01's _PRT for its slot 0's INTC#.
+    assert_eq!(gsi(&[(0x1C, 0), (0, 0), (2, 0)], 0, 0), Some(42));
+    // Which table said: RP01's, RP03's for INTA# only, else the root's.
+    assert_eq!(by(&[(0x1C, 0), (0, 0), (2, 0)], 0, 0), Some("\\_SB_.PCI0.RP01"));
+    assert_eq!(by(&[(0x1D, 0)], 0, 0), Some("\\_SB_.PCI0.RP03"));
+    assert_eq!(by(&[(0x1D, 0)], 0, 1), None);
+    assert_eq!(by(&[], 1, 2), None);
+    // Behind RP02, which has no _PRT: swizzled to the root (slot 0x1C,
+    // INTB# stays INTB# from slot 0) - the root's 21.
+    assert_eq!(gsi(&[(0x1C, 1)], 0, 1), Some(21));
+    // Behind RP03, whose _PRT has INTA# only: INTA# from it, INTB#
+    // swizzled on to the root (slot 0x1D INTB#: 25), as Linux does.
+    assert_eq!(gsi(&[(0x1D, 0)], 0, 0), Some(50));
+    assert_eq!(gsi(&[(0x1D, 0)], 0, 1), Some(25));
+    // A bridge the namespace does not name, in root slot 1: swizzled
+    // through (from its slot 2, INTA# becomes INTC#), then the root's
+    // slot 1 INTC#.
+    assert_eq!(gsi(&[(1, 0)], 2, 0), Some(18));
+    // A slot the root's _PRT does not have, and a bus no root bridge has.
+    assert_eq!(gsi(&[(3, 0)], 0, 0), None);
+    assert_eq!(route_path(&bridges, 7, &[], 1, 0), None);
+}
+
+/// The PC board QEMU gives (q35) names devices below its root but no
+/// bridge with a _PRT: nothing kept below, and every route as before.
+#[test]
+fn qemus_q35_has_no_bridge_prt() {
+    use crate::routing::{self, route_path};
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    aml.load(&qemu_table("q35-dsdt.aml"), &mut m).unwrap();
+    let bridges = routing::routes(&mut aml, &mut m);
+    assert!(bridges[0].below.is_empty(), "{:?}", bridges[0].below);
+    let routes = bridges[0].routes.as_ref().unwrap();
+    for slot in 0..32u8 {
+        for pin in 0..4u8 {
+            let plain = |path: &[(u8, u8)]| route_path(&bridges, 0, path, slot, pin).map(|(route, by)| (route, by.map(String::from)));
+            assert_eq!(plain(&[]), routing::find(routes, slot, pin).map(|r| (r.clone(), None)));
+            // Behind an unnamed bridge in slot 4: the swizzle, then the root's.
+            let at_root = routing::find(routes, 4, routing::swizzle(slot, pin));
+            assert_eq!(plain(&[(4, 0)]), at_root.map(|r| (r.clone(), None)));
+        }
+    }
+}
+
+/// prt-test.sh's third boot: q35 with `tools/prt-ssdt.py`'s SSDT, which
+/// gives the bridge in slot 8 a `_PRT` of its own. Every slot and pin
+/// behind it is then routed by that `_PRT` - and exactly where q35's
+/// wiring takes it, the swizzle to the root's slot 8 (the same GSI,
+/// trigger and polarity), so the devices behind it work as before.
+#[test]
+fn q35_with_the_bridge_ssdt_routes_by_the_bridge() {
+    use crate::routing::{self, route_path, swizzle};
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    aml.load(&qemu_table("q35-dsdt.aml"), &mut m).unwrap();
+    aml.load(&qemu_table("prt-bridge-ssdt.aml"), &mut m).unwrap();
+    let bridges = routing::routes(&mut aml, &mut m);
+    let root = &bridges[0];
+    let kept: Vec<(&str, u32, Option<usize>)> = root.below.iter().map(|b| (b.path.as_str(), b.adr, b.routes.as_ref().map(Vec::len))).collect();
+    assert_eq!(kept, [("\\_SB_.PCI0.PB08", 0x0008_0000, Some(124))]);
+    let routes = root.routes.as_ref().unwrap();
+    for slot in 1..32u8 {
+        for pin in 0..4u8 {
+            let (route, by) = route_path(&bridges, 0, &[(8, 0)], slot, pin).unwrap();
+            assert_eq!(by, Some("\\_SB_.PCI0.PB08"), "slot {slot} pin {pin}");
+            let swizzled = routing::find(routes, 8, swizzle(slot, pin)).unwrap();
+            assert_eq!(&route, &routing::Route { device: slot, pin, ..swizzled.clone() }, "slot {slot} pin {pin}");
+            assert!(route.level && !route.active_low, "{route:?}");
+        }
+    }
+    // Slot 0 behind it is not in the table: swizzled to the root's.
+    assert_eq!(route_path(&bridges, 0, &[(8, 0)], 0, 0).map(|(r, by)| (r.gsi, by)), Some((routing::find(routes, 8, 0).unwrap().gsi, None)));
+}
+
 #[test]
 fn a_bridge_rotates_pins_by_slot() {
     use crate::routing::swizzle;

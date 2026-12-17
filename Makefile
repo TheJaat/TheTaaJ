@@ -1877,7 +1877,7 @@ ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	$(call make-test-disk,$(PRT64_LOG).disk)
-	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/prt-test.sh $(ISO64_IMG) $(PRT64_LOG).disk $(PRT64_LOG)
+	@OVMF=$(OVMF) PRT_SSDT=aml/testdata/prt-bridge-ssdt.aml $(KERNEL64_DIR)/scripts/prt-test.sh $(ISO64_IMG) $(PRT64_LOG).disk $(PRT64_LOG)
 	@echo "prt64-test passed"
 
 POWER64_LOG = $(BUILD_DIR)/power64.log

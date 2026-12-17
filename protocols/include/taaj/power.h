@@ -11,6 +11,7 @@
 #define POWER_OP_RESET 2
 #define POWER_OP_BUTTON 3
 #define POWER_OP_ROUTE 12
+#define POWER_OP_ROUTE_PATH 13
 #define POWER_OP_HIBERNATE 4
 #define POWER_OP_WOKE 5
 #define POWER_OP_BATTERY 6
@@ -65,6 +66,23 @@ static inline size_t power_route_encode(unsigned char *out, size_t room, uint8_t
     if (!taaj_put_u8(out, room, &at, 12))
         return 0;
     if (!taaj_put_u8(out, room, &at, bus))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, device))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, pin))
+        return 0;
+    return at;
+}
+
+/* Where a PCI pin's interrupt arrives, the bridges above it known (K14's bridges): the root bus; each PCI-to-PCI bridge from the root down, a byte each (device << 3 | function: the first on the root bus, each next on the bus behind the one before; at most abi::power::ROUTE_PATH_BRIDGES), as the kernel's device::PCI_PATH gives them; the slot on the bus behind the last; and the pin (0-3 for INTA#-INTD#). The nearest bridge with a _PRT of its own that has the slot's pin says where it goes, else the pin is swizzled on up, and at the root bus the root's _PRT says - as Route after the kernel's whole swizzle when no bridge has one. Answered as Route is: Routed, or nothing. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_route_path_encode(unsigned char *out, size_t room, uint8_t bus, const void *bridges, size_t bridges_length, uint8_t device, uint8_t pin)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, bus))
+        return 0;
+    if (!taaj_put_bytes8(out, room, &at, bridges, bridges_length))
         return 0;
     if (!taaj_put_u8(out, room, &at, device))
         return 0;

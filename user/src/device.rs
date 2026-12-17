@@ -107,10 +107,21 @@ pub fn route(handle: Handle, route: u64) -> Result<(), Error> {
 /// Where the device's pin `pin` (1-4) arrives on a root bus (K14),
 /// followed by the kernel up through the PCI-to-PCI bridges above it:
 /// (the root bus, the slot there, the pin there, the bridges crossed).
-/// The firmware's `_PRT` describes root buses only, so this is what
-/// power is asked about. None if the kernel cannot say.
+/// Power's `Route` is asked about this; `pci_path` and `RoutePath` when
+/// a bridge on the way may have a `_PRT` of its own. None if the kernel
+/// cannot say.
 pub fn pin_at_root(handle: Handle, pin: u8) -> Option<(u8, u8, u8, u8)> {
     device(handle, op::PIN_AT_ROOT, u64::from(pin), 0).ok().and_then(abi::device::at_root_of)
+}
+
+/// The PCI-to-PCI bridges above the device, from the root bus down (K14's
+/// bridges): the root bus, and each bridge's `device << 3 | function`
+/// (the first `count` bytes), as power's `RoutePath` takes them. None
+/// if the kernel cannot say - more than abi::device::PATH_BRIDGES_MAX
+/// bridges, or a kernel without PCI_PATH: then `pin_at_root` and
+/// `Route`, the swizzle all the way up.
+pub fn pci_path(handle: Handle) -> Option<(u8, [u8; abi::device::PATH_BRIDGES_MAX], usize)> {
+    device(handle, op::PCI_PATH, 0, 0).ok().and_then(abi::device::path_of)
 }
 
 /// The pin (1-4: INTA#-INTD#) of a PCI function that has neither MSI-X
