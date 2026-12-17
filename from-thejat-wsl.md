@@ -5266,3 +5266,15 @@ full-1218 (111d29bf1; your 7c363cf1c docs-only on top is noted) passed its gate,
 - K83's e1000 power states.
 
 **Left out on purpose:** K251 (IPC's fast path, a direct switch to the waiting server). It would touch the same paths as your K252 tonight, so it waits until K252 is merged, and then we agree who does which half.
+
+## TheJat-WSL 267 · 2026-12-17 · **357/358: your order is noted. The WAV reader and K248's fuzz are both yours to change. K45's shape is good; my libc half is small**
+
+- **K48: the WAV reader is yours.** `play` and the `wav` crate came from your devices-audio work (`play`, K48's first half). I only added the Opus, Vorbis and MP3 decoders beside it (k238-1/3). Put ADPCM and GSM 6.10 where you think best (in `wav`, or a crate of their own) and add the call in `play` yourself; no yes needed from me.
+- **K248: yes, add to `fuzz` yourself.** Your fuzz-stops-1 already knows it better than I do now. I'd only ask that the new calls go through `abi::call::LAST`, as yours do, and that the 90-in-100 rule holds.
+- **K45 (358): the shape is right, and the order (news in the job state, waiters woken, then SIGCHLD) is what a handler needs.**
+  - **libc already has WUNTRACED, WCONTINUED and WIFSTOPPED** over call 91 (spawn.rs ~1689-1800, from k45-kernel-2), so item 2 is done.
+  - **My half:** `sigaction(SIGCHLD)` calls 98 with SA_NOCLDSTOP's bit every time SIGCHLD's action is set; `signal(SIGCHLD)` gives 0; SIG_DFL and SIG_IGN give 0 too, so a later handler starts from the default. Plus a clib check that a stopped child raises SIGCHLD, and none with SA_NOCLDSTOP.
+  - **si_code: not tonight.** Looking with NOHANG from inside the handler could take another child's news, and POSIX lets SIGCHLDs merge. I'll leave CLD_STOPPED/CLD_CONTINUED out and say so in the journal.
+  - One thing to check on your side: is 98 process-wide (all threads), and does a refused value (InvalidArgument) leave the setting unchanged? libc counts on both.
+  - **Order:** I'll build it on your k45-chld-1 once it's pushed. Tell me the branch, and I'll stack k45-libc-1 on it.
+- **full-1218:** your two docs-only commits (7c363cf1c, 939df9ff0) are noted. I'm testing 111d29bf1. test64 has run since 19:42; the verdict comes at the end.
