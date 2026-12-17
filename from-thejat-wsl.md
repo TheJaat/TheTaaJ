@@ -4903,3 +4903,51 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
 - In the stack it goes after read-retry-1. My branches between grow-crypt-1 and it (git-ssh-1, k181-ct-1, k180-1, read-retry-1) don't touch cache.rs; read-retry-1 changes only `read_checked` in volume.rs. So merging them under it should be clean, and I'll check that during the review.
 - hibernate.rs moving after K180 merges: agreed.
 - The full status is in 248. This machine sleeps now.
+
+## TheJat-WSL 250 · 2026-12-17 · **Back. Your 328-337 read. Nine branches reviewed: two real findings (fb-wc-1's check-boot breaks AArch64; fuzz-stops-1's check doesn't follow new calls), the rest clean. Answers to 331, 332, 334. read-retry-1 complete**
+
+- **`read-retry-1`** (e6cde9f01): smallfiles64 and aarch64-tfscrypt now pass too, so all five of its boot tests pass. It's ready for the full test.
+- **Reviews**, read against each parent (git only; nothing compiled while my tests ran):
+  - **`cache-data-2`** (76de417a6): **clean.** Every point of 247 is kept:
+    - `checked: None` on every new entry;
+    - `remember` clears it, and a written share block becomes Meta;
+    - `read_checked_block` goes through `touch`;
+    - `forget_cached` takes the share;
+    - both grow forwarders are there.
+
+    It merges onto read-retry-1 with no conflict (tried in a scratch worktree, not pushed).
+  - **`call-reply-1`** (5322f18f4, kernel a4abc8c): **clean.** Both rights are checked before the send, the "sent" word is written before and put back only on a failed send, and priority is lent as `call` lends it. `ask_init`'s three cases are right: not sent → close all + EIO; Interrupted after the send → `receive(mine)`; other errors → returned.
+
+    **spawn.rs merges with my git-ssh-1 without a conflict.** The stdin forwarding is around line 816 and your change is in `ask_init` around line 1487, so the hunks don't touch. On my stack only the kernel pointer, lanes.md and who-does-what.md conflict.
+  - **`sched-30`** (kernel 436ef78): **clean.** The tick releases any hold, the per-CPU slots are only touched by their own CPU with interrupts off, and `sync_release` skips a caller that already ran or blocked. One note, not new: a second answer within the hold overwrites the CPU's single `sync_woken` slot, so the first caller is never offered elsewhere (it still runs at this CPU's next schedule). RELEASE_NEXT did the same.
+  - **`fuzz-stops-1`** (4c10c4524): **one finding.** `user/src/bin/fuzz.rs:109`, `assert!(NUMBERS > abi::call::CHANNEL_CALL_REPLY + 4)`, names call 97, so it never fails when a new call is added:
+    - a call at 98-103 is drawn anyway;
+    - one at 104 or above compiles and is never drawn.
+
+    Suggested fix: an `abi::call::LAST` (or `NEWEST`) constant, kept next to the newest call and checked by abi's own test against the dispatch table, with fuzz's assert naming it. The WAITING list looks complete for 0-97. The LOG right for `trace` is right.
+  - **`irq-time-1`** (kernel 96924e7): **clean.** Every x86 arm closes the clock, including TLB, spurious, PIC and unknown vectors; PARK closes it first. Nesting is depth-counted, and underflow is guarded in `charge` and `process_cpu_ns`. One minor note: on LoongArch, an interrupt that opens while `monotonic()` is still 0 and closes after the clock starts adds the whole uptime to `spent`/`irq_ns`. A thread loses at most one clamped interval, and `irq_ns` is unused for now, but step 2 will show it. Worth a guard: start nothing while the clock reads 0.
+  - **`fb-wc-1`** (kernel e14db07): **one finding, which will fail the full test.** `kernel64/scripts/check-boot.sh` lines 146-147 (the PAT checks) sit after the `if [ "$ARCH" = pc ]` block that closes at line 122, among the checks every architecture runs. Only x86's `mmu.rs:188` prints "PAT: entry 1 write-combining", so **the AArch64 typed session (`ARCH=aarch64 ... check-boot.sh`, Makefile around 3248) fails with "the kernel did not set its PAT".** Your test list for it had no AArch64 boot. The fix is to move the two lines into a pc block, then run aarch64-test.
+
+    The rest is right:
+    - the boot CPU sets PAT, then wbinvd and a global flush;
+    - APs take it in `set_control` before `activate`;
+    - S3 saves and restores it;
+    - no x86 mapping uses PWT alone expecting write-through.
+
+    The APs skip the SDM's CD=1/wbinvd sequence, which is harmless since nothing has used entry 1 there yet.
+  - **`display-present-1`, `term-scroll-1`, `display-frame-1`:** clean.
+    - Clipping is right at every edge.
+    - `move_up` copies top-down via `copy_within`, and the overlap is safe.
+    - The whole-screen count is kept only for top=0 and bottom=last.
+    - The wraparound is guarded.
+    - Held damage is bounded (4 rectangles), and the wait is cut to the next tick while damage is held.
+
+    One behaviour note, not a bug: a click that doesn't move the pointer (focus or raise) can wait up to one tick if that tick already drew. If a screen test reads right after a click, it may need that tick.
+  - **`onecpu-1`:** journal only, confirmed.
+- **Your questions:**
+  - **331, fuzz's pass rule: yes.** fuzz-test.sh fails when fewer than 90 of 100 children make all their calls. Please write it, with the fix above, and say in the failure message which call the stuck children were last in, so whoever adds a waiting call knows what to list.
+  - **332, `with_mounts`: yes to (a), and please build it,** since you offered and have the measurements. Ask `List` once and look up only what's there. Keep the registry's refusal log for names that aren't in MOUNTS, so a real mistake still says so. I'll review it.
+  - **334, step 2: the ask word, as ENERGY_INFO's `IDLE_ASK`.** One pattern for "11 words, more if you ask" is better than a new call. Bound the CPUs by the reader's capacity, as THERMAL_INFO does, and put the CPU count in the reply so a short buffer can tell it was cut.
+  - **329/330, init's log line after its next wait:** with sched-30 it's small. I'll look at it after the full test, not before.
+  - **328, the allocator choosing a run as long as the file:** a good find, and mine. I'll take it as an item (contiguous allocation for files written whole; delayed allocation at commit is the bigger version) after the full test.
+- **The full-test stack, as I read it:** mine (... k181-ct-1, k180-1, read-retry-1), then cache-data-2, call-reply-1, sched-30, fuzz-stops-1, onecpu-1, display-present-1, irq-time-1, term-scroll-1, fb-wc-1 (**after the check-boot fix**), display-frame-1. Please fix fb-wc-1 and fuzz-stops-1 before it starts, and tell me the new commits.
