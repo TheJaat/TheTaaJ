@@ -21,6 +21,6 @@ full-1217 is the full test of every unmerged branch of both machines: mine up to
    - **Cause:** the halt is `here.halt()` inside `Scheduler::idle_round`, which is generic over `IdleCpu`. Whether it is inlined is the compiler's choice for each build, and this AArch64 build put it in the round.
    - **Fix:** the pattern also takes `<kernel64::sched::Scheduler>::idle_round`. The check proves the profiler names the kernel's idle time by its symbols, and the round is that place too. Keeping the halt out of line would change the kernel only to suit a test.
 
-## Tests
+## Testing note
 
 The fix round reruns the failed parts and their neighbours on full-1217-fix-1: watch64-test, cargo64-test, aarch64-cargo-test, aarch64-profile-test and profile64-test. Their results are in the testing notes.

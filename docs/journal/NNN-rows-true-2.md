@@ -15,7 +15,7 @@
 - **J115** stays open (TheTaaJ is still well behind ext4). Its Notes gain its steps since entry 492 (j115-1 to j115-5, j117-batch-1) and what is left: the disk's write request, and the commit's own work.
 - **K235's** Notes gain the steps built by TheJat-WSL (browse-1 to browse-3, k235-1, https-roots-1, browse-gzip-1). The item stays in `desktop`'s table, where it is: moving it between lanes is for MaK-WSL and the user.
 
-## Tests
+## Testing note
 
 - `python3 tools/lanes-check.py`: "142 open items; 132 rows in 14 lanes; 22 named as not in a lane", and "every open item is in one lane".
 - Each entry cited was checked against its journal's title.

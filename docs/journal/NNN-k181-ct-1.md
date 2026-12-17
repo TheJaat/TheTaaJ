@@ -23,4 +23,7 @@ The new routines themselves weren't checked at all either: branches.py looked at
 
 - crypto/tools/branches.py checks hw.rs's routines on both CPUs.
 - crypto/tools/branches.txt: the four AArch64 counts raised by 3, and the five routines' counts added, by hand. `--update` would also have lowered two mldsa-native counts that the other clang needs (night-c1-fix-7).
-- `make crypto-ct-test` passes again.
+
+## Testing note
+
+`make crypto-ct-test` passes again: branches.py, on both CPUs now. It is a part of test64, which passed in full-1217.

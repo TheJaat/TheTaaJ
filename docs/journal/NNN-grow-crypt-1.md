@@ -30,7 +30,11 @@ The smallest grow is therefore the one whose new tree starts just past the old t
 
 **growfs:** it now has `uses mnt`, so it reaches a volume mnt has mounted, as shrinkfs does. A grow by too little is explained in words.
 
-## Tests
+## Left
+
+Nothing of J118. J118 is Done.
+
+## Testing note
 
 - **taajfs host tests:** 354 unit tests pass, and so do sealed (23), slots (15) and user_keys (8). The new tests:
   - a grow whose tree is written past the old one: read back whole, scrubbed with nothing mended, checked clean;
@@ -42,7 +46,3 @@ The smallest grow is therefore the one whose new tree starts just past the old t
 - **Coverage:** TaajFS 95.9% (floor 95).
 - **tfstool** (7 and 11) and **the file service** (203) pass. tfstool's encrypted test shrinks the volume, grows it back to 3000 blocks, and checks the image length against `device_end`.
 - **On TheTaaJ:** shrink64-test and aarch64-shrink-test pass. The encrypted boot now shrinks the volume 7932 -> 4096, is refused a grow to 4106, then runs `growfs /mnt`, which takes it back to 7932. High reads whole, a file written after the grow reads back, fsck is clean on the host, and nothing is on the disk in the clear. fstools64-test (a plain growfs) passes too.
-
-## Left
-
-Nothing of J118. J118 is Done.

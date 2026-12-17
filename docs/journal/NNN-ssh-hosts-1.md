@@ -23,15 +23,6 @@ HMAC-SHA1 is the crypto crate's (`hmac::<Sha1>`). Here SHA-1 only hides a name; 
 
 **Lines `ssh` adds stay plain.** Hashing them would be HashKnownHosts, a choice `ssh` has no configuration for yet.
 
-## Tests
-
-- **Two new tests;** 31 in the crate, all passing.
-  - **OpenSSH's own lines:** `ssh-keygen -H` (OpenSSH 10.2) hashed "example.org" and "[10.0.2.2]:2222" with a new key. Both are found, in any case. The other port, and another host, are not.
-  - **A hash with one bit changed, a short salt, a field cut short, and a hashed field in a list** name nothing. The first version of the test changed only a base64 padding bit, which decodes to the same bytes; it was caught by the test failing and fixed.
-  - **Patterns:** `*.example.org,!bad.example.org`, `10.0.2.?` and `[10.0.2.2]:*` against matching and non-matching hosts. A table of 12 cases checks `*` and `?` directly.
-- **Six mutations, all caught:** the name not lowered before hashing; `!` ignored; no backtracking; trailing `*` not matching empty; `?` not matching any character; the hash not compared.
-- **The image builds;** ssh64-test passed (its known_hosts lines are plain, through the new code).
-
 ## Docs
 
 - documentation/14-networking.md: a sentence on the names known_hosts may hold. A paragraph on new key exchanges, which ssh-rekey-1 left out of the book.
@@ -43,3 +34,12 @@ HMAC-SHA1 is the crypto crate's (`hmac::<Sha1>`). Here SHA-1 only hides a name; 
 - Writing hashed lines (HashKnownHosts).
 - CheckHostIP: a second line for the address.
 - `@cert-authority` (host certificates), which still names nothing.
+
+## Testing note
+
+- **Two new tests;** 31 in the crate, all passing.
+  - **OpenSSH's own lines:** `ssh-keygen -H` (OpenSSH 10.2) hashed "example.org" and "[10.0.2.2]:2222" with a new key. Both are found, in any case. The other port, and another host, are not.
+  - **A hash with one bit changed, a short salt, a field cut short, and a hashed field in a list** name nothing. The first version of the test changed only a base64 padding bit, which decodes to the same bytes; it was caught by the test failing and fixed.
+  - **Patterns:** `*.example.org,!bad.example.org`, `10.0.2.?` and `[10.0.2.2]:*` against matching and non-matching hosts. A table of 12 cases checks `*` and `?` directly.
+- **Six mutations, all caught:** the name not lowered before hashing; `!` ignored; no backtracking; trailing `*` not matching empty; `?` not matching any character; the hash not compared.
+- **The image builds;** ssh64-test passed (its known_hosts lines are plain, through the new code).

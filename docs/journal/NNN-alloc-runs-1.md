@@ -41,7 +41,12 @@ The cause is in `Volume::allocate`. It gives out the lowest free block every tim
 
 The unaligned case is about where it was. Each write's partly filled last block must move under copy-on-write; that costs one piece per write whatever the allocator does.
 
-## Tests
+## Left
+
+- Measuring a program start on TheTaaJ with a test disk built by this tfstool, the number MaK-WSL's 328 started from. The test disk is built by `put` (whole files), so its programs should now be one piece each.
+- Delayed allocation (choosing blocks at the commit, when the whole size is known) is the bigger version for files written in many small writes. Not needed while appends find their goal free.
+
+## Testing note
 
 - **New:**
   - `a_free_run_is_the_first_long_enough_or_the_longest_seen` (bitmap): 300 random maps against a model, across byte and page edges, plus a 2^28-block empty map;
@@ -65,8 +70,3 @@ The unaligned case is about where it was. Each write's partly filled last block 
   - taajfs 361 unit tests, sealed 23, slots 15, user_keys 8; fileserver 203 + 3; tfstool 11 + 7, and `make tfscheck` (crosscheck with the C tool, GPT check);
   - coverage taajfs 95.9% (floor 95).
 - Boot tests, all pass: boot64, smallfiles64, fsbench64, fstools64, shrink64, snapshot64, tfscrypt64, crypt-root64, diskfail64, aarch64-test, aarch64-shrink.
-
-## Left
-
-- Measuring a program start on TheTaaJ with a test disk built by this tfstool, the number MaK-WSL's 328 started from. The test disk is built by `put` (whole files), so its programs should now be one piece each.
-- Delayed allocation (choosing blocks at the commit, when the whole size is known) is the bigger version for files written in many small writes. Not needed while appends find their goal free.

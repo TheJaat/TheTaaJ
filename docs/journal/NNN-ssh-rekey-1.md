@@ -30,7 +30,20 @@ Until now, a command whose output went past the limit lost its connection part w
 - **The command's output and errors are written as they come** (`taaj::write`, `taaj::write_error`). They were printed as text one piece at a time (`String::from_utf8_lossy`), so a character cut between two packets, or any byte that isn't UTF-8, came out as U+FFFD. A file sent with `ssh host cat file > copy` could not have come through whole.
 - **`-v` adds a last line:** how many bytes the command's output had, and how many new key exchanges the server asked for.
 
-## Tests
+## Found on the way
+
+- **The boot test's helper** `sshd NAME PORT HOSTKEY` now takes extra configuration lines, written before its fixed ones: sshd takes the first value it reads for each keyword. The helper's variables have names of their own: a first version set `port` and so pointed every earlier command at the last sshd.
+- **For MaK-WSL: quotes, `|` and `>` typed in this test never reached the shell.**
+  - The shell's line had a space where each one was, and the spaces around them came through. key-names.py has keys for all three, and handles-test types `>` fine, so it may be the speed or length of the line. Long lines here were over 150 characters.
+  - That's why the step runs a script on sshd's side instead of a pipe.
+- **K106: four boot tests broken by unsigned programs**, fixed in k106-tests-1 (the entry before this one).
+
+## Not done
+
+- **Asking for a new exchange from this side.** It would matter only past about 2^32 blocks with AES-GCM; OpenSSH's own limit is far below that.
+- The rest of ssh-1's list: the server, pty and shell, keys under a passphrase, RSA and ECDSA keys, hashed known_hosts names, and the command's input from a terminal.
+
+## Testing note
 
 - **Host:** 3 new tests and one changed; 29 tests in all, passing.
   - **A new exchange, twice in a row,** with every method and cipher that matter, strict or not. Input typed in the middle is held until our NEWKEYS, then sent before EOF in the new keys. The output before, between and after arrives whole.
@@ -50,16 +63,3 @@ Until now, a command whose output went past the limit lost its connection part w
   - The test also checks sshd's count: at least three.
 - **By hand, first:** with the same sshd, 300000 bytes of text (`yes`) came through 10 new exchanges, and ssh exited 0. The serial log could not keep up with the console (226272 bytes missing), which is why the test sends zeros, which the console doesn't show.
 - **The fuzz crate** still compiles (`cargo check --all-targets`).
-
-## Found on the way
-
-- **The boot test's helper** `sshd NAME PORT HOSTKEY` now takes extra configuration lines, written before its fixed ones: sshd takes the first value it reads for each keyword. The helper's variables have names of their own: a first version set `port` and so pointed every earlier command at the last sshd.
-- **For MaK-WSL: quotes, `|` and `>` typed in this test never reached the shell.**
-  - The shell's line had a space where each one was, and the spaces around them came through. key-names.py has keys for all three, and handles-test types `>` fine, so it may be the speed or length of the line. Long lines here were over 150 characters.
-  - That's why the step runs a script on sshd's side instead of a pipe.
-- **K106: four boot tests broken by unsigned programs**, fixed in k106-tests-1 (the entry before this one).
-
-## Not done
-
-- **Asking for a new exchange from this side.** It would matter only past about 2^32 blocks with AES-GCM; OpenSSH's own limit is far below that.
-- The rest of ssh-1's list: the server, pty and shell, keys under a passphrase, RSA and ECDSA keys, hashed known_hosts names, and the command's input from a terminal.

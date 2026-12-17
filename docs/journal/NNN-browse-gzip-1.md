@@ -22,7 +22,13 @@ browse asked every server for `Accept-Encoding: identity`, so every page and sty
 - **The fuzzer.** The png target also runs `gzip` and `http_deflate` on each input, and its corpus was seeded with real gzip and deflate members.
 - **fuzz/src/bin/opus.rs** did not compile, so `make fuzz` failed before running anything. Its `return` must be `return 0`, as every other target's is, because the macro pastes each body into a function that returns `i32`. This came in with k238-1 (mine). I first tried running bodies in a closure in the macro, but that broke the targets that already `return 0`, so the one target was fixed instead.
 
-## Tests
+## Not done
+
+- **br (Brotli) and zstd:** not asked for, so a server should not send them.
+- **A gzip stream of several members:** only the first is read. HTTP bodies are one.
+- **Decoding as the body comes:** the whole body is in memory first, as it already was.
+
+## Testing note
 
 - **image:** 4 new tests, 28 in all, pass:
   - CRC-32's check value (0xCBF43926 for "123456789");
@@ -41,9 +47,3 @@ browse asked every server for `Accept-Encoding: identity`, so every page and sty
 
   Passed, with everything it checked before.
 - **By hand**, example.com and www.wikipedia.org again over the real network: the same pages, 577 and 122176 bytes. Wikipedia's page read in 598 ms against 834 ms before. That fits gzip on the wire, but the log says the bytes after decoding, so this is not proof.
-
-## Not done
-
-- **br (Brotli) and zstd:** not asked for, so a server should not send them.
-- **A gzip stream of several members:** only the first is read. HTTP bodies are one.
-- **Decoding as the body comes:** the whole body is in memory first, as it already was.

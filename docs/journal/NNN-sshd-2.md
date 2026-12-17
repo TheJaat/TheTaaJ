@@ -32,7 +32,17 @@ sshd [-p PORT] [-h HOST_KEY] [-a AUTHORIZED_KEYS] [-n COUNT]
 
 **On the run disks:** ssh and sshd are on both run disks now, signed (154 programs in /bin/signed). ssh had been on test disks only, so it wasn't on the run disk before.
 
-## Test: `sshd64-test` and `aarch64-sshd-test` (kernel64/scripts/sshd-test.sh)
+## Not done
+
+- **Logging in as another user** (K108's users). The command started as that user is init's and login's: MaK-WSL's, asked first.
+- **pty-req and shell**, an interactive login: with MaK-WSL's terminal.
+- **Port 22** without `net.admin` for the commands.
+- **A host key made by sshd itself** the first time; and host keys kept in keyd.
+- **authorized_keys options** honoured instead of passed over.
+
+## Testing note
+
+**Test: `sshd64-test` and `aarch64-sshd-test` (kernel64/scripts/sshd-test.sh).**
 
 **Setup:** the disk has sshd from its list. The script puts a host key and authorized_keys on it, made with ssh-keygen. The machine runs `sshd -h /hostkey -a /authorized_keys -n 6`. QEMU forwards a free port on this host to the machine's 2222.
 
@@ -58,11 +68,3 @@ The log has each login, each command, each end with its status, and "6 connectio
   - the user name logged as given.
 
   All three are fixed above.
-
-## Not done
-
-- **Logging in as another user** (K108's users). The command started as that user is init's and login's: MaK-WSL's, asked first.
-- **pty-req and shell**, an interactive login: with MaK-WSL's terminal.
-- **Port 22** without `net.admin` for the commands.
-- **A host key made by sshd itself** the first time; and host keys kept in keyd.
-- **authorized_keys options** honoured instead of passed over.

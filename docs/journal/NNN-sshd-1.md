@@ -48,7 +48,20 @@ Until a question is answered, nothing more of what came is read. That's the clie
 
 `server::describe` words the errors from the server's side; lib.rs's `describe` speaks of "the server". Two errors are new: `TooManyAttempts` and `ServiceRefused`. Reader gained `position`.
 
-## Tests
+## Not done (next steps)
+
+- **The program on TheTaaJ (`sshd`).** It will:
+  - listen; take the host key from a file or from keyd;
+  - decide who may log in with which key: ~/.ssh/authorized_keys and the users of K108;
+  - start the command as that user, with pipes;
+  - feed the server's take_input/write/exit.
+
+  Starting programs as another user and their pipes touch init and the shell's side (MaK-WSL's), so it comes after asking.
+- **pty-req and shell** (an interactive login): with MaK-WSL's terminal.
+- **Asking for a new exchange from the server's side;** password and keyboard-interactive; subsystems (sftp); forwarding; more than one channel.
+- **Host keys and users' keys kept in keyd** (K185's "keys from the key service").
+
+## Testing note
 
 - **The crate's: 51, all passing, also with `--features audited`.** 22 are new in server/tests.rs and one in kex.rs.
   - **One message at a time,** over plain packets on a server set past the exchange:
@@ -89,16 +102,3 @@ Until a question is answered, nothing more of what came is read. That's the clie
   - the server's order chosen; the two directions' keys swapped;
   - a second session allowed; a refused command left open.
 - **Fuzzing:** the ssh target now feeds a server from the first byte, and after a good version line. That covers the client's KEXINIT and its share, including an ML-KEM key of its choosing. Seeded with OpenSSH's client's first 1610 bytes. `tools/fuzz.sh run 600 ssh` (FUZZ_JOBS=2): 600 s, coverage 1375, a corpus of 608, no crashes.
-
-## Not done (next steps)
-
-- **The program on TheTaaJ (`sshd`).** It will:
-  - listen; take the host key from a file or from keyd;
-  - decide who may log in with which key: ~/.ssh/authorized_keys and the users of K108;
-  - start the command as that user, with pipes;
-  - feed the server's take_input/write/exit.
-
-  Starting programs as another user and their pipes touch init and the shell's side (MaK-WSL's), so it comes after asking.
-- **pty-req and shell** (an interactive login): with MaK-WSL's terminal.
-- **Asking for a new exchange from the server's side;** password and keyboard-interactive; subsystems (sftp); forwarding; more than one channel.
-- **Host keys and users' keys kept in keyd** (K185's "keys from the key service").

@@ -27,7 +27,12 @@ trim-2 left "several discards in flight" for later. Before building that, I meas
   - Any other waiting block that is free now is in neither tree. One given out again since is used, and left out by `discard_free`, as before. Past a shrunk end, a block reads as not free.
 - **`taaj::disk`:** `WAIT_KINDS` = 4, so fs's timing lines say `discard N us (requests)`.
 
-## Tests
+## Not done
+
+- **Blocks waiting at shutdown** (fewer than 256) are not told. A discard is a hint, and `fstrim` tells every free block.
+- **DISCARD queued in the drivers** (blk, nvme), as transfers are, would let the disk work on it beside writes. That is the drivers' code (MaK-WSL's).
+
+## Testing note
 
 - **taajfs:** 353 + 39 pass.
   - **New, `small_removes_wait_and_are_told_together_in_fewer_requests`:** 120 files removed one commit each, told at each commit and then in batches, both on `Watched`, which checks each discard against both slots' trees as `check` walks them. One a commit sent **185 requests**. Batched sent **3**, the first after 72 removes. The same **358** free blocks were told in the end, and the volume checks clean.
@@ -45,8 +50,3 @@ trim-2 left "several discards in flight" for later. Before building that, I meas
   - the later phases: 0.6-26 µs (0.0-0.5). Files of data free blocks that stay free, and those batch into more runs.
 
   I kept only the 0 B lines of the run before, so the other phases have no before-number here. The summary's "removed" went from 439, 441 and 492 µs to 393, 405 and 417 µs. But "made", which involves no discard, moved by up to 15% between the same two runs, so that column alone proves nothing. The discard wait is the direct measure.
-
-## Not done
-
-- **Blocks waiting at shutdown** (fewer than 256) are not told. A discard is a hint, and `fstrim` tells every free block.
-- **DISCARD queued in the drivers** (blk, nvme), as transfers are, would let the disk work on it beside writes. That is the drivers' code (MaK-WSL's).

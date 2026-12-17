@@ -23,7 +23,13 @@
   - `Given::services` hands down this program's registry, as libc's posix_spawn does. `start` had never passed one, so a program it started had no services at all; the first run's `git credential` failed on "could not open '/dev/null'".
   - Both are opt-in, so existing callers (debug, debugserver, logcheck, jobcheck, ipcbench) are unchanged.
 
-## Tests
+## Not done
+
+- **A prompt for the username and password** on the terminal (see above).
+- **libc's /dev/tty when the input is not a keyboard.** Opened read-write it is standard error, and a read from it waits for ever where Linux would give ENXIO at open. That is worth fixing in libc (J65). This branch only keeps git away from it.
+- **Logins other than Basic** (Bearer, Negotiate), and **a proxy**.
+
+## Testing note
 
 - **`githttp64-test`.** The HTTPS server keeps `/private/` for the login me / se@cret, answering 401 with `WWW-Authenticate: Basic`. The machine:
   - clones `https://me:se%40cret@taaj.test:PORT/private/origin.git`. The server saw a 401 without a login, then the fetch with it;
@@ -34,9 +40,3 @@
   The earlier HTTP and HTTPS clone, pushes and fetch still pass. Passed.
 - `cargo test` in http: 28 tests pass, including the new one.
 - browse never sets Authorization, so the http change does not reach it. browse64-test was not rerun for this branch.
-
-## Not done
-
-- **A prompt for the username and password** on the terminal (see above).
-- **libc's /dev/tty when the input is not a keyboard.** Opened read-write it is standard error, and a read from it waits for ever where Linux would give ENXIO at open. That is worth fixing in libc (J65). This branch only keeps git away from it.
-- **Logins other than Basic** (Bearer, Negotiate), and **a proxy**.

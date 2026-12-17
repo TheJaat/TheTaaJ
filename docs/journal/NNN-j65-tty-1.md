@@ -32,7 +32,7 @@ The second half: `/dev/tty` opened to read and write was standard error, the scr
   - is not handed down to a child, as the keyboard on 0 is not: a child reaches the keyboard and the screen itself.
 - **git_remote.rs:** the comment that blamed /dev/tty now says what it was. The helper still sets `GIT_TERMINAL_PROMPT=0`: no prompt is wanted there, and now one would fail at once rather than wait.
 
-## Tests
+## Testing note
 
 `dev.c` (handles-test), 29 checks, 6 new:
 

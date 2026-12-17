@@ -21,7 +21,7 @@ Only a block that matches its check is believed. Anything else goes on as before
 
 What it costs: one more read, only for a block that is already failing.
 
-## Tests
+## Testing note
 
 - **New:** `a_block_read_wrong_once_is_read_again_from_the_medium_not_mended`. A test device gives a directory block's bytes wrong at its first read, and the volume is mounted over a cache.
   - With copies and without, the file reads right and nothing is mended.

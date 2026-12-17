@@ -19,6 +19,6 @@ Each of the four names its program in the disk's own list: `make-test-disk`'s th
 - Three more put a program after the disk is made: suspend64 (threadcheck) and the debugger's tests (debugee). Those programs have no manifest, so they get no names either way; nothing changes for them.
 - Of the boot logs in build/, only ssh64's showed the refusal. Most of them predate k106-2 in this tree, so the full test may still find a program put another way, by a script. Look for "is not signed (not in the signed list)" in a failed test's log.
 
-## Tests
+## Testing note
 
 On this stack, with ssh-rekey-1's changes in the tree: tls64-test, aarch64-tls-test, ssh64-test and aarch64-ssh-test passed.

@@ -14,4 +14,6 @@ Its row in era-29.md still said "Unlocking at login and the TPM: with K108". It 
 - ssh using keys from keyd is K185's ("keys from the key service").
 - Sealing again before the reboot that follows an update (predicting the next kernel's PCR 9) is J102's.
 
+## Testing note
+
 lanes-check: 138 open items; 128 rows in 14 lanes; every open item is in one lane.

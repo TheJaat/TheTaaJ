@@ -21,7 +21,12 @@ git on TheTaaJ cloned and pushed over HTTP(S) (k260-1, git-login-1). K260 asks f
   - For a pipe, libc already handled this (K260's "early EOF", `forwarded`). A program's own standard input, here sshd's channel, was handed on raw.
   - Now it is forwarded the same way when bytes are held: a pipe of the child's own, written by a thread with the held bytes first and then everything after.
 
-## Tests
+## Left
+
+- K260: nothing, once `git-login-1`, `git-disk-1` and this branch are merged.
+- K185's own list: logging in as another user (K108, with init: MaK-WSL's), a terminal (pty-req, with MaK-WSL's terminal), port 22, keys kept in keyd.
+
+## Testing note
 
 - **`git-ssh64-test` and `aarch64-git-ssh-test`** (kernel64/scripts/git-ssh-test.sh), new; both pass.
   1. TheTaaJ's git, with TheTaaJ's ssh through `core.sshCommand`, against an OpenSSH sshd the test starts on the host (no root). It clones, makes a commit, pushes it, and fetches the commit the host's post-receive hook made.
@@ -35,8 +40,3 @@ git on TheTaaJ cloned and pushed over HTTP(S) (k260-1, git-login-1). K260 asks f
 - **Without the libc change,** part 2's push fails as above. With it, it passes.
 - **Not broken:** sshd64-test, ssh64-test, git64-test, githttp64-test (the pipe case of `forwarded`, refactored), pipe64-test (126 checks) and conformance64-test all pass.
 - **`cargo test` in ssh:** 51 and the rest pass.
-
-## Left
-
-- K260: nothing, once `git-login-1`, `git-disk-1` and this branch are merged.
-- K185's own list: logging in as another user (K108, with init: MaK-WSL's), a terminal (pty-req, with MaK-WSL's terminal), port 22, keys kept in keyd.

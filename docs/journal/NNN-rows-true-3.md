@@ -22,6 +22,6 @@ Every item in my lanes was checked against the commit subjects on main, and the 
 - **K181:** aes-ni-1's "Not done" says the AArch64 half waits on a way for a program to learn the CPU's features (a request to MaK-WSL, arch).
 - **J102** may be complete now that `pkg-rollback-1` is merged. That was MaK-WSL's step, so I asked them to mark it rather than doing it myself.
 
-## Tests
+## Testing note
 
 `tools/lanes-check.py`: "139 open items; 129 rows in 14 lanes; 22 named as not in a lane", every open item in one lane.

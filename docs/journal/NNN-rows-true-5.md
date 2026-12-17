@@ -16,4 +16,6 @@ The user tests each milestone by hand against its items' rows. Three rows in my 
 
 J118's row was already true: only growing an encrypted volume is left. That's the next branch, `grow-crypt-1`.
 
+## Testing note
+
 **Checked:** each claim against its journal (the checks repo-1 makes, the tests lldb-1 ran on each CPU). `tools/lanes-check.py`: 137 open items, every one in a lane.
