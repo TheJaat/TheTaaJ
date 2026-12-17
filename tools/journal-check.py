@@ -25,6 +25,11 @@ So, for every unnumbered entry:
     merge (2026-12-17) stopped there with TheKernel's main moved and
     TheTaaJ's not: 26 entries said `## Tests` (merge-stop-1). Asked
     here, the merge refuses before anything changes.
+And a warning, not a refusal (merge-stop-2): a heading after the
+testing note. testing-notes.py takes everything after that line into
+docs/testing-notes.md, so a `## Not done` or `## Merged forward` placed
+after it is copied there as testing. 20 numbered entries do so
+(2026-12-17); they stay as written.
 tools/marker-check.py finds the marker lines themselves. merge-item.py
 --batch runs both before it numbers anything, and tools/ready-check.py
 (so the night runner, before make test64) runs this.
@@ -50,6 +55,18 @@ def titles(path):
     return count
 
 
+def headings_after_note(text):
+    """The `# ` and `## ` headings after the testing note, outside ```
+    blocks: what testing-notes.py would copy as the entry's testing."""
+    found, fenced = [], False
+    for line in text.split("\n## Testing note\n", 1)[1].split("\n"):
+        if line.startswith("```"):
+            fenced = not fenced
+        elif not fenced and re.match(r"^#{1,2} ", line):
+            found.append(line)
+    return found
+
+
 def main():
     names = sorted(os.listdir(JOURNAL))
     numbered = {}
@@ -57,7 +74,7 @@ def main():
         found = re.match(r"^(\d+)-(.+)\.md$", name)
         if found:
             numbered.setdefault(found.group(2), []).append(name)
-    problems = []
+    problems, warnings = [], []
     for name in names:
         if not (name.startswith(MARK + "-") and name.endswith(".md")):
             continue
@@ -69,8 +86,16 @@ def main():
         if count != 1:
             problems.append(f"{name}: {count} title lines (`# `), want 1 - two entries merged into one file?")
         # What testing-notes.py takes: the text after this exact line.
-        if "\n## Testing note\n" not in open(path, errors="replace").read():
+        text = open(path, errors="replace").read()
+        if "\n## Testing note\n" not in text:
             problems.append(f"{name}: no '## Testing note' line (exactly so) - testing-notes.py stops on it once numbered, mid-merge")
+        else:
+            after = headings_after_note(text)
+            if after:
+                warnings.append(f"{name}: '{after[0]}' after the testing note - testing-notes.py copies it as testing; "
+                                "the testing note goes last")
+    for warning in warnings:
+        print(f"journal-check: warning: docs/journal/{warning}")
     for problem in problems:
         print(f"journal-check: docs/journal/{problem}")
     if problems:

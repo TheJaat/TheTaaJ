@@ -16,7 +16,10 @@
 # TheTaaJ's push refused; G, an entry named as one already numbered,
 # refused before anything changes; H (a batch) and I (one entry), an
 # entry without its `## Testing note` line, refused before anything
-# changes - TheKernel's main too (merge-stop-1). SCRATCH is any directory to work in;
+# changes - TheKernel's main too (merge-stop-1); J (one entry) and K (a
+# batch), a check failing only on the numbered tree, the item left out
+# of every lane: nothing pushed, both branches back (merge-stop-2).
+# SCRATCH is any directory to work in;
 # nothing outside it is written. Each check prints yes, or NO.
 set -u
 S=$(cd "$1" && pwd)
@@ -89,7 +92,12 @@ grep -q "refs/heads/main" || exit 0
 # -b main: the bare copy's HEAD is whatever branch this tree had checked
 # out (none, when detached) - a rival on it was no rival, the push went
 # through, and C tested nothing (found 2026-12-11, night-batch-tools).
-d=\$(mktemp -d); git clone -q -b main "$2" "\$d/r" && cd "\$d/r" && git -c user.name=Rival -c user.email=r@x.invalid commit -q --allow-empty -m "a rival merge" && git push -q origin HEAD:main
+# The clone in SCRATCH, and gone after: in /tmp (mktemp -d) and never
+# removed, each refused push left a 554 MB copy of TheTaaJ there, and a
+# night's runs filled /tmp, a tmpfs (merge-stop-2, 2026-12-17).
+d=\$(mktemp -d "$S/mt/rival.XXXXXX")
+(git clone -q -b main "$2" "\$d/r" && cd "\$d/r" && git -c user.name=Rival -c user.email=r@x.invalid commit -q --allow-empty -m "a rival merge" && git push -q origin HEAD:main)
+rm -rf "\$d"
 exit 0
 HOOK
     chmod +x "$1/hooks/pre-push"
@@ -225,3 +233,35 @@ python3 tools/merge-item.py "$row" > "$S/mt/i.out" 2>&1; echo "exit $? (want 1)"
 echo "names the entry: $(yes "$(grep -c "$M-mt.md: no '## Testing note' line" "$S/mt/i.out")" 1)"
 echo "TheTaaJ main unchanged: $(yes "$(git -C $S/mt/taaj.git rev-parse main)" "$tm")  TheKernel main unchanged: $(yes "$(git -C $S/mt/kernel.git rev-parse main)" "$km")"
 echo "still unnumbered: $(yes "$(ls docs/journal | grep -c "^$M-mt.md")" 1)  clean: $(yes "$(git status --porcelain | grep -vc bootloader)" 0)"
+
+# J (one entry) and K (a batch), merge-stop-2: a check that can only run
+# on the numbered tree - lanes-check.py here, the item left out of every
+# lane - fails. Until merge-stop-2 TheKernel's main was pushed before
+# TheTaaJ's commit was made and checked, so a failure there left the two
+# mains apart, as full-1217's merge was left (2026-12-17). Now both
+# commits are made and checked first: neither main moves, and both
+# branches are back as they were.
+drop_lane() { python3 -c "p='docs/lanes.md'; s=open(p).read(); assert '- K?-mt, a test.\n' in s; open(p,'w').write(s.replace('- K?-mt, a test.\n',''))" \
+    && git add docs && git commit -qm "K?-mt left out of the lanes" && git push -q origin mt-test; }
+echo "== J: one entry, a check failing only once numbered"
+fresh || exit 1
+drop_lane || exit 1
+tb=$(git rev-parse HEAD); kb=$(git -C kernel rev-parse HEAD)
+tm=$(git -C $S/mt/taaj.git rev-parse main); km=$(git -C $S/mt/kernel.git rev-parse main)
+python3 tools/merge-item.py "$row" > "$S/mt/j.out" 2>&1; echo "exit $? (want 1)"
+echo "says nothing was pushed: $(yes "$(grep -c 'Nothing was pushed' "$S/mt/j.out")" 1)"
+echo "TheTaaJ main unchanged: $(yes "$(git -C $S/mt/taaj.git rev-parse main)" "$tm")  TheKernel main unchanged: $(yes "$(git -C $S/mt/kernel.git rev-parse main)" "$km")"
+echo "branch back: $(yes "$(git rev-parse HEAD)" "$tb") on $(git branch --show-current)  kernel branch back: $(yes "$(git -C kernel rev-parse HEAD)" "$kb") on $(git -C kernel branch --show-current)"
+echo "kernel's local main is origin's: $(yes "$(git -C kernel rev-parse main)" "$(git -C kernel rev-parse origin/main)")  still unnumbered: $(yes "$(ls docs/journal | grep -c "^$M-mt.md")" 1)  clean: $(yes "$(git status --porcelain | grep -vc bootloader)" 0)"
+
+echo "== K: a batch, a check failing only once numbered"
+batch || exit 1
+drop_lane || exit 1
+tb=$(git rev-parse HEAD); kb=$(git -C kernel rev-parse HEAD)
+tm=$(git -C $S/mt/taaj.git rev-parse main); km=$(git -C $S/mt/kernel.git rev-parse main)
+python3 tools/merge-item.py --batch > "$S/mt/k.out" 2>&1; echo "exit $? (want 1)"
+echo "says nothing was pushed: $(yes "$(grep -c 'Nothing was pushed' "$S/mt/k.out")" 1)"
+echo "TheTaaJ main unchanged: $(yes "$(git -C $S/mt/taaj.git rev-parse main)" "$tm")  TheKernel main unchanged: $(yes "$(git -C $S/mt/kernel.git rev-parse main)" "$km")"
+echo "branch back: $(yes "$(git rev-parse HEAD)" "$tb") on $(git branch --show-current)  kernel branch back: $(yes "$(git -C kernel rev-parse HEAD)" "$kb") on $(git -C kernel branch --show-current)"
+echo "still unnumbered: $(yes "$(ls docs/journal | grep -c "^$M-")" 3)  clean: $(yes "$(git status --porcelain | grep -vc bootloader)" 0)"
+echo "no rival clone left behind: $(yes "$(ls -d "$S"/mt/rival.* 2>/dev/null | wc -l)" 0)"

@@ -1195,7 +1195,14 @@ roots: $(ROOTS_DIR)/.made
 # RUN_DISK_BOOT=yes (the stick sets it): /boot too (put-boot), the
 # loader and kernel `install` puts on a disk (K12). It needs iso64 built.
 RUN_DISK_BOOT ?= no
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
+# What run-disk puts on the disk. stick64 and llvm-put run run-disk as a
+# second make: they name these too, so the first make has built them all
+# before the second starts - not both makes building git, tcc, cxx or
+# nasm in the same directories at once (full-1217's git parts never ran:
+# one build's `rm git` came between the other's link and its copy,
+# TheJat-WSL's mail 264; merge-stop-2).
+RUN_DISK_PREREQS = user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots
+run-disk: $(RUN_DISK_PREREQS) $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1449,7 +1456,7 @@ endif
 # a USB stick with no CD: make run64-stick (BIOS), run64-stick-uefi.
 STICK64_IMG = $(BUILD_DIR)/stick64.img
 STICK_DISK ?= $(BUILD_DIR)/stick-disk.img
-stick64: iso64
+stick64: iso64 $(RUN_DISK_PREREQS)
 ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
@@ -3049,7 +3056,9 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots
+# As RUN_DISK_PREREQS: llvm-put-aarch64 names them too (merge-stop-2).
+RUN_A64_DISK_PREREQS = user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots
+run-aarch64-disk: $(RUN_A64_DISK_PREREQS)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -5880,13 +5889,13 @@ endif
 # Not part of run-disk: the first LLVM build takes many minutes.
 LLVM_DISK     = $(BUILD_DIR)/llvm-disk.img
 LLVM_A64_DISK = $(BUILD_DIR)/aarch64/llvm-disk.img
-llvm-put: llvm64 cprogs64 zlib64
+llvm-put: llvm64 $(RUN_DISK_PREREQS)
 	@[ ! -f $(LLVM_DISK) ] || [ $$(stat -c %s $(LLVM_DISK)) -ge $$((65536 * 4096)) ] \
 	    || { rm -f $(LLVM_DISK) && echo "$(LLVM_DISK) was smaller than the 256 MiB the tools need: making it again"; }
 	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(LLVM_DISK) RUN_DISK_BLOCKS=65536
 	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) sh tools/put-llvm.sh $(LLVM_DISK) $(LLVM_X86_DIR)/bin $(C_BIN)
 
-llvm-put-aarch64: llvm-aarch64 cprogs-aarch64 zlib-aarch64
+llvm-put-aarch64: llvm-aarch64 $(RUN_A64_DISK_PREREQS)
 	@[ ! -f $(LLVM_A64_DISK) ] || [ $$(stat -c %s $(LLVM_A64_DISK)) -ge $$((65536 * 4096)) ] \
 	    || { rm -f $(LLVM_A64_DISK) && echo "$(LLVM_A64_DISK) was smaller than the 256 MiB the tools need: making it again"; }
 	@$(MAKE) --no-print-directory run-aarch64-disk RUN_A64_DISK=$(LLVM_A64_DISK) RUN_DISK_BLOCKS=65536

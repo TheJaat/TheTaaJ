@@ -14,18 +14,24 @@ It does, stopping at the first thing that fails:
      branch has its main merged in (if not: merge, test, run again);
   2. the next free entry number N (from main's README), and the next free
      K and J numbers for new items (K?-word, J?-word);
-  3. TheKernel first: `NNN` becomes N on the lines this branch added; that
-     committed, merged into TheKernel's main, pushed. A refused push - one
-     session merged first - undoes the commit and stops, with nothing of
-     TheTaaJ's changed (journal entry 124 is why);
+  3. TheKernel: `NNN` becomes N on the lines this branch added; that
+     committed and merged into TheKernel's main - here only, not pushed;
   4. TheTaaJ: the entry renamed and numbered, `NNN` on its added lines, the
      new items numbered, the README row, the testing notes, the lanes
-     check; `kernel` pointed at what was just pushed; committed, merged
-     into main, pushed - again undone and stopped if refused. The README
-     row's commits are the item's own last commit (and TheKernel's main):
-     known before the merge, so the row is written in the merge's own
-     commit - one commit per merge, not two (entry 131);
-  5. the branches deleted, here and on the server.
+     check; `kernel` pointed at TheKernel's main as just made; committed.
+     A check failing undoes both repositories' work and stops, with
+     nothing pushed (merge-stop-2: until then TheKernel's main was pushed
+     in step 3, and a failure here left it pushed and TheTaaJ's not, as
+     full-1217's merge was left, 2026-12-17). The README row's commits are
+     the item's own last commit (and TheKernel's main): known before the
+     merge, so the row is written in the merge's own commit - one commit
+     per merge, not two (entry 131);
+  5. the pushes, TheKernel's main then TheTaaJ's. TheKernel's refused - a
+     session merged first - undoes both and stops, nothing pushed (entry
+     124 is why). TheTaaJ's refused - after TheKernel's went through -
+     undoes TheTaaJ's numbering, and points the branch at TheKernel's new
+     main, for the next run;
+  6. the branches deleted, here and on the server.
 
 Only lines this branch added are renumbered: the rules in
 who-does-what.md and start-here.md say "entry `NNN`" as instructions, and
@@ -49,7 +55,8 @@ main and several plan lines merged in order, one make test64 for all).
     `slug: ROW` of FILE (slug: the file's name without `NNN-` and `.md`),
     with the entry's own last commit.
   - New K?/J? items are numbered as for one entry. One commit and one
-    push for the whole batch, undone the same way if refused.
+    push for the whole batch, undone the same way if refused; both
+    commits made and checked before either push, as for one entry.
   - Before anything changes: tools/marker-check.py and
     tools/journal-check.py (no stray marker line; no entry whose name is
     another's, no entry holding two, none without its `## Testing note`,
@@ -117,6 +124,48 @@ def added_lines(cwd, base):
 # test, 2026-12-06); llvm-23b's merge had changed ports/llvm's copy the
 # same way. A port's own files (ports/*/UPSTREAM, its journal) are
 # written in TheTaaJ, but say nothing that is numbered at a merge.
+def undo_local(branch, start, kernel_changed, kernel_renumbered):
+    """Takes back everything this run made locally, before any push
+    (merge-stop-2): TheTaaJ's branch back at `start`, its numbering and
+    rows gone; TheKernel's main back at origin/main and its branch without
+    the numbering commit. Nothing was pushed, so neither main moved."""
+    git("switch", "-q", "-f", branch)
+    git("reset", "-q", "--hard", start)
+    if kernel_changed:
+        git("switch", "-q", "-f", "main", cwd=KERNEL)
+        git("reset", "-q", "--hard", "origin/main", cwd=KERNEL)
+        git("switch", "-q", branch, cwd=KERNEL)
+        if kernel_renumbered:
+            git("reset", "-q", "--hard", "HEAD~1", cwd=KERNEL)
+    else:
+        git("submodule", "update", "-q", "kernel")
+
+
+def checks_after_numbering(undo):
+    """testing-notes.py and lanes-check.py on the numbered tree - before
+    either push (merge-stop-2). A failure undoes the run (`undo`) and
+    stops: until merge-stop-2 they ran after TheKernel's push, and
+    full-1217's merge stopped there with TheKernel's main pushed and
+    TheTaaJ's not (testing-notes.py, 2026-12-17)."""
+    for tool in ("tools/testing-notes.py", "tools/lanes-check.py"):
+        done = subprocess.run(["python3", tool], cwd=ROOT, capture_output=True, text=True)
+        if done.returncode != 0:
+            say(done.stdout + done.stderr)
+            undo()
+            stop(f"{tool} failed on the numbered tree (above). Nothing was pushed and the numbering is undone - "
+                 "fix it in the branch, and run this again")
+
+
+def push_kernel(undo):
+    """TheKernel's main pushed, after TheTaaJ's commit is made and checked
+    (merge-stop-2). Refused: everything undone - nothing was pushed."""
+    pushed = subprocess.run(["git", "push", "-q", "origin", "main"], cwd=KERNEL, capture_output=True, text=True)
+    if pushed.returncode != 0:
+        undo()
+        stop("TheKernel's push was refused - another session merged first. Nothing was pushed, and the numbering "
+             "is undone in both. Merge TheKernel's main into the branch, test again, and run this again")
+
+
 def upstream(name):
     return name.startswith("ports/") or name.endswith((".patch", ".diff"))
 
@@ -245,8 +294,12 @@ def main():
         say(lanes.stdout + lanes.stderr)
         stop("lanes-check failed (above), before anything was changed - fix the lanes in the branch, and run this again")
 
-    # ---- 3. TheKernel -----------------------------------------------------
+    # ---- 3. TheKernel, made here, not yet pushed ---------------------------
+    # merge-stop-2: both repositories' merges are made and checked here
+    # first; the pushes come after (step 5), TheKernel's then TheTaaJ's.
+    start = git("rev-parse", "HEAD")
     kernel_commit = kernel_head
+    changed = []
     if kernel_changed:
         changed = renumber(KERNEL, "origin/main", number)
         if changed:
@@ -255,18 +308,10 @@ def main():
         git("switch", "-q", "main", cwd=KERNEL)
         git("merge", "-q", "--ff-only", "origin/main", cwd=KERNEL)
         git("merge", "-q", "--ff-only", branch, cwd=KERNEL)
-        pushed = subprocess.run(["git", "push", "-q", "origin", "main"], cwd=KERNEL, capture_output=True, text=True)
-        if pushed.returncode != 0:
-            git("reset", "-q", "--hard", "origin/main", cwd=KERNEL)
-            git("switch", "-q", branch, cwd=KERNEL)
-            if changed:
-                git("reset", "-q", "--hard", "HEAD~1", cwd=KERNEL)
-            stop("TheKernel's push was refused - another session merged first. Nothing of TheTaaJ's was changed. "
-                 "Merge TheKernel's main into the branch, test again, and run this again")
         kernel_commit = git("rev-parse", "HEAD", cwd=KERNEL)
-        say(f"TheKernel's main is {kernel_commit[:7]}")
+    undo = lambda: undo_local(branch, start, kernel_changed, bool(changed))
 
-    # ---- 4. TheTaaJ -------------------------------------------------------
+    # ---- 4. TheTaaJ, made and checked here --------------------------------
     numbered = entry.replace(MARK + "-", f"{number}-", 1)
     git("mv", f"docs/journal/{entry}", f"docs/journal/{numbered}")
     path = os.path.join(ROOT, "docs/journal", numbered)
@@ -286,11 +331,7 @@ def main():
     said = f"`{git('rev-parse', 'HEAD')[:8]}`" + (f" (TheKernel `{kernel_commit[:7]}`)" if kernel_moved else "")
     lines.insert(last + 1, f"| {number} | [{row_text}]({numbered}) | written | {said} |")
     open(readme, "w").write("\n".join(lines))
-    subprocess.run(["python3", "tools/testing-notes.py"], cwd=ROOT, check=True)
-    lanes = subprocess.run(["python3", "tools/lanes-check.py"], cwd=ROOT, capture_output=True, text=True)
-    if lanes.returncode != 0:
-        say(lanes.stdout + lanes.stderr)
-        stop("lanes-check failed (above); the numbering is done but not committed - fix the lanes, commit, and run this again")
+    checks_after_numbering(undo)
     if kernel_moved:
         git("checkout", "-q", kernel_commit, cwd=KERNEL)
         git("add", "kernel")
@@ -302,7 +343,13 @@ def main():
     git("switch", "-q", "--detach", "HEAD")
     head = git("rev-parse", "HEAD")
     if not is_ancestor("origin/main", head):
-        stop("TheTaaJ's main moved while this ran")
+        undo()
+        stop("TheTaaJ's main moved while this ran. Nothing was pushed, and the numbering is undone")
+
+    # ---- 5. the pushes: TheKernel's, then TheTaaJ's -------------------------
+    if kernel_changed:
+        push_kernel(undo)
+        say(f"TheKernel's main is {kernel_commit[:7]}")
     pushed = subprocess.run(["git", "push", "-q", "origin", f"{head}:refs/heads/main"], cwd=ROOT, capture_output=True, text=True)
     if pushed.returncode != 0:
         git("switch", "-q", branch)
@@ -321,7 +368,7 @@ def main():
              + ". Merge TheTaaJ's main into the branch, test again, and run this again")
     say(f"TheTaaJ's main is {head[:8]}")
 
-    # ---- 5. the branches --------------------------------------------------
+    # ---- 6. the branches --------------------------------------------------
     for cwd in (ROOT, KERNEL) if kernel_moved else (ROOT,):
         subprocess.run(["git", "push", "-q", "origin", "--delete", branch], cwd=cwd, capture_output=True)
         subprocess.run(["git", "branch", "-q", "-D", branch], cwd=cwd, capture_output=True)
@@ -545,8 +592,11 @@ def batch_main(args):
         say(lanes.stdout + lanes.stderr)
         stop("lanes-check failed (above), before anything was changed - fix the lanes in the branch, and run this again")
 
-    # ---- 3. TheKernel -----------------------------------------------------
+    # ---- 3. TheKernel, made here, not yet pushed ---------------------------
+    # merge-stop-2: both merges made and checked first, the pushes after.
+    start = git("rev-parse", "HEAD")
     kernel_commit = kernel_head
+    changed = []
     if kernel_changed:
         of_kernel = kernel_owners(commits, owners)
         changed = renumber_batch(KERNEL, rev_list(KERNEL), of_kernel, numbers, ())
@@ -556,18 +606,10 @@ def batch_main(args):
         git("switch", "-q", "main", cwd=KERNEL)
         git("merge", "-q", "--ff-only", "origin/main", cwd=KERNEL)
         git("merge", "-q", "--ff-only", branch, cwd=KERNEL)
-        pushed = subprocess.run(["git", "push", "-q", "origin", "main"], cwd=KERNEL, capture_output=True, text=True)
-        if pushed.returncode != 0:
-            git("reset", "-q", "--hard", "origin/main", cwd=KERNEL)
-            git("switch", "-q", branch, cwd=KERNEL)
-            if changed:
-                git("reset", "-q", "--hard", "HEAD~1", cwd=KERNEL)
-            stop("TheKernel's push was refused - another session merged first. Nothing of TheTaaJ's was changed. "
-                 "Merge TheKernel's main into the branch, test again, and run this again")
         kernel_commit = git("rev-parse", "HEAD", cwd=KERNEL)
-        say(f"TheKernel's main is {kernel_commit[:7]}")
+    undo = lambda: undo_local(branch, start, kernel_changed, bool(changed))
 
-    # ---- 4. TheTaaJ -------------------------------------------------------
+    # ---- 4. TheTaaJ, made and checked here --------------------------------
     # Each entry's own last commit, for its row: the newest that belongs
     # to it (known before the merge, as for one entry).
     last = {}
@@ -594,11 +636,7 @@ def batch_main(args):
         lines.insert(at, f"| {numbers[entry]} | [{row_text}]({numbered}) | written | {said} |")
         at += 1
     open(readme, "w").write("\n".join(lines))
-    subprocess.run(["python3", "tools/testing-notes.py"], cwd=ROOT, check=True)
-    lanes = subprocess.run(["python3", "tools/lanes-check.py"], cwd=ROOT, capture_output=True, text=True)
-    if lanes.returncode != 0:
-        say(lanes.stdout + lanes.stderr)
-        stop("lanes-check failed (above); the numbering is done but not committed - fix the lanes, commit, and run this again")
+    checks_after_numbering(undo)
     if kernel_moved:
         git("checkout", "-q", kernel_commit, cwd=KERNEL)
         git("add", "kernel")
@@ -611,7 +649,13 @@ def batch_main(args):
     git("switch", "-q", "--detach", "HEAD")
     head = git("rev-parse", "HEAD")
     if not is_ancestor("origin/main", head):
-        stop("TheTaaJ's main moved while this ran")
+        undo()
+        stop("TheTaaJ's main moved while this ran. Nothing was pushed, and the numbering is undone")
+
+    # ---- 5. the pushes: TheKernel's, then TheTaaJ's -------------------------
+    if kernel_changed:
+        push_kernel(undo)
+        say(f"TheKernel's main is {kernel_commit[:7]}")
     pushed = subprocess.run(["git", "push", "-q", "origin", f"{head}:refs/heads/main"], cwd=ROOT, capture_output=True, text=True)
     if pushed.returncode != 0:
         git("switch", "-q", branch)
@@ -628,7 +672,7 @@ def batch_main(args):
              + ". Merge TheTaaJ's main into the branch, test again, and run this again")
     say(f"TheTaaJ's main is {head[:8]}")
 
-    # ---- 5. the branches --------------------------------------------------
+    # ---- 6. the branches --------------------------------------------------
     for cwd in (ROOT, KERNEL) if kernel_moved else (ROOT,):
         subprocess.run(["git", "push", "-q", "origin", "--delete", branch], cwd=cwd, capture_output=True)
         subprocess.run(["git", "branch", "-q", "-D", branch], cwd=cwd, capture_output=True)
