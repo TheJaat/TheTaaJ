@@ -1538,25 +1538,31 @@ fn main() -> i64 {
     let mut message = [0u8; 32];
     let mut watchers = Watchers(alloc::vec::Vec::new());
     let mut next_look = taaj::ticks();
-    // USB selective suspend's policy (usb-suspend-1, K83): to the bus
-    // over `usb.power` (handle 4), at the start and every minute - a bus
-    // started again hears it within a minute, and suspends nothing
-    // meanwhile. Step 1: only devices no class driver took, after 2 s.
-    let usb_policy = taaj::startup_handle(4);
+    // USB selective suspend's policy (usb-suspend-1, K83): to each bus
+    // over its `usb.power` - the first controller's usb on handle 4, the
+    // second's (usb2) on handle 5 (k83-usb-two-1; before it, the second
+    // controller's devices were never suspended) - at the start and every
+    // minute: a bus started again hears it within a minute, and suspends
+    // nothing meanwhile. Step 1: only devices no class driver took, after
+    // 2 s.
+    let usb_policy = [(taaj::startup_handle(4), "the bus"), (taaj::startup_handle(5), "the second controller's bus")];
     let mut next_usb_policy = taaj::ticks();
-    let mut usb_policy_said = false;
+    let mut usb_policy_said = [false; 2];
     loop {
-        if let Some(channel) = usb_policy {
-            if taaj::ticks() >= next_usb_policy {
-                let policy = devices::usb_power::Policy::step1();
-                // QueueFull (the bus not reading) or no bus: tried again
-                // at the next minute.
-                if taaj::send(channel, &policy.encode(), &[]).is_ok() && !usb_policy_said {
-                    println!("[power] USB selective suspend: {} (sent to the bus)", policy.describe());
-                    usb_policy_said = true;
+        if taaj::ticks() >= next_usb_policy {
+            let policy = devices::usb_power::Policy::step1();
+            for (n, (channel, which)) in usb_policy.iter().enumerate() {
+                // QueueFull (the bus not reading) or no bus - with one
+                // controller init closed usb2's end: tried again at the
+                // next minute, quietly. Each said once, when it first went.
+                if let Some(channel) = *channel {
+                    if taaj::send(channel, &policy.encode(), &[]).is_ok() && !usb_policy_said[n] {
+                        println!("[power] USB selective suspend: {} (sent to {which})", policy.describe());
+                        usb_policy_said[n] = true;
+                    }
                 }
-                next_usb_policy = taaj::ticks() + 60 * abi::TICKS_PER_SECOND;
             }
+            next_usb_policy = taaj::ticks() + 60 * abi::TICKS_PER_SECOND;
         }
         // What the firmware's methods notified since the last turn - an
         // SCI's, an EC query's, a look's, a suspend's (cpu-notify-1):
@@ -1589,7 +1595,7 @@ fn main() -> i64 {
         let deadline = if watching { next_look } else { u64::MAX };
         let deadline = settings.retry.wake(deadline);
         // ... and the USB policy's next sending (usb-suspend-1).
-        let deadline = if usb_policy.is_some() { deadline.min(next_usb_policy) } else { deadline };
+        let deadline = if usb_policy.iter().any(|(channel, _)| channel.is_some()) { deadline.min(next_usb_policy) } else { deadline };
         // The SCI and the settings' changes as well as requests: whichever
         // comes. (`waits`: requests first, then the SCI's line, then
         // the setting's channel - each only when there.)

@@ -18,4 +18,7 @@ grant names send
 # USB selective suspend's policy to the bus (usb-suspend-1): handle 4,
 # after the names channel. usb.service receives it.
 grant usb.power.tx send
+# And to the second controller's (k83-usb-two-1): handle 5. With one
+# controller init has closed its other end, and the sends fail quietly.
+grant usb2.power.tx send
 uses settings

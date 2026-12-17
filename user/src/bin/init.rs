@@ -2248,7 +2248,16 @@ fn main() -> i64 {
     let Ok((usb2_storage_link, usbstorage_link2)) = keeper.pair("usb2.storage.link") else { return 2 };
     let Ok((usb2_serial_link, usbserial_link2)) = keeper.pair("usb2.serial.link") else { return 2 };
     let Ok((usb2_net_link, usbnet_link2)) = keeper.pair("usb2.net.link") else { return 2 };
+    // power's selective suspend policy to the second controller's usb too
+    // (k83-usb-two-1; until then it reached the first only, usb-two-1's
+    // note): power sends on its handle 5, usb2 receives as usb does.
+    let Ok((usb2_power_tx, usb2_power_rx)) = keeper.pair("usb2.power.tx") else { return 2 };
     if usb2_controller.is_none() {
+        // usb2's end (the pair's second, end 1) closed, power's kept: its
+        // sends fail, and are tried again each minute, as for a bus that
+        // has gone. In `pair`'s order, so that an init started again gets
+        // them back the same way round (`pair` returns (tx, 0)).
+        keeper.close_end("usb2.power.tx", (usb2_power_tx, usb2_power_rx), 1);
         keeper.close_end("usb2.net.link", (usb2_net_link, usbnet_link2), 0);
         keeper.close_end("usb2.serial.link", (usb2_serial_link, usbserial_link2), 0);
         keeper.close_end("usb2.hid.link", (usb2_hid_link, usbhid_link2), 0);
@@ -2315,7 +2324,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 170] = [
+    let named: [(&str, Handle); 172] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2423,6 +2432,8 @@ fn main() -> i64 {
         ("usb2.hid.link", usb2_hid_link),
         ("usb2.storage.link", usb2_storage_link),
         ("usb2.serial.link", usb2_serial_link),
+        ("usb2.power.rx", usb2_power_rx),
+        ("usb2.power.tx", usb2_power_tx),
         ("usbserial.link2", usbserial_link2),
         ("usbnet.link2", usbnet_link2),
         ("usbhid.link2", usbhid_link2),

@@ -1,0 +1,31 @@
+# USB selective suspend on the second controller too (k83-usb-two-1: K83)
+
+*Journal entry #NNN · MaK-WSL/devices, 2026-12-17, the night list's item 12. On `full-1218` (939df9ff0, TheKernel c7a82d2). TheJat-WSL's yes for the init lines was asked in mail 363; the branch is not merged without it.*
+
+## Why
+
+power-usb-1 (entry 682) sends USB selective suspend's policy to the bus over one channel, `usb.power`: power's startup handle 4, usb's handle 7. usb-two-1 (entry 822) then gave the second xHCI controller its own `usb` process (`usb2.service`, the same program). Nobody gave that one the policy. It starts with none, and with no policy usb suspends nothing. So on a PC with two controllers, which AMD's PCs and those with Thunderbolt have, a device nobody drives on the second controller was never suspended.
+
+## What changed
+
+- **init** (`init.rs`) keeps a second pair, `usb2.power.tx`, next to usb2's other channels, and hands out its ends as `usb2.power.tx` and `usb2.power.rx`. With no second controller it closes usb2's end, as it does for usb2's class-driver links (K76). The pair is closed through `close_end` in `pair`'s own order, so an init started again gets the kept end back the same way round.
+- **usb2.service** grants `usb2.power.rx` eighth, so it is handle 7, where usb.service puts `usb.power.rx`. The program does not change: it reads its policy from handle 7 whichever controller it drives.
+- **power.service** grants `usb2.power.tx` after `usb.power.tx`, as handle 5. **power** (`power.rs`) sends the same policy to both buses, at the start and every minute. Each bus is said once, the first time its send works: `(sent to the bus)` and `(sent to the second controller's bus)`. A failed send is quiet and is tried again the next minute. That covers a closed end (one controller), a full queue, and a bus that is gone. power's wait includes the next sending when either channel is there.
+- **usb-two-test** (TheKernel): the `both` machine gets a smart card reader (`usb-ccid`) on the second controller, port 3. Nothing here drives one. The checks: power's two "sent to" lines; the reader seen as "a smart card reader ... not driven" on a port numbered from 100 (the second controller's); and that port "suspended - nobody drives its device". The first controller has only a stick, which is driven, so that suspension can only come from usb2 having the policy. Counting usb's "selective suspend: devices nobody drives" lines would prove nothing: the first driver says it again at each minute's policy and after its restart.
+
+## Bugs
+
+None found by review or by the tests below.
+
+## Boots
+
+BOOTS_TBD
+
+## What is still missing
+
+- A third controller and beyond: usb-two-1 starts two `usb` processes, no more, and this item follows it.
+- The classes (HID, storage, serial, hubs) are still step 2 of usb-suspend-1, each to be proved by a boot. e1000's power states are TheJat-WSL's.
+
+## Testing note
+
+`usbtwo64-test` fails with "power did not send its policy to the second controller's bus" when power has no handle 5: check power.service's `grant usb2.power.tx send` and that init names `usb2.power.tx` in its table. "was not suspended" with both "sent to" lines present means usb2 did not read handle 7: check usb2.service's `grant usb2.power.rx receive`, which must stay eighth.
