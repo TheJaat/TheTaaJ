@@ -259,7 +259,7 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
-| K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
+| K109 | 3 | Whole-disk encryption: built (entries 842, 843). Left: the three points in its row |
 
 ### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)
 
@@ -267,7 +267,7 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
+| K184 | 3 | Per-file encryption: built (entries 802-804, 890, 891, 918). Left: the six points in its row |
 | J114 | 3 | Snapshots and clones: a commit's root kept, named and read-only - nearly free with copy-on-write. First of this lane's 2026-12-09 items |
 | J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change. Step 0 on `smallfiles-1`: measured; the block checksum made faster |
 
@@ -279,7 +279,7 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J57 | 3 | exec without the go-between |
+| J57 | 3 | exec without the go-between: built (entries 397-401, 403). Left: the console's keyboard handed on |
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)
 
@@ -287,12 +287,12 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98
 
 | Item | Wave | Note |
 |---|---|---|
-| K106 | 2 | Signed programs (after `services`' K105, and MaK-WSL's `shell-1`: the shell is what grants a manifest - its files are MaK-WSL's until then; the signature format is written down, docs/signatures.md) |
+| K106 | 2 | Signed programs: built (entries 851, 889, 892, 909). Left: the test scripts' own disks, programs a user builds, a release key (K107, K250) |
 | J99 | 2 | The package service, as packagefs - **first** (the user, 2026-12-08), on TheJat-WSL: `pkgfs-1`. The shell's view of `/system` (programs in `/system/bin`, their manifests) is a small `shell.rs` change for MaK-WSL |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K185 | 3 | SSH (after `network`'s K37 and K182) |
 | K181 | 3 | The CPU's crypto instructions (after Era 8's XSAVE) |
-| K180 | 3 | Ours takes over: last |
+| K180 | 3 | Ours takes over: step 1 built (entry 921). Left: ML-KEM-768, ML-DSA-65, BLAKE2s, hibernate.rs (MaK-WSL's) |
 
 ### `arch` - TheJat-VM/arch · Era 28, every architecture
 
