@@ -109,19 +109,37 @@ fn run(files: &Files) -> Result<usize, String> {
     // Not read: the channel fills (32 messages), events are lost, and
     // the watch hears that they were - first, once there is room, before
     // the next change's own event.
+    //
+    // The service answers a write before it tells the watches (serve.rs:
+    // the answers, then the changes), so the last writes' events may
+    // still be on their way while this drains: then the room this makes
+    // lets "lost" through here, ahead of them (full-1217's watch64 on
+    // x86, once the answer woke this program on the service's CPU,
+    // sched-30). Either way it comes once, and before the next change.
     for n in 0..200 {
         c.ok("writing wcheck/y again and again", c.files.write("wcheck/y", format!("{n}").as_bytes()))?;
     }
     let mut read = 0;
-    while dir.next(20).is_some() {
+    let mut lost_heard = 0;
+    while let Some(event) = dir.next(20) {
         read += 1;
+        if event == Event::Overflowed {
+            lost_heard += 1;
+        }
     }
     if read == 0 || read >= 200 {
         return Err(format!("200 changes not read: {read} events waiting, not a full channel"));
     }
+    if lost_heard > 1 {
+        return Err(format!("\"events lost\" heard {lost_heard} times while draining, not once"));
+    }
     c.passed += 1;
     c.ok("writing wcheck/z", c.files.write("wcheck/z", b"after"))?;
-    c.hears(&dir, Event::Overflowed)?;
+    if lost_heard == 0 {
+        c.hears(&dir, Event::Overflowed)?;
+    } else {
+        c.passed += 1;
+    }
     c.hears(&dir, Event::Made(name("z")))?;
     c.hears(&dir, Event::Changed(name("z")))?;
     c.quiet(&dir, "a file made whole, Made and Changed")?;
