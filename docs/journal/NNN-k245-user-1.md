@@ -56,7 +56,17 @@ A keyring image (hibernate-key-1) was sealed with the system ring's key. No log-
 6. **Every AArch64 boot said `[init] could not start hibernate: NotFound`.** Found by full-1218's test64 (TheJat-WSL, mail 268): aarch64-power-test failed with "something failed" on `build/aarch64/power.log.off:287`.
    - Cause: the resume start (bug 3's fix) runs at every boot, and AArch64's image has no `hibernate`. The power test counts every `[init] could not` line as a failure. The resume was boot-tested only on x86, where the program is there.
    - Fix: `start_hibernate` takes `say_missing`. The resume tried at boot passes false and is quiet about `NotFound`: a system without the program can have written no image. An asked-for hibernate (the power button, the lid) still says it.
-   - Proof: aarch64-power-test passes on full-1218 with the fix (TESTS_TBD).
+   - Proof: aarch64-power-test passes on full-1218 with the fix (MaK-WSL, 2026-12-17, full-1218-mak-fix-1 at 72276f455: 25 s), and its log has no `[init] could not` line.
+7. **A press before power's next look at settingsd still used the default** (bug 1 again, by another road). Found by full-1218's test64 on TheJat-WSL: hibernate-user64 failed with "an administrator's session was not refused", because the machine switched off instead.
+   - Evidence (TheJat-WSL's `hibernate-user64.log.second`, mail 269), in order: `[power] settingsd did not answer the watch of power.* in time - the defaults until it does; looking again in 2 s`, `[power] button: power.button - on a press: off`, `[settings] ready`, `[login] user 1000 logged in`, `[power] the power button was pressed - telling init`, `[init] the power button was pressed: switching off`. Only after that: `[power] settingsd is back: power.* watched again`.
+   - Cause: bug 1's fix looks for settingsd again on a timer (2 s at first). settingsd was up, and the test pressed the button inside those 2 s. power acted on `settings.button`, still the default `off`, while the machine was set to `hibernate`.
+   - Fix (`power.rs`, at the press): if `power.*` is not watched, power looks for settingsd now, before acting (the watch and the reads, at most three half-second waits). Answered: it acts on the setting, and says `settingsd is back (looked at the press)`. Unanswered: the default, as before, since the button must work without settingsd.
+   - Proof: hibernate-user64-test, power64-test and aarch64-power-test pass with the fix (TESTS_TBD). The race itself was not reproduced here: hibernate-user64-test passed on this machine without the fix too (72276f455, 169 s), since settingsd answered in time. The log above is the case the fix covers, step by step.
+8. **bash could not parse `hibernate-test.sh` or `hibernate-user-test.sh`** (found by TheJat-WSL while fixing the same thing in keyring-test.sh, mail 269).
+   - Evidence: `bash -n hibernate-test.sh`: `line 100: unexpected EOF while looking for matching '"'`. dash (`/bin/sh`, what the Makefile runs) parses it.
+   - Cause: `: "${TFSTOOL:?TFSTOOL must name the host's tfstool}"`. bash reads the apostrophe in the word of `${VAR:?WORD}` as a quote even inside double quotes. The same mistake as k14-bridge-prt-1's bug 2 in prt-test.sh, where dash went wrong too.
+   - Fix: no apostrophe in the word (`the tfstool of the host`), with a comment saying why. hibernate-test.sh is hibernate-key-1's; fixed here with its sibling.
+   - Proof: `bash -n` and `sh -n` pass on both; with TFSTOOL unset, bash now stops at the script's own checks.
 
 ## Not done
 

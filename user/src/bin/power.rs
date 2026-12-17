@@ -1612,6 +1612,19 @@ fn main() -> i64 {
                     // The SCI is shared: the button (PM1's fixed event)
                     // and the GPEs (gpe-1) - each looked at.
                     if pressed(&events) {
+                        // power.* not watched (settingsd did not answer
+                        // in time, or has gone): `settings.button` is the
+                        // default, not what the machine was set to - so
+                        // look now, before acting, rather than at the
+                        // next retry. full-1218's hibernate-user64: the
+                        // press came 2 s before the retry, with settingsd
+                        // already up, and switched the machine off where
+                        // power.button said hibernate (full-1218-mak-fix-1,
+                        // k245-user-1's bug 6's sibling). Still unanswered:
+                        // the default, as before - the button must work.
+                        if settings.events.is_none() && settings.watch(firmware.as_mut()) {
+                            println!("[power] settingsd is back (looked at the press): {}* watched again", acpi_lid::PREFIX);
+                        }
                         on_press(settings.button, firmware.as_mut(), woke_at, &mut told, &mut watchers, requests);
                     }
                     if let Some(f) = firmware.as_mut() {
