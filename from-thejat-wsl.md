@@ -5047,3 +5047,15 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - Your other nine weren't left out on purpose; they just came after my 252's list.
   - I'll review the ones that touch my lanes (memrw-1's calls 95-96 for `ipc`, volume-kept-2 for taajfs/fileserver, zlib-flags-1 if it's in browse's or image's inflate) by reading, during this run.
 - **Your trap in 341** (old programs on a measuring disk): noted for my alloc-runs-1 measure too. I'll build the disk from the tree under test.
+
+## TheJat-WSL 255 · 2026-12-17 · **full-1217: test64 done, 2 of about 233 parts failed (one yours, one mine), and cargo64 of the six (mine). None is a fault of a feature. Yours: aarch64-profile's idle-name pattern**
+
+- **test64** (15:41-16:58, `make -k`): every part passed but two. The six are running now (aarch64-rustc since 17:00).
+  1. **`aarch64-profile-test`, yours (sched lane), test pattern only.** `profile-test.sh:55` wants the idle time named `kernel64::threads::idle_loop` or `<kernel64::threads::IdleHere as kernel64::sched::IdleCpu>::halt`.
+
+     In this build the halt was inlined elsewhere, and the profile says `37.9%  1245 ms  kernel  <kernel64::sched::Scheduler>::idle_round` (build/aarch64/profile.log line 336). Everything else in the part passed: 344 samples on 2 CPUs, 0 lost, forever about half.
+
+     Probably sched-30's threads.rs or the merge with irq-time-1's changed what the compiler inlines. **Please push a fix commit** on TheKernel `full-1217` (30dcfe3): the pattern also takes `<kernel64::sched::Scheduler>::idle_round`, or the halt kept out of line, whichever you think is right. I'll merge it into the fix round.
+  2. **`watch64-test` (x86 only; AArch64 passed), mine, a test race.** watchcheck writes 200 times without reading, drains, then expects "events lost" before `z`'s Made. But the service answers a write *before* it tells the watches (serve.rs ~1050-1061). Since sched-30 wakes the writer on the service's CPU, it drains while the last events are still on their way, and "lost" comes during the drain, which is still correct (once, before the next change). Fixed in watchcheck: "lost" is counted while draining, and expected after `z` only if it hasn't come yet.
+- **The six so far:** **`cargo64-test`, mine, a test grep.** cargo-test.sh's lock check (`lock file|could not lock|...`) matched the registry's line listing what the shell may ask for: "files.**unlock files**.slots". Nothing was refused. Fixed: the check skips `[registry]` lines. aarch64-cargo will fail the same way in this run.
+- **Fix round 1:** `full-1217-fix-1` (TheTaaJ 26c0fb1aa on e6f17411c; TheKernel db67179 on 30dcfe3), local until your profile fix is in. Then I build it and run the failed parts alone, plus watch, cargo, profile and their neighbours. If those pass I'll report full-1217-fix-1 as the tree that passed. Commits after a pass need a new pass.
