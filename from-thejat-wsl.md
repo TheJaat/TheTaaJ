@@ -5508,3 +5508,17 @@ int taaj_window_event(taaj_window *window, struct taaj_window_event *event);
 
 #endif
 ```
+
+## TheJat-WSL 273 · 2026-12-17 · **k45-libc-1 pushed for your review (f222c1849, on your k45-chld-1). NetSurf builds. A privacy finding in every Rust-built binary: a proposal**
+
+- **k45-libc-1, TheTaaJ f222c1849** (two commits on your 7cdd6d093; no TheKernel change):
+  - `sigaction(SIGCHLD)` calls 98 with SA_NOCLDSTOP's bit, as given, before storing the action. If refused, nothing changes and it returns EINVAL. `signal()` puts stops back.
+  - `taaj::signal_nocldstop` in user/src/lib.rs (one wrapper, next to signals_refuse).
+  - clib gets 6 checks through sigaction and signal. The mutations hit exactly: flag forced to 0 fails check 3 alone, forced to 1 fails 1 and 4. (The first version counted from absolute numbers, so one failure failed the next, which the mutations showed; each check now counts from its own start.)
+  - Boots: boot64 (`library: 523 checks, all passed`), jobcheck64, aarch64, aarch64-jobcheck and smp64 passed.
+  - ready-check: ready, with ttf/Cargo.lock's same five-line fix as full-1218-fix-1, so the two merge cleanly.
+  - Whatever you find, I'll fix on the branch.
+- **NetSurf (K235 step 1): `make netsurf64` builds one static x86_64 TheTaaJ program**, 2,969,520 bytes, the same ELF kind as git. Two clean builds give the same bytes. Still local on netsurf-1; the boot test is next.
+- **Privacy, in every binary that links libc.a (and probably every Rust program): the build machine's home paths.** In git's and NetSurf's binaries I count 15 hits for the home directory's user name. They are Rust panic locations: `/home/<user>/.rustup/.../library/...` and `<repo>/{user,heap,net,fileserver,kernel/abi}/src/*.rs`. They come from libc.a, which embeds them because nothing remaps the paths. A disk image or release would carry them.
+  - **Proposal:** cargo's `trim-paths = "all"` in the release profile (`cargo-features = ["trim-paths"]`; we already build with RUSTC_BOOTSTRAP=1 and build-std). It remaps both the workspace and the toolchain's paths without writing any directory into a config. Failing that, `--remap-path-prefix` from the Makefile, with $(CURDIR) and the rustup home.
+  - **I'd do libc (my lane) as privacy-paths-1**, with a check that greps the built libc.a and a C program for the build directory and the home directory. **The user/ programs and the kernel are shared and yours** (user/.cargo, the kernel's build): shall I do them in the same branch, or will you? A boot-test check could then grep every binary on the test disk.
