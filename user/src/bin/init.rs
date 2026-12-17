@@ -916,6 +916,21 @@ const HIBERNATE_SECONDS: u64 = 300;
 /// keyring.hibernate, the files, system.debug, init.services. No
 /// registry channel and no screen.
 fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Option<i64> {
+    let process = start_hibernate(launcher, handed, what)?;
+    let ended = matches!(taaj::object_wait_until(&[process], taaj::ticks() + HIBERNATE_SECONDS * TICKS_PER_SECOND), Ok(Some(_)));
+    let code = if ended {
+        taaj::wait_any(&[process]).ok().map(|(_, code)| code)
+    } else {
+        let _ = taaj::kill(process);
+        None
+    };
+    let _ = taaj::close(process);
+    code
+}
+
+/// Starts `hibernate WHAT --keyring` as `hibernate_by_keyring` says, and
+/// gives back its process, not waited for.
+fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Option<Handle> {
     let (arguments_tx, arguments_rx) = taaj::channel_create().ok()?;
     let mut line = [0u8; 32];
     let tail = b"\0--keyring\0";
@@ -926,22 +941,27 @@ fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> 
     let grants = [(arguments_rx, RECEIVE), (handed.keyring, SEND), (handed.files, SEND), (handed.system, abi::rights::ALL), (handed.services, SEND)];
     let started = start(launcher, "hibernate", &grants, abi::startup::ARGUMENTS);
     let _ = taaj::close(arguments_rx);
-    let process = match started {
-        Ok(process) => process,
+    match started {
+        Ok(process) => Some(process),
         Err(error) => {
             println!("[init] could not start hibernate: {error:?}");
-            return None;
+            None
         }
-    };
-    let ended = matches!(taaj::object_wait_until(&[process], taaj::ticks() + HIBERNATE_SECONDS * TICKS_PER_SECOND), Ok(Some(_)));
-    let code = if ended {
-        taaj::wait_any(&[process]).ok().map(|(_, code)| code)
-    } else {
-        let _ = taaj::kill(process);
-        None
-    };
-    let _ = taaj::close(process);
-    code
+    }
+}
+
+/// At boot (k245-user-1, K245): starts `hibernate resume --keyring` and
+/// does not wait for it. With no image (nearly every boot) it ends at
+/// once and says nothing; with one, it waits itself for the log-in of
+/// the user whose session the image is (keyd's WaitUser), then resumes
+/// it. init does not look for the image itself: a question to the file
+/// service would wait on fs, and fs's own start waits on init (it takes
+/// back what it kept, K146) - both stood still until the question timed
+/// out (the first try of this step).
+fn resume_if_hibernated(launcher: Handle, handed: &Hibernation) {
+    if let Some(process) = start_hibernate(launcher, handed, b"resume") {
+        let _ = taaj::close(process);
+    }
 }
 
 /// `pkgboot`'s channel (J102): init's end, to say "up" once the start
@@ -3135,6 +3155,13 @@ fn main() -> i64 {
         println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
         audit(core::str::from_utf8(line.as_bytes()).unwrap_or("init: started again").trim_start_matches("[init] "));
     }
+    // A hibernated session (k245-user-1): its resume started, to wait
+    // for its user's log-in. Not when init was started again (the
+    // machine is running, not booting) nor in a recovery start.
+    if !recovering && !recovery {
+        let handed = Hibernation { keyring: keyring_hibernate_out, files: files_out, system: system_debug, services: services_out };
+        resume_if_hibernated(launcher, &handed);
+    }
     // Everything has started: this kernel came up (K132). If the loader
     // said which it is, `kernels` marks it good - the one being tried
     // becomes the one booted from now on. Not in a recovery start.
@@ -3478,6 +3505,13 @@ fn main() -> i64 {
                     Some(0) => {
                         println!("[init] power asks to hibernate: the image is written - switching off");
                         shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
+                    }
+                    // The machine was resumed from this image (k245-user-1):
+                    // the drivers restarted here, as `hibernate` asks
+                    // when the shell started it.
+                    Some(taaj::HIBERNATE_RESUMED_EXIT) => {
+                        let restarted = restart_after_resume(&mut services, &launch, false);
+                        println!("[init] resumed from the hibernation image: {restarted}");
                     }
                     Some(code) => println!("[init] power asks to hibernate: hibernate ended with code {code} - no image, staying on"),
                     None => println!("[init] power asks to hibernate: hibernate could not be started or did not end in time - staying on"),

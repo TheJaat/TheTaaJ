@@ -2069,6 +2069,16 @@ hibernate64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_LOG).disk $(HIBERNATE64_LOG)
 	@echo "hibernate64-test passed"
 
+# K245's resume after log-in (k245-user-1): ann's session hibernated by
+# the power button, sealed with her own ring; at the next boot bob's
+# log-in resumes nothing, ann's resumes it (hibernate-user-test.sh).
+HIBERNATE_USER64_LOG = $(BUILD_DIR)/hibernate-user64.log
+.PHONY: hibernate-user64-test
+hibernate-user64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(HIBERNATE_USER64_LOG).disk,65536)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-user-test.sh $(ISO64_IMG) $(HIBERNATE_USER64_LOG).disk $(HIBERNATE_USER64_LOG)
+	@echo "hibernate-user64-test passed"
+
 # The same through the UEFI loader (K135, k135-kaslr-3): it moves the
 # kernel's addresses to a random 2 MiB step on every boot, so the boot
 # that resumes runs its kernel elsewhere than the one that hibernated -
@@ -6036,6 +6046,7 @@ TEST64_PARTS = \
 	aarch64-log-test \
 	top64-test \
 	hibernate64-test \
+	hibernate-user64-test \
 	hibernate64-uefi-test \
 	aarch64-top-test \
 	sysinfo64-test \

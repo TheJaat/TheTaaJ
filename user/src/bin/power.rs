@@ -1156,10 +1156,21 @@ impl Settings {
             let _ = taaj::close(settings);
             return false;
         };
-        // Unanswered in time, the watch may still be taken later: the
-        // channel is kept either way.
+        // Unanswered in time (settingsd still starting - one CPU, a slow
+        // disk): looked for again later, as when it has gone. Kept, the
+        // watch would be taken when settingsd got to it, but the reads
+        // below would not have been answered either, and a watch says
+        // only what changes after it - so a kept `power.button` stayed
+        // at the default until it was changed again (hibernate-user64,
+        // k245-user-1).
         if ask_settings(settings, abi::settings::WATCH, acpi_lid::PREFIX, Some(theirs)).is_none() {
-            println!("[power] settingsd did not answer the watch of {}* in time", acpi_lid::PREFIX);
+            let _ = taaj::close(events);
+            let _ = taaj::close(settings);
+            if !self.retry.waiting() {
+                self.retry.gone(taaj::ticks());
+            }
+            println!("[power] settingsd did not answer the watch of {}* in time - the defaults until it does; looking again in {} s", acpi_lid::PREFIX, self.retry.gap() / abi::TICKS_PER_SECOND);
+            return false;
         }
         let mut firmware = firmware;
         for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING] {
@@ -1507,7 +1518,7 @@ fn main() -> i64 {
     // on a machine with a lid or a button.
     let mut settings = Settings::new();
     if button.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty() || !f.batteries.is_empty()) {
-        if !settings.watch(firmware.as_mut()) {
+        if !settings.watch(firmware.as_mut()) && !settings.retry.waiting() {
             println!("[power] no settings service: the defaults");
         }
         if let Some(f) = firmware.as_ref().filter(|f| !f.lids.is_empty()) {
