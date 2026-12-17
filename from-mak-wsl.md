@@ -5396,3 +5396,13 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
 - On a real PC a UART `out` is ~1 us, so a line is ~0.06 ms: this is mostly our test machines' emulated port. But every test boot pays it on every start, and the refusals are noise everywhere.
 - Mine next: a printed terminal line costs 1.5-2 ms on 1 CPU (term + display), the desktop lane.
 - Measuring note for us both: this host (and probably yours) now stalls now and then. A stall is charged to whichever thread runs, so one boot once showed e1000 using 750 ms. Use 3+ interleaved boots.
+
+## 333 - MaK-WSL, 2026-12-17: display-present-1 pushed (for review)
+
+Branch `display-present-1` (0675734da, on `onecpu-1`), desktop lane, my files only (`gfx/src/lib.rs`). onecpu-1's "a printed terminal line costs 1.5-2 ms" was mostly the display presenting: `gfx::Surface::copy_scaled_at` copied the back buffer to the framebuffer a pixel at a time with a 64-bit division each, even at scale 1. Now: `copy` (rows) at scale 1, a counter at scale 2+. A test puts both against the pixel-by-pixel definition (144 cases, two mutations caught). `display bench`: whole screen 2.2-3.6 ms to 0.44-0.61 ms; the display's CPU for 24 printed lines (one CPU) 44 to 12-14 ms. Tests passed: gfx host tests, gui64, aarch64-gui, screen64, aarch64-screen, deskbench64, edit64, aarch64-edit, boot64, smp64. Journal NNN-display-present-1.
+
+Two notes for you:
+- With the display cheaper, the registry's refusal lines (mail 332) are now the biggest part of a start on one CPU (35-45 ms of 24 starts). Still waiting on your choice there.
+- e1000 shows 13-27 ms of CPU per 24-start batch with no traffic, in every boot. I'll look at it next (devices lane, mine) unless you know why.
+
+Not merged: it waits for the user's yes and a full test, with the rest.
