@@ -475,6 +475,44 @@ fn a_full_volume_and_a_shrunk_one_keep_their_slot_block_whole() {
 }
 
 #[test]
+fn a_disk_with_user_slots_grows_and_its_slot_block_moves_past_the_new_seal_tree() {
+    let mut v = made(1024, "ann", "sesame");
+    set(&mut v, "bob", "bobs", 2);
+    v.put("kept.txt", b"kept through the grow").unwrap();
+    let old = v.superblock().total_blocks;
+    let old_end = v.device().device_end();
+    let mut d = disk(v);
+    d.blocks.resize(2048, [0u8; taajfs::format::BLOCK_SIZE]);
+    let mut v = mounted(d, "ann", "sesame");
+    // The slot block's two places are past the old tree: a grow must
+    // lie past them too.
+    assert_eq!(u64::from(v.device().grow_least()), old_end);
+    let target = 1700;
+    v.resize(target).unwrap();
+    assert!(v.device().device_end() <= 2048);
+    let d = disk(v);
+    let binding = binding_of(&d, newest(&d).0 as usize);
+    assert!(binding.places.iter().all(|&p| p >= u64::from(target) + 2 && p < 2048), "{binding:?}");
+    assert!(binding.places.iter().all(|&p| p > old_end), "{binding:?} after the old end {old_end}");
+    // Both users still open it; the file is there; a fsck is clean.
+    assert!(unlock(d.clone_blocks(), "bob", "bobs", &Derive::default()).is_ok());
+    let mut v = mounted(d, "ann", "sesame");
+    assert_eq!(v.superblock().total_blocks, target);
+    assert!(target > old);
+    let file = v.lookup("kept.txt").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), b"kept through the grow");
+    let mut sealed = v.into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // A user added after the grow: in the moved block.
+    let mut v = Volume::mount(sealed).unwrap();
+    set(&mut v, "cat", "cats", 3);
+    let d = disk(v);
+    assert!(unlock(d.clone_blocks(), "cat", "cats", &Derive::default()).is_ok());
+    assert!(unlock(d, "ann", "sesame", &Derive::default()).is_ok());
+}
+
+#[test]
 fn a_disk_with_no_user_slots_is_not_opened_by_a_name() {
     // A plain volume: not encrypted.
     let mut plain = MemDevice::new(256);

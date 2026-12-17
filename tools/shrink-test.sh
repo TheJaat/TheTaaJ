@@ -20,7 +20,7 @@
 # the volume OLD blocks, high in the live tree and the snapshot, the
 # clone's file, the file written there, fsck clean.
 #
-# Then an encrypted volume (shrink-2), on a second disk: made here with
+# Then an encrypted volume (shrink-2, grow-crypt-1), on a second disk: made here with
 # a key whose slot is the key ring's (keyd:disk), filled so that `high`
 # lies past where it will end. A second boot, on two CPUs: the key ring
 # unlocked, the key taken in, mnt mounts the volume at /mnt; `shrinkfs
@@ -129,10 +129,15 @@ printf 'shrink-passphrase\n' > "$LOG.pass"
 rm -f "$LOG.pass"
 SMALL=4096
 NEAR=$(( TOTAL - 20 ))
+# Grown back by too little for the new seal tree to lie past the old
+# one (grow-crypt-1); then as far as the disk holds: TOTAL again.
+LITTLE=$(( SMALL + 10 ))
 KEYS="see:[shell],ready see:[keyd],ready $(names 'keyring unlock < pass') ret see~~:keyring:,unlocked \
 $(names 'keyring import seal disk /disk.key') ret see~~:keyd's $(names 'rm /disk.key') ret ~ \
 $(names "shrinkfs /mnt $NEAR") ret ~ $(names "shrinkfs /mnt $SMALL") ret ~ $(names 'wc /mnt/high') ret ~ \
-$(names 'write /mnt/after.txt written after the encrypted shrink') ret ~ $(names 'cat /mnt/after.txt') ret ~ $(names 'echo == end ==') ret ~"
+$(names 'write /mnt/after.txt written after the encrypted shrink') ret ~ $(names 'cat /mnt/after.txt') ret ~ \
+$(names "growfs /mnt $LITTLE") ret ~ $(names 'growfs /mnt') ret ~ $(names 'wc /mnt/high') ret ~ \
+$(names 'write /mnt/grown.txt written after the encrypted grow') ret ~ $(names 'cat /mnt/grown.txt') ret ~ $(names 'echo == end ==') ret ~"
 echo "Booting $ARCH on two CPUs: shrinkfs on an encrypted volume mounted with the key ring's key (log: $LOG2)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$KEYS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$VOLUME,format=raw,if=none,id=m0 -device virtio-blk-pci,drive=m0" \
@@ -153,21 +158,27 @@ said2 "^shrinkfs: /mnt: $TOTAL -> $SMALL blocks\$" "shrinkfs did not make the en
 said2 "\\[mnt\\] the volume shrunk: $TOTAL -> $SMALL blocks" "mnt did not say it shrank"
 said2 "^/mnt/high: $lines lines, $words words, $bytes bytes\$" "high did not read whole after the shrink"
 said2 '^written after the encrypted shrink$' "a file written after the shrink did not read back"
+said2 "^growfs: /mnt: $LITTLE blocks is not bigger than the volume \\(encrypted: not by enough" "a grow by too little for the seal tree was not refused"
+said2 "^growfs: /mnt: $SMALL -> $TOTAL blocks\$" "growfs did not make the encrypted volume $TOTAL blocks again"
+said2 "\\[mnt\\] the volume grown: $SMALL -> $TOTAL blocks" "mnt did not say it grew"
+said2 '^written after the encrypted grow$' "a file written after the grow did not read back"
+[ "$(grep -ac "^/mnt/high: $lines lines, $words words, $bytes bytes\$" "$LOG2.text")" -ge 2 ] || fail "encrypted: high did not read whole after the grow"
 
 # Here: the volume as TheTaaJ left it, with its key.
 "$TFSTOOL" --key-file "$KEY" fsck "$VOLUME" > "$LOG2.fsck" 2>&1 || { cat "$LOG2.fsck"; fail "encrypted: fsck found the volume damaged"; }
 "$TFSTOOL" --key-file "$KEY" dump "$VOLUME" > "$LOG2.dump" 2>&1 || fail "encrypted: tfstool could not dump the volume"
 live=$(sed -n 's/^live: slot \([AB]\),.*/\1/p' "$LOG2.dump")
 total=$(sed -n "s/^  slot $live: .*total \([0-9][0-9]*\)\$/\1/p" "$LOG2.dump")
-[ "$total" = "$SMALL" ] || fail "encrypted: the volume is ${total:-?} blocks, not $SMALL"
+[ "$total" = "$TOTAL" ] || fail "encrypted: the volume is ${total:-?} blocks, not $TOTAL (shrunk to $SMALL, then grown)"
 "$TFSTOOL" --key-file "$KEY" get "$VOLUME" high | cmp -s - "$LOG.high" || fail "encrypted: high on the volume is not what was put"
 [ "$("$TFSTOOL" --key-file "$KEY" get "$VOLUME" after.txt)" = "written after the encrypted shrink" ] || fail "encrypted: after.txt is not on the volume"
+[ "$("$TFSTOOL" --key-file "$KEY" get "$VOLUME" grown.txt)" = "written after the encrypted grow" ] || fail "encrypted: grown.txt is not on the volume"
 "$TFSTOOL" ls "$VOLUME" 2>&1 | grep -q 'is encrypted' || fail "encrypted: tfstool read the volume without its key"
 head -c 32 /dev/urandom > "$KEY.other"
 "$TFSTOOL" --key-file "$KEY.other" ls "$VOLUME" 2>&1 | grep -q 'opens none of the volume' || fail "encrypted: another key was not refused after the shrink"
-for text in 'written after the encrypted' 'of the file past the end' 'after.txt'; do
+for text in 'written after the encrypted' 'of the file past the end' 'after.txt' 'grown.txt'; do
     grep -aqF "$text" "$VOLUME" && fail "encrypted: \"$text\" is on the disk in the clear"
 done
 rm -f "$LOG.high" "$KEY" "$KEY.other" "$VOLUME"
-echo "shrink: on $ARCH, two CPUs - an encrypted volume mounted with the key ring's key, $TOTAL -> $SMALL blocks online, its seal tree moved; refused by too little; read back here with its key, clean, another refused, nothing in the clear"
+echo "shrink: on $ARCH, two CPUs - an encrypted volume mounted with the key ring's key, $TOTAL -> $SMALL -> $TOTAL blocks online, its seal tree moved each way; refused by too little each way; read back here with its key, clean, another refused, nothing in the clear"
 exit 0

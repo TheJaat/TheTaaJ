@@ -149,6 +149,10 @@ pub enum Error {
     /// to move inside the old end (shrink-2): the most blocks it may be
     /// made smaller to.
     SealRoom(u32),
+    /// An encrypted volume grown too little (grow-crypt-1): its new seal
+    /// tree is written past the old one before the switch, so it is made
+    /// at least this many blocks.
+    SealGrowth(u32),
 }
 
 impl fmt::Display for Error {
@@ -180,6 +184,7 @@ impl fmt::Display for Error {
             Error::Encrypted(why) => write!(f, "not done on an encrypted volume: {why}"),
             Error::InClone(why) => write!(f, "not done inside a clone: {why}"),
             Error::SealRoom(most) => write!(f, "an encrypted volume's seal tree moves inside its old end: it is made {most} blocks or fewer"),
+            Error::SealGrowth(least) => write!(f, "an encrypted volume's new seal tree is written past its old one: it is grown to {least} blocks or more"),
         }
     }
 }
@@ -3620,7 +3625,8 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// How many blocks the device holds now, if it can say (fstools-1:
-    /// what a volume may grow to).
+    /// what a volume may grow to). An encrypted volume's: the most it may
+    /// grow to with its seal tree after it (grow-crypt-1).
     pub fn device_blocks(&mut self) -> Option<u32> {
         self.device.blocks()
     }
@@ -4327,10 +4333,15 @@ impl<D: BlockDevice> Volume<D> {
         if total == self.sb.total_blocks {
             return Ok(());
         }
-        if self.encrypted() {
-            if total > self.sb.total_blocks {
-                return Err(Error::Encrypted("not grown: its seal tree is after its last block, and moving it out is not done"));
+        if self.encrypted() && total > self.sb.total_blocks {
+            // Its new seal tree is written past the old one first
+            // (grow-crypt-1): checked before anything is written. No block
+            // moves, so per-user keys are no matter.
+            let least = self.device.grows_from().unwrap_or(0);
+            if total < least {
+                return Err(Error::SealGrowth(least));
             }
+        } else if self.encrypted() {
             // Per-user keys (K184): moving a user's blocks would need their
             // key, and must keep it; not done.
             if self.has_user_keys() {
@@ -4655,9 +4666,10 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         if total > old {
-            // The device has them: its last block reads.
-            let mut block = empty_block();
-            self.device.read_block(total - 1, &mut block).map_err(Error::Device)?;
+            // The device has them: its last block reads (`grow_own`'s
+            // default) - or, encrypted, the last of the seal tree for the
+            // new size, past the old tree (grow-crypt-1).
+            self.device.grow_own(total).map_err(Error::Device)?;
         }
         if total < old {
             self.device.shrink_own(total).map_err(Error::Device)?;
@@ -4669,7 +4681,15 @@ impl<D: BlockDevice> Volume<D> {
         self.used = self.used.resized(total as usize);
         self.used_count = self.used.count();
         let version = self.sb.version;
+        // An encrypted volume grown: nothing this commit writes - the
+        // free map's blocks - goes at or past the old end, where the
+        // committed seal tree still is until the superblock switches.
+        let ceiling = self.ceiling;
+        if total > old && self.encrypted() {
+            self.ceiling = self.ceiling.min(old);
+        }
         let result = self.commit_as(self.committed_root(), version);
+        self.ceiling = ceiling;
         if result.is_err() {
             (self.sb, self.used, self.used_count, self.fresh) = saved;
             self.names.keep_used(&self.used); // what the resize took is free again (`NameCache`)

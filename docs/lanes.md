@@ -267,7 +267,6 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 |---|---|---|
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
 | J114 | 3 | Snapshots and clones: a commit's root kept, named and read-only - nearly free with copy-on-write. First of this lane's 2026-12-09 items |
-| J118 | 3 | Bigger limits and resizing: names up to 255 bytes, the free map past 32 GiB, a volume grown in place |
 | J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change. Step 0 on `smallfiles-1`: measured; the block checksum made faster |
 
 Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.

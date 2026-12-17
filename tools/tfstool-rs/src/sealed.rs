@@ -267,6 +267,12 @@ impl BlockDevice for Disk {
     fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
         each!(self, d => d.shrink_own(total))
     }
+    fn grows_from(&mut self) -> Option<u32> {
+        each!(self, d => d.grows_from())
+    }
+    fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
+        each!(self, d => d.grow_own(total))
+    }
 }
 
 impl KeySlots for Disk {

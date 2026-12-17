@@ -448,6 +448,14 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
         self.device.shrink_own(total)
     }
+
+    fn grows_from(&mut self) -> Option<u32> {
+        self.device.grows_from()
+    }
+
+    fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
+        self.device.grow_own(total)
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
-# growfs (fstools-1): asks the file service about the volume a path is on.
-# The volume is the files service's: that is all it needs.
+# growfs (fstools-1): asks the file service about the volume a path is on:
+# the files service's, or a disk mnt has mounted (grow-crypt-1: an
+# encrypted volume at /mnt, as shrinkfs reaches it).
 uses files
+uses mnt

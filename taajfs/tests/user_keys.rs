@@ -285,3 +285,33 @@ fn a_loaded_users_key_is_told_from_another() {
     let mut plain = made(&crypto, false);
     assert_eq!(plain.device_mut().user_key_is(ann, &[0xA1; 32]), None);
 }
+
+/// A volume with per-user keys grows (grow-crypt-1): no block moves, so
+/// ann's files stay sealed with her key - read with it loaded, Locked
+/// without - and the blocks added take her key as any other.
+#[test]
+fn a_volume_with_per_user_keys_grows_and_its_users_files_keep_their_keys() {
+    let crypto = crypto();
+    let v = homes(&crypto);
+    let diary = b"ann's diary, page one. ".repeat(400);
+    let mut d = v.into_device().into_inner();
+    d.blocks.resize(4096, [0u8; taajfs::format::BLOCK_SIZE]);
+    let sealed = Sealed::open(d, crypto.clone(), |name, _, wrapped| (name == KEY_NAME).then(|| unwrap(wrapped)).flatten()).unwrap();
+    let mut v = Volume::mount(sealed).unwrap();
+    v.resize(3000).unwrap();
+    assert!(matches!(read(&mut v, "home/ann/diary.txt"), Err(Error::Locked)));
+    v.device_mut().add_user_key(ANN, &ANN_KEY);
+    assert_eq!(read(&mut v, "home/ann/diary.txt").unwrap(), diary);
+    // Her home filled past the old end: those blocks are hers too.
+    let big = b"ann's long letter ".repeat(500_000);
+    v.put("home/ann/letter.txt", &big).unwrap();
+    let mut v = remounted(&crypto, v);
+    assert_eq!(v.superblock().total_blocks, 3000);
+    assert!(matches!(read(&mut v, "home/ann/letter.txt"), Err(Error::Locked)));
+    assert_eq!(read(&mut v, "public.txt").unwrap(), b"anyone may read this ".repeat(300));
+    v.device_mut().add_user_key(ANN, &ANN_KEY);
+    assert_eq!(read(&mut v, "home/ann/letter.txt").unwrap(), big);
+    assert!(!contains(&raw(&v), b"ann's long letter"));
+    let report = taajfs::check::check(&mut v.into_device()).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+}

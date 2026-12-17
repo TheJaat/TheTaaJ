@@ -56,6 +56,15 @@ fn main() -> i64 {
             println!("growfs: {path}: {old} -> {new} blocks");
             0
         }
+        // An encrypted volume grown by too little (grow-crypt-1): its new
+        // seal tree is written past the old one first.
+        Err(taaj::files::FileError::Refused(fileserver::protocol::Status::BadRequest)) if blocks.is_some() => {
+            eprintln!(
+                "growfs: {path}: {} blocks is not bigger than the volume (encrypted: not by enough for its new seal tree to lie past the old one)",
+                blocks.unwrap_or(0)
+            );
+            2
+        }
         Err(error) => {
             eprintln!("growfs: {path}: {}", error.describe());
             2

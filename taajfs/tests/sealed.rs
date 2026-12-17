@@ -458,7 +458,9 @@ fn no_block_key_is_used_twice_over_long_runs_remounts_cuts_and_a_cloned_disk() {
 fn what_an_encrypted_volume_does_not_do_it_says() {
     let crypto = Test::new();
     let mut v = made(&crypto, 512);
-    assert!(matches!(v.resize(600), Err(Error::Encrypted(_))), "grown");
+    // Grown past its device: the seal tree for 600 blocks has no room.
+    assert!(matches!(v.resize(600), Err(Error::Device(_))), "grown");
+    assert_eq!(v.superblock().total_blocks, made(&crypto, 512).superblock().total_blocks);
     assert!(matches!(v.trim(), Err(Error::Encrypted(_))));
     assert_ne!(v.superblock().features() & FEATURE_ENCRYPTED, 0);
     // With TRIM asked for, it runs.
@@ -831,9 +833,11 @@ fn an_encrypted_volume_shrinks_its_seal_tree_moved_inside_the_old_end() {
     let old = v.superblock().total_blocks;
     let most = v.device().shrink_limit();
     assert!(most < old && most > old - 100, "the seal tree's room: {most} of {old}");
-    // Too little smaller: refused, and nothing changed; nor grown.
+    // Too little smaller: refused, and nothing changed; nor grown by
+    // too little for the new tree to lie past the old (grow-crypt-1).
     assert!(matches!(v.resize(most + 1), Err(Error::SealRoom(m)) if m == most));
-    assert!(matches!(v.resize(old + 10), Err(Error::Encrypted(_))));
+    let least = v.device().grow_least();
+    assert!(matches!(v.resize(old + 10), Err(Error::SealGrowth(l)) if l == least));
     assert_eq!(v.superblock().total_blocks, old);
     // Over blocks in use: they are moved, then the tree.
     let target = 1200;
@@ -965,6 +969,236 @@ fn an_encrypted_volume_with_copies_or_one_seal_copy_shrinks_too() {
     v.resize(600).unwrap();
     let mut v = mounted(&crypto, disk(v)).unwrap();
     assert_eq!(v.superblock().total_blocks, 600);
+    assert_eq!(v.device().seal_copies().0, 1);
+    assert_eq!(tree(&mut v).unwrap().get("one.txt"), Some(&pattern(100_000, 1)));
+}
+
+/// `disk` on a device `blocks` long: the volume as it was, the device
+/// grown under it (a disk image made longer, a partition moved out).
+fn on_bigger(disk: &MemDevice, blocks: usize) -> MemDevice {
+    let mut d = disk.clone_blocks();
+    d.blocks.resize(blocks, [0u8; BLOCK_SIZE]);
+    d
+}
+
+#[test]
+fn an_encrypted_volume_grows_its_seal_tree_written_past_the_old_one() {
+    let crypto = Test::new();
+    let start = on_bigger(&disk(filled(&crypto)), 4096);
+    let before = read_whole(&crypto, start.clone_blocks()).unwrap();
+    let old_pieces = pieces(&crypto, &start);
+    let mut v = mounted(&crypto, start.clone_blocks()).unwrap();
+    let old = v.superblock().total_blocks;
+    let least = v.device().grow_least();
+    assert_eq!(u64::from(least), v.device().device_end(), "past the old tree");
+    assert!(least > old && least < old + 100, "{least} after {old}");
+    // Too little bigger: refused, nothing changed. Past the device: no room.
+    assert!(matches!(v.resize(least - 1), Err(Error::SealGrowth(l)) if l == least));
+    assert!(matches!(v.resize(4000), Err(Error::Device(_))), "the tree for 4000 blocks is past 4096");
+    assert_eq!(v.superblock().total_blocks, old);
+    // What it may grow to, as the file service's growfs asks.
+    let most = BlockDevice::blocks(v.device_mut()).unwrap();
+    assert_eq!(Some(most), volume_blocks(4096).map(|(total, _)| total));
+    let target = 3000;
+    let free = v.free_blocks();
+    v.resize(target).unwrap();
+    assert_eq!(v.superblock().total_blocks, target);
+    assert_eq!(v.device().blocks(), target);
+    assert!(v.free_blocks() >= free + (target - old), "{} free, {free} before", v.free_blocks());
+    // The new room used: more than the old volume held in all.
+    v.put("docs/after-grow.bin", &pattern(9_000_000, 8)).unwrap();
+    let d = disk(v);
+    assert!(d.blocks[usize::try_from(least).unwrap()..3000].iter().any(|b| b.iter().any(|&x| x != 0)), "the old tree's blocks written as the volume's");
+    // Remounted: the new size, the same files, a fsck clean.
+    assert_eq!(size_of(&crypto, &d), target);
+    let mut got = read_whole(&crypto, d.clone_blocks()).unwrap();
+    assert_eq!(got.remove("docs/after-grow.bin"), Some(pattern(9_000_000, 8)));
+    assert_eq!(got, before);
+    let mut sealed = mounted(&crypto, d.clone_blocks()).unwrap().into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // Every piece of the new tree after the new end, every copy whole;
+    // nothing of the old tree's places reused by the new one.
+    let new_pieces = pieces(&crypto, &d);
+    for places in &new_pieces {
+        assert!(places.iter().all(|&p| p >= target && u64::from(p) < 4096), "{places:?}");
+    }
+    assert!(old_pieces.iter().flatten().all(|p| !new_pieces.iter().flatten().any(|q| q == p)));
+    let (counts, d) = scrub_seals(&crypto, d);
+    assert!(counts.pieces > 0);
+    assert_eq!((counts.mended, counts.lost), (0, 0));
+    for text in [&b"the plaintext no disk"[..], &pattern(9_000_000, 8)[8192..8256]] {
+        assert!(!contains(&raw(&d), text), "{} in the clear", String::from_utf8_lossy(text));
+    }
+    assert_eq!(opens_with(&crypto, &d, &[9; 32]), None);
+    // Grown again, as far as the device holds; then made smaller again.
+    let mut v = mounted(&crypto, d).unwrap();
+    let most = BlockDevice::blocks(v.device_mut()).unwrap();
+    assert!(most > v.device().grow_least(), "{most}");
+    v.resize(most).unwrap();
+    assert!(v.device().device_end() <= 4096);
+    assert_eq!(BlockDevice::blocks(v.device_mut()), Some(most), "nothing more to grow to");
+    v.delete("docs/after-grow.bin").unwrap();
+    let smaller = v.device().shrink_limit() - 20;
+    v.resize(smaller).unwrap();
+    let d = disk(v);
+    assert_eq!(size_of(&crypto, &d), smaller);
+    assert_eq!(read_whole(&crypto, d).unwrap(), before);
+    assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
+}
+
+#[test]
+fn a_cut_at_every_write_of_an_encrypted_grow_leaves_the_old_size_or_the_new() {
+    let crypto = Test::new();
+    // Blocks in use up to the end: every leaf of the tree written.
+    let start = on_bigger(&high(&crypto), 4096);
+    let least = mounted(&crypto, start.clone_blocks()).unwrap().device().grow_least();
+    // The least grow - the new tree just past the old one's last place -
+    // and a bigger one.
+    for target in [least, 3000] {
+        cut_through_a_grow(&crypto, &start, target);
+    }
+}
+
+fn cut_through_a_grow(crypto: &Test, start: &MemDevice, target: u32) {
+    let crypto = crypto.clone();
+    let start = start.clone_blocks();
+    let before = read_whole(&crypto, start.clone_blocks()).unwrap();
+    let old = size_of(&crypto, &start);
+    let grow: &dyn Fn(&mut Volume<Disk>) -> taajfs::volume::Result<()> = &|v| v.resize(target);
+    let mut whole = start.clone_blocks();
+    whole.writes_left = Some(usize::MAX);
+    let mut v = mounted(&crypto, whole).unwrap();
+    grow(&mut v).unwrap();
+    let mut d = disk_of(v);
+    let total = usize::MAX - d.writes_left.take().unwrap();
+    let mut sizes = BTreeMap::new();
+    for allowed in 0..=total {
+        let d = cut(&crypto, &start, allowed, grow);
+        let size = size_of(&crypto, &d);
+        assert!(size == old || size == target, "cut after {allowed} of {total}: {size} blocks");
+        *sizes.entry(size).or_insert(0) += 1;
+        let got = read_whole(&crypto, d.clone_blocks()).unwrap_or_else(|e| panic!("cut after {allowed} of {total}: {e}"));
+        assert_eq!(got, before, "cut after {allowed} of {total}");
+        // Every few cuts, and around the switch: written on, grown again
+        // (or still), and found sound.
+        if allowed % 8 == 0 || allowed + 3 >= total {
+            let mut v = mounted(&crypto, d).unwrap();
+            v.put("after-the-cut.txt", b"written on").unwrap();
+            v.resize(target).unwrap();
+            let mut sealed = v.into_device();
+            let report = taajfs::check::check(&mut sealed).unwrap();
+            assert!(report.problems.is_empty(), "cut after {allowed}: {:?}", report.problems);
+            let mut v = Volume::mount(sealed).unwrap();
+            assert_eq!(v.superblock().total_blocks, target);
+            assert_eq!(tree(&mut v).unwrap().get("after-the-cut.txt").map(Vec::as_slice), Some(&b"written on"[..]));
+        }
+    }
+    println!("an encrypted grow to {target}: {total} writes, each cut: {sizes:?}");
+    assert!(sizes.get(&old).is_some() && sizes.get(&target).is_some());
+    assert!(total >= 20, "every leaf and node of the new tree, in both copies: {total} writes");
+    assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
+}
+
+/// Grown past a node of the seal tree (102 leaves, 13056 blocks) and so
+/// a level more: the new tree's nodes made whole, none read from the
+/// old tree's places for leaves it never had.
+#[test]
+fn an_encrypted_volume_grows_past_a_node_of_its_seal_tree_and_gains_a_level() {
+    let crypto = Test::new();
+    let start = on_bigger(&disk(filled(&crypto)), 16384);
+    let before = read_whole(&crypto, start.clone_blocks()).unwrap();
+    let mut v = mounted(&crypto, start).unwrap();
+    let pieces_before = v.device_mut().committed_pieces().unwrap().len();
+    v.resize(15000).unwrap();
+    // The same leaves written, now under two nodes and a root above them.
+    assert_eq!(v.device_mut().committed_pieces().unwrap().len(), pieces_before + 2, "a level more");
+    v.put("docs/grown.txt", b"past a node of the seal tree").unwrap();
+    let d = disk(v);
+    assert_eq!(size_of(&crypto, &d), 15000);
+    let mut got = read_whole(&crypto, d.clone_blocks()).unwrap();
+    assert_eq!(got.remove("docs/grown.txt").as_deref(), Some(&b"past a node of the seal tree"[..]));
+    assert_eq!(got, before);
+    let (counts, d) = scrub_seals(&crypto, d);
+    assert_eq!((counts.mended, counts.lost), (0, 0));
+    let mut sealed = mounted(&crypto, d).unwrap().into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+}
+
+/// A device that cannot say how many blocks it holds (an image file):
+/// a grow it has no room for is refused by reading the new tree's last
+/// block, before anything is written.
+#[test]
+fn a_grow_with_no_room_on_a_device_that_cannot_say_its_size_writes_nothing() {
+    let crypto = Test::new();
+    let start = on_bigger(&disk(filled(&crypto)), 4096);
+    let failing = Failing { inner: start.clone_blocks(), bad: HashSet::new() };
+    let sealed = Sealed::open(failing, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let mut v = Volume::mount(sealed).unwrap();
+    let old = v.superblock().total_blocks;
+    // It cannot say: no growth offered (growfs then needs a number).
+    assert_eq!(BlockDevice::blocks(v.device_mut()), Some(old));
+    // The tree for 4000 blocks ends past 4096.
+    assert!(matches!(v.resize(4000), Err(Error::Device(_))));
+    assert_eq!(v.superblock().total_blocks, old);
+    let after = v.into_device().into_inner().inner;
+    assert!(after.blocks == start.blocks, "a refused grow wrote to the device");
+    // With room, the same device grows.
+    let failing = Failing { inner: after, bad: HashSet::new() };
+    let sealed = Sealed::open(failing, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let mut v = Volume::mount(sealed).unwrap();
+    v.resize(3000).unwrap();
+    assert_eq!(v.superblock().total_blocks, 3000);
+}
+
+#[test]
+fn an_encrypted_volume_with_copies_or_one_seal_copy_grows_too() {
+    let crypto = Test::new();
+    // Metadata copies (version 16): dropped, the volume grown, made again.
+    let mut v = mounted(&crypto, on_bigger(&disk(filled(&crypto)), 4096)).unwrap();
+    v.allow_copies().unwrap();
+    let before = tree(&mut v).unwrap();
+    v.resize(3200).unwrap();
+    let d = disk(v);
+    let mut v = mounted(&crypto, d).unwrap();
+    assert_eq!(v.superblock().total_blocks, 3200);
+    assert_ne!(v.superblock().features() & FEATURE_COPIES, 0);
+    assert_eq!(tree(&mut v).unwrap(), before);
+    let mut sealed = v.into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // Through a cache, as the file service mounts it, with writes held.
+    let d = sealed.into_inner();
+    let sealed = Sealed::open(on_bigger(&d, 6000), crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let mut v = Volume::mount(taajfs::Cache::new(sealed, 64)).unwrap();
+    v.put("through-the-cache.txt", b"held, then sealed").unwrap();
+    v.resize(4500).unwrap();
+    v.put("after.txt", b"after the second grow").unwrap();
+    let d = v.into_device().into_device().into_inner();
+    let mut v = mounted(&crypto, d).unwrap();
+    assert_eq!(v.superblock().total_blocks, 4500);
+    let got = tree(&mut v).unwrap();
+    assert_eq!(got.get("through-the-cache.txt").map(Vec::as_slice), Some(&b"held, then sealed"[..]));
+    assert_eq!(got.get("after.txt").map(Vec::as_slice), Some(&b"after the second grow"[..]));
+    assert_eq!(got.get("big.bin"), before.get("big.bin"));
+    let report = taajfs::check::check(&mut v.into_device()).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // A seal tree of one copy (crypto version 1) stays one.
+    let mut c = crypto.clone();
+    let mut master = [0u8; 32];
+    c.random(&mut master);
+    let wrapped = wrap(&mut c, &WRAPPING, &master);
+    let mut sealed = Sealed::create_with_copies(MemDevice::new(1024), c, 1024, &master, ID, KEY_NAME, &wrapped, 1).unwrap();
+    let total = sealed.blocks();
+    format_encrypted(&mut sealed, total, ID).unwrap();
+    let mut v = Volume::mount(sealed).unwrap();
+    v.put("one.txt", &pattern(100_000, 1)).unwrap();
+    let d = on_bigger(&disk(v), 2048);
+    let mut v = mounted(&crypto, d).unwrap();
+    v.resize(1800).unwrap();
+    let mut v = mounted(&crypto, disk(v)).unwrap();
+    assert_eq!(v.superblock().total_blocks, 1800);
     assert_eq!(v.device().seal_copies().0, 1);
     assert_eq!(tree(&mut v).unwrap().get("one.txt"), Some(&pattern(100_000, 1)));
 }

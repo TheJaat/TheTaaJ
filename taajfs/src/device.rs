@@ -208,6 +208,24 @@ pub trait BlockDevice {
         let _ = total;
         Ok(())
     }
+
+    /// The fewest blocks a volume on it may be grown to, if what the
+    /// device keeps after the volume's end must be written again past
+    /// itself first (grow-crypt-1: an encrypted volume's seal tree).
+    /// None, the default: any bigger size.
+    fn grows_from(&mut self) -> Option<u32> {
+        None
+    }
+
+    /// The volume is being made `total` blocks, bigger (grow-crypt-1):
+    /// the next superblock of that size is written with what the device
+    /// keeps after the end written again after the new end. The device
+    /// checks it has the room. A device that keeps nothing there: its
+    /// block `total - 1` must read, the default.
+    fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
+        let mut block = empty_block();
+        self.read_block(total - 1, &mut block)
+    }
 }
 
 /// What MemDevice leaves in a block it is told to discard: bytes no

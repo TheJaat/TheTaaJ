@@ -25,7 +25,8 @@
 //!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
-//!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
+//!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118);
+//!                                             an encrypted one's seal tree written past (--key-file, grow-crypt-1)
 //!   tfstool trim <image>                      every free block's space given back to the host (J117)
 //!   tfstool --key-file OLD rekey <image> <newkeyfile> [name]   an encrypted volume's key changed: the
 //!                                             master key wrapped under the new key, the old slot retired (K184)
@@ -874,12 +875,10 @@ fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
     if partition.is_some() {
         return Err(format!("{command}: {image} holds the volume in a partition; only a whole image is resized"));
     }
-    // An encrypted volume (shrink-2): smaller only, with its key - its
-    // seal tree moves to just after the new end.
+    // An encrypted volume, with its key: its seal tree moves to just
+    // after the new end - inside the old end (shrink-2), or past the old
+    // tree (grow-crypt-1).
     if encrypted(image) {
-        if grow {
-            return Err(format!("{command}: not done on an encrypted volume: its seal tree is after its last block"));
-        }
         if key().is_none() && sealed::user().is_none() {
             return Err(format!("{command}: {image} is encrypted: give its key (tfstool --key-file FILE ..., or --user NAME --password-file FILE ...)"));
         }
@@ -894,18 +893,19 @@ fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
     if grow != (blocks > old) {
         return Err(format!("{command}: the volume is {old} blocks; {blocks} is not {}", if grow { "more" } else { "fewer" }));
     }
-    let length = |blocks: u32| u64::from(blocks) * BLOCK_SIZE as u64;
-    let set_length = |blocks: u32| {
-        File::options().write(true).open(image).and_then(|f| f.set_len(length(blocks))).map_err(|e| format!("{command}: {e}"))
-    };
-    // The image first, when growing (sparse: no disk space until used);
-    // after, when shrinking - and back, if the volume could not change.
+    let set_length = |bytes: u64| File::options().write(true).open(image).and_then(|f| f.set_len(bytes)).map_err(|e| format!("{command}: {e}"));
+    // The image first, when growing (sparse: no disk space until used),
+    // to the new volume's end - an encrypted one's seal tree after it,
+    // and never shorter than it was; after, when shrinking. Back to its
+    // old length if the volume could not change.
+    let was = fs::metadata(image).map_err(|e| format!("{command}: {e}"))?.len();
     if grow {
-        set_length(blocks)?;
+        let end = v.device_mut().sealed().map_or(u64::from(blocks), |s| s.device_end_at(blocks));
+        set_length(was.max(end * BLOCK_SIZE as u64))?;
     }
     if let Err(error) = v.resize(blocks) {
         if grow && v.superblock().total_blocks == old {
-            set_length(old)?;
+            set_length(was)?;
         }
         return Err(format!("{command}: {error}"));
     }
@@ -1070,9 +1070,11 @@ mod tests {
         fs::write(&file.0, &high).unwrap();
         with_key(&["put", &image.0, "high", &file.0]).unwrap();
         with_key(&["rm", &image.0, "low"]).unwrap();
-        // Without the key, or grown: refused.
+        // Without the key: refused. Grown by too little for the new seal
+        // tree to lie past the old one: refused, the image as it was.
         assert!(run(&["shrink", &image.0, "1000"]).unwrap_err().contains("give its key"));
-        assert!(with_key(&["grow", &image.0, "4000"]).is_err());
+        assert!(run(&["grow", &image.0, "4000"]).unwrap_err().contains("give its key"));
+        assert!(with_key(&["grow", &image.0, "2000"]).unwrap_err().contains("seal tree"));
         // Too little smaller for the seal tree to move: refused.
         assert!(with_key(&["shrink", &image.0, "1975"]).unwrap_err().contains("seal tree"));
         assert_eq!(fs::metadata(&image.0).unwrap().len(), 2048 * BLOCK_SIZE as u64);
@@ -1082,6 +1084,20 @@ mod tests {
         KEY.with(|k| k.set(Some([0x5a; 32])));
         let mut v = open(&image.0).unwrap();
         assert_eq!(v.superblock().total_blocks, 1000);
+        let high_file = v.lookup("high").unwrap();
+        assert_eq!(v.read_all(&high_file).unwrap(), high);
+        drop(v);
+        KEY.with(|k| k.set(None));
+        with_key(&["fsck", &image.0]).unwrap();
+        // Grown back past where it began (grow-crypt-1): the image made
+        // as long as the volume and its new seal tree.
+        with_key(&["grow", &image.0, "3000"]).unwrap();
+        let length = fs::metadata(&image.0).unwrap().len() / BLOCK_SIZE as u64;
+        assert!(length > 3000 && length <= 3100, "the volume and its seal tree: {length} blocks");
+        KEY.with(|k| k.set(Some([0x5a; 32])));
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().total_blocks, 3000);
+        assert_eq!(u64::from(length), v.device_mut().sealed().unwrap().device_end());
         let high_file = v.lookup("high").unwrap();
         assert_eq!(v.read_all(&high_file).unwrap(), high);
         drop(v);
