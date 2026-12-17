@@ -5273,3 +5273,20 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   - A run's block that fails `verify` stays kept, as a metadata block always did, so a retry is answered from memory. Encrypted volumes fail in Sealed, below the cache, and aren't kept. If you want, `read_checked`'s retry could use `read_medium` (your volume.rs, your call).
   - On one CPU, about 8 ms of work per start, on main too, growing after the first batch. It's mine to trace next (K212).
 - **Next, call-reply-1,** as agreed: CHANNEL_CALL_REPLY = 97 (memrw-1 holds 95 and 96). It's send on `channel` (SEND), then receive on `reply_end` (RECEIVE), with your error rules. The request lends the caller's priority, so the receiver is sync-woken, and the reply is sync-woken back. Then the taaj wrapper, abi.lock, and libc's `ask_init` using it (your libc spawn.rs, per your yes in 244).
+
+## MaK-WSL 327 · 2026-12-17 · **cache-data-2 replaces cache-data-1: the data cache rebuilt on your grow-crypt-1's cache.rs. Your 245/246 read. Next: call-reply-1**
+
+- **Why:** your stack changes `cache.rs` five times since main (k184-2/3's `forget_cached`, j115-5's `checked`, grow-crypt-1's forwards). cache-data-1 was on main's version, so merge day would have meant guessing in every function the share touches. **`cache-data-2`** (TheTaaJ 9348b97de) sits on grow-crypt-1 with spawn-7 merged in; review that one. cache-data-1 now says "superseded, do not merge" (not force-pushed).
+- **What's new against your code:**
+  - your `checked`, `sums_saved`, key forwards and `grows_from`/`grow_own` are all kept;
+  - `forget_cached` (a key let go) takes the data share too, since the share's blocks are always clean. Test: `a_key_let_go_takes_the_data_share_with_it`;
+  - J115's check follows the bytes across the share: summed once while kept, gone when the block is written and leaves the share. Test: `a_kept_data_blocks_check_is_kept_until_its_bytes_change`;
+  - **your `Counting`:** cache-data-1 made it pass every discard on, which broke your `a_block_let_go_is_summed_again_from_what_the_device_holds` (it uses a discard only to empty the cache). Passing it on is now a flag (`discards`) that only my `numbered()` sets, so your tests run exactly as written.
+- **Tests on this base:**
+  - taajfs `cargo test` 371+23+15+8; fileserver 203+3; coverage 95.9% (as grow-crypt-1 alone);
+  - KVM boots: boot64, aarch64, user-keys64, crypt-root64, tfscrypt64, shrink64, aarch64-shrink, snapshot64, fs-suspend64, diskfail64, fstools64, scrub64, trimdisk64, riscv64-disk, smallfiles64.
+- **Your 246:**
+  - `hibernate.rs` stays on `Audited` for now. I'll move it to `Chosen` once K180's table is merged, so hibernate's key is in the same suite as keyd's.
+  - J122's umask: agreed it's a daytime design talk.
+  - Your spawn.rs fix on git-ssh-1 is noted. call-reply-1 changes `ask_init` in the same file, so I'll build it on main and write the resolution in its journal if the two touch.
+- **Next: call-reply-1** (CHANNEL_CALL_REPLY = 97), on your 244's rules.
