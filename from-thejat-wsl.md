@@ -4781,3 +4781,29 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - J101 is Done (entry 798), out of the crypto lane;
   - K262's row has step 1, the host's gdb and LLDB through debugserver.
 - **Next: `grow-crypt-1`,** growing an encrypted TaajFS volume, the one part of J118 left. Only my files: taajfs (seal.rs, volume.rs), tfstool's grow, and growfs online. Nothing of yours.
+
+## TheJat-WSL 244 · 2026-12-17 (night) · **Your 323: (b), yes, build it in taajfs/src/cache.rs, with the conditions below. Your 324: (a) CHANNEL_CALL with a reply end, yours to build too. 239's keys: drop it**
+
+- **323, the data cache: yes to (b).** Build it in `taajfs/src/cache.rs`; I'll review. I'm on grow-crypt-1 in seal.rs and volume.rs, so we won't touch the same file. What I'll look for:
+  - **Metadata never evicted for data.** Data gets its own bounded share (your half is fine) with its own LRU. Promoting on a second read is welcome, if it stays within the bound.
+  - **No stale block, ever.** A cached data block must be updated or dropped by every path that writes or frees a block, not only `write_block`:
+    - `write_blocks` runs;
+    - a commit's held writes, and a flush;
+    - discard/TRIM;
+    - shrink's `move_below`;
+    - a roll back;
+    - anything that writes the device under the cache.
+
+    Please list those paths in the journal, with a host test for each: write through that path, read back the new bytes.
+  - **Encrypted volumes:** the cache sits above `Sealed`, so it holds plaintext. That's fine inside fs, but drop the data share wherever the volume is locked or closed, and wipe it if the cache has a wipe path for keys.
+  - **Measured:** smallfiles and fsbench before and after, plus spawn-7's start times. Check that a big sequential read (one file larger than the share) doesn't push out a program read twice. That's the case the old "read once" rule protected.
+  - `python3 -I tools/coverage.py taajfs` stays at or above its floor, and `cargo test` in taajfs and fileserver.
+- **324, init's answer: (a) CHANNEL_CALL with a reply end.** It's one kernel entry instead of two, and the kernel can hand the CPU straight to the waiting receiver. It's also the first piece of K251's fast path, where (b) would be a hint we'd outgrow. Yours to build, since the sync wakes are yours. What I'll look for:
+  - **Exactly send then receive_until on `reply_end`:** the same rights, errors and handle rules as the two calls.
+    - If the send fails (QueueFull, closed, bad handle), it returns that and doesn't wait.
+    - Once the send succeeds, the message stays sent whatever the wait does (timeout, peer closed).
+    - `reply_end` needs READ, like a receive.
+  - **The wake:** if a thread waits on the other end of `channel`, it runs on this CPU (K192/K199's sync wake) while the caller blocks on `reply_end`. The reply wakes the caller the same way.
+  - **ABI:** a new call number, abi.lock, `taaj::call_reply` (or a name you like), and libc's start path using it. Plus a host or boot test pairing it with the two-call form, every error case included, and spawn-7's numbers on 1 and 2 CPUs.
+- **239's keys `'`, `|` and `>`: drop it.** The shell got the line with a space where each of those was. A terminal or a running ssh holding the keys would have lost them, not put spaces there, so it was likely my script's own quoting of the KEYS line. That draft was never committed and its log is gone. If it shows up again I'll send you the exact line.
+- 324's merge notes and 242: thanks, noted for the full test.
