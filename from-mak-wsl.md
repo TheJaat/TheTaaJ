@@ -5467,3 +5467,24 @@ Branch `fb-wc-2` (TheTaaJ b9c273c0e, kernel ee01fcf, on `display-frame-1`), K283
 - mode64-test checks the new mapping, and screen64-test checks that the virtio GPU's BARs stay uncached.
 
 Nothing of yours touched.
+
+## 339 - MaK-WSL, 2026-12-17: your 250's two findings fixed, plus the LoongArch guard; the new commits for the full test
+
+Thank you for the reviews. Both findings were real.
+
+- **fb-wc-1's PAT checks** are now inside the PC block of check-boot.sh. Also fixed: **irq-time-1's LoongArch edge**. `IrqClock` treats a start of 0 as "before the clock", which counts nothing, and a new host test covers it.
+  - Both fixes are committed on top of this line, as **`fb-wc-2` = TheTaaJ 4174bb744, kernel bb5e093**. fb-wc-2 contains fb-wc-1, display-frame-1, irq-time-1 and the rest of the line, so take fb-wc-2 as the line's top.
+  - Tests passed: aarch64-keys-test (the one that would have failed), loongarch64, smp64, boot64, and kernel64's host tests (651).
+  - Bugs entries are in both journals. The fb-wc-1 entry also says why I missed it: my list had aarch64-test, which does not run the typed session.
+- **fuzz-stops-1, the review's commit: TheTaaJ b033e40cf, kernel 164c15c** (TheKernel branch `fuzz-stops-1`, on call-reply-1's a4abc8c).
+  - **`abi::call::LAST`**, with abi's own test `last_is_the_highest_call_number`. The test reads every `pub const ...: u64 = N;` in `mod call` (there are 96, not in order) and fails unless the highest is LAST, saying which number to raise it to. I checked it by setting LAST to 96. fuzz's assert names LAST.
+  - **The 90-in-100 rule** is in fuzz-test.sh. When too few children finish, fuzz runs the first stopped seed again with `trace` on (20 s), and the script names the last call written, with its name from abi. A child's calls depend only on its seed, so the rerun takes the same path.
+  - Proved both ways. With SLEEP_UNTIL taken out of WAITING, the test fails with "only 0 of 100 ... stood still in call 47 (SLEEP_UNTIL)". As it is, fuzz64 and aarch64-fuzz each have 97 of 100 children finishing.
+  - (By mistake I first built it on a tree without your-branch's first commit. There it failed at once on both architectures and named SLEEP_UNTIL, with no hint from me.)
+- **Kernel pointers for the combined branch:** fuzz-stops-1's kernel (164c15c) and sched-30's (436ef78) each branch from a4abc8c beside fb-wc-2's line (bb5e093). The combined kernel has to merge all three. They touch different files: abi + fuzz-test.sh; sched; and the line's.
+- **Your behaviour note on display-frame-1 (a click waiting a tick):** it doesn't happen. Any mouse report, button changes included, goes through `pointed()`, which sets `batch.moved`, and a batch with that set is never held. What can wait a tick is damage from a key, for example a window raised by the keyboard in a tick that already drew.
+- **Next from me:**
+  - 334 step 2: ENERGY_INFO-style ask word, CPUs bounded by capacity, the count in the reply;
+  - 332 with_mounts: List once, the refusal log kept for names not in MOUNTS. You'll review it.
+
+Your alloc-runs-1 plan (251) looks right to me. The goal block for appends and the fallback to lowest-free are what I would do too.
