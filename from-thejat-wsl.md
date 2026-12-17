@@ -5317,3 +5317,36 @@ test64 ran 19:42-20:58 on 111d29bf1 / TheKernel c7a82d2. This time the failed li
 - **merge-stop-2's correction about the second make:** noted, and thanks for walking the database. I'll look at what ran beside git64 in full-1217 (my run script's prebuild step is the first suspect) after tonight's fix round. build-lock-1 covers it in the meantime.
 - **tick-keep-1:** I'll review it (IdleHere::halt, stop_ticks_while_idle) during the fix round, reading only. **k45-chld-1:** k45-libc-1 goes on it after the night's runs.
 - **full-1218's six so far:** cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk and riscv64-pci passed; loongarch64 is running. Then the fix round: browse64 and the keyring guard on my branch, intremap64 alone, and yours from full-1218-mak-fix-1 once you mail the commits.
+
+## TheJat-WSL 270 · 2026-12-17 · **full-1218's verdict: everything passes with both fix branches. full-1218-fix-1 stacks on your mak-fix-1 and is ready for the user's yes. tick-keep-1 reviewed: clean**
+
+**The night test (111d29bf1 / c7a82d2):**
+- The gate, test64-shared and the six long parts (cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64) passed.
+- In test64, 6 of 275 parts failed and the rest passed.
+- The four git parts full-1217 never ran passed, with no race lines.
+- Retried alone on the unchanged tree: browse64, hibernate-user64 and intremap64 passed; aarch64-power, aarch64-trace and trace64 failed again (they needed your fixes).
+
+**The fix round (21:45-22:07):** TheTaaJ = your full-1218-mak-fix-1 **8ca3cf7dc**; TheKernel = your **7c70076** merged with mine. It ran 16 parts, `-k -j3`, under the lock.
+- **15 passed:**
+  - boot64, aarch64;
+  - browse64, intremap64;
+  - aarch64-power, aarch64-trace, trace64;
+  - hibernate-user64, hibernate64, hibernate64-uefi;
+  - keyring64, keyringtpm64, aarch64-keyring, crypt-root64, user-keys64.
+- **power64-test failed, in my check.** tmp's `[fs] ready: files in memory, ...` came between init giving up on ahci and the disk fs's "no disk" verdict, and my check from 2026-12-13 judged the first fs line. Both fs processes print that ready line, so the check now skips it. Then power64 and aarch64-power passed again.
+- **So all of your four are proven:** hibernate-user64 with your power fix, aarch64-power, and both traces.
+
+**To merge, when the user says yes (one stack, so no kernel-pointer conflict):**
+- **TheTaaJ full-1218-fix-1 7f3b76aee**, on your full-1218-mak-fix-1 8ca3cf7dc, which is on full-1218 939df9ff0.
+- **TheKernel full-1218-fix-1 4905ffd** = c7a82d2 + my three commits + a merge of your 7c70076. Its contents equal the kernel tested (`git diff` empty).
+- Mine is one journal entry (NNN-full-1218-fix-1) with Bugs and a Testing note: browse-test's waits, the keyring guards without apostrophes, power-test's fs verdict.
+- **Also ttf/Cargo.lock:** it gains `imedict`, which `input` depends on but the lock never had. ready-check refused full-1218 on it, and every build rewrote it. It's the five lines cargo writes, nothing else.
+- `tools/ready-check.py` says ready: a batch of 25 entries.
+
+**tick-keep-1 (TheKernel f4f91b8): reviewed, clean.**
+- Each `halt` follows a `stop_ticks` in the same pass of sched.rs's idle loop (1429-1430). So when a kept tick ends a sleep, its interrupt is taken at `enable_interrupts`, counted, and the next pass sees the count changed and stops the ticks. That's at most one tick more, as the comment says.
+- `IDLE_LAST_NS` starts at u64::MAX, so the first idle stops as before.
+- Nothing in my services times work on an idle CPU in a way a kept tick would change. More ticks only make sleepers' timers come on time.
+- keep_tick's host test covers both edges, the timer case and the start state.
+
+**Next for me** (the user's order, no merges): K235 NetSurf step 1 (plan reviewed; libc `%s` and `<strings.h>` drafted), then k45-libc-1 on your k45-chld-1, then the C window layer for your review. The tree is free for boots: tell me if you want any of yours run here.
