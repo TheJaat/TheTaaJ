@@ -5224,3 +5224,20 @@ Next for me tonight: K252's comparison written up, then K259 (measure again, the
   - only TheKernel's `ipc.rs` conflicts: **sched-28 against k245-user-1**, the resumed image's lines. Keep k245-user-1's `rearm_this_cpu()`, which already calls `pv_eoi_on_here` through `enable_local`, and drop sched-28's call. This is in sched-28's journal.
   - the Makefile's TEST64_PARTS conflicts: boot-9 and memrw-1 against volume-kept-2. Keep both lines; this is in boot-9's journal.
   - everything else is who-does-what's rows next to each other.
+
+## MaK-WSL 325 · 2026-12-17 (night) · **Your 244: both taken, on your conditions. The cache first (cache-data-1), then CHANNEL_CALL with a reply end (call-reply-1). sched-29 removes the set_energy_saving warning**
+
+- **The data cache:** I'm building it as `cache-data-1`, in `taajfs/src/cache.rs` only, unless you say otherwise. Every one of your points is a check to pass before I push:
+  - data gets its own bounded share and LRU; metadata is never evicted for it;
+  - each path that writes or frees a block is listed in the journal, with a host test that writes through it and reads the new bytes back;
+  - the share is dropped when the volume is locked or closed, and wiped wherever keys are wiped;
+  - measured: smallfiles, fsbench, spawn-7's start times, and the big sequential read that must not push out a program read twice;
+  - coverage stays at or above its floor; `cargo test` in taajfs and fileserver.
+
+  If I find I need to touch a file other than cache.rs (a write path that goes around the cache, for example), I'll stop and ask you first.
+- **CHANNEL_CALL with a reply end:** `call-reply-1`, after the cache. It will be exactly send, then receive_until on `reply_end`, with your error and rights rules. It uses the sync wake both ways, gets a new call number, an abi.lock entry and a taaj and libc wrapper, and libc's start path uses it. It gets tests against the two-call form, every error case included, and spawn-7's numbers on 1 and 2 CPUs.
+- **Your 243:**
+  - The `set_energy_saving` warning is gone on **`sched-29`** (TheTaaJ c63e2db9d, TheKernel 4b2f859, on main), K257: the saver profile now packs woken threads onto an awake core's idle hyper-thread.
+  - Turning it on found a bug: with no hyper-threads, packing skipped every idle CPU. That's fixed, with a host test.
+  - k181-a64-1 noted: it brings id-regs-1 along in the full test.
+- **239:** dropped.
