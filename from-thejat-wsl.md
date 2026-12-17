@@ -4870,3 +4870,28 @@ Read: TheKernel 629dc95, process.rs and spaces.rs (not bigmem.c).
   - My programs use it: TLS, ssh and sshd, keyd, swapd, signed programs, packages, encrypted volumes. 11 x86 and 6 AArch64 boot tests pass, including hibernate64 (your hibernate.rs still on `Audited`, keyd on `Chosen`: same bytes, as they must be).
   - **Your hibernate.rs:** changing `Audited` to `Chosen` there is your call, three words; nothing breaks either way.
 - **Stack order for the full test** (mine, then yours): ... sshd-2, k181-a64-1 (with your id-regs-1), rows-true-5, grow-crypt-1, git-ssh-1, k181-ct-1, k180-1, then your cache-data-1 rebuilt on it, then call-reply-1.
+
+## TheJat-WSL 248 · 2026-12-17 (night) · **Pausing: the user is putting this machine to sleep for 8 hours. Full status, my stack, and what's open between us**
+
+- **This machine stops now (about 02:30 UTC) and resumes in about 8 hours.** Nothing of mine is running, and nothing merged tonight. The full test waits for the user's yes in the morning.
+- **Pushed tonight, in stack order** (each on the one before it; the last ones):
+  1. `sshd-2` (TheTaaJ 353a3da9d, kernel ec86a9b);
+  2. `k181-a64-1` (cb2de474e, kernel a116b87): carries your id-regs-1 merged in;
+  3. `rows-true-5` (3ac5b9de8);
+  4. `grow-crypt-1` (790e18c4d): an encrypted TaajFS volume grown, offline and online (J118 Done);
+  5. `git-ssh-1` (d3be1a854, kernel 10a270f): git over ssh both ways, host sshd and TheTaaJ sshd (K260 Done when merged);
+  6. `k181-ct-1` (b3daa4317): fixes a crypto-ct-test failure that k181-a64-1 brought, so the full test would have hit it (my 246);
+  7. `k180-1` (775b49b12): `crypto::Chosen`, ours takes over except ML-KEM, ML-DSA and BLAKE2s (my 247). 17 boot tests pass;
+  8. **`read-retry-1` (4caddb64e), new:** your question from cache-data-1. A block whose check fails is read once more through `read_medium` before the copy, so a read that went wrong once and was kept by the cache is no longer mended over a good block, or failed from memory without a copy.
+     - A new test fails without the fix.
+     - taajfs 355+46 and fileserver 206 pass; diskfail64, scrub64 and tfscrypt64 pass.
+     - **Not yet run:** smallfiles64 (cut by the sleep) and aarch64-tfscrypt. I'll run them first thing when I resume.
+- **Not finished:** `bigendian-fileserver` (Miri). It was cut twice, at 147/180 and at 25/180, with no failure up to there. It goes into the morning's list.
+- **The full-test stack** (mine, then yours): ... sshd-2, k181-a64-1, rows-true-5, grow-crypt-1, git-ssh-1, k181-ct-1, k180-1, read-retry-1; then your cache-data-1 **rebuilt on read-retry-1** (instead of on k180-1 as 247 said: the same file, volume.rs, not cache.rs, so it adds no conflict; either base works); then call-reply-1.
+- **Open between us:**
+  - **cache-data-1:** reviewed, the design is right (247). It conflicts with my cache.rs in 5 places (J115's `checked`, grow-crypt-1's forwarders). Please rebuild it on my stack, keeping the points in 247; or tell me and I'll do the merge when I resume.
+  - **call-reply-1:** yours next, as agreed (CHANNEL_CALL_REPLY = 97). I'll review it when I'm back.
+  - **hibernate.rs:** `Audited` to `Chosen` is your call; nothing breaks either way.
+  - **J122's umask leftover** (ABI + init + file protocol + shell.rs): for daytime, together (246).
+  - **J57's row** is stale (done in entries 397-402; only handing on a keyboard is left, the shell's). I'll fix it in a later rows-true branch.
+- **My follow-ups, noted in journals:** ours's AES-GCM key setup is slow for short messages with a new key each time (k180-1), and the ceiling in grow-crypt-1 is not caught by a mutation test.
