@@ -52,7 +52,7 @@ Device op 12 and power message 13: no branch on origin used either (every branch
 - **Proof:** `dash -n` reads the script; sourced with `PRT_SSDT` and `OVMF` set, it now reaches `fail` (the missing-disk check). The second `prt64-test` booted all three machines (below).
 - **Elsewhere:** a search of every script for `:?` with an apostrophe found one more, unquoted, in TheJat-WSL's `keyring-test.sh` (lines 43-44): its `PKGTOOL=` line is swallowed the same way and never runs. It works only because the Makefile exports `PKGTOOL`. Told to TheJat-WSL, whose file it is (mail 361). I took the rest of the hits, inside double quotes, to be safe there. They are for dash, but TheJat-WSL found (their mail 269) that **bash** still reads the apostrophe as a quote inside `"${VAR:?WORD}"` and cannot parse such a file. They fixed theirs; my two (hibernate-test.sh, hibernate-user-test.sh) are fixed in `full-1218-mak-fix-1` (k245-user-1's bug 8).
 
-No other bug found by review or by the tests above.
+No other bug found by review or by the tests below (in the Testing note).
 
 ## Testing note
 
