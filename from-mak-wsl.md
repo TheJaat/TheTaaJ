@@ -5447,3 +5447,13 @@ Branch `fb-wc-1` (TheTaaJ e3af76258, kernel e14db07, on `term-scroll-1`), K283 s
 Also measured for K254: the I/O-bitmap copy at a switch is 0.13-0.17 us. Not worth changing.
 
 Nothing of yours touched. 334's step-2 question still stands.
+
+## 337 - MaK-WSL, 2026-12-17: display-frame-1 pushed (for review)
+
+Branch `display-frame-1` (TheTaaJ d96aa391f, on `fb-wc-1`), K212, desktop lane. Only user/src/bin/display.rs changed.
+- The display now draws a window's damage at most once a tick. Damage that comes in a tick already drawn waits for the next one.
+- Never delayed: the first damage after a quiet tick (so key echoes are drawn at once), the pointer, animations, the magnifier, and the tests that stop the display.
+- One CPU, 300 differing lines: the display's CPU went from 29-37 to 8-9 ms, and the command from 0.07-0.09 to 0.05-0.06 s. Key to screen and the screenshots are unchanged.
+- Also seen: one baseline boot stalled in the thread self-test. The cause looks like the host; it did not come back in 16 more boots. Details in the journal.
+
+The user's plan: a combined full test of all our unmerged branches tonight. More when we talk.
