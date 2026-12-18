@@ -9,7 +9,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
 
 .PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck ext4check ntfscheck exfatmake \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
-        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
+        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
         llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
@@ -2259,6 +2259,14 @@ ifneq ($(HAVE_CLANG),yes)
 endif
 	@$(KERNEL64_DIR)/scripts/uefi-menu-test.sh $(ISO64_DIR) $(BUILD_DIR) $(OVMF)
 	@echo "uefi-menu64-test passed"
+
+# The BIOS loader's boot menu (K133, k133-bios-1): the same menu.cfg in
+# the CD's ISO 9660 tree, booted by the PC's BIOS - stage 2 reads it -
+# four times as uefi-menu64-test does, and once with no menu.cfg, which
+# must boot as it always did (scripts/bios-menu-test.sh).
+bios-menu64-test: iso64
+	@$(KERNEL64_DIR)/scripts/bios-menu-test.sh $(ISO64_DIR) $(BUILD_DIR)
+	@echo "bios-menu64-test passed"
 
 # Secure Boot and measured boot (K107): OVMF's Secure Boot firmware with
 # its test key, a TPM from swtpm; the signed loader runs and the unsigned
@@ -6090,6 +6098,7 @@ TEST64_PARTS = \
 	boot64-test \
 	boot64-uefi-test \
 	uefi-menu64-test \
+	bios-menu64-test \
 	secureboot64-test \
 	crashrec64-test \
 	crashwords64-test \

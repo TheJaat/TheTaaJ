@@ -1815,7 +1815,22 @@ the boot as a chart (start and length in s; init's launches by its own clock):
  *
 ```
 
-**The BIOS loader has no menu.** A BIOS-booted installed disk still gets `slot=` (section 11).
+**The BIOS loader** got the same menu in entry NNN (journal NNN-k133-bios-1). Stage 2 reads `\kernel\menu.cfg` from the boot volume: the CD's ISO 9660 tree (`KERNEL/MENU.CFG`), or an installed disk's EFI partition, the very file the UEFI loader reads there. The rules are the UEFI loader's, written once more as pure C with no globals in `headers/boot/bootmenu.h`, so that the bootloader's host tests can drive them with keys of their own (`tests/bootmenu_test.c`):
+
+`bootloader/headers/boot/bootmenu.h:9-14`
+
+```c
+ * The rules are the UEFI loader's (uefi/menu.h), so that one menu.cfg
+ * means the same to both loaders:
+ *
+ *     # comments
+ *     timeout 3
+ *     entry TheTaaJ | \kernel\kernel.elf |
+```
+
+Stage 2 runs in protected mode, where the BIOS cannot be called. For the disk it already dropped back to real mode for each `int 13h` (`bios_transfer`). The menu's keys come the same way: `bios_wait_key` in `stage2.asm` goes down to real mode, polls `int 16h` for a key and halts between polls, counting the BIOS's clock ticks (18.2 a second, at `0040:006C`) until the timeout. One thing had to change on the way down. Stage 2 masks every interrupt line on the PIC before it enters protected mode, so the routine unmasks the clock (IRQ 0) and the keyboard (IRQ 1) for the wait and puts the old mask back after. Masked, the ticks never move and `hlt` never wakes. The disk never needed this, because BIOSes poll their disks.
+
+An entry's path is written the UEFI way, `\kernel\kernel.elf`. Stage 2 turns it into its file systems' form: `kernel/kernel.elf` on FAT, which compares names without case, and `KERNEL/KERNEL.ELF` on the CD, whose names are upper case. The path `default` keeps the kernel stage 2 would boot with no menu. On an installed disk that is A/B's choice, and `slot=` goes after the entry's command line (`recovery slot=a`), as in the UEFI loader. A kernel named by its file is no A/B try, so it gets no `slot=`.
 
 ### Why this way
 
@@ -1827,6 +1842,8 @@ Entries 256, 258 and 294 have no design-decision tables. These rows come from th
 | Edits at the menu | Not saved | Saved: "Nothing is saved: the next boot has the file's line again" (`menu.h`). Inferred reason: a mistyped line cannot break the next boot. |
 | The command line to init | A `cmdline` message, sent before the devices | Reading it later: sent first, "so it always fits the channel's queue" (entry 258). |
 | AArch64's command line | The device tree's `/chosen` `bootargs` | A TaajBootInfo on AArch64: the AArch64 kernel is given only a device tree, and `bootargs` is where every AArch64 kernel looks (entry 294). |
+| The BIOS menu's keys | The BIOS's `int 16h`, in real mode | The keyboard controller's ports from protected mode: a PC's USB keyboard reaches a loader only as the BIOS presents it, through `int 16h` (entry NNN). |
+| The BIOS menu's rules | One header with no I/O (`bootmenu.h`), also run by the host tests | Sharing `uefi/menu.h`: it is written in UEFI's 16-bit characters and calls the firmware's console (entry NNN). |
 
 ### See it work
 
@@ -1842,11 +1859,18 @@ make aarch64-menu-test
 
 The same three boots on AArch64; logs in `build/aarch64/menu/boot-{1,2,3}.log`. The kernel prints `  command line   ...` after `[tree] machine`.
 
+```
+make bios-menu64-test
+```
+
+The four boots again, with the BIOS loader and a `menu.cfg` in the CD's ISO 9660 tree (missing kernel: `cannot open KERNEL/NOTHERE.ELF`), and a fifth with no `menu.cfg`, which must boot as it always did, with no menu. Logs in `build/bios-menu64/boot-{1..5}.log`. `make ab64-test`'s steps 8 and 9 read a menu from an installed disk's FAT: `recovery slot=a` for the default kernel, and the entry's line alone for a kernel named by its file.
+
 ### Read more
 
 - [256 A boot menu in the UEFI loader](../docs/journal/256-boot-menu.md)
 - [258 Two kernels, A and B, and the rest of the boot menu](../docs/journal/258-boot-ab.md)
 - [294 K133 on AArch64: the boot menu, its command line through the device tree](../docs/journal/294-boot-menu-a64.md)
+- Journal NNN-k133-bios-1: the BIOS loader's menu
 
 ---
 

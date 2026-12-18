@@ -164,7 +164,7 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 |---|---|---|
 | K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry 316) - 2 MiB steps, `place=random`; the BIOS loader moves it 2 MiB steps up when its place is not free, on `boot-7` |
 | K25 | 2 | ASLR: stack and memory (entry 255); programs' code and data on `boot-3` (entry 316), Rust programs as static PIEs relocated by the kernel, `aslr=off`. Left: the C and C++ programs built position-independent |
-| K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
+| K133 | 2 | **Closed by `k133-bios-1` (2026-12-17): the BIOS loader's menu, the last part.** A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
 | K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry 316) |
 | K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry 316) |
 | ~~K107~~ | 3 | ~~Secure Boot and measured boot~~ - **done** (entry 349, `boot-4`: the loader checks the kernel's signature, and measures it into the TPM's PCR 9); this row was left behind, struck 2026-12-09 |
