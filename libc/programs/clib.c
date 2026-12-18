@@ -3474,7 +3474,7 @@ static void child_signals(void)
     if (missed)
         printf("clib: waitpid WNOHANG did not find %d of %d children after their SIGCHLD\n", missed, started);
     if (lost)
-        printf("clib: no SIGCHLD in 2 s for %d of %d children (the kernel's lost wake-up?)\n", lost, started);
+        printf("clib: %d of %d children's SIGCHLD not seen in 2 s\n", lost, started);
     check(started == 50 && missed == 0 && lost == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
 }
 

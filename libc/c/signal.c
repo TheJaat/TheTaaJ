@@ -986,11 +986,24 @@ int pthread_sigmask(int how, const sigset_t *set, sigset_t *old)
     return sigprocmask(how, set, old) == 0 ? 0 : errno;
 }
 
+/* How long one wait with no timeout sleeps before looking again: not a
+ * poll - it is woken when a signal is kept - only a bound on each wait. */
+#define WAIT_FOREVER_STEP_NS (60LL * 1000000000LL)
+
 /* Waits, with `mask` as the calling thread's mask, until a handler has
  * run on it; the mask is then as it was. Always -1 with EINTR. One that
  * was pending and is unblocked by `mask` runs at once. A signal this
  * thread took only to hand on wakes the wait but ran no handler here:
- * it waits on. */
+ * it waits on.
+ *
+ * The wait is a futex wait on `handled`, which the kernel compares with
+ * `before` as it puts the thread to sleep: a handler that ran after the
+ * look and before the sleep ends it at once (Changed), one during it by
+ * its signal (Interrupted). It was pause(), and a handler in that gap -
+ * a few instructions, an interrupt's return - left the thread asleep for
+ * good: clib's child_signals hung on AArch64 (clib-chld-wait-1; found by
+ * MaK-WSL, mailbox 378-379: 13 SIGCHLDs of 50 slept on with the gap
+ * widened to 3 ms, none with this wait). */
 int sigsuspend(const sigset_t *mask)
 {
     struct thread_signals *self = me();
@@ -998,7 +1011,7 @@ int sigsuspend(const sigset_t *mask)
     sigset_t was;
     sigprocmask(SIG_SETMASK, mask, &was);
     while (load32(&self->handled) == before)
-        pause();
+        __taaj_signal_wait(&self->handled, before, WAIT_FOREVER_STEP_NS);
     sigprocmask(SIG_SETMASK, &was, 0);
     errno = EINTR;
     return -1;
@@ -1025,10 +1038,6 @@ static long long monotonic_ns(void)
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
 }
-
-/* How long one wait with no timeout sleeps before looking again: not a
- * poll - it is woken when a signal is kept - only a bound on each wait. */
-#define WAIT_FOREVER_STEP_NS (60LL * 1000000000LL)
 
 /* `sigtimedwait(set, info, timeout)`: takes a signal of `set` that is
  * pending for this thread or the process, without running its handler,
