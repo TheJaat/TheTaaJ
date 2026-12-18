@@ -840,6 +840,15 @@ static void for_cxx(void)
     check(strftime(date, sizeof date, "%A %d %B %Y, %H:%M, week %V, day %j", &t) > 0
               && strcmp(date, "Sunday 22 November 2026, 17:05, week 47, day 326") == 0,
           "strftime");
+    /* %s, seconds since the epoch, both ways (netsurf-1): written from
+     * the same local time mktime read, and read back to it. */
+    check(strftime(date, sizeof date, "%s", &t) > 0 && strcmp(date, "1795367100") == 0, "strftime %s");
+    struct tm back = {0};
+    const char *after = strptime("1795367100 rest", "%s", &back);
+    check(after && strcmp(after, " rest") == 0 && back.tm_year == 126 && back.tm_mon == 10 && back.tm_mday == 22
+              && back.tm_hour == 17 && back.tm_min == 5 && back.tm_sec == 0 && back.tm_wday == 0,
+          "strptime %s");
+    check(!strptime("99999999999999999999", "%s", &back) && !strptime("x", "%s", &back), "strptime %s refuses");
     t.tm_mday = 32; /* 32 November is 2 December */
     mktime(&t);
     check(t.tm_mon == 11 && t.tm_mday == 2, "mktime puts days out of range right");

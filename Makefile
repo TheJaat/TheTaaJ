@@ -4509,7 +4509,10 @@ nasm-host:
 GIT_X86_DIR   = $(BUILD_DIR)/git/x86_64
 GIT_A64_DIR   = $(BUILD_DIR)/git/aarch64
 GIT64_LOG     = $(BUILD_DIR)/git64.log
+NETSURF64_LOG = $(BUILD_DIR)/netsurf64.log
 GIT_A64_LOG   = $(BUILD_DIR)/aarch64/git.log
+# NetSurf (netsurf64, below) is built the same way, beside git.
+NETSURF_X86_DIR = $(BUILD_DIR)/netsurf/x86_64
 git64: libc64 zlib64
 ifeq ($(HAVE_CC),yes)
 	+@AR=$(LLVM_AR) tools/build-git.sh x86_64 $(GIT_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
@@ -4530,6 +4533,30 @@ ifeq ($(HAVE_CC),yes)
 	@echo "git64-test passed"
 else
 	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# NetSurf 3.11 (ports/netsurf, K235): the framebuffer browser and the
+# libraries it is made of, built by their own Makefiles for TheTaaJ -
+# downloaded once into host-tools/, checked by its SHA-256 and changed by
+# ports/netsurf/netsurf-taaj.patch (TheTaaJ's surface "taaj", a fixed
+# testament). One static program, $(NETSURF_X86_DIR)/netsurf, and the
+# files it reads, $(NETSURF_X86_DIR)/res. tools/build-netsurf.sh says how.
+.PHONY: netsurf64 netsurf64-test
+netsurf64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-netsurf.sh x86_64 $(NETSURF_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no NetSurf (sudo apt install clang lld)"
+endif
+
+# NetSurf draws a page from the disk in a boot, into memory, and the
+# host checks the screen it wrote (kernel64/scripts/netsurf-test.sh).
+netsurf64-test: iso64 netsurf64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/netsurf-test.sh x86_64 $(ISO64_IMG) $(NETSURF64_LOG).disk $(NETSURF64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res
+	@echo "netsurf64-test passed"
+else
+	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
 # mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
@@ -6110,6 +6137,7 @@ TEST64_PARTS = \
 	aarch64-git-ssh-test \
 	paths-check \
 	cwindow64-test \
+	netsurf64-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
