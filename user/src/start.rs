@@ -4,13 +4,85 @@
 //! process handle comes back - with KILL and DEBUG, as the starter's.
 //!
 //! Needs the services `init` and `files` (the shell gives them to
-//! `with programs ...`, and to `debug`).
+//! `with programs ...`, and to `debug`), looked up at the first start
+//! and kept (`kept`, spawn-10).
 
-use crate::files::Files;
+use crate::files::{FileError, Files};
 use crate::Handle;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// A service a start needs, kept (spawn-10, K212): looked up in the
+/// registry at this process's first start and held from then on, by
+/// `start` here and by libc's posix_spawn alike - one handle each per
+/// process. A lookup is a round trip to the registry, 23 us of a start on
+/// 1 CPU and about 100 us on 4 under KVM (spawn-10's journal), and
+/// `start` looked up two at every start and closed neither: two handles
+/// lost per start, for good, in a program that starts many (sshd, a
+/// command each). Every thread shares them: a channel's sending end
+/// takes sends from any thread, and each start's answer comes on a
+/// channel of its own.
+#[derive(Clone, Copy)]
+pub enum Kept {
+    Init,
+    Files,
+}
+
+impl Kept {
+    fn name(self) -> &'static str {
+        match self {
+            Kept::Init => "init",
+            Kept::Files => "files",
+        }
+    }
+}
+
+/// The kept handles, by `Kept`; 0 until first looked up.
+static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `which`'s kept handle, or one looked up now and kept. None if this
+/// program's registry has no such name (it may not start programs), or
+/// has none at all. Two threads looking up at once each get one; the one
+/// kept second is closed unused - neither was handed out before the swap
+/// decided.
+pub fn kept(which: Kept) -> Option<Handle> {
+    let slot = &KEPT[which as usize];
+    match slot.load(Ordering::Acquire) {
+        0 => {}
+        handle => return Some(handle),
+    }
+    let found = crate::services()?.lookup(which.name()).ok()?;
+    match slot.compare_exchange(0, found, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(found),
+        Err(kept) => {
+            let _ = crate::close(found);
+            Some(kept)
+        }
+    }
+}
+
+/// `which` looked up again after `dead` - the handle kept - found its
+/// peer closed (the service started again), and kept in its place
+/// unless another thread has put a newer one there first, which is then
+/// used. `dead` is left open, not closed: another thread may be in a call
+/// on it at this moment, and a closed number may name a new handle by the
+/// time that thread uses it - a start sent somewhere else. One dead
+/// handle per service started again is what that costs.
+pub fn kept_again(which: Kept, dead: Handle) -> Option<Handle> {
+    let slot = &KEPT[which as usize];
+    let found = crate::services()?.lookup(which.name()).ok()?;
+    match slot.compare_exchange(dead, found, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(found),
+        Err(newer) if newer != 0 => {
+            let _ = crate::close(found);
+            Some(newer)
+        }
+        // Never: a kept handle is only replaced, never taken away.
+        Err(_) => Some(found),
+    }
+}
 
 /// What the started program is given besides its arguments: channels
 /// for its output, its input and its errors, each optional (its startup
@@ -74,22 +146,31 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
             let _ = crate::close(handle);
         }
     };
-    let services = crate::services().ok_or("given no services");
-    let (init, files) = match services {
-        Ok(services) => match (services.lookup("init"), services.lookup("files")) {
-            (Ok(init), Ok(files)) => (init, Files::new(files)),
-            _ => {
-                close_given();
-                return Err(String::from("not given init and the files"));
-            }
-        },
-        Err(why) => {
-            close_given();
-            return Err(String::from(why));
-        }
+    if crate::services().is_none() {
+        close_given();
+        return Err(String::from("given no services"));
+    }
+    // Both kept (spawn-10): not looked up, and not lost, at every start.
+    let (Some(init), Some(files_kept)) = (kept(Kept::Init), kept(Kept::Files)) else {
+        close_given();
+        return Err(String::from("not given init and the files"));
     };
-    let path = [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
-    let image = match files.size(&path) {
+    let find = |files: &Files| {
+        let path = [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
+        let size = files.size(&path);
+        (path, size)
+    };
+    let mut files = Files::new(files_kept);
+    let (mut path, mut size) = find(&files);
+    // The file service kept is one that has ended (started again since):
+    // asked again of the one there now.
+    if let Err(FileError::Unreachable(crate::Error::PeerClosed)) = size {
+        if let Some(again) = kept_again(Kept::Files, files_kept) {
+            files = Files::new(again);
+            (path, size) = find(&files);
+        }
+    }
+    let image = match size {
         Ok(size) if size > 0 && size <= abi::PROGRAM_IMAGE_MAX => match crate::memory_create(size) {
             Ok(image) if files.read_into(&path, image) == Ok(size) => {
                 // Read-only for good (J58); still mapped writable by the
@@ -195,16 +276,31 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         return Err(String::from("no channel for the answer"));
     };
     handles.push(theirs);
-    if let Err(error) = crate::send(init, &message[..size], &handles) {
-        for handle in handles {
-            let _ = crate::close(handle);
-        }
-        let _ = crate::close(mine);
-        return Err(format!("init did not take the request: {error:?}"));
-    }
+    // One call for the request and its answer (spawn-10, as libc's since
+    // call-reply-1): init is woken onto this CPU, and the answer back.
     let mut answer = [0u8; 128];
     let mut process = [0u64; 1];
-    let reply = crate::receive(mine, &mut answer, &mut process);
+    let mut sent = crate::call_reply(init, &message[..size], &handles, mine, &mut answer, &mut process, None);
+    // init's end gone, nothing sent: the init kept has ended - asked once
+    // more of the one started in its place. The handles are still ours.
+    if let Err(crate::CallReplyError { error: crate::Error::PeerClosed, sent: false }) = sent {
+        if let Some(again) = kept_again(Kept::Init, init) {
+            sent = crate::call_reply(again, &message[..size], &handles, mine, &mut answer, &mut process, None);
+        }
+    }
+    let reply = match sent {
+        Ok(reply) => Ok(reply),
+        Err(failed) if !failed.sent => {
+            for handle in handles {
+                let _ = crate::close(handle);
+            }
+            let _ = crate::close(mine);
+            return Err(format!("init did not take the request: {:?}", failed.error));
+        }
+        // Sent, the wait broken off: the answer still comes to `mine`.
+        Err(crate::CallReplyError { error: crate::Error::Interrupted, .. }) => crate::receive(mine, &mut answer, &mut process),
+        Err(failed) => Err(failed.error),
+    };
     let _ = crate::close(mine);
     match reply {
         Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),

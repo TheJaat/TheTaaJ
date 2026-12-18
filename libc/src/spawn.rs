@@ -1342,7 +1342,10 @@ fn ask_init(
         standard.close();
         return Err(EPERM);
     };
-    let Ok(init) = services.lookup("init") else {
+    // Kept from this process's first start, or looked up now, and kept:
+    // the registry asked once, not at every start (spawn-10,
+    // `taaj::start::kept` - shared with Rust's `taaj::start`).
+    let Some(init) = taaj::start::kept(taaj::start::Kept::Init) else {
         close_given(&given);
         standard.close();
         return Err(EPERM); // not given the right to start programs
@@ -1358,7 +1361,6 @@ fn ask_init(
             Err(code) => {
                 close_given(&given);
                 standard.close();
-                let _ = taaj::close(init);
                 return Err(code);
             }
         },
@@ -1397,7 +1399,6 @@ fn ask_init(
         Ok(descriptors) => descriptors,
         Err(code) => {
             close_given(&given);
-            let _ = taaj::close(init);
             return Err(code);
         }
     };
@@ -1423,7 +1424,6 @@ fn ask_init(
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];
     let Some(length) = abi::arguments::encode(arguments.iter().map(String::as_str), &mut encoded) else {
         close_given(&given);
-        let _ = taaj::close(init);
         return Err(E2BIG);
     };
     // The environment, if there is one, travels with the arguments
@@ -1434,7 +1434,6 @@ fn ask_init(
     } else {
         let Some(size) = abi::init::pack(&encoded[..length], environment, &mut packed) else {
             close_given(&given);
-            let _ = taaj::close(init);
             return Err(E2BIG);
         };
         (abi::init::IMAGE | abi::init::REPLY | abi::init::ENVIRONMENT | with_descriptors, &packed[..size])
@@ -1454,7 +1453,6 @@ fn ask_init(
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(size) = request.encode(&mut message) else {
         close_given(&given);
-        let _ = taaj::close(init);
         return Err(E2BIG);
     };
     // An exec's (J57, abi::init::EXEC): this process's ticket, last
@@ -1465,14 +1463,12 @@ fn ask_init(
             Ok(ticket) => given.push(ticket),
             Err(_) => {
                 close_given(&given);
-                let _ = taaj::close(init);
                 return Err(ENOMEM);
             }
         }
     }
     let Ok((mine, theirs)) = taaj::channel_create() else {
         close_given(&given);
-        let _ = taaj::close(init);
         return Err(ENOMEM);
     };
     given.push(theirs);
@@ -1484,10 +1480,18 @@ fn ask_init(
     // waiting soon after it answers: call-reply-1's journal.)
     let mut answer = [0u8; 128];
     let mut process = [0u64; 1];
-    let reply = match taaj::call_reply(init, &message[..size], &given, mine, &mut answer, &mut process, None) {
+    let mut sent = taaj::call_reply(init, &message[..size], &given, mine, &mut answer, &mut process, None);
+    // init's end gone, the request not sent (spawn-10): the handle kept
+    // is an init's that has ended - an init started again has another.
+    // Looked up afresh, and asked once more; the handles are still ours.
+    if let Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }) = sent {
+        if let Some(again) = taaj::start::kept_again(taaj::start::Kept::Init, init) {
+            sent = taaj::call_reply(again, &message[..size], &given, mine, &mut answer, &mut process, None);
+        }
+    }
+    let reply = match sent {
         Ok(reply) => Ok(reply),
         Err(failed) if !failed.sent => {
-            let _ = taaj::close(init);
             close_given(&given); // not sent: still ours
             let _ = taaj::close(mine);
             return Err(EIO);
@@ -1497,7 +1501,6 @@ fn ask_init(
         Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
         Err(failed) => Err(failed.error),
     };
-    let _ = taaj::close(init);
     let _ = taaj::close(mine);
     match reply {
         Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),
