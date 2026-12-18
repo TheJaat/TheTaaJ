@@ -211,6 +211,9 @@ fn main() -> i64 {
     check!(taaj::memory_seal(read_only) == Err(Error::AccessDenied), "sealed through a handle without WRITE");
     check!(taaj::memory_seal(sealed) == Ok(()), "seal");
     check!(taaj::memory_seal(sealed) == Ok(()), "a second seal");
+    // Sealed, it is sealed again through any handle: nothing changes, so
+    // no WRITE is asked (full-1220-fix-1: a kept image's READ copy).
+    check!(taaj::memory_seal(read_only) == Ok(()), "a sealed object sealed again through a handle without WRITE");
     check!(taaj::memory_map(sealed, true) == Err(Error::AccessDenied), "a sealed object mapped writable");
     let Ok(reading) = taaj::memory_map(sealed, false) else { return 111 };
     // SAFETY: mapped readable just above.
