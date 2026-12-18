@@ -392,6 +392,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-18: `mwait-poll-1` on `idle-depth-1` (K157, unmerged) - no wake interrupt to a CPU asleep in MWAIT on its `reschedule` word: the write wakes it (`polling`, `needing_interrupt`), and it chooses at once after the sleep; counted as told for the wake-ups self-test. Journal `NNN-mwait-poll-1.md` |
 | MaK-WSL, 2026-12-18: `hybrid-place-1` on `main` (K255, unmerged) - on a hybrid CPU a woken thread is offered first to an idle core of its kind (background to efficiency cores, the rest to performance cores), then to any idle CPU; no change on CPUs of one kind. Journal `NNN-hybrid-place-1.md` |
 | MaK-WSL, 2026-12-18: `energy-pack-1` on `main` (K257, unmerged) - sched-10's packing placement turned on by the profile in force: under the saver (chosen, on battery with auto, or passive cooling) woken threads go to cores already awake. Journal `NNN-energy-pack-1.md` |
+| MaK-WSL, 2026-12-18: `boot-10` on `main` (K259, unmerged) - the self-tests wait less: wake-ups' 40 rounds sleep exactly (1 ms plus the round's offset, not two ticks and a spin: 0.8 s to about 0.2 s), idle CPUs watched 20 ticks not 50 (0.5 to 0.2 s); about 0.85 s of every full boot. Journal `NNN-boot-10.md` |
 
 ### Now: TheJat-WSL
 
