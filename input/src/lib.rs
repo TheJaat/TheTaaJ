@@ -222,6 +222,17 @@ impl Layout {
         }
     }
 
+    /// The name as the panel shows it (layout-shown-1): at most six
+    /// letters, the room the clock leaves (38 pixels at 6 a letter). The
+    /// name itself but Colemak's, `cmk`, the Colemak project's own short
+    /// form.
+    pub fn short(self) -> &'static str {
+        match self {
+            Layout::Colemak => "cmk",
+            layout => layout.name(),
+        }
+    }
+
     pub fn from_name(name: &[u8]) -> Option<Layout> {
         Layout::ALL.into_iter().find(|layout| layout.name().as_bytes() == name)
     }

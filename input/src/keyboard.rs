@@ -79,6 +79,16 @@ impl Keyboard {
         self.decoder.active()
     }
 
+    /// The layout the panel shows (layout-shown-1): the one in use,
+    /// whenever the chosen one is not US - so Russian shows `ru`, and `us`
+    /// after Alt+Shift, telling which of the two the keys make now. With
+    /// US chosen, nothing: Alt+Shift has nothing to switch to there, and a
+    /// panel that shows nothing for US is the panel every boot test has
+    /// always seen.
+    pub fn shown_layout(&self) -> Option<Layout> {
+        (self.layout() != Layout::Us).then(|| self.active_layout())
+    }
+
     /// The last Alt+Shift switch, once: from, to (`Decoder::take_switch`).
     pub fn take_switch(&mut self) -> Option<(Layout, Layout)> {
         self.decoder.take_switch()
@@ -232,6 +242,39 @@ mod tests {
         assert_eq!(keyboard.take_switch(), Some((Layout::Colemak, Layout::Us)));
         keyboard.key(58, true, due);
         assert_eq!(keyboard.next(), None);
+    }
+
+    #[test]
+    fn the_panel_shows_the_layout_in_use_unless_us_is_chosen() {
+        // layout-shown-1: US chosen, nothing - Alt+Shift switches nothing.
+        let mut keyboard = Keyboard::new();
+        assert_eq!(keyboard.shown_layout(), None);
+        for (code, down) in [(56, true), (42, true), (42, false), (56, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.take_switch(), None);
+        assert_eq!(keyboard.shown_layout(), None);
+        // Russian chosen: `ru`; Alt+Shift, `us`; again, `ru`.
+        keyboard.set_layout(Layout::Ru);
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Ru));
+        for (code, down) in [(56, true), (42, true), (42, false), (56, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.take_switch(), Some((Layout::Ru, Layout::Us)));
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Us));
+        for (code, down) in [(42, true), (56, true), (56, false), (42, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Ru));
+        // US chosen again: nothing shown, as at the start.
+        keyboard.set_layout(Layout::Us);
+        assert_eq!(keyboard.shown_layout(), None);
+        // Every short name fits the room the clock leaves: six letters.
+        for layout in Layout::ALL {
+            assert!(layout.short().len() <= 6 && !layout.short().is_empty(), "{}", layout.name());
+        }
+        assert_eq!(Layout::Colemak.short(), "cmk");
+        assert_eq!(Layout::Ru.short(), "ru");
     }
 
     #[test]

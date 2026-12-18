@@ -1636,6 +1636,8 @@ xkb's fourth level, AltGr with Shift, is not kept: these layouts need it only fo
 
 **Alt+Shift switches to US and back** (layouts-2), on every layout but US: Alt and Shift pressed together and let go with no other key between, as xkb's `grp:alt_shift_toggle` and Windows do. Without it a Russian keyboard could type no shell command, not even `display layout us`. Any other key with them (Alt+Shift+Tab) or Ctrl held is a chord, not a switch; AltGr+Shift is a level of characters, not a switch. The display logs `[display] layout: ru -> us (Alt+Shift)`. Choosing a layout makes it the one in use again.
 
+**The layout in use is shown in the panel** (layout-shown-1): with any layout but US chosen, its short name sits small above the clock's "UTC" (`ru`, `de`, `cmk` for Colemak), and after Alt+Shift it shows `us` until the next switch. With US chosen nothing is shown, since there is nothing to switch to. The screen reader says each switch ("Keyboard layout us.").
+
 The settings window has Colemak in the Keyboard row and a row "Others" (ch, se, fi, pt, ru); `search` offers "keyboard colemak", "se", "fi", "pt", "ch", "ru".
 
 ### Why this way

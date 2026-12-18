@@ -2248,6 +2248,9 @@ impl Server {
             Some(layout) => {
                 self.keyboard.set_layout(layout);
                 println!("[display] keyboard layout: {}", layout.name());
+                // The panel's layout name drawn again (layout-shown-1).
+                let clock = self.desktop.clock();
+                self.damage.add(clock);
             }
             None => println!("[display] no keyboard layout named \"{}\"", core::str::from_utf8(name).unwrap_or("?")),
         }
@@ -3371,6 +3374,9 @@ impl Server {
             self.compose_trusted(area);
             return;
         }
+        // The keyboard layout in use, by the clock (layout-shown-1): only
+        // when the chosen one is not US (`Keyboard::shown_layout`).
+        let shown_layout = self.keyboard.shown_layout();
         {
             let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, .. } = self;
             let mut back = back.surface();
@@ -3435,6 +3441,14 @@ impl Server {
                         let y = clock.y + (clock.height as i32 - 8 * TEXT_SCALE as i32) / 2;
                         let width = region.text(clock.x - area.x, y - area.y, &text, TEXT_SCALE, backdrop.navy);
                         region.text(clock.x + width as i32 + 6 - area.x, y + 8 - area.y, b"UTC", 1, backdrop.navy);
+                        // The layout's short name above "UTC", small
+                        // (layout-shown-1): `ru`, or `us` after Alt+Shift.
+                        // Six letters at most fit before the clock's end
+                        // (`Layout::short`). Nothing with US chosen, so the
+                        // band is drawn as it always was.
+                        if let Some(layout) = shown_layout {
+                            region.text(clock.x + width as i32 + 6 - area.x, y - area.y, layout.short().as_bytes(), 1, backdrop.navy);
+                        }
                     }
                     // The menu (K119), over the windows: in each row the
                     // program the search found there (K233), all of them
