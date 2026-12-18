@@ -49,6 +49,7 @@ pub mod screen;
 pub mod spoken;
 pub mod terminal;
 pub mod text;
+pub mod theme;
 pub mod toolkit;
 pub mod trusted;
 pub mod wallpaper;

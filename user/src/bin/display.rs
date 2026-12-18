@@ -778,6 +778,11 @@ struct Server {
     /// answers: a press counted from a guess would overwrite what is
     /// kept (a kept 30 turned into 95 by the first Volume Down).
     volume: Option<(u8, bool)>,
+    /// The theme in settingsd (`desktop.theme`, K231 theme-2), the same
+    /// way: read and watched, never waited for. Until it answers the
+    /// display shows the theme it has (the session kept across a
+    /// restart, or dark), so a boot may show dark for a moment.
+    theme_setting: Option<taaj::settings::Watched>,
     /// A touchscreen's fingers, read as gestures (K232).
     gestures: Gestures,
     /// Super is down and no other key has been since (K233): let go, it
@@ -1744,6 +1749,52 @@ impl Server {
         }
     }
 
+    /// Asks settingsd for the theme as kept (theme-2), and to be told
+    /// when it changes: the answers come in the loop.
+    fn ask_theme(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] the theme: no settings to keep it in");
+            return;
+        };
+        let name = gui::theme::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] the theme: asked settingsd ({name})");
+        }
+        self.theme_setting = Some(watched);
+    }
+
+    /// Something from settingsd for the theme: kept, changed, none kept
+    /// (the theme shown stays: dark, or the restart's session), or
+    /// refused as untrusted text - the theme left as it is, and said.
+    fn theme_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.theme_setting.as_mut() else { return };
+        let name = gui::theme::SETTING;
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((gui::theme::read(&text), text)),
+            taaj::settings::Event::Value(None) => {
+                println!("[display] the theme: none kept - {} stays", gui::theme::value(self.light));
+                None
+            }
+            taaj::settings::Event::Changed(text) => gui::theme::changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
+                println!("[display] the theme: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
+                None
+            }
+            taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(light), _)) => {
+                println!("[display] the theme: {name} says {}", gui::theme::value(light));
+                self.set_light(light, false);
+            }
+            Some((Err(why), text)) => println!("[display] the theme: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
     /// Something from settingsd on `channel`: the read's answer, read
     /// untrusted (none kept: animations; not on or off: motion stays
     /// off), a watched change read the same way, or settingsd gone.
@@ -1786,6 +1837,11 @@ impl Server {
         if let Some(watched) = self.blank_setting.as_mut() {
             if watched.retry(now) {
                 println!("[display] the screen-off time: settingsd asked again ({} watched, read back)", gui::idle::SETTING);
+            }
+        }
+        if let Some(watched) = self.theme_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] the theme: settingsd asked again ({} watched, read back)", gui::theme::SETTING);
             }
         }
         let Some(watched) = self.reduce_setting.as_mut() else { return };
@@ -1852,12 +1908,25 @@ impl Server {
 
     /// `display contrast` (K127): the frames, the panel and the menu in
     /// black, white and yellow, or as they were.
-    fn set_light(&mut self, on: bool) {
+    fn set_light(&mut self, on: bool, keep: bool) {
         // The light theme (K231, desktop-4): the frames, the panel, the
         // menu and the desktop in pale colours - high contrast, if on,
         // still wins - and every window's program told, as for high
         // contrast: their content follows. From the settings window or
         // the shell (abi::display::THEME).
+        //
+        // Kept in settingsd (theme-2) when a window asked (`keep`), not
+        // when settingsd or the restart's session said it. Before the
+        // early return: a choice equal to the theme shown must still win
+        // over a read on its way, which may say otherwise.
+        if keep {
+            if let Some(watched) = self.theme_setting.as_mut() {
+                watched.forget_read();
+                if !watched.set(&format!("{}={}", gui::theme::SETTING, gui::theme::value(on))) {
+                    println!("[display] the theme: settingsd did not take it - not kept");
+                }
+            }
+        }
         if self.light == on {
             return;
         }
@@ -2691,7 +2760,7 @@ impl Server {
             self.set_contrast(true);
         }
         if session.light {
-            self.set_light(true);
+            self.set_light(true, false);
         }
         if session.reader {
             // Its voice is the terminal's, back once it opens its window
@@ -3686,6 +3755,7 @@ fn main() -> i64 {
         blank_setting: None,
         volume_setting: None,
         volume: None,
+        theme_setting: None,
         gestures: Gestures::default(),
         super_alone: false,
         copy_asked: None,
@@ -3740,6 +3810,9 @@ fn main() -> i64 {
     server.ask_reduce_motion(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_screen_off(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     server.ask_volume(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    // The theme as kept (theme-2): after the session's restore, so that
+    // what settingsd keeps - the user's last choice, across boots - wins.
+    server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The file chooser's channel (K279), its service file's grant after
     // the names.
     server.chooser = taaj::startup_handle(11);
@@ -3794,16 +3867,18 @@ fn main() -> i64 {
         BlankSetting,
         VolumeSetting,
         Power,
+        ThemeSetting,
         Client(usize),
         Choice(usize),
     }
     // The waits before the windows': messages, keys, windows, the link,
-    // the manager's decisions, pings (6), two each for the three settings
+    // the manager's decisions, pings (6), two each for the four settings
     // watched (a watch's changes and a read's answer): reduce motion, the
-    // screen-off time (K244) and the volume (K237); and the power events
-    // (K159). Counted, not rounded: the windows' and choices' waits fill
-    // the rest exactly (full-1220: 10 had left the volume's two out).
-    const FIXED: usize = 6 + 2 * 3 + 1;
+    // screen-off time (K244), the volume (K237) and the theme (theme-2);
+    // and the power events (K159). Counted, not rounded: the windows' and
+    // choices' waits fill the rest exactly, and one short `waited[count]`
+    // overruns once every channel is open.
+    const FIXED: usize = 6 + 2 * 4 + 1;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -3847,6 +3922,11 @@ fn main() -> i64 {
         if let Some(channel) = server.power_watch {
             wait_on(channel, From::Power);
         }
+        if let Some(watched) = &server.theme_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::ThemeSetting);
+            }
+        }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
@@ -3880,6 +3960,7 @@ fn main() -> i64 {
         let due = server.reduce_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.blank_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
@@ -3968,6 +4049,8 @@ fn main() -> i64 {
                         break;
                     }
                 }
+                // The theme, as kept or as changed (K231, theme-2).
+                From::ThemeSetting => server.theme_setting_event(waited[ready]),
                 From::Client(slot) => {
                     let choices = server.choices.len();
                     if !server.request(slot) {
@@ -4303,7 +4386,7 @@ impl Server {
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
-            [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1),
+            [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
