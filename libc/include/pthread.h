@@ -63,12 +63,21 @@ typedef struct {
 
 typedef struct {
     int detached;
-    int unused;
+    int inherit;                 /* PTHREAD_INHERIT_SCHED (0) or PTHREAD_EXPLICIT_SCHED */
     unsigned long stack_size;    /* 0: the default, 8 MiB */
     void *stack_address;         /* the program's own stack, or 0 */
     unsigned long guard_size;    /* said back; the guard is one page */
-    long spare[3];               /* 56 bytes in all, as glibc's */
+    int policy;                  /* with PTHREAD_EXPLICIT_SCHED: SCHED_OTHER, _FIFO, _RR */
+    int priority;                /* and its priority (struct sched_param's) */
+    long spare[2];               /* 56 bytes in all, as glibc's */
 } pthread_attr_t;
+
+/* pthread_attr_setinheritsched (threads-sched-1): the new thread's policy
+ * is its creator's (the default), or the attributes'. Given before the
+ * thread runs a line of the program's; pthread_create says EPERM if the
+ * kernel would not (a real-time priority above the program's ceiling). */
+#define PTHREAD_INHERIT_SCHED 0
+#define PTHREAD_EXPLICIT_SCHED 1
 
 typedef struct {
     int state;    /* how many read; all bits set: one writes */
@@ -198,6 +207,12 @@ int pthread_attr_setstack(pthread_attr_t *attr, void *address, unsigned long siz
 int pthread_attr_getstack(const pthread_attr_t *attr, void **address, unsigned long *size);
 int pthread_attr_setguardsize(pthread_attr_t *attr, unsigned long size);
 int pthread_attr_getguardsize(const pthread_attr_t *attr, unsigned long *size);
+int pthread_attr_setinheritsched(pthread_attr_t *attr, int inherit);
+int pthread_attr_getinheritsched(const pthread_attr_t *attr, int *inherit);
+int pthread_attr_setschedpolicy(pthread_attr_t *attr, int policy);
+int pthread_attr_getschedpolicy(const pthread_attr_t *attr, int *policy);
+int pthread_attr_setschedparam(pthread_attr_t *attr, const struct sched_param *param);
+int pthread_attr_getschedparam(const pthread_attr_t *attr, struct sched_param *param);
 /* thread's attributes now: detached or not, and where its stack is
  * (the main thread's too). Not POSIX: glibc's (_np), which Rust's std
  * and others use. */
