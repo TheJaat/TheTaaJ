@@ -40,9 +40,17 @@ access-keys-1 gave K127 sticky keys and slow keys and left AccessX's other two p
 
 None found in the old code. In my own work, one test was wrong on its first run, not the code: the late-wake test expected 1 + 1 + 1 + 1 pixels for the first four timed moves. The fourth is `30 * (4 / 30) ^ 1.5 = 1.46`, rounded up to 2, as X does, so the test now expects 5.
 
+**Mouse keys' buttons and a mouse's clobbered each other** (found after the first commit, 8ae06b1d3):
+
+- **Evidence:** an independent review of the branch. Two cases, read from the code: (1) keypad 0 starts a drag; the mouse is nudged, and its report (buttons 0) lets the drag go; mouse keys still thinks it holds the left (`sent` = `locked` = LEFT), so 0 again sends nothing, 5 sends nothing either, and keypad clicks stay dead until `.`. (2) The left held down on the mouse, keypad 5 clicks: `Buttons(LEFT)` then `Buttons(0)` lets go the button the hand still holds.
+- **Cause:** the display kept one `buttons` for the pointer. `Mouse::take` set it to the report's buttons, and `mouse_keys_flush` passed mouse keys' `Buttons(b)` as the whole set (`Mouse::place`). Each source overwrote the other's, and mouse keys' `sent` dedup then compared against a state the mouse had changed behind it.
+- **Fix:** `input::mousekeys::Buttons` keeps the two shares apart: a mouse's (or touchscreen's) report sets only `device`, mouse keys' events only `keys`; the buttons windows see are the two OR-ed, and a button is said to go down (`[display] left button at`) only when that OR changes - so a keypad click of a button the mouse holds makes no release and no second press. The display's `Mouse` holds a `Buttons` (`take` and `place` set the device's share, the new `Mouse::keys` the keys'); a mouse keys move keeps its own share. `sent` stays: only mouse keys' own events change its share now, so it cannot go stale. Turned off, mouse keys lets go only its own buttons.
+- **Also:** Shift+Alt+NumLock now logs `[display] mouse keys on/off`, as `set_mouse_keys` does (the review's minor point: the shortcut showed a notification but left no log line).
+- **Proof:** 4 new `mousekeys::tests`: the drag survives a mouse report with no buttons, and `.`, 5 and 0 work after it; a keypad click of the left while the mouse holds it neither releases nor presses again, and a right click meanwhile goes down and up with the left still held; turning off lets go only the keys' button; `Buttons` reports what went down from either side.
+
 ## Tests
 
-- `cd input && cargo test`: 177 pass, 14 of them new.
+- `cd input && cargo test`: 182 pass (178 before the buttons fix), 18 of them new - the 4 of the buttons fix in Bugs.
   - **`access::tests`, 3 new:**
     - a press 100 ms after the release is dropped with its repeats and its up; the window starts again from that up; a press 300 ms after the last release counts; another key let go between makes it typing; a different key soon after is never a bounce; no timer is armed;
     - off, a key typed twice quickly is typed twice; turned on after a release, that release does not count; turned off while a bounced key is down, its up goes through; 0 is off;
@@ -71,7 +79,7 @@ None found in the old code. In my own work, one test was wrong on its first run,
 
 - **Not kept across a restart or login,** like sticky and slow keys (access-keys-1's proposal for settingsd stands: `access.bounce-keys` in ms, `access.mouse-keys` on/off).
 - **No setting for mouse keys' acceleration** (X's `xkbset ma`): `Accel` is a value, so a display message could set it later.
-- **A real mouse's report replaces the buttons** that mouse keys' 0 holds (`Mouse::take` takes the report's buttons as they are). X keeps the two apart. Merging them would need the display to keep each device's buttons.
+- ~~A real mouse's report replaces the buttons that mouse keys' 0 holds~~ - fixed (Bugs): the display keeps a mouse's and mouse keys' buttons apart, as X does.
 - **On the system's screen (K125), the keypad's digits are mouse keys' while it is on.** The top row's digits still type a password. Windows has the same rule, with an option to use mouse keys only while NumLock is on; there is no such option here.
 - **No mouse keys indicator in the panel** (Windows shows a tray icon), nor a sound for bounced keys (X can beep).
 
@@ -91,4 +99,5 @@ None found in the old code. In my own work, one test was wrong on its first run,
   - `display bouncekeys on`, then tap a key twice quickly: one character; again after a third of a second: two;
   - `display mousekeys on` (or Shift+Alt+NumLock: a notification "Mouse keys on"), then hold keypad 6: the pointer creeps right, then speeds up to 30 pixels a move in about 1.4 s;
   - keypad 5 over a window clicks it (`[display] left button at (x, y)`); - then 5 right-clicks; 0, then 6, then . drags;
-  - `display mousekeys off`: the keypad types digits again.
+  - `display mousekeys off`: the keypad types digits again;
+  - keypad 0, then nudge the mouse: the drag goes on; `.` ends it, and 5 clicks again. Hold the left on the mouse and press keypad 5: the left stays down.

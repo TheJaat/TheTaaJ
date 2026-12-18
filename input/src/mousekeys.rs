@@ -37,6 +37,12 @@
 //! makes is kept as `Event`s, taken by the caller (`take`), who moves the
 //! pointer through the same path a mouse's reports go - so windows see
 //! ordinary pointer events.
+//!
+//! **The keys' buttons are their own** (`Buttons`): the caller keeps what
+//! mouse keys holds apart from what a mouse (or touchscreen) holds, and
+//! windows see the two together. A mouse's report says only what the
+//! mouse holds, so it neither lets go a drag keypad 0 holds, nor is a
+//! button held on the mouse let go by keypad 5's click.
 
 /// X's mouse keys acceleration, in ticks of 10 ms and pixels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,7 +117,9 @@ fn keypad(code: u16) -> bool {
 pub enum Event {
     /// The pointer moved by this many pixels.
     Move { dx: i32, dy: i32 },
-    /// These buttons are down now (all of them: LEFT, RIGHT, MIDDLE).
+    /// Mouse keys holds these buttons down now (all it holds: LEFT,
+    /// RIGHT, MIDDLE) - its own share only, for `Buttons::keys`; a
+    /// mouse's buttons are not in it.
     Buttons(u8),
     /// Mouse keys turned on or off by Shift+Alt+NumLock - to be said, the
     /// user may have pressed it by chance.
@@ -178,7 +186,10 @@ pub struct MouseKeys {
     button: u8,
     /// The buttons 0 holds down.
     locked: u8,
-    /// The buttons last told down (`Event::Buttons`).
+    /// The buttons last told down (`Event::Buttons`): mouse keys' own
+    /// share, which only these events change (`Buttons::keys`) - a
+    /// mouse's report never does - so it is what the caller holds for
+    /// the keys, and an event that would not change it is not sent.
     sent: u8,
     motion: Option<Motion>,
     events: Events,
@@ -377,6 +388,53 @@ impl MouseKeys {
         }
         self.motion = Some(motion);
         self.moved(dx, dy);
+    }
+}
+
+/// The pointer's buttons from its two sources (bounce-mouse-keys-1): a
+/// mouse's (or a touchscreen's) report and mouse keys' `Event::Buttons`.
+/// Each sets only its own share; a button is down while either holds it,
+/// and goes down or up only when the two together change.
+///
+/// One share for both did not work: a mouse nudged during keypad 0's
+/// drag reported buttons 0 and let the drag go, while mouse keys still
+/// thought it held - keypad 0 and 5 then did nothing until `.`; and
+/// keypad 5's click let go a button held down on the mouse.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Buttons {
+    device: u8,
+    keys: u8,
+}
+
+impl Buttons {
+    pub const fn new() -> Buttons {
+        Buttons { device: 0, keys: 0 }
+    }
+
+    /// The buttons down: either source's.
+    pub fn down(&self) -> u8 {
+        self.device | self.keys
+    }
+
+    /// What mouse keys holds.
+    pub fn keys_held(&self) -> u8 {
+        self.keys
+    }
+
+    /// A mouse's report: these buttons down on it. Returns the buttons
+    /// that went down (none if mouse keys already held them).
+    pub fn device(&mut self, buttons: u8) -> u8 {
+        let before = self.down();
+        self.device = buttons;
+        self.down() & !before
+    }
+
+    /// Mouse keys' `Event::Buttons`: these held by the keys. Returns the
+    /// buttons that went down.
+    pub fn keys(&mut self, buttons: u8) -> u8 {
+        let before = self.down();
+        self.keys = buttons;
+        self.down() & !before
     }
 }
 
@@ -601,6 +659,77 @@ mod tests {
         keys.set(true);
         assert!(!keys.key(KP_8, false, 3));
         assert!(keys.take().as_slice().is_empty());
+    }
+
+    /// The events through `Buttons`, as the display takes them: the
+    /// buttons windows see after each.
+    fn seen(held: &mut Buttons, events: &[Event]) -> Vec<u8> {
+        events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::Buttons(buttons) => {
+                    held.keys(buttons);
+                    Some(held.down())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_mouses_report_does_not_end_keypad_zeros_drag_nor_deaden_the_keys() {
+        // The review's first case: keypad 0 starts a drag, the mouse is
+        // nudged (its report: no buttons).
+        let mut keys = on();
+        let mut held = Buttons::new();
+        assert_eq!(seen(&mut held, &tap(&mut keys, KP_0, 0)), [LEFT]);
+        assert_eq!(held.device(0), 0);
+        assert_eq!(held.down(), LEFT, "the drag is still held");
+        // . lets it go, and 5 clicks again (it was dead until `.` before).
+        assert_eq!(seen(&mut held, &tap(&mut keys, KP_DOT, 0)), [0]);
+        assert_eq!(seen(&mut held, &tap(&mut keys, KP_5, 0)), [LEFT, 0]);
+        assert_eq!(seen(&mut held, &tap(&mut keys, KP_0, 0)), [LEFT]);
+        assert_eq!(held.keys_held(), LEFT);
+    }
+
+    #[test]
+    fn keypad_fives_click_does_not_let_go_the_mouses_held_button() {
+        // The review's second case: the left held on the mouse, 5 clicks
+        // the left: no release (and no second press) while it is held.
+        let mut keys = on();
+        let mut held = Buttons::new();
+        assert_eq!(held.device(LEFT), LEFT);
+        assert_eq!(seen(&mut held, &tap(&mut keys, KP_5, 0)), [LEFT, LEFT]);
+        // A click of the right meanwhile: it goes down and up, the left
+        // stays down.
+        tap(&mut keys, KP_MINUS, 0);
+        assert_eq!(seen(&mut held, &tap(&mut keys, KP_5, 0)), [LEFT | RIGHT, LEFT]);
+        // The mouse lets go: up now.
+        assert_eq!(held.device(0), 0);
+        assert_eq!(held.down(), 0);
+    }
+
+    #[test]
+    fn turned_off_mouse_keys_lets_go_only_its_own_buttons() {
+        let mut keys = on();
+        let mut held = Buttons::new();
+        tap(&mut keys, KP_MINUS, 0);
+        seen(&mut held, &tap(&mut keys, KP_0, 0));
+        held.device(LEFT);
+        assert_eq!(held.down(), LEFT | RIGHT);
+        keys.set(false);
+        assert_eq!(seen(&mut held, &keys.take().collect::<Vec<_>>()), [LEFT]);
+    }
+
+    #[test]
+    fn buttons_say_what_went_down_from_either_side() {
+        let mut held = Buttons::new();
+        assert_eq!(held.keys(LEFT), LEFT);
+        assert_eq!(held.device(LEFT | MIDDLE), MIDDLE, "the left was down already");
+        assert_eq!(held.keys(0), 0);
+        assert_eq!(held.down(), LEFT | MIDDLE);
+        assert_eq!(held.device(0), 0);
+        assert_eq!(held.down(), 0);
     }
 
     #[test]

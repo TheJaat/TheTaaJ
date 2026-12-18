@@ -90,7 +90,7 @@ use core::cell::RefCell;
 use input::access::{Access, Out as AccessOut};
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
-use input::mousekeys::{Event as MouseKeysEvent, MouseKeys};
+use input::mousekeys::{Buttons, Event as MouseKeysEvent, MouseKeys};
 use input::pointer::Acceleration;
 use input::Layout;
 use taaj::{print, println, Buffer, Error, Handle};
@@ -631,7 +631,9 @@ fn sent(result: Result<(), Error>) -> Sent {
 struct Mouse {
     x: i32,
     y: i32,
-    buttons: u8,
+    /// A mouse's and mouse keys' buttons, each its own share
+    /// (bounce-mouse-keys-1): windows see the two together (`buttons`).
+    held: Buttons,
     arrow: Pointer,
     /// What a mouse's moves are multiplied by when fast (K46).
     acceleration: Acceleration,
@@ -652,7 +654,8 @@ impl Mouse {
             self.x = self.x.saturating_add(dx).clamp(0, right);
             self.y = self.y.saturating_add(dy).clamp(0, bottom);
         }
-        self.press(report.buttons);
+        let pressed = self.held.device(report.buttons);
+        self.said(pressed);
     }
 
     /// A touchscreen's gesture's report (`gui::gesture`): the pointer at
@@ -661,13 +664,28 @@ impl Mouse {
     fn place(&mut self, x: i32, y: i32, buttons: u8, width: u32, height: u32) {
         self.x = x.clamp(0, width as i32 - 1);
         self.y = y.clamp(0, height as i32 - 1);
-        self.press(buttons);
+        let pressed = self.held.device(buttons);
+        self.said(pressed);
     }
 
-    /// The buttons now down.
-    fn press(&mut self, buttons: u8) {
-        let pressed = buttons & !self.buttons;
-        self.buttons = buttons;
+    /// Mouse keys' move or buttons (K127): the pointer at (x, y), mouse
+    /// keys holding `keys` - only its own share; what the mouse holds
+    /// stays held (bounce-mouse-keys-1).
+    fn keys(&mut self, x: i32, y: i32, keys: u8, width: u32, height: u32) {
+        self.x = x.clamp(0, width as i32 - 1);
+        self.y = y.clamp(0, height as i32 - 1);
+        let pressed = self.held.keys(keys);
+        self.said(pressed);
+    }
+
+    /// The buttons down, the mouse's and mouse keys' together: what
+    /// windows are told.
+    fn buttons(&self) -> u8 {
+        self.held.down()
+    }
+
+    /// The buttons that went down, said.
+    fn said(&self, pressed: u8) {
         for (bit, name) in [(1, "left"), (2, "right"), (4, "middle"), (8, "side"), (16, "extra")] {
             if pressed & bit != 0 {
                 println!("[display] {name} button at ({}, {})", self.x, self.y);
@@ -1076,15 +1094,19 @@ impl Server {
         for event in self.mouse_keys.take() {
             let (x, y, buttons) = match event {
                 MouseKeysEvent::MouseKeys(on) => {
+                    // The same line as `set_mouse_keys`: the log shows
+                    // either way of turning it on or off.
+                    println!("[display] mouse keys {}", if on { "on" } else { "off" });
                     self.access_said("Mouse keys", on, "Shift+Alt+NumLock");
                     continue;
                 }
                 // Without the mouse's acceleration: mouse keys has its own.
-                MouseKeysEvent::Move { dx, dy } => (mouse.x.saturating_add(dx), mouse.y.saturating_add(dy), mouse.buttons),
+                MouseKeysEvent::Move { dx, dy } => (mouse.x.saturating_add(dx), mouse.y.saturating_add(dy), mouse.held.keys_held()),
+                // Only mouse keys' own buttons: a mouse's stay as they are.
                 MouseKeysEvent::Buttons(buttons) => (mouse.x, mouse.y, buttons),
             };
             let (width, height) = self.screen.desktop();
-            mouse.place(x, y, buttons, width, height);
+            mouse.keys(x, y, buttons, width, height);
             if self.blanker.pointer(taaj::ticks()) == IdleInput::Wake {
                 self.pointer_at = (mouse.x, mouse.y);
                 self.wake();
@@ -3837,7 +3859,7 @@ fn main() -> i64 {
     let mut mouse = Mouse {
         x: width as i32 / 2,
         y: height as i32 / 2,
-        buttons: 0,
+        held: Buttons::new(),
         arrow: Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), screen_scale),
         acceleration: Acceleration::new(server.acceleration),
     };
@@ -4272,7 +4294,7 @@ impl Server {
         }
         // What it does to the windows is the window manager's to say
         // (K?-window-manager); the arrow is drawn here, now.
-        self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons });
+        self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons() });
         if wheel != 0 {
             self.wheel(mouse.x, mouse.y, wheel);
         }
