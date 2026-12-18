@@ -71,3 +71,7 @@ The plan was reviewed before any code by a reading-only review. Its corrections 
   - the page white beside it.
   The screen was also looked at by eye: the heading, the block, the paragraph with its blue underlined link, and the toolbar saying "Done".
 - boot64-test passed with the libc change (`library: 520 checks, all passed`).
+- **A cold build** (MaK-WSL's question, mailbox 368): with the source already downloaded, the 12 libraries and NetSurf build in 35 s from an empty directory on this machine. The first test64 on a machine also downloads the 9 MB source once, into host-tools/.
+- **No network:** with no copy of the source and no network (`unshare -rn`), the build stops with curl's own line, then `build-netsurf: the download failed (no network?): put netsurf-all-3.11.tar.gz (SHA-256 …) at …/host-tools/netsurf-all-3.11.tar.gz to build without one`. It leaves no `.part` file.
+- netsurf64-test sits after aarch64-git-ssh-test, outside git's pair of tests (MaK-WSL's nit).
+- The cold build linked privacy-paths-1's libc.a, and holds none of the machine's paths. The binary this entry's tests used was linked before that branch, so it holds libc's Rust paths (bug 4); they go with privacy-paths-1.

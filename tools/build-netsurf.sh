@@ -82,7 +82,9 @@ flock 9
 if [ ! -f "$TARBALL" ]; then
     echo "build-netsurf: downloading netsurf-all-$VERSION.tar.gz (9 MB)..."
     curl -sSfL -o "$TARBALL.part" "https://download.netsurf-browser.org/netsurf/releases/source-full/netsurf-all-$VERSION.tar.gz" \
-        || { echo "build-netsurf: the download failed" >&2; exit 1; }
+        || { rm -f "$TARBALL.part"
+             echo "build-netsurf: the download failed (no network?): put netsurf-all-$VERSION.tar.gz (SHA-256 $SHA256) at $TARBALL to build without one" >&2
+             exit 1; }
     mv "$TARBALL.part" "$TARBALL"
 fi
 exec 9>&-
