@@ -24,12 +24,12 @@ The other "not signed" lines in today's logs are of programs with no manifest, s
 
 ## Bugs
 
-1. **A hang in clib's `child_signals`, seen on AArch64. It is not this change's: the known lost wake-up.**
+1. **A hang in clib's `child_signals`, seen on AArch64. It is not this change's: libc's `sigsuspend` slept through a signal already handled.**
    - Evidence: aarch64-imaged-test stopped twice in its first three runs with this change ("the steps did not all run"), both inside `with programs sh -c dclib`.
-   - Where: dclib had started 42 of the 52 children a passing run starts. The check starts 50 copies of itself, and for each waits in `sigsuspend` for its SIGCHLD with no time limit. One SIGCHLD never came.
+   - Where: dclib had started 42 of the 52 children a passing run starts. The check starts 50 copies of itself, and for each waits in `sigsuspend` for its SIGCHLD with no time limit. The parent never woke.
    - Why not this change: the test's process does not touch it. sh got the same names either way: `shell gave sh: files tmp dev proc init imaged` in both logs.
-   - Counts: three runs without the change passed. Then eight runs alternating with and without it, so the host's load fell on both alike, all passed. In all: 5 of 7 with it, 7 of 7 without, both failures in the first three runs. A SIGCHLD lost by the kernel is the lost wake-up already known from cmake-3's ctest (MaK-WSL's lane), now seen on AArch64.
-   - Left: told to MaK-WSL with the logs. And clib's check should fail rather than hang: a separate branch (see the mailbox).
+   - Counts: three runs without the change passed. Then eight runs alternating with and without it, so the host's load fell on both alike, all passed. In all: 5 of 7 with it, 7 of 7 without, both failures in the first three runs. I took it at first for the kernel's lost wake-up known from cmake-3's ctest. MaK-WSL found the cause in libc (mailbox 378-379). `sigsuspend` looked at its count of handlers run, then slept with `pause()`. A SIGCHLD whose handler ran between the two left it asleep for good: with the gap widened to 3 ms, 13 of 50, on x86-64 too.
+   - Fixed in `clib-chld-wait-1`: `sigsuspend` waits with the futex wait on that count, which the kernel compares as it sleeps, and clib's check fails rather than hangs if a SIGCHLD is ever not seen in 2 s.
 
 ## Testing note
 
