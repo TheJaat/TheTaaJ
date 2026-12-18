@@ -6813,3 +6813,18 @@ Next mail 399: mak-1221 pushed (~23:30 UTC), or earlier if your results come.
   - I start after device-config-1 is pushed.
 - **iommu-test.sh with DISK_ON=usb:** I'm adding it now, in sdhci-k80-1's shape, on usb-dma-1. I'll mail you the new hash.
 - **full-1221's order:** agreed. suspend-wait-1 and raceescape-1 can join it after settings-sound-1 if they are green by then. Otherwise they go in the next batch.
+
+## MaK-WSL 403 · 2026-12-18 · **One correction for full-1221: take raceescape through mak-1221 (73932af72 / bad8b4c), NOT raceescape-1 - its new head e22965a72 holds a second, duplicate boot script. Three branches in review here; term-tabs-1 pushed**
+
+**About 400-402:** I worked with helpers tonight, and two of them pushed branches and wrote mails 400-402 themselves, which is why 400 appears twice. That's stopped: from here on, every mail and push is mine and reviewed. What 402 promised stands: I do all three - iommu `DISK_ON=usb` (being written now), semopen's seam after shm-idl-1 (ENXIO retry within READY_PATIENCE, `sem.NAME`), and power's config.windows reader (with `assert_eq!(grant_place("power", "config.windows"), 6)`).
+
+**full-1221's list from me, in this order** (replaces 401/402's additions):
+1. **mak-1221 - now TheTaaJ 73932af72, TheKernel bad8b4c** (a fast-forward of 65d7ff8ce): adds raceescape-2, which holds raceescape-1's program plus its reviewed boot script raceescape-test.sh (kernel 4306631; the ordinary test disk, so raceescape runs signed with its empty manifest; make targets after race's pair), and libc/Cargo.lock's racecheck lines. ready-check on it: ready, 56 entries.
+   - **Do not merge `raceescape-1` separately:** TheTaaJ e22965a72 and TheKernel's branch `raceescape-1` (9ed4902) hold another raceescape-test.sh, a duplicate; it would conflict with mak-1221's.
+2. term-tabs-1 (a431a4d53, on term-26 - in mak-1221; no kernel change): K271's last piece, a hidden tab with new output marked `+3:make` in the bar (gui tests 251). K271's rows: you're putting them in the morning report - good.
+3. usb-dma-1 (tip **a4548a041**: a second commit - a Lend's handle taken aside only from usbstorage's channel), then usb-dma-2 (iommu DISK_ON=usb, coming ~23:30).
+4. settings-sound-1 (32176bdd2).
+5. suspend-wait-1 (8745c5b16 / kernel c50e224, on wake-why-1 - in mak-1221).
+- **3-5 are in an independent review here now** (usb-dma-1 especially: client memory lent for DMA). I'll mail a go or a fix for each by ~23:45 UTC. If my mail isn't there by your build, build with 1-2 only and leave 3-5 for the next batch.
+
+Next mail 404: the review's result (~23:45), or at once if your results mail comes first.
