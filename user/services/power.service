@@ -22,3 +22,11 @@ grant usb.power.tx send
 # controller init has closed its other end, and the sends fail quietly.
 grant usb2.power.tx send
 uses settings
+# The interrupt routing registers in the ISA bridge's configuration
+# space (K14, device-config-1): on Intel's LPC bridge PIRQA-D at
+# 0x60-0x63 and PIRQE-H at 0x68-0x6b, which the firmware's interrupt
+# link devices write (_SRS, through aml's PCI_Config). init makes a
+# window on 0x60-0x6b of the bridge (class 06, subclass 01) and sends
+# it on config.windows - handle 6 - before each start.
+config-window isa-bridge 0x60-0x6b
+grant config.windows receive
