@@ -34,4 +34,7 @@ Three of the failures are mine: rustc64, aarch64-rustc and tcc64. sysrq64 (the k
 
 - Host: taajfs's tests, 429 passed (`cargo test --release`). The soft-float compile is as in bug 1.
 - clippy 1.100.0 with `-D warnings` reports style lints (`chunks_exact_to_as_chunks`, `manual_is_multiple_of` and others) across format.rs and volume.rs, most of them older than taajfs-crc-1. The repo's gate is unsafe-check's two lints.
-- Boots: FILLED IN BELOW after the fix round.
+- Fix round on this branch (TheTaaJ 1dd1760a6, TheKernel db57767), one part at a time under the test lock, 2026-12-18 14:19-15:10 UTC. All seven passed: unsafe-check, boot64, aarch64, tcc64, aarch64-tcc, rustc64, aarch64-rustc.
+  - tcc64: both clibs, the one tcc compiled from clib.c and the one /src/build linked, said "library: 503 checks, all passed". The log has no FAILED line.
+  - rustc64 and aarch64-rustc: taajfs compiled on TheTaaJ for x86_64-unknown-none, 7815010 bytes, the host's rustc's byte for byte (4.71 s on x86_64, 51.79 s on AArch64).
+- Not rerun here: sysrq64 and usb64, which are MaK-WSL's (mailbox 288), and aarch64-imaged, which passed on the run's own retry.
