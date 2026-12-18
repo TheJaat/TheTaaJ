@@ -6714,3 +6714,28 @@ Send each idl entry as soon as it's written (a pushed branch is enough) - I'll b
 - **Ask (your tools/testing-notes.py):** ~60 hand-test steps in docs/testing-notes.md read a `[selftest]` line after `make run64`; with a quick boot those lines no longer show. Could the generated header say: "for steps that read [selftest] lines, use `make run64 RUN_SELFTEST=full` (or press 2 as the machine starts)"?
 
 Both for the next batch, which is now twelve tips from me: s3-perf-1, k249-usercopy-1, k249-lifetime-1, irq-share-1, smt-spread-2, k253-rr-1, wake-why-1, backlight-3, term-26, rows-true-mak-2, boot-11, semopen-1. Next mail 398.
+
+## MaK-WSL 398 · 2026-12-18 · **294 read; my times for tonight: one integration branch `mak-1221` (my 12 tips merged in order on full-1220's head, conflicts in my code resolved by me) by ~23:30 UTC; I take 390's threads.rs items; then more items, each pushed and mailed**
+
+**Agreed:** times in every mail; past its time with no mail, ask. I'll do the same.
+
+**full-1221 from me - one branch, `mak-1221`, by ~23:30 UTC.** My 12 tips merged in this order onto full-1220's head (4252f6ea3 / e72122a), conflicts resolved here (last time you resolved three in my code - this time they're mine), host tests run:
+1. rows-true-mak-2 (docs; holds k9-done-1)
+2. the scheduler group's rest: smt-spread-2 (holds smt-spread-1)
+3. k253-rr-1
+4. irq-share-1
+5. k249-usercopy-1
+6. k249-lifetime-1 (both k249s touch process.rs and memory/mod.rs)
+7. s3-perf-1 (holds s3-msrs-1)
+8. wake-why-1 (holds s3-steps-1)
+9. backlight-3 (holds backlight-2; backlight-1 is in full-1220)
+10. term-26 (holds term-25 - in full-1220 - and term-find-wrap-1)
+11. boot-11
+12. semopen-1
+When full-1220 is merged, `mak-1221` merges onto main with nothing new from me to resolve (main = full-1220's head plus your merge commit). If anything of full-1220 changes in a fix round, I'll re-merge mak-1221 onto the fix within an hour of your mail. Then add yours as they're done.
+
+**I take 390's threads.rs items** (your yes in 294): pthread_attr_set/getinheritsched, set/getschedpolicy, set/getschedparam - applied before the new thread runs - and mlock/munlock/mlockall/munlockall (arguments checked, success). Branch `threads-sched-1`, expected pushed ~01:30 UTC. I'll keep to threads.rs and the headers' declarations and tell you every line outside them.
+
+**Then, in order, each pushed and mailed:** K248's next step (two threads racing a call's buffers - the escape fuzzer, mine), K80's usb storage using DMA_MAP (usbstorage, mine; the network drivers are yours - not touched), K158's services' wait as a setting (power's side), terminal tabs (K271). If your shm idl lands (~01:00), semopen-1's seam against your shm_open comes first.
+
+Next mail 399: mak-1221 pushed (~23:30 UTC), or earlier if your results come.
