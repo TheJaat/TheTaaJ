@@ -18,6 +18,19 @@
 //!
 //! Each trip has a hysteresis of `HYSTERESIS` (2 K) on the way down, so
 //! a fan at its threshold does not switch on and off every reading.
+//!
+//! How often a zone is read (thermal-notify-1): its `_TZP`, in tenths of
+//! a second, bounded to `POLL_MIN_S`..`POLL_MAX_S`; `_TZP` 0 says "I
+//! notify, do not poll" - still read every `POLL_SAFETY_S`, as firmware
+//! that forgets a Notify is common and a missed critical trip is not
+//! a risk worth taking; no `_TZP`, every `POLL_DEFAULT_S` (as before).
+//! A `Notify (zone, 0x80/0x81/0x82)` reads it at once (`acpi_notify`).
+//!
+//! The passive formula (ACPI 6.5, 11.1.5.1): while passive cooling is on,
+//! every `_TSP` tenths of a second, the performance to take away is
+//! ΔP[%] = `_TC1` × (Tn − Tn−1) + `_TC2` × (Tn − `_PSV`), temperatures in
+//! kelvin. With ACPI's tenths of a kelvin the same sum is in tenths of a
+//! percent - `Passive` keeps the cap in those, so no division is lost.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,6 +41,19 @@ use aml::{Host, Interpreter, Object};
 pub const HYSTERESIS: u64 = 20;
 /// The most active-cooling levels ACPI has.
 pub const ACTIVE_LEVELS: usize = 10;
+/// A zone with no `_TZP`: read every 2 s (thermal-1's rate, kept).
+pub const POLL_DEFAULT_S: u64 = 2;
+/// `_TZP` bounded: never more often than once a second (each read runs
+/// the firmware's AML, often through the EC), never less than once a
+/// minute (a zone heats faster than that).
+pub const POLL_MIN_S: u64 = 1;
+pub const POLL_MAX_S: u64 = 60;
+/// `_TZP` 0 ("notified, not polled"): read every 30 s all the same.
+pub const POLL_SAFETY_S: u64 = 30;
+/// The lowest performance cap the passive formula may reach, in percent:
+/// a CPU held at nothing would never finish what heats it, nor cool it
+/// by finishing.
+pub const PASSIVE_FLOOR: u64 = 10;
 
 /// One thermal zone, as read.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -40,6 +66,87 @@ pub struct Zone {
     pub passive: Option<u64>,
     /// (`_ACx`'s trip, `_ALx`'s devices), x from 0.
     pub active: Vec<(u64, Vec<String>)>,
+    /// `_TZP`: how often to read it, in tenths of a second (0: it
+    /// notifies instead) - thermal-notify-1.
+    pub polling: Option<u64>,
+    /// `_TC1`, `_TC2`: the passive formula's constants.
+    pub tc1: Option<u64>,
+    pub tc2: Option<u64>,
+    /// `_TSP`: the passive formula's sampling period, tenths of a second.
+    pub sample: Option<u64>,
+}
+
+impl Zone {
+    /// How many ticks (of `per_second` a second) until this zone is read
+    /// again: its `_TZP` bounded, the safety poll for `_TZP` 0, the
+    /// default without one; while `slowed`, at most its `_TSP` (bounded
+    /// the same), so the passive formula is sampled at its period.
+    pub fn period(&self, slowed: bool, per_second: u64) -> u64 {
+        let bounded = |tenths: u64| (tenths.saturating_mul(per_second) / 10).clamp(POLL_MIN_S * per_second, POLL_MAX_S * per_second);
+        let poll = match self.polling {
+            None => POLL_DEFAULT_S * per_second,
+            Some(0) => POLL_SAFETY_S * per_second,
+            Some(tenths) => bounded(tenths),
+        };
+        match self.sample {
+            Some(tenths) if slowed && tenths > 0 && self.tc1.is_some() && self.tc2.is_some() => poll.min(bounded(tenths)),
+            _ => poll,
+        }
+    }
+
+    /// What `period` follows, said: "every 10 s (_TZP)".
+    pub fn period_text(&self) -> String {
+        match self.polling {
+            None => alloc::format!("read every {POLL_DEFAULT_S} s (no _TZP)"),
+            Some(0) => alloc::format!("notified (_TZP 0), read every {POLL_SAFETY_S} s all the same"),
+            Some(tenths) => {
+                let s = (tenths / 10).clamp(POLL_MIN_S, POLL_MAX_S);
+                if s * 10 == tenths {
+                    alloc::format!("read every {s} s (_TZP)")
+                } else {
+                    alloc::format!("read every {s} s (_TZP {tenths}, bounded to whole seconds {POLL_MIN_S}-{POLL_MAX_S})")
+                }
+            }
+        }
+    }
+}
+
+/// The passive formula's state for one zone (thermal-notify-1): the
+/// performance cap, in tenths of a percent, and the last temperature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Passive {
+    cap: i64,
+    last: Option<u64>,
+}
+
+impl Default for Passive {
+    fn default() -> Self {
+        Passive { cap: 1000, last: None }
+    }
+}
+
+impl Passive {
+    /// One sample at temperature `t` (tenths of a kelvin) against `_PSV`
+    /// `psv` with constants `tc1`, `tc2`: the cap moved by ΔP and
+    /// bounded to PASSIVE_FLOOR..100 %. The new cap in whole percent.
+    /// The first sample has no Tn−1: only `_TC2`'s term counts.
+    pub fn step(&mut self, t: u64, psv: u64, tc1: u64, tc2: u64) -> u64 {
+        // Firmware's integers are 64 bits: anything past i64 is taken as
+        // i64's most (never wrapped to a negative, which would undo the
+        // cap where the firmware asked for more).
+        let wide = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let t_now = wide(t);
+        let last = self.last.map_or(t_now, wide);
+        let delta = wide(tc1).saturating_mul(t_now.saturating_sub(last)).saturating_add(wide(tc2).saturating_mul(t_now.saturating_sub(wide(psv))));
+        self.cap = self.cap.saturating_sub(delta).clamp(PASSIVE_FLOOR as i64 * 10, 1000);
+        self.last = Some(t);
+        self.percent()
+    }
+
+    /// The cap now, in whole percent (rounded down).
+    pub fn percent(&self) -> u64 {
+        (self.cap / 10) as u64
+    }
 }
 
 /// Every thermal zone's path in the namespace.
@@ -78,13 +185,18 @@ pub fn read(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Zone {
     let critical = at("_CRT");
     let hot = at("_HOT");
     let passive = at("_PSV");
+    // Not `sane`: _TZP 0 means something, and these are no temperatures.
+    let polling = integer(aml, &alloc::format!("{path}._TZP"), host);
+    let tc1 = integer(aml, &alloc::format!("{path}._TC1"), host);
+    let tc2 = integer(aml, &alloc::format!("{path}._TC2"), host);
+    let sample = integer(aml, &alloc::format!("{path}._TSP"), host);
     let mut active = Vec::new();
     for x in 0..ACTIVE_LEVELS {
         let Some(trip) = sane(integer(aml, &alloc::format!("{path}._AC{x}"), host)) else { break };
         let fans = names(aml, &alloc::format!("{path}._AL{x}"), host);
         active.push((trip, fans));
     }
-    Zone { path: path.into(), temperature, critical, hot, passive, active }
+    Zone { path: path.into(), temperature, critical, hot, passive, active, polling, tc1, tc2, sample }
 }
 
 /// Tenths of a kelvin as degrees Celsius, to one decimal: "45.0".
@@ -259,7 +371,7 @@ mod tests {
     #[test]
     fn the_policy_cools_slows_and_switches_off() {
         let fan = String::from("\\_SB_.FAN0");
-        let mut zone = Zone { path: "z".into(), temperature: Some(2932), critical: Some(3732), hot: None, passive: Some(3332), active: std::vec![(3132, std::vec![fan.clone()])] };
+        let mut zone = Zone { path: "z".into(), temperature: Some(2932), critical: Some(3732), hot: None, passive: Some(3332), active: std::vec![(3132, std::vec![fan.clone()])], ..Default::default() };
         let mut p = Policy::default();
         // 20 °C: the fan said off (the first reading says each device).
         assert_eq!(p.step(&zone), [Action::Fan(fan.clone(), false)]);
@@ -280,6 +392,59 @@ mod tests {
         assert_eq!(p.step(&zone), [Action::Slow(true), Action::Fan(fan.clone(), true)], "switching off once; then cooling while it goes");
         zone.temperature = None;
         assert!(p.step(&zone).is_empty());
+    }
+
+    #[test]
+    fn a_zone_is_read_as_often_as_its_tzp_says_within_bounds() {
+        let tps = 100;
+        let mut zone = Zone::default();
+        assert_eq!(zone.period(false, tps), 200, "no _TZP: every 2 s, as before");
+        zone.polling = Some(0);
+        assert_eq!(zone.period(false, tps), 3000, "notified: still every 30 s");
+        zone.polling = Some(100);
+        assert_eq!(zone.period(false, tps), 1000, "_TZP 100: 10 s");
+        zone.polling = Some(3);
+        assert_eq!(zone.period(false, tps), 100, "0.3 s: at most once a second");
+        zone.polling = Some(9000);
+        assert_eq!(zone.period(false, tps), 6000, "15 minutes: at least once a minute");
+        zone.polling = Some(u64::MAX);
+        assert_eq!(zone.period(false, tps), 6000, "no overflow");
+        assert_eq!(zone.period_text(), "read every 60 s (_TZP 18446744073709551615, bounded to whole seconds 1-60)");
+        zone.polling = Some(100);
+        assert_eq!(zone.period_text(), "read every 10 s (_TZP)");
+        // Passive cooling on, with the formula's constants: _TSP's period.
+        zone.sample = Some(50);
+        assert_eq!(zone.period(false, tps), 1000, "not slowed: _TSP does not count");
+        assert_eq!(zone.period(true, tps), 1000, "no _TC1/_TC2: no formula to sample");
+        zone.tc1 = Some(4);
+        zone.tc2 = Some(3);
+        assert_eq!(zone.period(true, tps), 500, "slowed: every _TSP (5 s)");
+        zone.sample = Some(0);
+        assert_eq!(zone.period(true, tps), 1000, "_TSP 0: the zone's own period");
+    }
+
+    #[test]
+    fn the_passive_formula_moves_the_cap_by_its_two_terms() {
+        // Worked by hand (ACPI 11.1.5.1): _TC1 4, _TC2 3, _PSV 90.0 °C
+        // (3632). Temperatures in tenths of a kelvin give ΔP in tenths of
+        // a percent.
+        let (tc1, tc2, psv) = (4, 3, 3632);
+        let mut p = Passive::default();
+        assert_eq!(p.percent(), 100);
+        // 92.0 °C, the first sample: only _TC2's term, 3 × 20 = 60 (6 %).
+        assert_eq!(p.step(3652, psv, tc1, tc2), 94);
+        // 93.0 °C: 4 × 10 + 3 × 30 = 130 (13 %): 94.0 - 13.0 = 81.0.
+        assert_eq!(p.step(3662, psv, tc1, tc2), 81);
+        // 92.5 °C, cooling: 4 × −5 + 3 × 25 = 55 (5.5 %): 75.5 -> 75.
+        assert_eq!(p.step(3657, psv, tc1, tc2), 75);
+        // 88.0 °C, under _PSV and falling: 4 × −45 + 3 × −20 = −240:
+        // +24.0 %, 99.5 -> 99.
+        assert_eq!(p.step(3612, psv, tc1, tc2), 99);
+        // Still 88.0 °C: 3 × −20 = −60, 105.5 - bounded to 100.
+        assert_eq!(p.step(3612, psv, tc1, tc2), 100);
+        // Far over: bounded below at the floor, never 0.
+        assert_eq!(p.step(4500, psv, tc1, tc2), PASSIVE_FLOOR);
+        assert_eq!(p.step(u64::MAX / 4, psv, u64::MAX, u64::MAX), PASSIVE_FLOOR, "no overflow");
     }
 
     #[test]

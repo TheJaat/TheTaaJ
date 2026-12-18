@@ -219,6 +219,26 @@ fn fans_by_device_state_and_by_two_resources() {
 }
 
 #[test]
+fn a_zones_polling_and_passive_constants() {
+    let mut aml = firmware(&[
+        zone("TZ00", &[name("_TMP", int(3000)), name("_TZP", int(150)), name("_TC1", int(4)), name("_TC2", int(3)), name("_TSP", int(20)), name("_PSV", int(3632))]),
+        // _TZP 0 (notified); a _TC1 that is no number, a _TSP that fails.
+        zone("TZ01", &[name("_TMP", int(3000)), name("_TZP", int(0)), name("_TC1", string("4")), failing("_TSP")]),
+        // None of them.
+        zone("TZ02", &[name("_TMP", int(3000))]),
+    ]);
+    let host = &mut Nothing;
+    let z0 = acpi_thermal::read(&mut aml, "\\_SB_.TZ00", host);
+    assert_eq!((z0.polling, z0.tc1, z0.tc2, z0.sample, z0.passive), (Some(150), Some(4), Some(3), Some(20), Some(3632)));
+    assert_eq!((z0.period(false, 100), z0.period(true, 100)), (1500, 200), "15 s; every 2 s while slowed");
+    let z1 = acpi_thermal::read(&mut aml, "\\_SB_.TZ01", host);
+    assert_eq!((z1.polling, z1.tc1, z1.tc2, z1.sample), (Some(0), None, None, None));
+    assert_eq!(z1.period(true, 100), acpi_thermal::POLL_SAFETY_S * 100, "notified: the safety poll; no formula without its constants");
+    let z2 = acpi_thermal::read(&mut aml, "\\_SB_.TZ02", host);
+    assert_eq!((z2.polling, z2.period(false, 100)), (None, acpi_thermal::POLL_DEFAULT_S * 100));
+}
+
+#[test]
 fn a_fan_in_two_levels_is_on_if_either_wants_it() {
     let fan = || String::from("\\_SB_.FAN0");
     let zone = |t, passive| acpi_thermal::Zone { path: "z".into(), temperature: Some(t), passive, active: std::vec![(3300, std::vec![fan()]), (3100, std::vec![fan()])], ..Default::default() };

@@ -88,6 +88,26 @@ impl acpi::Ports for Ports {
     }
 }
 
+/// One thermal zone watched (thermal-1), and when it is read
+/// (thermal-notify-1): each zone at its own period (`_TZP`, bounded),
+/// or at once when the firmware notifies it.
+struct ZoneWatch {
+    path: alloc::string::String,
+    policy: acpi_thermal::Policy,
+    /// The passive formula's cap, while passive cooling is on.
+    passive: acpi_thermal::Passive,
+    /// The cap last said, so a change is said once.
+    cap_said: Option<u64>,
+    /// When it is next read, and when it was last (ticks).
+    next: u64,
+    last: Option<u64>,
+    /// Its first reading said (its trips, its period).
+    said: bool,
+    /// Its first Notify said: a firmware that notifies on every read
+    /// would otherwise be a line a second.
+    notify_said: bool,
+}
+
 /// Reads the description and its handles, and gets ready.
 /// The firmware's AML (thermal-1), loaded from the DSDT and SSDTs, and
 /// what is watched in it: the thermal zones, each with its policy;
@@ -95,7 +115,9 @@ impl acpi::Ports for Ports {
 /// to the kernel.
 struct Firmware {
     aml: aml::Interpreter,
-    zones: alloc::vec::Vec<(alloc::string::String, acpi_thermal::Policy)>,
+    zones: alloc::vec::Vec<ZoneWatch>,
+    /// The batteries' first Notify said (thermal-notify-1).
+    battery_notify_said: bool,
     batteries: alloc::vec::Vec<alloc::string::String>,
     adapters: alloc::vec::Vec<alloc::string::String>,
     /// What the kernel was told: Some(true) on battery. None until the
@@ -209,7 +231,11 @@ impl Firmware {
             return None;
         }
         let ec = ec_ports.and_then(|ports| Self::connect_ec(&mut aml, &mut machine, ports));
-        let zones = acpi_thermal::zones(&aml).into_iter().map(|z| (z, acpi_thermal::Policy::default())).collect();
+        let now = taaj::ticks();
+        let zones = acpi_thermal::zones(&aml)
+            .into_iter()
+            .map(|path| ZoneWatch { path, policy: acpi_thermal::Policy::default(), passive: acpi_thermal::Passive::default(), cap_said: None, next: now, last: None, said: false, notify_said: false })
+            .collect();
         let batteries = acpi_battery::batteries(&mut aml, &mut machine);
         let adapters = acpi_battery::adapters(&mut aml, &mut machine);
         let (gpes, ec_by_sci) = Self::enable_gpes(&mut aml, &mut machine, ec.as_deref(), blocks);
@@ -235,6 +261,7 @@ impl Firmware {
         Some(Firmware {
             aml,
             zones,
+            battery_notify_said: false,
             batteries,
             adapters,
             on_battery: None,
@@ -299,14 +326,35 @@ impl Firmware {
     /// The firmware's Notifys since the last turn (cpu-notify-1): a
     /// processor's `_CST` changed (0x81) - read and handed to the kernel
     /// again; its `_PPC` changed (0x80) - read, said and handed to the
-    /// kernel again with the new limit (pss-2). Everything recorded is
-    /// taken.
-    fn on_notices(&mut self, system: Option<Handle>) {
+    /// kernel again with the new limit (pss-2). A thermal zone's (0x80,
+    /// 0x81, 0x82; thermal-notify-1): the zone read at once rather than
+    /// at its next poll - but never twice within a second, as firmware
+    /// whose `_TMP` notifies its own zone would otherwise be read in a
+    /// loop. True if a battery's or an adapter's status changed: the
+    /// caller reads them at once, by the same rule. Everything recorded
+    /// is taken.
+    fn on_notices(&mut self, system: Option<Handle>) -> bool {
         if self.aml.notified.is_empty() {
-            return;
+            return false;
         }
         let cpus = acpi_cstate::processors(&mut self.aml, &mut self.machine);
-        let asked = acpi_notify::take(&mut self.aml.notified, &cpus);
+        let zones: alloc::vec::Vec<_> = self.zones.iter().map(|z| z.path.clone()).collect();
+        let watched = acpi_notify::Watched { processors: &cpus, zones: &zones, batteries: &self.batteries, adapters: &self.adapters };
+        let notices = acpi_notify::sort(&mut self.aml.notified, &watched);
+        let now = taaj::ticks();
+        for &z in &notices.zones {
+            let zone = &mut self.zones[z];
+            zone.next = zone.next.min(soonest(now, zone.last));
+            if !zone.notify_said {
+                zone.notify_said = true;
+                println!("[power] thermal: {}: the firmware notifies it - read at once, not only at its period", zone.path);
+            }
+        }
+        if notices.batteries && !self.battery_notify_said {
+            self.battery_notify_said = true;
+            println!("[power] battery: the firmware notifies a battery's or an adapter's change - read at once, not only every {} s", LOOK_TICKS / abi::TICKS_PER_SECOND);
+        }
+        let asked = notices.processors;
         if asked.cstates {
             println!("[power] C-states: the firmware says they changed (Notify 0x81) - read again");
             say_cstates(self, system);
@@ -315,6 +363,7 @@ impl Firmware {
             println!("[power] P-states: the firmware says the limit changed (Notify 0x80) - read again");
             say_pstates(self, system);
         }
+        notices.batteries
     }
 
     /// After an SCI (gpe-1): the GPEs that fired, each handled - its
@@ -418,9 +467,15 @@ impl Firmware {
         }
     }
 
-    /// Anything to read every LOOK_TICKS.
+    /// Anything to read every LOOK_TICKS. The thermal zones are not:
+    /// each has its own period (`next_zone`, thermal-notify-1).
     fn watching(&self) -> bool {
-        !self.zones.is_empty() || !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some() || !self.lids.is_empty()
+        !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some() || !self.lids.is_empty()
+    }
+
+    /// When the next thermal zone is due to be read, if there are any.
+    fn next_zone(&self) -> Option<u64> {
+        self.zones.iter().map(|z| z.next).min()
     }
 
     /// What `lid` says the setting is, and what it does on this machine.
@@ -613,23 +668,44 @@ impl Firmware {
         state
     }
 
-    /// Each zone read, and what it calls for done: fans through their
-    /// power resources, passive cooling through the kernel's profile
-    /// (the saver held), and at `_CRT` init told to switch off - as the
-    /// power button does, so the system stops cleanly.
+    /// The EC polled, the lids and the batteries read: every LOOK_TICKS.
     fn look(&mut self, system: Option<Handle>) {
-        use acpi_thermal::{celsius, Action};
         self.query_ec(true);
         self.look_at_lids();
         self.look_at_batteries(system);
-        let first = !self.looked;
         self.looked = true;
-        for (path, policy) in self.zones.iter_mut() {
-            let zone = acpi_thermal::read(&mut self.aml, path, &mut self.machine);
+    }
+
+    /// Each zone due read (thermal-notify-1: at its own period, or at
+    /// once when notified), and what it calls for done: fans through
+    /// their power resources, passive cooling through the kernel's
+    /// profile (the saver held), and at `_CRT` init told to switch off -
+    /// as the power button does, so the system stops cleanly. While
+    /// passive cooling is on, the passive formula's cap is worked out and
+    /// said (`_TC1`, `_TC2`, every `_TSP`); the kernel has only the held
+    /// profile yet, no finer cap to hand it to. True if any zone was read.
+    fn look_zones(&mut self, system: Option<Handle>) -> bool {
+        use acpi_thermal::{celsius, Action};
+        let now = taaj::ticks();
+        let mut read_any = false;
+        for watch in self.zones.iter_mut() {
+            if watch.next > now {
+                continue;
+            }
+            read_any = true;
+            let path = watch.path.clone();
+            let zone = acpi_thermal::read(&mut self.aml, &path, &mut self.machine);
+            let first = !watch.said;
+            watch.said = true;
+            watch.last = Some(now);
             let Some(t) = zone.temperature else {
                 if first {
+                    // thermal-test.sh matches this line whole: the
+                    // period is said on a line of its own.
                     println!("[power] thermal: {path}: its temperature cannot be read (_TMP)");
+                    println!("[power] thermal: {path}: {}", zone.period_text());
                 }
+                watch.next = now + zone.period(false, abi::TICKS_PER_SECOND);
                 continue;
             };
             if first {
@@ -639,7 +715,9 @@ impl Firmware {
                     active.push_str(&alloc::format!(", active {x} {} °C ({})", celsius(*trip), fans.join(" ")));
                 }
                 println!("[power] thermal: {path} at {} °C{}{}{}{active}", celsius(t), trip("critical", zone.critical), trip("hot", zone.hot), trip("passive", zone.passive));
+                println!("[power] thermal: {path}: {}", zone.period_text());
             }
+            let policy = &mut watch.policy;
             for action in policy.step(&zone) {
                 match action {
                     Action::SwitchOff => {
@@ -664,8 +742,32 @@ impl Firmware {
                     },
                 }
             }
+            // The passive formula (thermal-notify-1), while passive
+            // cooling is on and the zone gives its constants; started
+            // afresh each time passive cooling comes on.
+            match (watch.policy.slowed, zone.passive, zone.tc1, zone.tc2) {
+                (true, Some(psv), Some(tc1), Some(tc2)) => {
+                    let cap = watch.passive.step(t, psv, tc1, tc2);
+                    if watch.cap_said != Some(cap) {
+                        watch.cap_said = Some(cap);
+                        println!("[power] thermal: {path} at {} °C - the passive formula's cap: {cap}% (_TC1 {tc1}, _TC2 {tc2}; said only - the CPU is held at the saver profile)", celsius(t));
+                    }
+                }
+                _ => {
+                    watch.passive = acpi_thermal::Passive::default();
+                    watch.cap_said = None;
+                }
+            }
+            watch.next = now + zone.period(watch.policy.slowed, abi::TICKS_PER_SECOND);
         }
+        read_any
     }
+}
+
+/// When something notified is read (thermal-notify-1): now, unless it
+/// was read less than a second ago - then a second after that read.
+fn soonest(now: u64, last: Option<u64>) -> u64 {
+    last.map_or(now, |last| now.max(last + abi::TICKS_PER_SECOND))
 }
 
 /// A temperature in ACPI's tenths of a kelvin as EVENT_THERMAL's
@@ -1538,6 +1640,7 @@ fn main() -> i64 {
     let mut message = [0u8; 32];
     let mut watchers = Watchers(alloc::vec::Vec::new());
     let mut next_look = taaj::ticks();
+    let mut last_look: Option<u64> = None;
     // USB selective suspend's policy (usb-suspend-1, K83): to each bus
     // over its `usb.power` - the first controller's usb on handle 4, the
     // second's (usb2) on handle 5 (k83-usb-two-1; before it, the second
@@ -1568,19 +1671,28 @@ fn main() -> i64 {
         // SCI's, an EC query's, a look's, a suspend's (cpu-notify-1):
         // the processors' changes acted on, the rest dropped, the list
         // emptied (it used to grow for as long as power ran).
-        if let Some(f) = firmware.as_mut() {
-            f.on_notices(system);
+        // A battery's or an adapter's Notify (thermal-notify-1): the
+        // batteries read at once - but not twice within a second.
+        if firmware.as_mut().is_some_and(|f| f.on_notices(system)) {
+            next_look = next_look.min(soonest(taaj::ticks(), last_look));
         }
-        // The thermal zones (thermal-1), the batteries and adapters
-        // (battery-1), every LOOK_TICKS, between requests and presses.
+        // The batteries and adapters (battery-1), the lids, the EC's
+        // poll: every LOOK_TICKS, between requests and presses.
         let watching = firmware.as_ref().is_some_and(Firmware::watching);
         if watching && taaj::ticks() >= next_look {
             if let Some(f) = firmware.as_mut() {
                 f.look(system);
             }
             watchers.tell_all(firmware.as_mut(), requests);
+            last_look = Some(taaj::ticks());
             next_look = taaj::ticks() + LOOK_TICKS;
         }
+        // The thermal zones (thermal-1): each at its own period, or at
+        // once when notified (thermal-notify-1).
+        if firmware.as_mut().is_some_and(|f| f.look_zones(system)) {
+            watchers.tell_all(firmware.as_mut(), requests);
+        }
+        let next_zone = firmware.as_ref().and_then(Firmware::next_zone);
         // A lid closed with the setting at suspend (suspend-1).
         if firmware.as_ref().is_some_and(|f| f.wants_suspend) {
             if let Some(f) = firmware.as_mut() {
@@ -1593,6 +1705,7 @@ fn main() -> i64 {
         }
         settings.retry(firmware.as_mut());
         let deadline = if watching { next_look } else { u64::MAX };
+        let deadline = next_zone.map_or(deadline, |z| deadline.min(z));
         let deadline = settings.retry.wake(deadline);
         // ... and the USB policy's next sending (usb-suspend-1).
         let deadline = if usb_policy.iter().any(|(channel, _)| channel.is_some()) { deadline.min(next_usb_policy) } else { deadline };

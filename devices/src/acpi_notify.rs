@@ -9,20 +9,61 @@
 //! - 0x80: its performance limit (`_PPC`) changed - read again;
 //! - 0x81: its idle states (`_CST`) changed - read again, and handed to
 //!   the kernel again.
-//! Anything else is not a processor's matter here (a lid's 0x80 is read
-//! by `look_at_lids` after every SCI anyway) and is dropped.
+//! For a thermal zone (5.6.6, table 5.189; thermal-notify-1):
+//! - 0x80: its temperature changed - read now (`_TMP`);
+//! - 0x81: its trip points changed - read now (`_CRT`, `_PSV`, `_ACx`...);
+//! - 0x82: its devices lists changed (`_ALx`) - read now.
+//! `acpi_thermal::read` reads all of a zone each time, so the three are
+//! the same here: the zone read at once instead of at its next poll.
+//!
+//! For a battery (table 5.190): 0x80 its status changed (`_BST`), 0x81
+//! its information (`_BIF`/`_BIX`: another battery put in); for an AC
+//! adapter (table 5.191) 0x80, its status (`_PSR`). `acpi_battery::read`
+//! reads all of them each time: the batteries read at once.
+//!
+//! Anything else is dropped (a lid's 0x80 is read by `look_at_lids`
+//! after every SCI anyway; a processor's 0x82, throttling, is not read).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const PERFORMANCE_CHANGED: u64 = 0x80;
 pub const POWER_CHANGED: u64 = 0x81;
+/// A thermal zone's (thermal-notify-1).
+pub const ZONE_TEMPERATURE: u64 = 0x80;
+pub const ZONE_TRIPS: u64 = 0x81;
+pub const ZONE_DEVICES: u64 = 0x82;
+/// A battery's, an AC adapter's.
+pub const STATUS_CHANGED: u64 = 0x80;
+pub const INFORMATION_CHANGED: u64 = 0x81;
 
 /// What the processors' Notifys asked for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Processors {
     pub cstates: bool,
     pub pstates: bool,
+}
+
+/// What is watched, by path: each kind's Notifys are matched against
+/// its own list.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Watched<'a> {
+    pub processors: &'a [String],
+    pub zones: &'a [String],
+    pub batteries: &'a [String],
+    pub adapters: &'a [String],
+}
+
+/// What all the Notifys asked for (thermal-notify-1).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Notices {
+    pub processors: Processors,
+    /// The zones to read now: indices into `Watched::zones`, each once,
+    /// in the order first notified.
+    pub zones: Vec<usize>,
+    /// A battery's status or information, or an adapter's status,
+    /// changed: the batteries and adapters to be read now.
+    pub batteries: bool,
 }
 
 /// Two namespace paths the same, whatever their segments' padding: the
@@ -36,15 +77,30 @@ pub fn same_path(a: &str, b: &str) -> bool {
 /// Takes every recorded Notify out of `notified` (leaving it empty) and
 /// says what the processors among `processors` asked for.
 pub fn take(notified: &mut Vec<(String, u64)>, processors: &[String]) -> Processors {
-    let mut asked = Processors::default();
+    sort(notified, &Watched { processors, ..Watched::default() }).processors
+}
+
+/// Takes every recorded Notify out of `notified` (leaving it empty) and
+/// says what each watched kind asked for. A path in no list, or a value
+/// its kind has no meaning for, is dropped.
+pub fn sort(notified: &mut Vec<(String, u64)>, watched: &Watched) -> Notices {
+    let find = |list: &[String], path: &str| list.iter().position(|p| same_path(p, path));
+    let mut asked = Notices::default();
     for (path, value) in notified.drain(..) {
-        if !processors.iter().any(|p| same_path(p, &path)) {
-            continue;
-        }
-        match value {
-            PERFORMANCE_CHANGED => asked.pstates = true,
-            POWER_CHANGED => asked.cstates = true,
-            _ => {}
+        if find(watched.processors, &path).is_some() {
+            match value {
+                PERFORMANCE_CHANGED => asked.processors.pstates = true,
+                POWER_CHANGED => asked.processors.cstates = true,
+                _ => {}
+            }
+        } else if let Some(zone) = find(watched.zones, &path) {
+            if matches!(value, ZONE_TEMPERATURE | ZONE_TRIPS | ZONE_DEVICES) && !asked.zones.contains(&zone) {
+                asked.zones.push(zone);
+            }
+        } else if find(watched.batteries, &path).is_some() {
+            asked.batteries |= matches!(value, STATUS_CHANGED | INFORMATION_CHANGED);
+        } else if find(watched.adapters, &path).is_some() {
+            asked.batteries |= value == STATUS_CHANGED;
         }
     }
     asked
@@ -95,5 +151,34 @@ mod tests {
         assert!(same_path("\\_SB_.CPX0", "\\_SB.CPX0"));
         assert!(same_path("\\_PR_.CPU0", "\\_PR.CPU0"));
         assert!(!same_path("\\_SB_.CPX0", "\\_SB.CPX1"));
+    }
+
+    #[test]
+    fn zones_batteries_and_adapters_are_sorted_by_kind() {
+        let s = |p: &str| String::from(p);
+        let processors = [s("\\_SB_.CPX0")];
+        let zones = [s("\\_TZ_.TZ00"), s("\\_TZ_.TZ01")];
+        let batteries = [s("\\_SB_.BAT0")];
+        let adapters = [s("\\_SB_.ADP1")];
+        let watched = Watched { processors: &processors, zones: &zones, batteries: &batteries, adapters: &adapters };
+        let mut notified = vec![
+            (s("\\_TZ.TZ01"), ZONE_TRIPS), // padding left out in the AML
+            (s("\\_TZ_.TZ00"), ZONE_TEMPERATURE),
+            (s("\\_TZ_.TZ01"), ZONE_TEMPERATURE), // once, however often
+            (s("\\_TZ_.TZ00"), 0x83),             // no meaning for a zone
+            (s("\\_SB_.CPX0"), POWER_CHANGED),
+        ];
+        let asked = sort(&mut notified, &watched);
+        assert!(notified.is_empty(), "everything taken");
+        assert_eq!(asked, Notices { processors: Processors { cstates: true, pstates: false }, zones: vec![1, 0], batteries: false });
+        // A battery's information, an adapter's status.
+        let mut notified = vec![(s("\\_SB_.BAT0"), INFORMATION_CHANGED)];
+        assert!(sort(&mut notified, &watched).batteries);
+        let mut notified = vec![(s("\\_SB_.ADP1"), STATUS_CHANGED)];
+        assert!(sort(&mut notified, &watched).batteries);
+        // An adapter has no information to change; a lid is nobody's here;
+        // a zone's devices list counts.
+        let mut notified = vec![(s("\\_SB_.ADP1"), INFORMATION_CHANGED), (s("\\_SB_.LID0"), 0x80), (s("\\_TZ_.TZ00"), ZONE_DEVICES)];
+        assert_eq!(sort(&mut notified, &watched), Notices { zones: vec![0], ..Notices::default() });
     }
 }
