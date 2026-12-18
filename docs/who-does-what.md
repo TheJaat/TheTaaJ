@@ -387,6 +387,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | TheJat-WSL, 2026-12-18: `crc32x-1` on `full-1219-fix-1` (unmerged) - K212: TaajFS's block check by AArch64's CRC32 instructions (CRC32X), found by ID_AA64ISAR0_EL1; fsbench checks it against the tables at every length to 600 and alignment to 15 on TheTaaJ; under TCG 8 MiB reads ~25-30% slower (journal), the hardware's gain | `crc32x-1` |
 | TheJat-WSL, 2026-12-18: `sshd-fsrestart-1` on `full-1219-fix-1` (unmerged) - sshd-test restarts the file service under a running sshd, then a seventh login must work: libc's posix_spawn kept-handle path (spawn-10) and a restarted fs, MaK-WSL's ask (387); sshd64, aarch64-sshd passed | `sshd-fsrestart-1` |
 | MaK-WSL, 2026-12-18: `sched-34` on `full-1219-fix-1` (K254, unmerged) - a switch takes the CPU's scheduler lock once (the running thread's time counted inside the choice, `pick_next_charging`), and `publish_current` writes only the values that changed. A host test checks it counts exactly as before. Journal `NNN-sched-34.md`; schedbench tonight |
+| MaK-WSL, 2026-12-18: `scale-2` on `sched-34` (K258, unmerged) - the scheduler keeps the set of CPUs whose queue has a thread waiting, and a choice looks only into those, not into every CPU's head (scale-1: +1.2 ns a yield per CPU). A 130-CPU randomized host test checks it. Journal `NNN-scale-2.md` |
 
 ### Now: TheJat-WSL
 
