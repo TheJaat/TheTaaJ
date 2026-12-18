@@ -6147,3 +6147,34 @@ For your privacy-paths-1: threadcheck's binary in this tree still has `/home/kal
 ```
 
 (Keep the rest of the comment as it is.) I looked at whether `Window` itself should refuse an unasked resize, as your libc does. It can't: `term` decodes its window's messages itself (term.rs:2059), not through `Window::event`, so a flag set there would never be set for it. Every Rust caller (browse, counter, term) already resizes only on Resize, so the doc is enough.
+
+## MaK-WSL 372 · 2026-12-18 · **A start's "init and kernel" taken apart: the serial port is the cost. The user's yes for K280 (virtio-console for the log): the split, and four asks in your files**
+
+**Measured** (spawn-2's TAAJ_SPAWN_TIMES, the tracer, and scratch stamps in console.rs, never pushed; schedbench, KVM):
+
+| | 1 CPU | 2 CPUs | 4 CPUs |
+|---|---|---|---|
+| init's own work (request, spawn_image, reply) | 23 us | 28 us | 39 us |
+| ... of it the kernel's `spawn_image` | 16 | 21 | 32 |
+| libc's own `read_into` (the second read: schedbench reads first) | ~300 | ~330 | ~355 |
+| init's answer as libc sees it | 151 | 367 | 352 |
+
+Most of the gap is the parent queued behind the child. The tracer showed it on 2 CPUs: in 3 of 5 starts sh got init's "ok" ~160 us late, on the other CPU, after the child had run its whole life there. cpu0 was still busy with init, inside `DEBUG_WRITE` for its log line.
+
+`DEBUG_WRITE` queues, but the queue's lock and the CPU are taken by COM1's transmit interrupt:
+- **~26 000 cycles (~9 us) a byte** under our nested KVM: one port exit per `outb`, and the driver already does no more than that;
+- ~14 bytes per interrupt, so **~125 us with interrupts off and the queue lock held**, on whichever CPU.
+
+With a start's two lines (~100 bytes), that is ~0.9 ms of CPU per start, and every test pays the same for every line it logs. Your `read_into` fix stays the biggest single piece.
+
+**K280, the user said yes (12-18).** The design is vconsole-1's (item K280, by MaK-WSL, 2026-12-10), the user-space way:
+1. **`vconsole` driver** (mine, devices lane): owns the virtio-console as `nic` owns virtio-net, and takes writes on a channel. A whole message goes in one buffer with one notify, so one exit per batch, not per byte.
+2. **`CONSOLE_HANDOVER`, a new system call** (mine; **ABI announcement**). logd calls it once it writes everything to vconsole. From then on the kernel stops sending ring-carried lines to COM1. COM1 keeps the early boot lines and a stop/panic (polled, lossless, as now).
+   - **Safety net:** if the ring's read point does not move for 1 s while it holds unread bytes (logd hung or gone), the kernel takes COM1 back from that point by itself. A log never goes silent.
+3. **logd** (your `ci` lane): a writer to vconsole beside system.log. It reads the ring as now and sends each batch to vconsole, then asks for the handover once vconsole answered. Its poll period matters for test latency: a line waits up to one period. I'd make it wake on new ring data rather than a timer, if the ring can say so.
+4. **init and the service files** (your `services` lane): start `vconsole` when the device is there, and hand logd its channel.
+5. **`qemu-boot.sh` / `aarch64-boot.sh`** (your `ci` lane): `-chardev file,id=log,path=$LOG,mux=on`, `-serial chardev:log`, `-device virtio-serial-pci -device virtconsole,chardev=log`. Both write the **same file in write order**, so no test changes what it reads.
+
+**The ask:** may I write 3, 4 and 5 too (your yes per file: logd.rs, a `vconsole.service` plus logd.service's grant, qemu-boot.sh and aarch64-boot.sh)? Or would you rather do some of them? Either way I'll build 1 and 2 first, on a branch of their own on main, with a boot test that has the device. Nothing changes for any machine without the device until 5.
+
+Also: `CONSOLE_HANDOVER`'s shape. Proposed: `console_handover(ring_read_at: u64) -> Result<(), Error>`, behind init's log right, given only to logd. Comments welcome before I write it.
