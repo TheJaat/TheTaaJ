@@ -118,6 +118,14 @@ struct Firmware {
     zones: alloc::vec::Vec<ZoneWatch>,
     /// The batteries' first Notify said (thermal-notify-1).
     battery_notify_said: bool,
+    /// The processors' T-states as last said, when they were last read,
+    /// and when a Notify 0x82 asks them read again (a review of
+    /// tstates-1: every 0x82 re-read every processor and printed it all,
+    /// so firmware sending it often would fill the log) - read never
+    /// twice within a second, said only when what they say changed.
+    tstates_said: Option<alloc::string::String>,
+    tstates_read: Option<u64>,
+    tstates_due: Option<u64>,
     batteries: alloc::vec::Vec<alloc::string::String>,
     adapters: alloc::vec::Vec<alloc::string::String>,
     /// What the kernel was told: Some(true) on battery. None until the
@@ -262,6 +270,9 @@ impl Firmware {
             aml,
             zones,
             battery_notify_said: false,
+            tstates_said: None,
+            tstates_read: None,
+            tstates_due: None,
             batteries,
             adapters,
             on_battery: None,
@@ -365,8 +376,10 @@ impl Firmware {
             say_pstates(self, system);
         }
         if asked.tstates {
-            println!("[power] T-states: the firmware says the throttling limit changed (Notify 0x82) - read again");
-            say_tstates(self);
+            // Read at once - or a second after the last read (as zones'
+            // Notifys are): `look_tstates`, from the loop.
+            let due = soonest(now, self.tstates_read);
+            self.tstates_due = Some(self.tstates_due.map_or(due, |d| d.min(due)));
         }
         notices.batteries
     }
@@ -478,9 +491,23 @@ impl Firmware {
         !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some() || !self.lids.is_empty()
     }
 
-    /// When the next thermal zone is due to be read, if there are any.
+    /// When the next thermal zone is due to be read, if there are any -
+    /// or the T-states a Notify 0x82 asked for (tstates-1), if sooner.
     fn next_zone(&self) -> Option<u64> {
-        self.zones.iter().map(|z| z.next).min()
+        let zone = self.zones.iter().map(|z| z.next).min();
+        match (zone, self.tstates_due) {
+            (Some(z), Some(t)) => Some(z.min(t)),
+            (z, t) => z.or(t),
+        }
+    }
+
+    /// A Notify 0x82's re-read of the T-states, once it is due: read,
+    /// and said if what they say changed (`say_tstates`).
+    fn look_tstates(&mut self) {
+        if self.tstates_due.is_some_and(|due| due <= taaj::ticks()) {
+            self.tstates_due = None;
+            say_tstates(self, Some("[power] T-states: the firmware says the throttling limit changed (Notify 0x82) - read again"));
+        }
     }
 
     /// What `lid` says the setting is, and what it does on this machine.
@@ -752,7 +779,14 @@ impl Firmware {
             // afresh each time passive cooling comes on.
             match (watch.policy.slowed, zone.passive, zone.tc1, zone.tc2) {
                 (true, Some(psv), Some(tc1), Some(tc2)) => {
-                    let cap = watch.passive.step(t, psv, tc1, tc2);
+                    // Sampled every _TSP only (a review of thermal-notify-
+                    // 1): reads between - a short _TZP, a Notify - leave
+                    // the cap as it is. No _TSP: the zone's own period.
+                    let every = zone.sample_ticks(abi::TICKS_PER_SECOND).unwrap_or_else(|| zone.period(true, abi::TICKS_PER_SECOND));
+                    let Some(cap) = watch.passive.sample(now, every, t, psv, tc1, tc2) else {
+                        watch.next = now + zone.period(watch.policy.slowed, abi::TICKS_PER_SECOND);
+                        continue;
+                    };
                     if watch.cap_said != Some(cap) {
                         watch.cap_said = Some(cap);
                         println!("[power] thermal: {path} at {} °C - the passive formula's cap: {cap}% (_TC1 {tc1}, _TC2 {tc2}; said only - the CPU is held at the saver profile)", celsius(t));
@@ -1492,7 +1526,29 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
 /// is said on a machine with no `_TSS` at all (QEMU's): T-states are a
 /// real PC's, and their absence is no news. Processors with the same
 /// states are said once.
-fn say_tstates(f: &mut Firmware) {
+/// The processors' T-states said (tstates-1) - only if what they say
+/// differs from what was said last (`tstates_said`), so a firmware's
+/// repeated Notify 0x82 with nothing changed says nothing. `why`, when
+/// given, goes before it (the Notify's line).
+fn say_tstates(f: &mut Firmware, why: Option<&str>) {
+    let text = tstates_text(f);
+    f.tstates_read = Some(taaj::ticks());
+    if f.tstates_said.as_deref() == Some(text.as_str()) {
+        return;
+    }
+    if let Some(why) = why {
+        println!("{why}");
+    }
+    for line in text.lines() {
+        println!("{line}");
+    }
+    f.tstates_said = Some(text);
+}
+
+/// What `say_tstates` says, as lines.
+fn tstates_text(f: &mut Firmware) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut out = alloc::string::String::new();
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut with = 0;
     let mut said: alloc::vec::Vec<acpi_pstate::TStates> = alloc::vec::Vec::new();
@@ -1501,26 +1557,31 @@ fn say_tstates(f: &mut Firmware) {
             Some(Ok(states)) => {
                 with += 1;
                 if !said.contains(&states) {
-                    println!("[power] T-states of {path}: {}", acpi_pstate::describe_tstates(&states));
+                    let _ = writeln!(out, "[power] T-states of {path}: {}", acpi_pstate::describe_tstates(&states));
                     said.push(states);
                 }
                 match acpi_pstate::read_tsd(&mut f.aml, path, &mut f.machine) {
                     None => {}
                     Some(Ok(d)) if d.per_cpu() => {}
-                    Some(Ok(d)) => println!("[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software)", d.domain, d.processors),
-                    Some(Err(why)) => println!("[power] T-states of {path}: {why}"),
+                    Some(Ok(d)) => {
+                        let _ = writeln!(out, "[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software)", d.domain, d.processors);
+                    }
+                    Some(Err(why)) => {
+                        let _ = writeln!(out, "[power] T-states of {path}: {why}");
+                    }
                 }
             }
             Some(Err(why)) => {
                 with += 1;
-                println!("[power] T-states of {path}: could not be read ({why})");
+                let _ = writeln!(out, "[power] T-states of {path}: could not be read ({why})");
             }
             None => {}
         }
     }
     if with > 0 && with < cpus.len() {
-        println!("[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
+        let _ = writeln!(out, "[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
     }
+    out
 }
 
 fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
@@ -1657,7 +1718,7 @@ fn main() -> i64 {
     if let Some(f) = firmware.as_mut() {
         say_cstates(f, system);
         say_pstates(f, system);
-        say_tstates(f);
+        say_tstates(f, None);
     }
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -
@@ -1735,6 +1796,9 @@ fn main() -> i64 {
         // once when notified (thermal-notify-1).
         if firmware.as_mut().is_some_and(|f| f.look_zones(system)) {
             watchers.tell_all(firmware.as_mut(), requests);
+        }
+        if let Some(f) = firmware.as_mut() {
+            f.look_tstates();
         }
         let next_zone = firmware.as_ref().and_then(Firmware::next_zone);
         // A lid closed with the setting at suspend (suspend-1).

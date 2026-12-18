@@ -80,35 +80,55 @@ impl Zone {
     /// How many ticks (of `per_second` a second) until this zone is read
     /// again: its `_TZP` bounded, the safety poll for `_TZP` 0, the
     /// default without one; while `slowed`, at most its `_TSP` (bounded
-    /// the same), so the passive formula is sampled at its period.
+    /// the same), so a read is there at each of the passive formula's
+    /// samples - which are taken only every `_TSP` (`Passive::sample`),
+    /// however often the zone is read.
     pub fn period(&self, slowed: bool, per_second: u64) -> u64 {
-        let bounded = |tenths: u64| (tenths.saturating_mul(per_second) / 10).clamp(POLL_MIN_S * per_second, POLL_MAX_S * per_second);
         let poll = match self.polling {
             None => POLL_DEFAULT_S * per_second,
             Some(0) => POLL_SAFETY_S * per_second,
-            Some(tenths) => bounded(tenths),
+            Some(tenths) => bounded_ticks(tenths, per_second),
         };
-        match self.sample {
-            Some(tenths) if slowed && tenths > 0 && self.tc1.is_some() && self.tc2.is_some() => poll.min(bounded(tenths)),
+        match self.sample_ticks(per_second) {
+            Some(sample) if slowed => poll.min(sample),
             _ => poll,
         }
     }
 
-    /// What `period` follows, said: "every 10 s (_TZP)".
+    /// The passive formula's sampling period in ticks: `_TSP` bounded as
+    /// `_TZP` is - None without `_TSP` (or 0), `_TC1` or `_TC2`.
+    pub fn sample_ticks(&self, per_second: u64) -> Option<u64> {
+        match self.sample {
+            Some(tenths) if tenths > 0 && self.tc1.is_some() && self.tc2.is_some() => Some(bounded_ticks(tenths, per_second)),
+            _ => None,
+        }
+    }
+
+    /// What `period` follows, said: "read every 10 s (_TZP)". The exact
+    /// period, tenths and all, as `period` reads it (a review of
+    /// thermal-notify-1: it used to say whole seconds - "every 1 s" for
+    /// a `_TZP` of 15, read every 1.5 s).
     pub fn period_text(&self) -> String {
         match self.polling {
             None => alloc::format!("read every {POLL_DEFAULT_S} s (no _TZP)"),
             Some(0) => alloc::format!("notified (_TZP 0), read every {POLL_SAFETY_S} s all the same"),
             Some(tenths) => {
-                let s = (tenths / 10).clamp(POLL_MIN_S, POLL_MAX_S);
-                if s * 10 == tenths {
-                    alloc::format!("read every {s} s (_TZP)")
+                let used = tenths.clamp(POLL_MIN_S * 10, POLL_MAX_S * 10);
+                let s = if used % 10 == 0 { alloc::format!("{}", used / 10) } else { alloc::format!("{}.{}", used / 10, used % 10) };
+                if used == tenths {
+                    alloc::format!("read every {s} s (_TZP {tenths})")
                 } else {
-                    alloc::format!("read every {s} s (_TZP {tenths}, bounded to whole seconds {POLL_MIN_S}-{POLL_MAX_S})")
+                    alloc::format!("read every {s} s (_TZP {tenths}, bounded to {POLL_MIN_S}-{POLL_MAX_S} s)")
                 }
             }
         }
     }
+}
+
+/// `tenths` of a second in ticks of `per_second` a second, bounded to
+/// POLL_MIN_S..POLL_MAX_S - `_TZP` and `_TSP` alike.
+fn bounded_ticks(tenths: u64, per_second: u64) -> u64 {
+    (tenths.saturating_mul(per_second) / 10).clamp(POLL_MIN_S * per_second, POLL_MAX_S * per_second)
 }
 
 /// The passive formula's state for one zone (thermal-notify-1): the
@@ -117,11 +137,14 @@ impl Zone {
 pub struct Passive {
     cap: i64,
     last: Option<u64>,
+    /// When the next sample is due (ticks): ACPI defines the formula per
+    /// `_TSP`, so reads in between - a short `_TZP`, a Notify - take none.
+    next: Option<u64>,
 }
 
 impl Default for Passive {
     fn default() -> Self {
-        Passive { cap: 1000, last: None }
+        Passive { cap: 1000, last: None, next: None }
     }
 }
 
@@ -141,6 +164,20 @@ impl Passive {
         self.cap = self.cap.saturating_sub(delta).clamp(PASSIVE_FLOOR as i64 * 10, 1000);
         self.last = Some(t);
         self.percent()
+    }
+
+    /// A read of the zone at `now` (ticks): a sample - `step` - only if
+    /// `every` ticks (`_TSP`, `Zone::sample_ticks`) have passed since the
+    /// last one, else None and nothing moves. Tn−1 is the last sample's
+    /// temperature, not the last read's. (A review of thermal-notify-1:
+    /// it stepped at every read, so a `_TZP` of 1 s with a `_TSP` of 10 s
+    /// counted `_TC2`'s term ten times over, and Notifys added more.)
+    pub fn sample(&mut self, now: u64, every: u64, t: u64, psv: u64, tc1: u64, tc2: u64) -> Option<u64> {
+        if self.next.is_some_and(|next| now < next) {
+            return None;
+        }
+        self.next = Some(now.saturating_add(every.max(1)));
+        Some(self.step(t, psv, tc1, tc2))
     }
 
     /// The cap now, in whole percent (rounded down).
@@ -409,9 +446,18 @@ mod tests {
         assert_eq!(zone.period(false, tps), 6000, "15 minutes: at least once a minute");
         zone.polling = Some(u64::MAX);
         assert_eq!(zone.period(false, tps), 6000, "no overflow");
-        assert_eq!(zone.period_text(), "read every 60 s (_TZP 18446744073709551615, bounded to whole seconds 1-60)");
+        assert_eq!(zone.period_text(), "read every 60 s (_TZP 18446744073709551615, bounded to 1-60 s)");
         zone.polling = Some(100);
-        assert_eq!(zone.period_text(), "read every 10 s (_TZP)");
+        assert_eq!(zone.period_text(), "read every 10 s (_TZP 100)");
+        // What is said is what is read, tenths and all (the review: a
+        // _TZP of 15 was said as 1 s and read every 1.5 s).
+        zone.polling = Some(15);
+        assert_eq!(zone.period(false, tps), 150);
+        assert_eq!(zone.period_text(), "read every 1.5 s (_TZP 15)");
+        zone.polling = Some(3);
+        assert_eq!(zone.period(false, tps), 100);
+        assert_eq!(zone.period_text(), "read every 1 s (_TZP 3, bounded to 1-60 s)");
+        zone.polling = Some(100);
         // Passive cooling on, with the formula's constants: _TSP's period.
         zone.sample = Some(50);
         assert_eq!(zone.period(false, tps), 1000, "not slowed: _TSP does not count");
@@ -445,6 +491,39 @@ mod tests {
         // Far over: bounded below at the floor, never 0.
         assert_eq!(p.step(4500, psv, tc1, tc2), PASSIVE_FLOOR);
         assert_eq!(p.step(u64::MAX / 4, psv, u64::MAX, u64::MAX), PASSIVE_FLOOR, "no overflow");
+    }
+
+    #[test]
+    fn the_passive_formula_is_sampled_only_every_tsp() {
+        // The review of thermal-notify-1: a zone read every second (_TZP
+        // 10) with a _TSP of 10 s stepped the formula at every read -
+        // _TC2's term counted ten times over. Now: one sample per _TSP.
+        let tps = 100;
+        let (tc1, tc2, psv) = (4, 3, 3632);
+        let zone = Zone { polling: Some(10), sample: Some(100), tc1: Some(tc1), tc2: Some(tc2), ..Zone::default() };
+        let every = zone.sample_ticks(tps).unwrap();
+        assert_eq!(every, 1000);
+        assert_eq!(zone.period(true, tps), 100, "read every second all the same");
+        let mut p = Passive::default();
+        let mut samples = 0;
+        // 92.0 °C, read every second for 30 s: three samples (0, 10, 20 s).
+        for second in 0..30u64 {
+            if p.sample(second * tps, every, 3652, psv, tc1, tc2).is_some() {
+                samples += 1;
+            }
+        }
+        assert_eq!(samples, 3);
+        // Each sample at 2.0 °C over _PSV took 6 %: 100 - 18 = 82.
+        assert_eq!(p.percent(), 82);
+        // A Notify's read between samples (at 25.3 s, hotter) moves nothing.
+        assert_eq!(p.sample(2530, every, 3700, psv, tc1, tc2), None);
+        assert_eq!(p.percent(), 82);
+        // At 30 s the next sample: Tn-1 is the 20 s sample's 92.0 °C, not
+        // the Notify's read: 4 × 10 + 3 × 30 = 130 -> 82 - 13 = 69.
+        assert_eq!(p.sample(3000, every, 3662, psv, tc1, tc2), Some(69));
+        // Without _TSP (or its constants) there is no sample period.
+        assert_eq!(Zone { sample: Some(0), ..zone.clone() }.sample_ticks(tps), None);
+        assert_eq!(Zone { tc2: None, ..zone }.sample_ticks(tps), None);
     }
 
     #[test]

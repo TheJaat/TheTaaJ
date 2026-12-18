@@ -29,6 +29,9 @@ T-states save little power next to P-states, because the voltage stays. Firmware
 
 None found in review. One choice made deliberately: `_PTC` missing is not an error (unlike `_PCT` with `_PSS`), because ACPI 6.5, 8.4.4.1 makes it optional, with the processor block's register in its place. Older tables do that.
 
+- **Every Notify 0x82 re-read every processor's T-states and printed them all** (found by an independent review of the pushed branch, 2026-12-18). Evidence: `on_notices` called `say_tstates` at each 0x82, with no rate limit and no check for change - firmware that sends 0x82 often (as some do on every thermal event) would fill the log. Fix: a 0x82 only sets `tstates_due` - now, or a second after the last read (`soonest`, as zones' Notifys); the loop's `look_tstates` reads them when due (its time is in the loop's deadline through `next_zone`), and `say_tstates` prints only when the text differs from what was said last, the Notify's line with it. Proof: by reading (power's loop is not host-tested); the start's first saying is unchanged, so no boot's log changes.
+
+
 ## Tests
 
 - `cd devices && cargo test`: 100 host tests pass (97 before). Mutation: without the "each slower than the one before" rule, two tests fail (acpi_pstate and odd_tables); restored.
