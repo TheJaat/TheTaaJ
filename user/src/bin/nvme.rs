@@ -337,6 +337,14 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             _ => "polled",
         }
     );
+    // How its I/O queues' doorbells are rung (doorbell-2, K281): a line
+    // of its own - the start line above is matched whole by the tests.
+    println!("[nvme] {}", match disk.doorbells {
+        nvme::Doorbells::Shadow => "shadow doorbells: the I/O queues' tails and heads in memory, the registers rung only when the controller asks (Doorbell Buffer Config)",
+        nvme::Doorbells::NotOffered => "no shadow doorbells offered by the controller: every doorbell a register",
+        nvme::Doorbells::NoRoom => "no room for shadow doorbells (the DMA memory, or doorbells too far apart): every doorbell a register",
+        nvme::Doorbells::Refused => "the controller refused the doorbell buffers: every doorbell a register",
+    });
     // Its idle power states (nvme-apst-1, K83): the controller goes to
     // them by itself when idle, if it offers APST - a laptop SSD saves
     // most of its idle power so. QEMU's offers none.
