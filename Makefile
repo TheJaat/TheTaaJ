@@ -2695,6 +2695,9 @@ kernel64-test:
 	@# MP3 (K238, k238-3): 17 files from LAME, matched against libmpg123's
 	@# decoding (mp3/tools/mp3-fixtures.py made them).
 	cd mp3 && cargo test --release
+	@# AAC-LC (K238, aac-1): step 1, ADTS to dequantized spectra - the codebooks'
+	@# shape, frames made bit by bit read back, cut/changed/made-up frames never a panic.
+	cd aac && cargo test --release
 	@# The input methods' dictionary (K234) and its generator.
 	cd imedict && cargo test
 	cd tools/mkimedict && cargo test

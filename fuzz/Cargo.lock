@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "aac"
+version = "0.1.0"
+
+[[package]]
 name = "abi"
 version = "0.1.0"
 
@@ -63,6 +67,7 @@ version = "0.1.0"
 name = "fuzz"
 version = "0.1.0"
 dependencies = [
+ "aac",
  "acpi",
  "bluetooth",
  "crypto",

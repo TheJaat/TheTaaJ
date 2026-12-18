@@ -50,6 +50,8 @@ flac = { path = "../flac" }
 opus = { path = "../opus" }
 vorbis = { path = "../vorbis" }
 mp3 = { path = "../mp3" }
+# AAC-LC in ADTS frames, for play (K238, aac-2).
+aac = { path = "../aac" }
 wav = { path = "../wav" }
 script = { path = "../script" }
 heap = { path = "../heap" }
