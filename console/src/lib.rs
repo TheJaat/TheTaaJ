@@ -441,7 +441,17 @@ const FOCUS: u32 = 512;
 /// Any-motion tracking (1003): every move of the pointer reported, a
 /// button held or not.
 const MOUSE_MOTION: u32 = 1024;
-const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION;
+/// Insert mode (IRM, `CSI 4 h`; `CSI 4 l` ends it) (term-25): a character
+/// put moves the rest of the row right, not over it. xterm-256color's
+/// terminfo says `smir`/`rmir`, so a curses program may insert with it.
+/// A grid kept by a terminal that did not know this bit has it 0; one
+/// that does not know it drops it at `adopt` (the MODES mask).
+const INSERT: u32 = 2048;
+/// Columns between two tab stops: fixed, as the VT100's at power-on and
+/// xterm-256color's `it#8` (term-25: setting stops, HTS and TBC, is not
+/// done - nothing kept per column).
+const TAB: usize = 8;
+const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION | INSERT;
 /// Room for the answers to reports asked for (term-6) between two looks
 /// by the terminal: a few dozen bytes each, so a program that asks many
 /// times in one write loses the last ones, not the terminal its memory.
@@ -1772,10 +1782,10 @@ impl Grid {
             self.put('\u{FFFD}', damage);
         }
         match byte {
-            0x1B => {
-                self.last = (NOWHERE, NOWHERE);
-                self.escape = ESCAPE;
-            }
+            // Where the last character went is kept through `ESC [` to
+            // the sequence's end, for REP (term-25): any other escape, or
+            // a sequence that ends without acting, forgets it.
+            0x1B => self.escape = ESCAPE,
             0x00..=0x1F | 0x7F => self.control(byte, damage),
             0xC2..=0xF4 => {
                 (self.continuation, self.partial) = match byte {
@@ -1821,12 +1831,12 @@ impl Grid {
                 damage(Damage::Scrolled);
             }
             0x08 => self.column = self.column.saturating_sub(1),
-            b'\t' => {
-                let stop = ((self.column / 8 + 1) * 8).min(self.columns);
-                while self.column < stop {
-                    self.put(' ', damage);
-                }
-            }
+            // A tab moves the cursor to the next stop, writing nothing
+            // (term-25): before, it wrote spaces up to it, which wiped
+            // what was there - and curses, told `it#8` by xterm-256color,
+            // moves right over drawn text with tabs. Never past the last
+            // column, as xterm; one about to wrap stays so.
+            b'\t' => self.column = self.tab_forward(self.column, 1),
             _ => {} // other control codes: ignored (the bell)
         }
     }
@@ -1838,6 +1848,9 @@ impl Grid {
         match self.escape {
             ESCAPE => {
                 self.escape = GROUND;
+                if byte != b'[' {
+                    self.last = (NOWHERE, NOWHERE);
+                }
                 match byte {
                     b'[' => {
                         self.escape = CSI;
@@ -1909,10 +1922,12 @@ impl Grid {
                     self.escape = GROUND;
                     if act {
                         self.csi(byte, damage);
+                    } else {
+                        self.last = (NOWHERE, NOWHERE);
                     }
                 }
-                0x1B => self.escape = ESCAPE,
-                0x18 | 0x1A => self.escape = GROUND,
+                0x1B => (self.escape, self.last) = (ESCAPE, (NOWHERE, NOWHERE)),
+                0x18 | 0x1A => (self.escape, self.last) = (GROUND, (NOWHERE, NOWHERE)),
                 0x00..=0x1F => self.control(byte, damage),
                 // DEL, and bytes past ASCII: no sequence has them.
                 _ => self.escape = CSI_IGNORED,
@@ -1983,6 +1998,8 @@ impl Grid {
         // Moves start from the last column when the cursor is past it,
         // about to wrap.
         let column = self.column.min(columns - 1);
+        // Where the last character was put, for REP (`b`) below.
+        let previous = self.last;
         self.last = (NOWHERE, NOWHERE);
         if self.private == u32::from(b'?') {
             if let b'h' | b'l' = last {
@@ -2014,6 +2031,45 @@ impl Grid {
             }
             b'C' | b'a' => self.column = (column + n).min(columns - 1),
             b'D' => self.column = column.saturating_sub(n),
+            // Tabs forward and back (CHT, CBT; term-25): xterm-256color's
+            // `cbt` is `CSI Z`, which curses uses to move left.
+            b'I' => self.column = self.tab_forward(self.column, n),
+            b'Z' => {
+                let mut to = column;
+                for _ in 0..n {
+                    to = to.saturating_sub(1) / TAB * TAB;
+                }
+                self.column = to;
+            }
+            // Repeat the character before (REP, term-25): xterm-256color's
+            // `rep`, which curses sends for a run of one character - a
+            // line of a box, a row of blanks. Only straight after a
+            // character, as ECMA-48 says: after a control code or another
+            // sequence there is none to repeat. A count is at most the
+            // screen's size (`n`), so a huge one costs no more than that.
+            b'b' => {
+                let (c, r) = (previous.0 as usize, previous.1 as usize);
+                if previous.0 != NOWHERE && c < columns && r < rows {
+                    let character = self.at(c, r);
+                    for _ in 0..n {
+                        self.put(character, damage);
+                    }
+                }
+            }
+            // ANSI modes: only insert (4, IRM; term-25). The others -
+            // keyboard lock (2), send/receive (12), newline (20) - are
+            // left as they are.
+            b'h' | b'l' => {
+                for i in 0..=(self.count as usize).min(PARAMS - 1) {
+                    if self.params[i] == 4 {
+                        if last == b'h' {
+                            self.modes |= INSERT;
+                        } else {
+                            self.modes &= !INSERT;
+                        }
+                    }
+                }
+            }
             b'E' => (self.column, self.row) = (0, (self.row + n).min(if self.row <= bottom { bottom } else { rows - 1 })),
             b'F' => (self.column, self.row) = (0, self.row.saturating_sub(n).max(if self.row >= top { top } else { 0 })),
             b'G' | b'`' => self.column = (n - 1).min(columns - 1),
@@ -2519,6 +2575,16 @@ impl Grid {
         }
     }
 
+    /// The column `n` tab stops right of `column` (term-25): at most the
+    /// last one; a cursor past it, about to wrap, stays where it is.
+    fn tab_forward(&self, column: usize, n: usize) -> usize {
+        let last = self.columns - 1;
+        if column >= last {
+            return column;
+        }
+        (column / TAB + n.min(self.columns)).saturating_mul(TAB).min(last)
+    }
+
     /// `n` blanks in at `column`, what was there moved right (and off the
     /// right edge).
     fn insert_blanks(&mut self, column: usize, n: usize) {
@@ -2600,6 +2666,16 @@ impl Grid {
             self.linefeed(damage);
         }
         let (column, row) = (self.column, self.row);
+        // Insert mode (term-25): the rest of the row moves right by the
+        // character's cells first, its end off the edge; each moved cell
+        // redrawn.
+        if self.modes & INSERT != 0 {
+            let cells = width.max(1);
+            self.insert_blanks(column, cells);
+            for c in column + cells..self.columns {
+                damage(Damage::Cell { column: c, row, character: self.at(c, row) });
+            }
+        }
         self.clear(column, row);
         self.cells[row][column] = c as u32;
         self.attrs[row][column] = self.ink();
@@ -3259,6 +3335,96 @@ mod tests {
         write(&mut g, "one\ntwo");
         assert_eq!(write(&mut g, "\x0c"), vec![Damage::Scrolled]);
         assert_eq!((row_text(&g, 0), row_text(&g, 1), g.cursor()), (String::new(), String::new(), (0, 0)));
+    }
+
+    #[test]
+    fn tabs_move_over_text_and_back_without_wiping_it() {
+        // term-25: a tab moves the cursor, it writes nothing.
+        let mut g = grid(20, 2);
+        write(&mut g, "abcdefghijklmnop\r\tX");
+        assert_eq!(row_text(&g, 0), "abcdefghXjklmnop", "only the X written, at the stop");
+        assert_eq!(g.cursor(), (9, 0));
+        // Never past the last column; one about to wrap stays so.
+        write(&mut g, "\t\t\t");
+        assert_eq!(g.cursor(), (19, 0));
+        let mut g = grid(8, 2);
+        write(&mut g, "abcdefgh\t");
+        assert_eq!(g.cursor(), (8, 0), "still about to wrap");
+        write(&mut g, "i");
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("abcdefgh".into(), "i".into()));
+        // CHT: n stops forward; CBT: n stops back, stopping at 0.
+        let mut g = grid(40, 2);
+        write(&mut g, "\x1b[2I");
+        assert_eq!(g.cursor(), (16, 0));
+        write(&mut g, "\x1b[99I");
+        assert_eq!(g.cursor(), (39, 0));
+        write(&mut g, "\x1b[Z");
+        assert_eq!(g.cursor(), (32, 0));
+        write(&mut g, "\x1b[3G\x1b[Z");
+        assert_eq!(g.cursor(), (0, 0), "from inside the first stop: to 0");
+        write(&mut g, "\x1b[20G\x1b[2Z");
+        assert_eq!(g.cursor(), (8, 0));
+        write(&mut g, "\x1b[9999Z");
+        assert_eq!(g.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn rep_repeats_only_the_character_just_put() {
+        // term-25: xterm-256color's `rep`, as curses sends it.
+        let mut g = grid(20, 2);
+        write(&mut g, "a-\x1b[5b|");
+        assert_eq!(row_text(&g, 0), "a------|");
+        // Twice in a row: the character is still the one before.
+        write(&mut g, "\r=\x1b[2b\x1b[2b");
+        assert_eq!(row_text(&g, 0), "=====--|");
+        // Wide, and on past the edge: wrapped as written ones are.
+        let mut g = grid(6, 3);
+        write(&mut g, "\u{4e2d}\x1b[3b");
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("\u{4e2d} \u{4e2d} \u{4e2d}".into(), "\u{4e2d}".into()));
+        // After a control code, or another sequence, nothing is repeated.
+        let mut g = grid(20, 2);
+        write(&mut g, "x\r\x1b[3b");
+        assert_eq!((row_text(&g, 0), g.cursor()), ("x".into(), (0, 0)));
+        write(&mut g, "y\x1b[1m\x1b[3b");
+        assert_eq!((row_text(&g, 0), g.cursor()), ("y".into(), (1, 0)));
+        // Nothing put yet; a huge count costs at most the screen.
+        let mut g = grid(20, 2);
+        write(&mut g, "\x1b[b");
+        assert_eq!(g.cursor(), (0, 0));
+        write(&mut g, "z\x1b[4294967295b");
+        let put = 1 + MAX_COLUMNS.max(MAX_ROWS);
+        assert_eq!(g.history_len(), (put - 1) / 20 - 1, "the count capped at the screen's most");
+        assert_eq!(row_text(&g, 0), "z".repeat(20));
+    }
+
+    #[test]
+    fn insert_mode_moves_the_row_right() {
+        // term-25: IRM (CSI 4 h / 4 l), xterm-256color's smir and rmir.
+        let mut g = grid(10, 2);
+        write(&mut g, "abcdefghij\x1b[1;3H\x1b[4h");
+        let damage = write(&mut g, "XY");
+        assert_eq!(row_text(&g, 0), "abXYcdefgh", "i and j off the edge");
+        assert!(damage.contains(&Damage::Cell { column: 9, row: 0, character: 'h' }), "moved cells redrawn");
+        // A wide character takes two cells' room.
+        write(&mut g, "\u{4e2d}");
+        assert_eq!(row_text(&g, 0), "abXY\u{4e2d} cdef");
+        // Off again: written over.
+        write(&mut g, "\x1b[4l!");
+        assert_eq!(row_text(&g, 0), "abXY\u{4e2d} !def");
+        // A private 4 (?4, smooth scroll) is not insert; a full reset
+        // ends it; a kept grid keeps it.
+        let mut g = grid(10, 2);
+        write(&mut g, "abc\x1b[?4h\r!");
+        assert_eq!(row_text(&g, 0), "!bc");
+        write(&mut g, "\x1b[2;4h\r?");
+        assert_eq!(row_text(&g, 0), "?!bc", "4 found among other modes");
+        assert!(g.adopt(10, 2));
+        write(&mut g, "\r+");
+        assert_eq!(row_text(&g, 0), "+?!bc");
+        write(&mut g, "\x1bc+-");
+        assert_eq!(row_text(&g, 0), "+-");
+        write(&mut g, "\r=");
+        assert_eq!(row_text(&g, 0), "=-");
     }
 
     #[test]

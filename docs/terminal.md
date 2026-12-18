@@ -15,7 +15,7 @@ everything below is what a program told that may send.
 | `\n` | To the start of the next line (the shell's line ends: no `\r` needed); at the scrolling region's bottom, the region scrolls |
 | `\r` | To column 1 |
 | `\b` | Left one column (nothing erased: `"\b \b"` erases) |
-| `\t` | To the next multiple of 8 |
+| `\t` | To the next multiple of 8, never past the last column; nothing written over (term-25: before, spaces were written up to it, wiping what was there) |
 | `\v` | Down a line |
 | `\f` (form feed) | Clears the screen, cursor home |
 | BEL and the rest | Nothing |
@@ -52,6 +52,9 @@ the sequence is ignored. `:` is read as `;`.
 | `CSI n K` | EL | 0 to the end of the line, 1 from its start, 2 all of it |
 | `CSI n L`, `M` | IL, DL | Lines in, out at the cursor's (inside the region) |
 | `CSI n @`, `P`, `X` | ICH, DCH, ECH | Blanks in, characters out, characters blanked at the cursor |
+| `CSI n I`, `Z` | CHT, CBT | Forward, back n tab stops (every 8 columns; term-25). Setting stops (`ESC H`, `CSI g`) is not done |
+| `CSI n b` | REP | The character just put, n more times (term-25), wrapping as written ones do; nothing after a control code or another sequence |
+| `CSI 4 h`, `l` | IRM | Insert mode (term-25): a character moves the rest of the row right, the end off the edge; or writes over (the default). Other ANSI modes: nothing |
 | `CSI n S`, `T` | SU, SD | The region up, down n |
 | `CSI t ; b r` | DECSTBM | The scrolling region rows t to b (none: the whole screen); the cursor home |
 | `CSI s`, `CSI u` | SCOSC, SCORC | Save, restore the cursor |
