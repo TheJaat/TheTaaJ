@@ -14,10 +14,13 @@
 //!     `disk_wake_us`) and how a SATA link sleeps (`disk_link`, Linux's
 //!     policy names) - written as the very option words the two drivers
 //!     read from the kernel's command line (`disk_options`), so the
-//!     profile's choice and a hand-written one are one thing. Nothing
-//!     hands them to a running driver yet: that needs a message from
-//!     `power` to the disk drivers (init holds their channels) - see
-//!     device-idle-1's journal. `device_idle_seconds` is the time for
+//!     profile's choice and a hand-written one are one thing. A
+//!     running driver hears a change (device-idle-2): `power` sends the
+//!     profile in force as one byte (`Profile::to_byte`) on
+//!     `power.profile`, and init - which holds the disk drivers'
+//!     channels - turns it back into a profile (`from_byte`) and sends
+//!     the drivers `options ` followed by `disk_options()`, the message
+//!     they read at their start. `device_idle_seconds` is the time for
 //!     the idle states with a timer of their own (a disk's standby, a
 //!     network card's power save, USB's selective suspend), none of
 //!     which has one yet; APST and link power management choose their
@@ -79,6 +82,46 @@ impl Profile {
     }
 }
 
+impl Profile {
+    /// The byte `power` sends on `power.profile` (device-idle-2): the
+    /// profile's number (abi::energy::PROFILE_SAVER, _BALANCED,
+    /// _PERFORMANCE: 0, 1, 2). Never `PROFILE_AUTO`: auto is not a
+    /// profile, and what it holds is one of the three - `AUTO` itself,
+    /// whose entries are balanced's, is sent as balanced.
+    pub fn to_byte(&self) -> u8 {
+        by_number(self.number).map_or(abi::energy::PROFILE_BALANCED, |p| p.number) as u8
+    }
+
+    /// The profile a `power.profile` message names: exactly one byte,
+    /// one of the three numbers; anything else is no profile (None), so
+    /// a reader drops it rather than guessing.
+    pub fn from_byte(message: &[u8]) -> Option<&'static Profile> {
+        match message {
+            &[byte] => by_number(u64::from(byte)),
+            _ => None,
+        }
+    }
+}
+
+/// power's handle for `power.profile` (device-idle-2): its place among
+/// power.service's grants - after `config.windows` (device-config-1,
+/// place 6). Grants are handed over in their order; with no such grant
+/// the handle is not there and power sends nothing.
+pub const PROFILE_HANDLE: u64 = 7;
+
+/// The profile the disks should follow, from ENERGY_INFO's words
+/// (device-idle-2): `in_force` (word 6, the profile in force) and its
+/// flags (the last word). None while passive cooling holds the saver
+/// (`FLAG_SLOWED`): that is for the CPU's heat, and the chosen profile
+/// cannot be told from it, so the disks keep what they have; None too
+/// for a number that is no profile.
+pub fn for_disks(in_force: u64, flags: u64) -> Option<&'static Profile> {
+    if flags & abi::energy::FLAG_SLOWED != 0 {
+        return None;
+    }
+    by_number(in_force)
+}
+
 pub fn by_name(name: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.name == name)
 }
@@ -119,6 +162,7 @@ pub fn shares(use_: &[(u64, u64)], out: &mut [u64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
 
     #[test]
     fn profiles_are_found_by_name_and_number() {
@@ -145,6 +189,55 @@ mod tests {
         // Each step towards the saver allows a longer wake.
         assert!(PROFILES.windows(2).all(|w| w[0].disk_wake_us > w[1].disk_wake_us));
         assert_eq!(AUTO.disk_options(), PROFILES[1].disk_options(), "auto's own entry is balanced's");
+    }
+
+    #[test]
+    fn the_profile_travels_as_one_byte() {
+        // device-idle-2: power's byte on power.profile, decoded by init
+        // with the same function.
+        for p in &PROFILES {
+            assert_eq!(Profile::from_byte(&[p.to_byte()]), Some(p));
+        }
+        assert_eq!(PROFILES.map(|p| p.to_byte()), [0, 1, 2], "abi::energy's numbers");
+        assert_eq!(AUTO.to_byte(), 1, "auto's entry is balanced's");
+        // Not a profile: auto's number, past the three, empty, longer.
+        for bad in [&[3u8][..], &[0xFF], &[], &[0, 0], &[1, 2]] {
+            assert_eq!(Profile::from_byte(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_disks_follow_the_profile_in_force_but_not_cooling() {
+        use abi::energy::*;
+        assert_eq!(for_disks(PROFILE_PERFORMANCE, 0).map(|p| p.name), Some("performance"));
+        // Under auto on battery the kernel's profile in force is the saver.
+        assert_eq!(for_disks(PROFILE_SAVER, FLAG_AUTO | FLAG_ON_BATTERY | FLAG_SOURCE_KNOWN).map(|p| p.name), Some("saver"));
+        // Passive cooling: kept as they are.
+        assert_eq!(for_disks(PROFILE_SAVER, FLAG_SLOWED), None);
+        assert_eq!(for_disks(PROFILE_AUTO, 0), None, "no profile");
+    }
+
+    /// Where `program`'s grant `name` is among its service file's
+    /// grants - its startup handle (as usb_power's test).
+    fn grant_place(program: &str, name: &str) -> Option<u64> {
+        let path = std::format!("{}/../user/services/{program}.service", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let grants: std::vec::Vec<&str> = text.lines().map(str::trim).filter(|line| line.starts_with("grant ")).collect();
+        let place = grants.iter().position(|line| line.split_whitespace().nth(1) == Some(name))?;
+        for line in &grants[..place] {
+            let words: std::vec::Vec<&str> = line.split_whitespace().collect();
+            assert!(!words.contains(&"if") && !words.contains(&"unless"), "{program}.service: \"{line}\" counts only on some machines, before grant {name}");
+        }
+        Some(place as u64)
+    }
+
+    #[test]
+    fn power_reads_the_profile_channel_where_the_service_file_puts_it() {
+        // Not granted yet (init's side, TheJat-WSL's): power sends
+        // nothing - but once it is, the place must be PROFILE_HANDLE.
+        if let Some(place) = grant_place("power", "power.profile") {
+            assert_eq!(place, PROFILE_HANDLE, "power.service's grant power.profile");
+        }
     }
 
     #[test]

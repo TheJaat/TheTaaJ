@@ -155,6 +155,10 @@ struct State {
     vid: u16,
     power_states: Vec<PowerState>,
     apst_given: Option<Vec<u64>>,
+    /// device-idle-2: how many APST SET FEATURES came, and whether the
+    /// last one had APSTE on.
+    apst_sets: usize,
+    apst_on: bool,
     /// J117: it takes Dataset Management (ONCS bit 2).
     dataset_management: bool,
 }
@@ -325,9 +329,14 @@ impl State {
                     if !self.apsta {
                         return 0x02; // invalid field
                     }
-                    assert_eq!(c[11] & 1, 1, "APSTE: on");
                     let table: Vec<u64> = self.at(prp1, 256).chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-                    self.apst_given = Some(table);
+                    self.apst_sets += 1;
+                    self.apst_on = c[11] & 1 == 1;
+                    // Off (device-idle-2): APSTE clear, the table empty.
+                    if !self.apst_on {
+                        assert!(table.iter().all(|&e| e == 0), "APST off with an empty table");
+                    }
+                    self.apst_given = self.apst_on.then_some(table);
                     0
                 }
                 admin::SET_FEATURES => {
@@ -1345,4 +1354,68 @@ fn the_longest_wake_is_an_option() {
     assert_ne!(apst_table(&states, apst_latency(apst_option("nvme.apst=250000")), false).unwrap()[3], 0);
     assert_eq!(Wake(100_000).to_string(), "100 ms");
     assert_eq!(Wake(1500).to_string(), "1500 µs");
+}
+
+#[test]
+fn a_profile_change_reaches_a_running_controller() {
+    // device-idle-2: a run-time `options` message asks only what it
+    // names, and keeps the start's quirk.
+    assert_eq!(apst_target(apst_option("ahci.lpm=min_power"), None), None, "nothing about APST");
+    assert_eq!(apst_target(apst_option("nvme.apst=5ms"), None), None, "not known: ignored");
+    assert_eq!(apst_target(apst_option("nvme.apst=5000"), None), Some(Some((5000, false))));
+    assert_eq!(apst_target(apst_option("nvme.apst=0"), None), Some(None));
+    let no_apst = APST_QUIRKS.iter().find(|q| q.quirk == ApstQuirk::NoApst).unwrap();
+    assert_eq!(apst_target(apst_option("nvme.apst=250000"), Some(no_apst)), Some(None), "the quirk still wins");
+    assert_eq!(apst_target(apst_option("nvme.apst=force"), Some(no_apst)), Some(Some((APST_LATENCY_MAX_US, false))));
+
+    let sim = machine();
+    {
+        let mut s = sim.0.borrow_mut();
+        s.apsta = true;
+        s.power_states = laptop_states();
+    }
+    let mut disk = start(&sim, false).unwrap();
+    let balanced = disk.enable_apst(APST_LATENCY_MAX_US, false).unwrap().unwrap();
+    assert_eq!(sim.0.borrow().apst_sets, 1);
+    // The saver's 250 ms gives the same table on these states (PS4
+    // wakes within 100 ms already): nothing sent.
+    assert_eq!(disk.set_apst(Some((250_000, false))), Ok(ApstChange::Unchanged));
+    assert_eq!(sim.0.borrow().apst_sets, 1);
+    // Performance's 5 ms: PS4 left out - a new table, sent once.
+    let ApstChange::On(quick) = disk.set_apst(Some((5000, false))).unwrap() else { panic!("not on") };
+    assert_ne!(quick, balanced);
+    assert_eq!(quick[3], 0, "no PS4");
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&quick[..]));
+    assert_eq!(disk.set_apst(Some((5000, false))), Ok(ApstChange::Unchanged), "the same words twice: no command");
+    assert_eq!(sim.0.borrow().apst_sets, 2);
+    // Nothing quick enough for 1 ms: off, not the old table kept.
+    assert_eq!(disk.set_apst(Some((1000, false))), Ok(ApstChange::NoneWithin(1000)));
+    assert!(!sim.0.borrow().apst_on);
+    // ... and a reset leaves it off.
+    disk.reset().unwrap();
+    assert_eq!(sim.0.borrow().apst_sets, 3, "nothing given again after a reset");
+    assert_eq!(disk.set_apst(None), Ok(ApstChange::Unchanged), "already off");
+    // On again, then off as asked; the reset gives the latest table.
+    assert_eq!(disk.set_apst(Some((APST_LATENCY_MAX_US, false))), Ok(ApstChange::On(balanced)));
+    sim.0.borrow_mut().apst_given = None;
+    disk.reset().unwrap();
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&balanced[..]));
+    assert_eq!(disk.set_apst(None), Ok(ApstChange::Off));
+    assert!(!sim.0.borrow().apst_on);
+    assert_eq!(sim.0.borrow().apst_sets, 6);
+    disk.transfer(false, 3, 1).unwrap();
+
+    // Off from the start and never on (nvme.apst=off): off again sends
+    // nothing - the firmware's own setting is left, as at the start.
+    let sim = machine();
+    sim.0.borrow_mut().apsta = true;
+    sim.0.borrow_mut().power_states = laptop_states();
+    let mut disk = start(&sim, false).unwrap();
+    assert_eq!(disk.set_apst(None), Ok(ApstChange::Unchanged));
+    assert_eq!(sim.0.borrow().apst_sets, 0);
+    // No APST offered (QEMU's): nothing, whatever is asked.
+    let sim = machine();
+    let mut disk = start(&sim, false).unwrap();
+    assert_eq!(disk.set_apst(Some((5000, false))), Ok(ApstChange::Unchanged));
+    assert_eq!(sim.0.borrow().apst_sets, 0);
 }

@@ -180,6 +180,70 @@ type Machine = acpi_ec::Board<BytePorts>;
 /// How often the thermal zones, batteries and adapters are read: every 2 s.
 const LOOK_TICKS: u64 = 200;
 
+/// How often the profile in force is read for the disks (device-idle-2):
+/// every 5 s, and only while init granted `power.profile`. The shell's
+/// `profile` sets it in the kernel, and nothing tells power: a disk
+/// follows within 5 s, for one ENERGY_INFO call per look.
+const PROFILE_LOOK_TICKS: u64 = 5 * abi::TICKS_PER_SECOND;
+
+/// The disks' share of the profile (device-idle-2): the profile in
+/// force, as one byte (`devices::power::Profile::to_byte`), on
+/// `power.profile` - init turns it into the disk drivers' `options`
+/// message. Sent when it changes; at the start the first look sends it.
+struct DiskProfile {
+    channel: Option<Handle>,
+    sent: Option<u8>,
+    next_look: u64,
+}
+
+impl DiskProfile {
+    fn new(system: Option<Handle>) -> DiskProfile {
+        let channel = taaj::startup_handle(devices::power::PROFILE_HANDLE);
+        match (channel, system) {
+            (None, _) => println!("[power] disks: no power.profile channel from init - a profile's disk choices reach the drivers only from the command line"),
+            (Some(_), None) => println!("[power] disks: no system handle to read the profile from - the disks keep their start's choices"),
+            _ => {}
+        }
+        DiskProfile { channel: channel.filter(|_| system.is_some()), sent: None, next_look: taaj::ticks() }
+    }
+
+    /// When to look next; u64::MAX with nothing to send on.
+    fn deadline(&self) -> u64 {
+        if self.channel.is_some() {
+            self.next_look
+        } else {
+            u64::MAX
+        }
+    }
+
+    fn look(&mut self, system: Option<Handle>) {
+        let (Some(channel), Some(system)) = (self.channel, system) else { return };
+        if taaj::ticks() < self.next_look {
+            return;
+        }
+        self.next_look = taaj::ticks() + PROFILE_LOOK_TICKS;
+        let Ok(words) = taaj::energy_info(system, abi::energy::KEEP) else { return };
+        // Passive cooling's saver is for the CPU: the disks keep theirs.
+        let Some(profile) = devices::power::for_disks(words[6], words[abi::energy::WORDS - 1]) else { return };
+        let byte = profile.to_byte();
+        if self.sent == Some(byte) {
+            return;
+        }
+        match taaj::send(channel, &[byte], &[]) {
+            Ok(()) => {
+                println!("[power] disks: the {} profile's choices ({}) sent to init", profile.name, profile.disk_options());
+                self.sent = Some(byte);
+            }
+            // init not reading yet: sent again at the next look.
+            Err(taaj::Error::QueueFull) => {}
+            Err(error) => {
+                println!("[power] disks: power.profile cannot be sent on ({error:?}) - no more profile changes for the disks");
+                self.channel = None;
+            }
+        }
+    }
+}
+
 /// The batteries critical (K17/K246): how long from the warning to the
 /// action, and from the action to switching off if the machine is still
 /// on a flat battery. Half a minute: time to plug in or to save, and well
@@ -1548,7 +1612,9 @@ fn main() -> i64 {
     let usb_policy = [(taaj::startup_handle(devices::usb_power::POWER_HANDLES[0]), "the bus"), (taaj::startup_handle(devices::usb_power::POWER_HANDLES[1]), "the second controller's bus")];
     let mut next_usb_policy = taaj::ticks();
     let mut usb_policy_said = [false; 2];
+    let mut disk_profile = DiskProfile::new(system);
     loop {
+        disk_profile.look(system);
         if taaj::ticks() >= next_usb_policy {
             let policy = devices::usb_power::Policy::step1();
             for (n, (channel, which)) in usb_policy.iter().enumerate() {
@@ -1596,6 +1662,8 @@ fn main() -> i64 {
         let deadline = settings.retry.wake(deadline);
         // ... and the USB policy's next sending (usb-suspend-1).
         let deadline = if usb_policy.iter().any(|(channel, _)| channel.is_some()) { deadline.min(next_usb_policy) } else { deadline };
+        // ... and the disks' next look at the profile (device-idle-2).
+        let deadline = deadline.min(disk_profile.deadline());
         // The SCI and the settings' changes as well as requests: whichever
         // comes. (`waits`: requests first, then the SCI's line, then
         // the setting's channel - each only when there.)

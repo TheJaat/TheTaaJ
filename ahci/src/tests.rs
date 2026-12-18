@@ -1462,6 +1462,10 @@ fn the_profiles_policies_by_linux_names() {
     assert_eq!(lpm::option("ahci.lpm=med_power_with_dipm"), O::Default);
     assert_eq!(lpm::option("ahci.lpm=min_power"), O::MinPower);
     assert_eq!(lpm::option("ahci.lpm=min_power ahci.lpm=max_performance"), O::Off, "the last word counts");
+    // device-idle-2: at run time, no word is no change.
+    assert_eq!(lpm::given("nvme.apst=5000"), None);
+    assert_eq!(lpm::given("nvme.apst=5000 ahci.lpm=med_power_with_dipm"), Some(O::Default));
+    assert_eq!(lpm::given("ahci.lpm=fast"), Some(O::Unknown("fast")));
     let laptop = identify(&lpm_identify("Samsung SSD 860 EVO 500GB", "RVT04B6Q").try_into().unwrap()).unwrap();
     let plan = |cap, identity: &Identity, option| lpm::plan(cap, 0, 0, identity, 0x8086, option);
     // min_power: slumber first, where HIPM and slumber both are.
@@ -1973,4 +1977,69 @@ fn a_controller_with_no_disk_is_told_by_reading_alone() {
     assert!(!ask(0x3F, &[(UP, port::SIG_NONE)]), "not told yet: it may be a disk");
     assert!(!ask(0x3F, &[(ASLEEP, port::SIG_ATA)]), "a link asleep may be a disk's");
     assert!(!ask(1 << 31, &[&[none; 31][..], &[disk]].concat()), "the last port");
+}
+
+#[test]
+fn a_profile_change_reaches_a_running_port() {
+    // device-idle-2: the policy changed at run time, in Linux's order,
+    // and nothing sent when the port has it already.
+    let sim = laptop_machine("Samsung SSD 860 EVO 500GB", "RVT04B6Q");
+    let mut disk = start(&sim, false).unwrap();
+    let plan = |disk: &mut Disk<Sim>, option| disk.lpm_plan(option, 0x8086);
+    let balanced = plan(&mut disk, lpm::Option::Default);
+    disk.enable_lpm(balanced).unwrap();
+    let cmd = |sim: &Sim| sim.0.borrow().ports[0][reg(port::CMD)];
+    let features = |sim: &Sim| sim.0.borrow().features.len();
+    assert_eq!(features(&sim), 2);
+    // The same words twice: no command, no register touched.
+    let before = cmd(&sim);
+    assert_eq!(disk.change_lpm(balanced), Ok(LpmChange::Unchanged));
+    assert_eq!((features(&sim), cmd(&sim)), (2, before));
+    // To min_power: slumber first, DIPM off and on around it.
+    let saver = plan(&mut disk, lpm::Option::MinPower);
+    assert_eq!(disk.change_lpm(saver), Ok(LpmChange::On));
+    assert_ne!(cmd(&sim) & port::CMD_ASP, 0);
+    assert_eq!(&sim.0.borrow().features[2..], &[(ata::SATA_DISABLE, ata::SATA_DIPM), (ata::SATA_ENABLE, ata::SATA_DIPM)]);
+    // Back to balanced: the ASP this driver set is cleared, ALPE kept.
+    assert_eq!(disk.change_lpm(balanced), Ok(LpmChange::On));
+    assert_eq!(cmd(&sim) & (port::CMD_ALPE | port::CMD_ASP), port::CMD_ALPE);
+    // To max_performance: DIPM off on the disk first, then the link
+    // kept awake - nothing owed after.
+    let quick = plan(&mut disk, lpm::Option::Off);
+    assert_eq!(disk.change_lpm(quick), Ok(LpmChange::Off));
+    assert!(!disk.lpm_on());
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.features.last(), Some(&(ata::SATA_DISABLE, ata::SATA_DIPM)));
+        assert_eq!(s.ports[0][reg(port::CMD)] & (port::CMD_ALPE | port::CMD_ASP), 0);
+        assert_eq!(s.ports[0][reg(port::SCTL)] & port::SCTL_IPM_MASK, port::SCTL_IPM_MASK, "every transition disallowed");
+    }
+    let sent = features(&sim);
+    assert_eq!(disk.change_lpm(quick), Ok(LpmChange::Unchanged));
+    disk.transfer(false, 1, 1).unwrap();
+    assert_eq!(features(&sim), sent, "no DIPM disable owed: it was sent at the change");
+    // And on again from awake.
+    assert_eq!(disk.change_lpm(saver), Ok(LpmChange::On));
+    assert!(disk.lpm_on());
+    assert_ne!(cmd(&sim) & (port::CMD_ALPE | port::CMD_ASP), 0);
+    // A link error keeps it awake: a later change does not undo that.
+    sim.0.borrow_mut().hang_next = true;
+    assert_eq!(disk.transfer(false, 1, 1), Err(Failure::TimedOut));
+    assert!(disk.lpm_dropped());
+    assert_eq!(disk.change_lpm(balanced), Ok(LpmChange::KeptAwake));
+    assert!(!disk.lpm_on());
+    assert_eq!(cmd(&sim) & port::CMD_ALPE, 0);
+    disk.transfer(false, 2, 1).unwrap();
+}
+
+#[test]
+fn the_firmwares_asp_is_left_by_the_default_policy() {
+    // device-idle-2: only an ASP this driver set is cleared - one the
+    // firmware set stays under balanced, as at the start (device-idle-1).
+    let sim = laptop_machine("Samsung SSD 860 EVO 500GB", "RVT04B6Q");
+    let mut disk = start(&sim, false).unwrap();
+    sim.0.borrow_mut().ports[0][reg(port::CMD)] |= port::CMD_ASP;
+    let balanced = disk.lpm_plan(lpm::Option::Default, 0x8086);
+    disk.enable_lpm(balanced).unwrap();
+    assert_ne!(sim.0.borrow().ports[0][reg(port::CMD)] & port::CMD_ASP, 0);
 }

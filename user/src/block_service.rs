@@ -547,6 +547,20 @@ pub trait Queued {
     }
     /// After its interrupt came, before `finished` is asked.
     fn interrupt_seen(&mut self) {}
+    /// device-idle-2: the channel init sent the driver's description on,
+    /// if run-time messages may come on it (an `options` message: a power
+    /// profile's disk choices). None (the default): not listened to.
+    /// Waited on only with nothing in flight - what it asks is done
+    /// with commands of the driver's own (NVMe's SET FEATURES, SATA's
+    /// DIPM), which `start` must not overlap.
+    fn control(&self) -> Option<Handle> {
+        None
+    }
+    /// A message that came on `control`, with nothing in flight.
+    fn control_message(&mut self, _message: &[u8]) {}
+    /// With nothing in flight, before the wait: for a change another
+    /// thread took in (ahci's other disks, device-idle-2).
+    fn idle(&mut self) {}
     /// As `Device::flush` and `shut_down`. Called only with nothing in
     /// flight.
     fn flush(&mut self) -> u8;
@@ -824,6 +838,8 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
     let mut barrier: Option<(u8, Handle)> = None;
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    // device-idle-2: init's channel, until it closes or fails.
+    let mut control = device.control();
     loop {
         while let Some((slot, status)) = device.finished() {
             if let Some(flight) = slots.get_mut(slot).and_then(Option::take) {
@@ -853,6 +869,18 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
                 }
             }
         }
+        // device-idle-2: init's run-time messages, with nothing in
+        // flight only (`Queued::control`) - a disk kept busy hears them
+        // at its next pause.
+        let control_at = match control {
+            Some(channel) if busy == 0 && barrier.is_none() => {
+                device.idle();
+                waiting[count] = channel;
+                count += 1;
+                Some(count - 1)
+            }
+            _ => None,
+        };
         let interrupt = if busy > 0 { device.interrupt() } else { None };
         let lines_from = count;
         if let Some(line) = interrupt {
@@ -892,6 +920,26 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         if interrupt.is_some() && which >= lines_from {
             let _ = crate::interrupt_wait(waiting[which]); // pending: returns at once
             device.interrupt_seen();
+            continue;
+        }
+        if Some(which) == control_at {
+            let channel = waiting[which];
+            match crate::receive(channel, &mut message, &mut handles) {
+                Ok((n, received)) => {
+                    // None are expected: any that come are not kept.
+                    for &handle in &handles[..received] {
+                        let _ = crate::close(handle);
+                    }
+                    device.control_message(&message[..n]);
+                }
+                // Init gone, or the channel unusable: the disk is served
+                // all the same, with what it has.
+                Err(Error::PeerClosed) => control = None,
+                Err(error) => {
+                    println!("[{name}] init's channel: {error:?} - no more run-time options");
+                    control = None;
+                }
+            }
             continue;
         }
 

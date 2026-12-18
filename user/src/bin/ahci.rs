@@ -102,7 +102,21 @@ struct Sata {
     /// (K80); None if its DMA does not see the caches - its transfers
     /// are then copied through the slots, which are kept in step.
     direct: Option<Handle>,
+    /// device-idle-2: init's channel, for run-time options (a power
+    /// profile's `ahci.lpm=`) - the first disk's only, as init has one
+    /// channel to the driver; the HBA's PCI vendor, for the quirks; and
+    /// which change of `LPM_CHANGES` this disk's port has carried out.
+    control: Option<Handle>,
+    hba_vendor: u16,
+    lpm_seen: u32,
 }
+
+/// device-idle-2: counts the run-time changes of `LPM_OPTION`. The disk
+/// on init's channel takes a change in and carries it out at once;
+/// each other disk (its own thread, ahci-ports-2) carries it out at its
+/// next pause (`Queued::idle`) - a disk nobody uses keeps its link as it
+/// was until it is next asked something.
+static LPM_CHANGES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// A disk's own sector size in its startup line (ahci-4kn-1): nothing
 /// for 512 bytes, as before; ", 4096-byte sectors" for a 4Kn disk.
@@ -158,6 +172,69 @@ impl Sata {
 impl Queued for Sata {
     fn sectors(&self) -> u64 {
         self.disk.identity.sectors
+    }
+
+    fn control(&self) -> Option<Handle> {
+        self.control
+    }
+
+    /// An `options` message at run time (device-idle-2): init passing on
+    /// a power profile's choice - `ahci.lpm=` as on the command line. A
+    /// word not known is said and ignored, as at the start; a message
+    /// without `ahci.lpm=` leaves the links alone. Every disk's port
+    /// takes it: this one now, the others at their next pause.
+    fn control_message(&mut self, message: &[u8]) {
+        use core::sync::atomic::Ordering;
+        let Some(words) = devices::options_words(message) else { return };
+        let option = match ahci::lpm::given(words) {
+            None => return,
+            Some(ahci::lpm::Option::Unknown(word)) => {
+                println!("[ahci] \"ahci.lpm={word}\" is not known (off, force, max_performance, med_power_with_dipm or min_power) - ignored");
+                return;
+            }
+            Some(ahci::lpm::Option::Off) => 1,
+            Some(ahci::lpm::Option::Force) => 2,
+            Some(ahci::lpm::Option::MinPower) => 3,
+            Some(ahci::lpm::Option::Default) => 0,
+        };
+        LPM_OPTION.store(option, Ordering::Relaxed);
+        // Release: a disk that sees the new count sees the option.
+        LPM_CHANGES.fetch_add(1, Ordering::Release);
+        self.idle();
+    }
+
+    /// A run-time change of the link policy not yet carried out on this
+    /// disk's port (device-idle-2): the plan for the option now, and one
+    /// line when something changed.
+    fn idle(&mut self) {
+        use ahci::lpm::{Off, Plan};
+        use core::sync::atomic::Ordering;
+        let changes = LPM_CHANGES.load(Ordering::Acquire);
+        if changes == self.lpm_seen {
+            return;
+        }
+        self.lpm_seen = changes;
+        let port = self.disk.port();
+        let plan = self.disk.lpm_plan(lpm_option(), self.hba_vendor);
+        match self.disk.change_lpm(plan) {
+            Ok(ahci::LpmChange::Unchanged) => {}
+            Ok(ahci::LpmChange::On) => {
+                let policy = if matches!(plan, Plan::On { slumber_first: true, .. }) { "min_power" } else { "med_power_with_dipm" };
+                println!("[ahci] port {port}: link power management now on (Linux's {policy})");
+            }
+            Ok(ahci::LpmChange::Off) => println!(
+                "[ahci] port {port}: link power management now off ({})",
+                match plan {
+                    Plan::Off(Off::Quirk(q)) => alloc::format!("\"{}\" is known to fail with it; ahci.lpm=force turns it on", q.model),
+                    _ => "Linux's max_performance: the link kept awake".into(),
+                }
+            ),
+            Ok(ahci::LpmChange::KeptAwake) => println!("[ahci] port {port}: link power management stays off - a link error turned it off"),
+            Err(failure) => println!(
+                "[ahci] port {port}: link power management: the disk refused a DIPM change ({failure:?}) - {}",
+                if self.disk.lpm_on() { "left as it was" } else { "the link kept awake" }
+            ),
+        }
     }
 
     fn read_only(&self) -> bool {
@@ -420,7 +497,7 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
     if disk.identity.trim {
         println!("[ahci] takes discards: TRIM, up to {} sectors each", ahci::TRIM_SECTORS_MAX);
     }
-    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX], done: [None; DEPTH_MAX], direct: None })
+    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX], done: [None; DEPTH_MAX], direct: None, control: None, hba_vendor: info.vendor_id, lpm_seen: 0 })
 }
 
 /// A Sata moved to the thread that serves it (ahci-ports-2). Not Send by
@@ -537,9 +614,12 @@ fn main() -> i64 {
             Err(code) => return code,
         };
         sata.direct = direct;
+        // device-idle-2: init's channel stays open after the description
+        // - a power profile's change comes on it as an `options` message.
+        sata.control = Some(device);
         return block_service::serve_queued(&mut sata, "ahci", writers, readers);
     }
-    several(&info, mapped, first, interrupt, (writers, readers), &extras, chosen, direct)
+    several(&info, mapped, first, interrupt, (writers, readers), &extras, chosen, direct, device)
 }
 
 /// Several disks on the controller (ahci-ports-2, K9): every port with a
@@ -548,7 +628,11 @@ fn main() -> i64 {
 /// its doorbell by one thread that waits on the line. Extras with no
 /// disk left for them have their channels closed: whoever asks there is
 /// told at once that nobody answers.
-fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt: Option<Handle>, channels: (Handle, Handle), extras: &[(Handle, u64, Handle, Handle)], chosen: usize, direct: Option<Handle>) -> i64 {
+///
+/// `control`: init's channel (device-idle-2), listened to by the disk on
+/// init's first channels.
+#[allow(clippy::too_many_arguments)]
+fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt: Option<Handle>, channels: (Handle, Handle), extras: &[(Handle, u64, Handle, Handle)], chosen: usize, direct: Option<Handle>, control: Handle) -> i64 {
     let mut look = Registers { base: mapped.0, size: mapped.1, interrupt: None };
     if let Err(why) = ahci::take_over(&mut look) {
         println!("[ahci] the controller would not start: {why}");
@@ -619,6 +703,7 @@ fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt
         sata.direct = direct;
     }
     let (mut main, (writers, readers)) = disks.remove(0);
+    main.control = Some(control);
     let mut served = alloc::vec::Vec::new();
     for (sata, (writers, readers)) in disks {
         let moved = Moved(sata);
