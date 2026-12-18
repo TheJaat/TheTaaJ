@@ -44,7 +44,7 @@ None found in review. One choice made deliberately: `_PTC` missing is not an err
 
 ## What is still missing
 
-- **Applying the limit.** Writing IA32_CLOCK_MODULATION (MSR 0x19A) is the kernel's, and it has no call for it: `ENERGY_INFO`'s THERMAL_SLOW only holds the saver profile, on or off (energies.rs). The next step is a word for ENERGY_INFO, or a table like `PERF_STATES`'s, with the `_TSS` control value for each CPU and `_TPC` as its limit. It is an ABI change, to be announced to TheJat-WSL first. Until then T-states are only read and said.
+- **Applying the limit.** (Done since as a speed cap, not by clock modulation: energy-cap-1, journal NNN-energy-cap-1.) Writing IA32_CLOCK_MODULATION (MSR 0x19A) is the kernel's, and it has no call for it: `ENERGY_INFO`'s THERMAL_SLOW only holds the saver profile, on or off (energies.rs). The next step is a word for ENERGY_INFO, or a table like `PERF_STATES`'s, with the `_TSS` control value for each CPU and `_TPC` as its limit. It is an ABI change, to be announced to TheJat-WSL first. Until then T-states are only read and said.
 - `_PTC` absent: the processor block's P_CNT (FADT's DUTY_OFFSET and DUTY_WIDTH) is not read.
 - A software-coordinated `_TSD` domain is only said. Applying it needs one request per domain, as `_PSD`'s.
 - thermal-notify-1 (unmerged, also on main) changed acpi_notify.rs too (`sort`, by kind). Expect a small merge conflict in `Processors` and the match: both sides are kept, and its `sort` should route a processor's 0x82 to `tstates` as `take` does here.

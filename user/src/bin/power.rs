@@ -126,6 +126,12 @@ struct Firmware {
     tstates_said: Option<alloc::string::String>,
     tstates_read: Option<u64>,
     tstates_due: Option<u64>,
+    /// The speed cap `_TPC` asks for (energy-cap-1): the lowest share
+    /// of the processors' limits, in percent - 100 none.
+    tstates_cap: u64,
+    /// The cap the kernel was last told (ENERGY_INFO's CAP_SET), 100
+    /// none - so a change is told and said once (`apply_cap`).
+    cap_told: u64,
     batteries: alloc::vec::Vec<alloc::string::String>,
     adapters: alloc::vec::Vec<alloc::string::String>,
     /// What the kernel was told: Some(true) on battery. None until the
@@ -273,6 +279,8 @@ impl Firmware {
             tstates_said: None,
             tstates_read: None,
             tstates_due: None,
+            tstates_cap: 100,
+            cap_told: 100,
             batteries,
             adapters,
             on_battery: None,
@@ -501,6 +509,53 @@ impl Firmware {
         }
     }
 
+    /// The speed cap the kernel holds the CPU under (energy-cap-1): the
+    /// lowest of every zone's passive formula cap (while its passive
+    /// cooling is on) and `_TPC`'s share - 100, none, when neither asks.
+    /// Told with ENERGY_INFO's CAP_SET when it changes, and said once.
+    /// The saver profile is still held for passive cooling as before
+    /// (THERMAL_SLOW); the cap is on top of it, a finer ceiling.
+    fn apply_cap(&mut self, system: Option<Handle>) {
+        let zones = self.zones.iter().filter_map(|z| z.cap_said);
+        let passive = zones.min();
+        let cap = passive.unwrap_or(100).min(self.tstates_cap).clamp(1, 100);
+        if cap == self.cap_told {
+            return;
+        }
+        let Some(system) = system else {
+            // Said once: without the handle nothing is ever told, and
+            // the cap would be said again at every change.
+            if self.cap_told != 0 {
+                println!("[power] thermal: the CPU's speed cap ({cap} %) not told: no system handle");
+                self.cap_told = 0;
+            }
+            return;
+        };
+        match taaj::energy_info(system, abi::energy::CAP_SET | cap) {
+            Ok(_) => {
+                if cap == 100 {
+                    println!("[power] thermal: the CPU's speed cap lifted");
+                } else {
+                    // Why: whichever asks for this cap (at least one
+                    // does, as it is under 100) - or both alike.
+                    let why = match (passive == Some(cap), self.tstates_cap == cap) {
+                        (true, true) => "passive cooling and the firmware's throttling limit",
+                        (true, false) => "passive cooling",
+                        _ => "the firmware's throttling limit (_TPC)",
+                    };
+                    println!("[power] thermal: the CPU capped at {cap} % ({why})");
+                }
+                self.cap_told = cap;
+            }
+            Err(error) => {
+                // An old kernel without the cap refuses it: said, and not
+                // asked again until the cap changes.
+                println!("[power] thermal: the kernel did not take the CPU's speed cap of {cap} % ({error:?})");
+                self.cap_told = cap;
+            }
+        }
+    }
+
     /// A Notify 0x82's re-read of the T-states, once it is due: read,
     /// and said if what they say changed (`say_tstates`).
     fn look_tstates(&mut self) {
@@ -714,8 +769,8 @@ impl Firmware {
     /// profile (the saver held), and at `_CRT` init told to switch off -
     /// as the power button does, so the system stops cleanly. While
     /// passive cooling is on, the passive formula's cap is worked out and
-    /// said (`_TC1`, `_TC2`, every `_TSP`); the kernel has only the held
-    /// profile yet, no finer cap to hand it to. True if any zone was read.
+    /// said (`_TC1`, `_TC2`, every `_TSP`); `apply_cap` hands it to the
+    /// kernel (energy-cap-1). True if any zone was read.
     fn look_zones(&mut self, system: Option<Handle>) -> bool {
         use acpi_thermal::{celsius, Action};
         let now = taaj::ticks();
@@ -789,7 +844,7 @@ impl Firmware {
                     };
                     if watch.cap_said != Some(cap) {
                         watch.cap_said = Some(cap);
-                        println!("[power] thermal: {path} at {} °C - the passive formula's cap: {cap}% (_TC1 {tc1}, _TC2 {tc2}; said only - the CPU is held at the saver profile)", celsius(t));
+                        println!("[power] thermal: {path} at {} °C - the passive formula's cap: {cap}% (_TC1 {tc1}, _TC2 {tc2})", celsius(t));
                     }
                 }
                 _ => {
@@ -1520,18 +1575,21 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
 }
 
 /// The processors' throttling states (tstates-1, K243 with K157): each
-/// one's `_TSS`, `_PTC`, `_TPC` and `_TSD`, read and said - only said:
-/// the clock-modulation MSR is the kernel's to write, and it has no
-/// call for it yet (a word for ENERGY_INFO, to announce first). Nothing
-/// is said on a machine with no `_TSS` at all (QEMU's): T-states are a
-/// real PC's, and their absence is no news. Processors with the same
-/// states are said once.
-/// The processors' T-states said (tstates-1) - only if what they say
-/// differs from what was said last (`tstates_said`), so a firmware's
-/// repeated Notify 0x82 with nothing changed says nothing. `why`, when
-/// given, goes before it (the Notify's line).
+/// one's `_TSS`, `_PTC`, `_TPC` and `_TSD`, read and said. The
+/// clock-modulation MSR is not written: `_TPC`'s share becomes the
+/// kernel's speed cap instead (energy-cap-1, `Firmware::apply_cap`).
+/// Nothing is said on a machine with no `_TSS` at all (QEMU's): T-states
+/// are a real PC's, and their absence is no news. Processors with the
+/// same states are said once.
+///
+/// Said only if what they say differs from what was said last
+/// (`tstates_said`), so a firmware's repeated Notify 0x82 with nothing
+/// changed says nothing. `why`, when given, goes before it (the
+/// Notify's line).
 fn say_tstates(f: &mut Firmware, why: Option<&str>) {
-    let text = tstates_text(f);
+    let (text, cap) = tstates_text(f);
+    // Kept whether or not the text changed: `apply_cap` hands it over.
+    f.tstates_cap = cap;
     f.tstates_read = Some(taaj::ticks());
     if f.tstates_said.as_deref() == Some(text.as_str()) {
         return;
@@ -1545,17 +1603,20 @@ fn say_tstates(f: &mut Firmware, why: Option<&str>) {
     f.tstates_said = Some(text);
 }
 
-/// What `say_tstates` says, as lines.
-fn tstates_text(f: &mut Firmware) -> alloc::string::String {
+/// What `say_tstates` says, as lines; and the speed cap `_TPC` asks
+/// for (energy-cap-1) - the lowest of the processors', 100 none.
+fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64) {
     use core::fmt::Write;
     let mut out = alloc::string::String::new();
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut with = 0;
+    let mut cap = 100;
     let mut said: alloc::vec::Vec<acpi_pstate::TStates> = alloc::vec::Vec::new();
     for path in &cpus {
         match acpi_pstate::read_tstates(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) => {
                 with += 1;
+                cap = cap.min(states.cap_percent());
                 if !said.contains(&states) {
                     let _ = writeln!(out, "[power] T-states of {path}: {}", acpi_pstate::describe_tstates(&states));
                     said.push(states);
@@ -1581,7 +1642,7 @@ fn tstates_text(f: &mut Firmware) -> alloc::string::String {
     if with > 0 && with < cpus.len() {
         let _ = writeln!(out, "[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
     }
-    out
+    (out, cap)
 }
 
 fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
@@ -1719,6 +1780,14 @@ fn main() -> i64 {
         say_cstates(f, system);
         say_pstates(f, system);
         say_tstates(f, None);
+        // The cap the kernel holds now - not taken as none: a power
+        // restarted by init (or after a crash) would otherwise never
+        // lift a cap the one before it set. A kernel without the word
+        // reads 0 (the wrapper's zeroes): none.
+        if let Some(held) = system.and_then(|s| taaj::energy_info(s, abi::energy::KEEP).ok()) {
+            f.cap_told = abi::energy::cap_percent(held[abi::energy::CAP_PERCENT]);
+        }
+        f.apply_cap(system);
     }
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -
@@ -1799,6 +1868,8 @@ fn main() -> i64 {
         }
         if let Some(f) = firmware.as_mut() {
             f.look_tstates();
+            // Either may have moved the speed cap (energy-cap-1).
+            f.apply_cap(system);
         }
         let next_zone = firmware.as_ref().and_then(Firmware::next_zone);
         // A lid closed with the setting at suspend (suspend-1).

@@ -278,10 +278,10 @@ pub fn describe(p: &PStates) -> String {
 //   processor (acpi_notify).
 // - `_TSD`: the domain whose CPUs throttle together, as `_PSD`.
 //
-// Only read and said: writing the clock-modulation MSR is the kernel's,
-// and it has no call for it yet (THERMAL_SLOW holds the saver profile,
-// on or off) - a word for ENERGY_INFO, to announce first, is the step
-// that applies it.
+// The clock-modulation MSR is not written: `_TPC`'s share is handed to
+// the kernel as the speed cap instead (energy-cap-1, ENERGY_INFO's
+// CAP_SET; `TStates::cap_percent`), a P-state ceiling, which saves more
+// power than skipping clocks at the same voltage.
 // ---------------------------------------------------------------------
 
 /// The longest a T-state change may take that is believed: clock
@@ -307,6 +307,21 @@ pub struct TStates {
     pub states: Vec<TState>,
     /// `_TPC`: the fastest state allowed, an index into `states`.
     pub limit: u64,
+}
+
+impl TStates {
+    /// The speed cap `_TPC` asks for (energy-cap-1), in percent: its
+    /// state's share of the clock - 100 for `_TPC` 0, and for an index
+    /// past the last state (ignored, as `describe_tstates` says). The
+    /// kernel applies it as a P-state ceiling (abi::energy::CAP_SET),
+    /// not by clock modulation: it lowers the speed - and the power -
+    /// where modulation only skips clocks at the same voltage.
+    pub fn cap_percent(&self) -> u64 {
+        match (self.limit, self.states.get(self.limit as usize)) {
+            (0, _) | (_, None) => 100,
+            (_, Some(s)) => u64::from(s.percent),
+        }
+    }
 }
 
 /// `_PTC`'s value: (control, status).
@@ -545,8 +560,14 @@ mod tests {
         assert_eq!(describe_tstates(&t), "100% 4000 mW, 50% 2000 mW, 25% 1000 mW (5 us); control the CPU's MSRs; _TPC 1: at most 50%");
         let none = TStates { registers: None, limit: 7, ..t.clone() };
         assert_eq!(describe_tstates(&none), "100% 4000 mW, 50% 2000 mW, 25% 1000 mW (5 us); no _PTC: the processor block's register; _TPC 7: past the last state - ignored");
-        let io = TStates { registers: Some((Register::Io { port: 0x410, bits: 4 }, Register::Io { port: 0x410, bits: 4 })), limit: 0, ..t };
+        let io = TStates { registers: Some((Register::Io { port: 0x410, bits: 4 }, Register::Io { port: 0x410, bits: 4 })), limit: 0, ..t.clone() };
         assert!(describe_tstates(&io).ends_with("control I/O 0x410 (4 bits); _TPC 0: all allowed"));
+        // The cap each asks for (energy-cap-1): _TPC 1's 50%; past the
+        // end, ignored; 0, none.
+        assert_eq!(t.cap_percent(), 50);
+        assert_eq!(none.cap_percent(), 100);
+        assert_eq!(io.cap_percent(), 100);
+        assert_eq!(TStates { limit: 2, ..io }.cap_percent(), 25);
     }
 
     #[test]
