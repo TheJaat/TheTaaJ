@@ -389,6 +389,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-18: `sched-34` on `full-1219-fix-1` (K254, unmerged) - a switch takes the CPU's scheduler lock once (the running thread's time counted inside the choice, `pick_next_charging`), and `publish_current` writes only the values that changed. A host test checks it counts exactly as before. Journal `NNN-sched-34.md`; schedbench tonight |
 | MaK-WSL, 2026-12-18: `scale-2` on `sched-34` (K258, unmerged) - the scheduler keeps the set of CPUs whose queue has a thread waiting, and a choice looks only into those, not into every CPU's head (scale-1: +1.2 ns a yield per CPU). A 130-CPU randomized host test checks it. Journal `NNN-scale-2.md` |
 | MaK-WSL, 2026-12-18: `idle-depth-1` on `main` (K157, unmerged) - a woken thread is offered to the idle CPU in the shallowest C-state first (after this CPU and its last); the idle loop says each CPU's state's exit latency while it sleeps in mwait. Host-tested; journal `NNN-idle-depth-1.md` |
+| MaK-WSL, 2026-12-18: `mwait-poll-1` on `idle-depth-1` (K157, unmerged) - no wake interrupt to a CPU asleep in MWAIT on its `reschedule` word: the write wakes it (`polling`, `needing_interrupt`), and it chooses at once after the sleep; counted as told for the wake-ups self-test. Journal `NNN-mwait-poll-1.md` |
 
 ### Now: TheJat-WSL
 
