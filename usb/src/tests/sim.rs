@@ -61,6 +61,13 @@ pub struct Device {
     pub hub: Vec<HubPort>,
     /// A USB 3 hub's depth, once SET_HUB_DEPTH told it (K2).
     pub hub_depth: Option<u16>,
+    /// A USB 2 hub's wHubCharacteristics (usb-tt-1: its TT think time in
+    /// bits 6:5), as its hub descriptor gives it.
+    pub hub_characteristics: u16,
+    /// Dwords 0-2 of every slot context the controller was given for
+    /// this device (Address Device, Configure Endpoint), in order
+    /// (usb-tt-1).
+    pub slot_contexts: Vec<[u32; 3]>,
     /// A HID device's report descriptor, asked of its interface.
     pub report_descriptor: Vec<u8>,
     /// A serial adapter (usbserial): it takes FTDI's vendor requests and
@@ -624,11 +631,13 @@ impl State {
                 // Down the route string, a hub port a tier (K2): each
                 // must be a hub's, powered and enabled by a reset.
                 let mut route = s0 & 0xF_FFFF;
-                let mut last_hub = None;
+                let mut high_speed_hub = None;
                 while route & 0xF != 0 {
                     let below = (route & 0xF) as usize;
-                    last_hub = Some((device, below));
                     let hub = &self.devices[device];
+                    if hub.speed == 3 {
+                        high_speed_hub = Some((device, below));
+                    }
                     assert!(!hub.hub.is_empty(), "a route through a device that is not a hub");
                     let hp = hub.hub[below - 1];
                     assert!(hp.powered && hp.enabled, "Address Device behind a hub port not powered and reset");
@@ -636,17 +645,28 @@ impl State {
                     route >>= 4;
                 }
                 // Low or full speed behind a high-speed hub: through its
-                // transaction translator, named in dword 2 (xHCI 6.2.2).
-                if let Some((hub, port)) = last_hub {
-                    let s2 = self.word(ctx + 8);
-                    let slow = matches!(self.devices[device].speed, 1 | 2);
-                    if self.devices[hub].speed == 3 && slow {
+                // transaction translator, named in dword 2 (xHCI 6.2.2) -
+                // the nearest high-speed hub's, on the port its branch
+                // hangs from, even behind full-speed hubs below it
+                // (usb-hub-deep-1). MTT (dword 0 bit 25) says whether that
+                // translator is a multi-TT hub's, as SET_INTERFACE left
+                // it (usb-tt-1).
+                let s2 = self.word(ctx + 8);
+                let slow = matches!(self.devices[device].speed, 1 | 2);
+                match high_speed_hub.filter(|_| slow) {
+                    Some((hub, port)) => {
                         assert!(s2 & 0xFF != 0, "a slow device behind a high-speed hub without its translator");
                         assert_eq!((s2 >> 8) & 0xFF, port as u32, "the translator's port");
-                    } else {
+                        let multi = self.devices[hub].settings.get(&0) == Some(&1);
+                        assert_eq!(s0 & 1 << 25 != 0, multi, "MTT: the translator is a multi-TT hub's");
+                    }
+                    None => {
                         assert_eq!(s2 & 0xFFFF, 0, "a translator where none is needed");
+                        assert_eq!(s0 & 1 << 25, 0, "MTT with no translator");
                     }
                 }
+                assert_eq!(s2 >> 16 & 0b11, 0, "TTT for a device not yet a hub");
+                self.devices[device].slot_contexts.push([s0, s1, s2]);
                 assert_eq!((s0 >> 20) & 0xF, u32::from(self.devices[device].speed), "the slot context's speed");
                 assert!(s0 >> 27 >= 1, "the slot context's context entries");
                 let ep0 = self.input(parameter, 2);
@@ -676,8 +696,19 @@ impl State {
                 if !self.devices[device].hub.is_empty() {
                     let s1 = self.word(self.input(parameter, 1) + 4);
                     let s0 = self.word(self.input(parameter, 1));
+                    let s2 = self.word(self.input(parameter, 1) + 8);
                     assert!(s0 & 1 << 26 != 0, "a hub's slot context says Hub");
                     assert_eq!((s1 >> 24) as usize, self.devices[device].hub.len(), "a hub's slot context gives its ports");
+                    // A high-speed hub's translator (usb-tt-1): its think
+                    // time, and MTT once its multi-TT setting is chosen.
+                    let d = &self.devices[device];
+                    if d.speed == 3 {
+                        assert_eq!(s2 >> 16 & 0b11, u32::from(d.hub_characteristics >> 5 & 0b11), "a high-speed hub's TTT");
+                        assert_eq!(s0 & 1 << 25 != 0, d.settings.get(&0) == Some(&1), "a high-speed hub's MTT");
+                    } else {
+                        assert_eq!(s2 >> 16 & 0b11, 0, "TTT for a hub that is not high speed");
+                    }
+                    self.devices[device].slot_contexts.push([s0, s1, s2]);
                 }
                 let entries = self.word(self.input(parameter, 1)) >> 27;
                 for dci in 2..32u8 {
@@ -951,7 +982,8 @@ impl State {
             // A USB 2 hub's descriptor, or a USB 3 hub's (K2): each only
             // its own kind - the other is a stall.
             (0xA0, 6) if !d.hub.is_empty() && setup.value >> 8 == 0x29 && d.speed != 4 => {
-                Some(std::vec![9, 0x29, d.hub.len() as u8, 0, 0, 1, 0, 0, 0xFF])
+                let c = d.hub_characteristics.to_le_bytes();
+                Some(std::vec![9, 0x29, d.hub.len() as u8, c[0], c[1], 1, 0, 0, 0xFF])
             }
             (0xA0, 6) if !d.hub.is_empty() && setup.value >> 8 == 0x2A && d.speed == 4 => {
                 Some(std::vec![12, 0x2A, d.hub.len() as u8, 0, 0, 1, 0, 0, 0, 0, 0, 0])

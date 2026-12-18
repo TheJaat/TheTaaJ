@@ -574,6 +574,13 @@ struct Slot {
     translator: Option<(u8, u8)>,
     /// A hub: its number of ports (0 for any other device).
     hub_ports: u8,
+    /// A high-speed hub: its translator's think time, the slot
+    /// context's TTT (usb-tt-1; 0 for anything else).
+    think_time: u8,
+    /// The slot context's MTT (xHCI 6.2.2, usb-tt-1): a high-speed hub
+    /// whose multi-TT setting was chosen, or a low- or full-speed device
+    /// whose translator is such a hub's.
+    multi_tt: bool,
     speed: Speed,
     ep0_packet: u16,
     control: Ring,
@@ -968,12 +975,15 @@ impl<B: Bus> Controller<B> {
         self.dma.zero(base, layout::PAGE);
         self.dma.write32(base + 4, add);
         let ctx = self.input(slot, 1);
+        // Dword 0: route string 19:0, speed 23:20, MTT 25, Hub 26,
+        // context entries 31:27 (xHCI 6.2.2).
         let hub = u32::from(s.hub_ports > 0) << 26;
-        self.dma.write32(ctx, s.route & 0xF_FFFF | u32::from(s.speed.id()) << 20 | hub | u32::from(s.last_dci) << 27);
+        let mtt = u32::from(s.multi_tt) << 25;
+        self.dma.write32(ctx, s.route & 0xF_FFFF | u32::from(s.speed.id()) << 20 | mtt | hub | u32::from(s.last_dci) << 27);
         self.dma.write32(ctx + 4, u32::from(s.port) << 16 | u32::from(s.hub_ports) << 24);
-        if let Some((hub_slot, hub_port)) = s.translator {
-            self.dma.write32(ctx + 8, u32::from(hub_slot) | u32::from(hub_port) << 8);
-        }
+        // Dword 2: TT Hub Slot ID 7:0, TT Port Number 15:8, TTT 17:16.
+        let (hub_slot, hub_port) = s.translator.unwrap_or((0, 0));
+        self.dma.write32(ctx + 8, u32::from(hub_slot) | u32::from(hub_port) << 8 | u32::from(s.think_time & 0b11) << 16);
         let ep0 = self.input(slot, 2);
         // Three retries on error; a control endpoint; its packet size.
         self.dma.write32(ep0 + 4, 3 << 1 | ep::CONTROL << 3 | u32::from(s.ep0_packet) << 16);
@@ -994,11 +1004,20 @@ impl<B: Bus> Controller<B> {
     pub fn address_device_behind(&mut self, slot: u8, port: u8, route: u32, translator: Option<(u8, u8)>, speed: Speed) -> Result<(), &'static str> {
         let index = usize::from(slot) - 1;
         let control = Ring::new(layout::device(slot) + 2 * layout::PAGE, RING_PAGE);
+        // MTT for a device behind a translator: whether that translator
+        // is one of a multi-TT hub's (xHCI 6.2.2: "or if this is a
+        // Low-/Full-speed device or Full-speed hub and connected to the
+        // xHC through a parent High-speed hub that supports Multiple TTs
+        // and the Multiple TT Interface of the parent hub has been
+        // enabled"). The hub was made one before its ports were used.
+        let multi_tt = translator.and_then(|(hub, _)| self.slot(hub)).is_some_and(|hub| hub.multi_tt);
         self.slots[index] = Some(Slot {
             port,
             route,
             translator,
             hub_ports: 0,
+            think_time: 0,
+            multi_tt,
             speed,
             ep0_packet: speed.default_packet(),
             control,
@@ -1031,11 +1050,22 @@ impl<B: Bus> Controller<B> {
     /// The device in `slot` is a hub with `ports` ports: the controller
     /// is told (Hub and Number of Ports, in the slot context), so that
     /// it knows the hub's place in the tree (xHCI 4.6.6).
-    pub fn make_hub(&mut self, slot: u8, ports: u8) -> Result<(), &'static str> {
+    ///
+    /// A high-speed hub's translator too (usb-tt-1): its `think_time`
+    /// (TTT, from its hub descriptor), and `multi_tt` if its multi-TT
+    /// setting was chosen - the controller then schedules split
+    /// transactions per port, not one translator for the whole hub.
+    /// Both are only valid for a high-speed hub (xHCI 6.2.2), so a
+    /// full-speed or USB 3 hub gets neither, whatever it was given.
+    pub fn make_hub(&mut self, slot: u8, ports: u8, think_time: u8, multi_tt: bool) -> Result<(), &'static str> {
         let Some(s) = self.slots.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
             return Err("no such slot");
         };
         s.hub_ports = ports;
+        if matches!(s.speed, Speed::High) {
+            s.think_time = think_time & 0b11;
+            s.multi_tt = multi_tt;
+        }
         self.input_slot_and_ep0(slot, 0b1);
         let input = self.dma.physical(self.input(slot, 0));
         self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
