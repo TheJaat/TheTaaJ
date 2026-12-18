@@ -21,7 +21,14 @@
 //!     fault at the first touch: here a program that opened a name its
 //!     maker has not sized yet asks again;
 //!   - permission is the program's file service channel's: one that may
-//!     change files may make, size, write and remove (EACCES if not).
+//!     change files may make, size, write and remove (EACCES if not);
+//!   - a descriptor stays with the object it opened, by its id, but an
+//!     object removed before anyone sized it can no longer be sized: it
+//!     exists nowhere yet. Its ftruncate is then EINVAL, its mmap ENXIO,
+//!     and its fstat says 0 bytes - POSIX would size it;
+//!   - mode is kept as given (no umask), and never checked: the channel
+//!     is the permission;
+//!   - 256 names at most in all (ENFILE past them), and 64 MiB.
 
 use alloc::string::String;
 use core::ffi::{c_char, c_int, CStr};
@@ -46,6 +53,9 @@ pub(crate) struct ShmObject {
     pub(crate) name: String,
     /// Opened O_RDWR.
     pub(crate) writes: bool,
+    /// Which object of that name it opened (the file service's id): an
+    /// object asked for again by name must be this one.
+    pub(crate) id: u64,
     /// Its copy of the object, once it has one: closed with the last
     /// descriptor sharing this.
     pub(crate) object: Option<Handle>,
@@ -122,11 +132,13 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: u32) 
             flags |= SHM_EXCLUSIVE;
         }
     }
-    let (size, mode, object) = match files.shm_open(&name, flags, mode & 0o7777) {
+    let opened = match files.shm_open(&name, flags, mode & 0o7777) {
         Ok(opened) => opened,
+        // POSIX's ENFILE: too many shared memory objects in the system.
+        Err(FileError::Refused(Status::Full)) => return fail(ENFILE),
         Err(error) => return fail(shm_reason(error)),
     };
-    let open = Open::Shm(shared(ShmObject { name, writes, object, size, mode }));
+    let open = Open::Shm(shared(ShmObject { name, writes, id: opened.id, object: opened.object, size: opened.size, mode: opened.mode }));
     with(|state| match state.free_slot() {
         Some(slot) => {
             state.table[slot] = Some(open);
@@ -153,16 +165,28 @@ pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
 
 /// The object, asked of the service again if this descriptor has none
 /// yet - another program may have sized it since. ENXIO if it still has
-/// no size.
+/// no size - and if its name is gone, or now another object's (another
+/// id): the one this descriptor opened was removed unsized, and never
+/// will have one (the review of shm-idl-1: it took the new object).
 fn object(shm: &mut ShmObject) -> Result<Handle, c_int> {
     if let Some(object) = shm.object {
         return Ok(object);
     }
     let files = files()?;
-    let (size, _, object) = files.shm_open(&shm.name, if shm.writes { SHM_WRITE } else { 0 }, 0).map_err(shm_reason)?;
-    let object = object.ok_or(ENXIO)?;
+    let opened = match files.shm_open(&shm.name, if shm.writes { SHM_WRITE } else { 0 }, 0) {
+        Ok(opened) => opened,
+        Err(FileError::Refused(Status::NotFound)) => return Err(ENXIO),
+        Err(error) => return Err(shm_reason(error)),
+    };
+    if opened.id != shm.id {
+        if let Some(other) = opened.object {
+            let _ = taaj::close(other);
+        }
+        return Err(ENXIO);
+    }
+    let object = opened.object.ok_or(ENXIO)?;
     shm.object = Some(object);
-    shm.size = size;
+    shm.size = opened.size;
     Ok(object)
 }
 
@@ -179,7 +203,14 @@ pub(crate) fn truncate(shm: &Shared<ShmObject>, length: u64) -> c_int {
     if length == 0 {
         return 0;
     }
-    let made = files().and_then(|files| files.shm_size(&shm.name, length).map_err(shm_reason));
+    let made = files().and_then(|files| {
+        files.shm_size(&shm.name, shm.id, length).map_err(|error| match error {
+            // Its object was removed before anyone sized it (the name
+            // gone, or another object's now): there is nothing to size.
+            FileError::Refused(Status::NotFound) => EINVAL,
+            error => shm_reason(error),
+        })
+    });
     match made {
         Ok(object) => {
             shm.object = Some(object);
@@ -190,13 +221,23 @@ pub(crate) fn truncate(shm: &Shared<ShmObject>, length: u64) -> c_int {
     }
 }
 
-/// fstat on a shm_open descriptor: the object's size and mode bits.
-/// The caller holds no table lock: this may ask the service.
-pub(crate) fn stat(shm: &Shared<ShmObject>) -> (u64, u32) {
+/// fstat on a shm_open descriptor: the object's size, mode bits and id
+/// (its st_ino: the same for every descriptor of one object). The
+/// caller holds no table lock: this may ask the service.
+pub(crate) fn stat(shm: &Shared<ShmObject>) -> (u64, u32, u64) {
     let mut shm = shm.lock();
     // Sized meanwhile by another program: its size said.
     let _ = object(&mut shm);
-    (shm.size, shm.mode)
+    (shm.size, shm.mode, shm.id)
+}
+
+/// F_GETFL on a shm_open descriptor: O_RDONLY or O_RDWR.
+pub(crate) fn flags(shm: &Shared<ShmObject>) -> c_int {
+    if shm.lock().writes {
+        O_RDWR
+    } else {
+        O_RDONLY
+    }
 }
 
 /// `__taaj_shm_object(fd, handle, size, writable)` (for mmap.c, J59):

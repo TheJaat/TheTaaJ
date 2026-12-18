@@ -213,10 +213,6 @@ fn let_go(handles: Vec<Handle>) {
     }
 }
 
-/// A MAP (J79): the copy of the bytes asked for - the one kept, if
-/// there is one, or one made now, and kept if it may be - its handle
-/// for the answer (to map, read-only or copy-on-write, and to pass on),
-/// and the reply. Otherwise the reply alone: why not.
 /// SHM_OPEN, SHM_SIZE and SHM_UNLINK (J59) answered: the reply's
 /// length, and the object to give with it. Only on a root channel (an
 /// opened file's own is NotPermitted), and only in a service that keeps
@@ -254,28 +250,39 @@ fn shm(shared: Option<&mut fileserver::shm::Shared>, access: Access, root: bool,
                 None => None,
             };
             // A Described, as STAT's: a file of `size` bytes, its mode;
-            // no stamp or times (it is in memory, and never changes size).
+            // as its stamp the object's id, which SHM_SIZE must bring
+            // back (the name may be another object's by then); no times
+            // (it is in memory, and never changes size).
             reply[0] = Status::Ok as u8;
             reply[1..9].copy_from_slice(&opened.size.to_le_bytes());
             reply[9] = protocol::Kind::File as u8;
-            reply[10..26].fill(0);
+            reply[10..18].copy_from_slice(&opened.id.to_le_bytes());
+            reply[18..26].fill(0);
             let meta = protocol::FileMeta { mode: opened.mode, ..protocol::FileMeta::default_for(protocol::Kind::File) };
             meta.write(&mut reply[26..]);
             (1 + protocol::STAT_SIZE, handle)
         }
         protocol::SHM_SIZE => {
-            // Made by the file service, so counted against its memory: at
-            // most an eighth of the room it has left (as taaj::images
-            // keeps), within /shm's own total, so that shared memory never
-            // crowds out the service's own work.
+            // Which object: the id its SHM_OPEN answered (8 bytes).
+            let Some(id) = request.data.try_into().ok().map(u64::from_le_bytes) else {
+                return refused(reply, Status::BadRequest);
+            };
+            // Made by the file service, so counted against its memory -
+            // for as long as anyone holds it, removed or not: at most an
+            // eighth of the room it has left (as taaj::images keeps),
+            // and never into the room MAP keeps for the service's own
+            // work (MAP_HEADROOM), within /shm's own total. A program
+            // that makes, maps and removes objects again and again then
+            // runs out of /shm long before the service runs out of
+            // memory (the review of shm-idl-1).
             let make = |size: u64| {
-                let room = taaj::memory_limit(0).saturating_sub(taaj::memory_used());
+                let room = taaj::memory_limit(0).saturating_sub(taaj::memory_used()).saturating_sub(MAP_HEADROOM);
                 if size > room / 8 {
                     return Err(Status::Full);
                 }
                 taaj::memory_create(size).map_err(|_| Status::Full)
             };
-            let object = shared.size(access, request.name, request.number, make);
+            let object = shared.size(access, request.name, id, request.number, make);
             match object.map(|object| give(object, true)) {
                 Ok(Some(copy)) => {
                     reply[0] = Status::Ok as u8;
@@ -299,6 +306,10 @@ fn shm(shared: Option<&mut fileserver::shm::Shared>, access: Access, root: bool,
     }
 }
 
+/// A MAP (J79): the copy of the bytes asked for - the one kept, if
+/// there is one, or one made now, and kept if it may be - its handle
+/// for the answer (to map, read-only or copy-on-write, and to pass on),
+/// and the reply. Otherwise the reply alone: why not.
 fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, node: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
     fn refused(reply: &mut [u8; MESSAGE_MAX], status: Status) -> (usize, Option<Handle>) {
         reply[0] = status as u8;
@@ -809,7 +820,7 @@ pub fn serve_extra<'a, S: Store>(
         crashes: None,
         hold: taaj::hold::Hold::find(),
         maps: Maps::new(),
-        shm: (name == "fs").then(|| fileserver::shm::Shared::new(fileserver::shm::TOTAL_DEFAULT)),
+        shm: (name == "fs").then(|| fileserver::shm::Shared::new(fileserver::shm::TOTAL_DEFAULT, taaj::page_size())),
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
         scrub: None,

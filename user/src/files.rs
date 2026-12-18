@@ -53,6 +53,20 @@ use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::{Error, Handle};
 
+/// What `Files::shm_open` answers (J59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmOpened {
+    /// Its size: 0 until sized.
+    pub size: u64,
+    /// Its permission bits.
+    pub mode: u32,
+    /// Which object of that name: never given twice while the file
+    /// service runs (the Described's stamp).
+    pub id: u64,
+    /// The object, once it has a size.
+    pub object: Option<Handle>,
+}
+
 /// Most symbolic links one path is followed through (J77): past it,
 /// Link is the answer - ELOOP.
 pub const LINKS_MAX: usize = 8;
@@ -721,9 +735,10 @@ impl Files {
     /// A shared memory object in the file service's /shm (J59, POSIX
     /// shm_open): `name` one name, no '/'; `flags` protocol::SHM_CREATE,
     /// SHM_EXCLUSIVE, SHM_WRITE; `mode` its permission bits if made.
-    /// Returns its size (0 until `shm_size`), its mode, and - once sized
+    /// Returns its size (0 until `shm_size`), its mode, its id (which
+    /// object of that name: `shm_size` brings it back), and - once sized
     /// - the object, writable only if SHM_WRITE was asked.
-    pub fn shm_open(&self, name: &str, flags: u64, mode: u32) -> Result<(u64, u32, Option<Handle>), FileError> {
+    pub fn shm_open(&self, name: &str, flags: u64, mode: u32) -> Result<ShmOpened, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
         let mut object = [0 as Handle; 1];
         let request = Request { op: protocol::SHM_OPEN, name, number: flags, data: &mode.to_le_bytes() };
@@ -734,15 +749,18 @@ impl Files {
         }
         let size = u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes"));
         let meta = protocol::meta(&reply[1..1 + n]);
-        Ok((size, meta.mode, (count == 1).then_some(object[0])))
+        let id = protocol::stamp(&reply[1..1 + n]);
+        Ok(ShmOpened { size, mode: meta.mode, id, object: (count == 1).then_some(object[0]) })
     }
 
     /// A shared memory object's size set, once (J59, ftruncate): the
-    /// object, made now, zero-filled, writable.
-    pub fn shm_size(&self, name: &str, size: u64) -> Result<Handle, FileError> {
+    /// object, made now, zero-filled, writable. `id` is its `shm_open`'s:
+    /// NotFound if the name is now another object's.
+    pub fn shm_size(&self, name: &str, id: u64, size: u64) -> Result<Handle, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
         let mut object = [0 as Handle; 1];
-        let (n, count) = exchange_for(self.requests, self.patience, Request::new(protocol::SHM_SIZE, name, size), &[], &mut reply, &mut object)?;
+        let request = Request { op: protocol::SHM_SIZE, name, number: size, data: &id.to_le_bytes() };
+        let (n, count) = exchange_for(self.requests, self.patience, request, &[], &mut reply, &mut object)?;
         if count != 1 || n < 8 {
             close_all(&object[..count]);
             return Err(FileError::Refused(Status::BadRequest));

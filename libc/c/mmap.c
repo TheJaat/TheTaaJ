@@ -313,10 +313,14 @@ static void *map_shm(size_t rounded, int protection, int flags, int fd, off_t of
         }
         return copy;
     }
-    /* Kept as an object's mapping: munmap takes it whole and closes this
-     * mapping's own copy of the handle. A size of -1, which no file has,
-     * keeps map_private from sharing it. */
-    struct mapping m = { .start = seen, .length = whole, .fd = -1, .object = handle, .size = -1, .writable = write };
+    /* Kept as an object's mapping, of the length asked for (rounded to
+     * pages), as a file's private mapping is: munmap of that length - or
+     * more - takes it whole and closes this mapping's own copy of the
+     * handle. Recorded as the object's whole size, a munmap of what mmap
+     * was asked for left it mapped for good (the review of shm-idl-1).
+     * A size of -1, which no file has, keeps map_private from sharing
+     * it. */
+    struct mapping m = { .start = seen, .length = rounded, .fd = -1, .object = handle, .size = -1, .writable = write };
     pthread_mutex_lock(&lock);
     int failed = remember_locked(&m);
     pthread_mutex_unlock(&lock);

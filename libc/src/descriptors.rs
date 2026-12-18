@@ -1445,6 +1445,18 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             slot as c_int
         });
     }
+    // A shared memory object's (J59): asked with the table let go - its
+    // lock is taken before the table's where the service is asked
+    // (shm.rs), so never the other way round here.
+    if command == F_GETFL {
+        let shm = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+            Some(Open::Shm(shm)) => Some(shm.clone()),
+            _ => None,
+        });
+        if let Some(shm) = shm {
+            return crate::shm::flags(&shm);
+        }
+    }
     with(|state| {
         let slot = fd as usize;
         let cloexec = state.is_cloexec(slot);

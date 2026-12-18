@@ -45,8 +45,12 @@
  *                      write seen by all at once (J59). From offset 0
  *                      only (EINVAL), no longer than its size rounded up
  *                      to a page (ENXIO), and not before its size is
- *                      set with ftruncate (ENXIO). MAP_PRIVATE copies
- *                      its bytes as they are
+ *                      set with ftruncate (ENXIO). The length asked
+ *                      for is the mapping's: munmap of it gives the
+ *                      whole object's mapping back. Shared, it is read,
+ *                      or read and written: PROT_NONE, or PROT_WRITE
+ *                      alone, fails (EACCES). MAP_PRIVATE copies its
+ *                      bytes as they are
  *
  * shm_open(name, O_RDONLY or O_RDWR [| O_CREAT [| O_EXCL]], mode) and
  * shm_unlink(name): shared memory objects by name, kept by the file
