@@ -427,11 +427,13 @@ enum Mark {
     Match = 2,
 }
 
-/// The search's matches in sight (term-10): each a row and its cells
-/// `start..end`. Empty with no search open.
+/// The search's matches in sight (term-10): each a row, its cells
+/// `start..end`, and whether it is the rest of a match begun on a row
+/// above (a match across a wrapped line, K274: drawn on each row,
+/// counted once). Empty with no search open.
 #[derive(Default)]
 struct Matches {
-    cells: Vec<(usize, usize, usize)>,
+    cells: Vec<(usize, usize, usize, bool)>,
 }
 
 impl Matches {
@@ -443,13 +445,19 @@ impl Matches {
         // Row r of view `back` shows line history - back + r.
         let first = grid.history_len() - view.back.min(grid.history_len());
         for row in 0..rows {
-            grid.matches_on(&search.query, first + row, |column| cells.push((row, column, column + search.query.len())));
+            grid.matches_on(&search.query, first + row, |start, end, above| cells.push((row, start, end, above)));
         }
         Matches { cells }
     }
 
     fn contains(&self, column: usize, row: usize) -> bool {
-        self.cells.iter().any(|&(r, start, end)| r == row && (start..end).contains(&column))
+        self.cells.iter().any(|&(r, start, end, _)| r == row && (start..end).contains(&column))
+    }
+
+    /// How many matches are in sight: one across a wrap counted once - or
+    /// not at all if only its rest is in sight, its start above the top.
+    fn count(&self) -> usize {
+        self.cells.iter().filter(|&&(_, _, _, above)| !above).count()
     }
 }
 
@@ -2946,12 +2954,18 @@ fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selec
         Some((line, column)) => {
             let (back, row) = grid.view_of(line);
             *view = View { back };
-            let end = (column + search.query.len() - 1).min(grid.size().0 - 1);
-            *selection = Selection { anchor: (column, row), end: (end, row), dragging: false, any: true };
+            // Selected whole: a match across a wrapped line (K274) ends on
+            // a later row, which the view shows - it is at most the text's
+            // last line, and the view goes down to it.
+            // In cells, not characters: a wide character covers two
+            // (term-26).
+            let (end_line, end) = grid.match_end(line, column, grid.match_cells(&search.query, line, column));
+            let end_row = (row + (end_line - line)).min(grid.size().1 - 1);
+            *selection = Selection { anchor: (column, row), end: (end, end_row), dragging: false, any: true };
             search.found = Some((line, column));
             search.missed = false;
             // How many are highlighted with it (term-10), for the tests.
-            let in_sight = Matches::of(grid, *view, Some(search)).cells.len();
+            let in_sight = Matches::of(grid, *view, Some(search)).count();
             println!("[term] found \"{}\": line {line} of {}, column {column}, {in_sight} in sight", search.query.iter().collect::<alloc::string::String>(), grid.lines());
         }
         None => {
