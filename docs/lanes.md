@@ -195,7 +195,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K281 | 2 | A disk request without mapping the client's window (TheJat-WSL's mail 226): `MEMORY_READ`/`MEMORY_WRITE` and `block_service` on `memrw-1`. Left: the doorbell, other services that map lent objects per request |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
-| K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest) |
+| K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest): the disk drivers' SIGTERM on `k16-1` (2026-12-18, unmerged) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
 | K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry 290) |

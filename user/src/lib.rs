@@ -35,6 +35,7 @@ pub mod machine;
 // Encrypted TaajFS volumes (K184): their cryptography and key slots.
 pub mod sealed;
 pub mod signed;
+pub mod stop;
 pub mod sync;
 pub mod pool;
 pub mod thread;
@@ -890,6 +891,22 @@ pub fn process_exec(prepared: Handle, blocked: u64, kept: u64) -> Error {
 /// process that ended, a pending interrupt); returns its index.
 pub fn object_wait(handles: &[Handle]) -> Result<usize, Error> {
     restarting(|| syscall(call::OBJECT_WAIT, handles.as_ptr() as u64, handles.len() as u64, 0)).map(|i| i as usize)
+}
+
+/// One wait, not restarted when interrupted: Interrupted comes back
+/// (a caught signal, THREAD_INTERRUPT). Until one of `handles` is ready
+/// (Some), or the tick count reaches `deadline` (None). For `stop`, whose
+/// SIGTERM must end a driver's wait for its next request.
+pub fn object_wait_once(handles: &[Handle], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let answer = match deadline {
+        None => syscall(call::OBJECT_WAIT, handles.as_ptr() as u64, handles.len() as u64, 0),
+        Some(deadline) => syscall(call::OBJECT_WAIT_UNTIL, handles.as_ptr() as u64, handles.len() as u64, deadline),
+    };
+    match abi::decode(answer) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// As `object_wait`, but only until the tick count reaches `deadline`:

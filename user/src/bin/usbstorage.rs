@@ -620,6 +620,30 @@ impl Driver {
         Some(&self.sticks[self.target?].as_ref()?.storage)
     }
 
+    /// SIGTERM (k16-1, `taaj::stop`): every stick's write cache onto its
+    /// flash - SYNCHRONIZE CACHE, as SHUT_DOWN does - before the driver
+    /// ends. Only the system's disk is asked SHUT_DOWN at shutdown (its
+    /// `finish` line); a stick mounted for data was not, and lost what
+    /// its cache held. Between requests, so nothing is in flight; a
+    /// stick that already flushed is told again, which costs one
+    /// command. 0, or 6 if a stick said it could not.
+    fn stop(&mut self) -> i64 {
+        let mut code = 0;
+        for n in 0..self.sticks.len() {
+            if self.sticks[n].is_none() {
+                continue;
+            }
+            self.aim(Some(n));
+            let status = block_service::Device::shut_down(self);
+            self.aim(None);
+            if status != abi::block::OK {
+                code = 6;
+            }
+        }
+        println!("[usbstorage] stopping (SIGTERM): {}", if code == 0 { "every stick flushed" } else { "a stick could not be flushed" });
+        code
+    }
+
     /// The stick named `name` (its index in `sticks`).
     fn named(&self, name: usize) -> Option<usize> {
         self.sticks.iter().position(|s| s.as_ref().is_some_and(|s| self.names.of(s.device.slot) == Some(name)))
@@ -806,7 +830,14 @@ fn main() -> i64 {
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    // SIGTERM flushes every stick, then ends (k16-1): looked at between
+    // requests, and it ends the wait for the next.
+    taaj::stop::catch();
+    taaj::stop::serve_here();
     loop {
+        if taaj::stop::asked() {
+            return driver.stop();
+        }
         driver.pending();
         // All that were asked have answered; or the rest is not waited
         // for any longer - a controller whose usb does not start must not
@@ -865,7 +896,12 @@ fn main() -> i64 {
             }
         }
         // Not heard from all yet: no longer than their time.
-        let ready = if heard { taaj::object_wait(&waiting_all[..length]).map(Some) } else { taaj::object_wait_until(&waiting_all[..length], patience.max(taaj::ticks() + 1)) };
+        let ready = if heard { taaj::stop::wait(&waiting_all[..length]) } else { taaj::stop::wait_until(&waiting_all[..length], patience.max(taaj::ticks() + 1)) };
+        let ready = ready.map(|waited| match waited {
+            taaj::stop::Waited::Ready(n) => Some(n),
+            // SIGTERM: seen at the top.
+            taaj::stop::Waited::TimedOut | taaj::stop::Waited::Stop => None,
+        });
         match ready {
             Ok(None) => {}
             // Everything that usb has said, before any disk request: a

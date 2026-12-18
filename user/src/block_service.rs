@@ -417,16 +417,22 @@ pub enum Served {
 /// it waits on the channel with everything else, and calls this when
 /// the channel has something.
 pub fn serve_one(device: &mut impl Device, name: &str, requests: Handle, may_write: bool) -> Served {
+    serve_request(device, name, requests, may_write).0
+}
+
+/// `serve_one`, and what it was: the request's op (None for none) and
+/// the answer's status byte - for `Shut`.
+fn serve_request(device: &mut impl Device, name: &str, requests: Handle, may_write: bool) -> (Served, Option<u8>, u8) {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
     // As in fs: room for any message, so none can get stuck.
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let (n, count) = match crate::receive(requests, &mut message, &mut handles) {
         Ok(received) => received,
-        Err(Error::PeerClosed) => return Served::Closed,
+        Err(Error::PeerClosed) => return (Served::Closed, None, 0),
         Err(error) => {
             println!("[{name}] cannot receive: {error:?}");
-            return Served::Failed;
+            return (Served::Failed, None, 0);
         }
     };
     // The reply channel, and for the "many" requests the client's
@@ -435,7 +441,7 @@ pub fn serve_one(device: &mut impl Device, name: &str, requests: Handle, may_wri
         for &handle in &handles[..count] {
             let _ = crate::close(handle);
         }
-        return Served::Answered;
+        return (Served::Answered, None, 0);
     }
     let lent = (count == 2).then_some(handles[1]);
     let (length, stall) = answer_other(device, name, &message[..n], &mut reply, may_write, lent);
@@ -448,7 +454,43 @@ pub fn serve_one(device: &mut impl Device, name: &str, requests: Handle, may_wri
         crate::sleep(stall);
         println!("[{name}] answering again");
     }
-    Served::Answered
+    (Served::Answered, message[..n].first().copied(), reply[0])
+}
+
+/// Whether the disk is as SHUT_DOWN left it (k16-1): told to shut down,
+/// it said yes, and nothing has reached it since. Then SIGTERM's end
+/// does not shut it down again - which would wake it first: NVMe's
+/// controller reset and AHCI's disk spun up, only to be stopped again.
+/// Every op that reaches the disk wakes it: reads too (NVMe's `awake`).
+#[derive(Default)]
+struct Shut(bool);
+
+impl Shut {
+    fn note(&mut self, op: Option<u8>, status: u8) {
+        match op {
+            Some(block::SHUT_DOWN) => self.0 = status == block::OK,
+            Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY | block::FLUSH | block::DISCARD) => self.0 = false,
+            _ => {}
+        }
+    }
+}
+
+/// SIGTERM's end (k16-1, `crate::stop`), with nothing in flight: the
+/// disk shut down - its cache onto the medium, the device told - unless
+/// it already is (`Shut`). 0, or 6 if the disk said it could not.
+fn stopped(name: &str, shut: &Shut, shut_down: impl FnOnce() -> u8) -> i64 {
+    if shut.0 {
+        println!("[{name}] stopping (SIGTERM): the disk was shut down already, nothing since");
+        return 0;
+    }
+    let status = shut_down();
+    if status == block::OK {
+        println!("[{name}] stopping (SIGTERM): the disk is shut down");
+        0
+    } else {
+        println!("[{name}] stopping (SIGTERM): shutting the disk down failed (status {status})");
+        6
+    }
 }
 
 /// Serves `device` until both channels have no clients left (0), or a
@@ -456,7 +498,15 @@ pub fn serve_one(device: &mut impl Device, name: &str, requests: Handle, may_wri
 pub fn serve(device: &mut impl Device, name: &str, writers: Handle, readers: Handle) -> i64 {
     let channels = [writers, readers];
     let mut open = [true, true];
+    // SIGTERM finishes and ends (k16-1): between requests here, so with
+    // nothing in flight.
+    crate::stop::catch();
+    crate::stop::serve_here();
+    let mut shut = Shut::default();
     loop {
+        if crate::stop::asked() {
+            return stopped(name, &shut, || device.shut_down());
+        }
         // Whichever channel has a request - both, in turn, if both do.
         let live: [Handle; 2] = match open {
             [true, true] => channels,
@@ -464,13 +514,16 @@ pub fn serve(device: &mut impl Device, name: &str, writers: Handle, readers: Han
             [false, true] => [readers; 2],
             [false, false] => return 0,
         };
-        let which = match crate::object_wait(&live) {
-            Ok(n) => n,
+        let which = match crate::stop::wait(&live) {
+            Ok(crate::stop::Waited::Ready(n)) => n,
+            Ok(_) => continue, // SIGTERM: seen at the top
             Err(_) => return 6,
         };
         let requests = live[which];
         let may_write = requests == writers;
-        match serve_one(device, name, requests, may_write) {
+        let (served, op, status) = serve_request(device, name, requests, may_write);
+        shut.note(op, status);
+        match served {
             Served::Answered => {}
             Served::Closed => open[usize::from(!may_write)] = false, // no clients left on it
             Served::Failed => return 6,
@@ -824,17 +877,33 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
     let mut barrier: Option<(u8, Handle)> = None;
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    // SIGTERM (k16-1, `crate::stop`): no request taken after it; what is
+    // in flight finished and answered (a command the disk never finishes
+    // is failed after the driver's limit, as always); a FLUSH or
+    // SHUT_DOWN waiting for them answered; then the disk shut down, and
+    // the driver ends. A request still in the channel was never answered,
+    // so no write a client was told is done is lost. init's grace, then
+    // SIGKILL, bounds it all.
+    crate::stop::catch();
+    crate::stop::serve_here();
+    let mut shut = Shut::default();
+    let mut stopping = false;
     loop {
         while let Some((slot, status)) = device.finished() {
             if let Some(flight) = slots.get_mut(slot).and_then(Option::take) {
                 finish(device, slot, flight, status);
             }
         }
+        stopping |= crate::stop::asked();
         let busy = slots.iter().filter(|s| s.is_some()).count();
         if busy == 0 {
             if let Some((op, reply)) = barrier.take() {
                 let status = if op == block::FLUSH { device.flush() } else { device.shut_down() };
+                shut.note(Some(op), status);
                 send_answer(reply, None, &[status]);
+            }
+            if stopping {
+                return stopped(name, &shut, || device.shut_down());
             }
             if open == [false, false] {
                 return 0;
@@ -845,7 +914,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         // something is in flight.
         let mut waiting = [0u64; 3 + MORE_INTERRUPTS_MAX];
         let mut count = 0;
-        if barrier.is_none() && busy < depth {
+        if barrier.is_none() && busy < depth && !stopping {
             for (n, &channel) in [writers, readers].iter().enumerate() {
                 if open[n] {
                     waiting[count] = channel;
@@ -879,13 +948,28 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
                 crate::yield_now();
                 continue;
             }
-            (_, Some(deadline)) => match crate::object_wait_until(&waiting[..count], deadline) {
+            // Stopping, with commands in flight (a deadline is then set):
+            // only the disk's lines and the deadline are waited for, by a
+            // wait that restarts if interrupted. `stop::wait_until` would
+            // answer Stop at once every time round - the loop then spun
+            // at full speed until the last command ended, and never took
+            // its interrupt lines (the review of k16-1). The restarting
+            // wait also takes up the THREAD_INTERRUPT the TERM may have
+            // left latched.
+            (_, Some(deadline)) if stopping => match crate::object_wait_until(&waiting[..count], deadline) {
                 Ok(Some(n)) => n,
                 Ok(None) => continue,
                 Err(_) => return 6,
             },
-            (_, None) => match crate::object_wait(&waiting[..count]) {
-                Ok(n) => n,
+            // SIGTERM ends the wait (`crate::stop`): seen at the top.
+            (_, Some(deadline)) => match crate::stop::wait_until(&waiting[..count], deadline) {
+                Ok(crate::stop::Waited::Ready(n)) => n,
+                Ok(_) => continue,
+                Err(_) => return 6,
+            },
+            (_, None) => match crate::stop::wait(&waiting[..count]) {
+                Ok(crate::stop::Waited::Ready(n)) => n,
+                Ok(_) => continue,
                 Err(_) => return 6,
             },
         };
@@ -927,6 +1011,10 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             send_answer(reply, lent, &[block::IO_ERROR]);
             continue;
         }
+        // Anything but SHUT_DOWN that reaches the disk wakes it (`Shut`).
+        if op != Some(block::SHUT_DOWN) {
+            shut.note(op, 0);
+        }
         match op {
             Some(block::READ | block::WRITE | block::READ_MANY | block::WRITE_MANY) => {
                 // The crash tests die in the middle of a write: with
@@ -953,6 +1041,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             Some(block::FLUSH | block::SHUT_DOWN) if n == 1 => {
                 if busy == 0 {
                     let status = if op == Some(block::FLUSH) { device.flush() } else { device.shut_down() };
+                    shut.note(op, status);
                     send_answer(reply, lent, &[status]);
                 } else {
                     if let Some(lent) = lent {
