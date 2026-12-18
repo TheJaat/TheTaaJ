@@ -445,16 +445,16 @@ const WROTE: u8 = 3;
 const COPIED: u8 = 4;
 const RESIZED: u8 = 5;
 const ATTENTION: u8 = 6;
-const SETTING: u8 = 7;
+pub(crate) const SETTING: u8 = 7;
 const SAY: u8 = 8;
 const INPUT_METHOD: u8 = 9;
 const COMMIT: u8 = 10;
 const CARET: u8 = 11;
 const MOTION: u8 = 12;
-const WALLPAPER: u8 = 13;
+pub(crate) const WALLPAPER: u8 = 13;
 const DRAG: u8 = 14;
 const OPACITY: u8 = 15;
-const CHOOSE: u8 = 16;
+pub(crate) const CHOOSE: u8 = 16;
 const DONE: u8 = 17;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
