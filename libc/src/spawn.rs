@@ -1261,7 +1261,10 @@ fn end_unstarted(process: Handle, debug: Option<Handle>) {
     if let Some(debug) = debug {
         let _ = taaj::close(debug);
     }
-    let _ = taaj::object_wait(&[process]);
+    // A signal handler can interrupt the wait (Interrupted): wait again,
+    // so posix_spawn returns only once the killed child has ended (the
+    // review of spawn-sched-1).
+    while let Err(taaj::Error::Interrupted) = taaj::object_wait(&[process]) {}
     let _ = taaj::close(process);
 }
 

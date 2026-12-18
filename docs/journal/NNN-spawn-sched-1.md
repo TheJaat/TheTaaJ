@@ -51,6 +51,8 @@ None found in the existing code. Things to know:
 - Without either flag a new program starts at DEFAULT, whatever its starter runs at - POSIX says it inherits the starter's policy and priority. As before this branch; written in spawn.h. Inheriting would cost every posix_spawn a SCHED_GET (and a stopped start whenever the starter is not at DEFAULT): left for its own item (below).
 - A child given a real-time priority keeps the ceiling every program started by init has (DEFAULT): it runs at that priority, but cannot give it to itself again once it lowered it, nor give it to a child. On Linux an unprivileged program cannot have a real-time child at all; only a starter with a raised ceiling can make one here, and that starter can raise the child's ceiling too (SCHED_SET of CEILING on its handle) when it means to.
 
+An independent review found no correctness bug; one small gap fixed after it: `end_unstarted` ignored the wait's error, so a signal handler interrupting it let posix_spawn return while the killed child was still ending (nothing leaked - it ends by itself - but "waited until it ended" was not true). It now waits again on Interrupted. Two notes from the review, left: each detach writes the kernel's debug line and resets its system-wide hit counter (a debugger attached elsewhere then under-reports in its own detach line - the log only); and no test yet reaches the stopped start (see below).
+
 ## Tests
 
 - TheKernel's abi host tests: 94 passed (91 before), three new:
