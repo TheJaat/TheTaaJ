@@ -14,7 +14,14 @@
 //! Requests on "screen.mode", each with a channel for the answer:
 //!   "WxH"  set that mode: answered "WxH", or "error: ..." (nothing
 //!          changed)
-//!   ""     the modes it offers: "WxH WxH ...", the current first
+//!   ""     the modes it offers: "WxH WxH ...", the current first,
+//!          then the monitor's own (its EDID's preferred), the common
+//!          ones, the monitor's others (`Dispi::offered`)
+//!
+//! The monitor's EDID (edid-1): QEMU puts it at the start of BAR 2
+//! (`edid=on`, its default). Read once at start; without one that
+//! parses - `edid=off`, or bytes that are not an EDID - the modes are
+//! the common ones, as before.
 //!
 //! Startup handles, from init:
 //!   1  the device's handle (its BARs: 0 the video memory, 2 the
@@ -28,7 +35,7 @@
 use core::fmt::Write;
 
 use abi::FramebufferInfo;
-use bochs::{Dispi, Mode, Refused, Registers, DISPI_OFFSET};
+use bochs::{Dispi, Mode, Refused, Registers, DISPI_OFFSET, EDID_OFFSET};
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -45,6 +52,20 @@ impl Registers for Mapped {
     fn write(&mut self, index: usize, value: u16) {
         // SAFETY: as `read`.
         unsafe { self.0.add(DISPI_OFFSET + 2 * index).cast::<u16>().write_volatile(value) }
+    }
+}
+
+impl Mapped {
+    /// The EDID's base block, a byte at a time as QEMU's region serves
+    /// it (edid-region.c: one-byte accesses; a wider read is split).
+    fn edid(&self) -> [u8; edid::BLOCK] {
+        let mut block = [0u8; edid::BLOCK];
+        for (i, byte) in block.iter_mut().enumerate() {
+            // SAFETY: inside BAR 2 (`start` checked it reaches past the
+            // DISPI block at 0x500, beyond these 128 bytes).
+            *byte = unsafe { self.0.add(EDID_OFFSET + i).read_volatile() };
+        }
+        block
     }
 }
 
@@ -92,6 +113,23 @@ fn main() -> i64 {
         Some(mode) => println!("[bochs] QEMU's VGA, {} MiB: the firmware's {}x{} kept until another is asked", dispi.memory >> 20, mode.width, mode.height),
         None => println!("[bochs] QEMU's VGA, {} MiB: no mode set by the firmware", dispi.memory >> 20),
     }
+    // Read before any mode is set: the block does not change with it.
+    let monitor = edid::Edid::parse(&dispi.registers.edid());
+    match &monitor {
+        Ok(found) => {
+            let id = found.manufacturer();
+            let name = found.name().unwrap_or("no name");
+            match found.preferred() {
+                Some(t) => println!("[bochs] the monitor: {} \"{name}\" (EDID {}.{}), its own mode {}x{} at {} Hz", edid::letters(&id), found.version().0, found.version().1, t.h_active, t.v_active, t.refresh()),
+                None => println!("[bochs] the monitor: {} \"{name}\" (EDID {}.{}), no mode of its own", edid::letters(&id), found.version().0, found.version().1),
+            }
+        }
+        // QEMU with edid=off: nothing answers at BAR 2's start, so no
+        // header - the ordinary case of a device without one.
+        Err(edid::Error::BadHeader) => println!("[bochs] no EDID: the common modes offered"),
+        Err(why) => println!("[bochs] the monitor's EDID is not usable ({why:?}): the common modes offered"),
+    }
+    let monitor = monitor.ok();
     let mut message = [0u8; 64];
     let mut handles = [0u64; 1];
     loop {
@@ -101,7 +139,12 @@ fn main() -> i64 {
         let asked = core::str::from_utf8(&message[..n]).unwrap_or("?");
         if asked.trim().is_empty() {
             let mut first = true;
-            for mode in current.into_iter().chain(dispi.modes().filter(|m| Some(*m) != current)) {
+            for mode in dispi.offered(current, monitor.as_ref()).as_slice() {
+                // Whole sizes only: one that might not fit (a space and
+                // at most 16000x12000: 12 bytes) is left out, never cut.
+                if !reply.fits(12) {
+                    break;
+                }
                 let _ = write!(reply, "{}{}x{}", if first { "" } else { " " }, mode.width, mode.height);
                 first = false;
             }
@@ -143,17 +186,22 @@ fn main() -> i64 {
     }
 }
 
-/// A short text, without the heap.
+/// A short text, without the heap. (512: the list with the monitor's
+/// modes is about 210 bytes; `mode` reads up to the same.)
 struct Text {
-    bytes: [u8; 192],
+    bytes: [u8; 512],
     length: usize,
 }
 
 fn heapless_text() -> Text {
-    Text { bytes: [0; 192], length: 0 }
+    Text { bytes: [0; 512], length: 0 }
 }
 
 impl Text {
+    fn fits(&self, more: usize) -> bool {
+        self.length + more <= self.bytes.len()
+    }
+
     fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.length]
     }

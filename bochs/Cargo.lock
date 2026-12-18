@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "bochs"
 version = "0.1.0"
+dependencies = [
+ "edid",
+]
+
+[[package]]
+name = "edid"
+version = "0.1.0"
