@@ -1425,6 +1425,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Kanji for the kana method (ime-6) | A small dictionary in the program, the words of a reading offered as numbered candidates; space still the kana | Space converting to kanji, as Japanese IMEs do: it would change what ime-4's users type, and with a small dictionary most readings have no kanji. A big dictionary on the disk (SKK's): the right next step, with phrase splitting; this one shows the way it is offered and is checked against the disk's font |
 | Touchscreens (touch-1) | The drivers say only where fingers are (one frame form for every touchscreen); the display reads gestures from them in one place and makes pointer reports, taken as a mouse's | Gestures in each driver: virtio's and USB's touchscreens would behave differently, and the thresholds would be in two places. A pointer path of its own for touch: everything a pointer does (drags, the window manager, the wheel) would be done twice |
 | The screen reader's order (reader-queue-1) | The display's own words first, never cut off by a window's text, which waits for them; newer text of the same kind still cuts off older | One queue saying everything in order: a reader that is behind says what the user has already left. Newest-cuts-off for everything (as before): a window's line drowned the display's "Window: ...", and the user did not know where they were |
+| Six more layouts (layouts-2) | Generated from xkb's symbols files through libxkbcommon, with xkb's whole third level | Typed by hand from pictures of keyboards: a key one place along slips past a reader; a subset of AltGr, as the first five keep: a choice per key with no rule to check it by |
 | More keyboard layouts (layouts-1) | UK, Spanish and Italian as Linux's xkb has them, three levels (plain, Shift, AltGr), on the same 87-key tables and dead keys as German and French | Windows' variants (Italian's { } on AltGr+Shift, the UK's AltGr vowels): a fourth level for rare signs; xkb's is what a Linux user of these keyboards already knows. A layout file read at run time: the tables are small, checked by host tests, and the display must not wait on the disk |
 | Films (video-1) | Motion JPEG in AVI with PCM sound, read a chunk at a time, every size checked against what holds it; frames timed by the clock, late ones passed over undecoded | A modern codec (H.264, VP9, AV1) first: thousands of lines and patents for H.264; MJPEG needs only the JPEG decoder TheTaaJ has, and webcams send it (Track E's `usb::uvc`). The whole file read first, as the WAV player does: a film is gigabytes |
 | Saving a picture (paint-1) | Written beside it, then renamed over it in one commit | Removing the old file, then renaming the new one: a crash between the two left neither. Writing over the file in place: a crash half way left half a picture |
@@ -1621,10 +1622,21 @@ The display waits for messages *or* the next repeat, with the deadline wait from
 
 **The UK, Spain and Italy** (layouts-1, K234), on the same tables, as Linux's xkb has them:
 - **`uk`:** £ on Shift+3, `"` and `@` swapped from the US's, `#` `~` beside Enter, `\` `|` on the ISO key, and AltGr+4 for €. The right Alt is AltGr, as on every UK keyboard.
-- **`es`:** ñ, ç, º and ¡ on their own keys, and ¿ ª with Shift. The dead keys are ` and ´, then ^ and ¨ with Shift, and ~ on AltGr: ´ then a is á, and AltGr+¡ then n is ñ. AltGr gives `|` `@` `#` `~` `€` `[` `]` `{` `}` `\`.
+- **`es`:** ñ, ç, º and ¡ on their own keys, and ¿ ª with Shift. The dead keys are ` and ´, then ^ and ¨ with Shift, and ~ on AltGr+ñ: ´ then a is á, and AltGr+ñ then o is õ (layouts-2 moved the dead ~ there from AltGr+¡, where xkb has none of the five). AltGr gives `|` `@` `#` `~` `€` `[` `]` `{` `}` `\`.
 - **`it`:** è ò à ù ì on their own keys, and é ç ° § with Shift. AltGr gives `[` `]` on è and +, `@` `#` on ò and à, `{` `[` `]` `}` on 7 to 0, and €. It has no dead keys.
 
 xkb's fourth level, AltGr with Shift, is not kept: these layouts need it only for rare signs. `search` offers "keyboard uk", "es" and "it".
+
+**Colemak, the Nordic, Portuguese, Swiss and Russian keyboards** (layouts-2, K234). Six more, generated from xkb's own files (`us(colemak)`, `se`, `fi`, `pt`, `ch(de)`, `ru`) by asking libxkbcommon, key by key, what each level makes - so none can be a key off. Their AltGr layer is xkb's whole third level:
+- **`colemak`:** the letters moved for less finger travel (the home row `arstdhneio`), the rest the US's; Caps Lock is a second Backspace, as Colemak defines it, and repeats when held as Backspace does. AltGr gives á é í ó ú ñ ä å ã ø ö ü, € and dead accents.
+- **`se`** (Swedish) and **`fi`** (Finnish): å ö ä on their keys, § ½ left of 1, dead ´ ` ¨ ^ (~ on AltGr). The two are the same without and with Shift; their AltGr differs: Finland's (SFS 5966) has ‰ on 5, ə ʒ ı and more dead keys, Sweden's € on 5 as well as E, and ω σ ł ŧ.
+- **`pt`:** ç º « on their keys, dead ´ ` (beside P) and ~ ^ (beside Enter); AltGr's @ £ § { [ ] } \ €.
+- **`ch`** (Swiss German, QWERTZ): ü ö ä on their keys, è é à with Shift, dead ^ ` ¨, and ´ ~ on AltGr.
+- **`ru`** (Russian, ЙЦУКЕН): Cyrillic letters, № on Shift+3. The characters travel as UTF-8, as ñ does, and the terminal's DejaVu font has Cyrillic. With Ctrl or Alt held its keys make the US characters, so Ctrl+С (the C key) is still Ctrl-C - what Linux's terminals do. Its right Alt is an Alt, as in xkb.
+
+**Alt+Shift switches to US and back** (layouts-2), on every layout but US: Alt and Shift pressed together and let go with no other key between, as xkb's `grp:alt_shift_toggle` and Windows do. Without it a Russian keyboard could type no shell command, not even `display layout us`. Any other key with them (Alt+Shift+Tab) or Ctrl held is a chord, not a switch; AltGr+Shift is a level of characters, not a switch. The display logs `[display] layout: ru -> us (Alt+Shift)`. Choosing a layout makes it the one in use again.
+
+The settings window has Colemak in the Keyboard row and a row "Others" (ch, se, fi, pt, ru); `search` offers "keyboard colemak", "se", "fi", "pt", "ch", "ru".
 
 ### Why this way
 
@@ -2184,7 +2196,7 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 | Program | What it does |
 |---|---|
 | `calc` | A calculator: buttons or keys; Enter or = works out the sum with the usual precedence (`gui::calc`, 64-bit floating point, twelve significant digits) |
-| `settings` | The pointer's speed, high contrast, the theme (dark or light), the magnifier, the keyboard's layout (us and dvorak, and a row of more: de, fr, uk, es, it), each sent to the display as `Request::Setting` (preferences, any window may ask) |
+| `settings` | The pointer's speed, high contrast, the theme (dark or light), the magnifier, the keyboard's layout (us, dvorak and colemak, a row of more: de, fr, uk, es, it, and one of others: ch, se, fi, pt, ru), each sent to the display as `Request::Setting` (preferences, any window may ask) |
 | `view [FILE]` | A PNG or JPEG fitted to the screen; `+` at its own size, the arrows to move, `-` back; without FILE (and `o`), picked in the file chooser |
 | `fileman [DIR]` | Entries with icons, a preview of the selected one; Enter goes in, Backspace up, Delete removes after a dialog asks |
 | `counter` | The first window program (entry 067): a count and two buttons |

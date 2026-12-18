@@ -1045,6 +1045,10 @@ impl Server {
                 AccessOut::SlowKeys(on) => self.access_said("Slow keys", on, "The right Shift held 8 seconds"),
             }
         }
+        // Alt+Shift switched to US or back (layouts-2): said once.
+        if let Some((from, to)) = self.keyboard.take_switch() {
+            println!("[display] layout: {} -> {} (Alt+Shift)", from.name(), to.name());
+        }
     }
 
     /// Sticky keys or slow keys turned on or off by the keyboard's own

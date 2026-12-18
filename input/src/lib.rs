@@ -98,10 +98,43 @@ const GB_SHIFTED: &str = "\0\x1b!\"£$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:@�
 const GB_ALTGR: &str = "\0\0\0\0\0€\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 const ES_PLAIN: &str = "\0\x1b1234567890'¡\x08\tqwertyuiop\u{0300}+\n\0asdfghjklñ\u{0301}º\0çzxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
 const ES_SHIFTED: &str = "\0\x1b!\"·$%&/()=?¿\x08\tQWERTYUIOP\u{0302}*\n\0ASDFGHJKLÑ\u{0308}ª\0ÇZXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
-const ES_ALTGR: &str = "\0\0|@#~\0¬\0\0\0\0\\\u{0303}\0\0\0\0€\0\0\0\0\0\0\0[]\0\0\0\0\0\0\0\0\0\0\0~{\\\0}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const ES_ALTGR: &str = "\0\0|@#~\0¬\0\0\0\0\\\0\0\0\0\0€\0\0\0\0\0\0\0[]\0\0\0\0\0\0\0\0\0\0\0\u{0303}{\\\0}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 const IT_PLAIN: &str = "\0\x1b1234567890'ì\x08\tqwertyuiopè+\n\0asdfghjklòà\\\0ùzxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
 const IT_SHIFTED: &str = "\0\x1b!\"£$%&/()=?^\x08\tQWERTYUIOPé*\n\0ASDFGHJKLç°|\0§ZXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
 const IT_ALTGR: &str = "\0\0\0\0\0\0\0\0{[]}`~\0\0\0\0€\0\0\0\0\0\0\0[]\0\0\0\0\0\0\0\0\0\0\0@#¬\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+// layouts-2 (K234): Colemak, Swedish, Finnish, Portuguese, Swiss German
+// and Russian, from xkb's `us(colemak)`, `se`, `fi`, `pt`, `ch(de)` and
+// `ru` (xkeyboard-config 2.46, /usr/share/X11/xkb/symbols). Generated,
+// not typed: libxkbcommon compiled each layout and was asked, key by
+// key, what Shift and AltGr (ISO_Level3_Shift, Mod5) make; the US
+// tables gave the keys that make no character (Escape to Space, the
+// keypad's *). Unlike the five above, the AltGr tables are xkb's whole
+// third level, the signs `latin` adds included (ł æ ß ...): a key with
+// no third level makes nothing with AltGr, as in the five above (xkb
+// would give its plain character). xkb's dead keys other than the five
+// `compose` knows (cedilla, ogonek, caron, ...) make nothing.
+const COLEMAK_PLAIN: &str = "\0\x1b1234567890-=\x08\tqwfpgjluy;[]\n\0arstdhneio'`\0\\zxcvbkm,./\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0-";
+const COLEMAK_SHIFTED: &str = "\0\x1b!@#$%^&*()_+\x08\tQWFPGJLUY:{}\n\0ARSTDHNEIO\"~\0|ZXCVBKM<>?\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0_";
+const COLEMAK_ALTGR: &str = "\0\0¡ºª¢€ħðþ‘’–×\0\0äåãø\0đłúüö«»\0\0á\u{0300}ß\u{0301}\u{0308}\0ñéíóõ\u{0303}\0~æ\u{0302}çœ\0\0\0\0\0¿\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0–";
+const SE_PLAIN: &str = "\0\x1b1234567890+\u{0301}\x08\tqwertyuiopå\u{0308}\n\0asdfghjklöä§\0'zxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
+const SE_SHIFTED: &str = "\0\x1b!\"#¤%&/()=?\u{0300}\x08\tQWERTYUIOPÅ\u{0302}\n\0ASDFGHJKLÖÄ½\0*ZXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const SE_ALTGR: &str = "\0\0¡@£$€¥{[]}\\±\0\0ωσ€®þ←↓→œπ\u{0308}\u{0303}\0\0ªßðđŋħ\0ĸłøæ¶\0´«»©„“”µ\0·\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+// Finland's (xkb's default `fi`, SFS 5966 "kotoistus"): Sweden's keys
+// without and with Shift (`Layout::tables` uses SE_PLAIN, SE_SHIFTED),
+// but an AltGr of its own: € on E only (Sweden has it on 5 too, where
+// Finland has ‰), ə ʒ ı, more dead keys, and the plain letter on
+// AltGr where Sweden has `latin(type2)`'s signs (AltGr+Q is q, not ω).
+const FI_ALTGR: &str = "\0\0\0@£$‰‚{[]}\\\0\0\0qw€rþyuıœ\0\0\u{0303}\0\0əßðfghjĸ\0øæ\0\0\0ʒ×cvbŋµ’\0–\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const PT_PLAIN: &str = "\0\x1b1234567890'«\x08\tqwertyuiop+\u{0301}\n\0asdfghjklçº\\\0\u{0303}zxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
+const PT_SHIFTED: &str = "\0\x1b!\"#$%&/()=?»\x08\tQWERTYUIOP*\u{0300}\n\0ASDFGHJKLÇª|\0\u{0302}ZXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const PT_ALTGR: &str = "\0\0¹@£§½¬{[]}\\\0\0\0@ſ€¶ŧ←↓→øþ\u{0308}\u{0303}\0\0æßðđŋħ\0ĸł\u{0301}\u{0302}¬\0\u{0300}«»¢„“”µ•·\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\\";
+const CH_PLAIN: &str = "\0\x1b1234567890'\u{0302}\x08\tqwertzuiopü\u{0308}\n\0asdfghjklöä§\0$yxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
+const CH_SHIFTED: &str = "\0\x1b+\"*ç%&/()=?\u{0300}\x08\tQWERTZUIOPè!\n\0ASDFGHJKLéà°\0£YXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const CH_ALTGR: &str = "\0\0|@#¼½¬|¢]}\u{0301}\u{0303}\0\0@ſ€¶ŧ←↓→œþ[]\0\0æßðđŋħ\0ĸł\u{0301}{¬\0}«»¢„“”µ•·\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\\";
+// Russian, ЙЦУКЕН. xkb's `ru` has no AltGr: its right Alt is Alt_R.
+const RU_PLAIN: &str = "\0\x1b1234567890-=\x08\tйцукенгшщзхъ\n\0фывапролджэё\0\\ячсмитьбю.\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0/";
+const RU_SHIFTED: &str = "\0\x1b!\"№;%:?*()_+\x08\tЙЦУКЕНГШЩЗХЪ\n\0ФЫВАПРОЛДЖЭЁ\0/ЯЧСМИТЬБЮ,\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
 
 /// Which character each key makes (K116, K234): chosen in user space, by
 /// the display (`display layout NAME`), not built into a driver.
@@ -120,15 +153,54 @@ pub enum Layout {
     /// beside the left Shift; AltGr's € on 4.
     Uk,
     /// Spanish: ñ ç º ¡ on their keys, ¿ ª with Shift; dead ` ´ (and ^ ¨
-    /// with Shift, ~ on AltGr); AltGr's | @ # ~ € [ ] { } \\.
+    /// with Shift, ~ on AltGr+ñ); AltGr's | @ # ~ € [ ] { } \\.
     Es,
     /// Italian: è ò à ù ì on their keys, é ç ° § with Shift; AltGr's
     /// [ ] on è +, @ # on ò à, { [ ] } on 7-0, €. No dead keys.
     It,
+    /// Colemak (layouts-2, xkb's `us(colemak)`): the letters moved, the
+    /// rest the US's, the ISO key `-` `_`; Caps Lock is a second
+    /// Backspace. AltGr's accented letters (á é í ó ú ñ ä å ã ø ö ü),
+    /// signs, and dead ` ´ ¨ ^ ~.
+    Colemak,
+    /// Swedish (`se`): å ö ä on their keys, dead ´ ` ¨ ^ (and ~ on
+    /// AltGr), § ½ left of 1; AltGr's @ £ $ € { [ ] } \\ and | on the
+    /// ISO key.
+    Se,
+    /// Finnish (`fi`): Sweden's keys without and with Shift exactly, an
+    /// AltGr of its own (€ on E, ‰ on 5, ə ʒ ı ø æ).
+    Fi,
+    /// Portuguese (`pt`): ç º « on their keys, dead ´ ` ~ ^; AltGr's
+    /// @ £ § { [ ] } \\ €.
+    Pt,
+    /// Swiss German (`ch(de)`, QWERTZ): ü ö ä on their keys, è é à with
+    /// Shift, dead ^ ` ¨ (´ ~ on AltGr); AltGr's | @ # ¢ [ ] { } € \\.
+    Ch,
+    /// Russian (`ru`, ЙЦУКЕН): Cyrillic letters, № on Shift+3; no
+    /// AltGr. With Ctrl or Alt held, a key makes the US character (Ctrl+С
+    /// is Ctrl-C), as terminals on Linux fall back to a Latin layout for
+    /// shortcuts.
+    Ru,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 7] = [Layout::Us, Layout::Dvorak, Layout::De, Layout::Fr, Layout::Uk, Layout::Es, Layout::It];
+    /// Their places are the settings window's and `search`'s values for
+    /// `abi::display::LAYOUT`: new layouts go at the end.
+    pub const ALL: [Layout; 13] = [
+        Layout::Us,
+        Layout::Dvorak,
+        Layout::De,
+        Layout::Fr,
+        Layout::Uk,
+        Layout::Es,
+        Layout::It,
+        Layout::Colemak,
+        Layout::Se,
+        Layout::Fi,
+        Layout::Pt,
+        Layout::Ch,
+        Layout::Ru,
+    ];
 
     /// Its name, as `display layout` takes it.
     pub fn name(self) -> &'static str {
@@ -140,6 +212,12 @@ impl Layout {
             Layout::Uk => "uk",
             Layout::Es => "es",
             Layout::It => "it",
+            Layout::Colemak => "colemak",
+            Layout::Se => "se",
+            Layout::Fi => "fi",
+            Layout::Pt => "pt",
+            Layout::Ch => "ch",
+            Layout::Ru => "ru",
         }
     }
 
@@ -157,6 +235,12 @@ impl Layout {
             Layout::Uk => (GB_PLAIN, GB_SHIFTED, Some(GB_ALTGR)),
             Layout::Es => (ES_PLAIN, ES_SHIFTED, Some(ES_ALTGR)),
             Layout::It => (IT_PLAIN, IT_SHIFTED, Some(IT_ALTGR)),
+            Layout::Colemak => (COLEMAK_PLAIN, COLEMAK_SHIFTED, Some(COLEMAK_ALTGR)),
+            Layout::Se => (SE_PLAIN, SE_SHIFTED, Some(SE_ALTGR)),
+            Layout::Fi => (SE_PLAIN, SE_SHIFTED, Some(FI_ALTGR)),
+            Layout::Pt => (PT_PLAIN, PT_SHIFTED, Some(PT_ALTGR)),
+            Layout::Ch => (CH_PLAIN, CH_SHIFTED, Some(CH_ALTGR)),
+            Layout::Ru => (RU_PLAIN, RU_SHIFTED, None),
         }
     }
 
@@ -164,6 +248,24 @@ impl Layout {
     /// rather than a second Alt.
     pub fn has_altgr(self) -> bool {
         self.tables().2.is_some()
+    }
+
+    /// Whether the layout's letters are not Latin (layouts-2: Russian),
+    /// so that with Ctrl or Alt held its keys make the US characters:
+    /// Ctrl+С (the C key) must still be Ctrl-C, and Alt+Ф (the A key)
+    /// ESC a - `terminal_bytes` makes control codes and ESC sequences
+    /// of ASCII only, and the Cyrillic letter would make neither. What
+    /// VTE, Konsole and GTK do on Linux (the first Latin layout's
+    /// keysym for a shortcut).
+    fn latin_shortcuts(self) -> bool {
+        matches!(self, Layout::Ru)
+    }
+
+    /// Whether Caps Lock is a Backspace (xkb's `us(colemak)`: `key
+    /// <CAPS> { [ BackSpace ] }`, Colemak's own choice - Backspace under
+    /// the home row's little finger).
+    fn caps_is_backspace(self) -> bool {
+        matches!(self, Layout::Colemak)
     }
 }
 
@@ -203,6 +305,17 @@ pub struct Decoder {
     /// A dead key's mark, waiting for the next character (K234).
     dead: Option<char>,
     layout: Layout,
+    /// US in place of `layout` for now, switched by Alt+Shift
+    /// (layouts-2, `Decoder::active`).
+    second: bool,
+    /// Alt and Shift are down and nothing else was pressed since: their
+    /// release switches between `layout` and US.
+    switch_armed: bool,
+    /// Another key was pressed while Alt or Shift was down: no switch
+    /// until both are up again.
+    switch_spoiled: bool,
+    /// A switch not yet asked for by `take_switch`: from, to.
+    switched: Option<(Layout, Layout)>,
 }
 
 impl Decoder {
@@ -218,18 +331,41 @@ impl Decoder {
             alt_gr: false,
             dead: None,
             layout: Layout::Us,
+            second: false,
+            switch_armed: false,
+            switch_spoiled: false,
+            switched: None,
         }
     }
 
-    /// The layout characters are made with from now on (K116).
+    /// The layout characters are made with from now on (K116); chosen,
+    /// it is the one in use, not US (`active`).
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
+        self.second = false;
         self.alt_gr = false;
         self.dead = None;
     }
 
+    /// The layout chosen (`set_layout`), whichever is in use.
     pub fn layout(&self) -> Layout {
         self.layout
+    }
+
+    /// The layout keys make characters in now (layouts-2): the chosen
+    /// one, or US after Alt+Shift - pressed together and released with
+    /// no other key between, as xkb's `grp:alt_shift_toggle` and
+    /// Windows switch. Each chosen layout has US as its second: on
+    /// Russian, a shell command, `display layout us` included, could
+    /// not be typed at all without it. Latin layouts get it too, the
+    /// same rule everywhere (Alt+Shift alone does nothing else here).
+    pub fn active(&self) -> Layout {
+        if self.second { Layout::Us } else { self.layout }
+    }
+
+    /// The last Alt+Shift switch, once: from, to. For the display's log.
+    pub fn take_switch(&mut self) -> Option<(Layout, Layout)> {
+        self.switched.take()
     }
 
     pub fn control_held(&self) -> bool {
@@ -296,6 +432,7 @@ impl Decoder {
                 0x1D => Key::Control,
                 0x2A | 0x36 => Key::Shift,
                 0x38 => Key::Alt,
+                0x3A if self.active().caps_is_backspace() => Key::Backspace,
                 0x3A => Key::CapsLock,
                 0x3B..=0x44 => Key::Function(code - 0x3B + 1),
                 0x57 => Key::Function(11),
@@ -307,16 +444,48 @@ impl Decoder {
             }
         };
 
+        // Alt+Shift's switch (layouts-2): Alt here is an Alt, not AltGr
+        // (AltGr+Shift is a level of characters in xkb).
+        let alt_gr_key = key == Key::Alt && extended && self.active().has_altgr();
+        let switch_key = key == Key::Shift || (key == Key::Alt && !alt_gr_key);
+
         match (key, code) {
             (Key::Shift, 0x2A) => self.left_shift = pressed,
             (Key::Shift, _) => self.right_shift = pressed,
             (Key::Control, _) => self.control = pressed,
+            // The right Alt let go ends both: a switch between its down
+            // and its up (US has no AltGr, Swiss German has) must not
+            // leave Alt or AltGr held for ever.
+            (Key::Alt, _) if extended && !pressed => {
+                self.alt = false;
+                self.alt_gr = false;
+            }
             // The right Alt, where the layout has AltGr: a layer of
             // characters, not Alt - AltGr+Q is '@', not ESC q.
-            (Key::Alt, _) if extended && self.layout.has_altgr() => self.alt_gr = pressed,
+            (Key::Alt, _) if alt_gr_key => self.alt_gr = pressed,
             (Key::Alt, _) => self.alt = pressed,
             (Key::CapsLock, _) if pressed => self.caps_lock = !self.caps_lock,
             _ => {}
+        }
+
+        let shift = self.left_shift || self.right_shift;
+        if pressed {
+            // Any other key with them - Alt+Shift+Tab, Alt+Shift+F4, a
+            // capital typed with Shift before Alt - or Ctrl held makes a
+            // chord, not a switch.
+            if !switch_key && (shift || self.alt) {
+                self.switch_spoiled = true;
+            }
+            self.switch_armed = switch_key && self.alt && shift && !self.control && !self.switch_spoiled;
+        } else if !shift && !self.alt {
+            self.switch_spoiled = false;
+            self.switch_armed = false;
+        } else if switch_key && core::mem::take(&mut self.switch_armed) && self.layout != Layout::Us {
+            let from = self.active();
+            self.second = !self.second;
+            self.alt_gr = false;
+            self.dead = None;
+            self.switched = Some((from, self.active()));
         }
         Some(KeyEvent { key, pressed })
     }
@@ -326,7 +495,11 @@ impl Decoder {
         if index >= TABLE {
             return None;
         }
-        let (plain_table, shifted_table, altgr_table) = self.layout.tables();
+        // Ctrl and Alt on a non-Latin layout: the US key's character
+        // (`Layout::latin_shortcuts`). AltGr is not Alt: no layout with
+        // these has one.
+        let layout = if (self.control || self.alt) && self.active().latin_shortcuts() { Layout::Us } else { self.active() };
+        let (plain_table, shifted_table, altgr_table) = layout.tables();
         let plain = plain_table.chars().nth(index)?;
         if plain == '\0' || plain.is_ascii_control() {
             return None; // Escape, Backspace, Tab, Enter are handled above
@@ -719,10 +892,12 @@ mod tests {
         press(&mut d, &[0x3A, 0xBA]);
         assert_eq!(typed(&mut d, &[0x27, 0x2B]), "ÑÇ");
         press(&mut d, &[0x3A, 0xBA]);
-        // AltGr: @ on 2, € on E, [ ] { } and the dead ~ (then n: ñ).
+        // AltGr: @ on 2, ~ on 4, € on E, [ ] { }; the dead ~ is on ñ's
+        // key, as xkb's `es` has it (layouts-2: it was on ¡'s, which
+        // makes nothing with AltGr), then n: ñ.
         press(&mut d, &[0xE0, 0x38]);
-        assert_eq!(typed(&mut d, &[0x03, 0x12, 0x1A, 0x1B, 0x28, 0x2B]), "@€[]{}");
-        typed(&mut d, &[0x0D]);
+        assert_eq!(typed(&mut d, &[0x03, 0x05, 0x12, 0x1A, 0x1B, 0x28, 0x2B, 0x0D]), "@~€[]{}");
+        typed(&mut d, &[0x27]);
         press(&mut d, &[0xE0, 0xB8]);
         assert_eq!(typed(&mut d, &[0x31]), "ñ");
     }
@@ -756,6 +931,259 @@ mod tests {
             for code in [0x1E, 0x2E] {
                 assert!(plain.chars().nth(code).unwrap().is_alphabetic(), "{}", layout.name());
             }
+        }
+    }
+
+    /// layouts-2: types `codes` on `layout` with Shift held.
+    fn shifted_on(layout: Layout, codes: &[u8]) -> String {
+        let mut d = Decoder::new();
+        d.set_layout(layout);
+        d.feed(0x2A);
+        typed(&mut d, codes)
+    }
+
+    /// layouts-2: types `codes` on `layout` with AltGr (the right Alt) held.
+    fn altgr_on(layout: Layout, codes: &[u8]) -> String {
+        let mut d = Decoder::new();
+        d.set_layout(layout);
+        press(&mut d, &[0xE0, 0x38]);
+        assert!(!d.alt_held(), "{}: the right Alt is AltGr", layout.name());
+        typed(&mut d, codes)
+    }
+
+    #[test]
+    fn colemak_moves_the_letters_and_its_caps_lock_is_backspace() {
+        // The top row's letters (US q w e r t y u i o p) and the home
+        // row's (a s d f g h j k l ;), as xkb's us(colemak).
+        assert_eq!(typed_on(Layout::Colemak, &[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19]), "qwfpgjluy;");
+        assert_eq!(typed_on(Layout::Colemak, &[0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27]), "arstdhneio");
+        assert_eq!(typed_on(Layout::Colemak, &[0x31, 0x56, 0x02, 0x0C]), "k-1-");
+        assert_eq!(shifted_on(Layout::Colemak, &[0x12, 0x19, 0x56, 0x03]), "F:_@");
+        // AltGr: accented letters; the dead ´ (on T), then e without it.
+        assert_eq!(altgr_on(Layout::Colemak, &[0x1E, 0x25, 0x24, 0x10, 0x06]), "áéñä€");
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Colemak);
+        press(&mut d, &[0xE0, 0x38]);
+        typed(&mut d, &[0x21]);
+        press(&mut d, &[0xE0, 0xB8]);
+        assert_eq!(typed(&mut d, &[0x25]), "é");
+        // Caps Lock: a Backspace, not a lock - letters stay lower case.
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Colemak);
+        assert_eq!(press(&mut d, &[0x3A, 0xBA]).iter().map(|e| e.key).collect::<Vec<_>>(), [Key::Backspace, Key::Backspace]);
+        assert_eq!(typed(&mut d, &[0x1E]), "a");
+        assert_eq!(terminal_bytes(KeyEvent { key: Key::Backspace, pressed: true }, false, false).unwrap().as_bytes(), b"\x08");
+        // Elsewhere Caps Lock is still a lock.
+        let mut d = Decoder::new();
+        assert_eq!(press(&mut d, &[0x3A]).first().map(|e| e.key), Some(Key::CapsLock));
+    }
+
+    #[test]
+    fn swedish_and_finnish_share_their_keys_but_not_their_altgr() {
+        assert_eq!(typed_on(Layout::Se, &[0x1A, 0x27, 0x28, 0x29, 0x0C, 0x2B, 0x56, 0x35]), "åöä§+'<-");
+        assert_eq!(shifted_on(Layout::Se, &[0x1A, 0x29, 0x03, 0x04, 0x05, 0x09, 0x2B, 0x56]), "Å½\"#¤(*>");
+        assert_eq!(altgr_on(Layout::Se, &[0x03, 0x04, 0x05, 0x06, 0x08, 0x0B, 0x0C, 0x56, 0x12, 0x32]), "@£$€{}\\|€µ");
+        // Dead keys: ´ then e, Shift: ` then a; ¨ then o; Shift: ^ then u;
+        // AltGr: ~ then n.
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Se);
+        assert_eq!(typed(&mut d, &[0x0D, 0x12, 0x1B, 0x18]), "éö");
+        d.feed(0x2A);
+        typed(&mut d, &[0x0D]);
+        d.feed(0xAA);
+        assert_eq!(typed(&mut d, &[0x1E]), "à");
+        press(&mut d, &[0xE0, 0x38]);
+        typed(&mut d, &[0x1B]);
+        press(&mut d, &[0xE0, 0xB8]);
+        assert_eq!(typed(&mut d, &[0x31]), "ñ");
+        // Caps Lock: å ö ä are letters.
+        press(&mut d, &[0x3A, 0xBA]);
+        assert_eq!(typed(&mut d, &[0x1A, 0x27, 0x28]), "ÅÖÄ");
+        // Finnish: the same characters on every key without and with
+        // Shift; on AltGr, € on E but ‰ on 5, and q on Q (Sweden's ω).
+        assert_eq!(Layout::Fi.tables().0, Layout::Se.tables().0);
+        assert_eq!(Layout::Fi.tables().1, Layout::Se.tables().1);
+        assert_eq!(typed_on(Layout::Fi, &[0x1A, 0x27, 0x28]), "åöä");
+        assert_eq!(altgr_on(Layout::Fi, &[0x03, 0x05, 0x06, 0x12, 0x10, 0x1E, 0x2C, 0x56]), "@$‰€qəʒ|");
+        assert_eq!(altgr_on(Layout::Se, &[0x10]), "ω");
+    }
+
+    #[test]
+    fn portuguese_has_its_cedilla_ordinals_and_dead_tilde() {
+        assert_eq!(typed_on(Layout::Pt, &[0x27, 0x28, 0x0D, 0x0C, 0x1A, 0x29]), "çº«'+\\");
+        assert_eq!(shifted_on(Layout::Pt, &[0x27, 0x28, 0x0D, 0x0C, 0x1A, 0x29, 0x04]), "Çª»?*|#");
+        assert_eq!(altgr_on(Layout::Pt, &[0x03, 0x04, 0x05, 0x08, 0x0B, 0x0C, 0x12]), "@£§{}\\€");
+        // Dead ~ (beside Enter) then a, ´ (beside P) then e; with Shift,
+        // ^ then o and ` then a.
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Pt);
+        assert_eq!(typed(&mut d, &[0x2B, 0x1E, 0x1B, 0x12, 0x2B, 0x31]), "ãéñ");
+        d.feed(0x2A);
+        typed(&mut d, &[0x2B]);
+        d.feed(0xAA);
+        assert_eq!(typed(&mut d, &[0x18]), "ô");
+        d.feed(0x2A);
+        typed(&mut d, &[0x1B]);
+        d.feed(0xAA);
+        assert_eq!(typed(&mut d, &[0x1E]), "à");
+    }
+
+    #[test]
+    fn swiss_german_is_qwertz_with_its_accents_on_shift() {
+        assert_eq!(typed_on(Layout::Ch, &[0x15, 0x2C, 0x1A, 0x27, 0x28, 0x29, 0x2B, 0x0C]), "zyüöä§$'");
+        // Shift: + " * ç on 1-4, and è é à on ü ö ä's keys.
+        assert_eq!(shifted_on(Layout::Ch, &[0x02, 0x03, 0x04, 0x05, 0x1A, 0x27, 0x28, 0x1B, 0x2B, 0x29]), "+\"*çèéà!£°");
+        assert_eq!(altgr_on(Layout::Ch, &[0x02, 0x03, 0x04, 0x09, 0x1A, 0x1B, 0x28, 0x2B, 0x12, 0x56]), "|@#¢[]{}€\\");
+        // Dead ^ (right of ') then e, ¨ (right of ü) then u; AltGr: ´ then
+        // a, ~ then n.
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Ch);
+        assert_eq!(typed(&mut d, &[0x0D, 0x12, 0x1B, 0x16]), "êü");
+        press(&mut d, &[0xE0, 0x38]);
+        typed(&mut d, &[0x0C]);
+        press(&mut d, &[0xE0, 0xB8]);
+        assert_eq!(typed(&mut d, &[0x1E]), "á");
+        press(&mut d, &[0xE0, 0x38]);
+        typed(&mut d, &[0x0D]);
+        press(&mut d, &[0xE0, 0xB8]);
+        assert_eq!(typed(&mut d, &[0x31]), "ñ");
+    }
+
+    #[test]
+    fn russian_types_cyrillic_and_ctrl_keeps_the_latin_keys() {
+        // ЙЦУКЕН: the top row, the home row, the bottom row.
+        assert_eq!(typed_on(Layout::Ru, &[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B]), "йцукенгшщзхъ");
+        assert_eq!(typed_on(Layout::Ru, &[0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29]), "фывапролджэё");
+        assert_eq!(typed_on(Layout::Ru, &[0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x2B, 0x56]), "ячсмитьбю.\\/");
+        assert_eq!(shifted_on(Layout::Ru, &[0x10, 0x29, 0x03, 0x04, 0x05, 0x07, 0x08, 0x35, 0x2B, 0x56]), "ЙЁ\"№;:?,/|");
+        // Caps Lock: Cyrillic letters upper case, the digits not.
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Ru);
+        press(&mut d, &[0x3A, 0xBA]);
+        assert_eq!(typed(&mut d, &[0x10, 0x29, 0x02, 0x35]), "ЙЁ1.");
+        press(&mut d, &[0x3A, 0xBA]);
+        // As UTF-8, what the terminal gets: two bytes each.
+        let mut keyboard = keyboard::Keyboard::new();
+        keyboard.set_layout(Layout::Ru);
+        let bytes = keyboard.key(30, true, 0).and_then(|press| press.bytes).unwrap();
+        assert_eq!(bytes.as_bytes(), "ф".as_bytes());
+        // No AltGr: the right Alt is Alt, as in xkb's `ru`.
+        assert!(!Layout::Ru.has_altgr());
+        press(&mut d, &[0xE0, 0x38]);
+        assert!(d.alt_held());
+        // Alt + the A key: ESC a, not ESC and nothing.
+        let events = press(&mut d, &[0x1E]);
+        assert_eq!(terminal_bytes(events[0], d.control_held(), d.alt_held()).unwrap().as_bytes(), b"\x1ba");
+        press(&mut d, &[0x9E, 0xE0, 0xB8]);
+        // Ctrl + the C key (С): Ctrl-C, 0x03; released, с again.
+        d.feed(0x1D);
+        let events = press(&mut d, &[0x2E]);
+        assert_eq!(events[0].key, Key::Char('c'));
+        assert_eq!(terminal_bytes(events[0], d.control_held(), d.alt_held()).unwrap().as_bytes(), [3]);
+        press(&mut d, &[0xAE, 0x9D]);
+        assert_eq!(typed(&mut d, &[0x2E]), "с");
+        // A Latin layout keeps its own character under Ctrl (Dvorak's C
+        // is on the US I key - `keyboard`'s test).
+        let mut d = Decoder::new();
+        d.set_layout(Layout::De);
+        d.feed(0x1D);
+        assert_eq!(press(&mut d, &[0x15])[0].key, Key::Char('z'));
+    }
+
+    #[test]
+    fn alt_shift_alone_switches_to_us_and_back() {
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Ru);
+        assert_eq!(typed(&mut d, &[0x20]), "в");
+        // Left Alt, left Shift, both let go: US, said once.
+        press(&mut d, &[0x38, 0x2A, 0xB8, 0xAA]);
+        assert_eq!((d.layout(), d.active()), (Layout::Ru, Layout::Us));
+        assert_eq!(d.take_switch(), Some((Layout::Ru, Layout::Us)));
+        assert_eq!(d.take_switch(), None);
+        assert_eq!(typed(&mut d, &[0x20, 0x17, 0x1F]), "dis");
+        // Ctrl after the switch: the US key, as before.
+        d.feed(0x1D);
+        let events = press(&mut d, &[0x2E]);
+        assert_eq!(terminal_bytes(events[0], d.control_held(), d.alt_held()).unwrap().as_bytes(), [3]);
+        press(&mut d, &[0xAE, 0x9D]);
+        // Shift first this time, and the right Alt (an Alt on both): back.
+        press(&mut d, &[0x36, 0xE0, 0x38, 0xB6, 0xE0, 0xB8]);
+        assert_eq!(d.active(), Layout::Ru);
+        assert_eq!(d.take_switch(), Some((Layout::Us, Layout::Ru)));
+        assert!(!d.alt_held(), "the right Alt let go");
+        assert_eq!(typed(&mut d, &[0x20]), "в");
+        // Ctrl and Alt on Russian again: the US keys.
+        press(&mut d, &[0x38]);
+        let events = press(&mut d, &[0x1E]);
+        assert_eq!(terminal_bytes(events[0], d.control_held(), d.alt_held()).unwrap().as_bytes(), b"\x1ba");
+        press(&mut d, &[0x9E, 0xB8]);
+        assert_eq!(d.take_switch(), None, "Alt alone is no switch");
+        // Choosing a layout makes it the one in use.
+        press(&mut d, &[0x38, 0x2A, 0xB8, 0xAA]);
+        assert_eq!(d.active(), Layout::Us);
+        d.set_layout(Layout::Ru);
+        assert_eq!(d.active(), Layout::Ru);
+    }
+
+    #[test]
+    fn alt_shift_with_another_key_is_a_chord_not_a_switch() {
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Ru);
+        // Alt+Shift+Tab, Alt+Shift+F4, Ctrl+Alt+Shift: no switch.
+        press(&mut d, &[0x38, 0x2A, 0x0F, 0x8F, 0xAA, 0xB8]);
+        press(&mut d, &[0x2A, 0x38, 0x3E, 0xBE, 0xB8, 0xAA]);
+        press(&mut d, &[0x1D, 0x38, 0x2A, 0xAA, 0xB8, 0x9D]);
+        assert_eq!((d.active(), d.take_switch()), (Layout::Ru, None));
+        // A key between the two is a chord too: Shift, a, Alt.
+        press(&mut d, &[0x2A, 0x1E, 0x9E, 0x38, 0xB8, 0xAA]);
+        // ... but Alt then Shift again alone, after the chord, switches.
+        assert_eq!(d.active(), Layout::Ru);
+        press(&mut d, &[0x38, 0x2A, 0xAA, 0xB8]);
+        assert_eq!(d.active(), Layout::Us);
+        // A PS/2 keyboard's own repeats of a held Alt keep it a switch.
+        press(&mut d, &[0x38, 0x2A, 0x38, 0x38, 0xAA, 0xB8]);
+        assert_eq!(d.active(), Layout::Ru);
+        // US has no second layout: nothing to switch to.
+        let mut d = Decoder::new();
+        press(&mut d, &[0x38, 0x2A, 0xAA, 0xB8]);
+        assert_eq!((d.active(), d.take_switch()), (Layout::Us, None));
+        // AltGr with Shift is a level of characters, not a switch.
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Ch);
+        press(&mut d, &[0xE0, 0x38, 0x2A, 0xAA, 0xE0, 0xB8]);
+        assert_eq!(d.active(), Layout::Ch);
+        // A Latin layout switches the same way; on US the right Alt is
+        // Alt, and let go after the switch back to Swiss German it leaves
+        // neither Alt nor AltGr held.
+        press(&mut d, &[0x38, 0x2A, 0xAA, 0xB8]);
+        assert_eq!(d.active(), Layout::Us);
+        press(&mut d, &[0xE0, 0x38, 0x2A, 0xAA]);
+        assert_eq!(d.active(), Layout::Ch);
+        press(&mut d, &[0xE0, 0xB8]);
+        assert!(!d.alt_held());
+        assert_eq!(typed(&mut d, &[0x10, 0x15]), "qz");
+    }
+
+    #[test]
+    fn every_layout_is_listed_once_with_a_name_of_its_own() {
+        assert_eq!(Layout::ALL.len(), 13);
+        for (n, layout) in Layout::ALL.iter().enumerate() {
+            assert_eq!(Layout::from_name(layout.name().as_bytes()), Some(*layout));
+            assert!(layout.name().len() <= 16, "abi::display::LAYOUT_NAME_MAX");
+            for other in &Layout::ALL[n + 1..] {
+                assert_ne!(layout, other);
+                assert_ne!(layout.name(), other.name());
+            }
+        }
+        // The places the settings window and `search` send (their
+        // values for abi::display::LAYOUT): layouts-2's after layouts-1's.
+        let places = ["us", "dvorak", "de", "fr", "uk", "es", "it", "colemak", "se", "fi", "pt", "ch", "ru"];
+        for (n, name) in places.iter().enumerate() {
+            assert_eq!(Layout::ALL[n].name(), *name);
+        }
+        // xkb's spellings that are not names here.
+        for name in [&b"gb"[..], b"us(colemak)", b"ch(de)", b"sv", b"RU"] {
+            assert_eq!(Layout::from_name(name), None);
         }
     }
 
