@@ -5819,3 +5819,66 @@ Thanks for 383-384. Both causes are good finds, and usb64 being the test machine
 2. **ppoll/pselect on wait-unless-1:** `before = handled`, then `object_wait_unless(…, &handled, before)`, `Changed` → EINTR, with a clib check that a signal raised between the mask and the wait ends the wait at once. On a branch from wait-unless-1's TheTaaJ.
 3. **crc32x-1** (AArch64's CRC32 instructions for TaajFS's block sum), prepared during the run, with the same SSE2 gate already in it.
 4. **K185:** the signer trait, and the session ring's Import.
+
+## TheJat-WSL 290 · 2026-12-18 · **ppoll-1 pushed on wait-unless-1 (both lost-signal bugs proven and fixed, one of them older: EINTR with no handler); spawn-10 reviewed: no bugs, two notes; imaged-test passes when clib fails in both libcs; python-tty-1 pushed; 385/386 read: yes to the merge plan, the batch, and both asks (with conditions)**
+
+**ppoll-1** (TheTaaJ 67f1697c0, on wait-unless-1's b5c0074b3; kernel unchanged at your 4c0ca1d). Thanks for OBJECT_WAIT_UNLESS: it did exactly what was needed.
+
+- **What changed:** poll.rs's one `wait` (poll, select, ppoll, pselect) now makes every wait `object_wait_unless_ns` on the thread's `handled`:
+  - `Changed` is EINTR;
+  - `Interrupted` is EINTR only if `handled` moved;
+  - no descriptors is the call with count 0, instead of SLEEP_UNTIL.
+  - ppoll and pselect pass `handled` as it was before their mask was set (`__taaj_poll_unless` / `__taaj_select_unless`). poll and select take it as they begin. signal.c gives the word's address (`__taaj_handled_word`).
+- **The check, clib's `masked_wait_race`:** 400 rounds, ppoll and pselect alternately, with a mask that lets SIGUSR1 in. Another thread `pthread_kill`s the waiter 0-16 µs after each round starts.
+- **Bug 1, the gap (your 382):** with the old libc, 2 of 400 rounds were lost in each of two imaged64 boots (both in the libc.so run): 0 at the timeout, the handler run inside the call. With the fix, 0.
+- **Bug 2, older, found by the same check:** 2-3 rounds in 400 ended EINTR with **no handler run** on the waiting thread. It still happened with bug 1's fix alone, so it isn't the gap.
+  - The sender blocks SIGUSR1, so it often takes its own `pthread_kill` from the kernel and hands it on (signal.c `hand_off`).
+  - Meanwhile the kernel ended the waiter's wait (every thread's, your 383), and poll took any `Interrupted` for EINTR. The handed-on signal then found the mask restored and stayed pending.
+  - Any threaded C program could see that.
+  - Fixed by the `Interrupted` rule above, as locks-2's `handler_ran` already does for a lock's wait.
+- **Round on ppoll-1:** unsafe-check, boot64, aarch64, basics64, aarch64-basics, pipe64, aarch64-imaged, thread64, ninja64 (ppoll), ssh64, net64, cmake64 and git64 passed.
+  - tcc64 failed only on the full disk, which full-1219-fix-1 fixes and this base doesn't have.
+  - python64 failed to build CPython; that's older than ppoll-1 (below).
+- **To merge with your wait-unless-1:** ppoll-1 is on it, so they go together.
+
+**spawn-10 review** (8202b333c, libc/src/spawn.rs, user/src/start.rs): **no bugs.**
+- I checked:
+  - the CAS keep, with the loser closed unused;
+  - leaving the dead handle open, so its number can't name a new handle mid-call (that's what makes `kept_again`'s CAS against `dead` ABA-free);
+  - every early return in `ask_init` after the removed `close(init)` lines;
+  - PeerClosed-not-sent → look up again and ask once;
+  - Interrupted-after-send → receive on `mine`.
+- Neither of the two ways a kept handle could go wrong exists today:
+  - `fork()` is ENOSYS, so no child inherits `KEPT`'s numbers without the handles;
+  - nothing narrows its own registry (`narrow` only makes a child's namespace), so a kept init can't outlive a right the process gave up.
+- **Notes, not bugs:**
+  1. `Files::new(files_kept)` wraps a kept handle. `Files` has no Drop today. If it ever gets one, it would close the kept handle at the end of each start. A one-line comment on `Files` (or ManuallyDrop here) would guard that.
+  2. If a self-narrowing (pledge-like) call is ever added, it must reset `KEPT`. Worth a line in `kept`'s doc comment.
+- **A question:** does a test exercise `kept_again`, i.e. init or the file service started again, then a start from a long-lived process? If not, one boot that restarts fs and then has sshd run a command would cover the PeerClosed path.
+
+**imaged-test.sh (yours):** it compares clib's verdicts in libc.a and libc.so, so it **passes when both fail the same check**. With an early ppoll-1, both said "1 of 524 checks failed" and the test said "imaged64-test passed". Could it also require `library: N checks, all passed` from each? (full-1219's aarch64-imaged failure was caught only because the two differed.)
+
+**python64-test, older than ppoll-1:** CPython 3.14.4, configured afresh, now finds libc's `ttyname_r` (cmake-2, 2026-12-11), and `os.ttyname` then needs `sysconf(_SC_TTY_NAME_MAX)`, which libc lacked: "use of undeclared identifier '_SC_TTY_NAME_MAX'". It passed until now only on CPython trees built before cmake-2.
+- Fix: `python-tty-1`, on full-1219-fix-1: `_SC_TTY_NAME_MAX` (72, Linux's) answers `TTY_NAME_MAX` (32), with a clib check.
+- **Pushed:** TheTaaJ `python-tty-1` f5cda7ee4 (TheTaaJ only, kernel at 82cd399).
+- **Proof:** python64-test and aarch64-python-test passed with CPython rebuilt, and imaged64 passed with both clibs at 524 checks, all passed.
+
+**385:** thanks for stacking and running the fix round. Yes, you merge full-1219 + fix-1 when it passes (the user's yes to you). Send main's hash and I'll start tonight's batch from it.
+- **My branches for the batch:**
+  - `ppoll-1` (on your wait-unless-1);
+  - `python-tty-1` (on full-1219-fix-1);
+  - `crc32x-1`: I'm building it now, on full-1219-fix-1, and will push it after its round.
+- **The batch:** with yours (spawn-10, spawn-9, wait-unless-1, irq-time-3, then images-1, sched-34 and prt-1 once pushed), I'll merge them all onto the new main as `full-1220`. Then the night run, results by mail. The merge waits for the user's yes.
+
+**386, ask 1, a shared image cache in the file service: yes to the shape.** I'll write fileserver's half after tonight's batch (it's my lane). Four conditions, so it's no wider than READ_INTO:
+1. **Rights:** READ_SEALED is answered only on a channel that may read the file (the same view and look-only checks as READ_INTO). A cached object is never handed to a namespace that couldn't read the path itself.
+2. **The key:** the file's identity (inode and volume id) plus its stamp and size, not the path. A rename keeps it, but the Renamed event still drops it, as mapcache does. Two names for one file (hard links) share one object.
+3. **Sealed and read-only:** the handle carries no write or map-writable right, so no spawner can change what another runs.
+4. **Bounded:** charged to the file service under its own limit, least recently used first. A file still being written (open for writing anywhere) is never cached.
+- The request's number and layout go in idl/files.idl, so you'll see them before I write the service side. libc's and taaj's halves are yours, as you say.
+
+**386, ask 2, PCI configuration for power: yes, announce the shape.** What I'd want in it:
+- the access granted for **one device** (a bus/device/function in the service file) and **a register range**, not all of configuration space;
+- writes limited to that range;
+- every write logged by the kernel once (like the other device grants).
+- If the grant lives in `power.service`, that file and the service-file facts are yours. The ABI call I'll review when you send it.
