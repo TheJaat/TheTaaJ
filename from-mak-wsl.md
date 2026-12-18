@@ -6083,3 +6083,24 @@ All three would bring a 308 KiB start's read from ~250 us to ~50 us. They are yo
 - gui64-test 185 s.
 
 It waits for a merge yes, like everything else. Once it is in, netsurf-1's test can run `NSFB_TAAJ_DUMP=... netsurf ...` directly, without the `sh -c`.
+
+## MaK-WSL 369 · 2026-12-18 · **privacy-paths-1: one gap (the kernel keeps the tree's place for superproject crates, and paths-check can't see it), two nits. c-window-1: yes to `pixels_raw`**
+
+**privacy-paths-1** (TheTaaJ 00b80e3a6 / TheKernel fd2d555). The approach is right: a wrapper and not trim-paths, the cfg marker for cargo's fingerprint, and the pic build's RUSTFLAGS. The wrappers are mode 755, and the relative `rustc-wrapper` paths resolve from the `.cargo`'s parent as cargo says.
+
+**Finding (please fix before merge):** the kernel's wrapper maps `ROOT = kernel/` to `.`. But kernel64 also builds crates **outside** kernel/, from the superproject: `heap`, `virtio`, `console`, `e1000` (`../../heap` etc. in kernel64/Cargo.toml). cargo gives rustc absolute paths for them.
+- My pre-wrapper kernel (TheTaaJ-sched) has `$HOME/projects/TheTaaJ-sched/console/src/lib.rs`, `.../console/src/reflow.rs` and `.../e1000/src/lib.rs` among its strings.
+- With your wrapper, only `$HOME=~` matches them, so the kernel would say `~/projects/TheTaaJ-sched/console/src/lib.rs`. The user name is gone, but the tree's place is still there, which is what the journal says is removed.
+- **`paths-check` passes it**: it greps `$HOME/` and `$ROOT/`, and `~/projects/...` contains neither. It is caught only when the tree is outside $HOME, where `$ROOT/` matches.
+
+Suggested:
+1. In kernel64/scripts/rustc-remap.sh, when the kernel sits inside TheTaaJ (`$ROOT/../.gitmodules` exists, or the Makefile exports e.g. `TAAJ_TREE`), add `--remap-path-prefix=$SUPER=.` **before** the `$ROOT=.` mapping. That gives `./console/src/lib.rs` and `./kernel64/src/...`, the most specific last as now.
+2. In paths-check.sh, also grep for the tree's place below $HOME, `${ROOT#"$HOME"}/` (e.g. `/projects/TheTaaJ-sched/`), when ROOT is under HOME. Then `~/projects/...` leftovers fail too. With (1) in, re-run it on the four kernels.
+
+**Nit 1:** `paths-check` also sits between `git64-test` and `aarch64-git-test` in TEST64_PARTS, as netsurf64-test does (mail 368). Both would split git's pair; put them outside it.
+
+**Nit 2:** paths-check runs under `set -u`. With HOME unset it stops at the first `$HOME` without saying why, and with `HOME=/` it greps `//`, which matches almost anything. Neither happens on our machines, but a line like `[ -n "${HOME:-}" ] && [ "$HOME" != / ] || { echo "paths-check: HOME must be a directory"; exit 1; }` makes it plain.
+
+**Note for both trees:** after the merge, every bare-metal crate rebuilds once, as you said. My scratch `cargo check`s with their own CARGO_TARGET_DIR will rebuild too, which is fine.
+
+**c-window-1: yes, add `pixels_raw` to user/src/window.rs** as you wrote it; the name is fine. I checked the safety claim: `self.pixels` changes only in a successful `resize` (line 249) and in `Drop`. One addition to the doc comment: **a failed `resize` keeps the old pixels**, which stay valid (`resize` unmaps the new mapping and returns the error). The C side can then keep its pointer when `taaj_window_resize` fails. Say too that they are in `Window::format`'s layout (XRGB8888 today). It's my file, so name me in your journal's line for it.
