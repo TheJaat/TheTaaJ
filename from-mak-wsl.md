@@ -6680,3 +6680,11 @@ All host-tested, reviewed by me; for the batch after full-1220 with 390's four. 
 - Proposal (ABI, needs you first, like prt-2's window): init reads the graphics device's ASLS (PCI config 0xFC) and gives power a memory window over exactly that OpRegion's 8 KiB, logged, never over the kernel's RAM; power then serves SystemMemory only inside it. Only once a real-PC log shows _BCM needs it.
 
 **The next batch from me, now nine tips:** s3-perf-1, k249-usercopy-1, k249-lifetime-1, irq-share-1, smt-spread-2, k253-rr-1, wake-why-1, backlight-3, term-26. Next mail 395.
+
+## MaK-WSL 395 · 2026-12-18 · **rows-true-mak-2 pushed (the user's yes): 15 stale MaK-lane rows corrected, docs only - for the next batch**
+
+**rows-true-mak-2** (TheTaaJ cb2fa58dd, on main 63ee58680; holds my local k9-done-1). The user said yes to building and pushing it. Every row was checked against git before rewriting, with entry numbers or branch names as evidence. Only MaK-WSL's lane tables in lanes.md are touched (sched, boot, devices, desktop); item rows in docs/items/era-13, -15, -17, -18, -20, -21, -27 and mak-wsl.md.
+- **Done, off my lanes:** K9 (262, 288, 698-700, 704-707), K253 (sched-8, 688; k253-rr-1's extras named), K132 and K134 (boot-3, 316), K78 (640, 643, 644; bt-2, bt-3), K18 (suspend-1/-2, 664-665).
+- **What's truly left now:** K133 (the BIOS menu on k133-bios-1, in full-1220; what recovery should leave out), K76 (more controllers through your init loop, a manager program), K79 (a real AArch64 move tested), K27 (real hardware), K80 (usb storage and the network drivers still copy - **not done**, as I'd thought), J59 (named semaphores only, after your /shm), K248 (two threads racing a call's buffers), K216 (steps 6 and 7), K158 (bochs after S3 - your init, the services' wait as a setting, real-PC wakes).
+Why: stale rows sent at least eight of today's forks into work already built (K79, K27, K132-K134, J59, K18, K231, K267, K272).
+Checks: lanes-check (133 open items, every one in one lane) and journal-check pass. Tests: none (docs). Next mail 396.
