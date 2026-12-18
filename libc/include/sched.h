@@ -1,9 +1,12 @@
 /* sched.h - giving the processor up, and choosing the CPUs and the
  * policy a program runs with (libc's sched.rs; journal entry 124).
  *
- * The policy is always SCHED_OTHER, its priority 0: how important a
- * program is, is its nice value (setpriority, nice). SCHED_FIFO and
- * SCHED_RR are EPERM until the kernel has real-time classes. A cpu_set_t
+ * SCHED_OTHER's priority is 0: how important a program is, is its nice
+ * value (setpriority, nice). SCHED_FIFO and SCHED_RR are the kernel's
+ * real-time class (K253, 1..99), within the caller's ceiling - EPERM for
+ * anything the shell starts. Threads of one real-time priority take
+ * turns each slice, so both read back as SCHED_RR, and
+ * sched_rr_get_interval says the slice (20 ms). A cpu_set_t
  * holds CPU_SETSIZE (1024, as glibc's) CPUs; the kernel has up to 256,
  * all of which can be named (K258, call::SCHED_AFFINITY). */
 
@@ -12,6 +15,9 @@
 
 #include <stddef.h>
 #include <sys/types.h>
+/* struct timespec, for sched_rr_get_interval (POSIX: sched.h shall
+ * define it as time.h does). */
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +41,10 @@ int sched_setparam(pid_t pid, const struct sched_param *param);
 int sched_getparam(pid_t pid, struct sched_param *param);
 int sched_get_priority_max(int policy);
 int sched_get_priority_min(int policy);
+/* The slice after which a thread of `pid` (0: the caller) gives the CPU
+ * to another of its priority waiting. 0, or -1 with errno: ESRCH for
+ * nobody this program can reach, EINVAL for no `interval`. */
+int sched_rr_get_interval(pid_t pid, struct timespec *interval);
 
 #define CPU_SETSIZE 1024
 #define __CPU_BITS (8 * sizeof(unsigned long))

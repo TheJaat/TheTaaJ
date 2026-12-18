@@ -17,15 +17,19 @@
 //!
 //! The policies (K253): SCHED_OTHER is the kernel's fair and background
 //! classes (priorities 0 to 19, `nice`'s numbers). SCHED_FIFO and
-//! SCHED_RR are its real-time class (K99: priorities -20 to -1, each a
-//! FIFO, strict), POSIX's 1..99 mapped onto it by `abi::sched::realtime`
+//! SCHED_RR are its real-time class (K99: priorities -20 to -1, strict
+//! between priorities), POSIX's 1..99 mapped onto it by `abi::sched::realtime`
 //! - so a program written for Linux's numbers keeps them. They are
 //! within the caller's ceiling like any priority: EPERM above it, which
 //! for anything the shell or posix_spawn starts means every real-time
 //! request, as on Linux without CAP_SYS_NICE. Only a program its starter
 //! trusted with a better ceiling (init gives its watched services one)
-//! gets real time. The kernel has no time slice among real-time equals,
-//! so SCHED_RR is SCHED_FIFO here, and reads back as SCHED_FIFO.
+//! gets real time. Threads of one real-time priority take turns when a
+//! slice ends (the kernel's `tick_slice`: one of the same real-time
+//! priority may take the CPU then), every `abi::sched::SLICE_NS` (20 ms)
+//! - round robin. So SCHED_FIFO is SCHED_RR here, reads back as
+//! SCHED_RR, and `sched_rr_get_interval` says the slice (k253-rr-1; until
+//! then this said the opposite, and both read back as SCHED_FIFO).
 
 use crate::descriptors::fail;
 use crate::errno::{EACCES, EINVAL, EPERM, ESRCH};
@@ -243,12 +247,12 @@ fn wanted(policy: c_int, param: *const SchedParam, current: i64) -> Result<i64, 
 }
 
 /// The policy and POSIX priority of a kernel priority: the real-time
-/// class is SCHED_FIFO - its threads run in order, each until it blocks
-/// or gives way (a scheduling context, K97, bounds one), so a thread
-/// asked SCHED_RR reads back SCHED_FIFO.
+/// class is SCHED_RR - its threads run until they block or give way, or
+/// until their slice ends with another of the same priority waiting
+/// (the module's note), so a thread asked SCHED_FIFO reads back SCHED_RR.
 fn policy_of(priority: i64) -> (c_int, c_int) {
     match abi::sched::posix(priority) {
-        Some(posix) => (SCHED_FIFO, posix as c_int),
+        Some(posix) => (SCHED_RR, posix as c_int),
         None => (SCHED_OTHER, 0),
     }
 }
@@ -288,7 +292,7 @@ pub extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *const Sc
     }
 }
 
-/// `sched_getscheduler(pid)`: SCHED_FIFO for the real-time class, else
+/// `sched_getscheduler(pid)`: SCHED_RR for the real-time class, else
 /// SCHED_OTHER.
 #[no_mangle]
 pub extern "C" fn sched_getscheduler(pid: c_int) -> c_int {
@@ -349,6 +353,32 @@ pub extern "C" fn sched_get_priority_min(policy: c_int) -> c_int {
     }
 }
 
+/// `sched_rr_get_interval(pid, interval)` (K253): the slice after which
+/// a thread of `pid` gives the CPU to another of its priority waiting -
+/// `abi::sched::SLICE_NS`, the kernel's own, for every policy (fair
+/// threads take turns at the same slice). ESRCH for a `pid` this program
+/// can't reach (`policy_target`'s rule), EINVAL for no `interval`.
+///
+/// # Safety
+/// `interval` must be valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn sched_rr_get_interval(pid: c_int, interval: *mut crate::system::Timespec) -> c_int {
+    let Some((target, id)) = policy_target(pid) else { return fail(ESRCH) };
+    if interval.is_null() {
+        return fail(EINVAL);
+    }
+    if get_policy(target, id).is_none() {
+        return fail(ESRCH);
+    }
+    let ns = abi::sched::SLICE_NS;
+    // SAFETY: not null; the rest is the caller's promise.
+    unsafe {
+        (*interval).tv_sec = (ns / 1_000_000_000) as core::ffi::c_long;
+        (*interval).tv_nsec = (ns % 1_000_000_000) as core::ffi::c_long;
+    }
+    0
+}
+
 /// A pthread's kernel thread: 0 for the caller.
 fn thread_target(thread: usize) -> Option<u64> {
     if thread == crate::threads::pthread_self() { Some(0) } else { crate::threads::kernel_id(thread) }
@@ -360,6 +390,17 @@ fn thread_target(thread: usize) -> Option<u64> {
 pub extern "C" fn pthread_setschedparam(thread: usize, policy: c_int, param: *const SchedParam) -> c_int {
     let Some(id) = thread_target(thread) else { return ESRCH };
     set_policy(abi::sched::THREAD, id, policy, param)
+}
+
+/// `pthread_setschedprio(thread, priority)` (K253): a new priority in the
+/// policy the thread has - 0 alone for SCHED_OTHER, 1..99 for the
+/// real-time class, within the ceiling; an error number, not errno.
+#[no_mangle]
+pub extern "C" fn pthread_setschedprio(thread: usize, priority: c_int) -> c_int {
+    let Some(id) = thread_target(thread) else { return ESRCH };
+    let Some((policy, _)) = get_policy(abi::sched::THREAD, id) else { return ESRCH };
+    let param = SchedParam { sched_priority: priority };
+    set_policy(abi::sched::THREAD, id, policy, &param)
 }
 
 /// `pthread_getschedparam(thread, policy, param)`.
