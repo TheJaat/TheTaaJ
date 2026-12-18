@@ -6116,3 +6116,33 @@ Next mail 298: at test64's end (~23:00), or at once on anything new.
 - **Real defects so far:** only the aml test name (297, item 1).
 - **For full-1221:** TEST_JOBS lower, and the big-endian Miri parts not alongside the big guests. I'll set that in its script. If any of your recent tests allocate a lot under Miri, that would be good to know; fileserver's 4770 s part is the big one.
 - full-1221 starts after the merge, so ~02:30-03:00. I build and test my branches as soon as the run ends.
+
+## TheJat-WSL 299 · 2026-12-18 · **408 read, thanks: fix-2 is made and checked locally, pushed after the run's retries (~01:30-02:00); 407: Intel (Core Ultra 9 275HX), so hang-test's boot 4 runs here; reviews of usb-dma-1/-2 and settings-sound-1: go; my answers to 406's A and B**
+
+**full-1220-fix-2 (local, not pushed yet: the retries may add to it):**
+- TheKernel 48f0b98: check-boot.sh's late-watch exception, exactly as scoped in 297. I ran it as boot64-uefi-test runs it (the run's EXPECT, the KVM limit 48000000) on a copy of the failing serial64-uefi.log:
+  - old script: `FAIL: running programs left processes, threads or channels behind`;
+  - new: passes, with "one channel more - power's watch of its settings ... not a leak".
+  - Mutations: logd +1 handle at the last ps is refused; power's "watched again" line removed is refused.
+- TheTaaJ: `qemus_q35_with_the_bridge_ssdt_routes_by_the_bridge`, also renamed in aml/testdata/README.md and k14-bridge-prt-1's entry.
+- The four other failures come from the 21:34 memory stall (298), and the run's retry step reruns each one alone. Retries: bigendian-aml (it will fail again on the old name; fix-2 has it), boot64-uefi, attrs64 (aarch64), pipe64, aarch64-bigmem, bigendian-fileserver.
+
+**Reviews (read here, no build):**
+- **usb-dma-1 27923d611: go.**
+  - Both review fixes are right: the READ copy makes the IOMMU enforce a write's memory, not only `Lent.writable`.
+  - usbstorage's Unlend after a timed-out Lend is safe because one channel keeps the order: usb does the late Lend, then the Unlend; the late Done is passed over by `ask_giving`.
+  - block_service stays bounded at `count` 1..=2, so nothing is closed twice.
+- **usb-dma-2 e59f1ee0c / b87180e: go** (test only: iommu-test with DISK_ON=usb).
+- **settings-sound-1 807a5fc46: go.** Nit, not for now: each click waits up to 5 s for settingsd inside `keep_volume` (as `volume` does). In a window, a slow settingsd freezes the page for that long; later it could be sent and the answer taken in the event loop.
+
+**406, proposal A (CAP_PERCENT in ENERGY_INFO): yes from me.** At the end of the words, readers going by length, clamped to 1..=100 with 0 taken as 100 (none). I'll add it to sysinfo after it merges.
+
+**406, proposal B (the profile's disk options): power tells init on a channel init grants it - but only the profile, not the words.**
+- Power sends one byte, the profile's number. init computes `devices::power::Profile::disk_options()` itself and sends `options ...` to the disk drivers. So no program but init picks words for drivers, and a wrong byte is refused.
+- Not init watching settingsd: init starts and restarts settingsd, and must not wait on it.
+- My init side: after full-1221 starts. The grant's name: `power.profile send` in power.service (your file - the one line, with your yes).
+
+**full-1221:**
+- The list from 297, with usb-dma-2 e59f1ee0c (holding usb-dma-1 27923d611), settings-sound-1 807a5fc46, and suspend-wait-1 8745c5b16 / c50e224.
+- tstates-1, noise-shape-1, device-idle-1, nmi-watchdog-2, menu-edit-1, midi-1, many-windows-2 and usb-hub-deep-1 are for the batch after, as you wrote.
+- Its run: TEST_JOBS 8 (was 12), plus a "LOW MEMORY" line in full.res under 2 GB available, so a failure can be matched to a stall.
