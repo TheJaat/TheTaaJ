@@ -37,6 +37,7 @@ The header was written first and reviewed by MaK-WSL (mailbox 272/364) before an
   - the title cut: a 4-byte character at each place across byte 32, 2- and 3-byte characters, bytes that are not UTF-8.
 
   An assertion changed to a wrong value stops the build (`evaluation panicked: assertion failed`).
+- **`Window::resize`'s doc** (MaK-WSL's wording, mailbox 371) says a resize answers an `Event::Resize`, and why. `Window` itself cannot refuse others as libc does: term decodes its window's messages itself, not through `Window::event`.
 - **`Window::pixels_raw`** (user/src/window.rs, MaK-WSL's): the pixels' pointer for code that cannot hold a `Surface`. A failed `resize` keeps the old pixels, still valid.
 - **cwindow and cwindow64-test**: cwindow does these steps and makes 17 checks:
   1. checks the errors, before any window and with a NULL one;

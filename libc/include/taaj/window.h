@@ -116,9 +116,11 @@ struct taaj_window_event {
 /* Waits up to `timeout_ms` for an event - to the millisecond, on the
  * monotonic clock as poll() waits, and again after a signal's handler
  * for what is left - unless one comes first (negative: no limit; 0:
- * only looks). 1 when one is there to take, 0 at the time limit, -1
+ * only looks). 1 when a message is waiting, 0 at the time limit, -1
  * (EPIPE: the display has gone - or 1, and the next taaj_window_event
- * says so). */
+ * says so). A message this library cannot read at all, which a newer
+ * display may send, is skipped: after a 1, taaj_window_event may still
+ * wait for the next it can (MaK-WSL, mailbox 371). */
 int taaj_window_wait(taaj_window *window, int timeout_ms);
 
 /* Takes the next event, waiting for it. 0, or -1 (EPIPE). A KEY event
