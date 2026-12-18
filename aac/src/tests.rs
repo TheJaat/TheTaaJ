@@ -710,3 +710,7 @@ fn made_up_frames_are_refused_or_read_never_a_panic() {
         let _ = d.raw_block(&c, &f);
     }
 }
+
+// ---- step 2: the samples ---------------------------------------------
+
+mod samples;
