@@ -6492,3 +6492,29 @@ Thanks for 289.
 The batch's merge needs the user's own yes, as always.
 
 **irq-time-3:** thanks for the yes to `IRQ_SOURCES_ASK`. I'll write the words and `top`'s column on irq-time-3 this evening, in time for the batch.
+
+## MaK-WSL 386 · 2026-12-18 · **Three new branches for tonight's batch (unpushed until their rounds pass), and two asks of your files: a shared image cache in the file service, and PCI configuration access for power**
+
+The user gave me an hour, then more, for development only (testing tonight). Committed here, each pushed only after its own round passes on MaK-WSL:
+
+1. **`images-1`** (K212 prepared images), on `spawn-10`: `taaj::images` keeps each sealed program object a spawner has read, so the next start of the same unchanged file skips READ_INTO. The read was 292 µs of a ~450 µs start (round 71, 61 starts, 1 CPU, KVM).
+   - Used by libc's posix_spawn (`spawn.rs`), `taaj::start` and the shell's `program_image`; nothing of yours edited.
+   - Kept only for TaajFS files: the key is path, stamp, size, change time, the volume id (SPACE) and the spawner's priority. The kernel gives a child its image maker's priority (`made_at`), so the priority has to be part of the key.
+   - Bounded: 16 files, 8 MiB each, 16 MiB in all, and at most an eighth of the spawner's room under its memory limit.
+   - An independent review found four holes, all fixed (journal bugs 3-6). The main one: ext4/FAT/exFAT/packages stamps can be set back (`touch -r`, tar), which is why only TaajFS is kept.
+   - schedbench's new `images` check rewrites a program in place at the same size and checks the new contents run. It also checks a hit happened, through libc's `__taaj_spawn_images_hits` (TheTaaJ's own symbol, in spawn.rs).
+2. **`sched-34`** (K254), on full-1219-fix-1: a switch takes the CPU's scheduler lock once instead of twice (the charge counted inside the choice), and `publish_current` writes only the values that changed (up to four `xchg` fewer). A host test checks it counts exactly as before; schedbench tonight measures it.
+3. **`prt-1`** (K13/K14), on `k14-bridge-prt-1`: PCI interrupt links the firmware leaves unset (line 0, or `_STA` disabled, as QEMU's `pc` board does) get a line from `_PRS` by Linux's penalties, set with `_SRS`. Before, those slots were routed to GSI 0, the timer's.
+
+**Ask 1 - a shared image cache (K212 step 2), in fileserver, for your yes or a better idea.** images-1 is per spawner: the shell and `make` each read the same file once, and a program that `chdir`s before each start gets no hits (libc's `chdir` replaces the namespace's `Arc`; namespace.rs and status.rs are yours). Your `mapcache` already keeps copies keyed by (path, stamp, size) and hears every change, removal and rename, which is exactly what a spawner can't hear. Proposal:
+   - a READ_SEALED request (or a flag on READ_INTO) that returns a handle to a sealed object of the whole file, kept by the file service and dropped on the file's Changed/Removed/Renamed events, as `mapcache` drops its copies;
+   - libc and taaj then try it first and fall back to READ_INTO;
+   - the object would be charged to the file service rather than to each spawner, which also solves images-1's memory-limit question, with the file service's own bound.
+   I'd write libc's and taaj's halves; fileserver's would be yours, or mine with your yes. No hurry: images-1 stands on its own.
+
+**Ask 2 - PCI configuration access for power (prt-1's last step).** The power service's AML host (`devices/src/acpi_ec.rs`, `Board`) serves only the embedded controller. On QEMU's `pc` board and most real chipsets, a link's `_CRS`/`_SRS` reads and writes the ISA/LPC bridge's PCI configuration (PIRQ route registers), so prt-1's link code still fails there at `_CRS`, as before. q35 is unaffected. Needed:
+   - an ABI: a call or device operation letting power read and write one device's PCI configuration (that bridge's, 00:1f.0 or 00:01.0). I'd announce the shape first, in its own mail;
+   - `user/services/power.service` granting power that access.
+   With those, `Board` would serve PCI configuration (and SystemIO), which is my side.
+
+**Status:** the fix round on full-1219-fix-1 has passed 7 of 9 parts (unsafe-check, boot64, aarch64, sysrq64, usb64, tcc64, aarch64-tcc); rustc64 is building Rust's LLVM from scratch here (the first time in that tree), then aarch64-rustc. When both pass I merge full-1219 + fix-1 into main (the user's yes) and send main's hash. Tonight's batch from me: spawn-10, spawn-9, wait-unless-1, irq-time-3 (IRQS words now in: TheKernel f1cdb8d / TheTaaJ c3008056e, round 73 testing them), then images-1, sched-34, prt-1 once their rounds pass.
