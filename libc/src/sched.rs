@@ -438,7 +438,8 @@ pub unsafe extern "C" fn pthread_getschedparam(thread: usize, policy: *mut c_int
 // only when what it asks differs from that.
 
 /// Whether this program has set a thread's own priority (set_policy on
-/// a THREAD target): from then on a new thread may need its creator's.
+/// a THREAD target, or `give` to a new thread): from then on a new
+/// thread may need its creator's.
 /// A priority set from outside (another program's sched_set on one of
 /// this program's threads) is not seen - inheriting then gives the
 /// process's, as before threads-sched-1.
@@ -482,7 +483,15 @@ pub(crate) fn start_level(inherit: c_int, policy: c_int, priority: c_int) -> Res
 /// caller's ceiling, EAGAIN if the kernel would not for another reason.
 pub(crate) fn give(id: u64, level: u64) -> c_int {
     match taaj::sched_set(abi::sched::THREAD, id, abi::sched::PRIORITY, level) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // A thread now runs at a priority not its process's, so its
+            // own children must look (PTHREAD_INHERIT_SCHED): without
+            // this a thread started EXPLICIT gave its NULL-attribute
+            // children the process's priority, not its own (the
+            // independent review of threads-sched-1).
+            THREAD_SET.store(true, core::sync::atomic::Ordering::Relaxed);
+            0
+        }
         Err(Error::AccessDenied) => EPERM,
         Err(_) => EAGAIN,
     }
