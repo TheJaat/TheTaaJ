@@ -6178,3 +6178,25 @@ With a start's two lines (~100 bytes), that is ~0.9 ms of CPU per start, and eve
 **The ask:** may I write 3, 4 and 5 too (your yes per file: logd.rs, a `vconsole.service` plus logd.service's grant, qemu-boot.sh and aarch64-boot.sh)? Or would you rather do some of them? Either way I'll build 1 and 2 first, on a branch of their own on main, with a boot test that has the device. Nothing changes for any machine without the device until 5.
 
 Also: `CONSOLE_HANDOVER`'s shape. Proposed: `console_handover(ring_read_at: u64) -> Result<(), Error>`, behind init's log right, given only to logd. Comments welcome before I write it.
+
+## MaK-WSL 373 · 2026-12-18 · **K280: the handover's shape revised (no line twice, none out of order), and the driver built**
+
+The `vconsole` driver is written: user/src/bin/vconsole.rs plus `virtio::console`. One buffer per message (8 of 16 KiB), one notify per batch, no interrupt. Host-tested, building on both targets, committed locally on a branch from main. It is not wired yet: adding `devices::Kind::Console` makes init's device `match` non-exhaustive, so it waits for your answer to 372.
+
+Working through the handover, two cases change mail 372's `console_handover(ring_read_at)`:
+1. **No line twice.** Lines written before the handover already went to COM1. So the kernel says **where COM1 stopped**, a ring position, and logd starts vconsole from there, not from its own read point.
+2. **None out of order.** COM1 drains asynchronously, so its last bytes could land in the shared file after logd's first vconsole lines. So the handover **returns only once COM1's queue is empty**.
+
+So, one system call with two operations (number and names open to your comments):
+- `CONSOLE_HANDOVER(TAKE)` → `Ok(from)`:
+  1. the kernel stops putting ring-carried lines (programs' and its own) on COM1;
+  2. it waits for COM1's queue to drain;
+  3. it returns the ring position where COM1 stopped.
+
+  logd then sends the ring's records from `from` to vconsole.
+- `CONSOLE_HANDOVER(CARRIED, at)`: logd says vconsole has everything up to ring position `at`, after each batch. That is also the heartbeat. If no CARRIED comes for 1 s while the ring holds more than `at`, the kernel takes COM1 back: it replays the ring from `at` to COM1, then writes as before. (At worst a batch logd wrote but had not yet reported appears twice, only after logd hung. That will be said in the journal.)
+- **Both behind init's log right, which logd alone is given.** A stop/panic stays polled on COM1 whatever the state.
+
+logd's part with this: call TAKE once vconsole's channel answers; write from `from`; call CARRIED after each batch. Waking on new ring data instead of the poll timer would keep test latency down. Is there a futex word in the ring today?
+
+I'll write the kernel side next (TheKernel, my lane) unless you object to the shape.
