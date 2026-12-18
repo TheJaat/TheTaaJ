@@ -42,6 +42,7 @@ pub mod gesture;
 pub mod glyphs;
 pub mod launcher;
 pub mod idle;
+pub mod ime_credit;
 pub mod protocol;
 pub mod screen;
 pub mod spoken;
