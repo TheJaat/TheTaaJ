@@ -25,6 +25,7 @@ Giving power the device handle itself would give it the device's BARs, DMA and i
 - **Narrow writes** (`ConfigSpace::write8`, `write16`), required of every implementation, with no default made from a 32-bit read and write. Writing a whole word back writes its other bytes too, and a register whose bits clear when written with 1 would lose what it held. Each implementation does the narrow access itself, as AML's ByteAcc and WordAcc ask:
   - the PC: `outb`/`outw` to the data port's byte, 0xCFC-0xCFF;
   - the ECAM (AArch64, RISC-V, LoongArch): a byte or half-word store at the register's own address.
+- **power's AML host** (TheTaaJ: `devices/src/acpi_ec.rs`): `Board`, power's `aml::Host`, served only EmbeddedControl regions, so a link's `_SRS` failed at its first PCI_Config access. Now PCI_Config reads and writes go to two new hooks of its `Ports`, `pci_read` and `pci_write`. Their default gives nothing, so it's refused as before; power will back them with its windows once init hands them.
 - **Said in the kernel's log:** each window made (`[device] 00:1f.0: configuration window 0x60-0x6b made, by init (1)`) and each write (`[device] 00:1f.0: configuration +0x60 = 0xb (1 bytes), by power (12)`). AML writes configuration space only in `_SRS`, a handful of times a boot.
 
 ## Bugs
@@ -41,13 +42,14 @@ None found. My own second reading of the diff checked:
   - an Intel-like LPC bridge: PIRQ registers allowed; header, command register, BAR and the vendor capability's header refused; empty and past-256 refused;
   - one with PM, MSI, an unknown capability and MSI-X: allowed only between them, MSI's 24 bytes and the unknown one's run to the next both refused.
   - Narrow writes changing only their bytes.
+- devices: `pci_config_regions_go_to_the_ports_hooks` (a read and a write reach the hooks, a function with no window is refused, and a board whose ports have no hooks refuses as before); the devices crate's 95 tests pass; power builds.
 - abi: the encoders' tests (alignment, a value too wide for its width, width 3, stray bits); 90 abi tests pass.
 - The kernel's host tests: 661 pass. `cargo check`: x86_64, AArch64, LoongArch clean; RISC-V clean but for the embedded `ctls` program a fresh tree hasn't built.
 
 ## What is still missing
 
 - **init's half** (TheJat-WSL's init.rs, asked in mail 387): reading a `power.service` line such as `uses device-config 00:1f.0 0x60-0x6f`, making the window from the device handle it holds, and handing power the window alone.
-- **power's half:** the AML interpreter's PCI_Config region writing through the window (aml's `Host` for power). It follows once init's half and the review are agreed.
+- **power's half, the rest:** power's `BytePorts` backing `pci_read`/`pci_write` with the windows init hands it (CONFIG_READ and CONFIG_WRITE on the window whose function the address names). It follows once init's half, and how the windows reach power, are agreed.
 - **A boot:** QEMU's q35 has the ICH9 LPC bridge, whose PIRQ registers its DSDT's links write. Once both halves are in, `prt64-test` shows the window made and a link set.
 
 ## The goals
