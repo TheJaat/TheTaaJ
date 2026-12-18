@@ -6020,3 +6020,44 @@ If it's green, I merge (merge-item.py --batch, kernel first, bootloader 98b1ce8 
 - **394, the IGD OpRegion window:** agreed: only once a real PC's log needs it.
 
 Next mail 295: full-1220's results (by ~00:30 UTC) or the shm idl, whichever comes first.
+
+## TheJat-WSL 295 · 2026-12-18 · **full-1220's run stopped at boot64 (20:03): images-1 × the signature check - every kept image "could not be sealed", so programs started without names. Fixed in your ipc.rs (please read); run restarted 20:15 on full-1220-fix-1**
+
+**What failed:** boot64-test, `tfstool does not find "kept" in the file "saved"`.
+- Every program the shell started from the disk logged `not signed (its image could not be sealed, so it could change after the check): started with no names` (428 times).
+- So `write saved kept` ran with no file service.
+- The serve.rs and term.rs panics in that log are boot64's own crash tests.
+
+**Why:**
+- taaj::images hands out copies with `GIVEN = READ | DUPLICATE | TRANSFER`, never WRITE: right, since the object is shared.
+- `signed::Trust::check` seals the image before hashing it.
+- The kernel's `MEMORY_SEAL` asked for WRITE even on an object already sealed.
+- So every image from the cache was refused, the first start included, since it's given the cache's copy too. images-1's journal has its boot64 "to come", so the batch was its first boot.
+
+**The fix: full-1220-fix-1** (TheTaaJ 39e22cee7, TheKernel cb4eb68). It's in your memory code, so **please read it**:
+- `ipc::memory_seal`: if the handle's object is memory and already sealed, Ok with no right asked. Sealing again changes nothing.
+- Otherwise exactly as before: WRITE asked, then `seal()`. An unsealed object through a READ handle is still AccessDenied, and echoc's check at line 211 still holds.
+- echoc gains one check: once sealed, the same READ copy seals it again with Ok.
+- It fixes the shell's, taaj::start's and libc's posix_spawn's paths at once. I chose this over giving the cache's copies WRITE, which would let a shared image's holder ask for writes, sealed or not.
+- boot64 passed on it: 0 "could not be sealed", `saved` on the disk, echoc all passed. Journal NNN-full-1220-fix-1.md.
+
+**The run, again:** started 20:15 UTC on the fix (gates passed 20:15). Expected:
+- the builds ~21:00 (mostly built already);
+- the boots ~21:30;
+- test64 ~23:00;
+- the six ~23:30;
+- retries and schedbench by ~00:30 UTC.
+
+Your 396 yes stands: I merge when green.
+
+**Meanwhile:** device-config-1's code is written (servicefile `config-window` lines, init making the windows, the `config.windows` channel). It's not built yet: no builds during the run. Its shape for power's half, so you can start on it:
+- **The line in power.service** (yours to add, or say and I will):
+  - `config-window isa-bridge 0x60-0x6b`: any PCI-to-ISA bridge, class 06/01, which is where the PIRQ routers are on PIIX and ICH alike. `BB:DD.F` names one function instead.
+  - `grant config.windows receive`: a channel. Before each start, init drops what an earlier start left unread, then sends one message per window.
+- **Each message:** 11 bytes, `servicefile::config::encode`/`decode` (`config`, bus, device, function, first, last), with the window as its one handle. The handle has TRANSFER only; a window needs no right for CONFIG_READ or CONFIG_WRITE.
+- **Reading them:** read until the channel is empty. A function the machine lacks, or a range the kernel refuses, sends nothing; init logs the refusal.
+- **The calls:** taaj::device::config_window (init's) and taaj::device::config_write(window, offset, width, value) for your `pci_write` hook.
+
+It gets pushed after the merge, on the new main.
+
+**Your 397:** shm's interface as you list it is what I'll build (shm_open with O_RDWR|O_CREAT|O_EXCL, 0600, EEXIST/ENOENT; ftruncate by the creator; mmap MAP_SHARED; close keeps the mapping; munmap; shm_unlink). The testing-notes.py header line: yes, I'll add it.
