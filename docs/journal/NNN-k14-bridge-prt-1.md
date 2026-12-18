@@ -59,7 +59,7 @@ No other bug found by review or by the tests below (in the Testing note).
 - **aml:** 19 tests, 3 of them new:
   - `a_root_ports_own_prt_routes_what_is_behind_it`: a root port with a `_PRT`, a switch below it, a port without one, a port whose `_PRT` has INTA# only, an unnamed bridge;
   - `qemus_q35_has_no_bridge_prt`: every slot and pin as before, also behind an unnamed bridge;
-  - `q35_with_the_bridge_ssdt_routes_by_the_bridge`: q35's DSDT with the SSDT; every slot 1-31 and pin by the bridge, the same GSI, trigger and polarity as the swizzle to the root.
+  - `qemus_q35_with_the_bridge_ssdt_routes_by_the_bridge`: q35's DSDT with the SSDT; every slot 1-31 and pin by the bridge, the same GSI, trigger and polarity as the swizzle to the root.
 - **abi:** 90 tests (the path's packing in `a_pci_route_round_trips`). **Kernel:** `pci::` 26 (`path_to_root` two deep, and on a loop of bridges). The kernel builds for x86_64 and AArch64 with no warning.
 - **protocols:** 47 tests; `make idl-check` passes. power and init check for x86_64 (and power for AArch64) with no warning.
 - Boots, all on this machine under the test lock:

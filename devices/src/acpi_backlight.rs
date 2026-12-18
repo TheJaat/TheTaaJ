@@ -185,6 +185,20 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    /// Each brightness key's Notify value read as its press, and said
+    /// by its word in power's log; any other value is no press (for
+    /// coverage's floor: devices stays at 100% of its lines -
+    /// full-1220-fix-2).
+    #[test]
+    fn a_press_is_read_from_its_notify_value_and_said_by_its_word() {
+        for (value, press, word) in [(UP, Press::Up, "up"), (DOWN, Press::Down, "down"), (CYCLE, Press::Cycle, "cycle")] {
+            assert_eq!(Press::from_notify(value), Some(press));
+            assert_eq!(press.word(), word);
+        }
+        assert_eq!(Press::from_notify(0x88), None, "0x88, a display's 'zero brightness': no press here");
+        assert_eq!(Press::from_notify(0x80), None);
+    }
+
     /// No machine: the made tables keep their level in a Name.
     struct Nothing;
     impl Host for Nothing {
