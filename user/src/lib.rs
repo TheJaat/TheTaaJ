@@ -1614,8 +1614,16 @@ pub fn suspend(handle: Handle, types: (u8, u8)) -> Result<u64, Error> {
 /// ends the watch.
 pub fn power_watch() -> Option<Handle> {
     let watch = services()?.lookup("power.watch").ok()?;
-    let (ours, theirs) = channel_create().ok()?;
-    if send(watch, &[abi::power::WATCH], &[theirs]).is_err() {
+    // The service's handle is only for this one request: closed on
+    // every path (battery-panel-1: the display asks again each minute
+    // while it has no watch, and each ask kept one more handle).
+    let Ok((ours, theirs)) = channel_create() else {
+        let _ = close(watch);
+        return None;
+    };
+    let sent = send(watch, &[abi::power::WATCH], &[theirs]);
+    let _ = close(watch);
+    if sent.is_err() {
         let _ = close(ours);
         let _ = close(theirs);
         return None;

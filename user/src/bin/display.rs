@@ -74,7 +74,7 @@ use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::animation::{self, Animations, Kind};
-use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
+use gui::desktop::{Damage, Desktop, Id, Part, Power, PowerEvent, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::gesture::{self, Gestures, Pointing};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
@@ -858,6 +858,11 @@ struct Server {
     /// only the display and the chooser have.
     chooser: Option<Handle>,
     choices: Vec<Choice>,
+    /// The power events (K159's `power.watch`), if the display's manifest
+    /// uses it; closed by the power service, dropped. And what they told,
+    /// for the panel's indicator.
+    power_watch: Option<Handle>,
+    power: Power,
     ime_on: bool,
     ime_target: Option<Id>,
     /// What the system's screen said last (its heading, the length of
@@ -1460,6 +1465,55 @@ impl Server {
         [b'0' + (hour / 10) as u8, b'0' + (hour % 10) as u8, b':', b'0' + (minute / 10) as u8, b'0' + (minute % 10) as u8]
     }
 
+    /// A message on the power watch (K159): the indicator's state, and
+    /// what to draw again - the indicator, or the whole of the panel's
+    /// right part when it appears or goes (the task bar makes room for
+    /// it, or takes the room back). False when the power service closed
+    /// the watch: the handle dropped and the indicator taken away - a
+    /// charge last told minutes ago is not shown as if it were now.
+    fn power_event(&mut self) -> bool {
+        let Some(channel) = self.power_watch else { return false };
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let event = match receive(channel, &mut message) {
+            Ok(n) => protocols::power::Event::decode(&message[..n]).and_then(|event| match event.kind {
+                abi::power::EVENT_SOURCE => Some(PowerEvent::Source(event.value == 2)),
+                abi::power::EVENT_BATTERY => Some(PowerEvent::Charge(event.value)),
+                // The button, lids, suspend and thermal trips: not shown.
+                _ => None,
+            }),
+            Err(Error::PeerClosed) => {
+                let _ = taaj::close(channel);
+                self.power_watch = None;
+                self.power = Power::default();
+                self.power_shown_now();
+                return false;
+            }
+            Err(_) => None,
+        };
+        if let Some(event) = event {
+            if self.power.apply(event) && !self.power_shown_now() {
+                if let Some(rect) = self.desktop.power() {
+                    self.damage.add(rect);
+                }
+            }
+        }
+        true
+    }
+
+    /// The panel's room for the indicator, as `power` says: whether it
+    /// changed - then the task bar, its buttons, the indicator and the
+    /// clock are drawn again, from where they were to where they are.
+    fn power_shown_now(&mut self) -> bool {
+        let before = (self.desktop.task_bar(), self.desktop.clock());
+        if !self.desktop.set_power_shown(self.power.shown()) {
+            return false;
+        }
+        for rect in [before.0, before.1, self.desktop.task_bar(), self.desktop.clock()].into_iter().chain(self.desktop.power()) {
+            self.damage.add(rect);
+        }
+        true
+    }
+
     /// What time has done (K119, K126): a new minute for the clock, and
     /// notifications whose time is up.
     fn tick(&mut self, now: u64) {
@@ -1471,6 +1525,13 @@ impl Server {
             self.clock_minute = minute;
             let clock = self.desktop.clock();
             self.damage.add(clock);
+            // No power watch - the power service not there yet when the
+            // display started, or started again since and the old watch
+            // closed: asked again, once a minute (one registry lookup).
+            // The main loop waits on it from its next turn.
+            if self.power_watch.is_none() {
+                self.power_watch = taaj::power_watch();
+            }
         }
         let before = self.notices.len();
         self.notices.retain(|(_, until)| *until > now);
@@ -3225,7 +3286,7 @@ impl Server {
             return;
         }
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -3288,6 +3349,16 @@ impl Server {
                         let y = clock.y + (clock.height as i32 - 8 * TEXT_SCALE as i32) / 2;
                         let width = region.text(clock.x - area.x, y - area.y, &text, TEXT_SCALE, backdrop.navy);
                         region.text(clock.x + width as i32 + 6 - area.x, y + 8 - area.y, b"UTC", 1, backdrop.navy);
+                    }
+                    // The power indicator (K159), left of the clock, as
+                    // the clock is drawn: the charge, then its label
+                    // smaller (BAT, AC, LOW).
+                    if let (Some(rect), Some((digits, n, label))) = (desktop.power(), power.text()) {
+                        if !rect.clip(&area).is_empty() {
+                            let y = rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2;
+                            let width = region.text(rect.x - area.x, y - area.y, &digits[..n], TEXT_SCALE, backdrop.navy);
+                            region.text(rect.x + width as i32 + 6 - area.x, y + 8 - area.y, label, 1, backdrop.navy);
+                        }
                     }
                     // The menu (K119), over the windows: in each row the
                     // program the search found there (K233), all of them
@@ -3625,6 +3696,8 @@ fn main() -> i64 {
         ime: None,
         chooser: None,
         choices: Vec::new(),
+        power_watch: None,
+        power: Power::default(),
         ime_on: false,
         ime_target: None,
         trusted_last: ("", 0),
@@ -3650,6 +3723,11 @@ fn main() -> i64 {
     // The file chooser's channel (K279), its service file's grant after
     // the names.
     server.chooser = taaj::startup_handle(11);
+    // The batteries' charge and the source, for the panel (K159): asked
+    // now, and again each minute while there is none (`tick`); without
+    // `power.watch` in the manifest, or with no power service, None, and
+    // the panel shows no indicator, as before.
+    server.power_watch = taaj::power_watch();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());
@@ -3695,14 +3773,17 @@ fn main() -> i64 {
         Setting,
         BlankSetting,
         VolumeSetting,
+        Power,
         Client(usize),
         Choice(usize),
     }
     // The waits before the windows': messages, keys, windows, the link,
-    // the manager's decisions, pings, and two each for the two settings
-    // watched (a watch's changes and a read's answer): reduce motion and
-    // the screen-off time (K244).
-    const FIXED: usize = 10;
+    // the manager's decisions, pings (6), two each for the three settings
+    // watched (a watch's changes and a read's answer): reduce motion, the
+    // screen-off time (K244) and the volume (K237); and the power events
+    // (K159). Counted, not rounded: the windows' and choices' waits fill
+    // the rest exactly (full-1220: 10 had left the volume's two out).
+    const FIXED: usize = 6 + 2 * 3 + 1;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -3742,6 +3823,9 @@ fn main() -> i64 {
             for channel in watched.waits() {
                 wait_on(channel, From::VolumeSetting);
             }
+        }
+        if let Some(channel) = server.power_watch {
+            wait_on(channel, From::Power);
         }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
@@ -3858,6 +3942,12 @@ fn main() -> i64 {
                 From::BlankSetting => server.blank_setting_event(waited[ready]),
                 // The volume, as kept or as changed (K237).
                 From::VolumeSetting => server.volume_setting_event(waited[ready]),
+                From::Power => {
+                    if !server.power_event() {
+                        // Closed: no longer waited on.
+                        break;
+                    }
+                }
                 From::Client(slot) => {
                     let choices = server.choices.len();
                     if !server.request(slot) {
