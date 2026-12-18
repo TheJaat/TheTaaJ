@@ -1095,10 +1095,13 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
 /// keys through the discipline (`Discipline::paste_bracketed`).
 fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Discipline, bracketed: bool, echo: &mut impl FnMut(&[u8])) {
     let size = taaj::memory_size(memory).unwrap_or(0);
-    let length = (length as usize).min(size as usize);
-    if let Ok(base) = taaj::memory_map(memory, false) {
-        // SAFETY: a mapping of at least `length` bytes (its size, checked).
-        let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length) };
+    let length = (length as usize).min(size as usize).min(gui::protocol::CLIPBOARD_MAX as usize);
+    // Copied, not mapped (memrw-2, K281): a paste is at most
+    // CLIPBOARD_MAX bytes, one MEMORY_READ; a mapping's unmap flushed
+    // its pages for each paste.
+    let mut text = alloc::vec![0u8; length];
+    if taaj::memory_read_or_map(memory, 0, &mut text).is_ok() {
+        let text = &text[..];
         let mut send = |piece: &[u8]| {
             let started = taaj::ticks();
             while let Err(Error::QueueFull) = taaj::send(shell_keys, piece, &[]) {
@@ -1113,7 +1116,6 @@ fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Disci
         } else {
             discipline.paste(text, echo, &mut send);
         }
-        let _ = taaj::memory_unmap(base);
         println!("[term] pasted {length} bytes");
     }
     let _ = taaj::close(memory);

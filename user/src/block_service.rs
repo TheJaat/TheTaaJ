@@ -128,34 +128,14 @@ fn transfer(device: &mut impl Device, write: bool, sector: u64, count: u32) -> u
 /// take (a paged one, WrongType): mapped, copied and unmapped, as
 /// before. BAD_REQUEST if neither works (the handle lacks READ, say).
 fn copy_from_lent(lent: Handle, into: &mut [u8]) -> Result<(), u8> {
-    match crate::memory_read(lent, 0, into) {
-        Ok(()) => return Ok(()),
-        Err(Error::WrongType) => {}
-        Err(_) => return Err(block::BAD_REQUEST),
-    }
-    let theirs = crate::memory_map(lent, false).map_err(|_| block::BAD_REQUEST)?;
-    // SAFETY: `theirs` maps the whole object, at least `into.len()` bytes
-    // (the caller checked its size), until the unmap below. The client
-    // may change the bytes meanwhile; then it writes its own garbage.
-    unsafe { theirs.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
-    let _ = crate::memory_unmap(theirs);
-    Ok(())
+    crate::memory_read_or_map(lent, 0, into).map_err(|_| block::BAD_REQUEST)
 }
 
 /// `from` copied into the start of the client's memory object `lent` (a
 /// read's data): by MEMORY_WRITE, else mapped writable, as
 /// `copy_from_lent`. BAD_REQUEST if the handle lacks WRITE.
 fn copy_to_lent(lent: Handle, from: &[u8]) -> Result<(), u8> {
-    match crate::memory_write(lent, 0, from) {
-        Ok(()) => return Ok(()),
-        Err(Error::WrongType) => {}
-        Err(_) => return Err(block::BAD_REQUEST),
-    }
-    let theirs = crate::memory_map(lent, true).map_err(|_| block::BAD_REQUEST)?;
-    // SAFETY: as in `copy_from_lent`, the other way.
-    unsafe { theirs.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
-    let _ = crate::memory_unmap(theirs);
-    Ok(())
+    crate::memory_write_or_map(lent, 0, from).map_err(|_| block::BAD_REQUEST)
 }
 
 /// READ_MANY or WRITE_MANY: `count` sectors between the disk and the
