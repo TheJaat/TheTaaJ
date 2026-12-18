@@ -62,7 +62,15 @@ What the console looks like after a take-back: pieces from several writers are r
 
 - Round 42 (KVM, MaK-WSL, the wiring's first commits): log64 failed twice - bug 4 (init's panic), then bug 5 (the switch-off's lines).
 - Round 43 (KVM, TheTaaJ 76b36b4d0 / TheKernel db88d02, every fix in): all passed - log64 42 s, power64 27 s, crash64 26 s, escape64 15 s, hibernate64 90 s, boot64 619 s. In every boot's log logd took the console (`[logd] the console is the virtio console's from here`: serial64, smp64's 1, 2 and 20 CPUs, each of hibernate64's four), and no boot had the kernel take it back for silence. The one `the log service (process N) ended` was hibernate's first boot switching off - bug 5's path, as meant. boot64 619 s against round 35's 611: typing and waiting, as before.
+- **The gain** (round 47, KVM, TheTaaJ aa82bdb90 with a scratch kernel, vconsole-2's db88d02 plus schedbench's spawn times, never pushed): schedbench's starts, init's answer to each in µs, the same commit with the console and with `TAAJ_VCONSOLE=0`, each pair back to back:
+
+  | CPUs | COM1: median / p90 / max | virtio console: median / p90 / max |
+  |---|---|---|
+  | 2 | 559 / 980 / 27789 | **250 / 369 / 4358** |
+  | 4 | 662 / 972 / 9713 | **343 / 525 / 731** |
+
+  About half the median, and the tail cut most: the waits behind the serial line's interrupt, init's DEBUG_WRITE and exit's `[process]` line (vconsole-1's rounds 39-41), are gone. The host was busy with other work during the round, so COM1's numbers are above round 36's (386 and 262 µs median); the pairs compare like with like. `read_into` (523-793 µs) is the same either way: the file service's read path, TheJat-WSL's (K212 fix 1).
 
 ## Testing note
 
-Every PC boot now has a virtio console, and logd writes the log there; `TAAJ_VCONSOLE=0` gives COM1 alone, for a comparison. AArch64's boots keep the PL011 unless `TAAJ_VCONSOLE=1`. A boot whose log shows `the log service carried nothing for a second` failed (`check-boot.sh`, hibernate, suspend, power): the virtio console stalled. Still to do: schedbench and the spawn loop measured again (rounds 36/40's way) for the gain, and a full test64 (TheJat-WSL's sixth point: smp64, gui's key repeat).
+Every PC boot now has a virtio console, and logd writes the log there; `TAAJ_VCONSOLE=0` gives COM1 alone, for a comparison. AArch64's boots keep the PL011 unless `TAAJ_VCONSOLE=1`. A boot whose log shows `the log service carried nothing for a second` failed (`check-boot.sh`, hibernate, suspend, power): the virtio console stalled. Still to do: a full test64 (TheJat-WSL's sixth point: smp64, gui's key repeat).
