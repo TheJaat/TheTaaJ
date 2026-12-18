@@ -2951,7 +2951,9 @@ fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selec
             // Selected whole: a match across a wrapped line (K274) ends on
             // a later row, which the view shows - it is at most the text's
             // last line, and the view goes down to it.
-            let (end_line, end) = grid.match_end(line, column, search.query.len());
+            // In cells, not characters: a wide character covers two
+            // (term-26).
+            let (end_line, end) = grid.match_end(line, column, grid.match_cells(&search.query, line, column));
             let end_row = (row + (end_line - line)).min(grid.size().1 - 1);
             *selection = Selection { anchor: (column, row), end: (end, end_row), dragging: false, any: true };
             search.found = Some((line, column));

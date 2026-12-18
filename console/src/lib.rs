@@ -229,7 +229,8 @@ const DIRECT_PROBES: usize = 32;
 /// terminal's own colours, for OSC 10 and 11's answers. 7 (term-23):
 /// the directory a program said (OSC 7). 8 (term-24): links (OSC 8).
 /// 9 (term-scroll-1): the count of whole-screen scrolls, at the end.
-pub const LAYOUT: u32 = 0x5447_0009;
+/// 10 (term-26): the tab stops, at the end.
+pub const LAYOUT: u32 = 0x5447_000A;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -451,6 +452,18 @@ const INSERT: u32 = 2048;
 /// xterm-256color's `it#8` (term-25: setting stops, HTS and TBC, is not
 /// done - nothing kept per column).
 const TAB: usize = 8;
+/// The tab stops' words (term-26, K269): a bit per column there can be.
+const STOP_WORDS: usize = MAX_COLUMNS.div_ceil(64);
+/// A stop every TAB columns - VT100's at power-on, and every reset's.
+const DEFAULT_STOPS: [u64; STOP_WORDS] = {
+    let mut stops = [0u64; STOP_WORDS];
+    let mut column = 0;
+    while column < MAX_COLUMNS {
+        stops[column / 64] |= 1 << (column % 64);
+        column += TAB;
+    }
+    stops
+};
 const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION | INSERT;
 /// Room for the answers to reports asked for (term-6) between two looks
 /// by the terminal: a few dozen bytes each, so a program that asks many
@@ -817,6 +830,12 @@ pub struct Grid {
     /// (term-scroll-1): a terminal that moves its drawn pixels up by as
     /// many draws only the new lines (`scrolls`). Any value is sound.
     scrolls: u32,
+    /// The tab stops (term-26, K269): a bit per column, set by ESC H and
+    /// cleared by CSI g; every TAB columns after a reset. What `\t`,
+    /// CSI I and CSI Z move to. A bit per column of the widest screen,
+    /// in the grid itself: the kernel's console has no heap. Any value
+    /// is sound (no stops at all: a tab goes to the last column).
+    stops: [u64; STOP_WORDS],
 }
 
 const CLIP_NONE: u32 = 0;
@@ -960,6 +979,7 @@ impl Grid {
         grid.rows = rows;
         grid.bottom = (rows - 1) as u32;
         grid.last = (NOWHERE, NOWHERE);
+        grid.stops = DEFAULT_STOPS;
         grid
     }
 
@@ -1019,6 +1039,7 @@ impl Grid {
             clip_length: 0,
             clip_state: CLIP_NONE,
             scrolls: 0,
+            stops: [0; STOP_WORDS],
         }
     }
 
@@ -1044,6 +1065,7 @@ impl Grid {
         self.direct = [0; DIRECT_COLOURS];
         self.direct_taken = 0;
         self.direct_generation = self.direct_generation.wrapping_add(1);
+        self.stops = DEFAULT_STOPS;
         self.layout = LAYOUT;
         (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
         (self.osc_length, self.osc_overflow, self.title_length, self.title_new, self.clip_length, self.clip_state) = (0, 0, 0, 0, 0, CLIP_NONE);
@@ -1166,6 +1188,14 @@ impl Grid {
     pub fn resize(&mut self, columns: usize, rows: usize) {
         let columns = columns.clamp(1, MAX_COLUMNS);
         let rows = rows.clamp(1, MAX_ROWS);
+        // Columns that come with a wider screen get the stops a reset
+        // gives (term-26); those already there keep what was set, and
+        // a narrower screen keeps the stops past its edge for when it
+        // widens again (as the cells' text does not, but stops are the
+        // program's settings, not text).
+        for column in self.columns.min(MAX_COLUMNS)..columns {
+            self.set_stop(column, DEFAULT_STOPS[column / 64] & 1 << (column % 64) != 0);
+        }
         if columns != self.columns && !self.alternate() && self.reflow_fits() {
             self.reflow(columns, rows);
             (self.columns, self.rows) = (columns, rows);
@@ -1745,8 +1775,52 @@ impl Grid {
     /// Whether `needle` is at `column` of line `line`, running on across
     /// a wrap - ASCII's letters matched whatever their case.
     fn matches_at(&self, needle: &[char], line: usize, column: usize) -> bool {
+        self.match_at(needle, line, column).is_some()
+    }
+
+    /// The cell at `column` of line `line` as a search reads it
+    /// (term-26): its character, or None for a wide character's second
+    /// cell - which holds no character of its own, and which a match
+    /// steps over rather than reading as a space (`line_at` does).
+    fn line_cell(&self, line: usize, column: usize) -> Option<char> {
+        let history = self.history_len();
+        if column >= self.columns || line >= history + self.rows {
+            return Some(' ');
+        }
+        match self.shown(history, column, line).0 {
+            Cell::Char { c, .. } => Some(c),
+            Cell::WideTail => None,
+        }
+    }
+
+    /// If `needle` is at `column` of line `line`, the cells the match
+    /// covers (term-26): one per character, and the second cell of each
+    /// wide one - so "日本" covers four. None where it is not, and where
+    /// `column` is a wide character's second cell (no match starts in
+    /// the middle of a character).
+    fn match_at(&self, needle: &[char], line: usize, column: usize) -> Option<usize> {
         let same = |a: char, b: char| a == b || a.to_ascii_lowercase() == b.to_ascii_lowercase();
-        needle.iter().enumerate().all(|(k, &c)| self.walk(line, column + k).is_some_and(|(l, at)| same(self.line_at(l, at), c)))
+        let mut cells = 0;
+        for &c in needle {
+            let (l, at) = self.walk(line, column + cells)?;
+            if !same(self.line_cell(l, at)?, c) {
+                return None;
+            }
+            cells += 1;
+            // A wide character's second cell, if one follows: the match's.
+            if self.walk(line, column + cells).is_some_and(|(l, at)| self.line_cell(l, at).is_none()) {
+                cells += 1;
+            }
+        }
+        Some(cells)
+    }
+
+    /// The cells a match of `needle` found at `column` of line `line`
+    /// covers (term-26): more than its characters where some are wide;
+    /// the characters' count where it is not found there. What
+    /// `match_end` is given, to select the match whole.
+    pub fn match_cells(&self, needle: &[char], line: usize, column: usize) -> usize {
+        self.match_at(needle, line, column).unwrap_or(needle.len())
     }
 
     /// The place of the last cell of a match of `length` cells found at
@@ -1764,8 +1838,10 @@ impl Grid {
     /// where it begins). Matches may overlap ("aa" in "aaa" twice). No
     /// memory taken: the kernel's console uses this crate too.
     pub fn matches_on(&self, needle: &[char], line: usize, mut found: impl FnMut(usize, usize, bool)) {
-        let n = needle.len();
-        if n == 0 || line >= self.lines() {
+        // A match covers at most two cells a character (term-26: wide
+        // ones), so no match begun further above than that reaches here.
+        let most = needle.len().saturating_mul(2);
+        if most == 0 || line >= self.lines() {
             return;
         }
         let width = self.starts(line);
@@ -1773,20 +1849,20 @@ impl Grid {
         // end of line `p` and the start of this one. A match at `s` of
         // line `p` has `text - s + before` cells above this line.
         let (mut p, mut before) = (line, 0usize);
-        while p > 0 && before < n {
+        while p > 0 && before < most {
             let Some(text) = self.goes_on(p - 1) else { break };
             p -= 1;
-            for s in text.saturating_sub(n - before)..text {
+            for s in text.saturating_sub(most - before)..text {
                 let above = text - s + before;
-                if above < n && self.matches_at(needle, p, s) {
-                    found(0, (n - above).min(width), true);
+                if let Some(cells) = self.match_at(needle, p, s).filter(|&cells| above < cells) {
+                    found(0, (cells - above).min(width), true);
                 }
             }
             before += text;
         }
         for s in 0..width {
-            if self.matches_at(needle, line, s) {
-                found(s, (s + n).min(width), false);
+            if let Some(cells) = self.match_at(needle, line, s) {
+                found(s, (s + cells).min(width), false);
             }
         }
     }
@@ -1959,8 +2035,11 @@ impl Grid {
                         self.leave_alternate();
                         (self.pen, self.modes, self.saved, self.link_open) = (0, 0, [0; 3], 0);
                         (self.top, self.bottom) = (0, (self.rows - 1) as u32);
+                        self.stops = DEFAULT_STOPS;
                         self.control(0x0C, damage);
                     }
+                    // A tab stop where the cursor is (HTS, term-26).
+                    b'H' => self.set_stop(self.column.min(self.columns - 1), true),
                     0x1B => self.escape = ESCAPE,
                     // Cancelled.
                     0x18 | 0x1A => {}
@@ -2002,11 +2081,19 @@ impl Grid {
                 0x20..=0x2F => self.intermediate = u32::from(byte),
                 0x40..=0x7E => {
                     let act = self.escape == CSI && self.intermediate == 0;
+                    // The soft reset (DECSTR, CSI ! p; term-26): the one
+                    // sequence with an intermediate a grid acts on. The
+                    // rest with one - the cursor's shape (CSI n SP q)
+                    // among them - change nothing a grid shows.
+                    let soft_reset = self.escape == CSI && self.intermediate == u32::from(b'!') && self.private == 0 && byte == b'p';
                     self.escape = GROUND;
                     if act {
                         self.csi(byte, damage);
                     } else {
                         self.last = (NOWHERE, NOWHERE);
+                        if soft_reset {
+                            self.soft_reset();
+                        }
                     }
                 }
                 0x1B => (self.escape, self.last) = (ESCAPE, (NOWHERE, NOWHERE)),
@@ -2120,10 +2207,17 @@ impl Grid {
             b'Z' => {
                 let mut to = column;
                 for _ in 0..n {
-                    to = to.saturating_sub(1) / TAB * TAB;
+                    to = self.stop_before(to);
                 }
                 self.column = to;
             }
+            // Tab stops cleared (TBC, term-26): 0 the one at the cursor,
+            // 3 every one; other numbers nothing (xterm's).
+            b'g' => match self.param(0, 0) {
+                0 => self.set_stop(column, false),
+                3 => self.stops = [0; STOP_WORDS],
+                _ => {}
+            },
             // Repeat the character before (REP, term-25): xterm-256color's
             // `rep`, which curses sends for a run of one character - a
             // line of a box, a row of blanks. Only straight after a
@@ -2665,7 +2759,50 @@ impl Grid {
         if column >= last {
             return column;
         }
-        (column / TAB + n.min(self.columns)).saturating_mul(TAB).min(last)
+        let mut at = column;
+        for _ in 0..n.min(self.columns) {
+            match (at + 1..self.columns).find(|&c| self.stop_at(c)) {
+                Some(stop) => at = stop,
+                // No stop further on: the last column, as a VT100.
+                None => return last,
+            }
+        }
+        at
+    }
+
+    /// The nearest tab stop before `column` (CSI Z, term-26), or the
+    /// first column if there is none.
+    fn stop_before(&self, column: usize) -> usize {
+        (0..column.min(self.columns)).rev().find(|&c| self.stop_at(c)).unwrap_or(0)
+    }
+
+    /// Whether column `column` has a tab stop (term-26).
+    fn stop_at(&self, column: usize) -> bool {
+        column < MAX_COLUMNS && self.stops[column / 64] & 1 << (column % 64) != 0
+    }
+
+    /// A tab stop set or cleared at `column` (term-26).
+    fn set_stop(&mut self, column: usize, on: bool) {
+        if column < MAX_COLUMNS {
+            let bit = 1u64 << (column % 64);
+            if on {
+                self.stops[column / 64] |= bit;
+            } else {
+                self.stops[column / 64] &= !bit;
+            }
+        }
+    }
+
+    /// The soft reset (DECSTR, term-26), as xterm does it: the modes a
+    /// program sets back to their start - insert off, the cursor shown,
+    /// wrapping on, the keypad and cursor keys normal - the pen plain,
+    /// the scrolling region the whole screen, the saved cursor at home.
+    /// What is on the screen, the screen shown, the mouse's modes and
+    /// the tab stops stay.
+    fn soft_reset(&mut self) {
+        self.modes &= !(INSERT | HIDDEN | NO_WRAP | KEYPAD | CURSOR_KEYS);
+        (self.pen, self.saved) = (0, [0; 3]);
+        (self.top, self.bottom) = (0, (self.rows - 1) as u32);
     }
 
     /// `n` blanks in at `column`, what was there moved right (and off the
@@ -3326,6 +3463,40 @@ mod tests {
     /// history into the screen and between the screen's rows - but a
     /// match never runs across a line's real end.
     #[test]
+    fn a_search_steps_over_a_wide_characters_second_cell() {
+        // term-26 (K274): "日本" covers four cells; it is found, and the
+        // match covers all four.
+        let mut g = grid(20, 2);
+        write(&mut g, "x日本y");
+        let chars = |t: &str| t.chars().collect::<Vec<char>>();
+        let wide = chars("日本");
+        let line = g.lines() - 2;
+        assert_eq!(g.find(&wide, (0, usize::MAX), false), Some((line, 1)));
+        assert_eq!(g.match_cells(&wide, line, 1), 4);
+        assert_eq!(g.match_end(line, 1, g.match_cells(&wide, line, 1)), (line, 4));
+        assert_eq!(g.find(&chars("本Y"), (0, usize::MAX), false), Some((line, 3)), "a wide one then a narrow one");
+        assert_eq!(g.find(&chars("x日"), (0, usize::MAX), false), Some((line, 0)));
+        // A second cell is no space: "日 " is not there, and no match
+        // starts inside a character.
+        assert_eq!(g.find(&chars("日 "), (0, usize::MAX), false), None);
+        assert_eq!(g.match_cells(&chars("本"), line, 2), 1, "from a second cell: not found (the count of characters)");
+        let mut at = Vec::new();
+        g.matches_on(&wide, line, |start, end, above| at.push((start, end, above)));
+        assert_eq!(at, vec![(1, 5, false)], "highlighted whole");
+        // Across a wrap: on 5 columns "abcd" fills four, and 日 does not
+        // fit in the last one, so it starts the next row.
+        let mut w = grid(5, 3);
+        write(&mut w, "abcd日本");
+        let first = w.lines() - 3;
+        let dw = chars("d日");
+        assert_eq!(w.find(&dw, (0, usize::MAX), false), Some((first, 3)));
+        assert_eq!(w.match_end(first, 3, w.match_cells(&dw, first, 3)), (first + 1, 1));
+        let mut on_next = Vec::new();
+        w.matches_on(&dw, first + 1, |start, end, above| on_next.push((start, end, above)));
+        assert_eq!(on_next, vec![(0, 2, true)], "its wide part on the next row, begun above");
+    }
+
+    #[test]
     fn a_search_runs_across_a_wrapped_line() {
         let mut g = grid(10, 3);
         // "aaaaaaaa/usr/lib/thing" wraps into three rows; with "one" and
@@ -3495,6 +3666,72 @@ mod tests {
         assert_eq!(g.cursor(), (8, 0));
         write(&mut g, "\x1b[9999Z");
         assert_eq!(g.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn tab_stops_are_set_cleared_and_reset() {
+        // term-26 (K269): HTS sets, TBC clears, a full reset restores.
+        let mut g = grid(40, 2);
+        // A stop at column 3 (ESC H there), the one at 8 cleared.
+        write(&mut g, "\x1b[4G\x1bH\x1b[9G\x1b[g\r\t");
+        assert_eq!(g.cursor(), (3, 0), "the stop set at column 3");
+        write(&mut g, "\t");
+        assert_eq!(g.cursor(), (16, 0), "8 cleared: on to 16");
+        write(&mut g, "\x1b[Z");
+        assert_eq!(g.cursor(), (3, 0), "back to the stop set");
+        write(&mut g, "\x1b[0g\x1b[Z");
+        assert_eq!(g.cursor(), (0, 0), "3 cleared too (CSI 0 g): back to the first column");
+        // Every stop cleared: a tab goes to the last column.
+        write(&mut g, "\x1b[3g\t");
+        assert_eq!(g.cursor(), (39, 0));
+        // Other TBC numbers clear nothing.
+        let mut h = grid(40, 2);
+        write(&mut h, "\x1b[9G\x1b[2g\r\t");
+        assert_eq!(h.cursor(), (8, 0));
+        // A full reset: every 8 again.
+        write(&mut g, "\x1bc\t\t");
+        assert_eq!(g.cursor(), (16, 0));
+        // A wider screen: its new columns get the stops a reset gives; a
+        // stop set before stays.
+        let mut w = grid(20, 2);
+        write(&mut w, "\x1b[3g\x1b[6G\x1bH");
+        w.resize(40, 2);
+        write(&mut w, "\r\t");
+        assert_eq!(w.cursor(), (5, 0), "the stop set before the resize");
+        write(&mut w, "\t");
+        assert_eq!(w.cursor(), (24, 0), "20's columns had none; 24 came with the width");
+        // ESC H past the last column (about to wrap): at the last.
+        let mut e = grid(10, 2);
+        write(&mut e, "\x1b[3g0123456789\x1bH\r\t");
+        assert_eq!(e.cursor(), (9, 0));
+    }
+
+    #[test]
+    fn the_soft_reset_sets_modes_back_and_keeps_the_rest() {
+        // term-26 (K269): DECSTR, CSI ! p.
+        let mut g = grid(20, 6);
+        write(&mut g, "hello\x1b[3g\x1b[5G\x1bH\x1b[4h\x1b[?25l\x1b[2;4r\x1b[1m");
+        assert!(!g.cursor_shown());
+        write(&mut g, "\x1b[!p");
+        assert!(g.cursor_shown(), "the cursor shown again");
+        assert_eq!(row_text(&g, 0), "hello", "the screen kept");
+        // Insert mode off: written over, not pushed right.
+        write(&mut g, "\x1b[1;1HJ");
+        assert_eq!(row_text(&g, 0), "Jello");
+        // The stops kept: from 0, the one set at column 4.
+        write(&mut g, "\r\t");
+        assert_eq!(g.cursor(), (4, 0));
+        // The scrolling region the whole screen: a line feed on the last
+        // row scrolls the whole screen (row 0 goes).
+        write(&mut g, "\x1b[6;1H\n");
+        assert_eq!(row_text(&g, 0), "", "the whole screen scrolled");
+        // The pen plain.
+        write(&mut g, "\x1b[1;1Hz");
+        assert_eq!(g.attr(0, 0), g.attr(5, 3), "z written plain");
+        // The cursor's shape (CSI n SP q): nothing changes.
+        let mut c = grid(10, 2);
+        write(&mut c, "ab\x1b[2 qcd");
+        assert_eq!((row_text(&c, 0), c.cursor()), ("abcd".into(), (4, 0)));
     }
 
     #[test]
