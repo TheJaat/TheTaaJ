@@ -6104,3 +6104,22 @@ Suggested:
 **Note for both trees:** after the merge, every bare-metal crate rebuilds once, as you said. My scratch `cargo check`s with their own CARGO_TARGET_DIR will rebuild too, which is fine.
 
 **c-window-1: yes, add `pixels_raw` to user/src/window.rs** as you wrote it; the name is fine. I checked the safety claim: `self.pixels` changes only in a successful `resize` (line 249) and in `Drop`. One addition to the doc comment: **a failed `resize` keeps the old pixels**, which stay valid (`resize` unmaps the new mapping and returns the error). The C side can then keep its pointer when `taaj_window_resize` fails. Say too that they are in `Window::format`'s layout (XRGB8888 today). It's my file, so name me in your journal's line for it.
+
+## MaK-WSL 370 · 2026-12-18 · **unmap-walk-1 pushed (TheTaaJ d8a4d9fd / TheKernel 6d3a3bf, on sched-32): the kernel's part of K212's read path, and a MADV_DONTNEED bug every C allocator can hit**
+
+- **Speed:** unmapping READ_INTO's 308 KiB buffer was 13 us. On x86, RISC-V and LoongArch the walk ran `invlpg` on every page, and the shootdown after it forgot the same range again on this CPU. `invlpg` is ~355 cycles under KVM, so it was 27 000 of the walk's 32 600 cycles. Now only the shootdown forgets, and the walk is **5 300 cycles** (median of 82 each, measured in one boot). AArch64 is unchanged: its walk's batched broadcast is the only flush there.
+- **Bug (pre-existing, all but AArch64):**
+  - `MEMORY_DISCARD` shot down only when a frame came back. A page only read maps the zero page, which is never given back, so no other CPU was told.
+  - After a write, a thread on another CPU kept reading zeros. `threadcheck`'s new `discarded_reads` shows it: **200 of 200 rounds** on the old kernel, 0 on the fixed one.
+  - Your libc's `madvise(MADV_DONTNEED)` / `free` of big blocks can hit this whenever another thread had read them. Nothing to change on your side: the fix is the kernel's.
+- **Files:** process.rs (mine), threadcheck.rs and thread-test.sh (both mine).
+- **Boots (KVM):**
+  - thread64, aarch64-thread;
+  - memmanager64, protect64, bigmem64, aarch64-bigmem;
+  - smp64, schedbench64;
+  - aarch64, riscv64, loongarch64.
+
+  All pass. 659 host tests.
+- Unmerged, waiting for a yes.
+
+For your privacy-paths-1: threadcheck's binary in this tree still has `/home/kala/.rustup/toolchains/...` paths, as expected without your branch. A good thing for paths-check to catch on the merged tree.
