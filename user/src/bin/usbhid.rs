@@ -262,6 +262,9 @@ impl Driver {
             // isochronous batches usbaudio's. Dump is usbhid's own, to usb.
             Message::Hello { .. }
             | Message::Bulk { .. }
+            | Message::Lend { .. }
+            | Message::BulkLent { .. }
+            | Message::Unlend { .. }
             | Message::ClearStall { .. }
             | Message::Reset { .. }
             | Message::Iso { .. }

@@ -26,6 +26,14 @@
 //! again. How a name reaches clients is `Publisher`'s: init registers
 //! it, and withdraws it from the registry (`usb::disks::Publication`).
 //!
+//! A disk request's data does not go through that buffer where usb can
+//! map memory for its controller (usb-dma-1, K80: an IOMMU, and DMA that
+//! sees the caches): the client's memory object is lent to usb for the
+//! request (`Lend`), the command's data step moves in it (`BulkLent`),
+//! and usb closes the mapping (`Unlend`) before the client is answered.
+//! The CBW, the CSW and REQUEST SENSE still use the buffer. Where usb
+//! cannot, it says so once, and every request is copied as before.
+//!
 //! A bug here costs this program a restart (init's) - the keyboard, on
 //! the same controller, types on. Started again, it says `Hello` and the
 //! bus hands it every stick once more; each is started again.
@@ -93,18 +101,34 @@ struct Bus {
     /// Welcome came while a request waited: usb started again, and every
     /// slot handed out before is gone.
     restarted: bool,
+    /// Whether a disk request's memory is lent to usb (usb-dma-1, K80):
+    /// false once usb says it cannot map memory for its controller (no
+    /// IOMMU, or not coherent) - asked again only when usb starts again.
+    lends: bool,
 }
 
 impl Bus {
     /// Asks `request` (its seq this one) and waits for its `Done`.
     fn ask(&mut self, request: Message) -> Result<u32, Failure> {
+        let (result, given) = self.ask_giving(request, None);
+        close_all(given.as_slice());
+        result
+    }
+
+    /// As `ask`, `give` sent with the request, and the handle the `Done`
+    /// brought back, if any. `give` is still this program's if the
+    /// request could not be sent (it comes back as the handle then);
+    /// once sent, it is usb's, and only what the answer carries is ours.
+    fn ask_giving(&mut self, request: Message, give: Option<Handle>) -> (Result<u32, Failure>, Option<Handle>) {
         let Some(link) = self.link.filter(|_| !self.restarted && !self.buffer.is_null()) else {
-            return Err(Failure::Code(0));
+            return (Err(Failure::Code(0)), give);
         };
         let mut out = [0u8; MESSAGE_MAX];
         let n = request.for_controller().encode(&mut out);
-        if taaj::send(link, &out[..n], &[]).is_err() {
-            return Err(Failure::Code(0));
+        // A send that fails moves nothing (the kernel checks everything
+        // before it moves a handle).
+        if taaj::send(link, &out[..n], give.as_slice()).is_err() {
+            return (Err(Failure::Code(0)), give);
         }
         let deadline = taaj::ticks() + ANSWER_TICKS;
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -112,7 +136,7 @@ impl Bus {
         loop {
             let (n, given) = match taaj::receive_until(link, &mut message, &mut handles, deadline) {
                 Ok(got) => got,
-                Err(_) => return Err(Failure::TimedOut),
+                Err(_) => return (Err(Failure::TimedOut), None),
             };
             let Some(m) = Message::decode(&message[..n]).and_then(|m| m.from_controller(self.number)) else {
                 close_all(&handles[..given]);
@@ -120,8 +144,9 @@ impl Bus {
             };
             match m {
                 Message::Done { seq, result } if seq == self.seq => {
-                    close_all(&handles[..given]);
-                    return result;
+                    let back = handles[..given].first().copied();
+                    close_all(&handles[usize::from(given > 0)..given]);
+                    return (result, back);
                 }
                 // An answer to a request of before (a restart of this
                 // program's, or one that timed out).
@@ -140,7 +165,7 @@ impl Bus {
                         }
                     }
                     if self.restarted {
-                        return Err(Failure::Code(0));
+                        return (Err(Failure::Code(0)), None);
                     }
                 }
             }
@@ -179,6 +204,11 @@ impl Transport for OnBus<'_> {
     fn reset(&mut self) -> Result<(), Failure> {
         let seq = self.bus.next_seq();
         self.bus.ask(Message::Reset { seq, slot: self.slot }).map(|_| ())
+    }
+
+    fn bulk_lent(&mut self, dci: u8, at: usize, length: usize) -> Result<usize, Failure> {
+        let seq = self.bus.next_seq();
+        self.bus.ask(Message::BulkLent { seq, slot: self.slot, dci, at: at as u32, length: length as u32 }).map(|n| n as usize)
     }
 
     fn buffer(&mut self) -> &mut [u8] {
@@ -310,6 +340,8 @@ impl Driver {
                 // it handed out before is gone, and here is the buffer.
                 // (Another controller's sticks stay: its usb runs on.)
                 self.buses[from].restarted = false;
+                // A new usb: asked again whether it can lend.
+                self.buses[from].lends = true;
                 for n in 0..STICKS {
                     let Some(stick) = self.sticks[n].take_if(|s| controllers::of(s.device.slot) == from) else { continue };
                     if self.disk == Some(n) {
@@ -646,16 +678,55 @@ impl block_service::Device for Driver {
         let slot = stick.device.slot;
         let result = stick.storage.transfer(&mut OnBus { bus, slot }, write, sector, count);
         self.pending();
-        match result {
-            Ok(()) => abi::block::OK,
-            Err(error) => {
-                println!("[usbstorage] the disk: {} sectors at {sector}: {}", if write { "writing" } else { "reading" }, error.describe());
-                match error {
-                    usb::storage::Error::Failed { key: 0x7, .. } => abi::block::READ_ONLY,
-                    _ => abi::block::IO_ERROR,
-                }
-            }
+        status_of(result, write, sector)
+    }
+
+    /// The client's memory lent to usb, mapped there for the controller
+    /// (usb-dma-1, K80): the data moves straight between the stick and
+    /// it, not through the buffer and two copies. Three asks of usb
+    /// (Lend, the command, Unlend) instead of copying up to 128 KiB.
+    fn transfer_lent(&mut self, write: bool, sector: u64, count: u32, lent: &mut Handle) -> Option<u8> {
+        let (bus, stick) = self.disk_mut()?;
+        if !bus.lends {
+            return None;
         }
+        let slot = stick.device.slot;
+        let length = count * abi::block::SECTOR as u32;
+        let seq = bus.next_seq();
+        let (answer, back) = bus.ask_giving(Message::Lend { seq, slot, length, write }, Some(*lent));
+        // The client's memory, as this program holds it now: given back
+        // with the answer (another number, perhaps), or gone with usb.
+        *lent = back.unwrap_or(0);
+        match answer {
+            Ok(1) => {}
+            Ok(_) => {
+                bus.lends = false;
+                println!("[usbstorage] usb cannot map clients' memory for its controller: requests copied");
+            }
+            Err(_) => {}
+        }
+        if answer != Ok(1) {
+            self.pending();
+            return match *lent {
+                0 => {
+                    println!("[usbstorage] the disk: a client's memory lost with usb's answer - the request failed");
+                    Some(abi::block::IO_ERROR)
+                }
+                _ => None,
+            };
+        }
+        let result = stick.storage.transfer_lent(&mut OnBus { bus, slot }, write, sector, count);
+        // Unmapped before the client hears back: after this, the
+        // controller reaches its pages no more. If usb does not answer,
+        // it is stuck or gone - gone, its mappings went with it; stuck,
+        // it starts nothing new on them (each transfer ended, or was
+        // stopped, before its answer), and its next Lend closes this one.
+        let seq = bus.next_seq();
+        if bus.ask(Message::Unlend { seq, slot }).is_err() {
+            println!("[usbstorage] usb did not take back a client's memory");
+        }
+        self.pending();
+        Some(status_of(result, write, sector))
     }
 
     fn flush(&mut self) -> u8 {
@@ -680,6 +751,20 @@ impl block_service::Device for Driver {
         // SAFETY: as in `OnBus::buffer`; the data part of it.
         let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, storage::BUFFER) };
         &mut buffer[storage::DATA..storage::DATA + length.min(storage::DATA_SIZE)]
+    }
+}
+
+/// A disk transfer's block status, its failure said - copied or lent alike.
+fn status_of(result: Result<(), usb::storage::Error>, write: bool, sector: u64) -> u8 {
+    match result {
+        Ok(()) => abi::block::OK,
+        Err(error) => {
+            println!("[usbstorage] the disk: {} sectors at {sector}: {}", if write { "writing" } else { "reading" }, error.describe());
+            match error {
+                usb::storage::Error::Failed { key: 0x7, .. } => abi::block::READ_ONLY,
+                _ => abi::block::IO_ERROR,
+            }
+        }
     }
 }
 
@@ -782,6 +867,7 @@ fn main() -> i64 {
         seq: 0,
         pending: [const { None }; PENDING],
         restarted: false,
+        lends: true,
     });
     let system = disk_channels.iter().any(Option::is_some);
     let mut driver = Driver {

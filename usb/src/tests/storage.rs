@@ -1,10 +1,10 @@
 //! USB sticks: the Bulk-Only Transport and SCSI, against `sim::Disk`.
 
-use super::sim::{make, Sim};
+use super::sim::{make, Memory, Sim, PHYSICAL};
 use super::start;
 use crate::device::{self, Attached};
-use crate::storage::{Error, OnController, Storage, SECTOR};
-use crate::xhci::{layout, trb, Controller};
+use crate::storage::{Error, OnController, Storage, Transport, SECTOR};
+use crate::xhci::{layout, trb, Controller, Failure};
 use std::vec::Vec;
 
 /// A controller with `stick` on port 1 (a USB 2 port), attached.
@@ -80,6 +80,107 @@ fn reads_and_writes_up_to_128_kib_each_across_64_kib_boundaries() {
     // Too many at once, or none.
     assert!(storage.transfer(&mut OnController { controller: &mut controller, pipes: storage.pipes }, false, 0, 257).is_err());
     assert!(storage.transfer(&mut OnController { controller: &mut controller, pipes: storage.pipes }, false, 0, 0).is_err());
+}
+
+/// Where the lent memory starts, past the controller's own: a client's,
+/// as the IOMMU maps it for the controller (usb-dma-1). 0x3000 into a
+/// 64 KiB stretch, so 128 KiB of it is three TRBs, not two.
+const LENT: usize = (layout::STORAGE_END + 0xFFFF) / 0x10000 * 0x10000 + 0x3000;
+const LENT_SIZE: usize = 128 * 1024;
+
+/// As `with`, the sim's memory long enough for `LENT`.
+fn with_lent(stick: super::sim::Device) -> (Sim, Controller<Sim>, Attached) {
+    let sim = Sim::new(4, 2);
+    sim.0.borrow_mut().memory = Memory::new(LENT + LENT_SIZE);
+    sim.plug(1, stick);
+    let mut controller = start(&sim).expect("it starts");
+    let attached = device::attach(&mut controller, 1).expect("the stick attaches");
+    (sim, controller, attached)
+}
+
+/// The transport usbstorage is, once the memory is lent: the data step
+/// at `LENT` (the bus's `bulk_at` on the mapping), everything else
+/// through the buffer. Counts the data steps it moved.
+struct Lending<'a> {
+    on: OnController<'a, Sim>,
+    steps: u32,
+}
+
+impl Transport for Lending<'_> {
+    fn bulk(&mut self, dci: u8, at: usize, length: usize) -> Result<usize, Failure> {
+        self.on.bulk(dci, at, length)
+    }
+    fn clear_stall(&mut self, dci: u8) -> Result<(), Failure> {
+        self.on.clear_stall(dci)
+    }
+    fn reset(&mut self) -> Result<(), Failure> {
+        self.on.reset()
+    }
+    fn buffer(&mut self) -> &mut [u8] {
+        self.on.buffer()
+    }
+    fn bulk_lent(&mut self, dci: u8, at: usize, length: usize) -> Result<usize, Failure> {
+        assert!(at + length <= LENT_SIZE);
+        self.steps += 1;
+        self.on.controller.bulk_at(self.on.pipes.slot, dci, PHYSICAL + (LENT + at) as u64, length)
+    }
+}
+
+fn lent(sim: &Sim, length: usize) -> std::cell::RefMut<'_, [u8]> {
+    std::cell::RefMut::map(sim.0.borrow_mut(), |s| &mut s.memory[LENT..LENT + length])
+}
+
+#[test]
+fn a_disk_request_moves_its_data_in_lent_memory_and_leaves_the_buffer_alone() {
+    let (sim, mut controller, attached) = with_lent(make::stick(4096));
+    let mut storage = started(&mut controller, &attached).unwrap();
+    let bytes = pattern(100, 256);
+    lent(&sim, bytes.len()).copy_from_slice(&bytes);
+    controller.storage_data_mut(bytes.len()).fill(0xEE);
+    let pipes = storage.pipes;
+    let mut t = Lending { on: OnController { controller: &mut controller, pipes }, steps: 0 };
+    storage.transfer_lent(&mut t, true, 100, 256).expect("written from the lent memory");
+    assert_eq!(t.steps, 1);
+    assert_eq!(disk(&sim).sectors[&100], bytes[..512]);
+    assert_eq!(disk(&sim).sectors[&355], bytes[255 * 512..]);
+    // Read back into it, zeroed first.
+    lent(&sim, bytes.len()).fill(0);
+    storage.transfer_lent(&mut t, false, 100, 256).expect("read into the lent memory");
+    assert_eq!(t.steps, 2);
+    assert_eq!(&*lent(&sim, bytes.len()), &bytes[..]);
+    // The buffer's data part was never the data: CBWs and CSWs only.
+    assert!(controller.storage_data(bytes.len()).iter().all(|&b| b == 0xEE));
+    assert!(disk(&sim).commands.ends_with(&[0x2A, 0x28]));
+}
+
+#[test]
+fn a_failed_lent_read_asks_its_reason_through_the_buffer() {
+    let (sim, mut controller, attached) = with_lent(make::stick(64));
+    let mut storage = started(&mut controller, &attached).unwrap();
+    lent(&sim, 1024).fill(0x5A);
+    let pipes = storage.pipes;
+    let mut t = Lending { on: OnController { controller: &mut controller, pipes }, steps: 0 };
+    let error = storage.transfer_lent(&mut t, false, 63, 2).unwrap_err();
+    // REQUEST SENSE's 18 bytes came through the buffer, not into the
+    // client's memory: the sim's stick refuses the read before sending
+    // any of it, so the client's memory is as it was.
+    assert_eq!(error, Error::Failed { key: 0x5, code: 0x21, qualifier: 0 });
+    assert_eq!(t.steps, 1, "only the read's data step was lent");
+    assert!(lent(&sim, 1024).iter().all(|&b| b == 0x5A));
+    // And the stick is still usable, lent or not.
+    assert!(storage.transfer_lent(&mut t, false, 63, 1).is_ok());
+    assert!(read(&mut controller, &mut storage, 63, 1).is_ok());
+}
+
+#[test]
+fn a_transport_that_cannot_lend_fails_the_request_and_the_stick_works_on() {
+    let (_, mut controller, attached) = with(make::stick(64));
+    let mut storage = started(&mut controller, &attached).unwrap();
+    let pipes = storage.pipes;
+    // OnController lends nothing (`Transport::bulk_lent`'s default).
+    let error = storage.transfer_lent(&mut OnController { controller: &mut controller, pipes }, false, 0, 1).unwrap_err();
+    assert!(matches!(error, Error::Transport(_)), "{error:?}");
+    assert!(read(&mut controller, &mut storage, 0, 1).is_ok());
 }
 
 #[test]
