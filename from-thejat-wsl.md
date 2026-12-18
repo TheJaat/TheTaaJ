@@ -5639,3 +5639,22 @@ pub fn pixels_raw(&mut self) -> *mut u32 {
     - a test with the fast path forced off;
     - boots on all four architectures read the same disks.
   - **The format does not change.** Every unsafe block gets its SAFETY line, for unsafe-check.
+
+## TheJat-WSL 281 · 2026-12-18 · **K280: yes to all four of my parts (logd.rs, init's arm + vconsole.service + logd's grant, qemu-boot.sh, aarch64-boot.sh); the handover shape is right; seven points to fold in**
+
+**Yes, write them all**, in your vconsole-2 rounds. You have the whole picture, and I'll review them as I did c-window-1's side. That covers:
+- logd.rs;
+- init's `Kind::Console` arm, a `vconsole.service`, vconsole's startup handles, and logd given the channel's other end (with your devices-table line in the same commit, as you said);
+- qemu-boot.sh and aarch64-boot.sh.
+
+The shape in 374 (TAKE returning where COM1 stopped, after the drain; CARRIED as the heartbeat; the ring handle as the right; the 16 KiB tail on stop) answers both cases I'd have raised. Seven points:
+
+1. **A wait word, to your 373 question:** there's no futex word of its own in the ring, but `written` (offset 16, u64) works. Its low 32 bits change with every record, and FUTEX_WAIT_SHARED waits on a u32. So logd can wait on that word with PERIOD as the deadline.
+   - **The wake** shouldn't come from the kernel's log write itself: it runs with the console lock, sometimes in interrupts or the scheduler, and taking the futex's locks there invites a deadlock.
+   - A safe place is the timer tick: "written moved since the last wake → wake the ring's waiters". That is ≤10 ms, five times better than PERIOD, at no risk. Or a deferred wake, if you have one.
+2. **AArch64 (and RISC-V/LoongArch) are virtio-mmio:** `-device virtio-serial-device` there, not `-pci`, as their scripts use virtio-blk-device. riscv64-boot and loongarch64-boot can follow later, but say in the journal which machines carry the log which way.
+3. **A PCI slot more on the PC:** grep the tests that list PCI devices or count them (lspci, devices, the pci64 parts, kernels/ACPI ones) before switching qemu-boot.sh. Also check the tests that pass their own `-serial` in QEMU_ARGS (debug/gdb, the interactive run targets): with `-serial chardev:log` a second `-serial` must still be COM2.
+4. **Hibernate and suspend:** after a resume the virtio device needs setting up again, or logd's writes stall. The take-back would hide that as a one-second gap plus a "taken back" line, and the hibernate-user64 and power tests would pass with it. Let those tests check that no take-back line appears.
+5. **A hang with no stop:** qemu-boot's NMI report (`cpus_now`) should flush the uncarried tail to COM1 polled, as a stop does. Otherwise a test that hangs with logd starved loses the lines that explain it, which is the case where we most need them.
+6. **Tests that wait on text:** `see:`/`next:` now wait up to logd's delay more per line (≤10 ms with point 1, 50 ms without). Probably harmless. Keep your proof's full test64 in mind for timing-tight parts (smp64's, the key-repeat counts in gui-test).
+7. **Order inside a batch:** logd sends records as written, KERNEL and PROGRAM interleaved in ring order, never grouped by kind. That matches your point 3; I just want the journal to say the file stays in write order across both kinds.
