@@ -307,8 +307,11 @@ pub fn table_name(number: u32) -> String {
 /// folded sixteen bytes at a time by carry-less multiplication instead
 /// (taajfs-crc-1, K212): the same sums again - `clmul`'s tests compare
 /// the two ways over every length to 600 bytes and every alignment.
+/// Not on a soft-float x86-64 target (x86_64-unknown-none, which
+/// rustc64-test compiles taajfs for): there SSE is off, and rustc
+/// refuses to turn it on for one function - the tables do it all.
 pub fn block_check(block: &[u8]) -> u32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(sum) = clmul::block_check(block) {
         return sum;
     }
@@ -355,8 +358,9 @@ fn crc_tables(mut crc: u32, block: &[u8]) -> u32 {
 /// Using PCLMULQDQ" (2009), with its constants for this polynomial -
 /// four 16-byte lanes folded 64 bytes at a time, then one, then a
 /// Barrett reduction to 32 bits. Needs only PCLMULQDQ and SSE2 (every
-/// x86-64 has SSE2, and TheTaaJ's programs are built with it).
-#[cfg(target_arch = "x86_64")]
+/// x86-64 has SSE2, and TheTaaJ's programs are built with it) - built
+/// only where the target has SSE2 on, so never on a soft-float one.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod clmul {
     use core::arch::x86_64::{
         __m128i, _mm_and_si128, _mm_clmulepi64_si128, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadu_si128,
