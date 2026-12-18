@@ -246,6 +246,36 @@ impl Audio {
     }
 }
 
+/// The whole sound's volume written to settingsd's `audio.volume`
+/// (K237, volume-kept-1), which `volumed` puts on the mixer at the next
+/// start - as `setting set` does: waited for (5 s at most), so that a
+/// change made just before switching off is on the disk (settingsd
+/// answers once the file is written). False if there is no settings
+/// service, no answer, or it refused. The `volume` command's and the
+/// settings window's Sound page's (settings-sound-1).
+pub fn keep_volume(level: u8, muted: bool) -> bool {
+    let Some(settings) = crate::services().and_then(|services| services.lookup("settings").ok()) else { return false };
+    let mut value = [0u8; 10];
+    let mut request = alloc::vec![abi::settings::SET];
+    request.extend_from_slice(KEPT_VOLUME.as_bytes());
+    request.push(b'=');
+    request.extend_from_slice(kept_volume(level, muted, &mut value).as_bytes());
+    let Ok((answer, theirs)) = crate::channel_create() else {
+        let _ = crate::close(settings);
+        return false;
+    };
+    let kept = if crate::send(settings, &request, &[theirs]).is_ok() {
+        let mut reply = [0u8; 8];
+        matches!(crate::receive_until(answer, &mut reply, &mut [], crate::ticks() + 500), Ok((1.., _)) if reply[0] == abi::settings::OK)
+    } else {
+        let _ = crate::close(theirs);
+        false
+    };
+    let _ = crate::close(answer);
+    let _ = crate::close(settings);
+    kept
+}
+
 impl Drop for Audio {
     fn drop(&mut self) {
         let _ = crate::close(self.driver);
