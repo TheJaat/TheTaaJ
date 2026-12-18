@@ -18,6 +18,8 @@ imedict = { path = "../imedict" }
 lineedit = { path = "../lineedit" }
 gfx = { path = "../gfx" }
 gui = { path = "../gui" }
+# What raceescape judges (K248's race step), host-tested apart.
+racecheck = { path = "../racecheck" }
 # The screen lock's passphrase, hashed (K125); swap's pages sealed by the
 # audited library (K183, the Era's rule for real secrets).
 crypto = { path = "../crypto", features = ["audited"] }

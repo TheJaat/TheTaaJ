@@ -908,6 +908,8 @@ DISK_PROGRAMS += tpmcheck
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
 DISK_PROGRAMS += keyring keycheck keyescape settingsescape
+# K248's race step (raceescape-1): a wait's list and a dying thread's robust list rewritten while the kernel reads them.
+DISK_PROGRAMS += raceescape
 # K106: signed programs, checked from a program.
 DISK_PROGRAMS += signcheck
 # Attributes (J111): a file's named, typed values.
@@ -2612,6 +2614,7 @@ kernel64-test:
 	cd ttf && cargo test
 	cd image && cargo test --release
 	cd gui && cargo test
+	cd racecheck && cargo test
 	cd speech && cargo test --release
 	@# gl in debug, overflow checked: --release hid an overflow (gl-2, bug 1).
 	cd gl && cargo test
