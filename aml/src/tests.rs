@@ -601,6 +601,145 @@ fn qemus_virt_prt_names_interrupts_directly() {
     assert_eq!(all.len(), 4, "{all:?}");
 }
 
+/// `_PRT` entries wiring each of `pins` of slot `slot` (0xFFFF: any
+/// function) straight to `gsi0 + pin`.
+fn prt_entries(slot: u64, pins: &[u64], gsi0: u64) -> Vec<Vec<u8>> {
+    pins.iter().map(|&p| package(4, &[int(slot << 16 | 0xFFFF), int(p), int(0), int(gsi0 + p)])).collect()
+}
+
+/// K14's bridges: a PC's root complex as many firmwares describe it.
+///
+///   Device (PCI0) { _HID PNP0A08, _BBN 0,
+///     _PRT: slot 1 -> 16-19, slot 0x1C -> 20-23, slot 0x1D -> 24-27
+///     Device (RP01) { _ADR 0x001C0000,           // root port 00:1c.0
+///       _PRT: slot 0 -> 40-43
+///       Device (USP0) { _ADR 0                   // a switch's upstream port
+///         Device (DSP2) { _ADR 0x00020000 } } }  // its downstream port 2
+///     Device (RP02) { _ADR 0x001C0001 }          // root port 00:1c.1, no _PRT
+///     Device (RP03) { _ADR 0x001D0000,           // root port 00:1d.0
+///       _PRT: slot 0 pin INTA# only -> 50 } }
+fn root_ports() -> (Interpreter, Machine) {
+    let root_prt: Vec<Vec<u8>> = [prt_entries(1, &[0, 1, 2, 3], 16), prt_entries(0x1C, &[0, 1, 2, 3], 20), prt_entries(0x1D, &[0, 1, 2, 3], 24)].concat();
+    loaded(&[scope(
+        "\\_SB_",
+        &[device(
+            "PCI0",
+            &[
+                name("_HID", int(eisa("PNP0A08"))),
+                name("_BBN", int(0)),
+                name("_PRT", package(12, &root_prt)),
+                device(
+                    "RP01",
+                    &[
+                        name("_ADR", int(0x001C_0000)),
+                        name("_PRT", package(4, &prt_entries(0, &[0, 1, 2, 3], 40))),
+                        device("USP0", &[name("_ADR", int(0)), device("DSP2", &[name("_ADR", int(0x0002_0000))])]),
+                    ],
+                ),
+                device("RP02", &[name("_ADR", int(0x001C_0001))]),
+                device("RP03", &[name("_ADR", int(0x001D_0000)), name("_PRT", package(1, &prt_entries(0, &[0], 50)))]),
+            ],
+        )],
+    )])
+}
+
+#[test]
+fn a_root_ports_own_prt_routes_what_is_behind_it() {
+    use crate::routing::{self, route_path};
+    let (mut aml, mut m) = root_ports();
+    let bridges = routing::routes(&mut aml, &mut m);
+    assert_eq!(bridges.len(), 1, "{bridges:?}");
+    let root = &bridges[0];
+    assert_eq!(root.routes.as_ref().map(Vec::len), Ok(12));
+    // Kept: the two root ports with a _PRT; not RP02, nor the switch's
+    // ports (no _PRT at them or below).
+    let kept: Vec<(&str, u32, Option<usize>)> = root.below.iter().map(|b| (b.path.as_str(), b.adr, b.routes.as_ref().map(Vec::len))).collect();
+    assert_eq!(kept, [("\\_SB_.PCI0.RP01", 0x001C_0000, Some(4)), ("\\_SB_.PCI0.RP03", 0x001D_0000, Some(1))]);
+    assert!(root.below.iter().all(|b| b.below.is_empty()), "{:?}", root.below);
+    let gsi = |path: &[(u8, u8)], device: u8, pin: u8| route_path(&bridges, 0, path, device, pin).map(|(r, _)| r.gsi);
+    let by = |path: &[(u8, u8)], device: u8, pin: u8| route_path(&bridges, 0, path, device, pin).and_then(|(_, by)| by);
+    // On the root bus: the root's _PRT, as before.
+    assert_eq!(gsi(&[], 1, 2), Some(18));
+    // Behind RP01: its own _PRT, not the swizzle (which would give the
+    // root's slot 0x1C pin 1 + 0 = 21).
+    assert_eq!(gsi(&[(0x1C, 0)], 0, 1), Some(41));
+    // Behind the switch below RP01: swizzled through the downstream port
+    // (slot 2: INTA# becomes INTC#) and the upstream port (slot 0), then
+    // RP01's _PRT for its slot 0's INTC#.
+    assert_eq!(gsi(&[(0x1C, 0), (0, 0), (2, 0)], 0, 0), Some(42));
+    // Which table said: RP01's, RP03's for INTA# only, else the root's.
+    assert_eq!(by(&[(0x1C, 0), (0, 0), (2, 0)], 0, 0), Some("\\_SB_.PCI0.RP01"));
+    assert_eq!(by(&[(0x1D, 0)], 0, 0), Some("\\_SB_.PCI0.RP03"));
+    assert_eq!(by(&[(0x1D, 0)], 0, 1), None);
+    assert_eq!(by(&[], 1, 2), None);
+    // Behind RP02, which has no _PRT: swizzled to the root (slot 0x1C,
+    // INTB# stays INTB# from slot 0) - the root's 21.
+    assert_eq!(gsi(&[(0x1C, 1)], 0, 1), Some(21));
+    // Behind RP03, whose _PRT has INTA# only: INTA# from it, INTB#
+    // swizzled on to the root (slot 0x1D INTB#: 25), as Linux does.
+    assert_eq!(gsi(&[(0x1D, 0)], 0, 0), Some(50));
+    assert_eq!(gsi(&[(0x1D, 0)], 0, 1), Some(25));
+    // A bridge the namespace does not name, in root slot 1: swizzled
+    // through (from its slot 2, INTA# becomes INTC#), then the root's
+    // slot 1 INTC#.
+    assert_eq!(gsi(&[(1, 0)], 2, 0), Some(18));
+    // A slot the root's _PRT does not have, and a bus no root bridge has.
+    assert_eq!(gsi(&[(3, 0)], 0, 0), None);
+    assert_eq!(route_path(&bridges, 7, &[], 1, 0), None);
+}
+
+/// The PC board QEMU gives (q35) names devices below its root but no
+/// bridge with a _PRT: nothing kept below, and every route as before.
+#[test]
+fn qemus_q35_has_no_bridge_prt() {
+    use crate::routing::{self, route_path};
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    aml.load(&qemu_table("q35-dsdt.aml"), &mut m).unwrap();
+    let bridges = routing::routes(&mut aml, &mut m);
+    assert!(bridges[0].below.is_empty(), "{:?}", bridges[0].below);
+    let routes = bridges[0].routes.as_ref().unwrap();
+    for slot in 0..32u8 {
+        for pin in 0..4u8 {
+            let plain = |path: &[(u8, u8)]| route_path(&bridges, 0, path, slot, pin).map(|(route, by)| (route, by.map(String::from)));
+            assert_eq!(plain(&[]), routing::find(routes, slot, pin).map(|r| (r.clone(), None)));
+            // Behind an unnamed bridge in slot 4: the swizzle, then the root's.
+            let at_root = routing::find(routes, 4, routing::swizzle(slot, pin));
+            assert_eq!(plain(&[(4, 0)]), at_root.map(|r| (r.clone(), None)));
+        }
+    }
+}
+
+/// prt-test.sh's third boot: q35 with `tools/prt-ssdt.py`'s SSDT, which
+/// gives the bridge in slot 8 a `_PRT` of its own. Every slot and pin
+/// behind it is then routed by that `_PRT` - and exactly where q35's
+/// wiring takes it, the swizzle to the root's slot 8 (the same GSI,
+/// trigger and polarity), so the devices behind it work as before.
+#[test]
+fn q35_with_the_bridge_ssdt_routes_by_the_bridge() {
+    use crate::routing::{self, route_path, swizzle};
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    aml.load(&qemu_table("q35-dsdt.aml"), &mut m).unwrap();
+    aml.load(&qemu_table("prt-bridge-ssdt.aml"), &mut m).unwrap();
+    let bridges = routing::routes(&mut aml, &mut m);
+    let root = &bridges[0];
+    let kept: Vec<(&str, u32, Option<usize>)> = root.below.iter().map(|b| (b.path.as_str(), b.adr, b.routes.as_ref().map(Vec::len))).collect();
+    assert_eq!(kept, [("\\_SB_.PCI0.PB08", 0x0008_0000, Some(124))]);
+    let routes = root.routes.as_ref().unwrap();
+    for slot in 1..32u8 {
+        for pin in 0..4u8 {
+            let (route, by) = route_path(&bridges, 0, &[(8, 0)], slot, pin).unwrap();
+            assert_eq!(by, Some("\\_SB_.PCI0.PB08"), "slot {slot} pin {pin}");
+            let swizzled = routing::find(routes, 8, swizzle(slot, pin)).unwrap();
+            assert_eq!(&route, &routing::Route { device: slot, pin, ..swizzled.clone() }, "slot {slot} pin {pin}");
+            assert!(route.level && !route.active_low, "{route:?}");
+        }
+    }
+    // Slot 0 behind it is not in the table: swizzled to the root's.
+    assert_eq!(route_path(&bridges, 0, &[(8, 0)], 0, 0).map(|(r, by)| (r.gsi, by)), Some((routing::find(routes, 8, 0).unwrap().gsi, None)));
+}
+
 #[test]
 fn a_bridge_rotates_pins_by_slot() {
     use crate::routing::swizzle;
@@ -608,4 +747,163 @@ fn a_bridge_rotates_pins_by_slot() {
     assert_eq!(swizzle(1, 0), 1);
     assert_eq!(swizzle(3, 2), 1);
     assert_eq!(swizzle(4, 3), 3);
+}
+
+// K13, prt-1: links the firmware left unset, set from _PRS by _SRS.
+
+/// An extended interrupt descriptor (`Interrupt (ResourceConsumer,
+/// Level, ActiveHigh, Shared) {lines}`, as QEMU's links have) and an
+/// End Tag.
+fn extended_irq(lines: &[u32]) -> Vec<u8> {
+    let mut d = vec![0x89, (2 + 4 * lines.len()) as u8, 0, 0x09, lines.len() as u8];
+    for line in lines {
+        d.extend_from_slice(&line.to_le_bytes());
+    }
+    d.extend_from_slice(&[0x79, 0]);
+    d
+}
+
+/// A link device as QEMU's PIIX board's LNKA-LNKD: its PIRQ register
+/// `prq` (a byte of the ISA bridge's configuration space, bit 7 set:
+/// disabled) - `_STA` 0x09 when disabled, 0x0B when not; `_CRS` the
+/// interrupt descriptor with the register's line in it, or 0 when
+/// disabled (QEMU's IQCR); `_SRS` the asked line into the register.
+/// Without `_PRS` if `prs` is empty.
+fn piix_link(n: &str, uid: u64, prq: &str, prs: &[u32]) -> Vec<u8> {
+    let and_target = |a: Vec<u8>, b: Vec<u8>| op(0x7B, &[a, b, vec![NONE]]);
+    let mut body = vec![
+        name("_HID", int(eisa("PNP0C0F"))),
+        name("_UID", int(uid)),
+        method("_STA", 0, &[if_(and_target(nm(prq), int(0x80)), &[ret(int(0x09))]), ret(int(0x0B))]),
+        method(
+            "_CRS",
+            0,
+            &[
+                store(buffer(&extended_irq(&[0])), local(0)),
+                op(0x8A, &[local(0), int(5), nm("PRRI")]),
+                if_(op(0x95, &[nm(prq), int(0x80)]), &[store(nm(prq), nm("PRRI"))]),
+                ret(local(0)),
+            ],
+        ),
+        method("_SRS", 1, &[op(0x8A, &[arg(0), int(5), nm("PRRI")]), store(nm("PRRI"), nm(prq))]),
+    ];
+    if !prs.is_empty() {
+        body.push(name("_PRS", buffer(&extended_irq(prs))));
+    }
+    device(n, &body)
+}
+
+/// `{ slot << 16 | 0xFFFF, pin, link, 0 }`
+fn link_entry(slot: u64, pin: u64, link: &str) -> Vec<u8> {
+    package(4, &[int(slot << 16 | 0xFFFF), int(pin), nm(link), int(0)])
+}
+
+/// The PCI configuration address of the ISA bridge's (00:01.0) byte
+/// `offset`, as the interpreter forms it.
+fn isa_config(offset: u64) -> u64 {
+    1 << 15 | offset
+}
+
+/// A PIIX-shaped board: PCI0 with its ISA bridge (PIRQ registers at
+/// 0x60-0x63) and LNKA-LNKD on them; `_PRT`: slot 1 INTA# LNKA, INTB#
+/// LNKB; slot 2 INTA# LNKB (a link two entries share); slot 3 LNKC;
+/// slot 4 LNKD.
+fn piix_board(lnkd_prs: &[u32]) -> Vec<Vec<u8>> {
+    let prq = |n: u8| format!("\\_SB_.PCI0.ISA_.PRQ{n}");
+    vec![scope(
+        "\\_SB_",
+        &[
+            device(
+                "PCI0",
+                &[
+                    name("_HID", int(eisa("PNP0A03"))),
+                    name("_ADR", int(0)),
+                    name(
+                        "_PRT",
+                        package(5, &[link_entry(1, 0, "LNKA"), link_entry(1, 1, "LNKB"), link_entry(2, 0, "LNKB"), link_entry(3, 0, "LNKC"), link_entry(4, 0, "LNKD")]),
+                    ),
+                    device(
+                        "ISA_",
+                        &[name("_ADR", int(0x0001_0000)), region("PIRQ", space::PCI_CONFIG, 0x60, 4), field("PIRQ", 1, &[("PRQ0", 8), ("PRQ1", 8), ("PRQ2", 8), ("PRQ3", 8)])],
+                    ),
+                ],
+            ),
+            piix_link("LNKA", 1, &prq(0), &[5, 10, 11]),
+            piix_link("LNKB", 2, &prq(1), &[5, 10, 11]),
+            piix_link("LNKC", 3, &prq(2), &[5, 10, 11]),
+            piix_link("LNKD", 4, &prq(3), lnkd_prs),
+        ],
+    )]
+}
+
+fn config_writes(m: &Machine) -> Vec<(u64, u64)> {
+    m.log.iter().filter(|(kind, sp, ..)| *kind == 'w' && *sp == space::PCI_CONFIG).map(|&(_, _, address, _, value)| (address, value)).collect()
+}
+
+/// LNKA, LNKB and LNKD disabled (0x80), LNKC on 11: the three set from
+/// {5, 10, 11} - each line's penalty counting the links already on it,
+/// LNKC's from the start - with one _SRS each, LNKB's once though two
+/// entries name it; LNKC left as it is. Before prt-1, the disabled
+/// links' _CRS (line 0) routed their slots to global interrupt 0.
+#[test]
+fn unset_links_are_set_from_prs_each_once_on_the_least_used_line() {
+    use crate::routing;
+    let (mut aml, mut m) = loaded(&piix_board(&[5, 10, 11]));
+    for (n, value) in [(0, 0x80), (1, 0x80), (2, 11), (3, 0x80)] {
+        m.values.insert((space::PCI_CONFIG, isa_config(0x60 + n)), value);
+    }
+    let bridges = routing::routes(&mut aml, &mut m);
+    let routes = bridges[0].routes.as_ref().unwrap_or_else(|e| panic!("{e:?}"));
+    let gsi = |slot, pin| routing::find(routes, slot, pin).map(|r| r.gsi);
+    // LNKA: 11 has LNKC, so of the free 5 and 10 the last listed, 10.
+    // LNKB: 10 and 11 taken, 5. LNKD: one on each, the last, 11.
+    assert_eq!([gsi(1, 0), gsi(1, 1), gsi(2, 0), gsi(3, 0), gsi(4, 0)], [Some(10), Some(5), Some(5), Some(11), Some(11)]);
+    assert!(routes.iter().all(|r| r.level && !r.active_low), "the descriptor's own signalling: level, active high: {routes:?}");
+    assert_eq!(config_writes(&m), vec![(isa_config(0x60), 10), (isa_config(0x61), 5), (isa_config(0x63), 11)], "one _SRS a link set, none for LNKC");
+    // And the firmware now says so: set links are not set again.
+    let mut again = m;
+    again.log.clear();
+    let bridges = routing::routes(&mut aml, &mut again);
+    assert_eq!(bridges[0].routes.as_ref().map(|r| r.iter().map(|r| r.gsi).collect::<Vec<_>>()), Ok(vec![10, 5, 5, 11, 11]));
+    assert!(config_writes(&again).is_empty());
+}
+
+/// A disabled link with no _PRS cannot be set: the root's routes fail
+/// with that said, rather than route to line 0.
+#[test]
+fn an_unset_link_without_prs_is_an_error_not_line_0() {
+    use crate::routing;
+    let (mut aml, mut m) = loaded(&piix_board(&[]));
+    for n in 0..4 {
+        m.values.insert((space::PCI_CONFIG, isa_config(0x60 + n)), if n == 3 { 0x80 } else { 10 });
+    }
+    let bridges = routing::routes(&mut aml, &mut m);
+    assert_eq!(bridges[0].routes, Err(Error::Type("a link left unset, with no _PRS to set it from")));
+    assert!(config_writes(&m).is_empty());
+}
+
+/// The _SRS template keeps the _PRS descriptor's form: a legacy IRQ
+/// descriptor's mask holding the line alone (flags kept, with or
+/// without the flags byte), an extended one's line alone (its resource
+/// source left out); None for a line not offered.
+#[test]
+fn the_srs_template_is_in_the_prs_descriptors_form() {
+    // IRQ (Level, ActiveLow, Shared) {3,4,5,7,9,10,11,12}
+    let mask: u16 = [3, 4, 5, 7, 9, 10, 11, 12].iter().map(|n| 1u16 << n).sum();
+    let small = [vec![0x23], mask.to_le_bytes().to_vec(), vec![0x18, 0x79, 0]].concat();
+    assert_eq!(resource::interrupt_template(&small, 11), Ok(Some(vec![0x23, 0x00, 0x08, 0x18, 0x79, 0])));
+    assert_eq!(resource::interrupt_template(&small, 6), Ok(None));
+    assert_eq!(resource::interrupt_template(&[0x22, 0x20, 0x00, 0x79, 0], 5), Ok(Some(vec![0x22, 0x20, 0x00, 0x79, 0])));
+    // An extended descriptor after an I/O port one, with a resource
+    // source index and name after its lines.
+    let io = [0x47, 0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x01];
+    let mut extended = vec![0x89, 0, 0, 0x09, 2, 16, 0, 0, 0, 17, 0, 0, 0, 0];
+    extended.extend_from_slice(b"\\_SB.LNK\0");
+    extended[1] = (extended.len() - 3) as u8;
+    let prs = [io.to_vec(), extended, vec![0x79, 0]].concat();
+    assert_eq!(resource::interrupt_template(&prs, 17), Ok(Some(vec![0x89, 6, 0, 0x09, 1, 17, 0, 0, 0, 0x79, 0])));
+    assert_eq!(resource::interrupt_template(&prs, 18), Ok(None));
+    // What it makes reads back as asked.
+    let made = resource::interrupt_template(&small, 11).unwrap().unwrap();
+    assert_eq!(resource::parse(&made), Ok(vec![Resource::Irq { lines: vec![11], level: true, active_low: true, shared: true }]));
 }

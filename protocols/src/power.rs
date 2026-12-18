@@ -12,6 +12,7 @@ pub const OP_OFF: u8 = 1;
 pub const OP_RESET: u8 = 2;
 pub const OP_BUTTON: u8 = 3;
 pub const OP_ROUTE: u8 = 12;
+pub const OP_ROUTE_PATH: u8 = 13;
 pub const OP_HIBERNATE: u8 = 4;
 pub const OP_WOKE: u8 = 5;
 pub const OP_BATTERY: u8 = 6;
@@ -159,6 +160,44 @@ impl Route {
         let device = get_u8(message, &mut at)?;
         let pin = get_u8(message, &mut at)?;
         (at == message.len()).then_some(Route { bus, device, pin })
+    }
+}
+
+/// Where a PCI pin's interrupt arrives, the bridges above it known (K14's bridges): the root bus; each PCI-to-PCI bridge from the root down, a byte each (device << 3 | function: the first on the root bus, each next on the bus behind the one before; at most abi::power::ROUTE_PATH_BRIDGES), as the kernel's device::PCI_PATH gives them; the slot on the bus behind the last; and the pin (0-3 for INTA#-INTD#). The nearest bridge with a _PRT of its own that has the slot's pin says where it goes, else the pin is swizzled on up, and at the root bus the root's _PRT says - as Route after the kernel's whole swizzle when no bridge has one. Answered as Route is: Routed, or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutePath<'a> {
+    pub bus: u8,
+    pub bridges: &'a [u8],
+    pub device: u8,
+    pub pin: u8,
+}
+
+impl<'a> RoutePath<'a> {
+    pub const OP: u8 = 13;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.bus)?;
+        put_bytes8(out, &mut at, self.bridges)?;
+        put_u8(out, &mut at, self.device)?;
+        put_u8(out, &mut at, self.pin)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let bus = get_u8(message, &mut at)?;
+        let bridges = get_bytes8(message, &mut at)?;
+        let device = get_u8(message, &mut at)?;
+        let pin = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(RoutePath { bus, bridges, device, pin })
     }
 }
 
@@ -543,6 +582,7 @@ pub enum Request<'a> {
     Reset(Reset),
     Button(Button),
     Route(Route),
+    RoutePath(RoutePath<'a>),
     Hibernate(Hibernate),
     Woke(Woke),
     Battery(Battery),
@@ -562,6 +602,7 @@ impl<'a> Request<'a> {
             Reset::OP => Reset::decode(message).map(Request::Reset),
             Button::OP => Button::decode(message).map(Request::Button),
             Route::OP => Route::decode(message).map(Request::Route),
+            RoutePath::OP => RoutePath::decode(message).map(Request::RoutePath),
             Hibernate::OP => Hibernate::decode(message).map(Request::Hibernate),
             Woke::OP => Woke::decode(message).map(Request::Woke),
             Battery::OP => Battery::decode(message).map(Request::Battery),
@@ -607,6 +648,11 @@ mod written_tests {
         assert_eq!(Route::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Route(sent)));
         assert_eq!(Route::decode(&out[..n + 1]), None);
+        let sent = RoutePath { bus: 7, bridges: b"x", device: 7, pin: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(RoutePath::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::RoutePath(sent)));
+        assert_eq!(RoutePath::decode(&out[..n + 1]), None);
         let sent = Routed { route: 0x1234_5678_9abc_def0 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Routed::decode(&out[..n]), Some(sent));

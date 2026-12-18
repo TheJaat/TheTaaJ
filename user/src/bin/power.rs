@@ -40,6 +40,10 @@ use taaj::{println, Handle};
 // idl/power.idl gives (12, after the power stack's 4 to 11). Checked
 // when built, so the two can never drift apart again.
 const _: () = assert!(power::ROUTE == protocols::power::OP_ROUTE);
+// K14's bridges' RoutePath, and the bridges it can carry: the kernel's
+// PCI_PATH says no more than the protocol's bytes8 holds.
+const _: () = assert!(power::ROUTE_PATH == protocols::power::OP_ROUTE_PATH);
+const _: () = assert!(abi::device::PATH_BRIDGES_MAX <= 255);
 
 extern crate alloc;
 
@@ -231,6 +235,14 @@ impl Firmware {
                 }
                 Err(error) => println!("[power] ACPI: {} (bus {}): no PCI routing - {error:?}", bridge.path, bridge.bus),
             }
+            // K14's bridges: those below that route their own slots.
+            let mut below: alloc::vec::Vec<&aml::routing::Below> = bridge.below.iter().collect();
+            while let Some(node) = below.pop() {
+                if let Some(routes) = &node.routes {
+                    println!("[power] ACPI: {} (a bridge, _ADR {:#x}) routes {} PCI pins itself (_PRT)", node.path, node.adr, routes.len());
+                }
+                below.extend(node.below.iter());
+            }
         }
         Some(Firmware {
             aml,
@@ -344,6 +356,29 @@ impl Firmware {
     fn route(&self, bus: u8, device: u8, pin: u8) -> Option<u64> {
         let bridge = self.routing.iter().find(|b| b.bus == bus)?;
         let route = aml::routing::find(bridge.routes.as_ref().ok()?, device, pin)?;
+        Some(abi::device::route(route.gsi, route.level, route.active_low))
+    }
+
+    /// power::ROUTE_PATH's answer (K14's bridges): the pin of slot
+    /// `device` behind `bridges` (each `device << 3 | function`, from
+    /// root bus `bus` down), the nearest bridge `_PRT` that has it
+    /// deciding (aml::routing::route_path). None for a pin past INTD#,
+    /// too many bridges, or no route.
+    fn route_path(&self, bus: u8, bridges: &[u8], device: u8, pin: u8) -> Option<u64> {
+        if pin > 3 || device > 31 || bridges.len() > abi::device::PATH_BRIDGES_MAX {
+            return None;
+        }
+        let mut path = [(0u8, 0u8); abi::device::PATH_BRIDGES_MAX];
+        for (place, &b) in path.iter_mut().zip(bridges) {
+            *place = (b >> 3, b & 7);
+        }
+        let (route, by) = aml::routing::route_path(&self.routing, bus, &path[..bridges.len()], device, pin)?;
+        // Said only when a bridge's own _PRT decided: the root's answers
+        // are Route's, said by init (prt-test.sh's third boot looks for
+        // this line).
+        if let Some(by) = by {
+            println!("[power] PCI: slot {device}'s INT{}# behind {} bridge(s) of bus {bus}: GSI {} by {by}'s own _PRT", (b'A' + pin) as char, bridges.len(), route.gsi);
+        }
         Some(abi::device::route(route.gsi, route.level, route.active_low))
     }
 
@@ -1756,6 +1791,16 @@ fn main() -> i64 {
         // K14: a PCI pin's route - answered, and nothing else done.
         if n == 4 && message[0] == power::ROUTE {
             let answer = firmware.as_ref().and_then(|f| f.route(message[1], message[2], message[3]));
+            let bytes = answer.map(u64::to_le_bytes);
+            let _ = taaj::send(requests, bytes.as_ref().map_or(&[][..], |b| &b[..]), &[]);
+            continue;
+        }
+        // K14's bridges: the same, the bridges above the pin known. A
+        // message that does not decode is answered with nothing, as a pin
+        // the firmware says nothing of: init counts one answer per question.
+        if n > 0 && message[0] == power::ROUTE_PATH {
+            let asked = protocols::power::RoutePath::decode(&message[..n]);
+            let answer = asked.and_then(|q| firmware.as_ref()?.route_path(q.bus, q.bridges, q.device, q.pin));
             let bytes = answer.map(u64::to_le_bytes);
             let _ = taaj::send(requests, bytes.as_ref().map_or(&[][..], |b| &b[..]), &[]);
             continue;

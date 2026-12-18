@@ -52,6 +52,18 @@ Where a PCI pin's interrupt arrives (K14), as the firmware's _PRT says: the bus,
 | 2 | device | u8 |
 | 3 | pin | u8 |
 
+## RoutePath (request 13)
+
+Where a PCI pin's interrupt arrives, the bridges above it known (K14's bridges): the root bus; each PCI-to-PCI bridge from the root down, a byte each (device << 3 | function: the first on the root bus, each next on the bus behind the one before; at most abi::power::ROUTE_PATH_BRIDGES), as the kernel's device::PCI_PATH gives them; the slot on the bus behind the last; and the pin (0-3 for INTA#-INTD#). The nearest bridge with a _PRT of its own that has the slot's pin says where it goes, else the pin is swizzled on up, and at the root bus the root's _PRT says - as Route after the kernel's whole swizzle when no bridge has one. Answered as Route is: Routed, or nothing.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 13 |
+| 1 | bus | u8 |
+| 2 | bridges | bytes8 |
+| after | device | u8 |
+| after | pin | u8 |
+
 ## Routed (a reply)
 
 Route's answer: abi::device::route(gsi, level, active_low) - the global system interrupt in the low 32 bits, bit 32 level-triggered, bit 33 active low.

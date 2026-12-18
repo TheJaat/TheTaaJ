@@ -143,3 +143,55 @@ fn address(d: &[u8], width: usize) -> Result<Resource, Error> {
     // Granularity (0), minimum (1), maximum (2), translation (3), length (4).
     Ok(Resource::Address { kind, min: number(1)?, max: number(2)?, translation: number(3)?, length: number(4)? })
 }
+
+/// A resource template asking for interrupt `line` alone, for a link
+/// device's `_SRS` (K13, prt-1): the first interrupt descriptor of
+/// `possible` (the link's `_PRS`) that offers the line, rewritten to
+/// hold only it, then an End Tag. Firmware's `_SRS` reads the template
+/// at the offsets of the form it gave (a legacy IRQ descriptor's mask at
+/// byte 1, an extended one's first line at byte 5 - QEMU's `CreateDWord
+/// Field (Arg0, 0x05, PRRI)`), so the form is kept, flags and all, as
+/// Linux's `acpi_pci_link_set` does. An extended descriptor's resource
+/// source is left out: a link's own interrupt has none. None if no
+/// descriptor offers the line.
+pub fn interrupt_template(possible: &[u8], line: u32) -> Result<Option<Vec<u8>>, Error> {
+    let mut at = 0;
+    while at < possible.len() {
+        let tag = possible[at];
+        let (descriptor, next) = if tag & 0x80 == 0 {
+            let length = usize::from(tag & 7);
+            (possible.get(at..at + 1 + length).ok_or(Error::Truncated)?, at + 1 + length)
+        } else {
+            let length = usize::from(u16_at(possible, at + 1)?);
+            (possible.get(at..at + 3 + length).ok_or(Error::Truncated)?, at + 3 + length)
+        };
+        let mut template = match tag {
+            // Small IRQ descriptor, with or without its flags byte.
+            0x22 | 0x23 if line < 16 && u16_at(descriptor, 1)? & (1 << line) != 0 => {
+                let mut d = descriptor.to_vec();
+                d[1..3].copy_from_slice(&(1u16 << line).to_le_bytes());
+                Some(d)
+            }
+            // Extended interrupt: flags, a count, then the lines.
+            0x89 if descriptor.len() >= 5 => {
+                let count = usize::from(descriptor[4]);
+                let offers = (0..count).map(|n| u32_at(descriptor, 5 + 4 * n)).collect::<Result<Vec<_>, _>>()?.contains(&line);
+                offers.then(|| {
+                    let mut d = alloc::vec![0x89, 6, 0, descriptor[3], 1];
+                    d.extend_from_slice(&line.to_le_bytes());
+                    d
+                })
+            }
+            _ if tag == 0x79 => return Ok(None), // End Tag
+            _ => None,
+        };
+        if let Some(d) = template.as_mut() {
+            // End Tag, checksum 0: "the template's bytes add to zero" is
+            // not asked of it (ACPI 6.4.2.9).
+            d.extend_from_slice(&[0x79, 0]);
+            return Ok(template);
+        }
+        at = next;
+    }
+    Ok(None)
+}

@@ -235,11 +235,28 @@ impl<'a> Routes<'a> {
         let mut unasked = alloc::vec::Vec::new();
         let mut asked = alloc::collections::VecDeque::new();
         for mut held in self.held.drain(..) {
-            // Behind a bridge, the pin it becomes on the root bus.
+            // Behind a bridge, the pin it becomes on the root bus (said in
+            // init's line when the answer comes).
             held.root = taaj::device::pin_at_root(held.device, held.pin);
             let (bus, slot, pin, _) = held.root.unwrap_or((held.info.bus, held.info.device, held.pin, 0));
-            let question = [abi::power::ROUTE, bus, slot, pin - 1];
-            match power.map(|power| taaj::send(power, &question, &[])) {
+            // K14's bridges: asked with the bridges above known (RoutePath),
+            // so that a bridge's own _PRT - a PC's root port, often - can
+            // say; the root bus's pin (Route) only when the kernel cannot
+            // say which bridges. Power answers both the same way.
+            let mut question = [0u8; 5 + abi::device::PATH_BRIDGES_MAX];
+            let length = match taaj::device::pci_path(held.device) {
+                Some((root, bridges, count)) => {
+                    question[..3].copy_from_slice(&[abi::power::ROUTE_PATH, root, count as u8]);
+                    question[3..3 + count].copy_from_slice(&bridges[..count]);
+                    question[3 + count..5 + count].copy_from_slice(&[held.info.device, held.pin - 1]);
+                    5 + count
+                }
+                None => {
+                    question[..4].copy_from_slice(&[abi::power::ROUTE, bus, slot, pin - 1]);
+                    4
+                }
+            };
+            match power.map(|power| taaj::send(power, &question[..length], &[])) {
                 Some(Ok(())) => asked.push_back(held),
                 _ => unasked.push(held),
             }

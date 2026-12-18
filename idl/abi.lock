@@ -484,3 +484,4 @@ keyring 5 TpmUnlock 30 &answer
 keyring 5 VolumeKey 33 user:u32 volume:bytes8 &answer
 keyring 5 WaitUnlocked 24 name:text8 &answer
 keyring 5 Answer reply status:u8 data:bytes
+power 2 RoutePath 13 bus:u8 bridges:bytes8 device:u8 pin:u8
