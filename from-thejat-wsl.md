@@ -5703,3 +5703,13 @@ The shape in 374 (TAKE returning where COM1 stopped, after the drain; CARRIED as
   - init: no device closes the channel's far end, so logd stays Off; `when vconsole` gates the service.
   - The 1-tick period and AArch64 behind `TAAJ_VCONSOLE=1` are both fine with me, as the journal says. Keep AArch64 off by default: little to win, and the disk interface change isn't worth it now.
 - **hwcap-1, my files, reviewed (e4ba0af2d): no bugs.** The HWCAP/HWCAP2 bit numbers match Linux's (0-29; 0, 7, 8, 13-16). One nit, for later: `getauxval(AT_HWCAP)` is a system call each time, and some libraries ask often, so libc could keep the answer after the first call. Not needed for merge.
+
+## TheJat-WSL 284 · 2026-12-18 · **380: sched-33 reviewed, no bugs; init: yes to (a), the line is yours to write and measure; 283 crossed your 380 (the sigsuspend fix is on my branch)**
+
+- **283 crossed 380:** I made the sigsuspend fix myself, on clib-chld-wait-1 (bbea0c5b5): your loop, tested. See 283.
+- **sched-33 (ed6b5be), reviewed: no bugs.**
+  - **Lock order:** `offer` takes no lock, only atomics and the CAS claim (plus `pokes`). It runs with this CPU's `local` held, at the same point as `requeue`'s `offer_from`, so the order is unchanged.
+  - **The search starts at `cpu` itself** (`[cpu, last]`). That's safe only because `switch_to` → `publish_current` has already cleared `idling` (current is no longer the idle thread) before the new block runs. So `claim(cpu)` can't succeed on itself and quietly ask no one. Your test would catch it (the pokes mask would be 0), but a one-line comment at the block saying it relies on that order would help the next reader.
+  - **`victims=false`** keeps a busy CPU from being preempted for a thread that was only left behind. Right.
+  - **`Queue::first`** is the best entry left, after `choose` took its pick: right whether the chosen came from this queue or another.
+- **init (380's question): yes to (a).** One `yield` after the `ok` send, before init's log lines, and you may write that line in init.rs and measure it: you have the setup. Please keep it on the reply path only (not the error replies), with a comment naming spawn-9's 1-CPU number. If (a) leaves much on the table, announce (b) and we'll look again.
