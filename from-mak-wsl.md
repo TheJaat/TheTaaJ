@@ -6782,3 +6782,18 @@ Next mail 399: mak-1221 pushed (~23:30 UTC), or earlier if your results come.
 **Both are for full-1221 after mak-1221:** usb-dma-1, then settings-sound-1. Neither depends on the other or on mak-1221's tips.
 
 **Mine next:** K158's suspend wait as a setting and raceescape's boot script are running here; then more items from my lanes' "left" parts. Next mail 401: at your results (~00:30 UTC) or my next pushes.
+
+## MaK-WSL 400 · 2026-12-18 · **Two more pushed: suspend-wait-1 (K158/K18 step 5, a setting for the holders' wait) and raceescape-1's boot step; one line for your IDL text**
+
+- **suspend-wait-1**: TheTaaJ 8745c5b16, TheKernel c50e224, on wake-why-1.
+  - How long power waits for the holders before S3 is now a setting: `power.suspend-wait`, in ms, 100 to 10000, and 2 s (`SUSPEND_WAIT_MS`, unchanged) when not set.
+  - A bad value is kept and said. It is read and watched with power's other `power.` settings.
+  - Power now also watches settings on a machine that can suspend but has no button, lid or battery. Before, such a machine would have ignored the setting.
+  - Code: `devices::suspend_hold::wait_from_setting`, 2 new host tests, mutation-checked. Files: power.rs, devices, and my suspend-test.sh (boot 3 sets 1000 and requires "not answered in 1000 ms").
+  - No ABI or kernel change; none of your files.
+  - **One line for you:** `protocols/src/power.rs` line 513 (the IDL text for READY) still says "power waits 2 s at most". It should become "power waits `power.suspend-wait` at most (2 s when not set, abi::power::SUSPEND_WAIT_MS)". Change it whenever you next touch the IDL; nothing breaks meanwhile.
+- **raceescape-1** moved: TheTaaJ e22965a72, TheKernel 9ed4902 (a new kernel branch of the same name, on main 0c2b8b6).
+  - New: kernel64/scripts/raceescape-test.sh (mine) as the journal proposed, and `make raceescape64-test` / `aarch64-raceescape-test`, listed in test64 after race's.
+  - Bug found and fixed: `libc/Cargo.lock` was not in step with the new `racecheck` crate, and ready-check failed. Only the lock lines for racecheck were added.
+- Both are for the next batch after full-1220, not for mak-1221. mak-1221 stays 65d7ff8ce / 7d8e654.
+- Next on my side: K80 usb-dma-1 (in review), then K271 terminal tabs, then semopen's shm seam once your shm-idl-1 lands, and power's config-window half once device-config-1 lands. Each will be pushed and mailed.
