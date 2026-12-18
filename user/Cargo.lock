@@ -218,6 +218,13 @@ name = "protocols"
 version = "0.1.0"
 
 [[package]]
+name = "racecheck"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "registry"
 version = "0.1.0"
 dependencies = [
@@ -333,6 +340,7 @@ dependencies = [
  "opus",
  "pkg",
  "protocols",
+ "racecheck",
  "registry",
  "ring",
  "rtl8168",

@@ -910,6 +910,8 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck keyescape settingsescape
 # The window step of the escape fuzzer (K248, displayescape-1).
 DISK_PROGRAMS += displayescape
+# K248's race step (raceescape-1): a wait's list and a dying thread's robust list rewritten while the kernel reads them.
+DISK_PROGRAMS += raceescape
 # K106: signed programs, checked from a program.
 DISK_PROGRAMS += signcheck
 # Attributes (J111): a file's named, typed values.
@@ -2677,6 +2679,7 @@ kernel64-test:
 	cd ttf && cargo test
 	cd image && cargo test --release
 	cd gui && cargo test
+	cd racecheck && cargo test
 	cd speech && cargo test --release
 	@# gl in debug, overflow checked: --release hid an overflow (gl-2, bug 1).
 	cd gl && cargo test
@@ -5400,6 +5403,32 @@ else
 	@echo "NOTE: aarch64-race-test skipped - it needs qemu-system-aarch64"
 endif
 
+# The race step of the escape fuzzer (K248, raceescape-1): a program
+# holding nothing it may use rewrites OBJECT_WAIT_FOR's list and its
+# robust list while the kernel reads them, and gives the list page back
+# under the call; no wait may succeed on an object it may not wait on,
+# and the kernel may mark only the dying thread's own lock word. Four CPUs
+# (scripts/raceescape-test.sh). The ordinary test disk, not race's own:
+# raceescape is a DISK_PROGRAM, so it is signed in /bin with its empty
+# manifest packaged, and it runs with exactly that - nothing - as
+# keyescape does.
+RACEESCAPE64_LOG   = $(BUILD_DIR)/raceescape64.log
+RACEESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/raceescape.log
+raceescape64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(RACEESCAPE64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/raceescape-test.sh x86_64 $(ISO64_IMG) $(RACEESCAPE64_LOG).disk $(RACEESCAPE64_LOG)
+	@echo "raceescape64-test passed"
+
+aarch64-raceescape-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(RACEESCAPE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/raceescape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(RACEESCAPE_A64_LOG).disk $(RACEESCAPE_A64_LOG)
+	@echo "aarch64-raceescape-test passed"
+else
+	@echo "NOTE: aarch64-raceescape-test skipped - it needs qemu-system-aarch64"
+endif
+
 # The sandbox-escape fuzzer (K248): programs handed a few handles with
 # few rights try every way past them; none may get one.
 # The view-escape fuzzer (K248's file step, escape-files-1): programs
@@ -6247,6 +6276,8 @@ TEST64_PARTS = \
 	aarch64-escape-test \
 	race64-test \
 	aarch64-race-test \
+	raceescape64-test \
+	aarch64-raceescape-test \
 	viewescape64-test \
 	aarch64-viewescape-test \
 	keyescape64-test \
