@@ -5,9 +5,12 @@
 //! times (TaajFS version 6); a file changed before its disk began
 //! keeping them shows "-". `ls --color` (K268) shows directories in
 //! bold blue and links in cyan, as GNU's ls does - escape sequences, for
-//! a terminal that reads them (`term`'s, K269). Asked for, not by
-//! itself: a program cannot tell yet whether its output is a screen, a
-//! file or a pipe, and the colours in a file would be noise.
+//! a terminal that reads them (`term`'s, K269). `--color=auto`
+//! (colour-auto-1) colours only on the screen, never into a file or a
+//! pipe, and not when NO_COLOR is set or TERM is dumb
+//! (lineedit::colour). `--color=never` turns it off, so an alias
+//! `ls='ls --color=auto'` can be overruled. With none of them, plain, as
+//! before: the boot tests read ls's output.
 //!
 //! It can, because whoever starts it hands it a channel to the file
 //! service (taaj::file_service). Without one it has no files to list:
@@ -26,15 +29,28 @@ use taaj::{eprintln, println};
 taaj::program!(main);
 
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    let line = taaj::command_line();
+    let arguments = line.arguments;
     let Some(files) = taaj::file_service() else {
         eprintln!("ls: started without the file service");
         return 2;
     };
-    // The options, first, in any order: -l, --color.
-    let options = arguments.iter().take_while(|a| *a == "-l" || *a == "--color").count();
+    // The options, first, in any order: -l, --color[=WHEN]. A `--color=`
+    // with a WHEN not known is refused, not taken for a path to list.
+    let options = arguments.iter().take_while(|a| *a == "-l" || a.starts_with("--color")).count();
     let long = arguments[..options].iter().any(|a| a == "-l");
-    let colour = arguments[..options].iter().any(|a| a == "--color");
+    let mut asked = lineedit::colour::When::Never;
+    for option in arguments[..options].iter().filter(|a| a.starts_with("--color")) {
+        // The last one wins, so an alias's choice can be overruled.
+        match lineedit::colour::when_of(option) {
+            Some(when) => asked = when,
+            None => {
+                eprintln!("ls: {option}: WHEN is always, never or auto");
+                return 2;
+            }
+        }
+    }
+    let colour = lineedit::colour::wanted(asked, taaj::output_is_screen(), &line.environment);
     let paths = &arguments[options..];
     let several = paths.len() > 1;
     let mut failed = false;

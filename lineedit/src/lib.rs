@@ -69,6 +69,7 @@
 
 extern crate alloc;
 
+pub mod colour;
 pub mod complete;
 pub mod syntax;
 
