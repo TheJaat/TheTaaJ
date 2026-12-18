@@ -2698,6 +2698,9 @@ kernel64-test:
 	@# AAC-LC (K238, aac-1): step 1, ADTS to dequantized spectra - the codebooks'
 	@# shape, frames made bit by bit read back, cut/changed/made-up frames never a panic.
 	cd aac && cargo test --release
+	@# MIDI (K242, midi-1): files made byte by byte in the tests, every cut
+	@# and changed byte of one, and garbage - refused or played, never a panic.
+	cd midi && cargo test --release
 	@# The input methods' dictionary (K234) and its generator.
 	cd imedict && cargo test
 	cd tools/mkimedict && cargo test

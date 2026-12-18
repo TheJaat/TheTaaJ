@@ -187,6 +187,10 @@ name = "mail"
 version = "0.1.0"
 
 [[package]]
+name = "midi"
+version = "0.1.0"
+
+[[package]]
 name = "mp3"
 version = "0.1.0"
 
@@ -358,6 +362,7 @@ dependencies = [
  "keyring",
  "lineedit",
  "mail",
+ "midi",
  "mp3",
  "net",
  "ntfs",

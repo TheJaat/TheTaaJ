@@ -46,6 +46,8 @@ gitwire = { path = "../gitwire" }
 mail = { path = "../mail" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
+# MIDI files for play (K242, midi-1).
+midi = { path = "../midi" }
 # K238: Opus and Ogg Opus, for play.
 opus = { path = "../opus" }
 vorbis = { path = "../vorbis" }

@@ -1,6 +1,9 @@
-//! `play FILE`: a WAV, FLAC, Ogg Opus, Ogg Vorbis, MP3 or AAC file on
-//! the sound card (TheTaaJ K48's first half; FLAC, Opus, Vorbis, MP3
-//! and AAC K238). AAC (the `aac` crate, aac-2): AAC-LC in ADTS frames
+//! `play FILE`: a WAV, FLAC, Ogg Opus, Ogg Vorbis, MP3, AAC or MIDI file
+//! on the sound card (TheTaaJ K48's first half; FLAC, Opus, Vorbis, MP3
+//! and AAC K238; MIDI K242). MIDI (midi-1): a Standard MIDI File, known
+//! by its "MThd", played by the `midi` crate's synthesizer at 48 kHz
+//! stereo - the file gathered whole first, as it is small, then rendered
+//! and sent. AAC (the `aac` crate, aac-2): AAC-LC in ADTS frames
 //! (`.aac`), known by the ADTS sync (layer 0, where MP3's is 1-3) or an
 //! ID3v2 tag before it; one to six channels and 7.1, 8-96 kHz; a
 //! damaged frame plays as silence and the next sync is found. MP3 (the `mp3` crate, k238-3): MPEG-1, 2 and 2.5 Layer III,
@@ -123,6 +126,39 @@ impl Flac {
 /// The most of an Ogg file held while a page is not yet whole: a page
 /// is at most 65307 bytes; more is not Ogg.
 const OPUS_PENDING_MOST: usize = 1 << 20;
+
+/// The most of a MIDI file read (midi-1): its events are three bytes or
+/// so each, and the `midi` crate keeps at most 2^18 - a bigger file is
+/// not one it would play.
+const MIDI_MOST: usize = 4 << 20;
+
+/// The longest a MIDI file plays: an hour. A file's times are its own
+/// to say; a song that says it lasts a day stops here.
+const MIDI_SECONDS_MOST: u64 = 3600;
+
+/// A MIDI file played (midi-1): read, rendered at 48 kHz stereo (the
+/// mixer's rate, so it needs no resampling) and sent - what it gave, or
+/// why it could not.
+fn play_midi(card: &Audio, bytes: &[u8]) -> Result<(u64, u16, usize), State> {
+    let song = midi::smf::read(bytes).map_err(|why| State::Failed(why.describe()))?;
+    let tracks = song.tracks;
+    card.start(48000, 2).map_err(State::CardFailed)?;
+    let mut player = midi::Player::new(song, 48000, MIDI_SECONDS_MOST * 48000);
+    let mut samples = alloc::vec![0i16; SAMPLES_MAX / 2];
+    let mut out = Vec::with_capacity(SAMPLES_MAX);
+    loop {
+        let frames = player.render(&mut samples);
+        if frames == 0 {
+            break;
+        }
+        out.clear();
+        for sample in &samples[..2 * frames] {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        card.samples(&out).map_err(State::CardFailed)?;
+    }
+    Ok((player.frames(), tracks, player.voices_most()))
+}
 
 /// Where each channel of an Ogg file - Vorbis's order, which Opus's
 /// mapping family 1 uses too (Vorbis I 4.3.9) - goes in the WAVE and
@@ -522,6 +558,8 @@ impl Opus {
 /// Where the reading is.
 enum State {
     Header(Vec<u8>),
+    /// A MIDI file being gathered (midi-1): played once all of it is here.
+    Midi(Vec<u8>),
     /// A WAV file's samples: `left` bytes of the data chunk still to
     /// come, `partial` the start of a frame not all here yet, and
     /// `pending` what was converted from whole frames, still to send.
@@ -570,6 +608,8 @@ fn main() -> i64 {
         if let State::Header(bytes) = &mut state {
             if bytes.is_empty() && piece.starts_with(b"fLaC") {
                 state = State::FlacHeader(Vec::new());
+            } else if bytes.is_empty() && midi::smf::is_midi(piece) {
+                state = State::Midi(Vec::new());
             } else if bytes.is_empty() && piece.starts_with(b"ID3") {
                 match id3_length(piece) {
                     Some(skip) => state = State::Tag { skip, next: Vec::new() },
@@ -610,6 +650,14 @@ fn main() -> i64 {
                 state = State::Failed("an ID3 tag, then neither FLAC, MP3 nor AAC");
                 return;
             }
+        }
+        if let State::Midi(bytes) = &mut state {
+            if bytes.len() + piece.len() > MIDI_MOST {
+                state = State::Failed("too long for a MIDI file");
+                return;
+            }
+            bytes.extend_from_slice(piece);
+            return;
         }
         if let State::Mp3(m) = &mut state {
             m.pending.extend_from_slice(piece);
@@ -783,6 +831,17 @@ fn main() -> i64 {
         eprintln!("play: {name}: {}", why.describe());
         return 1;
     }
+    // A MIDI file: all here now, played.
+    let mut midi_played = None;
+    if let State::Midi(bytes) = &state {
+        match play_midi(&card, bytes) {
+            Ok(played) => {
+                midi_played = Some(played);
+                state = State::Done;
+            }
+            Err(failed) => state = failed,
+        }
+    }
     // A FLAC file: its last frame, and what it gave.
     let mut flac_played = None;
     if let State::Flac(f) = &mut state {
@@ -873,11 +932,15 @@ fn main() -> i64 {
             eprintln!("play: {}", why.describe());
             return 1;
         }
-        State::Samples { .. } | State::Flac(_) | State::Opus(_) | State::Vorbis(_) | State::Mp3(_) | State::Aac(_) => unreachable!(),
+        State::Samples { .. } | State::Midi(_) | State::Flac(_) | State::Opus(_) | State::Vorbis(_) | State::Mp3(_) | State::Aac(_) => unreachable!(),
     }
     if let Err(why) = card.drain() {
         eprintln!("play: {}", why.describe());
         return 1;
+    }
+    if let Some((frames, tracks, voices)) = midi_played {
+        println!("play: {name}: {} ms at 48000 Hz, 2 channel(s), MIDI ({tracks} track(s), {voices} voice(s) at most), played", (frames + 24) / 48);
+        return 0;
     }
     if let Some((frames, rate, channels, damaged)) = mp3_played {
         let rate = u64::from(rate);

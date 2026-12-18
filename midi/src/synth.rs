@@ -1,0 +1,606 @@
+//! The synthesizer: the song's events at their frames, voices with
+//! their waves and envelopes, mixed to 16-bit stereo.
+
+use crate::smf::{Division, Event, Kind, Song};
+use alloc::vec::Vec;
+
+/// Voices at once: a piano piece's chords with the pedal down fit; more
+/// take the quietest releasing voice, else the oldest.
+pub const VOICES: usize = 32;
+
+/// An envelope's full level: 20 bits.
+const LEVEL_MAX: u32 = 1 << 20;
+
+/// The longest release: a note let go fades over no more than this.
+const RELEASE_MOST_MS: u32 = 3000;
+
+/// One period of a sine, 256 steps of 16 bits.
+const SINE: [i16; 256] = [
+    0, 804, 1608, 2410, 3212, 4011, 4808, 5602, 6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793,
+    12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530, 18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594,
+    23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790, 27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956,
+    30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971, 32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757,
+    32767, 32757, 32728, 32678, 32609, 32521, 32412, 32285, 32137, 31971, 31785, 31580, 31356, 31113, 30852, 30571,
+    30273, 29956, 29621, 29268, 28898, 28510, 28105, 27683, 27245, 26790, 26319, 25832, 25329, 24811, 24279, 23731,
+    23170, 22594, 22005, 21403, 20787, 20159, 19519, 18868, 18204, 17530, 16846, 16151, 15446, 14732, 14010, 13279,
+    12539, 11793, 11039, 10278, 9512, 8739, 7962, 7179, 6393, 5602, 4808, 4011, 3212, 2410, 1608, 804,
+    0, -804, -1608, -2410, -3212, -4011, -4808, -5602, -6393, -7179, -7962, -8739, -9512, -10278, -11039, -11793,
+    -12539, -13279, -14010, -14732, -15446, -16151, -16846, -17530, -18204, -18868, -19519, -20159, -20787, -21403, -22005, -22594,
+    -23170, -23731, -24279, -24811, -25329, -25832, -26319, -26790, -27245, -27683, -28105, -28510, -28898, -29268, -29621, -29956,
+    -30273, -30571, -30852, -31113, -31356, -31580, -31785, -31971, -32137, -32285, -32412, -32521, -32609, -32678, -32728, -32757,
+    -32767, -32757, -32728, -32678, -32609, -32521, -32412, -32285, -32137, -31971, -31785, -31580, -31356, -31113, -30852, -30571,
+    -30273, -29956, -29621, -29268, -28898, -28510, -28105, -27683, -27245, -26790, -26319, -25832, -25329, -24811, -24279, -23731,
+    -23170, -22594, -22005, -21403, -20787, -20159, -19519, -18868, -18204, -17530, -16846, -16151, -15446, -14732, -14010, -13279,
+    -12539, -11793, -11039, -10278, -9512, -8739, -7962, -7179, -6393, -5602, -4808, -4011, -3212, -2410, -1608, -804,
+];
+/// 2^(k/12), k = 0..12, in 16.16 fixed point: the equal-tempered
+/// semitones of an octave.
+const SEMITONE: [u32; 13] = [65536, 69433, 73562, 77936, 82570, 87480, 92682, 98193, 104032, 110218, 116772, 123715, 131072];
+
+/// A voice's wave.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wave {
+    Sine,
+    /// A sine with its second harmonic: a little brighter, for pianos.
+    Piano,
+    /// A sine with its third harmonic: a drawbar organ's hollow sound.
+    Organ,
+    Square,
+    Triangle,
+    Saw,
+    /// White noise (drums).
+    Noise,
+}
+
+/// What a voice sounds like: its wave and envelope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Sound {
+    wave: Wave,
+    attack_ms: u32,
+    decay_ms: u32,
+    /// The level held while the key is down, of 255.
+    sustain: u32,
+    release_ms: u32,
+}
+
+const fn sound(wave: Wave, attack_ms: u32, decay_ms: u32, sustain: u32, release_ms: u32) -> Sound {
+    Sound { wave, attack_ms, decay_ms, sustain, release_ms }
+}
+
+/// General MIDI's sixteen families of eight programs each, one sound
+/// a family (sound-4's design: "8 families each with one sound" - here
+/// nine sounds over the sixteen).
+fn instrument(program: u8) -> Sound {
+    const PIANO: Sound = sound(Wave::Piano, 2, 900, 40, 250);
+    const MALLETS: Sound = sound(Wave::Sine, 1, 400, 0, 300);
+    const ORGAN: Sound = sound(Wave::Organ, 8, 1, 255, 60);
+    const PLUCKED: Sound = sound(Wave::Triangle, 2, 700, 30, 200);
+    const BASS: Sound = sound(Wave::Triangle, 4, 500, 140, 120);
+    const STRINGS: Sound = sound(Wave::Saw, 120, 300, 200, 400);
+    const BRASS: Sound = sound(Wave::Square, 30, 200, 190, 150);
+    const PIPE: Sound = sound(Wave::Sine, 40, 100, 220, 180);
+    const EFFECTS: Sound = sound(Wave::Saw, 300, 600, 150, 900);
+    match program / 8 {
+        0 => PIANO,
+        1 | 14 => MALLETS,
+        2 => ORGAN,
+        3 | 13 => PLUCKED,
+        4 => BASS,
+        5 | 6 | 11 => STRINGS,
+        7 | 8 | 10 => BRASS,
+        9 => PIPE,
+        _ => EFFECTS,
+    }
+}
+
+/// Channel 10's keys (General MIDI's percussion map): a noise burst or
+/// a pitched thump, its length, and its loudness of 255. One-shot: a
+/// drum's note off is not waited for.
+fn drum(key: u8) -> (Wave, u8, u32, u32) {
+    // (wave, pitch key for a thump, decay ms, loudness)
+    match key {
+        35 | 36 => (Wave::Sine, 28, 180, 255),                     // kicks
+        41 | 43 | 45 | 47 | 48 | 50 => (Wave::Sine, key, 220, 220), // toms, at their key
+        38 | 40 => (Wave::Noise, 0, 180, 200),                     // snares
+        42 | 44 => (Wave::Noise, 0, 45, 110),                      // closed and pedal hi-hats
+        46 => (Wave::Noise, 0, 300, 120),                          // open hi-hat
+        49 | 52 | 55 | 57 => (Wave::Noise, 0, 900, 140),           // crashes, china, splash
+        51 | 53 | 59 => (Wave::Noise, 0, 500, 100),                // rides
+        _ => (Wave::Noise, 0, 120, 150),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Off,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Voice {
+    stage: Stage,
+    channel: u8,
+    key: u8,
+    velocity: u8,
+    wave: Wave,
+    /// The wave's place, a whole period 2^32.
+    phase: u32,
+    /// Added to `phase` each frame: the pitch.
+    step: u32,
+    level: u32,
+    attack_step: u32,
+    decay_step: u32,
+    sustain_level: u32,
+    release_frames: u32,
+    release_step: u32,
+    /// Let go while the pedal was down: released when it comes up.
+    held: bool,
+    drum: bool,
+    /// A drum's loudness, of 255 (1 for others: not used).
+    loudness: u32,
+    noise: u32,
+    /// When it started, to take the oldest when all are busy.
+    age: u64,
+}
+
+const QUIET: Voice = Voice {
+    stage: Stage::Off,
+    channel: 0,
+    key: 0,
+    velocity: 0,
+    wave: Wave::Sine,
+    phase: 0,
+    step: 0,
+    level: 0,
+    attack_step: 0,
+    decay_step: 0,
+    sustain_level: 0,
+    release_frames: 1,
+    release_step: 0,
+    held: false,
+    drum: false,
+    loudness: 255,
+    noise: 1,
+    age: 0,
+};
+
+impl Voice {
+    fn release(&mut self) {
+        if matches!(self.stage, Stage::Off | Stage::Release) {
+            return;
+        }
+        self.stage = Stage::Release;
+        self.held = false;
+        self.release_step = (self.level / self.release_frames).max(1);
+    }
+
+    /// The envelope one frame on.
+    fn advance(&mut self) {
+        match self.stage {
+            Stage::Off | Stage::Sustain => {}
+            Stage::Attack => {
+                self.level = self.level.saturating_add(self.attack_step);
+                if self.level >= LEVEL_MAX {
+                    self.level = LEVEL_MAX;
+                    self.stage = Stage::Decay;
+                }
+            }
+            Stage::Decay => {
+                let floor = self.sustain_level;
+                self.level = self.level.saturating_sub(self.decay_step).max(floor);
+                if self.level <= floor {
+                    self.stage = if floor == 0 { Stage::Off } else { Stage::Sustain };
+                }
+            }
+            Stage::Release => {
+                self.level = self.level.saturating_sub(self.release_step);
+                if self.level == 0 {
+                    self.stage = Stage::Off;
+                }
+            }
+        }
+    }
+
+    /// The wave at its place, -32767..=32767.
+    fn wave(&mut self) -> i32 {
+        let at = |phase: u32| i32::from(SINE[(phase >> 24) as usize]);
+        let phase = self.phase;
+        self.phase = phase.wrapping_add(self.step);
+        match self.wave {
+            Wave::Sine => at(phase),
+            Wave::Piano => (at(phase) * 3 + at(phase.wrapping_mul(2))) / 4,
+            Wave::Organ => (at(phase) * 2 + at(phase.wrapping_mul(3))) / 3,
+            // Squares and saws are loud for their peak: taken down.
+            Wave::Square => {
+                if phase < 1 << 31 {
+                    16000
+                } else {
+                    -16000
+                }
+            }
+            Wave::Triangle => {
+                let t = (phase >> 16) as i32; // 0..65535
+                let rising = if t < 32768 { t } else { 65535 - t };
+                rising * 2 - 32767
+            }
+            Wave::Saw => ((phase >> 16) as i32 - 32768) * 5 / 8,
+            Wave::Noise => {
+                // xorshift32: never 0 once seeded with a non-zero word.
+                let mut x = self.noise;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                self.noise = x;
+                (x >> 16) as i32 - 32768
+            }
+        }
+    }
+}
+
+/// A channel's state: its instrument and controllers.
+#[derive(Clone, Copy, Debug)]
+struct Channel {
+    program: u8,
+    volume: u8,
+    expression: u8,
+    pan: u8,
+    pedal: bool,
+    bend: i16,
+}
+
+const FRESH: Channel = Channel { program: 0, volume: 100, expression: 127, pan: 64, pedal: false, bend: 0 };
+
+/// A song being played.
+pub struct Player {
+    events: Vec<Event>,
+    next: usize,
+    division: Division,
+    rate: u32,
+    /// The frame (from the start) and tick the tempo last changed at,
+    /// and the tempo then: an event's frame is reckoned from these, so
+    /// no rounding adds up over a long song.
+    base_frame: u64,
+    base_tick: u64,
+    tempo: u32,
+    /// Frames played.
+    frame: u64,
+    limit: u64,
+    channels: [Channel; 16],
+    voices: [Voice; VOICES],
+    started: u64,
+    most: usize,
+    /// The song's events are all done and its keys released.
+    ended: bool,
+}
+
+impl Player {
+    /// A song to be played at `rate` frames a second, for at most
+    /// `limit` frames.
+    pub fn new(song: Song, rate: u32, limit: u64) -> Player {
+        Player {
+            events: song.events,
+            next: 0,
+            division: song.division,
+            rate: rate.max(1),
+            base_frame: 0,
+            base_tick: 0,
+            // 120 beats a minute, the specification's default.
+            tempo: 500_000,
+            frame: 0,
+            limit,
+            channels: [FRESH; 16],
+            voices: [QUIET; VOICES],
+            started: 0,
+            most: 0,
+            ended: false,
+        }
+    }
+
+    /// Frames played so far.
+    pub fn frames(&self) -> u64 {
+        self.frame
+    }
+
+    /// The most voices that sounded at once.
+    pub fn voices_most(&self) -> usize {
+        self.most
+    }
+
+    /// The frame an event at `tick` falls on.
+    fn frame_of(&self, tick: u64) -> u64 {
+        let ticks = u128::from(tick.saturating_sub(self.base_tick));
+        let rate = u128::from(self.rate);
+        let frames = match self.division {
+            Division::Quarter(per_quarter) => ticks * u128::from(self.tempo) * rate / (u128::from(per_quarter) * 1_000_000),
+            // 29 is 29.97 frames a second: 30000/1001.
+            Division::Smpte { fps: 29, ticks: per_frame } => ticks * rate * 1001 / (u128::from(per_frame) * 30000),
+            Division::Smpte { fps, ticks: per_frame } => ticks * rate / (u128::from(per_frame) * u128::from(fps)),
+        };
+        self.base_frame.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX))
+    }
+
+    /// The pitch of `key` bent by `bend`, as a phase step at this rate.
+    fn step(&self, key: u8, bend: i16) -> u32 {
+        // Cents from A4 (key 69, 440 Hz); the bend is two semitones at
+        // most (the default range: RPN 0 is not read).
+        let cents = (i32::from(key) - 69) * 100 + i32::from(bend) * 200 / 8192;
+        let octave = cents.div_euclid(1200);
+        let within = cents.rem_euclid(1200) as usize;
+        let (semitone, part) = (within / 100, within % 100);
+        // Between two semitones, straight: off by at most ~1.5 cents.
+        let low = u64::from(SEMITONE[semitone]);
+        let high = u64::from(SEMITONE[semitone + 1]);
+        let ratio = low + (high - low) * part as u64 / 100;
+        // 440 Hz in millihertz, times the ratio (16.16), moved by octaves.
+        let mut millihertz = (440_000u64 * ratio) >> 16;
+        if octave >= 0 {
+            millihertz <<= octave.min(8);
+        } else {
+            millihertz >>= (-octave).min(16);
+        }
+        let step = (u128::from(millihertz) << 32) / (u128::from(self.rate) * 1000);
+        // Above half the rate it would fold back: held just under.
+        u32::try_from(step).unwrap_or(u32::MAX).min(u32::MAX / 2)
+    }
+
+    fn frames_of_ms(&self, ms: u32) -> u32 {
+        (u64::from(ms) * u64::from(self.rate) / 1000).clamp(1, u64::from(u32::MAX)) as u32
+    }
+
+    /// A voice for a new note: a quiet one; else the quietest one being
+    /// released; else the oldest.
+    fn free_voice(&mut self) -> usize {
+        if let Some(n) = self.voices.iter().position(|v| v.stage == Stage::Off) {
+            return n;
+        }
+        let releasing = self.voices.iter().enumerate().filter(|(_, v)| v.stage == Stage::Release).min_by_key(|(_, v)| v.level);
+        if let Some((n, _)) = releasing {
+            return n;
+        }
+        self.voices.iter().enumerate().min_by_key(|(_, v)| v.age).map_or(0, |(n, _)| n)
+    }
+
+    fn note_on(&mut self, channel: u8, key: u8, velocity: u8) {
+        let n = self.free_voice();
+        self.started += 1;
+        let state = self.channels[channel as usize];
+        let mut voice = QUIET;
+        voice.channel = channel;
+        voice.key = key;
+        voice.velocity = velocity;
+        voice.age = self.started;
+        voice.noise = 0x9E37_79B9 ^ (u32::from(key) << 8 | u32::from(channel)) ^ self.started as u32;
+        if voice.noise == 0 {
+            voice.noise = 1;
+        }
+        if channel == 9 {
+            let (wave, pitch, decay_ms, loudness) = drum(key);
+            voice.wave = wave;
+            voice.drum = true;
+            voice.loudness = loudness;
+            voice.step = if wave == Wave::Noise { 0 } else { self.step(pitch, 0) };
+            voice.level = LEVEL_MAX;
+            voice.stage = Stage::Decay;
+            voice.decay_step = (LEVEL_MAX / self.frames_of_ms(decay_ms)).max(1);
+            voice.release_frames = self.frames_of_ms(20);
+        } else {
+            let sound = instrument(state.program);
+            voice.wave = sound.wave;
+            voice.step = self.step(key, state.bend);
+            voice.stage = Stage::Attack;
+            voice.attack_step = (LEVEL_MAX / self.frames_of_ms(sound.attack_ms)).max(1);
+            voice.sustain_level = LEVEL_MAX / 255 * sound.sustain;
+            voice.decay_step = ((LEVEL_MAX - voice.sustain_level) / self.frames_of_ms(sound.decay_ms)).max(1);
+            voice.release_frames = self.frames_of_ms(sound.release_ms.min(RELEASE_MOST_MS));
+        }
+        self.voices[n] = voice;
+    }
+
+    fn note_off(&mut self, channel: u8, key: u8) {
+        let pedal = self.channels[channel as usize].pedal;
+        for voice in self.voices.iter_mut().filter(|v| v.channel == channel && v.key == key && !v.drum) {
+            if matches!(voice.stage, Stage::Off | Stage::Release) {
+                continue;
+            }
+            if pedal {
+                voice.held = true;
+            } else {
+                voice.release();
+            }
+        }
+    }
+
+    fn control(&mut self, channel: u8, controller: u8, value: u8) {
+        let state = &mut self.channels[channel as usize];
+        match controller {
+            7 => state.volume = value,
+            10 => state.pan = value,
+            11 => state.expression = value,
+            64 => {
+                state.pedal = value >= 64;
+                if !state.pedal {
+                    for voice in self.voices.iter_mut().filter(|v| v.channel == channel && v.held) {
+                        voice.release();
+                    }
+                }
+            }
+            // All sound off: at once.
+            120 => {
+                for voice in self.voices.iter_mut().filter(|v| v.channel == channel) {
+                    voice.stage = Stage::Off;
+                }
+            }
+            // Reset all controllers (the ones this keeps).
+            121 => {
+                state.expression = 127;
+                state.pedal = false;
+                state.bend = 0;
+                for voice in self.voices.iter_mut().filter(|v| v.channel == channel && v.held) {
+                    voice.release();
+                }
+                self.bend(channel, 0);
+            }
+            // All notes off: released (the pedal still holds them, as
+            // the specification says).
+            123 => {
+                let pedal = state.pedal;
+                for voice in self.voices.iter_mut().filter(|v| v.channel == channel && !v.drum) {
+                    if pedal {
+                        voice.held = !matches!(voice.stage, Stage::Off | Stage::Release);
+                    } else {
+                        voice.release();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bend(&mut self, channel: u8, bend: i16) {
+        self.channels[channel as usize].bend = bend;
+        for n in 0..VOICES {
+            let voice = self.voices[n];
+            if voice.channel == channel && !voice.drum && voice.stage != Stage::Off {
+                self.voices[n].step = self.step(voice.key, bend);
+            }
+        }
+    }
+
+    fn apply(&mut self, kind: Kind) {
+        match kind {
+            Kind::On(channel, key, velocity) => self.note_on(channel, key, velocity),
+            Kind::Off(channel, key) => self.note_off(channel, key),
+            Kind::Control(channel, controller, value) => self.control(channel, controller, value),
+            Kind::Program(channel, program) => self.channels[channel as usize].program = program,
+            Kind::Bend(channel, bend) => self.bend(channel, bend),
+            Kind::Tempo(_) => {}
+        }
+    }
+
+    /// One frame of every voice, mixed.
+    fn mix(&mut self) -> (i16, i16) {
+        let (mut left, mut right) = (0i64, 0i64);
+        for voice in self.voices.iter_mut() {
+            if voice.stage == Stage::Off {
+                continue;
+            }
+            let state = self.channels[voice.channel as usize];
+            let wave = i64::from(voice.wave());
+            // Loudness: the envelope (20 bits), the velocity, the
+            // channel's volume and expression (7 bits each), a drum's
+            // own (8 bits) - straight, not on a curve.
+            let mut gain = i64::from(voice.level >> 4) * i64::from(voice.velocity) * i64::from(state.volume) * i64::from(state.expression);
+            if voice.drum {
+                gain = gain * i64::from(voice.loudness) / 255;
+            }
+            // 16 + 21 bits of gain: back to 16 (127^3 is about 2^21).
+            let sample = (wave * gain) >> 37;
+            // Pan: the middle both sides at full, the ends one side.
+            let pan = i64::from(state.pan);
+            left += sample * ((127 - pan) * 2).min(127) / 127;
+            right += sample * (pan * 2).min(127) / 127;
+            voice.advance();
+        }
+        // Several voices at once: a little headroom, then held in.
+        let clamp = |v: i64| (v / 2).clamp(-32768, 32767) as i16;
+        (clamp(left), clamp(right))
+    }
+
+    /// The next frames, interleaved stereo, into `out`: how many frames
+    /// were written - 0 once the song has ended (its last event played
+    /// and every voice quiet) or reached its limit.
+    pub fn render(&mut self, out: &mut [i16]) -> usize {
+        let room = out.len() / 2;
+        let mut written = 0;
+        while written < room {
+            if self.frame >= self.limit {
+                break;
+            }
+            // The events due now.
+            while let Some(&event) = self.events.get(self.next) {
+                let at = self.frame_of(event.tick);
+                if at > self.frame {
+                    break;
+                }
+                if let Kind::Tempo(tempo) = event.kind {
+                    // Reckoned from here on at the new tempo.
+                    self.base_frame = at;
+                    self.base_tick = event.tick;
+                    self.tempo = tempo;
+                }
+                self.apply(event.kind);
+                self.next += 1;
+            }
+            if self.next >= self.events.len() && !self.ended {
+                // The song is over: what is still held is let go.
+                self.ended = true;
+                for voice in self.voices.iter_mut() {
+                    voice.release();
+                }
+            }
+            let sounding = self.voices.iter().filter(|v| v.stage != Stage::Off).count();
+            self.most = self.most.max(sounding);
+            if self.ended && sounding == 0 {
+                break;
+            }
+            // Up to the next event, the limit or the room left.
+            let until = self.events.get(self.next).map_or(u64::MAX, |e| self.frame_of(e.tick));
+            let run = (until - self.frame).min(self.limit - self.frame).min((room - written) as u64) as usize;
+            for _ in 0..run.max(1) {
+                let (l, r) = self.mix();
+                out[2 * written] = l;
+                out[2 * written + 1] = r;
+                written += 1;
+                self.frame += 1;
+            }
+        }
+        written
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::smf::{Division, Song};
+
+    fn player() -> Player {
+        Player::new(Song { format: 0, tracks: 1, division: Division::Quarter(480), events: Vec::new() }, 48000, 48000)
+    }
+
+    #[test]
+    fn a_new_note_takes_a_quiet_voice_then_the_quietest_releasing_then_the_oldest() {
+        let mut p = player();
+        for key in 0..VOICES as u8 {
+            p.note_on(0, 30 + key, 100);
+        }
+        // As if they had sounded a while: all at full level.
+        for voice in p.voices.iter_mut() {
+            voice.level = LEVEL_MAX;
+        }
+        // All busy, none releasing: the oldest is taken - made the one
+        // in the sixth place, so the test tells it from the first.
+        p.voices[5].age = 0;
+        let oldest = p.voices[5].key;
+        p.note_on(0, 100, 100);
+        assert_eq!(p.voices[5].key, 100);
+        let keys: Vec<u8> = p.voices.iter().map(|v| v.key).collect();
+        assert!(!keys.contains(&oldest) && keys.contains(&30) && keys.contains(&31));
+        // Two released, one quieter: that one is taken, not the oldest.
+        p.note_off(0, 40);
+        p.note_off(0, 41);
+        let quieter = p.voices.iter().position(|v| v.key == 41).unwrap();
+        p.voices[quieter].level = 10;
+        p.note_on(0, 101, 100);
+        let keys: Vec<u8> = p.voices.iter().map(|v| v.key).collect();
+        assert!(!keys.contains(&41) && keys.contains(&40) && keys.contains(&31) && keys.contains(&101));
+        // A voice gone quiet is taken before any of those.
+        let quiet = p.voices.iter().position(|v| v.key == 50).unwrap();
+        p.voices[quiet].stage = Stage::Off;
+        p.note_on(0, 102, 100);
+        assert_eq!(p.voices[quiet].key, 102);
+        assert!(p.voices.iter().any(|v| v.key == 40));
+    }
+}
