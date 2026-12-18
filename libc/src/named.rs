@@ -136,7 +136,11 @@ pub fn await_ready(object: &Object, waits: &impl Waits, patience: u64) -> Result
     }
 }
 
-/// One name this process has open.
+/// One semaphore this process has open. `length` 0: its name was
+/// unlinked (`forget`) or it was opened across an unlink
+/// (`insert_unnamed`); it is still open and closed by its address, but
+/// no sem_open finds it again. No real name is empty (`check_name`), so
+/// 0 never matches one.
 #[derive(Clone, Copy)]
 struct Entry {
     name: [u8; NAME_LONGEST],
@@ -173,7 +177,7 @@ impl<const N: usize> Table<N> {
 
     /// A name already open here: one more open of it, its address.
     pub fn open_again(&mut self, name: &[u8]) -> Result<Option<usize>, TableError> {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.opens > 0 && &e.name[..e.length as usize] == name) else {
+        let Some(entry) = self.entries.iter_mut().find(|e| Self::named(e, name)) else {
             return Ok(None);
         };
         entry.opens = entry.opens.checked_add(1).ok_or(TableError::TooManyOpens)?;
@@ -182,7 +186,13 @@ impl<const N: usize> Table<N> {
 
     /// Whether `name` is open here (O_CREAT|O_EXCL then fails: EEXIST).
     pub fn has(&self, name: &[u8]) -> bool {
-        self.entries.iter().any(|e| e.opens > 0 && &e.name[..e.length as usize] == name)
+        self.entries.iter().any(|e| Self::named(e, name))
+    }
+
+    /// An open entry under `name` (never an unnamed one, nor an empty
+    /// `name`).
+    fn named(entry: &Entry, name: &[u8]) -> bool {
+        entry.opens > 0 && entry.length > 0 && &entry.name[..entry.length as usize] == name
     }
 
     /// Whether a slot is free - asked before mapping, so a full table
@@ -193,7 +203,7 @@ impl<const N: usize> Table<N> {
 
     /// A name newly mapped at `address`, opened once.
     pub fn insert(&mut self, name: &[u8], address: usize) -> Result<(), TableError> {
-        if name.len() > NAME_LONGEST {
+        if name.is_empty() || name.len() > NAME_LONGEST {
             return Err(TableError::NotOurs);
         }
         let entry = self.entries.iter_mut().find(|e| e.opens == 0).ok_or(TableError::Full)?;
@@ -202,6 +212,29 @@ impl<const N: usize> Table<N> {
         entry.address = address;
         entry.opens = 1;
         Ok(())
+    }
+
+    /// A semaphore newly mapped at `address`, opened once, under no name:
+    /// sem_open's when its name may have been unlinked while it mapped
+    /// (semopen-2) - the object it has may be the old one, so a later
+    /// sem_open of the name must not find it. Closed by its address.
+    pub fn insert_unnamed(&mut self, address: usize) -> Result<(), TableError> {
+        let entry = self.entries.iter_mut().find(|e| e.opens == 0).ok_or(TableError::Full)?;
+        *entry = Entry { address, opens: 1, ..EMPTY };
+        Ok(())
+    }
+
+    /// sem_unlink's (semopen-2): the name taken off its entry, if open
+    /// here. The entry stays open under its address - POSIX: a semaphore
+    /// stays usable by those that have it open until sem_close - but a
+    /// later sem_open of the name maps again, and so finds an object made
+    /// under the name since. Whether there was one.
+    pub fn forget(&mut self, name: &[u8]) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| Self::named(e, name)) else {
+            return false;
+        };
+        entry.length = 0;
+        true
     }
 
     /// One close of the semaphore at `address`: Some(address) when it was
@@ -292,6 +325,36 @@ mod tests {
         t.entries[0].opens = u32::MAX;
         assert_eq!(t.open_again(b"a"), Err(TableError::TooManyOpens));
         assert_eq!(t.entries[0].opens, u32::MAX);
+    }
+
+    #[test]
+    fn an_unlinked_name_is_forgotten_but_its_semaphore_stays_open() {
+        let mut t: Table<3> = Table::new();
+        t.insert(b"a", 0x1000).unwrap();
+        assert_eq!(t.open_again(b"a"), Ok(Some(0x1000)));
+        assert!(t.forget(b"a"));
+        assert!(!t.forget(b"a"), "forgotten once");
+        assert!(!t.has(b"a"), "O_CREAT|O_EXCL then asks /shm");
+        assert_eq!(t.open_again(b"a"), Ok(None), "a later sem_open maps again");
+        t.insert(b"a", 0x2000).unwrap();
+        assert_eq!(t.open_again(b"a"), Ok(Some(0x2000)), "the new object, not the old");
+        assert_eq!(t.close(0x1000), Ok(None), "the old one: opened twice, closed by its address");
+        assert_eq!(t.close(0x1000), Ok(Some(0x1000)), "its last close unmaps it");
+        assert_eq!(t.open_again(b"a"), Ok(Some(0x2000)), "the new one untouched");
+        assert_eq!(t.open_again(b""), Ok(None), "no name is empty");
+    }
+
+    #[test]
+    fn an_unnamed_open_is_found_by_its_address_only() {
+        let mut t: Table<1> = Table::new();
+        t.insert_unnamed(0x3000).unwrap();
+        assert!(!t.has_room());
+        assert_eq!(t.insert_unnamed(0x4000), Err(TableError::Full));
+        assert_eq!(t.open_again(b""), Ok(None));
+        assert!(!t.has(b""));
+        assert_eq!(t.insert(b"", 0x4000), Err(TableError::NotOurs), "an empty name is never kept");
+        assert_eq!(t.close(0x3000), Ok(Some(0x3000)));
+        assert!(t.has_room());
     }
 
     /// A clock that moves on at every wait, and wake counts.
