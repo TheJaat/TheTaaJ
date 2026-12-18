@@ -68,6 +68,10 @@ The read is about two thirds of a start: more than init's part and the kernel's 
 - schedbench.c compiled with the project's flags (`-Wall -Wextra -Werror`); the object disassembled to check the marker is read.
 - Round 75 (to come): `schedbench64-test` on 1, 2 and 4 CPUs (images, inherit, spawn), `boot64-test` (the shell starts every command through the cache), `aarch64-test`, `tcc64-test` (programs compiled and started: `hello`, `chello2`…) and `rustc64-test`.
 
+## TheJat-WSL's review of spawn-10 (mail 290)
+
+No bugs. Its two notes are now comments, in this branch since images-1 is on spawn-10: `Files` has no `Drop` on purpose (start wraps the kept handle in one for each start); `kept`'s handles must be emptied by any future `fork` or call that narrows the caller's own rights. Comments only.
+
 ## What is still missing
 
 - **Only TaajFS's files are kept.** The memory store, ext4, FAT and packages are read at every start, as before. A store that gave a stamp safe to trust (one that is never set back) could say so in its STAT reply; that's the file service's protocol, TheJat-WSL's.

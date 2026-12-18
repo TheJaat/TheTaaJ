@@ -52,6 +52,11 @@ static IMAGES: crate::sync::Mutex<Images> = crate::sync::Mutex::new(Images::new(
 /// has none at all. Two threads looking up at once each get one; the one
 /// kept second is closed unused - neither was handed out before the swap
 /// decided.
+///
+/// Kept for the process's life: right while nothing narrows its own
+/// registry and no child inherits handle numbers (`fork` is ENOSYS). A
+/// call that narrows the caller's own rights (pledge-like), or a `fork`,
+/// must empty `KEPT` (TheJat-WSL's review of spawn-10, mail 290).
 pub fn kept(which: Kept) -> Option<Handle> {
     let slot = &KEPT[which as usize];
     match slot.load(Ordering::Acquire) {
