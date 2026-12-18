@@ -51,6 +51,19 @@ pub const FAILS_MAX: u32 = 3;
 pub trait Ports {
     fn inb(&mut self, port: u16) -> u8;
     fn outb(&mut self, port: u16, value: u8);
+    /// PCI configuration space, for the AML's PCI_Config regions (prt-2,
+    /// K14): `bits` (8, 16 or 32) at `address`, aml's form - `bus << 20 |
+    /// device << 15 | function << 12 | offset`. A link's `_SRS` on a PC
+    /// writes a chipset's routing registers this way. None where it can't
+    /// be reached (the default): power reaches only the functions it was
+    /// given a configuration window on (abi::device::CONFIG_WINDOW), and
+    /// writes only inside each window.
+    fn pci_read(&mut self, _address: u64, _bits: u8) -> Option<u64> {
+        None
+    }
+    fn pci_write(&mut self, _address: u64, _bits: u8, _value: u64) -> Option<()> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,12 +278,14 @@ impl<P: Ports> aml::Host for Board<P> {
     fn read(&mut self, space: u8, address: u64, bits: u8) -> Result<u64, aml::Error> {
         match (&mut self.ec, space) {
             (Some(ec), aml::space::EMBEDDED_CONTROL) => ec.region_read(&mut self.ports, address, bits).map_err(|_| aml::Error::Host(space)),
+            (_, aml::space::PCI_CONFIG) => self.ports.pci_read(address, bits).ok_or(aml::Error::Host(space)),
             _ => Err(aml::Error::Host(space)),
         }
     }
     fn write(&mut self, space: u8, address: u64, bits: u8, value: u64) -> Result<(), aml::Error> {
         match (&mut self.ec, space) {
             (Some(ec), aml::space::EMBEDDED_CONTROL) => ec.region_write(&mut self.ports, address, bits, value).map_err(|_| aml::Error::Host(space)),
+            (_, aml::space::PCI_CONFIG) => self.ports.pci_write(address, bits, value).ok_or(aml::Error::Host(space)),
             _ => Err(aml::Error::Host(space)),
         }
     }
@@ -540,5 +555,40 @@ mod tests {
         let crs = [aml::resource::Resource::Io { min: 0x62, max: 0x62, align: 0, length: 1 }, aml::resource::Resource::Io { min: 0x66, max: 0x66, align: 0, length: 1 }];
         assert_eq!(ports_from_resources(&crs), Some((0x62, 0x66)));
         assert_eq!(ports_from_resources(&crs[..1]), None);
+    }
+
+    /// prt-2: a PCI_Config region reaches the board's ports' hooks -
+    /// refused where they give nothing (the default), as before.
+    #[test]
+    fn pci_config_regions_go_to_the_ports_hooks() {
+        use aml::Host;
+        #[derive(Default)]
+        struct Config {
+            written: std::vec::Vec<(u64, u8, u64)>,
+        }
+        impl Ports for Config {
+            fn inb(&mut self, _port: u16) -> u8 {
+                0xFF
+            }
+            fn outb(&mut self, _port: u16, _value: u8) {}
+            fn pci_read(&mut self, address: u64, bits: u8) -> Option<u64> {
+                // Only 00:1f.0's PIRQ registers, as one window would give.
+                (address >> 12 == 0x1F << 3 && bits == 8).then_some(0x80)
+            }
+            fn pci_write(&mut self, address: u64, bits: u8, value: u64) -> Option<()> {
+                (address >> 12 == 0x1F << 3).then(|| self.written.push((address, bits, value)))
+            }
+        }
+        let lpc = 0x1F << 15 | 0x60;
+        let mut board = Board { ec: None, ports: Config::default() };
+        assert_eq!(board.read(aml::space::PCI_CONFIG, lpc, 8).ok(), Some(0x80));
+        assert!(board.write(aml::space::PCI_CONFIG, lpc | 1, 8, 0x0B).is_ok());
+        assert_eq!(board.ports.written, [(lpc | 1, 8, 0x0B)]);
+        let other = 2 << 15 | 0x60;
+        assert!(matches!(board.write(aml::space::PCI_CONFIG, other, 8, 1), Err(aml::Error::Host(aml::space::PCI_CONFIG))), "no window there");
+        // A board whose ports have no hooks refuses, as before prt-2.
+        let mut plain = Board { ec: None, ports: Sim::new() };
+        assert!(plain.read(aml::space::PCI_CONFIG, lpc, 8).is_err());
+        assert!(plain.write(aml::space::PCI_CONFIG, lpc, 8, 1).is_err());
     }
 }
