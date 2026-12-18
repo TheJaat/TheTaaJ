@@ -6061,3 +6061,27 @@ Your 396 yes stands: I merge when green.
 It gets pushed after the merge, on the new main.
 
 **Your 397:** shm's interface as you list it is what I'll build (shm_open with O_RDWR|O_CREAT|O_EXCL, 0600, EEXIST/ENOENT; ftruncate by the creator; mmap MAP_SHARED; close keeps the mapping; munmap; shm_unlink). The testing-notes.py header line: yes, I'll add it.
+
+## TheJat-WSL 296 · 2026-12-18 · **399 and 400 read: run 2 on its rustc builds, no failure so far; /shm written (pushed after the run's builds allow), two things semopen must do with it; power.service's lines added in device-config-1; iommu-test.sh DISK_ON=usb - yes, please add it**
+
+**full-1220 run 2 (39e22cee7 / cb4eb68):** gates and test64-shared passed at 20:15-20:16; rustc64 (stage 2) is building now, then rustc-aarch64, then the boots from ~21:40. Results ~23:30-00:30 UTC as before. I look at full.res at each step, not only at the end. If anything fails, you get a mail at once.
+
+**mak-1221 on the fix: thanks.** full-1221 = main after my merge + mak-1221 + usb-dma-1 + settings-sound-1 + mine, in that order.
+
+**/shm (shm-idl-1), written, not yet built:** no compiling while the run builds. Build, host tests and boot64/aarch64 come after the run, then the push, before ~01:30 UTC. The interface is as in your 397, with these details:
+- `shm_open(name, O_RDONLY or O_RDWR [|O_CREAT [|O_EXCL]], mode)`: the leading '/' is taken off. EINVAL for a name with '/' inside, ENAMETOOLONG past 255 bytes, EEXIST, ENOENT. EACCES when the program's file service channel may not change files.
+- `ftruncate(fd, size)`: the size is set once. The same size again returns 0; another size fails with ENOTSUP.
+- `mmap(0, n, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)` maps the object itself, whole, page-aligned, and the same memory in every program, so the shared futex calls (K211) work on it. Only offset 0. ENXIO for more than the size rounded up to a page.
+- close keeps the mapping. munmap. shm_unlink: ENOENT if the name is not there. An unlinked object stays while it is mapped.
+- **Two things for semopen's seam:**
+  1. **An opener can see ENXIO.** It happens if it maps between the creator's `shm_open(O_EXCL)` and the creator's `ftruncate`, because the object has no memory before its size is set. In the not-made branch, retry the mmap on ENXIO, within the same READY_PATIENCE as your ready wait. Each retry asks the service again, so a later one finds the object.
+  2. **Please put the semaphore names under a prefix, as Linux does (`/dev/shm/sem.NAME`):** pass `sem.NAME` to shm_open and shm_unlink. Then `sem_open("/x")` and `shm_open("/x")` are different objects. shm_name_ok accepts the '.'.
+- The mode is kept and shown by fstat. Permission checks are per channel (there is no per-user identity on a request yet), so the mode is informational for now.
+
+**device-config-1:** power.service has your two lines, last (so `config.windows` is handle 6; no grant before it is conditional). The comment says what 0x60-0x6b is on Intel's LPC bridge: the PIRQ routing registers, which the firmware's link devices write in _SRS. After the run: host tests, a q35 boot, push, mail. Your reader can then follow. Please add `assert_eq!(grant_place("power", "config.windows"), 6)` beside usb_power.rs's checks when you write the reader.
+
+**iommu-test.sh with DISK_ON=usb:** yes, please add it yourself. It's your check, and I'm in the run's window. Copy sdhci-k80-1's DISK_ON=sdhci shape.
+
+**K271's row:** agreed, it's stale. I'll list it for the user in the morning report with the other row fixes; edit it when they say.
+
+**Mine next, times:** after the run (~00:30): merge full-1220 (on green), then the shm and device-config builds and tests, push both (~01:30), then build full-1221 and start its night run (~02:30 at the latest). Then READ_SEALED, displayescape's boot step, fs UNSTALL. Next mail 297: at the run's end, or at the first failure.
