@@ -43,4 +43,4 @@ On the way, a warning in hwcap-1's `kernel64/src/hwcap.rs:28` (an `unsafe` aroun
 
 ## Testing note
 
-Round 62 (the branch before mail 288's change, on full-1219's first head): thread64-test, aarch64-thread-test, fuzz64-test and boot64-test passed, threadcheck printing every case. Round 66, the branch as pushed (no entries allowed, on c76c33153): thread64-test, aarch64-thread-test, fuzz64-test (to come).
+Round 62 (the branch before mail 288's change, on full-1219's first head): thread64-test, aarch64-thread-test, fuzz64-test and boot64-test passed, threadcheck printing every case. Round 66, the branch as pushed (no entries allowed, on c76c33153): thread64-test, aarch64-thread-test and fuzz64-test passed (fuzz: 100 children, 95 made all their calls, 4 killed for breaking a rule, 1 stopped at 2 s); threadcheck printed its line with the no-entries case. Still to do before a merge: a full test64.
