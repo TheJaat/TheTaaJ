@@ -1,0 +1,8 @@
+[package]
+name = "aac"
+version = "0.1.0"
+edition = "2021"
+description = "AAC-LC (K238), step 1: ADTS frames and AudioSpecificConfig read, raw data blocks parsed to dequantized spectral coefficients, no_std - host-tested and built to be fuzzed; the inverse MDCT and play come in step 2"
+publish = false
+
+[dependencies]
