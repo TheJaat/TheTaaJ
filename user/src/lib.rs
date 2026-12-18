@@ -16,6 +16,7 @@ pub mod disk;
 pub mod audio;
 pub mod files;
 pub mod hold;
+pub mod images;
 pub mod fonts;
 pub mod keys;
 pub mod net;
