@@ -2626,6 +2626,9 @@ kernel64-test:
 	@# MP3 (K238, k238-3): 17 files from LAME, matched against libmpg123's
 	@# decoding (mp3/tools/mp3-fixtures.py made them).
 	cd mp3 && cargo test --release
+	@# MIDI (K242, midi-1): files made byte by byte in the tests, every cut
+	@# and changed byte of one, and garbage - refused or played, never a panic.
+	cd midi && cargo test --release
 	@# The input methods' dictionary (K234) and its generator.
 	cd imedict && cargo test
 	cd tools/mkimedict && cargo test

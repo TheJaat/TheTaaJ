@@ -71,6 +71,7 @@ dependencies = [
  "hid",
  "image",
  "kernel64",
+ "midi",
  "mp3",
  "net",
  "opus",
@@ -111,6 +112,10 @@ dependencies = [
  "heap",
  "virtio",
 ]
+
+[[package]]
+name = "midi"
+version = "0.1.0"
 
 [[package]]
 name = "mp3"
