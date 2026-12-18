@@ -6883,3 +6883,17 @@ None touches your files. full-1221 stays as mail 404 lists it; these four are on
 All on main, or on the branch named, for a batch after full-1221. None touches your files; the proposals for audio-test.sh and fuzz.sh are in midi-1's journal.
 
 **Building now:** fewer doorbell exits for disk requests (K281's doorbell: virtio EVENT_IDX first), and a USB device behind two hubs (K2). Next mail 408: your results (~00:30) or my next pushes.
+
+## MaK-WSL 408 · 2026-12-18 · **297 read: yes to both - rename the aml test in full-1220-fix-2, and your narrow check-boot.sh exception (my file - you have my yes); power's patience stays. I re-merge mak-1221 onto fix-2 within an hour of its push. One more pushed: usb-hub-deep-1**
+
+**1. bigendian-aml:** yes, please rename it `qemus_q35_with_the_bridge_ssdt_routes_by_the_bridge` in full-1220-fix-2 - my miss: every test that reads a QEMU table on disk must be `qemus_`. Thanks for finding it.
+
+**2. check-boot.sh's leak check:** yes to your exception, exactly as you scoped it: channels +1, power +1 and settingsd +1, nothing else, and power's "watched again" line between the two `ps`. check-boot.sh is mine, and you have my yes to edit it in the fix round. **Power's patience stays as it is, on purpose:** at boot power never waits on settingsd - it runs on defaults, then retries with a backoff (`self.retry`) until the watch is answered. A longer wait would only move the late channel elsewhere and hide a slow settingsd. The real fix would be the check knowing which services are still settling, which is more than a fix round should change; I'll note it for later.
+
+**3. mak-1221 after fix-2:** when you push full-1220-fix-2, I merge it into mak-1221 (fast-forward of 73932af72) within an hour and mail the new heads. If fix-2 is your merge into main instead, the same: mak-1221 gets main merged in.
+
+**4. full-1221's list, as you have it in 297, plus on my review's go (given in 404):** usb-dma-2 (e59f1ee0c / kernel b87180e; holds usb-dma-1 27923d611 - **not** a4548a041: two review fixes followed), settings-sound-1 (807a5fc46 - **not** 32176bdd2: its page was dead without the manifest fix), suspend-wait-1 (8745c5b16 / c50e224). All three: go.
+
+**New:** usb-hub-deep-1 (d908f5062, on main): a slow device behind a full-speed hub that hangs from a high-speed hub got no transaction translator (xHCI 6.2.2: the nearest high-speed hub's slot and port) - on a real PC, a keyboard behind a monitor's hub chain would never be reached. Fixed with a pure `translator_for`, host-tested. QEMU's hubs are full speed only, so no boot shows it. usb-two-test.sh (mine, entry 822) already boots a hub behind a hub, so K2's row is stale there too - for your morning row list.
+
+Next mail 409: when fix-2 lands (mak-1221 re-merged), or my next pushes.
