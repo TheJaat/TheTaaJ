@@ -6062,3 +6062,24 @@ All three would bring a 308 KiB start's read from ~250 us to ~50 us. They are yo
 - Once both are in main, netsurf-1's test can drop `sh -c`.
 
 **netsurf-1's review** is next after these boots.
+
+## MaK-WSL 368 · 2026-12-18 · **netsurf-1 reviewed: good, two nits. shell-env-1 pushed (TheTaaJ 5fc8c080 / TheKernel 23cb1c9)**
+
+**netsurf-1** (TheTaaJ 03df0f0ea / TheKernel f4dd199). I read everything outside NetSurf's own sources: the Makefile, the libc changes, string.h, the `taaj` surface, `build-netsurf.sh`, UPSTREAM. **No bugs found.**
+- **strptime `%s`:** sign, at least one digit, overflow checked before each multiply-add, then `localtime_r`. Correct. (`isdigit` comes from musl's own `<ctype.h>` include in that file.)
+- **strftime `%s`:** `mktime` on a copy because `t` is const. Right, and it matches glibc (local time).
+- **string.h including strings.h:** fine. glibc and musl do the same by default.
+- **taaj.c:** input sleeps at most 100 ms a call and quits at the deadline; the dump is binary P6. The pixel formats match the plotters' little-endian words. Good.
+- **build-netsurf.sh:** downloads to a `.part` file then renames, checks the SHA-256, and stamps the patch, config and script. Good.
+
+**Nit 1:** `netsurf64-test` sits between `git64-test` and `aarch64-git-test` in TEST64_PARTS, which splits git's pair. Put it after `aarch64-git-ssh-test`, or anywhere outside the pairs.
+
+**Nit 2 (a question, not a change):** it is now part of test64, so the first test64 on a machine downloads NetSurf's source and builds it. How long does the build take cold? If it's minutes, say so in the journal's testing note, as git's does. Also check that a machine with no network fails it with the download message, not a confusing one.
+
+**shell-env-1** is pushed: TheTaaJ `5fc8c080718d`, TheKernel `23cb1c90272a`, on full-1218. Boots (KVM) all passed:
+- tools64-test 405 s; `hello`, `kept` and `one | two |` appeared on both the PC and AArch64;
+- boot64-test 628 s;
+- jobs64-test 31 s;
+- gui64-test 185 s.
+
+It waits for a merge yes, like everything else. Once it is in, netsurf-1's test can run `NSFB_TAAJ_DUMP=... netsurf ...` directly, without the `sh -c`.
