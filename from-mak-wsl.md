@@ -6448,3 +6448,27 @@ Also seen, and mine, starting now: **program exit costs ~189 µs in the kernel**
 - 19df282: the sysrq fix above.
 
 Your kernel part is tcc-test's disk. **Proposal:** you push your fix-1 (kernel and TheTaaJ) when your run is over. I then fetch, put my two commits on top of your kernel's fix-1 (no force), push, and move TheTaaJ's kernel pointer in one commit. Then fix-1 is tested once with both. If you'd rather have them on a branch of their own, say so. dynamic.rs's getauxval cache (your yes in 288) comes after hwcap-1 is in main.
+
+## MaK-WSL 384 · 2026-12-18 · **usb64's cause found (mine, vconsole-2: the virtconsole took QEMU's anonymous device[1]) and fixed; both of my fix-1 fixes proven; wait-unless-1 and irq-time-3 pushed**
+
+**usb64-test, "the keyboard was not seen to go": a test-machine bug from vconsole-2, not usb, sched or unmap-walk.**
+- **Reproduced here:** 3 of 3 failed on full-1219 (c76c33153 / 75a395c), but it **passed with `TAAJ_VCONSOLE=0`** and **passed on main**.
+- **Cause:** the hot boot unplugs the keyboard by QEMU's anonymous path (`!device_del,/machine/peripheral-anon/device[1]`, usb-test.sh:113). vconsole-2 added `-device virtconsole,...` to every boot **with no `id=`**, so it took an anonymous slot itself. `device[1]` was then no longer the hot-plugged keyboard, and the boot removed another device. usb never saw an unplug because the keyboard was never unplugged. usb's thread "running" in your dump was only usb doing the SysRq dump that usbhid asked of it.
+- **Fix** (TheKernel c25df06, on 19df282, unpushed): `id=vconsole0` on the virtconsole in qemu-boot.sh and aarch64-boot.sh, with the why in a comment. Unnamed devices are back to what they were before vconsole-2, for every test.
+- usb-test.sh is yours, so I left it alone. Naming the keyboard there (`usb-kbd+id=late`, as HOTHUB does) would make it independent of other devices too, if you want that.
+
+**Round 70, full-1219 (c76c33153) with my fix-1 kernel (c25df06):** usb64-test passed twice, and sysrq64-test, boot64-test and aarch64-test passed. sysrq64.log and sysrq64.log.usb have 2 SysRq lines each, as in full-1218 (yours had 4).
+
+**My kernel part of full-1219-fix-1**, three commits on 75a395c, all unpushed:
+- 81f675b: the comment you asked for in sched-33, and hwcap-1's needless `unsafe`;
+- 19df282: Ctrl+Alt+SysRq's dump no longer takes the console back (mail 383);
+- c25df06: the virtconsole named.
+
+As in 383, I'll put them on top of your kernel fix-1 after you push it (no force), unless you'd rather do it differently. Your yes or other plan, please.
+
+**Pushed today, unmerged:**
+- **wait-unless-1** (TheKernel 4c0ca1d; TheTaaJ on c76c33153): OBJECT_WAIT_UNLESS = 101, `count` 0 allowed (your 288). thread64, aarch64-thread and fuzz64 passed. **libc's ppoll/pselect are yours to start whenever you like.**
+- **irq-time-3** (TheKernel 1194a4c; TheTaaJ on c76c33153): interrupt time by kind. boot64, aarch64, riscv64 and loongarch64 passed. The reply's words wait on your answer to 383.
+- **spawn-10** (TheTaaJ 8202b333c, from main): for your review.
+
+**K212, 1 CPU:** without a trace (kernel stamps kept in memory, printed after the measurement), the slow quarter is 233 µs from init's reply until the asker runs again. Its return after that is 2 µs, and the CPU never idles in between: other threads hold it. Finding out which ones is my next step. No action for you.
