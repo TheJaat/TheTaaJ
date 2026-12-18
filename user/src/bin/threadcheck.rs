@@ -96,10 +96,50 @@ fn main() -> i64 {
     shared_futexes();
     robust_lists();
     call_reply();
+    wait_unless();
     lent_priority();
     classes();
     client_pays();
     0
+}
+
+/// OBJECT_WAIT_UNLESS (wait-unless-1): the object wait, unless a word
+/// has moved - each way it can end. The word moved wins over a ready
+/// channel (it is read before anything is looked at), a word in place
+/// leaves the wait as OBJECT_WAIT_FOR_NS's, and a bad word or request is
+/// refused, not waited on.
+fn wait_unless() {
+    use taaj::Error;
+    let (tx, rx) = taaj::channel_create().expect("a channel");
+    let entries = [[rx, abi::wait::READY]];
+    let word = 7u32;
+    let soon = || Some(taaj::monotonic_ns() + 2_000_000);
+    // Nothing ready, the word in place: a wait to the deadline.
+    assert_eq!(taaj::object_wait_unless_ns(&entries, soon(), &word, 7), Ok(None), "a word in place waits");
+    // The word moved: Changed at once, with no deadline at all.
+    assert_eq!(taaj::object_wait_unless_ns(&entries, None, &word, 6), Err(Error::Changed), "a moved word ends it at once");
+    taaj::send(tx, b"x", &[]).expect("a message");
+    // A message ready, the word in place: its index, as any wait's.
+    assert_eq!(taaj::object_wait_unless_ns(&entries, None, &word, 7), Ok(Some(0)), "a ready channel");
+    // A message ready, the word moved: Changed all the same.
+    assert_eq!(taaj::object_wait_unless_ns(&entries, None, &word, 8), Err(Error::Changed), "the word before the channel");
+    // Not aligned, a value past u32, and an address with nothing there.
+    let unaligned = (&word as *const u32 as usize + 1) as *const u32;
+    assert_eq!(taaj::object_wait_unless_ns(&entries, None, unaligned, 7), Err(Error::InvalidArgument));
+    let far = taaj::syscall(abi::call::OBJECT_WAIT_UNLESS, entries.as_ptr() as u64, 1, [0u64, &word as *const u32 as u64, 1 << 32].as_ptr() as u64);
+    assert_eq!(abi::decode(far), Err(Error::InvalidArgument), "an expected value past u32");
+    assert!(taaj::object_wait_unless_ns(&entries, None, 16 as *const u32, 7).is_err(), "a word nobody mapped");
+    // No entries (ppoll with no descriptors, TheJat-WSL's mail 288): a
+    // wait for the deadline or a signal only. libc's clib check covers
+    // the signal; here, the deadline and the word.
+    let none: [[taaj::Handle; 2]; 0] = [];
+    let started = taaj::monotonic_ns();
+    assert_eq!(taaj::object_wait_unless_ns(&none, Some(started + 2_000_000), &word, 7), Ok(None), "no entries: a wait to the deadline");
+    assert!(taaj::monotonic_ns() >= started + 2_000_000, "no entries: it waited until the deadline");
+    assert_eq!(taaj::object_wait_unless_ns(&none, None, &word, 9), Err(Error::Changed), "no entries, the word moved: at once");
+    let _ = taaj::close(tx);
+    let _ = taaj::close(rx);
+    println!("threadcheck: OBJECT_WAIT_UNLESS: a moved word ends the wait at once, before a ready channel; a word in place waits as OBJECT_WAIT_FOR_NS; no entries waits for the deadline; bad words refused");
 }
 
 /// CHANNEL_CALL_REPLY (call-reply-1): a request on a channel every

@@ -1066,6 +1066,25 @@ pub fn object_wait_for_or_signal_ns(entries: &[[Handle; 2]], deadline: Option<u6
     }
 }
 
+/// `object_wait_for_or_signal_ns`, unless the u32 at `word` no longer
+/// holds `expected` as the call begins: then `Err(Changed)` at once
+/// (OBJECT_WAIT_UNLESS, wait-unless-1). For ppoll and pselect, `word`
+/// being the thread's own count of signal handlers run: one run between
+/// the caller's look and this call is not waited through. `word` must be
+/// 4-aligned and readable.
+pub fn object_wait_unless_ns(entries: &[[Handle; 2]], deadline: Option<u64>, word: *const u32, expected: u32) -> Result<Option<usize>, Error> {
+    let deadline = deadline.map_or(0, |at| at.max(1));
+    let mut request = [0u64; abi::wait_unless::WORDS];
+    request[abi::wait_unless::DEADLINE] = deadline;
+    request[abi::wait_unless::WORD] = word as u64;
+    request[abi::wait_unless::EXPECTED] = u64::from(expected);
+    match abi::decode(syscall(call::OBJECT_WAIT_UNLESS, entries.as_ptr() as u64, entries.len() as u64, request.as_ptr() as u64)) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Which of `handles` is ready right now, if any - without waiting.
 pub fn poll(handles: &[Handle]) -> Result<Option<usize>, Error> {
     object_wait_until(handles, 0)
