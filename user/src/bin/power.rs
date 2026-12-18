@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_backlight, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal};
+use devices::{acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -361,6 +361,23 @@ impl Firmware {
         }
     }
 
+    /// `_BCM(level)` on `output`, each access the machine refused noted
+    /// (backlight-3): what the firmware needed that power cannot give.
+    fn set_brightness(&mut self, output: &str, levels: &acpi_backlight::Levels, level: u64) -> (Result<(), aml::Error>, alloc::vec::Vec<acpi_regions::Access>) {
+        let mut noting = acpi_regions::Noting::new(&mut self.machine);
+        let result = acpi_backlight::set(&mut self.aml, output, levels, level, &mut noting);
+        (result, noting.into_refused())
+    }
+
+    /// Each refused access in words: the space, the address, the region
+    /// the tables declare it in, and - in Intel's IGD OpRegion - the
+    /// field. The real PC's log then says what to serve (K3).
+    fn say_refused(&self, output: &str, refused: &[acpi_regions::Access]) {
+        for access in refused {
+            println!("[power] backlight: {output}: the firmware tried {}", acpi_regions::describe(&self.aml, access));
+        }
+    }
+
     /// A brightness key (backlight-1): the panel's level now read
     /// (`_BQC` - a firmware may have moved it itself), the next level in
     /// the key's direction set by `_BCM`, and said. At an end, nothing.
@@ -377,11 +394,16 @@ impl Firmware {
             println!("[power] backlight: {output}: {} at the end ({}) - left as it is", press.word(), now.map_or(alloc::string::String::from("not known"), |n| alloc::format!("{n}")));
             return;
         };
-        match acpi_backlight::set(&mut self.aml, output, &levels, next, &mut self.machine) {
+        let (result, refused) = self.set_brightness(output, &levels, next);
+        match result {
             Ok(()) => println!("[power] backlight: {output}: {} - {} to {next}", press.word(), now.map_or(alloc::string::String::from("?"), |n| alloc::format!("{n}"))),
             // Often a region power's machine doesn't serve (the graphics
-            // card's registers, an SMI port): said, so the gap is seen.
-            Err(error) => println!("[power] backlight: {output}: {} to {next} failed ({error:?})", press.word()),
+            // card's OpRegion, an SMI port): said, with each access the
+            // firmware tried (backlight-3), so the gap is seen exactly.
+            Err(error) => {
+                println!("[power] backlight: {output}: {} to {next} failed ({error:?})", press.word());
+                self.say_refused(output, &refused);
+            }
         }
     }
 
@@ -601,9 +623,13 @@ impl Firmware {
                     let moved = self.brightness_moved.iter().any(|o| *o == output);
                     let Some(level) = acpi_backlight::default_after_change(&levels, self.on_battery, battery, moved) else { continue };
                     let source = if battery { "the battery" } else { "mains" };
-                    match acpi_backlight::set(&mut self.aml, &output, &levels, level, &mut self.machine) {
+                    let (result, refused) = self.set_brightness(&output, &levels, level);
+                    match result {
                         Ok(()) => println!("[power] backlight: {output}: {level}, the default on {source}"),
-                        Err(error) => println!("[power] backlight: {output}: the default on {source} ({level}) failed ({error:?})"),
+                        Err(error) => {
+                            println!("[power] backlight: {output}: the default on {source} ({level}) failed ({error:?})");
+                            self.say_refused(&output, &refused);
+                        }
                     }
                 }
             }

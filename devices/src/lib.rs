@@ -28,6 +28,8 @@ pub mod usb_power;
 pub mod hibernate;
 pub mod power;
 pub mod acpi_backlight;
+pub mod acpi_regions;
+pub mod igd_opregion;
 pub mod acpi_battery;
 pub mod acpi_cstate;
 pub mod acpi_pstate;
