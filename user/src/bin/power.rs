@@ -331,7 +331,8 @@ impl Firmware {
     /// at its next poll - but never twice within a second, as firmware
     /// whose `_TMP` notifies its own zone would otherwise be read in a
     /// loop. True if a battery's or an adapter's status changed: the
-    /// caller reads them at once, by the same rule. Everything recorded
+    /// caller reads them at once, by the same rule. A processor's `_TPC`
+    /// changed (0x82): read and said (tstates-1). Everything recorded
     /// is taken.
     fn on_notices(&mut self, system: Option<Handle>) -> bool {
         if self.aml.notified.is_empty() {
@@ -362,6 +363,10 @@ impl Firmware {
         if asked.pstates {
             println!("[power] P-states: the firmware says the limit changed (Notify 0x80) - read again");
             say_pstates(self, system);
+        }
+        if asked.tstates {
+            println!("[power] T-states: the firmware says the throttling limit changed (Notify 0x82) - read again");
+            say_tstates(self);
         }
         notices.batteries
     }
@@ -1480,6 +1485,44 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
     }
 }
 
+/// The processors' throttling states (tstates-1, K243 with K157): each
+/// one's `_TSS`, `_PTC`, `_TPC` and `_TSD`, read and said - only said:
+/// the clock-modulation MSR is the kernel's to write, and it has no
+/// call for it yet (a word for ENERGY_INFO, to announce first). Nothing
+/// is said on a machine with no `_TSS` at all (QEMU's): T-states are a
+/// real PC's, and their absence is no news. Processors with the same
+/// states are said once.
+fn say_tstates(f: &mut Firmware) {
+    let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
+    let mut with = 0;
+    let mut said: alloc::vec::Vec<acpi_pstate::TStates> = alloc::vec::Vec::new();
+    for path in &cpus {
+        match acpi_pstate::read_tstates(&mut f.aml, path, &mut f.machine) {
+            Some(Ok(states)) => {
+                with += 1;
+                if !said.contains(&states) {
+                    println!("[power] T-states of {path}: {}", acpi_pstate::describe_tstates(&states));
+                    said.push(states);
+                }
+                match acpi_pstate::read_tsd(&mut f.aml, path, &mut f.machine) {
+                    None => {}
+                    Some(Ok(d)) if d.per_cpu() => {}
+                    Some(Ok(d)) => println!("[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software)", d.domain, d.processors),
+                    Some(Err(why)) => println!("[power] T-states of {path}: {why}"),
+                }
+            }
+            Some(Err(why)) => {
+                with += 1;
+                println!("[power] T-states of {path}: could not be read ({why})");
+            }
+            None => {}
+        }
+    }
+    if with > 0 && with < cpus.len() {
+        println!("[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
+    }
+}
+
 fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut without = 0;
@@ -1614,6 +1657,7 @@ fn main() -> i64 {
     if let Some(f) = firmware.as_mut() {
         say_cstates(f, system);
         say_pstates(f, system);
+        say_tstates(f);
     }
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -

@@ -8,7 +8,9 @@
 //! For a processor (ACPI 6.5, 5.6.6, table 5.187):
 //! - 0x80: its performance limit (`_PPC`) changed - read again;
 //! - 0x81: its idle states (`_CST`) changed - read again, and handed to
-//!   the kernel again.
+//!   the kernel again;
+//! - 0x82: its throttling limit (`_TPC`) changed - read again and said
+//!   (tstates-1; acpi_pstate's T-states).
 //! For a thermal zone (5.6.6, table 5.189; thermal-notify-1):
 //! - 0x80: its temperature changed - read now (`_TMP`);
 //! - 0x81: its trip points changed - read now (`_CRT`, `_PSV`, `_ACx`...);
@@ -22,7 +24,7 @@
 //! reads all of them each time: the batteries read at once.
 //!
 //! Anything else is dropped (a lid's 0x80 is read by `look_at_lids`
-//! after every SCI anyway; a processor's 0x82, throttling, is not read).
+//! after every SCI anyway).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -36,12 +38,14 @@ pub const ZONE_DEVICES: u64 = 0x82;
 /// A battery's, an AC adapter's.
 pub const STATUS_CHANGED: u64 = 0x80;
 pub const INFORMATION_CHANGED: u64 = 0x81;
+pub const THROTTLING_CHANGED: u64 = 0x82;
 
 /// What the processors' Notifys asked for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Processors {
     pub cstates: bool,
     pub pstates: bool,
+    pub tstates: bool,
 }
 
 /// What is watched, by path: each kind's Notifys are matched against
@@ -91,6 +95,7 @@ pub fn sort(notified: &mut Vec<(String, u64)>, watched: &Watched) -> Notices {
             match value {
                 PERFORMANCE_CHANGED => asked.processors.pstates = true,
                 POWER_CHANGED => asked.processors.cstates = true,
+                THROTTLING_CHANGED => asked.processors.tstates = true,
                 _ => {}
             }
         } else if let Some(zone) = find(watched.zones, &path) {
@@ -130,11 +135,13 @@ mod tests {
         let cpus = crate::acpi_cstate::processors(&mut aml, &mut Nothing);
         aml.evaluate("\\_SB_.CPX0.NTFY", &[Object::Integer(POWER_CHANGED)], &mut Nothing).unwrap();
         assert_eq!(aml.notified.len(), 1);
-        assert_eq!(take(&mut aml.notified, &cpus), Processors { cstates: true, pstates: false });
+        assert_eq!(take(&mut aml.notified, &cpus), Processors { cstates: true, ..Processors::default() });
         assert!(aml.notified.is_empty(), "taken, not left to grow");
         aml.evaluate("\\_SB_.CPX0.NTFY", &[Object::Integer(PERFORMANCE_CHANGED)], &mut Nothing).unwrap();
         aml.evaluate("\\_SB_.CPX0.NTFY", &[Object::Integer(PERFORMANCE_CHANGED)], &mut Nothing).unwrap();
-        assert_eq!(take(&mut aml.notified, &cpus), Processors { cstates: false, pstates: true });
+        assert_eq!(take(&mut aml.notified, &cpus), Processors { pstates: true, ..Processors::default() });
+        aml.evaluate("\\_SB_.CPX0.NTFY", &[Object::Integer(THROTTLING_CHANGED)], &mut Nothing).unwrap();
+        assert_eq!(take(&mut aml.notified, &cpus), Processors { tstates: true, ..Processors::default() });
         assert_eq!(take(&mut aml.notified, &cpus), Processors::default());
     }
 
@@ -143,7 +150,8 @@ mod tests {
         let cpus = vec![String::from("\\_SB_.CPX0")];
         let mut notified = vec![
             (String::from("\\_SB_.LID0"), 0x80),
-            (String::from("\\_SB_.CPX0"), 0x82), // a throttling limit: not read yet
+            (String::from("\\_SB_.CPX0"), 0x83), // no processor's meaning
+            (String::from("\\_SB_.CPX1"), 0x82), // not a processor power knows
             (String::from("\\_SB_.CPX1"), 0x81), // not a processor power knows
         ];
         assert_eq!(take(&mut notified, &cpus), Processors::default());
@@ -170,7 +178,7 @@ mod tests {
         ];
         let asked = sort(&mut notified, &watched);
         assert!(notified.is_empty(), "everything taken");
-        assert_eq!(asked, Notices { processors: Processors { cstates: true, pstates: false }, zones: vec![1, 0], batteries: false });
+        assert_eq!(asked, Notices { processors: Processors { cstates: true, pstates: false, tstates: false }, zones: vec![1, 0], batteries: false });
         // A battery's information, an adapter's status.
         let mut notified = vec![(s("\\_SB_.BAT0"), INFORMATION_CHANGED)];
         assert!(sort(&mut notified, &watched).batteries);

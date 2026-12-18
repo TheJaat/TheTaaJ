@@ -337,3 +337,49 @@ fn objects_compare() {
     let mut aml = firmware(&[name("ODD0", package(&[int(u64::from(u32::MAX) + 1), string("s")]))]);
     assert_eq!(aml.evaluate("\\_SB_.ODD0", &[], &mut Nothing), Ok(Object::Package(std::vec![Object::Integer(1 << 32), Object::String("s".into())])));
 }
+
+#[test]
+fn t_states_with_and_without_what_goes_with_them() {
+    // tstates-1: _TSS, _PTC, _TPC and _TSD as firmware writes them, and
+    // as it gets them wrong.
+    let state = |percent: u64| package(&[int(percent), int(percent * 30), int(5), int(percent), int(0)]);
+    let tss = || name("_TSS", package(&[state(100), state(75), state(50)]));
+    let msr = || {
+        let mut out = std::vec![0x11];
+        out.extend(sized([&[0x0A, 17][..], &[0x82, 12, 0, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x79, 0]].concat()));
+        out
+    };
+    let ptc = || name("_PTC", package(&[msr(), msr()]));
+    let tsd = |words: &[u64]| name("_TSD", package(&[package(&words.iter().map(|w| int(*w)).collect::<Vec<_>>())]));
+    let mut aml = firmware(&[
+        device("CPU0", &[tss(), ptc(), name("_TPC", int(1)), tsd(&[5, 0, 0, acpi_pstate::SW_ANY, 2])]),
+        device("CPU1", &[tss()]),
+        device("CPU2", &[tss(), ptc(), name("_TPC", string("1"))]),
+        device("CPU3", &[tss(), ptc(), failing("_TPC")]),
+        device("CPU4", &[name("_TSS", package(&[state(50), state(100)])), ptc()]),
+        device("CPU5", &[name("_TSS", package(&[state(0)]))]),
+        device("CPU6", &[tss(), name("_PTC", int(0))]),
+        device("CPU7", &[failing("_TSS")]),
+        device("CPU8", &[ptc(), failing("_TSD")]),
+    ]);
+    let host = &mut Nothing;
+    let mut read = |cpu: &str| acpi_pstate::read_tstates(&mut aml, cpu, host);
+    let t = read("\\_SB_.CPU0").unwrap().unwrap();
+    assert_eq!(t.states.iter().map(|s| s.percent).collect::<Vec<_>>(), [100, 75, 50]);
+    assert_eq!(t.registers, Some((acpi_pstate::Register::FixedHardware, acpi_pstate::Register::FixedHardware)));
+    assert_eq!(acpi_pstate::describe_tstates(&t), "100% 3000 mW, 75% 2250 mW, 50% 1500 mW (5 us); control the CPU's MSRs; _TPC 1: at most 75%");
+    let bare = read("\\_SB_.CPU1").unwrap().unwrap();
+    assert_eq!((bare.registers, bare.limit), (None, 0), "no _PTC: the processor block's register; no _TPC: all allowed");
+    assert_eq!(read("\\_SB_.CPU2").unwrap().unwrap_err(), "_TPC is not an integer");
+    assert!(read("\\_SB_.CPU3").unwrap().unwrap_err().starts_with("_TPC: "));
+    assert_eq!(read("\\_SB_.CPU4").unwrap().unwrap_err(), "_TSS's states are not each slower than the one before");
+    assert_eq!(read("\\_SB_.CPU5").unwrap().unwrap_err(), "a T-state's share of the clock is not 1-100 percent");
+    assert_eq!(read("\\_SB_.CPU6").unwrap().unwrap_err(), "_PTC is not a package");
+    assert!(read("\\_SB_.CPU7").unwrap().unwrap_err().starts_with("_TSS: "), "a _TSS that fails");
+    assert_eq!(read("\\_SB_.CPU8"), None, "no _TSS: no T-states, whatever else is there");
+
+    let mut read = |cpu: &str| acpi_pstate::read_tsd(&mut aml, cpu, host);
+    assert_eq!(read("\\_SB_.CPU0"), Some(Ok(acpi_pstate::Dependency { domain: 0, coordination: acpi_pstate::SW_ANY, processors: 2 })));
+    assert_eq!(read("\\_SB_.CPU1"), None, "no _TSD: each CPU its own");
+    assert!(read("\\_SB_.CPU8").unwrap().unwrap_err().starts_with("_TSD: "));
+}
