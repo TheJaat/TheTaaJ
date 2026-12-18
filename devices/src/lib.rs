@@ -72,6 +72,11 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind, in order: `Taken`'s counts are sized by it. Written out
+    /// by hand once as `[usize; 7]`, which a new kind (Console, K280)
+    /// overran - init panicked at its first device (vconsole-2's bug 4).
+    pub const ALL: [Kind; 8] = [Kind::Disk, Kind::Card, Kind::Usb, Kind::Gpu, Kind::Input, Kind::Audio, Kind::Test, Kind::Console];
+
     /// How many devices of this kind are driven: the first ones found.
     /// Disks: fs takes the first, and the TARGETS after it are the
     /// installer's to choose from (K12, `install.disk`, `install.disk.2`,
@@ -327,12 +332,12 @@ pub fn dma_pages(driver: &str) -> Option<u64> {
 /// `Kind::most`.
 #[derive(Debug, Default)]
 pub struct Taken {
-    counts: [usize; 7],
+    counts: [usize; Kind::ALL.len()],
 }
 
 impl Taken {
     pub const fn new() -> Taken {
-        Taken { counts: [0; 7] }
+        Taken { counts: [0; Kind::ALL.len()] }
     }
 
     /// Takes one device of `kind`: its number among those of its kind
@@ -555,6 +560,22 @@ mod tests {
         assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0, 0)))), Some("bochs"));
         assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0x80, 0)))), Some("bochs"), "bochs-display");
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_SOUND, 2)), Some("vsound"));
+    }
+
+    #[test]
+    fn every_kind_can_be_taken_as_often_as_it_is_driven() {
+        // Kind::ALL is every kind, each at its own place: a kind left out
+        // or out of order would index past Taken's counts, or share one.
+        for (place, kind) in Kind::ALL.iter().enumerate() {
+            assert_eq!(*kind as usize, place);
+        }
+        let mut taken = Taken::new();
+        for kind in Kind::ALL {
+            for number in 0..kind.most() {
+                assert_eq!(taken.take(kind), Some(number), "{kind:?}");
+            }
+            assert_eq!(taken.take(kind), None, "{kind:?}");
+        }
     }
 
     #[test]
