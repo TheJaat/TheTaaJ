@@ -2447,15 +2447,12 @@ impl Server {
         // shell), and the label from its start. The memory is sealed by
         // `Window::drag`, but this side checks what it maps, whoever made
         // it. None: not to be taken.
+        // Copied, not mapped (memrw-2, K281): at most CLIPBOARD_MAX bytes,
+        // one MEMORY_READ, where a mapping's unmap flushed its pages.
         let looked = |memory: Handle| -> Option<Vec<u8>> {
-            let base = taaj::memory_map(memory, false).ok()?;
-            // SAFETY: a read-only mapping of the object, which holds at
-            // least `length` bytes (`fits`, checked first); unmapped
-            // before this returns.
-            let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length as usize) };
-            let label = gui::drag::safe(text).then(|| gui::drag::label(text));
-            let _ = taaj::memory_unmap(base);
-            label
+            let mut text = alloc::vec![0u8; length as usize];
+            taaj::memory_read_or_map(memory, 0, &mut text).ok()?;
+            gui::drag::safe(&text).then(|| gui::drag::label(&text))
         };
         let why = match *handles {
             [memory] if self.pressed == Some(id) && self.drag.is_none() && fits(memory) && looked(memory).is_some() => {

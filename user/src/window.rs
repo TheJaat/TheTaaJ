@@ -310,10 +310,9 @@ impl Window {
         let length = text.len().min(gui::protocol::CLIPBOARD_MAX as usize);
         let memory = crate::memory_create((length.max(1) as u64).next_multiple_of(crate::page_size()))?;
         let result = (|| {
-            let base = crate::memory_map(memory, true)?;
-            // SAFETY: a fresh mapping of at least `length` bytes.
-            unsafe { base.copy_from_nonoverlapping(text.as_ptr(), length) };
-            let _ = crate::memory_unmap(base);
+            // Written, not mapped (memrw-2, K281): at most CLIPBOARD_MAX
+            // bytes, one MEMORY_WRITE into the fresh object.
+            crate::memory_write_or_map(memory, 0, &text[..length])?;
             let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
             let mut message = [0u8; 8];
             let n = Request::Copied(length as u32).encode(&mut message).ok_or(Error::InvalidArgument)?;
@@ -340,10 +339,9 @@ impl Window {
         }
         let memory = crate::memory_create((length as u64).next_multiple_of(crate::page_size()))?;
         let result = (|| {
-            let base = crate::memory_map(memory, true)?;
-            // SAFETY: a fresh mapping of at least `length` bytes.
-            unsafe { base.copy_from_nonoverlapping(text.as_ptr(), length) };
-            let _ = crate::memory_unmap(base);
+            // Written, not mapped (memrw-2, K281): at most CLIPBOARD_MAX
+            // bytes, one MEMORY_WRITE into the fresh object.
+            crate::memory_write_or_map(memory, 0, &text[..length])?;
             crate::memory_seal(memory)?;
             let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
             let mut message = [0u8; 8];
@@ -392,11 +390,11 @@ impl Window {
         let Some(memory) = self.paste.take() else { return &[] };
         let size = crate::memory_size(memory).unwrap_or(0);
         let n = (length as usize).min(size as usize).min(out.len());
-        if let Ok(base) = crate::memory_map(memory, false) {
-            // SAFETY: a mapping of at least `n` bytes (its size, checked).
-            unsafe { out.as_mut_ptr().copy_from_nonoverlapping(base, n) };
-            let _ = crate::memory_unmap(base);
-        }
+        let n = n.min(abi::MEMORY_COPY_MAX as usize);
+        // Copied, not mapped (memrw-2, K281): one MEMORY_READ. Nothing
+        // copied, nothing given: an empty paste (a failed map once gave
+        // `out`'s old bytes as the paste - memrw-2's Bugs).
+        let n = if crate::memory_read_or_map(memory, 0, &mut out[..n]).is_ok() { n } else { 0 };
         let _ = crate::close(memory);
         &out[..n]
     }
