@@ -304,6 +304,17 @@ pub struct Decoder {
     /// A dead key's mark, waiting for the next character (K234).
     dead: Option<char>,
     layout: Layout,
+    /// US in place of `layout` for now, switched by Alt+Shift
+    /// (layouts-2, `Decoder::active`).
+    second: bool,
+    /// Alt and Shift are down and nothing else was pressed since: their
+    /// release switches between `layout` and US.
+    switch_armed: bool,
+    /// Another key was pressed while Alt or Shift was down: no switch
+    /// until both are up again.
+    switch_spoiled: bool,
+    /// A switch not yet asked for by `take_switch`: from, to.
+    switched: Option<(Layout, Layout)>,
 }
 
 impl Decoder {
@@ -319,18 +330,41 @@ impl Decoder {
             alt_gr: false,
             dead: None,
             layout: Layout::Us,
+            second: false,
+            switch_armed: false,
+            switch_spoiled: false,
+            switched: None,
         }
     }
 
-    /// The layout characters are made with from now on (K116).
+    /// The layout characters are made with from now on (K116); chosen,
+    /// it is the one in use, not US (`active`).
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
+        self.second = false;
         self.alt_gr = false;
         self.dead = None;
     }
 
+    /// The layout chosen (`set_layout`), whichever is in use.
     pub fn layout(&self) -> Layout {
         self.layout
+    }
+
+    /// The layout keys make characters in now (layouts-2): the chosen
+    /// one, or US after Alt+Shift - pressed together and released with
+    /// no other key between, as xkb's `grp:alt_shift_toggle` and
+    /// Windows switch. Each chosen layout has US as its second: on
+    /// Russian, a shell command, `display layout us` included, could
+    /// not be typed at all without it. Latin layouts get it too, the
+    /// same rule everywhere (Alt+Shift alone does nothing else here).
+    pub fn active(&self) -> Layout {
+        if self.second { Layout::Us } else { self.layout }
+    }
+
+    /// The last Alt+Shift switch, once: from, to. For the display's log.
+    pub fn take_switch(&mut self) -> Option<(Layout, Layout)> {
+        self.switched.take()
     }
 
     pub fn control_held(&self) -> bool {
@@ -397,7 +431,7 @@ impl Decoder {
                 0x1D => Key::Control,
                 0x2A | 0x36 => Key::Shift,
                 0x38 => Key::Alt,
-                0x3A if self.layout.caps_is_backspace() => Key::Backspace,
+                0x3A if self.active().caps_is_backspace() => Key::Backspace,
                 0x3A => Key::CapsLock,
                 0x3B..=0x44 => Key::Function(code - 0x3B + 1),
                 0x57 => Key::Function(11),
@@ -409,16 +443,48 @@ impl Decoder {
             }
         };
 
+        // Alt+Shift's switch (layouts-2): Alt here is an Alt, not AltGr
+        // (AltGr+Shift is a level of characters in xkb).
+        let alt_gr_key = key == Key::Alt && extended && self.active().has_altgr();
+        let switch_key = key == Key::Shift || (key == Key::Alt && !alt_gr_key);
+
         match (key, code) {
             (Key::Shift, 0x2A) => self.left_shift = pressed,
             (Key::Shift, _) => self.right_shift = pressed,
             (Key::Control, _) => self.control = pressed,
+            // The right Alt let go ends both: a switch between its down
+            // and its up (US has no AltGr, Swiss German has) must not
+            // leave Alt or AltGr held for ever.
+            (Key::Alt, _) if extended && !pressed => {
+                self.alt = false;
+                self.alt_gr = false;
+            }
             // The right Alt, where the layout has AltGr: a layer of
             // characters, not Alt - AltGr+Q is '@', not ESC q.
-            (Key::Alt, _) if extended && self.layout.has_altgr() => self.alt_gr = pressed,
+            (Key::Alt, _) if alt_gr_key => self.alt_gr = pressed,
             (Key::Alt, _) => self.alt = pressed,
             (Key::CapsLock, _) if pressed => self.caps_lock = !self.caps_lock,
             _ => {}
+        }
+
+        let shift = self.left_shift || self.right_shift;
+        if pressed {
+            // Any other key with them - Alt+Shift+Tab, Alt+Shift+F4, a
+            // capital typed with Shift before Alt - or Ctrl held makes a
+            // chord, not a switch.
+            if !switch_key && (shift || self.alt) {
+                self.switch_spoiled = true;
+            }
+            self.switch_armed = switch_key && self.alt && shift && !self.control && !self.switch_spoiled;
+        } else if !shift && !self.alt {
+            self.switch_spoiled = false;
+            self.switch_armed = false;
+        } else if switch_key && core::mem::take(&mut self.switch_armed) && self.layout != Layout::Us {
+            let from = self.active();
+            self.second = !self.second;
+            self.alt_gr = false;
+            self.dead = None;
+            self.switched = Some((from, self.active()));
         }
         Some(KeyEvent { key, pressed })
     }
@@ -431,7 +497,7 @@ impl Decoder {
         // Ctrl and Alt on a non-Latin layout: the US key's character
         // (`Layout::latin_shortcuts`). AltGr is not Alt: no layout with
         // these has one.
-        let layout = if (self.control || self.alt) && self.layout.latin_shortcuts() { Layout::Us } else { self.layout };
+        let layout = if (self.control || self.alt) && self.active().latin_shortcuts() { Layout::Us } else { self.active() };
         let (plain_table, shifted_table, altgr_table) = layout.tables();
         let plain = plain_table.chars().nth(index)?;
         if plain == '\0' || plain.is_ascii_control() {
@@ -1021,6 +1087,80 @@ mod tests {
         d.set_layout(Layout::De);
         d.feed(0x1D);
         assert_eq!(press(&mut d, &[0x15])[0].key, Key::Char('z'));
+    }
+
+    #[test]
+    fn alt_shift_alone_switches_to_us_and_back() {
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Ru);
+        assert_eq!(typed(&mut d, &[0x20]), "в");
+        // Left Alt, left Shift, both let go: US, said once.
+        press(&mut d, &[0x38, 0x2A, 0xB8, 0xAA]);
+        assert_eq!((d.layout(), d.active()), (Layout::Ru, Layout::Us));
+        assert_eq!(d.take_switch(), Some((Layout::Ru, Layout::Us)));
+        assert_eq!(d.take_switch(), None);
+        assert_eq!(typed(&mut d, &[0x20, 0x17, 0x1F]), "dis");
+        // Ctrl after the switch: the US key, as before.
+        d.feed(0x1D);
+        let events = press(&mut d, &[0x2E]);
+        assert_eq!(terminal_bytes(events[0], d.control_held(), d.alt_held()).unwrap().as_bytes(), [3]);
+        press(&mut d, &[0xAE, 0x9D]);
+        // Shift first this time, and the right Alt (an Alt on both): back.
+        press(&mut d, &[0x36, 0xE0, 0x38, 0xB6, 0xE0, 0xB8]);
+        assert_eq!(d.active(), Layout::Ru);
+        assert_eq!(d.take_switch(), Some((Layout::Us, Layout::Ru)));
+        assert!(!d.alt_held(), "the right Alt let go");
+        assert_eq!(typed(&mut d, &[0x20]), "в");
+        // Ctrl and Alt on Russian again: the US keys.
+        press(&mut d, &[0x38]);
+        let events = press(&mut d, &[0x1E]);
+        assert_eq!(terminal_bytes(events[0], d.control_held(), d.alt_held()).unwrap().as_bytes(), b"\x1ba");
+        press(&mut d, &[0x9E, 0xB8]);
+        assert_eq!(d.take_switch(), None, "Alt alone is no switch");
+        // Choosing a layout makes it the one in use.
+        press(&mut d, &[0x38, 0x2A, 0xB8, 0xAA]);
+        assert_eq!(d.active(), Layout::Us);
+        d.set_layout(Layout::Ru);
+        assert_eq!(d.active(), Layout::Ru);
+    }
+
+    #[test]
+    fn alt_shift_with_another_key_is_a_chord_not_a_switch() {
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Ru);
+        // Alt+Shift+Tab, Alt+Shift+F4, Ctrl+Alt+Shift: no switch.
+        press(&mut d, &[0x38, 0x2A, 0x0F, 0x8F, 0xAA, 0xB8]);
+        press(&mut d, &[0x2A, 0x38, 0x3E, 0xBE, 0xB8, 0xAA]);
+        press(&mut d, &[0x1D, 0x38, 0x2A, 0xAA, 0xB8, 0x9D]);
+        assert_eq!((d.active(), d.take_switch()), (Layout::Ru, None));
+        // A key between the two is a chord too: Shift, a, Alt.
+        press(&mut d, &[0x2A, 0x1E, 0x9E, 0x38, 0xB8, 0xAA]);
+        // ... but Alt then Shift again alone, after the chord, switches.
+        assert_eq!(d.active(), Layout::Ru);
+        press(&mut d, &[0x38, 0x2A, 0xAA, 0xB8]);
+        assert_eq!(d.active(), Layout::Us);
+        // A PS/2 keyboard's own repeats of a held Alt keep it a switch.
+        press(&mut d, &[0x38, 0x2A, 0x38, 0x38, 0xAA, 0xB8]);
+        assert_eq!(d.active(), Layout::Ru);
+        // US has no second layout: nothing to switch to.
+        let mut d = Decoder::new();
+        press(&mut d, &[0x38, 0x2A, 0xAA, 0xB8]);
+        assert_eq!((d.active(), d.take_switch()), (Layout::Us, None));
+        // AltGr with Shift is a level of characters, not a switch.
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Ch);
+        press(&mut d, &[0xE0, 0x38, 0x2A, 0xAA, 0xE0, 0xB8]);
+        assert_eq!(d.active(), Layout::Ch);
+        // A Latin layout switches the same way; on US the right Alt is
+        // Alt, and let go after the switch back to Swiss German it leaves
+        // neither Alt nor AltGr held.
+        press(&mut d, &[0x38, 0x2A, 0xAA, 0xB8]);
+        assert_eq!(d.active(), Layout::Us);
+        press(&mut d, &[0xE0, 0x38, 0x2A, 0xAA]);
+        assert_eq!(d.active(), Layout::Ch);
+        press(&mut d, &[0xE0, 0xB8]);
+        assert!(!d.alt_held());
+        assert_eq!(typed(&mut d, &[0x10, 0x15]), "qz");
     }
 
     #[test]

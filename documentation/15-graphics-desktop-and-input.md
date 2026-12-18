@@ -1628,11 +1628,13 @@ The display waits for messages *or* the next repeat, with the deadline wait from
 xkb's fourth level, AltGr with Shift, is not kept: these layouts need it only for rare signs. `search` offers "keyboard uk", "es" and "it".
 
 **Colemak, the Nordic, Portuguese, Swiss and Russian keyboards** (layouts-2, K234). Six more, generated from xkb's own files (`us(colemak)`, `se`, `fi`, `pt`, `ch(de)`, `ru`) by asking libxkbcommon, key by key, what each level makes - so none can be a key off. Their AltGr layer is xkb's whole third level:
-- **`colemak`:** the letters moved for less finger travel (the home row `arstdhneio`), the rest the US's; Caps Lock is a second Backspace, as Colemak defines it. AltGr gives á é í ó ú ñ ä å ã ø ö ü, € and dead accents.
+- **`colemak`:** the letters moved for less finger travel (the home row `arstdhneio`), the rest the US's; Caps Lock is a second Backspace, as Colemak defines it, and repeats when held as Backspace does. AltGr gives á é í ó ú ñ ä å ã ø ö ü, € and dead accents.
 - **`se`** (Swedish) and **`fi`** (Finnish): å ö ä on their keys, § ½ left of 1, dead ´ ` ¨ ^ (~ on AltGr). The two are the same without and with Shift; their AltGr differs: Finland's (SFS 5966) has ‰ on 5, ə ʒ ı and more dead keys, Sweden's € on 5 as well as E, and ω σ ł ŧ.
 - **`pt`:** ç º « on their keys, dead ´ ` (beside P) and ~ ^ (beside Enter); AltGr's @ £ § { [ ] } \ €.
 - **`ch`** (Swiss German, QWERTZ): ü ö ä on their keys, è é à with Shift, dead ^ ` ¨, and ´ ~ on AltGr.
 - **`ru`** (Russian, ЙЦУКЕН): Cyrillic letters, № on Shift+3. The characters travel as UTF-8, as ñ does, and the terminal's DejaVu font has Cyrillic. With Ctrl or Alt held its keys make the US characters, so Ctrl+С (the C key) is still Ctrl-C - what Linux's terminals do. Its right Alt is an Alt, as in xkb.
+
+**Alt+Shift switches to US and back** (layouts-2), on every layout but US: Alt and Shift pressed together and let go with no other key between, as xkb's `grp:alt_shift_toggle` and Windows do. Without it a Russian keyboard could type no shell command, not even `display layout us`. Any other key with them (Alt+Shift+Tab) or Ctrl held is a chord, not a switch; AltGr+Shift is a level of characters, not a switch. The display logs `[display] layout: ru -> us (Alt+Shift)`. Choosing a layout makes it the one in use again.
 
 The settings window has Colemak in the Keyboard row and a row "Others" (ch, se, fi, pt, ru); `search` offers "keyboard colemak", "se", "fi", "pt", "ch", "ru".
 

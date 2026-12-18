@@ -1023,6 +1023,10 @@ impl Server {
         if let Some(press) = self.keyboard.key(code, down, now) {
             self.press(press);
         }
+        // Alt+Shift switched to US or back (layouts-2): said once.
+        if let Some((from, to)) = self.keyboard.take_switch() {
+            println!("[display] layout: {} -> {} (Alt+Shift)", from.name(), to.name());
+        }
     }
 
     /// The held key, pressed again if its time has come.
