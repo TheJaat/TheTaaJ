@@ -40,4 +40,4 @@ One, in my own first draft, found by checking the host test by hand before runni
 
 ## Testing note
 
-Round 65: boot64-test, aarch64-test, riscv64-test, loongarch64-test (to come).
+Round 65 (on full-1219's first head, 22a1ef3fa): loongarch64-test passed; boot64, aarch64 and riscv64 did not build, because that head itself did not (fuzz's NUMBERS 104 against LAST 100: full-1219's own break, fixed by TheJat-WSL in c76c33153), so nothing of this branch ran there. Round 66, on c76c33153: boot64-test, aarch64-test and riscv64-test passed, and the self-test's line came from every CPU checked, for example "interrupt time by kind: 28807 ns in 3 ticks, the timer's 28807 ns - the split adds up to the total". In a quiet self-test only the timer interrupts, so the whole split is the timer's. Still to do before a merge: a full test64, and the reply's words once TheJat-WSL has said yes (mail 383).
