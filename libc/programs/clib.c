@@ -625,6 +625,20 @@ static void scheduling(void)
     check(pthread_getschedparam(pthread_self(), &policy, &param) == 0 && policy == SCHED_OTHER && param.sched_priority == 0,
           "pthread_getschedparam: SCHED_OTHER, 0");
     check(sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_FIFO) == 99, "sched_get_priority_*");
+    /* k253-rr-1: the slice threads of one priority take turns at - the
+     * kernel's 20 ms (abi::sched::SLICE_NS). */
+    struct timespec slice = {-1, -1};
+    check(sched_rr_get_interval(0, &slice) == 0 && slice.tv_sec == 0 && slice.tv_nsec == 20000000,
+          "sched_rr_get_interval: 20 ms");
+    errno = 0;
+    check(sched_rr_get_interval(0, NULL) == -1 && errno == EINVAL, "sched_rr_get_interval with no room: EINVAL");
+    errno = 0;
+    check(sched_rr_get_interval(999999, &slice) == -1 && errno == ESRCH, "sched_rr_get_interval of nobody: ESRCH");
+    check(pthread_setschedprio(pthread_self(), 0) == 0, "pthread_setschedprio: 0 in SCHED_OTHER");
+    check(pthread_setschedprio(pthread_self(), 5) == EINVAL, "pthread_setschedprio: 5 in SCHED_OTHER is EINVAL");
+    check(pthread_setschedprio(pthread_self(), -1) == EINVAL, "pthread_setschedprio: -1 is EINVAL");
+    check(pthread_getschedparam(pthread_self(), &policy, &param) == 0 && policy == SCHED_OTHER && param.sched_priority == 0,
+          "pthread_getschedparam after pthread_setschedprio: SCHED_OTHER, 0");
 }
 
 static void clocks_and_dates(void)
