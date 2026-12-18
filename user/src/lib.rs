@@ -1234,6 +1234,14 @@ pub fn signal_setup(entry: u64, caught: u64, ignored: u64, on_stack: u64) -> Res
     abi::decode(syscall5(call::SIGNAL_SETUP, entry, caught, ignored, on_stack, 0)).map(|_| ())
 }
 
+/// SIGNAL_NOCLDSTOP (K45): with `on`, this process is sent SIGCHLD for a
+/// watched child's end only, not its stops and continues - POSIX's
+/// SA_NOCLDSTOP, which libc's sigaction passes on. For the whole process;
+/// an exec puts the default (off) back.
+pub fn signal_nocldstop(on: bool) -> Result<(), Error> {
+    abi::decode(syscall(call::SIGNAL_NOCLDSTOP, on as u64, 0, 0)).map(|_| ())
+}
+
 /// Fills `buffer` with random bytes from the kernel's generator (at
 /// most abi::RANDOM_MAX at a time). Never blocks.
 pub fn random(buffer: &mut [u8]) -> Result<(), Error> {

@@ -11,7 +11,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
         llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
@@ -5002,6 +5002,29 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 jobs boot is not run"
 endif
 
+# Job control's kernel half (K45): jobcheck (user/src/bin/jobcheck.rs)
+# and chldstop (chldstop.c, next to the test script: SIGCHLD at a child's
+# stop and continue, SIGNAL_NOCLDSTOP) in a boot, x86_64 and AArch64
+# (k45-chld-1; jobcheck had been run only by hand since entry 456).
+JOBCHECK64_LOG   = $(BUILD_DIR)/jobcheck64.log
+JOBCHECK_A64_LOG = $(BUILD_DIR)/aarch64/jobcheck.log
+CHLDSTOP_C       = $(KERNEL64_DIR)/scripts/chldstop.c
+jobcheck64-test: iso64 user64 libc64 tfstool-rs
+	@mkdir -p $(C_BIN)
+	@clang $(TAAJ_CFLAGS) -c $(CHLDSTOP_C) -o $(C_BIN)/chldstop.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/chldstop.o $(LIBC_A) -o $(C_BIN)/chldstop
+	@TFSTOOL=$(TFSTOOL_RS) JOBCHECK=$(USER_BIN)/jobcheck FOREVER=$(USER_BIN)/forever $(KERNEL64_DIR)/scripts/jobcheck-test.sh x86_64 $(ISO64_IMG) $(JOBCHECK64_LOG).disk $(JOBCHECK64_LOG) $(C_BIN)/chldstop
+	@echo "jobcheck64-test passed"
+
+aarch64-jobcheck-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@clang $(TAAJ_A64_CFLAGS) -c $(CHLDSTOP_C) -o $(C_A64_BIN)/chldstop.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/chldstop.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/chldstop
+	@TFSTOOL=$(TFSTOOL_RS) JOBCHECK=$(A64_USER_BIN)/jobcheck FOREVER=$(A64_USER_BIN)/forever $(KERNEL64_DIR)/scripts/jobcheck-test.sh aarch64 $(KERNEL_A64_IMAGE) $(JOBCHECK_A64_LOG).disk $(JOBCHECK_A64_LOG) $(C_A64_BIN)/chldstop
+	@echo "aarch64-jobcheck-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 job control boot is not run"
+endif
+
 # Threads in a program (journal entry 095): threads.c (next to the test
 # script) checks pthreads on 4 CPUs, and that a program ends whichever
 # of its threads ends it. Its _Thread_local variable is a real one
@@ -6269,6 +6292,8 @@ TEST64_PARTS = \
 	aarch64-imaged-test \
 	jobs64-test \
 	aarch64-jobs-test \
+	jobcheck64-test \
+	aarch64-jobcheck-test \
 	thread64-test \
 	schedbench64-test \
 	ipcbench64-test \

@@ -2071,6 +2071,86 @@ static void job_control(void)
     alarm(0);
 }
 
+/* SIGCHLD at a child's stop and continue, and SA_NOCLDSTOP (K45,
+ * k45-libc-1): sigaction passes the flag to the kernel (call 98), which
+ * sends the SIGCHLDs. Through sigaction and signal only - chldstop.c, in
+ * jobcheck64-test, checks the call itself. */
+static volatile sig_atomic_t stop_signals;
+
+static void on_stop_signal(int signal)
+{
+    (void)signal;
+    stop_signals++;
+}
+
+/* Waits up to two seconds for the count to pass `seen`; the count. */
+static int stop_signals_after(int seen)
+{
+    for (int i = 0; i < 200 && stop_signals <= seen; i++)
+        usleep(10000);
+    return stop_signals;
+}
+
+static void child_stop_signals(void)
+{
+    int output, status;
+    pid_t child = start_job_child("wait", &output, NULL);
+    if (child <= 0) {
+        skip(6, "SIGCHLD at stops (SA_NOCLDSTOP)", "this program may not start programs");
+        return;
+    }
+    alarm(60);
+    struct sigaction action = {0}, old, now;
+    action.sa_handler = on_stop_signal;
+    sigaction(SIGCHLD, &action, &old);
+    /* A SIGCHLD still on its way from job_control's last child would be
+     * counted as the first stop's (MaK-WSL's review): let it land, then
+     * count from 0. */
+    usleep(300000);
+    stop_signals = 0;
+
+    /* Each check counts from its own start, and lets the count settle
+     * after its stop and continue, so one that fails does not fail the
+     * next (a mutation of the flag showed it). */
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    int after_stop = stop_signals_after(0);
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    check(after_stop == 1 && stop_signals_after(1) == 2, "SIGCHLD at a child's stop and at its continue");
+    usleep(300000);
+
+    action.sa_flags = SA_NOCLDSTOP;
+    int set = sigaction(SIGCHLD, &action, NULL) == 0 && sigaction(SIGCHLD, NULL, &now) == 0 &&
+              (now.sa_flags & SA_NOCLDSTOP);
+    check(set, "sigaction SA_NOCLDSTOP: kept, and given back");
+    /* The stop and the continue happen (waitpid sees them), unsignalled. */
+    int before = stop_signals;
+    int stopped = kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status);
+    usleep(300000);
+    int continued = kill(child, SIGCONT) == 0 && waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status);
+    usleep(300000);
+    check(stopped && continued && stop_signals == before, "with SA_NOCLDSTOP, a stop and a continue send no SIGCHLD");
+
+    before = stop_signals;
+    check(signal(SIGCHLD, on_stop_signal) != SIG_ERR && kill(child, SIGSTOP) == 0 &&
+              waitpid(child, &status, WUNTRACED) == child && stop_signals_after(before) == before + 1,
+          "signal(SIGCHLD) after: a stop sends it again (no SA_NOCLDSTOP)");
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    usleep(300000); /* the continue's SIGCHLD, before the next count */
+
+    int before_end = stop_signals;
+    sigaction(SIGCHLD, &action, NULL); /* SA_NOCLDSTOP again: an end is still sent */
+    check(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child && stop_signals_after(before_end) == before_end + 1,
+          "with SA_NOCLDSTOP, a child's end still sends SIGCHLD");
+
+    sigaction(SIGCHLD, &old, NULL);
+    check(sigaction(SIGCHLD, NULL, &now) == 0 && !(now.sa_flags & SA_NOCLDSTOP), "the old action back, without SA_NOCLDSTOP");
+    close(output);
+    alarm(0);
+}
+
 /* A file in clibq with a typed rating (fs_attr.h): its descriptor
  * closed again. */
 static int rated(const char *path, int32_t rating)
@@ -3503,6 +3583,7 @@ int main(int argc, char **argv)
     zones();
     for_rust_std();
     job_control();
+    child_stop_signals();
     big_reads();
     for_python();
     for_cmake();

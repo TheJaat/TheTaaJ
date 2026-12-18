@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 int __taaj_signal_setup(uint64_t entry, uint64_t caught, uint64_t ignored, uint64_t on_stack);
+int __taaj_signal_nocldstop(int on);
 int __taaj_signal_self(int signal);
 int __taaj_signal_child(int id, int signal);
 int __taaj_signals_must_wait(void);
@@ -823,6 +824,15 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *old)
     if (action) {
         if (signal == SIGKILL || signal == SIGSTOP) {
             errno = EINVAL; /* POSIX: these two cannot be caught or ignored */
+            return -1;
+        }
+        /* SA_NOCLDSTOP is the kernel's to keep (K45): it sends SIGCHLD
+         * at a child's stop and continue unless told not to. Told at
+         * every setting of SIGCHLD's action, its flag as given - so
+         * signal(SIGCHLD, ...), whose flags are 0, puts stops back.
+         * Told first: refused, nothing has changed. */
+        if (signal == SIGCHLD && __taaj_signal_nocldstop((action->sa_flags & SA_NOCLDSTOP) != 0) != 0) {
+            errno = EINVAL;
             return -1;
         }
         actions[signal] = *action;
