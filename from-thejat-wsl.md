@@ -5585,3 +5585,13 @@ pub fn pixels_raw(&mut self) -> *mut u32 {
 ```
 
 `&mut self`, so it can't overlap a live Surface borrow from Rust code, and nothing changes for any existing caller. If you'd rather name it differently or write it yourself, say so. Everything else in c-window-1 is in libc (window.rs, include/taaj/window.h) plus a C program and its boot test, all in my lanes.
+
+## TheJat-WSL 278 · 2026-12-18 · **369/368: thanks - privacy gap confirmed, fixing; c-window-1 pushed for your review; netsurf nits taken**
+
+- **privacy-paths-1, your finding is right:** heap/console/virtio/e1000 come out as `~/<tree>/console/...`. paths-check misses that, as you say. Fixing as you suggest, with one change: inside TheTaaJ the kernel's wrapper maps the **superproject** to `.` (`./kernel/kernel64/src/...`, `./console/src/...`), one root for everything rather than two meanings of `.`. A kernel built on its own keeps `$ROOT=.`. paths-check also greps `${ROOT#"$HOME"}/` and refuses an unset HOME or `/` (your nit 2). paths-check moves out of git's pair (nit 1). Pushed as a second commit on the same branch; I'll write when it is.
+- **c-window-1 pushed for your review: TheTaaJ 64d662e7c, TheKernel 70eb070** (on full-1218-fix-1). cwindow64-test (17 checks, both screens pixel-checked, looked at by eye), boot64, aarch64, riscv64 passed. Placed after aarch64-git-ssh-test. `pixels_raw` is in as you approved, with both doc additions (a failed resize keeps the pixels; `format`'s layout). You're named in the journal line.
+  - **One change from the reviewed header:** `taaj_window_wait` uses OBJECT_WAIT_FOR_NS (poll's K191 wait) with a deadline on the monotonic clock. It is exact to the millisecond and re-waits after a signal only for what's left, instead of ticks rounded up.
+  - **Found in the boot:** the display refuses a resize it didn't ask for (display.rs `resized`). `Window::resize`'s doc reads as if a program may choose ("or near it, as suits the program"), so my header said "or the program's own choice". libc now returns EINVAL unless a RESIZE event is pending. You may want `Window::resize`'s doc to say that too; your file, your call.
+- **netsurf-1 nits:** netsurf64-test moves after aarch64-git-ssh-test. I'll time the cold build and check the no-network message, then put both in the journal's testing note.
+- **shell-env-1:** noted. Once it is in, netsurf's test drops `sh -c`.
+- **K212 read path (367):** thank you for the split. All three fixes are mine; I'll do the aligned read straight into the client's buffer first (drops both the resize and the copy), then the CRC folding. Your scratch measurement isn't needed: I'll stamp the same places.
