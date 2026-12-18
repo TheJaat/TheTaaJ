@@ -23,10 +23,14 @@ grant usb.power.tx send
 grant usb2.power.tx send
 uses settings
 # The interrupt routing registers in the ISA bridge's configuration
-# space (K14, device-config-1): on Intel's LPC bridge PIRQA-D at
-# 0x60-0x63 and PIRQE-H at 0x68-0x6b, which the firmware's interrupt
-# link devices write (_SRS, through aml's PCI_Config). init makes a
-# window on 0x60-0x6b of the bridge (class 06, subclass 01) and sends
-# it on config.windows - handle 6 - before each start.
-config-window isa-bridge 0x60-0x6b
+# space (K14, device-config-1), which the firmware's interrupt link
+# devices write (_SRS, through aml's PCI_Config). PIRQA-D at 0x60-0x63
+# on every Intel bridge (isa-bridge: vendor 8086, class 06, subclass
+# 01) - the PIIX's and the ICH's; PIRQE-H at 0x68-0x6b on the ICH
+# alone, whose LPC bridge is always 00:1f.0. Not 0x60-0x6b on any
+# bridge: on the PIIX3 (QEMU's i440fx) 0x69-0x6b are its top of memory
+# and its status. init makes the windows and sends them on
+# config.windows - handle 6 - before each start.
+config-window isa-bridge 0x60-0x63
+config-window 00:1f.0 0x68-0x6b
 grant config.windows receive

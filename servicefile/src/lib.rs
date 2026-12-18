@@ -490,6 +490,12 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
     if !service.uses.is_empty() && !service.grants.iter().any(|grant| grant.handle == "names") {
         return Err(Error { line: 0, what: "uses names, but is not granted its names channel" });
     }
+    // Windows reach a service only on `config.windows`: without it, init
+    // would make them and keep them, never handed over (the review of
+    // device-config-1).
+    if !service.config_windows.is_empty() && !service.grants.iter().any(|grant| grant.handle == "config.windows") {
+        return Err(Error { line: 0, what: "asks for config windows, but is not granted config.windows" });
+    }
     Ok(service)
 }
 

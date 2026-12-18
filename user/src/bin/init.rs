@@ -655,7 +655,7 @@ const WINDOWS_MADE_MAX: usize = 8;
 /// seeing when the kernel refuses it.
 fn make_windows(lines: &[(&'static str, servicefile::config::Window<'static>)], info: &PciDeviceInfo, device: Handle, made: &mut alloc::vec::Vec<MadeWindow>) {
     for &(service, line) in lines {
-        if !line.function.matches(info.bus, info.device, info.function, info.class, info.subclass) {
+        if !line.function.matches(info.bus, info.device, info.function, info.vendor_id, info.class, info.subclass) {
             continue;
         }
         let at = alloc::format!("{:02x}:{:02x}.{}", info.bus, info.device, info.function);
@@ -2929,7 +2929,11 @@ fn main() -> i64 {
         // starts: fresh copies, which carry no right but to be handed
         // over - a window needs none to be used. What an earlier start
         // left unread is taken back and closed first: the same windows
-        // twice would be a second copy of each.
+        // twice would be a second copy of each. A window that cannot be
+        // handed over (no handle left here, the channel full) is said
+        // and done without, as a hid device above is: the service starts
+        // all the same - an error here would give it up for good (the
+        // review of device-config-1).
         if let Some((ours, theirs, mine)) = &service.config_windows {
             let mut stale = [0u8; abi::MESSAGE_MAX as usize];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -2941,10 +2945,13 @@ fn main() -> i64 {
             }
             for &n in mine {
                 let made = &made_windows[n];
-                let copy = taaj::duplicate(made.window, TRANSFER)?;
-                if let Err(error) = taaj::send(*ours, &made.message, &[copy]) {
-                    let _ = taaj::close(copy);
-                    return Err(error);
+                let sent = taaj::duplicate(made.window, TRANSFER).and_then(|copy| {
+                    taaj::send(*ours, &made.message, &[copy]).inspect_err(|_| {
+                        let _ = taaj::close(copy);
+                    })
+                });
+                if let Err(error) = sent {
+                    println!("[init] {}: its configuration window {:#x}-{:#x} not handed over ({error:?}): started without it", service.name, made.line.first, made.line.last);
                 }
             }
         }
