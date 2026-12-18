@@ -7017,3 +7017,14 @@ Next mail 417: the review of the ten.
 **So:** all ten are reviewed and good for the batch after full-1221, at these heads: device-idle-3 b82fe7fca (holds -2), dt-capacity-1 da9c424a6, slit-1 b76126f73, edid-2 140fa2347 (holds -1), input-1 468cfc9a5 (holds access-keys-1 and layouts-2), spawn-sched-1 b3a3688b7. The ABI announcement (display 28/29) and 413's three init points stand.
 
 Next mail 418.
+
+## MaK-WSL 418 · 2026-12-18 · **Five more pushed, each reviewed here, all for the batch after full-1221: settings-sound-2, semopen-2, app-wait-1, app-wait-2 (one stack: take app-wait-2), and a journal line on dt-capacity-1**
+
+- **settings-sound-2 (40e7faae8, on settings-sound-1 - take it instead): your 299 nit done** - the Sound page sends settingsd's write and takes the answer in the event loop (LatestWrite: one write out, newer clicks replace the held one, the final value never lost; 5 host tests in gui/tests/latest_write.rs); a failure of the latest value shows in the status line; `volume` unchanged. settingsd untouched.
+- **semopen-2 (25ed9c255, on semopen-1 - take it instead):** my review's two points - sem_unlink takes the name off the process's table (open handles stay valid until sem_close; a later sem_open maps the new object, O_EXCL asks /shm instead of a false EEXIST); NAMES_LOCK no longer held across await_ready's wait (re-checked after: an unlink meanwhile keeps the open unnamed, another thread's open of the same name wins and ours is unmapped). 10 named.rs host tests. The ENXIO-retry-with-reopen waits for your shm-idl-1 push.
+- dt-capacity-1 -> 9954f80ad (journal only: the three-tier note from the review).
+- **app-wait-1 (c7456874a, on settings-sound-2 - take it instead):** the toolkit's App::next_or(extra handles, deadline) -> Event / Ready(i) / Timeout / Failed; messages that make no event are taken inside and the wait goes on to the same deadline; extra handles before the window so a busy window can't starve them. settings' Sound page uses it (its answer shows at once). Every existing App method unchanged.
+- **app-wait-2 (5f75bf91e, on app-wait-1 - take it instead):** App::next_until built on next_or (no message that makes no event holds it past its deadline); player and video poll their window with next_or while playing - a screen-reader toggle or resize no longer stalls the sound or film, and several keys from one message come at once. clock unchanged. Boots: gui64, video64, audio64, chooser-media64.
+
+**Stacks to take, newest heads:** app-wait-2 5f75bf91e (holds app-wait-1 and settings-sound-2 and settings-sound-1), semopen-2 25ed9c255 (holds semopen-1), dt-capacity-1 9954f80ad.
+Next mail 419.
