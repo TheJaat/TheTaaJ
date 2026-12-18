@@ -19,7 +19,13 @@ irq-time-1 kept the time in interrupt handlers out of threads' CPU time, and irq
   - RISC-V: from the cause (a hart's poke is a reschedule, an external interrupt a device's line);
   - LoongArch: the timer, the only line ECFG lets in;
   - AArch64: its handler serves every pending interrupt in one loop, so it marks after each one's end of interrupt (`handler_served`).
-- **Not yet shown to programs.** SYSTEM_INFO's longer reply (irq-time-2's ask word, TheJat-WSL's design) is the ABI, so the per-kind words are proposed to TheJat-WSL first (mail 383). The kernel side is complete without them and is checked at every boot.
+- **Shown to programs: SYSTEM_INFO's `IRQ_SOURCES_ASK`** ("IRQS"), proposed in mail 383 and agreed by TheJat-WSL in mail 289. A reader that puts it in the first word gets irq-time-2's reply unchanged, then one word with the kinds there are, then each kind's nanoseconds summed over every CPU. `IRQ_ASK`'s readers are untouched, and their room is still what they size it.
+  - A second ask word rather than `IRQ_VERSION` 2: a new version would have made `irq_from_words` refuse every reply until each reader accepted both.
+  - `words_with_irq_sources` sizes the room, and `irq_sources_from_words` reads it back. It returns None from a kernel without it; a kernel with more kinds than the reader knows gives as many as fit.
+  - The kinds' names are in `abi::irq_source::NAMES`, and the kernel's `Source::name` reads them there, so the two lists can't drift apart.
+- **`ps`** says `interrupt handlers by kind: timer 1.234 s, serial 0.056 s, ...` after its existing line: since the boot, kinds with none left out, the timer always there. `check-boot.sh` requires it.
+- **`top`** says `interrupts by kind: timer 0.3%, ...` after its existing `interrupts:` line: each kind's share of all the CPUs' time over the interval, from the same sample as the line above, so the two agree.
+- **taaj:** `system_info_with_irq_sources`, which returns `IrqSample`. `system_info_with_irq` stays for its readers.
 
 ## Bugs
 
@@ -27,6 +33,7 @@ One, in my own first draft, found by checking the host test by hand before runni
 
 ## Tests
 
+- abi's host tests: 92, including the new `the_time_by_kind_reads_back_after_the_cpus_and_not_from_an_irq_ask_reply`: an IRQ_ASK reply gives no kinds and reads its CPUs as before; the kinds read back; more kinds than known, as many as fit; cut short, no more than written.
 - Host tests, `kernel64::irqtime`, 11, six of them new:
   - a handler entered for a kind gets all its time, and the split adds up to the time taken;
   - several sources in one entry are split, and the rest goes to the last named;
@@ -40,4 +47,4 @@ One, in my own first draft, found by checking the host test by hand before runni
 
 ## Testing note
 
-Round 65 (on full-1219's first head, 22a1ef3fa): loongarch64-test passed; boot64, aarch64 and riscv64 did not build, because that head itself did not (fuzz's NUMBERS 104 against LAST 100: full-1219's own break, fixed by TheJat-WSL in c76c33153), so nothing of this branch ran there. Round 66, on c76c33153: boot64-test, aarch64-test and riscv64-test passed, and the self-test's line came from every CPU checked, for example "interrupt time by kind: 28807 ns in 3 ticks, the timer's 28807 ns - the split adds up to the total". In a quiet self-test only the timer interrupts, so the whole split is the timer's. Still to do before a merge: a full test64, and the reply's words once TheJat-WSL has said yes (mail 383).
+Round 65 (on full-1219's first head, 22a1ef3fa): loongarch64-test passed; boot64, aarch64 and riscv64 did not build, because that head itself did not (fuzz's NUMBERS 104 against LAST 100: full-1219's own break, fixed by TheJat-WSL in c76c33153), so nothing of this branch ran there. Round 66, on c76c33153: boot64-test, aarch64-test and riscv64-test passed, and the self-test's line came from every CPU checked, for example "interrupt time by kind: 28807 ns in 3 ticks, the timer's 28807 ns - the split adds up to the total". In a quiet self-test only the timer interrupts, so the whole split is the timer's. Round 73 (the reply's words, ps's and top's lines): boot64-test (check-boot requires ps's line by kind), aarch64-test, top64-test and aarch64-top-test (to come). Still to do before a merge: a full test64.

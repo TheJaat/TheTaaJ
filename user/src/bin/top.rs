@@ -32,8 +32,9 @@ const IRQ_CPUS: usize = 64;
 
 /// Each CPU's interrupt nanoseconds since the boot, or none from a
 /// kernel that does not keep them apart (K282 step 2).
-fn irq_sample(system: taaj::Handle) -> Option<(abi::SystemInfo, Option<(u64, Vec<u64>)>)> {
-    taaj::system_info_with_irq(system, IRQ_CPUS).ok()
+fn irq_sample(system: taaj::Handle) -> Option<taaj::IrqSample> {
+    // By kind too (irq-time-3): one sample, so the two lines agree.
+    taaj::system_info_with_irq_sources(system, IRQ_CPUS).ok()
 }
 
 fn usage() -> i64 {
@@ -69,7 +70,9 @@ fn main() -> i64 {
         return 1;
     };
     let mut then = taaj::monotonic_ns();
-    let mut irq_before = irq_sample(system).and_then(|(_, irq)| irq).map(|(_, per_cpu)| per_cpu);
+    let first = irq_sample(system);
+    let mut irq_before = first.as_ref().and_then(|(_, irq, _)| irq.as_ref()).map(|(_, per_cpu)| per_cpu.clone());
+    let mut kinds_before = first.and_then(|(_, _, kinds)| kinds);
     let mut shown = 0;
     while times.is_none_or(|n| shown < n) {
         taaj::sleep(seconds * 100);
@@ -96,7 +99,7 @@ fn main() -> i64 {
         // A clear screen first (as `clear`), then the frame.
         print!("\x0c");
         let sampled = irq_sample(system);
-        match sampled.as_ref().map(|(info, _)| *info).ok_or(()) {
+        match sampled.as_ref().map(|(info, _, _)| *info).ok_or(()) {
             Ok(info) => println!(
                 "top: {} processes, {} threads, {} channels; memory {} MiB used of {}; {} CPUs",
                 info.processes,
@@ -111,7 +114,10 @@ fn main() -> i64 {
         // Time in interrupt handlers over the interval (K282): the CPUs',
         // in no program's CPU% below since irq-time-1 - said here, or a
         // busy serial line or disk would be nobody's to see.
-        let irq_now = sampled.and_then(|(_, irq)| irq);
+        let (irq_now, kinds_now) = match sampled {
+            Some((_, irq, kinds)) => (irq, kinds),
+            None => (None, None),
+        };
         if let (Some((there, now_irq)), Some(earlier)) = (&irq_now, &irq_before) {
             let deltas: Vec<u64> = now_irq.iter().enumerate().map(|(cpu, ns)| ns.saturating_sub(earlier.get(cpu).copied().unwrap_or(*ns))).collect();
             let all = deltas.iter().sum::<u64>().saturating_mul(1000) / (elapsed * deltas.len().max(1) as u64);
@@ -125,6 +131,25 @@ fn main() -> i64 {
                 most % 10
             );
         }
+        // What took it, over the interval (irq-time-3): each kind's share
+        // of all the CPUs' time, the kinds with none left out.
+        if let (Some(now), Some(earlier)) = (&kinds_now, &kinds_before) {
+            let cpus = irq_now.as_ref().map_or(1, |(there, _)| (*there).max(1));
+            let shares: Vec<alloc::string::String> = now
+                .iter()
+                .zip(earlier)
+                .zip(abi::irq_source::NAMES)
+                .filter_map(|((now, earlier), name)| {
+                    let ns = now.saturating_sub(*earlier);
+                    let per_mille = ns.saturating_mul(1000) / (elapsed * cpus);
+                    (ns > 0).then(|| alloc::format!("{name} {}.{}%", per_mille / 10, per_mille % 10))
+                })
+                .collect();
+            if !shares.is_empty() {
+                println!("interrupts by kind: {}", shares.join(", "));
+            }
+        }
+        kinds_before = kinds_now;
         irq_before = irq_now.map(|(_, per_cpu)| per_cpu);
         // The package's power, where the CPU counts it (K247).
         let package_mw = taaj::energy_info(system, abi::energy::KEEP).ok().filter(|w| w[0] != abi::energy::SOURCE_NONE).map(|w| w[4]);
