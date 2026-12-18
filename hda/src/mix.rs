@@ -31,7 +31,9 @@
 //! (`CARD_BITS`) for a card that takes more than 16 - 24 bits reach it.
 //! Cut to 16 bits, the sum is dithered first (`Dither`: triangular
 //! noise of one step), so the cut bits become a steady hiss at -96 dB
-//! and not an error that follows the sound.
+//! and not an error that follows the sound; and that hiss is shaped
+//! (`Dither::narrow_shaped`, noise-shape-1) - moved up to where hearing
+//! is dull.
 //!
 //! Volume (K237): each stream has a gain, and the sum one more - the
 //! overall volume - applied before the clipping. A level of 0 to 100
@@ -506,11 +508,49 @@ pub const fn card_frame_bytes(bits: u8) -> usize {
 /// one number a sample. Its quality need only be "not a tone": it is
 /// heard as a hiss at -96 dB, where a pattern repeating every 2^32
 /// samples (a day at 48 kHz stereo) is nothing.
-pub struct Dither(u32);
+pub struct Dither {
+    /// The noise's state.
+    noise: u32,
+    /// The shaper's memory (noise-shape-1): each channel's last
+    /// `SHAPE.len()` errors, newest first, in 24-bit units.
+    errors: [[i32; SHAPE_TAPS]; 2],
+}
+
+/// How many past errors the noise shaper weighs (`SHAPE`).
+const SHAPE_TAPS: usize = 5;
+
+/// The noise shaper's weights (noise-shape-1), in 1/4096ths: Lipshitz,
+/// Pocock and Vanderkooy's five-tap "minimally audible" filter, weighted
+/// by the ear's sensitivity (their E-weighting) - "Minimally Audible
+/// Noise Shaping", J. Audio Eng. Soc. 39(11), 1991: h = 2.033, -2.165,
+/// 1.959, -1.590, 0.6149. Each past error times its weight is taken off
+/// the next sample before it is rounded, so the error that reaches the
+/// speaker is the noise filtered by 1 - h1 z^-1 - ... - h5 z^-5: about
+/// 17 dB less near 0 Hz and less up to some 7 kHz, where hearing is
+/// keenest, and more above 10 kHz, where it is dull. The whole hiss is
+/// louder (some 12 dB, still about -85 dB of full volume) but heard as
+/// quieter. Made for 44.1 kHz; at the mixer's 48 kHz its curve sits
+/// about 9 % higher, which keeps its dip where hearing is keenest.
+const SHAPE: [i32; SHAPE_TAPS] = [8327, -8868, 8024, -6513, 2519];
+
+/// The most an error may be remembered as (noise-shape-1), in 24-bit
+/// units: two 16-bit steps. A sample clipped at full volume has an
+/// error of anything up to the whole range; fed back through weights
+/// summing past 8, that would ring and could clip the next samples in
+/// turn - so a larger error is remembered as this, which keeps the loop
+/// bounded whatever comes (a rounding's own error, with the dither, is
+/// under one and a half steps and never touched).
+const ERROR_MAX: i32 = 2 * 256;
 
 impl Dither {
     pub const fn new() -> Dither {
-        Dither(0x9E37_79B9)
+        Dither { noise: 0x9E37_79B9, errors: [[0; SHAPE_TAPS]; 2] }
+    }
+
+    /// The shaper's memory forgotten (noise-shape-1): when a new sound
+    /// starts after silence, the errors of the last one mean nothing.
+    pub fn reset(&mut self) {
+        self.errors = [[0; SHAPE_TAPS]; 2];
     }
 
     /// Triangular noise of one 16-bit step each way, in 24-bit units
@@ -518,11 +558,11 @@ impl Dither {
     /// TPDF, the dither that leaves no trace of the signal in the
     /// error's level.
     fn tpdf(&mut self) -> i32 {
-        let mut x = self.0;
+        let mut x = self.noise;
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
-        self.0 = x;
+        self.noise = x;
         (x & 0xFF) as i32 - ((x >> 8) & 0xFF) as i32
     }
 
@@ -540,6 +580,36 @@ impl Dither {
         }
         ((x + 128 + self.tpdf()) >> 8).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
     }
+
+    /// A 24-bit sample of `channel` (0 left, 1 right; more is right)
+    /// made 16 bits as `narrow` does, but with its noise shaped
+    /// (noise-shape-1, `SHAPE`): the hiss moved from where hearing is
+    /// keen to where it is dull. As in `narrow`, a sample with no bits
+    /// to cut passes exactly - and the channel's memory is then
+    /// forgotten, so digital silence after a sound is silent at once,
+    /// not a shaped hiss dying away, and a 16-bit file at its own
+    /// volume reaches the card bit for bit.
+    pub fn narrow_shaped(&mut self, channel: usize, x: i32) -> i16 {
+        let channel = channel.min(1);
+        if x & 0xFF == 0 {
+            self.errors[channel] = [0; SHAPE_TAPS];
+            return (x >> 8) as i16;
+        }
+        // The weighted past errors, in 1/4096ths, rounded: at most
+        // ERROR_MAX times the weights' sum of magnitudes (about 8.4) -
+        // 4300 units, 17 steps - so no overflow in i32 from any sample.
+        let fed: i32 = self.errors[channel].iter().zip(SHAPE).map(|(&e, h)| e * h).sum();
+        let wanted = x - ((fed + 2048) >> 12);
+        let noise = self.tpdf();
+        let out = ((wanted + 128 + noise) >> 8).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+        // What the speaker gets less what was wanted, dither included:
+        // shaped too, as it should be (it is noise like the rounding's).
+        let error = ((out << 8) - wanted).clamp(-ERROR_MAX, ERROR_MAX);
+        let errors = &mut self.errors[channel];
+        errors.copy_within(0..SHAPE_TAPS - 1, 1);
+        errors[0] = error;
+        out as i16
+    }
 }
 
 impl Default for Dither {
@@ -549,7 +619,8 @@ impl Default for Dither {
 }
 
 /// A sum of frames as the card's bytes, clipped to full volume: 16-bit
-/// (the top 16 of the 24, dithered: `Dither::narrow`) or 32-bit (the 24
+/// (the top 16 of the 24, dithered and its noise shaped:
+/// `Dither::narrow_shaped`) or 32-bit (the 24
 /// at its top), little-endian, left then right. Returns the bytes
 /// written.
 pub fn clip(sum: Sum, bits: u8, dither: &mut Dither, out: &mut [u8]) -> usize {
@@ -560,8 +631,8 @@ pub fn clip(sum: Sum, bits: u8, dither: &mut Dither, out: &mut [u8]) -> usize {
         out[4..8].copy_from_slice(&(r << 8).to_le_bytes());
         8
     } else {
-        out[..2].copy_from_slice(&dither.narrow(l).to_le_bytes());
-        out[2..4].copy_from_slice(&dither.narrow(r).to_le_bytes());
+        out[..2].copy_from_slice(&dither.narrow_shaped(0, l).to_le_bytes());
+        out[2..4].copy_from_slice(&dither.narrow_shaped(1, r).to_le_bytes());
         4
     }
 }
@@ -816,9 +887,12 @@ mod tests {
         let mut out = std::vec![0u8; 4 * 4000];
         mix([(&mut a, UNITY)].into_iter(), 4000, UNITY, 16, &mut Dither::new(), &mut out);
         let got = samples_of(&out);
-        assert!(got.iter().step_by(2).all(|&x| x == 0x1234 || x == 0x1235));
-        let ups = got.iter().step_by(2).filter(|&&x| x == 0x1235).count();
-        assert!((1800..=2200).contains(&ups), "{ups} of 4000 rounded up");
+        // Shaped (noise-shape-1), the hiss spreads a few steps either
+        // way - but its average is the sample's, 0x1234.5, closer than
+        // plain dither's (the shaper takes most out near 0 Hz).
+        assert!(got.iter().step_by(2).all(|&x| (0x1234 - 16..=0x1235 + 16).contains(&x)));
+        let mean = got.iter().step_by(2).map(|&x| f64::from(x)).sum::<f64>() / 4000.0;
+        assert!((mean - 4660.5).abs() < 0.05, "an average of {mean}, not 0x1234.5");
         assert!(got.iter().skip(1).step_by(2).all(|&x| x == 0x1234));
     }
 
@@ -871,6 +945,88 @@ mod tests {
         // wrapped.
         assert_eq!((0..1000).map(|_| dither.narrow(0)).filter(|&x| x != 0).count(), 0);
         assert!((0..1000).all(|_| dither.narrow(-FULL + 1) >= i16::MIN && dither.narrow(FULL - 1) == i16::MAX));
+    }
+
+    /// `v`'s level at `hz` (a sine of amplitude A reads A), at `rate`.
+    fn level_at(v: &[f64], hz: f64, rate: f64) -> f64 {
+        let (mut s, mut c) = (0.0, 0.0);
+        for (n, x) in v.iter().enumerate() {
+            let t = 2.0 * core::f64::consts::PI * hz * n as f64 / rate;
+            s += x * t.sin();
+            c += x * t.cos();
+        }
+        2.0 * (s * s + c * c).sqrt() / v.len() as f64
+    }
+
+    /// The noise's power summed over 50 Hz steps from `low` to `high`
+    /// (the signal's own 1 kHz and its 3 kHz left out).
+    fn band(error: &[f64], low: u32, high: u32, rate: f64) -> f64 {
+        (low..=high).step_by(50).filter(|&hz| hz != 1000 && hz != 3000).map(|hz| level_at(error, f64::from(hz), rate).powi(2)).sum()
+    }
+
+    #[test]
+    fn shaped_noise_is_less_where_hearing_is_keen_and_more_where_it_is_dull() {
+        // A 1 kHz sine at 0.4 of a 16-bit step, as dither's test: made
+        // 16 bits plainly and shaped, each from the same noise.
+        let (frames, rate) = (48_000usize, 48_000.0);
+        let sine: Vec<i32> = (0..frames).map(|n| (0.4 * 256.0 * (2.0 * core::f64::consts::PI * 1000.0 * n as f64 / rate).sin()).round() as i32).collect();
+        let (mut plain, mut shaped) = (Dither::new(), Dither::new());
+        let plain_error: Vec<f64> = sine.iter().map(|&x| f64::from(plain.narrow(x)) - f64::from(x) / 256.0).collect();
+        let shaped_error: Vec<f64> = sine.iter().map(|&x| f64::from(shaped.narrow_shaped(0, x)) - f64::from(x) / 256.0).collect();
+        // Below 4 kHz: at least 6 dB less noise shaped (measured: 7.1).
+        // Above 12 kHz: at least 3 dB more (measured: 10.6) - where it
+        // went. The noise is the same xorshift from the same seed every
+        // run, so these are the same numbers each time, not a chance.
+        let (low_plain, low_shaped) = (band(&plain_error, 50, 4000, rate), band(&shaped_error, 50, 4000, rate));
+        assert!(low_shaped < low_plain / 4.0, "below 4 kHz: {low_shaped} shaped, {low_plain} plain");
+        let (high_plain, high_shaped) = (band(&plain_error, 12_000, 20_000, rate), band(&shaped_error, 12_000, 20_000, rate));
+        assert!(high_shaped > high_plain * 2.0, "above 12 kHz: {high_shaped} shaped, {high_plain} plain");
+        // The quiet sine is still there at its level, with no tone
+        // made at its harmonic, and no DC.
+        let heard: Vec<f64> = shaped_error.iter().zip(&sine).map(|(e, &x)| e + f64::from(x) / 256.0).collect();
+        let level = level_at(&heard, 1000.0, rate);
+        assert!((0.36..=0.44).contains(&level), "the sine heard at {level} steps, not 0.4");
+        assert!(level_at(&shaped_error, 3000.0, rate) < 0.02);
+        let mean = shaped_error.iter().sum::<f64>() / frames as f64;
+        assert!(mean.abs() < 0.01, "a DC of {mean}");
+    }
+
+    #[test]
+    fn shaping_stays_small_on_near_silence_and_bounded_at_full_volume() {
+        // Near silence (one 24-bit unit: bits to cut): the shaped hiss
+        // stays within its bound, every sample - each remembered error
+        // is under 1.5 steps (rounding's half and the dither's one), the
+        // weights' magnitudes sum to 8.36, so 12.5 steps fed back and
+        // one more of its own: 14 at the very most. Its RMS: plain
+        // dither's half a step times the shaper's gain (its weights' squares
+        // and one summed, 16.6: 12 dB), about 2.
+        let mut d = Dither::new();
+        let quiet: Vec<i16> = (0..48_000).map(|_| d.narrow_shaped(0, 1)).collect();
+        assert!(quiet.iter().all(|&x| (-14..=14).contains(&x)), "a sample of {:?}", quiet.iter().max_by_key(|x| x.abs()));
+        let rms = (quiet.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / 48_000.0).sqrt();
+        assert!((1.5..=2.5).contains(&rms), "a hiss of {rms} steps RMS");
+        // Digital silence is silent at once, and forgets the hiss.
+        assert!((0..100).all(|_| d.narrow_shaped(0, 0) == 0));
+        assert_eq!(d.errors[0], [0; SHAPE_TAPS]);
+        // A full-volume 1 kHz sine, clipped on every peak: no sample
+        // wraps to the other side, each stays within a few steps of
+        // what was asked (the remembered error is bounded, so the loop
+        // cannot ring), and the two channels keep their own memory.
+        let mut d = Dither::new();
+        for n in 0..48_000 {
+            let x = (1.2 * f64::from(FULL) * (2.0 * core::f64::consts::PI * 1000.0 * f64::from(n) / 48_000.0).sin()) as i32;
+            let x = x.clamp(-FULL, FULL - 1) | 1;
+            let want = f64::from(x) / 256.0;
+            let got = f64::from(d.narrow_shaped(1, x));
+            assert!((got - want).abs() <= 20.0, "sample {n}: {got} for {want}");
+            // A wrap shows as the wrong sign far from zero (near a zero
+            // crossing the hiss rightly makes either).
+            assert!(want.abs() < 100.0 || got.signum() == want.signum(), "sample {n} wrapped: {got} for {want}");
+        }
+        assert_eq!(d.errors[0], [0; SHAPE_TAPS], "the left channel's memory untouched by the right's");
+        // reset forgets.
+        d.reset();
+        assert_eq!(d.errors, [[0; SHAPE_TAPS]; 2]);
     }
 
     #[test]
