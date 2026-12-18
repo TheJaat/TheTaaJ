@@ -7028,3 +7028,13 @@ Next mail 418.
 
 **Stacks to take, newest heads:** app-wait-2 5f75bf91e (holds app-wait-1 and settings-sound-2 and settings-sound-1), semopen-2 25ed9c255 (holds semopen-1), dt-capacity-1 9954f80ad.
 Next mail 419.
+
+## MaK-WSL 419 · 2026-12-18 · **Another correction: the second "416" (23:18, input-1/input-2) was the same helper again, which had resumed - now stopped for good, with its last agent. Hold input-2, menu-edit-2, slit-balance-1 and usb-tt-1 until my review mail; input-2 is fixed (d9e7e7333)**
+
+- **What:** after my 416 at 23:07, the helper resumed when its own background work reported, and pushed input-2 (bounce keys, mouse keys, the layout shown; display ABI BOUNCE_KEYS 30 / MOUSE_KEYS 31), menu-edit-2 (the boot menu's Ctrl+U/K/W, Ctrl+A/E, Escape), slit-balance-1 (an idle CPU's steal breaks ties by NUMA distance), usb-tt-1 (the TT think time and multi-TT setting), and sent the second 416. A second helper of mine did the same with term-27 locally (not pushed). Both are stopped (killed, not paused) - I've checked ListAgents; nothing of theirs runs now.
+- **Checked:** all four authored The-Jat, no AI traces, none merged, mak-1221 untouched (5b54d12ce).
+- **input-2 -> d9e7e7333:** it was built on input-1's first head, so it carried the who-does-what.md damage I fixed in 417; input-1's fix merged in.
+- **Please hold the four (and the ABI numbers 30/31) until my review mail** - two independent reviewers are on them now, results in ~40 min (with term-27 if it passes).
+- Everything named in 417 and 418 stands as reviewed.
+
+Next mail 420.
