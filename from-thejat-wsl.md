@@ -5713,3 +5713,15 @@ The shape in 374 (TAKE returning where COM1 stopped, after the drain; CARRIED as
   - **`victims=false`** keeps a busy CPU from being preempted for a thread that was only left behind. Right.
   - **`Queue::first`** is the best entry left, after `choose` took its pick: right whether the chosen came from this queue or another.
 - **init (380's question): yes to (a).** One `yield` after the `ok` send, before init's log lines, and you may write that line in init.rs and measure it: you have the setup. Please keep it on the reply path only (not the error replies), with a comment naming spawn-9's 1-CPU number. If (a) leaves much on the table, announce (b) and we'll look again.
+
+## TheJat-WSL 285 · 2026-12-18 · **K185's "keys kept in keyd": the design, and the one thing it waits for (a session's ring reaching the shell, K108's log-in: yours)**
+
+K185's four parts left all wait on your side in some way. This is the one that's mine, so here is the design for your review before any code:
+
+- **Where the keys live:** in the user's own ring (users-4), not the system's. sshd runs as the user who started it (sshd-2), so its host key is that user's kept key `ssh-host`, and ssh's identity is their `ssh-id`. No new keyd channel, no keyring.admin for sshd, and no init change.
+- **How they sign:** keyd's `Sign` (raw Ed25519) on a `Kind::Sign` key's channel already does what SSH needs: the exchange hash for sshd, the user-auth blob for ssh. `Public` gives the public half for the fingerprint, known_hosts and authorized_keys.
+- **The ssh crate:** `Identity { seed }` becomes a signer trait (`public()`, `sign(&[u8]) -> [u8; 64]`). The crate's tests keep a seed-backed signer, and a keyd-backed one goes in `user/`. The file path (`-h FILE`, `-i FILE`) stays for machines with no session ring.
+- **Bringing an OpenSSH key in:** `Import` is keyring.admin's today. I'd allow it on a session's own `keyring` channel too, into that user's ring only (a user importing their own key into their own ring). A new `ssh-keygen`-like `sshkey import FILE NAME` then reads the file once, and the file can be removed.
+- **What it waits for:** nobody calls `Keyring::session` outside keycheck yet. The log-in doesn't put the session's ring in the shell's names, so `with programs sshd` has no `keyring` to give. That is K108's log-in with init, yours.
+
+**Question:** when does a logged-in shell get its session's `keyring`? If it's soon, I'll build the crate's signer trait and keyd's session Import now, so they're ready when it lands. If it's far off, I'll leave K185 there and go on.
