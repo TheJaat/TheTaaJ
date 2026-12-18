@@ -18,7 +18,7 @@ The design was settled in vconsole-1 (80b8d6782, K280): a user-space driver, as 
 - Says `virtio::console::READY` on its channel once the device works, and again whenever the log service asks (`virtio::console::ASK`, a NUL first, which no log text is): a log service started again finds the first READY taken by the one before.
 
 **The handover** (TheKernel: `abi`, `kernel64/src/console.rs`, `logtap.rs`, `syscall.rs`, `ipc.rs`):
-- `CONSOLE_HANDOVER` (system call 98), `console_handover(ring, op, at)`. The right is a handle to the system log's ring - the memory the kernel gives init as "log", which init already hands to logd. No new right, no new grant. `logtap` keeps the ring object's address; `ipc::is_log_ring` compares a handle's memory object with it (a duplicate is the same `Arc`). Any other handle: AccessDenied.
+- `CONSOLE_HANDOVER` (system call 99; 98 when written, renumbered in full-1219 after k45-chld-1's SIGNAL_NOCLDSTOP, merged first), `console_handover(ring, op, at)`. The right is a handle to the system log's ring - the memory the kernel gives init as "log", which init already hands to logd. No new right, no new grant. `logtap` keeps the ring object's address; `ipc::is_log_ring` compares a handle's memory object with it (a duplicate is the same `Arc`). Any other handle: AccessDenied.
 - **TAKE**: kernel and program lines go only into the ring from then on. The call returns once COM1's queue and FIFO are empty (ten seconds at most, then the rest is written polled), with the ring place where COM1 stopped. The log service writes the ring from there (`abi::log::Reader::starting_at`): no line twice, and COM1's last bytes cannot land after the log service's first.
 - **CARRIED, at**: the log service has written up to `at` (`Reader::place`). Also the heartbeat.
 - **Taken back**: when console text has been owed - in the ring past the place last carried - for a second with no CARRIED (`abi::console_handover::SILENCE_TICKS`), the next tick takes the console back: the ring from that place replayed into COM1's queue (as much as it holds), then a line saying so, then everything as before. The clock is "owed since", not "last CARRIED": a log service with nothing to carry says nothing, and the first line after an hour's quiet must not find it an hour late.
@@ -53,7 +53,7 @@ What the console looks like after a take-back: pieces from several writers are r
 
 ## Tests
 
-- Host: `virtio` 41 pass (the slots test new); `abi` 86 pass (`a_reader_started_at_a_place_reads_from_it_and_says_where_it_is` new; `last_is_the_highest_call_number` holds with call 98).
+- Host: `virtio` 41 pass (the slots test new); `abi` 86 pass (`a_reader_started_at_a_place_reads_from_it_and_says_where_it_is` new; `last_is_the_highest_call_number` holds with call 98; 99 in full-1219).
 - `cargo check`: the kernel for x86_64, AArch64, LoongArch64 (RISC-V needs `build/c-riscv64`, checked in the round); vconsole for x86_64 and AArch64, no clippy warnings of its own.
 - Host: `devices` 95 pass (`a_virtio_console_is_vconsoles_on_either_bus` and `every_kind_can_be_taken_as_often_as_it_is_driven` new; the second fails on the old `[usize; 7]`, checked); `servicefile` 25 pass with the `vconsole` fact.
 - `cargo check`/clippy: vconsole, logd and init for x86_64 and AArch64, vconsole and logd for RISC-V; the kernel for x86_64, AArch64 and LoongArch64.

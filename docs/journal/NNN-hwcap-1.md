@@ -12,7 +12,7 @@ Linux gives every program its CPU's features in two words of the auxiliary vecto
 
 ## What changed
 
-**The call** (TheKernel `abi`): `CPU_FEATURES` (99), `cpu_features(which)` - `abi::cpu_features::HWCAP` (0) or `HWCAP2` (1) - returns that word in Linux's bits for this architecture; any other `which` is InvalidArgument. No handle: what the CPU can do is no secret, as the page size is not (PAGE_SIZE takes none either). `call::LAST` is 99. (vconsole-2, unmerged, has 98: the two meet in `LAST` alone, kept as the higher.)
+**The call** (TheKernel `abi`): `CPU_FEATURES` (100; 99 when written, renumbered in full-1219 after SIGNAL_NOCLDSTOP 98 and CONSOLE_HANDOVER 99), `cpu_features(which)` - `abi::cpu_features::HWCAP` (0) or `HWCAP2` (1) - returns that word in Linux's bits for this architecture; any other `which` is InvalidArgument. No handle: what the CPU can do is no secret, as the page size is not (PAGE_SIZE takes none either). `call::LAST` is 99. (vconsole-2, unmerged, has 98: the two meet in `LAST` alone, kept as the higher.)
 
 **The words** (`kernel64/src/hwcap.rs`, one section per architecture):
 - **x86_64:** AT_HWCAP is CPUID leaf 1's EDX, as Linux gives it. AT_HWCAP2 is 0: Linux's two bits there are ring-3 MWAIT and FSGSBASE, and TheTaaJ turns on neither (a program's `wrfsbase` faults).
