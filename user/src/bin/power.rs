@@ -906,6 +906,23 @@ fn say_done(when: &str, done: &acpi_power::Done) {
     }
 }
 
+/// One line for a sleep's firmware steps (s3-steps-1): those run, and
+/// those that failed - which stop nothing. Steps the firmware does not
+/// have are not named; with none run, nothing is said.
+fn say_steps(when: &str, ran: &[(acpi_sleep::Step, acpi_sleep::Ran)]) {
+    let name = |step: &acpi_sleep::Step| alloc::format!("{}({})", step.path, step.argument);
+    let run: alloc::vec::Vec<_> = ran.iter().filter(|(_, r)| matches!(r, acpi_sleep::Ran::Ran(_))).map(|(s, _)| name(s)).collect();
+    let failed: alloc::vec::Vec<_> = ran.iter().filter_map(|(s, r)| match r {
+        acpi_sleep::Ran::Failed(error) => Some(alloc::format!("{} ({error:?})", name(s))),
+        _ => None,
+    }).collect();
+    if run.is_empty() && failed.is_empty() {
+        return;
+    }
+    let or_none = |names: alloc::vec::Vec<alloc::string::String>| if names.is_empty() { alloc::string::String::from("none") } else { names.join(", ") };
+    println!("[power] suspend: {when}: ran {}; failed: {} - going on", or_none(run), or_none(failed));
+}
+
 /// Suspends the machine to RAM (K18, suspend-1): `\_PTS(3)`, the
 /// kernel's SUSPEND with S3's sleep types - and, back, what the sleep
 /// lost put back: ACPI mode and the power button, `\_WAK(3)`, the GPEs,
@@ -942,11 +959,13 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         return alloc::string::String::from("suspend: this machine cannot (no \\_S3, or no FACS)");
     };
     let mut firmware = firmware;
-    let three = [aml::Object::Integer(3)];
     if let Some(f) = firmware.as_deref_mut() {
+        // \_TTS(3) before anything (s3-steps-1): the firmware told a
+        // sleep is coming while every device is still up.
+        say_steps("starting", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::starting(3)));
         // The devices first (devpower-2): to D3, those that wake told
         // so and their GPEs enabled - the lid's, the button's - then
-        // \_PTS.
+        // \_PTS and the indicator.
         let done = acpi_power::to_sleep(&mut f.aml, &mut f.machine, &f.powered, 3);
         say_done("before the sleep", &done);
         let wakes = acpi_power::wake_gpes(&f.powered, 3);
@@ -954,11 +973,7 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         if !wakes.is_empty() {
             println!("[power] suspend: {armed} of {} wake GPEs enabled", wakes.len());
         }
-        if f.aml.get("\\_PTS").is_some() {
-            if let Err(error) = f.aml.evaluate("\\_PTS", &three, &mut f.machine) {
-                println!("[power] suspend: \\_PTS(3) failed ({error:?}) - going on");
-            }
-        }
+        say_steps("entering", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::entering(3)));
     }
     println!("[power] suspend: to S3 (sleep type {}/{})", types.0, types.1);
     taaj::sleep(SAID);
@@ -967,10 +982,12 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         Err(error) => {
             // Not asleep: the firmware is told the machine is awake.
             if let Some(f) = firmware.as_deref_mut() {
-                let _ = f.aml.evaluate("\\_WAK", &three, &mut f.machine);
+                say_steps("not asleep after all", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::leaving(3)));
                 let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered);
                 say_done("not asleep after all", &done);
                 f.gpes.rearm(&mut f.machine.ports);
+                let back: alloc::vec::Vec<_> = acpi_sleep::working().into_iter().chain(acpi_sleep::ended()).collect();
+                say_steps("not asleep after all", &acpi_sleep::run(&mut f.aml, &mut f.machine, &back));
             }
             return alloc::format!("suspend: the kernel did not ({error:?})");
         }
@@ -991,14 +1008,21 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
     #[cfg(not(target_arch = "x86_64"))]
     let _ = way;
     if let Some(f) = firmware {
-        if f.aml.get("\\_WAK").is_some() {
-            if let Err(error) = f.aml.evaluate("\\_WAK", &three, &mut f.machine) {
-                println!("[power] suspend: \\_WAK(3) failed ({error:?})");
-            }
+        // "Waking" and \_WAK(3) (s3-steps-1), and what \_WAK says went
+        // wrong, if anything.
+        let left = acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::leaving(3));
+        say_steps("waking", &left);
+        if let Some(trouble) = left.iter().find_map(|(step, ran)| match ran {
+            acpi_sleep::Ran::Ran(value) if acpi_sleep::is_wak(step) => acpi_sleep::wake_trouble(value),
+            _ => None,
+        }) {
+            println!("[power] suspend: \\_WAK says {trouble}");
         }
         let gpes = f.gpes.rearm(&mut f.machine.ports);
+        say_steps("working", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::working()));
         let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered);
         say_done("after the wake", &done);
+        say_steps("ended", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::ended()));
         // The EC was reset with the rest: its handshake state and any
         // count of timeouts start again.
         if let Some(ec) = f.machine.ec.as_mut() {
