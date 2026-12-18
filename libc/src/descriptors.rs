@@ -90,6 +90,10 @@ pub(crate) enum Open {
     /// the descriptors `dup` made of it.
     PipeRead(crate::pipes::ReadEnd),
     PipeWrite(crate::pipes::WriteEnd),
+    /// A shared memory object shm_open gave (J59, shm.rs): mapped, sized
+    /// and looked at, not read or written. Shared with the descriptors
+    /// `dup` made of it.
+    Shm(Shared<crate::shm::ShmObject>),
 }
 
 /// Something the descriptors that `dup` made share, with a lock of its

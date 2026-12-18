@@ -47,6 +47,8 @@ use alloc::vec::Vec;
 
 pub use fileserver::path;
 pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM, SPACE_READ_ONLY};
+/// /shm's flags and names (J59), for `Files::shm_open`.
+pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::{Error, Handle};
@@ -714,6 +716,45 @@ impl Files {
     /// `query` is.
     pub fn live_query(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
         self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
+    }
+
+    /// A shared memory object in the file service's /shm (J59, POSIX
+    /// shm_open): `name` one name, no '/'; `flags` protocol::SHM_CREATE,
+    /// SHM_EXCLUSIVE, SHM_WRITE; `mode` its permission bits if made.
+    /// Returns its size (0 until `shm_size`), its mode, and - once sized
+    /// - the object, writable only if SHM_WRITE was asked.
+    pub fn shm_open(&self, name: &str, flags: u64, mode: u32) -> Result<(u64, u32, Option<Handle>), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let mut object = [0 as Handle; 1];
+        let request = Request { op: protocol::SHM_OPEN, name, number: flags, data: &mode.to_le_bytes() };
+        let (n, count) = exchange_for(self.requests, self.patience, request, &[], &mut reply, &mut object)?;
+        if n < protocol::STAT_SIZE || count > 1 {
+            close_all(&object[..count]);
+            return Err(FileError::Refused(Status::BadRequest));
+        }
+        let size = u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes"));
+        let meta = protocol::meta(&reply[1..1 + n]);
+        Ok((size, meta.mode, (count == 1).then_some(object[0])))
+    }
+
+    /// A shared memory object's size set, once (J59, ftruncate): the
+    /// object, made now, zero-filled, writable.
+    pub fn shm_size(&self, name: &str, size: u64) -> Result<Handle, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let mut object = [0 as Handle; 1];
+        let (n, count) = exchange_for(self.requests, self.patience, Request::new(protocol::SHM_SIZE, name, size), &[], &mut reply, &mut object)?;
+        if count != 1 || n < 8 {
+            close_all(&object[..count]);
+            return Err(FileError::Refused(Status::BadRequest));
+        }
+        Ok(object[0])
+    }
+
+    /// A shared memory object's name removed (J59, shm_unlink): the
+    /// object stays for whoever holds it.
+    pub fn shm_unlink(&self, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        exchange(self.requests, self.patience, Request::new(protocol::SHM_UNLINK, name, 0), &[], &mut reply).map(|_| ())
     }
 
     /// How big the volume `path` is on is, and how much room is left

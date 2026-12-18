@@ -10,7 +10,8 @@
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
  * rand - and of what make needs: change times, and utimensat - and
- * attributes with their types, indexes and queries (fs_query.h).
+ * attributes with their types, indexes and queries (fs_query.h) -
+ * and shared memory by name (shm_open, J59).
  *
  *   with files clib     every check; "library: N checks, all passed",
  *                       then, from the atexit handlers, "library: atexit
@@ -3678,6 +3679,109 @@ static void child_signals(void)
  * at random in the terabyte from 4 GiB (its ASLR self-test checks that
  * range and that the place changes); linked at 4 MiB (user.ld), it is
  * there - with "aslr=off", or built for a fixed address. */
+/* Shared memory by name (J59): shm_open, ftruncate, mmap MAP_SHARED,
+ * shm_unlink - what sem_open is made on. The child, started as "clib
+ * shm-child NAME", opens the parent's object, finds the parent's bytes
+ * and writes its own; the parent sees them without anything copied. */
+static int shm_child(const char *name)
+{
+    int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0)
+        return 2;
+    char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (shared == MAP_FAILED)
+        return 3;
+    if (strcmp(shared, "from the parent") != 0)
+        return 4;
+    strcpy(shared + 2048, "from the child");
+    return munmap(shared, 4096) == 0 ? 0 : 5;
+}
+
+static void shared_memory(void)
+{
+    char name[48];
+    snprintf(name, sizeof name, "/clib-shm-%d", (int)getpid());
+    shm_unlink(name); /* a run before that ended early */
+    errno = 0;
+    check(shm_open(name, O_RDWR, 0) < 0 && errno == ENOENT, "shm_open of a name not there: ENOENT");
+    errno = 0;
+    check(shm_open("/a/b", O_RDWR | O_CREAT, 0600) < 0 && errno == EINVAL, "shm_open of a name with '/' inside: EINVAL");
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    check(fd >= 0, "shm_open makes a shared memory object");
+    if (fd < 0)
+        return;
+    errno = 0;
+    check(shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600) < 0 && errno == EEXIST, "shm_open O_EXCL of one there: EEXIST");
+    errno = 0;
+    check(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENXIO,
+          "mmap of a shared memory object not sized yet: ENXIO");
+    check(ftruncate(fd, 12) == 0, "ftruncate sizes a shared memory object");
+    check(ftruncate(fd, 12) == 0, "ftruncate to the same size again");
+    errno = 0;
+    check(ftruncate(fd, 8192) != 0 && errno == ENOTSUP, "ftruncate to another size: ENOTSUP");
+    struct stat st;
+    check(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 12 && (st.st_mode & 0777) == 0600,
+          "fstat of a shared memory object: a file of its size and mode");
+    errno = 0;
+    check(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 4096) == MAP_FAILED && errno == EINVAL,
+          "mmap of a shared memory object from past its start: EINVAL");
+    errno = 0;
+    check(mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENXIO,
+          "mmap of more than a shared memory object: ENXIO");
+    char *shared = mmap(NULL, 12, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(shared != MAP_FAILED && (uintptr_t)shared % (uintptr_t)getpagesize() == 0, "mmap MAP_SHARED of a shared memory object");
+    close(fd);
+    if (shared == MAP_FAILED) {
+        shm_unlink(name);
+        return;
+    }
+    strcpy(shared, "from the parent"); /* past the 12 bytes: still its page, as on Unix */
+    int readonly = shm_open(name, O_RDONLY, 0);
+    check(readonly >= 0, "shm_open O_RDONLY of one there");
+    if (readonly >= 0) {
+        errno = 0;
+        check(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, readonly, 0) == MAP_FAILED && errno == EACCES,
+              "mmap MAP_SHARED PROT_WRITE of an O_RDONLY one: EACCES");
+        char *seen = mmap(NULL, 4096, PROT_READ, MAP_SHARED, readonly, 0);
+        check(seen != MAP_FAILED && seen != shared && strcmp(seen, "from the parent") == 0,
+              "a second mapping of a shared memory object: the same bytes");
+        char *copy = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, readonly, 0);
+        check(copy != MAP_FAILED && strcmp(copy, "from the parent") == 0, "mmap MAP_PRIVATE of one: a copy of its bytes");
+        if (copy != MAP_FAILED) {
+            copy[0] = 'F';
+            check(shared[0] == 'f', "a write to a MAP_PRIVATE copy is not shared");
+            munmap(copy, 4096);
+        }
+        if (seen != MAP_FAILED) {
+            shared[1] = 'R';
+            check(seen[1] == 'R', "a write through one shared mapping is seen in another at once");
+            shared[1] = 'r';
+            munmap(seen, 4096);
+        }
+        close(readonly);
+    }
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int status = -1;
+    if (named > 0) {
+        self[named] = '\0';
+        char *argv[] = {self, "shm-child", name, NULL};
+        pid_t child = -1;
+        if (posix_spawn(&child, self, NULL, NULL, argv, environ) == 0)
+            waitpid(child, &status, 0);
+    }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "another program opens and maps the same shared memory object");
+    check(strcmp(shared + 2048, "from the child") == 0, "what the other program wrote is seen here");
+    check(shm_unlink(name) == 0, "shm_unlink");
+    errno = 0;
+    check(shm_open(name, O_RDWR, 0) < 0 && errno == ENOENT, "shm_open after shm_unlink: ENOENT");
+    errno = 0;
+    check(shm_unlink(name) != 0 && errno == ENOENT, "shm_unlink of a name not there: ENOENT");
+    check(strcmp(shared, "from the parent") == 0, "a mapping outlives its name and its descriptor");
+    check(munmap(shared, 12) == 0, "munmap of a shared memory object's mapping");
+}
+
 int main(int argc, char **argv);
 
 static void placement(void)
@@ -3693,6 +3797,8 @@ int main(int argc, char **argv)
 {
     if (argc > 2 && strcmp(argv[1], "job-child") == 0)
         return job_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "shm-child") == 0)
+        return shm_child(argv[2]);
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
         return 0; /* child_signals' children */
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
@@ -3742,6 +3848,7 @@ int main(int argc, char **argv)
     sigwait_checks();
     child_signals();
     masked_wait_race();
+    shared_memory();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

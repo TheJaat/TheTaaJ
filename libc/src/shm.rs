@@ -1,0 +1,240 @@
+//! Shared memory objects by name (J59): POSIX's shm_open and
+//! shm_unlink, and on the descriptor shm_open gives - ftruncate, fstat,
+//! mmap and close.
+//!
+//! The objects are the file service's (/shm, kept in its memory only:
+//! fileserver::shm): everyone who opens a name gets the same memory
+//! object, so what one program writes through a MAP_SHARED mapping the
+//! others see at once - nothing is copied. Here a descriptor holds the
+//! name, whether it may write, and its copy of the object once it has
+//! one.
+//!
+//! What differs from POSIX, said where it matters:
+//!
+//!   - an object's size is set once (its first ftruncate): the same
+//!     size again is 0, another ENOTSUP - others may have it mapped;
+//!   - O_TRUNC is ignored: an object made already keeps its size and
+//!     its bytes;
+//!   - mmap maps the object from its start (`offset` 0, EINVAL
+//!     otherwise), no more than its size rounded up to a page (ENXIO),
+//!     and fails with ENXIO while it has no size - POSIX would map and
+//!     fault at the first touch: here a program that opened a name its
+//!     maker has not sized yet asks again;
+//!   - permission is the program's file service channel's: one that may
+//!     change files may make, size, write and remove (EACCES if not).
+
+use alloc::string::String;
+use core::ffi::{c_char, c_int, CStr};
+
+use taaj::files::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_WRITE};
+use taaj::files::{FileError, Status};
+use taaj::Handle;
+
+use crate::descriptors::{reason, shared, with, Open, Shared};
+use crate::descriptors::fail;
+use crate::errno::*;
+
+const O_ACCMODE: c_int = 3;
+const O_RDONLY: c_int = 0;
+const O_RDWR: c_int = 2;
+const O_CREAT: c_int = 0o100;
+const O_EXCL: c_int = 0o200;
+
+/// What a descriptor shm_open gave stands for, shared with its `dup`s.
+pub(crate) struct ShmObject {
+    /// The name in /shm, without the '/'.
+    pub(crate) name: String,
+    /// Opened O_RDWR.
+    pub(crate) writes: bool,
+    /// Its copy of the object, once it has one: closed with the last
+    /// descriptor sharing this.
+    pub(crate) object: Option<Handle>,
+    pub(crate) size: u64,
+    pub(crate) mode: u32,
+}
+
+impl Drop for ShmObject {
+    fn drop(&mut self) {
+        if let Some(object) = self.object {
+            let _ = taaj::close(object);
+        }
+    }
+}
+
+/// The file service's answer as errno: a channel that may not change
+/// files is a permission, not a read-only file system, here.
+fn shm_reason(error: FileError) -> c_int {
+    match error {
+        FileError::Refused(Status::ReadOnly) => EACCES,
+        error => reason(error),
+    }
+}
+
+/// POSIX's name - "/name" - as /shm's: the leading '/'s taken off, then
+/// one name. EINVAL for none or one with '/' inside, ENAMETOOLONG past
+/// 255 bytes.
+fn name_of(name: *const c_char) -> Result<String, c_int> {
+    if name.is_null() {
+        return Err(EINVAL);
+    }
+    // SAFETY: the caller's string, ending in a zero byte (checked not null).
+    let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(|_| EINVAL)?;
+    let name = name.trim_start_matches('/');
+    if name.len() > 255 {
+        return Err(ENAMETOOLONG);
+    }
+    if !shm_name_ok(name) {
+        return Err(EINVAL);
+    }
+    Ok(String::from(name))
+}
+
+fn files() -> Result<alloc::sync::Arc<taaj::files::Files>, c_int> {
+    with(|state| state.files().cloned()).ok_or(ENOSYS)
+}
+
+/// `shm_open(name, oflag, mode)`: a descriptor for the shared memory
+/// object `name`, O_RDONLY or O_RDWR, made if O_CREAT (with `mode`), and
+/// not if it is there with O_EXCL (EEXIST). ENOENT without O_CREAT for
+/// a name not there.
+///
+/// # Safety
+/// `name` is null or a string ending in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: u32) -> c_int {
+    let writes = match oflag & O_ACCMODE {
+        O_RDONLY => false,
+        O_RDWR => true,
+        _ => return fail(EINVAL),
+    };
+    let name = match name_of(name) {
+        Ok(name) => name,
+        Err(code) => return fail(code),
+    };
+    let files = match files() {
+        Ok(files) => files,
+        Err(code) => return fail(code),
+    };
+    let mut flags = if writes { SHM_WRITE } else { 0 };
+    if oflag & O_CREAT != 0 {
+        flags |= SHM_CREATE;
+        if oflag & O_EXCL != 0 {
+            flags |= SHM_EXCLUSIVE;
+        }
+    }
+    let (size, mode, object) = match files.shm_open(&name, flags, mode & 0o7777) {
+        Ok(opened) => opened,
+        Err(error) => return fail(shm_reason(error)),
+    };
+    let open = Open::Shm(shared(ShmObject { name, writes, object, size, mode }));
+    with(|state| match state.free_slot() {
+        Some(slot) => {
+            state.table[slot] = Some(open);
+            slot as c_int
+        }
+        // `open` dropped: its object's copy closed.
+        None => fail(EMFILE),
+    })
+}
+
+/// `shm_unlink(name)`: the name gone; every descriptor and mapping of
+/// the object keeps it.
+///
+/// # Safety
+/// `name` is null or a string ending in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    let result = name_of(name).and_then(|name| files().and_then(|files| files.shm_unlink(&name).map_err(shm_reason)));
+    match result {
+        Ok(()) => 0,
+        Err(code) => fail(code),
+    }
+}
+
+/// The object, asked of the service again if this descriptor has none
+/// yet - another program may have sized it since. ENXIO if it still has
+/// no size.
+fn object(shm: &mut ShmObject) -> Result<Handle, c_int> {
+    if let Some(object) = shm.object {
+        return Ok(object);
+    }
+    let files = files()?;
+    let (size, _, object) = files.shm_open(&shm.name, if shm.writes { SHM_WRITE } else { 0 }, 0).map_err(shm_reason)?;
+    let object = object.ok_or(ENXIO)?;
+    shm.object = Some(object);
+    shm.size = size;
+    Ok(object)
+}
+
+/// ftruncate on a shm_open descriptor: its size, set once.
+pub(crate) fn truncate(shm: &Shared<ShmObject>, length: u64) -> c_int {
+    let mut shm = shm.lock();
+    if !shm.writes {
+        return fail(EINVAL); // POSIX: not open for writing
+    }
+    if shm.object.is_some() {
+        return if shm.size == length { 0 } else { fail(ENOTSUP) };
+    }
+    // Asking for none is asking for nothing.
+    if length == 0 {
+        return 0;
+    }
+    let made = files().and_then(|files| files.shm_size(&shm.name, length).map_err(shm_reason));
+    match made {
+        Ok(object) => {
+            shm.object = Some(object);
+            shm.size = length;
+            0
+        }
+        Err(code) => fail(code),
+    }
+}
+
+/// fstat on a shm_open descriptor: the object's size and mode bits.
+/// The caller holds no table lock: this may ask the service.
+pub(crate) fn stat(shm: &Shared<ShmObject>) -> (u64, u32) {
+    let mut shm = shm.lock();
+    // Sized meanwhile by another program: its size said.
+    let _ = object(&mut shm);
+    (shm.size, shm.mode)
+}
+
+/// `__taaj_shm_object(fd, handle, size, writable)` (for mmap.c, J59):
+/// for a shm_open descriptor, a copy of its object for one mapping -
+/// writable if the descriptor may write - its size, and whether it may
+/// be mapped writable: 1. 0 for any other descriptor; -1 with errno
+/// (ENXIO while it has no size).
+///
+/// # Safety
+/// The three pointers are writable.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_shm_object(fd: c_int, handle: *mut u64, size: *mut u64, writable: *mut c_int) -> c_int {
+    use taaj::rights::{READ, WRITE};
+    let found = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+        Some(Open::Shm(shm)) => Some(shm.clone()),
+        _ => None,
+    });
+    let Some(shm) = found else { return 0 };
+    let mut shm = shm.lock();
+    let copy = object(&mut shm).and_then(|object| taaj::duplicate(object, READ | if shm.writes { WRITE } else { 0 }).map_err(|_| ENFILE));
+    match copy {
+        Ok(copy) => {
+            // SAFETY: the caller's words, as the C prototype says.
+            unsafe {
+                *handle = copy;
+                *size = shm.size;
+                *writable = c_int::from(shm.writes);
+            }
+            1
+        }
+        Err(code) => fail(code),
+    }
+}
+
+/// `__taaj_shm_map(handle, writable)` (for mmap.c, J59): the object
+/// mapped as it is - shared, so writes go to every mapping of it. Null
+/// if it fails.
+#[no_mangle]
+pub extern "C" fn __taaj_shm_map(handle: u64, writable: c_int) -> *mut core::ffi::c_void {
+    taaj::memory_map(handle, writable != 0).map_or(core::ptr::null_mut(), |start| start.cast())
+}

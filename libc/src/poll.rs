@@ -100,7 +100,9 @@ fn now(fd: c_int) -> Now {
             }
         }
         Some(Open::Output | Open::Error) => Now { revents: WRITE, wait_on: None, unknown: false },
-        Some(Open::File(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
+        // A file, or a shared memory object (J59): always ready, as a
+        // regular file is on Unix.
+        Some(Open::File(_) | Open::Shm(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
         // K49: what the socket says. Another thread in it (accept, a
         // read): looked at again soon.
         Some(Open::Socket(socket)) => match socket.try_lock() {

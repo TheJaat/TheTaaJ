@@ -184,6 +184,27 @@ pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat) -> c_int {
 /// `out` must be valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
+    // A shared memory object (J59): a regular file of its size - asked
+    // with the table let go, as the service may be asked (shm.rs).
+    let shm = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+        Some(Open::Shm(shm)) => Some(shm.clone()),
+        _ => None,
+    });
+    if let Some(shm) = shm {
+        let (size, mode) = crate::shm::stat(&shm);
+        let status = Stat {
+            st_dev: 2,
+            st_ino: 1 + fd as u64,
+            st_nlink: 1,
+            st_mode: S_IFREG | mode,
+            st_size: size as i64,
+            st_blksize: 4096,
+            ..Stat::default()
+        };
+        // SAFETY: the caller's promise.
+        unsafe { out.write(status) };
+        return 0;
+    }
     // Either the answer at once, or the file to ask, once the table is
     // let go: the service may take its time.
     let found = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
@@ -191,7 +212,7 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
         Some(Open::PipeRead(_) | Open::PipeWrite(_)) => {
             Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFIFO | 0o600, st_blksize: 4096, ..Stat::default() }))
         }
-        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Socket(_)) => Ok(Ok(Stat {
+        Some(Open::Input | Open::Output | Open::Error | Open::Terminal | Open::Socket(_) | Open::Shm(_)) => Ok(Ok(Stat {
             st_dev: 1,
             st_ino: 1 + fd as u64,
             st_nlink: 1,
@@ -866,6 +887,14 @@ pub unsafe extern "C" fn truncate(path: *const c_char, length: i64) -> c_int {
 #[no_mangle]
 pub extern "C" fn ftruncate(fd: c_int, length: i64) -> c_int {
     let Ok(length) = u64::try_from(length) else { return fail(EINVAL) };
+    // A shared memory object (J59): its size, set once (shm.rs).
+    let shm = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+        Some(Open::Shm(shm)) => Some(shm.clone()),
+        _ => None,
+    });
+    if let Some(shm) = shm {
+        return crate::shm::truncate(&shm, length);
+    }
     let file = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
         Some(Open::File(file)) if file.lock().writes() => Ok(file.clone()),
         Some(_) => Err(EINVAL), // POSIX: not a file open for writing

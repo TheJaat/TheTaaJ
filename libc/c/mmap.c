@@ -36,6 +36,8 @@ void __taaj_object_close(unsigned long long handle);
 int __taaj_file_map(int fd, long long offset, unsigned long long length, unsigned long long *handle,
                     unsigned long long *file_bytes);
 int __taaj_file_read_into(int fd, unsigned long long handle, unsigned long long *got);
+int __taaj_shm_object(int fd, unsigned long long *handle, unsigned long long *size, int *writable);
+void *__taaj_shm_map(unsigned long long handle, int writable);
 
 /* No memory object behind a mapping. */
 #define NO_OBJECT (~0ULL)
@@ -246,6 +248,87 @@ static void *map_private(size_t rounded, int writable, int fd, off_t offset)
     return m.start;
 }
 
+/* A shared memory object shm_open gave (J59, shm.rs): MAP_SHARED maps
+ * the object itself, whole - every program's mapping is the same
+ * memory, so a write is seen by all at once and nothing is written
+ * back. MAP_PRIVATE is a copy of its bytes as they are now. From its
+ * start only (EINVAL), and no longer than its size rounded up to a page
+ * (ENXIO). NULL if `fd` is not such a descriptor; MAP_FAILED with
+ * errno if it is and the mapping cannot be made. */
+static int remember(void *start, size_t length, int fd, off_t offset, size_t file_bytes);
+static void *map_shm(size_t rounded, int protection, int flags, int fd, off_t offset)
+{
+    unsigned long long handle, size;
+    int writable;
+    int is = __taaj_shm_object(fd, &handle, &size, &writable);
+    if (is == 0)
+        return NULL;
+    if (is < 0)
+        return MAP_FAILED;
+    size_t whole = (size_t)((size + PAGE - 1) / PAGE * PAGE);
+    int why = 0;
+    if (offset != 0)
+        why = EINVAL;
+    else if (rounded > whole)
+        why = ENXIO;
+    else if ((flags & MAP_SHARED) && (protection & PROT_WRITE) && !writable)
+        why = EACCES;
+    /* An object's mapping keeps what it was mapped with (mprotect):
+     * shared, it is read, or read and written. */
+    else if ((flags & MAP_SHARED) && !(protection & PROT_READ))
+        why = EACCES;
+    if (why) {
+        __taaj_object_close(handle);
+        errno = why;
+        return MAP_FAILED;
+    }
+    int write = (flags & MAP_SHARED) && (protection & PROT_WRITE);
+    char *seen = __taaj_shm_map(handle, write);
+    if (seen == NULL) {
+        __taaj_object_close(handle);
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    if (flags & MAP_PRIVATE) {
+        /* The bytes as they are, in memory of this program's own. */
+        char *copy = __taaj_reserve(rounded);
+        if (copy != NULL)
+            memcpy(copy, seen, rounded);
+        __taaj_unmap(seen);
+        __taaj_object_close(handle);
+        if (copy == NULL) {
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        if (access_for(protection) != 2 && __taaj_protect(copy, rounded, access_for(protection)) != 0) {
+            why = errno;
+            __taaj_unmap(copy);
+            errno = why;
+            return MAP_FAILED;
+        }
+        if (remember(copy, rounded, -1, 0, 0) != 0) {
+            __taaj_unmap(copy);
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        return copy;
+    }
+    /* Kept as an object's mapping: munmap takes it whole and closes this
+     * mapping's own copy of the handle. A size of -1, which no file has,
+     * keeps map_private from sharing it. */
+    struct mapping m = { .start = seen, .length = whole, .fd = -1, .object = handle, .size = -1, .writable = write };
+    pthread_mutex_lock(&lock);
+    int failed = remember_locked(&m);
+    pthread_mutex_unlock(&lock);
+    if (failed) {
+        __taaj_unmap(seen);
+        __taaj_object_close(handle);
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    return seen;
+}
+
 /* The object behind a mapping going: its handle is closed unless
  * another mapping still has it. The caller holds the lock, and has
  * taken `object`'s mapping out of the list. */
@@ -307,6 +390,11 @@ void *mmap(void *address, size_t length, int protection, int flags, int fd, off_
     if (rounded < length) {
         errno = ENOMEM;
         return MAP_FAILED;
+    }
+    if (!(flags & MAP_ANONYMOUS)) {
+        void *mapped = map_shm(rounded, protection, flags, fd, offset);
+        if (mapped != NULL)
+            return mapped;
     }
     /* A file, privately, read or read and written: copy-on-write over
      * the file's bytes (K201). */

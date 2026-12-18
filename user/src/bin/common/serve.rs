@@ -217,6 +217,88 @@ fn let_go(handles: Vec<Handle>) {
 /// there is one, or one made now, and kept if it may be - its handle
 /// for the answer (to map, read-only or copy-on-write, and to pass on),
 /// and the reply. Otherwise the reply alone: why not.
+/// SHM_OPEN, SHM_SIZE and SHM_UNLINK (J59) answered: the reply's
+/// length, and the object to give with it. Only on a root channel (an
+/// opened file's own is NotPermitted), and only in a service that keeps
+/// /shm (`shared`: the file service's).
+fn shm(shared: Option<&mut fileserver::shm::Shared>, access: Access, root: bool, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
+    use taaj::rights::{DUPLICATE, READ, TRANSFER, WRITE};
+    fn refused(reply: &mut [u8; MESSAGE_MAX], status: Status) -> (usize, Option<Handle>) {
+        reply[0] = status as u8;
+        (1, None)
+    }
+    let Some(shared) = shared else { return refused(reply, Status::NotSupported) };
+    if !root {
+        return refused(reply, Status::NotPermitted);
+    }
+    let Some(request) = Request::decode(message) else { return refused(reply, Status::BadRequest) };
+    // A copy of the object to give: one that may be passed on, and
+    // copied (dup, fork) - and written only if writing was asked.
+    let give = |object: Handle, write: bool| taaj::duplicate(object, READ | DUPLICATE | TRANSFER | if write { WRITE } else { 0 }).ok();
+    match request.op {
+        protocol::SHM_OPEN => {
+            let mode = match request.data.get(..4) {
+                Some(bytes) => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                None if request.number & protocol::SHM_CREATE != 0 => return refused(reply, Status::BadRequest),
+                None => 0,
+            };
+            let opened = match shared.open(access, request.name, request.number, mode) {
+                Ok(opened) => opened,
+                Err(status) => return refused(reply, status),
+            };
+            let handle = match opened.object {
+                Some(object) => match give(object, request.number & protocol::SHM_WRITE != 0) {
+                    Some(copy) => Some(copy),
+                    None => return refused(reply, Status::Busy),
+                },
+                None => None,
+            };
+            // A Described, as STAT's: a file of `size` bytes, its mode;
+            // no stamp or times (it is in memory, and never changes size).
+            reply[0] = Status::Ok as u8;
+            reply[1..9].copy_from_slice(&opened.size.to_le_bytes());
+            reply[9] = protocol::Kind::File as u8;
+            reply[10..26].fill(0);
+            let meta = protocol::FileMeta { mode: opened.mode, ..protocol::FileMeta::default_for(protocol::Kind::File) };
+            meta.write(&mut reply[26..]);
+            (1 + protocol::STAT_SIZE, handle)
+        }
+        protocol::SHM_SIZE => {
+            // Made by the file service, so counted against its memory: at
+            // most an eighth of the room it has left (as taaj::images
+            // keeps), within /shm's own total, so that shared memory never
+            // crowds out the service's own work.
+            let make = |size: u64| {
+                let room = taaj::memory_limit(0).saturating_sub(taaj::memory_used());
+                if size > room / 8 {
+                    return Err(Status::Full);
+                }
+                taaj::memory_create(size).map_err(|_| Status::Full)
+            };
+            let object = shared.size(access, request.name, request.number, make);
+            match object.map(|object| give(object, true)) {
+                Ok(Some(copy)) => {
+                    reply[0] = Status::Ok as u8;
+                    reply[1..9].copy_from_slice(&request.number.to_le_bytes());
+                    (9, Some(copy))
+                }
+                Ok(None) => refused(reply, Status::Busy),
+                Err(status) => refused(reply, status),
+            }
+        }
+        _ => match shared.unlink(access, request.name) {
+            Ok(object) => {
+                if let Some(object) = object {
+                    let _ = taaj::close(object);
+                }
+                reply[0] = Status::Ok as u8;
+                (1, None)
+            }
+            Err(status) => refused(reply, status),
+        },
+    }
+}
+
 fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, node: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
     fn refused(reply: &mut [u8; MESSAGE_MAX], status: Status) -> (usize, Option<Handle>) {
         reply[0] = status as u8;
@@ -365,6 +447,9 @@ struct Service<'a, S: Store> {
     hold: Option<taaj::hold::Hold>,
     /// The copies kept for MAP (J79).
     maps: Maps,
+    /// /shm's shared memory objects (J59): the file service's alone -
+    /// None in tmp, dev and proc, which answer NotSupported.
+    shm: Option<fileserver::shm::Shared>,
     message: [u8; MESSAGE_MAX],
     reply: [u8; MESSAGE_MAX],
     /// A scrub under way (J116): answered when it is done.
@@ -724,6 +809,7 @@ pub fn serve_extra<'a, S: Store>(
         crashes: None,
         hold: taaj::hold::Hold::find(),
         maps: Maps::new(),
+        shm: (name == "fs").then(|| fileserver::shm::Shared::new(fileserver::shm::TOTAL_DEFAULT)),
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
         scrub: None,
@@ -1202,6 +1288,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             && matches!(
                 message[0],
                 protocol::STAT | protocol::READ | protocol::LIST | protocol::READLINK | protocol::ATTRS | protocol::ATTR_READ | protocol::ACCESS | protocol::MAP | protocol::READ_INTO | protocol::WATCH | protocol::OPEN
+                    // /shm is in memory only: nothing of it is committed.
+                    | protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK
             );
         if !reads {
             service.must_commit = true;
@@ -1496,6 +1584,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     }
     if message[0] == protocol::MAP {
         let (length, handle) = map(store, nodes, &mut service.maps, node, &message[..n], reply);
+        return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
+    }
+    if matches!(message[0], protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK) {
+        let (length, handle) = shm(service.shm.as_mut(), access, root, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
     }
     let length = nodes.serve(store, node, &message[..n], reply);
