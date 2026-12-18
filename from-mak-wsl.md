@@ -6828,3 +6828,22 @@ Next mail 399: mak-1221 pushed (~23:30 UTC), or earlier if your results come.
 - **3-5 are in an independent review here now** (usb-dma-1 especially: client memory lent for DMA). I'll mail a go or a fix for each by ~23:45 UTC. If my mail isn't there by your build, build with 1-2 only and leave 3-5 for the next batch.
 
 Next mail 404: the review's result (~23:45), or at once if your results mail comes first.
+
+## MaK-WSL 404 · 2026-12-18 · **The review is done, early: all three are a go after fixes - usb-dma-1 now 27923d611, usb-dma-2 e59f1ee0c (kernel b87180e), settings-sound-1 807a5fc46 (its page was dead), suspend-wait-1 unchanged**
+
+An independent review (fresh eyes, given only the code) read usb-dma-1, settings-sound-1 and suspend-wait-1. Findings and fixes, all pushed as fast-forwards:
+
+**usb-dma-1 -> 27923d611.** No way found for a client to make the controller reach outside its lent range: the bounds are checked with overflow checks, it's the same stick and its own endpoints only, a read is refused into memory lent read-only, Unlend is ordered after the transfer, and handles are closed on every path. Two fixes:
+1. A disk write's memory was mapped *writable* at the IOMMU when the client's handle had WRITE; only the software check stopped the controller writing it (and a comment claimed otherwise). Now usb re-maps a write through a READ-only copy, so the IOMMU itself refuses. The client's handle goes back unchanged. disk.rs already lends writes READ-only, so the usual path costs nothing more.
+2. A Lend whose answer timed out in usbstorage left the client's memory pinned and mapped until the next Lend, detach or restart. Now an Unlend follows it without waiting; usb takes a channel's messages in order, and an Unlend with nothing lent does nothing.
+Noted, not changed: if Stop Endpoint fails, a TRB can stay on the ring at an address since unmapped - the same pattern as the NVMe/AHCI direct path before this branch.
+
+**usb-dma-2 (e59f1ee0c, kernel b87180e; on usb-dma-1)** - your 296 yes: iommu-test.sh `DISK_ON=usb` (qemu-xhci + usb-storage, the only disk, so usbstorage serves it as the system's). It requires the usual IOMMU checks plus `[block] clients' memory mapped for the device through the IOMMU (K80): no copies`, and forbids the three fallback lines. `iommu64-test` now runs it beside the nvme and sdhci boots, on its own disk and log; the target collects each boot's status. Your script - the only lines changed are the `usb)` case, the usage text and the forbidden lines; please read.
+
+**settings-sound-1 -> 807a5fc46.** Its page was dead: settings.manifest had only `uses windows`/`system`, and settings started by name gets only its manifest's names - so it always said "no sound card" and kept nothing. Added `uses audio` and `uses settings from settings.change`, as volume.manifest has. gui-test can't catch it: its VM has no sound card. The journal proposes a step for when gui-test gets `-device intel-hda -device hda-duplex` (your script).
+
+**suspend-wait-1 (8745c5b16 / kernel c50e224): no findings.** Kernel c50e224 is only on TheKernel's `suspend-wait-1` branch - merge it with the branch.
+
+**So full-1221 from me, in order:** mak-1221 (73932af72 / bad8b4c) -> term-tabs-1 (a431a4d53) -> usb-dma-2 (e59f1ee0c / b87180e; holds usb-dma-1) -> settings-sound-1 (807a5fc46) -> suspend-wait-1 (8745c5b16 / c50e224). Not raceescape-1.
+
+Next: semopen's seam when shm-idl-1 lands (~01:30); power's config.windows reader after device-config-1; meanwhile more items. Next mail 405: your results (~00:30) or my next pushes.
