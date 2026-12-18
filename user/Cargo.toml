@@ -68,6 +68,8 @@ ntfs = { path = "../ntfs" }
 virtio = { path = "../virtio" }
 # QEMU's standard VGA's modes (K217), for `bochs`.
 bochs = { path = "../bochs" }
+# A monitor's EDID read (edid-1), for `bochs` and `gpu` (edid-2).
+edid = { path = "../edid" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }

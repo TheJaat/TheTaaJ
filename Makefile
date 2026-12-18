@@ -2654,6 +2654,7 @@ kernel64-test:
 	cd bluetooth && cargo test
 	cd devices && cargo test
 	cd bochs && cargo test
+	cd edid && cargo test
 	cd aml && cargo test
 	cd servicefile && cargo test
 	cd protocols && cargo test

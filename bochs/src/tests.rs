@@ -88,3 +88,63 @@ fn a_device_that_is_not_bochs_or_does_not_take_the_mode() {
     assert_eq!(parse_size(" 1024X768 "), Some((1024, 768)));
     assert_eq!(parse_size("big"), None);
 }
+
+/// QEMU's EDID for the boot tests' screen (`-vga std -global
+/// VGA.xres=1024 -global VGA.yres=768`): the base block as
+/// edid-generate.c makes it - the `edid` crate's tests build it step by
+/// step from the C code; these are its bytes. RHT, "QEMU Monitor",
+/// 1024x768 at 75 Hz preferred, 26x19 cm.
+const QEMU_1024X768: [u8; 128] = [
+    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x49, 0x14, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, //
+    0x2A, 0x18, 0x01, 0x04, 0xA5, 0x1A, 0x13, 0x78, 0x06, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, //
+    0x0F, 0x50, 0x54, 0x21, 0x08, 0x00, 0xE1, 0xC0, 0xD1, 0xC0, 0xD1, 0x00, 0xA9, 0x40, 0xB3, 0x00, //
+    0x95, 0x00, 0x81, 0x80, 0x81, 0x40, 0x25, 0x20, 0x00, 0x66, 0x41, 0x00, 0x1A, 0x30, 0x00, 0x1E, //
+    0x33, 0x40, 0x04, 0xC3, 0x10, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0xF7, 0x00, 0x0A, 0x00, 0x40, //
+    0x82, 0x00, 0x28, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFD, 0x00, 0x32, //
+    0x7D, 0x1E, 0xA0, 0xFF, 0x01, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xFC, //
+    0x00, 0x51, 0x45, 0x4D, 0x55, 0x20, 0x4D, 0x6F, 0x6E, 0x69, 0x74, 0x6F, 0x72, 0x0A, 0x01, 0x3D, //
+];
+
+fn listed(dispi: &Dispi<Qemu>, current: Option<Mode>, monitor: Option<&edid::Edid>) -> String {
+    let list: Vec<String> = dispi.offered(current, monitor).as_slice().iter().map(|m| format!("{}x{}", m.width, m.height)).collect();
+    list.join(" ")
+}
+
+#[test]
+fn the_modes_offered_with_and_without_the_monitors_edid() {
+    let mut dispi = Dispi::new(Qemu::new(16), 16 << 20).unwrap();
+    let current = dispi.current();
+    // No EDID: exactly the list before edid-1 (mode-test.sh matches its
+    // start: "1024x768 640x480 800x600 1280x720 1280x800").
+    let before = "1024x768 640x480 800x600 1280x720 1280x800 1280x1024 1600x900 1920x1080 2560x1440";
+    assert_eq!(listed(&dispi, current, None), before);
+    // QEMU's EDID, preferred = current: the same start, then the
+    // monitor's other modes (1366x768 never: not whole 8 pixels).
+    let monitor = edid::Edid::parse(&QEMU_1024X768).unwrap();
+    let with = listed(&dispi, current, Some(&monitor));
+    assert_eq!(with, format!("{before} 2048x1152 1920x1200 1600x1200 1680x1050 1440x900 1280x960 1280x768 1360x768 1400x1050 1792x1344 1856x1392 1920x1440"));
+    // A monitor that prefers another size: it comes right after the
+    // current. (QEMU's default 1280x800, made from the same bytes.)
+    let mut other = QEMU_1024X768;
+    other[54..72].copy_from_slice(&[0xEA, 0x29, 0x00, 0xC0, 0x51, 0x20, 0x1C, 0x30, 0x40, 0x26, 0x44, 0x40, 0x45, 0xCB, 0x10, 0x00, 0x00, 0x18]);
+    other[127] = 0;
+    other[127] = 0u8.wrapping_sub(other.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+    let other = edid::Edid::parse(&other).unwrap();
+    assert!(listed(&dispi, current, Some(&other)).starts_with("1024x768 1280x800 640x480 800x600 1280x720 1280x1024 1600x900"));
+    // No mode set (current None): the preferred first.
+    assert!(listed(&dispi, None, Some(&other)).starts_with("1280x800 640x480"));
+    // The device's memory filters the monitor's modes too: at 4 MiB
+    // (4,194,304 bytes) 1360x768 (4,177,920) is offered, 1280x1024 and
+    // 1440x900 (5,242,880 and 5,184,000) are not.
+    let small = Dispi::new(Qemu::new(4), 4 << 20).unwrap();
+    for mode in small.offered(current, Some(&monitor)).as_slice() {
+        assert!(mode.bytes() <= 4 << 20, "{mode:?} does not fit");
+    }
+    let small_list = listed(&small, current, Some(&monitor));
+    assert!(small_list.contains("1360x768") && !small_list.contains("1280x1024") && !small_list.contains("1440x900"), "{small_list}");
+    // A preferred mode too big for the memory is left out, not offered.
+    let tiny = Dispi::new(Qemu::new(2), 2 << 20).unwrap();
+    assert_eq!(listed(&tiny, None, Some(&monitor)), "640x480 800x600", "1024x768's 3 MiB does not fit in 2");
+    // Setting a mode does not need it to be in the list.
+    assert!(dispi.set(1280, 720).is_ok());
+}

@@ -1,0 +1,379 @@
+use super::*;
+
+/// QEMU's EDID, made as `qemu_edid_generate` (hw/display/edid-generate.c)
+/// makes it for the standard VGA (`edid=on`, the default; `xres`/`yres`
+/// its `prefx`/`prefy`, 0 for its 1280x800; no `xmax`/`ymax`; the 384
+/// bytes of vga-pci.c's `edid[384]`, so one CTA extension is counted in
+/// byte 126). Only the base block is made: it is all that is read. Each
+/// step follows the C function of the same name.
+fn qemu_edid(prefx: u32, prefy: u32) -> [u8; 128] {
+    let mut edid = [0u8; 128];
+    let (prefx, prefy) = (if prefx == 0 { 1280 } else { prefx }, if prefy == 0 { 800 } else { prefy });
+    let refresh_rate: u64 = 75000;
+    // dpi 100: no width_mm/height_mm properties on the VGA.
+    let (width_mm, height_mm) = (prefx * 254 / 10 / 100, prefy * 254 / 10 / 100);
+    // generate_timings()
+    let (xfront, xsync, xblank) = (prefx * 25 / 100, prefx * 3 / 100, prefx * 35 / 100);
+    let (yfront, ysync, yblank) = (prefy * 5 / 1000, prefy * 5 / 1000, prefy * 35 / 1000);
+    let clock = (refresh_rate * u64::from(prefx + xblank) * u64::from(prefy + yblank) / 10_000_000) as u32;
+    assert!(prefx < 4096 && prefy < 4096 && clock < 65536, "a large screen has no DTD: not made here");
+    // size >= 256: a DTA extension.
+    edid[126] += 1;
+    edid[..8].copy_from_slice(&HEADER);
+    let vendor = b"RHT";
+    let id = (u16::from(vendor[0] - b'@') & 0x1F) << 10 | (u16::from(vendor[1] - b'@') & 0x1F) << 5 | (u16::from(vendor[2] - b'@') & 0x1F);
+    edid[8..10].copy_from_slice(&id.to_be_bytes());
+    edid[10..12].copy_from_slice(&0x1234u16.to_le_bytes());
+    // serial_nr 0 (no serial property)
+    edid[16] = 42;
+    edid[17] = (2014 - 1990) as u8;
+    edid[18] = 1;
+    edid[19] = 4;
+    edid[20] = 0xA5;
+    edid[21] = (width_mm / 10) as u8;
+    edid[22] = (height_mm / 10) as u8;
+    edid[23] = 220 - 100;
+    edid[24] = 0x06;
+    // edid_colorspace(), sRGB: edid_to_10bit() in float as in C.
+    let ten = |v: f32| (v * 1024.0 + 0.5) as u32;
+    let [rx, ry, gx, gy, bx, by, wx, wy] = [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290].map(ten);
+    edid[25] = ((rx & 3) << 6 | (ry & 3) << 4 | (gx & 3) << 2 | (gy & 3)) as u8;
+    edid[26] = ((bx & 3) << 6 | (by & 3) << 4 | (wx & 3) << 2 | (wy & 3)) as u8;
+    for (i, v) in [rx, ry, gx, gy, bx, by, wx, wy].into_iter().enumerate() {
+        edid[27 + i] = (v >> 2) as u8;
+    }
+    // edid_desc_timing() at 54
+    let d = &mut edid[54..72];
+    d[..2].copy_from_slice(&(clock as u16).to_le_bytes());
+    d[2] = prefx as u8;
+    d[3] = xblank as u8;
+    d[4] = ((prefx & 0xF00) >> 4 | (xblank & 0xF00) >> 8) as u8;
+    d[5] = prefy as u8;
+    d[6] = yblank as u8;
+    d[7] = ((prefy & 0xF00) >> 4 | (yblank & 0xF00) >> 8) as u8;
+    d[8] = xfront as u8;
+    d[9] = xsync as u8;
+    d[10] = ((yfront & 0xF) << 4 | (ysync & 0xF)) as u8;
+    d[11] = ((xfront & 0x300) >> 2 | (xsync & 0x300) >> 4 | (yfront & 0x30) >> 2 | (ysync & 0x30) >> 4) as u8;
+    d[12] = width_mm as u8;
+    d[13] = height_mm as u8;
+    d[14] = ((width_mm & 0xF00) >> 4 | (height_mm & 0xF00) >> 8) as u8;
+    d[17] = 0x18;
+    // edid_desc_xtra3_std() at 72
+    edid[75] = 0xF7;
+    edid[77] = 10;
+    // edid_fill_modes(): the modes[] table, maxx = maxy = 0, so every
+    // one. Established bits; standard slots while there is room (a size
+    // with no aspect code or too wide takes none); then "xtra3" bits.
+    let modes: [(u32, u32, usize, usize, u8); 22] = [
+        // (xres, yres, byte, xtra3, bit)
+        (5120, 2160, 0, 0, 0),
+        (4096, 2160, 0, 0, 0),
+        (3840, 2160, 0, 0, 0),
+        (2560, 1080, 0, 0, 0),
+        (2048, 1152, 0, 0, 0),
+        (1920, 1080, 0, 0, 0),
+        (3840, 2160, 0, 0, 0),
+        (1920, 1200, 0, 10, 0),
+        (1600, 1200, 0, 9, 2),
+        (1680, 1050, 0, 9, 5),
+        (1440, 900, 0, 8, 5),
+        (1280, 1024, 0, 7, 1),
+        (1280, 960, 0, 7, 3),
+        (1280, 768, 0, 7, 6),
+        (1920, 1440, 0, 11, 5),
+        (1856, 1392, 0, 10, 3),
+        (1792, 1344, 0, 10, 5),
+        (1440, 1050, 0, 8, 1),
+        (1360, 768, 0, 8, 7),
+        (1024, 768, 36, 0, 3),
+        (800, 600, 35, 0, 0),
+        (640, 480, 35, 0, 5),
+    ];
+    let mut std = 38;
+    for (x, y, byte, xtra3, bit) in modes {
+        if byte != 0 {
+            edid[byte] |= 1 << bit;
+        } else if std < 54 {
+            // edid_std_mode()
+            let aspect = if x * 10 == y * 16 {
+                0
+            } else if x * 3 == y * 4 {
+                1
+            } else if x * 4 == y * 5 {
+                2
+            } else if x * 9 == y * 16 {
+                3
+            } else {
+                continue;
+            };
+            if x / 8 - 31 > 255 {
+                continue;
+            }
+            edid[std] = (x / 8 - 31) as u8;
+            edid[std + 1] = aspect << 6;
+            std += 2;
+        } else if xtra3 != 0 {
+            edid[72 + xtra3] |= 1 << bit;
+        }
+    }
+    while std < 54 {
+        edid[std] = 1;
+        edid[std + 1] = 1;
+        std += 2;
+    }
+    // edid_desc_ranges() at 90
+    edid[93] = 0xFD;
+    edid[95..101].copy_from_slice(&[50, 125, 30, 160, 255, 0x01]);
+    edid[101] = b'\n';
+    edid[102..108].fill(b' ');
+    // edid_desc_text(0xfc, "QEMU Monitor") at 108; the next descriptor
+    // is in the DTA block.
+    edid[111] = 0xFC;
+    edid[113..126].fill(b' ');
+    edid[113..125].copy_from_slice(b"QEMU Monitor");
+    edid[125] = b'\n';
+    // edid_checksum(edid, 127)
+    let sum = edid[..127].iter().fold(0u8, |s, &b| s.wrapping_add(b));
+    if sum != 0 {
+        edid[127] = 0u8.wrapping_sub(sum);
+    }
+    edid
+}
+
+fn fix_checksum(block: &mut [u8; 128]) {
+    block[127] = 0;
+    let sum = block.iter().fold(0u8, |s, &b| s.wrapping_add(b));
+    block[127] = 0u8.wrapping_sub(sum);
+}
+
+fn sizes(it: impl Iterator<Item = Size>) -> Vec<(u32, u32, u32)> {
+    it.map(|s| (s.width, s.height, s.refresh)).collect()
+}
+
+#[test]
+fn qemus_default_edid_says_who_it_is_and_1280x800() {
+    let bytes = qemu_edid(0, 0);
+    // A few bytes checked by hand against the C code, so a slip in the
+    // generator above is not read back by the same slip in the parser:
+    // "RHT" = 18,8,20 = 0b10010_01000_10100 = 0x4914; the clock
+    // 75000 * 1728 * 828 / 1e7 = 10730 = 0x29EA; 1280 = 0x500, the blank
+    // 448 = 0x1C0.
+    assert_eq!(&bytes[8..12], &[0x49, 0x14, 0x34, 0x12]);
+    assert_eq!(&bytes[54..60], &[0xEA, 0x29, 0x00, 0xC0, 0x51, 0x20]);
+    assert_eq!(bytes.iter().fold(0u8, |s, &b| s.wrapping_add(b)), 0);
+
+    let edid = Edid::parse(&bytes).unwrap();
+    assert_eq!(letters(&edid.manufacturer()), "RHT");
+    assert_eq!(edid.product(), 0x1234);
+    assert_eq!(edid.serial(), 0);
+    assert_eq!(edid.year(), 2014);
+    assert_eq!(edid.version(), (1, 4));
+    assert!(edid.digital());
+    assert_eq!(edid.size_cm(), Some((32, 20)), "325 x 203 mm at 100 dpi");
+    assert_eq!(edid.extensions(), 1);
+    assert_eq!(edid.name(), Some("QEMU Monitor"));
+    assert_eq!(edid.serial_text(), None);
+    let preferred = edid.preferred().unwrap();
+    assert_eq!(
+        preferred,
+        DetailedTiming {
+            pixel_clock_khz: 107_300,
+            h_active: 1280,
+            h_blank: 448,
+            h_front_porch: 320,
+            h_sync: 38,
+            v_active: 800,
+            v_blank: 28,
+            v_front_porch: 4,
+            v_sync: 4,
+            width_mm: 325,
+            height_mm: 203,
+            interlaced: false,
+            h_sync_positive: Some(false),
+            v_sync_positive: Some(false),
+        }
+    );
+    // 107.3 MHz over 1728 x 828: 74.99 Hz.
+    assert_eq!(preferred.refresh(), 75);
+    assert_eq!(edid.range_limits(), Some(RangeLimits { v_min_hz: 50, v_max_hz: 125, h_min_khz: 30, h_max_khz: 160, max_pixel_clock_mhz: 2550 }));
+    let descriptors: Vec<_> = edid.descriptors().collect();
+    assert!(matches!(descriptors[0], Descriptor::Timing(_)));
+    assert!(matches!(descriptors[1], Descriptor::EstablishedIii(_)));
+    assert!(matches!(descriptors[2], Descriptor::RangeLimits(_)));
+    assert_eq!(descriptors[3], Descriptor::Name("QEMU Monitor"));
+}
+
+#[test]
+fn qemus_modes_in_order_the_preferred_first() {
+    // The boot tests' screen: -global VGA.xres=1024 -global VGA.yres=768.
+    let edid = Edid::parse(&qemu_edid(1024, 768)).unwrap();
+    let preferred = edid.preferred().unwrap();
+    assert_eq!(preferred.size(), Size { width: 1024, height: 768, refresh: 75, interlaced: false });
+    assert_eq!(edid.size_cm(), Some((26, 19)));
+    assert_eq!(sizes(edid.established()), [(640, 480, 60), (800, 600, 60), (1024, 768, 60)]);
+    assert_eq!(
+        sizes(edid.standard()),
+        [(2048, 1152, 60), (1920, 1080, 60), (1920, 1200, 60), (1600, 1200, 60), (1680, 1050, 60), (1440, 900, 60), (1280, 1024, 60), (1280, 960, 60)]
+    );
+    // QEMU's "1440x1050" bit is the standard's 1400x1050.
+    assert_eq!(sizes(edid.established_iii()), [(1280, 768, 60), (1360, 768, 60), (1400, 1050, 60), (1792, 1344, 60), (1856, 1392, 60), (1920, 1440, 60)]);
+    let all = sizes(edid.modes());
+    assert_eq!(all.first(), Some(&(1024, 768, 75)));
+    assert_eq!(all.len(), 1 + 3 + 8 + 6);
+}
+
+#[test]
+fn a_bad_checksum_header_or_length_is_refused() {
+    let good = qemu_edid(0, 0);
+    let mut bad = good;
+    bad[60] ^= 0x01;
+    assert_eq!(Edid::parse(&bad), Err(Error::BadChecksum(1)));
+    let mut bad = good;
+    bad[0] = 0xFF;
+    assert_eq!(Edid::parse(&bad), Err(Error::BadHeader));
+    // What a VGA with edid=off reads: no device behind BAR 2's start.
+    assert_eq!(Edid::parse(&[0u8; 128]), Err(Error::BadHeader));
+    assert_eq!(Edid::parse(&[0xFFu8; 128]), Err(Error::BadHeader));
+    assert_eq!(Edid::parse(&good[..127]), Err(Error::TooShort(127)));
+    let mut two = good;
+    two[18] = 2;
+    fix_checksum(&mut two);
+    assert_eq!(Edid::parse(&two), Err(Error::BadVersion(2, 4)));
+    // More than 128 (QEMU gives 384): the base block is read.
+    let mut long = good.to_vec();
+    long.extend_from_slice(&[0xAB; 256]);
+    assert_eq!(Edid::parse(&long).unwrap().block, good);
+}
+
+#[test]
+fn no_detailed_timing_no_preferred_mode() {
+    let mut block = qemu_edid(0, 0);
+    // The DTD made a dummy descriptor (tag 10), as a large screen's is.
+    block[54..72].fill(0);
+    block[57] = 0x10;
+    fix_checksum(&mut block);
+    let edid = Edid::parse(&block).unwrap();
+    assert_eq!(edid.preferred(), None);
+    assert_eq!(edid.detailed_timings().count(), 0);
+    assert_eq!(edid.descriptors().next(), Some(Descriptor::Other(0x10)));
+    // The other modes are still there.
+    assert_eq!(edid.modes().next().map(|s| (s.width, s.height)), Some((640, 480)));
+    // A timing in a later descriptor is not the preferred one.
+    let mut later = qemu_edid(0, 0);
+    let dtd: [u8; 18] = later[54..72].try_into().unwrap();
+    later[72..90].copy_from_slice(&dtd);
+    later[54..72].fill(0);
+    later[57] = 0x10;
+    fix_checksum(&mut later);
+    let edid = Edid::parse(&later).unwrap();
+    assert_eq!(edid.preferred(), None);
+    assert_eq!(edid.detailed_timings().count(), 1);
+    // EDID 1.3 says the first is preferred with feature bit 1.
+    let mut old = qemu_edid(0, 0);
+    old[19] = 3;
+    old[24] &= !0x02;
+    fix_checksum(&mut old);
+    assert_eq!(Edid::parse(&old).unwrap().preferred(), None);
+    old[24] |= 0x02;
+    fix_checksum(&mut old);
+    assert_eq!(Edid::parse(&old).unwrap().preferred().map(|t| t.h_active), Some(1280));
+}
+
+#[test]
+fn standard_timings_with_each_aspect_ratio() {
+    let v13 = (1, 3);
+    // (1920 / 8) - 31 = 209 = 0xD1; refresh 60 + 0 / 60 + 15.
+    assert_eq!(standard_timing(0xD1, 0x00, v13), Some(Size { width: 1920, height: 1200, refresh: 60, interlaced: false }));
+    assert_eq!(standard_timing(0xD1, 0x00, (1, 2)).map(|s| s.height), Some(1920), "aspect 00 is 1:1 before 1.3");
+    assert_eq!(standard_timing(0x81, 0x40, v13).map(|s| (s.width, s.height)), Some((1280, 960)), "4:3");
+    assert_eq!(standard_timing(0x81, 0x80, v13).map(|s| (s.width, s.height)), Some((1280, 1024)), "5:4");
+    assert_eq!(standard_timing(0xD1, 0xC0, v13).map(|s| (s.width, s.height)), Some((1920, 1080)), "16:9");
+    assert_eq!(standard_timing(0x81, 0x4F, v13).map(|s| s.refresh), Some(75));
+    assert_eq!(standard_timing(0x01, 0x01, v13), None, "unused slot");
+    assert_eq!(standard_timing(0x00, 0x00, v13), None);
+    assert_eq!(standard_timing(0x20, 0x20, v13), None);
+    // In a block: the eight slots and an FA descriptor's six more.
+    let mut block = qemu_edid(0, 0);
+    block[38..54].copy_from_slice(&[0x31, 0x40, 0x45, 0x40, 0x61, 0x40, 0x81, 0x80, 0xA9, 0xC0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01]);
+    block[72..90].fill(0);
+    block[75] = 0xFA;
+    block[77..89].copy_from_slice(&[0xD1, 0x00, 0xD1, 0xC0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01]);
+    block[89] = b'\n';
+    fix_checksum(&mut block);
+    let edid = Edid::parse(&block).unwrap();
+    assert_eq!(
+        sizes(edid.standard()),
+        [(640, 480, 60), (800, 600, 60), (1024, 768, 60), (1280, 1024, 60), (1600, 900, 60), (1920, 1200, 60), (1920, 1080, 60)]
+    );
+    assert_eq!(edid.established_iii().count(), 0, "no F7 descriptor any more");
+}
+
+#[test]
+fn established_timings_bits_and_texts() {
+    let mut block = qemu_edid(0, 0);
+    block[35] = 0x80; // 720x400 at 70
+    block[36] = 0x10; // 1024x768 at 87, interlaced
+    block[37] = 0xFF; // Apple's and the maker's: not read
+    // A name with no line feed, all 13 bytes; a serial; text with a
+    // byte that is not ASCII.
+    block[72..90].fill(0);
+    block[75] = 0xFF;
+    block[77..90].copy_from_slice(b"SN-0042\n     ");
+    block[108..126].fill(0);
+    block[111] = 0xFC;
+    block[113..126].copy_from_slice(b"ABCDEFGHIJKLM");
+    fix_checksum(&mut block);
+    let edid = Edid::parse(&block).unwrap();
+    let established: Vec<Size> = edid.established().collect();
+    assert_eq!(established, [Size { width: 720, height: 400, refresh: 70, interlaced: false }, Size { width: 1024, height: 768, refresh: 87, interlaced: true }]);
+    assert_eq!(edid.name(), Some("ABCDEFGHIJKLM"));
+    assert_eq!(edid.serial_text(), Some("SN-0042"));
+    block[113] = 0xC3;
+    fix_checksum(&mut block);
+    assert_eq!(Edid::parse(&block).unwrap().name(), None, "a name cut at its first byte that is not ASCII is empty");
+}
+
+#[test]
+fn range_limit_offsets_and_interlaced_timings() {
+    let mut d = [0u8; 18];
+    d[3] = 0xFD;
+    d[4] = 0x0A; // the maxima +255
+    d[5..10].copy_from_slice(&[48, 5, 30, 5, 60]);
+    assert_eq!(RangeLimits::parse(&d), RangeLimits { v_min_hz: 48, v_max_hz: 260, h_min_khz: 30, h_max_khz: 260, max_pixel_clock_mhz: 600 });
+    d[4] = 0x0F; // both
+    assert_eq!(RangeLimits::parse(&d).v_min_hz, 303);
+    // 1920x1080i at 60 (CTA-861 VIC 5): 74.25 MHz, 2200 x 562.5 lines a
+    // field; the descriptor says 540 active and 22 blank a field.
+    let mut t = [0u8; 18];
+    t[..2].copy_from_slice(&7425u16.to_le_bytes());
+    t[2] = 0x80;
+    t[3] = 0x18;
+    t[4] = 0x71; // 1920 = 0x780, 280 = 0x118
+    t[5] = 0x1C;
+    t[6] = 0x16;
+    t[7] = 0x20; // 540 = 0x21C, 22
+    t[17] = 0x9E; // interlaced, digital separate, both positive
+    let timing = DetailedTiming::parse(&t).unwrap();
+    assert_eq!((timing.h_active, timing.h_blank, timing.v_active, timing.v_blank), (1920, 280, 540, 22));
+    assert_eq!(timing.size(), Size { width: 1920, height: 1080, refresh: 60, interlaced: true });
+    assert_eq!((timing.h_sync_positive, timing.v_sync_positive), (Some(true), Some(true)));
+}
+
+#[test]
+fn the_summary_is_the_line_every_driver_prints() {
+    // The words of bochs' line before edid-2 (its journal's testing
+    // note), now said by `summary` for bochs and gpu alike.
+    let edid = Edid::parse(&qemu_edid(1024, 768)).unwrap();
+    assert_eq!(edid.summary().to_string(), "RHT \"QEMU Monitor\" (EDID 1.4), its own mode 1024x768 at 75 Hz");
+    // No preferred timing, and no name.
+    let mut block = qemu_edid(0, 0);
+    block[54..72].fill(0);
+    block[57] = 0x10;
+    block[108..126].fill(0);
+    block[111] = 0x10;
+    fix_checksum(&mut block);
+    let edid = Edid::parse(&block).unwrap();
+    assert_eq!(edid.name(), None);
+    assert_eq!(edid.summary().to_string(), "RHT \"no name\" (EDID 1.4), no mode of its own");
+}

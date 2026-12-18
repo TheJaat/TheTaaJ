@@ -28,6 +28,9 @@ dependencies = [
 [[package]]
 name = "bochs"
 version = "0.1.0"
+dependencies = [
+ "edid",
+]
 
 [[package]]
 name = "console"
@@ -62,6 +65,10 @@ dependencies = [
 
 [[package]]
 name = "e1000"
+version = "0.1.0"
+
+[[package]]
+name = "edid"
 version = "0.1.0"
 
 [[package]]
@@ -313,6 +320,7 @@ dependencies = [
  "crypto",
  "devices",
  "e1000",
+ "edid",
  "ext4",
  "fat",
  "fileserver",

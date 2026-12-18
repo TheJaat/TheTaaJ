@@ -38,6 +38,21 @@
 //! of the resource, and the host shows it on whichever scanouts show
 //! that part. Without pieces: one screen, in the DMA memory, as before.
 //!
+//! The monitors' EDIDs (edid-2, K217): when the device offers
+//! VIRTIO_GPU_F_EDID (QEMU does, `edid=on` being its default) the
+//! driver takes it and asks GET_EDID for every enabled scanout at start,
+//! reads each blob with the `edid` crate (bochs' parser), and says one
+//! line a monitor - `[gpu] the monitor of output 0: RHT "QEMU Monitor"
+//! (EDID 1.4), its own mode 1280x800 at 75 Hz`. The one place this
+//! driver chooses a size - one screen in its DMA memory, when the
+//! display's own does not fit - then takes the monitor's preferred or
+//! biggest mode that fits before the common SIZES
+//! (`gpu::mode_for_monitor`). Without the feature, or with an answer
+//! that is not a usable EDID, everything is as before: one line says
+//! so, and the sizes are the old ones. The screens in pieces show each
+//! scanout at the size GET_DISPLAY_INFO gives, as before - QEMU makes
+//! the EDID's preferred mode that same size.
+//!
 //! The flushes (gpu-2, K229's first step): every rectangle waiting is
 //! kept apart (`gpu::Batch`), not joined into one - the host copies only
 //! what changed - and the batch's commands, a TRANSFER_TO_HOST_2D and a
@@ -92,6 +107,15 @@ const LAYOUT: u32 = u32::MAX - 1;
 const SLOT: usize = 64;
 const ANSWER_SLOT: usize = 32;
 const _: () = assert!(2 * gpu::BATCH_MAX * SLOT <= ANSWER_AT && ANSWER_AT + 2 * gpu::BATCH_MAX * ANSWER_SLOT <= COMMAND_AREA as usize);
+// GET_EDID's answer (edid-2), at ANSWER_AT like every single command's:
+// 1056 bytes, over the batch's answer slots - asked only at start,
+// before any batch.
+const _: () = assert!(ANSWER_AT + gpu::EDID_ANSWER_SIZE <= COMMAND_AREA as usize);
+/// The most of a monitor's modes looked at. A base block can name
+/// about a hundred, but in `Edid::modes`' order - detailed, established
+/// I and II, standard, then established III - the first 64 hold every
+/// detailed and standard timing, the ones a monitor lists for itself.
+const MONITOR_MODES: usize = 64;
 
 struct Gpu {
     queue: Queue,
@@ -119,6 +143,9 @@ struct Gpu {
     /// How many outputs the device has (its configuration's
     /// `num_scanouts`): what the screens' memory is sized for.
     outputs: u32,
+    /// Whether it took VIRTIO_GPU_F_EDID (edid-2): only then is
+    /// GET_EDID one of its commands.
+    edid: bool,
 }
 
 impl Gpu {
@@ -348,7 +375,9 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     unsafe { memory.add(queue_at as usize).write_bytes(0, QUEUE_AREA as usize) };
     let wanted_queue = Wanted { index: 0, physical: info.dma_physical + queue_at, room: QUEUE_AREA as usize, vector: interrupt.filter(|_| info.msix).map(|_| 0) };
     let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
-    modern::start(&mut modern::Pci(common), 0, &[wanted_queue], &mut given)?;
+    // The EDID feature asked for (edid-2); `start` takes it only if
+    // offered, so a device without it is set up exactly as before.
+    let accepted = modern::start(&mut modern::Pci(common), gpu::WANTED, &[wanted_queue], &mut given)?;
     let notify = u64::from(given[0].notify_off) * u64::from(structures.notify_multiplier);
     if u64::from(structures.notify.offset) + notify + 2 > size || notify + 2 > u64::from(structures.notify.length) {
         return Err("its queue's notify register is outside the notify area");
@@ -361,7 +390,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let commands_at = queue_at + QUEUE_AREA;
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
-    Ok((Gpu { queue, notify, interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs }, memory))
+    Ok((Gpu { queue, notify, interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid: accepted & gpu::FEATURE_EDID != 0 }, memory))
 }
 
 fn main() -> i64 {
@@ -433,6 +462,17 @@ fn main() -> i64 {
         gpu::displays(answer)
     });
     let own = enabled.and_then(|all| all[0]);
+    // Each enabled scanout's monitor (edid-2), asked once at start and
+    // named in the log; output 0's is the one that can choose a size
+    // (the one screen in the DMA memory, below).
+    let mut monitors: [Option<edid::Edid>; gpu::SCANOUTS_MAX] = [None; gpu::SCANOUTS_MAX];
+    if !gpu.edid {
+        println!("[gpu] no EDID (the device does not offer it): the sizes as before");
+    } else if let Some(all) = enabled {
+        for (scanout, slot) in monitors.iter_mut().enumerate().filter(|(n, _)| all[*n].is_some()) {
+            *slot = monitor(&mut gpu, scanout as u32);
+        }
+    }
     // The screens' memory in pieces (K232), asked of the kernel here with
     // the device's handle, as much as this device's outputs can show at
     // once: an enabled one its own size, any other the size it gets when
@@ -479,7 +519,9 @@ fn main() -> i64 {
         println!("[gpu] its screens' memory could not be used: one screen, in its DMA memory");
     }
     let room = info.dma_size - QUEUE_AREA - COMMAND_AREA;
-    let Some((width, height)) = gpu::mode(own.map(|r| (r.width, r.height)), &SIZES, room) else {
+    // The display's own size, else the monitor's (edid-2), else SIZES.
+    let monitor = monitor_sizes(monitors[0].as_ref());
+    let Some((width, height)) = gpu::mode_for_monitor(own.map(|r| (r.width, r.height)), monitor.preferred, &monitor.sizes[..monitor.count], &SIZES, room) else {
         println!("[gpu] no screen size fits in {room} bytes");
         return 4;
     };
@@ -534,6 +576,58 @@ fn main() -> i64 {
         return 6;
     }
     flushes_loop(gpu, (width, height), flushes, None, to_init, device)
+}
+
+/// The monitor on `scanout`, from GET_EDID (edid-2), and its line
+/// said; None - and why said - if the device gave no usable EDID: the
+/// driver then chooses as it did without one.
+fn monitor(gpu: &mut Gpu, scanout: u32) -> Option<edid::Edid> {
+    // Zeroed first: a command not answered leaves the area as it was,
+    // and an earlier scanout's EDID there must not pass for this one's.
+    // SAFETY: the answer area, in the command page (the assertion on
+    // EDID_ANSWER_SIZE), the device not using it between commands.
+    unsafe { gpu.commands.add(ANSWER_AT).write_bytes(0, gpu::EDID_ANSWER_SIZE) };
+    let kind = gpu::get_edid(gpu.page(), scanout).and_then(|n| gpu.command(n, gpu::EDID_ANSWER_SIZE));
+    // SAFETY: as above; read after the device answered.
+    let answer = unsafe { core::slice::from_raw_parts(gpu.commands.add(ANSWER_AT), gpu::EDID_ANSWER_SIZE) };
+    let Some(blob) = kind.and_then(|_| gpu::edid(answer)) else {
+        match kind {
+            Some(kind) => println!("[gpu] output {scanout} gave no EDID (answer {kind:#x}): the sizes as before"),
+            None => println!("[gpu] output {scanout} did not answer GET_EDID: the sizes as before"),
+        }
+        return None;
+    };
+    match edid::Edid::parse(blob) {
+        // The words are the edid crate's (`summary`), the same as bochs'.
+        Ok(found) => {
+            println!("[gpu] the monitor of output {scanout}: {}", found.summary());
+            Some(found)
+        }
+        Err(why) => {
+            println!("[gpu] the monitor of output {scanout}: its EDID is not usable ({why:?}): the sizes as before");
+            None
+        }
+    }
+}
+
+/// What `gpu::mode_for_monitor` takes of a monitor: its preferred mode
+/// and its modes, the interlaced left out (a framebuffer is drawn
+/// whole), up to MONITOR_MODES; none without a monitor.
+struct MonitorSizes {
+    preferred: Option<(u32, u32)>,
+    sizes: [(u32, u32); MONITOR_MODES],
+    count: usize,
+}
+
+fn monitor_sizes(monitor: Option<&edid::Edid>) -> MonitorSizes {
+    let mut out = MonitorSizes { preferred: None, sizes: [(0, 0); MONITOR_MODES], count: 0 };
+    let Some(monitor) = monitor else { return out };
+    for (slot, mode) in out.sizes.iter_mut().zip(monitor.modes().filter(|m| !m.interlaced)) {
+        *slot = (mode.width, mode.height);
+        out.count += 1;
+    }
+    out.preferred = monitor.preferred().filter(|t| !t.interlaced).map(|t| (t.h_active, t.v_active));
+    out
 }
 
 /// `prefix`, then the monitors as init and the display have them: a

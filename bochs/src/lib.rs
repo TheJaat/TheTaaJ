@@ -28,6 +28,14 @@ mod tests;
 /// Where the DISPI registers are in BAR 2.
 pub const DISPI_OFFSET: usize = 0x500;
 
+/// Where QEMU puts the monitor's EDID in BAR 2: from offset 0, 384
+/// bytes (vga-pci.c's `edid[384]`, made by edid-generate.c and served a
+/// byte at a time by edid-region.c), with the device's `edid` property
+/// on - its default for `-vga std` and `-device VGA` (vga-pci.c's
+/// properties). Off, nothing answers there and the bytes are no EDID. The base block
+/// is the first 128: all `edid` reads.
+pub const EDID_OFFSET: usize = 0;
+
 /// The registers, by index (each at `DISPI_OFFSET + 2 * index`).
 pub mod index {
     pub const ID: usize = 0;
@@ -95,6 +103,30 @@ pub enum Refused {
 /// the memory allows.
 pub const COMMON: &[(u32, u32)] = &[(640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 800), (1280, 1024), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440)];
 
+/// The most modes offered in one list (QEMU's EDID and the common
+/// ones together are 21 at 16 MiB).
+pub const OFFERED_MAX: usize = 40;
+
+/// A list of modes, each size once, in the order they were put in.
+pub struct Offered {
+    modes: [Mode; OFFERED_MAX],
+    length: usize,
+}
+
+impl Offered {
+    fn push(&mut self, mode: Mode) {
+        let known = self.as_slice().iter().any(|m| (m.width, m.height) == (mode.width, mode.height));
+        if !known && self.length < OFFERED_MAX {
+            self.modes[self.length] = mode;
+            self.length += 1;
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Mode] {
+        &self.modes[..self.length]
+    }
+}
+
 pub struct Dispi<R: Registers> {
     pub registers: R,
     /// The video memory's size, in bytes.
@@ -160,6 +192,42 @@ impl<R: Registers> Dispi<R> {
     /// The common modes that fit.
     pub fn modes(&self) -> impl Iterator<Item = Mode> + '_ {
         COMMON.iter().filter_map(|&(w, h)| self.check(w, h).ok())
+    }
+
+    /// The modes offered when asked, in order: the current one; the
+    /// monitor's own (its EDID's preferred); the common ones; then the
+    /// rest of the monitor's modes. Each size once, and only what this
+    /// device can do (`check`: its limits, a width of whole 8 pixels,
+    /// the video memory) - and never an interlaced one: DISPI scans out
+    /// every line. Without an EDID (`monitor` None: absent, or refused
+    /// by `edid::Edid::parse`) it is the current and the common ones, as
+    /// before the EDID was read.
+    ///
+    /// Why the common ones stay with an EDID: this device scales nothing
+    /// and has no clock to set - QEMU shows any size the registers say,
+    /// whatever its EDID - so its EDID is advice, and the modes a user
+    /// picked before still work. (A real card's driver would offer only
+    /// the monitor's modes: a size its EDID does not name may not show.)
+    /// The preferred one still comes first after the current, which the
+    /// loaders already chose from the same EDID (entry 227).
+    pub fn offered(&self, current: Option<Mode>, monitor: Option<&edid::Edid>) -> Offered {
+        let mut list = Offered { modes: [Mode { width: 0, height: 0, pitch: 0 }; OFFERED_MAX], length: 0 };
+        if let Some(mode) = current {
+            list.push(mode);
+        }
+        let fits = |size: edid::Size| if size.interlaced { None } else { self.check(size.width, size.height).ok() };
+        if let Some(preferred) = monitor.and_then(edid::Edid::preferred).and_then(|t| fits(t.size())) {
+            list.push(preferred);
+        }
+        for mode in self.modes() {
+            list.push(mode);
+        }
+        if let Some(monitor) = monitor {
+            for mode in monitor.modes().filter_map(fits) {
+                list.push(mode);
+            }
+        }
+        list
     }
 }
 
