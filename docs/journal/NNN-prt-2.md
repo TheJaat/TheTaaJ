@@ -19,7 +19,7 @@ Giving power the device handle itself would give it the device's BARs, DMA and i
 - **Where a window may be** (`kernel64::pci::window_allowed`, checked once, when it's made):
   - inside the first 256 bytes, and from 0x40 on: never the standard header (the command register's DMA and decoding bits, the BARs, a bridge's bus numbers and windows, the interrupt line);
   - clear of the capabilities the kernel keeps, with their sizes: power management (8), MSI (24 at most), PCI Express (0x3C), MSI-X (12);
-  - clear of a vendor-specific capability's header (its body is the vendor's, as the chipset's other registers are);
+  - clear of every capability: a vendor-specific one as far as its length byte says (at least its 3-byte header) - at first only its header was kept, changed after TheJat-WSL's review (below);
   - clear of all of any other capability. Its size isn't known, so it's taken to run to the next capability above it, or the end.
   - Otherwise AccessDenied. An empty range, or one past 256 bytes, is InvalidArgument.
 - **Narrow writes** (`ConfigSpace::write8`, `write16`), required of every implementation, with no default made from a 32-bit read and write. Writing a whole word back writes its other bytes too, and a register whose bits clear when written with 1 would lose what it held. Each implementation does the narrow access itself, as AML's ByteAcc and WordAcc ask:
@@ -36,10 +36,15 @@ None found. My own second reading of the diff checked:
 - the ECAM byte address being the aligned register's plus `offset & 3`, with the alignment checked before;
 - a window giving no other op.
 
+**The review (TheJat-WSL, mail 291) and what changed after it.** Their three conditions:
+1. The window only at 0x40-0xFF, nothing of the standard header (a bridge's bus numbers and windows at 0x18-0x2F, the ROM at 0x30): already so (`WINDOW_FIRST`, `end <= 0x100`).
+2. No window over any capability in the list: the first version refused the capabilities the kernel keeps and any unknown one to the next, but let a vendor-specific capability's body through. A vendor can keep anything there - a control the kernel never sees - so it is now refused as far as its length byte says (at least 3). A mutation (the span back to 3) fails the host test at "the vendor's body".
+3. A windowed handle can't make a wider window: a window answers only CONFIG_READ and CONFIG_WRITE, so CONFIG_WINDOW on it is refused outright (WrongType) - stricter than narrowing.
+
 ## Tests
 
 - New host test `configuration_windows_keep_the_header_and_the_kernels_capabilities`, two functions on the test bus:
-  - an Intel-like LPC bridge: PIRQ registers allowed; header, command register, BAR and the vendor capability's header refused; empty and past-256 refused;
+  - an Intel-like LPC bridge: PIRQ registers allowed; header, command register, BAR, the vendor capability's header and its body (to its length, 12) refused, the bytes past it allowed; empty and past-256 refused;
   - one with PM, MSI, an unknown capability and MSI-X: allowed only between them, MSI's 24 bytes and the unknown one's run to the next both refused.
   - Narrow writes changing only their bytes.
 - devices: `pci_config_regions_go_to_the_ports_hooks` (a read and a write reach the hooks, a function with no window is refused, and a board whose ports have no hooks refuses as before); the devices crate's 95 tests pass; power builds.
