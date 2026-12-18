@@ -590,6 +590,12 @@ struct Search {
     found: Option<(usize, usize)>,
     /// Looked for, and not there (any more, that way).
     missed: bool,
+    /// How many matches there are, and which the found one is
+    /// (term-find-count-1): counted again after each find - a key typed,
+    /// Enter, Up or Down - for the bar's "3 of 12". None before anything
+    /// is looked for. Output that arrives while the bar is open is
+    /// counted at the next key.
+    count: Option<console::Count>,
 }
 
 /// How much of the query fits on the search's bar.
@@ -2995,6 +3001,7 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
 fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selection, older: bool) {
     if search.query.is_empty() {
         search.missed = false;
+        search.count = None;
         return;
     }
     let from = search.found.unwrap_or((usize::MAX, 0));
@@ -3013,24 +3020,37 @@ fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selec
             *selection = Selection { anchor: (column, row), end: (end, end_row), dragging: false, any: true };
             search.found = Some((line, column));
             search.missed = false;
-            // How many are highlighted with it (term-10), for the tests.
+            let count = grid.count(&search.query, search.found, gui::terminal::FIND_COUNT_MAX);
+            search.count = Some(count);
+            // How many are highlighted with it (term-10), for the tests;
+            // and its place of how many (term-find-count-1), after it, so
+            // the boot tests' patterns for the line still match.
             let in_sight = Matches::of(grid, *view, Some(search)).count();
-            println!("[term] found \"{}\": line {line} of {}, column {column}, {in_sight} in sight", search.query.iter().collect::<alloc::string::String>(), grid.lines());
+            println!(
+                "[term] found \"{}\": line {line} of {}, column {column}, {in_sight} in sight, match {}",
+                search.query.iter().collect::<alloc::string::String>(),
+                grid.lines(),
+                gui::terminal::find_status(count.place, count.total, count.more, false)
+            );
         }
         None => {
             search.missed = true;
+            // The place of the last one found stays (it is still
+            // selected): "12 of 12, no more".
+            search.count = Some(grid.count(&search.query, search.found, gui::terminal::FIND_COUNT_MAX));
             println!("[term] \"{}\" not found {}", search.query.iter().collect::<alloc::string::String>(), if older { "further back" } else { "further on" });
         }
     }
 }
 
 /// The search's bar (K274), over the bottom row: what is looked for,
-/// inverted, and "not found" if it is not. Returns where it is.
+/// inverted, then which match of how many (term-find-count-1: "3 of
+/// 12", "(not found)"). Returns where it is.
 fn bar(surface: &mut Surface, place: &Place, colours: &Colours, search: &Search) -> Rect {
     let row = place.rows - 1;
     let mut text: Vec<char> = "find: ".chars().chain(search.query.iter().copied()).collect();
-    if search.missed {
-        text.extend("  (not found)".chars());
+    if let Some(count) = search.count.filter(|_| !search.query.is_empty()) {
+        text.extend("  ".chars().chain(gui::terminal::find_status(count.place, count.total, count.more, search.missed).chars()));
     }
     for column in 0..place.columns {
         let c = text.get(column).copied().unwrap_or(' ');

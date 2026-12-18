@@ -992,8 +992,56 @@ pub fn cursor_line(bar: bool, cell_width: usize, cell_height: usize, scale: usiz
     }
 }
 
+/// At most this many matches of the terminal's search are counted
+/// (term-find-count-1, K274): a query that matches most of a long
+/// history is counted no further, so no key typed in the find bar
+/// waits on it. Three digits, as the bar shows them.
+pub const FIND_COUNT_MAX: usize = 999;
+
+/// What the find bar says after the query (term-find-count-1, K274):
+/// "3 of 12" - the match found, counted from the newest, of all there
+/// are in the screen and the history (`console::Grid::count`); "999+"
+/// past FIND_COUNT_MAX (`more`); "?" for a place not known, the match
+/// found being further back than the cap. "(not found)" when there is
+/// none at all, and ", no more" when a search found none further that
+/// way (`missed`) though there are some.
+pub fn find_status(place: Option<usize>, total: usize, more: bool, missed: bool) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut text = alloc::string::String::new();
+    if total == 0 && !more {
+        text.push_str("(not found)");
+        return text;
+    }
+    match place {
+        Some(place) => {
+            let _ = write!(text, "{place} of ");
+        }
+        None => text.push_str("? of "),
+    }
+    let _ = write!(text, "{total}");
+    if more {
+        text.push('+');
+    }
+    if missed {
+        text.push_str(", no more");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_find_bar_says_which_match_of_how_many() {
+        // term-find-count-1 (K274).
+        assert_eq!(find_status(Some(3), 12, false, false), "3 of 12");
+        assert_eq!(find_status(Some(1), 1, false, false), "1 of 1");
+        assert_eq!(find_status(Some(2), FIND_COUNT_MAX, true, false), "2 of 999+", "capped");
+        assert_eq!(find_status(None, FIND_COUNT_MAX, true, false), "? of 999+", "found past the cap");
+        assert_eq!(find_status(None, 0, false, true), "(not found)");
+        assert_eq!(find_status(None, 0, false, false), "(not found)");
+        assert_eq!(find_status(Some(12), 12, false, true), "12 of 12, no more", "none further back");
+    }
+
     #[test]
     fn the_cursors_lines_are_two_font_pixels_at_the_cells_edge() {
         // term-27: a bitmap cell at scale 2 is 16 by 20 pixels.

@@ -251,6 +251,21 @@ pub enum CursorShape {
     Bar,
 }
 
+/// How many matches a search has, and which of them is the one found
+/// (`Grid::count`, term-find-count-1, K274): for the find bar's "3 of
+/// 12".
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Count {
+    /// The found match's place, counted from the newest (1: the newest,
+    /// the first a search finds); None if it is not a match, or is
+    /// further back than the cap.
+    pub place: Option<usize>,
+    /// The matches counted: at most the cap.
+    pub total: usize,
+    /// There are more than the cap.
+    pub more: bool,
+}
+
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Colour {
@@ -1974,6 +1989,39 @@ impl Grid {
         }
     }
 
+    /// How many matches of `needle` there are (term-find-count-1, K274):
+    /// every one `find` finds - in the history and on the screen, one
+    /// across a wrap counted once, where it begins, overlapping ones each
+    /// - and the place of the one at `at` (a line of `lines` and a
+    /// column, as `find` gives), counted from the newest.
+    ///
+    /// From the newest, because that is where a search starts and where
+    /// Enter goes from: the first match found is 1, the next one back 2.
+    /// And so the cap counts the matches nearest the end, where the one
+    /// found usually is. At most `cap` are counted, so a query matching
+    /// most of a long history ("e") costs no more than `cap` finds; one
+    /// matching little costs one pass over the text, what a search that
+    /// finds nothing costs already. No memory taken: the kernel's
+    /// console uses this crate too.
+    pub fn count(&self, needle: &[char], at: Option<(usize, usize)>, cap: usize) -> Count {
+        let mut count = Count::default();
+        // `find` from the very end, then from each match back: each goes
+        // on where the last stopped, so the whole is one pass.
+        let mut from = (usize::MAX, 0);
+        while let Some(found) = self.find(needle, from, true) {
+            if count.total == cap {
+                count.more = true;
+                break;
+            }
+            count.total += 1;
+            if Some(found) == at {
+                count.place = Some(count.total);
+            }
+            from = found;
+        }
+        count
+    }
+
     /// One byte of a terminal stream.
     pub fn write(&mut self, byte: u8, damage: &mut impl FnMut(Damage)) {
         // Inside a control sequence (K269): the byte is its.
@@ -3644,6 +3692,60 @@ mod tests {
         assert!(on(4, &chars("gend")).is_empty());
         // Going on from usize::MAX starts at the line's first column.
         assert_eq!(g.find(&chars("one"), (0, usize::MAX), false), Some((0, 0)));
+    }
+
+    #[test]
+    fn matches_are_counted_across_wraps_and_the_history() {
+        // term-find-count-1 (K274): the find bar's "N of M".
+        let mut g = grid(10, 3);
+        // As `a_search_runs_across_a_wrapped_line`: five lines on three
+        // rows, two in the history, the long one wrapped over three rows.
+        write(&mut g, "one\r\naaaaaaaa/usr/lib/thing\r\nend");
+        let chars = |t: &str| t.chars().collect::<Vec<char>>();
+        let count = |g: &Grid, t: &str, at: Option<(usize, usize)>, cap: usize| g.count(&chars(t), at, cap);
+        // "/usr/lib" runs from the history into the screen: one match.
+        assert_eq!(count(&g, "/usr/lib", Some((1, 8)), 999), Count { place: Some(1), total: 1, more: false });
+        // "aa" overlapping, seven times on the history's line; "n" in
+        // "one", "thing" and "end" - the history and the screen.
+        assert_eq!(count(&g, "aa", None, 999).total, 7);
+        assert_eq!(count(&g, "n", None, 999).total, 3);
+        // Not across a real end, so nothing; and nothing at all: 0.
+        assert_eq!(count(&g, "onea", None, 999), Count::default());
+        assert_eq!(count(&g, "zz", Some((0, 0)), 999), Count::default());
+        assert_eq!(count(&g, "", None, 999), Count::default(), "an empty query matches nothing");
+        // The place, from the newest: what find gives, Enter after Enter
+        // (back) and then Down (on).
+        let n = chars("n");
+        let first = g.find(&n, (usize::MAX, 0), true).unwrap();
+        assert_eq!(first, (4, 1), "the newest: end's n");
+        assert_eq!(g.count(&n, Some(first), 999).place, Some(1));
+        let second = g.find(&n, first, true).unwrap();
+        assert_eq!(g.count(&n, Some(second), 999).place, Some(2), "thing's n, across the wrap");
+        let third = g.find(&n, second, true).unwrap();
+        assert_eq!(g.count(&n, Some(third), 999), Count { place: Some(3), total: 3, more: false }, "one's n, in the history");
+        assert_eq!(g.find(&n, third, true), None, "no more back");
+        let on = g.find(&n, third, false).unwrap();
+        assert_eq!((on, g.count(&n, Some(on), 999).place), (second, Some(2)), "Down: on again");
+        // Not a match's place: none.
+        assert_eq!(count(&g, "n", Some((0, 0)), 999).place, None);
+        // The cap: at most that many counted, and more said; a place past
+        // it unknown.
+        assert_eq!(count(&g, "aa", Some((1, 6)), 3), Count { place: Some(1), total: 3, more: true });
+        assert_eq!(count(&g, "aa", Some((1, 0)), 3), Count { place: None, total: 3, more: true });
+        assert_eq!(count(&g, "aa", Some((1, 0)), 7), Count { place: Some(7), total: 7, more: false }, "exactly the cap: no more");
+        assert_eq!(count(&g, "aa", None, 0), Count { place: None, total: 0, more: true });
+        // A long history: the cap stops the count, the newest counted.
+        let mut h = grid(20, 4);
+        for n in 0..500 {
+            write(&mut h, &format!("x{n}\n"));
+        }
+        let x = chars("x");
+        let last = h.find(&x, (usize::MAX, 0), true).unwrap();
+        assert_eq!(h.count(&x, Some(last), 100), Count { place: Some(1), total: 100, more: true });
+        // Uncapped: every line kept that starts with x, one each.
+        let lines = (0..h.lines()).filter(|&line| h.line_at(line, 0) == 'x').count();
+        assert!(lines > 100);
+        assert_eq!(h.count(&x, Some(last), usize::MAX), Count { place: Some(1), total: lines, more: false });
     }
 
     #[test]
