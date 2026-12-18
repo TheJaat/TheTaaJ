@@ -23,9 +23,9 @@
 //! - a thread on a scheduling context of 2 ms in 10 gets about a
 //!   quarter of what a thread beside it with no budget gets (20% to
 //!   80%); contexts more important than the ceiling are refused;
-//! - a client on a context of 5 ms in 50 that calls a server doing 10
-//!   ms of work per call pays for it: three calls take about 300 ms,
-//!   where without the context they take 30 (K98).
+//! - a client on a context of 5 ms in 50 that calls a server doing 12.5
+//!   ms of work per call pays for it: three calls take 350 ms, where
+//!   without the context they take 38 (K98).
 //!
 //! Then the program's own data copied on write under readers
 //! (cow-race-1): 64 pages of an initialised static - its file's pages
@@ -90,6 +90,7 @@ fn main() -> i64 {
     assert_eq!(*counter.lock(), THREADS * ROUNDS, "every addition under the Mutex counted");
     println!("threadcheck: {THREADS} threads, {} additions and as many blocks, all passed", THREADS * ROUNDS);
     cow_reads();
+    discarded_reads();
     // Before the timing checks: a K98 bound missed on a loaded host
     // must not hide it.
     shared_futexes();
@@ -298,6 +299,101 @@ fn cow_reads() {
         reads.load(Ordering::Relaxed)
     );
 }
+
+/// unmap-walk-1's bug 1: a page of reserved memory only read maps the
+/// zero page (K92). Given back (`memory_discard`, MADV_DONTNEED) and
+/// then written, it maps a frame of its own - and a thread on another
+/// CPU that read it before must read what was written, not the zero
+/// page its CPU remembered. The kernel made the CPUs forget a discarded
+/// range only when a frame came back, and the zero page is nobody's to
+/// give back, so the reader went on reading zeros.
+///
+/// Each round: the page given back (its frame, if any) and read by the
+/// reader - the zero page now in its CPU's TLB; given back again (only
+/// the zero page in it) and written; then the reader reads it, and must
+/// find the round's number. It does not touch the page between, so
+/// nothing but the kernel's shootdown makes its CPU forget.
+fn discarded_reads() {
+    const ROUNDS: u64 = 200;
+    /// Reads of the written page per round: one stale one is enough.
+    const LOOKS: u32 = 64;
+    // What the threads say to each other: 1 read it (expect 0), 2 read,
+    // 3 written (read it, expect the round), 4 checked, 5 stop.
+    let phase = Arc::new(AtomicU64::new(0));
+    let stale = Arc::new(AtomicU64::new(0));
+    let page = taaj::memory_reserve(taaj::page_size(), true).expect("a page of reserved memory") as usize;
+    let wait = |phase: &AtomicU64, want: u64| {
+        let mut spins = 0u64;
+        while phase.load(Ordering::SeqCst) != want {
+            core::hint::spin_loop();
+            spins += 1;
+            assert!(spins < 4_000_000_000, "threadcheck: discarded reads: no answer in phase {want}");
+        }
+    };
+    let reader = {
+        let (phase, stale) = (phase.clone(), stale.clone());
+        taaj::thread::spawn(move || {
+            let page = page as *const u64;
+            loop {
+                let mut spins = 0u64;
+                let now = loop {
+                    match phase.load(Ordering::SeqCst) {
+                        n @ (1 | 3 | 5) => break n,
+                        _ => {
+                            core::hint::spin_loop();
+                            spins += 1;
+                            assert!(spins < 4_000_000_000, "threadcheck: discarded reads: the reader was never told");
+                        }
+                    }
+                };
+                match now {
+                    1 => {
+                        // SAFETY: the reserved page, mapped for the whole
+                        // check; only main writes it, and not now.
+                        assert_eq!(unsafe { page.read_volatile() }, 0, "a page given back reads as zeros");
+                        phase.store(2, Ordering::SeqCst);
+                    }
+                    3 => {
+                        let round = ROUND.load(Ordering::SeqCst);
+                        for _ in 0..LOOKS {
+                            // SAFETY: as above; main wrote it before phase 3.
+                            if unsafe { page.read_volatile() } != round {
+                                stale.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        phase.store(4, Ordering::SeqCst);
+                    }
+                    _ => return,
+                }
+            }
+        })
+        .expect("a reader")
+    };
+    for round in 1..=ROUNDS {
+        // Its frame from the round before goes, and the reader reads the
+        // zero page.
+        taaj::memory_discard(page as *mut u8, taaj::page_size()).expect("the page given back");
+        phase.store(1, Ordering::SeqCst);
+        wait(&phase, 2);
+        // Only the zero page in it now: given back, then written.
+        taaj::memory_discard(page as *mut u8, taaj::page_size()).expect("the page given back again");
+        // SAFETY: the reserved page; the reader does not read it until
+        // phase 3.
+        unsafe { (page as *mut u64).write_volatile(round) };
+        ROUND.store(round, Ordering::SeqCst);
+        phase.store(3, Ordering::SeqCst);
+        wait(&phase, 4);
+    }
+    phase.store(5, Ordering::SeqCst);
+    reader.join();
+    let stale = stale.load(Ordering::Relaxed);
+    assert_eq!(stale, 0, "threadcheck: {stale} of {ROUNDS} rounds read the zero page after a discarded page was written (unmap-walk-1)");
+    println!("threadcheck: a page given back while only read, then written, is read as written on another CPU ({ROUNDS} rounds), all passed (unmap-walk-1)");
+}
+
+/// The round `discarded_reads` wrote.
+static ROUND: AtomicU64 = AtomicU64::new(0);
 
 /// K211: a futex word in a memory object mapped twice is one word -
 /// a thread asleep on it through one mapping is woken through the
@@ -586,16 +682,16 @@ fn classes() {
     println!("threadcheck: classes and budgets, all passed");
 }
 
-/// Busy for `ms` by the clock.
-fn busy_for(ms: u64) {
-    let until = taaj::monotonic_ns() + ms * 1_000_000;
+/// Busy for `us` microseconds by the clock.
+fn busy_for_us(us: u64) {
+    let until = taaj::monotonic_ns() + us * 1_000;
     while taaj::monotonic_ns() < until {
         core::hint::spin_loop();
     }
 }
 
 /// K98: see the top of the file. How long three calls take, from a
-/// thread on `context` (or none), to a server doing 10 ms for each.
+/// thread on `context` (or none), to a server doing `SERVED_US` for each.
 fn three_calls(context: Option<taaj::Handle>) -> u64 {
     let (client, server_end) = taaj::channel_create().expect("a channel");
     let server = taaj::thread::spawn(move || {
@@ -605,7 +701,7 @@ fn three_calls(context: Option<taaj::Handle>) -> u64 {
             if request[0] == b'Q' {
                 break;
             }
-            busy_for(10);
+            busy_for_us(SERVED_US);
             taaj::send(server_end, &request[..length], &[]).expect("an answer");
         }
     })
@@ -634,17 +730,39 @@ fn three_calls(context: Option<taaj::Handle>) -> u64 {
     took.load(Ordering::SeqCst)
 }
 
+/// The server's work for each of the three calls: 12.5 ms, on a client's
+/// budget of 5 ms in 50.
+///
+/// Not 10. A budget is paid in whole periods: the client, back from a
+/// call, waits until the refill that pays what it owes and leaves it
+/// something (`policy::Budget::throttled_until`, owed / capacity rounded
+/// down). Interrupt time is not charged to anyone (`threads::charge`), so
+/// a call of 10 ms is charged a few us less: the client owes just under
+/// 5 ms, is let out at the next refill, and the three calls took 250 ms
+/// where a call charged 10 ms exactly gave 300. Which one depended on
+/// microseconds, and the bound of 270 failed now and then with every
+/// call charged right (sched-31's bug 1, measured: back at 50, 150, 250
+/// ms on the context's clock, or at 100, 200, 300). A call of 12.5 ms
+/// leaves 7.5 ms owed, half way between two refills: charged anywhere
+/// from 12.0 to 12.6 ms, the three calls take 350 ms every time, and a
+/// call charged three quarters or less of its work brings them down to
+/// 300 or less (the kernel's Budget simulated for every mix: the
+/// journal entry).
+const SERVED_US: u64 = 12_500;
+
 fn client_pays() {
     let free = three_calls(None);
     let context = taaj::sched_context_create(0, 5_000_000, 50_000_000).expect("a scheduling context");
     let paying = three_calls(Some(context));
     taaj::close(context).expect("closed");
-    println!("threadcheck: three calls of 10 ms of a server's work: {free} ms; from a client on 5 ms in 50: {paying} ms (about 300)");
-    assert!(free < 150, "three calls of 10 ms took {free} ms with no budget");
-    // 30 ms of the server's work on 5 ms in 50: six periods, about 300
-    // ms. At least 270: each call charged whole - with 150 the bound let
-    // a call charged in part, or not at all, through (test-day-fixes).
-    assert!(paying >= 270, "a client on 5 ms in 50 made three calls of 10 ms in {paying} ms: the server's time was not all charged to it (K98)");
+    println!("threadcheck: three calls of 12.5 ms of a server's work: {free} ms; from a client on 5 ms in 50: {paying} ms (350)");
+    assert!(free < 150, "three calls of 12.5 ms took {free} ms with no budget");
+    // 37.5 ms of the server's work on 5 ms in 50: back at 100, 250 and
+    // 350 ms. At least 330: with any call charged three quarters of its
+    // work or less, 300 at most (SERVED_US). 150 at first let a call
+    // charged in part through; 270 (test-day-fixes) failed now and then
+    // on calls charged right.
+    assert!(paying >= 330, "a client on 5 ms in 50 made three calls of 12.5 ms in {paying} ms: the server's time was not all charged to it (K98)");
     println!("threadcheck: a server's time is charged to its client's budget, all passed");
 }
 
