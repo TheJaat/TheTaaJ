@@ -67,6 +67,7 @@ None found in the code before this branch. Bugs avoided in this design, each che
   - Cause: the kernel moves a sent handle out of the sender's table. usbstorage gets it back under whatever number the receive gives. `serve_one` closed `handles[1]`, the number the request came with.
   - Fix: the number is threaded down as `&mut Handle` and the one held afterwards is closed. If the memory is lost (usb restarted mid-request, or its answer timed out), it is set to 0. The request is then answered IO_ERROR: nothing is left to copy from or into.
 - **A failed send losing the client's memory.** The kernel's `send_lending` checks everything before it moves a handle (its comment: "after this point nothing fails"). So `ask_giving` returns `give` as still held when the send fails.
+- **A Lend from another class driver leaking its handle in usb** (found in my second review, before any test). `main` took a Lend's handle aside whatever class sent it. `from_class` handles Lend only from usbstorage, so a Lend from usbhid, say, would have left the handle in usb's table, held by nothing and closed by no one. A class driver could fill usb's table that way. Fixed: the handle is taken aside only from usbstorage's channel; from any other it is closed with the rest.
 - **A Lend that cannot be mapped after the CBW is sent.** That would leave the stick waiting for a data step that never comes. So `Lend` is its own round trip before the command starts.
 
 ## Tests

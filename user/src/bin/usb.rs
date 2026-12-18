@@ -1442,10 +1442,12 @@ fn main() -> i64 {
                 match taaj::receive(channel, &mut message, &mut handles) {
                     Ok((got, given)) => {
                         let m = Message::decode(&message[..got]);
-                        // A Lend's one handle is the client's memory
-                        // (usb-dma-1); nothing else carries any.
+                        // A stick's Lend's one handle is the client's
+                        // memory (usb-dma-1); nothing else carries any.
+                        // Only usbstorage's: from any other class it
+                        // would be kept by nothing and closed by no one.
                         let memory = match m {
-                            Some(Message::Lend { .. }) if given == 1 => Some(handles[0]),
+                            Some(Message::Lend { .. }) if given == 1 && class == ClassOf::Storage => Some(handles[0]),
                             _ => None,
                         };
                         for &handle in &handles[usize::from(memory.is_some())..given] {
