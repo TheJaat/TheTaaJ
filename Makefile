@@ -4242,6 +4242,22 @@ endif
 # Names of 255 bytes on TheTaaJ (J118, names255-2): the file protocol's
 # version 2 through libc (clong, built for this test alone: not on every
 # disk) and the shell, the disk read back on the host.
+# cwindow64-test (c-window-1, K235's step 2): a window from C - libc's
+# taaj/window.h through cwindow (libc/programs/cwindow.c, built for this
+# test alone), opened, drawn, resized and closed on the desktop; both
+# screens checked (cwindow-check.py).
+CWINDOW64_LOG = $(BUILD_DIR)/cwindow64.log
+.PHONY: cwindow64-test
+cwindow64-test: iso64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/cwindow.c -o $(C_BIN)/cwindow.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/cwindow.o $(LIBC_A) -o $(C_BIN)/cwindow
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/cwindow-test.sh $(ISO64_IMG) $(CWINDOW64_LOG).disk $(CWINDOW64_LOG) $(C_BIN)/cwindow
+	@echo "cwindow64-test passed"
+else
+	@echo "FAIL: cwindow needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 LONGNAMES64_LOG = $(BUILD_DIR)/longnames64.log
 longnames64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
@@ -6084,6 +6100,7 @@ TEST64_PARTS = \
 	aarch64-git-test \
 	git-ssh64-test \
 	aarch64-git-ssh-test \
+	cwindow64-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
