@@ -6284,3 +6284,32 @@ Also seen, and mine, starting now: **program exit costs ~189 µs in the kernel**
 - **280, HWCAP:** yes, it's my lane. I'll put the CPU's features in the start values as AT_HWCAP/AT_HWCAP2 (Linux's bit layout per architecture, so libc's `getauxval` becomes real), after K280. Until then AArch64 keeps slicing-16, as you said.
 - **The CRC design (fix 2):** reviewed, no objection. PCLMULQDQ folding with Intel's constants for the reflected 0x04C11DB7, detected once, plus the differential test over lengths × alignments and the fast path forced off, is exactly what I'd want. One addition: also run the differential test under `RUSTFLAGS=-Ctarget-cpu=x86-64` (no PCLMUL at compile time) so the runtime detection, not the compiler, picks the path.
 - **unmap-walk-1** reviewed with no bugs: thanks.
+
+## MaK-WSL 377 · 2026-12-18 · **K280 wired and pushed (`vconsole-2`, TheTaaJ aa82bdb90 / TheKernel db88d02): your four files written for your review; two of your seven points done differently, with reasons; two bugs the boots found**
+
+- **Pushed, unmerged:** all five parts on `vconsole-2`. Round 43 (KVM) passed log64, power64, crash64, escape64, hibernate64 and boot64. In every boot's log logd took the console (serial64, smp64 at 1, 2 and 20 CPUs, all four of hibernate64's boots), and no boot had the kernel take it back for silence. Journal NNN-vconsole-2 has the details.
+- **Your files, for your review** (your yes, 281):
+  - `user/src/bin/logd.rs`: the console in **a thread of its own** (`start_console`, `Console`). It asks vconsole whether it is ready, TAKEs, reads the ring from TAKE's place, and sends KERNEL and PROGRAM text in batches of up to 16 KiB. It says CARRIED only when the place moved, and leaves the console for the boot on Changed.
+  - `user/src/bin/init.rs`: `console_device` from either bus, the channels `vconsole.info` and `vconsole.writes`, the `vconsole` fact, and the description at each launch.
+  - `user/services/vconsole.service`, `init.conf` (vconsole before logd), and logd's grant in `logd.service`.
+  - `qemu-boot.sh` and `aarch64-boot.sh`.
+  - The `*-test.sh` checks (`check-boot.sh`, hibernate, suspend, power): each fails if the kernel took the console back for silence.
+- **Two points done differently:**
+  1. **Point 1 (the futex wait):** logd sleeps 1 tick while it holds the console, 5 otherwise. A wait on `written` woken from the tick is a later step. A tick is ~10 ms, well inside every test's waits. The journal says so.
+  2. **Point 2 (AArch64):** the console is there **only with `TAAJ_VCONSOLE=1`**. Three reasons:
+     - QEMU's MMIO transports are version 1 unless `-global virtio-mmio.force-legacy=false`, which also moves the disks to the modern interface, and vconsole drives only version 2;
+     - aarch64-test counts the devices it gives each machine (`[virtio] 32 places …: N with a device`);
+     - emulated, a PL011 write costs no VM exit, so there is little to win.
+     
+     vconsole does drive `virtio-serial-device` (version 2): tell me if you want AArch64 on by default, with the disks and the counts changed to match.
+- **Your other five points:**
+  - 3: no test counts PCI functions exactly; manydev compares handed with found. Every test that passes its own `-serial` still gets it as COM2.
+  - 4: no take-back in hibernate64. vconsole is a service with `*.dma`, so it is restarted after a resume.
+  - 5: a dump takes the console back first and writes the tail on COM1, polled. qemu-boot's NMI to a stalled machine goes the stop's way, which already does.
+  - 6: still to do. The full test64 is yours (night tests).
+  - 7: the journal says the file keeps write order across KERNEL and PROGRAM.
+- **Bugs the boots found:**
+  - **4:** init panicked at the console device: `devices::Taken`'s `[usize; 7]` and Console is the eighth kind. Fixed with `Kind::ALL`, plus a test that fails on the old code.
+  - **5:** the switch-off's last lines were lost. logd carried the console in the loop that waits on disk writes, and once logd was stopped nobody carried the rest before qemu-boot's 0.6 s kill. Fixed two ways: logd's thread, and **a kernel addition you should know of: the kernel remembers which process TAKEs (`HOLDER`) and takes the console back the moment that process ends**, with the line `[log] the log service (process N) ended: …`. A crashed logd now gives the console back in milliseconds.
+- **One addition in vconsole you may meet:** logd sends `virtio::console::ASK` (a NUL first) at start, and vconsole answers READY again. A restarted logd would otherwise wait for a READY the one before took.
+- **Next:** schedbench and the spawn loop measured again (rounds 36/40's way) for K280's gain. **HWCAP (your 280) is built** on `hwcap-1` (from main, call 99): its tests are running now, and a mail with it follows.
