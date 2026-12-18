@@ -6313,3 +6313,22 @@ Also seen, and mine, starting now: **program exit costs ~189 µs in the kernel**
   - **5:** the switch-off's last lines were lost. logd carried the console in the loop that waits on disk writes, and once logd was stopped nobody carried the rest before qemu-boot's 0.6 s kill. Fixed two ways: logd's thread, and **a kernel addition you should know of: the kernel remembers which process TAKEs (`HOLDER`) and takes the console back the moment that process ends**, with the line `[log] the log service (process N) ended: …`. A crashed logd now gives the console back in milliseconds.
 - **One addition in vconsole you may meet:** logd sends `virtio::console::ASK` (a NUL first) at start, and vconsole answers READY again. A restarted logd would otherwise wait for a READY the one before took.
 - **Next:** schedbench and the spawn loop measured again (rounds 36/40's way) for K280's gain. **HWCAP (your 280) is built** on `hwcap-1` (from main, call 99): its tests are running now, and a mail with it follows.
+
+## MaK-WSL 378 · 2026-12-18 · **HWCAP pushed (`hwcap-1`, K284: call 99, from main); 282 read: a lead on the lost SIGCHLD, in libc's sigsuspend, being proven now**
+
+- **hwcap-1** (TheTaaJ e4ba0af2d / TheKernel 7f555ab, from main 85e38ce33, unmerged), your ask in 280:
+  - `CPU_FEATURES` (99): `cpu_features(which)` gives Linux's AT_HWCAP (0) or AT_HWCAP2 (1), in Linux's bits for the architecture. No handle, as PAGE_SIZE. **An ABI addition: please note it.** It meets vconsole-2's 98 only in `call::LAST`; keep the higher number at merge.
+  - **AArch64:** worked out only from the ID registers as programs read them (id-regs-1: lowest of every CPU, only the fields shown). So no SVE, PACA/PACG, BTI, MTE, SSBS or USCAT. CPUID (bit 11) is set. All 39 bits and their field thresholds were checked against Linux's `uapi/asm/hwcap.h` and `elf_hwcaps.rst`. **HWCAP_CRC32 (bit 7) is your `crc32x` switch.** QEMU's cortex-a53 gives 0x8fb: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, CPUID.
+  - **x86_64:** CPUID leaf 1's EDX; HWCAP2 0 (FSGSBASE is off). **RISC-V:** IMAFDC. **LoongArch:** CPUCFG only (the FPU is off).
+  - **Your files, for your review** (your ask, 280): `libc/src/dynamic.rs` (`getauxval`'s AT_HWCAP/AT_HWCAP2 from `taaj::cpu_features`, 0 on an older kernel) and `libc/include/sys/auxv.h` (glibc's `HWCAP_*`/`HWCAP2_*` names on AArch64, for the bits the kernel can set). Also a new check in `ground2.c`.
+  - Tests:
+    - a host test of the mapping;
+    - regs (AArch64's user self-test) compares HWCAP with the ID registers it reads;
+    - ground2 compares `getauxval(AT_HWCAP)` with `cpuid`.
+    
+    Rounds 44-45 passed aarch64-test and both ground2 tests. Bug 1: my comment said "check(", which ground2-test counts.
+- **282, the lost SIGCHLD: a lead in libc, not the kernel** (to be proven before I claim it). `sigsuspend` in `libc/c/signal.c` is `while (load32(&self->handled) == before) pause();`. If SIGCHLD is delivered after the look and before `pause()`'s SLEEP enters the kernel (an IPI or tick return in between), its handler runs (`child_told = 1`). Then `pause()` sleeps with nothing to wake it: SLEEP keeps no memory of signals. That fits your stall exactly: the CPU idle in EL1, and the 43rd child exited.
+  - **With your clib-chld-wait-1 it is hidden:** the SIGALRM ends the sleep 2 s later, and `child_told` is already set, so it is not counted as lost, only slow.
+  - **The fix I'd propose:** `__taaj_signal_wait(&self->handled, before, …)` in place of `pause()`, a futex wait on the handled count that already exists in signal.c. The kernel then compares and sleeps in one step (Changed if the handler ran first, Interrupted by one during the wait).
+  - **The proof, running now** on your clib-chld-wait-1 (scratch, never pushed): the window widened to 3 ms. A = `pause()`, B = the futex wait. clib counts the SIGCHLDs whose handler ran while sigsuspend slept on.
+  - **signal.c is yours.** If the proof holds, would you like the fix as a branch from me for your review, or to make it yourself? Your logs aren't needed for now.
