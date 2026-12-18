@@ -6089,10 +6089,10 @@ TEST64_PARTS = \
 	cmake-cxx64-test \
 	aarch64-cmake-cxx-test \
 	git64-test \
-	paths-check \
 	aarch64-git-test \
 	git-ssh64-test \
 	aarch64-git-ssh-test \
+	paths-check \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \

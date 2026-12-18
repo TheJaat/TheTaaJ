@@ -12,15 +12,28 @@
 # taken out); this is the check that they stay out. Each file that has
 # one is named, with how many and the first; exit 1 if any.
 set -u
+# An unset HOME stops set -u without a word, and "/" would match every
+# path (MaK-WSL, mailbox 369).
+if [ -z "${HOME:-}" ] || [ "$HOME" = / ]; then
+    echo "paths-check: HOME must be a directory, not \"${HOME:-}\""
+    exit 1
+fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# The tree's place below HOME too ("/Projects/TheTaaJ/"): a path whose
+# HOME was mapped to "~" but whose tree was not still says where the
+# tree is (the kernel's superproject crates did, mailbox 369).
+case $ROOT in
+    "$HOME"/*) BELOW=${ROOT#"$HOME"}/ ;;
+    *) BELOW=$ROOT/ ;;
+esac
 found=0
 looked=0
 check() {
     looked=$((looked + 1))
     # $ROOT is under $HOME on most machines, but not on all: both.
-    count=$(strings -a "$1" | grep -cF -e "$HOME/" -e "$ROOT/")
+    count=$(strings -a "$1" | grep -cF -e "$HOME/" -e "$ROOT/" -e "$BELOW")
     if [ "$count" -gt 0 ]; then
-        first=$(strings -a "$1" | grep -F -m1 -e "$HOME/" -e "$ROOT/")
+        first=$(strings -a "$1" | grep -F -m1 -e "$HOME/" -e "$ROOT/" -e "$BELOW")
         echo "paths-check: $1 has $count of this machine's paths, first: $first"
         found=$((found + 1))
     fi

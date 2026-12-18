@@ -44,6 +44,15 @@ So a disk image said who built it and where, and the same program built in two p
    - Fix: the marker in that RUSTFLAGS.
    - Proof: libc.so rebuilt with 0 paths.
 
+3. **The kernel kept the tree's place for the superproject's crates** (found by MaK-WSL in review, mailbox 369).
+   - Evidence: kernel64 also builds heap, console, virtio and e1000 from outside kernel/, by absolute paths. The kernel's wrapper mapped only kernel/ to `.`, so those came out as `~/<tree>/console/src/lib.rs`: no user name, but the tree's place.
+   - Why paths-check missed it: it looked only for `$HOME/` and the tree's full path, and `~/...` contains neither.
+   - Fix:
+     - inside TheTaaJ (its .gitmodules names `kernel`), the kernel's wrapper maps the superproject to `.`, one root for everything: `./kernel/kernel64/src/...`, `./console/src/...`. A kernel built on its own keeps its own tree as `.`;
+     - the kernel's marker goes to v2, so it is all built again;
+     - paths-check also looks for the tree's place below HOME (`/Projects/<tree>/`). It refuses an unset HOME or `/`, which would otherwise stop it without a word or match everything.
+   - Proof: the four kernels pass, with `./console/src/lib.rs` among their strings. A file holding `~/Projects/<tree>/console/src/lib.rs` fails paths-check.
+
 ## Testing note
 
 - After a full rebuild, 0 paths in:
@@ -53,4 +62,6 @@ So a disk image said who built it and where, and the same program built in two p
   - a C program linked again against the new libc.a (clong: 14 before, 0 after).
 - `make paths-check`: "none of 194 files says where it was built". It fails on a binary built before this branch (clong: "has 14 of this machine's paths").
 - Boots: boot64-test, aarch64-test, riscv64-test and loongarch64-test passed. kernel64-test's host tests: 3796 passed, 0 failed.
+- After the fix round (bug 3): `make paths-check` passes ("none of 194 files"), and paths-check on all four kernels passes. boot64, aarch64, riscv64 and loongarch64 passed again, and kernel64-test's 3796 host tests.
+- paths-check is placed after aarch64-git-ssh-test, outside git's pair of tests.
 - No test script matches a panic's path. Each greps "panicked at" alone (checked: every `panicked at` in the kernel's scripts, tools/ and the Makefile). tools/fuzz.sh strips the tree's path from host fuzzers' panics, which this does not touch.
