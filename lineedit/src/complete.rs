@@ -235,6 +235,15 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("userdel", "1 users\n* none\n"),
     ("passwd", "1 users\n* none\n"),
     ("users", "* none\n"),
+    // The system's own tools (k267-tools-1): each option as its
+    // program's header says, checked against what its parser takes.
+    ("top", "-n  how many times, then end\n-d  seconds between looks\n* none\n"),
+    ("log", "-n  the last N lines\n-a  all of it, the oldest first\n-l  only this level and worse: info warn error crit\n-s  only what one writer wrote (kernel: the kernel's)\n-b  only since the system last started\n* none\n"),
+    ("trace", "-s  seconds to watch\n-e  the last N events\n-c  and the round trips by channel_call\n* none\n"),
+    ("profile", "-s  seconds to watch, the 15 busiest places\n-n  how many of the busiest\n* none\n"),
+    ("ping", "* none\n"),
+    ("record", "1 files\n* none\n"),
+    ("debug", "1 commands\n* files\n"),
 ];
 
 /// The directories the commands known are listed from (shell-13, 15):
@@ -677,6 +686,23 @@ mod tests {
         assert_eq!(offered("echo ${P"), ["${PS1}"]);
         assert_eq!(offered("echo $"), ["$HISTFILE", "$HOME", "$PS1"]);
         assert_eq!(offered("cd $HO"), ["$HOME"], "whatever the program");
+    }
+
+    /// k267-tools-1: the system's own tools have descriptions - options
+    /// offered after `-`, with what each does, and nothing offered where
+    /// a program takes no files.
+    #[test]
+    fn the_systems_tools_are_described() {
+        let log = built_in("log").expect("log described");
+        for option in ["-n", "-a", "-l", "-s", "-b"] {
+            assert!(log.note(option).is_some(), "log {option} has its note");
+        }
+        assert_eq!(built_in("top").and_then(|t| t.note("-d").map(str::to_owned)).as_deref(), Some("seconds between looks"));
+        assert!(built_in("trace").is_some_and(|t| t.note("-c").is_some()));
+        assert!(built_in("profile").is_some_and(|p| p.note("-n").is_some() && p.note("-s").is_some()));
+        assert_eq!(built_in("ping").map(|p| p.argument(1)), Some(Kind::Nothing), "an address, not a file");
+        assert_eq!(built_in("record").map(|r| (r.argument(1), r.argument(2))), Some((Kind::Files, Kind::Nothing)));
+        assert_eq!(built_in("debug").map(|d| (d.argument(1), d.argument(2))), Some((Kind::Commands, Kind::Files)));
     }
 
     #[test]
