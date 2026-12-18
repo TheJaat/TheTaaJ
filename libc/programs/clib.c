@@ -53,6 +53,7 @@
 #include <pthread.h>
 #include <stdatomic.h> /* tcc: the __atomic builtins */
 #include <sched.h>
+#include <semaphore.h> /* semopen-1 */
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -3342,6 +3343,39 @@ static void *waited_interrupter(void *main_thread)
     return NULL;
 }
 
+/* semopen-1 (J59): named semaphores' checks before the memory a name
+ * stands for - /shm, TheJat-WSL's, not there yet: a bad name, a value
+ * too big and a close of what sem_open never gave are refused as POSIX
+ * says; a good name reaches the one step that waits for /shm, ENOSYS.
+ * When /shm is there, the ENOSYS lines become the real checks. */
+static void named_semaphores(void)
+{
+    char long_name[300];
+    memset(long_name, 'x', sizeof long_name - 1);
+    long_name[0] = '/';
+    long_name[sizeof long_name - 1] = '\0';
+    sem_t local;
+    errno = 0;
+    check(sem_open("nosl", 0) == SEM_FAILED && errno == EINVAL, "sem_open of a name without '/': EINVAL");
+    errno = 0;
+    check(sem_open("/a/b", O_CREAT, 0600, 1u) == SEM_FAILED && errno == EINVAL, "sem_open of a name with a second '/': EINVAL");
+    errno = 0;
+    check(sem_open("/", O_CREAT, 0600, 1u) == SEM_FAILED && errno == EINVAL, "sem_open of '/' alone: EINVAL");
+    errno = 0;
+    check(sem_open(long_name, O_CREAT, 0600, 1u) == SEM_FAILED && errno == ENAMETOOLONG, "sem_open of a long name: ENAMETOOLONG");
+    errno = 0;
+    check(sem_open("/clib-sem", O_CREAT, 0600, (unsigned)SEM_VALUE_MAX + 1u) == SEM_FAILED && errno == EINVAL,
+          "sem_open with a value past SEM_VALUE_MAX: EINVAL");
+    errno = 0;
+    check(sem_open("/clib-sem", O_CREAT | O_EXCL, 0600, 1u) == SEM_FAILED && errno == ENOSYS, "sem_open of a good name: ENOSYS until /shm");
+    errno = 0;
+    check(sem_close(&local) == -1 && errno == EINVAL, "sem_close of a semaphore sem_open never gave: EINVAL");
+    errno = 0;
+    check(sem_unlink("/clib-sem") == -1 && errno == ENOSYS, "sem_unlink of a good name: ENOSYS until /shm");
+    errno = 0;
+    check(sem_unlink("clib-sem") == -1 && errno == EINVAL, "sem_unlink of a name without '/': EINVAL");
+}
+
 static void sigwait_checks(void)
 {
     alarm(120);
@@ -3754,6 +3788,7 @@ int main(int argc, char **argv)
     thread_masks();
     pipes_nonblocking();
     sigwait_checks();
+    named_semaphores();
     child_signals();
     masked_wait_race();
     if (failures == 0)
