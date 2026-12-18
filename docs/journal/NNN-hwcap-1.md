@@ -33,7 +33,8 @@ No bug in the code itself. Review checks: all 32 AT_HWCAP and 7 AT_HWCAP2 bits u
 - Host: `kernel64`'s `hwcaps_follow_the_shown_fields_and_linuxs_bit_numbers` - QEMU's cortex-a72 values give FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32 and CPUID; the thresholds (half precision, LSE, SHA512, ILRCPC, DCPODP, FLAGM2); every HWCAP2 bit; and everything a CPU could say, through `shown`, never giving SVE, USCAT, SSBS, PACA, PACG or EVTSTRM. `abi` 85 pass (`last_is_the_highest_call_number` at 99).
 - `cargo check`: the kernel for x86_64, AArch64 and LoongArch64; libc for x86_64 and AArch64; regs for AArch64, no clippy warnings of its own.
 - On the machine: `regs` (AArch64's user self-test, exit code checked by the kernel) checks HWCAP against the ID registers it has just read - FP, ASIMD, CPUID set; AES, SHA2, CRC32 as ISAR0 says; no SVE or pointer authentication; HWCAP2 there and a third word refused. `ground2` (x86_64 and AArch64) checks `getauxval(AT_HWCAP)`: on x86_64 equal to `cpuid`'s leaf 1 EDX with AT_HWCAP2 0, on AArch64 FP, ASIMD and CPUID set and none of SVE, PACA, PACG.
-- Round 44 (below): the boots that run them.
+- Round 44 (KVM, MaK-WSL, TheTaaJ b9a210b5f / TheKernel 0a9e0f8): aarch64-test passed in 149 s; regs said `CPU_FEATURES: HWCAP 0x8fb, HWCAP2 0x0, as the ID registers say` on cortex-a53 and the clockless machine (FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, CPUID). ground2-64-test and aarch64-ground2-test failed on bug 1 only: the program passed all 88 checks on both.
+- Round 45 (TheTaaJ 08beafbd5 / TheKernel 7f555ab, bug 1 fixed): ground2-64-test passed in 26 s, aarch64-ground2-test in 23 s.
 
 ## Testing note
 
