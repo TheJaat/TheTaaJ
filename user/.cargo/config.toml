@@ -1,4 +1,7 @@
 [build]
+# The machine's paths out of what rustc writes - panic places, debug
+# information (privacy-paths-1): tools/rustc-remap.sh says why.
+rustc-wrapper = "../tools/rustc-remap.sh"
 # Bare metal, as the kernel: user programs have no OS library underneath
 # - only the TheTaaJ system calls, through the `taaj` runtime in
 # src/lib.rs. But hard float (hardfloat-1), unlike the kernel: numbers
@@ -17,6 +20,16 @@
 # these need RUSTC_BOOTSTRAP=1, which the Makefile gives (`make user64`);
 # cargo run here without it says "-Zjson-target-spec".
 target = "../targets/x86_64-unknown-none-hardfloat.json"
+
+
+# The wrapper's version, in every bare-metal crate's flags (cargo joins
+# these with each target's own): cargo does not count a rustc-wrapper in
+# what makes a crate need building again, so without it crates built
+# before the wrapper kept the old paths (privacy-paths-1's first build:
+# 62 of user's crates "Fresh", the paths still in). A new version of the
+# wrapper bumps it here, and everything is built again once.
+[target.'cfg(target_os = "none")']
+rustflags = ["--cfg=taaj_remap_v1", "--check-cfg=cfg(taaj_remap_v1)"]
 
 [unstable]
 build-std = ["core", "alloc"]

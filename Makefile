@@ -2470,6 +2470,14 @@ idl:
 	$(IDL_TOOL) generate .
 # What is written out is what idl/ says, no released layout changed under
 # its version, and every C header compiles.
+# No program says where it was built (privacy-paths-1): the builder's
+# home directory and this tree's place are in none of the kernel, the
+# Rust programs, libc.a, libc.so or the C programs built with them
+# (tools/rustc-remap.sh takes them out; tools/paths-check.sh checks).
+.PHONY: paths-check
+paths-check: kernel64 user64 libc64 libc-shared64 cprogs64
+	@tools/paths-check.sh $(KERNEL64_ELF) $(USER_BIN) $(LIBC_A) $(C_BIN)/libc.so $(C_BIN)/chello
+
 idl-check:
 	cd tools/idl && cargo build --release -q
 	$(IDL_TOOL) check .
@@ -6081,6 +6089,7 @@ TEST64_PARTS = \
 	cmake-cxx64-test \
 	aarch64-cmake-cxx-test \
 	git64-test \
+	paths-check \
 	aarch64-git-test \
 	git-ssh64-test \
 	aarch64-git-ssh-test \
