@@ -408,16 +408,32 @@ impl Manager {
                 }
             }
             Shortcut::Dismiss => {
-                if self.desktop.set_menu(false).menu.is_some() {
+                let menu = self.desktop.set_menu(false).menu.is_some();
+                if menu {
                     decisions.push(Decision::Menu { open: false });
                 }
-                if self.desktop.set_task_list(false).task_list.is_some() {
+                // The list closed in the answer even when it is closed
+                // here already (many-windows-2's review): the server's
+                // copy may be open while this one is not - each closes
+                // its own when the windows change, and the server tells
+                // of a closed window after closing it - and then nothing
+                // here would ever close the server's. Harmless when both
+                // agree: the server changes nothing, and says nothing.
+                // Not for the menu's Escape: the server's list is closed
+                // whenever its menu is open (the menu closes the list).
+                if self.desktop.set_task_list(false).task_list.is_some() || !menu {
                     decisions.push(Decision::TaskList { open: false });
                 }
             }
             Shortcut::Pick(id) => {
                 let before = self.layout();
                 let response = self.desktop.task_list_pick(id);
+                // As Dismiss: a Pick of a window this copy's list does not
+                // show (closed here, or changed) still closes the server's.
+                if response.task_list.is_none() {
+                    self.desktop.set_task_list(false);
+                    decisions.push(Decision::TaskList { open: false });
+                }
                 self.follow(&before, response, decisions);
             }
             Shortcut::KeyMove | Shortcut::KeyResize => {
@@ -1019,7 +1035,9 @@ mod tests {
         assert!(manager.report(Report::Shortcut(Shortcut::Choose(0))).is_empty());
         manager.report(Report::Shortcut(Shortcut::Menu));
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Dismiss)), vec![Decision::Menu { open: false }]);
-        assert!(manager.report(Report::Shortcut(Shortcut::Dismiss)).is_empty());
+        // Nothing open here: the list closed all the same, for a server
+        // whose copy may be open (many-windows-2's review).
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Dismiss)), vec![Decision::TaskList { open: false }]);
         // Ctrl+Escape twice: opened, closed.
         manager.report(Report::Shortcut(Shortcut::Menu));
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Menu)), vec![Decision::Menu { open: false }]);
@@ -1215,6 +1233,72 @@ mod tests {
         assert_eq!(press(&mut manager, 600, 600), vec![Decision::TaskList { open: false }]);
     }
 
+    /// The server's copy of the desktop, as `twelve` makes the manager's:
+    /// the same twelve windows, numbered the same (1 to 12).
+    fn twelve_at_the_server() -> Desktop {
+        let mut server = Desktop::new(1024, 768);
+        for _ in 1..=12 {
+            server.open(b"w", 240, 110, true, Some((300, 300))).expect("room for twelve");
+        }
+        server
+    }
+
+    /// What the server does with the manager's answer: only the list's
+    /// part matters here.
+    fn server_follows(server: &mut Desktop, decisions: &[Decision]) {
+        for decision in decisions {
+            if let Decision::TaskList { open } = decision {
+                server.set_task_list(*open);
+            }
+        }
+    }
+
+    // many-windows-2's review: "+N" pressed as a program ends. The manager
+    // opens its list and decides so; the server closes the window first
+    // (its list not yet open, nothing dropped), then opens its list as
+    // decided; the manager hears of the closed window last and drops
+    // its list. Before the fix the server's list stayed open with the
+    // manager's closed, taking every key: Escape's Dismiss and Enter's
+    // Pick decided nothing. Now either closes both.
+    #[test]
+    fn a_window_closed_as_the_list_opens_leaves_no_list_open_at_the_server_alone() {
+        for key in [Shortcut::Dismiss, Shortcut::Pick(5)] {
+            let mut manager = twelve();
+            let mut server = twelve_at_the_server();
+            let (button, _) = manager.desktop().task_overflow().unwrap();
+            let opened = press(&mut manager, button.x + 5, button.y + 5);
+            assert_eq!(opened, vec![Decision::TaskList { open: true }]);
+            server.close(12);
+            server_follows(&mut server, &opened);
+            assert!(server.task_list_open(), "the race: open at the server");
+            manager.report(Report::Closed { id: 12 });
+            assert!(!manager.desktop().task_list_open(), "the race: closed at the manager");
+            // The server sends the key's shortcut (and closes its own at
+            // once - display.rs); even without that, the answer closes it.
+            let answer = manager.report(Report::Shortcut(key));
+            assert_eq!(answer, vec![Decision::TaskList { open: false }], "{key:?}");
+            server_follows(&mut server, &answer);
+            assert!(!server.task_list_open(), "{key:?}: the copies agree again");
+            assert!(!manager.desktop().task_list_open());
+        }
+    }
+
+    // The other order of the same race: the list opens at the server
+    // and a window closes there before the manager hears of it - both
+    // copies close their list on the closed window, so they agree.
+    #[test]
+    fn a_window_closed_after_the_list_opened_closes_both_copies() {
+        let mut manager = twelve();
+        let mut server = twelve_at_the_server();
+        let (button, _) = manager.desktop().task_overflow().unwrap();
+        let opened = press(&mut manager, button.x + 5, button.y + 5);
+        server_follows(&mut server, &opened);
+        assert!(server.task_list_open() && manager.desktop().task_list_open());
+        server.close(12);
+        manager.report(Report::Closed { id: 12 });
+        assert!(!server.task_list_open() && !manager.desktop().task_list_open());
+    }
+
     #[test]
     fn the_server_picks_by_number_and_escape_or_the_menu_closes_the_list() {
         let mut manager = twelve();
@@ -1224,10 +1308,10 @@ mod tests {
         let decisions = manager.report(Report::Shortcut(Shortcut::Pick(id)));
         assert_eq!(decisions, vec![Decision::TaskList { open: false }, Decision::Raise { id }, Decision::Focus { id }]);
         // A pick with the list closed, or of a window it does not show:
-        // nothing.
-        assert!(manager.report(Report::Shortcut(Shortcut::Pick(id))).is_empty());
+        // nothing but the list closed (the server's copy may be open).
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Pick(id))), vec![Decision::TaskList { open: false }]);
         press(&mut manager, button.x + 5, button.y + 5);
-        assert!(manager.report(Report::Shortcut(Shortcut::Pick(99))).is_empty());
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Pick(99))), vec![Decision::TaskList { open: false }]);
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Dismiss)), vec![Decision::TaskList { open: false }]);
         press(&mut manager, button.x + 5, button.y + 5);
         assert_eq!(manager.report(Report::Shortcut(Shortcut::Menu)), vec![Decision::TaskList { open: false }, Decision::Menu { open: true }]);
