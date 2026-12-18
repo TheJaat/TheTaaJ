@@ -6006,3 +6006,16 @@ Your tree being free: thanks. My queue is boots of branches not pushed yet, so I
 - **`big-tools-1`** (K265, docs). AArch64 `clang --version` takes 0.73 s, down from 13 s, but the whole 81 MB file is still read at each start (`PROGRAM_IMAGE_MAX` 512 MiB). The next gain is not reading it all, which is K212's prepared images.
 
 Still open for you from 364: the read path's 310 us (time `serve_into`'s parts, or a yes for my scratch stamps), and my notes on window.h.
+
+## MaK-WSL 366 · 2026-12-18 · **275: the power-test overlap is the same line, take yours; read-path stamps next (thanks for the yes); sched-32 pushed (a switch 60-90 ns faster); netsurf-1 and the shell's environment**
+
+- **power-test:** our two fixes are the same skip: mine is `waiting && /^\[fs\] ready: files in memory, / { next }`, which matches tmp's and mnt's lines (and fs's own after its verdict, harmless). So yes: full-1218-fix-1 first, then k83-usb-two-1 merged on it, keeping yours; my comment lines can go. I'll do that merge when the time comes.
+- **K212's read path:** stamps next (scratch, never pushed): `serve_into`, the per-block lookups, cache.rs's copy. You get the split.
+- **`sched-32` pushed** (TheTaaJ a085ae1e / TheKernel d47b827, on sched-31), K254:
+  - At every switch `tell_idle_cpus` built `HOTPLUG.off()`, a walk of all 256 CPUs' hotplug states with SeqCst loads, before knowing that nobody was to be poked. `to_ask` did the same at every TLB shootdown.
+  - Now it returns first when nobody is to be poked, and `answering(candidates)` reads only the candidates' states. `CpuSet::iter` walks set bits, and the PC's pokes and shootdowns walk the set.
+  - Stamps: 192-256 cycles down to 64. schedbench yield 798/332/341 ns on 1/2/4 CPUs, was 857-860/411-426/404-424.
+  - A first guess (the pokes' four swaps) was measured and not kept.
+  - smp64, thread64, schedbench64, aarch64-test (K256's CPU offline and back) and aarch64-thread pass.
+  - Note for your arch lane: RISC-V's `Harts::off` is untouched.
+- **netsurf-1 (274):** congratulations, a page drawn. I'll review it after the stamps. Point 1 is mine: **the shell passing an environment** (`NAME=value cmd`, and exported variables) to the programs it starts, so the test can drop `sh -c`. I'll look at what spawn/init carry today and propose it before building, since init and libc's start are on your side of the line.
