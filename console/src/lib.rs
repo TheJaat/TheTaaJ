@@ -229,8 +229,27 @@ const DIRECT_PROBES: usize = 32;
 /// terminal's own colours, for OSC 10 and 11's answers. 7 (term-23):
 /// the directory a program said (OSC 7). 8 (term-24): links (OSC 8).
 /// 9 (term-scroll-1): the count of whole-screen scrolls, at the end.
-/// 10 (term-26): the tab stops, at the end.
+/// 10 (term-26): the tab stops, at the end. (term-27's origin mode and
+/// cursor shape are bits of the modes word, which every layout has: no
+/// new layout, and no empty screen after an update.)
 pub const LAYOUT: u32 = 0x5447_000A;
+
+/// The cursor's shape a program asked for (DECSCUSR, `CSI Ps SP q`;
+/// term-27): what `Grid::cursor_style` gives, with whether it blinks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CursorShape {
+    /// The terminal's own (Ps 0, and before any was asked): what it drew
+    /// before DECSCUSR was read - a line under the glyph. xterm's 0 is
+    /// "the default", which is the terminal's to choose, as in kitty,
+    /// foot and Alacritty.
+    Default,
+    /// The whole cell (Ps 1, 2).
+    Block,
+    /// A line along the cell's bottom (Ps 3, 4).
+    Underline,
+    /// A line along the cell's left (Ps 5, 6): where text typed goes.
+    Bar,
+}
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -464,7 +483,25 @@ const DEFAULT_STOPS: [u64; STOP_WORDS] = {
     }
     stops
 };
-const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION | INSERT;
+/// Origin mode (DECOM, `CSI ? 6 h`; `CSI ? 6 l` ends it) (term-27): the
+/// rows CUP, HVP and VPA name are counted from the scrolling region's
+/// top, and kept inside it; the cursor's place is reported so.
+const ORIGIN: u32 = 4096;
+/// The cursor's shape (DECSCUSR, `CSI Ps SP q`) (term-27): Ps as sent,
+/// 0-6, in three bits from SHAPE_SHIFT - 0 the terminal's own cursor.
+/// In the modes, as INSERT is: kept in a grid that outlives its
+/// terminal with no new field, so LAYOUT stays as it was. A grid kept
+/// by a terminal that did not know these bits has them 0 (the
+/// terminal's own cursor, origin mode off); one that does not know them
+/// drops them at `adopt` (the MODES mask).
+const SHAPE_SHIFT: u32 = 13;
+const SHAPE: u32 = 7 << SHAPE_SHIFT;
+/// The origin mode the saved cursor (DECSC, `ESC 7`) was saved with
+/// (term-27): xterm saves it with the place and the pen, and DECRC
+/// sets it back. A mode bit rather than a fourth word of `saved`, so
+/// LAYOUT stays as it was.
+const SAVED_ORIGIN: u32 = 1 << 16;
+const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION | INSERT | ORIGIN | SHAPE | SAVED_ORIGIN;
 /// Room for the answers to reports asked for (term-6) between two looks
 /// by the terminal: a few dozen bytes each, so a program that asks many
 /// times in one write loses the last ones, not the terminal its memory.
@@ -1243,6 +1280,28 @@ impl Grid {
     /// Whether the cursor is to be drawn: a program may hide it (25).
     pub fn cursor_shown(&self) -> bool {
         self.modes & HIDDEN == 0
+    }
+
+    /// The cursor's shape (DECSCUSR, term-27), and whether the program
+    /// asked for it to blink: odd Ps blink, even ones are steady, 0 is
+    /// the terminal's own (not blinking).
+    pub fn cursor_style(&self) -> (CursorShape, bool) {
+        // Every value of the three bits is a shape: a grid found in
+        // memory (`adopt`) may hold 7, which DECSCUSR never stores.
+        match (self.modes & SHAPE) >> SHAPE_SHIFT {
+            1 => (CursorShape::Block, true),
+            2 => (CursorShape::Block, false),
+            3 => (CursorShape::Underline, true),
+            4 => (CursorShape::Underline, false),
+            5 => (CursorShape::Bar, true),
+            6 => (CursorShape::Bar, false),
+            _ => (CursorShape::Default, false),
+        }
+    }
+
+    /// Whether origin mode is on (DECOM, `CSI ? 6 h`; term-27).
+    pub fn origin_mode(&self) -> bool {
+        self.modes & ORIGIN != 0
     }
 
     /// The mouse reports a program asked for (K273): None, or whether
@@ -2081,11 +2140,14 @@ impl Grid {
                 0x20..=0x2F => self.intermediate = u32::from(byte),
                 0x40..=0x7E => {
                     let act = self.escape == CSI && self.intermediate == 0;
-                    // The soft reset (DECSTR, CSI ! p; term-26): the one
-                    // sequence with an intermediate a grid acts on. The
-                    // rest with one - the cursor's shape (CSI n SP q)
-                    // among them - change nothing a grid shows.
-                    let soft_reset = self.escape == CSI && self.intermediate == u32::from(b'!') && self.private == 0 && byte == b'p';
+                    // The two sequences with an intermediate a grid acts
+                    // on: the soft reset (DECSTR, CSI ! p; term-26) and
+                    // the cursor's shape (DECSCUSR, CSI Ps SP q;
+                    // term-27). The rest with one change nothing a grid
+                    // shows.
+                    let plain = self.escape == CSI && self.private == 0;
+                    let soft_reset = plain && self.intermediate == u32::from(b'!') && byte == b'p';
+                    let shape = plain && self.intermediate == u32::from(b' ') && byte == b'q';
                     self.escape = GROUND;
                     if act {
                         self.csi(byte, damage);
@@ -2093,6 +2155,13 @@ impl Grid {
                         self.last = (NOWHERE, NOWHERE);
                         if soft_reset {
                             self.soft_reset();
+                        }
+                        // 0-6, as xterm: 0 and 1 a blinking block in
+                        // xterm, 0 the terminal's own here (`CursorShape::
+                        // Default`); a larger number is ignored, the shape
+                        // left as it was. Only the first number counts.
+                        if shape && self.params[0] <= 6 {
+                            self.modes = (self.modes & !SHAPE) | (self.params[0] << SHAPE_SHIFT);
                         }
                     }
                 }
@@ -2250,8 +2319,13 @@ impl Grid {
             b'E' => (self.column, self.row) = (0, (self.row + n).min(if self.row <= bottom { bottom } else { rows - 1 })),
             b'F' => (self.column, self.row) = (0, self.row.saturating_sub(n).max(if self.row >= top { top } else { 0 })),
             b'G' | b'`' => self.column = (n - 1).min(columns - 1),
-            b'd' => (self.column, self.row) = (column, (n - 1).min(rows - 1)),
-            b'H' | b'f' => (self.row, self.column) = ((self.param(0, 1) - 1).min(rows - 1), (self.param(1, 1) - 1).min(columns - 1)),
+            // Rows named from the screen's top, or in origin mode
+            // (DECOM, term-27) from the scrolling region's, and then kept
+            // inside it, as xterm and the VT100: a program that set a
+            // region and origin mode moves inside the region as if it
+            // were the whole screen.
+            b'd' => (self.column, self.row) = (column, self.row_named(n)),
+            b'H' | b'f' => (self.row, self.column) = (self.row_named(self.param(0, 1)), (self.param(1, 1) - 1).min(columns - 1)),
             b'J' => {
                 let (from, to) = match self.param(0, 0) {
                     0 => {
@@ -2323,7 +2397,8 @@ impl Grid {
                 let (first, end) = (self.param(0, 1) - 1, self.param(1, rows).min(rows) - 1);
                 if first < end {
                     (self.top, self.bottom) = (first as u32, end as u32);
-                    (self.column, self.row) = (0, 0);
+                    // Home: the region's top in origin mode (term-27).
+                    (self.column, self.row) = (0, self.row_named(1));
                 }
             }
             b'm' => self.select_graphic_rendition(),
@@ -2331,14 +2406,17 @@ impl Grid {
             b'u' => self.restore_cursor(),
             // Reports (term-6), answered through `take_replies`: the
             // terminal's state (CSI 5 n: "OK"), the cursor's place (CSI 6
-            // n: row and column from 1, as in the scrolling region's
-            // absence), and what the terminal is (CSI c: a VT100 with the
-            // advanced video option - the answer most programs test for).
+            // n: row and column from 1 - the row from the scrolling
+            // region's top in origin mode, term-27, as xterm, so that
+            // what is reported is what CUP takes), and what the terminal
+            // is (CSI c: a VT100 with the advanced video option - the
+            // answer most programs test for).
             b'n' => match self.param(0, 0) {
                 5 => self.reply(b"\x1b[0n"),
                 6 => {
                     let mut answer = [0u8; 16];
-                    let n = report_position(&mut answer, self.row + 1, column + 1);
+                    let from = if self.modes & ORIGIN != 0 { top } else { 0 };
+                    let n = report_position(&mut answer, self.row.saturating_sub(from) + 1, column + 1);
                     self.reply(&answer[..n]);
                 }
                 _ => {}
@@ -2359,6 +2437,12 @@ impl Grid {
             }
         };
         match mode {
+            // Origin mode (DECOM, term-27): set or reset, the cursor goes
+            // home - the region's top-left, or the screen's.
+            6 => {
+                flag(&mut self.modes, ORIGIN, set);
+                (self.column, self.row) = (0, self.row_named(1));
+            }
             7 => flag(&mut self.modes, NO_WRAP, !set),
             25 => flag(&mut self.modes, HIDDEN, !set),
             // The alternate screen. 1049 saves the cursor as well, and
@@ -2455,15 +2539,35 @@ impl Grid {
         }
     }
 
-    fn save_cursor(&mut self) {
-        self.saved = [self.column.min(self.columns - 1) as u32, self.row as u32, self.pen];
+    /// The row CUP, HVP and VPA mean by `n` (from 1): the screen's, or
+    /// in origin mode (DECOM, term-27) the scrolling region's, kept
+    /// inside it.
+    fn row_named(&self, n: usize) -> usize {
+        let n = n.max(1) - 1;
+        if self.modes & ORIGIN != 0 {
+            (self.top as usize).saturating_add(n).min(self.bottom as usize).min(self.rows - 1)
+        } else {
+            n.min(self.rows - 1)
+        }
     }
 
+    /// DECSC: the cursor's place, the pen, and origin mode (term-27:
+    /// xterm saves it too, and DECRC sets it back).
+    fn save_cursor(&mut self) {
+        self.saved = [self.column.min(self.columns - 1) as u32, self.row as u32, self.pen];
+        let origin = if self.modes & ORIGIN != 0 { SAVED_ORIGIN } else { 0 };
+        self.modes = (self.modes & !SAVED_ORIGIN) | origin;
+    }
+
+    /// DECRC. The place is put back as it was saved, not moved into the
+    /// region: what xterm does.
     fn restore_cursor(&mut self) {
         let [column, row, pen] = self.saved;
         self.column = (column as usize).min(self.columns - 1);
         self.row = (row as usize).min(self.rows - 1);
         self.pen = pen;
+        let origin = if self.modes & SAVED_ORIGIN != 0 { ORIGIN } else { 0 };
+        self.modes = (self.modes & !ORIGIN) | origin;
     }
 
     /// SGR: the pen's colours and style.
@@ -2795,12 +2899,15 @@ impl Grid {
 
     /// The soft reset (DECSTR, term-26), as xterm does it: the modes a
     /// program sets back to their start - insert off, the cursor shown,
-    /// wrapping on, the keypad and cursor keys normal - the pen plain,
-    /// the scrolling region the whole screen, the saved cursor at home.
-    /// What is on the screen, the screen shown, the mouse's modes and
-    /// the tab stops stay.
+    /// wrapping on, the keypad and cursor keys normal, origin mode off
+    /// (term-27) - the pen plain, the scrolling region the whole screen,
+    /// the saved cursor at home (and without origin mode), the cursor's
+    /// shape the terminal's own (term-27: a program that changed it and
+    /// ends with DECSTR leaves the shell's cursor as it was). What is on
+    /// the screen, the screen shown, the mouse's modes and the tab stops
+    /// stay. The cursor does not move.
     fn soft_reset(&mut self) {
-        self.modes &= !(INSERT | HIDDEN | NO_WRAP | KEYPAD | CURSOR_KEYS);
+        self.modes &= !(INSERT | HIDDEN | NO_WRAP | KEYPAD | CURSOR_KEYS | ORIGIN | SAVED_ORIGIN | SHAPE);
         (self.pen, self.saved) = (0, [0; 3]);
         (self.top, self.bottom) = (0, (self.rows - 1) as u32);
     }
@@ -3728,10 +3835,120 @@ mod tests {
         // The pen plain.
         write(&mut g, "\x1b[1;1Hz");
         assert_eq!(g.attr(0, 0), g.attr(5, 3), "z written plain");
-        // The cursor's shape (CSI n SP q): nothing changes.
+        // The cursor's shape (CSI n SP q, term-27): nothing written, the
+        // cursor not moved.
         let mut c = grid(10, 2);
         write(&mut c, "ab\x1b[2 qcd");
         assert_eq!((row_text(&c, 0), c.cursor()), ("abcd".into(), (4, 0)));
+    }
+
+    #[test]
+    fn the_cursors_shape_is_kept_and_reset() {
+        // term-27 (K269): DECSCUSR, CSI Ps SP q, as xterm's numbers.
+        let mut g = grid(10, 2);
+        assert_eq!(g.cursor_style(), (CursorShape::Default, false), "the terminal's own at first");
+        for (sent, style) in [
+            ("1", (CursorShape::Block, true)),
+            ("2", (CursorShape::Block, false)),
+            ("3", (CursorShape::Underline, true)),
+            ("4", (CursorShape::Underline, false)),
+            ("5", (CursorShape::Bar, true)),
+            ("6", (CursorShape::Bar, false)),
+            ("0", (CursorShape::Default, false)),
+        ] {
+            write(&mut g, "\x1b[4 q");
+            write(&mut g, &format!("\x1b[{sent} q"));
+            assert_eq!(g.cursor_style(), style, "CSI {sent} SP q");
+        }
+        // No number is 0; a number past 6 is ignored.
+        write(&mut g, "\x1b[6 q\x1b[ q");
+        assert_eq!(g.cursor_style().0, CursorShape::Default);
+        write(&mut g, "\x1b[6 q\x1b[7 q\x1b[99 q");
+        assert_eq!(g.cursor_style(), (CursorShape::Bar, false), "7 and 99 change nothing");
+        // Another final byte, a private marker, another intermediate: not it.
+        write(&mut g, "\x1b[2 p\x1b[?2 q\x1b[2!q");
+        assert_eq!(g.cursor_style(), (CursorShape::Bar, false));
+        // The soft reset and the full reset: the terminal's own again.
+        write(&mut g, "\x1b[!p");
+        assert_eq!(g.cursor_style().0, CursorShape::Default, "DECSTR");
+        write(&mut g, "\x1b[3 q\x1bc");
+        assert_eq!(g.cursor_style().0, CursorShape::Default, "RIS");
+        // Kept by a grid a new terminal adopts: in the modes, no new layout.
+        write(&mut g, "\x1b[4 q");
+        assert!(g.adopt(10, 2));
+        assert_eq!(g.cursor_style(), (CursorShape::Underline, false));
+        // Whatever the three bits hold, a shape.
+        g.modes |= SHAPE;
+        assert_eq!(g.cursor_style(), (CursorShape::Default, false));
+    }
+
+    #[test]
+    fn origin_mode_counts_rows_from_the_region() {
+        // term-27 (K269): DECOM, CSI ? 6 h / l. vttest's origin-mode
+        // case (menu 1, its last screen): a region of the last two rows,
+        // origin mode, CUP 1;1 - the text on the screen's second-last
+        // row; origin mode off, CUP 1;1 - the screen's first.
+        let mut g = grid(80, 24);
+        write(&mut g, "\x1b[2J\x1b[23;24r\x1b[?6h\x1b[1;1HOrigin mode test.");
+        assert_eq!(row_text(&g, 22), "Origin mode test.");
+        assert!(g.origin_mode());
+        write(&mut g, "\x1b[?6l\x1b[1;1Htop");
+        assert_eq!((row_text(&g, 0), g.origin_mode()), ("top".into(), false));
+        // Kept inside the region: CUP and VPA past its bottom stop there,
+        // HVP (f) the same; columns are not changed by it.
+        let mut g = grid(20, 12);
+        write(&mut g, "\x1b[5;10r\x1b[?6h");
+        write(&mut g, "\x1b[99;3H");
+        assert_eq!(g.cursor(), (2, 9));
+        write(&mut g, "\x1b[3d");
+        assert_eq!(g.cursor(), (2, 6), "VPA 3: the region's third row");
+        write(&mut g, "\x1b[2;7f");
+        assert_eq!(g.cursor(), (6, 5));
+        write(&mut g, "\x1b[H");
+        assert_eq!(g.cursor(), (0, 4), "home: the region's top-left");
+        // The cursor's place is reported from the region's top, so what
+        // a program reads back is what CUP takes.
+        write(&mut g, "\x1b[3;5H\x1b[6n");
+        assert_eq!(replies(&mut g), b"\x1b[3;5R");
+        // Setting or resetting it homes the cursor.
+        write(&mut g, "\x1b[7;9H\x1b[?6h");
+        assert_eq!(g.cursor(), (0, 4));
+        write(&mut g, "\x1b[7;9H\x1b[?6l");
+        assert_eq!(g.cursor(), (0, 0));
+        write(&mut g, "\x1b[7;9H\x1b[6n");
+        assert_eq!(replies(&mut g), b"\x1b[7;9R", "off: from the screen's top");
+        // A new region in origin mode homes to its top.
+        write(&mut g, "\x1b[?6h\x1b[3;6r");
+        assert_eq!(g.cursor(), (0, 2));
+        // A line feed at the region's bottom scrolls the region, the
+        // cursor stays in it.
+        write(&mut g, "\x1b[4;1Hlast\n");
+        assert_eq!((row_text(&g, 4), g.cursor().1), ("last".into(), 5));
+        // The soft reset ends it (the region too); the full reset as well.
+        write(&mut g, "\x1b[!p\x1b[1;1H");
+        assert_eq!((g.origin_mode(), g.cursor()), (false, (0, 0)));
+        write(&mut g, "\x1b[3;6r\x1b[?6h\x1bc");
+        assert!(!g.origin_mode(), "RIS");
+    }
+
+    #[test]
+    fn the_saved_cursor_keeps_origin_mode() {
+        // term-27: DECSC saves origin mode, DECRC sets it back (xterm's,
+        // and vttest's "save/restore cursor" with DECOM).
+        let mut g = grid(20, 12);
+        write(&mut g, "\x1b[5;10r\x1b[?6h\x1b[2;3H\x1b7");
+        write(&mut g, "\x1b[?6l\x1b[1;1H");
+        assert!(!g.origin_mode());
+        write(&mut g, "\x1b8");
+        assert_eq!((g.origin_mode(), g.cursor()), (true, (2, 5)), "back on, and where it was");
+        write(&mut g, "\x1b[1;1H");
+        assert_eq!(g.cursor(), (0, 4), "counting from the region again");
+        // Saved off, restored off: CSI s / u are the same pair.
+        write(&mut g, "\x1b[?6l\x1b[s\x1b[?6h\x1b[u");
+        assert!(!g.origin_mode());
+        // The soft reset's saved cursor is home, without origin mode.
+        write(&mut g, "\x1b[?6h\x1b7\x1b[!p\x1b[?6h\x1b8");
+        assert_eq!((g.origin_mode(), g.cursor()), (false, (0, 0)));
     }
 
     #[test]

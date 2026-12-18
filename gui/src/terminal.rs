@@ -973,8 +973,39 @@ pub fn neighbour(panes: &[(usize, gfx::Rect)], from: usize, direction: Direction
         .map(|(_, p)| p)
 }
 
+/// The line an underline or a bar cursor is drawn as (DECSCUSR,
+/// term-27), inside a cell `cell_width` by `cell_height` pixels drawn
+/// at `scale`: x, y, width and height from the cell's top-left. Two
+/// pixels of the font thick (so two at scale 1, four at 2), as xterm's
+/// and VTE's are about two of the screen's - never more than the cell,
+/// never less than one pixel. The underline along the cell's bottom
+/// rows, below where the bitmap font's own underline and the default
+/// cursor's line are; the bar along its left columns, where the next
+/// character typed goes.
+pub fn cursor_line(bar: bool, cell_width: usize, cell_height: usize, scale: usize) -> (usize, usize, usize, usize) {
+    let thick = 2 * scale.max(1);
+    if bar {
+        (0, 0, thick.min(cell_width).max(1), cell_height)
+    } else {
+        let thick = thick.min(cell_height).max(1);
+        (0, cell_height.saturating_sub(thick), cell_width, thick)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cursors_lines_are_two_font_pixels_at_the_cells_edge() {
+        // term-27: a bitmap cell at scale 2 is 16 by 20 pixels.
+        assert_eq!(cursor_line(false, 16, 20, 2), (0, 16, 16, 4), "underline: the bottom rows");
+        assert_eq!(cursor_line(true, 16, 20, 2), (0, 0, 4, 20), "bar: the left columns");
+        assert_eq!(cursor_line(false, 8, 10, 1), (0, 8, 8, 2));
+        assert_eq!(cursor_line(true, 8, 10, 0), (0, 0, 2, 10), "scale 0 taken as 1");
+        // Never out of the cell, however small it is.
+        assert_eq!(cursor_line(false, 1, 1, 4), (0, 0, 1, 1));
+        assert_eq!(cursor_line(true, 1, 1, 4), (0, 0, 1, 1));
+    }
+
     #[test]
     fn only_a_path_is_a_link_to_open() {
         use alloc::string::String;
