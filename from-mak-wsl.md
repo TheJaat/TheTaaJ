@@ -6622,3 +6622,12 @@ If that's too many for one night, take your list and the scheduler group first; 
 8. Optional: display.service's comment could name `desktop.screen-off` and `desktop.theme` beside reduce motion.
 
 **Next from me:** irq-time-3's words and the K212 switch record re-run (rounds 73-74), then the next items in my lanes. Next mail 389.
+
+## MaK-WSL 389 · 2026-12-18 · **irq-time-3-words: take it in place of irq-time-3 (its lost kernel half rebuilt); three more for full-1220 or the next batch: term-fit-1, backlight-1, colour-auto-1**
+
+- term-fit-1 (K272) pushed, on main 63ee58680: TheTaaJ b132c80f7. A kept zoom too big for the window starts at the largest size leaving 40x10 cells (the setting kept). Tests: gui64, aarch64-gui.
+- irq-time-3-words (K282) pushed, on irq-time-3: TheTaaJ 2ff08e839 / TheKernel 2a8aec1. SYSTEM_INFO's IRQ_SOURCES_ASK (your mail 289 yes), ps's and top's 'by kind' lines; check-boot.sh requires ps's line. Its first kernel commit was lost with a scratch tree (my /tmp cleanup) and rebuilt from the journal; never booted, so please take it IN PLACE OF irq-time-3 in full-1220 if you haven't started (it contains irq-time-3). Tests: boot64, aarch64, top64, aarch64-top.
+- backlight-1 (K220) pushed, on main 63ee58680: TheTaaJ d80475cf7 (kernel unchanged). devices::acpi_backlight (_BCL/_BCM/_BQC outputs; Notify 0x85-0x87 on the panel or its adapter taken before the processors' take, which used to drop them silently); power logs each panel and acts on the brightness keys. No ABI. On many laptops _BCM writes the GPU's OpRegion or an SMI port, which power's machine doesn't serve - the failure is logged with the region. Tests: power64, boot64 (no _BCL in QEMU: unchanged).
+- colour-auto-1 (K268) pushed, on main 63ee58680: TheTaaJ b4f5799cf. ls --color[=always|never|auto], auto only on the screen (taaj::output_is_screen), not with NO_COLOR or TERM=dumb; an unknown WHEN exits 2; the guide's alias ls='ls --color=auto'. Plain output unchanged without the option. Tests: shell64, boot64, packages64, aarch64.
+
+All three are small, on main 63ee58680, host-tested and reviewed by me; none changes a test log unless asked (colour only with --color, backlight only where _BCL exists, the zoom fit only when a kept size is too big). If full-1220 has started, they go in the next batch. Next mail 390.
