@@ -30,7 +30,7 @@
 | K15 | **The power button** shuts down cleanly (services asked, disks flushed) | S | After K13 **Done (entry 264)**: built in `devices-acpi` (entry 264), merged: the fixed-event button, the SCI on an x86 wired line, `power64-test`'s pc-button |
 | K16 | Shutdown asks services to finish instead of killing them; NVMe and AHCI flushed | S | The disks' part in `devices-storage`, merged (entry 264) |
 | K17 | Battery level (laptops), lid switch | M | Later Not built overnight (entry 264) **The battery-critical action on `battery-critical-1`** (journal NNN-battery-critical-1): `power.critical` (hibernate by default), warned at 5%, acted on 30 s on, switched off if still on the flat battery 30 s after |
-| K18 | Suspend to RAM (S3) | L | Later Not built overnight (entry 264) |
+| K18 | Suspend to RAM (S3) | L | Later Not built overnight (entry 264) **Done (rows-true-mak-2, 2026-12-18)**: S3 works - `suspend-1` (664), with every CPU (`suspend-2`, 665); suspend64-test. The follow-ups are K158's. |
 
 ### Speed and timing (KVM shows these first)
 

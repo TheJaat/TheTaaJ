@@ -372,6 +372,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-18: `full-1219-fix-1`, MaK-WSL's part (TheJat-WSL's yes, mail 289) - vconsole-2's bugs: Ctrl+Alt+SysRq's dump no longer takes the console back (written twice), the virtconsole named (it took QEMU's anonymous device[1], so usb64's keyboard was never unplugged); sched-33's comment and hwcap-1's `unsafe` (TheJat-WSL's review notes) | `full-1219-fix-1` |
 ||||||| base
 | MaK-WSL, 2026-12-18: `k9-done-1` from `main` (rows only) - K9 (AHCI: NCQ, more than one disk, 4Kn) found already merged (entries 262, 288, 698-700, 704-707): its item row says **Done**, and it is off the `devices` lane. Left: init's two `start_target` cases (TheJat-WSL's). Journal `NNN-k9-done-1.md` |
+| MaK-WSL, 2026-12-18: `rows-true-mak-2` from `main` (rows only, the user's yes) - fourteen stale item rows corrected, each with its entry: K9 (k9-done-1 brought in), K253, K132, K134, K78, K18 **Done** and off their lanes; K133, K76, K79, K27, K80, J59, K248, K216, K158 say what is really left. Journal `NNN-rows-true-mak-2.md` |
 
 ### Now: TheJat-WSL
 
