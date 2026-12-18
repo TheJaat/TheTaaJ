@@ -835,8 +835,10 @@ pub struct Lent {
 /// Whether a stick's `BulkLent` asks only for what it lent: its own
 /// bulk endpoint, inside the lent bytes, and into the memory (an IN
 /// endpoint: odd DCI) only if it was lent writable. A disk write's
-/// memory is mapped read-only, so the device could not fill it anyway;
-/// refused here, the request fails before the controller faults on it.
+/// memory is mapped read-only (usb's `lend` maps it through a READ copy
+/// if the client lent it with WRITE), so the device could not fill it
+/// anyway; refused here, the request fails before the controller faults
+/// on it.
 pub fn lent_bulk_allowed(pipes: &Pipes, lent: &Lent, slot: u8, dci: u8, at: u32, length: u32) -> bool {
     let inward = dci & 1 == 1;
     slot == lent.slot

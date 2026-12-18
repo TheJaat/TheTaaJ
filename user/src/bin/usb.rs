@@ -269,6 +269,33 @@ impl Driver {
                 let _ = taaj::close(mapping);
                 Err(Failure::Code(0))
             }
+            // A disk write lent with WRITE (the disk client lends writes
+            // READ only, `disk.rs`, but a client may send more): mapped
+            // again through a READ-only copy, so the IOMMU itself keeps
+            // the controller from writing the client's memory - not only
+            // `Lent.writable`'s check in software (the review of
+            // usb-dma-1). The copy is closed at once: the mapping holds
+            // the memory itself; `memory`, with its rights, goes back.
+            // No DUPLICATE on it: refused for this request (copied).
+            Ok((mapping, _, true)) if write => {
+                let _ = taaj::close(mapping);
+                let Ok(read_only) = taaj::duplicate(memory, abi::rights::READ) else {
+                    return Err(Failure::Code(0));
+                };
+                let mapped = taaj::device::dma_map_for(device, read_only, 32);
+                let _ = taaj::close(read_only);
+                match mapped {
+                    Ok((mapping, at, false)) => {
+                        self.lent = Some((Lent { slot, length, writable: false }, mapping, at));
+                        Ok(1)
+                    }
+                    Ok((mapping, _, true)) => {
+                        let _ = taaj::close(mapping);
+                        Err(refused(slot, "a write's memory the IOMMU would map writable"))
+                    }
+                    Err(_) => Err(Failure::Code(0)),
+                }
+            }
             Ok((mapping, at, writable)) => {
                 self.lent = Some((Lent { slot, length, writable: writable && !write }, mapping, at));
                 Ok(1)

@@ -172,6 +172,15 @@ impl Bus {
         }
     }
 
+    /// `request` sent, its answer not waited for: it comes later as a
+    /// `Done` of before, which `ask_giving` closes and passes over.
+    fn tell(&mut self, request: Message) {
+        let Some(link) = self.link.filter(|_| !self.restarted && !self.buffer.is_null()) else { return };
+        let mut out = [0u8; MESSAGE_MAX];
+        let n = request.for_controller().encode(&mut out);
+        let _ = taaj::send(link, &out[..n], &[]);
+    }
+
     fn next_seq(&mut self) -> u32 {
         self.seq = self.seq.wrapping_add(1);
         self.seq
@@ -704,6 +713,19 @@ impl block_service::Device for Driver {
                 println!("[usbstorage] usb cannot map clients' memory for its controller: requests copied");
             }
             Err(_) => {}
+        }
+        // A Lend not answered in time may still be done by usb later -
+        // the client's memory then pinned and mapped for the controller
+        // until the next Lend, a detach or a restart (the review of
+        // usb-dma-1). So it is taken back at once, unasked-for answer and
+        // all: an Unlend with nothing lent changes nothing in usb. Not
+        // waited for - usb may be stuck, and the client waits already.
+        // (The memory went to usb with the Lend: `*lent` is 0, and its
+        // late Done's handle is closed by `ask_giving`.) The other
+        // failures lent nothing: not sent, refused, or usb started again.
+        if answer == Err(Failure::TimedOut) {
+            let seq = bus.next_seq();
+            bus.tell(Message::Unlend { seq, slot });
         }
         if answer != Ok(1) {
             self.pending();
