@@ -83,6 +83,8 @@ const PERIOD: u64 = 5;
 const CONSOLE_PERIOD: u64 = 1;
 
 /// The virtio console, as logd sees it (K280).
+// One of these, for the console thread's life: a box would save nothing.
+#[allow(clippy::large_enum_variant)]
 enum Console {
     /// vconsole's channel: waiting for its READY (asked once at start).
     Waiting(taaj::Handle),
@@ -109,9 +111,6 @@ impl Console {
         }
     }
 
-    fn writing(&self) -> bool {
-        matches!(self, Console::Writing { .. })
-    }
 
     /// One turn: waiting, take the console once vconsole is ready;
     /// writing, send what the ring has and say how far.
@@ -217,6 +216,30 @@ impl Console {
     }
 }
 
+/// The console's thread (K280): its own, so that it never waits on what
+/// the rest of logd waits on - the disk, the file service, crash
+/// reports. Carried in the same loop as the files, the lines of a
+/// switch-off stood in the ring while logd waited on a write, and the
+/// test ended the machine before they came (vconsole-2's bug 5). Ends
+/// when the console is not, or no longer, logd's.
+fn start_console(channel: Option<taaj::Handle>, memory: taaj::Handle, ring: Ring) {
+    if channel.is_none() {
+        return;
+    }
+    let mut console = Console::new(channel);
+    let started = taaj::thread::spawn(move || loop {
+        console.turn(memory, ring);
+        match console {
+            Console::Off => return,
+            Console::Writing { .. } => taaj::sleep(CONSOLE_PERIOD),
+            Console::Waiting(_) => taaj::sleep(PERIOD),
+        }
+    });
+    if started.is_err() {
+        println!("[logd] no thread for the console: the serial line keeps it");
+    }
+}
+
 /// The console's next batch from `reader` into `batch`: the KERNEL and
 /// PROGRAM records' text, as written, up to a message's room.
 fn fill(reader: &mut Reader, batch: &mut Vec<u8>) {
@@ -259,7 +282,7 @@ fn main() -> i64 {
         return 1;
     };
     let files = Files::new(requests);
-    let mut console = Console::new(taaj::startup_handle(2));
+    start_console(taaj::startup_handle(2), memory, ring);
     let mut reader = Reader::new(ring);
     let mut lines = Lines::new();
     let mut out: Vec<Line> = Vec::new();
@@ -331,14 +354,12 @@ fn main() -> i64 {
                 Next::Empty => break,
             }
         }
-        console.turn(memory, ring);
-        let period = if console.writing() { CONSOLE_PERIOD } else { PERIOD };
         lines.flush_older(OPEN_FOR, &mut out);
         let now = taaj::monotonic_ns();
         let quiet = now.saturating_sub(last_new) >= QUIET;
         let overdue = waiting_since.is_some_and(|since| now.saturating_sub(since) >= LATEST_WAIT);
         if !(quiet || overdue || first) {
-            taaj::sleep(period);
+            taaj::sleep(PERIOD);
             continue;
         }
         // Quiet for a while: a report waiting has had all its pieces.
@@ -406,7 +427,7 @@ fn main() -> i64 {
                 }
             }
         }
-        taaj::sleep(period);
+        taaj::sleep(PERIOD);
     }
 }
 
