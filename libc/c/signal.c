@@ -1136,24 +1136,45 @@ unsigned long __taaj_handlers_run(void)
     return load32(&me()->handled);
 }
 
+/* Where that count is, for poll and select's waits (libc/src/poll.rs,
+ * ppoll-1): OBJECT_WAIT_UNLESS compares it as the wait begins. */
+const uint32_t *__taaj_handled_word(void)
+{
+    return &me()->handled;
+}
+
 /* ppoll and pselect's part: `mask` set (if not null) as the calling
  * thread's, and 1 with EINTR if a pending signal it lets through ran its
  * handler on this thread then - the wait then is not made; else 0, and
- * `was` the mask to put back. */
-static int mask_for_wait(const sigset_t *mask, sigset_t *was)
+ * `was` the mask to put back, and `before` the thread's count of
+ * handlers run as it was before the mask was set.
+ *
+ * The wait itself is libc/src/poll.rs's, given `before` and where the
+ * count is (__taaj_poll_unless, __taaj_select_unless): each of its
+ * waits is OBJECT_WAIT_UNLESS on the count (ppoll-1, MaK-WSL's
+ * wait-unless-1), so a handler run after the look here and before the
+ * wait begins ends it with EINTR. Plain poll and select after this look
+ * waited such a handler through, to the deadline or for ever. */
+static int mask_for_wait(const sigset_t *mask, sigset_t *was, uint32_t *before)
 {
     if (mask == 0)
         return 0;
     struct thread_signals *self = me();
-    uint32_t before = load32(&self->handled);
+    *before = load32(&self->handled);
     sigprocmask(SIG_SETMASK, mask, was);
-    if (load32(&self->handled) != before) {
+    if (load32(&self->handled) != *before) {
         sigprocmask(SIG_SETMASK, was, 0);
         errno = EINTR;
         return 1;
     }
     return 0;
 }
+
+/* libc/src/poll.rs: poll and select, EINTR also if the u32 at `word`
+ * no longer holds `before` as a wait begins. */
+int __taaj_poll_unless(struct pollfd *fds, nfds_t n, int timeout, const uint32_t *word, uint32_t before);
+int __taaj_select_unless(int n, fd_set *read, fd_set *write, fd_set *except, struct timeval *timeout,
+                         const uint32_t *word, uint32_t before);
 
 static void unmask_after_wait(const sigset_t *mask, const sigset_t *was)
 {
@@ -1185,9 +1206,11 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *timeout, const si
         return -1;
     }
     sigset_t was;
-    if (mask_for_wait(mask, &was))
+    uint32_t before = 0;
+    if (mask_for_wait(mask, &was, &before))
         return -1;
-    int ready = poll(fds, n, milliseconds);
+    int ready = mask == 0 ? poll(fds, n, milliseconds)
+                          : __taaj_poll_unless(fds, n, milliseconds, &me()->handled, before);
     unmask_after_wait(mask, &was);
     return ready;
 }
@@ -1209,9 +1232,11 @@ int pselect(int n, fd_set *read, fd_set *write, fd_set *except, const struct tim
         limit = &tv;
     }
     sigset_t was;
-    if (mask_for_wait(mask, &was))
+    uint32_t before = 0;
+    if (mask_for_wait(mask, &was, &before))
         return -1;
-    int ready = select(n, read, write, except, limit);
+    int ready = mask == 0 ? select(n, read, write, except, limit)
+                          : __taaj_select_unless(n, read, write, except, limit, &me()->handled, before);
     unmask_after_wait(mask, &was);
     return ready;
 }
