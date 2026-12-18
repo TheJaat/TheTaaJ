@@ -1,0 +1,513 @@
+//! taaj/window.h (c-window-1, K235's step 2): windows for C programs -
+//! taaj::window under C names. The header says what each call does;
+//! this file says how.
+//!
+//! A `taaj_window` is a `Window` and the buffer its events are read
+//! into, on the heap, owned by the C program until taaj_window_close.
+//! A KEY event longer than TAAJ_WINDOW_KEY_MAX is given in pieces, each
+//! ending at a character's edge, from that same buffer: no second event
+//! is read until the last piece is taken.
+//!
+//! Reviewed by MaK-WSL as a header (mailbox 272/364) before it was
+//! written.
+
+use crate::errno::{errno, EACCES, EAGAIN, EINVAL, EIO, ENOENT, ENOMEM, EPIPE};
+use alloc::boxed::Box;
+use alloc::vec;
+use core::ffi::{c_char, c_int, CStr};
+use core::ptr;
+use core::sync::atomic::Ordering;
+use gfx::Rect;
+use gui::protocol::{Event, SIZE_MAX, TITLE_MAX};
+use taaj::sync::Mutex;
+use taaj::window::{Window, WindowError, MESSAGE};
+use taaj::Error;
+
+/// TAAJ_WINDOW_KEY_MAX: the most bytes one KEY event carries here.
+pub const KEY_MAX: usize = 32;
+
+/// enum taaj_window_kind, in the header's order.
+pub mod kind {
+    use core::ffi::c_int;
+    pub const OTHER: c_int = 0;
+    pub const KEY: c_int = 1;
+    pub const KEYCODE: c_int = 2;
+    pub const POINTER: c_int = 3;
+    pub const WHEEL: c_int = 4;
+    pub const FOCUS: c_int = 5;
+    pub const CLOSE: c_int = 6;
+    pub const RESIZE: c_int = 7;
+    pub const REDRAW: c_int = 8;
+    pub const CONTRAST: c_int = 9;
+    pub const LIGHT: c_int = 10;
+    pub const READER: c_int = 11;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Key {
+    pub bytes: [u8; KEY_MAX],
+    pub length: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KeyCode {
+    pub code: u16,
+    pub down: u8,
+    pub modifiers: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Pointer {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Wheel {
+    pub x: i32,
+    pub y: i32,
+    pub clicks: i8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// struct taaj_window_event's union `u`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union Payload {
+    pub key: Key,
+    pub keycode: KeyCode,
+    pub pointer: Pointer,
+    pub wheel: Wheel,
+    pub resize: Size,
+    pub on: c_int,
+}
+
+/// struct taaj_window_event. `kind` is the C enum: an int on every
+/// target TheTaaJ builds for.
+#[repr(C)]
+pub struct WindowEvent {
+    pub kind: c_int,
+    pub u: Payload,
+}
+
+/// struct taaj_window_format.
+#[repr(C)]
+pub struct WindowFormat {
+    pub red_size: u8,
+    pub red_shift: u8,
+    pub green_size: u8,
+    pub green_shift: u8,
+    pub blue_size: u8,
+    pub blue_shift: u8,
+}
+
+/// The C program's `taaj_window *`.
+pub struct CWindow {
+    window: Window,
+    /// Where events are read; on the heap (16 KiB, too much for a
+    /// small thread's stack).
+    buffer: Box<[u8; MESSAGE]>,
+    /// The part of the last KEY event's bytes not yet given:
+    /// buffer[key_at..key_end].
+    key_at: usize,
+    key_end: usize,
+    /// A TAAJ_WINDOW_RESIZE was given and not yet answered: the display
+    /// takes new pixels only then (it refuses others, and goes on
+    /// showing the old - a program would draw where nothing shows).
+    resize_asked: bool,
+}
+
+/// The display's words for the last EACCES from taaj_window_open, and
+/// how many of them.
+static REFUSED: Mutex<([u8; 64], usize)> = Mutex::new(([0; 64], 0));
+
+fn fail<T>(code: c_int, value: T) -> T {
+    errno.store(code, Ordering::Relaxed);
+    value
+}
+
+/// How many of `bytes`, at most `max`, end at a character's edge: a
+/// UTF-8 sequence that `max` would split is left out whole. Bytes that
+/// are not UTF-8 (more than three continuation bytes before `max`) are
+/// cut at `max`.
+pub const fn cut(bytes: &[u8], max: usize) -> usize {
+    if bytes.len() <= max {
+        return bytes.len();
+    }
+    // bytes[max] is the first byte left out: if it continues a
+    // sequence (10xxxxxx), that sequence starts at most three before.
+    let mut end = max;
+    while end > 0 && max - end < 3 && bytes[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    if bytes[end] & 0xc0 == 0x80 {
+        max
+    } else {
+        end
+    }
+}
+
+/// A C string's bytes, cut to a title's TITLE_MAX; NULL is "".
+///
+/// # Safety
+/// `title` is NULL or a string ended with a 0.
+unsafe fn title_bytes<'a>(title: *const c_char) -> &'a [u8] {
+    if title.is_null() {
+        return b"";
+    }
+    // SAFETY: the caller's.
+    let bytes = unsafe { CStr::from_ptr(title) }.to_bytes();
+    &bytes[..cut(bytes, TITLE_MAX)]
+}
+
+/// The errno for a system call's error on the way (the header's list).
+fn system_errno(error: Error) -> c_int {
+    match error {
+        Error::TimedOut => EAGAIN,
+        Error::PeerClosed => EPIPE,
+        Error::OutOfMemory | Error::TooManyHandles => ENOMEM,
+        _ => EIO,
+    }
+}
+
+fn window_errno(error: &WindowError) -> c_int {
+    match error {
+        WindowError::NoServer => ENOENT,
+        WindowError::Invalid => EINVAL,
+        WindowError::Refused(..) => EACCES,
+        WindowError::System(error) => system_errno(*error),
+    }
+}
+
+/// # Safety
+/// `title` is NULL or a string ended with a 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_open(title: *const c_char, width: u32, height: u32) -> *mut CWindow {
+    if !(1..=SIZE_MAX).contains(&width) || !(1..=SIZE_MAX).contains(&height) {
+        return fail(EINVAL, ptr::null_mut());
+    }
+    // SAFETY: the caller's.
+    let title = unsafe { title_bytes(title) };
+    match Window::open(title, width, height) {
+        Ok(window) => {
+            let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
+            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false }))
+        }
+        Err(error) => {
+            if let WindowError::Refused(words, length) = error {
+                *REFUSED.lock() = (words, length.min(words.len()));
+            }
+            fail(window_errno(&error), ptr::null_mut())
+        }
+    }
+}
+
+/// # Safety
+/// `window` is NULL or from taaj_window_open, not closed before.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_close(window: *mut CWindow) {
+    if !window.is_null() {
+        // SAFETY: made by Box::into_raw in taaj_window_open; the caller
+        // gives it back once.
+        drop(unsafe { Box::from_raw(window) });
+    }
+}
+
+/// # Safety
+/// `out` is NULL or has room for `size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_refused(out: *mut c_char, size: usize) {
+    if out.is_null() || size == 0 {
+        return;
+    }
+    let refused = REFUSED.lock();
+    let words = &refused.0[..refused.1];
+    let n = cut(words, size - 1);
+    // SAFETY: n + 1 <= size bytes at `out`, the caller's; `words` is
+    // ours, so they do not overlap.
+    unsafe {
+        ptr::copy_nonoverlapping(words.as_ptr(), out.cast::<u8>(), n);
+        *out.add(n) = 0;
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open; each out pointer is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_pixels(window: *mut CWindow, width: *mut u32, height: *mut u32, stride: *mut usize) -> *mut u32 {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, ptr::null_mut());
+    };
+    let (w, h) = (window.window.width(), window.window.height());
+    // SAFETY: each is NULL or writable, the caller's.
+    unsafe {
+        if let Some(width) = width.as_mut() {
+            *width = w;
+        }
+        if let Some(height) = height.as_mut() {
+            *height = h;
+        }
+        if let Some(stride) = stride.as_mut() {
+            *stride = w as usize;
+        }
+    }
+    window.window.pixels_raw()
+}
+
+/// # Safety
+/// `window` is NULL or open; `format` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_format(window: *const CWindow, format: *mut WindowFormat) {
+    // SAFETY: the caller's.
+    let (Some(window), Some(out)) = (unsafe { window.as_ref() }, unsafe { format.as_mut() }) else {
+        return;
+    };
+    let f = window.window.format();
+    *out = WindowFormat {
+        red_size: f.red_size,
+        red_shift: f.red_shift,
+        green_size: f.green_size,
+        green_shift: f.green_shift,
+        blue_size: f.blue_size,
+        blue_shift: f.blue_shift,
+    };
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_damage(window: *mut CWindow, x: i32, y: i32, width: u32, height: u32) {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return;
+    };
+    let bounds = Rect { x: 0, y: 0, width: window.window.width(), height: window.window.height() };
+    let rect = Rect { x, y, width, height }.clip(&bounds);
+    if !rect.is_empty() {
+        window.window.damage(rect);
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_resize(window: *mut CWindow, width: u32, height: u32) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    if !window.resize_asked {
+        return fail(EINVAL, -1);
+    }
+    match window.window.resize(width, height) {
+        Ok(()) => {
+            window.resize_asked = false;
+            0
+        }
+        Err(error) => fail(window_errno(&error), -1),
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open; `title` is NULL or ended with a 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_set_title(window: *mut CWindow, title: *const c_char) {
+    // SAFETY: the caller's.
+    if let Some(window) = unsafe { window.as_mut() } {
+        // SAFETY: the caller's.
+        window.window.set_title(unsafe { title_bytes(title) });
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_wait(window: *mut CWindow, timeout_ms: c_int) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    if window.key_at < window.key_end {
+        return 1;
+    }
+    let handle = window.window.handle();
+    // The monotonic clock's nanoseconds, as poll's waits (K191): exact,
+    // not rounded to ticks. A deadline, not a length, so a signal's
+    // interruption waits again only for what is left.
+    let deadline = u64::try_from(timeout_ms).ok().map(|ms| taaj::monotonic_ns().saturating_add(ms * 1_000_000));
+    loop {
+        let ready = if timeout_ms == 0 {
+            taaj::poll(&[handle])
+        } else {
+            taaj::object_wait_for_or_signal_ns(&[[handle, abi::wait::READY]], deadline)
+        };
+        match ready {
+            Ok(Some(_)) => return 1,
+            Ok(None) => return 0,
+            Err(Error::Interrupted) => continue,
+            Err(error) => return fail(system_errno(error), -1),
+        }
+    }
+}
+
+/// The next piece of the KEY event's bytes, as an event.
+fn key_piece(window: &mut CWindow) -> WindowEvent {
+    let rest = &window.buffer[window.key_at..window.key_end];
+    let mut n = cut(rest, KEY_MAX);
+    if n == 0 {
+        // Only when KEY_MAX is under 4 and a sequence would not fit:
+        // never, but a piece of none would never end.
+        n = rest.len().min(KEY_MAX);
+    }
+    let mut key = Key { bytes: [0; KEY_MAX], length: n as u32 };
+    key.bytes[..n].copy_from_slice(&rest[..n]);
+    window.key_at += n;
+    WindowEvent { kind: kind::KEY, u: Payload { key } }
+}
+
+/// # Safety
+/// `window` is NULL or open; `event` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut WindowEvent) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    if event.is_null() {
+        return fail(EINVAL, -1);
+    }
+    if window.key_at >= window.key_end {
+        let base = window.buffer.as_ptr() as usize;
+        let mut key = None;
+        // Every byte of the union set (to 0 first), whatever the kind:
+        // nothing of the stack's old contents reaches the program.
+        let mut u = Payload { key: Key { bytes: [0; KEY_MAX], length: 0 } };
+        let kind = loop {
+            let next = match window.window.event(&mut window.buffer) {
+                Ok(next) => next,
+                Err(Error::Interrupted) => continue,
+                Err(error) => return fail(system_errno(error), -1),
+            };
+            break match next {
+                Event::Key(bytes) if !bytes.is_empty() => {
+                    let at = bytes.as_ptr() as usize - base;
+                    key = Some((at, at + bytes.len()));
+                    kind::KEY
+                }
+                Event::KeyCode { code, down, modifiers } => {
+                    u.keycode = KeyCode { code, down: down as u8, modifiers };
+                    kind::KEYCODE
+                }
+                Event::Pointer { x, y, buttons } => {
+                    u.pointer = Pointer { x, y, buttons };
+                    kind::POINTER
+                }
+                Event::Wheel { x, y, clicks } => {
+                    u.wheel = Wheel { x, y, clicks };
+                    kind::WHEEL
+                }
+                Event::Focus(on) => {
+                    u.on = on as c_int;
+                    kind::FOCUS
+                }
+                Event::Close => kind::CLOSE,
+                Event::Resize { width, height } => {
+                    window.resize_asked = true;
+                    u.resize = Size { width, height };
+                    kind::RESIZE
+                }
+                Event::Redraw => kind::REDRAW,
+                Event::Contrast(on) => {
+                    u.on = on as c_int;
+                    kind::CONTRAST
+                }
+                Event::Light(on) => {
+                    u.on = on as c_int;
+                    kind::LIGHT
+                }
+                Event::Reader(on) => {
+                    u.on = on as c_int;
+                    kind::READER
+                }
+                _ => kind::OTHER,
+            };
+        };
+        if let Some((at, end)) = key {
+            (window.key_at, window.key_end) = (at, end);
+        } else {
+            // SAFETY: `event` is writable, the caller's, and checked
+            // not NULL above.
+            unsafe { ptr::write(event, WindowEvent { kind, u }) };
+            return 0;
+        }
+    }
+    let piece = key_piece(window);
+    // SAFETY: as above.
+    unsafe { ptr::write(event, piece) };
+    0
+}
+
+// Checked at every build, for every target: libc's crate builds only
+// for TheTaaJ, so tests here could not run on the host.
+
+// The layout taaj/window.h gives C.
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Key>() == 36);
+    assert!(size_of::<KeyCode>() == 4);
+    assert!(size_of::<Pointer>() == 12);
+    assert!(size_of::<Wheel>() == 12);
+    assert!(size_of::<Payload>() == 36);
+    assert!(align_of::<Payload>() == 4);
+    assert!(offset_of!(WindowEvent, u) == 4);
+    assert!(size_of::<WindowEvent>() == 40);
+    assert!(size_of::<WindowFormat>() == 6);
+    assert!(KEY_MAX >= 4, "a piece must hold any one character");
+};
+
+/// `count` ASCII bytes, then U+1F600 (4 bytes: f0 9f 98 80), then more
+/// ASCII, 40 bytes in all.
+const fn with_face(count: usize) -> [u8; 40] {
+    let mut bytes = [b'a'; 40];
+    let face = [0xf0, 0x9f, 0x98, 0x80];
+    let mut i = 0;
+    while i < 4 {
+        bytes[count + i] = face[i];
+        i += 1;
+    }
+    bytes
+}
+
+// The title cut (MaK-WSL's 364): a 4-byte character across byte 32 is
+// left out whole, wherever it stands; one ending at 32 is kept.
+const _: () = {
+    assert!(cut(&with_face(28), 32) == 32);
+    assert!(cut(&with_face(29), 32) == 29);
+    assert!(cut(&with_face(30), 32) == 30);
+    assert!(cut(&with_face(31), 32) == 31);
+    assert!(cut(&with_face(32), 32) == 32);
+    // a (1), é (2), € (3).
+    let s = b"a\xc3\xa9\xe2\x82\xac";
+    assert!(cut(s, 6) == 6);
+    assert!(cut(s, 5) == 3);
+    assert!(cut(s, 4) == 3);
+    assert!(cut(s, 3) == 3);
+    assert!(cut(s, 2) == 1);
+    assert!(cut(s, 0) == 0);
+    assert!(cut(b"", 32) == 0);
+    // Not UTF-8: cut where asked.
+    assert!(cut(&[0x80; 40], 32) == 32);
+    assert!(cut(&[0xff; 40], 32) == 32);
+};

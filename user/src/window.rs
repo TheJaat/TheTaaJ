@@ -210,9 +210,23 @@ impl Window {
         Surface::new(pixels, self.width, self.height, self.width as usize).expect("exactly width x height pixels")
     }
 
-    /// Makes the window `width` x `height` (K40), as asked by
-    /// `Event::Resize` - or near it, as suits the program: new pixels,
-    /// blank, to draw on (`surface`). The server goes on showing the old
+    /// The pixels for code that cannot hold a Surface (libc's taaj/window.h,
+    /// c-window-1): width x height of them, row after row, `width` apart,
+    /// each in `format`'s layout (XRGB8888 today). Valid until the next
+    /// successful `resize` or the Window is dropped - a failed `resize`
+    /// keeps these, still valid; written only while no Surface from
+    /// `surface` is alive.
+    pub fn pixels_raw(&mut self) -> *mut u32 {
+        self.pixels
+    }
+
+    /// Makes the window `width` x `height` (K40), in answer to an
+    /// `Event::Resize` - the size it asked, or near it, as suits the
+    /// program (whole cells, say). Only then: the display takes a
+    /// window's new pixels only after it sent Resize (display.rs,
+    /// `resize_asked`), and a resize of the program's own would give it
+    /// pixels nobody shows. New pixels, blank, to draw on (`surface`).
+    /// The server goes on showing the old
     /// ones until the next `damage`, which hands the new ones over first
     /// - so nothing half drawn is ever seen. Each side at least 1, at
     /// most SIZE_MAX.
