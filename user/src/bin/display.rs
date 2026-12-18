@@ -537,6 +537,34 @@ struct Choice {
 /// Requests for files waiting at once, for all windows together - one
 /// per window at most.
 const CHOICES_MAX: usize = 4;
+
+/// Reports held for the window manager when its channel is full
+/// (many-windows-2's review). A new manager's Hello is answered at once
+/// with a Reset, one Existing a window, one Motion a window that asks for
+/// every move, and the focus - 2 * WINDOWS_MAX + 2 reports. A channel
+/// holds 32; with 64 held, past about 95 windows the newest were dropped
+/// and the new manager's copy of the windows lacked some (with WINDOWS_MAX
+/// 32, many-windows-1 raised it to 128). Sized so the whole Hello fits
+/// here even with the channel already full, and a few reports besides:
+/// 272 of 32 bytes, about 11 KiB.
+const WM_HELD: usize = 2 * WINDOWS_MAX + 16;
+const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
+
+/// The waits before the windows': messages, keys, windows, the link,
+/// the manager's decisions, pings (6), two each for the four settings
+/// watched (a watch's changes and a read's answer): reduce motion, the
+/// screen-off time (K244), the volume (K237) and the theme (theme-2);
+/// and the power events (K159). Counted, not rounded: the windows' and
+/// choices' waits fill the rest exactly, and one short `waited[count]`
+/// overruns once every channel is open. It was 10, written for two
+/// settings and left so when the volume's came - with every window open,
+/// the choosers' four and all the settings mid-read, the wait list would
+/// have overflowed its array (many-windows-1, which made it 12;
+/// theme-2's and power's waits make it 15 here).
+const FIXED: usize = 6 + 2 * 4 + 1;
+// Every wait in one list: the kernel takes at most WAIT_HANDLES_MAX
+// (many-windows-1: WINDOWS_MAX may grow only as far as this allows).
+const _: () = assert!(FIXED + WINDOWS_MAX + CHOICES_MAX <= abi::WAIT_HANDLES_MAX as usize);
 // The chooser's answer is display message 27 (abi), as gui's chooser
 // writes it.
 const _: () = assert!(abi::display::CHOSEN == gui::chooser::CHOSEN);
@@ -814,8 +842,18 @@ struct Server {
     /// and - read in the main loop - its decisions. None without one.
     wm: Option<Handle>,
     /// Reports the manager had no room for yet, in order: a press or a
-    /// release among the pointer's moves must not be lost.
-    wm_held: Held<64, WM_MESSAGE_MAX>,
+    /// release among the pointer's moves must not be lost - nor a window
+    /// of a new manager's Hello (`WM_HELD`).
+    wm_held: Held<WM_HELD, WM_MESSAGE_MAX>,
+    /// The keys whose presses the list behind "+N" took (many-windows-2's
+    /// review): their releases are held back too, so that the window
+    /// brought forward by Enter is not told of an Enter let go that it
+    /// never saw pressed. One bit a key code below 512.
+    list_took: [u64; 8],
+    /// The pointer's buttons as last reported: a press is a button that
+    /// was not down (the list behind "+N" closed here at once, as the
+    /// manager's copy closes it on any press).
+    last_buttons: u8,
     /// The trusted path (K125): Ctrl+Alt+Delete's screen, and the lock.
     trusted: Trusted,
     /// The notifications shown (K126): their text, and the tick each goes.
@@ -1263,6 +1301,60 @@ impl Server {
             }
             return true;
         }
+        // The list behind "+N" open (many-windows-2): Up and Down choose a
+        // row, Left and Right a column's; Enter brings the chosen window
+        // forward - told to the window manager by its number, so that a
+        // list that changed meanwhile picks nothing wrong. Any other key
+        // closes it, and reaches no window: the list has the keys while
+        // it is shown, as the menu has.
+        // A key whose press the list took (many-windows-2's review): its
+        // release is the list's too, open or closed since - an Enter let
+        // go after a Pick must not reach the window it brought forward,
+        // which never saw that Enter pressed.
+        if !down && Self::list_took(&mut self.list_took, code, false) {
+            return true;
+        }
+        if self.desktop.task_list_open() && down {
+            Self::list_took(&mut self.list_took, code, true);
+            let rows = self.desktop.task_list_rows() as isize;
+            let step = match code {
+                KEY_UP => Some(-1),
+                KEY_DOWN => Some(1),
+                KEY_LEFT => Some(-rows),
+                KEY_RIGHT => Some(rows),
+                _ => None,
+            };
+            if let Some(by) = step {
+                if self.desktop.task_list_step(by) {
+                    self.task_list_chosen();
+                }
+                return true;
+            }
+            // A modifier alone closes nothing (Shift before a letter, or
+            // the Ctrl of Ctrl+Escape): held back from windows, as the
+            // menu does.
+            let modifier = matches!(code, 42 | 54 | 29 | 97 | 56 | 100 | 125 | 126);
+            if pressed && !modifier {
+                let shortcut = match code {
+                    KEY_ENTER | KEY_KEYPAD_ENTER => self.desktop.task_list_chosen().map(Shortcut::Pick),
+                    _ => Some(Shortcut::Dismiss),
+                };
+                if let Some(shortcut) = shortcut {
+                    println!("[display] key for the window manager: {shortcut:?}");
+                    self.tell_wm(WmReport::Shortcut(shortcut));
+                }
+                // Closed here at once, not when the manager answers
+                // (many-windows-2's review): the two copies can disagree
+                // - each closes its own list when the windows change, and
+                // a window closed here is told to the manager after - and
+                // an open list here with the manager's closed took every
+                // key for good, Escape and Enter deciding nothing there.
+                // The manager answers either with the list closed anyway.
+                let closed = self.show_task_list(false);
+                self.apply(closed);
+            }
+            return true;
+        }
         // The menu open (K233): letters search its programs, Up and Down
         // choose among what was found, Enter starts the chosen one -
         // through the window manager, as a digit does (`Choose`), so it
@@ -1575,7 +1667,10 @@ impl Server {
             return;
         }
         let Some(frame) = self.desktop.window(id).map(|window| window.frame()) else { return };
-        let button = self.task_button(id).unwrap_or(frame);
+        // A window with no button (many-windows-1) goes to and comes
+        // from "+N", where it is in the bar.
+        let overflow = self.desktop.task_overflow().filter(|_| self.desktop.task_hidden().any(|hidden| hidden == id)).map(|(button, _)| button);
+        let button = self.task_button(id).or(overflow).unwrap_or(frame);
         let (from, to) = match kind {
             Kind::Open => (frame, frame),
             Kind::Minimise => (frame, button),
@@ -2173,6 +2268,57 @@ impl Server {
     /// drawn again, the log told (the tests read it), and the reader
     /// says the chosen program and how many were found - or that none
     /// was.
+    /// The list behind "+N"'s chosen row moved (many-windows-2): drawn
+    /// again, and said - the window's title, and where it is in the list.
+    /// The list behind "+N" opened or closed (many-windows-2): the
+    /// manager's decision, or closed here first (a Pick or Dismiss sent,
+    /// a press). Said only when it really changed - the manager answers
+    /// a Pick or Dismiss with the list closed even when it is already,
+    /// and that is no news.
+    fn show_task_list(&mut self, open: bool) -> Response {
+        let response = self.desktop.set_task_list(open);
+        match response.task_list {
+            Some(true) => {
+                let titles: Vec<String> = self.desktop.task_list().filter_map(|(id, _)| self.desktop.window(id)).map(|window| String::from_utf8_lossy(window.title()).into_owned()).collect();
+                println!("[display] window list opened: {} window(s) - {}", titles.len(), titles.join(", "));
+                let first = titles.first().cloned().unwrap_or_default();
+                self.say(&format!("Windows not in the task bar: {}. {first}, 1 of {}.", titles.len(), titles.len()));
+            }
+            Some(false) => {
+                println!("[display] window list closed");
+                self.hush();
+            }
+            None => {}
+        }
+        response
+    }
+
+    /// Notes (`take` false: asks and forgets) a key whose press the list
+    /// behind "+N" took: true if it had. Codes past 511 are not kept.
+    /// The bits alone, not `self`: `system_key` holds `self.modifiers`
+    /// in a closure across these calls.
+    fn list_took(took: &mut [u64; 8], code: u16, take: bool) -> bool {
+        let (word, bit) = (usize::from(code) / 64, 1u64 << (code % 64));
+        let Some(slot) = took.get_mut(word) else { return false };
+        let had = *slot & bit != 0;
+        if take {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+        had
+    }
+
+    fn task_list_chosen(&mut self) {
+        self.damage.add(self.desktop.task_list_area());
+        let count = self.desktop.task_list().count();
+        let Some(id) = self.desktop.task_list_chosen() else { return };
+        let at = self.desktop.task_list().position(|(shown, _)| shown == id).unwrap_or(0);
+        let title = self.desktop.window(id).map(|window| String::from_utf8_lossy(window.title()).into_owned()).unwrap_or_default();
+        println!("[display] window list: {title} chosen ({} of {count})", at + 1);
+        self.say(&format!("{title}, {} of {count}", at + 1));
+    }
+
     fn menu_searched(&mut self) {
         self.damage.add(self.desktop.menu_area());
         self.damage.add(self.desktop.menu_button());
@@ -3179,6 +3325,10 @@ impl Server {
                 response
             }
             // The panel's menu (K119).
+            // The list of the windows with no task bar button
+            // (many-windows-2): said as the menu is - how many, and the
+            // first, which is chosen.
+            Decision::TaskList { open } => self.show_task_list(open),
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
                 if open {
@@ -3359,6 +3509,7 @@ impl Server {
         let now = self.animated_at;
         let over = self.animations.outlines(now).any(|outline| !outline.clip(&area).is_empty())
             || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
+            || (self.desktop.task_list_open() && !self.desktop.task_list_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
             || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty());
         // By frame and shadow (K231): a window whose shadow alone falls
@@ -3392,6 +3543,14 @@ impl Server {
                                 let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
                                 draw_task(&mut region, button, window.title(), focus == Some(id), window.minimised, attention, theme, -area.x, -area.y);
                             }
+                        }
+                        // The windows with no button (many-windows-1):
+                        // "+N" in the bar's last place - marked if any of
+                        // them asks for attention (K126).
+                        if let Some((button, hidden)) = desktop.task_overflow().filter(|(button, _)| !button.clip(&area).is_empty()) {
+                            let attention = desktop.task_hidden().any(|id| clients.iter().flatten().any(|client| client.id == id && client.attention));
+                            let label = format!("+{hidden}");
+                            draw_task(&mut region, button, label.as_bytes(), false, false, attention, theme, -area.x, -area.y);
                         }
                     }
                     for window in desktop.stack() {
@@ -3484,6 +3643,19 @@ impl Server {
                             }
                             let y = b.y + (b.height as i32 - 8 * TEXT_SCALE as i32) / 2;
                             region.text(b.x + 8, y, &line, TEXT_SCALE, theme.title_focused);
+                        }
+                    }
+                    // The list behind "+N" (many-windows-2), over the
+                    // windows: each row as a task bar button, the chosen
+                    // one as the focused button is, one asking for
+                    // attention marked as its button would be.
+                    if desktop.task_list_open() {
+                        let chosen = desktop.task_list_chosen();
+                        for (id, row) in desktop.task_list() {
+                            if let Some(window) = desktop.window(id).filter(|_| !row.clip(&area).is_empty()) {
+                                let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
+                                draw_task(&mut region, row, window.title(), chosen == Some(id), window.minimised, attention, theme, -area.x, -area.y);
+                            }
                         }
                     }
                     // The notifications (K126), over everything, newest
@@ -3764,6 +3936,8 @@ fn main() -> i64 {
         key_window: [0; KEY_CODES],
         wm,
         wm_held: Held::new(),
+        list_took: [0; 8],
+        last_buttons: 0,
         trusted: Trusted::new(salt(), |input| crypto::sha2::sha256(input)),
         notices: Vec::new(),
         glyphs: None,
@@ -3868,14 +4042,6 @@ fn main() -> i64 {
         Client(usize),
         Choice(usize),
     }
-    // The waits before the windows': messages, keys, windows, the link,
-    // the manager's decisions, pings (6), two each for the four settings
-    // watched (a watch's changes and a read's answer): reduce motion, the
-    // screen-off time (K244), the volume (K237) and the theme (theme-2);
-    // and the power events (K159). Counted, not rounded: the windows' and
-    // choices' waits fill the rest exactly, and one short `waited[count]`
-    // overruns once every channel is open.
-    const FIXED: usize = 6 + 2 * 4 + 1;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -4289,6 +4455,17 @@ impl Server {
         // The system's screen up (K125): the pointer is nobody's.
         if self.trusted.active() {
             return;
+        }
+        // A press with the list behind "+N" open closes it here at once
+        // (many-windows-2's review), as the manager's copy closes it on
+        // any press - so a list open only here (the copies disagreed) is
+        // put away by a click, not only by a key. On a row, the manager
+        // brings that window forward by its own copy as ever.
+        let pressed = mouse.buttons & !self.last_buttons;
+        self.last_buttons = mouse.buttons;
+        if pressed != 0 && self.desktop.task_list_open() {
+            let closed = self.show_task_list(false);
+            self.apply(closed);
         }
         // What it does to the windows is the window manager's to say
         // (K?-window-manager); the arrow is drawn here, now.
