@@ -1504,6 +1504,13 @@ impl Server {
             self.clock_minute = minute;
             let clock = self.desktop.clock();
             self.damage.add(clock);
+            // No power watch - the power service not there yet when the
+            // display started, or started again since and the old watch
+            // closed: asked again, once a minute (one registry lookup).
+            // The main loop waits on it from its next turn.
+            if self.power_watch.is_none() {
+                self.power_watch = taaj::power_watch();
+            }
         }
         let before = self.notices.len();
         self.notices.retain(|(_, until)| *until > now);
@@ -3625,8 +3632,9 @@ fn main() -> i64 {
     // the names.
     server.chooser = taaj::startup_handle(11);
     // The batteries' charge and the source, for the panel (K159): asked
-    // once; without `power.watch` in the manifest, or with no power
-    // service, None, and the panel shows no indicator, as before.
+    // now, and again each minute while there is none (`tick`); without
+    // `power.watch` in the manifest, or with no power service, None, and
+    // the panel shows no indicator, as before.
     server.power_watch = taaj::power_watch();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     if layout.monitors().len() > 1 {

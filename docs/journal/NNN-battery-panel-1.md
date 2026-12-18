@@ -39,7 +39,14 @@ K159's row named one thing left: **"the desktop's indicator"**. A laptop running
 
 ## Bugs
 
-None found in this change, in review or in the tests.
+1. **`taaj::power_watch` kept the service's handle** (found by MaK-WSL reading this branch).
+   - **Evidence:** it looked up `power.watch` and sent its request, but never closed the handle the lookup gave, on any path (user/src/lib.rs).
+   - **Failure:** one handle more per call. Each program called it once, so this stayed small until the fix below, which asks again each minute.
+   - **Fix:** closed on every path once the request is sent (or not).
+2. **A power service started after the display, or restarted, was never watched** (the fork's own "still missing", fixed in the same branch).
+   - **Cause:** the display asked once, at its start, and dropped the watch when power closed it.
+   - **Fix:** while it has no watch, the display asks again each minute, in `tick` where the clock's minute changes (one registry lookup). The main loop rebuilds its wait list on every turn, so the new watch is waited on at once.
+   - **Proof:** to come in tonight's boots; `power64-test` restarts nothing, so this is checked by reading the code and building it.
 
 ## Tests
 
@@ -55,7 +62,6 @@ None found in this change, in review or in the tests.
 ## What is still missing
 
 - **`display.service` must use `power.watch`.** It's TheJat-WSL's file, so it isn't edited here. The line is `uses settings.change` → `uses settings.change power.watch`. Until then the indicator never appears, on any machine.
-- **A power service started after the display** isn't watched: the display asks once. The same holds for a power service restarted after the watch closed. The settings watches' retry (`setting_retry`) would be the model, if wanted.
 - **No battery in the test boots.** QEMU's x86 machines have no ACPI battery device. One can be shown only with an SSDT of our own, added with `-acpi-table`, declaring a PNP0C0A device whose `_BST`/`_BIF` return constants (and an AC adapter, ACPI0003). Its charge could be changed only by a different table per boot, since nothing in QEMU drives it. That would be a test of its own, written with the line above.
 - Not shown: the lid, the button, thermal trips (the shell's `powerwatch` shows them).
 
