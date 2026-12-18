@@ -865,6 +865,11 @@ struct Server {
     power: Power,
     ime_on: bool,
     ime_target: Option<Id>,
+    /// What the input method may type (`gui::ime_credit`): earned by
+    /// the keys handed to it, spent by its Commits - none of its own
+    /// making (the review of K248: a program holding only "windows"
+    /// could claim the role and type into a terminal at will).
+    ime_credit: gui::ime_credit::Credit,
     /// What the system's screen said last (its heading, the length of
     /// what is typed): a passphrase's keys are said as "star", the
     /// heading once.
@@ -1114,6 +1119,11 @@ impl Server {
                 }
             }
             return;
+        }
+        // A key's text handed to the input method earns it the right to
+        // answer it (`gui::ime_credit`).
+        if bytes.is_some() && self.ime_on && focus.is_some() && focus == self.ime {
+            self.ime_credit.earn(gui::ime_credit::PER_KEY, taaj::ticks());
         }
         let index = usize::from(code);
         let to = if index >= KEY_CODES {
@@ -1987,6 +1997,10 @@ impl Server {
             return;
         };
         self.ime_on = !self.ime_on;
+        if !self.ime_on {
+            // Turned off: what is composed may be committed once.
+            self.ime_credit.earn(gui::ime_credit::TURNED_OFF, taaj::ticks());
+        }
         if self.ime_on {
             // The window typed into: the one with the focus, unless that
             // is the input method's own - then the one it had before.
@@ -2352,6 +2366,7 @@ impl Server {
                     // to work in, and the focus goes back to one that is.
                     self.ime = Some(id);
                     self.ime_on = false;
+                    self.ime_credit.clear();
                     let put_away = self.desktop.minimise(id);
                     self.apply(put_away);
                     println!("[display] window {id} is the input method: Ctrl+Space turns it on");
@@ -2362,6 +2377,10 @@ impl Server {
             // so longer text goes in pieces, whole characters each.
             Some(Request::Commit(_)) if self.ime == Some(id) && self.ime_target.and_then(|target| self.client(target)).is_some_and(|c| c.chooser) => {
                 println!("[display] the input method's text is not let into the file chooser's window");
+            }
+            // Not an answer to a key the user typed to it: refused, said.
+            Some(Request::Commit(text)) if self.ime == Some(id) && !self.ime_credit.spend(taaj::ticks()) => {
+                println!("[display] window {id}, the input method, typed {} bytes with no key of the user's to answer: refused", text.len());
             }
             Some(Request::Commit(text)) if self.ime == Some(id) => {
                 let target = self.ime_target.and_then(|target| self.client(target));
@@ -3699,6 +3718,7 @@ fn main() -> i64 {
         power_watch: None,
         power: Power::default(),
         ime_on: false,
+        ime_credit: gui::ime_credit::Credit::new(),
         ime_target: None,
         trusted_last: ("", 0),
         hold: taaj::hold::Hold::find(),
