@@ -199,9 +199,10 @@ fn random_bytes() -> *mut u8 {
 
 /// `getauxval(type)`: what the auxiliary vector would say about `type`.
 /// The program's headers, their size and number; the page size; the
-/// clock's ticks per second; 16 random bytes; 0 for the ids, the flags,
-/// the hardware capabilities (not looked at yet), the interpreter's
-/// base (there is none) and AT_SECURE. Any other type: 0 and ENOENT.
+/// clock's ticks per second; 16 random bytes; the hardware capabilities,
+/// in Linux's bits for the CPU (the kernel's CPU_FEATURES, hwcap-1); 0
+/// for the ids, the flags, the interpreter's base (there is none) and
+/// AT_SECURE. Any other type: 0 and ENOENT.
 #[no_mangle]
 pub extern "C" fn getauxval(kind: c_ulong) -> c_ulong {
     match kind {
@@ -211,7 +212,10 @@ pub extern "C" fn getauxval(kind: c_ulong) -> c_ulong {
         AT_PAGESZ => crate::system::page_size() as c_ulong,
         AT_CLKTCK => abi::TICKS_PER_SECOND as c_ulong,
         AT_RANDOM => random_bytes() as c_ulong,
-        AT_BASE | AT_FLAGS | AT_UID | AT_EUID | AT_GID | AT_EGID | AT_HWCAP | AT_HWCAP2 | AT_SECURE => 0,
+        // An older kernel without the call: none known, as before.
+        AT_HWCAP => taaj::cpu_features(abi::cpu_features::HWCAP).unwrap_or(0) as c_ulong,
+        AT_HWCAP2 => taaj::cpu_features(abi::cpu_features::HWCAP2).unwrap_or(0) as c_ulong,
+        AT_BASE | AT_FLAGS | AT_UID | AT_EUID | AT_GID | AT_EGID | AT_SECURE => 0,
         _ => {
             errno.store(ENOENT, Ordering::Relaxed);
             0
