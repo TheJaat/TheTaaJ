@@ -92,6 +92,45 @@ impl acpi::Ports for Ports {
     }
 }
 
+/// One thermal zone watched (thermal-1), and when it is read
+/// (thermal-notify-1): each zone at its own period (`_TZP`, bounded),
+/// or at once when the firmware notifies it.
+struct ZoneWatch {
+    path: alloc::string::String,
+    policy: acpi_thermal::Policy,
+    /// The passive formula's cap, while passive cooling is on.
+    passive: acpi_thermal::Passive,
+    /// The cap last said, so a change is said once.
+    cap_said: Option<u64>,
+    /// When it is next read, and when it was last (ticks).
+    next: u64,
+    last: Option<u64>,
+    /// Its first reading said (its trips, its period).
+    said: bool,
+    /// Its first Notify said: a firmware that notifies on every read
+    /// would otherwise be a line a second.
+    notify_said: bool,
+    /// Its variable-speed fans (fan-speed-1), read at its first reading
+    /// with a temperature.
+    fan_speeds: alloc::vec::Vec<SpeedFan>,
+    /// Whether they have been read: not at a first reading without a
+    /// temperature, which steps no policy.
+    fans_read: bool,
+}
+
+/// A fan driven by speed (fan-speed-1): how, and what was last done.
+struct SpeedFan {
+    device: alloc::string::String,
+    speeds: acpi_thermal::FanSpeeds,
+    /// The level `_FSL` was last given: said once per change, as two
+    /// demands can come to one state.
+    level: Option<u64>,
+    /// Whether it may be in D0: true at the start where it can be
+    /// powered at all (as firmware left it, unknown), so the first "none
+    /// on" switches it off as an on/off fan's first step does.
+    powered: bool,
+}
+
 /// Reads the description and its handles, and gets ready.
 /// The firmware's AML (thermal-1), loaded from the DSDT and SSDTs, and
 /// what is watched in it: the thermal zones, each with its policy;
@@ -99,7 +138,23 @@ impl acpi::Ports for Ports {
 /// to the kernel.
 struct Firmware {
     aml: aml::Interpreter,
-    zones: alloc::vec::Vec<(alloc::string::String, acpi_thermal::Policy)>,
+    zones: alloc::vec::Vec<ZoneWatch>,
+    /// The batteries' first Notify said (thermal-notify-1).
+    battery_notify_said: bool,
+    /// The processors' T-states as last said, when they were last read,
+    /// and when a Notify 0x82 asks them read again (a review of
+    /// tstates-1: every 0x82 re-read every processor and printed it all,
+    /// so firmware sending it often would fill the log) - read never
+    /// twice within a second, said only when what they say changed.
+    tstates_said: Option<alloc::string::String>,
+    tstates_read: Option<u64>,
+    tstates_due: Option<u64>,
+    /// The speed cap `_TPC` asks for (energy-cap-1): the lowest share
+    /// of the processors' limits, in percent - 100 none.
+    tstates_cap: u64,
+    /// The cap the kernel was last told (ENERGY_INFO's CAP_SET), 100
+    /// none - so a change is told and said once (`apply_cap`).
+    cap_told: u64,
     batteries: alloc::vec::Vec<alloc::string::String>,
     adapters: alloc::vec::Vec<alloc::string::String>,
     /// What the kernel was told: Some(true) on battery. None until the
@@ -296,7 +351,11 @@ impl Firmware {
             return None;
         }
         let ec = ec_ports.and_then(|ports| Self::connect_ec(&mut aml, &mut machine, ports));
-        let zones = acpi_thermal::zones(&aml).into_iter().map(|z| (z, acpi_thermal::Policy::default())).collect();
+        let now = taaj::ticks();
+        let zones = acpi_thermal::zones(&aml)
+            .into_iter()
+            .map(|path| ZoneWatch { path, policy: acpi_thermal::Policy::default(), passive: acpi_thermal::Passive::default(), cap_said: None, next: now, last: None, said: false, notify_said: false, fan_speeds: alloc::vec::Vec::new(), fans_read: false })
+            .collect();
         let batteries = acpi_battery::batteries(&mut aml, &mut machine);
         let adapters = acpi_battery::adapters(&mut aml, &mut machine);
         let (gpes, ec_by_sci) = Self::enable_gpes(&mut aml, &mut machine, ec.as_deref(), blocks);
@@ -354,6 +413,12 @@ impl Firmware {
         Some(Firmware {
             aml,
             zones,
+            battery_notify_said: false,
+            tstates_said: None,
+            tstates_read: None,
+            tstates_due: None,
+            tstates_cap: 100,
+            cap_told: 100,
             batteries,
             adapters,
             on_battery: None,
@@ -420,11 +485,17 @@ impl Firmware {
     /// The firmware's Notifys since the last turn (cpu-notify-1): a
     /// processor's `_CST` changed (0x81) - read and handed to the kernel
     /// again; its `_PPC` changed (0x80) - read, said and handed to the
-    /// kernel again with the new limit (pss-2). Everything recorded is
-    /// taken.
-    fn on_notices(&mut self, system: Option<Handle>) {
+    /// kernel again with the new limit (pss-2). A thermal zone's (0x80,
+    /// 0x81, 0x82; thermal-notify-1): the zone read at once rather than
+    /// at its next poll - but never twice within a second, as firmware
+    /// whose `_TMP` notifies its own zone would otherwise be read in a
+    /// loop. True if a battery's or an adapter's status changed: the
+    /// caller reads them at once, by the same rule. A processor's `_TPC`
+    /// changed (0x82): read and said (tstates-1). Everything recorded
+    /// is taken.
+    fn on_notices(&mut self, system: Option<Handle>) -> bool {
         if self.aml.notified.is_empty() {
-            return;
+            return false;
         }
         // The brightness keys first (backlight-1): taken out, the rest
         // left for the processors' take, which drops what it doesn't use.
@@ -438,7 +509,23 @@ impl Firmware {
             }
         }
         let cpus = acpi_cstate::processors(&mut self.aml, &mut self.machine);
-        let asked = acpi_notify::take(&mut self.aml.notified, &cpus);
+        let zones: alloc::vec::Vec<_> = self.zones.iter().map(|z| z.path.clone()).collect();
+        let watched = acpi_notify::Watched { processors: &cpus, zones: &zones, batteries: &self.batteries, adapters: &self.adapters };
+        let notices = acpi_notify::sort(&mut self.aml.notified, &watched);
+        let now = taaj::ticks();
+        for &z in &notices.zones {
+            let zone = &mut self.zones[z];
+            zone.next = zone.next.min(soonest(now, zone.last));
+            if !zone.notify_said {
+                zone.notify_said = true;
+                println!("[power] thermal: {}: the firmware notifies it - read at once, not only at its period", zone.path);
+            }
+        }
+        if notices.batteries && !self.battery_notify_said {
+            self.battery_notify_said = true;
+            println!("[power] battery: the firmware notifies a battery's or an adapter's change - read at once, not only every {} s", LOOK_TICKS / abi::TICKS_PER_SECOND);
+        }
+        let asked = notices.processors;
         if asked.cstates {
             println!("[power] C-states: the firmware says they changed (Notify 0x81) - read again");
             say_cstates(self, system);
@@ -447,6 +534,13 @@ impl Firmware {
             println!("[power] P-states: the firmware says the limit changed (Notify 0x80) - read again");
             say_pstates(self, system);
         }
+        if asked.tstates {
+            // Read at once - or a second after the last read (as zones'
+            // Notifys are): `look_tstates`, from the loop.
+            let due = soonest(now, self.tstates_read);
+            self.tstates_due = Some(self.tstates_due.map_or(due, |d| d.min(due)));
+        }
+        notices.batteries
     }
 
     /// `_BCM(level)` on `output`, each access the machine refused noted
@@ -619,9 +713,76 @@ impl Firmware {
         }
     }
 
-    /// Anything to read every LOOK_TICKS.
+    /// Anything to read every LOOK_TICKS. The thermal zones are not:
+    /// each has its own period (`next_zone`, thermal-notify-1).
     fn watching(&self) -> bool {
-        !self.zones.is_empty() || !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some() || !self.lids.is_empty()
+        !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some() || !self.lids.is_empty()
+    }
+
+    /// When the next thermal zone is due to be read, if there are any -
+    /// or the T-states a Notify 0x82 asked for (tstates-1), if sooner.
+    fn next_zone(&self) -> Option<u64> {
+        let zone = self.zones.iter().map(|z| z.next).min();
+        match (zone, self.tstates_due) {
+            (Some(z), Some(t)) => Some(z.min(t)),
+            (z, t) => z.or(t),
+        }
+    }
+
+    /// The speed cap the kernel holds the CPU under (energy-cap-1): the
+    /// lowest of every zone's passive formula cap (while its passive
+    /// cooling is on) and `_TPC`'s share - 100, none, when neither asks.
+    /// Told with ENERGY_INFO's CAP_SET when it changes, and said once.
+    /// The saver profile is still held for passive cooling as before
+    /// (THERMAL_SLOW); the cap is on top of it, a finer ceiling.
+    fn apply_cap(&mut self, system: Option<Handle>) {
+        let zones = self.zones.iter().filter_map(|z| z.cap_said);
+        let passive = zones.min();
+        let cap = passive.unwrap_or(100).min(self.tstates_cap).clamp(1, 100);
+        if cap == self.cap_told {
+            return;
+        }
+        let Some(system) = system else {
+            // Said once: without the handle nothing is ever told, and
+            // the cap would be said again at every change.
+            if self.cap_told != 0 {
+                println!("[power] thermal: the CPU's speed cap ({cap} %) not told: no system handle");
+                self.cap_told = 0;
+            }
+            return;
+        };
+        match taaj::energy_info(system, abi::energy::CAP_SET | cap) {
+            Ok(_) => {
+                if cap == 100 {
+                    println!("[power] thermal: the CPU's speed cap lifted");
+                } else {
+                    // Why: whichever asks for this cap (at least one
+                    // does, as it is under 100) - or both alike.
+                    let why = match (passive == Some(cap), self.tstates_cap == cap) {
+                        (true, true) => "passive cooling and the firmware's throttling limit",
+                        (true, false) => "passive cooling",
+                        _ => "the firmware's throttling limit (_TPC)",
+                    };
+                    println!("[power] thermal: the CPU capped at {cap} % ({why})");
+                }
+                self.cap_told = cap;
+            }
+            Err(error) => {
+                // An old kernel without the cap refuses it: said, and not
+                // asked again until the cap changes.
+                println!("[power] thermal: the kernel did not take the CPU's speed cap of {cap} % ({error:?})");
+                self.cap_told = cap;
+            }
+        }
+    }
+
+    /// A Notify 0x82's re-read of the T-states, once it is due: read,
+    /// and said if what they say changed (`say_tstates`).
+    fn look_tstates(&mut self) {
+        if self.tstates_due.is_some_and(|due| due <= taaj::ticks()) {
+            self.tstates_due = None;
+            say_tstates(self, Some("[power] T-states: the firmware says the throttling limit changed (Notify 0x82) - read again"));
+        }
     }
 
     /// What `lid` says the setting is, and what it does on this machine.
@@ -832,23 +993,44 @@ impl Firmware {
         state
     }
 
-    /// Each zone read, and what it calls for done: fans through their
-    /// power resources, passive cooling through the kernel's profile
-    /// (the saver held), and at `_CRT` init told to switch off - as the
-    /// power button does, so the system stops cleanly.
+    /// The EC polled, the lids and the batteries read: every LOOK_TICKS.
     fn look(&mut self, system: Option<Handle>) {
-        use acpi_thermal::{celsius, Action};
         self.query_ec(true);
         self.look_at_lids();
         self.look_at_batteries(system);
-        let first = !self.looked;
         self.looked = true;
-        for (path, policy) in self.zones.iter_mut() {
-            let zone = acpi_thermal::read(&mut self.aml, path, &mut self.machine);
+    }
+
+    /// Each zone due read (thermal-notify-1: at its own period, or at
+    /// once when notified), and what it calls for done: fans through
+    /// their power resources, passive cooling through the kernel's
+    /// profile (the saver held), and at `_CRT` init told to switch off -
+    /// as the power button does, so the system stops cleanly. While
+    /// passive cooling is on, the passive formula's cap is worked out and
+    /// said (`_TC1`, `_TC2`, every `_TSP`); `apply_cap` hands it to the
+    /// kernel (energy-cap-1). True if any zone was read.
+    fn look_zones(&mut self, system: Option<Handle>) -> bool {
+        use acpi_thermal::{celsius, Action};
+        let now = taaj::ticks();
+        let mut read_any = false;
+        for watch in self.zones.iter_mut() {
+            if watch.next > now {
+                continue;
+            }
+            read_any = true;
+            let path = watch.path.clone();
+            let zone = acpi_thermal::read(&mut self.aml, &path, &mut self.machine);
+            let first = !watch.said;
+            watch.said = true;
+            watch.last = Some(now);
             let Some(t) = zone.temperature else {
                 if first {
+                    // thermal-test.sh matches this line whole: the
+                    // period is said on a line of its own.
                     println!("[power] thermal: {path}: its temperature cannot be read (_TMP)");
+                    println!("[power] thermal: {path}: {}", zone.period_text());
                 }
+                watch.next = now + zone.period(false, abi::TICKS_PER_SECOND);
                 continue;
             };
             if first {
@@ -858,7 +1040,32 @@ impl Firmware {
                     active.push_str(&alloc::format!(", active {x} {} °C ({})", celsius(*trip), fans.join(" ")));
                 }
                 println!("[power] thermal: {path} at {} °C{}{}{}{active}", celsius(t), trip("critical", zone.critical), trip("hot", zone.hot), trip("passive", zone.passive));
+                println!("[power] thermal: {path}: {}", zone.period_text());
             }
+            if !watch.fans_read {
+                watch.fans_read = true;
+                // Its fans driven by speed where they say how (fan-speed-1):
+                // told to the policy before its first step, so a fan is
+                // never switched both ways.
+                let mut fans: alloc::vec::Vec<&alloc::string::String> = zone.active.iter().flat_map(|(_, fans)| fans).collect();
+                fans.sort();
+                fans.dedup();
+                for fan in fans {
+                    match acpi_thermal::read_fan_speeds(&mut self.aml, fan, &mut self.machine) {
+                        None => {}
+                        Some(Ok(speeds)) => {
+                            let states: alloc::vec::Vec<alloc::string::String> = speeds.states.iter().map(|s| alloc::format!("{} RPM", s.rpm)).collect();
+                            let how = if speeds.fine_grain { alloc::format!("0-100 % in steps of {}", speeds.step) } else { states.join(", ") };
+                            println!("[power] fan {fan}: variable speed ({how})");
+                            watch.policy.variable.push(fan.clone());
+                            let powered = acpi_thermal::fan_powered(&self.aml, fan);
+                            watch.fan_speeds.push(SpeedFan { device: fan.clone(), speeds, level: None, powered });
+                        }
+                        Some(Err(why)) => println!("[power] fan {fan}: its speeds cannot be used ({why}) - switched on and off"),
+                    }
+                }
+            }
+            let policy = &mut watch.policy;
             for action in policy.step(&zone) {
                 match action {
                     Action::SwitchOff => {
@@ -881,10 +1088,85 @@ impl Firmware {
                         Ok(ran) => println!("[power] thermal: {path} at {} °C - fan {device} {} ({ran})", celsius(t), if on { "on" } else { "off" }),
                         Err(error) => println!("[power] thermal: fan {device} could not be switched {} ({error:?})", if on { "on" } else { "off" }),
                     },
+                    Action::FanSpeed(device, demand) => {
+                        let Some(fan) = watch.fan_speeds.iter_mut().find(|f| f.device == device) else { continue };
+                        let level = fan.speeds.level(demand);
+                        let can_power = acpi_thermal::fan_powered(&self.aml, &device);
+                        // In D0 first where it can be powered at all: _FSL
+                        // sets the speed of a fan that is on (ACPI 6.5,
+                        // 11.3) - once, not at every change of speed.
+                        if demand.is_some() && !fan.powered && can_power {
+                            match acpi_thermal::set_fan(&mut self.aml, &device, true, &mut self.machine) {
+                                Ok(_) => fan.powered = true,
+                                Err(error) => println!("[power] fan {device}: could not be switched on ({error:?})"),
+                            }
+                        }
+                        if fan.level != Some(level) {
+                            match acpi_thermal::set_fan_level(&mut self.aml, &device, level, &mut self.machine) {
+                                Ok(()) => {
+                                    fan.level = Some(level);
+                                    // The speed it really runs at, as it
+                                    // says (_FST); else the state's own.
+                                    let rpm = match acpi_thermal::fan_status(&mut self.aml, &device, &mut self.machine) {
+                                        Some((_, rpm)) => rpm,
+                                        None => fan.speeds.rpm(level),
+                                    };
+                                    let rpm = rpm.map(|r| alloc::format!("{r} RPM")).unwrap_or_else(|| alloc::string::String::from("speed not said"));
+                                    let unit = if fan.speeds.fine_grain { " %" } else { "" };
+                                    println!("[power] fan {device}: level {level}{unit} ({rpm}) - {path} at {} °C", celsius(t));
+                                }
+                                Err(error) => println!("[power] fan {device}: level {level} could not be set ({error:?})"),
+                            }
+                        }
+                        // Below the coolest level: its slowest level, then
+                        // off where it can be switched off - a slowest
+                        // state that still turns must not keep it running
+                        // where the on/off policy would have stopped it.
+                        if demand.is_none() && fan.powered && can_power {
+                            match acpi_thermal::set_fan(&mut self.aml, &device, false, &mut self.machine) {
+                                Ok(ran) => {
+                                    fan.powered = false;
+                                    println!("[power] fan {device}: off ({ran})");
+                                }
+                                Err(error) => println!("[power] fan {device}: could not be switched off ({error:?})"),
+                            }
+                        }
+                    }
                 }
             }
+            // The passive formula (thermal-notify-1), while passive
+            // cooling is on and the zone gives its constants; started
+            // afresh each time passive cooling comes on.
+            match (watch.policy.slowed, zone.passive, zone.tc1, zone.tc2) {
+                (true, Some(psv), Some(tc1), Some(tc2)) => {
+                    // Sampled every _TSP only (a review of thermal-notify-
+                    // 1): reads between - a short _TZP, a Notify - leave
+                    // the cap as it is. No _TSP: the zone's own period.
+                    let every = zone.sample_ticks(abi::TICKS_PER_SECOND).unwrap_or_else(|| zone.period(true, abi::TICKS_PER_SECOND));
+                    let Some(cap) = watch.passive.sample(now, every, t, psv, tc1, tc2) else {
+                        watch.next = now + zone.period(watch.policy.slowed, abi::TICKS_PER_SECOND);
+                        continue;
+                    };
+                    if watch.cap_said != Some(cap) {
+                        watch.cap_said = Some(cap);
+                        println!("[power] thermal: {path} at {} °C - the passive formula's cap: {cap}% (_TC1 {tc1}, _TC2 {tc2})", celsius(t));
+                    }
+                }
+                _ => {
+                    watch.passive = acpi_thermal::Passive::default();
+                    watch.cap_said = None;
+                }
+            }
+            watch.next = now + zone.period(watch.policy.slowed, abi::TICKS_PER_SECOND);
         }
+        read_any
     }
+}
+
+/// When something notified is read (thermal-notify-1): now, unless it
+/// was read less than a second ago - then a second after that read.
+fn soonest(now: u64, last: Option<u64>) -> u64 {
+    last.map_or(now, |last| now.max(last + abi::TICKS_PER_SECOND))
 }
 
 /// A temperature in ACPI's tenths of a kelvin as EVENT_THERMAL's
@@ -1653,6 +1935,77 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
     }
 }
 
+/// The processors' throttling states (tstates-1, K243 with K157): each
+/// one's `_TSS`, `_PTC`, `_TPC` and `_TSD`, read and said. The
+/// clock-modulation MSR is not written: `_TPC`'s share becomes the
+/// kernel's speed cap instead (energy-cap-1, `Firmware::apply_cap`).
+/// Nothing is said on a machine with no `_TSS` at all (QEMU's): T-states
+/// are a real PC's, and their absence is no news. Processors with the
+/// same states are said once.
+///
+/// Said only if what they say differs from what was said last
+/// (`tstates_said`), so a firmware's repeated Notify 0x82 with nothing
+/// changed says nothing. `why`, when given, goes before it (the
+/// Notify's line).
+fn say_tstates(f: &mut Firmware, why: Option<&str>) {
+    let (text, cap) = tstates_text(f);
+    // Kept whether or not the text changed: `apply_cap` hands it over.
+    f.tstates_cap = cap;
+    f.tstates_read = Some(taaj::ticks());
+    if f.tstates_said.as_deref() == Some(text.as_str()) {
+        return;
+    }
+    if let Some(why) = why {
+        println!("{why}");
+    }
+    for line in text.lines() {
+        println!("{line}");
+    }
+    f.tstates_said = Some(text);
+}
+
+/// What `say_tstates` says, as lines; and the speed cap `_TPC` asks
+/// for (energy-cap-1) - the lowest of the processors', 100 none.
+fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64) {
+    use core::fmt::Write;
+    let mut out = alloc::string::String::new();
+    let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
+    let mut with = 0;
+    let mut cap = 100;
+    let mut said: alloc::vec::Vec<acpi_pstate::TStates> = alloc::vec::Vec::new();
+    for path in &cpus {
+        match acpi_pstate::read_tstates(&mut f.aml, path, &mut f.machine) {
+            Some(Ok(states)) => {
+                with += 1;
+                cap = cap.min(states.cap_percent());
+                if !said.contains(&states) {
+                    let _ = writeln!(out, "[power] T-states of {path}: {}", acpi_pstate::describe_tstates(&states));
+                    said.push(states);
+                }
+                match acpi_pstate::read_tsd(&mut f.aml, path, &mut f.machine) {
+                    None => {}
+                    Some(Ok(d)) if d.per_cpu() => {}
+                    Some(Ok(d)) => {
+                        let _ = writeln!(out, "[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software)", d.domain, d.processors);
+                    }
+                    Some(Err(why)) => {
+                        let _ = writeln!(out, "[power] T-states of {path}: {why}");
+                    }
+                }
+            }
+            Some(Err(why)) => {
+                with += 1;
+                let _ = writeln!(out, "[power] T-states of {path}: could not be read ({why})");
+            }
+            None => {}
+        }
+    }
+    if with > 0 && with < cpus.len() {
+        let _ = writeln!(out, "[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
+    }
+    (out, cap)
+}
+
 fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut without = 0;
@@ -1787,6 +2140,15 @@ fn main() -> i64 {
     if let Some(f) = firmware.as_mut() {
         say_cstates(f, system);
         say_pstates(f, system);
+        say_tstates(f, None);
+        // The cap the kernel holds now - not taken as none: a power
+        // restarted by init (or after a crash) would otherwise never
+        // lift a cap the one before it set. A kernel without the word
+        // reads 0 (the wrapper's zeroes): none.
+        if let Some(held) = system.and_then(|s| taaj::energy_info(s, abi::energy::KEEP).ok()) {
+            f.cap_told = abi::energy::cap_percent(held[abi::energy::CAP_PERCENT]);
+        }
+        f.apply_cap(system);
     }
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -
@@ -1813,6 +2175,7 @@ fn main() -> i64 {
     let mut message = [0u8; 32];
     let mut watchers = Watchers(alloc::vec::Vec::new());
     let mut next_look = taaj::ticks();
+    let mut last_look: Option<u64> = None;
     // USB selective suspend's policy (usb-suspend-1, K83): to each bus
     // over its `usb.power` - the first controller's usb on handle 4, the
     // second's (usb2) on handle 5 (k83-usb-two-1; before it, the second
@@ -1859,19 +2222,33 @@ fn main() -> i64 {
         // SCI's, an EC query's, a look's, a suspend's (cpu-notify-1):
         // the processors' changes acted on, the rest dropped, the list
         // emptied (it used to grow for as long as power ran).
-        if let Some(f) = firmware.as_mut() {
-            f.on_notices(system);
+        // A battery's or an adapter's Notify (thermal-notify-1): the
+        // batteries read at once - but not twice within a second.
+        if firmware.as_mut().is_some_and(|f| f.on_notices(system)) {
+            next_look = next_look.min(soonest(taaj::ticks(), last_look));
         }
-        // The thermal zones (thermal-1), the batteries and adapters
-        // (battery-1), every LOOK_TICKS, between requests and presses.
+        // The batteries and adapters (battery-1), the lids, the EC's
+        // poll: every LOOK_TICKS, between requests and presses.
         let watching = firmware.as_ref().is_some_and(Firmware::watching);
         if watching && taaj::ticks() >= next_look {
             if let Some(f) = firmware.as_mut() {
                 f.look(system);
             }
             watchers.tell_all(firmware.as_mut(), requests);
+            last_look = Some(taaj::ticks());
             next_look = taaj::ticks() + LOOK_TICKS;
         }
+        // The thermal zones (thermal-1): each at its own period, or at
+        // once when notified (thermal-notify-1).
+        if firmware.as_mut().is_some_and(|f| f.look_zones(system)) {
+            watchers.tell_all(firmware.as_mut(), requests);
+        }
+        if let Some(f) = firmware.as_mut() {
+            f.look_tstates();
+            // Either may have moved the speed cap (energy-cap-1).
+            f.apply_cap(system);
+        }
+        let next_zone = firmware.as_ref().and_then(Firmware::next_zone);
         // A lid closed with the setting at suspend (suspend-1).
         if firmware.as_ref().is_some_and(|f| f.wants_suspend) {
             if let Some(f) = firmware.as_mut() {
@@ -1884,6 +2261,7 @@ fn main() -> i64 {
         }
         settings.retry(firmware.as_mut());
         let deadline = if watching { next_look } else { u64::MAX };
+        let deadline = next_zone.map_or(deadline, |z| deadline.min(z));
         let deadline = settings.retry.wake(deadline);
         // ... and the USB policy's next sending (usb-suspend-1).
         let deadline = if usb_policy.iter().any(|(channel, _)| channel.is_some()) { deadline.min(next_usb_policy) } else { deadline };

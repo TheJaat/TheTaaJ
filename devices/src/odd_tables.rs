@@ -219,6 +219,26 @@ fn fans_by_device_state_and_by_two_resources() {
 }
 
 #[test]
+fn a_zones_polling_and_passive_constants() {
+    let mut aml = firmware(&[
+        zone("TZ00", &[name("_TMP", int(3000)), name("_TZP", int(150)), name("_TC1", int(4)), name("_TC2", int(3)), name("_TSP", int(20)), name("_PSV", int(3632))]),
+        // _TZP 0 (notified); a _TC1 that is no number, a _TSP that fails.
+        zone("TZ01", &[name("_TMP", int(3000)), name("_TZP", int(0)), name("_TC1", string("4")), failing("_TSP")]),
+        // None of them.
+        zone("TZ02", &[name("_TMP", int(3000))]),
+    ]);
+    let host = &mut Nothing;
+    let z0 = acpi_thermal::read(&mut aml, "\\_SB_.TZ00", host);
+    assert_eq!((z0.polling, z0.tc1, z0.tc2, z0.sample, z0.passive), (Some(150), Some(4), Some(3), Some(20), Some(3632)));
+    assert_eq!((z0.period(false, 100), z0.period(true, 100)), (1500, 200), "15 s; every 2 s while slowed");
+    let z1 = acpi_thermal::read(&mut aml, "\\_SB_.TZ01", host);
+    assert_eq!((z1.polling, z1.tc1, z1.tc2, z1.sample), (Some(0), None, None, None));
+    assert_eq!(z1.period(true, 100), acpi_thermal::POLL_SAFETY_S * 100, "notified: the safety poll; no formula without its constants");
+    let z2 = acpi_thermal::read(&mut aml, "\\_SB_.TZ02", host);
+    assert_eq!((z2.polling, z2.period(false, 100)), (None, acpi_thermal::POLL_DEFAULT_S * 100));
+}
+
+#[test]
 fn a_fan_in_two_levels_is_on_if_either_wants_it() {
     let fan = || String::from("\\_SB_.FAN0");
     let zone = |t, passive| acpi_thermal::Zone { path: "z".into(), temperature: Some(t), passive, active: std::vec![(3300, std::vec![fan()]), (3100, std::vec![fan()])], ..Default::default() };
@@ -316,4 +336,167 @@ fn objects_compare() {
     // The builder's numbers come back as they went in.
     let mut aml = firmware(&[name("ODD0", package(&[int(u64::from(u32::MAX) + 1), string("s")]))]);
     assert_eq!(aml.evaluate("\\_SB_.ODD0", &[], &mut Nothing), Ok(Object::Package(std::vec![Object::Integer(1 << 32), Object::String("s".into())])));
+}
+
+#[test]
+fn t_states_with_and_without_what_goes_with_them() {
+    // tstates-1: _TSS, _PTC, _TPC and _TSD as firmware writes them, and
+    // as it gets them wrong.
+    let state = |percent: u64| package(&[int(percent), int(percent * 30), int(5), int(percent), int(0)]);
+    let tss = || name("_TSS", package(&[state(100), state(75), state(50)]));
+    let msr = || {
+        let mut out = std::vec![0x11];
+        out.extend(sized([&[0x0A, 17][..], &[0x82, 12, 0, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x79, 0]].concat()));
+        out
+    };
+    let ptc = || name("_PTC", package(&[msr(), msr()]));
+    let tsd = |words: &[u64]| name("_TSD", package(&[package(&words.iter().map(|w| int(*w)).collect::<Vec<_>>())]));
+    let mut aml = firmware(&[
+        device("CPU0", &[tss(), ptc(), name("_TPC", int(1)), tsd(&[5, 0, 0, acpi_pstate::SW_ANY, 2])]),
+        device("CPU1", &[tss()]),
+        device("CPU2", &[tss(), ptc(), name("_TPC", string("1"))]),
+        device("CPU3", &[tss(), ptc(), failing("_TPC")]),
+        device("CPU4", &[name("_TSS", package(&[state(50), state(100)])), ptc()]),
+        device("CPU5", &[name("_TSS", package(&[state(0)]))]),
+        device("CPU6", &[tss(), name("_PTC", int(0))]),
+        device("CPU7", &[failing("_TSS")]),
+        device("CPU8", &[ptc(), failing("_TSD")]),
+    ]);
+    let host = &mut Nothing;
+    let mut read = |cpu: &str| acpi_pstate::read_tstates(&mut aml, cpu, host);
+    let t = read("\\_SB_.CPU0").unwrap().unwrap();
+    assert_eq!(t.states.iter().map(|s| s.percent).collect::<Vec<_>>(), [100, 75, 50]);
+    assert_eq!(t.registers, Some((acpi_pstate::Register::FixedHardware, acpi_pstate::Register::FixedHardware)));
+    assert_eq!(acpi_pstate::describe_tstates(&t), "100% 3000 mW, 75% 2250 mW, 50% 1500 mW (5 us); control the CPU's MSRs; _TPC 1: at most 75%");
+    let bare = read("\\_SB_.CPU1").unwrap().unwrap();
+    assert_eq!((bare.registers, bare.limit), (None, 0), "no _PTC: the processor block's register; no _TPC: all allowed");
+    assert_eq!(read("\\_SB_.CPU2").unwrap().unwrap_err(), "_TPC is not an integer");
+    assert!(read("\\_SB_.CPU3").unwrap().unwrap_err().starts_with("_TPC: "));
+    assert_eq!(read("\\_SB_.CPU4").unwrap().unwrap_err(), "_TSS's states are not each slower than the one before");
+    assert_eq!(read("\\_SB_.CPU5").unwrap().unwrap_err(), "a T-state's share of the clock is not 1-100 percent");
+    assert_eq!(read("\\_SB_.CPU6").unwrap().unwrap_err(), "_PTC is not a package");
+    assert!(read("\\_SB_.CPU7").unwrap().unwrap_err().starts_with("_TSS: "), "a _TSS that fails");
+    assert_eq!(read("\\_SB_.CPU8"), None, "no _TSS: no T-states, whatever else is there");
+
+    let mut read = |cpu: &str| acpi_pstate::read_tsd(&mut aml, cpu, host);
+    assert_eq!(read("\\_SB_.CPU0"), Some(Ok(acpi_pstate::Dependency { domain: 0, coordination: acpi_pstate::SW_ANY, processors: 2 })));
+    assert_eq!(read("\\_SB_.CPU1"), None, "no _TSD: each CPU its own");
+    assert!(read("\\_SB_.CPU8").unwrap().unwrap_err().starts_with("_TSD: "));
+}
+
+/// `Method (_FSL, 1) { Store (Arg0, LVL_) }`: the level set kept where a
+/// test can read it.
+fn fsl_storing() -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([&b"_FSL"[..], &[0x01, 0x70, 0x68], b"LVL_"].concat()));
+    out
+}
+
+#[test]
+fn variable_speed_fans_by_their_states_and_by_percent() {
+    // fan-speed-1: ACPI 4.0's fan - _FPS's states (listed out of order,
+    // as firmware may), _FIF's fine grain control, _FST, _FSL.
+    let state = |control: u64, rpm: u64| package(&[int(control), int(0xFFFF_FFFF), int(rpm), int(300), int(rpm / 2)]);
+    let mut aml = firmware(&[
+        device(
+            "FAN0",
+            &[
+                name("_FIF", package(&[int(0), int(0), int(0), int(0)])),
+                name("_FPS", package(&[int(0), state(30, 3000), state(0, 0), state(20, 2000), state(10, 1000)])),
+                name("LVL_", int(0)),
+                fsl_storing(),
+                name("_FST", package(&[int(0), int(20), int(1980)])),
+            ],
+        ),
+        // Fine grain, a step of 5; no _FPS; _FST that does not know its speed.
+        device("FAN1", &[name("_FIF", package(&[int(0), int(1), int(5), int(0)])), name("LVL_", int(0)), fsl_storing(), name("_FST", package(&[int(0), int(50), int(0xFFFF_FFFF)]))]),
+        // No _FSL: on and off, as before, whatever else it has.
+        device("FAN2", &[empty("_PS0"), empty("_PS3"), name("_FPS", package(&[int(0), state(1, 100)]))]),
+        // _FSL with nothing to say what to give it; and states that are no states.
+        device("FAN3", &[name("LVL_", int(0)), fsl_storing()]),
+        device("FAN4", &[name("LVL_", int(0)), fsl_storing(), name("_FPS", package(&[int(0), package(&[int(1), int(2)])]))]),
+        // Malformed: a revision not known, no revision, a state of six
+        // items, _FIF of a revision not known, _FIF of three items.
+        device("FAN5", &[name("LVL_", int(0)), fsl_storing(), name("_FPS", package(&[int(1), state(10, 1000)]))]),
+        device("FAN6", &[name("LVL_", int(0)), fsl_storing(), name("_FPS", package(&[state(10, 1000), state(20, 2000)]))]),
+        device("FAN7", &[name("LVL_", int(0)), fsl_storing(), name("_FPS", package(&[int(0), package(&[int(10), int(0xFFFF_FFFF), int(1000), int(300), int(500), int(7)])]))]),
+        device("FAN8", &[name("LVL_", int(0)), fsl_storing(), name("_FIF", package(&[int(2), int(1), int(5), int(0)]))]),
+        device("FAN9", &[name("LVL_", int(0)), fsl_storing(), name("_FIF", package(&[int(0), int(1), int(5)]))]),
+    ]);
+    let host = &mut Nothing;
+    let fan0 = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN0", host).unwrap().unwrap();
+    assert_eq!((fan0.fine_grain, fan0.states.iter().map(|s| (s.control, s.rpm)).collect::<Vec<_>>()), (false, std::vec![(0, 0), (10, 1000), (20, 2000), (30, 3000)]), "sorted slowest first");
+    assert_eq!(fan0.rpm(20), Some(2000));
+    // Four states over three levels: off the slowest, the coolest level
+    // the slowest above it, the hottest the fastest.
+    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fan0.level(d)), [0, 10, 20, 30]);
+    assert_eq!([Some((1, 2)), Some((0, 2)), Some((0, 1))].map(|d| fan0.level(d)), [20, 30, 30]);
+    let fan1 = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN1", host).unwrap().unwrap();
+    assert_eq!((fan1.fine_grain, fan1.step), (true, 5));
+    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fan1.level(d)), [0, 35, 70, 100], "34 and 67 rounded up to the step of 5");
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN2", host), None, "no _FSL");
+    assert!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN3", host).unwrap().is_err(), "_FSL alone");
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN4", host), Some(Err("an _FPS state is not five integers".into())));
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN5", host), Some(Err("_FPS revision 1 unknown".into())));
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN6", host), Some(Err("_FPS has no revision".into())));
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN7", host), Some(Err("an _FPS state is not five integers".into())), "six items");
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN8", host), Some(Err("_FIF revision 2 unknown".into())));
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN9", host), Some(Err("_FIF is not a package of four integers".into())));
+
+    acpi_thermal::set_fan_level(&mut aml, "\\_SB_.FAN0", 20, host).unwrap();
+    assert!(matches!(aml.evaluate("\\_SB_.FAN0.LVL_", &[], host), Ok(Object::Integer(20))), "_FSL given the level");
+    assert_eq!(acpi_thermal::fan_status(&mut aml, "\\_SB_.FAN0", host), Some((20, Some(1980))));
+    assert_eq!(acpi_thermal::fan_status(&mut aml, "\\_SB_.FAN1", host), Some((50, None)), "0xFFFFFFFF: the speed not known");
+    assert_eq!(acpi_thermal::fan_status(&mut aml, "\\_SB_.FAN2", host), None);
+    assert!(acpi_thermal::fan_powered(&aml, "\\_SB_.FAN2") && !acpi_thermal::fan_powered(&aml, "\\_SB_.FAN0"));
+}
+
+#[test]
+fn the_policy_drives_a_variable_fan_by_its_hottest_level() {
+    // fan-speed-1: three levels list the fan; the policy says which is the
+    // hottest on, once per change, with each level's hysteresis.
+    let fan = || String::from("\\_SB_.FAN0");
+    let other = || String::from("\\_SB_.FAN9");
+    let zone = |t| acpi_thermal::Zone { path: "z".into(), temperature: Some(t), active: std::vec![(3500, std::vec![fan()]), (3300, std::vec![fan(), other()]), (3100, std::vec![fan()])], ..Default::default() };
+    let mut p = acpi_thermal::Policy { variable: std::vec![fan()], ..Default::default() };
+    use acpi_thermal::Action::{Fan, FanSpeed};
+    assert_eq!(p.step(&zone(3000)), [FanSpeed(fan(), None), Fan(other(), false)], "the first reading says each");
+    assert_eq!(p.step(&zone(3150)), [FanSpeed(fan(), Some((2, 3)))]);
+    assert_eq!(p.step(&zone(3350)), [FanSpeed(fan(), Some((1, 3))), Fan(other(), true)], "the fixed fan switched as before");
+    assert!(p.step(&zone(3340)).is_empty(), "no change, nothing said");
+    assert_eq!(p.step(&zone(3600)), [FanSpeed(fan(), Some((0, 3)))]);
+    assert!(p.step(&zone(3490)).is_empty(), "within _AC0's hysteresis");
+    assert_eq!(p.step(&zone(3470)), [FanSpeed(fan(), Some((1, 3)))]);
+    assert_eq!(p.step(&zone(2900)), [FanSpeed(fan(), None), Fan(other(), false)]);
+}
+
+#[test]
+fn four_fan_states_across_three_active_levels() {
+    // fan-speed-1, end to end: the policy's demands through FanSpeeds::level
+    // into _FSL, and _FST read back - warming through _AC2, _AC1, _AC0 and
+    // cooling back down.
+    let state = |control: u64, rpm: u64| package(&[int(control), int(0xFFFF_FFFF), int(rpm), int(300), int(rpm / 2)]);
+    let mut aml = firmware(&[device(
+        "FAN0",
+        &[name("_FPS", package(&[int(0), state(0, 0), state(1, 1800), state(2, 3600), state(3, 5400)])), name("LVL_", int(0)), fsl_storing()],
+    )]);
+    let host = &mut Nothing;
+    let speeds = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN0", host).unwrap().unwrap();
+    let fan = || String::from("\\_SB_.FAN0");
+    let zone = |t| acpi_thermal::Zone { path: "z".into(), temperature: Some(t), active: std::vec![(3500, std::vec![fan()]), (3300, std::vec![fan()]), (3100, std::vec![fan()])], ..Default::default() };
+    let mut p = acpi_thermal::Policy { variable: std::vec![fan()], ..Default::default() };
+    let mut levels = Vec::new();
+    for t in [3000, 3150, 3350, 3600, 3400, 3200, 3000] {
+        for action in p.step(&zone(t)) {
+            let acpi_thermal::Action::FanSpeed(_, demand) = action else { panic!("{action:?}") };
+            let level = speeds.level(demand);
+            acpi_thermal::set_fan_level(&mut aml, "\\_SB_.FAN0", level, host).unwrap();
+            let Ok(Object::Integer(set)) = aml.evaluate("\\_SB_.FAN0.LVL_", &[], host) else { panic!() };
+            levels.push((set, speeds.rpm(set)));
+        }
+    }
+    assert_eq!(levels, [(0, Some(0)), (1, Some(1800)), (2, Some(3600)), (3, Some(5400)), (2, Some(3600)), (1, Some(1800)), (0, Some(0))]);
+    // Fine grain over the same three levels: 100 x (levels - index) / levels.
+    let fine = acpi_thermal::FanSpeeds { fine_grain: true, step: 1, states: Vec::new() };
+    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fine.level(d)), [0, 34, 67, 100]);
 }
