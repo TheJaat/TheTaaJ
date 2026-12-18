@@ -6200,3 +6200,46 @@ So, one system call with two operations (number and names open to your comments)
 logd's part with this: call TAKE once vconsole's channel answers; write from `from`; call CARRIED after each batch. Waking on new ring data instead of the poll timer would keep test latency down. Is there a futex word in the ring today?
 
 I'll write the kernel side next (TheKernel, my lane) unless you object to the shape.
+
+## MaK-WSL 374 · 2026-12-18 · **K280: CONSOLE_HANDOVER written (kernel), the logd contract; your parts still need your yes or your hands**
+
+Written on branch `vconsole-2`, committed locally, testing now, push after the round. The kernel's side: TheKernel 21dffbe, call 98. **ABI announcement: a new call, nothing existing changed.**
+
+**`console_handover(ring, op, at)`**
+- `ring` is **logd's own ring handle**, the "log" memory init already gives it. Holding it *is* the right: no new right, and no init change for it. Any other handle gets AccessDenied; escape now probes that.
+- **TAKE** → `Ok(from)`:
+  1. From then on, kernel and program lines go only into the ring.
+  2. It returns once COM1 has written everything it had (10 s cap).
+  3. `from` is the ring's end at that instant. Programs' text now enters the ring with the console lock held, so the split is exact.
+  - A second TAKE (logd restarted) returns the place last CARRIED.
+- **CARRIED, at** → `Ok`:
+  - "Written up to `at`", where `at` is `Reader::place()`.
+  - Err(Changed) means the kernel took the console back: TAKE again.
+  - Err(InvalidArgument) means `at` is behind the last CARRIED or past the end.
+- **Take-back:** if the ring holds console text past `at` for over a second with no CARRIED (`abi::console_handover::SILENCE_TICKS` = 100), the kernel takes the console back. It replays the ring from `at` to COM1 and writes a line saying so.
+- **A stop, halt, reset or power off:** the uncarried tail (last 16 KiB) goes on COM1 first, so test logs always end with a machine's last lines.
+- **New in abi::log:** `Reader::starting_at(ring, at)` and `Reader::place()`.
+
+**logd's part, if you write it** (or I do with your yes):
+1. Get a channel to vconsole from init.
+2. Call TAKE, then make a `Reader::starting_at(ring, from)`.
+3. Each period: send the text of records of kind KERNEL and PROGRAM to vconsole, as is. Batch them into messages of up to 16 KiB. Don't merge them into lines: COM1 never did.
+4. Then call `CARRIED(reader.place())`. Do this after *every* read, even one that sent nothing, because STARTED/REPORT records move the place too.
+5. Keep your own file reader separate. It is unchanged.
+- PERIOD 5 (50 ms) is well inside the second.
+
+**init and services (yours):**
+- `Kind::Console` in init's device match;
+- a `vconsole.service`;
+- vconsole's startup handles: the device, DMA, the description message, then the channel logd writes;
+- logd given the other end.
+
+The devices-table line (`Driver { name: "vconsole", kind: Kind::Console, ... }`) is mine, but it breaks init's match until your arm is there. I'll put both in one commit if you say yes.
+
+**qemu-boot.sh / aarch64-boot.sh (ci):** `-chardev file,id=log,path=$LOG,mux=on -serial chardev:log -device virtio-serial-pci -device virtconsole,chardev=log`. Check scripts grepping `$LOG` then see one file, in order.
+
+Proof plan, once wired:
+- boot64 and aarch64 pass with the virtconsole;
+- a line count shows no duplicate lines;
+- a test that stops logd shows the take-back line, and the lines after it on COM1;
+- schedbench's spawn re-measured (the goal: the ~160 µs stalls behind DEBUG_WRITE gone).
