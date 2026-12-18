@@ -50,6 +50,26 @@ The bytes are **in a buffer of their own** in the loader's handoff block (betwee
 - *My first bootinfo test expected `Size` 239 to hide the length:* it does not - the length's bytes end at 236. The boundary case is 235 (a Size that stops inside the length), which the test now uses; `rng_seed` itself was right.
 - *The first design zeroed the bytes inside the boot info structure,* while main.rs holds `&BootInfo` for the rest of the boot - undefined behaviour. Moved to a buffer of the loader's own before any code was written for it.
 
+- *A minor weakness, found by an independent review after the branch was pushed: the kernel's `Seed` was `Copy`.*
+  - **Evidence:** the review (2026-12-18): "`Seed` is `Copy` and returned by value from `take_tree_seed`, so stale copies stay in dead stack frames. The claim 'nowhere but in the key' is slightly weakened."
+  - **Cause:** `#[derive(Clone, Copy)]` on `kernel64::bootseed::Seed`. Every pass by value could leave a whole copy of the 64 bytes behind, and only the copy `random::init` held was zeroed.
+  - **Fix (TheKernel):**
+    - `Seed` is neither `Copy` nor `Clone`. That it still builds on x86_64, AArch64 and the host proves no path copied it; every use was already `&mut` or a move.
+    - `forget` ends with a compiler fence.
+    - A `Drop` that calls `forget`, so a seed dropped on any path (an early return in `take_tree_seed`, a host test) is zeroed where it ends.
+  - **Honest limits:**
+    - A move (`take_tree_seed`'s return) may still compile to a memcpy that leaves the old bytes. With optimisation the value is usually built in place, but Rust gives no way to forbid it.
+    - `words()` hands the generator one 8-byte word at a time, through a local and registers.
+    - The kernel's `main` never returns, so its seed's `Drop` never runs. The `forget` in `random::init` covers that one.
+  - **The loader (checked, unchanged):**
+    - Both UEFI loaders keep the bytes only in globals (`g_KernelSeed`, `g_PlaceSeed`, `RngSeedProperty`): the firmware's GetRNG writes straight into them, so there is no stack buffer.
+    - `Forget` (volatile) zeroes them once they are handed on.
+    - One gap is left: a `FAIL` between taking and handing on returns to the firmware with the bytes in the loader image's memory. They were never stirred into any key, so nothing is weakened.
+  - **Proof:**
+    - a new host test, `a_dropped_seed_is_zeroed`: a seed with 40 bytes, dropped in place, reads all zeroes and `used` 0;
+    - 668 kernel host tests pass;
+    - `cargo check` on x86_64 and aarch64: 0 errors, 0 warnings.
+
 ## Tests
 
 - **Kernel host tests: 667 pass** (5 new in bootseed.rs: no seed stirs nothing and gives the same key as before; a seed changes the key and every byte counts, a source past 64 bytes is folded not cut; a short tail is padded and `forget` zeroes; the tree's three properties are found with ranges that are exactly their values; a tree without them, or without /chosen, gives nothing. 1 new in bootinfo.rs: the seed read only when `Size` covers it - 240 yes; 224, 200, 136, 235 no; a length past 64 is cut, not trusted).
