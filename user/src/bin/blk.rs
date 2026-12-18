@@ -207,8 +207,10 @@ impl Disk {
 
             // Features: read-only must be noticed; a write cache is
             // taken if offered (see `flush`).
+            // EVENT_IDX (doorbell-1, K281): a doorbell only when the
+            // device asks for one - each saved is an exit saved.
             let offered = in32(register(legacy::HOST_FEATURES));
-            out32(register(legacy::GUEST_FEATURES), offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD));
+            out32(register(legacy::GUEST_FEATURES), offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX));
 
             out16(register(legacy::QUEUE_SELECT), 0);
             if info.msix {
@@ -229,7 +231,10 @@ impl Disk {
             }
             // SAFETY: the start of the DMA memory, page-aligned, used for
             // nothing else; QUEUE_AREA bytes, more than layout.total.
-            let queue = Queue::new(memory, layout);
+            let mut queue = Queue::new(memory, layout);
+            if offered & virtio::ring::FEATURE_EVENT_IDX != 0 {
+                queue.use_event_idx();
+            }
             out32(register(legacy::QUEUE_PFN), (info.dma_physical / 4096) as u32); // legacy PCI: always 4 KiB units
             out8(register(legacy::STATUS), legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
@@ -293,7 +298,7 @@ impl Disk {
                 2 => {
                     // SAFETY: as in `start_modern`: not yet the device's.
                     memory.write_bytes(0, QUEUE_AREA);
-                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD) | virtio::modern::FEATURE_ACCESS_PLATFORM;
+                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX) | virtio::modern::FEATURE_ACCESS_PLATFORM;
                     let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: None };
                     let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
                     let place = Mapped::new(registers.cast(), info.registers_size);
@@ -301,9 +306,13 @@ impl Disk {
                     let sectors = u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32;
                     let word = |n: u32| read(mmio::CONFIG + virtio::block::DISCARD_CONFIG + 4 * n);
                     let discard = (accepted & u64::from(virtio::block::FEATURE_DISCARD) != 0).then(|| virtio::block::discard_limits(word(0), word(1), word(2))).flatten();
+                    let mut queue = Queue::modern(memory, given[0].layout);
+                    if accepted & u64::from(virtio::ring::FEATURE_EVENT_IDX) != 0 {
+                        queue.use_event_idx();
+                    }
                     return Ok(Disk {
                         transport: Transport::Memory(registers),
-                        queue: Queue::modern(memory, given[0].layout),
+                        queue,
                         memory,
                         physical: info.dma_physical,
                         interrupt,
@@ -327,7 +336,7 @@ impl Disk {
             write(mmio::HOST_FEATURES_SELECT, 0);
             let offered = read(mmio::HOST_FEATURES);
             write(mmio::GUEST_FEATURES_SELECT, 0);
-            write(mmio::GUEST_FEATURES, offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD));
+            write(mmio::GUEST_FEATURES, offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX));
 
             write(mmio::GUEST_PAGE_SIZE, taaj::page_size() as u32);
             write(mmio::QUEUE_SELECT, 0);
@@ -337,7 +346,10 @@ impl Disk {
             };
             let layout = Layout::legacy(size);
             // SAFETY: as in `start` - the start of the DMA memory.
-            let queue = Queue::new(memory, layout);
+            let mut queue = Queue::new(memory, layout);
+            if offered & virtio::ring::FEATURE_EVENT_IDX != 0 {
+                queue.use_event_idx();
+            }
             write(mmio::QUEUE_SIZE, u32::from(size));
             write(mmio::QUEUE_ALIGN, 4096);
             write(mmio::QUEUE_PFN, (info.dma_physical / taaj::page_size()) as u32);
@@ -415,7 +427,7 @@ impl Disk {
         // zeroed, so that it never sees an old ring.
         // SAFETY: the DMA memory, mapped here, QUEUE_AREA bytes and more.
         unsafe { memory.write_bytes(0, QUEUE_AREA) };
-        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD) | virtio::modern::FEATURE_ACCESS_PLATFORM;
+        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD | virtio::ring::FEATURE_EVENT_IDX) | virtio::modern::FEATURE_ACCESS_PLATFORM;
         let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: interrupt.filter(|_| info.msix).map(|_| 0) };
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
         let accepted = modern::start(&mut modern::Pci(common), wanted, &[queue], &mut given)?;
@@ -429,7 +441,10 @@ impl Disk {
         let notify = unsafe { bar.add((u64::from(structures.notify.offset) + notify) as usize).cast::<u16>() };
         // SAFETY: as in `start` - the start of the DMA memory; the device
         // sees the same rings, zeroed, at the addresses it was given.
-        let queue = unsafe { Queue::modern(memory, given[0].layout) };
+        let mut queue = unsafe { Queue::modern(memory, given[0].layout) };
+        if accepted & u64::from(virtio::ring::FEATURE_EVENT_IDX) != 0 {
+            queue.use_event_idx();
+        }
         let sectors = u64::from(config.read32(0)) | u64::from(config.read32(4)) << 32;
         let base = virtio::block::DISCARD_CONFIG;
         let discard = (accepted & u64::from(virtio::block::FEATURE_DISCARD) != 0)
@@ -486,7 +501,10 @@ impl Disk {
             return block::IO_ERROR; // cannot be: `depth_for` left room
         };
         self.heads[slot] = Some(head);
-        self.transport.notify();
+        // With EVENT_IDX, only if the device asked (doorbell-1).
+        if self.queue.should_notify() {
+            self.transport.notify();
+        }
         block::OK
     }
 }
@@ -589,6 +607,17 @@ impl Queued for Disk {
 /// How many slots: as many as the DMA memory has data for, and the queue
 /// descriptors, at most DEPTH_MAX - at least one (`DMA_NEEDED` is
 /// checked before a device is started).
+/// Whether EVENT_IDX was agreed (doorbell-1, K281), on a line of its
+/// own (the start line above is matched whole by the tests): with it, a
+/// doorbell only when the device asks for one.
+fn say_doorbells(disk: &Disk) {
+    if disk.queue.event_idx() {
+        println!("[blk] event index: a doorbell only when the disk asks for one (EVENT_IDX)");
+    } else {
+        println!("[blk] no event index offered: a doorbell after every request");
+    }
+}
+
 fn depth_for(dma_size: u64, queue_size: u16) -> usize {
     let data = (dma_size.saturating_sub(DATA as u64) / DATA_MAX as u64) as usize;
     data.min(usize::from(queue_size / PER_REQUEST)).clamp(1, DEPTH_MAX)
@@ -620,7 +649,9 @@ impl Disk {
         if submitted.is_none() {
             return block::IO_ERROR; // cannot happen: one request at a time
         }
-        self.transport.notify();
+        if self.queue.should_notify() {
+            self.transport.notify();
+        }
 
         // Wait for it to come back. The interrupt count is what makes
         // this safe: one that fires before the wait begins is not lost.
@@ -675,6 +706,7 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
         disk.depth,
         match (info.msix, interrupt.is_some()) { (true, _) => "MSI-X interrupts", (_, true) => "its pin's interrupts (wired)", _ => "polled" }
     );
+    say_doorbells(&disk);
     Ok(disk)
 }
 
@@ -712,6 +744,7 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
         disk.depth,
         match (info.msix, disk.interrupt.is_some()) { (true, _) => "MSI-X interrupts", (_, true) => "its pin's interrupts (wired)", _ => "polled" }
     );
+    say_doorbells(&disk);
     Ok(disk)
 }
 
@@ -755,6 +788,7 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
         disk.depth,
         if interrupt.is_some() { "interrupts" } else { "polled" }
     );
+    say_doorbells(&disk);
     Ok(disk)
 }
 
