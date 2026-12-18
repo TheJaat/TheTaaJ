@@ -14,6 +14,12 @@
 //! unmute - told to the audio service (`mixer`) at once, so it is
 //! heard, and kept in settingsd's `audio.volume` for the next start, as
 //! the shell's `volume` does (`taaj::audio::keep_volume`).
+//!
+//! The kept write is not waited for (settings-sound-2): a slow settingsd
+//! would freeze the page for up to 5 s a click. It is sent, and its
+//! answer taken in the event loop; a click while one is out is held, a
+//! newer click replacing it, and sent when the one out ends
+//! (`taaj::latest_write`). A failure shows in the status line.
 
 #![no_std]
 #![no_main]
@@ -27,8 +33,9 @@ use core::fmt::Write;
 use gui::toolkit::Button;
 use gui::widgets::{column, inset, row, Form, FormEvent, Size, Widget};
 use taaj::app::{App, AppEvent};
-use taaj::audio::{keep_volume, Audio};
-use taaj::{eprintln, Buffer};
+use taaj::audio::{keep_volume, kept_answer, send_keep_volume, Audio, KEEP_PATIENCE};
+use taaj::latest_write::LatestWrite;
+use taaj::{eprintln, Buffer, Handle};
 
 taaj::program!(main);
 
@@ -237,6 +244,129 @@ fn about_lines() -> Vec<String> {
     lines
 }
 
+/// The kept volume's writes (settings-sound-2): the one out at
+/// settingsd and what is held behind it, and the channel its answer
+/// comes on.
+struct Keeping {
+    writes: LatestWrite<(u8, bool)>,
+    answer: Option<Handle>,
+}
+
+/// How a write of the kept volume ended.
+#[derive(Clone, Copy)]
+enum Kept {
+    Yes,
+    Refused,
+    NoAnswer,
+    NotSent,
+}
+
+impl Keeping {
+    /// `value` kept: sent now, or held behind the write out. A write
+    /// that could not be sent ends at once: Some(value, NotSent).
+    fn want(&mut self, value: (u8, bool)) -> Option<((u8, bool), Kept)> {
+        let now = taaj::ticks();
+        let value = self.writes.want(value, now)?;
+        self.send(value, now)
+    }
+
+    /// Sends `value`, the write out. One that cannot be sent ends at
+    /// once; nothing is held behind it (a value is held only while a
+    /// write is out), so nothing else is tried.
+    fn send(&mut self, value: (u8, bool), now: u64) -> Option<((u8, bool), Kept)> {
+        if let Some(answer) = send_keep_volume(value.0, value.1) {
+            self.answer = Some(answer);
+            return None;
+        }
+        let _ = self.writes.ended(false, now);
+        Some((value, Kept::NotSent))
+    }
+
+    /// The write out, if its answer has come or its time is up: ended,
+    /// and the held value sent. Some only when the last value's write
+    /// ended - an older one's end is not shown, as a newer one is out.
+    fn settle(&mut self) -> Option<((u8, bool), Kept)> {
+        let (answer, value) = (self.answer?, self.writes.out()?);
+        let now = taaj::ticks();
+        let how = match kept_answer(answer) {
+            Some(true) => Kept::Yes,
+            Some(false) => Kept::Refused,
+            None if self.writes.expired(now) => Kept::NoAnswer,
+            None => return None,
+        };
+        let _ = taaj::close(answer);
+        self.answer = None;
+        match self.writes.ended(matches!(how, Kept::Yes), now) {
+            Some(next) => self.send(next, now),
+            None => Some((value, how)),
+        }
+    }
+
+    /// At the window's end: the held value, if any, not lost - the
+    /// write out waited for (until its due tick), then the held one
+    /// sent and waited for, as `volume` does. The window is already
+    /// closed, so nobody sees the wait.
+    fn finish(mut self) {
+        let Some(answer) = self.answer.take() else { return };
+        if self.writes.held().is_some() {
+            let _ = taaj::object_wait_until(&[answer], self.writes.due().unwrap_or(0));
+        }
+        let kept = kept_answer(answer) == Some(true);
+        let _ = taaj::close(answer);
+        if let Some((level, muted)) = self.writes.ended(kept, taaj::ticks()) {
+            let kept = keep_volume(level, muted);
+            log!("at the end: volume {level}{} {}", if muted { " muted" } else { "" }, if kept { "kept" } else { "not kept" });
+        }
+    }
+}
+
+/// What the status line says of a write of the kept volume that ended:
+/// nothing more when it was kept.
+fn kept_text(value: (u8, bool), how: Kept) -> Option<String> {
+    let why = match how {
+        Kept::Yes => return None,
+        Kept::Refused => "settingsd refused it",
+        Kept::NoAnswer => "no answer from settingsd in 5 s",
+        Kept::NotSent => "no settings service",
+    };
+    Some(alloc::format!("{} (not kept for the next start: {why})", volume_text(Ok(value))))
+}
+
+/// The window's next event, or None when the kept volume's answer has
+/// come or its time is up: then `Keeping::settle` looks.
+fn next_or_answer(app: &mut App, keeping: &Keeping) -> Option<AppEvent> {
+    let (Some(answer), Some(due)) = (keeping.answer, keeping.writes.due()) else { return Some(app.next()) };
+    loop {
+        // Events already read, or the window's channel ready now.
+        if let Some(event) = app.next_until(0) {
+            return Some(event);
+        }
+        match taaj::object_wait_until(&[app.window.handle(), answer], due) {
+            Ok(Some(0)) => {}
+            Ok(_) => return None,
+            // Not to be: both handles are this program's own. Waiting
+            // on the window alone rather than looping on the error.
+            Err(_) => return Some(app.next()),
+        }
+    }
+}
+
+/// A write of the kept volume ended: logged, and a failure said in the
+/// status line - the Sound page's, or the settings' if the user has gone
+/// back (About has none) - and to the screen reader.
+fn said_kept(app: &mut App, form: &mut Form, value: (u8, bool), how: Kept) {
+    let Some(text) = kept_text(value, how) else {
+        log!("kept: {}", volume_text(Ok(value)));
+        return;
+    };
+    log!("{text}");
+    if let Some(Widget::Label { text: line, .. }) = form.widgets.last_mut() {
+        line.clone_from(&text);
+        app.draw(form);
+    }
+    app.say(&text);
+}
+
 fn main() -> i64 {
     let mut app = match App::open(b"settings", WIDTH, HEIGHT) {
         Ok(app) => app,
@@ -248,10 +378,15 @@ fn main() -> i64 {
     let (mut form, mut what) = settings(app.bounds());
     // The audio service while the Sound page is shown, and the volume.
     let mut audio: Option<(Audio, (u8, bool))> = None;
+    let mut keeping = Keeping { writes: LatestWrite::new(KEEP_PATIENCE), answer: None };
     app.draw(&form);
     log!("window {} open, {}x{}", app.window.id(), WIDTH, HEIGHT);
     loop {
-        let event = match app.next() {
+        if let Some((value, how)) = keeping.settle() {
+            said_kept(&mut app, &mut form, value, how);
+        }
+        let Some(event) = next_or_answer(&mut app, &keeping) else { continue };
+        let event = match event {
             AppEvent::Key(key) => {
                 let shift = app.shift;
                 form.key(key, shift)
@@ -259,9 +394,15 @@ fn main() -> i64 {
             AppEvent::Pointer { x, y, buttons } => form.pointer(x, y, buttons),
             AppEvent::Close | AppEvent::Escape => {
                 log!("closed");
+                drop(app);
+                keeping.finish();
                 return 0;
             }
-            AppEvent::Gone => return 2,
+            AppEvent::Gone => {
+                drop(app);
+                keeping.finish();
+                return 2;
+            }
             // High contrast (K127) or the light theme (K231) - asked
             // for here or anywhere: drawn again in the new colours.
             AppEvent::Theme => FormEvent::Redraw,
@@ -304,13 +445,14 @@ fn main() -> i64 {
                             let said = match card.set_volume(true, wanted.0, wanted.1) {
                                 Ok(()) => {
                                     *now = wanted;
-                                    let text = volume_text(Ok(wanted));
-                                    // Kept for the next start; the change
-                                    // is heard either way.
-                                    if keep_volume(wanted.0, wanted.1) {
-                                        text
-                                    } else {
-                                        alloc::format!("{text} (not kept for the next start)")
+                                    // Kept for the next start, not waited
+                                    // for (settings-sound-2): the answer
+                                    // comes in the loop, and only a
+                                    // failure is shown. The change is
+                                    // heard either way.
+                                    match keeping.want(wanted) {
+                                        Some((value, how)) => kept_text(value, how).unwrap_or_else(|| volume_text(Ok(wanted))),
+                                        None => volume_text(Ok(wanted)),
                                     }
                                 }
                                 Err(why) => alloc::format!("Not changed: {}", why.describe()),
