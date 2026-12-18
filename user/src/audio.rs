@@ -246,6 +246,63 @@ impl Audio {
     }
 }
 
+/// The whole sound's volume written to settingsd's `audio.volume`
+/// (K237, volume-kept-1), which `volumed` puts on the mixer at the next
+/// start - as `setting set` does: waited for (5 s at most), so that a
+/// change made just before switching off is on the disk (settingsd
+/// answers once the file is written). False if there is no settings
+/// service, no answer, or it refused. The `volume` command's
+/// (settings-sound-1); the settings window sends it with
+/// `send_keep_volume` and takes the answer in its loop (settings-sound-2).
+pub fn keep_volume(level: u8, muted: bool) -> bool {
+    let Some(answer) = send_keep_volume(level, muted) else { return false };
+    let mut reply = [0u8; 8];
+    let kept = matches!(crate::receive_until(answer, &mut reply, &mut [], crate::ticks() + KEEP_PATIENCE), Ok((1.., _)) if reply[0] == abi::settings::OK);
+    let _ = crate::close(answer);
+    kept
+}
+
+/// How long `keep_volume` waits for settingsd, in ticks: 5 s.
+pub const KEEP_PATIENCE: u64 = 500;
+
+/// `keep_volume`'s write sent, its answer not waited for
+/// (settings-sound-2): the channel the answer comes on - ready when it
+/// has come (or settingsd is gone), read with `kept_answer`, closed by
+/// the caller. None if there is no settings service or the write could
+/// not be sent.
+pub fn send_keep_volume(level: u8, muted: bool) -> Option<Handle> {
+    let settings = crate::services().and_then(|services| services.lookup("settings").ok())?;
+    let mut value = [0u8; 10];
+    let mut request = alloc::vec![abi::settings::SET];
+    request.extend_from_slice(KEPT_VOLUME.as_bytes());
+    request.push(b'=');
+    request.extend_from_slice(kept_volume(level, muted, &mut value).as_bytes());
+    let Ok((answer, theirs)) = crate::channel_create() else {
+        let _ = crate::close(settings);
+        return None;
+    };
+    let sent = crate::send(settings, &request, &[theirs]).is_ok();
+    if !sent {
+        let _ = crate::close(theirs);
+        let _ = crate::close(answer);
+    }
+    // The answer comes on `answer`, not on this channel: closing it
+    // now takes nothing back from settingsd.
+    let _ = crate::close(settings);
+    sent.then_some(answer)
+}
+
+/// settingsd's answer to `send_keep_volume`, without waiting: Some(true)
+/// kept, Some(false) refused (or settingsd gone without an answer),
+/// None not yet.
+pub fn kept_answer(answer: Handle) -> Option<bool> {
+    if !matches!(crate::poll(&[answer]), Ok(Some(_))) {
+        return None;
+    }
+    let mut reply = [0u8; 8];
+    Some(matches!(crate::receive(answer, &mut reply, &mut []), Ok((1.., _)) if reply[0] == abi::settings::OK))
+}
+
 impl Drop for Audio {
     fn drop(&mut self) {
         let _ = crate::close(self.driver);

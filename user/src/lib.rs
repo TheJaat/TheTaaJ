@@ -25,6 +25,8 @@ pub mod nic_service;
 pub mod services;
 pub mod settings;
 pub mod settings_retry;
+// One write out at a time, only the latest value (settings-sound-2).
+pub mod latest_write;
 // A voice: text said through the sound card, on a thread (K127).
 pub mod speaker;
 pub mod speaker_queue;
@@ -43,6 +45,8 @@ pub mod window;
 pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
+/// `App::next_or`'s handles and what a wait found (app-wait-1).
+pub mod app_wait;
 /// The file chooser's one file, waited for and read (K279).
 pub mod chosen;
 

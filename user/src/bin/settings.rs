@@ -8,6 +8,18 @@
 //! the build, the machine, its firmware, the CPU, memory and uptime -
 //! read from the kernel (`taaj::machine`) with the system's handle, to
 //! look. "Back" returns to the settings.
+//!
+//! "Sound" (K237, settings-sound-1) shows the whole sound's volume and
+//! changes it: 10 quieter or louder, a level from 0 to 100, mute and
+//! unmute - told to the audio service (`mixer`) at once, so it is
+//! heard, and kept in settingsd's `audio.volume` for the next start, as
+//! the shell's `volume` does (`taaj::audio::keep_volume`).
+//!
+//! The kept write is not waited for (settings-sound-2): a slow settingsd
+//! would freeze the page for up to 5 s a click. It is sent, and its
+//! answer taken in the event loop; a click while one is out is held, a
+//! newer click replacing it, and sent when the one out ends
+//! (`taaj::latest_write`). A failure shows in the status line.
 
 #![no_std]
 #![no_main]
@@ -20,8 +32,10 @@ use core::fmt::Write;
 
 use gui::toolkit::Button;
 use gui::widgets::{column, inset, row, Form, FormEvent, Size, Widget};
-use taaj::app::{App, AppEvent};
-use taaj::{eprintln, Buffer};
+use taaj::app::{App, AppEvent, Next};
+use taaj::audio::{keep_volume, kept_answer, send_keep_volume, Audio, KEEP_PATIENCE};
+use taaj::latest_write::LatestWrite;
+use taaj::{eprintln, Buffer, Handle};
 
 taaj::program!(main);
 
@@ -29,10 +43,39 @@ taaj::program!(main);
 /// Keyboard row - in 440 pixels the row's three buttons were 74 pixels
 /// each, too narrow for its 7 characters of 12 pixels (84).
 const WIDTH: u32 = 520;
-/// Eight rows of settings, the About button and the status line, each
-/// row as tall as when there were five (32 pixels: theme-1, then
-/// settings-layouts-1 and layouts-2 each 40 taller for a row and its gap).
-const HEIGHT: u32 = 464;
+/// Eight rows of settings, the Sound and About buttons and the status
+/// line, each row at least as tall as when there were five (32 pixels:
+/// theme-1, then settings-layouts-1, layouts-2 and settings-sound-1 each
+/// a row and its gap taller; 16 on each side, ten rows with 12 between,
+/// the 24 of the status line: 508 gives rows of 33). mak-1222: layouts-2's
+/// eighth row and settings-sound-1's Sound button met here, each having
+/// made 464 alone.
+const HEIGHT: u32 = 508;
+
+/// The Sound page's buttons: what each does to (level, muted).
+#[derive(Clone, Copy)]
+enum Change {
+    By(i8),
+    To(u8),
+    Mute,
+    Unmute,
+}
+
+/// Its two rows of buttons.
+const STEPS: [(&str, Change); 4] = [("-10", Change::By(-10)), ("+10", Change::By(10)), ("mute", Change::Mute), ("unmute", Change::Unmute)];
+const LEVELS: [(&str, Change); 5] = [("0", Change::To(0)), ("25", Change::To(25)), ("50", Change::To(50)), ("75", Change::To(75)), ("100", Change::To(100))];
+
+impl Change {
+    /// The volume after it, 0 to 100: a step past either end stops there.
+    fn applied(self, (level, muted): (u8, bool)) -> (u8, bool) {
+        match self {
+            Change::By(step) => ((i16::from(level) + i16::from(step)).clamp(0, 100) as u8, muted),
+            Change::To(to) => (to.min(100), muted),
+            Change::Mute => (level, true),
+            Change::Unmute => (level, false),
+        }
+    }
+}
 
 /// Each row: its name, and its buttons - their words, and the setting
 /// each asks for (the display's message, and its value).
@@ -87,12 +130,15 @@ enum Part {
     /// "About this system", and "Back" from it.
     About,
     Back,
+    /// "Volume and mute", and a button of the Sound page.
+    Sound,
+    Volume(Change),
 }
 
 /// The settings: a row each, "About this system", and the status line
 /// (the last widget).
 fn settings(bounds: gfx::Rect) -> (Form, Vec<Part>) {
-    let mut sizes = Vec::from([Size::Fill(1); ROWS.len() + 1]);
+    let mut sizes = Vec::from([Size::Fill(1); ROWS.len() + 2]);
     sizes.push(Size::Fixed(24));
     let parts = column(inset(bounds, 16), &sizes, 12);
     let mut widgets = Vec::new();
@@ -109,11 +155,16 @@ fn settings(bounds: gfx::Rect) -> (Form, Vec<Part>) {
         }
     }
     let places = row(parts[ROWS.len()], &[Size::Fixed(170), Size::Fill(1)], 8);
+    widgets.push(Widget::Label { rect: places[0], text: String::from("Sound") });
+    what.push(Part::Text);
+    widgets.push(Widget::Button(Button::new(places[1], b"Volume and mute")));
+    what.push(Part::Sound);
+    let places = row(parts[ROWS.len() + 1], &[Size::Fixed(170), Size::Fill(1)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("This system") });
     what.push(Part::Text);
     widgets.push(Widget::Button(Button::new(places[1], b"About this system")));
     what.push(Part::About);
-    widgets.push(Widget::Label { rect: parts[ROWS.len() + 1], text: String::from("Tab, Enter: from the keyboard") });
+    widgets.push(Widget::Label { rect: parts[ROWS.len() + 2], text: String::from("Tab, Enter: from the keyboard") });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -135,6 +186,47 @@ fn about(bounds: gfx::Rect) -> (Form, Vec<Part>) {
     widgets.push(Widget::Button(Button::new(back[1], b"Back")));
     what.push(Part::Back);
     (Form::new(widgets), what)
+}
+
+/// The Sound page: the volume now, a row of steps, a row of levels,
+/// "Back", and its status line (the last widget). `now` is why not,
+/// without an audio service: then only that, and "Back".
+fn sound(bounds: gfx::Rect, now: Result<(u8, bool), &'static str>) -> (Form, Vec<Part>) {
+    let parts = column(inset(bounds, 16), &[Size::Fixed(24), Size::Fixed(32), Size::Fixed(32), Size::Fill(1), Size::Fixed(28), Size::Fixed(24)], 12);
+    let mut widgets = Vec::new();
+    let mut what = Vec::new();
+    widgets.push(Widget::Label { rect: parts[0], text: volume_text(now) });
+    what.push(Part::Text);
+    if now.is_ok() {
+        for (n, buttons) in [&STEPS[..], &LEVELS[..]].into_iter().enumerate() {
+            let places = row(parts[1 + n], &Vec::from([Size::Fill(1)]).repeat(buttons.len()), 8);
+            for (place, (word, change)) in places.into_iter().zip(buttons) {
+                widgets.push(Widget::Button(Button::new(place, word.as_bytes())));
+                what.push(Part::Volume(*change));
+            }
+        }
+    }
+    let back = row(parts[4], &[Size::Fill(1), Size::Fixed(100)], 8);
+    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    what.push(Part::Back);
+    widgets.push(Widget::Label { rect: parts[5], text: String::new() });
+    what.push(Part::Text);
+    (Form::new(widgets), what)
+}
+
+/// "Volume: 70%" (", muted"), or why there is none.
+fn volume_text(now: Result<(u8, bool), &'static str>) -> String {
+    match now {
+        Ok((level, muted)) => alloc::format!("Volume: {level}%{}", if muted { ", muted" } else { "" }),
+        Err(why) => alloc::format!("No volume to set: {why}"),
+    }
+}
+
+/// The audio service, and the whole sound's volume.
+fn card() -> Result<(Audio, (u8, bool)), &'static str> {
+    let card = Audio::find().map_err(|why| why.describe())?;
+    let (all, _) = card.volume().map_err(|why| why.describe())?;
+    Ok((card, all))
 }
 
 /// The lines of the About page.
@@ -167,6 +259,128 @@ fn about_lines() -> Vec<String> {
     lines
 }
 
+/// The kept volume's writes (settings-sound-2): the one out at
+/// settingsd and what is held behind it, and the channel its answer
+/// comes on.
+struct Keeping {
+    writes: LatestWrite<(u8, bool)>,
+    answer: Option<Handle>,
+}
+
+/// How a write of the kept volume ended.
+#[derive(Clone, Copy)]
+enum Kept {
+    Yes,
+    Refused,
+    NoAnswer,
+    NotSent,
+}
+
+impl Keeping {
+    /// `value` kept: sent now, or held behind the write out. A write
+    /// that could not be sent ends at once: Some(value, NotSent).
+    fn want(&mut self, value: (u8, bool)) -> Option<((u8, bool), Kept)> {
+        let now = taaj::ticks();
+        let value = self.writes.want(value, now)?;
+        self.send(value, now)
+    }
+
+    /// Sends `value`, the write out. One that cannot be sent ends at
+    /// once; nothing is held behind it (a value is held only while a
+    /// write is out), so nothing else is tried.
+    fn send(&mut self, value: (u8, bool), now: u64) -> Option<((u8, bool), Kept)> {
+        if let Some(answer) = send_keep_volume(value.0, value.1) {
+            self.answer = Some(answer);
+            return None;
+        }
+        let _ = self.writes.ended(false, now);
+        Some((value, Kept::NotSent))
+    }
+
+    /// The write out, if its answer has come or its time is up: ended,
+    /// and the held value sent. Some only when the last value's write
+    /// ended - an older one's end is not shown, as a newer one is out.
+    fn settle(&mut self) -> Option<((u8, bool), Kept)> {
+        let (answer, value) = (self.answer?, self.writes.out()?);
+        let now = taaj::ticks();
+        let how = match kept_answer(answer) {
+            Some(true) => Kept::Yes,
+            Some(false) => Kept::Refused,
+            None if self.writes.expired(now) => Kept::NoAnswer,
+            None => return None,
+        };
+        let _ = taaj::close(answer);
+        self.answer = None;
+        match self.writes.ended(matches!(how, Kept::Yes), now) {
+            Some(next) => self.send(next, now),
+            None => Some((value, how)),
+        }
+    }
+
+    /// At the window's end: the held value, if any, not lost - the
+    /// write out waited for (until its due tick), then the held one
+    /// sent and waited for, as `volume` does. The window is already
+    /// closed, so nobody sees the wait.
+    fn finish(mut self) {
+        let Some(answer) = self.answer.take() else { return };
+        if self.writes.held().is_some() {
+            let _ = taaj::object_wait_until(&[answer], self.writes.due().unwrap_or(0));
+        }
+        let kept = kept_answer(answer) == Some(true);
+        let _ = taaj::close(answer);
+        if let Some((level, muted)) = self.writes.ended(kept, taaj::ticks()) {
+            let kept = keep_volume(level, muted);
+            log!("at the end: volume {level}{} {}", if muted { " muted" } else { "" }, if kept { "kept" } else { "not kept" });
+        }
+    }
+}
+
+/// What the status line says of a write of the kept volume that ended:
+/// nothing more when it was kept.
+fn kept_text(value: (u8, bool), how: Kept) -> Option<String> {
+    let why = match how {
+        Kept::Yes => return None,
+        Kept::Refused => "settingsd refused it",
+        Kept::NoAnswer => "no answer from settingsd in 5 s",
+        Kept::NotSent => "no settings service",
+    };
+    Some(alloc::format!("{} (not kept for the next start: {why})", volume_text(Ok(value))))
+}
+
+/// The window's next event, or None when the kept volume's answer has
+/// come or its time is up: then `Keeping::settle` looks. The toolkit
+/// waits on the window and the answer together (`App::next_or`,
+/// app-wait-1): a window message that makes no event, such as the
+/// screen reader turned on, no longer holds the answer back until the
+/// next event.
+fn next_or_answer(app: &mut App, keeping: &Keeping) -> Option<AppEvent> {
+    let (Some(answer), Some(due)) = (keeping.answer, keeping.writes.due()) else { return Some(app.next()) };
+    match app.next_or(&[answer], Some(due)) {
+        Next::Event(event) => Some(event),
+        Next::Ready(_) | Next::Timeout => None,
+        // Not to be: the answer's channel is this program's own. Waiting
+        // on the window alone rather than looping on the error; the
+        // answer is looked at after the next event, or given up on.
+        Next::Failed(_) => Some(app.next()),
+    }
+}
+
+/// A write of the kept volume ended: logged, and a failure said in the
+/// status line - the Sound page's, or the settings' if the user has gone
+/// back (About has none) - and to the screen reader.
+fn said_kept(app: &mut App, form: &mut Form, value: (u8, bool), how: Kept) {
+    let Some(text) = kept_text(value, how) else {
+        log!("kept: {}", volume_text(Ok(value)));
+        return;
+    };
+    log!("{text}");
+    if let Some(Widget::Label { text: line, .. }) = form.widgets.last_mut() {
+        line.clone_from(&text);
+        app.draw(form);
+    }
+    app.say(&text);
+}
+
 fn main() -> i64 {
     let mut app = match App::open(b"settings", WIDTH, HEIGHT) {
         Ok(app) => app,
@@ -176,10 +390,17 @@ fn main() -> i64 {
         }
     };
     let (mut form, mut what) = settings(app.bounds());
+    // The audio service while the Sound page is shown, and the volume.
+    let mut audio: Option<(Audio, (u8, bool))> = None;
+    let mut keeping = Keeping { writes: LatestWrite::new(KEEP_PATIENCE), answer: None };
     app.draw(&form);
     log!("window {} open, {}x{}", app.window.id(), WIDTH, HEIGHT);
     loop {
-        let event = match app.next() {
+        if let Some((value, how)) = keeping.settle() {
+            said_kept(&mut app, &mut form, value, how);
+        }
+        let Some(event) = next_or_answer(&mut app, &keeping) else { continue };
+        let event = match event {
             AppEvent::Key(key) => {
                 let shift = app.shift;
                 form.key(key, shift)
@@ -187,9 +408,15 @@ fn main() -> i64 {
             AppEvent::Pointer { x, y, buttons } => form.pointer(x, y, buttons),
             AppEvent::Close | AppEvent::Escape => {
                 log!("closed");
+                drop(app);
+                keeping.finish();
                 return 0;
             }
-            AppEvent::Gone => return 2,
+            AppEvent::Gone => {
+                drop(app);
+                keeping.finish();
+                return 2;
+            }
             // High contrast (K127) or the light theme (K231) - asked
             // for here or anywhere: drawn again in the new colours.
             AppEvent::Theme => FormEvent::Redraw,
@@ -214,8 +441,45 @@ fn main() -> i64 {
                         app.say("About this system");
                     }
                     Part::Back => {
+                        audio = None;
                         (form, what) = settings(app.bounds());
                         log!("back to the settings");
+                    }
+                    Part::Sound => {
+                        let found = card();
+                        (form, what) = sound(app.bounds(), found.as_ref().map(|(_, now)| *now).map_err(|why| *why));
+                        let text = volume_text(found.as_ref().map(|(_, now)| *now).map_err(|why| *why));
+                        log!("sound: {text}");
+                        app.say(&text);
+                        audio = found.ok();
+                    }
+                    Part::Volume(change) => {
+                        if let Some((card, now)) = audio.as_mut() {
+                            let wanted = change.applied(*now);
+                            let said = match card.set_volume(true, wanted.0, wanted.1) {
+                                Ok(()) => {
+                                    *now = wanted;
+                                    // Kept for the next start, not waited
+                                    // for (settings-sound-2): the answer
+                                    // comes in the loop, and only a
+                                    // failure is shown. The change is
+                                    // heard either way.
+                                    match keeping.want(wanted) {
+                                        Some((value, how)) => kept_text(value, how).unwrap_or_else(|| volume_text(Ok(wanted))),
+                                        None => volume_text(Ok(wanted)),
+                                    }
+                                }
+                                Err(why) => alloc::format!("Not changed: {}", why.describe()),
+                            };
+                            log!("{said}");
+                            if let Some(Widget::Label { text, .. }) = form.widgets.first_mut() {
+                                *text = volume_text(Ok(*now));
+                            }
+                            if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
+                                text.clone_from(&said);
+                            }
+                            app.say(&said);
+                        }
                     }
                     Part::Text => {}
                 }

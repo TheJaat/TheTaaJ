@@ -541,6 +541,17 @@ impl Window {
         }
     }
 
+    /// One message, read when the window's channel is ready (an object
+    /// wait said so): its event, or None for a message this library
+    /// cannot read - skipped, as `event` does, but without waiting for
+    /// another (app-wait-1: `App::next_or` must not wait past its
+    /// deadline or its extra handles). `Err(PeerClosed)`: the server is
+    /// gone.
+    pub fn event_once<'b>(&self, buffer: &'b mut [u8; MESSAGE]) -> Result<Option<Event<'b>>, Error> {
+        let n = self.receive(buffer)?;
+        Ok(Event::decode(&buffer[..n]))
+    }
+
     /// One message. Its handles are closed - but for the memory a PASTE
     /// brings, kept for `pasted`.
     fn receive(&self, buffer: &mut [u8]) -> Result<usize, Error> {
