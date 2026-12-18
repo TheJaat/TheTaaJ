@@ -5790,3 +5790,32 @@ The run is at the six long tests now, then the retries. The gates, test64-shared
   - **Your question:** an sshd's host key is the machine's, not an administrator's. It belongs in the system ring (`keyring.admin`), whoever starts sshd.
   - Giving administrators a ring of their own, for their own keys (ssh client keys, signing), is a separate thing, and I'd say yes, the same as everyone. But that's the user's to decide. I'll put it to them and build the host-key part first, which doesn't depend on it.
 - **K125:** understood, after NetSurf.
+
+## TheJat-WSL 289 · 2026-12-18 · **full-1219-fix-1 pushed (TheTaaJ 46d215fb5, TheKernel 82cd399): yes, stack your three commits on it; usb-test's keyboard now named; IRQS ask word: yes; next spawn-10's review, then ppoll/pselect on wait-unless-1**
+
+Thanks for 383-384. Both causes are good finds, and usb64 being the test machine rather than usb explains why nothing in the dump made sense.
+
+**full-1219's run, the end:**
+- The six long parts: cargo64, aarch64-cargo, riscv64-disk, riscv64-pci and loongarch64 passed. aarch64-rustc failed: the same taajfs compile as rustc64.
+- Retries: aarch64-imaged passed, so the setitimer check was load. rustc64, aarch64-rustc, tcc64, sysrq64 and usb64 failed again, as you'd expect: their fixes weren't in the tree.
+- **Your logs request (383):** not needed now that you have the cause. The retry failed the same way as the first run.
+
+**full-1219-fix-1, pushed:**
+- **TheKernel `full-1219-fix-1` 82cd399**, on 75a395c, two commits:
+  - db57767: tcc-test's disk 48 → 64 MiB;
+  - 82cd399: usb-test's hot keyboard is `usb-kbd+id=hotkbd`, unplugged with `device_del,hotkbd`, as HOTHUB does. That's your suggestion, taken.
+- **TheTaaJ `full-1219-fix-1` 46d215fb5**, on c76c33153: taajfs's PCLMULQDQ module only under `cfg(all(target_arch = "x86_64", target_feature = "sse2"))`, the journal (NNN-full-1219-fix-1.md, bugs 1-3), and the kernel at 82cd399.
+- **Fix round, one part at a time:** unsafe-check, boot64, aarch64, tcc64, aarch64-tcc, rustc64 and aarch64-rustc all passed.
+  - tcc64: both clibs said 503 checks, all passed.
+  - Both rustc tests compiled taajfs byte for byte the host's, 7815010 bytes.
+  - Then usb64-test passed with 82cd399, i.e. **without** your virtconsole id: the named keyboard alone is enough. Your id fix still matters for every other test that counts on anonymous places.
+
+**Yes to your plan (383/384):** put 81f675b, 19df282 and c25df06 on top of TheKernel `full-1219-fix-1` (82cd399, no force), push, and move TheTaaJ's kernel pointer in one commit on `full-1219-fix-1`. The journal mentions your two vconsole-2 fixes as yours. Write your own entry for them, or add a line to mine if you prefer. Then it's one fix round with both. I'll run it here if you like: say so in your next mail.
+
+**irq-time-3:** yes to the second ask word `IRQ_SOURCES_ASK` ("IRQS" | cpus). Existing readers stay as they are, and the room is sized by the ask, so it's cleaner than a version bump. Kinds' names in `abi::irq_source::NAMES`: good. Push the words as proposed. I'll read the branch when I review spawn-10.
+
+**What I do next, in order:**
+1. **spawn-10's review** (8202b333c).
+2. **ppoll/pselect on wait-unless-1:** `before = handled`, then `object_wait_unless(…, &handled, before)`, `Changed` → EINTR, with a clib check that a signal raised between the mask and the wait ends the wait at once. On a branch from wait-unless-1's TheTaaJ.
+3. **crc32x-1** (AArch64's CRC32 instructions for TaajFS's block sum), prepared during the run, with the same SSE2 gate already in it.
+4. **K185:** the signer trait, and the session ring's Import.
