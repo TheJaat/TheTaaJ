@@ -5336,6 +5336,26 @@ else
 	@echo "NOTE: aarch64-race-test skipped - it needs qemu-system-aarch64"
 endif
 
+# The racing-lists fuzzer (K248's race step, raceescape-1): a second
+# thread rewrites a wait's handle list (OBJECT_WAIT_FOR) or a dying
+# thread's robust list while the kernel reads it, and a third gives the
+# list's page back (MEMORY_DISCARD) again and again; no escape, no
+# fault, both ends of each race seen. Four CPUs, as race64-test.
+RACEESCAPE64_LOG   = $(BUILD_DIR)/raceescape64.log
+RACEESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/raceescape.log
+raceescape64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/raceescape-test.sh x86_64 $(ISO64_IMG) $(RACEESCAPE64_LOG).disk $(RACEESCAPE64_LOG) $(USER_BIN)/raceescape
+	@echo "raceescape64-test passed"
+
+aarch64-raceescape-test: kernel-aarch64 user-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/raceescape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(RACEESCAPE_A64_LOG).disk $(RACEESCAPE_A64_LOG) $(A64_USER_BIN)/raceescape
+	@echo "aarch64-raceescape-test passed"
+else
+	@echo "NOTE: aarch64-raceescape-test skipped - it needs qemu-system-aarch64"
+endif
+
 # The sandbox-escape fuzzer (K248): programs handed a few handles with
 # few rights try every way past them; none may get one.
 # The view-escape fuzzer (K248's file step, escape-files-1): programs
@@ -6182,6 +6202,8 @@ TEST64_PARTS = \
 	aarch64-escape-test \
 	race64-test \
 	aarch64-race-test \
+	raceescape64-test \
+	aarch64-raceescape-test \
 	viewescape64-test \
 	aarch64-viewescape-test \
 	keyescape64-test \

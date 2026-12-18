@@ -44,6 +44,7 @@ Two bugs in this program, both found in my own review of the diff before committ
 
 1. **An unexplained wait answer did not fail the run.** `Wait::Odd` printed a line but was never counted, so the program could end `0 odd`, exit 0, after the kernel had given an answer nothing explains. Fixed: odd answers are counted and fail the run; the first five are printed.
 2. **The good wait answer could have been too rare to be seen.** A call is good only if all four words are good. With the racer choosing the good handle 1 time in 4 and READY 1 time in 3, an entry the racer touched was good 1 time in 12, and 1 in 144 for both. On a fast machine the racer touches both entries in nearly every call, so the run could end with no good answer and fail as `odd`, a false failure. The racer now chooses each good word half the time: 1 in 4 per entry, 1 in 16 for both, about 1,250 good calls in 20,000 even if every call is raced.
+3. **`libc/Cargo.lock` was not in step** (found writing the boot step, `tools/ready-check.py`: "libc/Cargo.lock is not in step with its Cargo.toml"). The new `racecheck` crate is a dependency of `user`, and libc's workspace locks `user`'s dependencies too; only `user/Cargo.lock` had been updated. With `--locked`, any libc build would have stopped. Fixed by `cargo metadata --offline` in libc: the `racecheck` package and its line under `user` are added, and nothing else changes. ready-check now says ready.
 
 ## Tests
 
@@ -66,7 +67,7 @@ Two bugs in this program, both found in my own review of the diff before committ
 
 ## What is still missing
 
-- **The boot test.** `race-test.sh`, its model, is MaK-WSL's (race-1, entry 865), not TheJat-WSL's, so `raceescape-test.sh` is MaK-WSL's to write. Proposed in the testing note below.
+- **The boot test, run.** `raceescape-test.sh` and the two make targets are written (see the testing note), but no boot has run them yet.
 - **More calls.** Others that read lists from a program's memory are left for later steps, each needing more than a program always has, or a second process:
   - spawn's arguments and handle list (needs `init`);
   - PORT_WAIT's key buffer;
@@ -82,7 +83,7 @@ Two bugs in this program, both found in my own review of the diff before committ
 
 Not run yet: the boot step below must pass on this branch before a merge, and its results are added here.
 
-**The proposed boot step**, `kernel/kernel64/scripts/raceescape-test.sh`, MaK-WSL's to write. It is race-test.sh's shape:
+**The boot step**, `kernel/kernel64/scripts/raceescape-test.sh` (MaK-WSL's; written on this branch as proposed here, with `make raceescape64-test` and `make aarch64-raceescape-test`, both in test64's list after race's). It is race-test.sh's shape:
 
 1. Arguments: `ARCH IMAGE DISK LOG RACEESCAPE [ROUNDS=20000] [SEED=1]`.
 2. Make a 16 MiB TaajFS disk with `tfstool mkfs` and `put` raceescape on it.
