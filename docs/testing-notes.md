@@ -4,6 +4,8 @@ The testing note from the end of each journal entry, from entry 044 on, one afte
 
 Build once and everything below runs from the root of TheTaaJ. `make run64` opens a QEMU window to type in; the kernel's log appears in the terminal it was started from. `make test64` runs every automated test and should end `test64: all passed`.
 
+An ordinary boot runs only the quick self-tests (boot-11: `selftest=quick`). For a step that reads `[selftest]` lines, use `make run64 RUN_SELFTEST=full`, or press 2 as the machine starts.
+
 ---
 
 ## 044 · Waking the Other CPUs
