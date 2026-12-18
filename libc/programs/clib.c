@@ -3468,7 +3468,7 @@ static void sigwait_checks(void)
 
 /* ---- a child's SIGCHLD, and then waitpid WNOHANG (cmake-3) ---- */
 
-static volatile sig_atomic_t child_told;
+static volatile sig_atomic_t child_told, child_late;
 
 static void on_child(int signal)
 {
@@ -3476,12 +3476,37 @@ static void on_child(int signal)
     child_told = 1;
 }
 
+/* The time limit on one child's SIGCHLD (clib-chld-wait-1): a SIGCHLD
+ * the kernel never sends is a failed check, not a test that hangs. */
+static void on_child_late(int signal)
+{
+    (void)signal;
+    child_late = 1;
+}
+
+/* A child whose SIGCHLD never came: reaped if it ends within two
+ * seconds, by WNOHANG every 10 ms - a blocking waitpid could miss the
+ * same wake-up. 1 if it was reaped. */
+static int reap_within(pid_t child)
+{
+    for (int tries = 0; tries < 200; tries++) {
+        int status;
+        if (waitpid(child, &status, WNOHANG) == child)
+            return 1;
+        struct timespec ten = {0, 10000000};
+        nanosleep(&ten, NULL);
+    }
+    return 0;
+}
+
 /* POSIX: when SIGCHLD comes, the child is there to be waited for. A
  * program that waits for the signal and then asks with WNOHANG - as
  * libuv (ctest) and shells do - must find it, every time. The kernel
  * sends SIGCHLD just before it publishes the end (entry 105): this is
  * the tightest test of that order - the handler, then at once WNOHANG.
- * Fifty children, each this program again, ending at once. */
+ * Fifty children, each this program again, ending at once. Each
+ * SIGCHLD is waited for two seconds at most (SIGALRM): one that never
+ * comes is counted and said, and the check fails rather than hangs. */
 static void child_signals(void)
 {
     char self[PATH_MAX];
@@ -3491,23 +3516,37 @@ static void child_signals(void)
         return;
     }
     self[named] = '\0';
-    struct sigaction action = {0}, old;
+    struct sigaction action = {0}, old, late = {0}, old_late;
     action.sa_handler = on_child;
     sigaction(SIGCHLD, &action, &old);
+    late.sa_handler = on_child_late;
+    sigaction(SIGALRM, &late, &old_late);
     sigset_t child_set, before;
     sigemptyset(&child_set);
     sigaddset(&child_set, SIGCHLD);
     sigprocmask(SIG_BLOCK, &child_set, &before);
-    int started = 0, missed = 0;
+    int started = 0, missed = 0, lost = 0;
     for (int n = 0; n < 50; n++) {
         child_told = 0;
+        child_late = 0;
         pid_t child;
         char *argv[] = {self, "exit", NULL};
         if (posix_spawn(&child, self, NULL, NULL, argv, environ) != 0)
             break;
         started++;
-        while (!child_told)
+        struct itimerval limit = {{0, 0}, {2, 0}}, off = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_REAL, &limit, NULL);
+        while (!child_told && !child_late)
             sigsuspend(&before); /* SIGCHLD let in only here */
+        setitimer(ITIMER_REAL, &off, NULL);
+        if (!child_told) {
+            lost++;
+            if (!reap_within(child)) {
+                printf("clib: child %d never ended, nor its SIGCHLD came: child signals stopped at %d of 50\n", (int)child, started);
+                break;
+            }
+            continue;
+        }
         int status;
         if (waitpid(child, &status, WNOHANG) != child) {
             missed++;
@@ -3516,13 +3555,16 @@ static void child_signals(void)
     }
     sigprocmask(SIG_SETMASK, &before, NULL);
     sigaction(SIGCHLD, &old, NULL);
+    sigaction(SIGALRM, &old_late, NULL);
     if (started == 0) {
         printf("clib: child signals not checked: this program may not start programs\n");
         return;
     }
     if (missed)
         printf("clib: waitpid WNOHANG did not find %d of %d children after their SIGCHLD\n", missed, started);
-    check(started == 50 && missed == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
+    if (lost)
+        printf("clib: %d of %d children's SIGCHLD not seen in 2 s\n", lost, started);
+    check(started == 50 && missed == 0 && lost == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
 }
 
 /* Where this program's code is (aslr-c-1, K25). Built position-
