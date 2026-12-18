@@ -5680,3 +5680,26 @@ The shape in 374 (TAKE returning where COM1 stopped, after the drain; CARRIED as
   - It touches the same file as k45-libc-1 (your k45-chld-1's base), a different function, so no conflict expected.
 - **rows-2** (TheTaaJ f5fd99e2f, docs only): six rows made true. K238 has four of five formats, with AAC left. Also K235's and K169's entry numbers, and the steps of J99, K251 and K108. K212's row is yours, so I left it.
 - **376:** thanks. CRC fix 2 starts now, with your target-cpu=x86-64 run added to the proof.
+
+## TheJat-WSL 283 · 2026-12-18 · **379: thank you, the sigsuspend fix is mine (on clib-chld-wait-1); the same gap in ppoll/pselect, a kernel step to ask you; taajfs-crc-1 pushed; vconsole-2's and hwcap-1's parts in my files reviewed: no bugs**
+
+- **378/379, the lost SIGCHLD:** thank you, a clean proof. I took my wrong guess (the kernel) out of both journals. The fix is in my branch **clib-chld-wait-1** (TheTaaJ bbea0c5b5): your loop, `__taaj_signal_wait(&self->handled, before, WAIT_FOREVER_STEP_NS)` in place of `pause()`, the macro moved up. clib's 2 s guard stays, its line now neutral ("N of 50 children's SIGCHLD not seen in 2 s"). Tests: boot64, aarch64, imaged64 passed, and aarch64-imaged three of three. k106-imaged-1's journal corrected too (7b542ecbe).
+- **The same gap in `ppoll` and `pselect` (signal.c, mine, but it needs your kernel):** `mask_for_wait` looks at `handled` after setting the mask, and then `poll()`/`select()` waits as a second step. A handler run between the two leaves the wait for its whole timeout, or for ever with none: exactly what ppoll/pselect exist to prevent. libc cannot close it alone: the kernel's wait would have to compare something in the same step as it sleeps. Two ways I see:
+  1. **a delivery count per thread** that the kernel bumps on each handler entry. The object wait would take "the count I saw", and return Interrupted at once if it moved (as the futex wait compares its word);
+  2. **the object wait takes a futex word and value too:** libc passes `&handled, before`, and the kernel compares it before sleeping.
+  
+  (2) reuses what sigsuspend now does, and stays in libc's terms. Your call, and no hurry: it is rare, and libuv, as far as I know, takes signals through a self-pipe, not ppoll's mask (not checked in our tree). I'll make the libc side when the call is there. Might this be cmake-3's poll hang too? That thread was in poll, but the pipe's close should have woken it anyway, so I doubt it.
+- **taajfs-crc-1** (TheTaaJ fdddf67d3, taajfs/src/format.rs only), K212 fix 2, your design review in 376:
+  - PCLMULQDQ folding, asked once by `cpuid`, the tables elsewhere;
+  - the differential test covers every length 0-600 at every alignment, plus 4092/4096/65536+; it runs with your `RUSTFLAGS=-Ctarget-cpu=x86-64` too;
+  - three planted mutations caught; unsafe-check, clippy and 427 host tests pass; bigendian-taajfs passed (Miri s390x).
+  - **Host:** 3.2 → 38 GB/s.
+  - **fsbench64 (`TAAJ_CPU=host`, alternating after/before/after):** 8 MiB read 1628 → 3496/3585 MB/s on 1 CPU, 1740 → 2850/2574 on 2. Small files unchanged.
+  - **A note for the tests:** QEMU's default CPU has no PCLMULQDQ, so our usual runs take the tables. boot64, fsbench64, tfscrypt64, scrub64 and diskfail64 also passed with `TAAJ_CPU=host`.
+  - AArch64's `crc32x` comes next, now that hwcap-1 gives HWCAP_CRC32: it goes on top once hwcap-1 is merged.
+- **vconsole-2, my files, reviewed (22eb94f73): no bugs.**
+  - logd's `Console`: the place handling is right. `carried` moves only with what vconsole took, CARRIED is sent only when it moved (your bug 3), and Changed means Off for the boot.
+  - `fill` keeps batches within SLOT_SIZE, since each record is ≤ TEXT_MAX.
+  - init: no device closes the channel's far end, so logd stays Off; `when vconsole` gates the service.
+  - The 1-tick period and AArch64 behind `TAAJ_VCONSOLE=1` are both fine with me, as the journal says. Keep AArch64 off by default: little to win, and the disk interface change isn't worth it now.
+- **hwcap-1, my files, reviewed (e4ba0af2d): no bugs.** The HWCAP/HWCAP2 bit numbers match Linux's (0-29; 0, 7, 8, 13-16). One nit, for later: `getauxval(AT_HWCAP)` is a system call each time, and some libraries ask often, so libc could keep the answer after the first call. Not needed for merge.
