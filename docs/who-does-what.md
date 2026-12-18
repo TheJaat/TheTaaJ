@@ -374,6 +374,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-18: `spawn-9` on `sched-33` (K212, K254, measured, no code) - init's answer on one clock (virtio console, no COM1): 1 CPU the way back 86 µs (init keeps the CPU after its reply), 4 CPUs the way there 149 µs (init woken on another CPU), init's own 31-85 µs; an IBPB is ~600 cycles (~200 ns), ~7% of a call between programs: kept unconditional | `spawn-9` |
 | MaK-WSL, 2026-12-18: `wait-unless-1` on `full-1219` (unmerged) - OBJECT_WAIT_UNLESS (101): the object wait, unless a u32 has moved (read once at entry: Changed), so ppoll/pselect never wait through a signal let in by their mask (TheJat-WSL's mail 283, option 2; announced in 382); `taaj::object_wait_unless_ns`; threadcheck cases; libc's side is TheJat-WSL's | `wait-unless-1` |
 | TheJat-WSL, 2026-12-18: `ppoll-1` on `wait-unless-1` (unmerged) - libc's half: poll, select, ppoll and pselect wait with OBJECT_WAIT_UNLESS on the thread's count of handlers run - a handler run in ppoll/pselect's gap is EINTR, not waited through, and a wake with no handler run here is no longer EINTR; clib's `masked_wait_race` (400 rounds) | `ppoll-1` |
+| MaK-WSL, 2026-12-18: `irq-time-3` on `full-1219` (unmerged) - K282 step 3: interrupt time by kind (timer, serial, keyboard, device, reschedule, TLB, other) in every architecture's handler; host tests; a boot self-test that the split is the total to the nanosecond; the reply's words proposed in mail 383 | `irq-time-3` |
 
 ### Now: TheJat-WSL
 

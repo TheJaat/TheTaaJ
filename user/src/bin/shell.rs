@@ -1997,6 +1997,15 @@ impl Shell {
             let more = if there as usize > per_cpu.len() { alloc::format!(", and {} more CPUs", there as usize - per_cpu.len()) } else { alloc::string::String::new() };
             say!(self, "interrupt handlers: {} in all ({}{more}), in no process's CPU above\n", millis(per_cpu.iter().sum()), each.join(", "));
         }
+        // The same time by kind (irq-time-3): what took it - the timer,
+        // the serial port, other CPUs' TLB shootdowns... The kinds with
+        // none are left out; the timer is always there.
+        if let Ok((_, _, Some(kinds))) = taaj::system_info_with_irq_sources(system, 0) {
+            let millis = |ns: u64| alloc::format!("{}.{:03} s", ns / 1_000_000_000, ns / 1_000_000 % 1000);
+            let named: alloc::vec::Vec<alloc::string::String> =
+                kinds.iter().zip(abi::irq_source::NAMES).filter(|(ns, name)| **ns > 0 || *name == "timer").map(|(&ns, name)| alloc::format!("{name} {}", millis(ns))).collect();
+            say!(self, "interrupt handlers by kind: {}\n", named.join(", "));
+        }
     }
 
     /// `poweroff`, `reboot`: asks init, which stops every service - this
