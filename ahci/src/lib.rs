@@ -1431,8 +1431,10 @@ impl<H: Hba> Disk<H> {
             // when the link next goes idle (`min_power`, device-idle-1).
             // Otherwise ASP is left as the firmware set it, as before
             // (Linux's med_power_with_dipm does the same) - unless this
-            // driver set it (`had_asp`): then cleared, as Linux's
-            // ahci_set_lpm clears it for the medium policies.
+            // driver set it (`had_asp`): then cleared, so balanced is
+            // partial-first again. (Linux's ahci_set_lpm keeps PxCMD.ASP
+            // for med_power_with_dipm and clears it only for
+            // min_power_with_partial; here the ASP is ours to undo.)
             let command = self.hba.read(at(port::CMD));
             let command = if had_asp && !slumber_first { command & !port::CMD_ASP } else { command };
             let asp = if slumber_first { port::CMD_ASP } else { 0 };

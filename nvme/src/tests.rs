@@ -1405,6 +1405,16 @@ fn a_profile_change_reaches_a_running_controller() {
     assert_eq!(sim.0.borrow().apst_sets, 6);
     disk.transfer(false, 3, 1).unwrap();
 
+    // A reset whose APST is refused (review of device-idle-2): the
+    // driver no longer counts the old table as given, so asking for it
+    // again sends it.
+    assert_eq!(disk.set_apst(Some((APST_LATENCY_MAX_US, false))), Ok(ApstChange::On(balanced)));
+    sim.0.borrow_mut().apsta = false; // refuses SET FEATURES APST now
+    disk.reset().unwrap();
+    sim.0.borrow_mut().apsta = true;
+    assert_eq!(disk.set_apst(Some((APST_LATENCY_MAX_US, false))), Ok(ApstChange::On(balanced)));
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&balanced[..]));
+
     // Off from the start and never on (nvme.apst=off): off again sends
     // nothing - the firmware's own setting is left, as at the start.
     let sim = machine();

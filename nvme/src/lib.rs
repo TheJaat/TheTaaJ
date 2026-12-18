@@ -1381,6 +1381,11 @@ impl<B: Bus> Disk<B> {
         self.create_io_queues()?;
         // Its features were reset with it: APST again, if it was on. A
         // refusal now leaves it off - the disk works without.
+        // The reset turned it off: until it is given again nothing holds
+        // a table (device-idle-2: else a later `set_apst` of the same
+        // table would send nothing and leave it off). The limit is kept,
+        // so the next reset tries again.
+        self.apst_given = None;
         if let Some((latency, no_deepest)) = self.apst_latency {
             let _ = self.enable_apst(latency, no_deepest);
         }

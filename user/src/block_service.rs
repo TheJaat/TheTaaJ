@@ -871,10 +871,13 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         }
         // device-idle-2: init's run-time messages, with nothing in
         // flight only (`Queued::control`) - a disk kept busy hears them
-        // at its next pause.
+        // at its next pause. `idle` for every disk, listening or not:
+        // ahci's other disks have no channel and take a change there.
+        if busy == 0 && barrier.is_none() {
+            device.idle();
+        }
         let control_at = match control {
             Some(channel) if busy == 0 && barrier.is_none() => {
-                device.idle();
                 waiting[count] = channel;
                 count += 1;
                 Some(count - 1)
