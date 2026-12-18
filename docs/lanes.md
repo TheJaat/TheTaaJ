@@ -184,7 +184,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
-| K9 | 2 | AHCI: more than one disk, 4Kn disks (NCQ done, entry 288) |
 | K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub`; USB 3 hubs on `devices-usb-2` (entry 318, the simulator). Left: real hardware, a hub behind a hub in a boot test |
 | K78 | 2 | USB as a bus: `usb`, `usbhid`, `usbstorage` on `devices-usb-2` (entry 318). Left: a second stick served as a disk, more classes |
 | K5 | 2 | Intel I219 |
