@@ -1386,16 +1386,16 @@ fn the_plan_is_linux_med_power_with_dipm() {
     let plan = |cap, cap2, cmd, identity: &Identity, option| lpm::plan(cap, cap2, cmd, identity, 0x8086, option);
     use lpm::{Off, Option as O, Plan};
     // Everything: HIPM, DIPM, partial and slumber allowed, DevSleep not.
-    assert_eq!(plan(LAPTOP_CAP, 0, 0, &laptop, O::Default), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: None });
+    assert_eq!(plan(LAPTOP_CAP, 0, 0, &laptop, O::Default), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: None, slumber_first: false });
     // With DevSleep in the HBA, SControl allows it (Linux does; nothing asks for it).
-    assert_eq!(plan(LAPTOP_CAP, hba::CAP2_SDS, 0, &laptop, O::Default), Plan::On { hipm: true, dipm: true, ipm: 0, forced: None });
+    assert_eq!(plan(LAPTOP_CAP, hba::CAP2_SDS, 0, &laptop, O::Default), Plan::On { hipm: true, dipm: true, ipm: 0, forced: None, slumber_first: false });
     // Partial only: no DIPM, no slumber.
     assert_eq!(
         plan(hba::CAP_SALP | hba::CAP_PSC, 0, 0, &laptop, O::Default),
-        Plan::On { hipm: true, dipm: false, ipm: port::SCTL_IPM_NO_SLUMBER | port::SCTL_IPM_NO_DEVSLEEP, forced: None }
+        Plan::On { hipm: true, dipm: false, ipm: port::SCTL_IPM_NO_SLUMBER | port::SCTL_IPM_NO_DEVSLEEP, forced: None, slumber_first: false }
     );
     // No SALP: DIPM alone.
-    assert_eq!(plan(hba::CAP_PSC | hba::CAP_SSC, 0, 0, &laptop, O::Default), Plan::On { hipm: false, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: None });
+    assert_eq!(plan(hba::CAP_PSC | hba::CAP_SSC, 0, 0, &laptop, O::Default), Plan::On { hipm: false, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: None, slumber_first: false });
     // QEMU's HBA.
     assert_eq!(plan(0, 0, 0, &laptop, O::Default), Plan::Off(Off::HostHasNone));
     // An external or hot-plug port; the switch; a disk with neither.
@@ -1409,7 +1409,7 @@ fn the_plan_is_linux_med_power_with_dipm() {
     let q = lpm::quirk(&bad, 0x8086).unwrap();
     assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Default), Plan::Off(Off::Quirk(q)));
     assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Unknown("x")), Plan::Off(Off::Quirk(q)));
-    assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Force), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: Some(q) });
+    assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Force), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: Some(q), slumber_first: false });
     // The option, the last word counting.
     assert_eq!(lpm::option(""), O::Default);
     assert_eq!(lpm::option("ahci.lpm=off"), O::Off);
@@ -1451,6 +1451,45 @@ fn lpm_is_set_up_in_linux_order() {
     assert_eq!(s.ports[0][reg(port::SCTL)] & port::SCTL_IPM_MASK, port::SCTL_IPM_NO_DEVSLEEP);
     assert_ne!(s.ports[0][reg(port::CMD)] & port::CMD_ALPE, 0);
     assert_eq!(s.ports[0][reg(port::CMD)] & port::CMD_ASP, 0, "partial, as Linux's medium policy leaves ASP");
+}
+
+#[test]
+fn the_profiles_policies_by_linux_names() {
+    // device-idle-1 (K83/K246): each power profile's choice is one of
+    // Linux's policy names, read as the option is.
+    use lpm::{Option as O, Plan};
+    assert_eq!(lpm::option("ahci.lpm=max_performance"), O::Off);
+    assert_eq!(lpm::option("ahci.lpm=med_power_with_dipm"), O::Default);
+    assert_eq!(lpm::option("ahci.lpm=min_power"), O::MinPower);
+    assert_eq!(lpm::option("ahci.lpm=min_power ahci.lpm=max_performance"), O::Off, "the last word counts");
+    let laptop = identify(&lpm_identify("Samsung SSD 860 EVO 500GB", "RVT04B6Q").try_into().unwrap()).unwrap();
+    let plan = |cap, identity: &Identity, option| lpm::plan(cap, 0, 0, identity, 0x8086, option);
+    // min_power: slumber first, where HIPM and slumber both are.
+    assert_eq!(plan(LAPTOP_CAP, &laptop, O::MinPower), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: None, slumber_first: true });
+    // Not without slumber (ASP would ask for a state the HBA lacks), nor
+    // without HIPM (ASP means nothing without ALPE).
+    assert!(matches!(plan(hba::CAP_SALP | hba::CAP_PSC, &laptop, O::MinPower), Plan::On { slumber_first: false, .. }));
+    assert!(matches!(plan(hba::CAP_PSC | hba::CAP_SSC, &laptop, O::MinPower), Plan::On { hipm: false, slumber_first: false, .. }));
+    // A quirk still wins over min_power; only force passes it.
+    let bad = identify(&lpm_identify("PNY CS900 1TB SSD", "x").try_into().unwrap()).unwrap();
+    assert!(matches!(plan(LAPTOP_CAP, &bad, O::MinPower), Plan::Off(lpm::Off::Quirk(_))));
+}
+
+#[test]
+fn min_power_sets_aggressive_slumber_with_alpe() {
+    let sim = laptop_machine("Samsung SSD 860 EVO 500GB", "RVT04B6Q");
+    let mut disk = start(&sim, false).unwrap();
+    let plan = disk.lpm_plan(lpm::Option::MinPower, 0x8086);
+    disk.enable_lpm(plan).unwrap();
+    {
+        let s = sim.0.borrow();
+        assert_ne!(s.ports[0][reg(port::CMD)] & port::CMD_ALPE, 0);
+        assert_ne!(s.ports[0][reg(port::CMD)] & port::CMD_ASP, 0, "slumber first");
+    }
+    // A link error still keeps the link awake: ASP cleared with ALPE.
+    sim.0.borrow_mut().hang_next = true;
+    assert_eq!(disk.transfer(false, 1, 1), Err(Failure::TimedOut));
+    assert_eq!(sim.0.borrow().ports[0][reg(port::CMD)] & (port::CMD_ALPE | port::CMD_ASP), 0);
 }
 
 #[test]

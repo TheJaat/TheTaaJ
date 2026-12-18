@@ -702,18 +702,29 @@ pub mod lpm {
     /// `ahci.lpm=` on the kernel's command line: `off` (Linux:
     /// `ahci.mobile_lpm_policy=1`, max_power), or `force` - on despite a
     /// quirk. Anything else: as if absent, given back to be said.
+    ///
+    /// The power profiles' policies (device-idle-1, K83/K246), by Linux's
+    /// names for them (`link_power_management_policy`), so each profile's
+    /// choice is a word the driver already reads (`devices::power`):
+    /// `max_performance` is `off`; `med_power_with_dipm` the default
+    /// (partial first: PxCMD.ASP left clear); `min_power` the same with
+    /// aggressive slumber (PxCMD.ASP set: an idle link goes straight to
+    /// slumber, deeper and slower to wake than partial).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Option<'a> {
         Default,
         Off,
         Force,
+        MinPower,
         Unknown(&'a str),
     }
 
     pub fn option(options: &str) -> Option<'_> {
         match options.split(' ').filter_map(|w| w.strip_prefix("ahci.lpm=")).last() {
             None => Option::Default,
-            Some("off") => Option::Off,
+            Some("off" | "max_performance") => Option::Off,
+            Some("med_power_with_dipm") => Option::Default,
+            Some("min_power") => Option::MinPower,
             Some("force") => Option::Force,
             Some(other) => Option::Unknown(other),
         }
@@ -849,8 +860,11 @@ pub mod lpm {
     pub enum Plan {
         Off(Off),
         /// ALPE on (HIPM); DIPM enabled on the disk; SControl's IPM bits
-        /// (the transitions not allowed); and the quirk overridden.
-        On { hipm: bool, dipm: bool, ipm: u32, forced: core::option::Option<&'static Quirk> },
+        /// (the transitions not allowed); the quirk overridden; and
+        /// `slumber_first`: PxCMD.ASP set (`min_power`, device-idle-1) -
+        /// only with HIPM (ASP means nothing without ALPE) and slumber
+        /// allowed (AHCI 1.3.1 3.3.7: ASP chooses slumber over partial).
+        On { hipm: bool, dipm: bool, ipm: u32, forced: core::option::Option<&'static Quirk>, slumber_first: bool },
     }
 
     /// The plan for one port: the HBA's CAP and CAP2, the port's PxCMD,
@@ -888,7 +902,8 @@ pub mod lpm {
         if !devsleep {
             ipm |= port::SCTL_IPM_NO_DEVSLEEP;
         }
-        Plan::On { hipm, dipm, ipm, forced }
+        let slumber_first = option == Option::MinPower && hipm && slumber;
+        Plan::On { hipm, dipm, ipm, forced, slumber_first }
     }
 }
 
@@ -1368,7 +1383,7 @@ impl<H: Hba> Disk<H> {
     /// then ALPE, then DIPM on. Only with nothing in flight (at the
     /// driver's start). On a failure, the link is put back awake.
     pub fn enable_lpm(&mut self, plan: lpm::Plan) -> Result<(), Failure> {
-        let lpm::Plan::On { hipm, dipm, ipm, .. } = plan else { return Ok(()) };
+        let lpm::Plan::On { hipm, dipm, ipm, slumber_first, .. } = plan else { return Ok(()) };
         let n = self.port;
         let at = move |offset| port::register(n, offset);
         if self.identity.dipm {
@@ -1378,8 +1393,13 @@ impl<H: Hba> Disk<H> {
         self.hba.write(at(port::SCTL), control | ipm);
         self.hba.write(at(port::SERR), port::SERR_PHYRDY_CHANGE);
         if hipm {
+            // ASP with ALPE, in one write: the HBA reads them together
+            // when the link next goes idle (`min_power`, device-idle-1).
+            // Otherwise ASP is left as the firmware set it, as before
+            // (Linux's med_power_with_dipm does the same).
             let command = self.hba.read(at(port::CMD));
-            self.hba.write(at(port::CMD), command | port::CMD_ALPE);
+            let asp = if slumber_first { port::CMD_ASP } else { 0 };
+            self.hba.write(at(port::CMD), command | port::CMD_ALPE | asp);
         }
         self.lpm = Some(dipm);
         if dipm {

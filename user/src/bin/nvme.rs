@@ -347,7 +347,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     // their deepest state, or not at all. The log says which applied.
     let option = nvme::apst_option(options);
     if let nvme::ApstOption::Unknown(word) = option {
-        println!("[nvme] APST: \"nvme.apst={word}\" is not known (off or force) - ignored");
+        println!("[nvme] APST: \"nvme.apst={word}\" is not known (off, force, or the longest wake in microseconds) - ignored");
     }
     // The machine's names, forwarded by init (dmi-quirks-1): some
     // quirks hold only on one machine.
@@ -356,7 +356,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let quirk = nvme::apst_quirk(info.vendor_id, info.device_id, disk.controller.vendor, disk.controller.model(), &dmi);
     let no_deepest = match nvme::apst_plan(option, quirk) {
         nvme::ApstPlan::OffByOption => {
-            println!("[nvme] APST: off (nvme.apst=off on the command line)");
+            println!("[nvme] APST: off (nvme.apst=off or 0 on the command line)");
             None
         }
         nvme::ApstPlan::OffByQuirk(q) => {
@@ -373,10 +373,13 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             Some(no_deepest.is_some())
         }
     };
-    match no_deepest.map(|no_deepest| disk.enable_apst(nvme::APST_LATENCY_MAX_US, no_deepest)) {
+    // The longest wake allowed: Linux's 100 ms, or the option's own
+    // (device-idle-1: a power profile's choice).
+    let latency = nvme::apst_latency(option);
+    match no_deepest.map(|no_deepest| disk.enable_apst(latency, no_deepest)) {
         None => {}
         Some(Ok(Some(table))) => println!("[nvme] APST: {}", nvme::ApstWords(&table, disk.controller.power_state_count)),
-        Some(Ok(None)) if disk.controller.apst => println!("[nvme] APST: no idle state wakes within {} ms: not used", nvme::APST_LATENCY_MAX_US / 1000),
+        Some(Ok(None)) if disk.controller.apst => println!("[nvme] APST: no idle state wakes within {}: not used", nvme::Wake(latency)),
         Some(Ok(None)) => println!("[nvme] APST: not offered by the controller ({} power state(s))", disk.controller.power_state_count),
         Some(Err(why)) => println!("[nvme] APST: {why} - the disk works without"),
     }

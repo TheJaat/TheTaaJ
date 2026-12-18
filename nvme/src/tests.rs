@@ -1318,3 +1318,31 @@ fn a_discard_deallocates_the_whole_blocks_inside_it() {
     disk.transfer(false, 0, 8).unwrap();
     assert_eq!(data(&mut disk, 8 * SECTOR), &before[..8 * SECTOR]);
 }
+
+#[test]
+fn the_longest_wake_is_an_option() {
+    // device-idle-1 (K83/K246): a number is the longest wake an idle
+    // state may take, in microseconds, as Linux's
+    // default_ps_max_latency_us; 0 is off; the last word counts.
+    assert_eq!(apst_option("nvme.apst=5000"), ApstOption::Latency(5000));
+    assert_eq!(apst_option("nvme.apst=0"), ApstOption::Off);
+    assert_eq!(apst_option("nvme.apst=force nvme.apst=250000"), ApstOption::Latency(250_000));
+    for bad in ["+5", "5ms", "", "99999999999", "-1"] {
+        let words = format!("nvme.apst={bad}");
+        assert_eq!(apst_option(&words), ApstOption::Unknown(bad), "{bad:?}");
+    }
+    assert_eq!(apst_latency(ApstOption::Latency(5000)), 5000);
+    for other in [ApstOption::Default, ApstOption::Force, ApstOption::Unknown("x")] {
+        assert_eq!(apst_latency(other), APST_LATENCY_MAX_US);
+    }
+    // A number leaves the quirks as the default does: a NoApst drive
+    // stays off, only `force` passes it.
+    assert_eq!(apst_plan(ApstOption::Latency(5000), None), ApstPlan::On { no_deepest: None, forced: None });
+    // The profiles' choices on the laptop's states: performance's 5 ms
+    // keeps PS4 (8 ms to wake) out, the saver's 250 ms keeps it in.
+    let states = laptop_states();
+    assert_eq!(apst_table(&states, apst_latency(apst_option("nvme.apst=5000")), false).unwrap()[3], 0);
+    assert_ne!(apst_table(&states, apst_latency(apst_option("nvme.apst=250000")), false).unwrap()[3], 0);
+    assert_eq!(Wake(100_000).to_string(), "100 ms");
+    assert_eq!(Wake(1500).to_string(), "1500 µs");
+}

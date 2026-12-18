@@ -322,14 +322,15 @@ fn dma_of(dma: Handle, physical: u64, size: Option<usize>) -> Result<Dma, i64> {
 /// A disk started on `port` (None: the first with a disk), said in the
 /// log as before.
 /// `ahci.lpm=` from the command line (ahci-alpm-1): 0 as given by
-/// default, 1 off, 2 force - set once in `main`, read by every disk's
-/// `start`.
+/// default, 1 off, 2 force, 3 min_power (device-idle-1) - set once in
+/// `main`, read by every disk's `start`.
 static LPM_OPTION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 fn lpm_option() -> ahci::lpm::Option<'static> {
     match LPM_OPTION.load(core::sync::atomic::Ordering::Relaxed) {
         1 => ahci::lpm::Option::Off,
         2 => ahci::lpm::Option::Force,
+        3 => ahci::lpm::Option::MinPower,
         _ => ahci::lpm::Option::Default,
     }
 }
@@ -341,7 +342,7 @@ fn start_lpm(disk: &mut ahci::Disk<Registers>, hba_vendor: u16) {
     let port = disk.port();
     let plan = disk.lpm_plan(lpm_option(), hba_vendor);
     match plan {
-        Plan::Off(Off::ByOption) => println!("[ahci] port {port}: link power management off (ahci.lpm=off on the command line)"),
+        Plan::Off(Off::ByOption) => println!("[ahci] port {port}: link power management off (ahci.lpm=off or max_performance on the command line)"),
         Plan::Off(Off::External) => println!("[ahci] port {port}: link power management off - a hot-plug or external port"),
         Plan::Off(Off::HostHasNone) => println!("[ahci] port {port}: link power management: the controller has no partial or slumber state"),
         Plan::Off(Off::NothingToUse) => println!("[ahci] port {port}: link power management: neither HIPM nor DIPM can be used"),
@@ -354,13 +355,16 @@ fn start_lpm(disk: &mut ahci::Disk<Registers>, hba_vendor: u16) {
                 ahci::lpm::When::AtiOrAmdHba => " behind an ATI or AMD controller",
             }
         ),
-        Plan::On { hipm, dipm, ipm, forced } => {
+        Plan::On { hipm, dipm, ipm, forced, slumber_first } => {
             if let Some(q) = forced {
                 println!("[ahci] port {port}: link power management forced on (ahci.lpm=force), though \"{}\" is known to fail with it", q.model);
             }
             match disk.enable_lpm(plan) {
                 Ok(()) => println!(
-                    "[ahci] port {port}: link power management on (Linux's med_power_with_dipm): HIPM {}, DIPM {}, partial {}, slumber {}",
+                    "[ahci] port {port}: link power management on (Linux's {}): HIPM {}, DIPM {}, partial {}, slumber {}",
+                    // The policy the plan came to (device-idle-1): min_power
+                    // only where slumber first could be set.
+                    if slumber_first { "min_power" } else { "med_power_with_dipm" },
                     if hipm { "on" } else { "off" },
                     if dipm { "on" } else { "off" },
                     if ipm & ahci::port::SCTL_IPM_NO_PARTIAL == 0 { "allowed" } else { "not" },
@@ -488,8 +492,9 @@ fn main() -> i64 {
                 let option = match ahci::lpm::option(words) {
                     ahci::lpm::Option::Off => 1,
                     ahci::lpm::Option::Force => 2,
+                    ahci::lpm::Option::MinPower => 3,
                     ahci::lpm::Option::Unknown(word) => {
-                        println!("[ahci] \"ahci.lpm={word}\" is not known (off or force) - ignored");
+                        println!("[ahci] \"ahci.lpm={word}\" is not known (off, force, max_performance, med_power_with_dipm or min_power) - ignored");
                         0
                     }
                     ahci::lpm::Option::Default => 0,

@@ -401,13 +401,17 @@ pub fn apst_quirk(pci_vendor: u16, pci_device: u16, vendor: u16, model: &str, dm
 
 /// `nvme.apst=` on the kernel's command line: `off` (Linux:
 /// `nvme_core.default_ps_max_latency_us=0`), or `force` - on despite a
-/// quirk (Linux: `nvme_core.force_apst=1`). Anything else: as if absent,
-/// with the word given back to be said.
+/// quirk (Linux: `nvme_core.force_apst=1`), or a number: the longest
+/// wake, in microseconds, an idle state may take (device-idle-1, K83/
+/// K246: Linux's `default_ps_max_latency_us`, 0 the same as `off`) -
+/// how the power profiles choose (`devices::power`). Anything else: as
+/// if absent, with the word given back to be said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApstOption<'a> {
     Default,
     Off,
     Force,
+    Latency(u32),
     Unknown(&'a str),
 }
 
@@ -417,7 +421,23 @@ pub fn apst_option(options: &str) -> ApstOption<'_> {
         None => ApstOption::Default,
         Some("off") => ApstOption::Off,
         Some("force") => ApstOption::Force,
+        // Digits only: "+5" or " 5" is no latency (u32's parse takes a
+        // leading '+'), and past u32 is refused, not cut.
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => match digits.parse() {
+            Ok(0) => ApstOption::Off,
+            Ok(us) => ApstOption::Latency(us),
+            Err(_) => ApstOption::Unknown(digits),
+        },
         Some(other) => ApstOption::Unknown(other),
+    }
+}
+
+/// The longest wake an idle state may take under `option`: its own
+/// number, else Linux's default (`APST_LATENCY_MAX_US`).
+pub fn apst_latency(option: ApstOption) -> u32 {
+    match option {
+        ApstOption::Latency(us) => us,
+        _ => APST_LATENCY_MAX_US,
     }
 }
 
@@ -511,6 +531,20 @@ pub fn apst_table(states: &[PowerState], latency_max_us: u32, no_deepest: bool) 
         target = Some((state as u64) << 3 | idle_ms << 8);
     }
     target.map(|_| table)
+}
+
+/// A wake latency for the log (device-idle-1): whole milliseconds as
+/// "100 ms" (the line Linux's default always gave), else microseconds.
+pub struct Wake(pub u32);
+
+impl core::fmt::Display for Wake {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if self.0 % 1000 == 0 {
+            write!(f, "{} ms", self.0 / 1000)
+        } else {
+            write!(f, "{} µs", self.0)
+        }
+    }
 }
 
 /// The table in words, for the log: `PS0-PS2 to PS3 after 2 ms; PS3 to
