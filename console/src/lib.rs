@@ -533,6 +533,16 @@ impl History {
         ((self.words[start] & reflow::LENGTH) as usize).min(MAX_COLUMNS)
     }
 
+    /// Whether the line `back` lines up goes on in the next (term-19's
+    /// mark): false for a line there is not.
+    fn continues(&self, back: usize) -> bool {
+        if back == 0 || back > self.len() {
+            return false;
+        }
+        let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
+        self.words[start] & reflow::CONTINUES != 0
+    }
+
     /// A cell of the line `back` lines up (1 the newest), as stored: a
     /// blank past its end, or for a line there is not.
     fn cell(&self, back: usize, column: usize) -> (u32, u32) {
@@ -1680,20 +1690,93 @@ impl Grid {
         (back, line + back - history)
     }
 
-    /// Every place `needle` starts on line `line` (`lines`), as `find`
-    /// matches it (term-10, K274: every match shown while searching):
-    /// each column given to `found`, in order; matches may overlap ("aa"
-    /// in "aaa" twice). No memory taken: the kernel's console uses this
-    /// crate too.
-    pub fn matches_on(&self, needle: &[char], line: usize, mut found: impl FnMut(usize)) {
-        let columns = self.columns;
-        if needle.is_empty() || needle.len() > columns || line >= self.lines() {
+    /// If line `line` (`lines`) goes on in the next - a line longer than
+    /// the screen is wide, wrapped (term-19's marks, on the screen and in
+    /// the history) - how many of its cells are its text: a wrapped row
+    /// keeps its blanks, they are text in the middle of its line. None
+    /// for a line that ends (and for the last line, which has no next).
+    fn goes_on(&self, line: usize) -> Option<usize> {
+        let history = self.history_len();
+        if line + 1 >= history + self.rows {
+            return None;
+        }
+        if line < history {
+            let back = history - line;
+            self.history.continues(back).then(|| self.history.line_len(back))
+        } else {
+            let row = line - history;
+            (self.wrapped[row] != 0).then(|| (self.wrapped[row] as usize - 1).min(self.columns))
+        }
+    }
+
+    /// The cells of line `line` a match may start at: its text if it goes
+    /// on, else the whole width.
+    fn starts(&self, line: usize) -> usize {
+        self.goes_on(line).unwrap_or(self.columns)
+    }
+
+    /// The place `column` cells into line `line`, read on into the next
+    /// line where a line goes on (K274: a match may run across a wrap):
+    /// None past the width of a line that ends.
+    fn walk(&self, mut line: usize, mut column: usize) -> Option<(usize, usize)> {
+        loop {
+            match self.goes_on(line) {
+                // `goes_on` is None for the last line, so this ends.
+                Some(text) if column >= text => {
+                    column -= text;
+                    line += 1;
+                }
+                None if column >= self.columns => return None,
+                _ => return Some((line, column)),
+            }
+        }
+    }
+
+    /// Whether `needle` is at `column` of line `line`, running on across
+    /// a wrap - ASCII's letters matched whatever their case.
+    fn matches_at(&self, needle: &[char], line: usize, column: usize) -> bool {
+        let same = |a: char, b: char| a == b || a.to_ascii_lowercase() == b.to_ascii_lowercase();
+        needle.iter().enumerate().all(|(k, &c)| self.walk(line, column + k).is_some_and(|(l, at)| same(self.line_at(l, at), c)))
+    }
+
+    /// The place of the last cell of a match of `length` cells found at
+    /// `column` of line `line` (`find`'s): on a later line if it runs
+    /// across a wrap. For selecting it whole.
+    pub fn match_end(&self, line: usize, column: usize, length: usize) -> (usize, usize) {
+        self.walk(line, column + length.max(1) - 1).unwrap_or((line, self.columns.saturating_sub(1)))
+    }
+
+    /// Every match of `needle` that is on line `line` (`lines`), as
+    /// `find` matches (term-10, K274: every match shown while searching):
+    /// each given to `found` as its cells on this line, `start..end`, and
+    /// whether it began on a line above that goes on into this one (a
+    /// match across a wrap is given on each of its lines; counted once,
+    /// where it begins). Matches may overlap ("aa" in "aaa" twice). No
+    /// memory taken: the kernel's console uses this crate too.
+    pub fn matches_on(&self, needle: &[char], line: usize, mut found: impl FnMut(usize, usize, bool)) {
+        let n = needle.len();
+        if n == 0 || line >= self.lines() {
             return;
         }
-        let same = |a: char, b: char| a == b || a.to_ascii_lowercase() == b.to_ascii_lowercase();
-        for column in 0..=columns - needle.len() {
-            if needle.iter().enumerate().all(|(k, &c)| same(self.line_at(line, column + k), c)) {
-                found(column);
+        let width = self.starts(line);
+        // Matches begun above: `before` is how many cells lie between the
+        // end of line `p` and the start of this one. A match at `s` of
+        // line `p` has `text - s + before` cells above this line.
+        let (mut p, mut before) = (line, 0usize);
+        while p > 0 && before < n {
+            let Some(text) = self.goes_on(p - 1) else { break };
+            p -= 1;
+            for s in text.saturating_sub(n - before)..text {
+                let above = text - s + before;
+                if above < n && self.matches_at(needle, p, s) {
+                    found(0, (n - above).min(width), true);
+                }
+            }
+            before += text;
+        }
+        for s in 0..width {
+            if self.matches_at(needle, line, s) {
+                found(s, (s + n).min(width), false);
             }
         }
     }
@@ -1702,39 +1785,39 @@ impl Grid {
     /// it starts at, searching from just before `from` towards the
     /// oldest text (`older`), or from just after it towards the newest -
     /// ASCII's letters matched whatever their case. A `from` past the
-    /// last line starts at the very end. A match lies within one line (a
-    /// line longer than the screen is wide is several). None if it is
-    /// nowhere further: the search does not wrap round, so that "no
-    /// more" can be said.
+    /// last line starts at the very end; a `from` column of usize::MAX
+    /// going on starts at its line's first column. A match may run across
+    /// a wrap into the next line where a line goes on (a line longer than
+    /// the screen is wide), not across a line's real end. None if it is
+    /// nowhere further: the search does not wrap round, so that "no more"
+    /// can be said.
     pub fn find(&self, needle: &[char], from: (usize, usize), older: bool) -> Option<(usize, usize)> {
-        let (lines, columns) = (self.lines(), self.columns);
-        if needle.is_empty() || needle.len() > columns {
+        let lines = self.lines();
+        if needle.is_empty() {
             return None;
         }
-        let same = |a: char, b: char| a == b || a.to_ascii_lowercase() == b.to_ascii_lowercase();
-        let here = |line: usize, column: usize| (0..needle.len()).all(|k| same(self.line_at(line, column + k), needle[k]));
-        let last = columns - needle.len();
         let (from_line, from_column) = from;
         if older {
-            let (mut line, mut column) = if from_line >= lines { (lines - 1, last as isize) } else { (from_line, from_column.min(last + 1) as isize - 1) };
+            // `column`: the columns before it are left to look at.
+            let (mut line, mut column) = if from_line >= lines { (lines - 1, self.starts(lines - 1)) } else { (from_line, from_column.min(self.starts(from_line))) };
             loop {
-                while column >= 0 {
-                    if here(line, column as usize) {
-                        return Some((line, column as usize));
-                    }
+                while column > 0 {
                     column -= 1;
+                    if self.matches_at(needle, line, column) {
+                        return Some((line, column));
+                    }
                 }
                 if line == 0 {
                     return None;
                 }
                 line -= 1;
-                column = last as isize;
+                column = self.starts(line);
             }
         } else {
-            let (mut line, mut column) = (from_line, from_column + 1);
+            let (mut line, mut column) = (from_line, from_column.wrapping_add(1));
             while line < lines {
-                while column <= last {
-                    if here(line, column) {
+                while column < self.starts(line) {
+                    if self.matches_at(needle, line, column) {
                         return Some((line, column));
                     }
                     column += 1;
@@ -3122,13 +3205,13 @@ mod tests {
         write(&mut g, "Aa aaa\r\nno");
         let needle: Vec<char> = "aa".chars().collect();
         let mut at = Vec::new();
-        g.matches_on(&needle, g.lines() - 3, |c| at.push(c));
+        g.matches_on(&needle, g.lines() - 3, |c, _, _| at.push(c));
         assert_eq!(at, [0, 3, 4], "any case, overlapping");
         at.clear();
-        g.matches_on(&needle, g.lines() - 2, |c| at.push(c));
+        g.matches_on(&needle, g.lines() - 2, |c, _, _| at.push(c));
         assert!(at.is_empty());
-        g.matches_on(&needle, 99, |c| at.push(c));
-        g.matches_on(&[], 0, |c| at.push(c));
+        g.matches_on(&needle, 99, |c, _, _| at.push(c));
+        g.matches_on(&[], 0, |c, _, _| at.push(c));
         assert!(at.is_empty(), "no line, no needle: nothing");
     }
 
@@ -3158,9 +3241,55 @@ mod tests {
         let ab: Vec<char> = "ab".chars().collect();
         assert_eq!(g.find(&ab, (usize::MAX, 0), true), Some((0, 6)));
         assert_eq!(g.find(&ab, (0, 6), true), Some((0, 3)));
-        // Nothing, or more than a line, is never found.
+        // Nothing, or more than a line that ends, is never found.
         assert_eq!(g.find(&[], (0, 0), false), None);
         assert_eq!(g.find(&['x'; 13], (0, 0), false), None);
+    }
+
+    /// K274: a long line the width wrapped is searched as one - from the
+    /// history into the screen and between the screen's rows - but a
+    /// match never runs across a line's real end.
+    #[test]
+    fn a_search_runs_across_a_wrapped_line() {
+        let mut g = grid(10, 3);
+        // "aaaaaaaa/usr/lib/thing" wraps into three rows; with "one" and
+        // "end", five lines on three rows: "one" and the long line's first
+        // row go into the history (it marked as going on).
+        write(&mut g, "one\r\naaaaaaaa/usr/lib/thing\r\nend");
+        assert_eq!(g.lines(), 5);
+        assert_eq!(g.history_len(), 2);
+        let chars = |t: &str| t.chars().collect::<Vec<char>>();
+        // From the history's last line into the screen's first row.
+        let usr = chars("/USR/lib");
+        assert_eq!(g.find(&usr, (usize::MAX, 0), true), Some((1, 8)));
+        assert_eq!(g.find(&usr, (0, 0), false), Some((1, 8)));
+        assert_eq!(g.match_end(1, 8, usr.len()), (2, 5), "its last cell on the next line");
+        // Between two of the screen's rows.
+        let thing = chars("thing");
+        assert_eq!(g.find(&thing, (0, usize::MAX), false), Some((2, 7)));
+        assert_eq!(g.match_end(2, 7, thing.len()), (3, 1));
+        // Longer than the screen is wide, across all three rows.
+        let whole = chars("aaaaaaaa/usr/lib/thing");
+        assert_eq!(g.find(&whole, (usize::MAX, 0), true), Some((1, 0)));
+        assert_eq!(g.match_end(1, 0, whole.len()), (3, 1));
+        // Each line's piece, counted where it begins.
+        let mut on = |line: usize, needle: &[char]| {
+            let mut at = Vec::new();
+            g.matches_on(needle, line, |start, end, above| at.push((start, end, above)));
+            at
+        };
+        assert_eq!(on(1, &usr), [(8, 10, false)]);
+        assert_eq!(on(2, &usr), [(0, 6, true)]);
+        assert_eq!(on(2, &thing), [(7, 10, false)]);
+        assert_eq!(on(3, &thing), [(0, 2, true)]);
+        assert_eq!(on(3, &whole), [(0, 2, true)]);
+        assert_eq!(on(2, &whole), [(0, 10, true)]);
+        // Not across a real end: "one" ends, the long line is the next.
+        assert_eq!(g.find(&chars("onea"), (usize::MAX, 0), true), None);
+        assert_eq!(g.find(&chars("ngend"), (usize::MAX, 0), true), None);
+        assert!(on(4, &chars("gend")).is_empty());
+        // Going on from usize::MAX starts at the line's first column.
+        assert_eq!(g.find(&chars("one"), (0, usize::MAX), false), Some((0, 0)));
     }
 
     #[test]
