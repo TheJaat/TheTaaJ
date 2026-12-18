@@ -24,7 +24,9 @@ Linux gives every program its CPU's features in two words of the auxiliary vecto
 
 ## Bugs
 
-None found. Review checks: all 32 AT_HWCAP and 7 AT_HWCAP2 bits used, and each one's ID register field and value, against Linux's `arch/arm64/include/uapi/asm/hwcap.h` and `Documentation/arch/arm64/elf_hwcaps.rst` as they are on master (2026-12-18): all agree (the document's `== 0b0010` is a level, implied by any higher one - hence `>=`; FP and AdvSIMD are signed, 0xF "none"); the header's names against the kernel's table, by script; the x86 word against what `cpuid` says in the same program (ground2).
+1. **ground2 wanted one check more than it has (round 44).** Evidence: ground2-64-test and aarch64-ground2-test failed `the 89 checks in ground2.c did not all pass`, while the program itself said `ground2: 88 checks, all passed` on both. Cause: the test counts the checks by grepping `check(` in ground2.c, and the new check's comment said "One check( line for both". Fix: the comment reworded; the count is 88 again. Proof: the test's own count (`grep -c 'check('` less the rest) gives 88; round 45's ground2 runs (below).
+
+No bug in the code itself. Review checks: all 32 AT_HWCAP and 7 AT_HWCAP2 bits used, and each one's ID register field and value, against Linux's `arch/arm64/include/uapi/asm/hwcap.h` and `Documentation/arch/arm64/elf_hwcaps.rst` as they are on master (2026-12-18): all agree (the document's `== 0b0010` is a level, implied by any higher one - hence `>=`; FP and AdvSIMD are signed, 0xF "none"); the header's names against the kernel's table, by script; the x86 word against what `cpuid` says in the same program (ground2).
 
 ## Tests
 
