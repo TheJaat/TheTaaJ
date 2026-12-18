@@ -170,8 +170,13 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
     // asked again of the one there now - and what was kept from the old
     // one let go: a memory store started again stamps from the start.
     if let Err(ImageError::Stat(FileError::Unreachable(crate::Error::PeerClosed))) = image {
+        // Let go before the new service is kept for others to use: a
+        // thread that found it there could otherwise be served an image
+        // of the old one's (images-1's review). Nothing of the old one's
+        // can be kept meanwhile: it has ended, so no STAT through it
+        // succeeds.
+        IMAGES.lock().clear();
         if let Some(again) = kept_again(Kept::Files, files_kept) {
-            IMAGES.lock().clear();
             files = Files::new(again);
             path = find(&files);
             image = crate::images::image(&IMAGES, &files, &path);

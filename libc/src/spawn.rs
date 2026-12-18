@@ -163,6 +163,15 @@ static NEXT_ID: AtomicI32 = AtomicI32::new(2);
 /// (a mount, `chdir`), the images go.
 static IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mutex::new(taaj::images::Images::new());
 
+/// How many of this process's starts were served from a kept image
+/// (images-1): for schedbench's `images` check, which must see a start
+/// served so, and the start after a file's change not. TheTaaJ's own,
+/// not POSIX.
+#[no_mangle]
+pub extern "C" fn __taaj_spawn_images_hits() -> u64 {
+    IMAGES.lock().hits()
+}
+
 fn children<R>(f: impl FnOnce(&mut Vec<(c_int, Handle)>) -> R) -> R {
     f(&mut CHILDREN.lock())
 }

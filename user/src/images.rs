@@ -11,14 +11,21 @@
 //! object can be handed out again, as a new handle, for as long as the
 //! file is unchanged.
 //!
-//! **Unchanged** is the file service's own test for its copies
-//! (fileserver's `mapcache`): the path, the change stamp - a number
-//! that only grows, given at every change - and the size; here the
-//! change time too, which comes in the same STAT reply, so that two
-//! stores whose stamps happen to agree at one path (one disk unmounted,
-//! another mounted there) are still told apart. A file with stamp 0 -
-//! one the store never stamped - is never kept. The STAT is made at
-//! every start, as the size was asked before; only the read is saved.
+//! **Unchanged**: the same path, change stamp, size and change time,
+//! on the same TaajFS volume - and only TaajFS's files are kept. Its
+//! stamp is one counter for the whole volume, given at every change and
+//! never set back, so a file with the same stamp is the same file. Other
+//! stores' stamps are not that (images-1's review): ext4's is the
+//! modification time, which `touch -r`, tar or a copy keeping times set
+//! back, with whole seconds on old inodes; FAT's and exFAT's are the
+//! time to 2 seconds for a file not written since the mount; packages'
+//! restart at 1 with their service; the memory store's restart with
+//! it. (The file service's own `mapcache` can use such stamps because
+//! it also hears every change, removal and rename; a spawner does not.)
+//! TaajFS is told by its volume id (SPACE, TaajFS version 20 on), which
+//! is part of the key: two TaajFS disks mounted at one path in turn are
+//! told apart too. The STAT and the SPACE are asked at every start (the
+//! size was asked before); only the read is saved.
 //!
 //! **And the priority it was made at.** The kernel gives a program
 //! started from an object its maker's priority, taken when the object
@@ -40,7 +47,13 @@
 //! by its generation: what that start read is then handed out, not kept.
 //!
 //! **Bounded**: at most ENTRIES files, each at most ENTRY_MAX bytes, and
-//! TOTAL in all, the least recently started let go first. Programs are
+//! TOTAL in all, the least recently started let go first. And by the
+//! spawner's own memory limit: a kept object stays counted against its
+//! maker (MEMORY_CREATE), so the kept images may take at most an eighth
+//! of the room the spawner has left under its limit, and an object that
+//! does not fit for want of memory lets every kept image go and is made
+//! again - a spawner under a tight limit gets back what it had before
+//! (images-1's review). Programs are
 //! small (2026-12-18: of 190, the median 47 KB, nine in ten under
 //! 490 KB, the biggest 1.8 MB), so this holds nearly every program one
 //! process starts again, and at most TOTAL bytes stay held after their
@@ -76,13 +89,15 @@ pub struct Version {
     pub time: u64,
     /// The spawner's priority (SCHED_GET's level), None if not known.
     pub priority: Option<u64>,
+    /// The TaajFS volume it is on; None for any other store.
+    pub volume: Option<[u8; fileserver::protocol::VOLUME_ID_BYTES]>,
 }
 
 impl Version {
-    /// Whether an image of this version may be kept: the store stamped
-    /// it, it is not too big, and its priority is known.
+    /// Whether an image of this version may be kept: on TaajFS, stamped,
+    /// not too big, and its priority known.
     pub fn keepable(&self) -> bool {
-        self.stamp != 0 && self.size <= ENTRY_MAX && self.priority.is_some()
+        self.volume.is_some() && self.stamp != 0 && self.size <= ENTRY_MAX && self.priority.is_some()
     }
 }
 
@@ -108,6 +123,9 @@ pub struct Images {
     /// Counts the clears: a start that saw another number when it began
     /// does not keep what it read.
     generation: u64,
+    /// Starts served from a kept image, for the tests (schedbench's
+    /// `images`, through libc's `__taaj_spawn_images_hits`).
+    hits: u64,
     namespace: Option<Weak<Files>>,
 }
 
@@ -119,7 +137,7 @@ impl Default for Images {
 
 impl Images {
     pub const fn new() -> Images {
-        Images { entries: Vec::new(), bytes: 0, clock: 0, generation: 0, namespace: None }
+        Images { entries: Vec::new(), bytes: 0, clock: 0, generation: 0, hits: 0, namespace: None }
     }
 
     /// Lets every kept image go (the caller's namespace was replaced, or
@@ -148,6 +166,11 @@ impl Images {
         (self.entries.len(), self.bytes)
     }
 
+    /// How many starts were served from a kept image.
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
     /// A new handle to the image kept for `path` at `version`, if there
     /// is one. One kept for another version is let go: the file changed.
     fn lookup(&mut self, path: &str, version: Version) -> Option<Handle> {
@@ -159,14 +182,18 @@ impl Images {
         self.clock += 1;
         self.entries[at].used = self.clock;
         // A handle table full: read it again, as before there was a cache.
-        crate::duplicate(self.entries[at].memory, GIVEN).ok()
+        let given = crate::duplicate(self.entries[at].memory, GIVEN).ok();
+        self.hits += u64::from(given.is_some());
+        given
     }
 
     /// Keeps `memory` (just read and sealed) for `path` at `version`, if
     /// it may be kept: the handle to hand out, a new one to the same
     /// object - or `memory` itself, if it is not kept.
-    fn keep(&mut self, path: &str, version: Version, memory: Handle, generation: u64) -> Handle {
-        if generation != self.generation || !version.keepable() {
+    /// `room`: what the spawner has left under its memory limit, with
+    /// this object already counted.
+    fn keep(&mut self, path: &str, version: Version, memory: Handle, generation: u64, room: u64) -> Handle {
+        if generation != self.generation || !version.keepable() || version.size > room / 8 {
             return memory;
         }
         let Ok(given) = crate::duplicate(memory, GIVEN) else {
@@ -175,7 +202,8 @@ impl Images {
         if let Some(at) = self.entries.iter().position(|image| image.path == path) {
             self.forget(at);
         }
-        while !self.entries.is_empty() && (self.entries.len() >= ENTRIES || self.bytes + version.size > TOTAL) {
+        let most = TOTAL.min(room / 8);
+        while !self.entries.is_empty() && (self.entries.len() >= ENTRIES || self.bytes + version.size > most) {
             let oldest = self.entries.iter().enumerate().min_by_key(|(_, image)| image.used).map_or(0, |(at, _)| at);
             self.forget(oldest);
         }
@@ -222,7 +250,9 @@ pub fn image(cache: &Mutex<Images>, files: &Files, path: &str) -> Result<(Handle
     if size == 0 || size > abi::PROGRAM_IMAGE_MAX {
         return Err(ImageError::Size(size));
     }
-    let version = Version { size, stamp, time, priority: priority() };
+    // Kept only on TaajFS (above): asked only of a file that could be.
+    let volume = if stamp != 0 && size <= ENTRY_MAX { files.space(path).ok().and_then(|space| space.volume_id) } else { None };
+    let version = Version { size, stamp, time, priority: priority(), volume };
     let generation = {
         let mut images = cache.lock();
         if let Some(memory) = images.lookup(path, version) {
@@ -230,7 +260,15 @@ pub fn image(cache: &Mutex<Images>, files: &Files, path: &str) -> Result<(Handle
         }
         images.generation
     };
-    let memory = crate::memory_create(size).map_err(|_| ImageError::Memory)?;
+    // No memory for it: the kept images are this spawner's too - let go,
+    // and asked once more.
+    let memory = match crate::memory_create(size) {
+        Ok(memory) => memory,
+        Err(_) => {
+            cache.lock().clear();
+            crate::memory_create(size).map_err(|_| ImageError::Memory)?
+        }
+    };
     // Made at the priority asked above? If it changed meanwhile, the
     // object's is not known for sure: handed out, not kept.
     let version = if priority() == version.priority { version } else { Version { priority: None, ..version } };
@@ -248,5 +286,6 @@ pub fn image(cache: &Mutex<Images>, files: &Files, path: &str) -> Result<(Handle
     if crate::memory_seal(memory).is_err() {
         return Ok((memory, size));
     }
-    Ok((cache.lock().keep(path, version, memory, generation), size))
+    let room = crate::memory_limit(0).saturating_sub(crate::memory_used());
+    Ok((cache.lock().keep(path, version, memory, generation, room), size))
 }
