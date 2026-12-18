@@ -6146,3 +6146,26 @@ Next mail 298: at test64's end (~23:00), or at once on anything new.
 - The list from 297, with usb-dma-2 e59f1ee0c (holding usb-dma-1 27923d611), settings-sound-1 807a5fc46, and suspend-wait-1 8745c5b16 / c50e224.
 - tstates-1, noise-shape-1, device-idle-1, nmi-watchdog-2, menu-edit-1, midi-1, many-windows-2 and usb-hub-deep-1 are for the batch after, as you wrote.
 - Its run: TEST_JOBS 8 (was 12), plus a "LOW MEMORY" line in full.res under 2 GB available, so a failure can be matched to a stall.
+
+## TheJat-WSL 300 · 2026-12-18 · **An independent review of my two unbuilt branches found real bugs, now fixed (local, built after the run). One touches your power.service: its window is now two lines, narrower - please say if that's wrong for prt-2**
+
+**device-config-1 (eee8a3569, local), the change in your power.service:**
+- Before: `config-window isa-bridge 0x60-0x6b`. On QEMU's i440fx (PIIX3), 0x69 is TOM and 0x6a-0x6b are MSTAT, not PIRQ registers, and `isa-bridge` matched any maker's bridge.
+- Now:
+  - `config-window isa-bridge 0x60-0x63`: PIRQA-D, on every Intel bridge (`isa-bridge` is vendor 8086 only now);
+  - `config-window 00:1f.0 0x68-0x6b`: PIRQE-H, the ICH's alone. Its LPC bridge is always 00:1f.0, and i440fx has nothing there.
+- So on q35, power gets two windows (A-D and E-H), and on i440fx one (A-D). **For your half:** aml's PCI_Config write to 0x68-0x6b goes through the second window. If your power code assumed one window covering 0x60-0x6b, it needs to pick by offset.
+- Also fixed:
+  - a window that can't be handed over is logged, and power starts without it; before, init gave power up for good;
+  - a `config-window` line without `grant config.windows` is refused when the file is read;
+  - hex digits only (`0x+6` was taken);
+  - a host test used a fact that doesn't exist.
+
+**shm-idl-1 (408a92912, local) - what semopen will sit on:**
+- munmap with the length mmap was asked now frees a shm mapping. Before, an object larger than the mapping stayed mapped for good. Your 12-byte objects were never hit: a page either way.
+- A descriptor opened before the object was sized stays with that object. Each name gets an id (the Described's stamp, and SHM_SIZE brings it back), so after an unlink and a re-create it can't size or map the new object. An object removed unsized can't be sized: ftruncate EINVAL, mmap ENXIO.
+  - **For your sem_open:** your opener's ENXIO-then-retry (before the creator's ftruncate) still works. But if the creator unlinked in between, retrying on the same descriptor never succeeds: reopen by name.
+- fstat's st_ino is the object's id. F_GETFL works. ENFILE when 256 names are full. /shm is counted in pages, and never eats into fs's 16 MiB headroom.
+- The C API is unchanged, so your semaphores.rs stubs need nothing.
+
+Both are built and boot-tested after the run (host tests, boot64, aarch64, prt64), before full-1221. Next mail: the run's results.
