@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal};
+use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -969,11 +969,27 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         let done = acpi_power::to_sleep(&mut f.aml, &mut f.machine, &f.powered, 3);
         say_done("before the sleep", &done);
         let wakes = acpi_power::wake_gpes(&f.powered, 3);
+        // Each one's status cleared first (wake-why-1): what is set after
+        // the wake is then this wake's (`acpi_wake`).
+        for &n in &wakes {
+            f.gpes.clear(&mut f.machine.ports, n);
+        }
         let armed = wakes.iter().filter(|&&n| f.gpes.set_enabled(&mut f.machine.ports, n, true)).count();
         if !wakes.is_empty() {
             println!("[power] suspend: {armed} of {} wake GPEs enabled", wakes.len());
         }
         say_steps("entering", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::entering(3)));
+    }
+    // PM1's wake bits cleared (wake-why-1), as ACPI asks before SLP_EN:
+    // read again after the wake, they say what woke it this time.
+    #[cfg(target_arch = "x86_64")]
+    let events = match way {
+        Way::Acpi(_, _, Some((events, _))) => Some(*events),
+        _ => None,
+    };
+    #[cfg(target_arch = "x86_64")]
+    if let Some(events) = &events {
+        acpi::clear_wake_status(&mut Ports, events);
     }
     println!("[power] suspend: to S3 (sleep type {}/{})", types.0, types.1);
     taaj::sleep(SAID);
@@ -993,6 +1009,22 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         }
     };
     println!("[power] suspend: awake after {slept} s");
+    // Why (wake-why-1, K18): PM1 status and the GPEs' read now, before
+    // anything clears them - arming the button again clears PWRBTN_STS,
+    // `rearm` every GPE's status.
+    #[cfg(target_arch = "x86_64")]
+    let pm1 = events.as_ref().map(|events| acpi::wake_status(&mut Ports, events));
+    #[cfg(not(target_arch = "x86_64"))]
+    let pm1: Option<u16> = None;
+    let why = match firmware.as_deref_mut() {
+        Some(f) => {
+            let set = f.gpes.set_status(&mut f.machine.ports);
+            let wakes: alloc::vec::Vec<(u32, alloc::string::String)> = f.powered.iter().filter_map(|d| d.wake.map(|(gpe, _)| (gpe, d.path.clone()))).collect();
+            acpi_wake::reason(pm1, &set, &wakes, &acpi_power::wake_gpes(&f.powered, 3))
+        }
+        None => acpi_wake::reason(pm1, &[], &[], &[]),
+    };
+    println!("[power] woke by: {}", why.describe());
     #[cfg(target_arch = "x86_64")]
     if let Way::Acpi(controls, _, button) = way {
         // The chipset was reset: ACPI mode and the button again.

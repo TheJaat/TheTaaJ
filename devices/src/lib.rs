@@ -38,6 +38,7 @@ pub mod acpi_lid;
 pub mod acpi_power;
 pub mod acpi_sleep;
 pub mod acpi_thermal;
+pub mod acpi_wake;
 pub mod suspend_hold;
 pub mod pin_retry;
 pub mod route_answer;

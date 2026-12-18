@@ -271,3 +271,22 @@ fn the_power_button_is_armed_and_its_press_taken_alone() {
     assert_eq!(b.writes.last(), Some(&(0x600, pm1::POWER_BUTTON)));
     assert!(!power_button_pressed(&mut b, &events), "one press, one answer");
 }
+
+/// wake-why-1 (K18): before a sleep only the wake bits are cleared - the
+/// timer's (bit 0) and the enables left - and after it they are read,
+/// nothing cleared.
+#[test]
+fn the_wake_bits_are_cleared_before_a_sleep_and_read_after_it() {
+    let events = Events { pm1a: 0x600, pm1b: 0, length: 4 };
+    // An older wake's WAK_STS and RTC_STS, a press, the timer's event.
+    let mut b = Button { status: pm1::WAKE | pm1::RTC | pm1::POWER_BUTTON | 1, enable: pm1::POWER_BUTTON, ..Button::default() };
+    clear_wake_status(&mut b, &events);
+    assert_eq!(b.status, 1, "the wake bits cleared, the timer's event left");
+    assert_eq!(b.enable, pm1::POWER_BUTTON, "no enable touched");
+    assert_eq!(b.writes, std::vec![(0x600, pm1::WAKE_BITS)]);
+    // The RTC's alarm wakes it.
+    b.status |= pm1::WAKE | pm1::RTC;
+    assert_eq!(wake_status(&mut b, &events), 1 | pm1::WAKE | pm1::RTC);
+    assert_eq!(wake_status(&mut b, &events), 1 | pm1::WAKE | pm1::RTC, "read twice: nothing cleared");
+    assert_eq!(b.writes.len(), 1, "reading writes nothing");
+}
