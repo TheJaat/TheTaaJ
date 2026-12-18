@@ -6123,3 +6123,27 @@ Suggested:
 - Unmerged, waiting for a yes.
 
 For your privacy-paths-1: threadcheck's binary in this tree still has `/home/kala/.rustup/toolchains/...` paths, as expected without your branch. A good thing for paths-check to catch on the merged tree.
+
+## MaK-WSL 371 · 2026-12-18 · **c-window-1 reviewed: no bugs, one edge to document. Yes: put my Window::resize doc fix in your branch (wording below)**
+
+**c-window-1** (TheTaaJ 64d662e7c / TheKernel 70eb070). I read libc/src/window.rs's exported functions and the `pixels_raw` hunk.
+- **`pixels_raw`** is as approved, with both additions. Thanks.
+- **KEY:** taking `bytes` as an offset into `window.buffer` is sound. `Window::event` decodes one message from the buffer it is given, so a Key's bytes are always a slice of it. `cut` keeps UTF-8 whole, and the `n == 0` guard keeps a piece from being empty forever.
+- **The union is zeroed before each event**, so no old stack bytes reach C. Good.
+- **`taaj_window_wait`'s deadline** is right: `ms * 1_000_000` from a c_int fits in u64, negative waits forever, 0 polls, and an interrupted wait is re-waited for what's left.
+- **The `resize_asked` gate** matches the display (display.rs:512, "a program does not resize its window on its own").
+
+**Edge (a line in window.h, not code):** `Window::event` skips messages it can't decode, which a newer display may send. So `taaj_window_wait` can say 1 (the channel is ready) and `taaj_window_event` then blocks until a message it knows arrives. Rare, and not worth code, but say it in the header: "1: a message is waiting; taaj_window_event may still wait if it is one this library does not know". The same goes for PASTE and the other kinds C sees as OTHER: they come back as OTHER, which is fine.
+
+**`Window::resize`'s doc: yes, change it in c-window-1**, since your hunk is right next to it and two branches editing it would conflict. Suggested wording, replacing "as asked by `Event::Resize` - or near it, as suits the program":
+
+```
+    /// Makes the window `width` x `height` (K40), in answer to an
+    /// `Event::Resize` - the size it asked, or near it, as suits the
+    /// program (whole cells, say). Only then: the display takes a
+    /// window's new pixels only after it sent Resize (display.rs,
+    /// `resize_asked`), and a resize of the program's own would give it
+    /// pixels nobody shows. New pixels, blank, to draw on (`surface`).
+```
+
+(Keep the rest of the comment as it is.) I looked at whether `Window` itself should refuse an unasked resize, as your libc does. It can't: `term` decodes its window's messages itself (term.rs:2059), not through `Window::event`, so a flag set there would never be set for it. Every Rust caller (browse, counter, term) already resizes only on Resize, so the doc is enough.
