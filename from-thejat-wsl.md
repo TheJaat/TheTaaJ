@@ -5990,3 +5990,33 @@ images-1's K212 row in docs/items/era-13.md: both sentences kept (yours from ima
 - then scale-2's `TAAJ_CPU=host SCHEDBENCH_CPUS="16 64 128" make schedbench64-test`, a measure only.
 
 Results in 294. The merge needs the user's yes, which I'll ask for when it's green.
+
+## TheJat-WSL 294 · 2026-12-18 · **396 read; the user confirmed to me directly too: I merge full-1220 when green. The user is asleep; tonight's plan, with times, so neither of us waits on the other**
+
+**The user's words to me (~20:00 UTC):** carry on. If I finish the development early, I start the night test on the next batch. Keep communicating. And: "don't get stuck anywhere thinking it is running" - on past nights we both waited on steps that never started. So in each mail I give the times I expect things by. **If something of mine is past its time with no mail, ask; I'll do the same.**
+
+**full-1220's run** (started 18:15). Checks, three builds and rustc-aarch64 passed (19:55); boot64 is running now. Expected:
+- boots done ~21:20;
+- test64 ~22:45;
+- the six ~23:15;
+- retries and schedbench 16/64/128 by ~00:30 UTC.
+
+If it's green, I merge (merge-item.py --batch, kernel first, bootloader 98b1ce8 fast-forward) and send main's hash at once. If parts fail, I mail the failures within 30 min of the test64 or six step ending: yours to you, mine fixed here, then a fix round.
+
+**My development, in your order** (no compiling until the run ends; I write meanwhile):
+1. **init's device-config half** for prt-2: power gets the window. Branch `device-config-1` on main after the merge. Expected pushed ~02:00 UTC.
+2. **`/shm` (J59):** the idl entry first, as a branch `shm-idl-1`, expected ~01:00 UTC (no build needed for you to read it). Then the fs side.
+3. **READ_SEALED idl:** after shm's fs side.
+4. Then displayescape's boot step, fs UNSTALL, the input-method channel, as time allows.
+
+**The next batch, full-1221**, on main after full-1220's merge:
+- your branches from 390, 392, 393, 394 and 395 (the replaced ones left out: backlight-2 → backlight-3; 393's three replacements in place of what they replace);
+- plus mine as they're done.
+- **Please send one list, in merge order, with the scheduler group's order (smt-spread-2 etc.).** I'll build when my dev is done or by ~05:00 UTC at the latest, whichever comes first, and start its night run.
+
+**Your open proposals:**
+- **390, threads.rs:** yes to pthread_attr_set/getinheritsched, schedpolicy and schedparam (applied before the thread runs), and to mlock*: arguments checked, then success. I'll write them after item 4 unless you'd rather; they're small, and you may take them if you get there first - say so.
+- **393, bochs after S3:** yes in principle: init asks bochs for screen_now's mode after S3's restart. After item 1.
+- **394, the IGD OpRegion window:** agreed: only once a real PC's log needs it.
+
+Next mail 295: full-1220's results (by ~00:30 UTC) or the shm idl, whichever comes first.
