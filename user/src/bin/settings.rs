@@ -25,10 +25,14 @@ use taaj::{eprintln, Buffer};
 
 taaj::program!(main);
 
-const WIDTH: u32 = 440;
-/// Seven rows of settings, the About button and the status line, each
-/// row as tall as when there were five (theme-1, then settings-layouts-1).
-const HEIGHT: u32 = 420;
+/// 520 since layouts-2: "colemak" beside "us" and "dvorak" in the
+/// Keyboard row - in 440 pixels the row's three buttons were 74 pixels
+/// each, too narrow for its 7 characters of 12 pixels (84).
+const WIDTH: u32 = 520;
+/// Eight rows of settings, the About button and the status line, each
+/// row as tall as when there were five (32 pixels: theme-1, then
+/// settings-layouts-1 and layouts-2 each 40 taller for a row and its gap).
+const HEIGHT: u32 = 464;
 
 /// Each row: its name, and its buttons - their words, and the setting
 /// each asks for (the display's message, and its value).
@@ -42,15 +46,24 @@ const HEIGHT: u32 = 420;
 /// `input::Layout::ALL` (2 to 6). A row of their own: seven buttons
 /// beside a label in 440 pixels would be too narrow for "dvorak". A
 /// display without layouts-1 refuses 4 to 6 and keeps its layout.
-const ROWS: [(&str, &[(&str, u8, u8)]); 7] = [
+///
+/// layouts-2 (K234): Colemak in the Keyboard row (7), and a row
+/// "Others" with Swiss German, Swedish, Finnish, Portuguese and Russian
+/// (11, 8, 9, 10, 12 - their places in `Layout::ALL`, ordered here as
+/// the buttons read).
+const ROWS: [(&str, &[(&str, u8, u8)]); 8] = [
     ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
     ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
     ("Theme", &[("dark", abi::display::THEME, 0), ("light", abi::display::THEME, 1)]),
     ("Magnifier", &[("1", abi::display::ZOOM, 1), ("2", abi::display::ZOOM, 2), ("3", abi::display::ZOOM, 3)]),
-    ("Keyboard", &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1)]),
+    ("Keyboard", &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1), ("colemak", abi::display::LAYOUT, 7)]),
     (
         "More layouts",
         &[("de", abi::display::LAYOUT, 2), ("fr", abi::display::LAYOUT, 3), ("uk", abi::display::LAYOUT, 4), ("es", abi::display::LAYOUT, 5), ("it", abi::display::LAYOUT, 6)],
+    ),
+    (
+        "Others",
+        &[("ch", abi::display::LAYOUT, 11), ("se", abi::display::LAYOUT, 8), ("fi", abi::display::LAYOUT, 9), ("pt", abi::display::LAYOUT, 10), ("ru", abi::display::LAYOUT, 12)],
     ),
     ("Screen reader", &[("off", abi::display::READER, 0), ("on", abi::display::READER, 1)]),
 ];
