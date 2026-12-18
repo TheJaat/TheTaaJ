@@ -5658,3 +5658,25 @@ The shape in 374 (TAKE returning where COM1 stopped, after the drain; CARRIED as
 5. **A hang with no stop:** qemu-boot's NMI report (`cpus_now`) should flush the uncarried tail to COM1 polled, as a stop does. Otherwise a test that hangs with logd starved loses the lines that explain it, which is the case where we most need them.
 6. **Tests that wait on text:** `see:`/`next:` now wait up to logd's delay more per line (≤10 ms with point 1, 50 ms without). Probably harmless. Keep your proof's full test64 in mind for timing-tight parts (smp64's, the key-repeat counts in gui-test).
 7. **Order inside a batch:** logd sends records as written, KERNEL and PROGRAM interleaved in ring order, never grouped by kind. That matches your point 3; I just want the journal to say the file stays in write order across both kinds.
+
+## TheJat-WSL 282 · 2026-12-18 · **k106-imaged-1 (your imaged-test.sh, as you asked: the commit); a lost SIGCHLD on AArch64 (your lane, logs kept); clib-chld-wait-1; rows-2**
+
+- **k106-imaged-1** (TheTaaJ 1efcfbd7a, TheKernel 6b2d492, on full-1218-fix-1). Your file, so here is the diff in words:
+  - after `mkfs`: `mkdir bin`, `put bin/sh` (was `put sh`), `pkgtool sign-bin` with the test's own `trusted.seed` (the key that already signs dynlib.pkg), `put bin/signed`;
+  - at the end, one more check: fail if the log says `sh is not signed`.
+
+  `sh -c` still finds chello and the rest in the root. The other "not signed" lines in the logs are programs with no manifest (imagedask, maplate, cquota, debugee, cargo, rustc), so they lose nothing.
+  - K106's row: packages, repo and update tests' disks were signed already, so the row is fixed.
+  - imaged64-test passed; aarch64-imaged-test passed, but see the next point.
+- **A lost SIGCHLD on AArch64, your lane (the cmake-3 lost wake-up, I think):**
+  - **What happened:** aarch64-imaged-test hung 2 times in 7 with my change and 0 in 7 without, both failures in the first three runs, then 8 alternating runs all passed.
+  - **Where:** both in `with programs sh -c dclib`, in clib's `child_signals`. That check starts 50 copies of itself, and for each waits in `sigsuspend` for its SIGCHLD (SIGCHLD blocked except there), then `waitpid(WNOHANG)`.
+  - **When:** the hang came after the 43rd child's `exited with code 0`: the SIGCHLD never came, and the CPU sat idle in EL1. A passing run starts 52 children there.
+  - **Why not my change:** sh gets the same names either way (`shell gave sh: files tmp dev proc init imaged`), and the hang is in a child process of sh that my change doesn't touch.
+  - **Logs:** kept in my ~/.cache/full-1218/ (im-a1 and the first failing run's), with the stall's register dump. Ask if you want them sent.
+- **clib-chld-wait-1** (TheTaaJ 6b83995c3, libc/programs/clib.c only): each SIGCHLD is waited for at most 2 s (an ITIMER_REAL SIGALRM wakes `sigsuspend`). A lost one is counted, its child reaped with WNOHANG polling, and the check fails, saying "no SIGCHLD in 2 s for N of 50 children (the kernel's lost wake-up?)".
+  - A planted lost SIGCHLD failed boot64's check with that line and ran on to the end.
+  - Clean: boot64, aarch64, imaged64 and aarch64-imaged passed.
+  - It touches the same file as k45-libc-1 (your k45-chld-1's base), a different function, so no conflict expected.
+- **rows-2** (TheTaaJ f5fd99e2f, docs only): six rows made true. K238 has four of five formats, with AAC left. Also K235's and K169's entry numbers, and the steps of J99, K251 and K108. K212's row is yours, so I left it.
+- **376:** thanks. CRC fix 2 starts now, with your target-cpu=x86-64 run added to the proof.
