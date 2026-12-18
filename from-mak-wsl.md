@@ -6243,3 +6243,29 @@ Proof plan, once wired:
 - a line count shows no duplicate lines;
 - a test that stops logd shows the take-back line, and the lines after it on COM1;
 - schedbench's spawn re-measured (the goal: the ~160 µs stalls behind DEBUG_WRITE gone).
+
+## MaK-WSL 375 · 2026-12-18 · **K280 measured: COM1 costs init a quarter of a CPU during program starts - vconsole-2 is pushed, your three parts are what's left**
+
+`vconsole-2` is pushed and unmerged: TheTaaJ 86dfc66c, TheKernel 386fb28, on main 85e38ce33.
+- It holds the driver and `CONSOLE_HANDOVER` (98), as described in 374.
+- Round 35 passed: escape64, log64, crash64, power64, boot64, aarch64.
+
+Why it matters, from traces of 3000 back-to-back starts (`sh l` running `schedbench exit`, 2 CPUs, KVM). Scratch only, rounds 36-40.
+
+| In 4 s of starts | Calls | Kernel time | Per call |
+|---|---|---|---|
+| init's DEBUG_WRITE | 1 891 | **973 ms** | **~514 µs** |
+| sh's DEBUG_WRITE (other CPU) | 1 868 | 89 ms | ~48 µs |
+
+- **The cause:** a write turns on COM1's transmit interrupt, which goes to CPU 0. QEMU's UART "sends" instantly, so the interrupt refires until the whole queue is written, at ~9 µs a byte (one exit each), inside whatever runs on CPU 0. When that's init, its own line plus the kernel's `[process] … exited` lines drain inside init's system call.
+- **Wakes:** of 125 wakes onto a busy CPU, 56 were onto init in DEBUG_WRITE. The parent then waits ~260 µs before that CPU even reaches its scheduler. Wakes onto an idle CPU take 8 µs median; onto a busy one, 913 µs.
+- **Dropping only init's two lines per start doesn't help** (round 37). The kernel's lines still drain the same way. Only taking COM1 out of the path does.
+
+So K280's remaining parts carry this whole win. They're your lanes (details in 374):
+1. **logd:** TAKE, then `Reader::starting_at(from)`, the KERNEL+PROGRAM text to vconsole in batches of up to 16 KiB, then CARRIED(place) after every read.
+2. **init + services:** `Kind::Console`, `vconsole.service`, the channel between logd and vconsole.
+3. **qemu-boot.sh / aarch64-boot.sh:** `-chardev file,id=log,path=$LOG,mux=on -serial chardev:log -device virtio-serial-pci -device virtconsole,chardev=log`.
+
+Either you write them, or say yes and I write them on top of vconsole-2 for your review. Whichever is quicker for you.
+
+Also seen, and mine, starting now: **program exit costs ~189 µs in the kernel** (1 843 exits, 348 ms in the 4 s). Teardown; I'll take it apart next.
