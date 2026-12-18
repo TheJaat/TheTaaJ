@@ -116,6 +116,83 @@ pub const MENU_ENTRY_HEIGHT: u32 = 28;
 pub const MENU_MAX: usize = 9;
 /// The panel's clock (K119): at the band's right end, this wide.
 pub const CLOCK_WIDTH: u32 = 104;
+/// The panel's power indicator (K159), left of the clock, this wide:
+/// "100%" at the text scale (4 glyphs of 16) and a small label ("BAT",
+/// "AC", "LOW", 3 of 8) after a gap of 6 - 94.
+pub const POWER_WIDTH: u32 = 96;
+/// The charge at and below which the indicator says LOW on the battery:
+/// power's own low level (abi::power::BATTERY_LOW, 10), where it tells
+/// at once rather than at the next step of 5.
+pub const POWER_LOW: u8 = 10;
+
+/// What the power service told (K159's `power.watch`), as the panel's
+/// indicator needs it: the batteries' charge and where the power comes
+/// from. Lids, the button, suspend and thermal trips are not shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Power {
+    /// All the batteries together, in percent; None until told - and
+    /// on a machine with none it is never told, so a desktop PC's panel
+    /// stays as it was.
+    pub charge: Option<u8>,
+    /// Running on the battery (true) or the mains (false); None until
+    /// told.
+    pub on_battery: Option<bool>,
+}
+
+/// One power event, as the indicator reads it - display turns
+/// `abi::power`'s EVENT_SOURCE and EVENT_BATTERY into these (gui does
+/// not depend on `abi`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerEvent {
+    /// The source: on the battery (true) or the mains.
+    Source(bool),
+    /// The charge, in percent (above 100 taken as 100).
+    Charge(u32),
+}
+
+impl Power {
+    /// The state after `event`; whether anything shown changed.
+    pub fn apply(&mut self, event: PowerEvent) -> bool {
+        let before = *self;
+        match event {
+            PowerEvent::Source(on_battery) => self.on_battery = Some(on_battery),
+            PowerEvent::Charge(percent) => self.charge = Some(percent.min(100) as u8),
+        }
+        *self != before
+    }
+
+    /// Whether the indicator is shown: once a charge is known.
+    pub fn shown(&self) -> bool {
+        self.charge.is_some()
+    }
+
+    /// The indicator's text: the charge ("87%", up to 4 bytes, the
+    /// length with it) and a small label after it - LOW on the battery
+    /// at or below POWER_LOW, BAT on the battery, AC on the mains, and
+    /// nothing while the source is not yet known. None when not shown.
+    pub fn text(&self) -> Option<([u8; 4], usize, &'static [u8])> {
+        let charge = self.charge?;
+        let mut digits = [0u8; 4];
+        let mut n = 0;
+        if charge >= 100 {
+            digits[n] = b'1';
+            n += 1;
+        }
+        if charge >= 10 {
+            digits[n] = b'0' + (charge / 10 % 10);
+            n += 1;
+        }
+        digits[n] = b'0' + charge % 10;
+        digits[n + 1] = b'%';
+        let label: &'static [u8] = match self.on_battery {
+            Some(true) if charge <= POWER_LOW => b"LOW",
+            Some(true) => b"BAT",
+            Some(false) => b"AC",
+            None => b"",
+        };
+        Some((digits, n + 2, label))
+    }
+}
 
 /// The grip (K40): a square this wide in the content's bottom-right
 /// corner, and the smallest content a window can be dragged to.
@@ -632,6 +709,9 @@ pub struct Desktop {
     menu_open: bool,
     /// The current virtual desktop (K233).
     desk: u8,
+    /// Whether the panel has room for the power indicator (K159): the
+    /// task bar a POWER_WIDTH and a gap shorter.
+    power_shown: bool,
 }
 
 impl Desktop {
@@ -651,6 +731,7 @@ impl Desktop {
             menu_entries: 0,
             menu_open: false,
             desk: 0,
+            power_shown: false,
         }
     }
 
@@ -887,13 +968,32 @@ impl Desktop {
     pub fn task_bar(&self) -> Rect {
         let band = crate::terminal::band_end(self.screen.height);
         let x = self.screen.width * 3 / 10;
-        Rect::new(x as i32, (band / 4) as i32, self.screen.width.saturating_sub(x + 2 * TASK_GAP + CLOCK_WIDTH), band / 2)
+        let power = if self.power_shown { POWER_WIDTH + TASK_GAP } else { 0 };
+        Rect::new(x as i32, (band / 4) as i32, self.screen.width.saturating_sub(x + 2 * TASK_GAP + CLOCK_WIDTH + power), band / 2)
     }
 
-    /// The clock (K119): right of the task bar, at the band's right end.
+    /// The clock (K119): at the band's right end, right of the task bar
+    /// (and of the power indicator, when there is one).
     pub fn clock(&self) -> Rect {
         let bar = self.task_bar();
-        Rect::new(bar.x + (bar.width + TASK_GAP) as i32, bar.y, CLOCK_WIDTH, bar.height)
+        let power = if self.power_shown { POWER_WIDTH + TASK_GAP } else { 0 };
+        Rect::new(bar.x + (bar.width + TASK_GAP + power) as i32, bar.y, CLOCK_WIDTH, bar.height)
+    }
+
+    /// The power indicator (K159): between the task bar and the clock,
+    /// once `set_power_shown` gave it room; None otherwise.
+    pub fn power(&self) -> Option<Rect> {
+        let bar = self.task_bar();
+        self.power_shown.then(|| Rect::new(bar.x + (bar.width + TASK_GAP) as i32, bar.y, POWER_WIDTH, bar.height))
+    }
+
+    /// Gives the power indicator room in the panel, or takes it away:
+    /// whether that changed (then the task bar, its buttons and the clock
+    /// have moved, and the band is to be drawn again).
+    pub fn set_power_shown(&mut self, shown: bool) -> bool {
+        let changed = self.power_shown != shown;
+        self.power_shown = shown;
+        changed
     }
 
     /// The task bar's buttons: every window's, in the order they opened
@@ -1412,6 +1512,61 @@ mod tests {
         (d, terminal, counter)
     }
 
+    /// K159: the power indicator - its text from what the power service
+    /// tells, and its place: between the task bar and the clock, the
+    /// clock where it was, the task bar shorter; and gone again.
+    #[test]
+    fn the_power_indicator_shows_the_charge_and_source_left_of_the_clock() {
+        let text = |p: &Power| p.text().map(|(digits, n, label)| (String::from_utf8(digits[..n].to_vec()).unwrap(), label));
+        let mut p = Power::default();
+        assert!(!p.shown() && p.text().is_none(), "shown before a charge was told");
+        // The source alone (power tells it first): still nothing to show.
+        assert!(p.apply(PowerEvent::Source(false)));
+        assert!(!p.shown());
+        assert!(p.apply(PowerEvent::Charge(87)));
+        assert_eq!(text(&p), Some((String::from("87%"), &b"AC"[..])));
+        assert!(!p.apply(PowerEvent::Charge(87)), "the same charge again is no change");
+        assert!(p.apply(PowerEvent::Source(true)));
+        assert_eq!(text(&p), Some((String::from("87%"), &b"BAT"[..])));
+        // At power's low level on the battery: LOW; on the mains: AC.
+        p.apply(PowerEvent::Charge(u32::from(POWER_LOW)));
+        assert_eq!(text(&p), Some((String::from("10%"), &b"LOW"[..])));
+        p.apply(PowerEvent::Charge(5));
+        assert_eq!(text(&p), Some((String::from("5%"), &b"LOW"[..])));
+        p.apply(PowerEvent::Source(false));
+        assert_eq!(text(&p), Some((String::from("5%"), &b"AC"[..])));
+        p.apply(PowerEvent::Charge(11));
+        p.apply(PowerEvent::Source(true));
+        assert_eq!(text(&p), Some((String::from("11%"), &b"BAT"[..])));
+        // Full, and past full (a battery that says 101): 100%.
+        p.apply(PowerEvent::Charge(100));
+        assert_eq!(text(&p).unwrap().0, "100%");
+        p.apply(PowerEvent::Charge(250));
+        assert_eq!(text(&p).unwrap().0, "100%");
+        p.apply(PowerEvent::Charge(0));
+        assert_eq!(text(&p).unwrap().0, "0%");
+        // A charge before any source: no label.
+        let mut q = Power::default();
+        q.apply(PowerEvent::Charge(42));
+        assert_eq!(text(&q), Some((String::from("42%"), &b""[..])));
+
+        // The place: the clock stays at the band's right end.
+        let mut d = Desktop::new(1024, 768);
+        let (bar, clock) = (d.task_bar(), d.clock());
+        assert!(d.set_power_shown(true));
+        assert!(!d.set_power_shown(true), "shown twice is no change");
+        let power = d.power().expect("no room for the indicator");
+        assert_eq!(d.clock(), clock, "the clock moved");
+        assert_eq!(d.task_bar().width, bar.width - POWER_WIDTH - TASK_GAP, "the task bar did not make room");
+        assert_eq!(power, Rect::new(bar.x + (bar.width - POWER_WIDTH) as i32, bar.y, POWER_WIDTH, bar.height));
+        // Between the two, a gap each side, no overlap.
+        let bar = d.task_bar();
+        assert_eq!(power.x, bar.x + (bar.width + TASK_GAP) as i32);
+        assert_eq!(d.clock().x, power.x + (POWER_WIDTH + TASK_GAP) as i32);
+        assert!(d.set_power_shown(false));
+        assert_eq!((d.task_bar(), d.clock(), d.power()), (Rect::new(307, 16, 597, 32), clock, None), "not as before once hidden");
+    }
+
     #[test]
     fn the_task_bar_has_a_button_for_every_window_in_their_order() {
         let (d, terminal, counter) = terminal_and_counter();
@@ -1419,6 +1574,7 @@ mod tests {
         // the clock's left (K119), which ends 8 from the screen's edge.
         assert_eq!(d.task_bar(), Rect::new(307, 16, 597, 32));
         assert_eq!(d.clock(), Rect::new(912, 16, CLOCK_WIDTH, 32));
+        assert_eq!(d.power(), None, "a power indicator without a battery");
         assert_eq!(d.menu_button(), Rect::new(8, 16, 291, 32));
         assert_eq!(d.panel_foot(), 48);
         let tasks: Vec<(Id, Rect)> = d.tasks().collect();
