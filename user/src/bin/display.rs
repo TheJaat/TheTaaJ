@@ -87,8 +87,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use input::access::{Access, Out as AccessOut};
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
+use input::mousekeys::{Buttons, Event as MouseKeysEvent, MouseKeys};
 use input::pointer::Acceleration;
 use input::Layout;
 use taaj::{print, println, Buffer, Error, Handle};
@@ -657,7 +659,9 @@ fn sent(result: Result<(), Error>) -> Sent {
 struct Mouse {
     x: i32,
     y: i32,
-    buttons: u8,
+    /// A mouse's and mouse keys' buttons, each its own share
+    /// (bounce-mouse-keys-1): windows see the two together (`buttons`).
+    held: Buttons,
     arrow: Pointer,
     /// What a mouse's moves are multiplied by when fast (K46).
     acceleration: Acceleration,
@@ -678,7 +682,8 @@ impl Mouse {
             self.x = self.x.saturating_add(dx).clamp(0, right);
             self.y = self.y.saturating_add(dy).clamp(0, bottom);
         }
-        self.press(report.buttons);
+        let pressed = self.held.device(report.buttons);
+        self.said(pressed);
     }
 
     /// A touchscreen's gesture's report (`gui::gesture`): the pointer at
@@ -687,13 +692,28 @@ impl Mouse {
     fn place(&mut self, x: i32, y: i32, buttons: u8, width: u32, height: u32) {
         self.x = x.clamp(0, width as i32 - 1);
         self.y = y.clamp(0, height as i32 - 1);
-        self.press(buttons);
+        let pressed = self.held.device(buttons);
+        self.said(pressed);
     }
 
-    /// The buttons now down.
-    fn press(&mut self, buttons: u8) {
-        let pressed = buttons & !self.buttons;
-        self.buttons = buttons;
+    /// Mouse keys' move or buttons (K127): the pointer at (x, y), mouse
+    /// keys holding `keys` - only its own share; what the mouse holds
+    /// stays held (bounce-mouse-keys-1).
+    fn keys(&mut self, x: i32, y: i32, keys: u8, width: u32, height: u32) {
+        self.x = x.clamp(0, width as i32 - 1);
+        self.y = y.clamp(0, height as i32 - 1);
+        let pressed = self.held.keys(keys);
+        self.said(pressed);
+    }
+
+    /// The buttons down, the mouse's and mouse keys' together: what
+    /// windows are told.
+    fn buttons(&self) -> u8 {
+        self.held.down()
+    }
+
+    /// The buttons that went down, said.
+    fn said(&self, pressed: u8) {
         for (bit, name) in [(1, "left"), (2, "right"), (4, "middle"), (8, "side"), (16, "extra")] {
             if pressed & bit != 0 {
                 println!("[display] {name} button at ({}, {})", self.x, self.y);
@@ -831,6 +851,17 @@ struct Server {
     /// Every keyboard's keys, one state (K116): the layout, Shift and
     /// Caps Lock, the held key's repeat, the terminal's bytes.
     keyboard: Keyboard,
+    /// Sticky keys and slow keys (K127, access-keys-1), in front of the
+    /// keyboard: both off unless turned on (`display sticky on`,
+    /// `display slowkeys on`, a window's Setting, five Shift presses, the
+    /// right Shift held 8 s) - off, every key goes through unchanged.
+    access: Access,
+    /// Mouse keys (K127, bounce-mouse-keys-1): the keypad moves the pointer,
+    /// after sticky, slow and bounce keys and before the keyboard. Off
+    /// unless turned on (`display mousekeys on`, a window's Setting,
+    /// Shift+Alt+NumLock) - off, it takes no key. What it makes waits in
+    /// it until `mouse_keys_flush`, which has the pointer.
+    mouse_keys: MouseKeys,
     /// For each key code down now, the window its down was told to -
     /// 0 for nobody. Its up goes there and nowhere
     /// else: a window is never told of an up whose down it did not see
@@ -1070,16 +1101,148 @@ impl Server {
         }
     }
 
-    /// A key went down or up, at tick `now` (K42, K116): through the
+    /// A key went down or up, at tick `now` (K42, K116): through sticky
+    /// and slow keys (K127: unchanged while both are off), then the
     /// keyboard (a keyboard's own repeats dropped), then told.
     fn key_code(&mut self, code: u16, down: bool, now: u64) {
-        if let Some(press) = self.keyboard.key(code, down, now) {
-            self.press(press);
+        let outs = self.access.key(code, down, now);
+        self.access_outs(outs, now);
+    }
+
+    /// What sticky and slow keys passed on: each key through the
+    /// keyboard and told; a shortcut's news said and shown.
+    fn access_outs(&mut self, outs: input::access::Outs, now: u64) {
+        for out in outs {
+            match out {
+                AccessOut::Key { code, down } => {
+                    // The keypad with mouse keys on (K127): the pointer's,
+                    // not the keyboard's - it no longer types digits.
+                    if self.mouse_keys.key(code, down, now) {
+                        continue;
+                    }
+                    if let Some(press) = self.keyboard.key(code, down, now) {
+                        self.press(press);
+                    }
+                }
+                AccessOut::StickyKeys(on) => self.access_said("Sticky keys", on, "Shift pressed five times"),
+                AccessOut::SlowKeys(on) => self.access_said("Slow keys", on, "The right Shift held 8 seconds"),
+            }
+        }
+        // Alt+Shift switched to US or back (layouts-2): said once - in the
+        // log, aloud with the screen reader on, and in the panel
+        // (layout-shown-1, `shown_layout`).
+        if let Some((from, to)) = self.keyboard.take_switch() {
+            println!("[display] layout: {} -> {} (Alt+Shift)", from.name(), to.name());
+            self.say(&format!("Keyboard layout {}.", to.name()));
+            let clock = self.desktop.clock();
+            self.damage.add(clock);
         }
     }
 
-    /// The held key, pressed again if its time has come.
+    /// What mouse keys made (K127): its moves and buttons through the
+    /// pointer's own path, as a mouse's report goes (`take`) - the screen
+    /// woken if off, the window manager told, so that windows see
+    /// ordinary pointer events; its shortcut's news said and shown.
+    fn mouse_keys_flush(&mut self, mouse: &mut Mouse, batch: &mut Batch) {
+        for event in self.mouse_keys.take() {
+            let (x, y, buttons) = match event {
+                MouseKeysEvent::MouseKeys(on) => {
+                    // The same line as `set_mouse_keys`: the log shows
+                    // either way of turning it on or off.
+                    println!("[display] mouse keys {}", if on { "on" } else { "off" });
+                    self.access_said("Mouse keys", on, "Shift+Alt+NumLock");
+                    continue;
+                }
+                // Without the mouse's acceleration: mouse keys has its own.
+                MouseKeysEvent::Move { dx, dy } => (mouse.x.saturating_add(dx), mouse.y.saturating_add(dy), mouse.held.keys_held()),
+                // Only mouse keys' own buttons: a mouse's stay as they are.
+                MouseKeysEvent::Buttons(buttons) => (mouse.x, mouse.y, buttons),
+            };
+            let (width, height) = self.screen.desktop();
+            mouse.keys(x, y, buttons, width, height);
+            if self.blanker.pointer(taaj::ticks()) == IdleInput::Wake {
+                self.pointer_at = (mouse.x, mouse.y);
+                self.wake();
+                continue;
+            }
+            self.pointed(mouse, batch, 0);
+        }
+    }
+
+    /// Mouse keys' next move due (K127), and what it made, at `now`.
+    fn mouse_keys_tick(&mut self, now: u64, mouse: &mut Mouse, batch: &mut Batch) {
+        if self.mouse_keys.next().is_some_and(|at| at <= now) {
+            self.mouse_keys.due(now);
+        }
+        self.mouse_keys_flush(mouse, batch);
+    }
+
+    /// Sticky keys or slow keys turned on or off by the keyboard's own
+    /// shortcut (K127): the user may not have meant it - Shift pressed
+    /// five times by chance - so it is shown as a notification and said
+    /// (with the screen reader on), as Windows asks; no window is told.
+    fn access_said(&mut self, what: &str, on: bool, how: &str) {
+        let state = if on { "on" } else { "off" };
+        self.show_notice(&format!("{what} {state}. {how} turns them {}.", if on { "off" } else { "on" }));
+    }
+
+    /// Sticky keys on or off (K127): from the shell or a window's
+    /// Setting. Turned off, a latched or locked modifier is let go.
+    fn set_sticky(&mut self, on: bool) {
+        if self.access.sticky() == on {
+            return;
+        }
+        let outs = self.access.set_sticky(on);
+        self.access_outs(outs, taaj::ticks());
+        println!("[display] sticky keys {}", if on { "on" } else { "off" });
+        self.say(if on { "Sticky keys on." } else { "Sticky keys off." });
+    }
+
+    /// Slow keys (K127): `ticks` a key is held before it counts, 0 off.
+    fn set_slow(&mut self, ticks: u8) {
+        let delay = (ticks > 0).then_some(u64::from(ticks));
+        if self.access.slow() == delay {
+            return;
+        }
+        self.access.set_slow(delay);
+        match delay {
+            Some(ticks) => println!("[display] slow keys on: {} ms", ticks * 1000 / abi::TICKS_PER_SECOND),
+            None => println!("[display] slow keys off"),
+        }
+        self.say(if delay.is_some() { "Slow keys on." } else { "Slow keys off." });
+    }
+
+    /// Bounce keys (K127, bounce-mouse-keys-1): `ticks` within which a key's
+    /// second press is ignored, 0 off.
+    fn set_bounce(&mut self, ticks: u8) {
+        let delay = (ticks > 0).then_some(u64::from(ticks));
+        if self.access.bounce() == delay {
+            return;
+        }
+        self.access.set_bounce(delay);
+        match delay {
+            Some(ticks) => println!("[display] bounce keys on: {} ms", ticks * 1000 / abi::TICKS_PER_SECOND),
+            None => println!("[display] bounce keys off"),
+        }
+        self.say(if delay.is_some() { "Bounce keys on." } else { "Bounce keys off." });
+    }
+
+    /// Mouse keys on or off (K127): from the shell or a window's Setting.
+    /// Turned off, a button it held is let go (`mouse_keys_flush`).
+    fn set_mouse_keys(&mut self, on: bool) {
+        if self.mouse_keys.on() == on {
+            return;
+        }
+        self.mouse_keys.set(on);
+        println!("[display] mouse keys {}", if on { "on" } else { "off" });
+        self.say(if on { "Mouse keys on." } else { "Mouse keys off." });
+    }
+
+    /// The held key, pressed again if its time has come; and a key slow
+    /// keys was waiting to accept, or the right Shift's 8 s (K127).
     fn repeat(&mut self, now: u64) {
+        let outs = self.access.due(now);
+        self.access_outs(outs, now);
         if let Some(press) = self.keyboard.due(now) {
             self.press(press);
         }
@@ -1542,12 +1705,18 @@ impl Server {
     /// for NOTICE_TICKS - the oldest goes if there are NOTICES already.
     fn notice(&mut self, message: &[u8]) {
         let Some(notice) = Notice::decode(message) else { return };
+        self.show_notice(notice.text);
+    }
+
+    /// A notification's text shown and said: a program's (`notice`) or
+    /// the display's own (sticky and slow keys' shortcuts, K127).
+    fn show_notice(&mut self, text: &str) {
         if self.notices.len() == NOTICES {
             self.notices.remove(0);
         }
-        self.notices.push((String::from(notice.text), taaj::ticks() + NOTICE_TICKS));
-        println!("[display] notification: {}", notice.text);
-        self.say(&format!("Notification: {}", notice.text));
+        self.notices.push((String::from(text), taaj::ticks() + NOTICE_TICKS));
+        println!("[display] notification: {text}");
+        self.say(&format!("Notification: {text}"));
         let area = self.notice_area();
         self.damage.add(area);
     }
@@ -2391,6 +2560,9 @@ impl Server {
             Some(layout) => {
                 self.keyboard.set_layout(layout);
                 println!("[display] keyboard layout: {}", layout.name());
+                // The panel's layout name drawn again (layout-shown-1).
+                let clock = self.desktop.clock();
+                self.damage.add(clock);
             }
             None => println!("[display] no keyboard layout named \"{}\"", core::str::from_utf8(name).unwrap_or("?")),
         }
@@ -3521,6 +3693,9 @@ impl Server {
             self.compose_trusted(area);
             return;
         }
+        // The keyboard layout in use, by the clock (layout-shown-1): only
+        // when the chosen one is not US (`Keyboard::shown_layout`).
+        let shown_layout = self.keyboard.shown_layout();
         {
             let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, .. } = self;
             let mut back = back.surface();
@@ -3593,6 +3768,14 @@ impl Server {
                         let y = clock.y + (clock.height as i32 - 8 * TEXT_SCALE as i32) / 2;
                         let width = region.text(clock.x - area.x, y - area.y, &text, TEXT_SCALE, backdrop.navy);
                         region.text(clock.x + width as i32 + 6 - area.x, y + 8 - area.y, b"UTC", 1, backdrop.navy);
+                        // The layout's short name above "UTC", small
+                        // (layout-shown-1): `ru`, or `us` after Alt+Shift.
+                        // Six letters at most fit before the clock's end
+                        // (`Layout::short`). Nothing with US chosen, so the
+                        // band is drawn as it always was.
+                        if let Some(layout) = shown_layout {
+                            region.text(clock.x + width as i32 + 6 - area.x, y - area.y, layout.short().as_bytes(), 1, backdrop.navy);
+                        }
                     }
                     // The power indicator (K159), left of the clock, as
                     // the clock is drawn: the charge, then its label
@@ -3933,6 +4116,8 @@ fn main() -> i64 {
         modifiers: 0,
         key_mode: false,
         keyboard: Keyboard::new(),
+        access: Access::new(),
+        mouse_keys: MouseKeys::new(),
         key_window: [0; KEY_CODES],
         wm,
         wm_held: Held::new(),
@@ -4016,7 +4201,7 @@ fn main() -> i64 {
     let mut mouse = Mouse {
         x: width as i32 / 2,
         y: height as i32 / 2,
-        buttons: 0,
+        held: Buttons::new(),
         arrow: Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), screen_scale),
         acceleration: Acceleration::new(server.acceleration),
     };
@@ -4108,7 +4293,11 @@ fn main() -> i64 {
         }
         // And the window manager's reports (K?-window-manager).
         holding |= server.flush_wm();
-        let next = match (server.keyboard.next(), holding) {
+        // A held key's repeat, or sticky and slow keys' next moment
+        // (K127: a key being accepted, the right Shift's 8 s).
+        // And mouse keys' next move (K127), while a keypad key moves it.
+        let keys_next = [server.keyboard.next(), server.access.next(), server.mouse_keys.next()].into_iter().flatten().min();
+        let next = match (keys_next, holding) {
             (Some(at), true) => Some(at.min(taaj::ticks() + 1)),
             (None, true) => Some(taaj::ticks() + 1),
             (at, false) => at,
@@ -4147,6 +4336,9 @@ fn main() -> i64 {
         let mut taken = 0;
         let mut batch = Batch::default();
         server.touch_tick(&mut mouse, &mut batch);
+        // Mouse keys' move due, and whatever the keys taken at the wake
+        // (a repeat, slow keys' acceptance) made of the keypad (K127).
+        server.mouse_keys_tick(taaj::ticks(), &mut mouse, &mut batch);
         while taken < BATCH {
             let Ok(Some(ready)) = taaj::poll(waited) else { break };
             taken += 1;
@@ -4249,7 +4441,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -4469,7 +4661,7 @@ impl Server {
         }
         // What it does to the windows is the window manager's to say
         // (K?-window-manager); the arrow is drawn here, now.
-        self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons });
+        self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons() });
         if wheel != 0 {
             self.wheel(mouse.x, mouse.y, wheel);
         }
@@ -4556,6 +4748,8 @@ impl Server {
             }
             [abi::display::KEY, low, high, down] if down <= 1 => {
                 self.key_code(u16::from_le_bytes([low, high]), down == 1, taaj::ticks());
+                // The keypad's moves and clicks with mouse keys on (K127).
+                self.mouse_keys_flush(mouse, batch);
             }
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
@@ -4564,6 +4758,13 @@ impl Server {
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
+            [abi::display::STICKY_KEYS, on] if on <= 1 => self.set_sticky(on == 1),
+            [abi::display::SLOW_KEYS, ticks] => self.set_slow(ticks),
+            [abi::display::BOUNCE_KEYS, ticks] => self.set_bounce(ticks),
+            [abi::display::MOUSE_KEYS, on] if on <= 1 => {
+                self.set_mouse_keys(on == 1);
+                self.mouse_keys_flush(mouse, batch);
+            }
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             // The screen off when idle (K244): `display blank N`.
             [abi::display::BLANK, minutes] => self.set_blank(minutes, true),
