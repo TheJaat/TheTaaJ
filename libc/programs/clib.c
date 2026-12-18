@@ -1666,6 +1666,47 @@ static void for_rust_std(void)
     check(posix_spawnattr_setpgroup(&spawn, 0) == 0 && posix_spawnattr_getpgroup(&spawn, &group_got) == 0 && group_got == 0,
           "posix_spawnattr_setpgroup");
     posix_spawnattr_destroy(&spawn);
+
+    /* The scheduling attributes (spawn-sched-1). */
+    posix_spawnattr_t sched;
+    int policy_got = -1;
+    struct sched_param param = {50}, param_got = {-1};
+    check(posix_spawnattr_init(&sched) == 0 && posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 &&
+              policy_got == SCHED_OTHER && posix_spawnattr_getschedparam(&sched, &param_got) == 0 &&
+              param_got.sched_priority == 0,
+          "posix_spawnattr: SCHED_OTHER, 0 at first");
+    check(posix_spawnattr_setschedpolicy(&sched, SCHED_RR) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+              posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 && policy_got == SCHED_RR &&
+              posix_spawnattr_getschedparam(&sched, &param_got) == 0 && param_got.sched_priority == 50,
+          "posix_spawnattr: SCHED_RR and 50 kept");
+    check(posix_spawnattr_setschedpolicy(&sched, 9) == EINVAL && posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 &&
+              policy_got == SCHED_RR,
+          "posix_spawnattr_setschedpolicy refuses policy 9, keeping SCHED_RR");
+    check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM) == 0,
+          "posix_spawnattr_setflags takes the scheduling flags");
+    if (may_start_programs()) {
+        char *arguments[] = {"sh", "-c", "true", NULL};
+        pid_t child = -1;
+        int status = -1;
+        /* Real time is above an ordinary program's ceiling: refused
+         * before anything starts. */
+        check(posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EPERM, "posix_spawn with SCHED_RR 50: EPERM");
+        param.sched_priority = 5;
+        check(posix_spawnattr_setschedpolicy(&sched, SCHED_OTHER) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EINVAL,
+              "posix_spawn with SCHED_OTHER 5: EINVAL");
+        /* SETSCHEDPARAM alone: this program's policy, SCHED_OTHER, which takes 0 only. */
+        param.sched_priority = 50;
+        check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDPARAM) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EINVAL,
+              "posix_spawn with SETSCHEDPARAM 50 from a SCHED_OTHER program: EINVAL");
+        param.sched_priority = 0;
+        check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDULER) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == 0 && waitpid(child, &status, 0) == child &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "posix_spawn with SCHED_OTHER 0: started, and it ran");
+    }
+    posix_spawnattr_destroy(&sched);
 }
 
 static void zones(void)
