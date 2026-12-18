@@ -85,6 +85,8 @@ mod tests;
 pub const FACTS: &[&str] = &[
     // A screen the firmware or a GPU made.
     "framebuffer",
+    // A virtio console, where logd writes the log (K280).
+    "vconsole",
     // That screen is QEMU's standard VGA, whose mode a driver can set
     // (K217).
     "bochs",

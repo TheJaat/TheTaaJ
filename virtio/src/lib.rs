@@ -217,6 +217,14 @@ pub mod console {
     pub const SLOTS: usize = 8;
     /// Each buffer's size: one message, whole (abi::MESSAGE_MAX).
     pub const SLOT_SIZE: usize = 16 << 10;
+    /// What `vconsole` sends the log service once its device works: the
+    /// log service takes the console from the kernel only then.
+    pub const READY: &[u8] = b"ready";
+    /// What the log service sends to ask whether vconsole is ready - a
+    /// log service started again finds the first READY taken by the
+    /// one before. vconsole answers READY instead of writing it. A NUL
+    /// first: the log's text is never exactly this.
+    pub const ASK: &[u8] = b"\0vconsole: ready?";
 
     /// Which transmit buffers the device holds: a slot is free until it
     /// is put in the queue, and free again when the device gives back
