@@ -43,6 +43,8 @@ pub mod window;
 pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
+/// `App::next_or`'s handles and what a wait found (app-wait-1).
+pub mod app_wait;
 /// The file chooser's one file, waited for and read (K279).
 pub mod chosen;
 

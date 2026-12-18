@@ -32,7 +32,7 @@ use core::fmt::Write;
 
 use gui::toolkit::Button;
 use gui::widgets::{column, inset, row, Form, FormEvent, Size, Widget};
-use taaj::app::{App, AppEvent};
+use taaj::app::{App, AppEvent, Next};
 use taaj::audio::{keep_volume, kept_answer, send_keep_volume, Audio, KEEP_PATIENCE};
 use taaj::latest_write::LatestWrite;
 use taaj::{eprintln, Buffer, Handle};
@@ -333,21 +333,20 @@ fn kept_text(value: (u8, bool), how: Kept) -> Option<String> {
 }
 
 /// The window's next event, or None when the kept volume's answer has
-/// come or its time is up: then `Keeping::settle` looks.
+/// come or its time is up: then `Keeping::settle` looks. The toolkit
+/// waits on the window and the answer together (`App::next_or`,
+/// app-wait-1): a window message that makes no event, such as the
+/// screen reader turned on, no longer holds the answer back until the
+/// next event.
 fn next_or_answer(app: &mut App, keeping: &Keeping) -> Option<AppEvent> {
     let (Some(answer), Some(due)) = (keeping.answer, keeping.writes.due()) else { return Some(app.next()) };
-    loop {
-        // Events already read, or the window's channel ready now.
-        if let Some(event) = app.next_until(0) {
-            return Some(event);
-        }
-        match taaj::object_wait_until(&[app.window.handle(), answer], due) {
-            Ok(Some(0)) => {}
-            Ok(_) => return None,
-            // Not to be: both handles are this program's own. Waiting
-            // on the window alone rather than looping on the error.
-            Err(_) => return Some(app.next()),
-        }
+    match app.next_or(&[answer], Some(due)) {
+        Next::Event(event) => Some(event),
+        Next::Ready(_) | Next::Timeout => None,
+        // Not to be: the answer's channel is this program's own. Waiting
+        // on the window alone rather than looping on the error; the
+        // answer is looked at after the next event, or given up on.
+        Next::Failed(_) => Some(app.next()),
     }
 }
 
