@@ -77,6 +77,7 @@ pub mod alive;
 pub mod crashes;
 pub mod memory;
 pub mod settings;
+pub mod stop;
 
 #[cfg(test)]
 mod tests;

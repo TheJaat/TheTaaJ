@@ -28,6 +28,18 @@
 #   cat /mnt/usb/back.txt                       mounted again
 #
 # Then here: the first stick is whole to fsck.fat and holds made.txt.
+#
+# A second boot (mnt-usb-off-1, for MaK-WSL's k16-1): a stick plugged in
+# from the start, mounted, written - and the machine switched off at
+# once, the stick still in:
+#
+#   ls /mnt                                     mnt mounts it at /mnt/usb
+#   write /mnt/usb/kept.txt written-before-poweroff
+#   poweroff                                    init stops the services
+#
+# Then here: the stick is whole to fsck.fat and holds kept.txt. What the
+# volume's service and usbstorage still held when told to stop must
+# reach the stick before the machine is off (K16).
 
 set -u
 IMAGE=$1
@@ -55,11 +67,13 @@ line() {
 # The two sticks: FAT32 volumes made here.
 FIRST=$LOG.stick1.img
 SECOND=$LOG.stick2.img
-rm -f "$FIRST" "$SECOND"
+THIRD=$LOG.stick3.img
+rm -f "$FIRST" "$SECOND" "$THIRD"
 printf 'hello from a stick\n' > "$LOG.hello"
 printf 'the stick put back\n' > "$LOG.back"
 mkfs.fat -F 32 -C -n FIRSTSTICK "$FIRST" 65536 > /dev/null || fail "mkfs.fat could not make the first stick"
 mkfs.fat -F 32 -C -n SECONDSTICK "$SECOND" 65536 > /dev/null || fail "mkfs.fat could not make the second stick"
+mkfs.fat -F 32 -C -n THIRDSTICK "$THIRD" 65536 > /dev/null || fail "mkfs.fat could not make the third stick"
 MTOOLS_SKIP_CHECK=1 mcopy -i "$FIRST" "$LOG.hello" ::/hello.txt || fail "mcopy"
 MTOOLS_SKIP_CHECK=1 mcopy -i "$SECOND" "$LOG.back" ::/back.txt || fail "mcopy"
 
@@ -92,6 +106,30 @@ grep -aEq "\[mnt\] ready: usb\.disk.* at /mnt.?$" "$log" && fail "a stick was mo
 # The first stick, on the host: whole, and holding what was written.
 fsck.fat -n "$FIRST" > "$log.fsck" 2>&1 || { cat "$log.fsck"; fail "fsck.fat finds the first stick damaged"; }
 MTOOLS_SKIP_CHECK=1 mtype -i "$FIRST" ::/made.txt 2>/dev/null | grep -q '^from taaj$' || fail "made.txt is not on the first stick"
-rm -f "$FIRST" "$SECOND" "$LOG.hello" "$LOG.back"
-echo "mnt-usb: a stick mounted at /mnt/usb when asked for, read and written; pulled out - nothing in the drive, the mount gone; another mounted at /mnt/usb again; the first whole to fsck.fat"
+
+# The second boot: written, then switched off with the stick in.
+log=$LOG.off
+echo "Booting the PC with a USB stick in, written at /mnt/usb, then switched off (log: $log)..."
+OFF_KEYS="see:served,as,usb.disk $(line 'ls /mnt') $(line 'write /mnt/usb/kept.txt written-before-poweroff') $(keys 'poweroff') ret"
+DISK="$DISK" SMP=2 KEYS="$OFF_KEYS" \
+    QEMU_ARGS="-device qemu-xhci,id=xhci -drive if=none,id=s3,format=raw,file=$THIRD -device usb-storage,bus=xhci.0,drive=s3" \
+    "$HERE/qemu-boot.sh" "$IMAGE" "$log" 90 > /dev/null 2> "$log.err"
+said "\[mnt\] ready: usb\.disk's Fat32 at sectors 0 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt/usb.?$" "the stick in from the start was not mounted at /mnt/usb"
+said '/mnt/usb/kept\.txt: 24 bytes' "write did not write kept.txt on the stick"
+said '\[init\] stopped ' "init did not stop the services: poweroff did not run"
+# QEMU writes a stick's image through at once, so a flush left out loses
+# nothing here: what the drivers did is read from the log instead. The
+# stick's volume service stopped first, then usbstorage told to stop,
+# flushing every stick before it ends (k16-1).
+said '^\[usbstorage\] stopping \(SIGTERM\): every stick flushed' "usbstorage did not flush the stick as it was stopped"
+mnt_at=$(grep -an '^\[init\] stopped mnt' "$log" | head -1 | cut -d: -f1)
+usb_at=$(grep -an '^\[init\] stopped usbstorage' "$log" | head -1 | cut -d: -f1)
+[ -n "$mnt_at" ] && [ -n "$usb_at" ] || fail "init did not say it stopped mnt and usbstorage"
+[ "$mnt_at" -lt "$usb_at" ] || fail "usbstorage was stopped before mnt, which still had the stick's volume mounted"
+grep -aE 'KERNEL PANIC|CPU EXCEPTION|panicked' "$log" && fail "something stopped"
+fsck.fat -n "$THIRD" > "$log.fsck" 2>&1 || { cat "$log.fsck"; fail "fsck.fat finds the stick switched off with damage"; }
+MTOOLS_SKIP_CHECK=1 mtype -i "$THIRD" ::/kept.txt 2>/dev/null | grep -q '^written-before-poweroff$' \
+    || fail "kept.txt, written just before poweroff, is not on the stick: what was held was not written before the machine went off"
+rm -f "$FIRST" "$SECOND" "$THIRD" "$LOG.hello" "$LOG.back"
+echo "mnt-usb: a stick mounted at /mnt/usb when asked for, read and written; pulled out - nothing in the drive, the mount gone; another mounted at /mnt/usb again; the first whole to fsck.fat; a stick written and switched off at once holds the file"
 exit 0

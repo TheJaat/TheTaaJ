@@ -4416,7 +4416,9 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
 /// Switches off or resets (K149): every service stopped in the reverse
 /// of the order it started in - so each is stopped before what it
 /// depends on: the shell before the files, the file service before the
-/// disk's driver, the registry last. Before each is stopped, what its
+/// disk's driver, the registry last - and before that, a service whose
+/// names another uses after it (mnt, a stick's) after that one
+/// (stop-order-1, servicefile::stop). Before each is stopped, what its
 /// file says it must finish: the file service between two requests,
 /// the disk's driver told to write its cache and that the power is
 /// going (K8). Each is given 2 s to end. Then power is asked.
@@ -4439,7 +4441,11 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
     // switched off waits at most this long for them to save, then
     // SIGKILL for the rest.
     let deadline = taaj::ticks() + SHUTDOWN_GRACE * TICKS_PER_SECOND;
-    for service in services.iter_mut().rev() {
+    // Each before the services whose names it uses, else the last started
+    // first (stop-order-1): mnt before usbstorage, whose sticks it mounts.
+    let order = servicefile::stop::stop_order(services.len(), |a, b| uses_names_of(&services[a], &services[b]));
+    for index in order {
+        let service = &mut services[index];
         // power switches off; it is not stopped.
         if service.given_up || service.file.stays || service.again_at.is_some() {
             continue;
@@ -4478,6 +4484,14 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
     loop {
         taaj::sleep(60 * 100);
     }
+}
+
+/// Whether `user`'s file uses a name `server` serves (stop-order-1): one
+/// its file says it serves, or - for usbstorage - a stick's, which it has
+/// init register as the sticks come (K78). A shutdown stops `user` first.
+fn uses_names_of(user: &Service, server: &Service) -> bool {
+    let stick = |name: &str| (0..usb::disks::NAMES).any(|n| usb::disks::name(n) == name || usb::disks::look_name(n) == name);
+    user.file.uses.iter().any(|&name| server.file.serves.iter().any(|serve| serve.name == name) || (server.name == "usbstorage" && stick(name)))
 }
 
 /// Sends the disk's driver block::SHUT_DOWN and waits up to 11 s for
