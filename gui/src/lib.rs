@@ -38,6 +38,7 @@ pub mod canvas;
 pub mod chooser;
 pub mod desktop;
 pub mod drag;
+pub mod escape;
 pub mod gesture;
 pub mod glyphs;
 pub mod launcher;

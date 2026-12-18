@@ -1,0 +1,4 @@
+# displayescape: K248's window step (displayescape-1). "windows" alone:
+# the connection every graphical program is handed, and all it may try
+# to reach other windows through.
+uses windows

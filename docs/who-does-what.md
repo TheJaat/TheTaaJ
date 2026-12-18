@@ -394,6 +394,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-18: `energy-pack-1` on `main` (K257, unmerged) - sched-10's packing placement turned on by the profile in force: under the saver (chosen, on battery with auto, or passive cooling) woken threads go to cores already awake. Journal `NNN-energy-pack-1.md` |
 | MaK-WSL, 2026-12-18: `boot-10` on `main` (K259, unmerged) - the self-tests wait less: wake-ups' 40 rounds sleep exactly (1 ms plus the round's offset, not two ticks and a spin: 0.8 s to about 0.2 s), idle CPUs watched 20 ticks not 50 (0.5 to 0.2 s); about 0.85 s of every full boot. Journal `NNN-boot-10.md` |
 | MaK-WSL, 2026-12-18: `ime-credit-1` on `main` (security, found by K248's review, unmerged) - the window server types an input method's Commit only as an answer to a key the user typed to it (credit per key, lasting 2 s); before, any program holding "windows" could claim the role and type into a terminal at will. Journal `NNN-ime-credit-1.md` |
+| MaK-WSL, 2026-12-18: `displayescape-1` on `ime-credit-1` (K248, unmerged) - the escape fuzzer's window step: a program holding only "windows" tries the input method's role, Commits with no key, unasked Copied/Resized, Drag with no press, OPEN on too little memory and random messages with stray handles; the victim window must never be told a key or paste (`gui::escape`). Its boot script is proposed for TheJat-WSL. Journal `NNN-displayescape-1.md` |
 
 ### Now: TheJat-WSL
 

@@ -908,6 +908,8 @@ DISK_PROGRAMS += tpmcheck
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
 DISK_PROGRAMS += keyring keycheck keyescape settingsescape
+# The window step of the escape fuzzer (K248, displayescape-1).
+DISK_PROGRAMS += displayescape
 # K106: signed programs, checked from a program.
 DISK_PROGRAMS += signcheck
 # Attributes (J111): a file's named, typed values.
