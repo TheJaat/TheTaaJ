@@ -65,7 +65,7 @@ const O_APPEND: c_int = 0o2000;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, CStr};
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 use taaj::Handle;
 
 /// `posix_spawn_file_actions_t` (spawn.h): how many actions were added,
@@ -1319,55 +1319,6 @@ fn process_name(name: &str) -> &str {
     &last[..end]
 }
 
-/// init's channel for starts, kept (spawn-10, K212): looked up in the
-/// registry at this process's first start and held from then on, not
-/// looked up and closed again at every start. The lookup is a round trip
-/// to the registry - 23 us of a start on 1 CPU and about 100 us on 4
-/// under KVM, where the registry often runs on another CPU (spawn-10's
-/// journal). 0 until the first start. Every thread's starts share it: a
-/// channel's sending end takes sends from any thread, and each start's
-/// answer comes on a channel of its own.
-static INIT: AtomicU64 = AtomicU64::new(0);
-
-/// The kept channel to init, or one looked up now and kept. None if
-/// this program may not start programs (no "init" in its registry).
-/// Two threads looking up at once each get one; the one kept second is
-/// closed, unused - neither was handed out before the swap decided.
-fn init_channel(services: &taaj::services::Services) -> Option<Handle> {
-    match INIT.load(Ordering::Acquire) {
-        0 => {}
-        kept => return Some(kept),
-    }
-    let found = services.lookup("init").ok()?;
-    match INIT.compare_exchange(0, found, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Some(found),
-        Err(kept) => {
-            let _ = taaj::close(found);
-            Some(kept)
-        }
-    }
-}
-
-/// init's channel looked up again, after `dead` - the one kept - found
-/// init's end closed (an init started again). Kept in its place unless
-/// another thread has put a new one there first, which is then used.
-/// `dead` is left open, not closed: another thread may be in a call on
-/// it at this moment, and a closed number may name a new handle by the
-/// time that thread uses it - a start sent somewhere else. One dead end
-/// per init started again is what that costs.
-fn init_again(services: &taaj::services::Services, dead: Handle) -> Option<Handle> {
-    let found = services.lookup("init").ok()?;
-    match INIT.compare_exchange(dead, found, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Some(found),
-        Err(newer) if newer != 0 => {
-            let _ = taaj::close(found);
-            Some(newer)
-        }
-        // Never: a kept channel is only replaced, never taken away.
-        Err(_) => Some(found),
-    }
-}
-
 fn ask_init(
     file: &str,
     directory: &str,
@@ -1391,8 +1342,10 @@ fn ask_init(
         standard.close();
         return Err(EPERM);
     };
-    // Kept from the last start, or looked up now (spawn-10).
-    let Some(init) = init_channel(&services) else {
+    // Kept from this process's first start, or looked up now, and kept:
+    // the registry asked once, not at every start (spawn-10,
+    // `taaj::start::kept` - shared with Rust's `taaj::start`).
+    let Some(init) = taaj::start::kept(taaj::start::Kept::Init) else {
         close_given(&given);
         standard.close();
         return Err(EPERM); // not given the right to start programs
@@ -1532,7 +1485,7 @@ fn ask_init(
     // is an init's that has ended - an init started again has another.
     // Looked up afresh, and asked once more; the handles are still ours.
     if let Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }) = sent {
-        if let Some(again) = init_again(&services, init) {
+        if let Some(again) = taaj::start::kept_again(taaj::start::Kept::Init, init) {
             sent = taaj::call_reply(again, &message[..size], &given, mine, &mut answer, &mut process, None);
         }
     }
