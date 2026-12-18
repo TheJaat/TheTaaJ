@@ -216,8 +216,47 @@ fn main() -> i64 {
     // SAFETY: mapped readable just above.
     check!(unsafe { reading.read_volatile() } == b'J', "a sealed object keeps its bytes");
     check!(taaj::memory_unmap(reading) == Ok(()), "unmap the sealed object");
+    // memrw-1: read by MEMORY_READ through the read-only handle, never
+    // written by MEMORY_WRITE.
+    let mut first = [0u8; 1];
+    check!(taaj::memory_read(read_only, 0, &mut first) == Ok(()) && first[0] == b'J', "a sealed object read by memory_read");
+    check!(taaj::memory_write(sealed, 0, b"X") == Err(Error::AccessDenied), "a sealed object written by memory_write");
     check!(taaj::close(read_only) == Ok(()) && taaj::close(sealed) == Ok(()), "close the sealed object");
     println!("[echoc] sealed memory: refused while writable, then never writable again");
+
+    // 10b. Memory copied in and out without a mapping (memrw-1): across
+    //      a page's edge, as a mapping sees it; bounds, rights and bad
+    //      buffers refused; a writer let go when the copy is done.
+    let page = taaj::page_size() as u64;
+    let Ok(object) = taaj::memory_create(3 * page) else { return 130 };
+    let mut pattern = [0u8; 300];
+    for (n, byte) in pattern.iter_mut().enumerate() {
+        *byte = n as u8 ^ 0x5A;
+    }
+    check!(taaj::memory_write(object, page - 100, &pattern) == Ok(()), "memory_write across a page's edge");
+    let Ok(mapped) = taaj::memory_map(object, false) else { return 131 };
+    // SAFETY: three pages, mapped just above; the bytes read lie in them.
+    let seen = unsafe { core::slice::from_raw_parts(mapped.add((page - 100) as usize), 300) };
+    check!(seen == pattern, "a mapping sees what memory_write wrote");
+    check!(taaj::memory_unmap(mapped) == Ok(()), "unmap the copied object");
+    let mut back = [0u8; 300];
+    check!(taaj::memory_read(object, page - 100, &mut back) == Ok(()) && back == pattern, "memory_read gives it back");
+    check!(taaj::memory_read(object, 3 * page - 10, &mut back) == Err(Error::InvalidArgument), "a read past the object's end");
+    check!(taaj::memory_write(object, u64::MAX - 5, &pattern) == Err(Error::InvalidArgument), "an offset that wraps");
+    check!(taaj::memory_read(object, 0, &mut []) == Err(Error::InvalidArgument), "a read of nothing");
+    let bad = abi::decode(taaj::syscall5(abi::call::MEMORY_READ, object, 0, 16, 64, 0));
+    check!(bad == Err(Error::BadAddress), "a read into memory the program does not have");
+    let bad = abi::decode(taaj::syscall5(abi::call::MEMORY_WRITE, object, page - 100, 16, 64, 0));
+    check!(bad == Err(Error::BadAddress), "a write from memory the program does not have");
+    check!(taaj::memory_read(object, page - 100, &mut back) == Ok(()) && back == pattern, "a refused write changed nothing");
+    let Ok(look) = taaj::duplicate(object, rights::READ) else { return 132 };
+    check!(taaj::memory_write(look, 0, b"no") == Err(Error::AccessDenied), "memory_write through a handle without WRITE");
+    let Ok((ours, theirs)) = taaj::channel_create() else { return 133 };
+    check!(taaj::memory_read(ours, 0, &mut back) == Err(Error::WrongType), "memory_read of a channel");
+    // Every writer let go: the object seals once the copies are done.
+    check!(taaj::memory_seal(object) == Ok(()), "sealed after memory_write (its writer let go)");
+    check!(taaj::close(look) == Ok(()) && taaj::close(object) == Ok(()) && taaj::close(ours) == Ok(()) && taaj::close(theirs) == Ok(()), "close the copied object");
+    println!("[echoc] memory copied in and out without a mapping: across a page's edge, bounds, rights and bad buffers checked");
 
     // 11. A port (K?-port): one wait for more channels than object_wait
     //     takes (WAIT_HANDLES_MAX), each key handed out once until bound

@@ -2,3 +2,6 @@
 when log
 grant log.memory read
 grant files.out send delegable
+# The virtio console's channel (K280): vconsole's "ready", then the
+# console's text, written there instead of on COM1 (CONSOLE_HANDOVER).
+grant vconsole.writes.tx send receive

@@ -85,6 +85,8 @@ mod tests;
 pub const FACTS: &[&str] = &[
     // A screen the firmware or a GPU made.
     "framebuffer",
+    // A virtio console, where logd writes the log (K280).
+    "vconsole",
     // That screen is QEMU's standard VGA, whose mode a driver can set
     // (K217).
     "bochs",
@@ -121,6 +123,9 @@ pub const FACTS: &[&str] = &[
     // A TPM 2.0 the kernel found (ACPI's TPM2, the FIFO interface:
     // tpmd-1).
     "tpm",
+    // The audio service runs: a sound card, or a USB controller for a
+    // speaker (K237: volumed keeps its volume).
+    "audio",
 ];
 
 /// Rights a copy can be passed on with: whoever holds it may give it

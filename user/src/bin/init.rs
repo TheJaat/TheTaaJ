@@ -916,6 +916,23 @@ const HIBERNATE_SECONDS: u64 = 300;
 /// keyring.hibernate, the files, system.debug, init.services. No
 /// registry channel and no screen.
 fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Option<i64> {
+    let process = start_hibernate(launcher, handed, what, true)?;
+    let ended = matches!(taaj::object_wait_until(&[process], taaj::ticks() + HIBERNATE_SECONDS * TICKS_PER_SECOND), Ok(Some(_)));
+    let code = if ended {
+        taaj::wait_any(&[process]).ok().map(|(_, code)| code)
+    } else {
+        let _ = taaj::kill(process);
+        None
+    };
+    let _ = taaj::close(process);
+    code
+}
+
+/// Starts `hibernate WHAT --keyring` as `hibernate_by_keyring` says, and
+/// gives back its process, not waited for. `say_missing`: whether a
+/// system without the program says so - not for the resume tried at
+/// every boot.
+fn start_hibernate(launcher: Handle, handed: &Hibernation, what: &[u8], say_missing: bool) -> Option<Handle> {
     let (arguments_tx, arguments_rx) = taaj::channel_create().ok()?;
     let mut line = [0u8; 32];
     let tail = b"\0--keyring\0";
@@ -926,22 +943,33 @@ fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> 
     let grants = [(arguments_rx, RECEIVE), (handed.keyring, SEND), (handed.files, SEND), (handed.system, abi::rights::ALL), (handed.services, SEND)];
     let started = start(launcher, "hibernate", &grants, abi::startup::ARGUMENTS);
     let _ = taaj::close(arguments_rx);
-    let process = match started {
-        Ok(process) => process,
+    match started {
+        Ok(process) => Some(process),
+        Err(Error::NotFound) if !say_missing => None,
         Err(error) => {
             println!("[init] could not start hibernate: {error:?}");
-            return None;
+            None
         }
-    };
-    let ended = matches!(taaj::object_wait_until(&[process], taaj::ticks() + HIBERNATE_SECONDS * TICKS_PER_SECOND), Ok(Some(_)));
-    let code = if ended {
-        taaj::wait_any(&[process]).ok().map(|(_, code)| code)
-    } else {
-        let _ = taaj::kill(process);
-        None
-    };
-    let _ = taaj::close(process);
-    code
+    }
+}
+
+/// At boot (k245-user-1, K245): starts `hibernate resume --keyring` and
+/// does not wait for it. With no image (nearly every boot) it ends at
+/// once and says nothing; with one, it waits itself for the log-in of
+/// the user whose session the image is (keyd's WaitUser), then resumes
+/// it. init does not look for the image itself: a question to the file
+/// service would wait on fs, and fs's own start waits on init (it takes
+/// back what it kept, K146) - both stood still until the question timed
+/// out (the first try of this step).
+///
+/// A system without `hibernate` (AArch64's, so far) can have written no
+/// image, so its absence is no failure and is not said: it was, at every
+/// AArch64 boot, and aarch64-power-test counts "could not start" lines
+/// as failures (full-1218's test64).
+fn resume_if_hibernated(launcher: Handle, handed: &Hibernation) {
+    if let Some(process) = start_hibernate(launcher, handed, b"resume", false) {
+        let _ = taaj::close(process);
+    }
 }
 
 /// `pkgboot`'s channel (J102): init's end, to say "up" once the start
@@ -1516,6 +1544,8 @@ fn main() -> i64 {
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A virtio console (K280): vconsole's, where logd writes the log.
+    let mut console_device: Option<(Device, [Handle; 3], usize)> = None;
     // QEMU's standard VGA (K217): its driver changes the screen's mode
     // when asked, and gives the new screen here.
     let mut bochs_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
@@ -1629,6 +1659,7 @@ fn main() -> i64 {
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
+                            (devices::Kind::Console, _) => console_device = Some((Device::Pci(info), kept, 2)),
                             // Inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
                         }
@@ -1699,6 +1730,7 @@ fn main() -> i64 {
                             (devices::Kind::Card, _) => card2 = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Console, _) => console_device = Some((Device::Mmio(info), kept, 2)),
                             _ => {}
                         }
                         used = true;
@@ -1994,6 +2026,9 @@ fn main() -> i64 {
     // Audio card too, that card is the mixer's and a speaker is not
     // used - choosing between cards is K240's next step.
     let Ok((usbaudio_card, usbaudio_card_out)) = keeper.pair("usbaudio.card") else { return 2 };
+    // Whether the audio service runs here: the `audio` fact (K237's
+    // volumed), taken before the card's handles are handed out below.
+    let audio_runs = audio_device.is_some() || usb_controller.is_some();
     // (Both started once: not again by an init started again, K147.)
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
@@ -2196,6 +2231,17 @@ fn main() -> i64 {
         keeper.close_end("card2.in", (card2_in, card2_out), 0);
     }
     let [card2_device, card2_dma, _] = card2.map_or([0; 3], |(_, handles, _)| handles);
+    // The virtio console's (K280): its description for each new driver
+    // (after a resume too), and the channel logd writes the log on -
+    // vconsole says "ready" on it first. With no console, vconsole's end
+    // is closed: logd finds the channel's far end gone, and never takes
+    // the console from the kernel.
+    let Ok((vconsole_info_tx, vconsole_info_rx)) = keeper.pair("vconsole.info.tx") else { return 2 };
+    let Ok((vconsole_writes_tx, vconsole_writes_rx)) = keeper.pair("vconsole.writes") else { return 2 };
+    if console_device.is_none() {
+        keeper.close_end("vconsole.writes", (vconsole_writes_tx, vconsole_writes_rx), 1);
+    }
+    let [vconsole_device, vconsole_dma, _] = console_device.as_ref().map_or([0; 3], |(_, handles, _)| *handles);
     // The network service: its requests, and its channel to the
     // registry (it asks for the card's driver by name, as fs asks for
     // the disk's). When net will not run, its clients are told at once (below, `net_runs`).
@@ -2225,7 +2271,16 @@ fn main() -> i64 {
     let Ok((usb2_storage_link, usbstorage_link2)) = keeper.pair("usb2.storage.link") else { return 2 };
     let Ok((usb2_serial_link, usbserial_link2)) = keeper.pair("usb2.serial.link") else { return 2 };
     let Ok((usb2_net_link, usbnet_link2)) = keeper.pair("usb2.net.link") else { return 2 };
+    // power's selective suspend policy to the second controller's usb too
+    // (k83-usb-two-1; until then it reached the first only, usb-two-1's
+    // note): power sends on its handle 5, usb2 receives as usb does.
+    let Ok((usb2_power_tx, usb2_power_rx)) = keeper.pair("usb2.power.tx") else { return 2 };
     if usb2_controller.is_none() {
+        // usb2's end (the pair's second, end 1) closed, power's kept: its
+        // sends fail, and are tried again each minute, as for a bus that
+        // has gone. In `pair`'s order, so that an init started again gets
+        // them back the same way round (`pair` returns (tx, 0)).
+        keeper.close_end("usb2.power.tx", (usb2_power_tx, usb2_power_rx), 1);
         keeper.close_end("usb2.net.link", (usb2_net_link, usbnet_link2), 0);
         keeper.close_end("usb2.serial.link", (usb2_serial_link, usbserial_link2), 0);
         keeper.close_end("usb2.hid.link", (usb2_hid_link, usbhid_link2), 0);
@@ -2292,7 +2347,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 170] = [
+    let named: [(&str, Handle); 177] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2361,6 +2416,11 @@ fn main() -> i64 {
         ("screen.text", screen_text),
         ("admin.rx", admin_rx),
         ("init.names.tx", init_names_tx),
+        ("vconsole.device", vconsole_device),
+        ("vconsole.dma", vconsole_dma),
+        ("vconsole.info.rx", vconsole_info_rx),
+        ("vconsole.writes.rx", vconsole_writes_rx),
+        ("vconsole.writes.tx", vconsole_writes_tx),
         ("card.device", card_device),
         ("card.dma", card_dma),
         ("card.info.rx", card_info_rx),
@@ -2400,6 +2460,8 @@ fn main() -> i64 {
         ("usb2.hid.link", usb2_hid_link),
         ("usb2.storage.link", usb2_storage_link),
         ("usb2.serial.link", usb2_serial_link),
+        ("usb2.power.rx", usb2_power_rx),
+        ("usb2.power.tx", usb2_power_tx),
         ("usbserial.link2", usbserial_link2),
         ("usbnet.link2", usbnet_link2),
         ("usbhid.link2", usbhid_link2),
@@ -2526,6 +2588,9 @@ fn main() -> i64 {
         "bochs" => bochs_device.is_some() && framebuffer.is_some(),
         // A TPM the kernel handed over (tpmd-1).
         "tpm" => tpm_device != 0,
+        // The audio service was started (above): a sound card, or a USB
+        // controller whose speaker it would play on (K237's volumed).
+        "audio" => audio_runs,
         "serial-terminal" => serial_terminal,
         "terminal" => has_terminal,
         "disk" => disk.is_some(),
@@ -2538,6 +2603,7 @@ fn main() -> i64 {
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
         "log" => log_memory != 0,
+        "vconsole" => console_device.is_some(),
         "linker" => linker != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
@@ -2979,6 +3045,13 @@ fn main() -> i64 {
                 return Err(error);
             }
         }
+        // And each new console driver (K280), after a resume too.
+        if let (Some((info, _, _)), "vconsole") = (&console_device, service.name) {
+            match info {
+                Device::Pci(info) => taaj::send(vconsole_info_tx, &info.to_bytes(), &[])?,
+                Device::Mmio(info) => taaj::send(vconsole_info_tx, &info.to_bytes(), &[])?,
+            }
+        }
         // And each new network card's driver - the second card's too.
         for (card, is_it, tx) in [(card, service.name == card_driver, card_info_tx), (card2, service.name == "card2", card2_info_tx)] {
             if let (Some((info, _, _)), true) = (card, is_it) {
@@ -3128,6 +3201,13 @@ fn main() -> i64 {
         }
         println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
         audit(core::str::from_utf8(line.as_bytes()).unwrap_or("init: started again").trim_start_matches("[init] "));
+    }
+    // A hibernated session (k245-user-1): its resume started, to wait
+    // for its user's log-in. Not when init was started again (the
+    // machine is running, not booting) nor in a recovery start.
+    if !recovering && !recovery {
+        let handed = Hibernation { keyring: keyring_hibernate_out, files: files_out, system: system_debug, services: services_out };
+        resume_if_hibernated(launcher, &handed);
     }
     // Everything has started: this kernel came up (K132). If the loader
     // said which it is, `kernels` marks it good - the one being tried
@@ -3472,6 +3552,13 @@ fn main() -> i64 {
                     Some(0) => {
                         println!("[init] power asks to hibernate: the image is written - switching off");
                         shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
+                    }
+                    // The machine was resumed from this image (k245-user-1):
+                    // the drivers restarted here, as `hibernate` asks
+                    // when the shell started it.
+                    Some(taaj::HIBERNATE_RESUMED_EXIT) => {
+                        let restarted = restart_after_resume(&mut services, &launch, false);
+                        println!("[init] resumed from the hibernation image: {restarted}");
                     }
                     Some(code) => println!("[init] power asks to hibernate: hibernate ended with code {code} - no image, staying on"),
                     None => println!("[init] power asks to hibernate: hibernate could not be started or did not end in time - staying on"),

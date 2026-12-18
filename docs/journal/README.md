@@ -944,6 +944,53 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 934 | [An answered caller held for 10 us, not for one system call (sched-30)](934-sched-30.md) | written | `5629473e` (TheKernel `de6d596`) |
 | 935 | [The fuzzer's children make their calls again (fuzz-stops-1)](935-fuzz-stops-1.md) | written | `4c10c452` (TheKernel `de6d596`) |
 | 936 | [full-1217-fix-1: the full test's three failures, all in tests, none in a feature](936-full-1217-fix-1.md) | written | `c73d923c` (TheKernel `de6d596`) |
+| 937 | [K252: Linux beside TheTaaJ on the same QEMU, and the x2APIC by default (sched-27)](937-sched-27.md) | written | `10a99451` (TheKernel `0c2b8b6`) |
+| 938 | [K252: a cross-CPU wake taken apart step by step, and KVM's paravirtual end of interrupt (sched-28)](938-sched-28.md) | written | `e5ea7774` (TheKernel `0c2b8b6`) |
+| 939 | [K252: KVM's paravirtual IPI measured - no faster than the command register here (pv-ipi-1, journal only)](939-pv-ipi-1.md) | written | `2c7fc62b` (TheKernel `0c2b8b6`) |
+| 940 | [K252: a Linux guest's wake taken apart the same way - where TheTaaJ's 6-8 µs go (linux-wakeparts-1)](940-linux-wakeparts-1.md) | written | `d4200f4f` (TheKernel `0c2b8b6`) |
+| 941 | [K252: a woken waiter no longer sets up a second wait to find its first one over (return-path-1)](941-return-path-1.md) | written | `98c27c1d` (TheKernel `0c2b8b6`) |
+| 942 | [K257: the saver profile packs woken threads onto awake cores (sched-29)](942-sched-29.md) | written | `c63e2db9` (TheKernel `0c2b8b6`) |
+| 943 | [K259: where a boot's time goes, measured from a disk; a quick boot without the PIT (boot-9)](943-boot-9.md) | written | `efb0d4de` (TheKernel `0c2b8b6`) |
+| 944 | [K281: a disk request without mapping the client's window (memrw-1)](944-memrw-1.md) | written | `9020383c` (TheKernel `0c2b8b6`) |
+| 945 | [K?-long-unmap measured under emulation; AArch64's walks 70 times faster (long-unmap-3)](945-long-unmap-3.md) | written | `c81d3d14` (TheKernel `0c2b8b6`) |
+| 946 | [One wait for a chunk's AArch64 TLB flushes (long-unmap-4)](946-long-unmap-4.md) | written | `4532d045` (TheKernel `0c2b8b6`) |
+| 947 | [K258: TheTaaJ on 64, 128 and 255 CPUs (scale-1, measured, no code)](947-scale-1.md) | written | `05852349` (TheKernel `0c2b8b6`) |
+| 948 | [The volume kept across boots: `audio.volume` and `volumed` (volume-kept-1)](948-volume-kept-1.md) | written | `9da0dc36` (TheKernel `0c2b8b6`) |
+| 949 | [The volume keys (volume-keys-1)](949-volume-keys-1.md) | written | `7f60457c` (TheKernel `0c2b8b6`) |
+| 950 | [volumed puts the volume back after the mixer returns (volume-kept-2)](950-volume-kept-2.md) | written | `ab6d9a81` (TheKernel `0c2b8b6`) |
+| 951 | [zlib's and ninja's objects rebuilt when their flags change (zlib-flags-1)](951-zlib-flags-1.md) | written | `eab16b23` (TheKernel `0c2b8b6`) |
+| 952 | [Tests that a slow host failed: the serial self-test, audio64, and failed logs kept (stall-tests-1)](952-stall-tests-1.md) | written | `2e0add36` (TheKernel `0c2b8b6`) |
+| 953 | [`ps` and `top` show the CPUs' interrupt time (irq-time-2)](953-irq-time-2.md) | written | `9cc8aa47` (TheKernel `0c2b8b6`) |
+| 954 | [A hibernated session resumed only at its own user's log-in (k245-user-1)](954-k245-user-1.md) | written | `f0babea3` (TheKernel `0c2b8b6`) |
+| 955 | [next-mak-1: MaK-WSL's branches for the round after full-1217, merged onto full-1217-fix-1](955-next-mak-1.md) | written | `6d28ad7c` (TheKernel `0c2b8b6`) |
+| 956 | [Asking the registry's list first makes a start slower, and the refusals no longer cost (with-mounts-1, journal only)](956-with-mounts-1.md) | written | `ca17dff1` (TheKernel `0c2b8b6`) |
+| 957 | [A merge refuses an entry without its testing note before anything changes (merge-stop-1)](957-merge-stop-1.md) | written | `bb0a83f1` (TheKernel `0c2b8b6`) |
+| 958 | [registry-quiet-1: the registry no longer logs every program's probes of the mounts](958-registry-quiet-1.md) | written | `784963a3` (TheKernel `0c2b8b6`) |
+| 959 | [Rows that say what is built: J57, K106, K109, K184, K180 (rows-true-6)](959-rows-true-6.md) | written | `45e581cc` (TheKernel `0c2b8b6`) |
+| 960 | [build-lock-1: one build of a port's directory at a time; full-1217's git tests never ran](960-build-lock-1.md) | written | `c73c0fdf` (TheKernel `0c2b8b6`) |
+| 961 | [full-1218-fix-1: three of my test scripts fixed after full-1218's night test (browse-test, keyring guards, power-test)](961-full-1218-fix-1.md) | written | `7f3b76ae` (TheKernel `0c2b8b6`) |
+| 962 | [privacy-paths-1: no TheTaaJ program says where it was built - rustc's paths remapped, and a check](962-privacy-paths-1.md) | written | `00b80e3a` (TheKernel `0c2b8b6`) |
+| 963 | [c-window-1: windows for C programs - taaj/window.h in libc](963-c-window-1.md) | written | `64d662e7` (TheKernel `0c2b8b6`) |
+| 964 | [netsurf-1: NetSurf 3.11 on TheTaaJ - it lays out and draws a page, headless (K235, step 1)](964-netsurf-1.md) | written | `03df0f0e` (TheKernel `0c2b8b6`) |
+| 965 | [taajfs-read-1: a file's whole blocks read straight into the reader's buffer](965-taajfs-read-1.md) | written | `93766953` (TheKernel `0c2b8b6`) |
+| 966 | [Six items' rows made true: K238's four formats, K235's and K169's entry numbers, J99's, K251's and K108's steps (rows-2)](966-rows-2.md) | written | `f5fd99e2` (TheKernel `0c2b8b6`) |
+| 967 | [SIGCHLD at a child's stop and continue: job control's last kernel part (k45-chld-1)](967-k45-chld-1.md) | written | `f7eb7c5b` (TheKernel `0c2b8b6`) |
+| 968 | [k45-libc-1: SA_NOCLDSTOP reaches the kernel - libc's half of K45's SIGCHLD at a child's stop and continue](968-k45-libc-1.md) | written | `f222c184` (TheKernel `0c2b8b6`) |
+| 969 | [k106-imaged-1: the image test's sh in /bin and signed (K106's last test disk)](969-k106-imaged-1.md) | written | `1efcfbd7` (TheKernel `0c2b8b6`) |
+| 970 | [clib-chld-wait-1: sigsuspend's lost wake-up fixed; a SIGCHLD that never comes fails clib's check, rather than hanging the test](970-clib-chld-wait-1.md) | written | `6b83995c` (TheKernel `0c2b8b6`) |
+| 971 | [taajfs-crc-1: TaajFS's block checksum by carry-less multiplication on x86-64 (K212, fix 2)](971-taajfs-crc-1.md) | written | `fdddf67d` (TheKernel `0c2b8b6`) |
+| 972 | [k125-design-1: per-client channels, designed (K125's limit per program)](972-k125-design-1.md) | written | `8a7ceca4` (TheKernel `0c2b8b6`) |
+| 973 | [The shell gives programs their environment (shell-env-1)](973-shell-env-1.md) | written | `5fc8c080` (TheKernel `0c2b8b6`) |
+| 974 | [The tick kept through short idles: no timer write in a wake-up's path (tick-keep-1)](974-tick-keep-1.md) | written | `fdb3ab73` (TheKernel `0c2b8b6`) |
+| 975 | [The choice and the charge taken apart: the own queue looked at once (sched-31)](975-sched-31.md) | written | `c8ac02ea` (TheKernel `0c2b8b6`) |
+| 976 | [A switch that pokes nobody reads nothing more (sched-32: K254)](976-sched-32.md) | written | `a085ae1e` (TheKernel `0c2b8b6`) |
+| 977 | [A walk's pages forgotten once, by the shootdown (unmap-walk-1)](977-unmap-walk-1.md) | written | `d8a4d9fd` (TheKernel `0c2b8b6`) |
+| 978 | [A woken thread is not left behind a CPU that woke for another (sched-33)](978-sched-33.md) | written | `29292b80` (TheKernel `0c2b8b6`) |
+| 979 | [The log on a virtio console: the driver and the kernel's handover (vconsole-2)](979-vconsole-2.md) | written | `86dfc66c` (TheKernel `0c2b8b6`) |
+| 980 | [The CPU's features for programs: AT_HWCAP and AT_HWCAP2 (hwcap-1)](980-hwcap-1.md) | written | `b9a210b5` (TheKernel `0c2b8b6`) |
+| 981 | [USB selective suspend on the second controller too (k83-usb-two-1: K83)](981-k83-usb-two-1.md) | written | `a3eb35d8` (TheKernel `0c2b8b6`) |
+| 982 | [full-1219-fix-1: my two failures in full-1219's run (taajfs's PCLMULQDQ on a soft-float target, tcc-test's full disk)](982-full-1219-fix-1.md) | written | `1dd1760a` (TheKernel `0c2b8b6`) |
+| 983 | [full-1219-fix-1, MaK-WSL's part: vconsole-2's two bugs (the dump written twice, the virtconsole in QEMU's anonymous places), and two review notes](983-full-1219-fix-1-mak.md) | written | `aec60a4a` (TheKernel `0c2b8b6`) |
 
 ## How to run what the entries describe
 

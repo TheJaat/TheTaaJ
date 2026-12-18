@@ -94,7 +94,11 @@ echo "Building libc.so ($ARCH)..."
 # relocation-model=pie (static before aslr-c-1). LTO compiles core and alloc again with it.
 # Built from source as libc.a is (build-std: RUSTC_BOOTSTRAP=1, the
 # Makefile's USER_CARGO).
-(cd libc && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C relocation-model=pic" CARGO_TARGET_DIR=target/pic cargo build --release --target "$TARGET_SPEC" -q)
+# RUSTFLAGS replaces the config's flags, so the rustc wrapper's version
+# (privacy-paths-1, libc/.cargo/config.toml) is named here too: without
+# it a pic build made before the wrapper was never built again, and kept
+# the machine's paths.
+(cd libc && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C relocation-model=pic --cfg=taaj_remap_v1 --check-cfg=cfg(taaj_remap_v1)" CARGO_TARGET_DIR=target/pic cargo build --release --target "$TARGET_SPEC" -q)
 RUST_A=libc/target/pic/$RUST_TARGET/release/libc.a
 
 # Only when something it is made of changed, as libc.a (libc-stale).

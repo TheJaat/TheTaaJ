@@ -52,7 +52,9 @@ main and several plan lines merged in order, one make test64 for all).
     push for the whole batch, undone the same way if refused.
   - Before anything changes: tools/marker-check.py and
     tools/journal-check.py (no stray marker line; no entry whose name is
-    another's, no entry holding two).
+    another's, no entry holding two, none without its `## Testing note`,
+    which testing-notes.py would find only after TheKernel's push -
+    merge-stop-1). The one-entry form runs both too.
 
 With one entry, use the first form: it is unchanged.
 """
@@ -191,6 +193,13 @@ def main():
     if markers.returncode != 0:
         say(markers.stdout + markers.stderr)
         stop("conflict markers left (above) - resolve them in the branch, and run this again")
+    # The entry whole - its testing note above all, which testing-notes.py
+    # asks for only after TheKernel is pushed (tools/journal-check.py;
+    # merge-stop-1): refused here, nothing has changed.
+    entry_check = subprocess.run(["python3", "tools/journal-check.py"], cwd=ROOT, capture_output=True, text=True)
+    if entry_check.returncode != 0:
+        say(entry_check.stdout + entry_check.stderr)
+        stop("tools/journal-check.py found problems (above) - fix them in the branch, and run this again")
 
     # ---- 2. numbers -------------------------------------------------------
     readme_main = git("show", "origin/main:docs/journal/README.md")

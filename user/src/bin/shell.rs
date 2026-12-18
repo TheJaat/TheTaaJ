@@ -447,6 +447,12 @@ struct Command {
     /// the shell's own commands does. After a `|` it must run beside the
     /// programs, so it is the `sh` program, and `words` say so.
     here: Option<sh::Copy>,
+    /// Its environment, `NAME=value` words (shell-env-1): the exported
+    /// variables and its own `NAME=value COMMAND` ones, as the language
+    /// works them out. A program started for it gets them
+    /// (abi::init::ENVIRONMENT); a copy of the language has them as its
+    /// variables.
+    environment: Vec<String>,
 }
 
 /// What `redirected` changed, to put back (`restore`).
@@ -1240,11 +1246,11 @@ impl Shell {
                     // The copy runs commands of its own, which set the
                     // status as they go: what it ended with is what
                     // counts here.
-                    let status = self.run_copy(copy, &commands[0].words, &[]);
+                    let status = self.run_copy(copy, &commands[0].words, &commands[0].environment);
                     self.failed.set(status != 0);
                     self.status.set(status);
                 }
-                None => self.run_words(&commands[0].words),
+                None => self.run_words(&commands[0].words, &commands[0].environment),
             }
             self.record_status(self.outcome());
             let mut redirection = self.redirection.borrow_mut();
@@ -1295,7 +1301,7 @@ impl Shell {
                 })
             };
             let process = match (stdin, stdout) {
-                (Ok(stdin), Ok(stdout)) => self.start(name, arguments, image, Grant::Usual, stdout, Stdin { channel: stdin, keyboard }),
+                (Ok(stdin), Ok(stdout)) => self.start_with_environment(name, arguments, image, Grant::Usual, stdout, Stdin { channel: stdin, keyboard }, &command.environment),
                 (stdin, stdout) => {
                     tell!(self, "run: {name}: no channel for its output or input\n");
                     let stdout = stdout.ok().and_then(|output| match output {
@@ -1365,7 +1371,10 @@ impl Shell {
     /// Runs a command: its name, then its arguments. Where one argument
     /// ends and the next begins was settled by `run`, and is not looked
     /// at again - not here, and not by the program that gets them.
-    fn run_words(&self, words: &[String]) {
+    /// `environment`: what a program started for these words is given
+    /// (`Command::environment`); the shell's own commands have no use for
+    /// it, but `time` passes it on to the command it times.
+    fn run_words(&self, words: &[String], environment: &[String]) {
         // `split_first` gives the first element and a slice of the
         // rest, or None for an empty slice: a blank line.
         let Some((command, arguments)) = words.split_first() else { return };
@@ -1424,14 +1433,14 @@ impl Shell {
             "time" if !arguments.is_empty() => {
                 let started = self.clocks();
                 // The words that follow are a command, already divided.
-                self.run_words(arguments);
+                self.run_words(arguments, environment);
                 self.say_time(started);
             }
             "time" => self.write(b"usage: time COMMAND\n"),
             // `[name, arguments @ ..]`: a first element, and a name for
             // the slice of all the others (which may be empty).
             "run" => match arguments {
-                [name, arguments @ ..] => self.run_program(name, arguments, true, Grant::Usual),
+                [name, arguments @ ..] => self.run_program(name, arguments, true, Grant::Usual, environment),
                 [] => self.write(b"usage: run NAME ARGS\n"),
             },
             "with" => {
@@ -1442,7 +1451,7 @@ impl Shell {
                     _ => None,
                 };
                 match (grant, arguments) {
-                    (Some(grant), [_, name, arguments @ ..]) => self.run_program(name, arguments, false, grant),
+                    (Some(grant), [_, name, arguments @ ..]) => self.run_program(name, arguments, false, grant, environment),
                     _ => self.write(b"usage: with files COMMAND, with readonly COMMAND, with programs COMMAND\n"),
                 }
             }
@@ -1633,7 +1642,7 @@ impl Shell {
             },
             // Not the shell's own: a program in a file, if there is one.
             // Any word added above belongs in OWN_COMMANDS too.
-            _ => self.run_program(command, arguments, false, Grant::Usual),
+            _ => self.run_program(command, arguments, false, Grant::Usual, environment),
         }
     }
 
@@ -1979,6 +1988,14 @@ impl Shell {
         }
         if let Some(info) = self.system_info() {
             say!(self, "{} processes, {} threads, {} channels\n", info.processes, info.threads, info.channels);
+        }
+        // The CPUs' time in interrupt handlers since the boot (K282): in
+        // no process's CPU above since irq-time-1, so said here.
+        if let Ok((_, Some((there, per_cpu)))) = taaj::system_info_with_irq(system, 16) {
+            let millis = |ns: u64| alloc::format!("{}.{:03} s", ns / 1_000_000_000, ns / 1_000_000 % 1000);
+            let each: alloc::vec::Vec<alloc::string::String> = per_cpu.iter().enumerate().map(|(cpu, &ns)| alloc::format!("CPU {cpu} {}", millis(ns))).collect();
+            let more = if there as usize > per_cpu.len() { alloc::format!(", and {} more CPUs", there as usize - per_cpu.len()) } else { alloc::string::String::new() };
+            say!(self, "interrupt handlers: {} in all ({}{more}), in no process's CPU above\n", millis(per_cpu.iter().sum()), each.join(", "));
         }
     }
 
@@ -2502,7 +2519,7 @@ impl Shell {
     ///
     /// `run NAME` says how the program ended; a program run by its name
     /// alone is a command, and says nothing unless it failed.
-    fn run_program(&self, name: &str, arguments: &[String], explicit: bool, grant: Grant) {
+    fn run_program(&self, name: &str, arguments: &[String], explicit: bool, grant: Grant, environment: &[String]) {
         let image = match self.program_image(name) {
             Ok(None) if !explicit => {
                 self.failed.set(true);
@@ -2534,7 +2551,7 @@ impl Shell {
             }
         };
         let keyboard = matches!(&feed, Some(Feed { from: Supply::Keyboard, .. }));
-        let Some(process) = self.start(name, arguments, image, grant, stdout, Stdin { channel: stdin, keyboard }) else {
+        let Some(process) = self.start_with_environment(name, arguments, image, grant, stdout, Stdin { channel: stdin, keyboard }, environment) else {
             self.failed.set(true);
             return close_all(output.into_iter().chain(feed.map(|feed| feed.to)));
         };
@@ -2598,7 +2615,15 @@ impl Shell {
     /// The image and the two channel ends are given away here whatever
     /// happens: if the program cannot be started, this says why and
     /// closes them.
-    fn start(
+    fn start(&self, name: &str, arguments: &[String], image: Option<Handle>, grant: Grant, stdout: Output, stdin: Stdin) -> Option<Handle> {
+        self.start_with_environment(name, arguments, image, grant, stdout, stdin, &[])
+    }
+
+    /// `start`, the program given `environment` too - `NAME=value` words
+    /// (shell-env-1): a command's exported and own variables. None is
+    /// no environment, as `start` gives (a terminal, a pane's shell).
+    #[allow(clippy::too_many_arguments)] // `start`'s, and the one more it is for
+    fn start_with_environment(
         &self,
         name: &str,
         arguments: &[String],
@@ -2606,6 +2631,7 @@ impl Shell {
         grant: Grant,
         stdout: Output,
         stdin: Stdin,
+        environment: &[String],
     ) -> Option<Handle> {
         let Stdin { channel: stdin, keyboard } = stdin;
         let on_screen = matches!(stdout, Output::Screen);
@@ -2632,7 +2658,25 @@ impl Shell {
             tell!(self, "run: {name}: the arguments are too long\n");
             return None;
         };
-        let arguments = &encoded[..length];
+        // Its environment, if it has one (shell-env-1): after the
+        // arguments, as `abi::init::pack` lays them out and
+        // `taaj::start::start_with_environment` sends them; init passes it
+        // on, and libc's start makes it `environ`.
+        let mut packed = Vec::new();
+        let arguments = if environment.is_empty() {
+            &encoded[..length]
+        } else {
+            let mut words = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            packed.resize(abi::MESSAGE_MAX as usize, 0);
+            let packed_length = abi::arguments::encode(environment.iter().map(String::as_str), &mut words)
+                .and_then(|words_length| abi::init::pack(&encoded[..length], &words[..words_length], &mut packed));
+            let Some(packed_length) = packed_length else {
+                close_all([image, stdout, stdin].into_iter().flatten());
+                tell!(self, "run: {name}: the arguments and the environment are too long\n");
+                return None;
+            };
+            &packed[..packed_length]
+        };
         // The program's services: the names that will exist for it,
         // and what each means here. Every program that uses files asks
         // for "files"; what it gets by that name is decided by its
@@ -2778,7 +2822,10 @@ impl Shell {
         let request = abi::init::Run {
             // The programs it runs may write the kernel's log too (K111):
             // the window programs say what they do there.
-            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG | abi::init::REPLY,
+            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN })
+                | abi::init::LOG
+                | abi::init::REPLY
+                | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT },
             flags,
             name,
             directory: &directory,
@@ -2786,9 +2833,17 @@ impl Shell {
             arguments,
         };
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        let sent = match (self.init, request.encode(&mut message)) {
-            (Some(init), Some(length)) => taaj::send(init, &message[..length], handles),
-            _ => Err(Error::InvalidArgument),
+        // Too long to send - the arguments and an environment together,
+        // with the name and the directory (shell-env-1) - is said as
+        // that, not as init out of reach.
+        let Some(length) = request.encode(&mut message) else {
+            close_all(handles.iter().copied().chain([answer])); // not sent: still ours
+            tell!(self, "run: {name}: the arguments and the environment are too long\n");
+            return None;
+        };
+        let sent = match self.init {
+            Some(init) => taaj::send(init, &message[..length], handles),
+            None => Err(Error::InvalidArgument),
         };
         if sent.is_err() {
             close_all(handles.iter().copied().chain([answer])); // not sent: still ours
@@ -3991,7 +4046,9 @@ impl sh::System for Keyboard<'_> {
         }
         shell.failed.set(false);
         shell.status.set(0);
-        shell.run_words(words);
+        // One of the shell's own commands, called by the language: no
+        // program is started for it here.
+        shell.run_words(words, &[]);
         sh::Own::Done(shell.outcome())
     }
 
@@ -4426,11 +4483,11 @@ impl Shell {
         match line.as_slice() {
             // A subshell, `( ... )`: the language, here.
             [only] if let Some(copy) = &only.here => {
-                let status = self.run_copy(copy, &only.words, &[]);
+                let status = self.run_copy(copy, &only.words, &only.environment);
                 self.failed.set(status != 0);
                 self.status.set(status);
             }
-            [only] => self.run_words(&only.words),
+            [only] => self.run_words(&only.words, &only.environment),
             several => self.run_pipeline(several),
         }
         // Its programs hold the group now; the shell lets go of its own
@@ -4448,21 +4505,15 @@ impl Shell {
 
     /// The language's commands as this shell runs them (`Command`).
     /// None - said - for what it cannot run: a redirection it does not
-    /// have, an input file anywhere but first or an output file anywhere
-    /// but last, or variables for a program's environment, which the
-    /// programs started here are not given yet (`export`, `NAME=value
-    /// COMMAND`): run without them, a program would do something else
-    /// than asked, quietly.
+    /// have, or an input file anywhere but first or an output file
+    /// anywhere but last. Each keeps its environment (`export`,
+    /// `NAME=value COMMAND`), which its program is given (shell-env-1;
+    /// until then such a line was refused, rather than run without).
     fn commands(&self, commands: &[sh::Command], background: bool) -> Option<Vec<Command>> {
         let last = commands.len().saturating_sub(1);
         let mut line = Vec::new();
         for (n, command) in commands.iter().enumerate() {
-            if let Some(variable) = command.environment.first() {
-                let name = variable.split('=').next().unwrap_or(variable);
-                tell!(self, "{name}: the programs started here are given no environment yet (unset {name}, or sh -c '...')\n");
-                return None;
-            }
-            let mut out = Command::default();
+            let mut out = Command { environment: command.environment.clone(), ..Command::default() };
             match &command.shell {
                 // First, in the foreground (or before a | in the
                 // background): run here, its output kept. Alone in the
@@ -4935,9 +4986,11 @@ fn main() -> i64 {
     };
     // The language (J82): one for the session, so that variables and
     // functions defined on one line are there on the next. $0 is "shell".
-    // No variables to begin with - none exported, for the programs
-    // started here get no environment yet (`commands`); $HOME not set,
-    // so `cd` alone goes to the root, as it always has here.
+    // No variables to begin with - none exported, so the programs
+    // started here get an environment only when the user exports a
+    // variable or puts `NAME=value` before a command (shell-env-1);
+    // $HOME not set, so `cd` alone goes to the root, as it always has
+    // here.
     let mut language = sh::Shell::new(Keyboard { shell: &shell }, &[], String::from("shell"), Vec::new());
     language.set_interactive(true);
     // SIGTERM caught from the start (stop-2): the session's end, passed on
@@ -4945,10 +4998,12 @@ fn main() -> i64 {
     signals::start();
     // TERM (K269): what the terminal understands - the part of xterm's
     // 256-colour control sequences that `console::Grid` reads (the list:
-    // docs/terminal.md). The shell's own variable, not exported: the
-    // programs started here get no environment yet (`commands`), and an
-    // exported one would make it refuse to start them all. Scripts, and
-    // the copies `sh -c` makes, read it as $TERM.
+    // docs/terminal.md). The shell's own variable, not exported. Since
+    // shell-env-1 an exported one would reach every program started
+    // here, and some change what they print for a terminal they know of
+    // (colours): exporting it is its own step, with the tests that read
+    // programs' output looked at first. Scripts, and the copies `sh -c`
+    // makes, read it as $TERM.
     language.run("TERM=xterm-256color");
     // The greeting and the prompt first, then "ready" in the log: the
     // tests start typing when they see "ready", and the terminal shows

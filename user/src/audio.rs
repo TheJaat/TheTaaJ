@@ -11,6 +11,8 @@
 //!     let (recorded, lost) = card.record_stop()?;
 
 use abi::audio;
+/// The kept volume's setting and its text (K237, volume-kept-1).
+pub use abi::audio::{kept_volume, parse_kept_volume, KEPT_VOLUME};
 
 use crate::{Error, Handle};
 
@@ -101,6 +103,13 @@ impl Audio {
                 Ok(shared)
             }
         }
+    }
+
+    /// The channel to the audio service, to wait on (volume-kept-2): it
+    /// is ready when the service went (a closed peer), since answers
+    /// come on channels of their own and nothing else is sent on it.
+    pub fn channel(&self) -> Handle {
+        self.driver
     }
 
     /// One request, its answer's status, and the answer's payload in

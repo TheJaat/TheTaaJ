@@ -11,7 +11,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
         llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
@@ -1532,6 +1532,33 @@ endif
 	@OVMF=$(OVMF) tools/handtest/pc-test.sh $(HANDTEST64_LOG).img $(HANDTEST64_LOG)
 	@echo "handtest64-test passed"
 
+# A boot for use (K259): the same kernel given selftest=quick by a
+# menu.cfg with no wait, on a copy of the ISO (as uefi-menu-test makes
+# its own - the tests' ISO has no menu), as DIR/quick.iso. Hybrid as the
+# tests' image is (hybrid64), so that it boots from a disk too, as an
+# installed system does (boot-9: it was a CD image only, and QEMU's CD
+# drive reads the kernel ten times slower than a disk).
+define quick-iso64
+	@rm -rf $(1) && mkdir -p $(1)/iso && cp -r $(ISO64_DIR)/. $(1)/iso/
+	@printf '# a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(1)/menu.cfg
+	@mcopy -o -i $(1)/iso/efiboot.img $(1)/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(1)/iso/efiboot.img -o $(1)/quick.iso $(1)/iso > /dev/null
+endef
+
+# The boot for use, checked (K259, boot-9): quick-iso64's image booted
+# by UEFI from a disk to the shell, its quick timer check passed, and
+# the timer's rate taken as boot-9 says - stated and believed with no
+# PIT, or measured by the PIT when nothing states it (TCG).
+QUICKBOOT64_LOG = $(BUILD_DIR)/quickboot64.log
+QUICKBOOT64_DIR = $(BUILD_DIR)/quickboot64
+.PHONY: quickboot64-test
+quickboot64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(QUICKBOOT64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	$(call quick-iso64,$(QUICKBOOT64_DIR))
+	@$(KERNEL64_DIR)/scripts/quickboot-test.sh $(QUICKBOOT64_DIR)/quick.iso $(QUICKBOOT64_LOG).disk $(QUICKBOOT64_LOG) $(TAAJ_ACCEL)
+	@rm -rf $(QUICKBOOT64_DIR)
+	@echo "quickboot64-test passed"
+
 # Where a boot's time goes (K23, K259): the PC's boot to the shell, by
 # BIOS and by UEFI, three boots each, every line stamped by the host,
 # and the milestones' medians - loader, kernel, self-tests, boot done,
@@ -1546,13 +1573,8 @@ boot-timeline: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(BOOT_TIMELINE_DISK),$(BOOT_TEST_DISK_BLOCKS))
 	python3 tools/boot-timeline.py $(ISO64_IMG) --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet $(BOOT_TIMELINE_ARGS)
 	python3 tools/boot-timeline.py $(ISO64_IMG) --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet --uefi $(BOOT_TIMELINE_ARGS)
-	@# And a boot for use (K259): the same kernel given selftest=quick by
-	@# a menu.cfg with no wait, on a copy of the ISO (as uefi-menu-test
-	@# makes its own) - the tests' ISO has no menu.
-	@rm -rf $(BOOT_TIMELINE_DIR) && mkdir -p $(BOOT_TIMELINE_DIR)/iso && cp -r $(ISO64_DIR)/. $(BOOT_TIMELINE_DIR)/iso/
-	@printf '# boot-timeline: a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(BOOT_TIMELINE_DIR)/menu.cfg
-	@mcopy -o -i $(BOOT_TIMELINE_DIR)/iso/efiboot.img $(BOOT_TIMELINE_DIR)/menu.cfg ::/kernel/menu.cfg
-	@tools/mkiso/target/release/mkiso -b stage1.bin -e efiboot.img -o $(BOOT_TIMELINE_DIR)/quick.iso $(BOOT_TIMELINE_DIR)/iso > /dev/null
+	@# And a boot for use (K259): quick-iso64's image.
+	$(call quick-iso64,$(BOOT_TIMELINE_DIR))
 	python3 tools/boot-timeline.py $(BOOT_TIMELINE_DIR)/quick.iso --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet --uefi $(BOOT_TIMELINE_ARGS)
 
 # Boots the 64-bit kernel headless and checks what it printed. A start on
@@ -2047,6 +2069,16 @@ hibernate64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_LOG).disk $(HIBERNATE64_LOG)
 	@echo "hibernate64-test passed"
 
+# K245's resume after log-in (k245-user-1): ann's session hibernated by
+# the power button, sealed with her own ring; at the next boot bob's
+# log-in resumes nothing, ann's resumes it (hibernate-user-test.sh).
+HIBERNATE_USER64_LOG = $(BUILD_DIR)/hibernate-user64.log
+.PHONY: hibernate-user64-test
+hibernate-user64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(HIBERNATE_USER64_LOG).disk,65536)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-user-test.sh $(ISO64_IMG) $(HIBERNATE_USER64_LOG).disk $(HIBERNATE_USER64_LOG)
+	@echo "hibernate-user64-test passed"
+
 # The same through the UEFI loader (K135, k135-kaslr-3): it moves the
 # kernel's addresses to a random 2 MiB step on every boot, so the boot
 # that resumes runs its kernel elsewhere than the one that hibernated -
@@ -2077,6 +2109,17 @@ sysinfo64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh x86_64 $(ISO64_IMG) $(SYSINFO64_LOG).disk $(SYSINFO64_LOG)
 	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh x86_64 $(ISO64_IMG) $(SYSINFO64_LOG).disk $(SYSINFO64_LOG).uefi $(OVMF)
 	@echo "sysinfo64-test passed"
+
+# The volume kept across boots (K237, volume-kept-1): `volume` writes
+# settingsd's audio.volume, volumed puts it on the mixer at the next start
+# and whenever it changes (scripts/volumekept-test.sh), two boots with an
+# HD Audio card whose sound goes nowhere.
+VOLUMEKEPT64_LOG = $(BUILD_DIR)/volumekept64.log
+.PHONY: volumekept64-test
+volumekept64-test: iso64 tfstool-rs
+	$(call make-test-disk,$(VOLUMEKEPT64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/volumekept-test.sh $(ISO64_IMG) $(VOLUMEKEPT64_LOG).disk $(VOLUMEKEPT64_LOG)
+	@echo "volumekept64-test passed"
 
 # The screen-off time kept (K244, settings-kept-1): read from settingsd,
 # watched, written by `display blank N`, and read again on the next boot.
@@ -2427,6 +2470,14 @@ idl:
 	$(IDL_TOOL) generate .
 # What is written out is what idl/ says, no released layout changed under
 # its version, and every C header compiles.
+# No program says where it was built (privacy-paths-1): the builder's
+# home directory and this tree's place are in none of the kernel, the
+# Rust programs, libc.a, libc.so or the C programs built with them
+# (tools/rustc-remap.sh takes them out; tools/paths-check.sh checks).
+.PHONY: paths-check
+paths-check: kernel64 user64 libc64 libc-shared64 cprogs64
+	@tools/paths-check.sh $(KERNEL64_ELF) $(USER_BIN) $(LIBC_A) $(C_BIN)/libc.so $(C_BIN)/chello
+
 idl-check:
 	cd tools/idl && cargo build --release -q
 	$(IDL_TOOL) check .
@@ -4199,6 +4250,22 @@ endif
 # Names of 255 bytes on TheTaaJ (J118, names255-2): the file protocol's
 # version 2 through libc (clong, built for this test alone: not on every
 # disk) and the shell, the disk read back on the host.
+# cwindow64-test (c-window-1, K235's step 2): a window from C - libc's
+# taaj/window.h through cwindow (libc/programs/cwindow.c, built for this
+# test alone), opened, drawn, resized and closed on the desktop; both
+# screens checked (cwindow-check.py).
+CWINDOW64_LOG = $(BUILD_DIR)/cwindow64.log
+.PHONY: cwindow64-test
+cwindow64-test: iso64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/cwindow.c -o $(C_BIN)/cwindow.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/cwindow.o $(LIBC_A) -o $(C_BIN)/cwindow
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/cwindow-test.sh $(ISO64_IMG) $(CWINDOW64_LOG).disk $(CWINDOW64_LOG) $(C_BIN)/cwindow
+	@echo "cwindow64-test passed"
+else
+	@echo "FAIL: cwindow needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 LONGNAMES64_LOG = $(BUILD_DIR)/longnames64.log
 longnames64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
@@ -4442,7 +4509,10 @@ nasm-host:
 GIT_X86_DIR   = $(BUILD_DIR)/git/x86_64
 GIT_A64_DIR   = $(BUILD_DIR)/git/aarch64
 GIT64_LOG     = $(BUILD_DIR)/git64.log
+NETSURF64_LOG = $(BUILD_DIR)/netsurf64.log
 GIT_A64_LOG   = $(BUILD_DIR)/aarch64/git.log
+# NetSurf (netsurf64, below) is built the same way, beside git.
+NETSURF_X86_DIR = $(BUILD_DIR)/netsurf/x86_64
 git64: libc64 zlib64
 ifeq ($(HAVE_CC),yes)
 	+@AR=$(LLVM_AR) tools/build-git.sh x86_64 $(GIT_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
@@ -4463,6 +4533,30 @@ ifeq ($(HAVE_CC),yes)
 	@echo "git64-test passed"
 else
 	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# NetSurf 3.11 (ports/netsurf, K235): the framebuffer browser and the
+# libraries it is made of, built by their own Makefiles for TheTaaJ -
+# downloaded once into host-tools/, checked by its SHA-256 and changed by
+# ports/netsurf/netsurf-taaj.patch (TheTaaJ's surface "taaj", a fixed
+# testament). One static program, $(NETSURF_X86_DIR)/netsurf, and the
+# files it reads, $(NETSURF_X86_DIR)/res. tools/build-netsurf.sh says how.
+.PHONY: netsurf64 netsurf64-test
+netsurf64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-netsurf.sh x86_64 $(NETSURF_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no NetSurf (sudo apt install clang lld)"
+endif
+
+# NetSurf draws a page from the disk in a boot, into memory, and the
+# host checks the screen it wrote (kernel64/scripts/netsurf-test.sh).
+netsurf64-test: iso64 netsurf64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/netsurf-test.sh x86_64 $(ISO64_IMG) $(NETSURF64_LOG).disk $(NETSURF64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res
+	@echo "netsurf64-test passed"
+else
+	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
 # mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
@@ -4594,6 +4688,8 @@ NINJA_A64_LOG = $(BUILD_DIR)/aarch64/ninja.log
 ninja64: cxx64
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(NINJA_X86_DIR)
+	$(file >$(BUILD_DIR)/ninja-x86_64.flags.new,$(TAAJ_CXXFLAGS) $(NINJA_FLAGS))
+	@$(call objects-follow-flags,$(BUILD_DIR)/ninja-x86_64.flags,$(NINJA_X86_DIR)/*.o)
 	@for part in $(NINJA_PARTS); do \
 	    [ $(NINJA_X86_DIR)/$$part.o -nt ports/ninja/$$part.cc ] && [ $(NINJA_X86_DIR)/$$part.o -nt $(CXX_X86_DIR)/libc++.a ] && continue; \
 	    echo "  CXX     ports/ninja/$$part.cc"; \
@@ -4607,6 +4703,8 @@ endif
 ninja-aarch64: cxx-aarch64
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(NINJA_A64_DIR)
+	$(file >$(BUILD_DIR)/ninja-aarch64.flags.new,$(TAAJ_A64_CXXFLAGS) $(NINJA_FLAGS))
+	@$(call objects-follow-flags,$(BUILD_DIR)/ninja-aarch64.flags,$(NINJA_A64_DIR)/*.o)
 	@for part in $(NINJA_PARTS); do \
 	    [ $(NINJA_A64_DIR)/$$part.o -nt ports/ninja/$$part.cc ] && [ $(NINJA_A64_DIR)/$$part.o -nt $(CXX_A64_DIR)/libc++.a ] && continue; \
 	    echo "  CXX     ports/ninja/$$part.cc (AArch64)"; \
@@ -4904,6 +5002,29 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 jobs boot is not run"
 endif
 
+# Job control's kernel half (K45): jobcheck (user/src/bin/jobcheck.rs)
+# and chldstop (chldstop.c, next to the test script: SIGCHLD at a child's
+# stop and continue, SIGNAL_NOCLDSTOP) in a boot, x86_64 and AArch64
+# (k45-chld-1; jobcheck had been run only by hand since entry 456).
+JOBCHECK64_LOG   = $(BUILD_DIR)/jobcheck64.log
+JOBCHECK_A64_LOG = $(BUILD_DIR)/aarch64/jobcheck.log
+CHLDSTOP_C       = $(KERNEL64_DIR)/scripts/chldstop.c
+jobcheck64-test: iso64 user64 libc64 tfstool-rs
+	@mkdir -p $(C_BIN)
+	@clang $(TAAJ_CFLAGS) -c $(CHLDSTOP_C) -o $(C_BIN)/chldstop.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/chldstop.o $(LIBC_A) -o $(C_BIN)/chldstop
+	@TFSTOOL=$(TFSTOOL_RS) JOBCHECK=$(USER_BIN)/jobcheck FOREVER=$(USER_BIN)/forever $(KERNEL64_DIR)/scripts/jobcheck-test.sh x86_64 $(ISO64_IMG) $(JOBCHECK64_LOG).disk $(JOBCHECK64_LOG) $(C_BIN)/chldstop
+	@echo "jobcheck64-test passed"
+
+aarch64-jobcheck-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@clang $(TAAJ_A64_CFLAGS) -c $(CHLDSTOP_C) -o $(C_A64_BIN)/chldstop.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/chldstop.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/chldstop
+	@TFSTOOL=$(TFSTOOL_RS) JOBCHECK=$(A64_USER_BIN)/jobcheck FOREVER=$(A64_USER_BIN)/forever $(KERNEL64_DIR)/scripts/jobcheck-test.sh aarch64 $(KERNEL_A64_IMAGE) $(JOBCHECK_A64_LOG).disk $(JOBCHECK_A64_LOG) $(C_A64_BIN)/chldstop
+	@echo "aarch64-jobcheck-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 job control boot is not run"
+endif
+
 # Threads in a program (journal entry 095): threads.c (next to the test
 # script) checks pthreads on 4 CPUs, and that a program ends whichever
 # of its threads ends it. Its _Thread_local variable is a real one
@@ -4962,6 +5083,20 @@ ipcparts64-test: iso64 user64 cprogs64 user-aarch64 cprogs-aarch64 kernel-aarch6
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/ipcparts-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(IPCPARTS64_LOG).disk $(IPCPARTS64_LOG).a64disk \
 	    $(IPCPARTS64_LOG) $(USER_BIN)/ipcbench $(A64_USER_BIN)/ipcbench
 	@echo "ipcparts64-test passed"
+# A thread woken onto another CPU taken apart (K252): `trace -w` records
+# while `schedbench split` wakes threads onto idle and busy CPUs, on 2
+# and 4 CPUs (KVM where there is one); each step's median in
+# build/wakeparts64.log.summary (scripts/wakeparts-test.sh).
+WAKEPARTS64_LOG = $(BUILD_DIR)/wakeparts64.log
+wakeparts64-test: iso64 user64 libc64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call make-test-disk,$(WAKEPARTS64_LOG).disk)
+	@clang $(TAAJ_CFLAGS) -c $(SCHEDBENCH_C) -o $(C_BIN)/schedbench.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/schedbench.o $(LIBC_A) -o $(C_BIN)/schedbench
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/wakeparts-test.sh $(ISO64_IMG) $(WAKEPARTS64_LOG).disk $(WAKEPARTS64_LOG) $(C_BIN)/schedbench
+	@echo "wakeparts64-test passed"
+else
+	@echo "FAIL: the wake-up parts need clang and lld (sudo apt install clang lld)"; exit 1
+endif
 
 # libc-test, the musl project's suite (ports/libc-test), on TheTaaJ (J89,
 # journal entry 197): every test built for it (tools/conformance.py), run
@@ -5382,10 +5517,23 @@ endif
 # zconf.h that says it itself - for programs compiled on TheTaaJ with
 # -lz (tcc64-test and aarch64-tcc-test compile one there).
 ZLIB_PARTS  = adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil
+# A port's objects are skipped when newer than their source, so a change
+# of flags alone (aslr-c-1's -fPIE) never rebuilt them: an older tree
+# kept non-PIE zlib objects and every program linking libz.a failed
+# ("relocation R_X86_64_32S ... recompile with -fPIC", TheJat-WSL's mail
+# 219; zlib-flags-1). So the flags of the last build are kept in a file
+# ($(file) writes them exactly, quotes and all), and the objects are
+# deleted when they differ. The file is in $(BUILD_DIR) itself: make
+# expands the whole recipe, $(file) included, before its first line (the
+# mkdir) runs, and only $(BUILD_DIR) is sure to exist by then.
+# $(call objects-follow-flags,FLAGS-FILE,OBJECTS)
+objects-follow-flags = if cmp -s $(1).new $(1); then rm -f $(1).new; else rm -f $(2); mv -f $(1).new $(1); fi
 ZLIB_CFLAGS = -DZ_HAVE_UNISTD_H -I ports/zlib
 zlib64: libc64
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(C_BIN)/zlib
+	$(file >$(BUILD_DIR)/zlib-x86_64.flags.new,$(TAAJ_CFLAGS) $(ZLIB_CFLAGS))
+	@$(call objects-follow-flags,$(BUILD_DIR)/zlib-x86_64.flags,$(C_BIN)/zlib/*.o)
 	@for part in $(ZLIB_PARTS); do \
 	    [ $(C_BIN)/zlib/$$part.o -nt ports/zlib/$$part.c ] && continue; \
 	    echo "  CC      ports/zlib/$$part.c"; \
@@ -5397,6 +5545,8 @@ endif
 zlib-aarch64: user-aarch64
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(C_A64_BIN)/zlib
+	$(file >$(BUILD_DIR)/zlib-aarch64.flags.new,$(TAAJ_A64_CFLAGS) $(ZLIB_CFLAGS))
+	@$(call objects-follow-flags,$(BUILD_DIR)/zlib-aarch64.flags,$(C_A64_BIN)/zlib/*.o)
 	@for part in $(ZLIB_PARTS); do \
 	    [ $(C_A64_BIN)/zlib/$$part.o -nt ports/zlib/$$part.c ] && continue; \
 	    echo "  CC      ports/zlib/$$part.c (AArch64)"; \
@@ -5970,12 +6120,15 @@ TEST64_PARTS = \
 	aarch64-log-test \
 	top64-test \
 	hibernate64-test \
+	hibernate-user64-test \
 	hibernate64-uefi-test \
 	aarch64-top-test \
 	sysinfo64-test \
 	aarch64-sysinfo-test \
 	thermal64-test \
 	screenoff64-test \
+	quickboot64-test \
+	volumekept64-test \
 	suspend64-test \
 	trace64-test \
 	aarch64-trace-test \
@@ -6005,6 +6158,9 @@ TEST64_PARTS = \
 	aarch64-git-test \
 	git-ssh64-test \
 	aarch64-git-ssh-test \
+	paths-check \
+	cwindow64-test \
+	netsurf64-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
@@ -6136,10 +6292,13 @@ TEST64_PARTS = \
 	aarch64-imaged-test \
 	jobs64-test \
 	aarch64-jobs-test \
+	jobcheck64-test \
+	aarch64-jobcheck-test \
 	thread64-test \
 	schedbench64-test \
 	ipcbench64-test \
 	ipcparts64-test \
+	wakeparts64-test \
 	fsbench64-test \
 	attrs64-test \
 	query64-test \

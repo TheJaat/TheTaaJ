@@ -20,8 +20,24 @@
 //! let it keep 10% free before any write is refused.)
 //!
 //! Startup handles: 1, the ring (to map, reading only); 2, the file
-//! service. The serial line is not this service's: it has everything
-//! already, whether this runs or not.
+//! service; 3, the virtio console's channel (K280, `vconsole`).
+//!
+//! The console (K280): under a hypervisor every byte on COM1 is a VM
+//! exit, and the port's interrupt wrote the whole queue at that rate
+//! inside whatever ran on CPU 0 - init spent a quarter of a CPU in its
+//! log lines in a loop of program starts (vconsole-2's journal). When
+//! `vconsole` says it is ready, logd takes the console from the kernel
+//! (CONSOLE_HANDOVER's TAKE, the ring's handle the right): from then on
+//! the kernel puts the console's text only in the ring, and logd sends
+//! it on to vconsole - the KERNEL and PROGRAM records' text as written,
+//! in the ring's order across both kinds (the file the host keeps is in
+//! write order, as COM1's was), batches of up to a message - and tells
+//! the kernel how far it got (CARRIED). The kernel takes the console
+//! back if logd owes it text for a second without a word, and at any
+//! stop, halt or power off writes what was not carried on COM1. Taken
+//! back, logd leaves it for the rest of the boot: no back and forth.
+//! With no virtio console, init closes vconsole's end, and logd never
+//! takes it.
 
 #![no_std]
 #![no_main]
@@ -59,6 +75,184 @@ struct Budget {
 }
 /// How often the ring is read, in ticks (100 a second).
 const PERIOD: u64 = 5;
+/// And while logd writes the console (K280): every tick, so that a line
+/// reaches the host's log - which the tests read, waiting for it - no
+/// more than ~10 ms after it was written. (Waiting on the ring's
+/// `written` word instead needs a wake from the kernel's tick: a later
+/// step, TheJat-WSL's mail 281.)
+const CONSOLE_PERIOD: u64 = 1;
+
+/// The virtio console, as logd sees it (K280).
+// One of these, for the console thread's life: a box would save nothing.
+#[allow(clippy::large_enum_variant)]
+enum Console {
+    /// vconsole's channel: waiting for its READY (asked once at start).
+    Waiting(taaj::Handle),
+    /// The console is logd's: what is read from `reader` goes to vconsole.
+    /// `pending` is a batch not yet taken by vconsole (its channel was
+    /// full), and `pending_end` the ring place after it; `carried` the
+    /// place vconsole has taken everything before, `said` the place last
+    /// said to the kernel.
+    Writing { channel: taaj::Handle, reader: Reader, pending: Vec<u8>, pending_end: u64, carried: u64, said: u64 },
+    /// No console, or given back to the kernel: COM1 it is.
+    Off,
+}
+
+impl Console {
+    fn new(channel: Option<taaj::Handle>) -> Console {
+        match channel {
+            Some(channel) => {
+                // Asked, in case vconsole said READY to a logd before
+                // this one (a restart): it says it again.
+                let _ = taaj::send(channel, virtio::console::ASK, &[]);
+                Console::Waiting(channel)
+            }
+            None => Console::Off,
+        }
+    }
+
+
+    /// One turn: waiting, take the console once vconsole is ready;
+    /// writing, send what the ring has and say how far.
+    fn turn(&mut self, memory: taaj::Handle, ring: Ring) {
+        use abi::console_handover::{CARRIED, TAKE};
+        match self {
+            Console::Off => {}
+            Console::Waiting(channel) => {
+                let channel = *channel;
+                let mut message = [0u8; 16];
+                loop {
+                    match taaj::poll(&[channel]) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return,
+                        Err(_) => {
+                            *self = Console::Off;
+                            return;
+                        }
+                    }
+                    match taaj::receive(channel, &mut message, &mut []) {
+                        Ok((n, _)) if &message[..n] == virtio::console::READY => break,
+                        Ok(_) => {}
+                        // vconsole's end closed: no virtio console here.
+                        Err(_) => {
+                            *self = Console::Off;
+                            return;
+                        }
+                    }
+                }
+                match abi::decode(taaj::syscall(abi::call::CONSOLE_HANDOVER, memory, TAKE, 0)) {
+                    Ok(from) => {
+                        println!("[logd] the console is the virtio console's from here (ring place {from})");
+                        *self = Console::Writing { channel, reader: Reader::starting_at(ring, from), pending: Vec::new(), pending_end: from, carried: from, said: from };
+                    }
+                    Err(error) => {
+                        println!("[logd] the kernel kept the console: {error:?}");
+                        *self = Console::Off;
+                    }
+                }
+            }
+            Console::Writing { channel, reader, pending, pending_end, carried, said } => {
+                let channel = *channel;
+                // vconsole's READYs (it says it again when started again,
+                // after a resume): nothing to do but take them.
+                let mut ignored = [0u8; 16];
+                while matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+                    if taaj::receive(channel, &mut ignored, &mut []).is_err() {
+                        break;
+                    }
+                }
+                let mut gone = false;
+                loop {
+                    if pending.is_empty() {
+                        fill(reader, pending);
+                        *pending_end = reader.place();
+                        if pending.is_empty() {
+                            *carried = *pending_end;
+                            break;
+                        }
+                    }
+                    match taaj::send(channel, pending, &[]) {
+                        Ok(()) => {
+                            *carried = *pending_end;
+                            pending.clear();
+                        }
+                        // vconsole is behind: the rest next turn, and
+                        // only what it took said carried.
+                        Err(taaj::Error::QueueFull) => break,
+                        Err(_) => {
+                            gone = true;
+                            break;
+                        }
+                    }
+                }
+                if gone {
+                    // vconsole is gone: nothing more is said carried, and
+                    // the kernel takes the console back within a second.
+                    println!("[logd] the virtio console is gone: the kernel takes the console back");
+                    *self = Console::Off;
+                    return;
+                }
+                // Said only when it moved. Every CARRIED starts the
+                // kernel's second again, so saying the same place over and
+                // over would hide a vconsole that is alive but stuck - its
+                // channel full for good - and the kernel would never take
+                // the console back from it (vconsole-2's bug 3).
+                if *carried == *said {
+                    return;
+                }
+                match abi::decode(taaj::syscall(abi::call::CONSOLE_HANDOVER, memory, CARRIED, *carried)) {
+                    Ok(_) => *said = *carried,
+                    Err(abi::Error::Changed) => {
+                        println!("[logd] the kernel took the console back: COM1 from here, for this boot");
+                        *self = Console::Off;
+                    }
+                    Err(error) => {
+                        println!("[logd] the kernel refused ring place {}: {error:?} - the console left to the kernel", *carried);
+                        *self = Console::Off;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The console's thread (K280): its own, so that it never waits on what
+/// the rest of logd waits on - the disk, the file service, crash
+/// reports. Carried in the same loop as the files, the lines of a
+/// switch-off stood in the ring while logd waited on a write, and the
+/// test ended the machine before they came (vconsole-2's bug 5). Ends
+/// when the console is not, or no longer, logd's.
+fn start_console(channel: Option<taaj::Handle>, memory: taaj::Handle, ring: Ring) {
+    if channel.is_none() {
+        return;
+    }
+    let mut console = Console::new(channel);
+    let started = taaj::thread::spawn(move || loop {
+        console.turn(memory, ring);
+        match console {
+            Console::Off => return,
+            Console::Writing { .. } => taaj::sleep(CONSOLE_PERIOD),
+            Console::Waiting(_) => taaj::sleep(PERIOD),
+        }
+    });
+    if started.is_err() {
+        println!("[logd] no thread for the console: the serial line keeps it");
+    }
+}
+
+/// The console's next batch from `reader` into `batch`: the KERNEL and
+/// PROGRAM records' text, as written, up to a message's room.
+fn fill(reader: &mut Reader, batch: &mut Vec<u8>) {
+    let room = virtio::console::SLOT_SIZE;
+    while batch.len() + abi::log::TEXT_MAX <= room {
+        match reader.next() {
+            Next::Record(record) if matches!(record.kind, kind::KERNEL | kind::PROGRAM) => batch.extend_from_slice(record.text),
+            Next::Record(_) => {}
+            Next::Lost(bytes) => batch.extend_from_slice(alloc::format!("\n[log] {bytes} bytes of the console are missing here: the ring filled before logd read it\n").as_bytes()),
+            Next::Empty => break,
+        }
+    }
+}
 /// What is read is written to the disk once the log has been quiet this
 /// long, in nanoseconds - or once the oldest line waiting is `LATEST_WAIT`
 /// old, if it never is. Every request to the file service makes a
@@ -88,6 +282,7 @@ fn main() -> i64 {
         return 1;
     };
     let files = Files::new(requests);
+    start_console(taaj::startup_handle(2), memory, ring);
     let mut reader = Reader::new(ring);
     let mut lines = Lines::new();
     let mut out: Vec<Line> = Vec::new();

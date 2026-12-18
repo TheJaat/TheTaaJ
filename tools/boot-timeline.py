@@ -8,6 +8,7 @@ line; stamped from outside, the gaps between lines show what is slow.
 
     usage: tools/boot-timeline.py IMAGE [--accel kvm|tcg] [--smp N]
                                         [--uefi] [--arch x86_64|aarch64]
+                                        [--boot-from cdrom|virtio|nvme|ide]
                                         [--disk IMAGE] [--append LINE]
                                         [--runs N] [--until TEXT]
                                         [--limit SECONDS] [--quiet]
@@ -93,9 +94,20 @@ def command(args, log):
             line += ["-drive", "file=%s,if=none,id=d0,format=raw,snapshot=on" % args.disk,
                      "-device", "virtio-blk-device,drive=d0"]
         return line
-    line = ["qemu-system-x86_64", "-accel", args.accel, "-m", "512M",
-            "-cdrom", args.image, "-boot", "d", "-smp", str(args.smp),
+    line = ["qemu-system-x86_64", "-accel", args.accel, "-m", "512M", "-smp", str(args.smp),
             "-display", "none", "-no-reboot", "-serial", "file:" + log]
+    # Where the image is booted from (K259): QEMU's CD drive by default,
+    # as the tests boot; or the same hybrid image as a disk (its MBR for
+    # BIOS, its ESP partition for UEFI), as an installed system boots -
+    # the CD's emulation reads the kernel far slower than a disk's.
+    if args.boot_from == "cdrom":
+        line += ["-cdrom", args.image, "-boot", "d"]
+    else:
+        snapshot = "file=%s,if=none,id=boot0,format=raw,snapshot=on" % args.image
+        device = {"virtio": "virtio-blk-pci,drive=boot0,bootindex=0",
+                  "nvme": "nvme,drive=boot0,serial=boot0,bootindex=0",
+                  "ide": "ide-hd,drive=boot0,bootindex=0"}[args.boot_from]
+        line += ["-drive", snapshot, "-device", device]
     if args.uefi:
         line += ["-bios", OVMF]
     if args.disk:
@@ -308,6 +320,8 @@ def main():
     parser.add_argument("--arch", choices=["x86_64", "aarch64"], default="x86_64")
     parser.add_argument("--accel", default="kvm", help="the PC's: kvm or tcg (AArch64 is always emulated)")
     parser.add_argument("--uefi", action="store_true", help="the PC through OVMF, not the BIOS")
+    parser.add_argument("--boot-from", choices=["cdrom", "virtio", "nvme", "ide"], default="cdrom",
+                        help="the image on QEMU's CD drive (the default, as the tests boot), or as a disk (K259)")
     parser.add_argument("--smp", type=int, default=4)
     parser.add_argument("--disk", help="a TaajFS disk, attached as virtio as the tests do")
     parser.add_argument("--append", help="AArch64: the kernel's command line")

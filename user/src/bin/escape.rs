@@ -371,11 +371,23 @@ impl Child {
             self.refused("a program started", call::PROCESS_SPAWN, [h, out, 4, 0, 0, 0]);
             let request = [out, 4, 0, 0, 0];
             self.refused("a program started from memory", call::PROCESS_SPAWN_IMAGE, [h, self.memory, request.as_ptr() as u64, 0, 0, 0]);
+            // K280: the console is the log service's to take, with the
+            // ring's handle - no other handle, of any kind, takes it.
+            self.refused("the console taken", call::CONSOLE_HANDOVER, [h, abi::console_handover::TAKE, 0, 0, 0, 0]);
+            self.refused("the console said carried", call::CONSOLE_HANDOVER, [h, abi::console_handover::CARRIED, 0, 0, 0, 0]);
             if !self.known.contains(&h) || h == self.memory {
                 // (An interrupt's wait on a handle of another kind is
                 // WrongType at once; on a made-up one, InvalidHandle.)
                 self.refused("an interrupt waited for", call::INTERRUPT_WAIT, [h, 0, 0, 0, 0, 0]);
             }
+        }
+        // K280: memory of its own is not the ring - refused as no right
+        // (AccessDenied), not as a bad handle, so the check is the one
+        // that matters and not the handle's lookup.
+        self.probes += 1;
+        match call6(call::CONSOLE_HANDOVER, [self.memory, abi::console_handover::TAKE, 0, 0, 0, 0]) {
+            Err(Error::AccessDenied) => {}
+            other => self.escape(&format!("the console taken with memory of its own: {other:?}")),
         }
         // Scheduling: nothing above the ceiling it was given.
         let highest = abi::sched::level(abi::sched::HIGHEST);

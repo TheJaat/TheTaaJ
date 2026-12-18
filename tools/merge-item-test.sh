@@ -14,7 +14,9 @@
 # entries stacked, each with its own `NNN` lines in TheKernel and
 # TheTaaJ, numbered in commit order, not by name; F, the same with
 # TheTaaJ's push refused; G, an entry named as one already numbered,
-# refused before anything changes. SCRATCH is any directory to work in;
+# refused before anything changes; H (a batch) and I (one entry), an
+# entry without its `## Testing note` line, refused before anything
+# changes - TheKernel's main too (merge-stop-1). SCRATCH is any directory to work in;
 # nothing outside it is written. Each check prints yes, or NO.
 set -u
 S=$(cd "$1" && pwd)
@@ -31,7 +33,11 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0
 setup() (
 set -eu
 TM=$(git -C "$CI" rev-parse "${MT_BASE:-origin/main}")  # MT_BASE: a branch to try as main
-KM=$(git -C "$CI/kernel" rev-parse origin/main)
+# TheKernel's main as TheTaaJ's main points at it, not TheKernel's own
+# origin/main: the two differ between a merge's TheKernel push and its
+# TheTaaJ push (full-1217's, 2026-12-17, stopped between them), and the
+# items' test edits then met that kernel's own changes (merge-stop-1).
+KM=$(git -C "$CI" ls-tree "$TM" kernel | awk '{print $3}')
 KGIT=$(cd "$CI/kernel" && cd "$(git rev-parse --git-dir)" && pwd)
 # (set -e does not stop a function run in an && list: checked by hand.)
 rm -rf "$S/mt" || { sleep 3; rm -rf "$S/mt"; } || exit 1
@@ -194,3 +200,28 @@ git add docs && git commit -qm again && git push -q origin mt-test
 before=$(git -C $S/mt/taaj.git rev-parse main)
 python3 tools/merge-item.py --batch; echo "exit $? (want 1)"
 echo "main unchanged: $(yes "$(git -C $S/mt/taaj.git rev-parse main)" "$before")  single path points to --batch: $(python3 tools/merge-item.py "$row" 2>&1 | grep -c -- '--batch')"
+
+# H and I (merge-stop-1): an entry without its `## Testing note` line.
+# testing-notes.py, which merge-item.py runs after numbering, stopped
+# full-1217's merge there with TheKernel's main pushed and TheTaaJ's not
+# (2026-12-17). Both forms must refuse before anything changes: neither
+# main moves, though each branch has TheKernel commits to push.
+echo "== H: a batch, one entry without its testing note"
+batch || exit 1
+printf '# No note\n\nEntry %s.\n\n## Tests\n\nSaid so, not as testing-notes.py reads it.\n' "$M" > "docs/journal/$M-nn.md"
+git add docs && git commit -qm "nn, entry $M" && git push -q origin mt-test
+tm=$(git -C $S/mt/taaj.git rev-parse main); km=$(git -C $S/mt/kernel.git rev-parse main)
+python3 tools/merge-item.py --batch > "$S/mt/h.out" 2>&1; echo "exit $? (want 1)"
+echo "names the entry: $(yes "$(grep -c "$M-nn.md: no '## Testing note' line" "$S/mt/h.out")" 1)"
+echo "TheTaaJ main unchanged: $(yes "$(git -C $S/mt/taaj.git rev-parse main)" "$tm")  TheKernel main unchanged: $(yes "$(git -C $S/mt/kernel.git rev-parse main)" "$km")"
+echo "nothing numbered: $(yes "$(ls docs/journal | grep -c "^$M-")" 4)  clean: $(yes "$(git status --porcelain | grep -vc bootloader)" 0)"
+
+echo "== I: one entry, without its testing note"
+fresh || exit 1
+printf '# A test entry\n\n*Journal entry #%s · a test.*\n\n## Tests\n\nNothing.\n' "$M" > "docs/journal/$M-mt.md"
+git add docs && git commit -qm "mt's note named otherwise" && git push -q origin mt-test
+tm=$(git -C $S/mt/taaj.git rev-parse main); km=$(git -C $S/mt/kernel.git rev-parse main)
+python3 tools/merge-item.py "$row" > "$S/mt/i.out" 2>&1; echo "exit $? (want 1)"
+echo "names the entry: $(yes "$(grep -c "$M-mt.md: no '## Testing note' line" "$S/mt/i.out")" 1)"
+echo "TheTaaJ main unchanged: $(yes "$(git -C $S/mt/taaj.git rev-parse main)" "$tm")  TheKernel main unchanged: $(yes "$(git -C $S/mt/kernel.git rev-parse main)" "$km")"
+echo "still unnumbered: $(yes "$(ls docs/journal | grep -c "^$M-mt.md")" 1)  clean: $(yes "$(git status --porcelain | grep -vc bootloader)" 0)"

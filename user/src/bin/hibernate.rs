@@ -13,6 +13,14 @@
 //!   hibernate resume --keyring   key instead (hibernate-key-1): only as
 //!                                init starts it (see `Given`)
 //!
+//! Whose keyring (k245-user-1, K245): `image --keyring` reads who is
+//! logged in (/var/session, written by the log-in) and seals the image
+//! with that user's own ring (keyd's HibernateUser, image version 4);
+//! with nobody logged in, the system ring's, as before (version 3).
+//! `resume --keyring`, which init starts at boot when there is an
+//! image, waits for that user's log-in (keyd's WaitUser) before it asks
+//! for the key: another user's log-in never opens it.
+//!
 //! The image is sealed as K183's swap is - ChaCha20-Poly1305, the
 //! audited library - but with a key made from the passphrase
 //! (Argon2id, a fresh salt each image), since it must open again after
@@ -90,7 +98,8 @@ impl hibernate::Out for ImageFile<'_> {
     }
 }
 
-/// Where the image's key comes from.
+/// Where the image's key comes from: a passphrase, or keyd (which ring:
+/// the image's header says, `hibernate::Source`).
 enum Secret<'a> {
     Passphrase(&'a str),
     /// keyd's answer on keyring.hibernate (keyd-hibernate-1).
@@ -151,6 +160,11 @@ fn main() -> i64 {
         (Secret::Passphrase(how), Given { files, system, init_services })
     };
     let files = &given.files;
+    // The run init starts at every boot (k245-user-1): with no image,
+    // nothing to say - on any disk, test disk or not.
+    if what == "resume" && matches!(secret, Secret::Keyring(_)) && files.size(FILE).is_err() {
+        return 0;
+    }
     if files.size(MARK).is_err() {
         eprintln!("hibernate: this is not a test disk (no {MARK} on it): nothing written - hibernation is tried on test disks only, for now");
         return 3;
@@ -168,8 +182,14 @@ fn main() -> i64 {
 /// answer's bytes wiped; K is said nowhere.
 fn keyring_key(keyring: taaj::Handle, header: &Header) -> Result<Key, &'static str> {
     use protocols::keyring as protocol;
-    let mut request = [0u8; 2 + 16];
-    let length = protocol::Hibernate { salt: &header.salt }.encode(&mut request).ok_or("the request does not fit")?;
+    let mut request = [0u8; 2 + 16 + 4];
+    // The system ring's (version 3) or the user's own (version 4,
+    // k245-user-1): the header says which, and its tag covers that.
+    let length = match header.source {
+        hibernate::Source::User(user) => protocol::HibernateUser { salt: &header.salt, user }.encode(&mut request),
+        _ => protocol::Hibernate { salt: &header.salt }.encode(&mut request),
+    }
+    .ok_or("the request does not fit")?;
     let (answer, theirs) = taaj::channel_create().map_err(|_| "no channel for keyd's answer")?;
     if taaj::send(keyring, &request[..length], &[theirs]).is_err() {
         let _ = taaj::close(answer);
@@ -184,7 +204,10 @@ fn keyring_key(keyring: taaj::Handle, header: &Header) -> Result<Key, &'static s
             key.0.copy_from_slice(&reply[1..33]);
             Ok(key)
         }
-        Ok((n, _)) if n >= 1 && reply[0] == 9 => Err("the keyring is locked"),
+        Ok((n, _)) if n >= 1 && reply[0] == 9 => Err(match header.source {
+            hibernate::Source::User(_) => "the user's ring is locked (they are not logged in)",
+            _ => "the keyring is locked",
+        }),
         Ok(_) => Err("keyd refused"),
         Err(_) => Err("keyd did not answer"),
     };
@@ -200,11 +223,47 @@ fn key_for(secret: &Secret, header: &Header) -> Result<Key, &'static str> {
     }
 }
 
-fn source(secret: &Secret) -> hibernate::Source {
+/// Whether `secret` may open an image whose key comes from `source`:
+/// a passphrase only a passphrase's, keyd only a keyring's (the system
+/// ring's or a user's) - no downgrade either way.
+fn opens(secret: &Secret, source: hibernate::Source) -> bool {
     match secret {
-        Secret::Passphrase(_) => hibernate::Source::Passphrase,
-        Secret::Keyring(_) => hibernate::Source::Keyring,
+        Secret::Passphrase(_) => source == hibernate::Source::Passphrase,
+        Secret::Keyring(_) => source.from_keyring(),
     }
+}
+
+/// Who is logged in (k245-user-1): /var/session's user, by their number
+/// in etc/users. Ok(None): nobody (no session file) - the system ring.
+/// Err: a session file that is not one, or a user not in etc/users -
+/// then no image at all, rather than the system ring's in their place.
+fn session_user(files: &taaj::files::Files) -> Result<Option<(alloc::string::String, u32)>, &'static str> {
+    let mut text = alloc::vec::Vec::new();
+    if files.read(users::session::FILE, |piece| text.extend_from_slice(piece)).is_err() {
+        return Ok(None);
+    }
+    let session = core::str::from_utf8(&text).ok().and_then(users::session::parse).ok_or("/var/session is not a session")?;
+    // An administrator's session has no ring of its own yet (users-4's
+    // Not done): no image, rather than the system ring's - which no
+    // log-in unlocks, and which would resume for anyone who did.
+    if session.admin {
+        return Err("an administrator is logged in, and an administrator's session has no ring of its own yet");
+    }
+    let name = session.home.strip_prefix("home/").unwrap_or("");
+    let number = user_number(files, name).ok_or("the session's user is not in /etc/users")?;
+    Ok(Some((alloc::string::String::from(name), number)))
+}
+
+/// `name`'s number in etc/users, or None.
+fn user_number(files: &taaj::files::Files, name: &str) -> Option<u32> {
+    users_list(files)?.into_iter().find(|user| user.name == name).map(|user| user.number)
+}
+
+/// etc/users read: None if it cannot be read or is damaged.
+fn users_list(files: &taaj::files::Files) -> Option<alloc::vec::Vec<users::User>> {
+    let mut text = alloc::vec::Vec::new();
+    files.read(users::USERS, |piece| text.extend_from_slice(piece)).ok()?;
+    users::parse(core::str::from_utf8(&text).ok()?).ok()
 }
 
 fn image(given: &Given, secret: &Secret) -> i64 {
@@ -219,6 +278,11 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         // and every other, goes on from here (power-4).
         Ok(abi::hibernate::RESUMED) => {
             println!("hibernate: resumed - this machine is back where it was when the image was made");
+            // The keyring run is init's, and init is waiting for it: it
+            // restarts the drivers itself, told by the exit code.
+            if matches!(secret, Secret::Keyring(_)) {
+                return taaj::HIBERNATE_RESUMED_EXIT;
+            }
             return restart_drivers(given.init_services);
         }
         Ok(handle) => handle,
@@ -248,7 +312,21 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: no random numbers for the salt");
         return 1;
     }
-    let header = Header { salt, memory_kib: MEMORY_KIB, passes: PASSES, count, frames, source: source(secret) };
+    let (memory_kib, passes, source) = match secret {
+        Secret::Passphrase(_) => (MEMORY_KIB, PASSES, hibernate::Source::Passphrase),
+        Secret::Keyring(_) => match session_user(files) {
+            Ok(Some((name, number))) => {
+                println!("hibernate: {name} is logged in: the image is sealed with their own ring (user {number})");
+                (0, 0, hibernate::Source::User(number))
+            }
+            Ok(None) => (0, 0, hibernate::Source::Keyring),
+            Err(why) => {
+                eprintln!("hibernate: {why}: no image");
+                return 1;
+            }
+        },
+    };
+    let header = Header { salt, memory_kib, passes, count, frames, source };
     let mut resume = [0u64; hibernate::RESUME_WORDS];
     resume.copy_from_slice(&words[6..6 + hibernate::RESUME_WORDS]);
     // K, for this function only: wiped when `key` is dropped at its end
@@ -314,14 +392,22 @@ fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, all
         println!("hibernate: no image in /{FILE}");
         return Err(1);
     };
-    // A keyring image (version 3, hibernate-key-1) is never opened with
-    // a passphrase, nor a passphrase's with the keyring: no downgrade.
-    if !header.opens_with(source(secret)) {
+    // A keyring image (version 3, hibernate-key-1; 4, k245-user-1) is
+    // never opened with a passphrase, nor a passphrase's with the
+    // keyring: no downgrade.
+    if !opens(secret, header.source) {
         match secret {
             Secret::Passphrase(_) => println!("hibernate: /{FILE} is sealed with the keyring's key, not a passphrase - it opens only after login"),
             Secret::Keyring(_) => println!("hibernate: /{FILE} is sealed with a passphrase, not the keyring's key - left alone"),
         }
         return Err(1);
+    }
+    // A user's image (k245-user-1): their log-in first. Until then keyd
+    // would only say LOCKED - and another user's log-in must not open it.
+    if let (hibernate::Source::User(user), Secret::Keyring(keyring)) = (header.source, secret) {
+        if let Err(status) = wait_for_user(files, *keyring, user) {
+            return Err(status);
+        }
     }
     let key = match key_for(secret, &header) {
         Ok(key) => key,
@@ -339,6 +425,67 @@ fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, all
         return Err(1);
     }
     Ok((header, key, first))
+}
+
+/// How long to wait before asking keyd again, when its answer channel
+/// closed while a user was still on the disk (keyd started again).
+const WAIT_AGAIN_TICKS: u64 = 200;
+
+/// Waits for user `user`'s log-in (keyd's WaitUser on keyring.hibernate,
+/// k245-keyd-1): Ok once their ring is unlocked. keyd lets go of the
+/// wait when the user is retired, or when keyd itself is started again:
+/// a user no longer in etc/users means the image can never be opened -
+/// their ring, and the only key to it, is gone - so it is removed, and
+/// said; otherwise the wait is asked for again.
+fn wait_for_user(files: &taaj::files::Files, keyring: taaj::Handle, user: u32) -> Result<(), i64> {
+    use protocols::keyring as protocol;
+    let mut said = false;
+    loop {
+        let known = users_list(files).map(|list| list.iter().find(|u| u.number == user).map(|u| u.name.clone()));
+        let name = match known {
+            Some(Some(name)) => name,
+            Some(None) => {
+                let removed = files.remove(FILE).is_ok();
+                println!(
+                    "hibernate: /{FILE} is user {user}'s session, and user {user} is no longer on this machine: their ring is gone, and the image can never be opened - {}",
+                    if removed { "removed" } else { "it could not be removed" }
+                );
+                return Err(1);
+            }
+            None => {
+                println!("hibernate: /etc/users cannot be read: user {user}'s session is left on the disk");
+                return Err(1);
+            }
+        };
+        let mut request = [0u8; 8];
+        let length = protocol::WaitUser { user }.encode(&mut request).ok_or(1i64)?;
+        let (answer, theirs) = taaj::channel_create().map_err(|_| 1i64)?;
+        if taaj::send(keyring, &request[..length], &[theirs]).is_err() {
+            let _ = taaj::close(answer);
+            println!("hibernate: keyd cannot be asked (keyring.hibernate): the session is left on the disk");
+            return Err(1);
+        }
+        if !said {
+            println!("hibernate: /{FILE} holds {name}'s session: it is resumed when {name} logs in");
+            said = true;
+        }
+        let mut reply = [0u8; 64];
+        let got = taaj::receive(answer, &mut reply, &mut []);
+        let _ = taaj::close(answer);
+        match got {
+            Ok((n, _)) if n >= 1 && reply[0] == 0 => {
+                println!("hibernate: {name} logged in: resuming their session");
+                return Ok(());
+            }
+            Ok(_) => {
+                println!("hibernate: keyd would not wait for {name}'s log-in: the session is left on the disk");
+                return Err(1);
+            }
+            // Let go of: retired (checked above, next round), or keyd
+            // started again - ask again, after a moment.
+            Err(_) => taaj::sleep(WAIT_AGAIN_TICKS),
+        }
+    }
 }
 
 /// Record `i` read whole into `record`; false (said) if it cannot be.

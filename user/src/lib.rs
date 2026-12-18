@@ -641,6 +641,13 @@ pub fn answer_pings(pings: Handle) -> bool {
 /// sees a pause, not a failure.
 pub const ANSWER_WAIT: u64 = 1000;
 
+/// `hibernate image --keyring`'s exit code when the machine was resumed
+/// from the image it made (k245-user-1): init started that run and waits
+/// for it, so init restarts the drivers itself on this code - asked by
+/// the run, it could not answer (it was waiting), and the code 0 would
+/// have read as "written: switch off".
+pub const HIBERNATE_RESUMED_EXIT: i64 = 10;
+
 pub fn close(handle: Handle) -> Result<(), Error> {
     abi::decode(syscall(call::HANDLE_CLOSE, handle, 0, 0)).map(|_| ())
 }
@@ -1070,6 +1077,20 @@ pub fn system_info(system: Handle) -> Result<abi::SystemInfo, Error> {
     Ok(abi::SystemInfo::from_words(words))
 }
 
+/// SYSTEM_INFO's longer reply (K282 step 2): the SystemInfo, and the
+/// time each CPU spent in interrupt handlers since the boot, in
+/// nanoseconds - up to `cpus` of them, with how many CPUs there are.
+/// None for the second part from a kernel without it.
+pub fn system_info_with_irq(system: Handle, cpus: usize) -> Result<(abi::SystemInfo, Option<(u64, alloc::vec::Vec<u64>)>), Error> {
+    let mut words = alloc::vec![0u64; abi::SystemInfo::words_with_irq(cpus)];
+    words[0] = abi::SystemInfo::IRQ_ASK | (cpus as u64 & 0xFFFF_FFFF);
+    let said = abi::decode(syscall(call::SYSTEM_INFO, system, words.as_mut_ptr() as u64, 0))?;
+    let mut first = [0u64; abi::SystemInfo::WORDS];
+    first.copy_from_slice(&words[..abi::SystemInfo::WORDS]);
+    let irq = abi::SystemInfo::irq_from_words(&words, said).map(|(there, per_cpu)| (there, per_cpu.to_vec()));
+    Ok((abi::SystemInfo::from_words(first), irq))
+}
+
 /// The CPU's temperature (K243): the header (abi::thermal), and each
 /// CPU's reading in °C (0: none) - up to 64 of them.
 pub fn thermal_info(system: Handle) -> Result<([u64; abi::thermal::HEADER_WORDS], alloc::vec::Vec<u64>), Error> {
@@ -1211,6 +1232,14 @@ pub fn kill(process: Handle) -> Result<(), Error> {
 /// not ignored by default - Ctrl+C among them.
 pub fn signal_setup(entry: u64, caught: u64, ignored: u64, on_stack: u64) -> Result<(), Error> {
     abi::decode(syscall5(call::SIGNAL_SETUP, entry, caught, ignored, on_stack, 0)).map(|_| ())
+}
+
+/// SIGNAL_NOCLDSTOP (K45): with `on`, this process is sent SIGCHLD for a
+/// watched child's end only, not its stops and continues - POSIX's
+/// SA_NOCLDSTOP, which libc's sigaction passes on. For the whole process;
+/// an exec puts the default (off) back.
+pub fn signal_nocldstop(on: bool) -> Result<(), Error> {
+    abi::decode(syscall(call::SIGNAL_NOCLDSTOP, on as u64, 0, 0)).map(|_| ())
 }
 
 /// Fills `buffer` with random bytes from the kernel's generator (at
@@ -1368,6 +1397,13 @@ pub fn memory_mark_linked(linker: Handle, image: Handle) -> Result<(), Error> {
 /// A new memory object of at least `size` bytes, zeroed.
 pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))
+}
+
+/// The CPU's features as Linux's AT_HWCAP (`abi::cpu_features::HWCAP`)
+/// or AT_HWCAP2 (`HWCAP2`) gives them, in Linux's bit layout for this
+/// architecture (hwcap-1): what every CPU has and programs may use.
+pub fn cpu_features(which: u64) -> Result<u64, Error> {
+    abi::decode(syscall(call::CPU_FEATURES, which, 0, 0))
 }
 
 /// The size of a page on this machine, in bytes (K161): what memory
@@ -1554,6 +1590,21 @@ pub fn power_ready(watch: Handle) -> Result<(), Error> {
 /// The size of a memory object, in bytes.
 pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))
+}
+
+/// `buffer.len()` bytes of the memory object from `offset`, copied into
+/// `buffer` with no mapping made (memrw-1, MEMORY_READ): needs READ, at
+/// most `abi::MEMORY_COPY_MAX` bytes. WrongType for an object that is
+/// not plain memory (a paged one, a device's): map it instead.
+pub fn memory_read(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
+    abi::decode(syscall5(call::MEMORY_READ, memory, offset, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0)).map(|_| ())
+}
+
+/// `bytes` copied into the memory object at `offset` (memrw-1,
+/// MEMORY_WRITE): needs WRITE, and the object not sealed; as
+/// `memory_read` otherwise.
+pub fn memory_write(memory: Handle, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+    abi::decode(syscall5(call::MEMORY_WRITE, memory, offset, bytes.as_ptr() as u64, bytes.len() as u64, 0)).map(|_| ())
 }
 
 /// Removes a mapping, or reserved memory, given where it starts. Its

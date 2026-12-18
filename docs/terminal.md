@@ -3,7 +3,8 @@
 What TheTaaJ's terminal (`term`, drawing a `console::Grid`) does with the
 bytes a program writes to it - since K269 (branch term-1), a subset of
 xterm's. The shell sets `TERM=xterm-256color` (its own variable, not
-exported: programs started from the shell get no environment yet), and
+exported: since shell-env-1 programs get the exported variables, and
+exporting TERM is a step of its own), and
 everything below is what a program told that may send.
 
 ## Characters and control codes

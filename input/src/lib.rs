@@ -279,6 +279,9 @@ impl Decoder {
                 // The left and right Super keys and the menu key (K233):
                 // nothing for a terminal, their codes for the display.
                 0x5B..=0x5D => Key::Unknown(code),
+                // The volume keys (K237) likewise: no bytes for a
+                // terminal, their codes (113-115) for the display.
+                0x20 | 0x2E | 0x30 => Key::Unknown(code),
                 // 0x2A/0x37 are halves of Print Screen's "fake shift"
                 // sequence; ignore them rather than report Shift.
                 _ => return None,

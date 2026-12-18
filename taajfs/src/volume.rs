@@ -6794,21 +6794,54 @@ impl<D: BlockDevice> Volume<D> {
                 piece += 1;
                 continue;
             }
+            // A run of whole blocks - every block of a read but its
+            // first and last, unless they are whole too - is read from
+            // the device straight into `buffer` and checked there
+            // (K212, taajfs-read-1): no buffer of the run's size made
+            // and zero-filled for each run, and no copy out of it, which
+            // were two thirds of a cached read's time (MaK-WSL's stamps,
+            // mailbox 367). A block only partly wanted is read whole
+            // into `run`, one block, and its piece copied.
+            let whole_piece = |p: &(Ptr, usize, usize, Option<(usize, usize)>)| p.1 == 0 && p.2 == BLOCK_SIZE;
+            if !whole_piece(&pieces[piece]) {
+                let ((number, check), within, chunk, _) = pieces[piece];
+                if run.is_empty() {
+                    run.resize(BLOCK_SIZE, 0);
+                }
+                self.device.read_blocks(first, &mut run).map_err(|e| sealed_error(first, e))?;
+                // Checked whole, though only a piece is wanted: a block
+                // that is not what was written is not read from at all.
+                verify(number, check, &run)?;
+                buffer[at..at + chunk].copy_from_slice(&run[within..within + chunk]);
+                at += chunk;
+                piece += 1;
+                continue;
+            }
             let mut end = piece + 1;
-            while end < pieces.len() && end - piece < READ_RUN_MAX && pieces[end].3.is_none() && pieces[end].0 .0 == first + (end - piece) as u32 {
+            while end < pieces.len()
+                && end - piece < READ_RUN_MAX
+                && pieces[end].3.is_none()
+                && whole_piece(&pieces[end])
+                && pieces[end].0 .0 == first + (end - piece) as u32
+            {
                 end += 1;
             }
-            run.resize((end - piece) * BLOCK_SIZE, 0);
-            self.device.read_blocks(first, &mut run).map_err(|e| sealed_error(first, e))?;
-            for (n, &((number, check), within, chunk, _)) in pieces[piece..end].iter().enumerate() {
-                // Each block of the run is checked whole, though only a
-                // piece of it may be wanted: a block that is not what was
-                // written is not read from at all.
-                let whole = &run[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE];
-                verify(number, check, whole)?;
-                buffer[at..at + chunk].copy_from_slice(&whole[within..within + chunk]);
-                at += chunk;
+            let target = &mut buffer[at..at + (end - piece) * BLOCK_SIZE];
+            let read = self.device.read_blocks(first, target).map_err(|e| sealed_error(first, e)).and_then(|()| {
+                pieces[piece..end]
+                    .iter()
+                    .zip(target.chunks_exact(BLOCK_SIZE))
+                    .try_for_each(|(&((number, check), ..), block)| verify(number, check, block))
+            });
+            if let Err(error) = read {
+                // What the device put there is not given out: a block
+                // that is not what was written may be another file's
+                // (a write that went astray), and a failed read may have
+                // filled part of it.
+                target.fill(0);
+                return Err(error);
             }
+            at += target.len();
             piece = end;
         }
         Ok(done)
@@ -8545,6 +8578,61 @@ mod tests {
         assert_eq!(contents(&mut v, "big.bin"), data);
         assert_eq!(contents(&mut v, "/small.txt"), b"hello");
         assert_eq!(v.list().unwrap().len(), 2);
+    }
+
+    /// Reads at every alignment give the file's bytes (taajfs-read-1):
+    /// whole blocks read straight into the buffer, partial first and
+    /// last blocks through one block, runs longer than READ_RUN_MAX.
+    #[test]
+    fn reads_at_every_alignment_give_the_files_bytes() {
+        // Checksummed (version 8): each block read straight is checked.
+        let mut v = checked();
+        let data = pattern((READ_RUN_MAX + 5) * BLOCK_SIZE + 123, 9);
+        v.put("f", &data).unwrap();
+        let file = v.lookup("f").unwrap();
+        let b = BLOCK_SIZE;
+        for offset in [0, 1, b - 1, b, b + 7, 3 * b, data.len() - 1] {
+            for length in [1, b - 1, b, b + 1, 2 * b, 2 * b + 5, (READ_RUN_MAX + 2) * b, data.len()] {
+                let mut buffer = vec![0xAAu8; length];
+                let got = v.read_at(&file, offset as u64, &mut buffer).unwrap();
+                let want = &data[offset..(offset + length).min(data.len())];
+                assert_eq!(got, want.len(), "offset {offset}, length {length}");
+                assert!(buffer[..got] == *want, "offset {offset}, length {length}");
+            }
+        }
+    }
+
+    /// A block that is not what was written gives none of its bytes to
+    /// the reader, read straight into the buffer or through one block
+    /// (taajfs-read-1): the part read straight is zeroed, and nothing
+    /// is copied from a partial block that fails.
+    #[test]
+    fn a_damaged_blocks_bytes_never_reach_the_reader() {
+        let mut v = checked();
+        // Block k is all 0x10 + k: the damaged one's bytes are 0x12 (and
+        // the one byte `flip` changes, 0x52).
+        let data: Vec<u8> = (0..4u8).flat_map(|k| [0x10 + k; BLOCK_SIZE]).collect();
+        v.put("f", &data).unwrap();
+        // Mounted again: the cache has not the block as written.
+        let mut v = mounted(&v.into_device());
+        let damaged = inode_of(&mut v, "f").blocks[2];
+        flip(&mut v, damaged);
+        let file = v.lookup("f").unwrap();
+        let none_of_it = |buffer: &[u8]| !buffer.iter().any(|&byte| byte == 0x12 || byte == 0x52);
+
+        let mut buffer = vec![0xAAu8; 4 * BLOCK_SIZE];
+        says_checksum(v.read_at(&file, 0, &mut buffer), damaged);
+        assert!(none_of_it(&buffer), "a byte of the damaged block reached the reader");
+        // From inside the block, through one block and straight after.
+        let mut buffer = vec![0xAAu8; 2 * BLOCK_SIZE];
+        says_checksum(v.read_at(&file, 2 * BLOCK_SIZE as u64 + 10, &mut buffer), damaged);
+        assert!(none_of_it(&buffer), "a byte of the partial block reached the reader");
+        assert!(buffer[..BLOCK_SIZE - 10].iter().all(|&byte| byte == 0xAA), "the partial block's piece was written");
+
+        // The blocks before it are still read.
+        let mut buffer = vec![0u8; 2 * BLOCK_SIZE];
+        assert_eq!(v.read_at(&file, 0, &mut buffer).unwrap(), 2 * BLOCK_SIZE);
+        assert!(buffer == data[..2 * BLOCK_SIZE]);
     }
 
     #[test]

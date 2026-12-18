@@ -1156,10 +1156,21 @@ impl Settings {
             let _ = taaj::close(settings);
             return false;
         };
-        // Unanswered in time, the watch may still be taken later: the
-        // channel is kept either way.
+        // Unanswered in time (settingsd still starting - one CPU, a slow
+        // disk): looked for again later, as when it has gone. Kept, the
+        // watch would be taken when settingsd got to it, but the reads
+        // below would not have been answered either, and a watch says
+        // only what changes after it - so a kept `power.button` stayed
+        // at the default until it was changed again (hibernate-user64,
+        // k245-user-1).
         if ask_settings(settings, abi::settings::WATCH, acpi_lid::PREFIX, Some(theirs)).is_none() {
-            println!("[power] settingsd did not answer the watch of {}* in time", acpi_lid::PREFIX);
+            let _ = taaj::close(events);
+            let _ = taaj::close(settings);
+            if !self.retry.waiting() {
+                self.retry.gone(taaj::ticks());
+            }
+            println!("[power] settingsd did not answer the watch of {}* in time - the defaults until it does; looking again in {} s", acpi_lid::PREFIX, self.retry.gap() / abi::TICKS_PER_SECOND);
+            return false;
         }
         let mut firmware = firmware;
         for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING] {
@@ -1507,7 +1518,7 @@ fn main() -> i64 {
     // on a machine with a lid or a button.
     let mut settings = Settings::new();
     if button.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty() || !f.batteries.is_empty()) {
-        if !settings.watch(firmware.as_mut()) {
+        if !settings.watch(firmware.as_mut()) && !settings.retry.waiting() {
             println!("[power] no settings service: the defaults");
         }
         if let Some(f) = firmware.as_ref().filter(|f| !f.lids.is_empty()) {
@@ -1527,25 +1538,31 @@ fn main() -> i64 {
     let mut message = [0u8; 32];
     let mut watchers = Watchers(alloc::vec::Vec::new());
     let mut next_look = taaj::ticks();
-    // USB selective suspend's policy (usb-suspend-1, K83): to the bus
-    // over `usb.power` (handle 4), at the start and every minute - a bus
-    // started again hears it within a minute, and suspends nothing
-    // meanwhile. Step 1: only devices no class driver took, after 2 s.
-    let usb_policy = taaj::startup_handle(4);
+    // USB selective suspend's policy (usb-suspend-1, K83): to each bus
+    // over its `usb.power` - the first controller's usb on handle 4, the
+    // second's (usb2) on handle 5 (k83-usb-two-1; before it, the second
+    // controller's devices were never suspended) - at the start and every
+    // minute: a bus started again hears it within a minute, and suspends
+    // nothing meanwhile. Step 1: only devices no class driver took, after
+    // 2 s.
+    let usb_policy = [(taaj::startup_handle(devices::usb_power::POWER_HANDLES[0]), "the bus"), (taaj::startup_handle(devices::usb_power::POWER_HANDLES[1]), "the second controller's bus")];
     let mut next_usb_policy = taaj::ticks();
-    let mut usb_policy_said = false;
+    let mut usb_policy_said = [false; 2];
     loop {
-        if let Some(channel) = usb_policy {
-            if taaj::ticks() >= next_usb_policy {
-                let policy = devices::usb_power::Policy::step1();
-                // QueueFull (the bus not reading) or no bus: tried again
-                // at the next minute.
-                if taaj::send(channel, &policy.encode(), &[]).is_ok() && !usb_policy_said {
-                    println!("[power] USB selective suspend: {} (sent to the bus)", policy.describe());
-                    usb_policy_said = true;
+        if taaj::ticks() >= next_usb_policy {
+            let policy = devices::usb_power::Policy::step1();
+            for (n, (channel, which)) in usb_policy.iter().enumerate() {
+                // QueueFull (the bus not reading) or no bus - with one
+                // controller init closed usb2's end: tried again at the
+                // next minute, quietly. Each said once, when it first went.
+                if let Some(channel) = *channel {
+                    if taaj::send(channel, &policy.encode(), &[]).is_ok() && !usb_policy_said[n] {
+                        println!("[power] USB selective suspend: {} (sent to {which})", policy.describe());
+                        usb_policy_said[n] = true;
+                    }
                 }
-                next_usb_policy = taaj::ticks() + 60 * abi::TICKS_PER_SECOND;
             }
+            next_usb_policy = taaj::ticks() + 60 * abi::TICKS_PER_SECOND;
         }
         // What the firmware's methods notified since the last turn - an
         // SCI's, an EC query's, a look's, a suspend's (cpu-notify-1):
@@ -1578,7 +1595,7 @@ fn main() -> i64 {
         let deadline = if watching { next_look } else { u64::MAX };
         let deadline = settings.retry.wake(deadline);
         // ... and the USB policy's next sending (usb-suspend-1).
-        let deadline = if usb_policy.is_some() { deadline.min(next_usb_policy) } else { deadline };
+        let deadline = if usb_policy.iter().any(|(channel, _)| channel.is_some()) { deadline.min(next_usb_policy) } else { deadline };
         // The SCI and the settings' changes as well as requests: whichever
         // comes. (`waits`: requests first, then the SCI's line, then
         // the setting's channel - each only when there.)
@@ -1601,6 +1618,19 @@ fn main() -> i64 {
                     // The SCI is shared: the button (PM1's fixed event)
                     // and the GPEs (gpe-1) - each looked at.
                     if pressed(&events) {
+                        // power.* not watched (settingsd did not answer
+                        // in time, or has gone): `settings.button` is the
+                        // default, not what the machine was set to - so
+                        // look now, before acting, rather than at the
+                        // next retry. full-1218's hibernate-user64: the
+                        // press came 2 s before the retry, with settingsd
+                        // already up, and switched the machine off where
+                        // power.button said hibernate (full-1218-mak-fix-1,
+                        // k245-user-1's bug 6's sibling). Still unanswered:
+                        // the default, as before - the button must work.
+                        if settings.events.is_none() && settings.watch(firmware.as_mut()) {
+                            println!("[power] settingsd is back (looked at the press): {}* watched again", acpi_lid::PREFIX);
+                        }
                         on_press(settings.button, firmware.as_mut(), woke_at, &mut told, &mut watchers, requests);
                     }
                     if let Some(f) = firmware.as_mut() {

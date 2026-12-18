@@ -50,9 +50,8 @@ def entry():
     for path in entries:
         text = open(path).read()
         name = os.path.relpath(path, ROOT)
-        # What testing-notes.py takes: the text after this exact line.
-        if "\n## Testing note\n" not in text:
-            problems.append(f"journal: {name} has no '## Testing note' section (testing-notes.py and merge-item.py need it)")
+        # The testing note: tools/journal-check.py's, below (merge-stop-1:
+        # merge-item.py runs that one before anything changes).
         if "\n## Bugs" not in text:
             problems.append(f"journal: {name} has no '## Bugs' section (every bug found, with evidence, cause, fix and proof)")
     done = subprocess.run(["python3", "tools/journal-check.py"], cwd=ROOT, capture_output=True, text=True)

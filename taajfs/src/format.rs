@@ -302,8 +302,30 @@ pub fn table_name(number: u32) -> String {
 /// file (journal entry 492, smallfiles-1: 25 of a cached lookup's 28 us
 /// on the host); sixteen at a time it is about four times faster (eight
 /// at a time, three), and the same sums.
+///
+/// On an x86-64 CPU with PCLMULQDQ (asked once, by `cpuid`) the sum is
+/// folded sixteen bytes at a time by carry-less multiplication instead
+/// (taajfs-crc-1, K212): the same sums again - `clmul`'s tests compare
+/// the two ways over every length to 600 bytes and every alignment.
+/// Not on a soft-float x86-64 target (x86_64-unknown-none, which
+/// rustc64-test compiles taajfs for): there SSE is off, and rustc
+/// refuses to turn it on for one function - the tables do it all.
 pub fn block_check(block: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Some(sum) = clmul::block_check(block) {
+        return sum;
+    }
+    block_check_tables(block)
+}
+
+/// `block_check` through the tables alone, on every CPU.
+pub fn block_check_tables(block: &[u8]) -> u32 {
+    !crc_tables(0xFFFF_FFFF, block)
+}
+
+/// The tables' step: `crc` is the running sum, not yet inverted - as
+/// `clmul` leaves it for the bytes after its last sixteen.
+fn crc_tables(mut crc: u32, block: &[u8]) -> u32 {
     let mut sixteens = block.chunks_exact(16);
     for b in &mut sixteens {
         let low = crc ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -328,7 +350,198 @@ pub fn block_check(block: &[u8]) -> u32 {
     for &byte in sixteens.remainder() {
         crc = CRC_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+/// CRC-32 (the reflected 0x04C11DB7) by carry-less multiplication: the
+/// folding of Intel's "Fast CRC Computation for Generic Polynomials
+/// Using PCLMULQDQ" (2009), with its constants for this polynomial -
+/// four 16-byte lanes folded 64 bytes at a time, then one, then a
+/// Barrett reduction to 32 bits. Needs only PCLMULQDQ and SSE2 (every
+/// x86-64 has SSE2, and TheTaaJ's programs are built with it) - built
+/// only where the target has SSE2 on, so never on a soft-float one.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod clmul {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_clmulepi64_si128, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadu_si128,
+        _mm_set_epi64x, _mm_setr_epi32, _mm_srli_si128, _mm_xor_si128,
+    };
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    /// What `cpuid` said: 0 not asked yet, 1 PCLMULQDQ, 2 none. Two
+    /// threads asking at once both ask and both store the same answer.
+    static FOUND: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available() -> bool {
+        match FOUND.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                // Leaf 1, ECX bit 1: PCLMULQDQ.
+                let yes = core::arch::x86_64::__cpuid(1).ecx & (1 << 1) != 0;
+                FOUND.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    /// The sum of `block`, or None if this CPU cannot, or `block` is too
+    /// short to be worth it (under 64 bytes: the tables are as quick).
+    pub(super) fn block_check(block: &[u8]) -> Option<u32> {
+        if block.len() < 64 || !available() {
+            return None;
+        }
+        let whole = block.len() & !15;
+        // SAFETY: `available` saw PCLMULQDQ in `cpuid`, and SSE2 is in
+        // every x86-64; `whole` is at least 64 and a multiple of 16, as
+        // `fold` needs.
+        let crc = unsafe { fold(0xFFFF_FFFF, &block[..whole]) };
+        Some(!super::crc_tables(crc, &block[whole..]))
+    }
+
+    /// k1, k2 (64 bytes on), k3, k4 (16 on), k5 (4 on): x^n mod P for
+    /// the folding distances, reflected and shifted as Intel's paper
+    /// gives them; then P and Barrett's mu.
+    const K1: i64 = 0x01_5444_2BD4;
+    const K2: i64 = 0x01_C6E4_1596;
+    const K3: i64 = 0x01_7519_97D0;
+    const K4: i64 = 0x00_CCAA_009E;
+    const K5: i64 = 0x01_63CD_6124;
+    const P: i64 = 0x01_DB71_0641;
+    const MU: i64 = 0x01_F701_1641;
+
+    /// The running sum `crc` (not inverted) carried over `bytes`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have PCLMULQDQ; `bytes.len()` must be a multiple of
+    /// 16 and at least 64.
+    #[target_feature(enable = "pclmulqdq,sse2")]
+    unsafe fn fold(crc: u32, bytes: &[u8]) -> u32 {
+        debug_assert!(bytes.len() >= 64 && bytes.len() % 16 == 0);
+        // Sixteen bytes from `bytes` at `at`: in bounds, as each caller
+        // below checks against the length first.
+        let load = |at: usize| -> __m128i {
+            let lane: &[u8; 16] = bytes[at..at + 16].try_into().unwrap();
+            // SAFETY: `lane` is 16 readable bytes; an unaligned load.
+            unsafe { _mm_loadu_si128(lane.as_ptr().cast()) }
+        };
+        let mut x1 = _mm_xor_si128(load(0), _mm_cvtsi32_si128(crc as i32));
+        let mut x2 = load(16);
+        let mut x3 = load(32);
+        let mut x4 = load(48);
+        let mut at = 64;
+
+        // Four lanes, each folded 64 bytes on.
+        let k1k2 = _mm_set_epi64x(K2, K1);
+        while bytes.len() - at >= 64 {
+            let f = |x: __m128i, next: __m128i| {
+                _mm_xor_si128(
+                    _mm_xor_si128(_mm_clmulepi64_si128(x, k1k2, 0x00), _mm_clmulepi64_si128(x, k1k2, 0x11)),
+                    next,
+                )
+            };
+            x1 = f(x1, load(at));
+            x2 = f(x2, load(at + 16));
+            x3 = f(x3, load(at + 32));
+            x4 = f(x4, load(at + 48));
+            at += 64;
+        }
+
+        // The four into one, then the rest sixteen at a time.
+        let k3k4 = _mm_set_epi64x(K4, K3);
+        let f16 = |x: __m128i, next: __m128i| {
+            _mm_xor_si128(
+                _mm_xor_si128(_mm_clmulepi64_si128(x, k3k4, 0x00), _mm_clmulepi64_si128(x, k3k4, 0x11)),
+                next,
+            )
+        };
+        x1 = f16(x1, x2);
+        x1 = f16(x1, x3);
+        x1 = f16(x1, x4);
+        while bytes.len() - at >= 16 {
+            x1 = f16(x1, load(at));
+            at += 16;
+        }
+
+        // 128 bits to 64.
+        let low32 = _mm_setr_epi32(!0, 0, !0, 0);
+        let x2 = _mm_clmulepi64_si128(x1, k3k4, 0x10);
+        x1 = _mm_xor_si128(_mm_srli_si128(x1, 8), x2);
+        let k5 = _mm_set_epi64x(0, K5);
+        let x2 = _mm_srli_si128(x1, 4);
+        x1 = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x1, low32), k5, 0x00), x2);
+
+        // Barrett: 64 bits to the 32 of the sum.
+        let poly = _mm_set_epi64x(MU, P);
+        let mut x2 = _mm_and_si128(x1, low32);
+        x2 = _mm_clmulepi64_si128(x2, poly, 0x10);
+        x2 = _mm_and_si128(x2, low32);
+        x2 = _mm_clmulepi64_si128(x2, poly, 0x00);
+        x1 = _mm_xor_si128(x1, x2);
+        _mm_cvtsi128_si32(_mm_srli_si128(x1, 4)) as u32
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{block_check, block_check_tables, crc_tables};
+
+        /// Bytes that look random, the same every run (xorshift).
+        fn bytes(n: usize, seed: u64) -> alloc::vec::Vec<u8> {
+            let mut x = seed | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        }
+
+        #[test]
+        fn the_fold_gives_the_tables_sums_at_every_length_and_alignment() {
+            if !super::available() {
+                std::println!("no PCLMULQDQ on this CPU: the fold not checked");
+                return;
+            }
+            let data = bytes(600 + 16, 7);
+            for start in 0..16 {
+                for len in 0..=600 {
+                    let piece = &data[start..start + len];
+                    assert_eq!(block_check(piece), block_check_tables(piece), "{len} bytes from {start}");
+                }
+            }
+            for len in [4096 - 4, 4096, 4096 + 13, 65536, 65536 + 63] {
+                let piece = bytes(len, len as u64);
+                assert_eq!(block_check(&piece), block_check_tables(&piece), "{len} bytes");
+            }
+        }
+
+        #[test]
+        fn the_fold_carries_a_running_sum() {
+            if !super::available() {
+                return;
+            }
+            let data = bytes(256, 3);
+            for crc in [0, 0xFFFF_FFFF, 0x1234_5678, 0x8000_0001] {
+                // SAFETY: available() said yes; 256 is a multiple of 16.
+                let folded = unsafe { super::fold(crc, &data) };
+                assert_eq!(folded, crc_tables(crc, &data), "from {crc:#x}");
+            }
+        }
+
+        #[test]
+        fn the_known_sums_both_ways() {
+            let mut long = [0u8; 100];
+            long[..9].copy_from_slice(b"123456789");
+            for check in [block_check, block_check_tables] {
+                assert_eq!(check(b"123456789"), 0xCBF4_3926);
+                assert_eq!(check(&[0u8; 4096]), crate::partition::crc32(&[0u8; 4096]));
+                assert_eq!(check(&long), crate::partition::crc32(&long));
+            }
+        }
+    }
 }
 
 /// The tables, worked out by the compiler (16 KiB). `CRC_TABLES[0][b]`

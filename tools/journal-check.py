@@ -18,7 +18,13 @@ build or test noticing:
 So, for every unnumbered entry:
   - its name (slug) is no numbered entry's;
   - it has one title line (`# ...`, outside ``` blocks): not two entries
-    in one file.
+    in one file;
+  - it has the line `## Testing note`, exactly: tools/testing-notes.py
+    stops on a numbered entry without it, and merge-item.py runs that
+    only after numbering - after TheKernel's main is pushed. full-1217's
+    merge (2026-12-17) stopped there with TheKernel's main moved and
+    TheTaaJ's not: 26 entries said `## Tests` (merge-stop-1). Asked
+    here, the merge refuses before anything changes.
 tools/marker-check.py finds the marker lines themselves. merge-item.py
 --batch runs both before it numbers anything, and tools/ready-check.py
 (so the night runner, before make test64) runs this.
@@ -58,14 +64,18 @@ def main():
         slug = name[len(MARK) + 1:-len(".md")]
         if slug in numbered:
             problems.append(f"{name}: the name of {', '.join(numbered[slug])} - merged already, or a name taken again: rename it")
-        count = titles(os.path.join(JOURNAL, name))
+        path = os.path.join(JOURNAL, name)
+        count = titles(path)
         if count != 1:
             problems.append(f"{name}: {count} title lines (`# `), want 1 - two entries merged into one file?")
+        # What testing-notes.py takes: the text after this exact line.
+        if "\n## Testing note\n" not in open(path, errors="replace").read():
+            problems.append(f"{name}: no '## Testing note' line (exactly so) - testing-notes.py stops on it once numbered, mid-merge")
     for problem in problems:
         print(f"journal-check: docs/journal/{problem}")
     if problems:
         sys.exit(1)
-    print(f"journal-check: {sum(n.startswith(MARK + '-') for n in names)} unnumbered entries, each its own")
+    print(f"journal-check: {sum(n.startswith(MARK + '-') for n in names)} unnumbered entries, each its own, each with its testing note")
 
 
 main()

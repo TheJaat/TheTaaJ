@@ -134,6 +134,8 @@ pub mod threads;
 pub mod timers;
 pub mod fsquery;
 pub mod xattr;
+/// taaj/window.h: windows for C programs (c-window-1).
+pub mod window;
 
 use alloc::string::String;
 use alloc::vec::Vec;

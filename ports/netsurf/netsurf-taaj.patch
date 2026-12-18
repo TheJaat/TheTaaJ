@@ -1,0 +1,361 @@
+diff -ruN a/libnsfb/include/libnsfb.h b/libnsfb/include/libnsfb.h
+--- a/libnsfb/include/libnsfb.h
++++ b/libnsfb/include/libnsfb.h
+@@ -42,6 +42,7 @@
+     NSFB_SURFACE_LINUX, /**< Linux framebuffer surface */
+     NSFB_SURFACE_ABLE, /**< ABLE framebuffer surface */
+     NSFB_SURFACE_RAM, /**< RAM surface */
++    NSFB_SURFACE_TAAJ, /**< TheTaaJ surface */
+     NSFB_SURFACE_COUNT, /**< The number of surface kinds */
+ };
+ 
+diff -ruN a/libnsfb/src/surface/Makefile b/libnsfb/src/surface/Makefile
+--- a/libnsfb/src/surface/Makefile
++++ b/libnsfb/src/surface/Makefile
+@@ -3,6 +3,9 @@
+ # Common surface code and heap based surface handler
+ SURFACE_HANDLER_yes := surface.c ram.c
+ 
++# TheTaaJ's surface: needs no library, so always built
++SURFACE_HANDLER_yes += taaj.c
++
+ # optional surface handlers
+ SURFACE_HANDLER_$(NSFB_SDL_AVAILABLE) += sdl.c
+ SURFACE_HANDLER_$(NSFB_XCB_AVAILABLE) += x.c
+diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
+--- a/libnsfb/src/surface/taaj.c
++++ b/libnsfb/src/surface/taaj.c
+@@ -0,0 +1,264 @@
++/*
++ * Copyright 2009 Vincent Sanders <vince@simtec.co.uk>
++ *
++ * This file is part of libnsfb, http://www.netsurf-browser.org/
++ * Licenced under the MIT License,
++ *                http://www.opensource.org/licenses/mit-license.php
++ *
++ * TheTaaJ's surface (ports/netsurf, K235). For now it is ram.c's surface
++ * under another name - the pixels are kept in memory - with two
++ * differences, so that NetSurf can run headless in a boot test:
++ *
++ * - input does not return at once, as ram's does, which would make the
++ *   front end's loop spin: it sleeps for the time it is given (at most
++ *   100 ms a call, so a quit is never far away), and once the deadline
++ *   in NSFB_TAAJ_SECONDS (30 seconds if unset) has passed it says quit.
++ * - finalise writes the screen to the file named by NSFB_TAAJ_DUMP, if
++ *   set, as a binary PPM (P6): nsfb_dump's P3 prints every pixel with
++ *   fprintf, which is slow and four times the size.
++ *
++ * A later step puts the pixels in a window instead of in memory.
++ */
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++#include "libnsfb.h"
++#include "libnsfb_plot.h"
++#include "libnsfb_event.h"
++
++#include "nsfb.h"
++#include "surface.h"
++#include "plot.h"
++
++#define UNUSED(x) ((x) = (x))
++
++/* The longest one input call sleeps, in milliseconds. */
++#define TAAJ_MAX_WAIT_MS 100
++
++/* When input starts saying quit, on CLOCK_MONOTONIC. */
++static struct timespec taaj_deadline;
++
++static int taaj_defaults(nsfb_t *nsfb)
++{
++    nsfb->width = 0;
++    nsfb->height = 0;
++    nsfb->format = NSFB_FMT_ABGR8888;
++
++    /* select default sw plotters for bpp */
++    select_plotters(nsfb);
++
++    return 0;
++}
++
++
++static int taaj_initialise(nsfb_t *nsfb)
++{
++    size_t size;
++    uint8_t *fbptr;
++    const char *seconds;
++    long limit = 30;
++
++    size = (nsfb->width * nsfb->height * nsfb->bpp) / 8;
++    fbptr = realloc(nsfb->ptr, size);
++    if (fbptr == NULL) {
++        return -1;
++    }
++
++    nsfb->ptr = fbptr;
++    nsfb->linelen = (nsfb->width * nsfb->bpp) / 8;
++
++    seconds = getenv("NSFB_TAAJ_SECONDS");
++    if (seconds != NULL && *seconds != '\0') {
++        char *end;
++        long value = strtol(seconds, &end, 10);
++        if (*end == '\0' && value > 0) {
++            limit = value;
++        }
++    }
++    clock_gettime(CLOCK_MONOTONIC, &taaj_deadline);
++    taaj_deadline.tv_sec += limit;
++
++    return 0;
++}
++
++static int
++taaj_set_geometry(nsfb_t *nsfb, int width, int height, enum nsfb_format_e format)
++{
++    int startsize;
++    int endsize;
++
++    int prev_width;
++    int prev_height;
++    enum nsfb_format_e prev_format;
++
++    prev_width = nsfb->width;
++    prev_height = nsfb->height;
++    prev_format = nsfb->format;
++
++    startsize = (nsfb->width * nsfb->height * nsfb->bpp) / 8;
++
++    if (width > 0) {
++	nsfb->width = width;
++    }
++
++    if (height > 0) {
++	nsfb->height = height;
++    }
++
++    if (format != NSFB_FMT_ANY) {
++	nsfb->format = format;
++    }
++
++    /* select soft plotters appropriate for format */
++    select_plotters(nsfb);
++
++    /* reallocate surface memory if necessary */
++    endsize = (nsfb->width * nsfb->height * nsfb->bpp) / 8;
++    if ((nsfb->ptr != NULL) && (startsize != endsize)) {
++        uint8_t *fbptr;
++        fbptr = realloc(nsfb->ptr, endsize);
++        if (fbptr == NULL) {
++            /* allocation failed so put everything back as it was */
++            nsfb->width = prev_width;
++            nsfb->height = prev_height;
++            nsfb->format = prev_format;
++            select_plotters(nsfb);
++
++            return -1;
++        }
++        nsfb->ptr = fbptr;
++    }
++
++    nsfb->linelen = (nsfb->width * nsfb->bpp) / 8;
++
++    return 0;
++}
++
++/* One pixel as red, green and blue, from the formats the front end
++ * uses (its -b 32 is XRGB8888, -b 16 RGB565). The 32-bit ones are
++ * stored as a little-endian word, as the plotters write them.
++ */
++static bool taaj_pixel(nsfb_t *nsfb, const uint8_t *p, uint8_t rgb[3])
++{
++    switch (nsfb->format) {
++    case NSFB_FMT_XRGB8888:
++    case NSFB_FMT_ARGB8888:
++        rgb[0] = p[2];
++        rgb[1] = p[1];
++        rgb[2] = p[0];
++        return true;
++    case NSFB_FMT_XBGR8888:
++    case NSFB_FMT_ABGR8888:
++        rgb[0] = p[0];
++        rgb[1] = p[1];
++        rgb[2] = p[2];
++        return true;
++    case NSFB_FMT_RGB565: {
++        unsigned int v = p[0] | (p[1] << 8);
++        rgb[0] = ((v >> 11) & 0x1f) << 3;
++        rgb[1] = ((v >> 5) & 0x3f) << 2;
++        rgb[2] = (v & 0x1f) << 3;
++        return true;
++    }
++    default:
++        return false;
++    }
++}
++
++/* The screen as a binary PPM; a format it cannot read is said, and no
++ * file is left behind half written.
++ */
++static void taaj_dump(nsfb_t *nsfb, const char *path)
++{
++    FILE *out;
++    int x;
++    int y;
++    uint8_t rgb[3];
++
++    if (nsfb->ptr == NULL || !taaj_pixel(nsfb, nsfb->ptr, rgb)) {
++        fprintf(stderr, "nsfb taaj: no dump of format %d\n", nsfb->format);
++        return;
++    }
++    out = fopen(path, "wb");
++    if (out == NULL) {
++        perror(path);
++        return;
++    }
++    fprintf(out, "P6\n%d %d\n255\n", nsfb->width, nsfb->height);
++    for (y = 0; y < nsfb->height; y++) {
++        const uint8_t *row = nsfb->ptr + (size_t)y * nsfb->linelen;
++        for (x = 0; x < nsfb->width; x++) {
++            taaj_pixel(nsfb, row + (size_t)x * (nsfb->bpp / 8), rgb);
++            fwrite(rgb, 1, 3, out);
++        }
++    }
++    if (fclose(out) != 0) {
++        perror(path);
++        remove(path);
++    }
++}
++
++static int taaj_finalise(nsfb_t *nsfb)
++{
++    const char *path = getenv("NSFB_TAAJ_DUMP");
++
++    if (path != NULL && *path != '\0') {
++        taaj_dump(nsfb, path);
++    }
++    free(nsfb->ptr);
++
++    return 0;
++}
++
++static bool taaj_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
++{
++    struct timespec now;
++    struct timespec wait;
++    long left_ms;
++
++    UNUSED(nsfb);
++
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    left_ms = (taaj_deadline.tv_sec - now.tv_sec) * 1000 +
++              (taaj_deadline.tv_nsec - now.tv_nsec) / 1000000;
++    if (left_ms <= 0) {
++        event->type = NSFB_EVENT_CONTROL;
++        event->value.controlcode = NSFB_CONTROL_QUIT;
++        return true;
++    }
++
++    /* A negative timeout is "wait for input", which never comes. */
++    if (timeout < 0 || timeout > TAAJ_MAX_WAIT_MS) {
++        timeout = TAAJ_MAX_WAIT_MS;
++    }
++    if (timeout > left_ms) {
++        timeout = (int)left_ms;
++    }
++    if (timeout > 0) {
++        wait.tv_sec = 0;
++        wait.tv_nsec = (long)timeout * 1000000;
++        nanosleep(&wait, NULL);
++    }
++    return false;
++}
++
++const nsfb_surface_rtns_t taaj_rtns = {
++    .defaults = taaj_defaults,
++    .initialise = taaj_initialise,
++    .finalise = taaj_finalise,
++    .input = taaj_input,
++    .geometry = taaj_set_geometry,
++};
++
++NSFB_SURFACE_DEF(taaj, NSFB_SURFACE_TAAJ, &taaj_rtns)
++
++/*
++ * Local variables:
++ *  c-basic-offset: 4
++ *  tab-width: 8
++ * End:
++ */
+diff -ruN a/netsurf/content/fetch.c b/netsurf/content/fetch.c
+--- a/netsurf/content/fetch.c
++++ b/netsurf/content/fetch.c
+@@ -54,7 +54,12 @@
+ #include "content/fetchers.h"
+ #include "content/fetchers/resource.h"
+ #include "content/fetchers/about/about.h"
++/* TheTaaJ (ports/netsurf): curl.h includes <curl/curl.h>, which a build
++ * without curl does not have; fetch_curl_register is used only under
++ * WITH_CURL. */
++#ifdef WITH_CURL
+ #include "content/fetchers/curl.h"
++#endif
+ #include "content/fetchers/data.h"
+ #include "content/fetchers/file/file.h"
+ #include "javascript/fetcher.h"
+diff -ruN a/netsurf/tools/Makefile b/netsurf/tools/Makefile
+--- a/netsurf/tools/Makefile
++++ b/netsurf/tools/Makefile
+@@ -9,8 +9,17 @@
+ 
+ .PHONY: testament
+ 
++# TheTaaJ (ports/netsurf): a fixed testament when NETSURF_TESTAMENT_FILE
++# names one - git-testament.pl puts the builder's names, directory and
++# day in it. Copied only when it differs, so a second make rebuilds
++# nothing.
+ testament $(OBJROOT)/testament.h:
++ifneq ($(NETSURF_TESTAMENT_FILE),)
++	$(Q)$(MKDIR) -p $(OBJROOT)
++	$(Q)cmp -s $(NETSURF_TESTAMENT_FILE) $(OBJROOT)/testament.h || cp $(NETSURF_TESTAMENT_FILE) $(OBJROOT)/testament.h
++else
+ 	$(Q)$(PERL) tools/git-testament.pl $(CURDIR) $(OBJROOT)/testament.h
++endif
+ 
+ 
+ # lib png build compiler flags
+diff -ruN a/netsurf/tools/taaj-testament.h b/netsurf/tools/taaj-testament.h
+--- a/netsurf/tools/taaj-testament.h
++++ b/netsurf/tools/taaj-testament.h
+@@ -0,0 +1,28 @@
++/* testament.h for TheTaaJ (ports/netsurf, K235)
++ *
++ * Revision testament, fixed. tools/git-testament.pl writes the builder's
++ * user name, full name, host name, directory and the day of the build
++ * into this file, and so into the program (about:testament); TheTaaJ's
++ * build puts none of those in a program it ships, and wants the same
++ * bytes from the same source. tools/Makefile copies this file instead
++ * when NETSURF_TESTAMENT_FILE names it (ports/netsurf/Makefile.config).
++ */
++
++#ifndef NETSURF_REVISION_TESTAMENT
++#define NETSURF_REVISION_TESTAMENT "taaj-netsurf-3.11"
++
++/* Revision testament: */
++#define USERNAME "taaj"
++#define GECOS "TheTaaJ's ports/netsurf"
++#define WT_ROOT "netsurf-all-3.11"
++#define WT_HOSTNAME "TheTaaJ's build"
++#define WT_COMPILEDATE "the 3.11 release"
++#define WT_BRANCHPATH "release/3.11"
++#define WT_BRANCHISTAG 1
++#define WT_TAGIS "release/3.11"
++#define WT_NO_GIT 1
++#define WT_REVID "release/3.11 with ports/netsurf/netsurf-taaj.patch"
++#define WT_MODIFIED 0
++#define WT_MODIFICATIONS { { "", "" } }
++
++#endif

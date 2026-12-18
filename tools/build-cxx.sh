@@ -55,6 +55,13 @@ esac
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+# One build of this directory at a time (build-lock-1): make test64
+# builds it for a part while another part's own `$(MAKE) run-disk`
+# (stick64-test, llvm64-test) builds it in a second make, in the same
+# directory - one run's rm took what the other was copying (full-1217:
+# git64 and git-aarch64 failed, and the four git tests never ran).
+exec 8> "$OUT/.build.lock"
+flock 8
 rm -rf "$OUT/obj" "$OUT/include.new"
 mkdir -p "$OUT/include.new/c++/v1" "$OUT/obj/unwind" "$OUT/obj/cxxabi" "$OUT/obj/cxx"
 

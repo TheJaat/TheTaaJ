@@ -840,6 +840,15 @@ static void for_cxx(void)
     check(strftime(date, sizeof date, "%A %d %B %Y, %H:%M, week %V, day %j", &t) > 0
               && strcmp(date, "Sunday 22 November 2026, 17:05, week 47, day 326") == 0,
           "strftime");
+    /* %s, seconds since the epoch, both ways (netsurf-1): written from
+     * the same local time mktime read, and read back to it. */
+    check(strftime(date, sizeof date, "%s", &t) > 0 && strcmp(date, "1795367100") == 0, "strftime %s");
+    struct tm back = {0};
+    const char *after = strptime("1795367100 rest", "%s", &back);
+    check(after && strcmp(after, " rest") == 0 && back.tm_year == 126 && back.tm_mon == 10 && back.tm_mday == 22
+              && back.tm_hour == 17 && back.tm_min == 5 && back.tm_sec == 0 && back.tm_wday == 0,
+          "strptime %s");
+    check(!strptime("99999999999999999999", "%s", &back) && !strptime("x", "%s", &back), "strptime %s refuses");
     t.tm_mday = 32; /* 32 November is 2 December */
     mktime(&t);
     check(t.tm_mon == 11 && t.tm_mday == 2, "mktime puts days out of range right");
@@ -2059,6 +2068,86 @@ static void job_control(void)
     check(!sigismember(&now, SIGSTOP) && !sigismember(&now, SIGKILL) && sigismember(&now, SIGTSTP),
           "sigprocmask blocks all but SIGKILL and SIGSTOP");
     sigprocmask(SIG_SETMASK, &old.sa_mask, NULL);
+    alarm(0);
+}
+
+/* SIGCHLD at a child's stop and continue, and SA_NOCLDSTOP (K45,
+ * k45-libc-1): sigaction passes the flag to the kernel (call 98), which
+ * sends the SIGCHLDs. Through sigaction and signal only - chldstop.c, in
+ * jobcheck64-test, checks the call itself. */
+static volatile sig_atomic_t stop_signals;
+
+static void on_stop_signal(int signal)
+{
+    (void)signal;
+    stop_signals++;
+}
+
+/* Waits up to two seconds for the count to pass `seen`; the count. */
+static int stop_signals_after(int seen)
+{
+    for (int i = 0; i < 200 && stop_signals <= seen; i++)
+        usleep(10000);
+    return stop_signals;
+}
+
+static void child_stop_signals(void)
+{
+    int output, status;
+    pid_t child = start_job_child("wait", &output, NULL);
+    if (child <= 0) {
+        skip(6, "SIGCHLD at stops (SA_NOCLDSTOP)", "this program may not start programs");
+        return;
+    }
+    alarm(60);
+    struct sigaction action = {0}, old, now;
+    action.sa_handler = on_stop_signal;
+    sigaction(SIGCHLD, &action, &old);
+    /* A SIGCHLD still on its way from job_control's last child would be
+     * counted as the first stop's (MaK-WSL's review): let it land, then
+     * count from 0. */
+    usleep(300000);
+    stop_signals = 0;
+
+    /* Each check counts from its own start, and lets the count settle
+     * after its stop and continue, so one that fails does not fail the
+     * next (a mutation of the flag showed it). */
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    int after_stop = stop_signals_after(0);
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    check(after_stop == 1 && stop_signals_after(1) == 2, "SIGCHLD at a child's stop and at its continue");
+    usleep(300000);
+
+    action.sa_flags = SA_NOCLDSTOP;
+    int set = sigaction(SIGCHLD, &action, NULL) == 0 && sigaction(SIGCHLD, NULL, &now) == 0 &&
+              (now.sa_flags & SA_NOCLDSTOP);
+    check(set, "sigaction SA_NOCLDSTOP: kept, and given back");
+    /* The stop and the continue happen (waitpid sees them), unsignalled. */
+    int before = stop_signals;
+    int stopped = kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status);
+    usleep(300000);
+    int continued = kill(child, SIGCONT) == 0 && waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status);
+    usleep(300000);
+    check(stopped && continued && stop_signals == before, "with SA_NOCLDSTOP, a stop and a continue send no SIGCHLD");
+
+    before = stop_signals;
+    check(signal(SIGCHLD, on_stop_signal) != SIG_ERR && kill(child, SIGSTOP) == 0 &&
+              waitpid(child, &status, WUNTRACED) == child && stop_signals_after(before) == before + 1,
+          "signal(SIGCHLD) after: a stop sends it again (no SA_NOCLDSTOP)");
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    usleep(300000); /* the continue's SIGCHLD, before the next count */
+
+    int before_end = stop_signals;
+    sigaction(SIGCHLD, &action, NULL); /* SA_NOCLDSTOP again: an end is still sent */
+    check(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child && stop_signals_after(before_end) == before_end + 1,
+          "with SA_NOCLDSTOP, a child's end still sends SIGCHLD");
+
+    sigaction(SIGCHLD, &old, NULL);
+    check(sigaction(SIGCHLD, NULL, &now) == 0 && !(now.sa_flags & SA_NOCLDSTOP), "the old action back, without SA_NOCLDSTOP");
+    close(output);
     alarm(0);
 }
 
@@ -3379,7 +3468,7 @@ static void sigwait_checks(void)
 
 /* ---- a child's SIGCHLD, and then waitpid WNOHANG (cmake-3) ---- */
 
-static volatile sig_atomic_t child_told;
+static volatile sig_atomic_t child_told, child_late;
 
 static void on_child(int signal)
 {
@@ -3387,12 +3476,37 @@ static void on_child(int signal)
     child_told = 1;
 }
 
+/* The time limit on one child's SIGCHLD (clib-chld-wait-1): a SIGCHLD
+ * the kernel never sends is a failed check, not a test that hangs. */
+static void on_child_late(int signal)
+{
+    (void)signal;
+    child_late = 1;
+}
+
+/* A child whose SIGCHLD never came: reaped if it ends within two
+ * seconds, by WNOHANG every 10 ms - a blocking waitpid could miss the
+ * same wake-up. 1 if it was reaped. */
+static int reap_within(pid_t child)
+{
+    for (int tries = 0; tries < 200; tries++) {
+        int status;
+        if (waitpid(child, &status, WNOHANG) == child)
+            return 1;
+        struct timespec ten = {0, 10000000};
+        nanosleep(&ten, NULL);
+    }
+    return 0;
+}
+
 /* POSIX: when SIGCHLD comes, the child is there to be waited for. A
  * program that waits for the signal and then asks with WNOHANG - as
  * libuv (ctest) and shells do - must find it, every time. The kernel
  * sends SIGCHLD just before it publishes the end (entry 105): this is
  * the tightest test of that order - the handler, then at once WNOHANG.
- * Fifty children, each this program again, ending at once. */
+ * Fifty children, each this program again, ending at once. Each
+ * SIGCHLD is waited for two seconds at most (SIGALRM): one that never
+ * comes is counted and said, and the check fails rather than hangs. */
 static void child_signals(void)
 {
     char self[PATH_MAX];
@@ -3402,23 +3516,37 @@ static void child_signals(void)
         return;
     }
     self[named] = '\0';
-    struct sigaction action = {0}, old;
+    struct sigaction action = {0}, old, late = {0}, old_late;
     action.sa_handler = on_child;
     sigaction(SIGCHLD, &action, &old);
+    late.sa_handler = on_child_late;
+    sigaction(SIGALRM, &late, &old_late);
     sigset_t child_set, before;
     sigemptyset(&child_set);
     sigaddset(&child_set, SIGCHLD);
     sigprocmask(SIG_BLOCK, &child_set, &before);
-    int started = 0, missed = 0;
+    int started = 0, missed = 0, lost = 0;
     for (int n = 0; n < 50; n++) {
         child_told = 0;
+        child_late = 0;
         pid_t child;
         char *argv[] = {self, "exit", NULL};
         if (posix_spawn(&child, self, NULL, NULL, argv, environ) != 0)
             break;
         started++;
-        while (!child_told)
+        struct itimerval limit = {{0, 0}, {2, 0}}, off = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_REAL, &limit, NULL);
+        while (!child_told && !child_late)
             sigsuspend(&before); /* SIGCHLD let in only here */
+        setitimer(ITIMER_REAL, &off, NULL);
+        if (!child_told) {
+            lost++;
+            if (!reap_within(child)) {
+                printf("clib: child %d never ended, nor its SIGCHLD came: child signals stopped at %d of 50\n", (int)child, started);
+                break;
+            }
+            continue;
+        }
         int status;
         if (waitpid(child, &status, WNOHANG) != child) {
             missed++;
@@ -3427,13 +3555,16 @@ static void child_signals(void)
     }
     sigprocmask(SIG_SETMASK, &before, NULL);
     sigaction(SIGCHLD, &old, NULL);
+    sigaction(SIGALRM, &old_late, NULL);
     if (started == 0) {
         printf("clib: child signals not checked: this program may not start programs\n");
         return;
     }
     if (missed)
         printf("clib: waitpid WNOHANG did not find %d of %d children after their SIGCHLD\n", missed, started);
-    check(started == 50 && missed == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
+    if (lost)
+        printf("clib: %d of %d children's SIGCHLD not seen in 2 s\n", lost, started);
+    check(started == 50 && missed == 0 && lost == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
 }
 
 /* Where this program's code is (aslr-c-1, K25). Built position-
@@ -3494,6 +3625,7 @@ int main(int argc, char **argv)
     zones();
     for_rust_std();
     job_control();
+    child_stop_signals();
     big_reads();
     for_python();
     for_cmake();

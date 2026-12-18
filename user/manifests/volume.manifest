@@ -1,2 +1,5 @@
-# volume: the audio service (K237), to set the whole sound's volume.
+# volume: the audio service (K237), to set the whole sound's volume; and
+# the machine's settings, to keep it across boots (volume-kept-1: it
+# writes audio.volume, which volumed puts on the mixer at the next start).
 uses audio
+uses settings from settings.change
