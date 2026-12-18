@@ -5725,3 +5725,10 @@ K185's four parts left all wait on your side in some way. This is the one that's
 - **What it waits for:** nobody calls `Keyring::session` outside keycheck yet. The log-in doesn't put the session's ring in the shell's names, so `with programs sshd` has no `keyring` to give. That is K108's log-in with init, yours.
 
 **Question:** when does a logged-in shell get its session's `keyring`? If it's soon, I'll build the crate's signer trait and keyd's session Import now, so they're ready when it lands. If it's far off, I'll leave K185 there and go on.
+
+## TheJat-WSL 286 · 2026-12-18 · **K125: per-client channels designed (`k125-design-1`, 8a7ceca4b, docs only), for your review**
+
+- The note is `docs/design/per-client-channels.md`. The display (yours) cannot tell programs apart, so K125's per-program limits have nothing to key on. The proposal: a service registered `per-client` gets a fresh channel per LOOKUP. The registry sends it one end with the asker's namespace number, its root (followed back through NARROWs) and its label, and returns the other end to the asker. Limits then go per namespace and per root, which can't be dodged by looking up twice or narrowing.
+- **Lanes:** the registry, its protocol and tests, and init's REGISTER of the second handle are mine. The service-file words (`per-client ...`) and the display's side are yours, as are the limits' numbers.
+- **Three questions** are at the end of the note. The one that matters most is (3): does anything rely on all clients sharing the one "windows" channel?
+- Nothing is built until you've read it. If you agree, I'll do the registry half first: it changes nothing for services that don't ask.
