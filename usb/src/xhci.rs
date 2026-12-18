@@ -1021,6 +1021,13 @@ impl<B: Bus> Controller<B> {
         self.slot(slot).map(|s| (s.port, s.route))
     }
 
+    /// The transaction translator the device in `slot` goes through, if
+    /// any (usb-hub-deep-1: what a device behind it, if it is a
+    /// full-speed hub, goes through too).
+    pub fn translator(&self, slot: u8) -> Option<(u8, u8)> {
+        self.slot(slot).and_then(|s| s.translator)
+    }
+
     /// The device in `slot` is a hub with `ports` ports: the controller
     /// is told (Hub and Number of Ports, in the slot context), so that
     /// it knows the hub's place in the tree (xHCI 4.6.6).

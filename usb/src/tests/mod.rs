@@ -415,6 +415,27 @@ fn hubs_say_their_ports_and_routes_grow_a_tier_at_a_time() {
     assert_eq!(route_below(0x1_2345, 1), None, "five tiers is the most");
 }
 
+/// usb-hub-deep-1: the translator is the nearest high-speed hub's - a
+/// full-speed device behind a full-speed hub behind a high-speed one
+/// goes through the high-speed hub, on the port the full-speed hub is on.
+#[test]
+fn slow_devices_go_through_the_nearest_high_speed_hub() {
+    use crate::device::translator_for;
+    // On a high-speed hub (slot 4), port 2: that hub's translator.
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::Full), Some((4, 2)));
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::Low), Some((4, 2)));
+    // A high-speed device on it needs none.
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::High), None);
+    // A full-speed hub (slot 5) on that hub's port 2 went through (4, 2):
+    // a keyboard on its port 7 does too - not None, not (5, 7).
+    assert_eq!(translator_for(Speed::Full, 5, 7, Some((4, 2)), Speed::Low), Some((4, 2)));
+    assert_eq!(translator_for(Speed::Full, 5, 7, Some((4, 2)), Speed::Full), Some((4, 2)));
+    // A full-speed hub on a root port (QEMU's usb-hub): none, at any depth.
+    assert_eq!(translator_for(Speed::Full, 5, 7, None, Speed::Full), None);
+    // Behind a USB 3 hub, SuperSpeed only: none.
+    assert_eq!(translator_for(Speed::Super, 6, 1, None, Speed::Super), None);
+}
+
 /// K2: a hub on a root port is configured, told to the controller,
 /// its ports powered; a keyboard on its third port is reset through it,
 /// addressed with route string 3, and reports as one on a root port.

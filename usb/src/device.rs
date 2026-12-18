@@ -814,6 +814,29 @@ fn hub_port_status<B: Bus>(controller: &mut Controller<B>, hub: u8, port: u8) ->
     Ok((u16::from_le_bytes([data[0], data[1]]), u16::from_le_bytes([data[2], data[3]])))
 }
 
+/// The transaction translator a device of `speed` on port `port` of a
+/// hub (`hub_speed`, in `hub_slot`, itself going through
+/// `hub_translator`) goes through, as the slot context's TT Hub Slot ID
+/// and TT Port Number (xHCI 6.2.2): only a low- or full-speed device has
+/// one. Behind a high-speed hub it is that hub's, on that port. Behind a
+/// full- or low-speed hub it is the one that hub goes through, since a
+/// full-speed hub is no translator: the split transactions are the
+/// nearest high-speed hub's, on the port that hub's branch hangs from.
+/// A full-speed hub straight on a root port has none, nor does
+/// anything behind it (usb-hub-deep-1: before, a full-speed device
+/// behind a full-speed hub behind a high-speed one was given none, and
+/// a real controller would not have reached it).
+pub fn translator_for(hub_speed: Speed, hub_slot: u8, port: u8, hub_translator: Option<(u8, u8)>, speed: Speed) -> Option<(u8, u8)> {
+    if !matches!(speed, Speed::Low | Speed::Full) {
+        return None;
+    }
+    match hub_speed {
+        Speed::High => Some((hub_slot, port)),
+        Speed::Low | Speed::Full => hub_translator,
+        _ => None,
+    }
+}
+
 /// Enumerates the device on port `port` of `hub` (from 1): the port is
 /// reset through the hub, which enables it, then the device is set up as
 /// one on a root port is - with its route string, and through the hub's
@@ -855,9 +878,10 @@ pub fn attach_below<B: Bus>(controller: &mut Controller<B>, hub: &Attached, port
     } else {
         Speed::Full
     };
-    // A slower device behind a high-speed hub goes through the hub's
-    // translator; behind a full-speed hub (QEMU's) it needs none.
-    let translator = (matches!(hub.speed, Speed::High) && matches!(speed, Speed::Low | Speed::Full)).then_some((hub.slot, port));
+    // A slower device goes through the translator of the nearest
+    // high-speed hub above it - its own hub's, or the one its full-speed
+    // hub hangs from (usb-hub-deep-1).
+    let translator = translator_for(hub.speed, hub.slot, port, controller.translator(hub.slot), speed);
     let slot = controller.enable_slot()?;
     match set_up(controller, slot, (hub.port, route, translator), speed) {
         Ok(attached) => Ok(attached),
