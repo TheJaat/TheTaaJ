@@ -116,14 +116,8 @@ fn main() -> i64 {
     // Read before any mode is set: the block does not change with it.
     let monitor = edid::Edid::parse(&dispi.registers.edid());
     match &monitor {
-        Ok(found) => {
-            let id = found.manufacturer();
-            let name = found.name().unwrap_or("no name");
-            match found.preferred() {
-                Some(t) => println!("[bochs] the monitor: {} \"{name}\" (EDID {}.{}), its own mode {}x{} at {} Hz", edid::letters(&id), found.version().0, found.version().1, t.h_active, t.v_active, t.refresh()),
-                None => println!("[bochs] the monitor: {} \"{name}\" (EDID {}.{}), no mode of its own", edid::letters(&id), found.version().0, found.version().1),
-            }
-        }
+        // The words are the edid crate's (`summary`), the same as gpu's.
+        Ok(found) => println!("[bochs] the monitor: {}", found.summary()),
         // QEMU with edid=off: nothing answers at BAR 2's start, so no
         // header - the ordinary case of a device without one.
         Err(edid::Error::BadHeader) => println!("[bochs] no EDID: the common modes offered"),

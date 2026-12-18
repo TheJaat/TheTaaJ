@@ -457,6 +457,31 @@ impl Edid {
     }
 }
 
+impl Edid {
+    /// Who the monitor is and its own mode, in one line's words, as
+    /// every driver says it (edid-2: `bochs` and `gpu` print the same
+    /// words, so a boot log reads alike whichever found the monitor):
+    /// `RHT "QEMU Monitor" (EDID 1.4), its own mode 1024x768 at 75 Hz`.
+    pub fn summary(&self) -> Summary<'_> {
+        Summary(self)
+    }
+}
+
+/// `Edid::summary`'s text.
+pub struct Summary<'a>(&'a Edid);
+
+impl core::fmt::Display for Summary<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let e = self.0;
+        let (version, revision) = e.version();
+        write!(f, "{} \"{}\" (EDID {version}.{revision}), ", letters(&e.manufacturer()), e.name().unwrap_or("no name"))?;
+        match e.preferred() {
+            Some(t) => write!(f, "its own mode {}x{} at {} Hz", t.h_active, t.v_active, t.refresh()),
+            None => write!(f, "no mode of its own"),
+        }
+    }
+}
+
 /// One standard timing: the width as (width / 8) - 31, the aspect ratio
 /// in bits 7:6 of the second byte and the refresh - 60 in bits 5:0.
 /// 01 01 (and 00 00, 20 20 by some makers) is an empty slot. Aspect 00

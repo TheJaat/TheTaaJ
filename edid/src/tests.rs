@@ -359,3 +359,21 @@ fn range_limit_offsets_and_interlaced_timings() {
     assert_eq!(timing.size(), Size { width: 1920, height: 1080, refresh: 60, interlaced: true });
     assert_eq!((timing.h_sync_positive, timing.v_sync_positive), (Some(true), Some(true)));
 }
+
+#[test]
+fn the_summary_is_the_line_every_driver_prints() {
+    // The words of bochs' line before edid-2 (its journal's testing
+    // note), now said by `summary` for bochs and gpu alike.
+    let edid = Edid::parse(&qemu_edid(1024, 768)).unwrap();
+    assert_eq!(edid.summary().to_string(), "RHT \"QEMU Monitor\" (EDID 1.4), its own mode 1024x768 at 75 Hz");
+    // No preferred timing, and no name.
+    let mut block = qemu_edid(0, 0);
+    block[54..72].fill(0);
+    block[57] = 0x10;
+    block[108..126].fill(0);
+    block[111] = 0x10;
+    fix_checksum(&mut block);
+    let edid = Edid::parse(&block).unwrap();
+    assert_eq!(edid.name(), None);
+    assert_eq!(edid.summary().to_string(), "RHT \"no name\" (EDID 1.4), no mode of its own");
+}
