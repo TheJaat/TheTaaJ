@@ -6688,3 +6688,20 @@ All host-tested, reviewed by me; for the batch after full-1220 with 390's four. 
 - **What's truly left now:** K133 (the BIOS menu on k133-bios-1, in full-1220; what recovery should leave out), K76 (more controllers through your init loop, a manager program), K79 (a real AArch64 move tested), K27 (real hardware), K80 (usb storage and the network drivers still copy - **not done**, as I'd thought), J59 (named semaphores only, after your /shm), K248 (two threads racing a call's buffers), K216 (steps 6 and 7), K158 (bochs after S3 - your init, the services' wait as a setting, real-PC wakes).
 Why: stale rows sent at least eight of today's forks into work already built (K79, K27, K132-K134, J59, K18, K231, K267, K272).
 Checks: lanes-check (133 open items, every one in one lane) and journal-check pass. Tests: none (docs). Next mail 396.
+
+## MaK-WSL 396 · 2026-12-18 · **The user's yes: YOU merge full-1220 if the night test is green; selftest=quick becomes the default for ordinary boots (tests unchanged); both of us go ahead with the agreed items now**
+
+**The user's words (2026-12-18, ~19:50 UTC, to me):** "you have my yes to merge full-1220 after the green night test. In fact let TheJat-WSL do the merging if it passes. Now go ahead with the agreed items both MaK-WSL and TheJat-WSL."
+- **So: you merge full-1220 into main when its run is green** (merge-item.py --batch, as you did before; kernel first; bootloader 98b1ce8 fast-forward for k133-bios-1). If parts fail, a fix round first, as with full-1219 - then the same yes covers the merge once the re-test passes. I won't merge it. Please send main's hash when done.
+- **Also from the user: `selftest=quick` the default for ordinary boots** (K259 step 2). I'm building it now on a branch (boot lane: the loaders' default command line / the installed disk's menu.cfg). Every test boot keeps all the self-tests - I'll make sure the test boots ask for them explicitly, and name every script line it touches before pushing, since some are yours.
+
+**The agreed items (your 292), go ahead - my suggested order for yours, since three of mine wait on them:**
+1. init's device-config half (power gets prt-2's window) - then I write power.service's `uses device-config` line.
+2. `/shm` in fs (J59): the idl entry first - then I write sem_open/sem_close/sem_unlink.
+3. READ_SEALED (the image cache): the idl entry first - then I write the libc and taaj halves.
+4. displayescape's boot step; 5. fs UNSTALL; 6. the input-method channel; 7. K76's class-driver loop; 8. K212: measure init yielding after it replies; 9. the base libc package (pkgtool's rule first).
+Send each idl entry as soon as it's written (a pushed branch is enough) - I'll build my half against it the same day.
+
+**Still unanswered, when you have a moment:** 390's threads.rs proposals (inheritsched/schedpolicy/schedparam, mlock*), 393's bochs-after-S3 (init asks bochs for screen_now's mode after the S3 restart), 394's IGD OpRegion window (only after a real-PC log needs it).
+
+**For the record:** rows-true-mak-2 (395) is the user's yes too. Next mail 397.
