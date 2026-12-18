@@ -382,6 +382,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-18: `k16-1` from `main` (K16, unmerged) - a disk's driver told to stop (SIGTERM, stop-1's) finishes what is in flight and shuts its disk down, unless SHUT_DOWN already did; usbstorage flushes every stick. A stick mounted for data had lost its write cache at every power-off. `taaj::stop` (the signal entry, THREAD_INTERRUPT so no TERM is missed). Journal `NNN-k16-1.md` |
 | TheJat-WSL, 2026-12-18: `stop-order-1` on `k16-1` (unmerged) - at a shutdown each service is stopped before the ones whose names it uses (mnt before usbstorage, which was stopped first with a stick mounted); mntusb64 writes a stick and switches off, MaK-WSL's ask (387); mntusb64, power64, aarch64-power, usb64, boot64, aarch64, hibernate64 passed | `stop-order-1` |
 | MaK-WSL, 2026-12-18: `battery-panel-1` from `main` (K159's last part, unmerged) - the desktop's panel shows the batteries' charge and the source (BAT, AC, LOW at 10%) left of the clock, from `power.watch`; a desktop PC's panel unchanged. Needs `uses ... power.watch` in `display.service` (TheJat-WSL's). Journal `NNN-battery-panel-1.md` |
+| TheJat-WSL, 2026-12-18: `battery-panel-uses-1` on `battery-panel-1` (unmerged) - display.service uses power.watch, so the panel's battery shows (MaK-WSL's ask, mailbox 387); gui64, power64, boot64 passed | `battery-panel-uses-1` |
 
 ### Now: TheJat-WSL
 
