@@ -57,7 +57,7 @@ extern crate alloc;
 use abi::FramebufferInfo;
 use alloc::string::String;
 use alloc::vec::Vec;
-use console::{font, Attr, Cell, Grid, Report, MAX_COLUMNS, MAX_ROWS};
+use console::{font, Attr, Cell, CursorShape, Grid, Report, MAX_COLUMNS, MAX_ROWS};
 use gfx::{Format, Rect, Surface};
 use gui::glyphs::Glyphs;
 use gui::protocol::Event;
@@ -103,11 +103,14 @@ struct Shown {
     /// The grid's `scrolls` when this was drawn (term-scroll-1): the
     /// next sync moves the drawn rows up by the difference first.
     scrolls: u32,
+    /// The cursor's shape as drawn (DECSCUSR, term-27): another asked
+    /// for, the cursor's cell is drawn again.
+    shape: CursorShape,
 }
 
 /// All zeros, so that it takes no room in the program's file: `paint`
 /// forgets it (the cursor nowhere) before anything is drawn.
-static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[0; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0, scrolls: 0 };
+static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[0; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0, scrolls: 0, shape: CursorShape::Default };
 
 impl Shown {
     /// Row `row` as if never drawn: the next sync draws it whole (it had
@@ -587,6 +590,12 @@ struct Search {
     found: Option<(usize, usize)>,
     /// Looked for, and not there (any more, that way).
     missed: bool,
+    /// How many matches there are, and which the found one is
+    /// (term-find-count-1): counted again after each find - a key typed,
+    /// Enter, Up or Down - for the bar's "3 of 12". None before anything
+    /// is looked for. Output that arrives while the bar is open is
+    /// counted at the next key.
+    count: Option<console::Count>,
 }
 
 /// How much of the query fits on the search's bar.
@@ -693,12 +702,19 @@ fn cell_at(place: &Place, grid: &Grid, x: i32, y: i32) -> (usize, usize) {
     (along(x, place.cell_width, columns), along(y, place.cell_height, rows))
 }
 
-/// Redraws one cell in its colours and style (K269), with the cursor's
-/// underline if it is there - and inverted if it is `selected`.
+/// Redraws one cell in its colours and style (K269), with the cursor in
+/// the shape the program asked for if it is there (term-27) - and
+/// inverted if it is `selected`.
 #[allow(clippy::too_many_arguments)]
-fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&Grid>, column: usize, row: usize, c: char, attr: Attr, cursor: bool, mark: Mark) {
+fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&Grid>, column: usize, row: usize, c: char, attr: Attr, cursor: Option<CursorShape>, mark: Mark) {
     let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
     let (ink, paper) = colours.of(grid, attr, mark);
+    // A block cursor (DECSCUSR 1, 2): the cell inverted - its character
+    // in the paper's colour on the ink's.
+    let (ink, paper) = if cursor == Some(CursorShape::Block) { (paper, ink) } else { (ink, paper) };
+    // The line under the glyph is the terminal's own cursor only; the
+    // other shapes are drawn over the cell below.
+    let line = cursor == Some(CursorShape::Default);
     surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
     // Beyond ASCII (K43) - and everything, in the TrueType face (K272):
     // a TrueType glyph, bold and italic made from it; the bitmap font's
@@ -715,10 +731,22 @@ fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&G
         c as u8
     };
     if vector {
-        lines(surface, place, x0, y0, attr, cursor, ink);
+        lines(surface, place, x0, y0, attr, line, ink);
     } else {
-        bitmap(surface, place, x0, y0, ascii, attr, cursor, ink);
+        bitmap(surface, place, x0, y0, ascii, attr, line, ink);
     }
+    if let Some(shape @ (CursorShape::Underline | CursorShape::Bar)) = cursor {
+        cursor_line(surface, place, x0, y0, shape == CursorShape::Bar, ink);
+    }
+}
+
+/// An underline or a bar cursor (DECSCUSR 3-6, term-27) over the cell at
+/// (x0, y0), in `ink`: where `gui::terminal::cursor_line` says. Drawn
+/// steady - the terminal has no timer to blink it with (the blinking
+/// numbers are kept by the grid all the same, `Grid::cursor_style`).
+fn cursor_line(surface: &mut Surface, place: &Place, x0: usize, y0: usize, bar: bool, ink: u32) {
+    let (x, y, width, height) = gui::terminal::cursor_line(bar, place.cell_width, place.cell_height, place.scale);
+    surface.fill(Rect::new((x0 + x) as i32, (y0 + y) as i32, width as u32, height as u32), ink);
 }
 
 /// The lines under a cell in the TrueType face (K272): its underline
@@ -791,6 +819,19 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
     // The cursor where the program left it - not drawn if it hid it, nor
     // while the view is up in the history (K270): there it is below.
     let cursor = if grid.cursor_shown() && view.back == 0 { grid.cursor() } else { (usize::MAX, usize::MAX) };
+    // Its shape (DECSCUSR, term-27): when it changes, the cells it was
+    // drawn in and is to be drawn in are forgotten, so the comparison
+    // below draws both again - the cursor may have moved in the same
+    // write. (A row beyond ASCII has the shape in its fingerprint.)
+    let shape = grid.cursor_style().0;
+    if shown.shape != shape {
+        shown.shape = shape;
+        for (column, row) in [shown.cursor, cursor] {
+            if column < MAX_COLUMNS && row < MAX_ROWS {
+                shown.cells[row][column] = u32::MAX;
+            }
+        }
+    }
     // 24-bit colours' slots freed and maybe taken again (term-7): a look
     // that is the same number may be another colour - all drawn again.
     if shown.generation != grid.colours_generation() {
@@ -835,9 +876,9 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
         // Beyond ASCII (K117): the row drawn whole, if it is not as it
         // was - its clusters shaped, in the order they are shown.
         if !grid.shown_row_is_plain(view.back, row) {
-            let print = fingerprint(grid, view, row, (cursor.1 == row).then_some(cursor.0), marks);
+            let print = fingerprint(grid, view, row, (cursor.1 == row).then_some((cursor.0, shape)), marks);
             if shown.rows[row] != print {
-                draw_row(surface, place, colours, grid, view, row, (cursor.1 == row).then_some(cursor.0), marks);
+                draw_row(surface, place, colours, grid, view, row, (cursor.1 == row).then_some((cursor.0, shape)), marks);
                 shown.rows[row] = print;
                 // Not what a cell-at-a-time drawing would leave: when the
                 // row is plain again, every cell of it is drawn.
@@ -862,7 +903,7 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
             // did (K120).
             let mark = marks.at(column, row);
             if shown.cells[row][column] != c as u32 || shown.attrs[row][column] != attr.0 || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != mark as u8 {
-                cell(surface, place, colours, Some(grid), column, row, c, attr, here == cursor, mark);
+                cell(surface, place, colours, Some(grid), column, row, c, attr, (here == cursor).then_some(shape), mark);
                 shown.cells[row][column] = c as u32;
                 shown.attrs[row][column] = attr.0;
                 shown.selected[row][column] = mark as u8;
@@ -877,7 +918,7 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
 
 /// What a row beyond ASCII shows, as a number that changes when any of
 /// it does (FNV-1a): never 0, which is "drawn a cell at a time".
-fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks: &Marks) -> u64 {
+fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<(usize, CursorShape)>, marks: &Marks) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut add = |v: u64| {
         hash ^= v;
@@ -893,7 +934,7 @@ fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks
         add(u64::from(attr.0) << 8 | 0x2_0000_0000_0000);
         add((marks.at(column, row) as u64) << 40 | 0x1_0000_0000);
     }
-    add(cursor.map_or(u64::MAX, |c| c as u64));
+    add(cursor.map_or(u64::MAX, |(c, shape)| c as u64 | (shape as u64) << 48));
     hash | 1
 }
 
@@ -905,7 +946,7 @@ fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks
 /// first cell (K269). (Drawn plain until night-b8: term-14's faces were
 /// never asked for, as a row with `é` in it comes here, not to `cell`.)
 #[allow(clippy::too_many_arguments)]
-fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks: &Marks) {
+fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, row: usize, cursor: Option<(usize, CursorShape)>, marks: &Marks) {
     let (columns, _) = grid.size();
     // Drawn through the row's own part of the window: a glyph taller than
     // the cell (Arabic's lam and alef reach a pixel above it) is cut at
@@ -990,20 +1031,40 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         }
     }
     // The cursor: under the cluster of the character in its cell, or in
-    // its own cell past the text.
-    if let Some(column) = cursor {
+    // its own cell past the text - in the shape asked for (term-27).
+    if let Some((column, shape)) = cursor {
         let at = match cells.iter().position(|&c| c == column) {
             Some(n) => line.item_of(n).map_or(column, |item| item.cell),
             None => column,
         };
         let on = (at < columns).then(|| line.items.iter().find(|i| i.cell == at)).flatten();
-        let ink = match on {
-            Some(item) => look(item).0,
-            None => colours.of(Some(grid), grid.shown(view.back, at.min(columns - 1), row).1, marks.at(at, row)).0,
+        let (ink, paper) = match on {
+            Some(item) => look(item),
+            None => colours.of(Some(grid), grid.shown(view.back, at.min(columns - 1), row).1, marks.at(at, row)),
         };
-        match place.face {
-            Face::Bitmap => bitmap(surface, place, x_of(at.min(columns - 1)), y0, b' ', Attr(0), true, ink),
-            Face::Vector(_) => lines(surface, place, x_of(at.min(columns - 1)), y0, Attr(0), true, ink),
+        let x = x_of(at.min(columns - 1));
+        match shape {
+            CursorShape::Default => match place.face {
+                Face::Bitmap => bitmap(surface, place, x, y0, b' ', Attr(0), true, ink),
+                Face::Vector(_) => lines(surface, place, x, y0, Attr(0), true, ink),
+            },
+            CursorShape::Underline | CursorShape::Bar => cursor_line(surface, place, x, y0, shape == CursorShape::Bar, ink),
+            // A block over a cluster already shaped and drawn: its cells'
+            // pixels inverted - the paper made the ink and the rest the
+            // paper - over the whole cluster (a wide character's two
+            // cells), as `cell` draws a block in one. A glyph's smoothed
+            // edge comes out solid: one cell, briefly, is worth no more.
+            CursorShape::Block => {
+                let cells_wide = on.map_or(1, |item| item.cells.max(1)).min(columns - at.min(columns - 1));
+                for dy in 0..place.cell_height {
+                    for dx in 0..cells_wide * place.cell_width {
+                        let (px, py) = ((x + dx) as i32, (y0 + dy) as i32);
+                        if let Some(pixel) = surface.get(px, py) {
+                            surface.put(px, py, if pixel == paper { ink } else { paper });
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1063,7 +1124,7 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
             for (k, c) in name.chars().take(TAB_CELLS).enumerate() {
                 let column = n * TAB_CELLS + k;
                 if column < place.columns {
-                    cell(&mut surface, place, colours, None, column, 0, c, Attr(look), false, Mark::None);
+                    cell(&mut surface, place, colours, None, column, 0, c, Attr(look), None, Mark::None);
                 }
             }
         }
@@ -2948,6 +3009,7 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
 fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selection, older: bool) {
     if search.query.is_empty() {
         search.missed = false;
+        search.count = None;
         return;
     }
     let from = search.found.unwrap_or((usize::MAX, 0));
@@ -2966,29 +3028,42 @@ fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selec
             *selection = Selection { anchor: (column, row), end: (end, end_row), dragging: false, any: true };
             search.found = Some((line, column));
             search.missed = false;
-            // How many are highlighted with it (term-10), for the tests.
+            let count = grid.count(&search.query, search.found, gui::terminal::FIND_COUNT_MAX);
+            search.count = Some(count);
+            // How many are highlighted with it (term-10), for the tests;
+            // and its place of how many (term-find-count-1), after it, so
+            // the boot tests' patterns for the line still match.
             let in_sight = Matches::of(grid, *view, Some(search)).count();
-            println!("[term] found \"{}\": line {line} of {}, column {column}, {in_sight} in sight", search.query.iter().collect::<alloc::string::String>(), grid.lines());
+            println!(
+                "[term] found \"{}\": line {line} of {}, column {column}, {in_sight} in sight, match {}",
+                search.query.iter().collect::<alloc::string::String>(),
+                grid.lines(),
+                gui::terminal::find_status(count.place, count.total, count.more, false)
+            );
         }
         None => {
             search.missed = true;
+            // The place of the last one found stays (it is still
+            // selected): "12 of 12, no more".
+            search.count = Some(grid.count(&search.query, search.found, gui::terminal::FIND_COUNT_MAX));
             println!("[term] \"{}\" not found {}", search.query.iter().collect::<alloc::string::String>(), if older { "further back" } else { "further on" });
         }
     }
 }
 
 /// The search's bar (K274), over the bottom row: what is looked for,
-/// inverted, and "not found" if it is not. Returns where it is.
+/// inverted, then which match of how many (term-find-count-1: "3 of
+/// 12", "(not found)"). Returns where it is.
 fn bar(surface: &mut Surface, place: &Place, colours: &Colours, search: &Search) -> Rect {
     let row = place.rows - 1;
     let mut text: Vec<char> = "find: ".chars().chain(search.query.iter().copied()).collect();
-    if search.missed {
-        text.extend("  (not found)".chars());
+    if let Some(count) = search.count.filter(|_| !search.query.is_empty()) {
+        text.extend("  ".chars().chain(gui::terminal::find_status(count.place, count.total, count.more, search.missed).chars()));
     }
     for column in 0..place.columns {
         let c = text.get(column).copied().unwrap_or(' ');
         // The cursor at the query's end.
-        cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), column == 6 + search.query.len(), Mark::None);
+        cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), (column == 6 + search.query.len()).then_some(CursorShape::Default), Mark::None);
     }
     Rect::new(place.pad as i32, (place.pad + row * place.cell_height) as i32, (place.columns * place.cell_width) as u32, place.cell_height as u32)
 }
@@ -3066,7 +3141,7 @@ fn link_bar(surface: &mut Surface, place: &Place, colours: &Colours, text: &[cha
     for row in top..place.rows {
         for column in 0..place.columns {
             let c = text.get((row - top) * place.columns + column).copied().unwrap_or(' ');
-            cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), false, Mark::None);
+            cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), None, Mark::None);
         }
     }
     Rect::new(place.pad as i32, (place.pad + top * place.cell_height) as i32, (place.columns * place.cell_width) as u32, (rows * place.cell_height) as u32)
