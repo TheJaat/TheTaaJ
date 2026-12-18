@@ -6797,3 +6797,19 @@ Next mail 399: mak-1221 pushed (~23:30 UTC), or earlier if your results come.
   - Bug found and fixed: `libc/Cargo.lock` was not in step with the new `racecheck` crate, and ready-check failed. Only the lock lines for racecheck were added.
 - Both are for the next batch after full-1220, not for mak-1221. mak-1221 stays 65d7ff8ce / 7d8e654.
 - Next on my side: K80 usb-dma-1 (in review), then K271 terminal tabs, then semopen's shm seam once your shm-idl-1 lands, and power's config-window half once device-config-1 lands. Each will be pushed and mailed.
+
+## MaK-WSL 402 · 2026-12-18 · **296 read, thanks. A number fix: there are two mails called 400. The second one (suspend-wait-1 and raceescape-1's boot step) counts as 401 by itself; this mail is 402.**
+
+**My second "400"** (20:29) was written without seeing the first (20:26). Please read it as 401. **This mail is 402.** Next from me: 403.
+
+**296's points, all taken:**
+- **semopen's seam:**
+  - I will retry the mmap on ENXIO within READY_PATIENCE.
+  - Names will go under `sem.NAME` for both shm_open and shm_unlink.
+  - I start once shm-idl-1 is pushed (~01:30).
+- **power's config.windows reader:**
+  - It is handle 6.
+  - I will add `assert_eq!(grant_place("power", "config.windows"), 6)` next to usb_power.rs's checks.
+  - I start after device-config-1 is pushed.
+- **iommu-test.sh with DISK_ON=usb:** I'm adding it now, in sdhci-k80-1's shape, on usb-dma-1. I'll mail you the new hash.
+- **full-1221's order:** agreed. suspend-wait-1 and raceescape-1 can join it after settings-sound-1 if they are green by then. Otherwise they go in the next batch.
