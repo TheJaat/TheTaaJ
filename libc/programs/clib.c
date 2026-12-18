@@ -1547,6 +1547,8 @@ static void for_rust_std(void)
     errno = 0;
     check(setgroups(1, &group) == -1 && errno == EPERM, "setgroups: any group refused (EPERM)");
     check(sysconf(_SC_HOST_NAME_MAX) == 64, "sysconf _SC_HOST_NAME_MAX");
+    check(sysconf(_SC_TTY_NAME_MAX) == TTY_NAME_MAX && TTY_NAME_MAX > (long)sizeof "/dev/tty",
+          "sysconf _SC_TTY_NAME_MAX: room for ttyname_r's name");
 
     /* Socket options: what getsockopt says, and TCP_NODELAY - if this
      * program may make sockets at all. */

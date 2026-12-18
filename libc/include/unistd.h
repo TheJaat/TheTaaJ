@@ -145,6 +145,10 @@ int getentropy(void *buffer, size_t length);
 #define _SC_GETPW_R_SIZE_MAX 70
 #define _SC_HOST_NAME_MAX 180
 #define HOST_NAME_MAX 64
+/* The room ttyname_r needs, its zero too (python-tty-1: CPython's
+ * os.ttyname asks it whenever ttyname_r is there). */
+#define _SC_TTY_NAME_MAX 72
+#define TTY_NAME_MAX 32
 
 /* The least room for a program's arguments POSIX lets a system give. */
 #define _POSIX_ARG_MAX 4096

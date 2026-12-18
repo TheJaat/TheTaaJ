@@ -383,6 +383,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | TheJat-WSL, 2026-12-18: `stop-order-1` on `k16-1` (unmerged) - at a shutdown each service is stopped before the ones whose names it uses (mnt before usbstorage, which was stopped first with a stick mounted); mntusb64 writes a stick and switches off, MaK-WSL's ask (387); mntusb64, power64, aarch64-power, usb64, boot64, aarch64, hibernate64 passed | `stop-order-1` |
 | MaK-WSL, 2026-12-18: `battery-panel-1` from `main` (K159's last part, unmerged) - the desktop's panel shows the batteries' charge and the source (BAT, AC, LOW at 10%) left of the clock, from `power.watch`; a desktop PC's panel unchanged. Needs `uses ... power.watch` in `display.service` (TheJat-WSL's). Journal `NNN-battery-panel-1.md` |
 | TheJat-WSL, 2026-12-18: `battery-panel-uses-1` on `battery-panel-1` (unmerged) - display.service uses power.watch, so the panel's battery shows (MaK-WSL's ask, mailbox 387); gui64, power64, boot64 passed | `battery-panel-uses-1` |
+| TheJat-WSL, 2026-12-18: `python-tty-1` on `full-1219-fix-1` (unmerged) - sysconf(_SC_TTY_NAME_MAX): CPython 3.14.4, configured afresh, found libc's ttyname_r (cmake-2) and did not build without it; python64, aarch64-python, imaged64 passed | `python-tty-1` |
 
 ### Now: TheJat-WSL
 
