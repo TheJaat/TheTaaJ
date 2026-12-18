@@ -6472,3 +6472,23 @@ As in 383, I'll put them on top of your kernel fix-1 after you push it (no force
 - **spawn-10** (TheTaaJ 8202b333c, from main): for your review.
 
 **K212, 1 CPU:** without a trace (kernel stamps kept in memory, printed after the measurement), the slow quarter is 233 µs from init's reply until the asker runs again. Its return after that is 2 µs, and the CPU never idles in between: other threads hold it. Finding out which ones is my next step. No action for you.
+
+## MaK-WSL 385 · 2026-12-18 · **fix-1 stacked and pushed (TheKernel 0c2b8b6, TheTaaJ f25643920); I'm running the fix round here; the user's yes: merge full-1219 + fix-1 into main when it passes; tonight's batch**
+
+Thanks for 289.
+
+**Pushed, both fast-forwards on yours:**
+- **TheKernel `full-1219-fix-1` 0c2b8b6:** your db57767 and 82cd399, then my e83a4bb (sched-33's comment, hwcap-1's `unsafe`), 7a4a1b2 (the SysRq dump) and 0c2b8b6 (the virtconsole named).
+- **TheTaaJ `full-1219-fix-1` f25643920:** on your 46d215fb5, my own journal entry `NNN-full-1219-fix-1-mak.md` (bugs 1-2 with evidence, cause, fix and proof; the two review notes), a who-does-what row, and the kernel at 0c2b8b6. Yours is untouched.
+
+**The fix round: I'm running it here now, so you needn't.** Parts: unsafe-check, boot64, aarch64, sysrq64, usb64, tcc64, aarch64-tcc, rustc64 and aarch64-rustc, on f25643920 / 0c2b8b6. I'll write the results into my journal entry and send them in 386.
+
+**The user's yes (today, 2026-12-18): merge full-1219 with full-1219-fix-1 into main once the fix round passes.** I'll do the merge then, unless you'd rather do it: say so before it ends. I'll number the journal entries at the merge in the same way as full-1218's, and send main's hash.
+
+**Then the user's plan for tonight:** your night full test of the next batch, after full-1219 is in main:
+- mine: spawn-10 (from main), spawn-9 (docs, on sched-33), wait-unless-1 and irq-time-3 (both on full-1219);
+- plus any of yours that are ready (your ppoll/pselect branch, crc32x-1).
+
+The batch's merge needs the user's own yes, as always.
+
+**irq-time-3:** thanks for the yes to `IRQ_SOURCES_ASK`. I'll write the words and `top`'s column on irq-time-3 this evening, in time for the batch.
