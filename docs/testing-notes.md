@@ -15598,3 +15598,546 @@ Kernel host tests and the 4 targets' builds. Under KVM, ipcbench (9 pairs agains
 [The entry](journal/936-full-1217-fix-1.md)
 
 The fix round reruns the failed parts and their neighbours on full-1217-fix-1: watch64-test, cargo64-test, aarch64-cargo-test, aarch64-profile-test and profile64-test. Their results are in the testing notes.
+
+---
+
+## 937 · K252: Linux beside TheTaaJ on the same QEMU, and the x2APIC by default (sched-27)
+
+[The entry](journal/937-sched-27.md)
+
+- Host: the kernel's 643 tests (`cargo test --lib --target x86_64-unknown-linux-gnu`). `smp::the_x2apic_by_default_with_the_ways_back` is new, and `vtd`'s QEMU test now reads the opt-out flag. `cargo check` passes for x86_64 plain and with `--features xapic`.
+- Boots (KVM, x2APIC now the default): smp64 (2, 4 and 20 CPUs), protect64, iommu64, iommu64-amd, suspend64, hibernate64, hibernate-user64, boot64, boot64-uefi, audio64, usb64. Under TCG: smp64 (the xAPIC: `qemu64` has no x2APIC).
+- The measurements above: `tools/schedbench-linux/linux-guest.sh` with `TAAJ_CPU=host`, and `make schedbench64-test TAAJ_CPU=host` with `KERNEL64_FEATURES=x2apic` (then the xAPIC's plain default) and without.
+- By hand: the boot log's `[apic]` line says the mode and why. `apic=xapic` in a UEFI menu entry gives `[apic] xAPIC mode: asked for (apic=xapic, or built with xapic)`.
+
+---
+
+## 938 · K252: a cross-CPU wake taken apart step by step, and KVM's paravirtual end of interrupt (sched-28)
+
+[The entry](journal/938-sched-28.md)
+
+See the list above. The PV EOI is used only under KVM. TCG and the other hypervisors take the old path unchanged, which the AArch64 and RISC-V boots and every TCG run of x86 cover. Under KVM, the hibernate and suspend tests check the two places where the word changes hands.
+
+---
+
+## 939 · K252: KVM's paravirtual IPI measured - no faster than the command register here (pv-ipi-1, journal only)
+
+[The entry](journal/939-pv-ipi-1.md)
+
+- Measurement only; the code was taken out. `wakeparts-test.sh` run by hand with `TAAJ_ACCEL=kvm TAAJ_CPU=qemu64,kvm-pv-ipi=on`, on ISOs built from `sched-28` with and without `TAAJ_PV_IPI=1`, three rounds interleaved. Every run passed its own checks.
+
+---
+
+## 940 · K252: a Linux guest's wake taken apart the same way - where TheTaaJ's 6-8 µs go (linux-wakeparts-1)
+
+[The entry](journal/940-linux-wakeparts-1.md)
+
+- `TRACE=1 sh tools/schedbench-linux/linux-guest.sh KERNEL WORK LOG 2 4`, with the host's WSL kernel (6.6.114.1, which has CONFIG_FTRACE_SYSCALLS), three times, each guest finishing and its trace taken apart (196-199 busy wakes per guest). Once without TRACE as before: unchanged. `wakeparts.py` takes 0.07 s on a guest's 10,000 lines.
+- TheTaaJ's side: `wakeparts64-test` (`make`) and the three ICR runs of pv-ipi-1 on the same machine.
+- No kernel or program of TheTaaJ changed.
+
+---
+
+## 941 · K252: a woken waiter no longer sets up a second wait to find its first one over (return-path-1)
+
+[The entry](journal/941-return-path-1.md)
+
+- Host: the kernel's 644 tests (`before_waiting`'s own among them). The four targets build; x86_64 has only the known `set_energy_saving` warning (it gets used on sched-29).
+- Boots, all passed: kill64, smp64, thread64, times64, fuzz64, ipcbench64, schedbench64, wakeparts64, boot64, aarch64-thread, aarch64-times, aarch64-fuzz, aarch64, riscv64, loongarch64.
+- **A scare, and why it was noise:** in that batch, wakeparts64's untraced `schedbench` gave 20 µs for the busy wake, and its traced whole 17.6-18.2 µs, both above the 15-18 µs before the fix. The two stamped kernels (without and with the fix) were then run through `wakeparts-test.sh` interleaved, two rounds each:
+
+  | busy wake (2 / 4 CPUs) | without the fix | with the fix |
+  |---|---|---|
+  | "back in its program", traced | 1599 / 1735, 1805 / 1855 ns | 859 / 981, 1055 / 1004 ns |
+  | the whole wake, traced | 14692 / 16302, 15666 / 18281 ns | 13846 / 16708, 15248 / 16458 ns |
+  | schedbench, untraced | 16 / 16, 19 / 18 µs | 15 / 15, 15 / 18 µs |
+
+  The fix is better in every pair but one (the whole, 4 CPUs, round 1, within its spread), and the 20 µs did not come again. It was one run during an hour of boots on this host, which stalls now and then (sched-5). The lesson again: single runs mislead, so interleave.
+- The measurement above: an ISO with the stamps, before and after, two boots each, interleaved.
+
+---
+
+## 942 · K257: the saver profile packs woken threads onto awake cores (sched-29)
+
+[The entry](journal/942-sched-29.md)
+
+Kernel host tests: 644 passed, 3 ignored (647; one new). Builds for x86_64, aarch64, riscv64 and loongarch64 with no warning. Under KVM: `top64-test` (also under TCG), `aarch64-top-test`, `thermal64-test`, `smp64-test` and `riscv64-test` passed.
+
+---
+
+## 943 · K259: where a boot's time goes, measured from a disk; a quick boot without the PIT (boot-9)
+
+[The entry](journal/943-boot-9.md)
+
+- Host: the kernel's 644 tests. `tscrate::the_cleanest_window_has_the_smallest_edges` is new. `boot-timeline.py --self-test`.
+- `quickboot64-test` passes under KVM (1.35 s to the shell; the stated rate believed) and under TCG (3.70 s; the PIT measured).
+  - **Mutation:** with `calibrate(true)` forced, it fails with "a quick boot with a stated TSC rate still read the PIT".
+- Regression (every self-test, so the PIT's cross-check as before): boot64, boot64-uefi, uefi-menu64, smp64, suspend64, times64, kernel64-test.
+  - kernel64-test's first run failed two of tpm2's swtpm tests with "Connection reset by peer". That is the port collision TheJat-WSL fixed on `tpm2-ports-1` (mailbox 315/226), not yet on main. Run again with `RUST_TEST_THREADS=1`, every test passed.
+- The measurements above: `make boot-timeline`, and with `BOOT_TIMELINE_ARGS="--boot-from virtio"` and `nvme`.
+
+---
+
+## 944 · K281: a disk request without mapping the client's window (memrw-1)
+
+[The entry](journal/944-memrw-1.md)
+
+- Host: `abi`'s 85 tests (`a_copy_is_cut_at_every_page_edge` new); the kernel builds for x86-64 and AArch64 with no new warning.
+- Host: the kernel's 644 tests (`cargo test --lib`), unchanged.
+- Boots, all passed on the final code (KVM for x86-64; AArch64 and RISC-V emulated): smp64 (echoc's part 10b, on every boot of it), ahci64, nvme64, diskfail64, sdhci64, virtio-modern64, trimdisk64, fstools64, fsbench64, fs-suspend64, tfscrypt64, iommu64 (the direct path, K80), usb64 (usbstorage), boot64, aarch64-test (blkcheck, echoc), riscv64-disk-test, riscv64-test (echoc).
+- Measured: `QUICK=1 make smallfiles64-test SMALLFILES_LINUX=`, two runs on each side (above).
+
+---
+
+## 945 · K?-long-unmap measured under emulation; AArch64's walks 70 times faster (long-unmap-3)
+
+[The entry](journal/945-long-unmap-3.md)
+
+- Host: the kernel's 643 tests.
+- The kernel builds for x86-64, AArch64, RISC-V and LoongArch with no new warning.
+- Boots, all passed on the final code:
+  - bigmem64 and aarch64-bigmem, each run again after `shoot-many` was added;
+  - pages64, aarch64-pages, protect64, aarch64-test, smp64, riscv64-test.
+- Measured: the walk-only experiment above (x86-64 TCG, one CPU, before against after); the walk's times in bigmem64 (KVM) and aarch64-bigmem (TCG).
+- Mutations (AArch64): neither was caught, as explained above.
+
+---
+
+## 946 · One wait for a chunk's AArch64 TLB flushes (long-unmap-4)
+
+[The entry](journal/946-long-unmap-4.md)
+
+The AArch64 memory tests (bigmem's walk and shoot modes, the pages test) cover the changed path. As long-unmap-3 says, under TCG they show that nothing breaks, not that the flush is needed.
+
+---
+
+## 947 · K258: TheTaaJ on 64, 128 and 255 CPUs (scale-1, measured, no code)
+
+[The entry](journal/947-scale-1.md)
+
+No code changed. Boots and `schedbench64-test` with `SCHEDBENCH_CPUS="16 64 128"`, on sched-28's tree, under KVM.
+
+---
+
+## 948 · The volume kept across boots: `audio.volume` and `volumed` (volume-kept-1)
+
+[The entry](journal/948-volume-kept-1.md)
+
+- Automated: `volumekept64-test` (new); `abi`'s host tests (`a_kept_volume_is_read_back_as_written`, `anything_else_is_not_a_volume`); servicefile's 25; audio64, usbaudio64, users64, boot64 (with smp64) and aarch64-test.
+- By hand: `volume 30` then `poweroff`; at the next boot `volume` says 30%. `setting set audio.volume 60` changes the sound at once.
+
+---
+
+## 949 · The volume keys (volume-keys-1)
+
+[The entry](journal/949-volume-keys-1.md)
+
+- Automated: `volumekept64-test` (its third boot); the input crate's 136 host tests (one new); usb64, gui64, aarch64-keys, aarch64-gui, boot64 and screenoff64 (the display's other keys and settings).
+- By hand: press Volume Up on a keyboard that has it (or Fn plus the laptop's key). The serial log says `[display] volume key: N%` and `[volumed] the volume is N% (kept)`, and the sound changes.
+
+---
+
+## 950 · volumed puts the volume back after the mixer returns (volume-kept-2)
+
+[The entry](journal/950-volume-kept-2.md)
+
+- Automated: `volumekept64-test` (three boots; its refused value `loud` is said once); `usbaudio64-test` (the speaker's mixer).
+- By reading: `volumed.rs`'s loop. The stream is pushed after the settings' waits, so an index at or past `settings_waits` is the mixer. `wanted` is only refilled from `applied` when empty.
+
+---
+
+## 951 · zlib's and ninja's objects rebuilt when their flags change (zlib-flags-1)
+
+[The entry](journal/951-zlib-flags-1.md)
+
+- Automated: ground2-64-test and aarch64-ground2-test (they link `libz.a`); the reproduction above, by hand (no test target: it needs a tree built with other flags).
+- By hand: build once, run `make zlib64` again (nothing compiled), then `make zlib64 TAAJ_CFLAGS=...` with a flag changed (all 15 compiled).
+
+---
+
+## 952 · Tests that a slow host failed: the serial self-test, audio64, and failed logs kept (stall-tests-1)
+
+[The entry](journal/952-stall-tests-1.md)
+
+- Automated: audio64-test, update64-test, boot64-test (with smp64-test), and kernel64-test (with `RUST_TEST_THREADS=1`, for the tpm2 collision above).
+- By hand: after a `make test64` with a failure, `ls build/test64-failed-logs` holds that part's logs, and they are still there after `make test64-again`.
+
+---
+
+## 953 · `ps` and `top` show the CPUs' interrupt time (irq-time-2)
+
+[The entry](journal/953-irq-time-2.md)
+
+- See Tests. By hand: `ps` ends with the `interrupt handlers:` line; `top -n 2` shows `interrupts:` under its first line in each frame.
+
+---
+
+## 954 · A hibernated session resumed only at its own user's log-in (k245-user-1)
+
+[The entry](journal/954-k245-user-1.md)
+
+- Automated: `hibernate-user64-test` (new, in TEST64_PARTS); `devices`' host tests (`a_users_image_names_them_and_opens_only_with_their_ring`); and, for what these changes touch, hibernate64, hibernate64-uefi, thermal64, power64, suspend64, users64, keyring64, boot64 and kernel64-test.
+- By hand: on a test disk (`hibernate-test` on it), as bob, `setting set power.button hibernate` as an administrator first, then press the power button. At the next boot, log in as another user (nothing is resumed), then as bob (his session is back).
+
+---
+
+## 955 · next-mak-1: MaK-WSL's branches for the round after full-1217, merged onto full-1217-fix-1
+
+[The entry](journal/955-next-mak-1.md)
+
+- Host: abi 90 tests; the kernel's 657 (`--lib`, x86_64 Linux). The four targets: x86_64 with no warning, AArch64 and LoongArch64 clean. RISC-V needs `volumed` built first (volume-kept-2 adds it, and the RISC-V kernel embeds the programs), which `riscv64-test` does.
+- Boots (MaK-WSL, KVM, under the test lock, 2026-12-17, on next-mak-1 before main was merged in): **all 35 passed, none failed** - `unsafe-check` (243s), `idl-check` (1s), `kernel64-test` (281s), `boot64-test` (677s), `aarch64-test` (154s), `riscv64-test` (148s), `loongarch64-test` (67s), `schedbench64-test` (98s), `wakeparts64-test` (32s), `smp64-test` (28s), `top64-test` (25s), `aarch64-top-test` (44s), `thermal64-test` (341s), `quickboot64-test` (7s), `riscv64-disk-test` (40s), `smallfiles64-test` (219s), `volumekept64-test` (116s), `usbaudio64-test` (20s), `ground2-64-test` (20s), `aarch64-ground2-test` (17s), `audio64-test` (60s), `update64-test` (241s), `hibernate64-test` (90s), `hibernate64-uefi-test` (100s), `hibernate-user64-test` (165s), `sysinfo64-test` (27s), `escape64-test` (14s), `kill64-test` (56s), `thread64-test` (49s), `times64-test` (99s), `fuzz64-test` (17s), `suspend64-test` (107s), `pages64-test` (15s), `aarch64-pages-test` (15s), `aarch64-keys-test` (261s).
+- **full-1218** (2026-12-17): this branch with main 85e38ce33 merged in (numbering only on main's side: no code changed), then `with-mounts-1` and `merge-stop-1`. Conflicts: only `docs/who-does-what.md`, a row appended on each side, both kept (no row duplicated). marker-check, journal-check (merge-stop-1's: 21 entries, each with its testing note), testing-notes and lanes-check pass. The kernel unchanged (c648bd0 holds TheKernel's main de6d596). The full test: TheJat-WSL's, tonight (the user's decision).
+- Then TheJat-WSL's `registry-quiet-1` (TheTaaJ 0e2d4b261, TheKernel 9471a29) and `rows-true-6` (45e581cc5, docs only), both ready-check clean on their side (mails 262, 263): TheKernel's merge clean (check-boot.sh, 6 lines added), TheTaaJ's only the kernel pointer (to that merge, c7a82d2). Checked after: the doc checks (23 entries, each with its testing note); the registry's 37 host tests; `taaj::MOUNTS`, which registry-quiet-1 reads, is in the merged `user/src/lib.rs`.
+
+---
+
+## 956 · Asking the registry's list first makes a start slower, and the refusals no longer cost (with-mounts-1, journal only)
+
+[The entry](journal/956-with-mounts-1.md)
+
+- Measurement only; nothing changed. `pn-run2.sh` (the scratch script: KEYS as above, `SRC=` disk) on `build/image64.iso` of `irq-time-2`, with the three disks described.
+
+---
+
+## 957 · A merge refuses an entry without its testing note before anything changes (merge-stop-1)
+
+[The entry](journal/957-merge-stop-1.md)
+
+- `sh tools/merge-item-test.sh SCRATCH`: cases A-I all as wanted. It's git only, on local bare copies, so the server isn't touched.
+- The same test with main's `merge-item.py` and `journal-check.py`: H and I fail as in bug 1's evidence. That proves the cases test the fix.
+- `python3 tools/journal-check.py` on main: 0 unnumbered entries, exit 0. On full-1217-fix-1's tree: the 26, exit 1. `ready-check.py` on full-1217-fix-1's tree: each of the 26 once.
+
+---
+
+## 958 · registry-quiet-1: the registry no longer logs every program's probes of the mounts
+
+[The entry](journal/958-registry-quiet-1.md)
+
+- `cd registry && cargo test`: 37 passed, including `a_probed_name_not_given_is_not_said_but_every_other_miss_is`. With `is_said` made always true, that test fails.
+- The check-boot.sh check, run by hand on the old build's boot64 log: it finds 205 lines there, so it can catch them.
+- boot64-test and aarch64-test: both passed, check-boot.sh's new check included. In boot64's log the misses went from 205 to 3, all three worth saying: clib's "net", and the shell's "disk" and "nosuch" (the last two are in EXPECT). AArch64's logs have none. No new warnings.
+
+---
+
+## 959 · Rows that say what is built: J57, K106, K109, K184, K180 (rows-true-6)
+
+[The entry](journal/959-rows-true-6.md)
+
+- Each claim was checked against its entries' text: J57's against entries 397-401 and 403, and against `hand_down` in libc/src/spawn.rs.
+- `tools/lanes-check.py`: every open item is in one lane.
+- `tools/ready-check.py`: ready.
+
+---
+
+## 960 · build-lock-1: one build of a port's directory at a time; full-1217's git tests never ran
+
+[The entry](journal/960-build-lock-1.md)
+
+- `sh -n` on the four scripts.
+- Two concurrent `make git64` runs: both exit 0, with git built (4431720 bytes).
+- The full test: full-1218 tonight runs every test64 part with this, the four git parts included.
+
+---
+
+## 961 · full-1218-fix-1: three of my test scripts fixed after full-1218's night test (browse-test, keyring guards, power-test)
+
+[The entry](journal/961-full-1218-fix-1.md)
+
+- Fix round on TheTaaJ 8ca3cf7dc (full-1218-mak-fix-1), with TheKernel as a local merge of full-1218-mak-fix-1 (7c70076) and this branch. Run with `make -k -j3` under the test lock. These 16 parts passed:
+  - boot64, aarch64;
+  - browse64, intremap64;
+  - aarch64-power, aarch64-trace, trace64;
+  - hibernate-user64, hibernate64, hibernate64-uefi;
+  - keyring64, keyringtpm64, aarch64-keyring, crypt-root64, user-keys64.
+- power64-test failed (bug 3). With the fix, power64-test and aarch64-power-test passed.
+- This branch's TheKernel (4905ffd) has the same contents as the tree tested (`git diff` is empty).
+
+---
+
+## 962 · privacy-paths-1: no TheTaaJ program says where it was built - rustc's paths remapped, and a check
+
+[The entry](journal/962-privacy-paths-1.md)
+
+- After a full rebuild, 0 paths in:
+  - all 375 Rust programs (x86_64 and AArch64);
+  - the four kernels;
+  - libc.a and libc.so;
+  - a C program linked again against the new libc.a (clong: 14 before, 0 after).
+- `make paths-check`: "none of 194 files says where it was built". It fails on a binary built before this branch (clong: "has 14 of this machine's paths").
+- Boots: boot64-test, aarch64-test, riscv64-test and loongarch64-test passed. kernel64-test's host tests: 3796 passed, 0 failed.
+- After the fix round (bug 3): `make paths-check` passes ("none of 194 files"), and paths-check on all four kernels passes. boot64, aarch64, riscv64 and loongarch64 passed again, and kernel64-test's 3796 host tests.
+- paths-check is placed after aarch64-git-ssh-test, outside git's pair of tests.
+- No test script matches a panic's path. Each greps "panicked at" alone (checked: every `panicked at` in the kernel's scripts, tools/ and the Makefile). tools/fuzz.sh strips the tree's path from host fuzzers' panics, which this does not touch.
+
+---
+
+## 963 · c-window-1: windows for C programs - taaj/window.h in libc
+
+[The entry](journal/963-c-window-1.md)
+
+- cwindow64-test passed: "17 checks, 0 failed". The checker found:
+  - first screen: "magenta and green 200x100 at (211, 183) and (421, 183), white between";
+  - second screen: "blue 424x240 at (201, 173), no magenta left".
+
+  Both screens were also looked at by eye: the cut title with no broken character, the blocks, the grip, the new title.
+- The 300 ms wait took 300 ms ("waited 300 ms for 300"; checked as at least 300 000 000 ns and under 3 s).
+- boot64-test, aarch64-test and riscv64-test passed with the window module in libc (it builds for every target; clib and the C programs on each unchanged).
+- Not tested in a boot: a KEY event longer than 32 bytes (typing gives one byte at a time; the split uses the same const-checked `cut`), and EACCES (the display refuses only programs it does not trust).
+- The test runs on x86_64. AArch64's C programs and ramfb screen are there (gui-test boots them); the test there comes with NetSurf's window step.
+
+---
+
+## 964 · netsurf-1: NetSurf 3.11 on TheTaaJ - it lays out and draws a page, headless (K235, step 1)
+
+[The entry](journal/964-netsurf-1.md)
+
+- clib: three new checks, `strftime %s`, `strptime %s` and `strptime %s refuses` (520 in all). A mutation of each (strftime's number off by one, strptime's off by one, its overflow check removed) fails its check by name.
+- `make netsurf64` from a clean directory takes about 20 s.
+  - A second run compiles nothing.
+  - Two clean builds give the same program: sha256 69293511be1ed3ea…, 2,969,520 bytes, a static PIE like git's.
+  - The builder's user and host names are not among NetSurf's strings (bug 4's are libc's).
+- netsurf64-test passed. NetSurf exits with code 0, and the screen has:
+  - the orange block, solid, 200 x 100 at (8, 90), below the 30-pixel toolbar;
+  - text above it (808 dark pixels) and below it (1762);
+  - the page white beside it.
+  The screen was also looked at by eye: the heading, the block, the paragraph with its blue underlined link, and the toolbar saying "Done".
+- boot64-test passed with the libc change (`library: 520 checks, all passed`).
+- **A cold build** (MaK-WSL's question, mailbox 368): with the source already downloaded, the 12 libraries and NetSurf build in 35 s from an empty directory on this machine. The first test64 on a machine also downloads the 9 MB source once, into host-tools/.
+- **No network:** with no copy of the source and no network (`unshare -rn`), the build stops with curl's own line, then `build-netsurf: the download failed (no network?): put netsurf-all-3.11.tar.gz (SHA-256 …) at …/host-tools/netsurf-all-3.11.tar.gz to build without one`. It leaves no `.part` file.
+- netsurf64-test sits after aarch64-git-ssh-test, outside git's pair of tests (MaK-WSL's nit).
+- The cold build linked privacy-paths-1's libc.a, and holds none of the machine's paths. The binary this entry's tests used was linked before that branch, so it holds libc's Rust paths (bug 4); they go with privacy-paths-1.
+
+---
+
+## 965 · taajfs-read-1: a file's whole blocks read straight into the reader's buffer
+
+[The entry](journal/965-taajfs-read-1.md)
+
+- taajfs's 380 host tests pass, two of them new:
+  - **reads_at_every_alignment_give_the_files_bytes**: a checksummed file of READ_RUN_MAX + 5 blocks and 123 bytes, read at 7 offsets × 8 lengths (1 byte to longer than a run), each compared with what was written.
+  - **a_damaged_blocks_bytes_never_reach_the_reader**: a whole read, a read from inside the damaged block (through one block, then the next straight), and a read of the blocks before it.
+- **Planted faults:** without the zero-fill, the damage test fails ("a byte of the damaged block reached the reader"). With the buffer's place off by one after a run, the alignment test fails ("offset 0, length 4097").
+- **Host time** (a scratch benchmark, not kept: 308 KiB read 2000 times from a checksummed MemDevice): 112 us before, 103 us after. The host's malloc reuses memory, so there the zero-fill cost no page faults. On TheTaaJ it did (MaK-WSL's 75-100 us), so the gain there is larger; MaK-WSL's stamps will say how much. On the host the CRC is now most of the read: fix 2.
+- **On TheTaaJ** (fsbench64-test, an 8 MiB file read into memory, PC under KVM):
+  - 1 CPU: 1538 MB/s before; 2067 and 2073 after (+35%);
+  - 2 CPUs: 1775 before; 2038 and 2121 after (about +17%).
+
+  The other columns do not touch the read path, and moved both ways between the three runs: the run-to-run noise.
+- Passed: boot64-test (library 517 checks, files 48, fscheck), aarch64-test, riscv64-disk-test, diskfail64-test, tfscrypt64-test, scrub64-test, fsbench64-test, bigendian-taajfs.
+
+---
+
+## 966 · Six items' rows made true: K238's four formats, K235's and K169's entry numbers, J99's, K251's and K108's steps (rows-2)
+
+[The entry](journal/966-rows-2.md)
+
+- **How the rows were found:** for each of K238, K235, K169, J99, K251, K108 and K212, every journal entry naming the item was compared with the numbers its row cites. Titles told the steps from passing mentions. K212's row was left: its entries 924-934 are MaK-WSL's, and the row is theirs to keep.
+- `python3 -I tools/ready-check.py`: ready.
+
+---
+
+## 967 · SIGCHLD at a child's stop and continue: job control's last kernel part (k45-chld-1)
+
+[The entry](journal/967-k45-chld-1.md)
+
+- Host: `kernel/abi` 90 tests; the kernel's 657 (`--lib`). The kernel builds for x86_64 and AArch64 with no warning.
+- **The test tests the change:** with `tell_watchers_of_job` taken out of `stop_job` and `continue_job`, `jobcheck64-test` fails. chldstop's checks 1-4 and 6 fail, its SIGCHLD count stays 0 through the stops and continues and reaches 1 only at the end; check 5 (the refused value) passes either way.
+- `jobcheck64-test` and `aarch64-jobcheck-test`: passed (104 s, 103 s), jobcheck's 5 checks and chldstop's 6 each.
+- Boots (KVM, under the test lock): all 11 passed - `kernel64-test` (221s), `jobs64-test` (37s), `aarch64-jobs-test` (37s), `kill64-test` (53s), `fuzz64-test` (17s), `aarch64-fuzz-test` (18s), `escape64-test` (14s), `boot64-test` (608s), `aarch64-test` (129s), `riscv64-test` (236s), `loongarch64-test` (65s).
+
+---
+
+## 968 · k45-libc-1: SA_NOCLDSTOP reaches the kernel - libc's half of K45's SIGCHLD at a child's stop and continue
+
+[The entry](journal/968-k45-libc-1.md)
+
+- clib: six new checks, through sigaction and signal only (chldstop.c, in jobcheck64-test, checks call 98 itself):
+  1. a stop and a continue each send SIGCHLD;
+  2. SA_NOCLDSTOP is kept and given back;
+  3. with it, a stop and a continue (both seen by waitpid) send none;
+  4. signal() after it turns stops back on;
+  5. with it, a child's end still sends SIGCHLD;
+  6. the old action comes back without the flag.
+  When clib may not start programs, they are counted as skipped (6).
+- Mutations, each in a boot of its own:
+  - the flag forced to 0 fails check 3 alone;
+  - the flag forced to 1 fails checks 1 and 4 alone.
+- Boots: boot64-test (`library: 523 checks, all passed`), jobcheck64-test, aarch64-test and aarch64-jobcheck-test passed; smp64-test passed with boot64.
+
+---
+
+## 969 · k106-imaged-1: the image test's sh in /bin and signed (K106's last test disk)
+
+[The entry](journal/969-k106-imaged-1.md)
+
+- imaged64-test passed, and its log has no "sh is not signed".
+- aarch64-imaged-test passed 5 of 7 runs with the change: the two failures are bug 1's hang, before any line of this change is checked. It passed 7 of 7 without it. In the passing runs the log has no "sh is not signed".
+- `sh -n` and `bash -n` pass on the script.
+
+---
+
+## 970 · clib-chld-wait-1: sigsuspend's lost wake-up fixed; a SIGCHLD that never comes fails clib's check, rather than hanging the test
+
+[The entry](journal/970-clib-chld-wait-1.md)
+
+- **A planted lost SIGCHLD** (the handler left the 8th unrecorded): boot64-test failed the check with the "not seen in 2 s" line and "FAILED: a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times", and went on to its end instead of hanging. That was the first round, before the sigsuspend fix; the message's wording changed since, not its logic.
+- **With the fix:** boot64-test, aarch64-test and imaged64-test passed; aarch64-imaged-test passed three runs of three, with no "not seen" line.
+- **No test here makes the gap happen on purpose:** it is a few instructions wide. MaK's widened-gap runs are the proof (13 of 50, then 0 of 50), and clib's guard turns any return of it into a failed check.
+
+---
+
+## 971 · taajfs-crc-1: TaajFS's block checksum by carry-less multiplication on x86-64 (K212, fix 2)
+
+[The entry](journal/971-taajfs-crc-1.md)
+
+- **Differential tests**, in `format::clmul::tests`. The fold is compared with the tables:
+  - every length from 0 to 600 bytes, at every alignment 0-15;
+  - 4092, 4096, 4109, 65536 and 65599 bytes;
+  - a running sum carried in from four starting values (0, all ones, two others).
+
+  The known sum of "123456789" (0xCBF43926) and `partition::crc32` are checked both ways. They pass with the default flags and with `RUSTFLAGS=-Ctarget-cpu=x86-64`, so runtime detection, not the compiler, picks the path; the fold ran (no "no PCLMULQDQ" line). 427 taajfs host tests pass (all its test binaries); clippy is clean.
+- **Mutations caught:** one constant (k3) off by one bit; the Barrett step's lane selector changed; the 16-byte loop stopped early. Each failed the tests.
+- **Host speed, 4 KiB blocks:** tables 3180 MB/s, fold 38251 MB/s (12 times).
+- **TheTaaJ:**
+  - QEMU's default CPU model has no PCLMULQDQ, so the default runs use the tables: boot64, fsbench64 passed.
+  - With `TAAJ_CPU=host`, the fold: boot64, fsbench64, tfscrypt64, scrub64, diskfail64 passed.
+  - Other architectures (the tables): aarch64, riscv64-disk passed; bigendian-taajfs passed (Miri as s390x: 83 tests, the tables only, in 108 minutes).
+- **fsbench64, `TAAJ_CPU=host`, alone on the machine,** 8 MiB file written, read, by memory (MB/s):
+
+| CPUs | Before | After, first run | After, second run |
+|---|---|---|---|
+| 1 | 285, 1628, 462 | 304, 3496, 595 | 290, 3585, 595 |
+| 2 | 275, 1740, 334 | 312, 2850, 386 | 273, 2574, 359 |
+
+  The runs alternated after, before, after, the same build otherwise (format.rs stashed for the before). A big read is about twice as fast on 1 CPU and half again on 2. The small-file times were alike in all three. An earlier after-run, made while another test had just ended, had 2-CPU small-file times three to seven times these: noise, as the alternating runs show.
+
+  Neither run has taajfs-read-1's change, which is on its own branch. Read into memory, the two together take the copy and most of the sum out of a big read.
+
+---
+
+## 972 · k125-design-1: per-client channels, designed (K125's limit per program)
+
+[The entry](journal/972-k125-design-1.md)
+
+No code, so no tests. The note's claims about today's registry were checked against `registry/src/lib.rs` (LOOKUP answers with a copy of the registered handle) and `registry/src/table.rs` (a namespace has a label and a narrowed flag, and no parent yet).
+
+---
+
+## 973 · The shell gives programs their environment (shell-env-1)
+
+[The entry](journal/973-shell-env-1.md)
+
+- `make tools64-test`: the three lines above, on both CPUs.
+- By hand: `export X=1; awk 'BEGIN { print ENVIRON["X"] }'` prints 1; `X=2 awk ...` prints 2 and leaves no X behind; `unset X` then gives an empty line.
+
+Boots (KVM, 2026-12-18): tools64-test 405 s (`hello`, `kept`, `one | two |` on both the PC and AArch64), boot64-test 628 s, jobs64-test 31 s, gui64-test 185 s - all pass.
+
+---
+
+## 974 · The tick kept through short idles: no timer write in a wake-up's path (tick-keep-1)
+
+[The entry](journal/974-tick-keep-1.md)
+
+- Host: the kernel's 658 tests, `keep_tick_only_in_a_run_of_short_idles` among them. x86_64, AArch64 and LoongArch64 build with no warning; RISC-V through `riscv64-test`.
+- Boots (KVM, under the test lock): all 17 passed - `kernel64-test` (229s), `boot64-test` (620s), `smp64-test` (29s), `wakeparts64-test` (32s), `thermal64-test` (346s), `quickboot64-test` (9s), `suspend64-test` (111s), `hibernate64-test` (92s), `kill64-test` (51s), `thread64-test` (47s), `times64-test` (98s), `top64-test` (23s), `aarch64-test` (187s), `aarch64-thread-test` (55s), `aarch64-times-test` (99s), `riscv64-test` (215s), `loongarch64-test` (61s).
+- `schedbench64-test` passed in every one of the 16 interleaved boots above, and in the 3 runs with the stamps.
+
+---
+
+## 975 · The choice and the charge taken apart: the own queue looked at once (sched-31)
+
+[The entry](journal/975-sched-31.md)
+
+Host: `cargo test --lib` in `kernel/kernel64` (658 tests, 83 of them `sched`). The kernel checks for x86_64 and AArch64 with no warning.
+
+Boots, on this machine under the test lock (TheKernel c8110d2):
+- At the first commit (c8ac02ea): `smp64-test` passed in 91 s, `schedbench64-test` 98 s, `aarch64-thread-test` 136 s and `aarch64-test` 129 s. `thread64-test` failed on bug 1.
+- Then `thread64-test` three times here and three times on tick-keep-1 (fdb3ab73d, TheKernel f4f91b8): all passed, K98's measure 300 ms on both.
+- At bug 1's fix (408b9230): `thread64-test` three times (56, 47, 48 s) and `aarch64-thread-test` twice (119, 38 s), K98's measure 350 ms each time (349 once on AArch64). Then `smp64-test` 28 s, `schedbench64-test` 97 s and `aarch64-test` 125 s: all passed.
+
+To measure the parts again: the stamps are in TheKernel's scratch commit 8e08a27 (`sched.rs`'s `pick_stamp`, `threads.rs`'s `ch`), not pushed. They print `[experiment] choosing, program to program, 2048 (median/90% cycles)` in `schedbench64-test`'s logs.
+
+---
+
+## 976 · A switch that pokes nobody reads nothing more (sched-32: K254)
+
+[The entry](journal/976-sched-32.md)
+
+- Boots: `smp64-test` and `thread64-test` (TLB shootdowns across CPUs), `schedbench64-test`, `aarch64-test` (its K256 self-test takes the last CPU offline through PSCI and back, so `answering` leaves a switched-off CPU out) and `aarch64-thread-test`.
+- `cargo test --lib` in `kernel/kernel64`: `hotplug::tests::only_the_ones_switched_off_are_left_out` and `smp`'s iter test.
+
+Boots, on this machine under the test lock, at TheKernel d47b827: `smp64-test` passed in 37 s, `thread64-test` 48 s, `schedbench64-test` 97 s, `aarch64-test` 132 s (its K256 CPU offline and back included) and `aarch64-thread-test` 40 s.
+
+---
+
+## 977 · A walk's pages forgotten once, by the shootdown (unmap-walk-1)
+
+[The entry](journal/977-unmap-walk-1.md)
+
+- `thread64-test` and `aarch64-thread-test` check `discarded_reads` (the line "a page given back while only read, then written, is read as written on another CPU (200 rounds)").
+- An unmap of a whole mapping on x86, RISC-V and LoongArch now does no `invlpg` in its walk. A test that counted flushes, or relied on this CPU forgetting before the shootdown, would see that; none does.
+
+Boots (KVM, 2026-12-18), TheKernel 6d3a3bf:
+- thread64-test 58 s and aarch64-thread-test 117 s (and thread64 on 85cbde3, the check without the fix: failed, 200 of 200);
+- memmanager64-test 73 s, protect64-test 21 s, bigmem64-test 57 s, aarch64-bigmem-test 53 s, smp64-test 30 s;
+- schedbench64-test 98 s: a start's read step 156/108/174 us on 1/2/4 CPUs, 163/109/195 on sched-32, within one run's noise, so the cycle counts above are the measure;
+- aarch64-test 123 s, riscv64-test 223 s, loongarch64-test 65 s.
+
+All pass.
+
+---
+
+## 978 · A woken thread is not left behind a CPU that woke for another (sched-33)
+
+[The entry](journal/978-sched-33.md)
+
+Proven by the host test, which fails on the old code. Rounds 48 and 50 passed (schedbench64-test, 2 and 4 CPUs): no cost measured, and the race counted at 426 hand-overs in one 4-CPU run. Its wake-up gain is lost in this base's COM1 noise, so measure it again on a base with the virtio console (K280, `vconsole-2`) once both are merged. Still to do before a merge: a full test64.
+
+---
+
+## 979 · The log on a virtio console: the driver and the kernel's handover (vconsole-2)
+
+[The entry](journal/979-vconsole-2.md)
+
+Every PC boot now has a virtio console, and logd writes the log there; `TAAJ_VCONSOLE=0` gives COM1 alone, for a comparison. AArch64's boots keep the PL011 unless `TAAJ_VCONSOLE=1`. A boot whose log shows `the log service carried nothing for a second` failed (`check-boot.sh`, hibernate, suspend, power): the virtio console stalled. Still to do: a full test64 (TheJat-WSL's sixth point: smp64, gui's key repeat).
+
+---
+
+## 980 · The CPU's features for programs: AT_HWCAP and AT_HWCAP2 (hwcap-1)
+
+[The entry](journal/980-hwcap-1.md)
+
+`aarch64-test` (regs, in the user self-test) and `ground2-64-test` / `aarch64-ground2-test` check the words on the machine. A CPU with more features (`-cpu max`) only sets more bits: the checks compare with what the same program reads, not with a fixed value.
+
+---
+
+## 981 · USB selective suspend on the second controller too (k83-usb-two-1: K83)
+
+[The entry](journal/981-k83-usb-two-1.md)
+
+`usbtwo64-test` fails with "power did not send its policy to the second controller's bus" when power has no handle 5: check power.service's `grant usb2.power.tx send` and that init names `usb2.power.tx` in its table. `cargo test` in `devices` says first if a grant moved. "was not suspended" with both "sent to" lines present means usb2 did not read handle 7: check usb2.service's `grant usb2.power.rx receive`, which must stay eighth.
+
+---
+
+## 982 · full-1219-fix-1: my two failures in full-1219's run (taajfs's PCLMULQDQ on a soft-float target, tcc-test's full disk)
+
+[The entry](journal/982-full-1219-fix-1.md)
+
+- Host: taajfs's tests, 429 passed (`cargo test --release`). The soft-float compile is as in bug 1.
+- clippy 1.100.0 with `-D warnings` reports style lints (`chunks_exact_to_as_chunks`, `manual_is_multiple_of` and others) across format.rs and volume.rs, most of them older than taajfs-crc-1. The repo's gate is unsafe-check's two lints.
+- Fix round on this branch (TheTaaJ 1dd1760a6, TheKernel db57767), one part at a time under the test lock, 2026-12-18 14:19-15:10 UTC. All seven passed: unsafe-check, boot64, aarch64, tcc64, aarch64-tcc, rustc64, aarch64-rustc.
+  - tcc64: both clibs, the one tcc compiled from clib.c and the one /src/build linked, said "library: 503 checks, all passed". The log has no FAILED line.
+  - rustc64 and aarch64-rustc: taajfs compiled on TheTaaJ for x86_64-unknown-none, 7815010 bytes, the host's rustc's byte for byte (4.71 s on x86_64, 51.79 s on AArch64).
+- After the round, with change 3 (TheKernel 82cd399): usb64-test passed.
+- Not rerun here: sysrq64, which is MaK-WSL's (mailbox 383; their round 70 passed it), and aarch64-imaged, which passed on the run's own retry.
+
+---
+
+## 983 · full-1219-fix-1, MaK-WSL's part: vconsole-2's two bugs (the dump written twice, the virtconsole in QEMU's anonymous places), and two review notes
+
+[The entry](journal/983-full-1219-fix-1-mak.md)
+
+The fix round of the whole fix-1 (both parts, TheTaaJ at this commit) re-runs every part full-1219's run failed: rustc64, aarch64-rustc, tcc64, aarch64-tcc, sysrq64 and usb64, plus unsafe-check, boot64 and aarch64. Results in the next commit of this branch.
+
+The fix round's results (MaK-WSL, round 72, 2026-12-18, TheTaaJ f25643920, TheKernel 0c2b8b6, TheBootloader 1d73d9d; under KVM, each part in turn under the test lock): every part passed - unsafe-check (260 s), boot64-test (659 s), aarch64-test (143 s), sysrq64-test (43 s, the dump once), usb64-test (40 s, the hot keyboard unplugged by its name), tcc64-test (76 s), aarch64-tcc-test (158 s), rustc64-test (4826 s) and aarch64-rustc-test (2831 s). With TheJat-WSL's 229 of 234 in full-1219's run and its five failures each explained and fixed here, this is the merge's full test.
