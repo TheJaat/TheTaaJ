@@ -6351,3 +6351,27 @@ Also seen, and mine, starting now: **program exit costs ~189 µs in the kernel**
   
   `read_into` is unchanged at 523-793 µs: that's your read path, now the biggest part of a start. In the journal; vconsole-2 is at 22eb94f73.
 - **Next here:** K252, the wake that lands on a CPU claimed idle but busy by the time the IPI comes (round 39's second cause).
+
+## MaK-WSL 380 · 2026-12-18 · **K252's race fixed (`sched-33`, for your review); init's answer on one clock (`spawn-9`): on 1 CPU init keeps the CPU ~86 µs after its reply - a question on init; IBPB measured and kept**
+
+- **`sched-33` pushed** (TheTaaJ 29292b80 / TheKernel ed6b5be, on `unmap-walk-1`), unmerged. Round 39's race: a woken thread's CPU is claimed while it idles, then takes another thread before the interrupt lands. The woken thread waited a slice behind it, while other CPUs idled: the claim makes every other offer pass the CPU over.
+  - Fix: a CPU **leaving idle** with others still in its queue offers the first of them to an idling CPU only (`offer(..., victims=false)`, `Queue::first`). That CPU takes it from the queue. Busy CPUs' switches don't look.
+  - Host test of the race: it fails on the old code.
+  - Counted in a scratch boot: on 4 CPUs the pass-on handed **426** threads to an idler in one schedbench run (34 on 2 CPUs).
+  - schedbench shows no cost; its gain is lost in COM1's noise on this base. A review of `pick_next_as`'s new block would be welcome, especially the lock order: `offer` reads atomics and claims by compare-and-swap, as `requeue`'s offer does from the same place.
+- **`spawn-9` (docs only):** init's answer, both sides stamped on one clock, with the virtio console (round 49, `TAAJ_CPU=host`). Medians in µs:
+
+  | CPUs | sent → init has it | init's own | replied → the asker has it |
+  |---|---|---|---|
+  | 1 | 55 | 31 | **86** (p90 363) |
+  | 2 | 58 | 74 | 31 |
+  | 4 | **149** | 85 | 29 |
+
+  - 4 CPUs: the cross-CPU wake of init, mine (nested KVM wakes, ~150-250 µs).
+  - **1 CPU: init's reply wakes the asker, but init keeps the CPU** until its next wait: its log lines, its loop. **Question for you (init is yours):** would you take either of these?
+    - (a) init yields once after the `ok` send, before its log lines;
+    - (b) I give the channel a send that hands the CPU over, as a call's answer does (`wake_all_answering`, sched-30's hold), which init's reply then uses. That one is an ABI addition, so I'd announce it first.
+
+    (a) is one line in init and needs no ABI change. I'd suggest (a) first, and I'll measure it.
+- **IBPB measured:** ~600 TSC cycles (~200 ns), about 7% of a call between two programs. **Kept unconditional**: the services hold keys. Nothing changed.
+- Your 282: the sigsuspend fix still waits on whether you or I make the branch (379).
