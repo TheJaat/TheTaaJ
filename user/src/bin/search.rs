@@ -56,7 +56,7 @@ const SHOWN_MAX: usize = 200;
 /// window server (the display's message, and its value) - the settings
 /// window's rows (settings.rs, another lane's) and the shell's `display`
 /// commands, as words.
-const SETTINGS: [(&str, u8, u8); 25] = [
+const SETTINGS: [(&str, u8, u8); 29] = [
     ("pointer speed 0", abi::display::ACCEL, 0),
     ("pointer speed 1", abi::display::ACCEL, 1),
     ("pointer speed 2", abi::display::ACCEL, 2),
@@ -86,6 +86,12 @@ const SETTINGS: [(&str, u8, u8); 25] = [
     // The windows' animations (K231) off, or on again.
     ("reduce motion on", abi::display::REDUCE_MOTION, 1),
     ("reduce motion off", abi::display::REDUCE_MOTION, 0),
+    // Sticky keys and slow keys (K127, access-keys-1); slow keys on is
+    // X's default delay, 300 ms (30 ticks).
+    ("sticky keys on", abi::display::STICKY_KEYS, 1),
+    ("sticky keys off", abi::display::STICKY_KEYS, 0),
+    ("slow keys on", abi::display::SLOW_KEYS, input::access::SLOW_DEFAULT as u8),
+    ("slow keys off", abi::display::SLOW_KEYS, 0),
 ];
 
 macro_rules! log {

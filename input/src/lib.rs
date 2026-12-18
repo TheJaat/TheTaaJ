@@ -21,6 +21,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod access;
 pub mod discipline;
 pub mod evdev;
 pub mod hangul;

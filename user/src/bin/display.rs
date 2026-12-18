@@ -87,6 +87,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use input::access::{Access, Out as AccessOut};
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
 use input::pointer::Acceleration;
@@ -798,6 +799,11 @@ struct Server {
     /// Every keyboard's keys, one state (K116): the layout, Shift and
     /// Caps Lock, the held key's repeat, the terminal's bytes.
     keyboard: Keyboard,
+    /// Sticky keys and slow keys (K127, access-keys-1), in front of the
+    /// keyboard: both off unless turned on (`display sticky on`,
+    /// `display slowkeys on`, a window's Setting, five Shift presses, the
+    /// right Shift held 8 s) - off, every key goes through unchanged.
+    access: Access,
     /// For each key code down now, the window its down was told to -
     /// 0 for nobody. Its up goes there and nowhere
     /// else: a window is never told of an up whose down it did not see
@@ -1017,16 +1023,70 @@ impl Server {
         }
     }
 
-    /// A key went down or up, at tick `now` (K42, K116): through the
+    /// A key went down or up, at tick `now` (K42, K116): through sticky
+    /// and slow keys (K127: unchanged while both are off), then the
     /// keyboard (a keyboard's own repeats dropped), then told.
     fn key_code(&mut self, code: u16, down: bool, now: u64) {
-        if let Some(press) = self.keyboard.key(code, down, now) {
-            self.press(press);
+        let outs = self.access.key(code, down, now);
+        self.access_outs(outs, now);
+    }
+
+    /// What sticky and slow keys passed on: each key through the
+    /// keyboard and told; a shortcut's news said and shown.
+    fn access_outs(&mut self, outs: input::access::Outs, now: u64) {
+        for out in outs {
+            match out {
+                AccessOut::Key { code, down } => {
+                    if let Some(press) = self.keyboard.key(code, down, now) {
+                        self.press(press);
+                    }
+                }
+                AccessOut::StickyKeys(on) => self.access_said("Sticky keys", on, "Shift pressed five times"),
+                AccessOut::SlowKeys(on) => self.access_said("Slow keys", on, "The right Shift held 8 seconds"),
+            }
         }
     }
 
-    /// The held key, pressed again if its time has come.
+    /// Sticky keys or slow keys turned on or off by the keyboard's own
+    /// shortcut (K127): the user may not have meant it - Shift pressed
+    /// five times by chance - so it is shown as a notification and said
+    /// (with the screen reader on), as Windows asks; no window is told.
+    fn access_said(&mut self, what: &str, on: bool, how: &str) {
+        let state = if on { "on" } else { "off" };
+        self.show_notice(&format!("{what} {state}. {how} turns them {}.", if on { "off" } else { "on" }));
+    }
+
+    /// Sticky keys on or off (K127): from the shell or a window's
+    /// Setting. Turned off, a latched or locked modifier is let go.
+    fn set_sticky(&mut self, on: bool) {
+        if self.access.sticky() == on {
+            return;
+        }
+        let outs = self.access.set_sticky(on);
+        self.access_outs(outs, taaj::ticks());
+        println!("[display] sticky keys {}", if on { "on" } else { "off" });
+        self.say(if on { "Sticky keys on." } else { "Sticky keys off." });
+    }
+
+    /// Slow keys (K127): `ticks` a key is held before it counts, 0 off.
+    fn set_slow(&mut self, ticks: u8) {
+        let delay = (ticks > 0).then_some(u64::from(ticks));
+        if self.access.slow() == delay {
+            return;
+        }
+        self.access.set_slow(delay);
+        match delay {
+            Some(ticks) => println!("[display] slow keys on: {} ms", ticks * 1000 / abi::TICKS_PER_SECOND),
+            None => println!("[display] slow keys off"),
+        }
+        self.say(if delay.is_some() { "Slow keys on." } else { "Slow keys off." });
+    }
+
+    /// The held key, pressed again if its time has come; and a key slow
+    /// keys was waiting to accept, or the right Shift's 8 s (K127).
     fn repeat(&mut self, now: u64) {
+        let outs = self.access.due(now);
+        self.access_outs(outs, now);
         if let Some(press) = self.keyboard.due(now) {
             self.press(press);
         }
@@ -1430,12 +1490,18 @@ impl Server {
     /// for NOTICE_TICKS - the oldest goes if there are NOTICES already.
     fn notice(&mut self, message: &[u8]) {
         let Some(notice) = Notice::decode(message) else { return };
+        self.show_notice(notice.text);
+    }
+
+    /// A notification's text shown and said: a program's (`notice`) or
+    /// the display's own (sticky and slow keys' shortcuts, K127).
+    fn show_notice(&mut self, text: &str) {
         if self.notices.len() == NOTICES {
             self.notices.remove(0);
         }
-        self.notices.push((String::from(notice.text), taaj::ticks() + NOTICE_TICKS));
-        println!("[display] notification: {}", notice.text);
-        self.say(&format!("Notification: {}", notice.text));
+        self.notices.push((String::from(text), taaj::ticks() + NOTICE_TICKS));
+        println!("[display] notification: {text}");
+        self.say(&format!("Notification: {text}"));
         let area = self.notice_area();
         self.damage.add(area);
     }
@@ -3604,6 +3670,7 @@ fn main() -> i64 {
         modifiers: 0,
         key_mode: false,
         keyboard: Keyboard::new(),
+        access: Access::new(),
         key_window: [0; KEY_CODES],
         wm,
         wm_held: Held::new(),
@@ -3761,7 +3828,13 @@ fn main() -> i64 {
         }
         // And the window manager's reports (K?-window-manager).
         holding |= server.flush_wm();
-        let next = match (server.keyboard.next(), holding) {
+        // A held key's repeat, or sticky and slow keys' next moment
+        // (K127: a key being accepted, the right Shift's 8 s).
+        let keys_next = match (server.keyboard.next(), server.access.next()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let next = match (keys_next, holding) {
             (Some(at), true) => Some(at.min(taaj::ticks() + 1)),
             (None, true) => Some(taaj::ticks() + 1),
             (at, false) => at,
@@ -3893,7 +3966,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -4197,6 +4270,8 @@ impl Server {
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
+            [abi::display::STICKY_KEYS, on] if on <= 1 => self.set_sticky(on == 1),
+            [abi::display::SLOW_KEYS, ticks] => self.set_slow(ticks),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             // The screen off when idle (K244): `display blank N`.
             [abi::display::BLANK, minutes] => self.set_blank(minutes, true),
