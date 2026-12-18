@@ -47,7 +47,7 @@ use core::fmt::Write;
 use gui::text::Key;
 use image::avi::{self, Avi, Chunks, Source, What};
 use image::{Limits, Picture};
-use taaj::app::{draw_picture, App, AppEvent};
+use taaj::app::{draw_picture, App, AppEvent, Next};
 use taaj::audio::{Audio, SAMPLES_MAX};
 use taaj::files::{open, File};
 use taaj::{eprintln, Buffer};
@@ -432,7 +432,7 @@ fn main() -> i64 {
     };
     player.play_or_pause();
     loop {
-        if player.playing {
+        let event = if player.playing {
             if !player.step() {
                 if let Some(card) = &player.card {
                     if player.started {
@@ -446,11 +446,18 @@ fn main() -> i64 {
                 continue;
             }
             // An event waiting is taken; none, the next chunk.
-            if !player.app.window.event_by(taaj::ticks()) {
-                continue;
+            // `next_or` with the deadline now only looks (app-wait-2):
+            // a window message that makes no event (the screen reader
+            // turned on, a resize) is taken there, where `next` after
+            // `event_by` waited for the next key or click with the film
+            // stopped; keys already read come at once.
+            match player.app.next_or(&[], Some(taaj::ticks())) {
+                Next::Event(event) => event,
+                Next::Ready(_) | Next::Timeout | Next::Failed(_) => continue,
             }
-        }
-        let event = player.app.next();
+        } else {
+            player.app.next()
+        };
         if !player.event(event) {
             return 0;
         }

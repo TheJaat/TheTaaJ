@@ -154,11 +154,23 @@ impl App {
     /// The next thing that happens before tick `at`, or None at `at`
     /// (toolkit 1.2): for an application that shows the time (K236's
     /// clock).
+    ///
+    /// `next_or` with no extra handles (app-wait-2). Before, this waited
+    /// for the channel to be ready and then called `next`, which waits
+    /// until a message makes an event: a message that makes none (the
+    /// screen reader turned on, a resize), arriving before `at`, held
+    /// the program past `at` until the next key or click - a clock not
+    /// ticking, a film not playing on. `next_or` takes such a message
+    /// and goes on waiting, to the same `at`.
+    ///
+    /// None, too, if the wait itself fails (as before: the window's own
+    /// channel, not to be); the window gone is `Some(AppEvent::Gone)`.
     pub fn next_until(&mut self, at: u64) -> Option<AppEvent> {
-        if self.pending.is_empty() && !self.window.event_by(at) {
-            return None;
+        match self.next_or(&[], Some(at)) {
+            Next::Event(event) => Some(event),
+            // No extra handles, so none is ever ready.
+            Next::Ready(_) | Next::Timeout | Next::Failed(_) => None,
         }
-        Some(self.next())
     }
 
     /// The next thing that happened. A key's bytes may make several keys;
