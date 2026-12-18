@@ -108,6 +108,11 @@ struct Nvme {
     /// (K80); None if its DMA does not see the caches - its transfers
     /// are then copied through the slots, which are kept in step.
     direct: Option<Handle>,
+    /// device-idle-2: init's channel, for run-time options (a power
+    /// profile's `nvme.apst=`), and the APST quirk found at the start -
+    /// the drive and the machine do not change, so it still holds.
+    control: Option<Handle>,
+    apst_quirk: Option<&'static nvme::Quirk>,
 }
 
 /// A transfer's or a flush's failure, said on the log; its block status.
@@ -136,6 +141,31 @@ fn status(what: &str, sector: u64, count: u32, result: Result<(), Failure>) -> u
 impl Queued for Nvme {
     fn sectors(&self) -> u64 {
         self.disk.sectors() // 512 bytes each, whatever the blocks (K8)
+    }
+
+    fn control(&self) -> Option<Handle> {
+        self.control
+    }
+
+    /// An `options` message at run time (device-idle-2): init passing on
+    /// a power profile's choice - `nvme.apst=` as on the command line.
+    /// A line only when something changed; a word not known is said and
+    /// ignored, as at the start; a message without `nvme.apst=` leaves
+    /// APST alone.
+    fn control_message(&mut self, message: &[u8]) {
+        let Some(words) = devices::options_words(message) else { return };
+        let option = nvme::apst_option(words);
+        if let nvme::ApstOption::Unknown(word) = option {
+            println!("[nvme] APST: \"nvme.apst={word}\" is not known (off, force, or the longest wake in microseconds) - ignored");
+        }
+        let Some(target) = nvme::apst_target(option, self.apst_quirk) else { return };
+        match self.disk.set_apst(target) {
+            Ok(nvme::ApstChange::Unchanged) => {}
+            Ok(nvme::ApstChange::On(table)) => println!("[nvme] APST now: {}", nvme::ApstWords(&table, self.disk.controller.power_state_count)),
+            Ok(nvme::ApstChange::Off) => println!("[nvme] APST now off"),
+            Ok(nvme::ApstChange::NoneWithin(latency)) => println!("[nvme] APST now off: no idle state wakes within {}", nvme::Wake(latency)),
+            Err(why) => println!("[nvme] APST: {why} - left as it was"),
+        }
     }
 
     fn read_only(&self) -> bool {
@@ -355,7 +385,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     // their deepest state, or not at all. The log says which applied.
     let option = nvme::apst_option(options);
     if let nvme::ApstOption::Unknown(word) = option {
-        println!("[nvme] APST: \"nvme.apst={word}\" is not known (off or force) - ignored");
+        println!("[nvme] APST: \"nvme.apst={word}\" is not known (off, force, or the longest wake in microseconds) - ignored");
     }
     // The machine's names, forwarded by init (dmi-quirks-1): some
     // quirks hold only on one machine.
@@ -364,7 +394,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let quirk = nvme::apst_quirk(info.vendor_id, info.device_id, disk.controller.vendor, disk.controller.model(), &dmi);
     let no_deepest = match nvme::apst_plan(option, quirk) {
         nvme::ApstPlan::OffByOption => {
-            println!("[nvme] APST: off (nvme.apst=off on the command line)");
+            println!("[nvme] APST: off (nvme.apst=off or 0 on the command line)");
             None
         }
         nvme::ApstPlan::OffByQuirk(q) => {
@@ -381,10 +411,13 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             Some(no_deepest.is_some())
         }
     };
-    match no_deepest.map(|no_deepest| disk.enable_apst(nvme::APST_LATENCY_MAX_US, no_deepest)) {
+    // The longest wake allowed: Linux's 100 ms, or the option's own
+    // (device-idle-1: a power profile's choice).
+    let latency = nvme::apst_latency(option);
+    match no_deepest.map(|no_deepest| disk.enable_apst(latency, no_deepest)) {
         None => {}
         Some(Ok(Some(table))) => println!("[nvme] APST: {}", nvme::ApstWords(&table, disk.controller.power_state_count)),
-        Some(Ok(None)) if disk.controller.apst => println!("[nvme] APST: no idle state wakes within {} ms: not used", nvme::APST_LATENCY_MAX_US / 1000),
+        Some(Ok(None)) if disk.controller.apst => println!("[nvme] APST: no idle state wakes within {}: not used", nvme::Wake(latency)),
         Some(Ok(None)) => println!("[nvme] APST: not offered by the controller ({} power state(s))", disk.controller.power_state_count),
         Some(Err(why)) => println!("[nvme] APST: {why} - the disk works without"),
     }
@@ -395,7 +428,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     }
     // Queues the controller did not allow: their lines stay unused.
     let more_count = more_count.min(disk.queues() - 1);
-    Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX], direct: None })
+    Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX], direct: None, control: None, apst_quirk: quirk })
 }
 
 fn main() -> i64 {
@@ -452,5 +485,8 @@ fn main() -> i64 {
         Err(code) => return code,
     };
     nvme.direct = taaj::device::coherent(handle).then_some(handle);
+    // device-idle-2: init's channel stays open after the description -
+    // a power profile's change comes on it as an `options` message.
+    nvme.control = Some(device);
     block_service::serve_queued(&mut nvme, "nvme", writers, readers)
 }

@@ -487,13 +487,17 @@ pub fn apst_quirk(pci_vendor: u16, pci_device: u16, vendor: u16, model: &str, dm
 
 /// `nvme.apst=` on the kernel's command line: `off` (Linux:
 /// `nvme_core.default_ps_max_latency_us=0`), or `force` - on despite a
-/// quirk (Linux: `nvme_core.force_apst=1`). Anything else: as if absent,
-/// with the word given back to be said.
+/// quirk (Linux: `nvme_core.force_apst=1`), or a number: the longest
+/// wake, in microseconds, an idle state may take (device-idle-1, K83/
+/// K246: Linux's `default_ps_max_latency_us`, 0 the same as `off`) -
+/// how the power profiles choose (`devices::power`). Anything else: as
+/// if absent, with the word given back to be said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApstOption<'a> {
     Default,
     Off,
     Force,
+    Latency(u32),
     Unknown(&'a str),
 }
 
@@ -503,8 +507,55 @@ pub fn apst_option(options: &str) -> ApstOption<'_> {
         None => ApstOption::Default,
         Some("off") => ApstOption::Off,
         Some("force") => ApstOption::Force,
+        // Digits only: "+5" or " 5" is no latency (u32's parse takes a
+        // leading '+'), and past u32 is refused, not cut.
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => match digits.parse() {
+            Ok(0) => ApstOption::Off,
+            Ok(us) => ApstOption::Latency(us),
+            Err(_) => ApstOption::Unknown(digits),
+        },
         Some(other) => ApstOption::Unknown(other),
     }
+}
+
+/// The longest wake an idle state may take under `option`: its own
+/// number, else Linux's default (`APST_LATENCY_MAX_US`).
+pub fn apst_latency(option: ApstOption) -> u32 {
+    match option {
+        ApstOption::Latency(us) => us,
+        _ => APST_LATENCY_MAX_US,
+    }
+}
+
+/// What a run-time `options` message asks of APST (device-idle-2): None
+/// if it says nothing about it - no `nvme.apst=` word, or one not known
+/// (said by the driver, and ignored, as at the start) - so a message
+/// about the SATA link alone leaves APST as it is; else the target for
+/// `Disk::set_apst`: off (None), or the longest wake and whether to
+/// leave the deepest state out. `quirk` is the one found at the start
+/// (the drive and the machine do not change): it still wins, and only
+/// `force` passes it, as at the start.
+pub fn apst_target(option: ApstOption, quirk: Option<&'static Quirk>) -> Option<Option<(u32, bool)>> {
+    if matches!(option, ApstOption::Default | ApstOption::Unknown(_)) {
+        return None;
+    }
+    Some(match apst_plan(option, quirk) {
+        ApstPlan::OffByOption | ApstPlan::OffByQuirk(_) => None,
+        ApstPlan::On { no_deepest, .. } => Some((apst_latency(option), no_deepest.is_some())),
+    })
+}
+
+/// What `Disk::set_apst` did, for the driver's log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApstChange {
+    /// Nothing sent: the controller has it already.
+    Unchanged,
+    /// On, with this table.
+    On([u64; POWER_STATES_MAX]),
+    /// Off, as asked.
+    Off,
+    /// Off: no idle state wakes within this many microseconds.
+    NoneWithin(u32),
 }
 
 /// What to do: APST off (why), or on with or without the deepest state.
@@ -599,6 +650,20 @@ pub fn apst_table(states: &[PowerState], latency_max_us: u32, no_deepest: bool) 
         target = Some((state as u64) << 3 | idle_ms << 8);
     }
     target.map(|_| table)
+}
+
+/// A wake latency for the log (device-idle-1): whole milliseconds as
+/// "100 ms" (the line Linux's default always gave), else microseconds.
+pub struct Wake(pub u32);
+
+impl core::fmt::Display for Wake {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if self.0 % 1000 == 0 {
+            write!(f, "{} ms", self.0 / 1000)
+        } else {
+            write!(f, "{} µs", self.0)
+        }
+    }
 }
 
 /// The table in words, for the log: `PS0-PS2 to PS3 after 2 ms; PS3 to
@@ -899,6 +964,10 @@ pub struct Disk<B: Bus> {
     /// reset puts the controller's features back to their defaults, so
     /// the table is given again after one.
     apst_latency: Option<(u32, bool)>,
+    /// The table the controller was last given with APST on (None: off,
+    /// or never given) - what `set_apst` compares with, so a profile
+    /// change that comes to the same table sends nothing (device-idle-2).
+    apst_given: Option<[u64; POWER_STATES_MAX]>,
     pub version: (u32, u32),
     /// K10: how many slots - commands in flight at once - and how far
     /// apart their data is; where the scratch page (`transfer`) is.
@@ -1011,6 +1080,7 @@ impl<B: Bus> Disk<B> {
             per_block: 1,
             shut: false,
             apst_latency: None,
+            apst_given: None,
             version: (vs >> 16, (vs >> 8) & 0xFF),
             depth,
             slot_stride: slot_pages * layout::PAGE,
@@ -1211,7 +1281,52 @@ impl<B: Bus> Disk<B> {
         self.admin_command(admin::SET_FEATURES, 0, data, [admin::FEATURE_APST, 1, 0, 0, 0, 0])
             .map_err(|_| "the controller refused APST")?;
         self.apst_latency = Some((latency_max_us, no_deepest));
+        self.apst_given = Some(table);
         Ok(Some(table))
+    }
+
+    /// APST at run time (device-idle-2): `target` is the longest wake and
+    /// whether the deepest state is left out (`apst_target`), None for
+    /// off. With nothing in flight - an admin command, as at the start.
+    /// Nothing is sent when the controller already has what it would be
+    /// given: no APST offered, or the same table (two latencies can give
+    /// one), or off and never turned on by this driver - the firmware's
+    /// own setting is left as it is then, as at the start. Off, or no
+    /// state quick enough for the new limit: APSTE cleared (CDW11 bit 0)
+    /// with an empty table - leaving the old table would keep the deep
+    /// states the new limit forbids. The reset path follows: it gives
+    /// the table again only while APST is on.
+    pub fn set_apst(&mut self, target: Option<(u32, bool)>) -> Result<ApstChange, &'static str> {
+        if !self.controller.apst {
+            return Ok(ApstChange::Unchanged);
+        }
+        let count = self.controller.power_state_count;
+        let wanted = target.and_then(|(latency, no_deepest)| apst_table(&self.controller.power_states[..count], latency, no_deepest));
+        if wanted == self.apst_given {
+            // The same table under another limit: the reset path's
+            // limit follows the new one all the same.
+            if wanted.is_some() {
+                self.apst_latency = target;
+            }
+            return Ok(ApstChange::Unchanged);
+        }
+        let Some((latency, no_deepest)) = target.filter(|_| wanted.is_some()) else {
+            self.dma.write_words(layout::DATA, &[0u32; 2 * POWER_STATES_MAX]);
+            let data = self.dma.physical(layout::DATA);
+            self.admin_command(admin::SET_FEATURES, 0, data, [admin::FEATURE_APST, 0, 0, 0, 0, 0])
+                .map_err(|_| "the controller refused APST off")?;
+            self.apst_latency = None;
+            self.apst_given = None;
+            return Ok(match target {
+                Some((latency, _)) => ApstChange::NoneWithin(latency),
+                None => ApstChange::Off,
+            });
+        };
+        // `enable_apst` builds the same table again and records it.
+        match self.enable_apst(latency, no_deepest)? {
+            Some(table) => Ok(ApstChange::On(table)),
+            None => Ok(ApstChange::Unchanged),
+        }
     }
 
     fn identify(&mut self, cns: u32, namespace: u32) -> Result<[u8; 4096], &'static str> {
@@ -1444,6 +1559,11 @@ impl<B: Bus> Disk<B> {
         self.create_io_queues()?;
         // Its features were reset with it: APST again, if it was on. A
         // refusal now leaves it off - the disk works without.
+        // The reset turned it off: until it is given again nothing holds
+        // a table (device-idle-2: else a later `set_apst` of the same
+        // table would send nothing and leave it off). The limit is kept,
+        // so the next reset tries again.
+        self.apst_given = None;
         if let Some((latency, no_deepest)) = self.apst_latency {
             let _ = self.enable_apst(latency, no_deepest);
         }

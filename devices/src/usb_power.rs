@@ -60,6 +60,17 @@ impl Policy {
         Policy { idle_ms: IDLE_MS_DEFAULT, allow }
     }
 
+    /// A power profile's policy (device-idle-3): step 1's classes after
+    /// the profile's `usb_idle_ms`, or nothing suspended when it is 0
+    /// (performance). Devices already suspended stay so - nobody drives
+    /// them - until one is claimed, as under `OFF`.
+    pub fn for_profile(profile: &crate::power::Profile) -> Policy {
+        match profile.usb_idle_ms {
+            0 => Policy::OFF,
+            idle_ms => Policy { idle_ms: idle_ms.max(IDLE_MS_MIN), ..Policy::step1() },
+        }
+    }
+
     pub fn encode(&self) -> [u8; MESSAGE_BYTES] {
         let mut out = [0u8; MESSAGE_BYTES];
         out[..4].copy_from_slice(MAGIC);
