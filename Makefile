@@ -1213,6 +1213,10 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs r
 	$(call put-complete,$(RUN_DISK))
 ifeq ($(RUN_DISK_BOOT),yes)
 	$(call put-boot,$(RUN_DISK))
+	@# The menu for use (boot-11): `install` copies /boot/menu.cfg to the ESP. Not in put-boot: the tests' disks keep none.
+	$(call use-menu,$(RUN_DISK).menu)
+	@$(TFSTOOL_RS) rm $(RUN_DISK) boot/menu.cfg > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) put $(RUN_DISK) boot/menu.cfg $(RUN_DISK).menu > /dev/null && rm -f $(RUN_DISK).menu
 endif
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
@@ -1439,6 +1443,55 @@ else
 	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(ISO64_IMG) $(ISO64_DIR)
 endif
 
+# The boot menu for use (K259 step 2, boot-11; the user, 2026-12-18:
+# "yes, make selftest=quick the default for ordinary boots"): the quick
+# self-tests first. Only what a person boots gets it - make run64's and
+# run64-uefi's CD (run-iso64), the stick (stick64), and the /boot that a
+# run disk or stick carries for `install` (run-disk with RUN_DISK_BOOT=
+# yes), so an installed system boots quick too. Every test image stays
+# without a menu: the loaders then boot with no command line and every
+# self-test runs, exactly as before (no test script changes).
+#   - "default", not \kernel\kernel.elf: A/B's kernel (K132) - a path
+#     would bypass it, and an installed system would never try a new one.
+#   - timeout 0: no wait, the point of K259. A 2 or 3 pressed while the
+#     machine starts is still read first, by both loaders (the UEFI menu's
+#     first ReadKeyStroke, the BIOS menu's Key with no ticks left).
+#   - Recovery keeps every self-test: it is for a machine that is not well.
+# use-menu FILE writes it.
+define use-menu
+	@printf '%s\n' '# The boot for use (K259, boot-11): the quick self-tests.' \
+	    '# 2 or 3 pressed as the machine starts: every self-test, or recovery.' \
+	    'timeout 0' \
+	    'entry TheTaaJ | default | selftest=quick' \
+	    'entry TheTaaJ, every self-test | default |' \
+	    'entry Recovery, every self-test | default | recovery' > $(1)
+endef
+
+# The CD make run64 and run64-uefi boot (boot-11): the tests' ISO copied,
+# with use-menu's menu.cfg where each loader reads it - the ESP's
+# \kernel\menu.cfg (UEFI) and the ISO 9660 tree's KERNEL/MENU.CFG (the
+# BIOS loader, once k133-bios-1 is in: before it, the BIOS loader reads
+# no menu and boots with every self-test, as it always did). The tests'
+# own ISO (ISO64_IMG) is not touched.
+RUN64_DIR = $(BUILD_DIR)/run64
+RUN64_IMG = $(RUN64_DIR)/run64.iso
+# `make run64 RUN_SELFTEST=full` (or run64-uefi): the tests' own CD, with
+# no menu - every self-test, as every boot had before boot-11. The
+# testing notes' steps that read a `[selftest]` line after make run64 need
+# it (or 2 pressed as the machine starts).
+RUN_SELFTEST ?= quick
+RUN64_CD = $(if $(filter full,$(RUN_SELFTEST)),$(ISO64_IMG),$(RUN64_IMG))
+.PHONY: run-iso64
+run-iso64: iso64
+	@rm -rf $(RUN64_DIR) && mkdir -p $(RUN64_DIR) && cp -r $(ISO64_DIR) $(RUN64_DIR)/iso
+	$(call use-menu,$(RUN64_DIR)/iso/kernel/menu.cfg)
+ifeq ($(HAVE_CLANG),yes)
+	@mcopy -o -i $(RUN64_DIR)/iso/efiboot.img $(RUN64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(RUN64_DIR)/iso/efiboot.img -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
+else
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
+endif
+
 # A USB stick to boot from and keep files on: the hybrid ISO, and after
 # it a third partition (type 0x7F, "for experimental operating
 # systems") holding a TaajFS volume - fs finds it there. STICK_DISK is
@@ -1449,12 +1502,14 @@ endif
 # a USB stick with no CD: make run64-stick (BIOS), run64-stick-uefi.
 STICK64_IMG = $(BUILD_DIR)/stick64.img
 STICK_DISK ?= $(BUILD_DIR)/stick-disk.img
-stick64: iso64
+stick64: run-iso64
 ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(STICK_DISK) RUN_DISK_BOOT=yes
-	$(call hybrid64,$(STICK64_IMG),--append 3 0x7f $(STICK_DISK))
+	@# The run CD's tree and ESP, with the menu for use (boot-11) - hybrid64 as the tests' image is, from run-iso64's copy.
+	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img \
+		--append 2 0xef $(RUN64_DIR)/iso/efiboot.img --append 3 0x7f $(STICK_DISK) -o $(STICK64_IMG) $(RUN64_DIR)/iso
 	@echo "Made $(STICK64_IMG): write it to a USB stick (see the Makefile) or boot it with make run64-stick"
 
 # How many CPUs `make run64` gives the machine: `make run64 RUN_CPUS=1`.
@@ -1470,14 +1525,14 @@ RUN_MEMORY ?= 512M
 # and read by the test scripts) sets it too.
 RUN_ACCEL ?= $(TAAJ_ACCEL)
 
-run64: iso64 run-disk
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
+run64: run-iso64 run-disk
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(RUN64_CD) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
 
-run64-uefi: iso64 run-disk
+run64-uefi: run-iso64 run-disk
 ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader in the ISO - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS)
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -cdrom $(RUN64_CD) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS)
 
 # Booted from the USB stick (make stick64), with no CD and no other
 # disk: a USB keyboard and mouse beside it. The files written land in
