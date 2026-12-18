@@ -26,7 +26,20 @@
 //! PCI Express root port, often - says where its slots' pins go, and
 //! the swizzle stops there (`route_path`, K14's bridges: the bridges
 //! below a root, by `_ADR`, in `Bridge::below`).
+//!
+//! **A link the firmware left unset** (K13, prt-1): its `_STA` says not
+//! enabled, or its `_CRS` names no line - or line 0, which is how
+//! QEMU's PIIX links (and many boards') say "disabled" (`IQCR`: the
+//! interrupt descriptor with 0 in it). Taken as it was, that routed the
+//! slot's pins to global interrupt 0, the timer's. Such a link is set
+//! here as Linux's `drivers/acpi/pci_link.c` sets it: a line chosen from
+//! its `_PRS` by penalty (`Links::choose`), and asked for by `_SRS` with
+//! a template in the `_PRS` descriptor's own form
+//! (`resource::interrupt_template`). Once per link, however many `_PRT`
+//! entries name it: the links are remembered across every bridge of one
+//! `routes` (`Links`).
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -85,6 +98,7 @@ pub fn routes(aml: &mut Interpreter, host: &mut dyn Host) -> Vec<Bridge> {
         let _ = aml.evaluate("\\_PIC", &[Object::Integer(1)], host);
     }
     let devices = aml.devices(host);
+    let mut links = Links::from_devices(&devices);
     // Every present device with an _ADR, for the bridges below the roots.
     let addressed: Vec<(String, u32)> =
         devices.iter().filter_map(|d| Some((d.path.clone(), u32::try_from(d.adr?).ok()?))).collect();
@@ -100,8 +114,8 @@ pub fn routes(aml: &mut Interpreter, host: &mut dyn Host) -> Vec<Bridge> {
                 Ok(Object::Integer(n)) => n as u8,
                 _ => 0,
             };
-            let routes = bridge_routes(aml, host, &path);
-            let below = below(aml, host, &addressed, &path, 1);
+            let routes = routes_of(aml, host, &path, &mut links);
+            let below = below(aml, host, &addressed, &path, 1, &mut links);
             Bridge { path, bus, routes, below }
         })
         .collect()
@@ -109,7 +123,7 @@ pub fn routes(aml: &mut Interpreter, host: &mut dyn Host) -> Vec<Bridge> {
 
 /// The devices just below `parent` (one name more in their path) that
 /// have a `_PRT`, or such devices below them.
-fn below(aml: &mut Interpreter, host: &mut dyn Host, addressed: &[(String, u32)], parent: &str, depth: usize) -> Vec<Below> {
+fn below(aml: &mut Interpreter, host: &mut dyn Host, addressed: &[(String, u32)], parent: &str, depth: usize, links: &mut Links) -> Vec<Below> {
     if depth > BELOW_MAX {
         return Vec::new();
     }
@@ -121,10 +135,10 @@ fn below(aml: &mut Interpreter, host: &mut dyn Host, addressed: &[(String, u32)]
     let mut found = Vec::new();
     for (path, adr) in children {
         let routes = match aml.get(&alloc::format!("{path}._PRT")) {
-            Some(_) => bridge_routes(aml, host, &path).ok(),
+            Some(_) => routes_of(aml, host, &path, links).ok(),
             None => None,
         };
-        let deeper = below(aml, host, addressed, &path, depth + 1);
+        let deeper = below(aml, host, addressed, &path, depth + 1, links);
         if routes.is_some() || !deeper.is_empty() {
             found.push(Below { path, adr, routes, below: deeper });
         }
@@ -182,8 +196,13 @@ fn is_root(id: Option<&str>) -> bool {
     matches!(id, Some("PNP0A03") | Some("PNP0A08"))
 }
 
-/// The routes `<path>._PRT` gives.
+/// The routes `<path>._PRT` gives (an unset link it names set as
+/// `routes` sets one, the other links' lines not known).
 pub fn bridge_routes(aml: &mut Interpreter, host: &mut dyn Host, path: &str) -> Result<Vec<Route>, Error> {
+    routes_of(aml, host, path, &mut Links::default())
+}
+
+fn routes_of(aml: &mut Interpreter, host: &mut dyn Host, path: &str, links: &mut Links) -> Result<Vec<Route>, Error> {
     let table = match aml.evaluate(&alloc::format!("{path}._PRT"), &[], host)? {
         Object::Package(entries) => entries,
         _ => return Err(Error::Type("_PRT is not a package")),
@@ -207,7 +226,7 @@ pub fn bridge_routes(aml: &mut Interpreter, host: &mut dyn Host, path: &str) -> 
             Some(Object::Integer(0)) | None => Route { device, pin: *pin as u8, gsi: index, level: true, active_low: true },
             Some(Object::Name(link)) | Some(Object::String(link)) => {
                 let link = resolve(aml, path, link);
-                let (gsi, level, active_low) = link_interrupt(aml, host, &link, index)?;
+                let (gsi, level, active_low) = links.interrupt(aml, host, &link, index)?;
                 Route { device, pin: *pin as u8, gsi, level, active_low }
             }
             Some(_) => return Err(Error::Type("a _PRT source that is neither 0 nor a name")),
@@ -234,18 +253,128 @@ fn resolve(aml: &Interpreter, bridge: &str, link: &str) -> String {
     link.into()
 }
 
-/// The interrupt a link device is set to now: its `_CRS`'s interrupt
-/// descriptor, line `index` of it (0 nearly always).
-fn link_interrupt(aml: &mut Interpreter, host: &mut dyn Host, link: &str, index: u32) -> Result<(u32, bool, bool), Error> {
+/// What a link's `_CRS` says it is set to: its interrupt descriptor's
+/// line `index` (0 nearly always) - None if it names none, or line 0
+/// (unset: see the module's notes).
+fn link_current(aml: &mut Interpreter, host: &mut dyn Host, link: &str, index: u32) -> Result<Option<(u32, bool, bool)>, Error> {
     let crs = aml.evaluate(&alloc::format!("{link}._CRS"), &[], host)?;
     let Object::Buffer(bytes) = crs else { return Err(Error::Type("a link's _CRS is not a buffer")) };
     for r in resource::parse(&bytes)? {
         if let Resource::Irq { lines, level, active_low, .. } = r {
-            let gsi = lines.get(index as usize).or(lines.first()).copied().ok_or(Error::Type("a link's interrupt descriptor has no line"))?;
-            return Ok((gsi, level, active_low));
+            return Ok(lines.get(index as usize).or(lines.first()).copied().filter(|&line| line != 0).map(|line| (line, level, active_low)));
         }
     }
-    Err(Error::Type("a link's _CRS has no interrupt"))
+    Ok(None)
+}
+
+/// A link's `_STA` says it is enabled (bit 1) - or it has none.
+fn link_enabled(aml: &mut Interpreter, host: &mut dyn Host, link: &str) -> bool {
+    match aml.evaluate(&alloc::format!("{link}._STA"), &[], host) {
+        Ok(Object::Integer(status)) => status & 2 != 0,
+        _ => true,
+    }
+}
+
+/// Penalties for choosing a line (Linux's `acpi_irq_penalty`, in its
+/// order of size): lines the PC's own devices have whether or not a
+/// table says so - the timer, the keyboard, the cascade, the RTC, the
+/// FPU's - then those that are usually taken - the serial ports, the
+/// floppy, the mouse, the IDE channels (TheTaaJ's own serial console
+/// is COM1's 4) - then each link already on a line.
+const PENALTY_ALWAYS: u64 = 1 << 20;
+const PENALTY_USUALLY: u64 = 1 << 12;
+const PENALTY_PER_LINK: u64 = 1 << 4;
+
+fn isa_penalty(line: u32) -> u64 {
+    match line {
+        0 | 1 | 2 | 8 | 13 => PENALTY_ALWAYS,
+        3 | 4 | 6 | 12 | 14 | 15 => PENALTY_USUALLY,
+        _ => 0,
+    }
+}
+
+/// The PCI interrupt links of one `routes`: how many are on each line,
+/// and each link's answer once worked out.
+#[derive(Default)]
+struct Links {
+    on_line: BTreeMap<u32, u64>,
+    known: BTreeMap<String, Result<(u32, bool, bool), Error>>,
+}
+
+impl Links {
+    /// Every link device (`_HID` PNP0C0F) enabled and on a line counts
+    /// on it, before any is set - so the first set does not take the
+    /// line a later `_PRT` entry's link is already on.
+    fn from_devices(devices: &[crate::eval::Device]) -> Links {
+        let mut links = Links::default();
+        for device in devices.iter().filter(|d| d.hid.as_deref() == Some("PNP0C0F") && d.status & 2 != 0) {
+            let line = device.resources.iter().find_map(|r| match r {
+                Resource::Irq { lines, .. } => lines.first().copied().filter(|&line| line != 0),
+                _ => None,
+            });
+            if let Some(line) = line {
+                *links.on_line.entry(line).or_default() += 1;
+            }
+        }
+        links
+    }
+
+    /// The line of `lines` with the smallest penalty; of equals, the last
+    /// listed (Linux walks the list from its end, taking only a smaller
+    /// one: firmware lists lines low to high, and the high ones are
+    /// further from the ISA devices').
+    fn choose(&self, lines: &[u32]) -> Option<u32> {
+        let penalty = |line: u32| isa_penalty(line) + PENALTY_PER_LINK * self.on_line.get(&line).copied().unwrap_or(0);
+        lines.iter().rev().copied().filter(|&line| line != 0).fold(None, |best: Option<u32>, line| match best {
+            Some(b) if penalty(b) <= penalty(line) => Some(b),
+            _ => Some(line),
+        })
+    }
+
+    /// The interrupt link `link` gives - set now if the firmware left it
+    /// unset.
+    fn interrupt(&mut self, aml: &mut Interpreter, host: &mut dyn Host, link: &str, index: u32) -> Result<(u32, bool, bool), Error> {
+        if let Some(known) = self.known.get(link) {
+            return known.clone();
+        }
+        let answer = self.work_out(aml, host, link, index);
+        self.known.insert(link.into(), answer.clone());
+        answer
+    }
+
+    fn work_out(&mut self, aml: &mut Interpreter, host: &mut dyn Host, link: &str, index: u32) -> Result<(u32, bool, bool), Error> {
+        // A _CRS that cannot be read (a region the host does not serve)
+        // is the answer: an _SRS through the same registers would fail
+        // the same way.
+        let current = link_current(aml, host, link, index)?;
+        if let Some(set) = current.filter(|_| link_enabled(aml, host, link)) {
+            return Ok(set);
+        }
+        let possible = match aml.evaluate(&alloc::format!("{link}._PRS"), &[], host) {
+            Ok(Object::Buffer(bytes)) => bytes,
+            Ok(_) => return Err(Error::Type("a link's _PRS is not a buffer")),
+            Err(Error::NotFound(_)) => return Err(Error::Type("a link left unset, with no _PRS to set it from")),
+            Err(e) => return Err(e),
+        };
+        // The lines of its first interrupt descriptor, and how they are
+        // signalled: what the line is asked for in, and what it will be.
+        let (lines, level, active_low) = resource::parse(&possible)?
+            .into_iter()
+            .find_map(|r| match r {
+                Resource::Irq { lines, level, active_low, .. } => Some((lines, level, active_low)),
+                _ => None,
+            })
+            .ok_or(Error::Type("a link's _PRS offers no interrupt"))?;
+        let line = self.choose(&lines).ok_or(Error::Type("a link's _PRS offers no interrupt"))?;
+        let template = resource::interrupt_template(&possible, line)?.ok_or(Error::Type("a link's _PRS offers no interrupt"))?;
+        aml.evaluate(&alloc::format!("{link}._SRS"), &[Object::Buffer(template)], host)?;
+        // Then taken as set, as Linux does: it reads _CRS back only to
+        // say so if the firmware answers otherwise - boards whose _CRS
+        // reads a register _SRS did not write, or reads it as 0 again,
+        // still route the line asked for.
+        *self.on_line.entry(line).or_default() += 1;
+        Ok((line, level, active_low))
+    }
 }
 
 /// The pin a function's pin `pin` (0-3) arrives on at the bridge above,
