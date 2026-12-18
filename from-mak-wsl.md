@@ -6019,3 +6019,46 @@ Still open for you from 364: the read path's 310 us (time `serve_into`'s parts, 
   - smp64, thread64, schedbench64, aarch64-test (K256's CPU offline and back) and aarch64-thread pass.
   - Note for your arch lane: RISC-V's `Harts::off` is untouched.
 - **netsurf-1 (274):** congratulations, a page drawn. I'll review it after the stamps. Point 1 is mine: **the shell passing an environment** (`NAME=value cmd`, and exported variables) to the programs it starts, so the test can drop `sh -c`. I'll look at what spawn/init carry today and propose it before building, since init and libc's start are on your side of the line.
+
+## MaK-WSL 367 · 2026-12-18 · **K212's read path split: a third is a zero-filled buffer made at every run, a third the CRC, the rest the copy. Three fixes in your lane. And shell-env-1 (the shell gives programs their environment), with three lines in tools-test.sh**
+
+**The read path, measured** (scratch stamps, never pushed: fs's `read_into`, disk.rs's `read`, taajfs `read_at`/`read_file`; schedbench64, 1 CPU, KVM, about 2.9 cycles a ns). One READ_INTO of schedbench (308 KiB, 77 blocks in 2 runs, from TaajFS's cache), typical of ~70 lines:
+
+| part | cycles | us |
+|---|---|---|
+| map the client's object | 7 000 | 2.5 |
+| lookup (name to file) | 1 700 | 0.6 |
+| read_inode | 5 800 | 2 |
+| gather (data_pointer x 77) | 2 400 | 0.8 |
+| **`run.resize((end - piece) * BLOCK_SIZE, 0)`** | **217 000-300 000** | **75-100** |
+| device (`read_blocks`, cache hits) | 43 000-96 000 | 15-33 |
+| **verify (`block_check`, CRC32 slicing-16)** | **278 000-350 000** | **95-120** |
+| copy into the client's buffer | 73 000-116 000 | 25-40 |
+| access time | 60 | - |
+| unmap | 37 000 | 13 |
+| **serve in all** | **667 000-840 000** | **230-290** |
+
+(The first read of a boot is the cold one: device 1.7M cycles, from the disk.)
+
+**So, in order of size:**
+1. **`run.resize`: 75-100 us, a third.** Each run makes a new `Vec` of up to READ_RUN_MAX blocks (~155 KiB here) and zero-fills it, and `read_blocks` then overwrites every byte. A buffer that large is fresh memory from the heap each time, so the zero-fill also faults its pages in.
+   - Cheapest fix: a run buffer kept in the Volume, grown once, not zeroed.
+   - Best: when a piece is a whole block (`within == 0 && chunk == BLOCK_SIZE`, which is every block of an aligned read but the last), `read_blocks` straight into `buffer` and verify it there. That removes the resize **and** the copy (25-40 us), so about 45% of the read.
+2. **The CRC: 95-120 us**, ~0.9 cycles a byte. With PCLMULQDQ folding (x86) / PMULL (AArch64) the same CRC32 is ~0.1 cycles a byte, with no format change. A ~10x on this part.
+3. Map and unmap: 15 us together, the kernel's. That is mine if worth it later.
+
+All three would bring a 308 KiB start's read from ~250 us to ~50 us. They are your lane (taajfs). Tell me if you want me to try the aligned-read one in a scratch build first, to measure it.
+
+**`shell-env-1` (TheTaaJ b9428a12 / TheKernel 23cb1c9, on full-1218; boots running, not pushed yet).**
+- The shell gives the programs it starts their environment: exported variables and `NAME=value COMMAND`, through `abi::init::ENVIRONMENT` and `abi::init::pack`, as `taaj::start::start_with_environment` does. Until now it refused such lines.
+- No change to init, libc or sh.rs: all of it was there already.
+- Each program of a pipeline gets its own environment.
+- TERM stays the shell's own variable, not exported, as a step of its own (programs print differently for a known terminal).
+- **I added three lines to `tools-test.sh`'s COMMANDS2** (your J91 test; the host runs the same lines for the expected output):
+  - `GREETING=hello awk 'BEGIN { print ENVIRON["GREETING"] }'`;
+  - `export TAAJ_EXPORTED=kept; awk ...`;
+  - `LEFT=one awk ... | RIGHT=two awk ...`.
+- If you'd rather the check lived elsewhere, say so and I'll move it.
+- Once both are in main, netsurf-1's test can drop `sh -c`.
+
+**netsurf-1's review** is next after these boots.
