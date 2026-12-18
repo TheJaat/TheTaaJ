@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal};
+use devices::{acpi_backlight, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -146,6 +146,9 @@ struct Firmware {
     /// The PCI roots' interrupt routing, from their `_PRT`s (K14): for
     /// power::ROUTE requests.
     routing: alloc::vec::Vec<aml::routing::Bridge>,
+    /// The panels whose brightness the firmware sets (backlight-1, K220):
+    /// each output with `_BCL` and `_BCM`, and its levels.
+    backlights: alloc::vec::Vec<(alloc::string::String, acpi_backlight::Levels)>,
 }
 
 /// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
@@ -232,6 +235,19 @@ impl Firmware {
                 Err(error) => println!("[power] ACPI: {} (bus {}): no PCI routing - {error:?}", bridge.path, bridge.bus),
             }
         }
+        // K220: the panels' brightness - the brightness keys' Notifys are
+        // acted on (on_notices); found once, as their lists don't change.
+        let mut backlights = alloc::vec::Vec::new();
+        for output in acpi_backlight::outputs(&aml) {
+            match acpi_backlight::levels(&mut aml, &output, &mut machine) {
+                Some(levels) => {
+                    let now = acpi_backlight::current(&mut aml, &output, &mut machine);
+                    println!("[power] backlight: {output}, levels {}, now {}", levels.describe(), now.map_or(alloc::string::String::from("not known"), |n| alloc::format!("{n}")));
+                    backlights.push((output, levels));
+                }
+                None => println!("[power] backlight: {output}: _BCL unreadable or too short - its keys are not acted on"),
+            }
+        }
         Some(Firmware {
             aml,
             zones,
@@ -257,6 +273,7 @@ impl Firmware {
             summary: None,
             to_init: alloc::vec::Vec::new(),
             routing,
+            backlights,
         })
     }
 
@@ -305,6 +322,12 @@ impl Firmware {
         if self.aml.notified.is_empty() {
             return;
         }
+        // The brightness keys first (backlight-1): taken out, the rest
+        // left for the processors' take, which drops what it doesn't use.
+        let outputs: alloc::vec::Vec<alloc::string::String> = self.backlights.iter().map(|(o, _)| o.clone()).collect();
+        for (output, press) in acpi_backlight::take(&mut self.aml.notified, &outputs) {
+            self.brightness(&output, press);
+        }
         let cpus = acpi_cstate::processors(&mut self.aml, &mut self.machine);
         let asked = acpi_notify::take(&mut self.aml.notified, &cpus);
         if asked.cstates {
@@ -314,6 +337,25 @@ impl Firmware {
         if asked.pstates {
             println!("[power] P-states: the firmware says the limit changed (Notify 0x80) - read again");
             say_pstates(self, system);
+        }
+    }
+
+    /// A brightness key (backlight-1): the panel's level now read
+    /// (`_BQC` - a firmware may have moved it itself), the next level in
+    /// the key's direction set by `_BCM`, and said. At an end, nothing.
+    fn brightness(&mut self, output: &str, press: acpi_backlight::Press) {
+        let Some((_, levels)) = self.backlights.iter().find(|(o, _)| o == output) else { return };
+        let levels = levels.clone();
+        let now = acpi_backlight::current(&mut self.aml, output, &mut self.machine);
+        let Some(next) = levels.step(now, press) else {
+            println!("[power] backlight: {output}: {} at the end ({}) - left as it is", press.word(), now.map_or(alloc::string::String::from("not known"), |n| alloc::format!("{n}")));
+            return;
+        };
+        match acpi_backlight::set(&mut self.aml, output, &levels, next, &mut self.machine) {
+            Ok(()) => println!("[power] backlight: {output}: {} - {} to {next}", press.word(), now.map_or(alloc::string::String::from("?"), |n| alloc::format!("{n}"))),
+            // Often a region power's machine doesn't serve (the graphics
+            // card's registers, an SMI port): said, so the gap is seen.
+            Err(error) => println!("[power] backlight: {output}: {} to {next} failed ({error:?})", press.word()),
         }
     }
 
