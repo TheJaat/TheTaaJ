@@ -30,6 +30,18 @@
 //!     pressed while one waits takes its place: the one waiting was
 //!     never accepted (one finger rolling onto the next key).
 //!
+//!   - **Bounce keys** (bounce-mouse-keys-1): a key pressed again within
+//!     `delay` ticks (300 ms by default, the X server's default
+//!     `debounce_delay`) of its own release is ignored - that press and
+//!     its release, and its repeats. For a finger that shakes on a key
+//!     and types it twice. As X, only the key let go last is watched: a
+//!     key let go between (a, b, a typed quickly) is ordinary typing. The
+//!     window starts again at every release of the key, so a key
+//!     chattering many times types once. Bounce keys looks at the
+//!     keyboard's own presses, in front of slow keys (X's order: both
+//!     look at the keys as pressed, and a bounced press never reaches
+//!     slow keys' wait).
+//!
 //! The ways to turn them on, as Windows has them, are always watched,
 //! whether the two are on or off - they are how a person who needs them
 //! turns them on without being able to type a command first:
@@ -60,6 +72,10 @@ const KEYS: usize = 0x300;
 /// Slow keys' delay when turned on without one: 300 ms in ticks of
 /// 10 ms (abi::TICKS_PER_SECOND), X's default `SlowKeysDelay`.
 pub const SLOW_DEFAULT: u64 = 30;
+
+/// Bounce keys' delay when turned on without one: 300 ms in ticks, the X
+/// server's default `debounce_delay` (`AccessXInit`), as slow keys'.
+pub const BOUNCE_DEFAULT: u64 = 30;
 
 /// Shift presses that turn sticky keys on or off, as on Windows.
 pub const TOGGLE_PRESSES: u8 = 5;
@@ -183,6 +199,14 @@ pub struct Access {
     /// When the right Shift went down, while held and the slow-keys
     /// shortcut has not fired for this hold.
     right_shift_since: Option<u64>,
+    /// Bounce keys' delay in ticks, None when off.
+    bounce: Option<u64>,
+    /// Bounce keys: the key let go last, and until when a press of it
+    /// again is a bounce.
+    inactive: Option<(u16, u64)>,
+    /// Bounce keys: keys whose down was dropped as a bounce - their
+    /// repeats and their up are dropped too.
+    bounced: [u64; KEYS / 64],
 }
 
 impl Default for Access {
@@ -217,6 +241,9 @@ impl Access {
             shift_presses: 0,
             last_shift: 0,
             right_shift_since: None,
+            bounce: None,
+            inactive: None,
+            bounced: [0; KEYS / 64],
         }
     }
 
@@ -264,6 +291,45 @@ impl Access {
         self.slow = delay;
     }
 
+    pub fn bounce(&self) -> Option<u64> {
+        self.bounce
+    }
+
+    /// Bounce keys on with `delay` ticks (0 is off), or off (None). Either
+    /// way the key watched is forgotten: a release before bounce keys was
+    /// on does not make the next press a bounce. Turned off, a key down
+    /// whose press was dropped is forgotten too - its up goes through, an
+    /// up `keyboard` never saw the down of (harmless: ignored).
+    pub fn set_bounce(&mut self, delay: Option<u64>) {
+        self.bounce = delay.filter(|&d| d > 0);
+        self.inactive = None;
+        if self.bounce.is_none() {
+            self.bounced = [0; KEYS / 64];
+        }
+    }
+
+    /// Bounce keys: whether this event of the keyboard's is dropped.
+    fn bounces(&mut self, code: u16, down: bool, again: bool, now: u64) -> bool {
+        let Some(delay) = self.bounce else { return false };
+        if bit(&self.bounced, code) {
+            if !down {
+                set(&mut self.bounced, code, false);
+                // Chattering: the window starts again from this release.
+                self.inactive = Some((code, now + delay));
+            }
+            return true;
+        }
+        if !down {
+            self.inactive = Some((code, now + delay));
+            return false;
+        }
+        if !again && matches!(self.inactive, Some((key, until)) if key == code && now < until) {
+            set(&mut self.bounced, code, true);
+            return true;
+        }
+        false
+    }
+
     /// Key `code` went down or up on the keyboard at tick `now`: what to
     /// pass on. Codes past KEY_MAX go through untouched (the keyboard
     /// refuses them). A keyboard's own repeat - a down for a key already
@@ -279,7 +345,9 @@ impl Access {
         let again = down && was_down;
         set(&mut self.physical, code, down);
         let toggle = self.shortcuts(code, down, again, now);
+        let bounced = self.bounces(code, down, again, now);
         match self.slow {
+            _ if bounced => {}
             None => self.sticky_stage(code, down, again, &mut outs),
             Some(delay) => {
                 if down && !again {
@@ -778,5 +846,71 @@ mod tests {
         let outs = access.key(A, false, 0);
         assert_eq!(outs.as_slice().len(), 1 + MODIFIERS.len());
         assert!(OUTS >= 1 + MODIFIERS.len() + 1);
+    }
+
+    fn at(access: &mut Access, events: &[(u16, bool, u64)]) -> Vec<(u16, bool)> {
+        events.iter().flat_map(|&(code, down, now)| keys(access.key(code, down, now))).collect()
+    }
+
+    #[test]
+    fn bounce_keys_drop_a_press_soon_after_the_release() {
+        let mut access = Access::new();
+        access.set_bounce(Some(BOUNCE_DEFAULT));
+        // A, let go at 10, pressed again at 20 (100 ms later): a bounce -
+        // the press, its repeats and its release dropped.
+        assert_eq!(at(&mut access, &[(A, true, 0), (A, false, 10)]), [(A, true), (A, false)]);
+        assert!(at(&mut access, &[(A, true, 20), (A, true, 25), (A, false, 30)]).is_empty());
+        // The window starts again at that release: 30 + 30 = 60.
+        assert!(at(&mut access, &[(A, true, 59), (A, false, 61)]).is_empty());
+        // 300 ms after the last release: a key again.
+        assert_eq!(at(&mut access, &[(A, true, 91), (A, false, 95)]), [(A, true), (A, false)]);
+        // Another key let go between: ordinary typing (only the key let
+        // go last is watched, as X).
+        assert_eq!(at(&mut access, &[(B, true, 96), (B, false, 97), (A, true, 98), (A, false, 99)]), [(B, true), (B, false), (A, true), (A, false)]);
+        // A different key soon after: never a bounce.
+        assert_eq!(at(&mut access, &[(B, true, 100), (B, false, 101)]), [(B, true), (B, false)]);
+        // No timer: the comparison is made at the next press.
+        assert_eq!(access.next(), None);
+    }
+
+    #[test]
+    fn bounce_keys_off_and_turned_off() {
+        // Off (the default): a key typed twice quickly is typed twice.
+        let mut access = Access::new();
+        assert_eq!(at(&mut access, &[(A, true, 0), (A, false, 1), (A, true, 2), (A, false, 3)]), [(A, true), (A, false), (A, true), (A, false)]);
+        // Turned on after a release: that release does not count.
+        access.set_bounce(Some(BOUNCE_DEFAULT));
+        assert_eq!(at(&mut access, &[(A, true, 4)]), [(A, true)]);
+        assert_eq!(at(&mut access, &[(A, false, 5), (A, true, 6)]), [(A, false)]);
+        // Turned off while a bounced key is down: its up goes through,
+        // and the next quick press is a key.
+        access.set_bounce(None);
+        assert_eq!(access.bounce(), None);
+        assert_eq!(at(&mut access, &[(A, false, 7), (A, true, 8), (A, false, 9)]), [(A, false), (A, true), (A, false)]);
+        // 0 is off.
+        access.set_bounce(Some(0));
+        assert_eq!(access.bounce(), None);
+    }
+
+    #[test]
+    fn bounce_keys_with_slow_and_sticky_keys() {
+        // With slow keys: a bounced press never waits to be accepted.
+        let mut access = Access::new();
+        access.set_bounce(Some(BOUNCE_DEFAULT));
+        access.set_slow(Some(SLOW_DEFAULT));
+        assert!(at(&mut access, &[(A, true, 0)]).is_empty());
+        assert_eq!(keys(access.due(30)), [(A, true)]);
+        assert_eq!(at(&mut access, &[(A, false, 40)]), [(A, false)]);
+        assert!(at(&mut access, &[(A, true, 50)]).is_empty());
+        assert_eq!(access.next(), None, "not waiting: it bounced");
+        assert!(keys(access.due(200)).is_empty());
+        assert!(at(&mut access, &[(A, false, 200)]).is_empty());
+        // With sticky keys: a Shift bouncing does not lock (two presses).
+        let mut access = Access::new();
+        access.set_bounce(Some(BOUNCE_DEFAULT));
+        assert!(access.set_sticky(true).as_slice().is_empty());
+        assert_eq!(at(&mut access, &[(SHIFT, true, 0), (SHIFT, false, 5), (SHIFT, true, 8), (SHIFT, false, 9)]), [(SHIFT, true)]);
+        // Latched, not locked: A uses it, B is plain.
+        assert_eq!(at(&mut access, &[(A, true, 50), (A, false, 51), (B, true, 52), (B, false, 53)]), [(A, true), (A, false), (SHIFT, false), (B, true), (B, false)]);
     }
 }

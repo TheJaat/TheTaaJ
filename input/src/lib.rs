@@ -30,6 +30,7 @@ pub mod ime;
 pub mod kana;
 pub mod kanji;
 pub mod keyboard;
+pub mod mousekeys;
 pub mod pointer;
 pub mod serial;
 pub mod touch;

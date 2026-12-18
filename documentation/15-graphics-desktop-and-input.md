@@ -2099,6 +2099,19 @@ Of each kind only the newest waits. The rule is `user/src/speaker_queue.rs`, tes
 
 `make gui64-test`: `[display] high contrast told to 2 windows`, `[counter] high contrast on`, `[term] window 1: high contrast on`, and `off` after; the picture `build/gui64.log.contrast.ppm` shows counter and the terminal black inside (entry 240). `make aarch64-gui-test` writes `build/aarch64/gui.log.zoom.ppm`, `.zoom-b.ppm` and `.zoom-c.ppm`; a torn one is reported as `zoom: torn, and another picture whole: ...` (entry 242). By hand: `display contrast on`, then open `calc` or `edit note`; `display zoom 2`, `display zoom 1`.
 
+### Keys for hands that cannot chord, keep still or steer a mouse
+
+X11's AccessX and Windows have four keyboard aids; TheTaaJ has all four, in `input::access` and `input::mousekeys`, pure state machines tested on the host with the time passed in. Each is off until turned on, and off it changes no key.
+
+| Aid | What it does | Turned on by |
+|---|---|---|
+| Sticky keys (access-keys-1) | A modifier pressed and let go alone holds for the next key; twice locks it | `display sticky on`, Shift five times |
+| Slow keys (access-keys-1) | A key counts only once held 300 ms | `display slowkeys on\|MS`, the right Shift held 8 s |
+| Bounce keys (bounce-mouse-keys-1) | A key pressed again within 300 ms of its own release is ignored, press and release (X's `debounce_delay`) | `display bouncekeys on\|MS` |
+| Mouse keys (bounce-mouse-keys-1) | The keypad moves the pointer: 8 2 4 6 and the diagonals 7 9 1 3, 5 clicks, + clicks twice, / * - choose left, middle, right, 0 holds the button, . lets go | `display mousekeys on`, Shift+Alt+NumLock |
+
+The search finds all four ("mouse keys on"). Mouse keys moves the pointer one pixel at once, then after 160 ms every 40 ms, faster each time along X's curve (`max_speed * (n / time_to_max) ^ 1.5`), up to 30 pixels a move after 30 moves: X's `MouseKeysAccel` with its defaults. Its moves and clicks go through the same path as a mouse's reports, so windows see ordinary pointer events. While it is on, the keypad no longer types digits.
+
 ### Read more
 
 - [229 The panel, notifications, and keys the system keeps](../docs/journal/229-panel-and-trusted-path.md)

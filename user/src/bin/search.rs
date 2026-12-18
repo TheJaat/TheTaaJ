@@ -56,7 +56,7 @@ const SHOWN_MAX: usize = 200;
 /// window server (the display's message, and its value) - the settings
 /// window's rows (settings.rs, another lane's) and the shell's `display`
 /// commands, as words.
-const SETTINGS: [(&str, u8, u8); 35] = [
+const SETTINGS: [(&str, u8, u8); 39] = [
     ("pointer speed 0", abi::display::ACCEL, 0),
     ("pointer speed 1", abi::display::ACCEL, 1),
     ("pointer speed 2", abi::display::ACCEL, 2),
@@ -99,6 +99,12 @@ const SETTINGS: [(&str, u8, u8); 35] = [
     ("sticky keys off", abi::display::STICKY_KEYS, 0),
     ("slow keys on", abi::display::SLOW_KEYS, input::access::SLOW_DEFAULT as u8),
     ("slow keys off", abi::display::SLOW_KEYS, 0),
+    // Bounce keys and mouse keys (K127, bounce-mouse-keys-1); bounce keys on is
+    // X's default delay, 300 ms.
+    ("bounce keys on", abi::display::BOUNCE_KEYS, input::access::BOUNCE_DEFAULT as u8),
+    ("bounce keys off", abi::display::BOUNCE_KEYS, 0),
+    ("mouse keys on", abi::display::MOUSE_KEYS, 1),
+    ("mouse keys off", abi::display::MOUSE_KEYS, 0),
 ];
 
 macro_rules! log {
