@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_backlight, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake};
+use devices::{acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -153,6 +153,10 @@ struct Firmware {
     /// The panels whose brightness the firmware sets (backlight-1, K220):
     /// each output with `_BCL` and `_BCM`, and its levels.
     backlights: alloc::vec::Vec<(alloc::string::String, acpi_backlight::Levels)>,
+    /// The panels whose brightness the user has moved by a key since
+    /// power started (backlight-2): their level is the user's, and a
+    /// change of power source no longer sets `_BCL`'s default on them.
+    brightness_moved: alloc::vec::Vec<alloc::string::String>,
 }
 
 /// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
@@ -260,6 +264,17 @@ impl Firmware {
                 None => println!("[power] backlight: {output}: _BCL unreadable or too short - its keys are not acted on"),
             }
         }
+        // backlight-2: the adapters told (`_DOS`) that the system sets the
+        // panel's brightness at a change of power source - power does,
+        // in look_at_batteries - so the firmware doesn't as well.
+        let panels: alloc::vec::Vec<alloc::string::String> = backlights.iter().map(|(o, _)| o.clone()).collect();
+        for adapter in acpi_backlight::adapters(&panels) {
+            match acpi_backlight::tell_adapter(&mut aml, &adapter, &mut machine) {
+                Some(Ok(())) => println!("[power] backlight: {adapter}: _DOS({}) - the brightness at a change of source is the system's", acpi_backlight::DOS_ARGUMENT),
+                Some(Err(error)) => println!("[power] backlight: {adapter}: _DOS failed ({error:?}) - the firmware may change the brightness at a change of source too"),
+                None => {}
+            }
+        }
         Some(Firmware {
             aml,
             zones,
@@ -286,6 +301,7 @@ impl Firmware {
             to_init: alloc::vec::Vec::new(),
             routing,
             backlights,
+            brightness_moved: alloc::vec::Vec::new(),
         })
     }
 
@@ -337,8 +353,13 @@ impl Firmware {
         // The brightness keys first (backlight-1): taken out, the rest
         // left for the processors' take, which drops what it doesn't use.
         let outputs: alloc::vec::Vec<alloc::string::String> = self.backlights.iter().map(|(o, _)| o.clone()).collect();
-        for (output, press) in acpi_backlight::take(&mut self.aml.notified, &outputs) {
-            self.brightness(&output, press);
+        for (output, asked) in acpi_backlight::take(&mut self.aml.notified, &outputs) {
+            match asked {
+                acpi_backlight::Asked::Step(press) => self.brightness(&output, press),
+                // backlight-2: said, not acted on (acpi_backlight's note).
+                acpi_backlight::Asked::Zero => println!("[power] backlight: {output}: the firmware asks for zero brightness (Notify 0x88) - not acted on"),
+                acpi_backlight::Asked::Off => println!("[power] backlight: {output}: the firmware asks for the display off (Notify 0x89) - not acted on"),
+            }
         }
         let cpus = acpi_cstate::processors(&mut self.aml, &mut self.machine);
         let asked = acpi_notify::take(&mut self.aml.notified, &cpus);
@@ -352,22 +373,49 @@ impl Firmware {
         }
     }
 
+    /// `_BCM(level)` on `output`, each access the machine refused noted
+    /// (backlight-3): what the firmware needed that power cannot give.
+    fn set_brightness(&mut self, output: &str, levels: &acpi_backlight::Levels, level: u64) -> (Result<(), aml::Error>, alloc::vec::Vec<acpi_regions::Access>) {
+        let mut noting = acpi_regions::Noting::new(&mut self.machine);
+        let result = acpi_backlight::set(&mut self.aml, output, levels, level, &mut noting);
+        (result, noting.into_refused())
+    }
+
+    /// Each refused access in words: the space, the address, the region
+    /// the tables declare it in, and - in Intel's IGD OpRegion - the
+    /// field. The real PC's log then says what to serve (K3).
+    fn say_refused(&self, output: &str, refused: &[acpi_regions::Access]) {
+        for access in refused {
+            println!("[power] backlight: {output}: the firmware tried {}", acpi_regions::describe(&self.aml, access));
+        }
+    }
+
     /// A brightness key (backlight-1): the panel's level now read
     /// (`_BQC` - a firmware may have moved it itself), the next level in
     /// the key's direction set by `_BCM`, and said. At an end, nothing.
     fn brightness(&mut self, output: &str, press: acpi_backlight::Press) {
         let Some((_, levels)) = self.backlights.iter().find(|(o, _)| o == output) else { return };
         let levels = levels.clone();
+        // The user's from now on (backlight-2) - a press at an end too:
+        // it says where they want it.
+        if !self.brightness_moved.iter().any(|o| o == output) {
+            self.brightness_moved.push(alloc::string::String::from(output));
+        }
         let now = acpi_backlight::current(&mut self.aml, output, &mut self.machine);
         let Some(next) = levels.step(now, press) else {
             println!("[power] backlight: {output}: {} at the end ({}) - left as it is", press.word(), now.map_or(alloc::string::String::from("not known"), |n| alloc::format!("{n}")));
             return;
         };
-        match acpi_backlight::set(&mut self.aml, output, &levels, next, &mut self.machine) {
+        let (result, refused) = self.set_brightness(output, &levels, next);
+        match result {
             Ok(()) => println!("[power] backlight: {output}: {} - {} to {next}", press.word(), now.map_or(alloc::string::String::from("?"), |n| alloc::format!("{n}"))),
             // Often a region power's machine doesn't serve (the graphics
-            // card's registers, an SMI port): said, so the gap is seen.
-            Err(error) => println!("[power] backlight: {output}: {} to {next} failed ({error:?})", press.word()),
+            // card's OpRegion, an SMI port): said, with each access the
+            // firmware tried (backlight-3), so the gap is seen exactly.
+            Err(error) => {
+                println!("[power] backlight: {output}: {} to {next} failed ({error:?})", press.word());
+                self.say_refused(output, &refused);
+            }
         }
     }
 
@@ -602,6 +650,24 @@ impl Firmware {
                 if now == Some(true) { "the battery" } else { "mains" },
                 if done { " - told to the kernel" } else { " (not told: no system handle)" }
             );
+            // backlight-2: each panel to its default for the new source,
+            // unless the user moved it (acpi_backlight::default_after_change).
+            if let Some(battery) = now {
+                for i in 0..self.backlights.len() {
+                    let (output, levels) = self.backlights[i].clone();
+                    let moved = self.brightness_moved.iter().any(|o| *o == output);
+                    let Some(level) = acpi_backlight::default_after_change(&levels, self.on_battery, battery, moved) else { continue };
+                    let source = if battery { "the battery" } else { "mains" };
+                    let (result, refused) = self.set_brightness(&output, &levels, level);
+                    match result {
+                        Ok(()) => println!("[power] backlight: {output}: {level}, the default on {source}"),
+                        Err(error) => {
+                            println!("[power] backlight: {output}: the default on {source} ({level}) failed ({error:?})");
+                            self.say_refused(&output, &refused);
+                        }
+                    }
+                }
+            }
             self.on_battery = now;
         }
         // K159: the source and the charge, as changes, to the watchers.
