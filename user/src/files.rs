@@ -127,6 +127,11 @@ impl FileError {
     }
 }
 
+/// No `Drop`, on purpose: `start` wraps the process's kept file-service
+/// handle (`start::kept`) in a `Files` for each start, and a Drop that
+/// closed `requests` would close the kept handle at the end of every
+/// start (TheJat-WSL's review of spawn-10, mail 290). Give it one only
+/// with a way to say the handle is borrowed.
 pub struct Files {
     requests: Handle,
     /// Ticks to wait for each answer.

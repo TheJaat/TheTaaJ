@@ -8,6 +8,7 @@
 //! and kept (`kept`, spawn-10).
 
 use crate::files::{FileError, Files};
+use crate::images::{ImageError, Images};
 use crate::Handle;
 use alloc::format;
 use alloc::string::String;
@@ -41,12 +42,21 @@ impl Kept {
 
 /// The kept handles, by `Kept`; 0 until first looked up.
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The program images `start` has read (images-1): a program started
+/// again from an unchanged file is not read again. The namespace is the
+/// kept file service's, replaced only when that one has ended.
+static IMAGES: crate::sync::Mutex<Images> = crate::sync::Mutex::new(Images::new());
 
 /// `which`'s kept handle, or one looked up now and kept. None if this
 /// program's registry has no such name (it may not start programs), or
 /// has none at all. Two threads looking up at once each get one; the one
 /// kept second is closed unused - neither was handed out before the swap
 /// decided.
+///
+/// Kept for the process's life: right while nothing narrows its own
+/// registry and no child inherits handle numbers (`fork` is ENOSYS). A
+/// call that narrows the caller's own rights (pledge-like), or a `fork`,
+/// must empty `KEPT` (TheJat-WSL's review of spawn-10, mail 290).
 pub fn kept(which: Kept) -> Option<Handle> {
     let slot = &KEPT[which as usize];
     match slot.load(Ordering::Acquire) {
@@ -155,42 +165,37 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         close_given();
         return Err(String::from("not given init and the files"));
     };
-    let find = |files: &Files| {
-        let path = [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
-        let size = files.size(&path);
-        (path, size)
-    };
+    let find = |files: &Files| [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
     let mut files = Files::new(files_kept);
-    let (mut path, mut size) = find(&files);
+    // Sealed, read-only for good (J58), and kept for the next start of
+    // the same unchanged file (images-1): then not read again.
+    let mut path = find(&files);
+    let mut image = crate::images::image(&IMAGES, &files, &path);
     // The file service kept is one that has ended (started again since):
-    // asked again of the one there now.
-    if let Err(FileError::Unreachable(crate::Error::PeerClosed)) = size {
+    // asked again of the one there now - and what was kept from the old
+    // one let go: a memory store started again stamps from the start.
+    if let Err(ImageError::Stat(FileError::Unreachable(crate::Error::PeerClosed))) = image {
+        // Let go before the new service is kept for others to use: a
+        // thread that found it there could otherwise be served an image
+        // of the old one's (images-1's review). Nothing of the old one's
+        // can be kept meanwhile: it has ended, so no STAT through it
+        // succeeds.
+        IMAGES.lock().clear();
         if let Some(again) = kept_again(Kept::Files, files_kept) {
             files = Files::new(again);
-            (path, size) = find(&files);
+            path = find(&files);
+            image = crate::images::image(&IMAGES, &files, &path);
         }
     }
-    let image = match size {
-        Ok(size) if size > 0 && size <= abi::PROGRAM_IMAGE_MAX => match crate::memory_create(size) {
-            Ok(image) if files.read_into(&path, image) == Ok(size) => {
-                // Read-only for good (J58); still mapped writable by the
-                // file service, it stays as it was.
-                let _ = crate::memory_seal(image);
-                image
-            }
-            Ok(image) => {
-                let _ = crate::close(image);
-                close_given();
-                return Err(String::from("its file could not be read"));
-            }
-            Err(_) => {
-                close_given();
-                return Err(String::from("no memory for its file"));
-            }
-        },
-        _ => {
+    let image = match image {
+        Ok((image, _)) => image,
+        Err(why) => {
             close_given();
-            return Err(String::from("no such program on the disk"));
+            return Err(String::from(match why {
+                ImageError::Read(_) => "its file could not be read",
+                ImageError::Memory => "no memory for its file",
+                ImageError::Stat(_) | ImageError::NotFile | ImageError::Size(_) => "no such program on the disk",
+            }));
         }
     };
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];

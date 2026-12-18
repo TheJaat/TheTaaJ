@@ -115,6 +115,7 @@ use core::fmt::Write;
 use abi::ProcessEntry;
 use taaj::disk::Disk;
 use taaj::files::{path, FileError, Files, Kind};
+use taaj::images::{ImageError, Images};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Buffer, Error, Handle};
 
@@ -136,6 +137,10 @@ const CTRL_C: &[u8] = b"\x03";
 /// Ctrl+Z, sent alone by the terminal under ISIG as Ctrl+C is (K45).
 const CTRL_Z: &[u8] = b"\x1a";
 use abi::signal::{SIGCONT, SIGTSTP, SIGTTIN};
+
+/// The program images the shell's starts have read (images-1): a
+/// command typed again is not read again (taaj::images).
+static IMAGES: taaj::sync::Mutex<Images> = taaj::sync::Mutex::new(Images::new());
 /// "No more input": the end of what is being typed to a program.
 const CTRL_D: &[u8] = b"\x04";
 /// What the terminal sent while a program ran (lines; keys, in a raw
@@ -2399,38 +2404,24 @@ impl Shell {
         let path = self.program_path(name);
         let name = path.as_str();
         let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return Ok(None) };
-        let size = match files.size(name) {
-            Ok(size) => size,
+        // Sealed, read-only for good (J58) - the kernel then uses its
+        // pages as they are, and keeps it as the program's own image
+        // (PROCESS_IMAGE, which maplate asks for) - and kept for the next
+        // start of the same unchanged file (images-1): a command typed
+        // again is not read again. The file service writes the file into
+        // the object itself, 4 MiB an exchange (READ_INTO): asked for
+        // 1 KiB at a time, llvm-mc's 10 MB took 10 seconds to arrive.
+        // The shell's namespace is the one it started with, so its images
+        // never need letting go for a new one.
+        match taaj::images::image(&IMAGES, files, name) {
+            Ok((memory, _)) => Ok(Some(memory)),
             // Not answering is not "no such file": say what is wrong.
-            Err(FileError::Unreachable(Error::TimedOut)) => return Err("cannot be looked up: the file service is not answering"),
-            Err(_) => return Ok(None), // no such file (or no file service): maybe built in
-        };
-        if size == 0 || size > abi::PROGRAM_IMAGE_MAX {
-            return Err("is empty, or too big to be a program");
-        }
-        let memory = taaj::memory_create(size).map_err(|_| "does not fit in memory")?;
-        // The file service writes the file into the object itself, 4 MiB
-        // an exchange (READ_INTO). Asked for 1 KiB at a time, llvm-mc's
-        // 10 MB took 10 seconds to arrive.
-        let filled = match files.read_into(name, memory) {
-            Ok(got) if got == size => Ok(()),
-            Ok(_) => Err("changed while it was being read"),
-            Err(error) => Err(error.describe()),
-        };
-        match filled {
-            Ok(()) => {
-                // Read-only for good, as libc's posix_spawn and
-                // taaj::start do: the kernel then uses its pages as they
-                // are (J58), and keeps it as the program's own image
-                // (PROCESS_IMAGE, which maplate asks for). Still mapped
-                // writable by the file service, it stays as it was.
-                let _ = taaj::memory_seal(memory);
-                Ok(Some(memory))
-            }
-            Err(why) => {
-                let _ = taaj::close(memory);
-                Err(why)
-            }
+            Err(ImageError::Stat(FileError::Unreachable(Error::TimedOut))) => Err("cannot be looked up: the file service is not answering"),
+            Err(ImageError::Stat(_) | ImageError::NotFile) => Ok(None), // no such file (or no file service): maybe built in
+            Err(ImageError::Size(_)) => Err("is empty, or too big to be a program"),
+            Err(ImageError::Memory) => Err("does not fit in memory"),
+            Err(ImageError::Read(Ok(_))) => Err("changed while it was being read"),
+            Err(ImageError::Read(Err(error))) => Err(error.describe()),
         }
     }
 

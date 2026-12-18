@@ -157,6 +157,20 @@ fn check_attributes(attributes: &Attributes) -> c_int {
 /// waiting for a child: any thread may start or wait for one.
 static CHILDREN: taaj::sync::Mutex<Vec<(c_int, Handle)>> = taaj::sync::Mutex::new(Vec::new());
 static NEXT_ID: AtomicI32 = AtomicI32::new(2);
+/// The program images this process's starts have read (K212,
+/// images-1): a program started again from an unchanged file is not
+/// read again (taaj::images). Serves the process's namespace: replaced
+/// (a mount, `chdir`), the images go.
+static IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mutex::new(taaj::images::Images::new());
+
+/// How many of this process's starts were served from a kept image
+/// (images-1): for schedbench's `images` check, which must see a start
+/// served so, and the start after a file's change not. TheTaaJ's own,
+/// not POSIX.
+#[no_mangle]
+pub extern "C" fn __taaj_spawn_images_hits() -> u64 {
+    IMAGES.lock().hits()
+}
 
 fn children<R>(f: impl FnOnce(&mut Vec<(c_int, Handle)>) -> R) -> R {
     f(&mut CHILDREN.lock())
@@ -1014,7 +1028,9 @@ fn start(
     let mut times = Times::new(environment);
     let directories = if search { search_path() } else { Vec::new() };
     let found = with(|state| {
-        let here: &taaj::files::Files = state.files().ok_or(ENOENT)?;
+        let namespace = state.files().ok_or(ENOENT)?;
+        IMAGES.lock().serve(namespace);
+        let here: &taaj::files::Files = namespace;
         // The new program's current directory (posix_spawn_file_actions_
         // addchdir): each from the one before, each a directory; the
         // program's own path is from there too, as POSIX says.
@@ -1056,27 +1072,21 @@ fn start(
         // `file` is from the root; the calls below take a path from the
         // current directory, so it goes to them as one from the root.
         let from_root = alloc::format!("/{file}");
-        let size = files.size(&from_root).map_err(|_| ENOENT)?;
+        // Sealed, read-only for good (J58), and kept for the next start
+        // of the same unchanged file (images-1): then not read again. The
+        // size, the object, the read and the seal are one step now, timed
+        // as the read (the times' other three columns are 0).
         times.mark(1);
-        if size == 0 || size > abi::PROGRAM_IMAGE_MAX {
-            return Err(ENOEXEC);
-        }
-        let memory = taaj::memory_create(size).map_err(|_| ENOMEM)?;
         times.mark(2);
-        match files.read_into(&from_root, memory) {
-            Ok(got) if got == size => {
-                times.mark(3);
-                // Read-only for good: the kernel may then use its pages as
-                // they are (J58). If the file service still has it mapped
-                // writable, it stays as it was, which is no error.
-                let _ = taaj::memory_seal(memory);
-                times.mark(4);
-                Ok((file, String::from(files.directory()), memory, size))
-            }
-            _ => {
-                let _ = taaj::close(memory);
-                Err(EIO)
-            }
+        let image = taaj::images::image(&IMAGES, files, &from_root);
+        times.mark(3);
+        times.mark(4);
+        match image {
+            Ok((memory, size)) => Ok((file, String::from(files.directory()), memory, size)),
+            Err(taaj::images::ImageError::Stat(_) | taaj::images::ImageError::NotFile) => Err(ENOENT),
+            Err(taaj::images::ImageError::Size(_)) => Err(ENOEXEC),
+            Err(taaj::images::ImageError::Memory) => Err(ENOMEM),
+            Err(taaj::images::ImageError::Read(_)) => Err(EIO),
         }
     });
     match found {
