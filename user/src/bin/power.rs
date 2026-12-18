@@ -224,7 +224,10 @@ impl DiskProfile {
         self.next_look = taaj::ticks() + PROFILE_LOOK_TICKS;
         let Ok(words) = taaj::energy_info(system, abi::energy::KEEP) else { return };
         // Passive cooling's saver is for the CPU: the disks keep theirs.
-        let Some(profile) = devices::power::for_disks(words[6], words[abi::energy::WORDS - 1]) else { return };
+        // Word 6 the profile in force, word 8 the flags (as the shell
+        // reads them) - not `WORDS - 1`: energy-cap-1 adds a word after
+        // the flags.
+        let Some(profile) = devices::power::for_disks(words[6], words[8]) else { return };
         let byte = profile.to_byte();
         if self.sent == Some(byte) {
             return;

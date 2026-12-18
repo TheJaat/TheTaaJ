@@ -22,9 +22,10 @@ None in the old code. In my own review of the first version:
 - The first `change_lpm` to balanced after min_power left PxCMD.ASP set: `enable_lpm` never clears it (right at the start, where only the firmware could have set it). The link stayed slumber-first under balanced. Fixed with `had_asp`; the test checks ASP cleared and ALPE kept, and a second test that the firmware's ASP is still left alone.
 - A message about one driver's word would have reset the other's: `option()` gives Default for a message without the word. Fixed with `apst_target`'s None and `lpm::given`.
 
-An independent review of the commit found three more, fixed in a second commit:
+An independent review of the commit found three more, fixed in a second commit (and a fourth, mine, in a third):
 - **Only the first disk of a SATA controller took a change.** `serve_queued` called `Queued::idle` only where it waited on the control channel, and only the disk on init's channel has one - the other disks' threads never looked at `LPM_CHANGES`. Evidence: the code path (the host tests call `change_lpm` directly and could not see it). Fix: `idle` is called at every pause with nothing in flight, channel or not. A disk with no requests still waits with no deadline, so it takes the change after its next request; a timed wake for idle disks would cost wake-ups for a rare event.
 - **After a reset whose APST re-enable the controller refused**, `apst_given` still held the old table: a later `set_apst` of that table answered Unchanged and APST stayed off. Fix: a reset forgets the given table before trying again; the test refuses APST across a reset and asks again.
+- power read ENERGY_INFO's flags as the last word (`WORDS - 1`); energy-cap-1 (pushed tonight) adds word 9, CAP_PERCENT, after them, so once both are in power would have read the cap as flags. Fixed: word 8, as the shell reads it.
 - A comment and this entry said Linux's ahci_set_lpm clears ASP for the medium policies; it keeps it for med_power_with_dipm. Corrected - clearing an ASP this driver set is still what balanced should do.
 
 ## Tests
