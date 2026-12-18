@@ -1056,6 +1056,13 @@ For a longer run at the shell: `with programs escape 200 50 random`.
 
 Each probe must see the race end both ways, or nothing was measured. `make race64-test` and `make aarch64-race-test` run 20,000 rounds a probe on four CPUs; the log must end with `race: done - 3 probes, 20000 rounds each, 0 escapes, 0 odd`. To show the probes are not blind, a kernel with two double fetches added on purpose was run once: both were caught within the first 20 rounds (journal NNN-race-1). For a longer run at the shell: `with programs race 100000 random`.
 
+`raceescape` (`user/src/bin/raceescape.rs`, K248's race step) races two more lists a program hands the kernel, run by a program whose manifest is empty, so it holds nothing it may use to get out:
+
+1. OBJECT_WAIT_FOR's (handle, what) pairs, rewritten between a good entry and ones it has not the right to wait on; the only objects ever ready are those it may not wait on, so any Ok is an escape;
+2. a dying thread's robust list, rewritten between its own lock word and two canary words it does not own; the kernel may only mark the own word, and a canary changed at all is an escape.
+
+A third thread gives the list page back (MEMORY_DISCARD) under both, again and again. `make raceescape64-test` and `make aarch64-raceescape-test` run plain `raceescape 20000 1` (not `with programs`) on four CPUs from the ordinary test disk; the log must end with `raceescape: done - 2 probes, 0 escapes, 0 odd` (journal NNN-raceescape-1, NNN-raceescape-2).
+
 ### Read more
 
 - Entry 381, escape-1: A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ ([the journal's list](../docs/journal/README.md))
