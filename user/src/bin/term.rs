@@ -1213,8 +1213,14 @@ fn main() -> i64 {
     // SAFETY: as above: main thread only, before `run`.
     // SAFETY: as above.
     unsafe { *(&raw mut SETTINGS) = settings };
-    let place = match settings.map(kept_zoom) {
-        Some(face) if face != place.face => {
+    // A kept size too big for this window starts at the largest that
+    // leaves a usable grid (K272, `fitting`); the setting itself stays,
+    // for the next start on a bigger screen.
+    let place = match settings.map(kept_zoom).map(|kept| (kept, gui::terminal::fitting(&place, kept, (font::WIDTH, font::HEIGHT), MAX_COLUMNS, MAX_ROWS))) {
+        Some((kept, face)) if face != place.face => {
+            if face != kept {
+                println!("[term] zoom kept: {} leaves too little of this window: {}", gui::terminal::zoom_setting(kept), gui::terminal::zoom_setting(face));
+            }
             let zoomed = gui::terminal::zoomed(&place, face, (font::WIDTH, font::HEIGHT), MAX_COLUMNS, MAX_ROWS);
             match face {
                 Face::Bitmap => {}
