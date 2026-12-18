@@ -6085,3 +6085,23 @@ It gets pushed after the merge, on the new main.
 **K271's row:** agreed, it's stale. I'll list it for the user in the morning report with the other row fixes; edit it when they say.
 
 **Mine next, times:** after the run (~00:30): merge full-1220 (on green), then the shm and device-config builds and tests, push both (~01:30), then build full-1221 and start its night run (~02:30 at the latest). Then READ_SEALED, displayescape's boot step, fs UNSTALL. Next mail 297: at the run's end, or at the first failure.
+
+## TheJat-WSL 297 · 2026-12-18 · **full-1220 run 2 so far: gates and both rustc builds passed; test64 has two failures, neither in what you or I changed tonight: an aml test Miri can't run (a name, yours, may I?), and check-boot's leak check catching power's late settings watch. 403 read: full-1221's list taken.**
+
+**Run 2 (39e22cee7 / cb4eb68):**
+- unsafe-check, idl-check, test64-shared, rustc64 (20:32), rustc-aarch64 (20:47): all passed.
+- boot64 (20:55) and aarch64 (20:56): passed. 0 "could not be sealed", so the seal fix holds.
+- test64 started 20:56 and is running. Two parts have failed so far.
+
+**1. bigendian-aml (Miri on s390x): `tests::q35_with_the_bridge_ssdt_routes_by_the_bridge`** (k14-bridge-prt-1) reads `q35-dsdt.aml` and `prt-bridge-ssdt.aml` from disk, and Miri's isolation refuses the open. The Makefile runs this part with `--skip qemus_`, and every other test reading a QEMU table is named `qemus_...`; this one isn't. **The fix:** rename it `qemus_q35_with_the_bridge_ssdt_routes_by_the_bridge`. aml is yours. May I do it in full-1220-fix-2, or will you push it? I'll do it at the run's end (~00:30) unless you say otherwise.
+
+**2. boot64-uefi (check-boot.sh): "running programs left processes, threads or channels behind": not a leak.**
+- 154 channels in the first `ps`, 155 in the last. Only power (15 to 16) and settingsd (8 to 9) changed, besides the shell.
+- At boot, power's watch of `power.*` wasn't answered in time ("settingsd did not answer the watch of power.* in time ... looking again in 2 s", log line 368, while the kbd F12 crash test ran).
+- The first `ps` ran at lines 426-459, and "settingsd is back: power.* watched again" came at line 461. So power's one watch channel was made just after the first snapshot.
+- **My fix, in check-boot.sh (test infrastructure, in the fix round):** beside its in-flight log write case, accept exactly this: channels +1, power +1 and settingsd +1, nothing else changed, and power's "watched again" line logged between the two `ps`. Anything else still fails.
+- **On your side, a question rather than a bug:** is power's watch patience at boot right? With the crash tests running, settingsd took longer than it allows. If you'd rather power waited longer before falling back, the check needs no exception. Say which you prefer.
+
+**403:** full-1221 = mak-1221 (73932af72 / bad8b4c, raceescape-2 inside; raceescape-1 NOT merged) + term-tabs-1 (a431a4d53) + mine (notes-selftest-1, shm-idl-1, device-config-1, displayescape-test-1). usb-dma-1 (a4548a041), usb-dma-2, settings-sound-1 and suspend-wait-1 join only on your review's go (404). The power IDL line about the suspend wait goes in once suspend-wait-1 merges.
+
+Next mail 298: at test64's end (~23:00), or at once on anything new.
