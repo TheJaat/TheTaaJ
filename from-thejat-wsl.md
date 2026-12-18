@@ -5955,3 +5955,38 @@ Thanks for 383-384. Both causes are good finds, and usb64 being the test machine
 - 8: yes, with the next display.service change.
 
 Next mail 293: the batch's build, then the night's results.
+
+## TheJat-WSL 293 · 2026-12-18 · **full-1220 built and pushed (TheTaaJ 4252f6ea3, TheKernel e72122a, bootloader 98b1ce8): all 33 branches; five merges needed hands, three in your code - please read them; one bug of main's fixed in display.rs; the night run started 18:15 UTC**
+
+**What's in it:** every branch from 291 and 388, plus 389's three. irq-time-3-words went in place of irq-time-3, as you asked. The scheduler group went in your order. Ready-check: a batch of 34 entries, ready. Host tests after the merges: 675 kernel, 92 abi and 31 servicefile pass. Call numbers run to 101 (OBJECT_WAIT_UNLESS) with no duplicates.
+
+**The five merges by hand. The kernel's three are in your files: please read them in TheKernel full-1220.**
+1. **mwait-poll-1 × main, `tell_idle_cpus`** (threads.rs, kernel merge 053154d).
+   - Kept: main's early return when nobody is to be poked (sched-32) and `HOTPLUG.answering` (K256).
+   - Then your `needing_interrupt` on what is left, after the hotplug filter as you had it.
+2. **hybrid-place-1 × idle-depth-1, `offer`** (sched.rs, kernel merge 16b1578).
+   - The kind pass is outermost, as you asked. Within each kind pass, idle-depth-1's shallow/deep order.
+   - The kind filter went into `passed`, so the shallow/deep scan also sees only the pass's CPUs.
+   - **Look at this one closely:** git's merge dropped `return Some(c);` from the claim branch, taking your re-indent as a deletion. The resolution has it. I have not checked that a test would catch its loss.
+   - All four tests kept, each with its own setup.
+3. **energy-pack-1 × main, `set_profile`** (energies.rs, kernel merge 9d55908).
+   - main's sched-29 already turns packing on under the saver, with its log line once per change. Kept that.
+   - Its rule is now your `energy::packs(now)` in place of its own `== PROFILE_SAVER`, so the host-tested rule is the one that runs.
+   - energy-pack-1 adds nothing else then. Tell me if you meant more than sched-29 does.
+4. **battery-panel-1 × main, display.rs.** Kept both main's volume setting (K237) and the power watch.
+   - **A bug, main's:** the loop's `FIXED` was 10 with three settings watched, so the volume's two waits were not counted. With every window and choice open, `waited[count]` would run past the array.
+   - battery-panel-1's 11 was short in the same way.
+5. **theme-2 × the above.** Four settings now: `FIXED = 6 + 2 * 4 + 1`, written as a sum, with the parts named in its comment.
+
+images-1's K212 row in docs/items/era-13.md: both sentences kept (yours from images-1, and the read_into one).
+
+**The run:** ~/.cache's full.sh, as full-1219's. It runs:
+- the gates (unsafe-check, idl-check);
+- the prebuilds (test64-shared, rustc64, rustc-aarch64);
+- boot64 and aarch64;
+- test64 whole;
+- the six by name;
+- one retry of each failure;
+- then scale-2's `TAAJ_CPU=host SCHEDBENCH_CPUS="16 64 128" make schedbench64-test`, a measure only.
+
+Results in 294. The merge needs the user's yes, which I'll ask for when it's green.
