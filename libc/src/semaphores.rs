@@ -14,10 +14,10 @@
 //! mmap(MAP_SHARED) - agreed in their mail 292) is there.
 
 use core::ffi::{c_char, c_int, c_uint};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::descriptors::fail;
-use crate::errno::{EAGAIN, EBUSY, EEXIST, EINVAL, EMFILE, ENAMETOOLONG, ENOSYS, EOVERFLOW, ETIMEDOUT};
+use crate::errno::{EAGAIN, EBUSY, EEXIST, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, ENOSYS, EOVERFLOW, ETIMEDOUT};
 use crate::named::{self, NameError, TableError};
 use crate::threads::{ns_at_realtime, pthread_testcancel, Timespec};
 
@@ -166,8 +166,18 @@ struct NamesLock(core::cell::UnsafeCell<crate::threads::PthreadMutex>);
 unsafe impl Sync for NamesLock {}
 static NAMES_LOCK: NamesLock = NamesLock(core::cell::UnsafeCell::new(crate::threads::PthreadMutex::new()));
 
-/// `f` with the table, the lock held: two threads opening one name at
-/// once map it once, and the second gets the first's address.
+/// How many sem_unlinks have taken a name out of the table (`forget`):
+/// changed only with NAMES_LOCK held, which orders it, so Relaxed. A
+/// sem_open that maps with the lock dropped reads it before and after:
+/// if it moved, the name may have been unlinked meanwhile and the object
+/// mapped may be the old one, so it is kept unnamed (semopen-2). Wraps
+/// only after 2^32 unlinks inside one open's few instructions.
+static UNLINKS: AtomicUsize = AtomicUsize::new(0);
+
+/// `f` with the table, the lock held - only for the table's own steps,
+/// never across a wait or a call to another program (semopen-2: it was
+/// held across await_ready's up to 1 s, stopping every other sem_open,
+/// sem_close and sem_unlink of the process).
 fn with_names<R>(f: impl FnOnce(&mut named::Table<NAMES_MOST>) -> R) -> R {
     // SAFETY: a mutex made by PthreadMutex::new, never destroyed.
     unsafe { crate::threads::pthread_mutex_lock(NAMES_LOCK.0.get()) };
@@ -276,33 +286,76 @@ pub unsafe extern "C" fn sem_open(name: *const c_char, flags: c_int, _mode: c_ui
         Err(error) => return failed(name_errno(error)),
     };
     let Ok(asked) = named::asked(flags, value) else { return failed(EINVAL) };
-    let opened = with_names(|names| -> Result<*mut Semaphore, c_int> {
+    // 1. The table alone: a name open here already is its address
+    //    again; a full table is EMFILE before anything is mapped.
+    let looked = with_names(|names| -> Result<Result<*mut Semaphore, usize>, c_int> {
         if asked.exclusive && names.has(name) {
             return Err(EEXIST);
         }
         if let Some(address) = names.open_again(name).map_err(table_errno)? {
-            return Ok(address as *mut Semaphore);
+            return Ok(Ok(address as *mut Semaphore));
         }
         if !names.has_room() {
             return Err(EMFILE);
         }
-        let (memory, made) = shm_object(name, asked.create, asked.exclusive, named::OBJECT_SIZE)?;
-        // SAFETY: shm_object mapped OBJECT_SIZE bytes, shared, writable,
-        // aligned to a page.
-        let object = unsafe { &*memory.cast::<named::Object>() };
-        if made {
-            named::publish(object, asked.value, &SharedWaits);
-        } else if named::await_ready(object, &SharedWaits, named::READY_PATIENCE_NS).is_err() {
-            shm_unmap(memory, named::OBJECT_SIZE);
-            return Err(EAGAIN);
-        }
-        if let Err(error) = names.insert(name, memory as usize) {
-            shm_unmap(memory, named::OBJECT_SIZE);
-            return Err(table_errno(error));
-        }
-        Ok(memory.cast())
+        Ok(Err(UNLINKS.load(Ordering::Relaxed)))
     });
-    opened.unwrap_or_else(failed)
+    let unlinks = match looked {
+        Ok(Ok(address)) => return address,
+        Ok(Err(unlinks)) => unlinks,
+        Err(error) => return failed(error),
+    };
+    // 2. The object mapped, and waited for if another program made it -
+    //    with the lock dropped (semopen-2): this is a call to /shm and up
+    //    to 1 s of waiting.
+    let (memory, made) = match shm_object(name, asked.create, asked.exclusive, named::OBJECT_SIZE) {
+        Ok(mapped) => mapped,
+        Err(error) => return failed(error),
+    };
+    // SAFETY: shm_object mapped OBJECT_SIZE bytes, shared, writable,
+    // aligned to a page.
+    let object = unsafe { &*memory.cast::<named::Object>() };
+    if made {
+        named::publish(object, asked.value, &SharedWaits);
+    } else if named::await_ready(object, &SharedWaits, named::READY_PATIENCE_NS).is_err() {
+        shm_unmap(memory, named::OBJECT_SIZE);
+        return failed(EAGAIN);
+    }
+    // 3. The table again: what changed while it was not held decides.
+    let kept = with_names(|names| -> Result<*mut Semaphore, c_int> {
+        if UNLINKS.load(Ordering::Relaxed) != unlinks {
+            // A sem_unlink of ours meanwhile (of this name or another):
+            // the object may be the one unlinked, even one made here
+            // just before it. Kept under no name, so a later sem_open
+            // maps again rather than find it; sem_close finds it by its
+            // address.
+            return names.insert_unnamed(memory as usize).map(|()| memory.cast()).map_err(table_errno);
+        }
+        // No unlink of ours: another thread of ours may have opened the
+        // name meanwhile - then both mapped the one object the name has
+        // (even when this one made it: the other opened what this one
+        // had just made), and the name keeps one address, the first's,
+        // with one more open; this mapping is given back. One entry per
+        // name. (An unlink by another program meanwhile is not seen
+        // here: a race between programs, theirs to order - as it would
+        // be with the lock held, since /shm is not under it.)
+        if let Some(address) = names.open_again(name).map_err(table_errno)? {
+            return Ok(address as *mut Semaphore);
+        }
+        names.insert(name, memory as usize).map(|()| memory.cast()).map_err(table_errno)
+    });
+    match kept {
+        Ok(sem) if sem.cast::<u8>() == memory => Ok(sem),
+        Ok(sem) => {
+            shm_unmap(memory, named::OBJECT_SIZE);
+            Ok(sem)
+        }
+        Err(error) => {
+            shm_unmap(memory, named::OBJECT_SIZE);
+            Err(error)
+        }
+    }
+    .unwrap_or_else(failed)
 }
 
 /// One close of a semaphore sem_open gave: unmapped at its last.
@@ -318,7 +371,10 @@ pub extern "C" fn sem_close(sem: *mut Semaphore) -> c_int {
     }
 }
 
-/// The name removed: programs that have it open keep it.
+/// The name removed: programs that have it open keep it - this one
+/// too, under the address sem_open gave, until sem_close; but the name
+/// leaves this process's table (semopen-2), so a later sem_open of it
+/// maps again and gets the object made under it since, not the old one.
 ///
 /// # Safety
 /// `name` is null or a NUL-terminated string.
@@ -327,7 +383,20 @@ pub unsafe extern "C" fn sem_unlink(name: *const c_char) -> c_int {
     // SAFETY: the caller's promise.
     let Some(bytes) = (unsafe { name_bytes(name) }) else { return fail(EINVAL) };
     match named::check_name(bytes) {
-        Ok(name) => shm_unlink(name).map_or_else(fail, |()| 0),
+        Ok(name) => {
+            let unlinked = shm_unlink(name);
+            // ENOENT: someone else unlinked it first, so an entry here
+            // under the name is just as stale - forgotten too.
+            if matches!(unlinked, Ok(()) | Err(ENOENT)) {
+                with_names(|names| {
+                    names.forget(name);
+                    // Counted even with no entry here: a sem_open of this
+                    // process mapping right now may have the old object.
+                    UNLINKS.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            unlinked.map_or_else(fail, |()| 0)
+        }
         Err(error) => fail(name_errno(error)),
     }
 }
