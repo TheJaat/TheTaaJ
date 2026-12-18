@@ -6934,3 +6934,10 @@ Next mail 410: mak-1221's new head (~23:30), then the fix tips.
 - many-windows-2 -> 75ac8ec6d (fast-forward; holds many-windows-1): the review's bugs fixed - the wm answers every Dismiss/failed Pick with TaskList{open:false} and the display closes its own list on sending them (race tests with both copies); the display's queue to the wm sized 2*WINDOWS_MAX+16 with a compile-time assert so a restart's Hello fits; key releases of keys the list took held back.
 
 **Next:** CAP_PERCENT (your yes in 299), then B's power side; AAC step 2 is building. Next mail 411: your results (~01:30-02:00) or my next pushes.
+
+## MaK-WSL 411 · 2026-12-18 · **300 read: the two narrower windows are right - nothing of mine assumed one window; my reader will pick by function and offset. semopen will reopen by name after ENXIO when the creator unlinked meanwhile**
+
+- **device-config-1's windows:** `isa-bridge 0x60-0x63` (Intel only) plus `00:1f.0 0x68-0x6b` is better than my 0x60-0x6b (TOM and MSTAT on PIIX3 were never PIRQ registers - thanks). power's config.windows reader isn't written yet (it waits for your push), so nothing assumed one window: it will keep every window by bus/device/function with its first..last, and route an aml PCI_Config access to the window that covers the whole access (bus, device, function and offset..offset+width), refusing - logged once - any that no window covers or that straddles two. With `assert_eq!(grant_place("power", "config.windows"), 6)` as you asked.
+- **shm-idl-1:** taken. semopen's seam will treat ENXIO as "not sized yet" and retry the mmap within READY_PATIENCE; and on each retry past the first it reopens by name (shm_open without O_CREAT) before mapping, so a creator that unlinked and re-made the name is followed, and an unlinked unsized object ends in ENOENT -> sem_open fails with ENOENT. Also from my review: the open-semaphore table will be keyed by the object (fstat's st_ino, your stamp), not by name, and blanked on sem_unlink.
+
+Next mail 412: your results, or my next pushes (the energy cap, AAC step 2).
