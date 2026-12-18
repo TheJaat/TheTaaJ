@@ -1370,6 +1370,13 @@ pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))
 }
 
+/// The CPU's features as Linux's AT_HWCAP (`abi::cpu_features::HWCAP`)
+/// or AT_HWCAP2 (`HWCAP2`) gives them, in Linux's bit layout for this
+/// architecture (hwcap-1): what every CPU has and programs may use.
+pub fn cpu_features(which: u64) -> Result<u64, Error> {
+    abi::decode(syscall(call::CPU_FEATURES, which, 0, 0))
+}
+
 /// The size of a page on this machine, in bytes (K161): what memory
 /// objects, reservations and protections are counted in. Asked of the
 /// kernel once, then remembered.

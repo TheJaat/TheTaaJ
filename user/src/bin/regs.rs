@@ -309,6 +309,26 @@ fn id_registers() -> bool {
         (isar0 == isar0_again, "the same answer twice"),
         (afr0 == 0, "a register not shown reads 0"),
     ];
+    // And CPU_FEATURES (hwcap-1), Linux's AT_HWCAP: what the registers
+    // just read say, in Linux's bits - FP 0, ASIMD 1, AES 3, SHA2 6,
+    // CRC32 7, CPUID 11 - and never SVE (22), PACA or PACG (30, 31).
+    let hwcap = taaj::cpu_features(abi::cpu_features::HWCAP).unwrap_or(0);
+    let hwcap2 = taaj::cpu_features(abi::cpu_features::HWCAP2);
+    let bit = |n: u32| hwcap >> n & 1 == 1;
+    let hwcap_checks = [
+        (bit(0) && bit(1) && bit(11), "HWCAP's FP, ASIMD and CPUID set"),
+        (bit(3) == (field(isar0, 4) >= 1), "HWCAP's AES as ISAR0 says"),
+        (bit(6) == (field(isar0, 12) >= 1), "HWCAP's SHA2 as ISAR0 says"),
+        (bit(7) == (field(isar0, 16) >= 1), "HWCAP's CRC32 as ISAR0 says"),
+        (!bit(22) && !bit(30) && !bit(31), "HWCAP without SVE or pointer authentication"),
+        (hwcap2.is_ok() && taaj::cpu_features(2).is_err(), "HWCAP2 there, a third word refused"),
+    ];
+    for (held, what) in hwcap_checks {
+        if !held {
+            taaj::println!("[regs] FAILED: CPU_FEATURES: not {what} (HWCAP {hwcap:#x}, HWCAP2 {hwcap2:?}, ISAR0 {isar0:#x})");
+            return false;
+        }
+    }
     for (held, what) in checks {
         if !held {
             taaj::println!("[regs] FAILED: the ID registers: not {what} (PFR0 {pfr0:#x}, ISAR0 {isar0:#x}, ISAR1 {isar1:#x}, AFR0 {afr0:#x})");
@@ -316,6 +336,7 @@ fn id_registers() -> bool {
         }
     }
     taaj::println!("[regs] ID registers read from the program: PFR0 {pfr0:#x}, ISAR0 {isar0:#x} (AES {}, SHA2 {}), ISAR1 {isar1:#x}; hidden fields 0", field(isar0, 4), field(isar0, 12));
+    taaj::println!("[regs] CPU_FEATURES: HWCAP {hwcap:#x}, HWCAP2 {:#x}, as the ID registers say", hwcap2.unwrap_or(0));
     true
 }
 
