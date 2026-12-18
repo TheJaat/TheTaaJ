@@ -177,6 +177,14 @@ pub struct Thread {
     /// attributes ask, GATE_GO once given, GATE_DROP if the kernel would
     /// not - then it ends without running a line of the program's.
     gate: AtomicU32,
+    /// 1 while pthread_create still touches the record after starting
+    /// its thread (the kernel number stored, the gate opened or closed
+    /// and woken), 0 once it never will again. The thread may end - and
+    /// another thread's free_ended or pthread_join reach for the record
+    /// - before that: neither frees it while this is 1, so the creator
+    /// never writes or wakes freed memory (the independent review of
+    /// threads-sched-1; `kernel`'s store had the same window before).
+    creator: AtomicU32,
 }
 
 const GATE_WAIT: u32 = 1;
@@ -214,6 +222,7 @@ impl Thread {
             signal_slot: 0,
             signals_wait: AtomicU32::new(0),
             gate: AtomicU32::new(0),
+            creator: AtomicU32::new(0),
         }
     }
 }
@@ -705,7 +714,7 @@ fn free_ended() {
         let mut detached = DETACHED.lock();
         // SAFETY: a detached record lives until this frees it.
         let (gone, left): (Vec<_>, Vec<_>) =
-            detached.0.iter().partition(|&&t| unsafe { (*t).running.load(Ordering::Acquire) } == 0);
+            detached.0.iter().partition(|&&t| unsafe { (*t).running.load(Ordering::Acquire) == 0 && (*t).creator.load(Ordering::Acquire) == 0 });
         detached.0 = left;
         gone
     };
@@ -1114,6 +1123,9 @@ pub unsafe extern "C" fn pthread_create(
     if level.is_some() {
         record.gate = AtomicU32::new(GATE_WAIT);
     }
+    // Cleared once this function has touched the record for the last
+    // time after starting its thread (`creator`'s comment).
+    record.creator = AtomicU32::new(1);
     let thread = Box::into_raw(record);
     let Some((area, layout, tp)) = tls_area(thread) else {
         // SAFETY: just made, never shared; this unmaps its stack too.
@@ -1152,7 +1164,13 @@ pub unsafe extern "C" fn pthread_create(
         Ok(id) => {
             // SAFETY: the record lives until the thread is joined.
             unsafe { (*thread).kernel.store(id, Ordering::Release) };
-            let Some(level) = level else { return 0 };
+            // The last touch of the record: from here it may be freed.
+            // SAFETY: still held by `creator` until this store.
+            let done = || unsafe { (*thread).creator.store(0, Ordering::Release) };
+            let Some(level) = level else {
+                done();
+                return 0;
+            };
             // Its policy given while it waits at the gate (begin): POSIX's
             // pthread_create fails with EPERM if the policy may not be
             // given, and the thread must not have run the program's code.
@@ -1163,6 +1181,7 @@ pub unsafe extern "C" fn pthread_create(
             if given == 0 {
                 gate.store(GATE_GO, Ordering::Release);
                 let _ = taaj::futex_wake(gate, 1);
+                done();
                 return 0;
             }
             // Not given: the thread ends at its gate; freed as a detached
@@ -1173,6 +1192,7 @@ pub unsafe extern "C" fn pthread_create(
             }
             gate.store(GATE_DROP, Ordering::Release);
             let _ = taaj::futex_wake(gate, 1);
+            done();
             given
         }
         Err(_) => {
@@ -1262,6 +1282,13 @@ pub unsafe extern "C" fn pthread_join(thread: usize, result: *mut *mut c_void) -
     while running.load(Ordering::Acquire) != 0 {
         let _ = taaj::futex_wait_ns_once(running, 1, 0);
         pthread_testcancel(); // cancelled while waiting (J59)
+    }
+    // Its creator may not have finished with the record yet (`creator`'s
+    // comment): a few instructions, unless it was preempted - so yield
+    // rather than wait on a word the creator would have to wake.
+    // SAFETY: a joinable thread's record lives until it is joined.
+    while unsafe { (*record).creator.load(Ordering::Acquire) } != 0 {
+        taaj::yield_now();
     }
     if !result.is_null() {
         // SAFETY: the caller's promise; the record is still there.
