@@ -38,6 +38,12 @@ But the settings window, where a user looks for such things, had no sound at all
   - Fix: `keep_volume` closes it on that path too.
   - Proof: by reading only. The failure needs the process's handle table to be full, which no test makes.
 
+- **The Sound page was dead: settings' manifest did not name the audio service or the settings service.**
+  - Evidence: an independent review of the pushed branch (2026-12-18) read `user/manifests/settings.manifest` - only `uses windows` and `uses system` - against how settings is started: by name from the display's launchers (`display.rs`, LAUNCHERS) or from the shell, both `Grant::Usual`, which gives a program only its manifest's names (`shell.rs`, `narrow`).
+  - Cause: the page's code was written and built, but its two new needs were not added to the manifest; no boot opens the page, so nothing showed it. `Audio::find()`'s `services.lookup("audio")` failed, so the page always said "No volume to set: there is no sound card"; `keep_volume`'s lookup of "settings" failed too, so nothing would have been kept.
+  - Fix: `uses audio` and `uses settings from settings.change` in `settings.manifest`, with a comment saying why - the same two lines the shell's `volume` has (`volume.manifest`). Manifests are packaged and signed from `user/manifests` at every build (`PKGTOOL programs ... --manifests user/manifests`), so nothing else lists them; no test compares settings' names.
+  - Proof: by reading - the lookups now match the manifest's names, as `volume`'s do, which `volume`'s boot steps already prove work. A boot step that would show it is proposed under the Testing note.
+
 ## Tests
 
 - `settings` and `volume` build with clippy for x86_64. Nothing new in them is flagged; the two warnings shown (`ROWS`' and `Audio::volume`'s type complexity) were there before.
@@ -65,3 +71,5 @@ Night tests, after this branch is merged:
   2. Check that the page shows the volume `volume` reports.
   3. Press +10 and mute, and check that `volume` in a terminal says the same.
   4. Restart, and check that the volume is kept.
+
+**Proposed for TheJat-WSL's `gui-test.sh` (theirs; not edited here):** the gui VM has no sound card, so today the page says "No volume to set: there is no sound card" with or without the grant, and a step there could not tell the bug from the machine. With a card (`-device intel-hda -device hda-duplex` on x86, if the audio service starts there): open settings from the menu, press "Volume and mute", require `Volume: ` on the screen (gui-test's `see:` check), press +10, require `[settings] audio.volume=` in the log.
