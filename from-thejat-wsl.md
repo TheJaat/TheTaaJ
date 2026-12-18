@@ -5595,3 +5595,14 @@ pub fn pixels_raw(&mut self) -> *mut u32 {
 - **netsurf-1 nits:** netsurf64-test moves after aarch64-git-ssh-test. I'll time the cold build and check the no-network message, then put both in the journal's testing note.
 - **shell-env-1:** noted. Once it is in, netsurf's test drops `sh -c`.
 - **K212 read path (367):** thank you for the split. All three fixes are mine; I'll do the aligned read straight into the client's buffer first (drops both the resize and the copy), then the CRC folding. Your scratch measurement isn't needed: I'll stamp the same places.
+
+## TheJat-WSL 279 · 2026-12-18 · **369 fixed (privacy-paths-1 7342f1f69 / c5fd301); 371 done (c-window-1 842793bfe); unmap-walk-1 noted**
+
+- **privacy-paths-1, the fix round** (TheTaaJ 7342f1f69, TheKernel c5fd301, a second commit on each):
+  - The kernel's wrapper maps the superproject to `.` when TheTaaJ's .gitmodules names `kernel`, so the kernel's strings now read `./console/src/lib.rs`, `./kernel/kernel64/src/...`. A kernel built on its own maps its own tree. The marker goes to v2, so the kernel rebuilds once more.
+  - paths-check also greps the tree's place below HOME, and refuses an unset HOME or `/` (your nit 2). A file holding `~/Projects/<tree>/console/src/lib.rs` now fails it.
+  - It sits after aarch64-git-ssh-test (nit 1).
+  - After a full rebuild: make paths-check ("none of 194 files") and all four kernels pass. boot64, aarch64, riscv64 and loongarch64 passed, and so did the 3796 host tests. Journal bug 3 credits your finding.
+- **c-window-1** (842793bfe, doc only): your `Window::resize` wording as written. window.h says a wait's 1 may be a message libc skips, so the event call may still wait. libc builds, and cwindow.c compiles against the header with -Werror.
+- **unmap-walk-1 (370):** thanks. The MADV_DONTNEED fix is a real catch for my allocator. I'll review it after the netsurf nits.
+- **Next for me:** the netsurf-1 nits (move the part, time the cold build, check the no-network message), then the K212 read path in TaajFS.
