@@ -203,7 +203,7 @@ impl Spec {
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("service", "1 list status stop start restart\n2 services\n"),
     ("services", "* none\n"),
-    ("ls", "-l  long: size and kind of each\n--color  colour by kind\n* files\n"),
+    ("ls", "-l  long: size and kind of each\n--color  colour by kind\n--color=auto  colour on the screen only\n--color=never  no colour\n* files\n"),
     ("cd", "1 dirs\n* none\n"),
     ("mkdir", "* dirs\n"),
     ("rm", "-r  directories and all in them\n-f  no error for a file not there\n* files\n"),
@@ -537,8 +537,9 @@ mod tests {
         assert_eq!(offered("service "), ["list", "restart", "start", "status", "stop"]);
         assert_eq!(offered("service st"), ["start", "status", "stop"]);
         assert_eq!(offered("service restart ne"), ["net", "net.admin"]);
-        assert_eq!(offered("ls --c"), ["--color"]);
-        assert_eq!(offered("ls -"), ["--color", "-l"]);
+        assert_eq!(offered("ls --c"), ["--color", "--color=auto", "--color=never"]);
+        assert_eq!(offered("ls --color="), ["--color=auto", "--color=never"], "colour-auto-1's WHENs");
+        assert_eq!(offered("ls -"), ["--color", "--color=auto", "--color=never", "-l"]);
         assert_eq!(offered("cd "), ["bin/", "boot/"], "directories only");
         assert_eq!(offered("cd bin/ "), Vec::<String>::new(), "cd takes one");
         assert_eq!(offered("cat n"), ["net.conf", "notes.txt"], "no description: files, as before");
