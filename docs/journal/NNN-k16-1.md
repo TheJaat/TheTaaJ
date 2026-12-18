@@ -47,16 +47,45 @@ Writes a client had been told were done (a FLUSH answered) were never at risk. W
 
 ## Bugs
 
-None found in this change. The review of the diff checked three things:
+The first review of the diff checked three things, all found closed:
 - **The lost wake-up** (closed by THREAD_INTERRUPT's order).
 - **A double shutdown at power-off** (closed by `Shut`). Without it NVMe would have reset its controller just to shut it down again.
 - **ahci's threads** (it joins them before ending).
+
+An independent review of the whole branch (2026-12-18, code read, nothing booted) then found four bugs, fixed in the second commit:
+
+1. **The drain spun at full speed.**
+   - *Evidence:* read in `serve_queued`. Once stopping with commands in flight, the loop waited with `stop::wait_until`. Its `waited` looks at `asked()` before any system call, so it answered `Stop` at once, and `Ok(_) => continue` went round again: 100% of a CPU until the last command ended or hit the driver's limit. The disk's interrupt lines were never taken, so a shared INTx pin stayed held throughout. That was one spinning thread per disk (each AHCI disk has one), at shutdown, while other services use their grace.
+   - *Cause:* the wait that ends on SIGTERM was used after SIGTERM had already been seen.
+   - *Fix:* when stopping, the wait is `object_wait_until` on the disk's lines and the once-a-second deadline. It restarts if interrupted, and so also takes up the THREAD_INTERRUPT the TERM left latched.
+   - *Proof:* by reading. Tonight's power64/ahci64/nvme64 run the path; a spin would show in their time.
+2. **The TERM could interrupt nobody (store-buffer race).**
+   - *Evidence:* read. `on_term` stored ASKED (Release), then loaded the slots (Acquire); `serve_here` CAS'd its slot, then loaded ASKED. Release/Acquire lets each store pass the later load, so both sides could miss the other: x86's store buffer allows it, AArch64 and RISC-V more so. The serving thread then waits with no interrupt latched and no deadline (sdhci, usbstorage idle), init's grace runs out, SIGKILL follows, no flush. The window is only at start-up.
+   - *Cause:* the wrong memory orders for a Dekker-style handshake.
+   - *Fix:* SeqCst on the slot's CAS, ASKED's store and both loads, which rules out the both-miss outcome. A comment says why.
+   - *Proof:* by the memory model (sequential consistency has no execution where both loads miss).
+3. **The entry did not keep the FP/vector registers.**
+   - *Evidence:* the kernel's `signals.rs` says the entry must save them (they are not in its context), and libc's `__taaj_signal_entry` does. `taaj_stop_entry` called compiled Rust without saving them. Today's `on_term` would not touch them, but any compiler choice there (a vector copy or compare) would have corrupted the interrupted code's registers silently. Also on x86: the direction flag was left as the program had it, though compiled code expects it clear.
+   - *Fix:* each entry now saves around the call:
+     - x86_64: `cld`, then fxsave64/fxrstor64 of 512 bytes (x87, MXCSR, XMM0-15: everything the baseline x86-64 targets use);
+     - AArch64: q0-q31 with FPSR and FPCR (528 bytes, as libc does);
+     - RISC-V (rv64gc, lp64d): f0-f31 and FCSR (272 bytes).
+   - *Proof:* each architecture's build disassembled. On x86 the entry reads `cld; mov rbx,rsi; and rsp,-16; sub rsp,0x200; fxsave64; call; fxrstor64; ... syscall`; the AArch64 and RISC-V builds hold the q-register and FCSR saves.
+4. **ahci's code dropped the other disks' results.**
+   - *Evidence:* read. The other disks' threads only printed their `serve_queued` code, so a second disk whose shutdown failed (6) still let the process end 0.
+   - *Fix:* each thread keeps the worst code in an atomic (`fetch_max`). The process ends with the main disk's failure, or else the worst of the others.
+   - *Proof:* by reading; built.
+
+The review's other points, checked and left as they are:
+- the latched THREAD_INTERRUPT after a TERM is taken up by the restarting waits that follow (and, since fix 1, by the drain's wait); `taaj::sleep` and `taaj::call` are not called after a TERM;
+- requests still queued in a channel at the TERM are not answered (fs sees PeerClosed). No acknowledged write is lost.
 
 ## Tests
 
 - The five disk drivers (blk, nvme, ahci, sdhci, usbstorage) build with `cargo clippy --release`. None of its 25 warnings falls on a changed line or in `stop.rs`; all are older.
 - blk and usbstorage build for AArch64 and RISC-V too.
 - The entry disassembled in the x86_64 and AArch64 builds of blk: context kept, stack aligned, the call, SIGNAL_RETURN (37).
+- After the review's fixes: the five drivers build again (x86_64, no new warnings); blk and usbstorage for AArch64 and RISC-V. The x86_64, AArch64 and RISC-V entries were disassembled and hold their FP saves.
 - taaj has no host tests. `Shut` and the stop path are proved only by boots (below).
 
 ## What is still missing

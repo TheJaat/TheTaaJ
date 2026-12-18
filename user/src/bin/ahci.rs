@@ -615,6 +615,11 @@ fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt
     }
     let (mut main, (writers, readers)) = disks.remove(0);
     let mut served = alloc::vec::Vec::new();
+    // The other disks' threads' codes, the worst kept (the review of
+    // k16-1): a second disk whose shutdown at SIGTERM failed (6) made the
+    // process end 0 all the same, as only the main disk's code was
+    // returned.
+    static OTHERS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
     for (sata, (writers, readers)) in disks {
         let moved = Moved(sata);
         match taaj::thread::spawn(move || {
@@ -622,6 +627,7 @@ fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt
             let port = moved.0.disk.port();
             let code = block_service::serve_queued(&mut moved.0, "ahci", writers, readers);
             println!("[ahci] the disk on port {port} is no longer served ({code})");
+            OTHERS.fetch_max(code, core::sync::atomic::Ordering::SeqCst);
         }) {
             Ok(thread) => served.push(thread),
             Err(error) => println!("[ahci] no thread for a disk: {error:?}"),
@@ -632,5 +638,6 @@ fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt
     for thread in served {
         thread.join();
     }
-    code
+    // The main disk's failure first; else any other's.
+    if code == 0 { OTHERS.load(core::sync::atomic::Ordering::SeqCst) } else { code }
 }

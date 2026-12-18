@@ -925,6 +925,19 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
                 crate::yield_now();
                 continue;
             }
+            // Stopping, with commands in flight (a deadline is then set):
+            // only the disk's lines and the deadline are waited for, by a
+            // wait that restarts if interrupted. `stop::wait_until` would
+            // answer Stop at once every time round - the loop then spun
+            // at full speed until the last command ended, and never took
+            // its interrupt lines (the review of k16-1). The restarting
+            // wait also takes up the THREAD_INTERRUPT the TERM may have
+            // left latched.
+            (_, Some(deadline)) if stopping => match crate::object_wait_until(&waiting[..count], deadline) {
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
+                Err(_) => return 6,
+            },
             // SIGTERM ends the wait (`crate::stop`): seen at the top.
             (_, Some(deadline)) => match crate::stop::wait_until(&waiting[..count], deadline) {
                 Ok(crate::stop::Waited::Ready(n)) => n,
