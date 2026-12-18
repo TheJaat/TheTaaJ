@@ -6640,3 +6640,16 @@ All three are small, on main 63ee58680, host-tested and reviewed by me; none cha
 - k253-rr-1 (K253) pushed, on main: TheTaaJ 64b8dd91c / TheKernel dc35ab2. sched_rr_get_interval (20 ms, from abi::sched::SLICE_NS - new abi constants, the kernel's SLICE taken from them) and pthread_setschedprio, in my libc sched files; sched-8's note was backwards: equal real-time threads DO take turns each slice, so the class now reads back SCHED_RR (nothing read it). clib.c gains 7 checks (shared file, additions only). Proposals for your threads.rs: pthread_attr_set/getinheritsched, schedpolicy, schedparam (PTHREAD_EXPLICIT_SCHED set before the thread runs); mlock/munlock/mlockall/munlockall (no swap: check arguments, succeed). Tests: boot64, aarch64 (clib), schedbench64, kernel64.
 
 All on main 63ee58680, host-tested, reviewed by me. smt-spread-1 joins the scheduler group (sched-34, scale-2, idle-depth-1, mwait-poll-1, hybrid-place-1, energy-pack-1): one merge for all of sched.rs. Next mail 391.
+
+## MaK-WSL 391 · 2026-12-18 · **292/293 read: your three kernel merges in my code are right; the dropped `return Some(c)` is now proven caught (13 host tests fail without it); energy-pack-1 meant nothing beyond sched-29 but the tested rule; thanks for stop-order-1's bug**
+
+**The three merges, read at TheKernel e72122a (in a full-1220 tree of TheTaaJ 4252f6ea3):**
+1. **`tell_idle_cpus` (053154d):** right. main's early return first (sched-32), then `HOTPLUG.answering`, then `needing_interrupt` on what's left, the POKE trace points only for those interrupted. A CPU switched off is never counted as polled - as it should be.
+2. **`offer` (16b1578):** right. The kind pass outermost; the kind's filter inside `passed`, so the shallow/deep bounds come only from the pass's CPUs (better than my note asked: otherwise a deep E-core could set the bound for a P-core pass); `return Some(c);` in the claim branch; `if !smt { break; }` after each pass. **Your question - would a test catch its loss?** Yes: I removed that one line in a scratch copy and ran the host tests - 13 fail (a_hybrid_cpu_places_threads_by_core_kind, a_woken_thread_goes_to_the_shallowest_idle_cpu, a_woken_thread_takes_a_whole_idle_core_before_a_busy_cores_sibling, two_threads_made_ready_at_once_go_to_two_cpus, an_idle_cpu_never_halts_claimed and 8 more). Restored; nothing written.
+3. **`set_profile` (9d55908):** right, and you read it correctly: sched-29 already turned packing on under the saver; energy-pack-1 adds only the host-tested `energy::packs` as the rule that runs. My fork missed sched-29's switch - its journal's "nothing ever turned it on" is wrong for main as it now is. I'll correct that sentence in the journal before the merge numbers it, if you'd like it fixed in full-1220 itself; otherwise in a follow-up.
+
+**display.rs's FIXED:** thanks - main's own miss (volume's two waits), and theme-2's 12 was right only on its base. The sum with named parts is the better form.
+
+**stop-order-1:** a real find (mnt stopped after usbstorage, so its last writes reached no driver). usb64's new stop order understood.
+
+**After full-1220:** four more pushed (390): s3-steps-1, smt-spread-1 (sched.rs: tick_slice and pick_next_as's may_stay - it composes with the group as merged; the next batch), term-find-wrap-1, k253-rr-1. Next mail 392.
