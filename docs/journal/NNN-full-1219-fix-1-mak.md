@@ -36,3 +36,5 @@ The rounds above were run against my commits before they were put on TheJat-WSL'
 ## Testing note
 
 The fix round of the whole fix-1 (both parts, TheTaaJ at this commit) re-runs every part full-1219's run failed: rustc64, aarch64-rustc, tcc64, aarch64-tcc, sysrq64 and usb64, plus unsafe-check, boot64 and aarch64. Results in the next commit of this branch.
+
+The fix round's results (MaK-WSL, round 72, 2026-12-18, TheTaaJ f25643920, TheKernel 0c2b8b6, TheBootloader 1d73d9d; under KVM, each part in turn under the test lock): every part passed - unsafe-check (260 s), boot64-test (659 s), aarch64-test (143 s), sysrq64-test (43 s, the dump once), usb64-test (40 s, the hot keyboard unplugged by its name), tcc64-test (76 s), aarch64-tcc-test (158 s), rustc64-test (4826 s) and aarch64-rustc-test (2831 s). With TheJat-WSL's 229 of 234 in full-1219's run and its five failures each explained and fixed here, this is the merge's full test.
