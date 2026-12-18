@@ -274,6 +274,37 @@ pub fn zoomed(place: &Place, face: Face, (glyph_width, glyph_height): (usize, us
     Place { face, baseline, ..refit(place, width, height, max_columns, max_rows) }
 }
 
+/// The least grid a kept size must leave at start (K272, term-13's "Not
+/// done"): a shell's prompt and a command on one line, and a few lines of
+/// what it said - or, if the window is smaller than that in the bitmap
+/// font, what the bitmap font gives it, since less is never asked of a
+/// vector face than of the default one.
+pub const FIT_COLUMNS: usize = 40;
+pub const FIT_ROWS: usize = 10;
+
+/// The face a terminal starts in when `face` was kept (K272): `face`
+/// itself if it leaves at least `FIT_COLUMNS` x `FIT_ROWS` (or the bitmap
+/// font's grid, if that is smaller) in `place`, else the largest of
+/// ZOOM_SIZES below it that does, else the bitmap font. A size kept on a
+/// big screen would otherwise start on a small one - or in a small
+/// window - with a cell or two (`refit` keeps at least one), the prompt
+/// cut and nothing readable. Only the start is fitted: the kept setting
+/// stays the user's, for the next start on the bigger screen, and
+/// Ctrl+plus still goes as far as asked.
+pub fn fitting(place: &Place, face: Face, glyph: (usize, usize), max_columns: usize, max_rows: usize) -> Face {
+    let Face::Vector(kept) = face else { return face };
+    let bitmap = zoomed(place, Face::Bitmap, glyph, max_columns, max_rows);
+    let (least_columns, least_rows) = (FIT_COLUMNS.min(bitmap.columns), FIT_ROWS.min(bitmap.rows));
+    let fits = |size: u32| {
+        let at = zoomed(place, Face::Vector(size), glyph, max_columns, max_rows);
+        at.columns >= least_columns && at.rows >= least_rows
+    };
+    if fits(kept) {
+        return face;
+    }
+    ZOOM_SIZES.iter().rev().copied().filter(|&size| size < kept).find(|&size| fits(size)).map_or(Face::Bitmap, Face::Vector)
+}
+
 /// What a link is (K274).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Link {
@@ -1340,6 +1371,44 @@ mod tests {
         // Never no cell, never more than the grid holds.
         assert_eq!((refit(&place, 5000, 5000, 160, 60).columns, refit(&place, 5000, 5000, 160, 60).rows), (1, 1));
         assert_eq!(refit(&place, 1, 1, 160, 60).columns, 160);
+    }
+
+    #[test]
+    fn a_kept_size_too_big_for_the_window_starts_smaller() {
+        let glyph = (5, 8);
+        let grid = |place: &Place, face: Face| {
+            let at = zoomed(place, face, glyph, 160, 60);
+            (at.columns, at.rows)
+        };
+        // A big screen: every size fits, kept as it was.
+        let big = place_on(1920, 1080).unwrap();
+        for size in ZOOM_SIZES {
+            assert_eq!(fitting(&big, Face::Vector(size), glyph, 160, 60), Face::Vector(size), "{size} on 1920x1080");
+        }
+        assert_eq!(fitting(&big, Face::Bitmap, glyph, 160, 60), Face::Bitmap);
+        // A small screen: 48 leaves too little; the largest that fits is
+        // chosen, and the next size up does not fit.
+        let small = place_on(640, 480).unwrap();
+        let (c, r) = grid(&small, Face::Vector(48));
+        assert!(c < FIT_COLUMNS || r < FIT_ROWS, "48 px must not fit 640x480: {c}x{r}");
+        let Face::Vector(chosen) = fitting(&small, Face::Vector(48), glyph, 160, 60) else { panic!("a vector size fits 640x480") };
+        assert!(chosen < 48);
+        let (c, r) = grid(&small, Face::Vector(chosen));
+        assert!(c >= FIT_COLUMNS && r >= FIT_ROWS, "{chosen}: {c}x{r}");
+        let up = ZOOM_SIZES.iter().copied().find(|&size| size > chosen).unwrap();
+        let (c, r) = grid(&small, Face::Vector(up));
+        assert!(c < FIT_COLUMNS || r < FIT_ROWS, "{up} should not fit: {c}x{r}");
+        // A size that fits is never made smaller.
+        assert_eq!(fitting(&small, Face::Vector(10), glyph, 160, 60), Face::Vector(10));
+        // A window smaller than the least: no more is asked than the
+        // bitmap font gives; if no vector size gives that, the bitmap font.
+        let tiny = window(12, 3, 5, 8, 1);
+        let (bc, br) = grid(&tiny, Face::Bitmap);
+        assert!(bc < FIT_COLUMNS && br < FIT_ROWS);
+        let started = fitting(&tiny, Face::Vector(48), glyph, 160, 60);
+        let (c, r) = grid(&tiny, started);
+        assert!(c >= bc && r >= br, "{started:?}: {c}x{r} against the bitmap's {bc}x{br}");
+        assert_eq!(started, Face::Bitmap, "at scale 1 no vector size is as small as the 5x8 font");
     }
 
     fn link(text: &str, column: usize) -> Option<(String, Link)> {
