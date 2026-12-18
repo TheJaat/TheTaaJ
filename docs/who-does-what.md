@@ -339,6 +339,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-17: `fuzz-stops-1` on `call-reply-1` - the fuzzer's children all slept in SLEEP_UNTIL (K24, never listed as a waiting call) and were stopped at 2 s, making ~100 of their 3000 calls, since entry 128; it and three other waits listed: seeds 1-100 from 0 to 97 children making all their calls (both machines), 400 more children with no kernel failure; `trace` works again (the log right asked for, K111) (journal NNN-fuzz-stops-1) | `fuzz-stops-1` |
 | MaK-WSL, 2026-12-17: `fuzz-stops-1`, the review's commit (TheJat-WSL's mail 250) - `abi::call::LAST` kept by abi's own test at the highest call number, fuzz's guard naming it; fuzz-test.sh fails below 90 in 100 children making all their calls, and names the call they stood still in (fuzz reruns the first stopped seed traced); proved by taking SLEEP_UNTIL out of WAITING (journal NNN-fuzz-stops-1) | `fuzz-stops-1` |
 | MaK-WSL, 2026-12-18: `battery-panel-1` from `main` (K159's last part, unmerged) - the desktop's panel shows the batteries' charge and the source (BAT, AC, LOW at 10%) left of the clock, from `power.watch`; a desktop PC's panel unchanged. Needs `uses ... power.watch` in `display.service` (TheJat-WSL's). Journal `NNN-battery-panel-1.md` |
+| TheJat-WSL, 2026-12-18: `battery-panel-uses-1` on `battery-panel-1` (unmerged) - display.service uses power.watch, so the panel's battery shows (MaK-WSL's ask, mailbox 387); gui64, power64, boot64 passed | `battery-panel-uses-1` |
 
 ### Now: TheJat-WSL
 

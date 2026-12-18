@@ -19,12 +19,13 @@ grant crashes read write
 grant hold send receive
 # Its names, last (startup handle 10): settingsd's "settings.change",
 # where reduce motion is kept (K231, `desktop.reduce-motion`) - read and
-# watched as the display starts, written when the user changes it.
+# watched as the display starts, written when the user changes it. And
+# the power service's watch (K159): the panel's battery and source.
 grant names send
 # The file chooser's requests (K279), startup handle 11: programs' requests
 # for a file, passed on with a channel for each.
 grant chooser.out send
-uses settings.change
+uses settings.change power.watch
 serves display screen send delegable
 serves windows windows.out send
 watch display.ping.tx ping 200
