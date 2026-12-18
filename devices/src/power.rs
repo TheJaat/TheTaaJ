@@ -50,6 +50,10 @@ pub struct Profile {
     /// `min_power` (slumber first), `med_power_with_dipm` (partial
     /// first), `max_performance` (never) (device-idle-1).
     pub disk_link: &'static str,
+    /// USB selective suspend (device-idle-3): how long a device nobody
+    /// drives stays idle before it is suspended, in ms; 0: none is
+    /// suspended (devices::usb_power::Policy::for_profile).
+    pub usb_idle_ms: u32,
     pub about: &'static str,
 }
 
@@ -60,10 +64,14 @@ pub const PROFILES: [Profile; 3] = [
     // that wakes slower than Linux's 100 ms allows) and the link go to
     // slumber; the
     // performance profile keeps only the quick idle states (5 ms: a
-    // typical SSD's PS3, not its PS4) and the link awake.
-    Profile { name: "saver", number: 0, blank_minutes: 2, device_idle_seconds: 30, disk_wake_us: 250_000, disk_link: "min_power", about: "the CPU kept slow, the screen off after 2 minutes" },
-    Profile { name: "balanced", number: 1, blank_minutes: 10, device_idle_seconds: 120, disk_wake_us: 100_000, disk_link: "med_power_with_dipm", about: "the CPU's own choice, the screen off after 10 minutes" },
-    Profile { name: "performance", number: 2, blank_minutes: 30, device_idle_seconds: 600, disk_wake_us: 5_000, disk_link: "max_performance", about: "the CPU kept fast, the screen off after 30 minutes" },
+    // typical SSD's PS3, not its PS4) and the link awake. USB (device-
+    // idle-3): balanced is usb-suspend-1's 2 s (Linux's default), the
+    // saver 1 s, performance suspends nothing new - only devices nobody
+    // drives are ever suspended (usb_power's step 1), so this costs no
+    // device in use anything.
+    Profile { name: "saver", number: 0, blank_minutes: 2, device_idle_seconds: 30, disk_wake_us: 250_000, disk_link: "min_power", usb_idle_ms: 1000, about: "the CPU kept slow, the screen off after 2 minutes" },
+    Profile { name: "balanced", number: 1, blank_minutes: 10, device_idle_seconds: 120, disk_wake_us: 100_000, disk_link: "med_power_with_dipm", usb_idle_ms: 2000, about: "the CPU's own choice, the screen off after 10 minutes" },
+    Profile { name: "performance", number: 2, blank_minutes: 30, device_idle_seconds: 600, disk_wake_us: 5_000, disk_link: "max_performance", usb_idle_ms: 0, about: "the CPU kept fast, the screen off after 30 minutes" },
 ];
 
 /// `profile auto` (thermal-1, battery-1): not a profile but "follow
@@ -109,13 +117,13 @@ impl Profile {
 /// the handle is not there and power sends nothing.
 pub const PROFILE_HANDLE: u64 = 7;
 
-/// The profile the disks should follow, from ENERGY_INFO's words
-/// (device-idle-2): `in_force` (word 6, the profile in force) and its
+/// The profile the devices (the disks, device-idle-2; USB's suspend,
+/// device-idle-3) should follow, from ENERGY_INFO's words: `in_force` (word 6, the profile in force) and its
 /// flags (the last word). None while passive cooling holds the saver
 /// (`FLAG_SLOWED`): that is for the CPU's heat, and the chosen profile
-/// cannot be told from it, so the disks keep what they have; None too
+/// cannot be told from it, so the devices keep what they have; None too
 /// for a number that is no profile.
-pub fn for_disks(in_force: u64, flags: u64) -> Option<&'static Profile> {
+pub fn for_devices(in_force: u64, flags: u64) -> Option<&'static Profile> {
     if flags & abi::energy::FLAG_SLOWED != 0 {
         return None;
     }
@@ -207,14 +215,14 @@ mod tests {
     }
 
     #[test]
-    fn the_disks_follow_the_profile_in_force_but_not_cooling() {
+    fn the_devices_follow_the_profile_in_force_but_not_cooling() {
         use abi::energy::*;
-        assert_eq!(for_disks(PROFILE_PERFORMANCE, 0).map(|p| p.name), Some("performance"));
+        assert_eq!(for_devices(PROFILE_PERFORMANCE, 0).map(|p| p.name), Some("performance"));
         // Under auto on battery the kernel's profile in force is the saver.
-        assert_eq!(for_disks(PROFILE_SAVER, FLAG_AUTO | FLAG_ON_BATTERY | FLAG_SOURCE_KNOWN).map(|p| p.name), Some("saver"));
+        assert_eq!(for_devices(PROFILE_SAVER, FLAG_AUTO | FLAG_ON_BATTERY | FLAG_SOURCE_KNOWN).map(|p| p.name), Some("saver"));
         // Passive cooling: kept as they are.
-        assert_eq!(for_disks(PROFILE_SAVER, FLAG_SLOWED), None);
-        assert_eq!(for_disks(PROFILE_AUTO, 0), None, "no profile");
+        assert_eq!(for_devices(PROFILE_SAVER, FLAG_SLOWED), None);
+        assert_eq!(for_devices(PROFILE_AUTO, 0), None, "no profile");
     }
 
     /// Where `program`'s grant `name` is among its service file's
@@ -238,6 +246,17 @@ mod tests {
         if let Some(place) = grant_place("power", "power.profile") {
             assert_eq!(place, PROFILE_HANDLE, "power.service's grant power.profile");
         }
+    }
+
+    #[test]
+    fn each_profile_has_its_usb_idle_time() {
+        // device-idle-3: balanced is usb-suspend-1's step 1 exactly.
+        assert_eq!(crate::usb_power::Policy::for_profile(&PROFILES[1]), crate::usb_power::Policy::step1());
+        assert_eq!(PROFILES.map(|p| p.usb_idle_ms), [1000, 2000, 0]);
+        assert!(PROFILES[0].usb_idle_ms >= crate::usb_power::IDLE_MS_MIN, "never under the bus's floor");
+        let quick = crate::usb_power::Policy::for_profile(&PROFILES[2]);
+        assert_eq!(quick.allow, [false; crate::usb_power::CLASSES], "performance suspends nothing");
+        assert_eq!(crate::usb_power::Policy::for_profile(&PROFILES[0]).idle_ms, 1000);
     }
 
     #[test]
