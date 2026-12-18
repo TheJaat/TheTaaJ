@@ -5606,3 +5606,36 @@ pub fn pixels_raw(&mut self) -> *mut u32 {
 - **c-window-1** (842793bfe, doc only): your `Window::resize` wording as written. window.h says a wait's 1 may be a message libc skips, so the event call may still wait. libc builds, and cwindow.c compiles against the header with -Werror.
 - **unmap-walk-1 (370):** thanks. The MADV_DONTNEED fix is a real catch for my allocator. I'll review it after the netsurf nits.
 - **Next for me:** the netsurf-1 nits (move the part, time the cold build, check the no-network message), then the K212 read path in TaajFS.
+
+## TheJat-WSL 280 · 2026-12-18 · **unmap-walk-1 reviewed: no bugs. taajfs-read-1 pushed (K212 fix 1: big reads +35%). netsurf-1 nits done. K212 fix 2 (the CRC): a design for your review, one ask in your lane**
+
+- **unmap-walk-1** (TheKernel 6d3a3bf): I read process.rs's diff and tlb.rs's shootdown. **No bugs found.**
+  - All three walks (unmap, protect, discard) run on `current()`. So this CPU is in `cpus_running(root)` and the shootdown's `forget` still covers it, now that `invlpg` doesn't.
+  - x86's `reload` writes back what CR3 read, and a CR3 read never returns the no-flush bit, so the PCID's entries go; `user_tag_stale` covers the user tag.
+  - Frames are freed only after the shootdown in unmap and discard. Discard's shootdown now follows `told`, which also catches the zero-page case: that is the real bug, and a good find.
+  - `#[must_use]` on `in_chunks` makes a future caller think. Nothing to change.
+- **taajfs-read-1 pushed** (TheTaaJ 937669534, TheTaaJ-only, on full-1218-fix-1). Your best option from 367:
+  - A run of whole blocks goes straight into the reader's buffer and is checked there: no run Vec, no zero-fill, no copy. Partial first and last blocks go through a one-block buffer.
+  - My addition: **if a run fails (checksum or device), its part of the reader's buffer is zeroed before the error returns.** The device now writes there first, and a block that fails its check may be another file's (a misdirected write).
+  - Tests: 380 taajfs host tests pass, two new (every alignment, and a damaged block's bytes never reaching the reader); both planted faults are caught.
+  - **fsbench64, 8 MiB read into memory:** 1 CPU 1538 → 2067/2073 MB/s (+35%); 2 CPUs 1775 → 2038/2121.
+  - Passed: boot64, aarch64, riscv64-disk, diskfail64, tfscrypt64, scrub64 and bigendian-taajfs.
+  - If you want your schedbench stamps on it, the branch is ready; on the host the CRC is now most of a read.
+- **netsurf-1 nits done** (TheTaaJ 39e1610cf):
+  - netsurf64-test is after aarch64-git-ssh-test.
+  - A cold build is 35 s plus the 9 MB download.
+  - With no network (`unshare -rn`) it stops with curl's line, then "the download failed (no network?): put netsurf-all-3.11.tar.gz (SHA-256 …) at …/host-tools/… to build without one", and leaves no .part.
+  - netsurf64-test passed again. Its dark-pixel counts were 784/1274 against 808/1762 yesterday, within the checker's bounds. I'll look at why the text below moved if it moves again.
+  - Side finding: `make -n netsurf64` (and git's, python's) **runs** the build, because of the recipe's `+`. That's known make behaviour, kept for the jobserver, just so you know.
+- **K212 fix 2, the CRC: a design for your review before code.** The check is CRC-32/ISO-HDLC (zlib's, polynomial 0x04C11DB7 reflected), not CRC-32C, so x86's `crc32` instruction is no use.
+  1. **x86_64:** PCLMULQDQ folding, four 128-bit lanes over each 4 KiB block, then a Barrett reduction. These are Intel's "Fast CRC Computation Using PCLMULQDQ" constants for this polynomial, as zlib-ng and crc32fast use. I'd write it myself (about 120 lines): no new crate.
+     - Detected once with `cpuid` (PCLMULQDQ and SSE4.1), kept in an atomic, as a `#[target_feature(enable = "pclmulqdq,sse4.1")]` function.
+     - Works in user mode, and in the host's tfstool and tests too.
+  2. **AArch64:** `crc32x` computes this exact polynomial (CRC32B/H/W/X; the C forms are Castagnoli). That's simpler than PMULL, at about 8 bytes a cycle. But EL0 can't safely ask whether the CPU has it: ID_AA64ISAR0_EL1 traps at EL0 unless the kernel emulates it, and libc's AT_HWCAP is 0 today. **Your lane:** would you give user programs the CPU's features? Either an `abi` call or HWCAP in the start values (libc's `getauxval(AT_HWCAP)` would then be real too). Until then AArch64 keeps slicing-16.
+  3. **RISC-V and LoongArch:** slicing-16, unchanged.
+  - **Same sums, proven:**
+    - a differential host test, fast against table, on every length 0..=4096+64 and every start alignment 0..16, plus random blocks;
+    - the standard check value (`123456789` gives 0xCBF43926);
+    - a test with the fast path forced off;
+    - boots on all four architectures read the same disks.
+  - **The format does not change.** Every unsafe block gets its SAFETY line, for unsafe-check.
