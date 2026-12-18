@@ -306,16 +306,63 @@ pub fn table_name(number: u32) -> String {
 /// On an x86-64 CPU with PCLMULQDQ (asked once, by `cpuid`) the sum is
 /// folded sixteen bytes at a time by carry-less multiplication instead
 /// (taajfs-crc-1, K212): the same sums again - `clmul`'s tests compare
-/// the two ways over every length to 600 bytes and every alignment.
-/// Not on a soft-float x86-64 target (x86_64-unknown-none, which
-/// rustc64-test compiles taajfs for): there SSE is off, and rustc
-/// refuses to turn it on for one function - the tables do it all.
+/// the two ways over every length to 600 bytes and every alignment. On
+/// an AArch64 CPU with the CRC32 instructions (asked once, from
+/// ID_AA64ISAR0_EL1) it is summed eight bytes an instruction (crc32x-1):
+/// the host cannot run those, so `block_check_agrees` is run on
+/// TheTaaJ (fsbench, in fsbench64-test's AArch64 boots). Not on a
+/// soft-float x86-64 target (x86_64-unknown-none, which rustc64-test
+/// compiles taajfs for): there SSE is off, and rustc refuses to turn it
+/// on for one function - the tables do it all.
 pub fn block_check(block: &[u8]) -> u32 {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(sum) = clmul::block_check(block) {
         return sum;
     }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(sum) = crc32x::block_check(block) {
+        return sum;
+    }
     block_check_tables(block)
+}
+
+/// Which way `block_check` sums on this CPU: "PCLMULQDQ", "crc32x", or
+/// "tables".
+pub fn block_check_way() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if clmul::available() {
+        return "PCLMULQDQ";
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crc32x::available() {
+        return "crc32x";
+    }
+    "tables"
+}
+
+/// Whether `block_check` gives the tables' sum for every length from 0
+/// to 600 bytes, at every alignment from 0 to 15, of bytes that look
+/// random: Err((length, start)) of the first that does not. For a
+/// program to run on a CPU the host tests cannot (crc32x-1: fsbench on
+/// AArch64); the host's own tests do the same for x86-64.
+pub fn block_check_agrees() -> Result<(), (usize, usize)> {
+    let mut data = [0u8; 616];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for byte in data.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *byte = x as u8;
+    }
+    for start in 0..16 {
+        for length in 0..=600 {
+            let piece = &data[start..start + length];
+            if block_check(piece) != block_check_tables(piece) {
+                return Err((length, start));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `block_check` through the tables alone, on every CPU.
@@ -541,6 +588,78 @@ mod clmul {
                 assert_eq!(check(&long), crate::partition::crc32(&long));
             }
         }
+
+        #[test]
+        fn the_self_test_passes_and_names_the_way() {
+            assert_eq!(super::super::block_check_agrees(), Ok(()));
+            let way = super::super::block_check_way();
+            assert_eq!(way, if super::available() { "PCLMULQDQ" } else { "tables" });
+        }
+    }
+}
+
+/// CRC-32 (the reflected 0x04C11DB7) by AArch64's CRC32 instructions,
+/// optional in ARMv8.0 and required from ARMv8.1 (crc32x-1): CRC32X
+/// sums eight bytes, CRC32B one - the same polynomial as the tables,
+/// with no inversion of its own.
+#[cfg(target_arch = "aarch64")]
+mod crc32x {
+    use core::arch::aarch64::{__crc32b, __crc32d};
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    /// What ID_AA64ISAR0_EL1 said: 0 not asked yet, 1 CRC32, 2 none.
+    /// Two threads asking at once both ask and both store the same.
+    static FOUND: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn available() -> bool {
+        match FOUND.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let isar0: u64;
+                // SAFETY: a read of ID_AA64ISAR0_EL1 into a register,
+                // touching no memory, stack or flags. At EL0 it traps,
+                // and the kernel answers it - TheTaaJ's (id-regs-1:
+                // the fields a program may act on, at the lowest any
+                // CPU has) as Linux's does - and goes on at the next
+                // instruction.
+                unsafe {
+                    core::arch::asm!("mrs {}, ID_AA64ISAR0_EL1", out(reg) isar0, options(nomem, nostack, preserves_flags));
+                }
+                // CRC32, bits 16 to 19: 1 or more, the instructions are there.
+                let yes = (isar0 >> 16) & 0xF >= 1;
+                FOUND.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    /// The sum of `block`, or None if this CPU cannot.
+    pub(super) fn block_check(block: &[u8]) -> Option<u32> {
+        if !available() {
+            return None;
+        }
+        // SAFETY: `available` saw the CRC32 instructions in
+        // ID_AA64ISAR0_EL1.
+        Some(!unsafe { sum(0xFFFF_FFFF, block) })
+    }
+
+    /// The running sum `crc` (not inverted) carried over `bytes`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the CRC32 instructions.
+    #[target_feature(enable = "crc")]
+    unsafe fn sum(mut crc: u32, bytes: &[u8]) -> u32 {
+        let mut eights = bytes.chunks_exact(8);
+        for eight in &mut eights {
+            let word = u64::from_le_bytes([eight[0], eight[1], eight[2], eight[3], eight[4], eight[5], eight[6], eight[7]]);
+            crc = __crc32d(crc, word);
+        }
+        for &byte in eights.remainder() {
+            crc = __crc32b(crc, byte);
+        }
+        crc
     }
 }
 

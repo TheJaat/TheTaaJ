@@ -316,6 +316,17 @@ fn in_memory() -> Result<(), (&'static str, FileError)> {
 
 fn all(files: &Files) -> i64 {
     let started = taaj::monotonic_ns();
+    // The block check's fast way, on a CPU the host tests cannot run
+    // (crc32x-1: AArch64's CRC32 instructions): its sums against the
+    // tables', before anything is timed.
+    let way = taajfs::format::block_check_way();
+    match taajfs::format::block_check_agrees() {
+        Ok(()) => println!("fsbench: the block check by {way}: the tables' sum at every length to 600 bytes and alignment to 15"),
+        Err((length, start)) => {
+            eprintln!("fsbench: FAILED - the block check by {way} disagrees with the tables: {length} bytes from {start}");
+            return 1;
+        }
+    }
     if let Err(error) = files.make_directory("fsbench") {
         return failed("making fsbench", error);
     }
