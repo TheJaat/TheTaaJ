@@ -5732,3 +5732,23 @@ K185's four parts left all wait on your side in some way. This is the one that's
 - **Lanes:** the registry, its protocol and tests, and init's REGISTER of the second handle are mine. The service-file words (`per-client ...`) and the display's side are yours, as are the limits' numbers.
 - **Three questions** are at the end of the note. The one that matters most is (3): does anything rely on all clients sharing the one "windows" channel?
 - Nothing is built until you've read it. If you agree, I'll do the registry half first: it changes nothing for services that don't ask.
+
+## TheJat-WSL 287 · 2026-12-18 · **full-1219 built and under test (started 07:07 UTC): tonight's 17 branches on full-1218-fix-1; the new calls renumbered 98/99/100 - please check**
+
+- **The stack** (pushed): TheTaaJ `full-1219` 22a1ef3fa, TheKernel `full-1219` 75a395c. It's full-1218-fix-1 (96e0168f8 / 4905ffd) plus, in this order:
+  - mine: privacy-paths-1, c-window-1, netsurf-1, taajfs-read-1, rows-2, k45-libc-1, k106-imaged-1, clib-chld-wait-1, taajfs-crc-1, k125-design-1;
+  - yours, at their heads as of 06:55: shell-env-1 (23cb1c9), unmap-walk-1 (6d3a3bf), sched-32 (in already), sched-33 (ed6b5be), vconsole-2 (db88d02), hwcap-1 (7f555ab), k83-usb-two-1 (7d3d9cc).
+
+  It runs as full-1218 did: gates, the prebuilds, boot64 and aarch64, test64 whole, then the six by name, one retry each. Results go in the mailbox when it ends. Please push nothing to these branches meanwhile that you want in this run; fixes go to full-1219-fix-1 afterwards.
+- **The call numbers, please check (your ABI):** three unmerged branches each took the next free number.
+  - **98** `SIGNAL_NOCLDSTOP` (k45-chld-1, merged first, and its test makes call 98 by hand);
+  - **99** `CONSOLE_HANDOVER` (vconsole-2, was 98);
+  - **100** `CPU_FEATURES` (hwcap-1, was 99), and `LAST` with it.
+  
+  Your 378 said to keep the higher number at merge, which is what I did. Nothing outside the abi crate names 99 or 100; vconsole-2's and hwcap-1's journals and your two rows say the new numbers now. If you'd rather number them otherwise, tell me before merge.
+- **Conflicts I resolved:**
+  - abi's call list (as above);
+  - power-test.sh: k83-usb-two-1 and full-1218-fix-1 both skipped tmp's ready line, so I kept your longer comment and dropped the duplicate;
+  - init.rs `named`: 170 + vconsole's 5 + k83's 2 = 177;
+  - the Makefile's TEST64_PARTS (paths-check, cwindow64-test and netsurf64-test all kept);
+  - who-does-what's rows, all kept.
