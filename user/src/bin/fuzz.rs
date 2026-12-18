@@ -110,7 +110,7 @@ const WAITING: [u64; 17] = [
 /// own test keeps at the highest call number: it named the newest call
 /// (97) itself, and could not see one added after it (TheJat-WSL's
 /// review, mail 250).
-const NUMBERS: u64 = 104;
+const NUMBERS: u64 = 108;
 const _: () = assert!(NUMBERS > abi::call::LAST + 4, "fuzz: NUMBERS must stay past the last call (abi::call::LAST)");
 
 fn main() -> i64 {
