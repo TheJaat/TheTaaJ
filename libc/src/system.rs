@@ -379,6 +379,7 @@ const SC_NPROCESSORS_CONF: c_int = 83;
 const SC_NPROCESSORS_ONLN: c_int = 84;
 const SC_GETPW_R_SIZE_MAX: c_int = 70;
 const SC_HOST_NAME_MAX: c_int = 180;
+const SC_TTY_NAME_MAX: c_int = 72;
 
 /// The longest name gethostname gives, without its zero (utsname's 65
 /// bytes, less it).
@@ -403,6 +404,11 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
             Err(_) => 1,
         },
         SC_HOST_NAME_MAX => HOST_NAME_MAX,
+        // The room ttyname_r needs, with its zero: glibc's 32, more
+        // than "/dev/tty", the one name it gives (unix.c). CPython's
+        // os.ttyname asks it whenever there is a ttyname_r (cmake-2
+        // gave one), and did not build without it (python-tty-1).
+        SC_TTY_NAME_MAX => 32,
         // There is no user entry to need room (pwd.h): no limit, which
         // sysconf says by -1 with errno left as it was.
         SC_GETPW_R_SIZE_MAX => -1,
