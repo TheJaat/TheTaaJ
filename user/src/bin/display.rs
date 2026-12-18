@@ -537,6 +537,18 @@ struct Choice {
 /// Requests for files waiting at once, for all windows together - one
 /// per window at most.
 const CHOICES_MAX: usize = 4;
+
+/// The waits before the windows': messages, keys, windows, the link,
+/// the manager's decisions, pings, and two each for the three settings
+/// watched (a watch's changes and a read's answer): reduce motion, the
+/// screen-off time (K244) and the volume. 12: it was 10, written for two
+/// settings and left so when the volume's came - with every window open,
+/// the choosers' four and all three settings mid-read, the wait list
+/// would have overflowed its array (many-windows-1).
+const FIXED: usize = 12;
+// Every wait in one list: the kernel takes at most WAIT_HANDLES_MAX
+// (many-windows-1: WINDOWS_MAX may grow only as far as this allows).
+const _: () = assert!(FIXED + WINDOWS_MAX + CHOICES_MAX <= abi::WAIT_HANDLES_MAX as usize);
 // The chooser's answer is display message 27 (abi), as gui's chooser
 // writes it.
 const _: () = assert!(abi::display::CHOSEN == gui::chooser::CHOSEN);
@@ -1499,7 +1511,10 @@ impl Server {
             return;
         }
         let Some(frame) = self.desktop.window(id).map(|window| window.frame()) else { return };
-        let button = self.task_button(id).unwrap_or(frame);
+        // A window with no button (many-windows-1) goes to and comes
+        // from "+N", where it is in the bar.
+        let overflow = self.desktop.task_overflow().filter(|_| self.desktop.task_hidden().any(|hidden| hidden == id)).map(|(button, _, _)| button);
+        let button = self.task_button(id).or(overflow).unwrap_or(frame);
         let (from, to) = match kind {
             Kind::Open => (frame, frame),
             Kind::Minimise => (frame, button),
@@ -3247,6 +3262,14 @@ impl Server {
                                 draw_task(&mut region, button, window.title(), focus == Some(id), window.minimised, attention, theme, -area.x, -area.y);
                             }
                         }
+                        // The windows with no button (many-windows-1):
+                        // "+N" in the bar's last place - marked if any of
+                        // them asks for attention (K126).
+                        if let Some((button, hidden, _)) = desktop.task_overflow().filter(|(button, _, _)| !button.clip(&area).is_empty()) {
+                            let attention = desktop.task_hidden().any(|id| clients.iter().flatten().any(|client| client.id == id && client.attention));
+                            let label = format!("+{hidden}");
+                            draw_task(&mut region, button, label.as_bytes(), false, false, attention, theme, -area.x, -area.y);
+                        }
                     }
                     for window in desktop.stack() {
                         // Put away (K40): not drawn.
@@ -3698,11 +3721,6 @@ fn main() -> i64 {
         Client(usize),
         Choice(usize),
     }
-    // The waits before the windows': messages, keys, windows, the link,
-    // the manager's decisions, pings, and two each for the two settings
-    // watched (a watch's changes and a read's answer): reduce motion and
-    // the screen-off time (K244).
-    const FIXED: usize = 10;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {

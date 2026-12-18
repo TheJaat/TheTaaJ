@@ -73,10 +73,13 @@ use gfx::Rect;
 use crate::protocol::TITLE_MAX;
 
 /// The most windows at once. Was 8: a ninth program found "no room for
-/// another window" (the user's list of gaps, 2026-12-08). Each costs
-/// the server a slot, a mapping of its pixels and a handle waited on
-/// (6 of its own + 32, well inside WAIT_HANDLES_MAX's 256).
-pub const WINDOWS_MAX: usize = 32;
+/// another window" (the user's list of gaps, 2026-12-08); then 32; 128
+/// since many-windows-1. Each costs the server a slot, a mapping of its
+/// pixels, ~1.6 KiB (its held keys: 200 KiB for all) and a handle in the
+/// display's one wait - with its own 12 and the choosers' 4, 144 of the
+/// 256 a wait takes (abi::WAIT_HANDLES_MAX; display.rs checks the sum
+/// when it is built).
+pub const WINDOWS_MAX: usize = 128;
 /// The frame's border, all round, in pixels.
 pub const BORDER: u32 = 1;
 /// The title bar's height.
@@ -108,6 +111,11 @@ pub const CASCADE_STEP: i32 = 32;
 /// The task bar's buttons (K40): at most this wide, this far apart.
 pub const TASK_WIDTH: u32 = 180;
 pub const TASK_GAP: u32 = 8;
+/// The narrowest a task bar button gets (many-windows-1): its number and
+/// a few letters of its title (12 pixels a letter, 6 each side). With
+/// more windows than buttons this wide fit, the bar's last place shows
+/// "+N" - the windows that did not fit - instead.
+pub const TASK_MIN: u32 = 60;
 /// The panel's menu of programs to start (K119): its entries, under the
 /// system's name, each this big.
 pub const MENU_WIDTH: u32 = 200;
@@ -608,6 +616,25 @@ impl Refusal {
     }
 }
 
+/// The task bar laid out (many-windows-1): `ids[..shown]` have buttons,
+/// in the bar's order; `ids[shown..count]` do not, by number.
+#[derive(Clone, Copy)]
+struct TaskLayout {
+    ids: [Id; WINDOWS_MAX],
+    count: usize,
+    shown: usize,
+    bar: Rect,
+    width: u32,
+    gap: u32,
+}
+
+impl TaskLayout {
+    /// The bar's `n`th place.
+    fn button(&self, n: usize) -> Rect {
+        Rect::new(self.bar.x + (n as u32 * (self.width + self.gap)) as i32, self.bar.y, self.width, self.bar.height)
+    }
+}
+
 /// The screen's windows.
 pub struct Desktop {
     screen: Rect,
@@ -896,25 +923,75 @@ impl Desktop {
         Rect::new(bar.x + (bar.width + TASK_GAP) as i32, bar.y, CLOCK_WIDTH, bar.height)
     }
 
-    /// The task bar's buttons: every window's, in the order they opened
-    /// (their numbers), as wide as TASK_WIDTH or as fit.
+    /// The task bar's buttons: this desktop's windows', in the order they
+    /// opened (their numbers), as wide as TASK_WIDTH or as fit - and, when
+    /// even TASK_MIN-wide buttons would not all fit (many-windows-1), only
+    /// as many as do, the focused window's always among them.
     pub fn tasks(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
+        let layout = self.task_layout();
+        (0..layout.shown).map(move |n| (layout.ids[n], layout.button(n)))
+    }
+
+    /// The task bar's last place when not every window has a button
+    /// (many-windows-1): its rect, how many windows have no button, and
+    /// the window a press on it brings forward - the first of them
+    /// numbered after the focused window, round to the first, so that
+    /// pressing it again and again shows every one in turn.
+    pub fn task_overflow(&self) -> Option<(Rect, usize, Id)> {
+        let layout = self.task_layout();
+        let hidden = &layout.ids[layout.shown..layout.count];
+        let focus = self.focus.unwrap_or(0);
+        let next = hidden.iter().copied().filter(|&id| id > focus).min().or_else(|| hidden.iter().copied().min())?;
+        Some((layout.button(layout.shown), hidden.len(), next))
+    }
+
+    /// The windows with no button in the task bar (many-windows-1), by
+    /// number: none while every window has one.
+    pub fn task_hidden(&self) -> impl Iterator<Item = Id> + '_ {
+        let layout = self.task_layout();
+        (layout.shown..layout.count).map(move |n| layout.ids[n])
+    }
+
+    /// Where the task bar's buttons go: this desktop's windows by number,
+    /// the ones with buttons first.
+    fn task_layout(&self) -> TaskLayout {
         let bar = self.task_bar();
         // This desktop's windows (K233).
         let mut ids = [0 as Id; WINDOWS_MAX];
-        let mut shown = 0;
+        let mut count = 0;
         for window in self.stack().filter(|window| !window.away) {
-            ids[shown] = window.id;
-            shown += 1;
+            ids[count] = window.id;
+            count += 1;
         }
-        ids[..shown].sort_unstable();
-        let count = shown as u32;
+        ids[..count].sort_unstable();
+        let n = count as u32;
         // The gaps narrow as the buttons grow many: 32 windows' gaps of
         // TASK_GAP would take most of the bar (248 of a 1024 screen's
         // ~600 pixels), leaving buttons a few pixels wide.
-        let gap = if count == 0 { TASK_GAP } else { TASK_GAP.min(bar.width / (4 * count)) };
-        let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(gap * (count - 1)) / count) };
-        (0..shown).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + gap)) as i32, bar.y, width, bar.height)))
+        let gap = if n == 0 { TASK_GAP } else { TASK_GAP.min(bar.width / (4 * n)) };
+        let width = if n == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(gap * (n - 1)) / n) };
+        if width >= TASK_MIN || n == 0 {
+            return TaskLayout { ids, count, shown: count, bar, width, gap };
+        }
+        // Too many (many-windows-1): places TASK_MIN wide or more, the
+        // last for "+N". At least that one, on a bar too narrow even for
+        // two.
+        let gap = TASK_GAP;
+        let places = ((bar.width + gap) / (TASK_MIN + gap)).max(1);
+        let width = bar.width.saturating_sub(gap * (places - 1)) / places;
+        let shown = places as usize - 1;
+        // The focused window keeps a button - in the last place before
+        // "+N", if it is not among the first; the one it replaces goes
+        // to the hidden ones, which stay in number order.
+        if let Some(at) = self.focus.and_then(|focus| ids[..count].iter().position(|&id| id == focus)) {
+            if shown > 0 && at >= shown {
+                ids[shown - 1..=at].rotate_right(1);
+            }
+        }
+        if shown < count {
+            ids[shown..count].sort_unstable();
+        }
+        TaskLayout { ids, count, shown, bar, width, gap }
     }
 
     /// A window's content is now `width` x `height` (K40): its program
@@ -1151,6 +1228,9 @@ impl Desktop {
         // The task bar (K40), in the band, which no window covers (K125).
         if pressed & LEFT != 0 && self.at(x, y).is_none() {
             let task = self.tasks().find(|(_, button)| button.contains(x, y)).map(|(id, _)| id);
+            // "+N" (many-windows-1): as the button of the window it
+            // brings forward - never the focused one, which has its own.
+            let task = task.or_else(|| self.task_overflow().filter(|(button, _, _)| button.contains(x, y)).map(|(_, _, id)| id));
             if let Some(id) = task {
                 let window = *self.window(id).expect("a task is a window");
                 if window.minimised {
@@ -1570,20 +1650,123 @@ mod tests {
 
     #[test]
     fn many_windows_share_the_task_bar() {
+        // As many as get TASK_MIN-wide buttons: all of them, the gaps
+        // narrowed, not the buttons to nothing (1024-pixel screen, a
+        // 597-pixel bar: eight at 67 and gaps of 8).
         let mut d = desktop();
-        for n in 0..WINDOWS_MAX {
+        for n in 0..8 {
             d.open(b"w", 50, 50, true, Some((10 * n as i32, 100))).unwrap();
         }
         let tasks: Vec<Rect> = d.tasks().map(|(_, rect)| rect).collect();
-        assert_eq!(tasks.len(), WINDOWS_MAX);
+        assert_eq!(tasks.len(), 8);
         let bar = d.task_bar();
-        assert!(tasks.iter().all(|rect| rect.width < TASK_WIDTH && rect.x + rect.width as i32 <= bar.x + bar.width as i32));
-        // Wide enough to press, and apart: the gaps narrowed, not the
-        // buttons to nothing (32 windows on a 1024-pixel screen).
-        assert!(tasks.iter().all(|rect| rect.width >= 10), "{tasks:?}");
+        assert!(tasks.iter().all(|rect| rect.width >= TASK_MIN && rect.width < TASK_WIDTH && rect.x + rect.width as i32 <= bar.x + bar.width as i32), "{tasks:?}");
         assert!(tasks.windows(2).all(|pair| pair[0].x + pair[0].width as i32 <= pair[1].x));
+        assert_eq!(d.task_overflow(), None);
+        assert_eq!(d.task_hidden().count(), 0);
+    }
+
+    #[test]
+    fn windows_beyond_the_bar_go_behind_plus_n() {
+        // Every window there may be: seven buttons, then "+121".
+        let mut d = desktop();
+        let mut ids = Vec::new();
+        for n in 0..WINDOWS_MAX {
+            ids.push(d.open(b"w", 50, 50, true, Some((n as i32 % 500, 100))).unwrap().0);
+        }
+        let bar = d.task_bar();
+        let tasks: Vec<(Id, Rect)> = d.tasks().collect();
+        let (button, hidden, _) = d.task_overflow().expect("too many for the bar");
+        assert_eq!(tasks.len() + hidden, WINDOWS_MAX);
+        assert_eq!(tasks.len(), 7);
+        let rects: Vec<Rect> = tasks.iter().map(|&(_, rect)| rect).chain([button]).collect();
+        assert!(rects.iter().all(|rect| rect.width >= TASK_MIN && rect.x >= bar.x && rect.x + rect.width as i32 <= bar.x + bar.width as i32), "{rects:?}");
+        assert!(rects.windows(2).all(|pair| pair[0].x + pair[0].width as i32 <= pair[1].x));
+        // The first six by number, then the focused one - the last
+        // opened; the rest by number behind "+N".
+        let focus = d.focus().unwrap();
+        assert_eq!(focus, *ids.last().unwrap());
+        let shown: Vec<Id> = tasks.iter().map(|&(id, _)| id).collect();
+        assert_eq!(&shown[..6], &ids[..6]);
+        assert_eq!(shown[6], focus);
+        let behind: Vec<Id> = d.task_hidden().collect();
+        assert_eq!(behind, ids[6..WINDOWS_MAX - 1]);
         // And one more is refused.
-        assert_eq!(d.open(b"w", 50, 50, true, None).map(|(id, _)| id), Err(Refusal::Full));
+        assert_eq!(d.open(b"none", 50, 50, true, None).err(), Some(Refusal::Full));
+    }
+
+    #[test]
+    fn plus_n_shows_every_hidden_window_in_turn() {
+        let mut d = desktop();
+        let mut ids = Vec::new();
+        for _ in 0..12 {
+            ids.push(d.open(b"w", 50, 50, true, Some((300, 300))).unwrap().0);
+        }
+        // Seven buttons (the twelfth focused, in the last), "+5".
+        assert_eq!(d.task_hidden().collect::<Vec<_>>(), ids[6..11]);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let (button, _, next) = d.task_overflow().unwrap();
+            let (x, y) = (button.x + 5, button.y + 5);
+            let r = d.pointer(x, y, LEFT);
+            d.pointer(x, y, 0);
+            assert_eq!(r.focus.map(|(_, to)| to), Some(next));
+            // The one brought forward has a button now, and the focus.
+            assert_eq!(d.focus(), Some(next));
+            assert!(d.tasks().any(|(id, _)| id == next));
+            assert!(r.damage.rects().contains(&d.task_bar()));
+            seen.push(next);
+        }
+        // Round all of them by number, then back to the first - never
+        // between the same two.
+        assert_eq!(seen, [ids[6], ids[7], ids[8], ids[9], ids[10], ids[11]]);
+        let (_, _, next) = d.task_overflow().unwrap();
+        assert_eq!(next, ids[6]);
+    }
+
+    #[test]
+    fn a_minimised_window_behind_plus_n_comes_back() {
+        let mut d = desktop();
+        let mut ids = Vec::new();
+        for _ in 0..10 {
+            ids.push(d.open(b"w", 50, 50, true, Some((300, 300))).unwrap().0);
+        }
+        let hidden: Vec<Id> = d.task_hidden().collect();
+        d.minimise(hidden[0]);
+        let (button, _, next) = d.task_overflow().unwrap();
+        assert_eq!(next, hidden[0]);
+        let r = d.pointer(button.x + 5, button.y + 5, LEFT);
+        assert_eq!(r.restored, Some(hidden[0]));
+    }
+
+    #[test]
+    fn a_narrow_screen_overflows_sooner_and_stays_inside_its_bar() {
+        // 400 pixels: a 160-pixel bar - two places, the focused window's
+        // button and "+2".
+        let mut d = Desktop::new(400, 300);
+        for _ in 0..3 {
+            d.open(b"w", 50, 50, true, Some((10, 60))).unwrap();
+        }
+        let bar = d.task_bar();
+        assert_eq!(bar.width, 160);
+        let tasks: Vec<(Id, Rect)> = d.tasks().collect();
+        let (button, hidden, _) = d.task_overflow().unwrap();
+        assert_eq!((tasks.len(), hidden), (1, 2));
+        assert_eq!(tasks[0].0, d.focus().unwrap());
+        assert!(button.x + button.width as i32 <= bar.x + bar.width as i32, "{button:?} in {bar:?}");
+        assert!(tasks[0].1.x + tasks[0].1.width as i32 <= button.x);
+        // 320: a 104-pixel bar, room for one place only - "+3" alone,
+        // inside it (the focused window, too, is behind it: Alt+Tab and
+        // "+N" still reach every one).
+        let mut d = Desktop::new(320, 240);
+        for _ in 0..3 {
+            d.open(b"w", 50, 50, true, Some((10, 60))).unwrap();
+        }
+        let bar = d.task_bar();
+        assert_eq!(d.tasks().count(), 0);
+        let (button, hidden, _) = d.task_overflow().unwrap();
+        assert_eq!(hidden, 3);
+        assert_eq!(button, Rect::new(bar.x, bar.y, bar.width, bar.height));
     }
 
     #[test]
