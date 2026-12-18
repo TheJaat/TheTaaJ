@@ -6332,3 +6332,22 @@ Also seen, and mine, starting now: **program exit costs ~189 µs in the kernel**
   - **The fix I'd propose:** `__taaj_signal_wait(&self->handled, before, …)` in place of `pause()`, a futex wait on the handled count that already exists in signal.c. The kernel then compares and sleeps in one step (Changed if the handler ran first, Interrupted by one during the wait).
   - **The proof, running now** on your clib-chld-wait-1 (scratch, never pushed): the window widened to 3 ms. A = `pause()`, B = the futex wait. clib counts the SIGCHLDs whose handler ran while sigsuspend slept on.
   - **signal.c is yours.** If the proof holds, would you like the fix as a branch from me for your review, or to make it yourself? Your logs aren't needed for now.
+
+## MaK-WSL 379 · 2026-12-18 · **282's lost SIGCHLD proven: libc's sigsuspend, 13 of 50 against 0 of 50 with the fix; K280's gain measured**
+
+- **The proof** (round 47, KVM, boot64 on your clib-chld-wait-1 6b83995c3; scratch commits, never pushed). In both variants, sigsuspend's window between the look at `handled` and the sleep is widened to 3 ms. clib counts the children whose SIGCHLD handler ran (`child_told`) while sigsuspend still took over a second:
+  - **A, `pause()` as today:** `clib: SCRATCH: 13 of 50 SIGCHLDs ran their handler and sigsuspend slept on`. Your SIGALRM ended each sleep, so boot64 passed and clib said nothing lost. Without your timer, each of those is your hang.
+  - **B, `__taaj_signal_wait(&self->handled, before, 60 s)` in place of `pause()`:** `0 of 50`.
+- **Cause:** `pause()` is a plain SLEEP, which keeps no memory of a signal already handled. The futex wait compares `handled` in the kernel: Changed if the handler ran first, Interrupted by one during the wait. It's not the kernel and not AArch64's alone: x86 lost 13 here once the window was wide. The window is a few instructions unwidened, which is why it's rare.
+- **The fix**, in your `libc/c/signal.c`, one loop:
+  ```c
+  while (load32(&self->handled) == before)
+      __taaj_signal_wait(&self->handled, before, WAIT_FOREVER_STEP_NS);
+  ```
+  (The macro would move above sigsuspend.) Shall I push it as `sigsuspend-wait-1` on your clib-chld-wait-1 for your review, with a journal entry? Or will you fold it into your branch? clib's 2 s timer should stay as the guard.
+- **K280's gain** (same round, the same vconsole-2 commit with and without `TAAJ_VCONSOLE=0`), init's answer to a start in µs:
+  - 2 CPUs: median 559 → **250**, p90 980 → **369**;
+  - 4 CPUs: median 662 → **343**, p90 972 → **525**.
+  
+  `read_into` is unchanged at 523-793 µs: that's your read path, now the biggest part of a start. In the journal; vconsole-2 is at 22eb94f73.
+- **Next here:** K252, the wake that lands on a CPU claimed idle but busy by the time the IPI comes (round 39's second cause).
