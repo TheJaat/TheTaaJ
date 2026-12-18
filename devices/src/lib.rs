@@ -66,9 +66,17 @@ pub enum Kind {
     /// A device only tests have: QEMU's "edu", whose driver checks DMA
     /// through the IOMMU (K27, K80) and says how it went.
     Test,
+    /// A virtio console (K280): where the log service writes the
+    /// system's log under a hypervisor, instead of COM1.
+    Console,
 }
 
 impl Kind {
+    /// Every kind, in order: `Taken`'s counts are sized by it. Written out
+    /// by hand once as `[usize; 7]`, which a new kind (Console, K280)
+    /// overran - init panicked at its first device (vconsole-2's bug 4).
+    pub const ALL: [Kind; 8] = [Kind::Disk, Kind::Card, Kind::Usb, Kind::Gpu, Kind::Input, Kind::Audio, Kind::Test, Kind::Console];
+
     /// How many devices of this kind are driven: the first ones found.
     /// Disks: fs takes the first, and the TARGETS after it are the
     /// installer's to choose from (K12, `install.disk`, `install.disk.2`,
@@ -176,6 +184,9 @@ pub const SDHCI_DMA_PAGES: u64 = sdhci::layout::needed(256 * sdhci::BLOCK).div_c
 /// (K9) - 257 pages. A disk without NCQ uses the first 128 KiB.
 pub const AHCI_DMA_PAGES: u64 = (ahci::layout::needed_for(8) / 4096) as u64;
 
+/// vconsole's DMA memory (K280): its queue's two pages and its buffers.
+pub const VCONSOLE_DMA_PAGES: u64 = 2 + (virtio::console::SLOTS * virtio::console::SLOT_SIZE / 4096) as u64;
+
 /// The drivers, the more particular first.
 pub const DRIVERS: &[Driver] = &[
     // The virtqueue and the requests' headers - 36 KiB - then room for
@@ -249,6 +260,17 @@ pub const DRIVERS: &[Driver] = &[
     // 16 KiB (user/src/bin/vsound.rs, `DMA_NEEDED`). Modern only: vsound
     // refuses a version 1 device, with a message.
     Driver { name: "vsound", kind: Kind::Audio, dma_pages: 41, matches: Match::Mmio(virtio::mmio::DEVICE_SOUND) },
+    // A virtio console (K280): its transmit queue (two pages), then
+    // eight buffers of 16 KiB (user/src/bin/vconsole.rs, DMA_NEEDED).
+    // Transitional or modern-only on PCI (the PC), modern in memory
+    // (AArch64): vconsole refuses a version 1 device, with a message.
+    Driver {
+        name: "vconsole",
+        kind: Kind::Console,
+        dma_pages: VCONSOLE_DMA_PAGES,
+        matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_CONSOLE, virtio::modern::PCI_DEVICE_CONSOLE]),
+    },
+    Driver { name: "vconsole", kind: Kind::Console, dma_pages: VCONSOLE_DMA_PAGES, matches: Match::Mmio(virtio::mmio::DEVICE_CONSOLE) },
     // QEMU's teaching device, in `iommu64-test` only: a page to copy
     // through (user/src/bin/edu.rs).
     Driver { name: "edu", kind: Kind::Test, dma_pages: 1, matches: Match::PciIds(EDU_VENDOR, &[EDU_DEVICE]) },
@@ -310,12 +332,12 @@ pub fn dma_pages(driver: &str) -> Option<u64> {
 /// `Kind::most`.
 #[derive(Debug, Default)]
 pub struct Taken {
-    counts: [usize; 7],
+    counts: [usize; Kind::ALL.len()],
 }
 
 impl Taken {
     pub const fn new() -> Taken {
-        Taken { counts: [0; 7] }
+        Taken { counts: [0; Kind::ALL.len()] }
     }
 
     /// Takes one device of `kind`: its number among those of its kind
@@ -541,14 +563,42 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_can_be_taken_as_often_as_it_is_driven() {
+        // Kind::ALL is every kind, each at its own place: a kind left out
+        // or out of order would index past Taken's counts, or share one.
+        for (place, kind) in Kind::ALL.iter().enumerate() {
+            assert_eq!(*kind as usize, place);
+        }
+        let mut taken = Taken::new();
+        for kind in Kind::ALL {
+            for number in 0..kind.most() {
+                assert_eq!(taken.take(kind), Some(number), "{kind:?}");
+            }
+            assert_eq!(taken.take(kind), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_virtio_console_is_vconsoles_on_either_bus() {
+        // K280: QEMU's virtio-serial-pci (transitional), a modern-only
+        // one, and virtio-serial-device in memory (AArch64's).
+        assert_eq!(name(for_pci(&pci(0x1af4, 0x1003, (7, 0x80, 0)))), Some("vconsole"));
+        assert_eq!(name(for_pci(&pci(0x1af4, 0x1043, (7, 0x80, 0)))), Some("vconsole"));
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_CONSOLE, 2)), Some("vconsole"));
+        let row = DRIVERS.iter().find(|row| row.name == "vconsole").unwrap();
+        assert_eq!((row.kind, row.kind.most()), (Kind::Console, 1));
+        // Its buffers and queue fit what it is given.
+        assert_eq!(row.dma_pages * 4096, 2 * 4096 + (virtio::console::SLOTS * virtio::console::SLOT_SIZE) as u64);
+    }
+
+    #[test]
     fn what_has_no_driver_gets_none() {
-        // The host bridge, a virtio console, an unknown
-        // interface version, an xHCI's class with another interface
-        // (an EHCI controller), an Intel card the driver does not know.
+        // The host bridge, an unknown interface version, an xHCI's class
+        // with another interface (an EHCI controller), an Intel card the
+        // driver does not know. (A virtio console was here until K280.)
         assert_eq!(name(for_pci(&pci(0x8086, 0x1237, (6, 0, 0)))), None);
-        assert_eq!(name(for_pci(&pci(0x1af4, 0x1003, (7, 0x80, 0)))), None);
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 3)), None);
-        assert_eq!(name(for_mmio(3, 2)), None);
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_CONSOLE, 3)), None);
         assert_eq!(name(for_pci(&pci(0x8086, 0x24cd, (0x0c, 3, 0x20)))), None);
         assert_eq!(name(for_pci(&pci(0x8086, 0xffff, (2, 0, 0)))), None);
     }

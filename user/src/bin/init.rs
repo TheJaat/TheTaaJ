@@ -1544,6 +1544,8 @@ fn main() -> i64 {
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A virtio console (K280): vconsole's, where logd writes the log.
+    let mut console_device: Option<(Device, [Handle; 3], usize)> = None;
     // QEMU's standard VGA (K217): its driver changes the screen's mode
     // when asked, and gives the new screen here.
     let mut bochs_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
@@ -1657,6 +1659,7 @@ fn main() -> i64 {
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
+                            (devices::Kind::Console, _) => console_device = Some((Device::Pci(info), kept, 2)),
                             // Inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
                         }
@@ -1727,6 +1730,7 @@ fn main() -> i64 {
                             (devices::Kind::Card, _) => card2 = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Console, _) => console_device = Some((Device::Mmio(info), kept, 2)),
                             _ => {}
                         }
                         used = true;
@@ -2227,6 +2231,17 @@ fn main() -> i64 {
         keeper.close_end("card2.in", (card2_in, card2_out), 0);
     }
     let [card2_device, card2_dma, _] = card2.map_or([0; 3], |(_, handles, _)| handles);
+    // The virtio console's (K280): its description for each new driver
+    // (after a resume too), and the channel logd writes the log on -
+    // vconsole says "ready" on it first. With no console, vconsole's end
+    // is closed: logd finds the channel's far end gone, and never takes
+    // the console from the kernel.
+    let Ok((vconsole_info_tx, vconsole_info_rx)) = keeper.pair("vconsole.info.tx") else { return 2 };
+    let Ok((vconsole_writes_tx, vconsole_writes_rx)) = keeper.pair("vconsole.writes") else { return 2 };
+    if console_device.is_none() {
+        keeper.close_end("vconsole.writes", (vconsole_writes_tx, vconsole_writes_rx), 1);
+    }
+    let [vconsole_device, vconsole_dma, _] = console_device.as_ref().map_or([0; 3], |(_, handles, _)| *handles);
     // The network service: its requests, and its channel to the
     // registry (it asks for the card's driver by name, as fs asks for
     // the disk's). When net will not run, its clients are told at once (below, `net_runs`).
@@ -2323,7 +2338,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 170] = [
+    let named: [(&str, Handle); 175] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2392,6 +2407,11 @@ fn main() -> i64 {
         ("screen.text", screen_text),
         ("admin.rx", admin_rx),
         ("init.names.tx", init_names_tx),
+        ("vconsole.device", vconsole_device),
+        ("vconsole.dma", vconsole_dma),
+        ("vconsole.info.rx", vconsole_info_rx),
+        ("vconsole.writes.rx", vconsole_writes_rx),
+        ("vconsole.writes.tx", vconsole_writes_tx),
         ("card.device", card_device),
         ("card.dma", card_dma),
         ("card.info.rx", card_info_rx),
@@ -2572,6 +2592,7 @@ fn main() -> i64 {
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
         "log" => log_memory != 0,
+        "vconsole" => console_device.is_some(),
         "linker" => linker != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
@@ -3011,6 +3032,13 @@ fn main() -> i64 {
                     let _ = taaj::close(copy);
                 }
                 return Err(error);
+            }
+        }
+        // And each new console driver (K280), after a resume too.
+        if let (Some((info, _, _)), "vconsole") = (&console_device, service.name) {
+            match info {
+                Device::Pci(info) => taaj::send(vconsole_info_tx, &info.to_bytes(), &[])?,
+                Device::Mmio(info) => taaj::send(vconsole_info_tx, &info.to_bytes(), &[])?,
             }
         }
         // And each new network card's driver - the second card's too.

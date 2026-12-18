@@ -33,6 +33,8 @@ pub const PCI_VENDOR: u16 = 0x1AF4;
 pub const PCI_DEVICE_BLOCK: u16 = 0x1001;
 /// And a network card that speaks the legacy interface.
 pub const PCI_DEVICE_NETWORK: u16 = 0x1000;
+/// A console (K280), transitional: QEMU's `virtio-serial-pci`.
+pub const PCI_DEVICE_CONSOLE: u16 = 0x1003;
 
 /// The legacy registers, as offsets into the I/O BAR.
 pub mod legacy {
@@ -201,6 +203,73 @@ pub mod mmio {
 }
 
 /// The block device: requests, and its configuration.
+/// The console (K280, `vconsole`): what TheTaaJ's log is written to
+/// under a hypervisor, a whole batch of lines per notify, where COM1
+/// costs a VM exit a byte. Without VIRTIO_CONSOLE_F_MULTIPORT, which is
+/// not offered to the device: one port, queue 0 the device's input,
+/// queue 1 its output. Only the output is used.
+pub mod console {
+    /// The device's input (keys), unused.
+    pub const QUEUE_RECEIVE: u16 = 0;
+    /// The device's output: what the guest writes.
+    pub const QUEUE_TRANSMIT: u16 = 1;
+    /// How many buffers can be in the transmit queue at once.
+    pub const SLOTS: usize = 8;
+    /// Each buffer's size: one message, whole (abi::MESSAGE_MAX).
+    pub const SLOT_SIZE: usize = 16 << 10;
+    /// What `vconsole` sends the log service once its device works: the
+    /// log service takes the console from the kernel only then.
+    pub const READY: &[u8] = b"ready";
+    /// What the log service sends to ask whether vconsole is ready - a
+    /// log service started again finds the first READY taken by the
+    /// one before. vconsole answers READY instead of writing it. A NUL
+    /// first: the log's text is never exactly this.
+    pub const ASK: &[u8] = b"\0vconsole: ready?";
+
+    /// Which transmit buffers the device holds: a slot is free until it
+    /// is put in the queue, and free again when the device gives back
+    /// the chain that `submit` named by its head descriptor.
+    #[derive(Debug, Default)]
+    pub struct Slots {
+        heads: [Option<u16>; SLOTS],
+    }
+
+    impl Slots {
+        pub const fn new() -> Slots {
+            Slots { heads: [None; SLOTS] }
+        }
+
+        /// A free slot, if there is one (the lowest).
+        pub fn free(&self) -> Option<usize> {
+            self.heads.iter().position(Option::is_none)
+        }
+
+        /// `slot` is in the queue, as the chain with head `head`.
+        pub fn given(&mut self, slot: usize, head: u16) {
+            debug_assert!(self.heads[slot].is_none(), "slot {slot} given twice");
+            self.heads[slot] = Some(head);
+        }
+
+        /// The device gave back the chain with head `head`: its slot is
+        /// free again. False if no slot was given as that head - the
+        /// device named a chain this driver never gave it.
+        pub fn returned(&mut self, head: u16) -> bool {
+            match self.heads.iter_mut().find(|h| **h == Some(head)) {
+                Some(slot) => {
+                    *slot = None;
+                    true
+                }
+                None => false,
+            }
+        }
+
+        /// How many the device holds.
+        pub fn held(&self) -> usize {
+            self.heads.iter().filter(|h| h.is_some()).count()
+        }
+    }
+}
+
 pub mod block {
     pub const SECTOR: usize = 512;
     /// Feature bit: the disk is read-only.
@@ -830,6 +899,29 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_slots_are_free_until_the_device_gives_them_back() {
+        use console::{Slots, SLOTS};
+        let mut slots = Slots::new();
+        assert_eq!((slots.free(), slots.held()), (Some(0), 0));
+        for n in 0..SLOTS {
+            let slot = slots.free().expect("a free slot");
+            assert_eq!(slot, n, "the lowest free first");
+            slots.given(slot, 100 + n as u16);
+        }
+        assert_eq!((slots.free(), slots.held()), (None, SLOTS), "all held: none free");
+        // Given back out of order: each frees its own slot.
+        assert!(slots.returned(103));
+        assert!(slots.returned(100));
+        assert_eq!((slots.free(), slots.held()), (Some(0), SLOTS - 2));
+        // A head never given, or given back twice: refused, nothing freed.
+        assert!(!slots.returned(999));
+        assert!(!slots.returned(103));
+        assert_eq!(slots.held(), SLOTS - 2);
+        slots.given(0, 200);
+        assert_eq!(slots.free(), Some(3));
+    }
 
     #[test]
     fn an_input_device_is_known_by_what_it_sends() {

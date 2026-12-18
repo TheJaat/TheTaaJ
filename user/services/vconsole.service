@@ -1,0 +1,10 @@
+# The virtio console's driver (K280): the system's log written to the
+# hypervisor a batch of lines at a time, where COM1 costs a VM exit a
+# byte. logd takes the console from the kernel once this says "ready"
+# on vconsole.writes. A service, so that it is started again after a
+# resume (power-5: a service granted DMA memory is).
+when vconsole
+grant vconsole.device none
+grant vconsole.dma read write
+grant vconsole.info.rx receive
+grant vconsole.writes.rx receive send

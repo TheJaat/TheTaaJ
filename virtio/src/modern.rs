@@ -36,6 +36,8 @@ pub const PCI_DEVICE_NETWORK: u16 = 0x1041;
 pub const PCI_DEVICE_BLOCK: u16 = 0x1042;
 pub const PCI_DEVICE_GPU: u16 = 0x1050;
 pub const PCI_DEVICE_INPUT: u16 = 0x1052;
+/// A console (K280): modern only, 0x1040 + its type (3).
+pub const PCI_DEVICE_CONSOLE: u16 = 0x1043;
 
 /// The feature every modern driver must accept, and only a modern one.
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
