@@ -14,5 +14,8 @@ grant usb2.storage.link send receive
 grant usb2.ping.rx receive
 # Always the seventh, as in usb.service.
 grant usb2.serial.link send receive
+# power's selective suspend policy (k83-usb-two-1): the eighth, as
+# usb.power.rx is usb's - the same program reads its handle 7.
+grant usb2.power.rx receive
 watch usb2.ping.tx ping 200
 priority interactive
