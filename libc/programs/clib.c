@@ -61,6 +61,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -3507,6 +3508,109 @@ static int reap_within(pid_t child)
  * Fifty children, each this program again, ending at once. Each
  * SIGCHLD is waited for two seconds at most (SIGALRM): one that never
  * comes is counted and said, and the check fails rather than hangs. */
+/* ppoll and pselect with a mask that lets SIGUSR1 in, while another
+ * thread sends it at staggered moments - before the call, as it sets
+ * the mask, as its wait begins, during the wait (ppoll-1). A handler
+ * run inside the call must end it with EINTR. Before ppoll-1, one run
+ * after the call had looked at its count of handlers and before its
+ * wait began was waited through: the call came back 0 at its timeout,
+ * the signal handled and lost to it. Most rounds miss that gap; the
+ * check is that none of 400 falls in it unseen. And none ends EINTR with
+ * no handler run: the sender thread, which blocks SIGUSR1, often takes
+ * it from the kernel itself and hands it on, and the kernel wakes every
+ * thread's wait for it - which poll took for EINTR (2 or 3 rounds in
+ * 400 before ppoll-1). */
+static volatile int race_handled;
+static int race_round, race_sent;
+static pthread_t race_waiter;
+
+static void race_on_usr1(int signal)
+{
+    (void)signal;
+    race_handled++;
+}
+
+static void *race_sender(void *unused)
+{
+    (void)unused;
+    for (int round = 1; round <= 400; round++) {
+        while (__atomic_load_n(&race_round, __ATOMIC_SEQ_CST) != round)
+            sched_yield();
+        /* 0 to 16 us after the round's start, in quarter microseconds. */
+        long long until = now_ns(CLOCK_MONOTONIC) + (round % 64) * 250LL;
+        while (now_ns(CLOCK_MONOTONIC) < until)
+            ;
+        pthread_kill(race_waiter, SIGUSR1);
+        __atomic_store_n(&race_sent, round, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+
+static void masked_wait_race(void)
+{
+    alarm(120);
+    sigset_t usr1, open, old_mask;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    struct sigaction handler = {0}, old_usr1;
+    handler.sa_handler = race_on_usr1;
+    sigaction(SIGUSR1, &handler, &old_usr1);
+    /* Blocked but in the calls: the sender thread inherits it blocked. */
+    pthread_sigmask(SIG_BLOCK, &usr1, &old_mask);
+    open = old_mask;
+    sigdelset(&open, SIGUSR1);
+    struct timespec none = {0, 0}, tenth = {0, 100 * 1000000L};
+    sigtimedwait(&usr1, NULL, &none); /* nothing left over from before */
+    race_waiter = pthread_self();
+    race_round = race_sent = 0;
+    pthread_t sender;
+    if (pthread_create(&sender, NULL, race_sender, NULL) != 0) {
+        check(0, "ppoll/pselect race: a thread to send SIGUSR1");
+        pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+        sigaction(SIGUSR1, &old_usr1, NULL);
+        return;
+    }
+    int interrupted = 0, lost = 0, late = 0, wrong = 0;
+    for (int round = 1; round <= 400; round++) {
+        int before = race_handled;
+        __atomic_store_n(&race_round, round, __ATOMIC_SEQ_CST);
+        errno = 0;
+        int result;
+        if (round % 2) {
+            result = ppoll(NULL, 0, &tenth, &open);
+        } else {
+            result = pselect(0, NULL, NULL, NULL, &tenth, &open);
+        }
+        int error = errno;
+        int ran = race_handled != before;
+        /* This round's signal sent before the next is begun. */
+        long long give_up = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+        while (__atomic_load_n(&race_sent, __ATOMIC_SEQ_CST) != round && now_ns(CLOCK_MONOTONIC) < give_up)
+            sched_yield();
+        if (ran && result == -1 && error == EINTR) {
+            interrupted++;
+        } else if (ran && result == 0) {
+            lost++; /* handled inside the call, and waited through */
+        } else if (!ran && result == 0) {
+            late++; /* sent after the call: still pending, taken here */
+            sigtimedwait(&usr1, NULL, &none);
+        } else {
+            if (wrong++ == 0)
+                printf("clib: ppoll/pselect race, round %d: %d, errno %d, the handler %s\n", round, result, error,
+                       ran ? "run" : "not run");
+        }
+    }
+    pthread_join(sender, NULL);
+    sigtimedwait(&usr1, NULL, &none);
+    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    alarm(0);
+    if (lost != 0 || wrong != 0)
+        printf("clib: ppoll/pselect race: %d interrupted, %d lost, %d late, %d otherwise\n", interrupted, lost, late, wrong);
+    check(lost == 0 && wrong == 0 && interrupted + late == 400,
+          "ppoll and pselect: a SIGUSR1 handled in the call ends it with EINTR, whenever it comes (400 rounds)");
+}
+
 static void child_signals(void)
 {
     char self[PATH_MAX];
@@ -3635,6 +3739,7 @@ int main(int argc, char **argv)
     pipes_nonblocking();
     sigwait_checks();
     child_signals();
+    masked_wait_race();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else
