@@ -2696,6 +2696,8 @@ libc-test:
 	$(LIBC_DIR)/target/sh-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/imaged.rs -o $(LIBC_DIR)/target/imaged-test
 	$(LIBC_DIR)/target/imaged-test
+	rustc --edition 2021 --test $(LIBC_DIR)/src/named.rs -o $(LIBC_DIR)/target/named-test
+	$(LIBC_DIR)/target/named-test
 	@# dlsym's and dladdr's reading of the objects' symbol tables (shlib-7).
 	rustc --edition 2021 --test $(LIBC_DIR)/src/symbols.rs -o $(LIBC_DIR)/target/symbols-test
 	$(LIBC_DIR)/target/symbols-test

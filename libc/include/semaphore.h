@@ -1,6 +1,8 @@
 /* semaphore.h - unnamed semaphores (J59, journal entry 253).
- * sem_open, sem_close and sem_unlink are there, and fail with ENOSYS:
- * TheTaaJ keeps no names every process can find yet. */
+ * sem_open, sem_close and sem_unlink check their arguments (a name is
+ * "/something" with no other '/': EINVAL; too long: ENAMETOOLONG; a
+ * value past SEM_VALUE_MAX with O_CREAT: EINVAL), then fail with ENOSYS:
+ * the memory a name stands for waits for /shm (semopen-1). */
 #ifndef _SEMAPHORE_H
 #define _SEMAPHORE_H
 
