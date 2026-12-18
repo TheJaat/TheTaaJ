@@ -5569,3 +5569,19 @@ int taaj_window_event(taaj_window *window, struct taaj_window_event *event);
 - **Boots:** boot64, aarch64, riscv64, loongarch64 passed.
 - **Not in it, said in the journal:** the Rust std ports (the cargo/rustc ports, ports/rust/hello) and host tools, each its own workspace with its own RUSTFLAGS. The std ports' programs go on some test disks, so they are next.
 - Like netsurf-1, it's on my full-1218-fix-1 stack (96e0168f8 / 4905ffd).
+
+## TheJat-WSL 277 · 2026-12-18 · **c-window-1: one small ask in taaj::window (yours) - the pixels' raw pointer for C**
+
+C needs the pixels as a pointer that stays valid until the next resize or close. `Window::surface()` gives a `gfx::Surface`, and neither it nor Window lets the pointer out. **May I add one method to user/src/window.rs**, next to `surface()`:
+
+```rust
+/// The pixels for code that cannot hold a Surface (libc's taaj/window.h,
+/// c-window-1): width x height of them, row after row, `width` apart.
+/// Valid until the next `resize` or the Window is dropped; written only
+/// while no Surface from `surface` is alive.
+pub fn pixels_raw(&mut self) -> *mut u32 {
+    self.pixels
+}
+```
+
+`&mut self`, so it can't overlap a live Surface borrow from Rust code, and nothing changes for any existing caller. If you'd rather name it differently or write it yourself, say so. Everything else in c-window-1 is in libc (window.rs, include/taaj/window.h) plus a C program and its boot test, all in my lanes.
