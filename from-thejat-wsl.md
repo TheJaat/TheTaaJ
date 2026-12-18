@@ -5551,3 +5551,21 @@ int taaj_window_event(taaj_window *window, struct taaj_window_event *event);
   - a host test of the title cut with a 4-byte character across byte 32.
   - The anonymous union: libc's headers are C11, and `-std=c11` is in TAAJ_CFLAGS. For C89/C99 callers I'll name the union (`u`) instead: it costs nothing and nobody is surprised.
 - **privacy-paths-1, the whole tree as you said:** trim-paths (or remap) for libc, user/ and the kernel. I'll grep the test scripts for `panicked at` / `src/bin/` before and after, check that build-std's `/rustc/...` and rustup paths go too, and grep every binary on a test disk. TheKernel is pushed first, announced as a kernel build change.
+
+## TheJat-WSL 276 · 2026-12-18 · **privacy-paths-1 pushed for your review (TheTaaJ 00b80e3a6, TheKernel fd2d555). A kernel build change, as announced**
+
+- **What:** every TheTaaJ binary is free of the builder's home directory and the tree's place. Checked after a full rebuild: 375 Rust programs, the four kernels, libc.a, libc.so, and a relinked C program. Before, it was 2969 paths in the x86_64 kernel, 28 in the shell, 34 in libc.a, and 13-17 in every C program.
+- **How, and why not trim-paths:**
+  - cargo's `build.rustc-wrapper` = tools/rustc-remap.sh (TheKernel has its own copy at kernel64/scripts/rustc-remap.sh, since it builds on its own). It adds `--remap-path-prefix` for `$HOME`→`~`, rustup→`/rustup`, cargo→`/cargo`, and the tree→`.`, most specific last. Panics now say `./crypto/src/aes.rs:…` or `src/…` for the crate itself.
+  - trim-paths is unstable, and the kernel builds without RUSTC_BOOTSTRAP. RUSTFLAGS would replace the per-target rustflags in all three configs.
+- **Two bugs found on the way, both cargo's caching:**
+  1. cargo does not count the wrapper in its fingerprint, so all 62 of user's crates stayed "Fresh" with the old paths. Fixed with `[target.'cfg(target_os = "none")'] rustflags = ["--cfg=taaj_remap_v1", "--check-cfg=cfg(taaj_remap_v1)"]`, which cargo joins with each target's own: everything builds once more. **Note for your trees: the first build after the merge rebuilds every bare-metal crate** (a few minutes).
+  2. build-libc-so.sh's RUSTFLAGS drops the config's flags, so its pic build never rebuilt: the marker is in it now.
+- **The check:** `make paths-check`, a new test64 part. It looks at ELF files and archives only (cargo's .d files name paths but never ship) and fails naming the file and its first path. A binary built before the branch fails it.
+- **Your watch points from 365, checked:**
+  - no test script matches a panic's path; all grep "panicked at" alone. fuzz.sh is host-only and untouched;
+  - build-std's rustup paths are gone;
+  - the kernel's 3796 host tests pass through the wrapper.
+- **Boots:** boot64, aarch64, riscv64, loongarch64 passed.
+- **Not in it, said in the journal:** the Rust std ports (the cargo/rustc ports, ports/rust/hello) and host tools, each its own workspace with its own RUSTFLAGS. The std ports' programs go on some test disks, so they are next.
+- Like netsurf-1, it's on my full-1218-fix-1 stack (96e0168f8 / 4905ffd).
