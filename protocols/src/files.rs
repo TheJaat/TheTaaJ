@@ -56,6 +56,9 @@ pub const OP_SNAPSHOT: u8 = 109;
 pub const OP_CLONE: u8 = 110;
 pub const OP_ROLLBACK: u8 = 111;
 pub const OP_USER_KEY: u8 = 113;
+pub const OP_SHM_OPEN: u8 = 114;
+pub const OP_SHM_SIZE: u8 = 115;
+pub const OP_SHM_UNLINK: u8 = 116;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1864,6 +1867,117 @@ impl<'a> UserKey<'a> {
     }
 }
 
+/// A shared memory object (J59, POSIX shm_open), by name: `name` one name, no '/' in it, in the file service's /shm - kept in memory only, gone at a restart of the machine, never on a disk. `number` 1 CREATE (made if not there, `data` its mode, u32 LE: the permission bits, the asker its owner), 2 EXCLUSIVE (with CREATE: Exists if there), 4 WRITE (to write it: its mode must let the asker; else PermissionDenied). A Described: its size (0 until a ShmSize), owner, group and mode; and, once it has a size, the object - the same one for everyone who opens the name, so writes are seen by all: mapped writable only from a handle with WRITE, which the handle carries only if WRITE was asked. NotFound without CREATE for a name not there; NoSpace past the service's limit on all of /shm. Any other service: NotSupported.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmOpen<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> ShmOpen<'a> {
+    pub const OP: u8 = 114;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(ShmOpen { name, number, data })
+    }
+}
+
+/// A shared memory object's size (J59, POSIX ftruncate on it), `number` bytes, at most 1 GiB: the object is made then, zero-filled, and given as with ShmOpen - a Written of its size, and the object. Once made, its size does not change (others may have it mapped): the same size again is Ok, another NotSupported. Only by one that may write it (PermissionDenied).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmSize<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> ShmSize<'a> {
+    pub const OP: u8 = 115;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(ShmSize { name, number, data })
+    }
+}
+
+/// A shared memory object's name removed (J59, POSIX shm_unlink): the name is free at once - a ShmOpen with CREATE makes a new object - and the object itself stays for as long as anyone holds it. Only by one that may write it (PermissionDenied); NotFound if not there.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmUnlink<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> ShmUnlink<'a> {
+    pub const OP: u8 = 116;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(ShmUnlink { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -2057,6 +2171,9 @@ pub enum Request<'a> {
     Clone(Clone<'a>),
     Rollback(Rollback<'a>),
     UserKey(UserKey<'a>),
+    ShmOpen(ShmOpen<'a>),
+    ShmSize(ShmSize<'a>),
+    ShmUnlink(ShmUnlink<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -2112,6 +2229,9 @@ impl<'a> Request<'a> {
             Clone::OP => Clone::decode(message).map(Request::Clone),
             Rollback::OP => Rollback::decode(message).map(Request::Rollback),
             UserKey::OP => UserKey::decode(message).map(Request::UserKey),
+            ShmOpen::OP => ShmOpen::decode(message).map(Request::ShmOpen),
+            ShmSize::OP => ShmSize::decode(message).map(Request::ShmSize),
+            ShmUnlink::OP => ShmUnlink::decode(message).map(Request::ShmUnlink),
             _ => None,
         }
     }
@@ -2321,6 +2441,18 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(UserKey::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::UserKey(sent)));
+        let sent = ShmOpen { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ShmOpen::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ShmOpen(sent)));
+        let sent = ShmSize { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ShmSize::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ShmSize(sent)));
+        let sent = ShmUnlink { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ShmUnlink::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ShmUnlink(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

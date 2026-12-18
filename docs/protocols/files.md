@@ -641,6 +641,45 @@ Per-user keys on the volume `name` is on (K184, k184-2), by `number`: 0 add - `d
 
 Handles, in order: answer.
 
+## ShmOpen (request 114)
+
+A shared memory object (J59, POSIX shm_open), by name: `name` one name, no '/' in it, in the file service's /shm - kept in memory only, gone at a restart of the machine, never on a disk. `number` 1 CREATE (made if not there, `data` its mode, u32 LE: the permission bits, the asker its owner), 2 EXCLUSIVE (with CREATE: Exists if there), 4 WRITE (to write it: its mode must let the asker; else PermissionDenied). A Described: its size (0 until a ShmSize), owner, group and mode; and, once it has a size, the object - the same one for everyone who opens the name, so writes are seen by all: mapped writable only from a handle with WRITE, which the handle carries only if WRITE was asked. NotFound without CREATE for a name not there; NoSpace past the service's limit on all of /shm. Any other service: NotSupported.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 114 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## ShmSize (request 115)
+
+A shared memory object's size (J59, POSIX ftruncate on it), `number` bytes, at most 1 GiB: the object is made then, zero-filled, and given as with ShmOpen - a Written of its size, and the object. Once made, its size does not change (others may have it mapped): the same size again is Ok, another NotSupported. Only by one that may write it (PermissionDenied).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 115 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## ShmUnlink (request 116)
+
+A shared memory object's name removed (J59, POSIX shm_unlink): the name is free at once - a ShmOpen with CREATE makes a new object - and the object itself stays for as long as anyone holds it. Only by one that may write it (PermissionDenied); NotFound if not there.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 116 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked), then what the request says.
