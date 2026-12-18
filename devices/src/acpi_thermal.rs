@@ -16,6 +16,16 @@
 //!     run (or, without `_PR0`, their `_PS0`); below, `_OFF` (`_PS3`).
 //!     `_AC0` is the hottest, with the most cooling.
 //!
+//! Variable-speed fans (ACPI 4.0's fan device, ACPI 6.5 11.3; fan-speed-1):
+//! a fan with `_FSL` and either `_FPS` (its performance states) or
+//! `_FIF`'s fine grain control is driven by speed, not only on and off.
+//! The active levels that list it are mapped onto its speeds: the
+//! hottest of them that is on runs it fastest, each cooler one slower,
+//! and below the coolest it runs at its slowest state (or 0 % with fine
+//! grain control) - `FanSpeeds::level` says how. `_FST` is read after
+//! each change, for the speed it really runs at. A fan without them is
+//! switched on and off as before.
+//!
 //! Each trip has a hysteresis of `HYSTERESIS` (2 K) on the way down, so
 //! a fan at its threshold does not switch on and off every reading.
 //!
@@ -251,6 +261,11 @@ pub enum Action {
     Slow(bool),
     /// A cooling device on or off.
     Fan(String, bool),
+    /// A variable-speed fan (fan-speed-1, `Policy::variable`): the
+    /// hottest of its levels that is on, as (its rank among the levels
+    /// that list it, 0 the hottest; how many levels list it) - or None,
+    /// none on. `FanSpeeds::level` turns it into `_FSL`'s argument.
+    FanSpeed(String, Option<(usize, usize)>),
 }
 
 /// What has been done so far, per zone: the policy's memory.
@@ -262,6 +277,12 @@ pub struct Policy {
     pub switching_off: bool,
     /// Each cooling device as last set: only changes are acted on.
     pub fans: Vec<(String, bool)>,
+    /// The devices driven by speed, not on and off (fan-speed-1): those
+    /// whose `read_fan_speeds` said how. Set by the caller before the
+    /// first step.
+    pub variable: Vec<String>,
+    /// Each variable-speed fan's demand as last said (`Action::FanSpeed`).
+    pub speeds: Vec<(String, Option<(usize, usize)>)>,
 }
 
 impl Policy {
@@ -302,6 +323,21 @@ impl Policy {
             }
         }
         for (fan, on) in wanted {
+            if self.variable.contains(&fan) {
+                let demand = fan_demand(&zone.active, &self.active_on, &fan);
+                match self.speeds.iter_mut().find(|(f, _)| *f == fan) {
+                    Some(known) if known.1 == demand => {}
+                    Some(known) => {
+                        known.1 = demand;
+                        out.push(Action::FanSpeed(fan, demand));
+                    }
+                    None => {
+                        self.speeds.push((fan.clone(), demand));
+                        out.push(Action::FanSpeed(fan, demand));
+                    }
+                }
+                continue;
+            }
             match self.fans.iter_mut().find(|(f, _)| *f == fan) {
                 Some(known) if known.1 == on => {}
                 Some(known) => {
@@ -316,6 +352,17 @@ impl Policy {
         }
         out
     }
+}
+
+/// Fan `fan`'s demand in `active` given which levels are on: the hottest
+/// level listing it that is on, as its rank among the levels listing it
+/// (0 the hottest) and how many list it; None if none of them is on.
+fn fan_demand(active: &[(u64, Vec<String>)], on: &[bool], fan: &String) -> Option<(usize, usize)> {
+    // `active` is hottest first (_AC0 first), so the order of the levels
+    // that list the fan is already hottest first.
+    let listing: Vec<usize> = active.iter().enumerate().filter(|(_, (_, fans))| fans.contains(fan)).map(|(x, _)| x).collect();
+    let rank = listing.iter().position(|&x| on.get(x).copied().unwrap_or(false))?;
+    Some((rank, listing.len()))
 }
 
 /// Switches cooling device `device` on or off: its `_PR0` power
@@ -353,6 +400,149 @@ pub fn fan_on(aml: &mut Interpreter, device: &str, host: &mut dyn Host) -> Optio
         all &= integer(aml, &alloc::format!("{resource}._STA"), host)? & 1 != 0;
     }
     Some(all)
+}
+
+/// One of a fan's performance states (`_FPS`, ACPI 6.5 11.3.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanState {
+    /// What `_FSL` is given for it.
+    pub control: u64,
+    /// The active level it goes with (`_ACx`'s x), or 0xFFFFFFFF: none.
+    pub trip: u64,
+    pub rpm: u64,
+    /// Tenths of a decibel, and milliwatts.
+    pub noise: u64,
+    pub milliwatts: u64,
+}
+
+/// How a variable-speed fan is driven (fan-speed-1): `_FIF` and `_FPS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanSpeeds {
+    /// `_FIF`'s fine grain control: `_FSL` takes a percent, 0..=100.
+    pub fine_grain: bool,
+    /// `_FIF`'s step size in percent (the specification's 1..=9; 1
+    /// without `_FIF`): the percents `_FSL` is given are multiples of it.
+    pub step: u64,
+    /// `_FPS`'s states, slowest first (sorted: firmware lists them in
+    /// any order).
+    pub states: Vec<FanState>,
+}
+
+impl FanSpeeds {
+    /// `_FSL`'s argument for `demand` (`Action::FanSpeed`'s): rank r of n
+    /// levels on, or None.
+    ///   - Fine grain: None is 0 %; else 100 × (n − r) / n, rounded up to
+    ///     a multiple of the step, at most 100 - one level: 100 %; three:
+    ///     100, 67 (→ 68 with a step of 2), 34.
+    ///   - States (S of them, slowest first): None is the slowest; else
+    ///     state ⌈(n − r) × (S − 1) / n⌉ - the hottest level always the
+    ///     fastest state, the coolest the slowest above the "off" one;
+    ///     with fewer states than levels several levels share one. One
+    ///     state only: that one, whatever the demand.
+    pub fn level(&self, demand: Option<(usize, usize)>) -> u64 {
+        if self.fine_grain {
+            let Some((r, n)) = demand.filter(|&(r, n)| r < n) else { return 0 };
+            let percent = (100 * (n - r) as u64).div_ceil(n as u64);
+            let step = self.step.max(1);
+            return (percent.div_ceil(step) * step).min(100);
+        }
+        let Some(slowest) = self.states.first() else { return 0 };
+        let Some((r, n)) = demand.filter(|&(r, n)| r < n) else { return slowest.control };
+        let s = self.states.len() as u64 - 1;
+        let index = (((n - r) as u64) * s).div_ceil(n as u64) as usize;
+        self.states[index.min(self.states.len() - 1)].control
+    }
+
+    /// The speed in RPM the state `_FSL` was given `control` for runs at,
+    /// if it is one of `_FPS`'s.
+    pub fn rpm(&self, control: u64) -> Option<u64> {
+        self.states.iter().find(|s| s.control == control).map(|s| s.rpm)
+    }
+}
+
+/// The integers of package `object`, or None if it is no package, has
+/// not exactly `count` items, or any of them is no integer: the fan
+/// packages of revision 0 have fixed sizes, and one of another size is
+/// a firmware this code does not understand.
+fn integers(object: &Object, count: usize) -> Option<Vec<u64>> {
+    let Object::Package(items) = object else { return None };
+    if items.len() != count {
+        return None;
+    }
+    items.iter().map(|item| if let Object::Integer(v) = item { Some(*v) } else { None }).collect()
+}
+
+/// Fan `device` as a variable-speed fan (fan-speed-1): None if it has no
+/// `_FSL` method (switched on and off, as before); Some(Err(why)) if it
+/// has one but what goes with it is missing or wrong - then also
+/// switched on and off, and the reason logged.
+pub fn read_fan_speeds(aml: &mut Interpreter, device: &str, host: &mut dyn Host) -> Option<Result<FanSpeeds, String>> {
+    if !matches!(aml.get(&alloc::format!("{device}._FSL")), Some(Object::Method(_))) {
+        return None;
+    }
+    let present = |aml: &Interpreter, name: &str| aml.get(&alloc::format!("{device}.{name}")).is_some();
+    // _FIF: Package { Revision, FineGrainControl, StepSize, LowSpeedNotificationSupport }.
+    let (fine_grain, step) = if present(aml, "_FIF") {
+        match aml.evaluate(&alloc::format!("{device}._FIF"), &[], host) {
+            Ok(object) => match integers(&object, 4) {
+                // Revision 0 is the only one there is (ACPI 6.5 11.3.1).
+                Some(words) if words[0] != 0 => return Some(Err(alloc::format!("_FIF revision {} unknown", words[0]))),
+                Some(words) => (words[1] != 0, words[2].clamp(1, 9)),
+                None => return Some(Err("_FIF is not a package of four integers".into())),
+            },
+            Err(error) => return Some(Err(alloc::format!("_FIF: {error:?}"))),
+        }
+    } else {
+        (false, 1)
+    };
+    // _FPS: Package { Revision, Package { Control, TripPoint, Speed, NoiseLevel, Power }, ... }.
+    let mut states = Vec::new();
+    if present(aml, "_FPS") {
+        let items = match aml.evaluate(&alloc::format!("{device}._FPS"), &[], host) {
+            Ok(Object::Package(items)) => items,
+            Ok(_) => return Some(Err("_FPS is not a package".into())),
+            Err(error) => return Some(Err(alloc::format!("_FPS: {error:?}"))),
+        };
+        // The revision first: 0, the only one there is (ACPI 6.5
+        // 11.3.3). Another, or none, and the states' layout is not known:
+        // the fan is better switched on and off than given wrong levels.
+        match items.first() {
+            Some(Object::Integer(0)) => {}
+            Some(Object::Integer(r)) => return Some(Err(alloc::format!("_FPS revision {r} unknown"))),
+            _ => return Some(Err("_FPS has no revision".into())),
+        }
+        for item in &items[1..] {
+            let Some(w) = integers(item, 5) else { return Some(Err("an _FPS state is not five integers".into())) };
+            states.push(FanState { control: w[0], trip: w[1], rpm: w[2], noise: w[3], milliwatts: w[4] });
+        }
+        states.sort_by_key(|s| (s.rpm, s.control));
+    }
+    if !fine_grain && states.is_empty() {
+        return Some(Err("_FSL without _FPS's states or _FIF's fine grain control".into()));
+    }
+    Some(Ok(FanSpeeds { fine_grain, step, states }))
+}
+
+/// Sets fan `device`'s speed: `_FSL (level)`.
+pub fn set_fan_level(aml: &mut Interpreter, device: &str, level: u64, host: &mut dyn Host) -> Result<(), aml::Error> {
+    aml.evaluate(&alloc::format!("{device}._FSL"), &[Object::Integer(level)], host).map(|_| ())
+}
+
+/// Fan `device`'s `_FST`: (the control it runs at, its speed in RPM -
+/// None where it does not know, 0xFFFFFFFF), or None if it does not say.
+pub fn fan_status(aml: &mut Interpreter, device: &str, host: &mut dyn Host) -> Option<(u64, Option<u64>)> {
+    if aml.get(&alloc::format!("{device}._FST")).is_none() {
+        return None;
+    }
+    let object = aml.evaluate(&alloc::format!("{device}._FST"), &[], host).ok()?;
+    let words = integers(&object, 3)?;
+    Some((words[1], (words[2] != 0xFFFF_FFFF).then_some(words[2])))
+}
+
+/// Whether `device` can be powered on at all (`_PR0` or `_PS0`): a
+/// variable-speed fan is put in D0 before its speed is set.
+pub fn fan_powered(aml: &Interpreter, device: &str) -> bool {
+    aml.get(&alloc::format!("{device}._PR0")).is_some() || aml.get(&alloc::format!("{device}._PS0")).is_some()
 }
 
 #[cfg(test)]

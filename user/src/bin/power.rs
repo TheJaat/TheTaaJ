@@ -106,6 +106,25 @@ struct ZoneWatch {
     /// Its first Notify said: a firmware that notifies on every read
     /// would otherwise be a line a second.
     notify_said: bool,
+    /// Its variable-speed fans (fan-speed-1), read at its first reading
+    /// with a temperature.
+    fan_speeds: alloc::vec::Vec<SpeedFan>,
+    /// Whether they have been read: not at a first reading without a
+    /// temperature, which steps no policy.
+    fans_read: bool,
+}
+
+/// A fan driven by speed (fan-speed-1): how, and what was last done.
+struct SpeedFan {
+    device: alloc::string::String,
+    speeds: acpi_thermal::FanSpeeds,
+    /// The level `_FSL` was last given: said once per change, as two
+    /// demands can come to one state.
+    level: Option<u64>,
+    /// Whether it may be in D0: true at the start where it can be
+    /// powered at all (as firmware left it, unknown), so the first "none
+    /// on" switches it off as an on/off fan's first step does.
+    powered: bool,
 }
 
 /// Reads the description and its handles, and gets ready.
@@ -248,7 +267,7 @@ impl Firmware {
         let now = taaj::ticks();
         let zones = acpi_thermal::zones(&aml)
             .into_iter()
-            .map(|path| ZoneWatch { path, policy: acpi_thermal::Policy::default(), passive: acpi_thermal::Passive::default(), cap_said: None, next: now, last: None, said: false, notify_said: false })
+            .map(|path| ZoneWatch { path, policy: acpi_thermal::Policy::default(), passive: acpi_thermal::Passive::default(), cap_said: None, next: now, last: None, said: false, notify_said: false, fan_speeds: alloc::vec::Vec::new(), fans_read: false })
             .collect();
         let batteries = acpi_battery::batteries(&mut aml, &mut machine);
         let adapters = acpi_battery::adapters(&mut aml, &mut machine);
@@ -804,6 +823,29 @@ impl Firmware {
                 println!("[power] thermal: {path} at {} °C{}{}{}{active}", celsius(t), trip("critical", zone.critical), trip("hot", zone.hot), trip("passive", zone.passive));
                 println!("[power] thermal: {path}: {}", zone.period_text());
             }
+            if !watch.fans_read {
+                watch.fans_read = true;
+                // Its fans driven by speed where they say how (fan-speed-1):
+                // told to the policy before its first step, so a fan is
+                // never switched both ways.
+                let mut fans: alloc::vec::Vec<&alloc::string::String> = zone.active.iter().flat_map(|(_, fans)| fans).collect();
+                fans.sort();
+                fans.dedup();
+                for fan in fans {
+                    match acpi_thermal::read_fan_speeds(&mut self.aml, fan, &mut self.machine) {
+                        None => {}
+                        Some(Ok(speeds)) => {
+                            let states: alloc::vec::Vec<alloc::string::String> = speeds.states.iter().map(|s| alloc::format!("{} RPM", s.rpm)).collect();
+                            let how = if speeds.fine_grain { alloc::format!("0-100 % in steps of {}", speeds.step) } else { states.join(", ") };
+                            println!("[power] fan {fan}: variable speed ({how})");
+                            watch.policy.variable.push(fan.clone());
+                            let powered = acpi_thermal::fan_powered(&self.aml, fan);
+                            watch.fan_speeds.push(SpeedFan { device: fan.clone(), speeds, level: None, powered });
+                        }
+                        Some(Err(why)) => println!("[power] fan {fan}: its speeds cannot be used ({why}) - switched on and off"),
+                    }
+                }
+            }
             let policy = &mut watch.policy;
             for action in policy.step(&zone) {
                 match action {
@@ -827,6 +869,50 @@ impl Firmware {
                         Ok(ran) => println!("[power] thermal: {path} at {} °C - fan {device} {} ({ran})", celsius(t), if on { "on" } else { "off" }),
                         Err(error) => println!("[power] thermal: fan {device} could not be switched {} ({error:?})", if on { "on" } else { "off" }),
                     },
+                    Action::FanSpeed(device, demand) => {
+                        let Some(fan) = watch.fan_speeds.iter_mut().find(|f| f.device == device) else { continue };
+                        let level = fan.speeds.level(demand);
+                        let can_power = acpi_thermal::fan_powered(&self.aml, &device);
+                        // In D0 first where it can be powered at all: _FSL
+                        // sets the speed of a fan that is on (ACPI 6.5,
+                        // 11.3) - once, not at every change of speed.
+                        if demand.is_some() && !fan.powered && can_power {
+                            match acpi_thermal::set_fan(&mut self.aml, &device, true, &mut self.machine) {
+                                Ok(_) => fan.powered = true,
+                                Err(error) => println!("[power] fan {device}: could not be switched on ({error:?})"),
+                            }
+                        }
+                        if fan.level != Some(level) {
+                            match acpi_thermal::set_fan_level(&mut self.aml, &device, level, &mut self.machine) {
+                                Ok(()) => {
+                                    fan.level = Some(level);
+                                    // The speed it really runs at, as it
+                                    // says (_FST); else the state's own.
+                                    let rpm = match acpi_thermal::fan_status(&mut self.aml, &device, &mut self.machine) {
+                                        Some((_, rpm)) => rpm,
+                                        None => fan.speeds.rpm(level),
+                                    };
+                                    let rpm = rpm.map(|r| alloc::format!("{r} RPM")).unwrap_or_else(|| alloc::string::String::from("speed not said"));
+                                    let unit = if fan.speeds.fine_grain { " %" } else { "" };
+                                    println!("[power] fan {device}: level {level}{unit} ({rpm}) - {path} at {} °C", celsius(t));
+                                }
+                                Err(error) => println!("[power] fan {device}: level {level} could not be set ({error:?})"),
+                            }
+                        }
+                        // Below the coolest level: its slowest level, then
+                        // off where it can be switched off - a slowest
+                        // state that still turns must not keep it running
+                        // where the on/off policy would have stopped it.
+                        if demand.is_none() && fan.powered && can_power {
+                            match acpi_thermal::set_fan(&mut self.aml, &device, false, &mut self.machine) {
+                                Ok(ran) => {
+                                    fan.powered = false;
+                                    println!("[power] fan {device}: off ({ran})");
+                                }
+                                Err(error) => println!("[power] fan {device}: could not be switched off ({error:?})"),
+                            }
+                        }
+                    }
                 }
             }
             // The passive formula (thermal-notify-1), while passive
