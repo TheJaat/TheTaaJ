@@ -391,6 +391,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-18: `idle-depth-1` on `main` (K157, unmerged) - a woken thread is offered to the idle CPU in the shallowest C-state first (after this CPU and its last); the idle loop says each CPU's state's exit latency while it sleeps in mwait. Host-tested; journal `NNN-idle-depth-1.md` |
 | MaK-WSL, 2026-12-18: `mwait-poll-1` on `idle-depth-1` (K157, unmerged) - no wake interrupt to a CPU asleep in MWAIT on its `reschedule` word: the write wakes it (`polling`, `needing_interrupt`), and it chooses at once after the sleep; counted as told for the wake-ups self-test. Journal `NNN-mwait-poll-1.md` |
 | MaK-WSL, 2026-12-18: `hybrid-place-1` on `main` (K255, unmerged) - on a hybrid CPU a woken thread is offered first to an idle core of its kind (background to efficiency cores, the rest to performance cores), then to any idle CPU; no change on CPUs of one kind. Journal `NNN-hybrid-place-1.md` |
+| MaK-WSL, 2026-12-18: `energy-pack-1` on `main` (K257, unmerged) - sched-10's packing placement turned on by the profile in force: under the saver (chosen, on battery with auto, or passive cooling) woken threads go to cores already awake. Journal `NNN-energy-pack-1.md` |
 
 ### Now: TheJat-WSL
 
