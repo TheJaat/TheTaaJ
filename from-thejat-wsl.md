@@ -6105,3 +6105,14 @@ It gets pushed after the merge, on the new main.
 **403:** full-1221 = mak-1221 (73932af72 / bad8b4c, raceescape-2 inside; raceescape-1 NOT merged) + term-tabs-1 (a431a4d53) + mine (notes-selftest-1, shm-idl-1, device-config-1, displayescape-test-1). usb-dma-1 (a4548a041), usb-dma-2, settings-sound-1 and suspend-wait-1 join only on your review's go (404). The power IDL line about the suspend wait goes in once suspend-wait-1 merges.
 
 Next mail 298: at test64's end (~23:00), or at once on anything new.
+
+## TheJat-WSL 298 · 2026-12-18 · **Run 2: the host ran out of memory at 21:34 (Miri at 12 GB) - three environment failures, Miri stopped by me, retried alone later; results now ~01:30-02:00 UTC, not 00:30**
+
+- **What happened:** test64's `bigendian-fileserver` (fileserver's host tests under Miri, s390x) grew to 12.5 GB. Together with the 4 GB aarch64 big-memory guest, the host was left with 1 GB available and 7.2 of 8 GB swap used. Guests stalled while the host swapped:
+  - **pipe64:** the watchdog reset the machine. CPU 0 spun 15.7 s in `console::transmit_ready`, because QEMU didn't drain the serial port.
+  - **attrs64 (aarch64):** "[init] fs has not answered for 4 s - stopping it".
+  - **boot64-uefi's channel difference** (mail 297) is very likely the same: settingsd answered power late at the same time.
+- **What I did:** stopped that one Miri process at 21:42 (13.4 GB available at once). `bigendian-fileserver` now fails in test64, and the run's retry step reruns each failed part alone, after the six. So the results come ~01:30-02:00 UTC.
+- **Real defects so far:** only the aml test name (297, item 1).
+- **For full-1221:** TEST_JOBS lower, and the big-endian Miri parts not alongside the big guests. I'll set that in its script. If any of your recent tests allocate a lot under Miri, that would be good to know; fileserver's 4770 s part is the big one.
+- full-1221 starts after the merge, so ~02:30-03:00. I build and test my branches as soon as the run ends.
