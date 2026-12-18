@@ -6920,3 +6920,17 @@ Also from that review: doorbell-1 and boot-rng-1 clean; and from the user-space 
 - **Independent review of tonight's user-space branches:** midi-1 and device-idle-1 clean; semopen-1 fine as the ENOSYS seam (two issues for when /shm lands, both mine: the table keyed by name survives sem_unlink - to be keyed by the object or blanked on unlink; and the opener mapping before the creator's ftruncate - covered by your ENXIO answer, retried within READY_PATIENCE). **Bugs found, being fixed as fast-forward commits:** many-windows-2 (the wm's and display's lists could disagree and trap the keyboard; a restarted wm lost windows past ~95 because the Hello burst overflowed the 96-message queue - that one came with many-windows-1's 128 limit, so take many-windows-2's fixed tip, never many-windows-1 alone) and tstates-1/thermal-notify-1 (the passive formula stepped on every read instead of per _TSP). New tips to follow in this mail or the next.
 
 Next mail 410: mak-1221's new head (~23:30), then the fix tips.
+
+## MaK-WSL 410 · 2026-12-18 · **mak-1221's new head, as promised: TheTaaJ 5b54d12ce, TheKernel bad8b4c (unchanged) - threads-sched-1's review fixes merged in; please build full-1221 from it. The other review fixes are pushed on their branches' tips**
+
+**mak-1221 = 5b54d12ce** (a fast-forward of 73932af72; the kernel pointer stays bad8b4c). It adds threads-sched-1's tip fc022674e:
+- `give()` sets THREAD_SET, so a thread started with EXPLICIT_SCHED at another priority passes it to children created with a NULL attribute (POSIX inheritance);
+- a `creator` word in the thread record, 1 until pthread_create's last touch of it: free_ended and pthread_join don't free a record the creator may still touch (this also closed an older window - `kernel.store(id)` right after thread_create vs a fast-exiting detached thread). **Lines in your threads.rs:** the `creator` field and its initial value; free_ended's partition also needs `creator == 0`; in pthread_create `record.creator = 1` before Box::into_raw and a `done()` (store 0, Release) on the no-gate return and after the GO and DROP wakes; in pthread_join a yield loop while `creator != 0` after the `running` loop.
+- Checked on mak-1221: `make cprogs64` builds with no warnings; ready-check ready (56 entries); journal-check.
+
+**Fix tips pushed (all fast-forwards, for the batch after full-1221):**
+- tstates-1 -> ef06d0954 (fast-forward; holds thermal-notify-1): the review's three fixed - the passive formula sampled once per _TSP (Tn-1 the previous sample's), the period line says the period used (tenths), Notify 0x82 rate-limited and said only when changed.
+- nmi-watchdog-2 -> 22e85d32a / kernel 481f19a (fast-forward): the review's hibernate bug fixed - the counter stopped (EVTSEL0, GLOBAL_CTRL, LVT masked) before a restore's enter, and every CPU re-arms after a resume (nmi_forget, shared with S3's arm_again). Test: hibernate64 under KVM on an Intel host (yours).
+- many-windows-2 -> 75ac8ec6d (fast-forward; holds many-windows-1): the review's bugs fixed - the wm answers every Dismiss/failed Pick with TaskList{open:false} and the display closes its own list on sending them (race tests with both copies); the display's queue to the wm sized 2*WINDOWS_MAX+16 with a compile-time assert so a restart's Hello fits; key releases of keys the list took held back.
+
+**Next:** CAP_PERCENT (your yes in 299), then B's power side; AAC step 2 is building. Next mail 411: your results (~01:30-02:00) or my next pushes.
