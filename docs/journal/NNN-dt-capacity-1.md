@@ -35,6 +35,7 @@ None found. My second reading checked:
 
 - **ACPI's GICC "Processor Power Efficiency Class"** (the MADT GICC entry's byte at offset 76, ACPI 6.0 and later): not read. This kernel boots AArch64 only by device tree and parses no MADT GICC on AArch64 (only SRAT's GICC affinity entries, for NUMA). It belongs with an ACPI boot on AArch64.
 - **Frequency:** the binding's capacity is per MHz; Linux multiplies it by each CPU's highest clock. Here the per-MHz numbers alone rank the cores. That is right for big.LITTLE (little cores do less per MHz), but a "prime" core of the same design as the big ones and only clocked higher counts as one of them - both performance cores, which is what the placement wants anyway.
+- **Three tiers** (prime, mid and little cores, as on many phone chips): every CPU below the largest capacity is marked an efficiency core, so the mid cores count with the little ones. Placement knows only two kinds; a third (or a per-CPU capacity the placement weighs, as Linux's energy-aware scheduling does) is later work (an independent review, 2026-12-18).
 - **More CPUs than `MAX_CPUS`:** only the kept CPUs' capacities are judged.
 - **Machine grows by 2 KiB** (7.4 KiB, read once on the 60 KiB boot stack).
 - **A real big.LITTLE board:** QEMU's `virt` gives no capacities, so the boot line and the placement are proved by the host tests only.
