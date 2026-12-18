@@ -1255,6 +1255,43 @@ impl Server {
             }
             return true;
         }
+        // The list behind "+N" open (many-windows-2): Up and Down choose a
+        // row, Left and Right a column's; Enter brings the chosen window
+        // forward - told to the window manager by its number, so that a
+        // list that changed meanwhile picks nothing wrong. Any other key
+        // closes it, and reaches no window: the list has the keys while
+        // it is shown, as the menu has.
+        if self.desktop.task_list_open() && down {
+            let rows = self.desktop.task_list_rows() as isize;
+            let step = match code {
+                KEY_UP => Some(-1),
+                KEY_DOWN => Some(1),
+                KEY_LEFT => Some(-rows),
+                KEY_RIGHT => Some(rows),
+                _ => None,
+            };
+            if let Some(by) = step {
+                if self.desktop.task_list_step(by) {
+                    self.task_list_chosen();
+                }
+                return true;
+            }
+            // A modifier alone closes nothing (Shift before a letter, or
+            // the Ctrl of Ctrl+Escape): held back from windows, as the
+            // menu does.
+            let modifier = matches!(code, 42 | 54 | 29 | 97 | 56 | 100 | 125 | 126);
+            if pressed && !modifier {
+                let shortcut = match code {
+                    KEY_ENTER | KEY_KEYPAD_ENTER => self.desktop.task_list_chosen().map(Shortcut::Pick),
+                    _ => Some(Shortcut::Dismiss),
+                };
+                if let Some(shortcut) = shortcut {
+                    println!("[display] key for the window manager: {shortcut:?}");
+                    self.tell_wm(WmReport::Shortcut(shortcut));
+                }
+            }
+            return true;
+        }
         // The menu open (K233): letters search its programs, Up and Down
         // choose among what was found, Enter starts the chosen one -
         // through the window manager, as a digit does (`Choose`), so it
@@ -1513,7 +1550,7 @@ impl Server {
         let Some(frame) = self.desktop.window(id).map(|window| window.frame()) else { return };
         // A window with no button (many-windows-1) goes to and comes
         // from "+N", where it is in the bar.
-        let overflow = self.desktop.task_overflow().filter(|_| self.desktop.task_hidden().any(|hidden| hidden == id)).map(|(button, _, _)| button);
+        let overflow = self.desktop.task_overflow().filter(|_| self.desktop.task_hidden().any(|hidden| hidden == id)).map(|(button, _)| button);
         let button = self.task_button(id).or(overflow).unwrap_or(frame);
         let (from, to) = match kind {
             Kind::Open => (frame, frame),
@@ -2044,6 +2081,18 @@ impl Server {
     /// drawn again, the log told (the tests read it), and the reader
     /// says the chosen program and how many were found - or that none
     /// was.
+    /// The list behind "+N"'s chosen row moved (many-windows-2): drawn
+    /// again, and said - the window's title, and where it is in the list.
+    fn task_list_chosen(&mut self) {
+        self.damage.add(self.desktop.task_list_area());
+        let count = self.desktop.task_list().count();
+        let Some(id) = self.desktop.task_list_chosen() else { return };
+        let at = self.desktop.task_list().position(|(shown, _)| shown == id).unwrap_or(0);
+        let title = self.desktop.window(id).map(|window| String::from_utf8_lossy(window.title()).into_owned()).unwrap_or_default();
+        println!("[display] window list: {title} chosen ({} of {count})", at + 1);
+        self.say(&format!("{title}, {} of {count}", at + 1));
+    }
+
     fn menu_searched(&mut self) {
         self.damage.add(self.desktop.menu_area());
         self.damage.add(self.desktop.menu_button());
@@ -3048,6 +3097,22 @@ impl Server {
                 response
             }
             // The panel's menu (K119).
+            // The list of the windows with no task bar button
+            // (many-windows-2): said as the menu is - how many, and the
+            // first, which is chosen.
+            Decision::TaskList { open } => {
+                let response = self.desktop.set_task_list(open);
+                if self.desktop.task_list_open() {
+                    let titles: Vec<String> = self.desktop.task_list().filter_map(|(id, _)| self.desktop.window(id)).map(|window| String::from_utf8_lossy(window.title()).into_owned()).collect();
+                    println!("[display] window list opened: {} window(s) - {}", titles.len(), titles.join(", "));
+                    let first = titles.first().cloned().unwrap_or_default();
+                    self.say(&format!("Windows not in the task bar: {}. {first}, 1 of {}.", titles.len(), titles.len()));
+                } else {
+                    println!("[display] window list closed");
+                    self.hush();
+                }
+                response
+            }
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
                 if open {
@@ -3228,6 +3293,7 @@ impl Server {
         let now = self.animated_at;
         let over = self.animations.outlines(now).any(|outline| !outline.clip(&area).is_empty())
             || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
+            || (self.desktop.task_list_open() && !self.desktop.task_list_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
             || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty());
         // By frame and shadow (K231): a window whose shadow alone falls
@@ -3265,7 +3331,7 @@ impl Server {
                         // The windows with no button (many-windows-1):
                         // "+N" in the bar's last place - marked if any of
                         // them asks for attention (K126).
-                        if let Some((button, hidden, _)) = desktop.task_overflow().filter(|(button, _, _)| !button.clip(&area).is_empty()) {
+                        if let Some((button, hidden)) = desktop.task_overflow().filter(|(button, _)| !button.clip(&area).is_empty()) {
                             let attention = desktop.task_hidden().any(|id| clients.iter().flatten().any(|client| client.id == id && client.attention));
                             let label = format!("+{hidden}");
                             draw_task(&mut region, button, label.as_bytes(), false, false, attention, theme, -area.x, -area.y);
@@ -3351,6 +3417,19 @@ impl Server {
                             }
                             let y = b.y + (b.height as i32 - 8 * TEXT_SCALE as i32) / 2;
                             region.text(b.x + 8, y, &line, TEXT_SCALE, theme.title_focused);
+                        }
+                    }
+                    // The list behind "+N" (many-windows-2), over the
+                    // windows: each row as a task bar button, the chosen
+                    // one as the focused button is, one asking for
+                    // attention marked as its button would be.
+                    if desktop.task_list_open() {
+                        let chosen = desktop.task_list_chosen();
+                        for (id, row) in desktop.task_list() {
+                            if let Some(window) = desktop.window(id).filter(|_| !row.clip(&area).is_empty()) {
+                                let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
+                                draw_task(&mut region, row, window.title(), chosen == Some(id), window.minimised, attention, theme, -area.x, -area.y);
+                            }
                         }
                     }
                     // The notifications (K126), over everything, newest

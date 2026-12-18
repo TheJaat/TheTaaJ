@@ -122,6 +122,10 @@ pub const MENU_WIDTH: u32 = 200;
 pub const MENU_ENTRY_HEIGHT: u32 = 28;
 /// The most entries the menu has.
 pub const MENU_MAX: usize = 9;
+/// The list behind the task bar's "+N" (many-windows-2): each row as
+/// wide and as high as the menu's.
+pub const TASK_LIST_WIDTH: u32 = MENU_WIDTH;
+pub const TASK_LIST_ROW: u32 = MENU_ENTRY_HEIGHT;
 /// The panel's clock (K119): at the band's right end, this wide.
 pub const CLOCK_WIDTH: u32 = 104;
 
@@ -483,6 +487,13 @@ fn covers(outer: &Rect, inner: &Rect) -> bool {
 }
 
 impl Damage {
+    /// Each of `rects` added (many-windows-2: an `Option<Rect>` too).
+    pub fn extend(&mut self, rects: impl IntoIterator<Item = Rect>) {
+        for rect in rects {
+            self.add(rect);
+        }
+    }
+
     pub fn add(&mut self, rect: Rect) {
         if rect.is_empty() || self.rects().iter().any(|had| covers(had, &rect)) {
             return;
@@ -575,6 +586,8 @@ pub struct Response {
     /// The panel's menu was opened or closed (K119), and which entry was
     /// chosen, if one was.
     pub menu: Option<bool>,
+    /// The list behind "+N" was opened or closed (many-windows-2).
+    pub task_list: Option<bool>,
     pub launch: Option<usize>,
 }
 
@@ -657,6 +670,11 @@ pub struct Desktop {
     /// is open.
     menu_entries: usize,
     menu_open: bool,
+    /// The list behind "+N" (many-windows-2): whether it is open, and
+    /// its chosen row (the server's keys move it; the manager's copy
+    /// keeps 0).
+    task_list: bool,
+    task_pick: usize,
     /// The current virtual desktop (K233).
     desk: u8,
 }
@@ -677,6 +695,8 @@ impl Desktop {
             resizing: None,
             menu_entries: 0,
             menu_open: false,
+            task_list: false,
+            task_pick: 0,
             desk: 0,
         }
     }
@@ -704,7 +724,12 @@ impl Desktop {
         });
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
-        Ok((id, self.insert(id, title, width, height, closable, x, y)))
+        // The list behind "+N" closes (many-windows-2): what it shows
+        // changes.
+        let dropped = self.drop_task_list();
+        let mut response = self.insert(id, title, width, height, closable, x, y);
+        response.damage.extend(dropped);
+        Ok((id, response))
     }
 
     /// Opens a window whose number is `id`, given by whoever numbers the
@@ -742,6 +767,8 @@ impl Desktop {
     pub fn focus_on(&mut self, id: Id) -> Response {
         let mut response = Response::default();
         if self.index(id).is_some() {
+            // Which windows have buttons may change (many-windows-2).
+            response.damage.extend(self.drop_task_list());
             self.give_focus(id, &mut response);
         }
         response
@@ -778,6 +805,9 @@ impl Desktop {
     pub fn close(&mut self, id: Id) -> Response {
         let mut response = Response::default();
         let Some(index) = self.index(id) else { return response };
+        // The list behind "+N" closes (many-windows-2): it may have shown
+        // this window.
+        response.damage.extend(self.drop_task_list());
         let window = self.windows[index].expect("inside the count");
         self.windows.copy_within(index + 1..self.count, index);
         self.count -= 1;
@@ -933,16 +963,12 @@ impl Desktop {
     }
 
     /// The task bar's last place when not every window has a button
-    /// (many-windows-1): its rect, how many windows have no button, and
-    /// the window a press on it brings forward - the first of them
-    /// numbered after the focused window, round to the first, so that
-    /// pressing it again and again shows every one in turn.
-    pub fn task_overflow(&self) -> Option<(Rect, usize, Id)> {
+    /// (many-windows-1): its rect, and how many windows have no button.
+    /// A press on it opens the list of them (many-windows-2).
+    pub fn task_overflow(&self) -> Option<(Rect, usize)> {
         let layout = self.task_layout();
-        let hidden = &layout.ids[layout.shown..layout.count];
-        let focus = self.focus.unwrap_or(0);
-        let next = hidden.iter().copied().filter(|&id| id > focus).min().or_else(|| hidden.iter().copied().min())?;
-        Some((layout.button(layout.shown), hidden.len(), next))
+        let hidden = layout.count - layout.shown;
+        (hidden > 0).then(|| (layout.button(layout.shown), hidden))
     }
 
     /// The windows with no button in the task bar (many-windows-1), by
@@ -950,6 +976,130 @@ impl Desktop {
     pub fn task_hidden(&self) -> impl Iterator<Item = Id> + '_ {
         let layout = self.task_layout();
         (layout.shown..layout.count).map(move |n| layout.ids[n])
+    }
+
+    /// Whether the list behind "+N" is open (many-windows-2): opened by a
+    /// press on "+N", and only while some window has no button.
+    pub fn task_list_open(&self) -> bool {
+        self.task_list && self.task_overflow().is_some()
+    }
+
+    /// How many rows each of the list's columns has, how many columns,
+    /// and its top-left corner. The rows under the panel that fit, one
+    /// under the other; past them another column, to the left, as many as
+    /// the screen's width takes - no scrolling, so that the manager's copy
+    /// and the server's agree on where every row is without being told.
+    /// Rows past even that are reached by Alt+Tab.
+    fn task_list_shape(&self) -> (usize, usize, i32, i32) {
+        let Some((button, hidden)) = self.task_overflow().filter(|_| self.task_list) else { return (0, 0, 0, 0) };
+        let top = self.panel_foot();
+        let rows = ((self.screen.height.saturating_sub(top) / TASK_LIST_ROW) as usize).clamp(1, hidden);
+        let most = ((self.screen.width / TASK_LIST_WIDTH) as usize).max(1);
+        let columns = hidden.div_ceil(rows).min(most);
+        // Its right edge at "+N"'s, kept on the screen.
+        let right = (button.x + button.width as i32).max((columns as u32 * TASK_LIST_WIDTH) as i32);
+        let left = (right - (columns as u32 * TASK_LIST_WIDTH) as i32).max(0);
+        (rows, columns, left, top as i32)
+    }
+
+    /// The open list's rows (many-windows-2): each window with no button,
+    /// by number, and where its row is - down the first column, then the
+    /// next. Nothing while it is closed.
+    pub fn task_list(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
+        let (rows, columns, left, top) = self.task_list_shape();
+        self.task_hidden().take(rows * columns).enumerate().map(move |(n, id)| {
+            let (column, row) = (n / rows, n % rows);
+            (id, Rect::new(left + (column as u32 * TASK_LIST_WIDTH) as i32, top + (row as u32 * TASK_LIST_ROW) as i32, TASK_LIST_WIDTH, TASK_LIST_ROW))
+        })
+    }
+
+    /// Everything the open list covers (empty while it is closed).
+    pub fn task_list_area(&self) -> Rect {
+        let (rows, columns, left, top) = self.task_list_shape();
+        Rect::new(left, top, columns as u32 * TASK_LIST_WIDTH, rows as u32 * TASK_LIST_ROW)
+    }
+
+    /// Opens or closes the list behind "+N" (many-windows-2): what the
+    /// window manager decided. Opened, its first row is the chosen one.
+    /// Where it is to be drawn again.
+    pub fn set_task_list(&mut self, open: bool) -> Response {
+        let mut response = Response::default();
+        let open = open && self.task_overflow().is_some();
+        if open != self.task_list_open() {
+            response.damage.add(self.task_list_area());
+            self.task_list = open;
+            self.task_pick = 0;
+            response.damage.add(self.task_list_area());
+            if let Some((button, _)) = self.task_overflow() {
+                response.damage.add(button);
+            }
+            response.task_list = Some(open);
+        }
+        self.task_list = open;
+        response
+    }
+
+    /// The list closed because what it shows changed (a window opened or
+    /// closed, the desktop switched, the focus moved from outside):
+    /// where it was, to draw again. Done the same in the manager's copy
+    /// and the server's, so neither is told.
+    fn drop_task_list(&mut self) -> Option<Rect> {
+        let area = self.task_list_open().then(|| self.task_list_area());
+        self.task_list = false;
+        self.task_pick = 0;
+        area
+    }
+
+    /// The list's chosen row's window (the server's keys, many-windows-2):
+    /// the row kept inside the list as it is now.
+    pub fn task_list_chosen(&self) -> Option<Id> {
+        let count = self.task_list().count();
+        self.task_list().nth(self.task_pick.min(count.checked_sub(1)?)).map(|(id, _)| id)
+    }
+
+    /// Moves the chosen row by `by` (Up -1, Down 1; Left and Right a
+    /// column's rows), round. True if the list is open, to draw again.
+    pub fn task_list_step(&mut self, by: isize) -> bool {
+        let count = self.task_list().count();
+        if count == 0 {
+            return false;
+        }
+        let at = self.task_pick.min(count - 1) as isize;
+        self.task_pick = (at + by).rem_euclid(count as isize) as usize;
+        true
+    }
+
+    /// The list's rows per column: Left and Right step by it.
+    pub fn task_list_rows(&self) -> usize {
+        self.task_list_shape().0
+    }
+
+    /// A window chosen from the open list (many-windows-2) - a press on
+    /// its row, or Enter on it at the server: the list closed, and the
+    /// window brought forward as its button would - back if put away,
+    /// else raised, with the focus. Nothing if the list is closed or
+    /// does not show it (it changed under the choice).
+    pub fn task_list_pick(&mut self, id: Id) -> Response {
+        if !self.task_list().any(|(shown, _)| shown == id) {
+            return Response::default();
+        }
+        let closed = self.set_task_list(false);
+        let mut response = self.bring_forward(id);
+        response.damage.extend(closed.damage.rects().iter().copied());
+        response.task_list = closed.task_list;
+        response
+    }
+
+    /// Back if it was put away, else on top with the focus - never put
+    /// away, as a press on its button would a focused window on top.
+    fn bring_forward(&mut self, id: Id) -> Response {
+        if self.window(id).is_some_and(|window| window.minimised) {
+            return self.restore(id);
+        }
+        let mut response = Response::default();
+        self.raise(id, &mut response);
+        self.give_focus(id, &mut response);
+        response
     }
 
     /// Where the task bar's buttons go: this desktop's windows by number,
@@ -1205,7 +1355,7 @@ impl Desktop {
             // open over the windows, and not over its frame. (A button
             // held without a press here began outside any window: its
             // moves are nobody's, as before.)
-            if buttons == 0 && !self.menu_open {
+            if buttons == 0 && !self.menu_open && !self.task_list_open() {
                 if let Some((id, Part::Content)) = self.at(x, y) {
                     if let Some(window) = self.window(id).filter(|window| window.motion) {
                         response.hover = Some((id, x - window.content.x, y - window.content.y));
@@ -1213,6 +1363,16 @@ impl Desktop {
                 }
             }
             return response;
+        }
+        // The list behind "+N" (many-windows-2): open, any press closes it
+        // - on a row, having brought that window forward. "+N" too: it
+        // opened it.
+        if self.task_list_open() {
+            let chosen = self.task_list().find(|(_, row)| row.contains(x, y)).map(|(id, _)| id);
+            return match chosen.filter(|_| pressed & LEFT != 0) {
+                Some(id) => self.task_list_pick(id),
+                None => self.set_task_list(false),
+            };
         }
         // The menu (K119): open, any press closes it - on an entry,
         // having chosen it. Its button opens it.
@@ -1227,10 +1387,12 @@ impl Desktop {
         }
         // The task bar (K40), in the band, which no window covers (K125).
         if pressed & LEFT != 0 && self.at(x, y).is_none() {
+            // "+N" (many-windows-1): opens the list of the windows with
+            // no button (many-windows-2).
+            if self.task_overflow().is_some_and(|(button, _)| button.contains(x, y)) {
+                return self.set_task_list(true);
+            }
             let task = self.tasks().find(|(_, button)| button.contains(x, y)).map(|(id, _)| id);
-            // "+N" (many-windows-1): as the button of the window it
-            // brings forward - never the focused one, which has its own.
-            let task = task.or_else(|| self.task_overflow().filter(|(button, _, _)| button.contains(x, y)).map(|(_, _, id)| id));
             if let Some(id) = task {
                 let window = *self.window(id).expect("a task is a window");
                 if window.minimised {
@@ -1368,6 +1530,8 @@ impl Desktop {
             return response;
         }
         self.desk = to;
+        // Nor the list behind "+N" (many-windows-2).
+        response.damage.extend(self.drop_task_list());
         // A drag or a grab does not cross desktops.
         self.drag = None;
         self.grab = None;
@@ -1395,6 +1559,9 @@ impl Desktop {
         let mut response = Response::default();
         let current = self.desk;
         let Some(index) = self.index(id) else { return response };
+        // The list behind "+N" closes (many-windows-2): this desktop's
+        // windows change.
+        response.damage.extend(self.drop_task_list());
         let window = self.windows[index].as_mut().expect("inside the count");
         if to >= DESKS || window.desk == to {
             return response;
@@ -1676,7 +1843,7 @@ mod tests {
         }
         let bar = d.task_bar();
         let tasks: Vec<(Id, Rect)> = d.tasks().collect();
-        let (button, hidden, _) = d.task_overflow().expect("too many for the bar");
+        let (button, hidden) = d.task_overflow().expect("too many for the bar");
         assert_eq!(tasks.len() + hidden, WINDOWS_MAX);
         assert_eq!(tasks.len(), 7);
         let rects: Vec<Rect> = tasks.iter().map(|&(_, rect)| rect).chain([button]).collect();
@@ -1695,48 +1862,191 @@ mod tests {
         assert_eq!(d.open(b"none", 50, 50, true, None).err(), Some(Refusal::Full));
     }
 
-    #[test]
-    fn plus_n_shows_every_hidden_window_in_turn() {
+    /// Twelve windows on the test screen: seven buttons (the twelfth
+    /// focused, in the last place before "+N"), "+5".
+    fn twelve() -> (Desktop, Vec<Id>) {
         let mut d = desktop();
         let mut ids = Vec::new();
         for _ in 0..12 {
             ids.push(d.open(b"w", 50, 50, true, Some((300, 300))).unwrap().0);
         }
-        // Seven buttons (the twelfth focused, in the last), "+5".
-        assert_eq!(d.task_hidden().collect::<Vec<_>>(), ids[6..11]);
-        let mut seen = Vec::new();
-        for _ in 0..6 {
-            let (button, _, next) = d.task_overflow().unwrap();
-            let (x, y) = (button.x + 5, button.y + 5);
-            let r = d.pointer(x, y, LEFT);
-            d.pointer(x, y, 0);
-            assert_eq!(r.focus.map(|(_, to)| to), Some(next));
-            // The one brought forward has a button now, and the focus.
-            assert_eq!(d.focus(), Some(next));
-            assert!(d.tasks().any(|(id, _)| id == next));
-            assert!(r.damage.rects().contains(&d.task_bar()));
-            seen.push(next);
-        }
-        // Round all of them by number, then back to the first - never
-        // between the same two.
-        assert_eq!(seen, [ids[6], ids[7], ids[8], ids[9], ids[10], ids[11]]);
-        let (_, _, next) = d.task_overflow().unwrap();
-        assert_eq!(next, ids[6]);
+        (d, ids)
+    }
+
+    fn press(d: &mut Desktop, rect: Rect) -> Response {
+        let r = d.pointer(rect.x + 5, rect.y + 5, LEFT);
+        d.pointer(rect.x + 5, rect.y + 5, 0);
+        r
     }
 
     #[test]
-    fn a_minimised_window_behind_plus_n_comes_back() {
-        let mut d = desktop();
-        let mut ids = Vec::new();
-        for _ in 0..10 {
-            ids.push(d.open(b"w", 50, 50, true, Some((300, 300))).unwrap().0);
+    fn plus_n_opens_the_list_of_the_windows_with_no_button() {
+        let (mut d, ids) = twelve();
+        assert_eq!(d.task_hidden().collect::<Vec<_>>(), ids[6..11]);
+        assert!(!d.task_list_open());
+        assert_eq!(d.task_list().count(), 0);
+        assert!(d.task_list_area().is_empty());
+        let (button, _) = d.task_overflow().unwrap();
+        let r = press(&mut d, button);
+        assert_eq!(r.task_list, Some(true));
+        assert!(d.task_list_open());
+        // Its rows: the hidden windows by number, one under the other
+        // under the panel, its right edge at "+N"'s - all of it drawn.
+        let rows: Vec<(Id, Rect)> = d.task_list().collect();
+        assert_eq!(rows.iter().map(|&(id, _)| id).collect::<Vec<_>>(), ids[6..11]);
+        let area = d.task_list_area();
+        assert_eq!(area.x + area.width as i32, button.x + button.width as i32);
+        assert_eq!(area.y, d.panel_foot() as i32);
+        assert!(rows.iter().all(|(_, row)| row.width == TASK_LIST_WIDTH && row.x == area.x));
+        assert!(rows.windows(2).all(|pair| pair[1].1.y == pair[0].1.y + TASK_LIST_ROW as i32));
+        assert!(r.damage.rects().iter().any(|rect| covers(rect, &area)));
+        assert_eq!(d.task_list_chosen(), Some(ids[6]));
+        // A row pressed: that window forward, with the focus and a
+        // button now; the list closed, and what it covered drawn again.
+        let r = press(&mut d, rows[2].1);
+        assert_eq!(r.task_list, Some(false));
+        assert_eq!(r.focus.map(|(_, to)| to), Some(ids[8]));
+        assert_eq!(d.focus(), Some(ids[8]));
+        assert!(d.tasks().any(|(id, _)| id == ids[8]));
+        assert!(!d.task_list_open());
+        assert!(r.damage.rects().iter().any(|rect| covers(rect, &area)));
+    }
+
+    #[test]
+    fn a_press_outside_the_list_or_on_plus_n_only_closes_it() {
+        let (mut d, ids) = twelve();
+        let (button, _) = d.task_overflow().unwrap();
+        press(&mut d, button);
+        // Outside: closed, and the press goes nowhere else - the
+        // focus stays.
+        let r = press(&mut d, Rect::new(305, 305, 1, 1));
+        assert_eq!(r.task_list, Some(false));
+        assert_eq!(r.focus, None);
+        assert_eq!(d.focus(), Some(ids[11]));
+        // "+N" again while open: closed, not opened again.
+        press(&mut d, button);
+        assert!(d.task_list_open());
+        let r = press(&mut d, button);
+        assert_eq!(r.task_list, Some(false));
+        assert!(!d.task_list_open());
+        // Opened again: the first row chosen again.
+        press(&mut d, button);
+        d.task_list_step(3);
+        d.set_task_list(false);
+        d.set_task_list(true);
+        assert_eq!(d.task_list_chosen(), Some(ids[6]));
+    }
+
+    #[test]
+    fn the_keys_choose_a_row_round_and_enter_brings_it_forward() {
+        let (mut d, ids) = twelve();
+        assert!(!d.task_list_step(1), "closed: nothing to move");
+        d.set_task_list(true);
+        assert!(d.task_list_step(1));
+        assert_eq!(d.task_list_chosen(), Some(ids[7]));
+        d.task_list_step(-2);
+        assert_eq!(d.task_list_chosen(), Some(ids[10]), "round from the first to the last");
+        d.task_list_step(1);
+        assert_eq!(d.task_list_chosen(), Some(ids[6]), "and back");
+        // Enter at the server: the manager is told the window, not the
+        // row - a row that moved under it picks nothing wrong.
+        let r = d.task_list_pick(ids[10]);
+        assert_eq!(r.task_list, Some(false));
+        assert_eq!(d.focus(), Some(ids[10]));
+        // A window the list does not show (the focused one, or with the
+        // list closed): nothing.
+        let r = d.task_list_pick(ids[9]);
+        assert_eq!((r.task_list, r.focus), (None, None));
+        d.set_task_list(true);
+        let focused = d.focus().unwrap();
+        let r = d.task_list_pick(focused);
+        assert_eq!((r.task_list, r.focus), (None, None));
+        assert!(d.task_list_open());
+    }
+
+    #[test]
+    fn the_list_closes_when_its_windows_change() {
+        // A window closed - one it shows, or another; one opened; the
+        // desktop switched; the focus moved from outside: closed each
+        // time, in both copies alike, what it covered drawn again.
+        let (mut d, ids) = twelve();
+        let open = |d: &mut Desktop| {
+            d.set_task_list(true);
+            assert!(d.task_list_open());
+            d.task_list_area()
+        };
+        let area = open(&mut d);
+        let r = d.close(ids[7]);
+        assert!(!d.task_list_open());
+        assert!(r.damage.rects().iter().any(|rect| covers(rect, &area)));
+        let area = open(&mut d);
+        let r = d.open(b"w", 50, 50, true, Some((300, 300))).unwrap().1;
+        assert!(!d.task_list_open());
+        assert!(r.damage.rects().iter().any(|rect| covers(rect, &area)));
+        open(&mut d);
+        d.focus_on(ids[0]);
+        assert!(!d.task_list_open());
+        open(&mut d);
+        d.send_to_desk(ids[1], 1);
+        assert!(!d.task_list_open());
+        open(&mut d);
+        d.switch_desk(1);
+        assert!(!d.task_list_open());
+        // Not opened again by itself: back on the first desktop, with
+        // windows enough to overflow, it stays closed.
+        d.switch_desk(0);
+        assert!(d.task_overflow().is_some());
+        assert!(!d.task_list_open());
+        // Closing windows till all fit: "+N" gone, nothing to open.
+        while d.task_overflow().is_some() {
+            let id = d.task_hidden().next().unwrap();
+            d.close(id);
         }
+        assert_eq!(d.set_task_list(true).task_list, None);
+        assert!(!d.task_list_open());
+    }
+
+    #[test]
+    fn a_minimised_window_in_the_list_comes_back() {
+        let (mut d, _) = twelve();
         let hidden: Vec<Id> = d.task_hidden().collect();
         d.minimise(hidden[0]);
-        let (button, _, next) = d.task_overflow().unwrap();
-        assert_eq!(next, hidden[0]);
-        let r = d.pointer(button.x + 5, button.y + 5, LEFT);
+        let (button, _) = d.task_overflow().unwrap();
+        press(&mut d, button);
+        let (id, row) = d.task_list().next().unwrap();
+        assert_eq!(id, hidden[0]);
+        let r = press(&mut d, row);
         assert_eq!(r.restored, Some(hidden[0]));
+        assert!(!d.window(hidden[0]).unwrap().minimised);
+    }
+
+    #[test]
+    fn a_long_list_takes_columns_to_the_left_and_stays_on_the_screen() {
+        // 128 windows on the test screen: 121 behind "+N" - more than a
+        // column holds. Columns of the rows that fit, leftward from
+        // "+N", never off the screen's left edge; rows past what the
+        // screen holds are left out (Alt+Tab reaches them).
+        let mut d = desktop();
+        for _ in 0..WINDOWS_MAX {
+            d.open(b"w", 50, 50, true, Some((300, 300))).unwrap();
+        }
+        let (button, hidden) = d.task_overflow().unwrap();
+        press(&mut d, button);
+        let rows = d.task_list_rows();
+        let area = d.task_list_area();
+        let screen = d.screen();
+        assert!(rows >= 1 && area.x >= 0 && area.x + area.width as i32 <= screen.width as i32 && area.y + area.height as i32 <= screen.height as i32, "{area:?} on {screen:?}");
+        let shown: Vec<(Id, Rect)> = d.task_list().collect();
+        assert_eq!(shown.len(), hidden.min(rows * (area.width / TASK_LIST_WIDTH) as usize));
+        assert!(shown.iter().all(|(_, row)| covers(&area, row)));
+        // No two rows in one place.
+        for (n, (_, a)) in shown.iter().enumerate() {
+            assert!(shown[n + 1..].iter().all(|(_, b)| a.clip(b).is_empty()));
+        }
+        // Right steps a column: the row beside.
+        d.task_list_step(rows as isize);
+        assert!(shown.len() > rows, "the test screen takes more than one column");
+        assert_eq!(d.task_list_chosen(), Some(shown[rows].0));
     }
 
     #[test]
@@ -1750,7 +2060,7 @@ mod tests {
         let bar = d.task_bar();
         assert_eq!(bar.width, 160);
         let tasks: Vec<(Id, Rect)> = d.tasks().collect();
-        let (button, hidden, _) = d.task_overflow().unwrap();
+        let (button, hidden) = d.task_overflow().unwrap();
         assert_eq!((tasks.len(), hidden), (1, 2));
         assert_eq!(tasks[0].0, d.focus().unwrap());
         assert!(button.x + button.width as i32 <= bar.x + bar.width as i32, "{button:?} in {bar:?}");
@@ -1764,7 +2074,7 @@ mod tests {
         }
         let bar = d.task_bar();
         assert_eq!(d.tasks().count(), 0);
-        let (button, hidden, _) = d.task_overflow().unwrap();
+        let (button, hidden) = d.task_overflow().unwrap();
         assert_eq!(hidden, 3);
         assert_eq!(button, Rect::new(bar.x, bar.y, bar.width, bar.height));
     }
