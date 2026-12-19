@@ -97,6 +97,31 @@ fn read_small(files: &Files, path: &str, most: usize) -> Result<Vec<u8>, String>
     }
 }
 
+/// Whose session `files` is, as the file service shows it: the one home
+/// its view lists under /home. A user's session's view holds their own
+/// home and no other (users.md), bound by the log-in, so this is the file
+/// service's answer and nothing the session carries - an environment,
+/// a directory, a nested shell - can change it. None when the view lists
+/// no home, or more than one (the whole disk: an administrator's, the
+/// machine's), or cannot be listed.
+pub fn session_user(files: &Files) -> Option<String> {
+    let mut homes: Vec<String> = Vec::new();
+    let mut other = false;
+    files
+        .list("/home", |name, kind, _| {
+            if kind == Kind::Directory && developer::valid_user(name) {
+                homes.push(String::from(name));
+            } else {
+                other = true;
+            }
+        })
+        .ok()?;
+    match &homes[..] {
+        [one] if !other => Some(one.clone()),
+        _ => None,
+    }
+}
+
 /// What [`developer`] says of a program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Developer {

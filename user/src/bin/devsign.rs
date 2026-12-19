@@ -21,7 +21,8 @@
 //! public developer raw > FILE`) in `/packages/developers/USER.pub`.
 //!
 //! **Whose:** `--user`, or else the one home this session sees - a
-//! user's session sees no other (users.md).
+//! user's session sees no other (users.md); the shell asks the same
+//! (`taaj::signed::session_user`).
 //!
 //! The list is written as `signed.new`, then renamed over `signed`: the
 //! old list stays whole until the new one is.
@@ -73,19 +74,8 @@ fn user(files: &Files, asked: Option<String>) -> Result<String, String> {
     if let Some(user) = asked {
         return if developer::valid_user(&user) { Ok(user) } else { Err(alloc::format!("{user} is not a user's name")) };
     }
-    let mut homes = Vec::new();
-    files
-        .list("home", |name, kind, _| {
-            if kind == Kind::Directory && developer::valid_user(name) {
-                homes.push(String::from(name));
-            }
-        })
-        .map_err(|error| alloc::format!("/home: {}", error.describe()))?;
-    match &homes[..] {
-        [one] => Ok(one.clone()),
-        [] => Err(String::from("no home here: --user NAME")),
-        _ => Err(String::from("more than one home here: --user NAME")),
-    }
+    // As the shell finds it: the one home this session's view lists.
+    taaj::signed::session_user(files).ok_or_else(|| String::from("not one home here (a user's session has its own alone): --user NAME"))
 }
 
 /// The programs in `bin`, sorted, with whether each has a manifest.
