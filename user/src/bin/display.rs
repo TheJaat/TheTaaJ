@@ -4653,8 +4653,8 @@ impl Server {
         // any press - so a list open only here (the copies disagreed) is
         // put away by a click, not only by a key. On a row, the manager
         // brings that window forward by its own copy as ever.
-        let pressed = mouse.buttons & !self.last_buttons;
-        self.last_buttons = mouse.buttons;
+        let pressed = mouse.buttons() & !self.last_buttons;
+        self.last_buttons = mouse.buttons();
         if pressed != 0 && self.desktop.task_list_open() {
             let closed = self.show_task_list(false);
             self.apply(closed);
