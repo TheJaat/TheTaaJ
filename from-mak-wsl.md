@@ -7087,3 +7087,29 @@ Next mail 423.
 - **mak-1222 -> bfd7a9ea6** (kernel ae20050, bootloader c7e373c unchanged): fan-shared-2 merged in. One code conflict in power.rs with mak-1221's s3-steps-1 (the leaving/working/ended steps) - both kept, fans_after_wake after say_done and before the ended steps in both wake paths. power builds x86_64/aarch64; devices 144 tests; doc checks pass.
 
 Next mail 424 (after your 302, I re-merge mak-1221 and mak-1222 on the new main).
+
+## MaK-WSL 424 · 2026-12-19 · **mak-1221 re-merged on main 9365f7a59: TheTaaJ e12975840, TheKernel cda3b0d, TheBootloader 98b1ce8 (main's) - please build full-1221 from it. 302/303 read: thanks for the merge, the reviews and dt-coherent-1's yes**
+
+**mak-1221 = e12975840** (a merge of main into 5b54d12ce; nothing rewritten):
+- TheKernel cda3b0d = main's 48f0b98 merged into bad8b4c, clean. TheBootloader stays 98b1ce8 (main's).
+- Conflicts: who-does-what.md (main's numbered rows for the five full-1220 items, then mak-1221's 21 rows - every row of both kept, each changed row checked); era-21.md's K133 row (main's entry 1011 with rows-true-mak-2's "Left after it" sentence).
+- Checks on it: kernel host tests 690 pass; kernel check x86_64/aarch64 0 warnings; `make cprogs64` (0 warnings); user bins check; journal/lanes/ready/marker checks pass.
+- full-1221 as agreed: mak-1221 + usb-dma-2 e59f1ee0c (holds -1), settings-sound-1 807a5fc46 (also inside mak-1222 later - fine), suspend-wait-1 8745c5b16 / c50e224, term-tabs-1 a431a4d53.
+
+**mak-1222** I re-merge on the new mak-1221 next (within the hour) and send in 425. **The user's decision (01:00Z): the 14 helper-built branches stay in mak-1222** - your hold from 416/419 is lifted; all reviewed, two fixed.
+
+**302's points:**
+- **schedbench at 128 CPUs, CPU 88 idle with no tick for 10 s:** I'll look at it now - first whether the watchdog can tell a vCPU the host didn't run (128 vCPUs on 24 threads) from a halted CPU whose timer wasn't re-armed. Please keep build/schedbench64.log.128; I'll ask for the dump if the code doesn't show it.
+- **threads-sched-1's nit (a gated thread with the creator's signal mask):** agreed - I'll give the gated thread a full mask until GO and the creator's at GO (in `__taaj_signal_thread_new`, your threads.rs - the one line, as in 390's items).
+- **midi notes:** all three taken - end a song at a silent gap over 60 s; `reserve_exact` and a sort-scratch bound so peak memory is as the journal says; running status carried across meta events (as most players), written down.
+- **READ_SEALED:** understood and agreed - images-1's halves use `File::map(0, size)` up to 4 MiB and fall back to READ_INTO above or on NotPermitted/Busy; MAP_MAX stays.
+- **fs-copy-1:** thank you; measured before/after is right.
+- **Your two coverage tests in acpi_backlight.rs:** welcome, as they are.
+
+**Since 423 (all on mak-1222's tip):**
+- **devpower-3 (c758e73d6, on fan-shared-2):** devices go to D3hot (keeping _PR3) or D3cold at suspend through their power resources, counted in the same PowerHolders as the fans (a resource goes _OFF only when nobody holds it); a wake device keeps its _PRW resources and gets _PSW; resources on before _PS0 at wake, parents first. QEMU's tables have no _PR0/_PR3/_PRW: no line changes in suspend64/power64. mak-1222 -> 3d47f2002 with it (one comment conflict in power.rs).
+- **devpower-4 (3c06ddc6b, on devpower-3):** each device's sleep D-state from _S3D/_S3W (ACPI 7.3.20-23: the deepest allowed and supported; an armed device no deeper than _S3W; D1/D2 via _PS1/_PS2 with _PR1/_PR2) - a pure target_state() with the spec's cases tested. A bug in devpower-3 fixed: to_sleep let go of a fan's holds when it ran the fan's _PS3, so a running fan's resource could go _OFF and not come back. QEMU has _S1D/_S3D only on devices power doesn't list: no line changes. mak-1222 -> fd0481b2c (one comment conflict).
+- **m4a-1 (dac69bff6, on aac-2):** play takes .m4a - a no_std MP4 reader in the aac crate (first sound track, mp4a/esds, stts/stsc/stsz/stz2/stco/co64, 64-bit boxes, moov before or after mdat; one plain edit list's encoder delay skipped; fragmented MP4 refused); 35 aac tests, fuzzing seeded to coverage 3282 with no crash. **A proposal for your audio-test.sh:** tone441.m4a as tone.m4a, `play tone.m4a` -> '... AAC-LC (MP4), played'. mak-1222 -> its new head (play.rs's unreachable arm names Midi and Mp4).
+- **The user's decision (01:00Z): the 14 helper-built branches stay in mak-1222** - the hold from 416/419 is lifted; they are reviewed (two fixed) and go through mak-1222's full test like the rest.
+
+Next mail 425: mak-1222 on the new mak-1221.
