@@ -472,6 +472,25 @@ struct Service<'a, S: Store> {
     /// answer goes on when the lock can be had.
     locks: Locks,
     lock_waiters: Vec<(u64, Handle)>,
+    /// Users' sessions counted in with a hold (k184-rest-1, K184): the
+    /// channel a log-in sent with its USER_KEY_ADD. When its other end
+    /// closes - the log-out, or the shell gone without one - the session
+    /// is counted out, as a REMOVE would count it.
+    sessions: Vec<KeySession>,
+    /// The next session's number; never 0.
+    next_session: u32,
+    /// Sessions counted in without a hold (an ADD of the first form), per
+    /// user: only these may be counted out by a REMOVE that names no
+    /// session - else a log-out of one session could count out another's,
+    /// and the key go while a session still uses it.
+    unheld: Vec<(u16, u32)>,
+}
+
+/// A user's session held by a channel (k184-rest-1).
+struct KeySession {
+    channel: Handle,
+    user: u16,
+    id: u32,
 }
 
 /// A trim under way: whom to answer, and how its steps went.
@@ -525,6 +544,10 @@ const WAITER: u64 = 5 << 32;
 const POWER: u64 = 6 << 32;
 /// One of the `Extra` channels (K109): the low half is its index.
 const EXTRA: u64 = 7 << 32;
+/// A user's session's hold (k184-rest-1): the low half is its number.
+const SESSION: u64 = 8 << 32;
+/// The most sessions held at once: one per log-in, a few per user.
+const SESSIONS_MAX: usize = 64;
 /// The power watch's name in the hold (K146).
 const POWER_HOLD: &str = "power";
 /// Power not there yet: asked again after this many ticks (a second),
@@ -827,6 +850,9 @@ pub fn serve_extra<'a, S: Store>(
         trim: None,
         locks: Locks::new(),
         lock_waiters: Vec::new(),
+        sessions: Vec::new(),
+        next_session: 1,
+        unheld: Vec::new(),
     };
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
@@ -1222,6 +1248,29 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         // Power: a suspend coming, or the wake after one (fs-suspend-1).
         POWER => return power_events(service),
         EXTRA => return extra_message(service, (key & !KIND) as usize),
+        // A session's hold (k184-rest-1): its log-in closed it without a
+        // REMOVE, or ended - the shell killed. The session counted out
+        // now, not when the file service next restarts (891's limit).
+        SESSION => {
+            let id = (key & !KIND) as u32;
+            if let Some(index) = service.sessions.iter().position(|session| session.id == id) {
+                if closed(service.sessions[index].channel) {
+                    let session = service.sessions.swap_remove(index);
+                    let _ = taaj::close(session.channel);
+                    let user = session.user;
+                    match service.store.user_key_remove(user) {
+                        Ok(()) => {
+                            let_go(service.maps.cache.clear());
+                            println!("[{}] user {user}'s session {id} ended without its log-out: counted out", service.name);
+                        }
+                        Err(status) => println!("[{}] user {user}'s session {id} ended without its log-out: not counted out: {status:?}", service.name),
+                    }
+                } else {
+                    bind(service.sessions[index].channel, key);
+                }
+            }
+            return Served::Nothing;
+        }
         // A watch's channel: its client gone, the watch goes now - not
         // at the next change it would hear of (watch-sweep-1).
         WATCH => {
@@ -1491,8 +1540,16 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             }
         };
     }
+    // A USER_KEY_ADD on the root may bring a second handle, the session's
+    // hold (k184-rest-1).
+    let hold = (count == 2
+        && n > 0
+        && message[0] == protocol::USER_KEY
+        && node == ROOT
+        && Request::decode(&message[..n]).is_some_and(|request| request.number == protocol::USER_KEY_ADD))
+    .then(|| handles[1]);
     // One handle, the reply channel. Anything else: not a request.
-    if count != 1 {
+    if count != 1 && hold.is_none() {
         for &handle in &handles[..count] {
             let _ = taaj::close(handle);
         }
@@ -1527,7 +1584,87 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // not to any other).
     let root = node == ROOT || node == ROOT_READ_ONLY;
     let access = if node == ROOT { Access::ReadWrite } else { Access::ReadOnly };
-    if let Some(length) = fileserver::serve_admin(store, access, root, &message[..n], reply) {
+    // USER_KEY's user, and a REMOVE's session if it names one (k184-rest-1).
+    let (key_user, removing) = match Request::decode(&message[..n]) {
+        Some(request) if message[0] == protocol::USER_KEY => (
+            request.data.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]])),
+            (request.number == protocol::USER_KEY_REMOVE).then(|| request.data.get(2..6).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+        ),
+        _ => (None, None),
+    };
+    match (key_user, removing) {
+        // A REMOVE naming its session: that one counted out, its hold
+        // closed - and never counted out again when the hold's other end
+        // closes after.
+        (Some(user), Some(Some(id))) => {
+            let status = match fileserver::admin_allowed(access, root) {
+                Err(status) => status,
+                Ok(()) => match service.sessions.iter().position(|session| session.id == id && session.user == user) {
+                    None => Status::NotFound,
+                    Some(index) => {
+                        let session = service.sessions.swap_remove(index);
+                        let _ = taaj::port_unbind(port(), SESSION | u64::from(id));
+                        let _ = taaj::close(session.channel);
+                        match store.user_key_remove(user) {
+                            Ok(()) => {
+                                let_go(service.maps.cache.clear());
+                                println!("[{name}] user {user}'s session {id} logged out: counted out");
+                                Status::Ok
+                            }
+                            Err(status) => status,
+                        }
+                    }
+                },
+            };
+            return Served::Answer(answer(handles[0], &[status as u8]));
+        }
+        // A REMOVE naming none: only a session counted in without a hold.
+        (Some(user), Some(None)) if !service.unheld.iter().any(|&(of, count)| of == user && count > 0) => {
+            return Served::Answer(answer(handles[0], &[Status::NotFound as u8]));
+        }
+        _ => {}
+    }
+    if let Some(mut length) = fileserver::serve_admin(store, access, root, &message[..n], reply) {
+        // The sessions' count (k184-rest-1): an ADD with a hold is
+        // answered its session's number, the hold watched; one without is
+        // counted as unheld, and a REMOVE naming none counts one of those
+        // out.
+        if message[0] == protocol::USER_KEY {
+            let ok = reply[0] == Status::Ok as u8;
+            let adding = Request::decode(&message[..n]).is_some_and(|request| request.number == protocol::USER_KEY_ADD);
+            match (key_user, hold) {
+                (Some(user), Some(hold)) if ok && adding => {
+                    if service.sessions.len() >= SESSIONS_MAX {
+                        // No room to watch it: not counted in after all.
+                        let _ = store.user_key_remove(user);
+                        let _ = taaj::close(hold);
+                        reply[0] = Status::Busy as u8;
+                        length = 1;
+                    } else {
+                        let id = service.next_session;
+                        service.next_session = service.next_session.checked_add(1).unwrap_or(1);
+                        bind(hold, SESSION | u64::from(id));
+                        service.sessions.push(KeySession { channel: hold, user, id });
+                        reply[length..length + 4].copy_from_slice(&id.to_le_bytes());
+                        length += 4;
+                    }
+                }
+                (_, Some(hold)) => {
+                    let _ = taaj::close(hold);
+                }
+                (Some(user), None) if ok && adding => match service.unheld.iter_mut().find(|(of, _)| *of == user) {
+                    Some((_, count)) => *count = count.saturating_add(1),
+                    None => service.unheld.push((user, 1)),
+                },
+                (Some(user), None) if ok && removing == Some(None) => {
+                    if let Some((_, count)) = service.unheld.iter_mut().find(|(of, _)| *of == user) {
+                        *count = count.saturating_sub(1);
+                    }
+                    service.unheld.retain(|&(_, count)| count > 0);
+                }
+                _ => {}
+            }
+        }
         if message[0] == protocol::RESIZE && reply[0] == Status::Ok as u8 {
             let (old, new) = (protocol::number(&reply[1..]).unwrap_or(0), protocol::number(&reply[9..]).unwrap_or(0));
             let how = if new < old { "shrunk" } else { "grown" };

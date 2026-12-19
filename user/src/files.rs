@@ -878,6 +878,33 @@ impl Files {
         done
     }
 
+    /// As `user_key_add`, the session held by `held` (k184-rest-1): the
+    /// file service keeps it, and when its other end closes - the log-out,
+    /// or the session's program gone without one - the session is counted
+    /// out. The answer is the session's number, for
+    /// `user_key_remove_session`. `held` is given away whatever happens.
+    pub fn user_key_add_held(&self, path: &str, user: u16, key: &[u8; 32], held: Handle) -> Result<u32, FileError> {
+        let mut data = [0u8; 34];
+        data[..2].copy_from_slice(&user.to_le_bytes());
+        data[2..].copy_from_slice(key);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let (channel, sent, _) = self.route(path);
+        let done = exchange(channel, self.patience, Request { op: protocol::USER_KEY, name: &sent, number: protocol::USER_KEY_ADD, data: &data }, &[held], &mut reply);
+        crypto::ct::wipe(&mut data);
+        let n = done?;
+        reply.get(1..=n).and_then(|id| <[u8; 4]>::try_from(id).ok()).map(u32::from_le_bytes).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// Session `session` of `user`'s counted out (k184-rest-1): their key
+    /// let go if it was the last; its hold closed by the file service.
+    pub fn user_key_remove_session(&self, path: &str, user: u16, session: u32) -> Result<(), FileError> {
+        let mut data = [0u8; 6];
+        data[..2].copy_from_slice(&user.to_le_bytes());
+        data[2..].copy_from_slice(&session.to_le_bytes());
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_REMOVE, &data, &mut reply).map(|_| ())
+    }
+
     /// `user`'s key let go: their files are locked until it is given again.
     pub fn user_key_remove(&self, path: &str, user: u16) -> Result<(), FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
