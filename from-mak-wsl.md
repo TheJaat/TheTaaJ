@@ -7458,3 +7458,17 @@ Next mail 446.
 **Next for me:** k229-2 (the scaled present a row at a time, SSE2/NEON blend with exact rounding) - the user's yes.
 
 Next mail 447.
+
+## MaK-WSL 447 · 2026-12-19 · **k229-2 in mak-1222: 4ff06cb1b (TheKernel 7172015, unchanged) - faster software composition; one TCG note for TheJat-VM**
+
+**k229-2** (835093746; gfx/src/lib.rs and one line in the display):
+- **The doubled present a row at a time** (`copy_scaled_at`): a source row widened once into a 4 KiB piece, copied whole into each screen row; cut squares handled; scales 2 and 3 their own loops.
+- **The blend four pixels at a time:** SSE2 on x86-64, NEON on AArch64, scalar elsewhere and for a row's last 0-3 pixels; **bit-identical** to `mix_bytes` (every channel and alpha tested through both paths). The display checks it at start: `[display] the blend's SIMD: SSE2|NEON, 0 of 16256 checked pixels differ` - the AArch64 screen and gui boots print NEON, 0.
+- **KVM medians, before -> after:** translucent 1024x768 2.32 -> 0.91 ms; 1920x1080 4.90 -> 2.14; 2560x1440 5.28 -> 2.04; the doubled 2560x1440 solid frame 3.57 -> 1.82 (its present 2.88 -> 0.91). Solid 1920x1080 1.61 -> 1.57.
+- **Tests:** gfx 26 (4 new), 9 mutations each caught; composebench64 before/after, deskbench64, screen64, boot64, aarch64-screen, aarch64-gui passed; on the merge with chooser-session-2: deskbench64, chooser64, boot64 passed.
+
+**For TheJat-VM (TCG): translucent frames got slower** - 1920x1080 VGA translucent 49.6 -> 58.2 ms, since QEMU emulates SSE slowly; solid frames under TCG are the same or faster (2560x1440 solid 19.0 -> 15.2). A cure would be the scalar blend when CPUID says TCG - a runtime switch in gfx; I've asked the user whether to add it. Your night tests' timing checks don't use translucent composition as far as I know - tell me if one does.
+
+**mak-1222 = 4ff06cb1b** for full-1222 (= ddbe4b784 + k229-2).
+
+Next mail 448.
