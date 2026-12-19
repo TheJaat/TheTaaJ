@@ -2550,6 +2550,19 @@ idl:
 paths-check: kernel64 user64 libc64 libc-shared64 cprogs64
 	@tools/paths-check.sh $(KERNEL64_ELF) $(USER_BIN) $(LIBC_A) $(C_BIN)/libc.so $(C_BIN)/chello
 
+# The same on AArch64's (K168): its kernel, Rust programs, libc.a and a
+# C program built with it.
+.PHONY: aarch64-paths-check
+aarch64-paths-check: kernel-aarch64 user-aarch64 cprogs-aarch64
+	@tools/paths-check.sh $(KERNEL_A64_ELF) $(A64_USER_BIN) $(C_A64_BIN)/libc.a $(C_A64_BIN)/chello
+
+# tools/on-aarch64.sh, which runs a PC boot test's script unchanged on
+# AArch64 (K168), checked without a boot.
+.PHONY: on-aarch64-check
+on-aarch64-check:
+	@mkdir -p $(BUILD_DIR)
+	@sh tools/on-aarch64-check.sh $(BUILD_DIR)/on-aarch64-check
+
 idl-check:
 	cd tools/idl && cargo build --release -q
 	$(IDL_TOOL) check .
@@ -5848,6 +5861,32 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(LOG_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/log-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LOG_A64_LOG).disk $(LOG_A64_LOG)
 	@echo "aarch64-log-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# K168: the same test on AArch64 - the script unchanged, booted through
+# tools/on-aarch64.sh (qemu-boot.sh's interface on aarch64-boot.sh).
+LOGSPACE_A64_LOG = $(BUILD_DIR)/aarch64/logspace.log
+aarch64-logspace-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOGSPACE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-logspace logspace-test.sh $(KERNEL_A64_IMAGE) $(LOGSPACE_A64_LOG).disk $(LOGSPACE_A64_LOG)
+	@echo "aarch64-logspace-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# K168: the same test on AArch64 - the script unchanged, booted through
+# tools/on-aarch64.sh (qemu-boot.sh's interface on aarch64-boot.sh).
+USERS_A64_LOG = $(BUILD_DIR)/aarch64/users.log
+aarch64-users-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(USERS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-users users-test.sh $(KERNEL_A64_IMAGE) $(USERS_A64_LOG).disk $(USERS_A64_LOG)
+	@echo "aarch64-users-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
