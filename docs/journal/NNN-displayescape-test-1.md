@@ -1,6 +1,6 @@
 # displayescape-test-1: the window step of the escape fuzzer, booted - Ctrl+Space on and off into its victim, every attempt refused
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-18. On mak-1221 (TheTaaJ 73932af72, TheKernel bad8b4c). TheKernel: kernel64/scripts/displayescape-test.sh (new). TheTaaJ: Makefile.*
+*Journal entry #NNN · TheJat-WSL, 2026-12-18. On mak-1221 (TheTaaJ 73932af72, TheKernel bad8b4c). TheKernel: kernel64/scripts/displayescape-test.sh (new). TheTaaJ: Makefile, user/src/bin/displayescape.rs (two fixes, MaK-WSL's yes, mailbox 427).*
 
 ## Why
 
@@ -24,7 +24,15 @@ On aarch64 the machine has a screen (ramfb) and a virtio keyboard, typed through
 
 ## Bugs
 
-None found.
+The first boots of this step, on full-1221's tree (2026-12-19), found two bugs in displayescape.rs (displayescape-1, MaK-WSL's; both fixes here with their yes, mailbox 427):
+
+1. **x86_64: a false ESCAPED.**
+   - The window server did its job: it refused the input method's three Commits ("typed 13 bytes with no key of the user's to answer: refused").
+   - But nothing read the victim's queue between its opening and step 2's verdict. Once the input method was off again, the user's own Ctrl+Space (its releases) went to the victim, focused, as key codes. `watch` judges every event in the queue, so it said "the victim was told a key code (KeyCode) - ESCAPED".
+   - Now the victim's queue is read and dropped after the wait, before the Commits, as while it opened.
+2. **AArch64: the step never started.**
+   - With a screen, the shell and displayescape's standard output are in term's window, so none of its lines reached the serial line. The script waited for "waiting ... ticks" and never typed Ctrl+Space; the program waited out its 3000 ticks, and the verdict lines weren't there either.
+   - Each line is now said twice: on standard output, and on the kernel's log as `[displayescape] ...` (counter's way). The script judges the log's lines on both architectures. The wording is unchanged apart from the prefix.
 
 ## Tests
 
