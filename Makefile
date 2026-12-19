@@ -1013,7 +1013,7 @@ endef
 # later by the script are signed as well as those make put there. NAME
 # is a link to FILE in DISK.as, since sign-bin takes a file's own name.
 define sign-disk-for
-	@mkdir -p $(1).as && for pair in $(2); do ln -sfn "$$(realpath "$${pair#*=}")" "$(1).as/$${pair%%=*}" && echo "$(1).as/$${pair%%=*}" >> $(1).tosign || exit 1; done
+	@mkdir -p $(1).as && for pair in $(2); do [ -f "$${pair#*=}" ] || { echo "FAIL: no $${pair#*=} to sign for $(1) (build it first)" >&2; exit 1; }; ln -sfn "$$(realpath "$${pair#*=}")" "$(1).as/$${pair%%=*}" && echo "$(1).as/$${pair%%=*}" >> $(1).tosign || exit 1; done
 	$(call sign-run-disk,$(1))
 endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS] [APPS] [MKFS]: APPS (some of APP_PROGRAMS) go on too, MKFS is more

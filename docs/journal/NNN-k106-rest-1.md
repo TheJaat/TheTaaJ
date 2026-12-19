@@ -74,6 +74,12 @@ k106-dev-1 built the first half: `devsign` signs `~/bin/signed` with a developer
 - The script-made disks above (MaK-WSL's scripts): proposed, not changed.
 - The release key and the rest of programs a user builds: designs above, nothing built.
 - AArch64 boots and the rustc/cargo/std/lldb tests were not run here (the 30-minute lane; rustc and cargo need their own builds).
+- cargo64's rust-lld is put at `lib/rustlib/TARGET/bin/rust-lld`, outside /bin, and is not signed: if the shell checks programs started from outside /bin, its "not signed" line still shows there.
+- A test's disk now leaves `DISK.tosign` and `DISK.as/` beside it (clutter only; fstools-test.sh deletes its disk but not these).
+
+## Review
+
+An independent read-only review (`make -n` of the 11 targets and of boot64, gui64, sysrq64 and aarch64-net, whose signed lists came out identical to k106-dev-1's) found no bug. One point taken: a program missing at sign-disk-for failed with a bare "No such file" from pkgtool, with no `FAIL:` prefix, so test64.sh's `^FAIL` grep would not have kept that test's logs; sign-disk-for now checks each file first and says `FAIL: no FILE to sign for DISK`.
 
 ## Testing note
 
