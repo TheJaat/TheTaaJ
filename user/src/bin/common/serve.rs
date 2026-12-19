@@ -1533,7 +1533,16 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
         return Served::Answer(answer(handles[0], &reply[..length]));
     }
-    if count == 2 {
+    // A USER_KEY_ADD on the root may bring a second handle, the session's
+    // hold (k184-rest-1) - told apart here, before the two-handle
+    // requests below would take it for a memory object.
+    let hold = (count == 2
+        && n > 0
+        && message[0] == protocol::USER_KEY
+        && node == ROOT
+        && Request::decode(&message[..n]).is_some_and(|request| request.number == protocol::USER_KEY_ADD))
+    .then(|| handles[1]);
+    if count == 2 && hold.is_none() {
         let length = if message[0] == protocol::WRITE_FROM {
             write_from(store, nodes, node, &message[..n], handles[1], reply)
         } else {
@@ -1550,14 +1559,6 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             }
         };
     }
-    // A USER_KEY_ADD on the root may bring a second handle, the session's
-    // hold (k184-rest-1).
-    let hold = (count == 2
-        && n > 0
-        && message[0] == protocol::USER_KEY
-        && node == ROOT
-        && Request::decode(&message[..n]).is_some_and(|request| request.number == protocol::USER_KEY_ADD))
-    .then(|| handles[1]);
     // One handle, the reply channel. Anything else: not a request.
     if count != 1 && hold.is_none() {
         for &handle in &handles[..count] {
