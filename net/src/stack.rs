@@ -92,6 +92,13 @@ pub const ARP_KEEP_MS: u64 = 60_000;
 pub const TCP_CONNECTIONS: usize = 64;
 pub const TCP_LISTENERS: usize = 16;
 pub const TCP_BACKLOG: usize = 16;
+/// In a batch (K228), data in order is acknowledged at least every this
+/// many segments: 2, as RFC 9293 (3.8.6.3) and RFC 1122 (4.2.3.2) ask.
+/// Over the tap (k228-1's journal) TCP in was about 300 MB/s with 2,
+/// 370 with 4, 420 with 8 and 485 with one acknowledgment a batch; the
+/// rule is kept, and the gain left to joined segments from the card
+/// (K228's step 3), which need fewer acknowledgments by RFC too.
+const ACK_EVERY: usize = 2;
 /// What each TCP connection keeps each way (K228): the most it has on
 /// its way unacknowledged, and the most window it offers. 16 KiB each
 /// way held a connection through a card to 16 KiB a round trip.
@@ -555,7 +562,7 @@ pub struct Stack {
     /// order and whose answer waits for `end_of_batch`, or for their
     /// second such segment - whichever comes first.
     batching: bool,
-    deferred: Vec<usize>,
+    deferred: Vec<(usize, usize)>,
 }
 
 impl Stack {
@@ -606,7 +613,7 @@ impl Stack {
     pub fn end_of_batch(&mut self, now: u64, wire: &mut dyn Wire) {
         self.batching = false;
         let deferred = core::mem::take(&mut self.deferred);
-        for &n in &deferred {
+        for &(n, _) in &deferred {
             self.tcp_flush(n, now, wire);
         }
         self.deferred = deferred;
@@ -1834,7 +1841,7 @@ impl Stack {
     fn tcp_flush(&mut self, n: usize, now: u64, wire: &mut dyn Wire) {
         // Whatever it sends answers what it held back (K228).
         if !self.deferred.is_empty() {
-            self.deferred.retain(|&m| m != n);
+            self.deferred.retain(|&(m, _)| m != n);
         }
         let Some(at) = self.connections[n].as_ref().map(|slot| inner_at(slot.remote)) else { return };
         let data_at = at + tcp::HEADER;
@@ -1910,9 +1917,18 @@ impl Stack {
                 // is answered at the batch's end; the second at once,
                 // for both (`tcp_flush` takes it off the list).
                 let in_order = !had_gap && !slot.connection.has_gap();
-                if self.batching && !segment.payload.is_empty() && slot.connection.state() == State::Established && in_order && !self.deferred.contains(&n) {
-                    self.deferred.push(n);
-                    return;
+                if self.batching && !segment.payload.is_empty() && slot.connection.state() == State::Established && in_order {
+                    match self.deferred.iter_mut().find(|(m, _)| *m == n) {
+                        None if ACK_EVERY > 1 => {
+                            self.deferred.push((n, 1));
+                            return;
+                        }
+                        Some((_, held)) if *held + 1 < ACK_EVERY => {
+                            *held += 1;
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
             }
             return self.tcp_flush(n, now, wire);
