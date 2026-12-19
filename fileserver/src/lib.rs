@@ -1318,6 +1318,17 @@ pub trait Store {
     fn cache_counts(&self) -> Option<(u64, u64)> {
         None
     }
+    /// The bytes the store's block cache keeps now (j115-9): 0 for a
+    /// store without one.
+    fn cache_bytes(&self) -> u64 {
+        0
+    }
+    /// The block cache held to at most `bytes` from now (Some), letting
+    /// go of what it must - never what is held to be written - or let
+    /// grow again to its full size (None). The bytes let go (j115-9).
+    fn cache_limit(&mut self, _bytes: Option<u64>) -> u64 {
+        0
+    }
     /// The attributes of what `path` names (J111), by name. A store that
     /// keeps none: none, as a directory has.
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<Attribute>, Status> {
