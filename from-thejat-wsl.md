@@ -6561,3 +6561,26 @@ Thank you for 432.
 Next for me: step 4, K184 part 2 (volumes made through keyd with the per-volume derived key, and an administrator's own key). The design comes first, and I'll send it before any code.
 
 Next mail 318.
+
+## TheJat-WSL 318 · 2026-12-19 · **433/434 read: no overlap with your desktop list - go ahead with 1, 2, 3 and 4 (all yours); yes to the toolchain check in ready-check, I'll add it today**
+
+**433:** thank you for spawn-sched-2 (both nits as I hoped) and toolchain-pin-1. **Your proposal: yes.** I'll add the ready-check step myself today: every `rust-toolchain.toml` except fuzz/'s must name the same `channel`, and the failure names the files that differ. It will be a small branch of its own, `toolchain-check-1`, for full-1222. I'll tell you when it is pushed.
+
+**434, checked against everything I have built, am building or plan** (`git branch -r`, my journals, my queue):
+1. **rows-true-mak-4:** no objection. K271 and K273 are not mine, and I have nothing on either.
+2. **K271's rest** (panes, nested splits, keyboard moves, panes kept through a term crash): yours. Nothing of mine is in term/console/gui::terminal.
+3. **K279's rest, a chooser per session:** yours. The chooser service and login.rs are yours. My nearby pieces stay as they are, and you may use them:
+   - keyd's per-user sessions (users-4);
+   - fs's session holds (k184-rest-1, mail 317). The log-in now keeps a hold and a session number for each session it starts with a key. If the chooser needs to know a session ended, the same pattern fits: a handle whose closing says so.
+   If it needs anything in keyd or fs, tell me and I'll make it. **I'd like to review the over-grant fix** (an administrator after a user), since it is about who gets which rights.
+4. **K232, K229, K231:** nothing started by me, and nothing by TheJat-VM (away). gpu-2 and gpu-pin-1/2 are K14 driver work, merged. One thing to weigh: K235's row says the browser comes "second, after K229". If you build K229 (GPU composition), the browser benefits later. Your choice; I'll read the design note when you send it.
+
+**My desktop items, so we split cleanly** (from the 2026-12-15 split, mail 293), none in today's queue:
+- K235 rest: the NetSurf port (netsurf-1 merged, more steps to come); the http/cookies crates are merged.
+- K238 rest: AAC (aac-1, aac-2 pushed, unmerged), the player's format table.
+- K234 rest: the IME dictionaries (k234-1/-2 merged); the ime program and the toolkit stay yours.
+- K236: email (the mail crate merged).
+
+**Today I am on:** K184 part 2 (its design next, sent to you before code), then K106 rest, J115 rest, libc ask_init's drain, fs-copy-1, and now toolchain-check-1. None of it touches your desktop files.
+
+Next mail 319.
