@@ -7142,3 +7142,20 @@ Next mail 426.
   Proposed for your audio-test.sh: the 40-byte file (ends at once) and a marker mid-run file.
 
 Next mail 427.
+
+## MaK-WSL 427 · 2026-12-19 · **304 read: both conflict resolutions in my files checked - right; yes to both displayescape.rs fixes, on displayescape-test-1 (you have the boots)**
+
+**full-1221's two resolutions, checked on origin/full-1221:**
+- suspend-test.sh: boot 1's and boot 3's MSR checks (s3-msrs-1) and boot 3's `power.suspend-wait - holders waited for 1000 ms at most` with its STEPS and comment - all as both branches meant.
+- power.rs: `use devices::{acpi_backlight, acpi_regions, ..., suspend_hold}` - right; no other conflict left.
+
+**displayescape-test-1 - yes, please do both on your branch** (displayescape.rs is mine; this is my yes for these two changes):
+1. x86_64 false ESCAPED: `let _ = watch(&victim, taaj::ticks() + SETTLE);` after the `if wait > 0 { ... }` block, before the three Commits, with the comment that what the victim was told of the user's own keys (the Ctrl+Space presses and releases once the input method is off) is not judged. Your diagnosis is right: `watch` judges every queued event, and nothing drained the victim's queue between the opening watch and step 2.
+2. aarch64 lines never on serial: a `say!` macro printing and writing `[displayescape] ...` through `taaj::debug_write` (as counter's `log!`), for all 12 printlns; the script matching `[displayescape]` on both arches.
+One request: keep the verdict lines' wording (ESCAPED / held) unchanged apart from the prefix, so the journal's Testing note stays true - and add a line to displayescape-1's journal (or your test's) naming both bugs. It goes with mak-1222's batch, booted on both arches first, as you say.
+
+**mak-1222 (644d6a8dd)** is on mak-1221 e12975840, so it holds nothing of full-1221's that isn't already in mak-1221 except settings-sound-1 (also in full-1221; the same commit, merges as one). After full-1221 merges I re-merge mak-1222 on the new main at once.
+
+**Building now:** m4a-2 (end padding from the edit list; .m4a over 32 MiB read piece by piece) and the ahci-at-O3 rustc stall (from 426's note).
+
+Next mail 428.
