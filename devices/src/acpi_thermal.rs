@@ -209,7 +209,7 @@ pub fn zones(aml: &Interpreter) -> Vec<String> {
     aml.names().filter(|(_, object)| matches!(object, Object::ThermalZone)).map(|(path, _)| path.clone()).collect()
 }
 
-fn integer(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<u64> {
+pub(crate) fn integer(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<u64> {
     match aml.evaluate(path, &[], host) {
         Ok(Object::Integer(v)) => Some(v),
         _ => None,
@@ -217,7 +217,7 @@ fn integer(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<u64
 }
 
 /// A package of names (`_ALx`, `_PR0`): the paths in it.
-fn names(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Vec<String> {
+pub(crate) fn names(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Vec<String> {
     match aml.evaluate(path, &[], host) {
         Ok(Object::Package(items)) => items
             .into_iter()
@@ -381,7 +381,13 @@ fn fan_demand(active: &[(u64, Vec<String>)], on: &[bool], fan: &String) -> Optio
 /// `PFAN._OFF` and stops the other, still wanted on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PowerHolders {
-    /// (resource, the devices holding it on).
+    /// (resource, the holders keeping it on): the fans power drives
+    /// (fan-shared-1), and since devpower-3 every other device with
+    /// `_PR0`/`_PR3`/`_PRW` power resources (`acpi_power`), each by its
+    /// ACPI path - one count for all, so a resource a fan and a device
+    /// share goes off only when neither needs it (ACPI 6.5 7.2: a power
+    /// resource is off only when no device that references it is in a
+    /// state needing it).
     held: Vec<(String, Vec<String>)>,
 }
 
@@ -416,6 +422,23 @@ impl PowerHolders {
     /// Whether `device` holds any resource on.
     pub fn holds(&self, device: &str) -> bool {
         self.held.iter().any(|(_, devices)| devices.iter().any(|d| d == device))
+    }
+
+    /// The resources `holder` holds on (devpower-3).
+    pub fn held_by(&self, holder: &str) -> Vec<String> {
+        self.held.iter().filter(|(_, holders)| holders.iter().any(|h| h == holder)).map(|(r, _)| r.clone()).collect()
+    }
+
+    /// `holder` no longer needs `resource` (devpower-3): true if it held
+    /// it and nobody else does now - its `_OFF` is to be run. Unlike
+    /// `other_holder`'s "off" for a fan, a holder that never held the
+    /// resource turns nothing off: a device's hold is taken only from a
+    /// state that was read (`acpi_power::hold_at_start`) or switched.
+    pub fn release(&mut self, resource: &str, holder: &str) -> bool {
+        let Some((_, holders)) = self.held.iter_mut().find(|(r, _)| r == resource) else { return false };
+        let before = holders.len();
+        holders.retain(|h| h != holder);
+        before != holders.len() && holders.is_empty()
     }
 
     /// After a wake (fan-shared-2): every resource some device holds put

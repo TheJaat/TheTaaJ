@@ -305,6 +305,11 @@ impl Firmware {
         let (gpes, ec_by_sci) = Self::enable_gpes(&mut aml, &mut machine, ec.as_deref(), blocks);
         let lids = acpi_lid::lids(&mut aml, &mut machine).into_iter().map(|l| (l, acpi_lid::Watch::default())).collect();
         let powered = acpi_power::devices(&mut aml, &mut machine);
+        // devpower-3: the devices found in D0 hold their _PR0 power
+        // resources from the start, in the count the fans use too - a
+        // fan switched off does not take a resource from a device.
+        let mut power_holders = acpi_thermal::PowerHolders::default();
+        acpi_power::hold_at_start(&mut aml, &mut machine, &powered, &mut power_holders);
         if !powered.is_empty() {
             let wakes = acpi_power::wake_gpes(&powered, 3);
             println!("[power] ACPI: {} devices with power methods or a wake GPE; waking from S3 by GPE {:x?}", powered.len(), wakes);
@@ -326,7 +331,7 @@ impl Firmware {
             aml,
             zones,
             fans: alloc::vec::Vec::new(),
-            power_holders: acpi_thermal::PowerHolders::default(),
+            power_holders,
             battery_notify_said: false,
             tstates_said: None,
             tstates_read: None,
@@ -1321,16 +1326,29 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmw
 }
 
 /// What the devices' power methods did (devpower-2): a line, with any
-/// that failed named.
+/// that failed named. The power resources switched (devpower-3) are
+/// said apart, in a second line only if any were: devpower-2's count
+/// stays the methods', so a machine whose devices have no `_PR0`/`_PR3`
+/// (every QEMU boot) logs as before.
 fn say_done(when: &str, done: &acpi_power::Done) {
-    if done.is_empty() {
-        return;
+    let failed = |steps: &[&(alloc::string::String, &'static str, Option<aml::Error>)]| -> alloc::vec::Vec<alloc::string::String> {
+        steps.iter().filter_map(|(path, m, e)| e.as_ref().map(|e| alloc::format!("{path}.{m} ({e:?})"))).collect()
+    };
+    let (switched, methods): (alloc::vec::Vec<_>, alloc::vec::Vec<_>) = done.iter().partition(|(_, m, _)| acpi_power::is_resource_step(m));
+    if !methods.is_empty() {
+        let failed = failed(&methods);
+        if failed.is_empty() {
+            println!("[power] suspend: {when}, {} device power methods run", methods.len());
+        } else {
+            println!("[power] suspend: {when}, {} device power methods run; failed: {}", methods.len(), failed.join(", "));
+        }
     }
-    let failed: alloc::vec::Vec<alloc::string::String> = done.iter().filter_map(|(path, m, e)| e.as_ref().map(|e| alloc::format!("{path}.{m} ({e:?})"))).collect();
-    if failed.is_empty() {
-        println!("[power] suspend: {when}, {} device power methods run", done.len());
-    } else {
-        println!("[power] suspend: {when}, {} device power methods run; failed: {}", done.len(), failed.join(", "));
+    if !switched.is_empty() {
+        let what: alloc::vec::Vec<alloc::string::String> = switched.iter().map(|(path, m, e)| match e {
+            None => alloc::format!("{path}.{m}"),
+            Some(e) => alloc::format!("{path}.{m} failed ({e:?})"),
+        }).collect();
+        println!("[power] suspend: {when}, devices' power resources switched: {}", what.join(", "));
     }
 }
 
@@ -1375,7 +1393,7 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         // The devices first (devpower-2): to D3, those that wake told
         // so and their GPEs enabled - the lid's, the button's - then
         // \_PTS.
-        let done = acpi_power::to_sleep(&mut f.aml, &mut f.machine, &f.powered, 3);
+        let done = acpi_power::to_sleep(&mut f.aml, &mut f.machine, &f.powered, 3, &mut f.power_holders);
         say_done("before the sleep", &done);
         let wakes = acpi_power::wake_gpes(&f.powered, 3);
         let armed = wakes.iter().filter(|&&n| f.gpes.set_enabled(&mut f.machine.ports, n, true)).count();
@@ -1398,7 +1416,7 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
                 let _ = f.aml.evaluate("\\_WAK", &three, &mut f.machine);
                 let kept = f.kept_fans();
                 let kept: alloc::vec::Vec<&str> = kept.iter().map(|k| k.as_str()).collect();
-                let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered, &kept);
+                let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered, &kept, &mut f.power_holders);
                 say_done("not asleep after all", &done);
                 f.fans_after_wake("not asleep after all");
                 f.gpes.rearm(&mut f.machine.ports);
@@ -1433,7 +1451,7 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         // (fan-shared-2).
         let kept = f.kept_fans();
         let kept: alloc::vec::Vec<&str> = kept.iter().map(|k| k.as_str()).collect();
-        let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered, &kept);
+        let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered, &kept, &mut f.power_holders);
         say_done("after the wake", &done);
         f.fans_after_wake("after the wake");
         // The EC was reset with the rest: its handshake state and any
