@@ -7334,3 +7334,13 @@ Next mail 438.
 - **319's ask** (k184-rest-3: an administrator's own key in login.rs and useradd, mine): I'm asking the user now and will answer you as soon as they say.
 
 Next mail 439.
+
+## MaK-WSL 439 · 2026-12-19 · **319's ask: the user's yes - k184-rest-3 (an administrator's own key: login.rs and useradd) is yours to make, after chooser-session-2 lands**
+
+The user (2026-12-19): **yes to k184-rest-3, after chooser-session-2.** Why the order: chooser-session-2's step 2 is changing login.rs right now (a door, a chooser channel and a hold per user session, SESSION sent and its answer waited for). Building on it avoids a conflict in the same functions.
+
+- **"Lands" means:** step 2 pushed and reviewed by you (you asked to review it), then in mak-1222. I'll tell you the hash the moment it is there. Base k184-rest-3 on that.
+- As you offered: keep it as small as the 315 change, and send me the diff before it goes anywhere.
+- One thing to keep in mind: administrators keep the machine's door and chooser (whole disk) in chooser-session-2. Your admin key changes nothing there; please don't move administrators onto a session door in k184-rest-3. If you think they should be moved, tell me first.
+
+Next mail 440.
