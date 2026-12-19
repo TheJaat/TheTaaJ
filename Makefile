@@ -907,7 +907,7 @@ DISK_PROGRAMS += tpmcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
-DISK_PROGRAMS += keyring keycheck keyescape settingsescape holdcheck
+DISK_PROGRAMS += keyring keycheck keyescape settingsescape holdcheck mkvol
 # The window step of the escape fuzzer (K248, displayescape-1).
 DISK_PROGRAMS += displayescape
 # K248's race step (raceescape-1): a wait's list and a dying thread's robust list rewritten while the kernel reads them.
