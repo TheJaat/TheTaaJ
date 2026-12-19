@@ -507,6 +507,11 @@ struct Trimming {
 /// requests to the disk beside a commit (the free runs among them).
 const TRIM_BUDGET: u32 = 4096;
 
+/// A wipe step's (k184-rest-1): each free block it looks at is a block
+/// written, so far fewer - 1 MiB a step, a few ms between requests (the
+/// trim's budget made steps of 66 ms on AArch64 under TCG).
+const WIPE_BUDGET: u32 = 256;
+
 /// A scrub under way: whom to answer, and how its steps went.
 struct Scrubbing {
     answer: Answer,
@@ -1819,7 +1824,7 @@ fn trim_step<S: Store>(service: &mut Service<S>) {
         return;
     };
     let began = taaj::monotonic_ns();
-    let result = service.store.trim_step(TRIM_BUDGET);
+    let result = service.store.trim_step(if trim.wipe { WIPE_BUDGET } else { TRIM_BUDGET });
     let took = taaj::monotonic_ns().saturating_sub(began);
     trim.steps += 1;
     trim.longest = trim.longest.max(took);
