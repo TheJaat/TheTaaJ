@@ -2827,7 +2827,7 @@ impl<D: BlockDevice> Volume<D> {
                     gather_live(&mut after, dir.entries);
                 }
             }
-            for entry in after {
+            for entry in &after {
                 match by_name.remove(&entry.name[..]).map(|at| &before[at]) {
                     Some(old) if old.inode == entry.inode && old.kind == entry.kind => {}
                     Some(old) if old.kind == TYPE_DIR && entry.kind == TYPE_DIR => {
@@ -2835,9 +2835,9 @@ impl<D: BlockDevice> Volume<D> {
                     }
                     Some(old) => {
                         self.subtree_blocks(old, depth, &mut gone)?;
-                        self.subtree_blocks(&entry, depth, &mut came)?;
+                        self.subtree_blocks(entry, depth, &mut came)?;
                     }
-                    None => self.subtree_blocks(&entry, depth, &mut came)?,
+                    None => self.subtree_blocks(entry, depth, &mut came)?,
                 }
             }
             for at in by_name.into_values() {
@@ -5599,8 +5599,9 @@ impl<D: BlockDevice> Volume<D> {
                 entry.check = self.check_of(entry.inode, entry.check);
             }
         }
-        let chunks = pack_as(&entries, eight);
-        if chunks.len() > MAX_DIR_BLOCKS {
+        // Where each block's entries start.
+        let starts: Vec<usize> = pack_as(&entries, eight).iter().scan(0, |at, chunk| Some(core::mem::replace(at, *at + chunk.len()))).collect();
+        if starts.len() > MAX_DIR_BLOCKS {
             return Err(Error::Full);
         }
 
@@ -5609,16 +5610,24 @@ impl<D: BlockDevice> Volume<D> {
         // previous block's `next` afterwards - to keep a 4 KB-per-entry
         // array off a small ring-3 stack. The host has room, and the
         // blocks come out identical either way.
-        let mut numbers = Vec::with_capacity(chunks.len());
-        for _ in 0..chunks.len() {
+        let mut numbers = Vec::with_capacity(starts.len());
+        for _ in 0..starts.len() {
             numbers.push(self.allocate_meta()?);
         }
 
+        // Each block's entries taken off the end of the list, the first
+        // block's the list itself (j115-8: not each 280-byte entry copied
+        // once more into a block's own list).
+        let mut blocks = Vec::with_capacity(starts.len());
+        for &start in starts.iter().rev() {
+            blocks.push(if start == 0 { core::mem::take(&mut entries) } else { entries.split_off(start) });
+        }
+        blocks.reverse();
         if !eight {
             let mut check = 0;
-            for (i, chunk) in chunks.iter().enumerate() {
+            for (i, chunk) in blocks.into_iter().enumerate() {
                 let next = numbers.get(i + 1).copied().unwrap_or(0);
-                let block = DirBlock::new(chunk.to_vec(), next).to_block();
+                let block = DirBlock::new(chunk, next).to_block();
                 let written = self.write_meta_at(numbers[i], &block)?.1;
                 if i == 0 {
                     check = written;
@@ -5629,8 +5638,8 @@ impl<D: BlockDevice> Volume<D> {
         // Version 8: the last block first, so that each block, written
         // once, carries the check of the one after it.
         let mut next = (0, 0);
-        for (i, chunk) in chunks.iter().enumerate().rev() {
-            let block = DirBlock::new8(chunk.to_vec(), next.0, next.1, if i == 0 { meta } else { None }).to_block();
+        for (i, chunk) in blocks.into_iter().enumerate().rev() {
+            let block = DirBlock::new8(chunk, next.0, next.1, if i == 0 { meta } else { None }).to_block();
             next = self.write_meta_at(numbers[i], &block)?;
         }
         Ok(next)
