@@ -174,6 +174,46 @@ impl Drop for Master {
     }
 }
 
+/// A volume's master key and its volume id, out of a volume with user
+/// slots opened (`Sealed::volume_key`): what the file service keeps in
+/// its hold, so that it opens the volume again when it is started again,
+/// with no password (k109key-1, `Sealed::try_open_user_with_key`).
+/// Wiped when dropped; no Debug, so never printed.
+pub struct VolumeKey {
+    volume_id: [u8; VOLUME_ID_SIZE],
+    master: Master,
+}
+
+impl VolumeKey {
+    /// Its bytes, as kept: this version, the volume id, the master key.
+    pub const SIZE: usize = 1 + VOLUME_ID_SIZE + 32;
+    pub const VERSION: u8 = 1;
+
+    /// The volume it opens.
+    pub fn volume_id(&self) -> [u8; VOLUME_ID_SIZE] {
+        self.volume_id
+    }
+
+    /// Its bytes, into `out` (the caller wipes them once sent).
+    pub fn write(&self, out: &mut [u8; VolumeKey::SIZE]) {
+        out[0] = VolumeKey::VERSION;
+        out[1..1 + VOLUME_ID_SIZE].copy_from_slice(&self.volume_id);
+        out[1 + VOLUME_ID_SIZE..].copy_from_slice(&self.master.0);
+    }
+
+    /// The key in `bytes`, as `write` puts it: None if they are not
+    /// that (another length, another version).
+    pub fn read(bytes: &[u8]) -> Option<VolumeKey> {
+        if bytes.len() != VolumeKey::SIZE || bytes[0] != VolumeKey::VERSION {
+            return None;
+        }
+        let mut key = VolumeKey { volume_id: [0; VOLUME_ID_SIZE], master: Master([0; 32]) };
+        key.volume_id.copy_from_slice(&bytes[1..1 + VOLUME_ID_SIZE]);
+        key.master.0.copy_from_slice(&bytes[1 + VOLUME_ID_SIZE..]);
+        Some(key)
+    }
+}
+
 /// A volume's user slots (K109, `slots.rs`), as this mount has them.
 struct Users {
     master: Master,
@@ -611,39 +651,12 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// service asks again, at the next log-in, of the same disk (k109-2).
     pub fn try_open_user(inner: D, mut crypto: C, name: &str, dummy: Costs, mut derive: impl FnMut(&Costs, &[u8; 16]) -> [u8; 32]) -> Result<Sealed<D, C>, (OpenError, D)> {
         let mut inner = inner;
-        let (blocks, encrypted) = match read_heads(&mut inner) {
-            Ok(heads) => heads,
+        let found = match read_slot_copy(&mut inner, &mut crypto) {
+            Ok(found) => found,
             Err(error) => return Err((error, inner)),
         };
-        // The newest superblock first (by its generation, which cannot be
-        // checked yet: a changed one is found by its MAC below).
-        let mut order: Vec<usize> = (0..2).filter(|&s| encrypted[s]).collect();
-        order.sort_by_key(|&s| core::cmp::Reverse(Superblock::parse(&blocks[s]).generation));
-        let mut found = None;
-        let mut used = 0;
-        for &s in &order {
-            let Some(binding) = binding_of(&blocks[s]) else { continue };
-            let mut copy = empty_block();
-            let Ok(place) = u32::try_from(binding.place()) else { continue };
-            if inner.read_block(place, &mut copy).is_err() || slots::hash(&mut crypto, &copy) != binding.hash {
-                continue;
-            }
-            match SlotBlock::parse(&copy) {
-                Ok(block) if block.generation == binding.generation => {
-                    found = Some((binding, block, copy));
-                    used = s;
-                    break;
-                }
-                _ => continue,
-            }
-        }
-        let Some((binding, block, copy)) = found else {
-            if order.iter().all(|&s| binding_of(&blocks[s]).is_none()) {
-                return Err((OpenError::NotEncrypted, inner));
-            }
-            return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), inner));
-        };
-        let volume_id: [u8; VOLUME_ID_SIZE] = blocks[order[0]][VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].try_into().expect("16 bytes");
+        let volume_id = found.volume_id;
+        let block = &found.block;
         let tag = slots::tag(&mut crypto, &volume_id, name);
         let slot = match block.find(&tag) {
             Ok(Some(slot)) => *slot,
@@ -673,6 +686,60 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         let master = slots::unwrap(&mut crypto, &wrap_key, &volume_id, &slot);
         wrap_key.fill(0);
         let Some(master) = master.map(Master) else { return Err((OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)]), inner)) };
+        Sealed::open_user_with_master(inner, crypto, found, master, true)
+    }
+
+    /// An encrypted volume with user slots opened again with the master
+    /// key it was opened with before (`volume_key`, k109key-1): no
+    /// password and no Argon2id run. The file service, started again,
+    /// opens the system disk so with the key it kept in its hold.
+    ///
+    /// Stricter than a password's open: the key must be this volume's
+    /// (`WrongKey` for another disk's), the newest superblock must name
+    /// the slot block read, and its MAC must hold under the key. No
+    /// falling back to the older superblock (`try_open_user` does, for
+    /// one rotten sector): a key that opens only an older state of the
+    /// disk is refused (`Damaged`), and the caller asks for a password,
+    /// whose open decides as always.
+    pub fn try_open_user_with_key(inner: D, mut crypto: C, key: &VolumeKey) -> Result<Sealed<D, C>, (OpenError, D)> {
+        let mut inner = inner;
+        let found = match read_slot_copy(&mut inner, &mut crypto) {
+            Ok(found) => found,
+            Err(error) => return Err((error, inner)),
+        };
+        if found.volume_id != key.volume_id {
+            return Err((OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)]), inner));
+        }
+        if found.used != found.newest {
+            return Err((OpenError::Damaged("the newest superblock's slot block could not be read"), inner));
+        }
+        // The newest superblock's MAC, under the key: else the open below
+        // would take the older one, if its MAC held.
+        let (mut data_key, mut super_key) = keys(&mut crypto, &key.master.0, &key.volume_id);
+        let newest_holds = mac_holds(&mut crypto, &super_key, &found.blocks[found.newest]);
+        data_key.fill(0);
+        super_key.fill(0);
+        if !newest_holds {
+            return Err((OpenError::Damaged("the newest superblock's MAC does not hold under the key kept"), inner));
+        }
+        Sealed::open_user_with_master(inner, crypto, found, Master(key.master.0), false)
+    }
+
+    /// The master key of a volume with user slots, opened, and its volume
+    /// id: what the file service keeps in its hold (k109key-1). None on a
+    /// volume without user slots.
+    pub fn volume_key(&self) -> Option<VolumeKey> {
+        let users = self.users.as_ref()?;
+        Some(VolumeKey { volume_id: self.volume_id, master: Master(users.master.0) })
+    }
+
+    /// The rest of a user's open, once the master key is known: the
+    /// volume opened at the superblock its MAC chooses, which must name
+    /// the slot block read (`found`), whose own MAC must hold. With
+    /// `fallback`, a chosen superblock older than the one the slots came
+    /// from is taken as below; without, refused.
+    fn open_user_with_master(inner: D, crypto: C, found: SlotCopy, master: Master, fallback: bool) -> Result<Sealed<D, C>, (OpenError, D)> {
+        let SlotCopy { blocks, encrypted, used, binding, block, copy, .. } = found;
         let mut sealed = Sealed::open_with_master(inner, crypto, &blocks, encrypted, &master.0)?;
         // The superblock its MAC chose must name the copy used, and that
         // copy's own MAC must hold.
@@ -699,7 +766,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         // it - so that falling back never brings back a slot removed (or
         // a password changed) since; they are written again by the next
         // commits (dirty; `other` unknown, so first a catch-up).
-        let Some(older) = chosen else { return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), sealed.into_inner())) };
+        let Some(older) = chosen.filter(|_| fallback) else { return Err((OpenError::Damaged("the user slot block is not the one the superblock names"), sealed.into_inner())) };
         let mut older_copy = empty_block();
         let readable = u32::try_from(older.place()).is_ok_and(|place| sealed.inner.read_block(place, &mut older_copy).is_ok());
         let sound = readable
@@ -1688,6 +1755,53 @@ fn check_slots<D: BlockDevice, C: Crypto>(device: &mut D, crypto: &mut C, super_
         }
     }
     Some(SlotsReport { bindings, newest, slots: slots_in[newest].unwrap_or(0), macs_checked: super_key.is_some(), problems, notes })
+}
+
+/// What a user's open reads before any key (`read_slot_copy`).
+struct SlotCopy {
+    blocks: [Block; 2],
+    encrypted: [bool; 2],
+    /// The newest encrypted superblock (by its generation, unchecked).
+    newest: usize,
+    /// The superblock whose slot block was read: the newest whose copy
+    /// is what it names.
+    used: usize,
+    binding: Binding,
+    block: SlotBlock,
+    copy: Block,
+    /// The newest superblock's volume id.
+    volume_id: [u8; VOLUME_ID_SIZE],
+}
+
+/// Both superblocks, and the slot block the newest that can be read
+/// names: the copy at its current place, whose generation and BLAKE2b
+/// are the superblock's. `NotEncrypted` if neither names one; `Damaged`
+/// if no copy named is what its superblock says.
+fn read_slot_copy<D: BlockDevice, C: Crypto>(inner: &mut D, crypto: &mut C) -> Result<SlotCopy, OpenError> {
+    let (blocks, encrypted) = read_heads(inner)?;
+    // The newest superblock first (by its generation, which cannot be
+    // checked yet: a changed one is found by its MAC later).
+    let mut order: Vec<usize> = (0..2).filter(|&s| encrypted[s]).collect();
+    order.sort_by_key(|&s| core::cmp::Reverse(Superblock::parse(&blocks[s]).generation));
+    for &s in &order {
+        let Some(binding) = binding_of(&blocks[s]) else { continue };
+        let mut copy = empty_block();
+        let Ok(place) = u32::try_from(binding.place()) else { continue };
+        if inner.read_block(place, &mut copy).is_err() || slots::hash(crypto, &copy) != binding.hash {
+            continue;
+        }
+        match SlotBlock::parse(&copy) {
+            Ok(block) if block.generation == binding.generation => {
+                let volume_id: [u8; VOLUME_ID_SIZE] = blocks[order[0]][VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].try_into().expect("16 bytes");
+                return Ok(SlotCopy { newest: order[0], used: s, binding, block, copy, volume_id, blocks, encrypted });
+            }
+            _ => continue,
+        }
+    }
+    if order.iter().all(|&s| binding_of(&blocks[s]).is_none()) {
+        return Err(OpenError::NotEncrypted);
+    }
+    Err(OpenError::Damaged("the user slot block is not the one the superblock names"))
 }
 
 /// Both superblocks read, and which are an encrypted volume's.

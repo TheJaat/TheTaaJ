@@ -2080,6 +2080,22 @@ crypt-root64-test: iso64 cprogs64 tfstool-rs
 	@rm -f $(CRYPT_ROOT64_LOG).pw
 	@echo "crypt-root64-test passed"
 
+# K109's key kept across an fs restart (k109key-1, tools/crypt-restart-
+# test.sh): the disk unlocked once at the log-in; `service restart fs`
+# and `service kill fs` each followed by fs opening it again with the
+# key kept in its hold, no log-in asked; locked again after a power-off;
+# fsck'd clean here. Both architectures.
+CRYPT_RESTART64_LOG = $(BUILD_DIR)/crypt-restart64.log
+CRYPT_RESTART_A64_LOG = $(BUILD_DIR)/aarch64/crypt-restart.log
+crypt-restart64-test: export TFSTOOL_USER = ann
+crypt-restart64-test: export TFSTOOL_PASSWORD_FILE = $(CRYPT_RESTART64_LOG).pw
+crypt-restart64-test: iso64 cprogs64 tfstool-rs
+	@printf 'sesame-ann-7\n' > $(CRYPT_RESTART64_LOG).pw
+	$(call make-test-disk,$(CRYPT_RESTART64_LOG).disk,,,--encrypt=users)
+	@sh tools/crypt-restart-test.sh x86_64 $(ISO64_IMG) $(CRYPT_RESTART64_LOG).disk $(CRYPT_RESTART64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@rm -f $(CRYPT_RESTART64_LOG).pw
+	@echo "crypt-restart64-test passed"
+
 # Per-user keys (K184, k184-2): a system disk made with
 # --encrypt=users --user-keys as ann's; bob's home sealed with a key from
 # his own key ring, given for his session only (scripts/user-keys-test.sh).
@@ -4329,6 +4345,21 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# crypt-restart64-test's on AArch64 (k109key-1): its variables are by it.
+aarch64-crypt-restart-test: export TFSTOOL_USER = ann
+aarch64-crypt-restart-test: export TFSTOOL_PASSWORD_FILE = $(CRYPT_RESTART_A64_LOG).pw
+aarch64-crypt-restart-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@printf 'sesame-ann-7\n' > $(CRYPT_RESTART_A64_LOG).pw
+	$(call make-test-disk-from,$(CRYPT_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),,,--encrypt=users)
+	@sh tools/crypt-restart-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CRYPT_RESTART_A64_LOG).disk $(CRYPT_RESTART_A64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@rm -f $(CRYPT_RESTART_A64_LOG).pw
+	@echo "aarch64-crypt-restart-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # Names of 255 bytes on TheTaaJ (J118, names255-2): the file protocol's
 # version 2 through libc (clong, built for this test alone: not on every
 # disk) and the shell, the disk read back on the host.
@@ -6351,6 +6382,8 @@ TEST64_PARTS = \
 	keyringtpm64-test \
 	users64-test \
 	crypt-root64-test \
+	crypt-restart64-test \
+	aarch64-crypt-restart-test \
 	stall64-test \
 	aarch64-stall-test \
 	std64-test \

@@ -17,7 +17,7 @@
 //! 64 MiB, and nothing here depends on how. The password is never kept:
 //! it goes to `derive`, and the caller wipes its copy.
 
-use taajfs::seal::{Crypto, OpenError, Sealed};
+use taajfs::seal::{Crypto, OpenError, Sealed, VolumeKey};
 use taajfs::slots::{Costs, NEW_COSTS};
 use taajfs::{BlockDevice, Cache};
 
@@ -112,6 +112,55 @@ pub fn unlock<D: BlockDevice, C: Crypto>(
         };
         (open_status(&error), why, device)
     })
+}
+
+/// The name in the file service's hold (K146) under which it keeps the
+/// unlocked disk's key (k109key-1): `VolumeKey`'s bytes, the volume id
+/// and the master key. init keeps a service's hold for that service's
+/// process only, in memory: gone when the machine stops.
+pub const KEPT_KEY: &str = "volume.key";
+
+/// Why a key kept did not open the disk, and whether to forget it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotReopened {
+    pub why: &'static str,
+    /// False only when the disk could not be read: the key may be right,
+    /// and the next start tries it again. Every other refusal is final
+    /// for this key - another disk, another master key, an older state.
+    pub forget: bool,
+}
+
+/// The locked disk opened again with the key kept in the service's hold
+/// (k109key-1): no password asked and no Argon2id run. On any refusal
+/// the device is given back, and the service starts locked and asks for
+/// a log-in as before - a wrong key never mounts anything
+/// (`Sealed::try_open_user_with_key`). The key is never in `why`.
+pub fn reopen<D: BlockDevice, C: Crypto>(device: D, crypto: C, kept: &[u8]) -> Result<Sealed<D, C>, (NotReopened, D)> {
+    let Some(key) = VolumeKey::read(kept) else {
+        return Err((NotReopened { why: "what is kept is not a key this service keeps", forget: true }, device));
+    };
+    Sealed::try_open_user_with_key(device, crypto, &key).map_err(|(error, device)| {
+        let not = match error {
+            OpenError::WrongKey(_) => NotReopened { why: "it is another disk's key", forget: true },
+            OpenError::NotEncrypted => NotReopened { why: "the disk has no user slots", forget: true },
+            OpenError::Damaged(why) => NotReopened { why, forget: true },
+            OpenError::Device(_) => NotReopened { why: "the disk could not be read", forget: false },
+        };
+        (not, device)
+    })
+}
+
+/// The key to keep in the hold once a log-in unlocked the disk, written
+/// into `out` (`VolumeKey::write`), which the caller sends, then wipes.
+/// False on a volume without user slots: nothing to keep.
+pub fn key_to_keep<D: BlockDevice, C: Crypto>(sealed: &Sealed<D, C>, out: &mut [u8; VolumeKey::SIZE]) -> bool {
+    match sealed.volume_key() {
+        Some(key) => {
+            key.write(out);
+            true
+        }
+        None => false,
+    }
 }
 
 /// `name`'s slot made, or its password changed: the master key wrapped
@@ -319,6 +368,49 @@ mod tests {
         let mut store = mounted(sealed);
         assert_eq!(add_slot(&mut store, "ann", b"pw", [1; 16], |p, _, s| key(p, s)), PLAIN);
         assert_eq!(remove_slot(&mut store, "ann"), PLAIN);
+    }
+
+    /// A restarted service (k109key-1): the key kept after the log-in's
+    /// unlock opens the disk again with no run; whatever else is kept is
+    /// refused, the device given back, and a password still opens it.
+    #[test]
+    fn the_key_kept_after_an_unlock_opens_the_disk_again_and_nothing_else_does() {
+        let runs = Rc::new(RefCell::new(Vec::new()));
+        let sealed = unlock(locked("ann", b"pw"), toy(), "ann", b"pw", derive_counting(&runs)).ok().expect("the password");
+        let mut kept = [0u8; VolumeKey::SIZE];
+        assert!(key_to_keep(&sealed, &mut kept));
+        let device = mounted(sealed).into_device().into_device().into_inner();
+        assert_eq!(runs.borrow().len(), 1);
+        // Started again: opened with the key, no run.
+        let sealed = reopen(device, toy(), &kept).ok().expect("the kept key");
+        assert_eq!(runs.borrow().len(), 1, "no Argon2id run");
+        let mut store = mounted(sealed);
+        let mut out = [0u8; 16];
+        assert_eq!(store.read("etc-note", 0, &mut out), Ok(6));
+        assert_eq!(&out[..6], b"inside");
+        // Its slots change as after a log-in.
+        assert_eq!(add_slot(&mut store, "bob", b"b", [2; 16], |p, _, s| key(p, s)), OK);
+        let device = store.into_device().into_device().into_inner();
+        // Each wrong thing kept: refused, forgotten, the device back.
+        let mut other_master = kept;
+        other_master[20] ^= 1;
+        let mut other_disk = kept;
+        other_disk[1] ^= 1;
+        let mut device = device;
+        for (bytes, what) in [(&other_master[..], "another master key"), (&other_disk[..], "another disk's key"), (&kept[..10], "a piece of a key"), (&[][..], "nothing")] {
+            let Err((not, back)) = reopen(device, toy(), bytes) else { panic!("{what} opened the disk") };
+            assert!(not.forget, "{what}: forgotten");
+            device = back;
+        }
+        // Then a log-in, as before: bob's new slot is there.
+        assert!(unlock(device, toy(), "bob", b"b", derive_counting(&runs)).is_ok());
+        // A disk with no user slots has no key to keep.
+        let mut sealed = Sealed::create(MemDevice::new(512), toy(), 512, &[3; 32], ID, "a key", &[0; 72]).unwrap();
+        let total = sealed.blocks();
+        format_encrypted(&mut sealed, total, ID).unwrap();
+        assert!(!key_to_keep(&sealed, &mut [0; VolumeKey::SIZE]));
+        let Err((not, _)) = reopen(sealed.into_inner(), toy(), &kept) else { panic!("a disk with no user slots") };
+        assert!(not.forget);
     }
 
     #[test]
