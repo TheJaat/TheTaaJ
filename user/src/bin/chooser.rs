@@ -23,12 +23,15 @@
 //! session's windows. The machine's chooser - this service, with the
 //! whole disk - is reached only by windows opened through the machine's
 //! door: init's programs, an administrator's session (which has the
-//! whole disk already), and the shell of a machine with no users. So it
-//! no longer reads who is at the keyboard (`/var/session`):
-//! chooser-session-1 kept it to the latest log-in's view, which an
-//! administrator's later log-in widened for a user's open programs; and
-//! before that, a user could open or overwrite any file - another
-//! user's home, `/etc/private` - through any program's Open or Save.
+//! whole disk already), and the shell of a machine with no users. So
+//! who is at the keyboard (`/var/session`) no longer decides what it
+//! reaches: chooser-session-1 kept it to the latest log-in's view, which
+//! an administrator's later log-in widened for a user's open programs;
+//! and before that, a user could open or overwrite any file - another
+//! user's home, `/etc/private` - through any program's Open or Save. It
+//! reads that file for one thing only, where a choice starts: the first
+//! after an administrator logs in starts in their home
+//! (`gui::chooser::MachineStart`, chooser-admin-1).
 //!
 //! **A save is put in place only when the application says so.** After
 //! the pick, the chooser waits - with the next requests - for `DONE`
@@ -322,6 +325,16 @@ fn end_save(files: &Files, saving: Saving, message: Option<&[u8]>) {
     let _ = taaj::close(saving.channel);
 }
 
+/// Who the log-in last wrote is at the keyboard (`users::session`), for
+/// the machine's chooser's starting folder only (chooser-admin-1): None
+/// if nobody is, or the file cannot be read or is not one - the choice
+/// then starts where the last one was left, as with nobody logged in.
+fn session_file(files: &Files) -> Option<users::session::Session> {
+    let mut bytes = Vec::new();
+    files.read(&format!("/{}", users::session::FILE), |piece| bytes.extend_from_slice(piece)).ok()?;
+    core::str::from_utf8(&bytes).ok().and_then(users::session::parse)
+}
+
 /// Where this chooser's requests come from, and through which files it
 /// chooses: a session's (standard input, its names' `files`; true), or
 /// the machine's service's (startup handles 0 and 1; false).
@@ -343,12 +356,15 @@ fn main() -> i64 {
     // Only a plain path within its own files: it reaches nothing more.
     let mut last = String::new();
     if for_session {
-        if let Some(home) = taaj::arguments().into_iter().next().filter(|home| !home.starts_with('/') && !home.split('/').any(|part| part.is_empty() || part == "." || part == "..")) {
+        if let Some(home) = taaj::arguments().into_iter().next().filter(|home| chooser::plain_folder(home)) {
             if list(&files, &home).is_some() {
                 last = home;
             }
         }
     }
+    // The machine's: an administrator's home when their session is new
+    // to it (chooser-admin-1) - only where a choice starts.
+    let mut machine_start = chooser::MachineStart::default();
     let mut saves: Vec<Saving> = Vec::new();
     let mut number = 0u64;
     log!("ready ({})", if for_session { "for a session, through its files only" } else { "for the machine" });
@@ -405,6 +421,17 @@ fn main() -> i64 {
         // user's, whose session has a chooser of its own. Not who is at
         // the keyboard (`/var/session`): that was chooser-session-1's
         // rule, which a later log-in changed for windows already open.
+        // Where the machine's starts (chooser-admin-1): in an
+        // administrator's home, the first choice after their log-in -
+        // read from the session file the log-in writes, which decides
+        // only this starting folder, never what is reached: this chooser
+        // has the whole disk whatever it says, and only windows that have
+        // it too come here. A session's chooser has its user's home from
+        // its argument, and never reads the file.
+        if !for_session {
+            let session = session_file(&files);
+            machine_start.choice(session.as_ref().map(|s| (s.admin, s.home.as_str())), &mut last);
+        }
         match serve(&files, &forward, channel, &mut last, number) {
             Some(saving) => saves.push(saving),
             None => {
