@@ -4547,6 +4547,12 @@ fn main() -> i64 {
     // the panel shows no indicator, as before.
     server.power_watch = taaj::power_watch();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
+    // The blend's SIMD path checked against the scalar one on this CPU,
+    // once (k229-2; 16,256 pixels, tens of microseconds). The host tests
+    // check every value, but only on the host's CPU: this line is how an
+    // AArch64 boot shows that NEON mixes as `mix_bytes` does.
+    let (checked, wrong) = gfx::mix_check();
+    println!("[display] the blend's SIMD: {}, {wrong} of {checked} checked pixels differ from one at a time", gfx::MIX_SIMD);
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());
         for m in layout.monitors() {

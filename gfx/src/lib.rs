@@ -373,13 +373,11 @@ impl<'a> Surface<'a> {
         for row in 0..to.height as usize {
             let start = (sy + row) * source.stride + sx;
             let line = &source.pixels[start..start + to.width as usize];
-            let pixels = self.row(to.x, to.y + row as i32, to.width).iter_mut().zip(line);
+            let under = self.row(to.x, to.y + row as i32, to.width);
             if bytes {
-                for (under, &over) in pixels {
-                    *under = mix_bytes(*under, over, alpha);
-                }
+                mix_row(under, line, alpha);
             } else {
-                for (under, &over) in pixels {
+                for (under, &over) in under.iter_mut().zip(line) {
                     *under = format.mix(*under, over, alpha);
                 }
             }
@@ -432,23 +430,44 @@ impl<'a> Surface<'a> {
             from.height.saturating_mul(scale),
         );
         let to = landed.clip(&self.bounds());
-        // Where a row starts in the source, and how far into that first
-        // source pixel's `scale` copies: `to` is cut from `landed`, so
-        // never left of it. Then a count, not a division, per pixel.
-        let skipped = i64::from(to.x) - i64::from(landed.x);
-        let (first, into) = ((i64::from(from.x) + skipped / s) as usize, (skipped % s) as u32);
-        for py in to.y..to.y + to.height as i32 {
-            let sy = (i64::from(from.y) + (i64::from(py) - i64::from(landed.y)) / s) as usize;
-            let source_row = &source.pixels[sy * source.stride..];
-            let (mut sx, mut copies) = (first, into);
-            for pixel in self.row(to.x, py, to.width) {
-                *pixel = source_row[sx];
-                copies += 1;
-                if copies == scale {
-                    copies = 0;
-                    sx += 1;
+        if to.is_empty() {
+            return;
+        }
+        // A row at a time (k229-2), not a pixel at a time: a source row
+        // is widened once into `wide` (each pixel `scale` times), and that
+        // row is copied whole into each of the `scale` rows that show it -
+        // `copy_from_slice`, the streaming copy a scale-1 present makes.
+        // The pixel-and-counter loop this replaced spent ~0.8 ns a pixel
+        // writing to the framebuffer against ~0.14 ns for a row copy: a
+        // doubled 2560x1440 present took 2.9 ms (k229-measure-1). The
+        // copies come from `wide`, never from the rows already written:
+        // the destination is the screen, whose write-combined memory is
+        // slow to read. `wide` is a piece of a row on the stack (gfx has
+        // no allocator): a wider row is done in pieces of it.
+        let mut wide = [0u32; WIDE];
+        // How far into the landed rectangle the first column is: `to` is
+        // cut from `landed`, so never left of it.
+        let skipped = (i64::from(to.x) - i64::from(landed.x)) as usize;
+        let (bottom, width) = (i64::from(to.y) + i64::from(to.height), to.width as usize);
+        let mut py = i64::from(to.y);
+        while py < bottom {
+            // The source row this screen row shows, and how many screen
+            // rows from here on show it too (fewer at the top and bottom
+            // edges, where the square is cut).
+            let into = py - i64::from(landed.y);
+            let sy = (i64::from(from.y) + into / s) as usize;
+            let rows = (s - into % s).min(bottom - py);
+            let source_row = &source.pixels[sy * source.stride + from.x as usize..];
+            let mut done = 0;
+            while done < width {
+                let count = (width - done).min(WIDE);
+                widen(&mut wide[..count], source_row, skipped + done, scale as usize);
+                for row in py..py + rows {
+                    self.row(to.x + done as i32, row as i32, count as u32).copy_from_slice(&wide[..count]);
                 }
+                done += count;
             }
+            py += rows;
         }
     }
 
@@ -671,6 +690,204 @@ fn mix_bytes(under: u32, over: u32, alpha: u8) -> u32 {
     outer | middle
 }
 
+/// Pixels `copy_scaled_at` widens a source row into at a time: 4 KiB of
+/// the stack. A 2560-pixel screen row is three pieces.
+const WIDE: usize = 1024;
+
+/// `out[i]` is `row[(skip + i) / scale]`: the part of a source row's
+/// widened copy (each pixel `scale` times) that starts `skip` pixels in.
+/// Scales 2 and 3 - every HiDPI screen - get their own copy of the loop,
+/// with the square's width known: two or three stores a pixel.
+fn widen(out: &mut [u32], row: &[u32], skip: usize, scale: usize) {
+    match scale {
+        2 => widen_by(out, row, skip, 2),
+        3 => widen_by(out, row, skip, 3),
+        _ => widen_by(out, row, skip, scale),
+    }
+}
+
+#[inline(always)]
+fn widen_by(out: &mut [u32], row: &[u32], skip: usize, scale: usize) {
+    let (mut sx, into) = (skip / scale, skip % scale);
+    let mut out = out;
+    // The rest of a square cut at the left.
+    if into != 0 {
+        let (head, rest) = out.split_at_mut((scale - into).min(out.len()));
+        head.fill(row[sx]);
+        sx += 1;
+        out = rest;
+    }
+    let whole = out.len() / scale;
+    let mut squares = out.chunks_exact_mut(scale);
+    for (square, &pixel) in (&mut squares).zip(&row[sx..sx + whole]) {
+        square.fill(pixel);
+    }
+    // A square cut at the right.
+    let tail = squares.into_remainder();
+    if !tail.is_empty() {
+        tail.fill(row[sx + whole]);
+    }
+}
+
+/// Each pixel of `under` with the same pixel of `over` laid on it at
+/// `alpha`, as `mix_bytes` mixes (k229-2): four pixels at a time where
+/// the CPU has the instructions (`simd`), the last few - or all, where
+/// it has not - one at a time. Bit for bit the same pixels either way
+/// (the tests check every value through both).
+fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) {
+    let done = simd::mix_row(under, over, alpha);
+    for (under, &over) in under[done..].iter_mut().zip(&over[done..]) {
+        *under = mix_bytes(*under, over, alpha);
+    }
+}
+
+/// The instructions `blend` mixes with, four pixels at a time: "SSE2",
+/// "NEON", or "none" where every pixel goes through `mix_bytes`.
+pub const MIX_SIMD: &str = if cfg!(all(target_arch = "x86_64", target_feature = "sse2")) {
+    "SSE2"
+} else if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+    "NEON"
+} else {
+    "none"
+};
+
+/// `mix_row` checked against `mix_bytes` on the machine it runs on
+/// (k229-2): every alpha, with rows of 16 pixels of scattered values,
+/// four rows an alpha - (pixels checked, pixels that differ). The host
+/// tests check every value, but only through the host's own SIMD path;
+/// the display runs this once at its start, so an AArch64 boot says
+/// whether NEON mixed as the scalar code does. 16,256 pixels: tens of
+/// microseconds, a few milliseconds under TCG.
+pub fn mix_check() -> (u32, u32) {
+    let (mut checked, mut wrong) = (0, 0);
+    for alpha in 1..255u8 {
+        for k in 0..4u32 {
+            let value = |j: u32, salt: u32| (u32::from(alpha) << 8 | k << 5 | j).wrapping_mul(0x9E37_79B9) ^ salt;
+            let over: [u32; 16] = core::array::from_fn(|j| value(j as u32, 0x85EB_CA6B));
+            let under: [u32; 16] = core::array::from_fn(|j| value(j as u32, 0xC2B2_AE35).rotate_left(13));
+            let mut mixed = under;
+            mix_row(&mut mixed, &over, alpha);
+            for ((&got, &u), &o) in mixed.iter().zip(&under).zip(&over) {
+                checked += 1;
+                wrong += u32::from(got != mix_bytes(u, o, alpha));
+            }
+        }
+    }
+    (checked, wrong)
+}
+
+/// `mix_bytes` four pixels at a time (k229-2). The blend was ~10 times
+/// a copy per pixel (k229-measure-1: a translucent 1920x1080 frame 4.9
+/// ms against 1.6 solid). Each channel byte is widened to 16 bits,
+/// so the exact rounding of `mix_bytes` holds in every lane:
+/// t = over x a + under x (255 - a) + 128, at most 65,153; then
+/// (t + (t >> 8)) >> 8, at most 65,407 before the shift - no lane
+/// overflows. The fourth byte, which `mix_bytes` leaves 0, is mixed
+/// too and then cleared.
+///
+/// `mix_row` returns how many pixels it did, a multiple of four; the
+/// caller does the rest with `mix_bytes`. Only baseline instructions:
+/// SSE2 is in every x86-64 (TheTaaJ's programs are built with it, the
+/// kernel without - there `mix_row` does nothing), NEON in every
+/// AArch64 that runs TheTaaJ's programs (aarch64-unknown-none has it).
+/// desktop-17 found that the compiler's own vectorising of `mix_bytes`
+/// gained nothing, so these are written out.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod simd {
+    use core::arch::x86_64::*;
+
+    pub(crate) fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+        let count = under.len().min(over.len()) & !3;
+        // SAFETY: SSE2 is on for this build (the module's cfg), so these
+        // instructions exist. Each load and store is unaligned
+        // (`loadu`/`storeu`) and covers pixels i..i + 4, with i + 4 <=
+        // count, which is no more than either slice's length.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let a = _mm_set1_epi16(i16::from(alpha));
+            let b = _mm_set1_epi16(255 - i16::from(alpha));
+            let half = _mm_set1_epi16(128);
+            let colours = _mm_set1_epi32(0x00FF_FFFF);
+            let mut i = 0;
+            while i < count {
+                let u = _mm_loadu_si128(under.as_ptr().add(i).cast());
+                let o = _mm_loadu_si128(over.as_ptr().add(i).cast());
+                let low = mix8(_mm_unpacklo_epi8(u, zero), _mm_unpacklo_epi8(o, zero), a, b, half);
+                let high = mix8(_mm_unpackhi_epi8(u, zero), _mm_unpackhi_epi8(o, zero), a, b, half);
+                let mixed = _mm_and_si128(_mm_packus_epi16(low, high), colours);
+                _mm_storeu_si128(under.as_mut_ptr().add(i).cast(), mixed);
+                i += 4;
+            }
+        }
+        count
+    }
+
+    /// Eight channels in 16-bit lanes (each 0..=255): mixed and rounded
+    /// as `mix_bytes` does, still in 16-bit lanes (each 0..=255, so
+    /// `packus` packs them back unchanged).
+    #[inline(always)]
+    fn mix8(under: __m128i, over: __m128i, a: __m128i, b: __m128i, half: __m128i) -> __m128i {
+        // SAFETY: SSE2 is on for this build; these only compute.
+        unsafe {
+            let t = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(over, a), _mm_mullo_epi16(under, b)), half);
+            _mm_srli_epi16::<8>(_mm_add_epi16(t, _mm_srli_epi16::<8>(t)))
+        }
+    }
+}
+
+/// The same for AArch64, in NEON: `umull`/`umlal` multiply the bytes
+/// into 16-bit lanes, and `addhn` - the high byte of t + (t >> 8) -
+/// is the final shift and the narrowing in one.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod simd {
+    use core::arch::aarch64::*;
+
+    pub(crate) fn mix_row(under: &mut [u32], over: &[u32], alpha: u8) -> usize {
+        let count = under.len().min(over.len()) & !3;
+        // SAFETY: NEON is on for this build (the module's cfg). Each
+        // load and store covers pixels i..i + 4, with i + 4 <= count,
+        // which is no more than either slice's length; `vld1q_u8` needs
+        // no alignment, and `vst1q_u32` only a u32's, which the slice
+        // has (strict-align targets included).
+        unsafe {
+            let a = vdup_n_u8(alpha);
+            let b = vdup_n_u8(255 - alpha);
+            let half = vdupq_n_u16(128);
+            let colours = vdupq_n_u32(0x00FF_FFFF);
+            let mut i = 0;
+            while i < count {
+                let u = vld1q_u8(under.as_ptr().add(i).cast());
+                let o = vld1q_u8(over.as_ptr().add(i).cast());
+                let low = mix8(vget_low_u8(u), vget_low_u8(o), a, b, half);
+                let high = mix8(vget_high_u8(u), vget_high_u8(o), a, b, half);
+                let mixed = vandq_u32(vreinterpretq_u32_u8(vcombine_u8(low, high)), colours);
+                vst1q_u32(under.as_mut_ptr().add(i), mixed);
+                i += 4;
+            }
+        }
+        count
+    }
+
+    /// Eight channel bytes mixed and rounded as `mix_bytes` does.
+    #[inline(always)]
+    fn mix8(under: uint8x8_t, over: uint8x8_t, a: uint8x8_t, b: uint8x8_t, half: uint16x8_t) -> uint8x8_t {
+        // SAFETY: NEON is on for this build; these only compute.
+        unsafe {
+            let t = vaddq_u16(vmlal_u8(vmull_u8(over, a), under, b), half);
+            vaddhn_u16(t, vshrq_n_u16::<8>(t))
+        }
+    }
+}
+
+/// No SIMD here (the kernel's soft-float builds, other CPUs): every
+/// pixel goes through `mix_bytes`.
+#[cfg(not(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon"))))]
+mod simd {
+    pub(crate) fn mix_row(_under: &mut [u32], _over: &[u32], _alpha: u8) -> usize {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,6 +924,72 @@ mod tests {
                 for o in (0..256u32).step_by(if cfg!(debug_assertions) { 15 } else { 1 }) {
                     let (under, over) = (u | (255 - u) << 8 | u << 16, o | o << 8 | (255 - o) << 16);
                     assert_eq!(mix_bytes(under, over, alpha), format.mix(under, over, alpha));
+                }
+            }
+        }
+    }
+
+    /// The pixels `mix_bytes` makes of `under` and `over` at `alpha`,
+    /// one at a time: what `mix_row` and `simd::mix_row` must match.
+    fn mixed_one_by_one(under: &[u32], over: &[u32], alpha: u8) -> Vec<u32> {
+        under.iter().zip(over).map(|(&u, &o)| mix_bytes(u, o, alpha)).collect()
+    }
+
+    #[test]
+    fn mixing_four_at_a_time_is_mix_bytes_for_every_value() {
+        // k229-2: every channel value under and over at every alpha, as
+        // above, through the SIMD path alone (where this CPU has one)
+        // and through `mix_row`. A row holds every `over` against one
+        // `under`; the fourth byte is not 0 (a window's pixels may have
+        // anything there) and must come out 0, as from `mix_bytes`.
+        let step = if cfg!(debug_assertions) { 15 } else { 1 };
+        let over: Vec<u32> = (0..256u32).step_by(step).map(|o| 0xA500_0000 | o | o << 8 | (255 - o) << 16).collect();
+        let mut simd_did = 0;
+        for alpha in 1..255u8 {
+            for u in 0..256u32 {
+                let under = vec![0x5A00_0000 | u | (255 - u) << 8 | u << 16; over.len()];
+                let want = mixed_one_by_one(&under, &over, alpha);
+                let mut pixels = under.clone();
+                let done = simd::mix_row(&mut pixels, &over, alpha);
+                assert_eq!(&pixels[..done], &want[..done], "alpha {alpha}, under {u}");
+                assert_eq!(&pixels[done..], &under[done..], "the SIMD path went past what it said it did");
+                simd_did += done;
+                let mut pixels = under.clone();
+                mix_row(&mut pixels, &over, alpha);
+                assert_eq!(pixels, want, "alpha {alpha}, under {u}");
+            }
+        }
+        // On the two CPUs with a SIMD path, it did all but each row's
+        // last few (256 / 18 pixels a row: a multiple of four).
+        if cfg!(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon"))) {
+            assert_eq!(simd_did, 254 * 256 * (over.len() & !3));
+        }
+    }
+
+    #[test]
+    fn the_display_s_check_of_the_mix_passes_here() {
+        assert_eq!(mix_check(), (254 * 4 * 16, 0));
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(MIX_SIMD, "SSE2");
+        }
+    }
+
+    #[test]
+    fn mixing_a_row_does_every_pixel_of_it_and_no_other() {
+        // Rows of every length to 19, starting at every place in four
+        // (so the SIMD loads start unaligned too), with a pixel on each
+        // side that must not change: the tail after the last four, and
+        // rows shorter than four, are mixed one at a time.
+        let under_all: Vec<u32> = (0..32u32).map(|n| n.wrapping_mul(0x9E37_79B9)).collect();
+        let over_all: Vec<u32> = (0..32u32).map(|n| n.wrapping_mul(0x85EB_CA6B) ^ 0x00F0_0F0F).collect();
+        for alpha in [1u8, 77, 128, 199, 254] {
+            for start in 1..5 {
+                for length in 0..20 {
+                    let mut pixels = under_all.clone();
+                    mix_row(&mut pixels[start..start + length], &over_all[start..start + length], alpha);
+                    let mut want = under_all.clone();
+                    want[start..start + length].copy_from_slice(&mixed_one_by_one(&under_all[start..start + length], &over_all[start..start + length], alpha));
+                    assert_eq!(pixels, want, "alpha {alpha}, start {start}, length {length}");
                 }
             }
         }
@@ -1139,6 +1422,52 @@ mod tests {
             }
         }
         assert_eq!(cases, 4 * 6 * 6);
+    }
+
+    #[test]
+    fn scaled_copies_of_every_shape_match_the_definition() {
+        // k229-2: the row-at-a-time copy against the pixel-by-pixel
+        // definition over many more shapes than the test above: odd and
+        // even widths, scales 1 to 5, rectangles cut at every edge of the
+        // source, landing cut at the surface's left, right, top and
+        // bottom at every phase of a square, and a surface wider than
+        // `WIDE`, so that a row is widened in pieces - one of which
+        // starts inside a square (1023 is not a multiple of 2 or 5).
+        let source_pixels: Vec<u32> = (1..=13 * 9).collect();
+        let source = Image::new(&source_pixels, 11, 9, 13).unwrap();
+        let mut cases = 0;
+        for scale in 1..=5u32 {
+            for &(fx, fy, fw, fh) in &[(0, 0, 11, 9), (1, 2, 5, 3), (-3, -2, 7, 6), (6, 5, 9, 9), (10, 8, 1, 1), (3, 0, 2, 9), (0, 4, 11, 1)] {
+                for x in [-7, -4, -1, 0, 1, 2, 3, 9, 14, 16] {
+                    for y in [-6, -1, 0, 1, 5, 12] {
+                        for (width, height) in [(17u32, 13u32), (16, 14), (3, 2)] {
+                            let from = Rect::new(fx, fy, fw, fh);
+                            let mut want = vec![99u32; (width * height) as usize];
+                            scaled_reference(&mut want, width, height, &source, from, scale, x, y);
+                            let mut pixels = vec![99u32; (width * height) as usize];
+                            let mut surface = Surface::new(&mut pixels, width, height, width as usize).unwrap();
+                            surface.copy_scaled_at(&source, from, scale, x, y);
+                            assert_eq!(pixels, want, "scale {scale}, from {from:?}, to ({x}, {y}) on {width}x{height}");
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 5 * 7 * 10 * 6 * 3);
+        // Wider than `WIDE`: 2500 x 3 (and 2047 x 3, cut at the left
+        // mid-square), the source's 1300 x 2 doubled and trebled.
+        let source_pixels: Vec<u32> = (0..1300 * 2).collect();
+        let source = Image::new(&source_pixels, 1300, 2, 1300).unwrap();
+        for scale in [2u32, 3] {
+            for (width, x) in [(2500u32, 0), (2500, -1), (2047, -3), (2500, 7)] {
+                let mut want = vec![99u32; width as usize * 5];
+                scaled_reference(&mut want, width, 5, &source, source.bounds(), scale, x, 0);
+                let mut pixels = vec![99u32; width as usize * 5];
+                Surface::new(&mut pixels, width, 5, width as usize).unwrap().copy_scaled_at(&source, source.bounds(), scale, x, 0);
+                assert_eq!(pixels, want, "scale {scale}, {width} wide, at {x}");
+            }
+        }
     }
 
     #[test]
