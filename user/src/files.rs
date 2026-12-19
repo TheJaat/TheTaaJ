@@ -829,6 +829,22 @@ impl Files {
         protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
     }
 
+    /// The free space of the volume `path` is on wiped (k184-rest-1, TRIM
+    /// with TRIM_ZEROES): every free block written with zeroes, after a
+    /// commit that leaves no tree a crash could come back to reaching
+    /// what was removed. Waits until it is done, up to `patience` ticks:
+    /// how many blocks. A file service that answers as a trim did not
+    /// wipe: NotSupported, never a count.
+    pub fn wipe(&self, path: &str, patience: u64) -> Result<u64, FileError> {
+        let (channel, sent, _) = self.route(path);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = exchange(channel, patience, Request::new(protocol::TRIM, &sent, protocol::TRIM_ZEROES), &[], &mut reply)?;
+        match (reply.get(1..9).and_then(protocol::number), reply.get(9..17).and_then(protocol::number)) {
+            (Some(written), Some(protocol::WIPED)) if n == 16 => Ok(written),
+            _ => Err(FileError::Refused(Status::NotSupported)),
+        }
+    }
+
     /// The quotas of the volume `path` is on (fstools-1): `owner`'s, or
     /// every owner's - each owner with its limits in blocks and files and
     /// the blocks and files it uses.

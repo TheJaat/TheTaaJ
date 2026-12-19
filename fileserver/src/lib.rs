@@ -355,6 +355,18 @@ pub mod protocol {
     /// no discards; Busy while one runs. Only on the root channel that may
     /// change files, as QUOTA_GET, QUOTA_SET and RESIZE.
     pub const TRIM: u8 = LONG + 37;
+    /// TRIM's `number` that makes it a wipe (k184-rest-1, K184): every
+    /// free block written with zeroes, not told to the disk - what files
+    /// removed left, a key file's say, with every older copy copy-on-write
+    /// left behind. The tree is committed once more first, so no tree a
+    /// crash could come back to still reaches what was removed. Answered
+    /// with two u64s - the blocks written, then WIPED - where a trim's
+    /// answer is one: a file service from before this would trim instead,
+    /// and its one-number answer says so. Not on an encrypted volume
+    /// (NotSupported): its free blocks hold only what its key sealed.
+    pub const TRIM_ZEROES: u64 = 1;
+    /// A wipe's answer's second number (TRIM_ZEROES).
+    pub const WIPED: u64 = 0x5749_5045;
     /// The quotas (fstools-1): `number` an owner, or ALL_OWNERS. Payload:
     /// a QUOTA_RECORD for it (limits and use, a zero one if it has none),
     /// or one for each owner with a limit or anything charged.
@@ -1385,6 +1397,12 @@ pub trait Store {
     /// Up to `budget` more blocks of the trim started looked at: how many
     /// were told, once it is done, else None.
     fn trim_step(&mut self, _budget: u32) -> Result<Option<u64>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// Starts a wipe of the free space (k184-rest-1, TRIM with
+    /// TRIM_ZEROES), stepped by `trim_step`. NotSupported where there is
+    /// no disk, or it is encrypted.
+    fn wipe_start(&mut self) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
     /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported

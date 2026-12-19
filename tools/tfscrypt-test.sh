@@ -192,11 +192,18 @@ stopped() {
 WAITING='\[mnt\] install\.disk: an encrypted TaajFS volume whose key is the key ring.s disk: waiting for the key ring'
 READY="\\[mnt\\] ready: install\\.disk's encrypted TaajFS at sectors 0 to [0-9]+, [0-9]+ blocks, TRIM on, key keyd's, at /mnt"
 
+# The key's bytes, on the system disk now (k184-rest-1): what the wipe
+# after its removal must leave nowhere - this shows the check sees them.
+holds_key() {
+    python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[2], "rb").read() in open(sys.argv[1], "rb").read() else 1)' "$DISK" "$KEY"
+}
+holds_key || fail "the key's bytes are not on the system disk before the boot: the wipe's check would prove nothing"
+
 LOG3="$LOG.keyd"
-echo "Booting $ARCH on two CPUs: the key taken into the key ring (log: $LOG3)..."
+echo "Booting $ARCH on two CPUs: the key taken into the key ring, its file removed and the free space wiped (log: $LOG3)..."
 boot "$LOG3" "see:[shell],ready see:[keyd],ready $(names 'ls /mnt') ret ~ \
 $(names 'keyring unlock < pass') ret see~~:keyring:,unlocked $(names 'keyring import seal disk /disk.key') ret ~ $(names 'rm /disk.key') ret ~ \
-$(names 'ls /mnt') ret ~ $(names 'cat /mnt/hello.txt') ret ~ $(names 'write /mnt/keyd.txt sealed by the key ring') ret ~ \
+$(names 'fstrim --wipe /') ret ~ $(names 'ls /mnt') ret ~ $(names 'cat /mnt/hello.txt') ret ~ $(names 'write /mnt/keyd.txt sealed by the key ring') ret ~ \
 $(names 'cat /mnt/keyd.txt') ret ~ $(names 'echo == end ==') ret ~"
 stopped "$LOG3"
 has "$LOG3" '^== end ==$' "the third boot's steps did not all run"
@@ -208,6 +215,10 @@ has "$LOG3" '^keyring: imported disk, a seal key, from /disk\.key' "keyring impo
 has "$LOG3" "$READY" "mnt did not mount the volume with keyd's key"
 has "$LOG3" '^hello from the host, sealed' "the volume's hello.txt was not read through mnt"
 has "$LOG3" '^sealed by the key ring' "keyd.txt was not written and read back"
+# The removed key file wiped (k184-rest-1): no copy of its bytes left
+# anywhere on the system disk, older copies copy-on-write left included.
+has "$LOG3" '^fstrim: /: [0-9]+ free blocks written with zeroes' "fstrim --wipe did not wipe the system disk's free space"
+! holds_key || fail "the key's bytes are still on the system disk after rm /disk.key and fstrim --wipe"
 # /mnt absent, then there: the refused ls before the import, the mount after.
 [ "$(at "$LOG3" '^ls: /mnt: ')" -lt "$(at "$LOG3" 'imported disk')" ] || fail "the key ring's: ls /mnt was not refused before the import"
 [ "$(at "$LOG3" 'imported disk')" -lt "$(at "$LOG3" "$READY")" ] || fail "the key ring's: mnt mounted before the key was taken in"

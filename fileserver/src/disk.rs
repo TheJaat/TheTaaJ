@@ -545,6 +545,20 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         Ok(())
     }
 
+    /// A wipe of the free space (k184-rest-1): stepped as a trim is, one
+    /// at a time with it. Any disk takes it: zeroes are written, not
+    /// discards asked.
+    fn wipe_start(&mut self) -> Result<(), Status> {
+        if self.trim.is_some() {
+            return Err(Status::Busy);
+        }
+        if self.volume.encrypted() {
+            return Err(Status::NotSupported);
+        }
+        self.trim = Some(self.changed()?.wipe_start().map_err(status)?);
+        Ok(())
+    }
+
     /// The trim's next step; it is over, done or not, if the step fails.
     fn trim_step(&mut self, budget: u32) -> Result<Option<u64>, Status> {
         let Some(mut trim) = self.trim.take() else {

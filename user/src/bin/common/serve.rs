@@ -499,6 +499,8 @@ struct Trimming {
     steps: u64,
     longest: u64,
     began: u64,
+    /// A wipe (TRIM_ZEROES, k184-rest-1), not a trim.
+    wipe: bool,
 }
 
 /// Blocks a trim step looks at, at most: a step's discards are few
@@ -1700,13 +1702,19 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // A whole-volume trim (fstools-1): answered when it is done, its
     // steps taken between requests (`trim_step`), as a scrub's.
     if message[0] == protocol::TRIM {
+        // TRIM_ZEROES (k184-rest-1): the free space wiped instead.
+        let wipe = Request::decode(&message[..n]).is_some_and(|request| request.number == protocol::TRIM_ZEROES);
         let status = match fileserver::admin_allowed(access, root) {
             Err(status) => status,
             Ok(()) if service.trim.is_some() => Status::Busy,
-            Ok(()) => match store.trim_start() {
+            Ok(()) => match if wipe { store.wipe_start() } else { store.trim_start() } {
                 Ok(()) => {
-                    println!("[{name}] trimming: every free block told to the disk");
-                    service.trim = Some(Trimming { answer: answer(handles[0], &[]), steps: 0, longest: 0, began: taaj::monotonic_ns() });
+                    if wipe {
+                        println!("[{name}] wiping: every free block written with zeroes");
+                    } else {
+                        println!("[{name}] trimming: every free block told to the disk");
+                    }
+                    service.trim = Some(Trimming { answer: answer(handles[0], &[]), steps: 0, longest: 0, began: taaj::monotonic_ns(), wipe });
                     return Served::Nothing;
                 }
                 Err(status) => status,
@@ -1817,20 +1825,26 @@ fn trim_step<S: Store>(service: &mut Service<S>) {
         Ok(Some(told)) => Ok(told),
         Err(status) => Err(status),
     };
-    let Some(Trimming { answer, steps, longest, began }) = service.trim.take() else {
+    let Some(Trimming { answer, steps, longest, began, wipe }) = service.trim.take() else {
         return;
     };
     let name = service.name;
     let ms = taaj::monotonic_ns().saturating_sub(began) / 1_000_000;
+    let (done, stopped) = if wipe { ("wiped", "the wipe") } else { ("trimmed", "the trim") };
     match finished {
         Ok(told) => {
-            println!("[{name}] trimmed: {told} blocks told to the disk; {steps} steps in {ms} ms, the longest {} us", longest / 1000);
+            let what = if wipe { "written with zeroes" } else { "told to the disk" };
+            println!("[{name}] {done}: {told} blocks {what}; {steps} steps in {ms} ms, the longest {} us", longest / 1000);
             let mut bytes = alloc::vec![Status::Ok as u8];
             bytes.extend_from_slice(&told.to_le_bytes());
+            // A wipe's answer says it is one (TRIM_ZEROES).
+            if wipe {
+                bytes.extend_from_slice(&protocol::WIPED.to_le_bytes());
+            }
             Answer { bytes, ..answer }.send();
         }
         Err(status) => {
-            println!("[{name}] the trim stopped: {}", status.describe());
+            println!("[{name}] {stopped} stopped: {}", status.describe());
             answer.refuse(status);
         }
     }
