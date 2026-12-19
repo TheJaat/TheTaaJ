@@ -34,6 +34,7 @@ The second night run of full-1220 (on fix-1) failed eight test64 parts, and then
      - power's "watched again" line between the two `ps`.
    - Power's wait stays as it is (MaK-WSL, 408): at the start it never waits on settingsd, by design.
 3. **coverage: devices below its floor.** backlight-1's `Press::word` (power's log words for a brightness key) was named by no test, and `from_notify` only through `take`. devices had every line covered (floor 100%). A test now reads each key's Notify value as its press, checks its word, and checks that other values are no press.
+   - That brought devices to 99.6%. Its other misses were the firmware's mistakes: a `_BCL` with no `_BCM`, a `_BCL` that is no package, no `_BQC`, a `_BQC` that answers no number, and an empty list. A second test gives each of them and checks it reads as nothing known: 100%.
 4. **cargo64-test and aarch64-cargo-test: cargo didn't build, with E0460** ("found possibly newer version of crate `std` which `constant_time_eq` depends on").
    - tools/build-rustc.sh rebuilds each target's std whenever x.py's steps have rebuilt the stage 1 compiler. rustc64-test did that at 22:05, mid-test64, and the rustc parts did for AArch64.
    - cargo doesn't track the std it's given with `--sysroot`, only the compiler and the flags. So build/cargo kept its crates for TheTaaJ, built on Dec 13 against the old std, and rustc refused them.
@@ -47,8 +48,17 @@ The second night run of full-1220 (on fix-1) failed eight test64 parts, and then
 - Mutations, the new check on the same log:
   - logd one handle more at the last `ps`: refused;
   - power's "watched again" line taken out: refused.
-- RESULTS
+- In the run tree at fix-2, each part alone, after the night run (2026-12-19):
+  - bigendian-aml: passed (16 run under Miri; the `qemus_` tests among the 6 left out);
+  - coverage: `coverage.py devices`, 100.0% of its 1366 lines, every crate at or above its floor. The full table's other crates passed in the night run, and fix-2 changes no code of theirs;
+  - boot64-uefi-test: passed (the late watch didn't happen this boot; the check was proved on the failing run's log, above);
+  - cargo64-test: passed. build-cargo said "std for x86_64-unknown-taaj was built again: its crates too" and rebuilt them in 3 min;
+  - aarch64-cargo-test: passed, the same for aarch64-unknown-taaj.
 
 ## Testing note
 
-- RETRIES
+- The night run's retries, each part alone after the run (2026-12-18, 22:39-00:02), on fix-1:
+  - passed: aarch64-bigmem-test, aarch64-conformance-test (all 314 programs), attrs64-test, bigendian-fileserver (54 min), pipe64-test, boot64-uefi-test. The five stall parts are not the code: alone they pass.
+  - failed again, as expected before this fix: bigendian-aml, coverage (devices 99.1%), cargo64-test, aarch64-cargo-test.
+- boot64-uefi-test passing on its retry shows the late watch depends on timing. The fix still stands: under load it is a leak report for nothing.
+- schedbench (a measure only): 16 and 64 CPUs ran every step. At 128 CPUs (KVM on a 24-thread host) the watchdog reset the guest after "inherit": CPU 88, idle and halted, had no timer interrupt for 10 s. That's told to MaK-WSL, whose watchdog it is (mailbox 302). Not this entry's.
