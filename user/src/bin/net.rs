@@ -848,6 +848,13 @@ impl Service {
         None
     }
 
+    /// A batch of frames is over (K228): the connections that took data
+    /// in it are answered, once each.
+    fn end_of_batch(&mut self, card: &mut [Nic], now: u64) {
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
+        self.stack.end_of_batch(now * MS_PER_TICK, &mut wire);
+    }
+
     /// One frame from the card, through the stack; what comes out for
     /// a program is passed on.
     /// `checked`: the card checked its checksums (K58).
@@ -2076,6 +2083,9 @@ fn main() -> i64 {
     for on in 0..card.len() {
         service.stack.enable_ipv6(on, taaj::ticks() * MS_PER_TICK);
     }
+    // Frames are taken in batches from here on (K228): data in order
+    // is acknowledged once a batch, not once a segment.
+    service.stack.batch_acks(true);
 
     let mut frame = [0u8; abi::nic::FRAME_MAX];
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -2105,6 +2115,7 @@ fn main() -> i64 {
                 service.frame(0, &looped, false, &mut card, now);
                 any = true;
             }
+            service.end_of_batch(&mut card, now);
             if !any {
                 break;
             }
@@ -2213,6 +2224,7 @@ fn main() -> i64 {
                         }
                     }
                 }
+                service.end_of_batch(&mut card, now);
             }
             KEY_REQUESTS => {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

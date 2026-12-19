@@ -601,6 +601,13 @@ impl Connection {
         self.send.length
     }
 
+    /// Something has arrived ahead of a gap (K228): the other side is
+    /// to be told at once, as each segment comes, so that its count of
+    /// the same acknowledgment finds the loss.
+    pub fn has_gap(&self) -> bool {
+        self.ahead_count > 0 || self.fin_ahead.is_some()
+    }
+
     /// How many segments were sent a second time.
     pub fn retransmitted(&self) -> u32 {
         self.retransmitted
