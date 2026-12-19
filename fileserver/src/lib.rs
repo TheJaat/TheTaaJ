@@ -1461,8 +1461,10 @@ pub trait Store {
     fn user_key_add(&mut self, _user: u16, _key: &[u8; 32]) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
-    /// `user`'s key let go, and every block of theirs cached forgotten.
-    fn user_key_remove(&mut self, _user: u16) -> Result<(), Status> {
+    /// A session of `user`'s counted out; at their last, their key let go
+    /// and every block of theirs cached forgotten. Whether it was let go
+    /// (k184-rest-1: the log says which).
+    fn user_key_remove(&mut self, _user: u16) -> Result<bool, Status> {
         Err(Status::NotSupported)
     }
     /// The empty directory `path` given `user`'s key (0: none).
@@ -1559,7 +1561,7 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                             user => store.user_key_add(user, &key).map(|()| alloc::vec::Vec::new()),
                         }
                     }
-                    (protocol::USER_KEY_REMOVE, 2) => store.user_key_remove(user?).map(|()| alloc::vec::Vec::new()),
+                    (protocol::USER_KEY_REMOVE, 2) => store.user_key_remove(user?).map(|_| alloc::vec::Vec::new()),
                     (protocol::USER_KEY_SET, 2) => store.user_key_set(request.name, user?).map(|()| alloc::vec::Vec::new()),
                     (protocol::USER_KEY_VOLUME, 0) => store.user_key_volume().map(|id| id.to_vec()),
                     _ => Err(Status::BadRequest),

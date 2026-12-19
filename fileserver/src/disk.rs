@@ -692,14 +692,14 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// key, nothing else happens. When the last one ends, what is waiting
     /// to be written of theirs goes first, sealed with their key; then
     /// what the cache holds opened is forgotten, and the key let go.
-    fn user_key_remove(&mut self, user: u16) -> Result<(), Status> {
+    fn user_key_remove(&mut self, user: u16) -> Result<bool, Status> {
         if !self.volume.has_user_keys() {
             return Err(Status::NotSupported);
         }
         match self.sessions.get(&user).copied() {
             Some(held) if held > 1 => {
                 self.sessions.insert(user, held - 1);
-                return Ok(());
+                return Ok(false);
             }
             _ => {
                 self.sessions.remove(&user);
@@ -708,7 +708,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.device_mut().flush().map_err(|_| Status::DiskError)?;
         self.volume.device_mut().forget_cached();
         self.volume.device_mut().drop_user_key(user);
-        Ok(())
+        Ok(true)
     }
 
     fn user_key_set(&mut self, path: &str, user: u16) -> Result<(), Status> {

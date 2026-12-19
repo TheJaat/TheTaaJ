@@ -1266,9 +1266,12 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
                     let _ = taaj::close(session.channel);
                     let user = session.user;
                     match service.store.user_key_remove(user) {
-                        Ok(()) => {
+                        Ok(last) => {
                             let_go(service.maps.cache.clear());
                             println!("[{}] user {user}'s session {id} ended without its log-out: counted out", service.name);
+                            if last {
+                                println!("[{}] user {user}'s key let go: their files are locked until they log in again", service.name);
+                            }
                         }
                         Err(status) => println!("[{}] user {user}'s session {id} ended without its log-out: not counted out: {status:?}", service.name),
                     }
@@ -1613,9 +1616,12 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                         let _ = taaj::port_unbind(port(), SESSION | u64::from(id));
                         let _ = taaj::close(session.channel);
                         match store.user_key_remove(user) {
-                            Ok(()) => {
+                            Ok(last) => {
                                 let_go(service.maps.cache.clear());
                                 println!("[{name}] user {user}'s session {id} logged out: counted out");
+                                if last {
+                                    println!("[{name}] user {user}'s key let go: their files are locked until they log in again");
+                                }
                                 Status::Ok
                             }
                             Err(status) => status,

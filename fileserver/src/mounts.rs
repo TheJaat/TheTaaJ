@@ -504,7 +504,7 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.user_key_add(user, key)
     }
 
-    fn user_key_remove(&mut self, user: u16) -> Result<(), Status> {
+    fn user_key_remove(&mut self, user: u16) -> Result<bool, Status> {
         self.base.user_key_remove(user)
     }
 
