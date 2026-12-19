@@ -1628,9 +1628,10 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         // \_TTS(3) before anything (s3-steps-1): the firmware told a
         // sleep is coming while every device is still up.
         say_steps("starting", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::starting(3)));
-        // The devices first (devpower-2): to D3, those that wake told
-        // so and their GPEs enabled - the lid's, the button's - then
-        // \_PTS and the indicator.
+        // The devices first (devpower-2): to D3 - or the D-state their
+        // _S3D/_S3W allow (devpower-4) - those that wake told so and
+        // their GPEs enabled - the lid's, the button's - then \_PTS
+        // and the indicator.
         let done = acpi_power::to_sleep(&mut f.aml, &mut f.machine, &f.powered, 3, &mut f.power_holders);
         say_done("before the sleep", &done);
         let wakes = acpi_power::wake_gpes(&f.powered, 3);

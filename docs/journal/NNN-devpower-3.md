@@ -53,7 +53,7 @@ Without this a laptop's device kept its rail on through a sleep wherever the fir
 
 ## What is still missing
 
-- `_S3D`/`_S3W` (the deepest D-state allowed in S3, and the deepest from which the device can wake): still not read. Every device goes to D3 as before. A device whose `_S3D` says D2 should stay there, with its `_PR2` resources. Its `_PR1`/`_PR2` holds are let go before the sleep with the rest, but no device is ever put in D1/D2, so none holds them today.
+- `_S3D`/`_S3W` (the highest-powered D-state allowed in S3, and the deepest from which the device can wake): still not read. Every device goes to D3 as before. Done in devpower-4 (NNN-devpower-4): the D-state from `_SxD`/`_SxW`, D1/D2 with `_PS1`/`_PS2` and `_PR1`/`_PR2`.
 - `_PSC` is not read. A device is taken to be in D0 at the start when its `_PR0` resources are all on.
 - `_DSW` (the newer form of `_PSW`) is not run.
 - A fan power has not driven yet is in the firmware's state and holds nothing. A device sharing its resource can turn it off before a sleep (S3 takes it anyway). After the wake the fan is as devpower-2 leaves it.
