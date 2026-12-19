@@ -80,7 +80,7 @@ use fileserver::{DiskStore, ExFatStore, Ext4Store, FatStore, NtfsStore, Store};
 use taaj::disk::{Disk, DiskError, Region, Window};
 use taaj::files::Files;
 use taaj::keyring::{self, KeyError, Keyring, Waiting as KeyWait};
-use taaj::sealed::{aad, unwrap, TaajCrypto, KEYD_SLOT};
+use taaj::sealed::{aad, unwrap, TaajCrypto, KEYD_SLOT, KEYD_VOLUME_SLOT};
 use taajfs::seal::{OpenError, Sealed};
 use taajfs::device::Look;
 use taajfs::Cache;
@@ -248,7 +248,8 @@ struct Volume<'a> {
     start: u64,
     sectors: u64,
     files: Option<&'a Files>,
-    /// "keyring.admin" (tfs-crypt-4): keyd opens a keyd slot's key.
+    /// "keyring.volumes" (k184-rest-1; keyring.admin before): keyd opens
+    /// a keyd slot's key, which unwraps the volume's master key alone.
     keyring: Option<&'a Keyring>,
 }
 
@@ -280,6 +281,24 @@ impl Volume<'_> {
         let mut region = Region::new(Disk::new(self.disk), window, self.start, self.sectors);
         let discards = region.discard_info().is_some();
         let opened = Sealed::open(region, TaajCrypto, |slot, id, wrapped| {
+            // A keyd-volume slot (k184-rest-2): wrapped under the system
+            // ring's key derived for this volume, which keyd alone makes.
+            if slot == KEYD_VOLUME_SLOT {
+                keyd_key.get_or_insert_with(String::new);
+                if !ask_keyd {
+                    return None;
+                }
+                return match self.keyring?.unwrap_volume(id, wrapped) {
+                    Ok(master) => Some(master),
+                    Err(error) => {
+                        if matches!(error.status(), Some(keyring::LOCKED)) {
+                            keyd_waits = true;
+                        }
+                        println!("[mnt] {name}: keyd did not open its keyd-volume slot: {}", error.describe());
+                        None
+                    }
+                };
+            }
             if let Some(kept) = slot.strip_prefix(KEYD_SLOT) {
                 keyd_key.get_or_insert_with(|| String::from(kept));
                 if !ask_keyd {
@@ -323,7 +342,7 @@ impl Volume<'_> {
                 }
                 if self.files.is_none() {
                     println!("[mnt] {name} holds an encrypted TaajFS volume, and mnt was given no file service to find its key: not mounted");
-                } else if !had_file || names.iter().all(|slot| slot.starts_with(KEYD_SLOT)) {
+                } else if !had_file || names.iter().all(|slot| slot.starts_with(KEYD_SLOT) || slot == KEYD_VOLUME_SLOT) {
                     println!("[mnt] {name} holds an encrypted TaajFS volume: no key in /{KEY_FILE}, not mounted");
                 } else {
                     println!("[mnt] {name}: the key in /{KEY_FILE} opens none of the encrypted volume's key slots ({}): not mounted", names.join(", "));
@@ -421,7 +440,9 @@ impl<'a> Later<'a> {
         let asked = volume.keyring?.wait_unlocked(&kept);
         match asked {
             Ok(wait) => {
-                println!("[mnt] {}: an encrypted TaajFS volume whose key is the key ring's {kept}: waiting for the key ring (/mnt appears once it is unlocked)", volume.name);
+                // An empty name: a keyd-volume slot's, derived from the ring.
+                let whose = if kept.is_empty() { String::from("derived from the key ring (a keyd-volume slot)") } else { format!("the key ring's {kept}") };
+                println!("[mnt] {}: an encrypted TaajFS volume whose key is {whose}: waiting for the key ring ({} appears once it is unlocked)", volume.name, volume.at);
                 Some(State::Waiting(volume, kept, wait))
             }
             Err(error) => {
@@ -827,10 +848,20 @@ fn supers(disk: &Disk, start: u64) -> Option<Supers> {
     Some(supers)
 }
 
+/// The disks besides the system's, by their names in the registry (K76).
+const OTHER_DISKS: [&str; DISKS] = ["install.disk", "install.disk.2", "install.disk.3"];
+
 /// The disks besides the system's (mnt-disks-1), looked up once: they are
 /// there from the start, or not at all.
 struct OtherDisks {
     disks: [Option<Handle>; DISKS],
+    /// The one mounted at /mnt itself (an encrypted volume, the first
+    /// disk with one at mnt's start): never mounted a second time here.
+    base: Option<usize>,
+    /// Each one mounted that holds an encrypted whole-disk volume
+    /// (k184-rest-2: made by mkvol), read-write: its superblocks change
+    /// with each commit, so it is there while its disk is.
+    sealed: [bool; DISKS],
     /// Each one mounted: where its volume starts, and its superblocks
     /// then. Nobody writes such a disk but the installer, so while they
     /// are the same it is the same volume.
@@ -841,10 +872,12 @@ struct OtherDisks {
 }
 
 impl OtherDisks {
-    fn arrive(&mut self, n: usize) -> Option<Mounted> {
+    fn arrive(&mut self, n: usize, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
         let handle = self.disks[n]?;
         let disk = Disk::new(handle);
-        let (start, count, supers) = installed(&disk)?;
+        let Some((start, count, supers)) = installed(&disk) else {
+            return self.arrive_sealed(n, handle, files, keyring);
+        };
         if self.refused[n] == Some(supers) {
             return None;
         }
@@ -864,13 +897,49 @@ impl OtherDisks {
         }
     }
 
+    /// An encrypted volume on the whole disk (or its TaajFS partition),
+    /// not the one at /mnt (k184-rest-2: one mkvol made): opened as /mnt's
+    /// own is - keyd's key, or the key file, waiting for the ring - and
+    /// mounted read-write, as nothing else writes it. One that did not
+    /// open is said once, until its superblocks change.
+    fn arrive_sealed(&mut self, n: usize, handle: Handle, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
+        if self.base == Some(n) {
+            return None;
+        }
+        let disk = Disk::new(handle);
+        let (sectors, _) = disk.info().ok()?;
+        let start = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).map_or(0, |(start, _)| start);
+        if !is_encrypted(&disk, start) {
+            return None;
+        }
+        let supers = supers(&disk, start)?;
+        if self.refused[n] == Some(supers) {
+            return None;
+        }
+        let at = format!("/mnt/{}", mount_name(STICKS + n));
+        match open(OTHER_DISKS[n], handle, &at, false, false, files, keyring) {
+            Some((volume, read_only)) => {
+                self.sealed[n] = true;
+                Some(Mounted { volume, read_only })
+            }
+            None => {
+                self.refused[n] = Some(supers);
+                None
+            }
+        }
+    }
+
     fn present(&self, n: usize) -> bool {
+        if self.sealed[n] {
+            return self.disks[n].is_some();
+        }
         let (Some(handle), Some((start, then))) = (self.disks[n], &self.mounted[n]) else { return false };
         supers(&Disk::new(handle), *start).is_some_and(|now| now == *then)
     }
 
     fn left(&mut self, n: usize) {
         self.mounted[n] = None;
+        self.sealed[n] = false;
         println!("[mnt] disk {}: gone, or installed over - no longer at /mnt/{}", n + 1, mount_name(STICKS + n));
     }
 }
@@ -914,7 +983,7 @@ fn in_drive(handle: Handle) -> bool {
 impl Sticks for UsbSticks {
     fn arrive(&mut self, slot: usize, listing: bool) -> Option<Mounted> {
         if slot >= STICKS {
-            return self.others.arrive(slot - STICKS);
+            return self.others.arrive(slot - STICKS, self.files, self.keyring);
         }
         if let Some(handle) = self.unknown[slot] {
             if in_drive(handle) {
@@ -990,18 +1059,20 @@ fn main() -> i64 {
     // have started yet, and is asked only when it is needed). mnt keeps
     // both as long as it runs: its volumes, sticks' too, hold them.
     let files: Option<&'static Files> = taaj::startup_handle(5).map(|handle| &*Box::leak(Box::new(Files::new(handle))));
-    let keyring: Option<&'static Keyring> = services.as_ref().and_then(|services| services.lookup("keyring.admin").ok()).map(|handle| &*Box::leak(Box::new(Keyring::on(handle))));
+    let keyring: Option<&'static Keyring> = services.as_ref().and_then(|services| services.lookup("keyring.volumes").ok()).map(|handle| &*Box::leak(Box::new(Keyring::on(handle))));
     // The other disks', at /mnt itself: the first with a volume, looked
     // for once (they are there from the boot, or not at all).
     let mut base: Option<Box<dyn Store>> = None;
+    let mut base_disk = None;
     let mut disks = [None; DISKS];
     if let Some(services) = &services {
-        for (n, name) in ["install.disk", "install.disk.2", "install.disk.3"].into_iter().enumerate() {
+        for (n, name) in OTHER_DISKS.into_iter().enumerate() {
             match services.lookup(name) {
                 Ok(disk) => {
                     disks[n] = Some(disk);
                     if base.is_none() {
                         base = open(name, disk, "/mnt", false, false, files, keyring).map(|(store, _)| store);
+                        base_disk = base.is_some().then_some(n);
                     }
                 }
                 Err(ServiceError::NotFound) => {}
@@ -1015,7 +1086,7 @@ fn main() -> i64 {
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, mounted: [None; DISKS], refused: [None; DISKS] }, files, keyring };
+    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], refused: [None; DISKS] }, files, keyring };
     let mut mounts = Mounts::new(base, sticks);
     serve::serve("mnt", &mut mounts, requests, look)
 }

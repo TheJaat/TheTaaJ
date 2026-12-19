@@ -545,6 +545,20 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         Ok(())
     }
 
+    /// A wipe of the free space (k184-rest-1): stepped as a trim is, one
+    /// at a time with it. Any disk takes it: zeroes are written, not
+    /// discards asked.
+    fn wipe_start(&mut self) -> Result<(), Status> {
+        if self.trim.is_some() {
+            return Err(Status::Busy);
+        }
+        if self.volume.encrypted() {
+            return Err(Status::NotSupported);
+        }
+        self.trim = Some(self.changed()?.wipe_start().map_err(status)?);
+        Ok(())
+    }
+
     /// The trim's next step; it is over, done or not, if the step fails.
     fn trim_step(&mut self, budget: u32) -> Result<Option<u64>, Status> {
         let Some(mut trim) = self.trim.take() else {
@@ -678,14 +692,14 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// key, nothing else happens. When the last one ends, what is waiting
     /// to be written of theirs goes first, sealed with their key; then
     /// what the cache holds opened is forgotten, and the key let go.
-    fn user_key_remove(&mut self, user: u16) -> Result<(), Status> {
+    fn user_key_remove(&mut self, user: u16) -> Result<bool, Status> {
         if !self.volume.has_user_keys() {
             return Err(Status::NotSupported);
         }
         match self.sessions.get(&user).copied() {
             Some(held) if held > 1 => {
                 self.sessions.insert(user, held - 1);
-                return Ok(());
+                return Ok(false);
             }
             _ => {
                 self.sessions.remove(&user);
@@ -694,7 +708,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.device_mut().flush().map_err(|_| Status::DiskError)?;
         self.volume.device_mut().forget_cached();
         self.volume.device_mut().drop_user_key(user);
-        Ok(())
+        Ok(true)
     }
 
     fn user_key_set(&mut self, path: &str, user: u16) -> Result<(), Status> {

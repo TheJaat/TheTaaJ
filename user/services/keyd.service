@@ -11,8 +11,14 @@ grant keyring.hibernate.in receive
 # master key a second time, sealed to the TPM's PCRs, where keyring.admin
 # asks. The name is there with no TPM too (nothing reads it then).
 grant tpm.requests.out send
+# What mounting an encrypted volume needs, and nothing else (k184-rest-1,
+# K184): handle 5. A kept sealing key opened, its use a volume's master
+# key unwrapped alone, and the wait for the ring - for mnt, which held
+# keyring.admin before.
+grant keyring.volumes.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
+serves keyring.volumes keyring.volumes.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.

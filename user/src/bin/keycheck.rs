@@ -196,6 +196,8 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     checks.check(kept_hybrid.describe().ok() == Some((Kind::SignHybrid, true)), "a kept hybrid key describes itself");
     let hybrid_again = admin.open("keycheck-hybrid").expect("the kept hybrid key opened");
     checks.check(kept_hybrid.public_key().ok().is_some_and(|key| key.len() == 1984) && kept_hybrid.public_key().ok() == hybrid_again.public_key().ok(), "and opened again it is the same key");
+    volume_checks(checks, &kept, &kept_seal);
+    let slot = keyd_volume_checks(checks, admin);
     admin.forget("keycheck-hybrid").expect("forgotten");
     drop((kept_hybrid, hybrid_again));
 
@@ -204,7 +206,14 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     checks.check(matches!(reopened.seal(b"", b"x"), Err(KeyError::Unreachable(_))), "a kept key's channel is closed by lock");
     checks.check(seal.seal(b"", b"x").is_ok(), "a key not kept goes on after lock");
     checks.check(refused(admin.open("keycheck"), LOCKED), "no kept key opened while locked");
+    if let Some((id, wrapped)) = slot.as_ref() {
+        checks.check(refused(admin.unwrap_volume(id, wrapped), LOCKED), "no keyd-volume slot opened while locked");
+        checks.check(refused(admin.wrap_volume(id, &[1; 32]), LOCKED), "nor one made");
+    }
     checks.check(unlock(admin).is_ok(), "unlocked again");
+    if let Some((id, wrapped)) = slot.as_ref() {
+        checks.check(admin.unwrap_volume(id, wrapped).ok() == Some(*VOLUME_MASTER), "the keyd-volume slot opens after lock and unlock: the same derived key");
+    }
     let after = admin.open("keycheck").expect("opened after unlocking again");
     checks.check(after.unseal(b"kept", &kept_seal).is_ok(), "the same kept key after lock and unlock");
     // (Left kept, sealed - the test seals a line with it to check after a
@@ -216,6 +225,72 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
         drop(key);
     }
     checks.check(ring.make(Kind::Seal).is_ok(), "keys dropped are let go of: still room");
+}
+
+/// keyring.volumes (k184-rest-1): mnt's channel opens a kept sealing key,
+/// which unwraps a volume's master key and nothing else; the ring's other
+/// requests are refused on it. `kept` is the kept sealing key "keycheck",
+/// `kept_seal` what it sealed with the AAD "kept"; "keycheck-hybrid" is a
+/// kept signing key.
+fn volume_checks(checks: &mut Checks, kept: &Key, kept_seal: &[u8]) {
+    let Some(volumes) = Keyring::volumes() else {
+        checks.check(false, "given keyring.volumes");
+        return;
+    };
+    checks.check(matches!(volumes.unlocked(), Ok(true)), "keyring.volumes says the ring is unlocked");
+    checks.check(refused(volumes.list(), REFUSED), "list is not keyring.volumes's");
+    checks.check(refused(volumes.make_kept(Kind::Seal, "keycheck-volume"), REFUSED), "a kept key is not made on keyring.volumes");
+    checks.check(refused(volumes.import(Kind::Seal, "keycheck-volume", &[7u8; 32]), REFUSED), "nor taken in");
+    checks.check(refused(volumes.forget("keycheck"), REFUSED), "nor forgotten");
+    checks.check(refused(volumes.lock(), REFUSED), "lock is not keyring.volumes's");
+    checks.check(refused(volumes.unlock(PASSPHRASE), REFUSED), "nor unlock");
+    checks.check(refused(volumes.open("keycheck-hybrid"), WRONG_KIND), "a signing key is not opened on keyring.volumes");
+    checks.check(refused(volumes.open("nothing-here"), NO_SUCH), "no such kept key is NO_SUCH there too");
+    // A volume's master key, wrapped as a keyd slot is (tfs-crypt-4).
+    let id = [0x5A; 16];
+    let master = b"a volume's master key, 32 bytes.";
+    let wrapped = kept.seal(&taaj::sealed::aad(&id), master).expect("a master key wrapped by the kept key");
+    let key = volumes.open("keycheck").expect("the kept sealing key opened on keyring.volumes");
+    checks.check(key.unseal(&taaj::sealed::aad(&id), &wrapped).ok().as_deref() == Some(&master[..]), "it unwraps the volume's master key");
+    checks.check(refused(key.unseal(b"kept", kept_seal), REFUSED), "but not what else the key sealed");
+    let mut longer = taaj::sealed::aad(&id);
+    longer.push(0);
+    checks.check(refused(key.unseal(&longer, &wrapped), REFUSED), "nor with an AAD that only begins as a volume's");
+    checks.check(refused(key.seal(&taaj::sealed::aad(&id), b"x"), REFUSED), "and it seals nothing");
+    checks.check(key.describe().ok() == Some((Kind::Seal, true)), "it says what it is");
+}
+
+/// keyd-volume's master key in keycheck's checks.
+const VOLUME_MASTER: &[u8; 32] = b"keyd-volume's master key, 32 b.!";
+
+/// keyd-volume slots (k184-rest-2): WrapVolume on keyring.admin, and
+/// UnwrapVolume there and on keyring.volumes - the same master key back,
+/// for this volume alone. The slot made, for the checks after `lock`.
+fn keyd_volume_checks(checks: &mut Checks, admin: &Keyring) -> Option<([u8; 16], [u8; taaj::keyring::WRAPPED])> {
+    let id = [0x6B; 16];
+    let Ok(wrapped) = admin.wrap_volume(&id, VOLUME_MASTER) else {
+        checks.check(false, "a keyd-volume slot made on keyring.admin");
+        return None;
+    };
+    checks.check(!wrapped.windows(8).any(|window| VOLUME_MASTER.windows(8).any(|part| part == window)), "the slot does not hold the master key in the clear");
+    checks.check(admin.unwrap_volume(&id, &wrapped).ok() == Some(*VOLUME_MASTER), "keyring.admin opens it: the master key back");
+    let again = admin.wrap_volume(&id, VOLUME_MASTER);
+    checks.check(again.is_ok_and(|other| other != wrapped && admin.unwrap_volume(&id, &other).ok() == Some(*VOLUME_MASTER)), "wrapped again: another nonce, the same key opens it");
+    let Some(volumes) = Keyring::volumes() else {
+        checks.check(false, "given keyring.volumes");
+        return Some((id, wrapped));
+    };
+    checks.check(volumes.unwrap_volume(&id, &wrapped).ok() == Some(*VOLUME_MASTER), "keyring.volumes opens it too (mnt's)");
+    checks.check(refused(volumes.wrap_volume(&id, VOLUME_MASTER), REFUSED), "but makes none: WrapVolume is keyring.admin's");
+    checks.check(refused(volumes.unwrap_volume(&[0x6C; 16], &wrapped), FORGED), "another volume's id: FORGED");
+    let mut changed = wrapped;
+    changed[40] ^= 1;
+    checks.check(refused(volumes.unwrap_volume(&id, &changed), FORGED), "a changed byte: FORGED");
+    if let Some(plain) = Keyring::new() {
+        checks.check(refused(plain.unwrap_volume(&id, &wrapped), REFUSED), "keyring (plain) opens no keyd-volume slot");
+        checks.check(refused(plain.wrap_volume(&id, VOLUME_MASTER), REFUSED), "nor makes one");
+    }
+    Some((id, wrapped))
 }
 
 fn main() -> i64 {

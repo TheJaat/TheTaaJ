@@ -156,6 +156,9 @@ echo "tfscrypt: the encrypted volume mounted at /mnt by mnt with the key in /etc
 # gone from /etc/mnt, the key and a passphrase on the system disk.
 "$TFSTOOL" --key-file "$KEY" rekey "$VOLUME" "$KEY" keyd:disk > "$LOG.rekey" 2>&1 || { cat "$LOG.rekey"; fail "the key's slot could not be renamed keyd:disk"; }
 "$TFSTOOL" rm "$DISK" etc/mnt/key > /dev/null || fail "/etc/mnt/key could not be removed"
+# The first boot's copy too (k184-rest-1): after this the key is in no
+# file but /disk.key - and the wipe must leave no copy of either.
+"$TFSTOOL" rm "$DISK" tfscrypt.key > /dev/null || fail "/tfscrypt.key could not be removed"
 "$TFSTOOL" put "$DISK" disk.key "$KEY" > /dev/null || fail "the key could not be put on the system disk"
 printf 'tfscrypt-passphrase\n' > "$LOG.pass"
 "$TFSTOOL" put "$DISK" pass "$LOG.pass" > /dev/null || fail "the passphrase's file could not be put on the system disk"
@@ -169,10 +172,10 @@ PROMPT='(taaj:[^>]*> )?'
 # boot LOG STEPS: on two CPUs, the system disk and the volume.
 boot() {
     if [ "$ARCH" = aarch64 ]; then
-        KEYS="$2" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$VOLUME,format=raw,if=none,id=m0,discard=unmap -device virtio-blk-pci,drive=m0" \
+        KEYS="$2" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$VOLUME,format=raw,if=none,id=m0,discard=unmap -device virtio-blk-pci,drive=m0${EXTRA:+ -drive file=$EXTRA,format=raw,if=none,id=m1 -device virtio-blk-pci,drive=m1}" \
             "$HERE/aarch64-boot.sh" "$IMAGE" "$1" 240 > /dev/null 2> "$1.err"
     else
-        DISK="$DISK" SMP=2 KEYS="$2" QEMU_ARGS="-drive file=$VOLUME,format=raw,if=none,id=m0,discard=unmap -device virtio-blk-pci,drive=m0" \
+        DISK="$DISK" SMP=2 KEYS="$2" QEMU_ARGS="-drive file=$VOLUME,format=raw,if=none,id=m0,discard=unmap -device virtio-blk-pci,drive=m0${EXTRA:+ -drive file=$EXTRA,format=raw,if=none,id=m1 -device virtio-blk-pci,drive=m1}" \
             "$HERE/qemu-boot.sh" "$IMAGE" "$1" 240 > /dev/null 2> "$1.err"
     fi
     tr -d '\r' < "$1" > "$1.text"
@@ -192,11 +195,20 @@ stopped() {
 WAITING='\[mnt\] install\.disk: an encrypted TaajFS volume whose key is the key ring.s disk: waiting for the key ring'
 READY="\\[mnt\\] ready: install\\.disk's encrypted TaajFS at sectors 0 to [0-9]+, [0-9]+ blocks, TRIM on, key keyd's, at /mnt"
 
+# The key's bytes, on the system disk now (k184-rest-1): what the wipe
+# after its removal must leave nowhere - this shows the check sees them.
+holds_key() {
+    python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[2], "rb").read() in open(sys.argv[1], "rb").read() else 1)' "$DISK" "$KEY"
+}
+holds_key || fail "the key's bytes are not on the system disk before the boot: the wipe's check would prove nothing"
+
 LOG3="$LOG.keyd"
-echo "Booting $ARCH on two CPUs: the key taken into the key ring (log: $LOG3)..."
+echo "Booting $ARCH on two CPUs: the key taken into the key ring, its file removed and the free space wiped (log: $LOG3)..."
 boot "$LOG3" "see:[shell],ready see:[keyd],ready $(names 'ls /mnt') ret ~ \
 $(names 'keyring unlock < pass') ret see~~:keyring:,unlocked $(names 'keyring import seal disk /disk.key') ret ~ $(names 'rm /disk.key') ret ~ \
-$(names 'ls /mnt') ret ~ $(names 'cat /mnt/hello.txt') ret ~ $(names 'write /mnt/keyd.txt sealed by the key ring') ret ~ \
+$(names 'fstrim --wipe /') ret ~ \
+$(names 'echo 00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF | keyring import seal piped -') ret ~ \
+$(names 'echo 0123 | keyring import seal short -') ret ~ $(names 'ls /mnt') ret ~ $(names 'cat /mnt/hello.txt') ret ~ $(names 'write /mnt/keyd.txt sealed by the key ring') ret ~ \
 $(names 'cat /mnt/keyd.txt') ret ~ $(names 'echo == end ==') ret ~"
 stopped "$LOG3"
 has "$LOG3" '^== end ==$' "the third boot's steps did not all run"
@@ -208,6 +220,15 @@ has "$LOG3" '^keyring: imported disk, a seal key, from /disk\.key' "keyring impo
 has "$LOG3" "$READY" "mnt did not mount the volume with keyd's key"
 has "$LOG3" '^hello from the host, sealed' "the volume's hello.txt was not read through mnt"
 has "$LOG3" '^sealed by the key ring' "keyd.txt was not written and read back"
+# The removed key file wiped (k184-rest-1): no copy of its bytes left
+# anywhere on the system disk, older copies copy-on-write left included.
+has "$LOG3" '^fstrim: /: [0-9]+ free blocks written with zeroes' "fstrim --wipe did not wipe the system disk's free space"
+! holds_key || fail "the key's bytes are still on the system disk after rm /disk.key and fstrim --wipe"
+# A key from standard input, as hex (k184-rest-1): no file at all; and
+# one too short refused, nothing kept.
+has "$LOG3" '^keyring: imported piped, a seal key, from standard input$' "keyring import NAME - did not take a key piped in as hex"
+has "$LOG3" '^keyring: a key is 32 bytes, or 64 hex digits$' "keyring import NAME - did not refuse 4 hex digits"
+grep -aq 'imported short' "$LOG3.text" && fail "the key ring's: 4 hex digits were kept as a key"
 # /mnt absent, then there: the refused ls before the import, the mount after.
 [ "$(at "$LOG3" '^ls: /mnt: ')" -lt "$(at "$LOG3" 'imported disk')" ] || fail "the key ring's: ls /mnt was not refused before the import"
 [ "$(at "$LOG3" 'imported disk')" -lt "$(at "$LOG3" "$READY")" ] || fail "the key ring's: mnt mounted before the key was taken in"
@@ -229,6 +250,63 @@ has "$LOG4" '^sealed by the key ring' "keyd.txt was not read once the ring was u
 [ "$(at "$LOG4" '^ls: /mnt: ')" -lt "$(at "$LOG4" '^keyring: unlocked$')" ] || fail "the key ring's: ls /mnt was not refused before the unlock"
 [ "$(at "$LOG4" '^keyring: unlocked$')" -lt "$(at "$LOG4" "$READY")" ] || fail "the key ring's: mnt mounted before the passphrase was given"
 grep -aq 'opened with /etc/mnt/key' "$LOG4.text" && fail "the key ring's: mnt used a key file"
+
+# A volume made on TheTaaJ through keyd (k184-rest-2): mkvol on a blank
+# third disk (install.disk.2) - said first, then made, its master key
+# wrapped by keyd under the ring's key derived for it (a keyd-volume
+# slot) with a recovery key printed once; mnt mounts it at /mnt/disk.2,
+# written and read; mkvol will not make one over it. Then, the ring
+# locked at the start: mnt waits for it, and mounts after the unlock.
+# Here: the recovery key opens it, and nothing is in the clear.
+NEW="$LOG.mkvol.img"
+rm -f "$NEW"
+truncate -s 16M "$NEW" || fail "no blank disk for mkvol"
+# The passphrase's file again (the fourth boot removed it).
+printf 'tfscrypt-passphrase\n' > "$LOG.pass"
+"$TFSTOOL" put "$DISK" pass "$LOG.pass" > /dev/null || fail "the passphrase's file could not be put back on the system disk"
+rm -f "$LOG.pass"
+LOG5="$LOG.mkvol"
+echo "Booting $ARCH on two CPUs: mkvol makes an encrypted volume on a blank disk through keyd (log: $LOG5)..."
+EXTRA="$NEW" boot "$LOG5" "see:[shell],ready see:[keyd],ready $(names 'keyring unlock < pass') ret see~~:keyring:,unlocked \
+$(names 'mkvol install.disk.2 --erase-target') ret ~ $(names 'mkvol install.disk.2 --encrypt --recovery') ret ~ $(names 'mkvol install.disk.2 --encrypt --recovery --erase-target') ret ~ \
+$(names 'ls /mnt') ret ~ $(names 'ls /mnt/disk.2') ret ~ $(names 'write /mnt/disk.2/made.txt made by mkvol and sealed') ret ~ \
+$(names 'cat /mnt/disk.2/made.txt') ret ~ $(names 'mkvol install.disk.2 --encrypt --erase-target') ret ~ $(names 'echo == end ==') ret ~"
+stopped "$LOG5"
+has "$LOG5" '^== end ==$' "the mkvol boot's steps did not all run"
+has "$LOG5" '^mkvol: install\.disk\.2 \(16 MiB\) would become an encrypted TaajFS volume, its key keyd.s \(keyd-volume\), with a recovery key, the whole disk; nothing written' "mkvol without --erase-target did not say what it would do"
+has "$LOG5" '^mkvol: only an encrypted volume is made \(--encrypt\)' "mkvol made, or did not refuse, a plain volume"
+has "$LOG5" '\[keyd\] a keyd-volume slot wrapped for a new volume$' "keyd did not wrap the new volume's key"
+has "$LOG5" '^mkvol: install\.disk\.2: the recovery key, shown once and kept nowhere - write it down: [0-9a-f]{64}$' "mkvol did not show the recovery key"
+has "$LOG5" '^mkvol: install\.disk\.2: an encrypted TaajFS volume, its key keyd.s \(keyd-volume\), with a recovery key, [0-9]+ blocks' "mkvol did not make the volume"
+MOUNTED2="\\[mnt\\] ready: install\\.disk\\.2's encrypted TaajFS at sectors 0 to [0-9]+, [0-9]+ blocks, TRIM [a-z ,]+, key keyd's, at /mnt/disk\\.2"
+has "$LOG5" "$MOUNTED2" "mnt did not mount the new volume at /mnt/disk.2 with keyd's key"
+has "$LOG5" '^made by mkvol and sealed' "made.txt was not written and read back on /mnt/disk.2"
+has "$LOG5" '^mkvol: install\.disk\.2 holds a TaajFS volume already: not made over it' "mkvol made a volume over the one it had made"
+grep -aq 'a keyd-volume slot wrapped' "$LOG5.text" && [ "$(grep -ac 'a keyd-volume slot wrapped' "$LOG5.text")" -eq 1 ] || fail "keyd wrapped a volume's key more than once (the dry run or the refusal wrote)"
+RECOVERY=$(grep -aoE 'write it down: [0-9a-f]{64}$' "$LOG5.text" | head -1 | cut -d' ' -f4)
+grep -aqF "$RECOVERY" "$LOG5" || fail "the recovery key was not read from the log"
+
+LOG6="$LOG.mkvol.locked"
+echo "Booting $ARCH on two CPUs: the mkvol volume with the ring locked until the passphrase is given (log: $LOG6)..."
+EXTRA="$NEW" boot "$LOG6" "see:[shell],ready see:[keyd],ready $(names 'ls /mnt') ret ~ $(names 'cat /mnt/disk.2/made.txt') ret ~ \
+$(names 'keyring unlock < pass') ret see~~:keyring:,unlocked $(names 'rm pass') ret ~ \
+$(names 'ls /mnt') ret ~ $(names 'cat /mnt/disk.2/made.txt') ret ~ $(names 'echo == end ==') ret ~"
+stopped "$LOG6"
+has "$LOG6" '^== end ==$' "the locked mkvol boot's steps did not all run"
+has "$LOG6" '\[mnt\] install\.disk\.2: an encrypted TaajFS volume whose key is derived from the key ring \(a keyd-volume slot\): waiting for the key ring \(/mnt/disk\.2 appears' "mnt did not wait for the ring to open the keyd-volume slot"
+has "$LOG6" "$MOUNTED2" "mnt did not mount the new volume once the ring was unlocked"
+has "$LOG6" '^made by mkvol and sealed' "made.txt was not read once the ring was unlocked"
+[ "$(at "$LOG6" '^keyring: unlocked$')" -lt "$(at "$LOG6" "$MOUNTED2")" ] || fail "mnt mounted the keyd-volume volume before the passphrase was given"
+[ "$(at "$LOG6" '^made by mkvol and sealed')" -gt "$(at "$LOG6" '^keyring: unlocked$')" ] || fail "made.txt was read before the ring was unlocked"
+# Here: the recovery key alone opens the volume (no ring), clean, and
+# nothing of it is in the clear.
+printf '%s' "$RECOVERY" | python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' > "$LOG.recovery.key" || fail "the recovery key is not 64 hex digits"
+[ "$("$TFSTOOL" --key-file "$LOG.recovery.key" get "$NEW" made.txt)" = "made by mkvol and sealed" ] || fail "the recovery key did not open the mkvol volume on the host"
+"$TFSTOOL" --key-file "$LOG.recovery.key" fsck "$NEW" > "$LOG6.fsck" 2>&1 || { cat "$LOG6.fsck"; fail "fsck found the mkvol volume damaged"; }
+"$TFSTOOL" --key-file "$KEY" get "$NEW" made.txt > /dev/null 2>&1 && fail "another key (the first volume's) opened the mkvol volume"
+grep -aqF 'made by mkvol and sealed' "$NEW" && fail "made.txt is on the mkvol volume in the clear"
+rm -f "$NEW" "$LOG.recovery.key"
+echo "tfscrypt: mkvol made an encrypted volume through keyd (a keyd-volume slot, a recovery key); mnt mounted it at /mnt/disk.2, written and read, and again after a locked start; mkvol refused to make one over it; the recovery key opened it here, clean, nothing in the clear"
 
 # Here: what the third boot wrote, with the key; clean; the key file and
 # the passphrase gone from the system disk, the key kept sealed.

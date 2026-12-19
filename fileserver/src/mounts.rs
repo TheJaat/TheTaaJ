@@ -449,6 +449,10 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.trim_step(budget)
     }
 
+    fn wipe_start(&mut self) -> Result<(), Status> {
+        self.base.wipe_start()
+    }
+
     fn quotas(&mut self, owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, Status> {
         self.base.quotas(owner)
     }
@@ -500,7 +504,7 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.user_key_add(user, key)
     }
 
-    fn user_key_remove(&mut self, user: u16) -> Result<(), Status> {
+    fn user_key_remove(&mut self, user: u16) -> Result<bool, Status> {
         self.base.user_key_remove(user)
     }
 

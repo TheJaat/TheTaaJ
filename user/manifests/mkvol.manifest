@@ -1,0 +1,6 @@
+# mkvol (k184-rest-2): a TaajFS volume made on one of the disks besides
+# the system's - an encrypted one's key wrapped by keyd (keyring.admin).
+uses install.disk
+uses install.disk.2
+uses install.disk.3
+uses keyring.admin

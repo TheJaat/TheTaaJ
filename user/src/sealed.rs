@@ -46,6 +46,12 @@ impl keyring::Random for KernelRandom {
 /// key ring's `disk`), which keyd opens and mnt never sees.
 pub const KEYD_SLOT: &str = "keyd:";
 
+/// The key slot whose master key is wrapped under the system ring's key
+/// derived for this volume (k184-rest-2: keyring's WrapVolume and
+/// UnwrapVolume) - no kept key named: the volume's id names it. Made by
+/// `mkvol --encrypt`; opens only on the machine whose ring made it.
+pub const KEYD_VOLUME_SLOT: &str = "keyd-volume";
+
 /// What a master key is wrapped bound to: WRAP_AAD, then the volume id.
 pub fn aad(volume_id: &[u8; 16]) -> Vec<u8> {
     [WRAP_AAD, volume_id].concat()

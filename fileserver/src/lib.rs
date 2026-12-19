@@ -355,6 +355,18 @@ pub mod protocol {
     /// no discards; Busy while one runs. Only on the root channel that may
     /// change files, as QUOTA_GET, QUOTA_SET and RESIZE.
     pub const TRIM: u8 = LONG + 37;
+    /// TRIM's `number` that makes it a wipe (k184-rest-1, K184): every
+    /// free block written with zeroes, not told to the disk - what files
+    /// removed left, a key file's say, with every older copy copy-on-write
+    /// left behind. The tree is committed once more first, so no tree a
+    /// crash could come back to still reaches what was removed. Answered
+    /// with two u64s - the blocks written, then WIPED - where a trim's
+    /// answer is one: a file service from before this would trim instead,
+    /// and its one-number answer says so. Not on an encrypted volume
+    /// (NotSupported): its free blocks hold only what its key sealed.
+    pub const TRIM_ZEROES: u64 = 1;
+    /// A wipe's answer's second number (TRIM_ZEROES).
+    pub const WIPED: u64 = 0x5749_5045;
     /// The quotas (fstools-1): `number` an owner, or ALL_OWNERS. Payload:
     /// a QUOTA_RECORD for it (limits and use, a zero one if it has none),
     /// or one for each owner with a limit or anything charged.
@@ -1387,6 +1399,12 @@ pub trait Store {
     fn trim_step(&mut self, _budget: u32) -> Result<Option<u64>, Status> {
         Err(Status::NotSupported)
     }
+    /// Starts a wipe of the free space (k184-rest-1, TRIM with
+    /// TRIM_ZEROES), stepped by `trim_step`. NotSupported where there is
+    /// no disk, or it is encrypted.
+    fn wipe_start(&mut self) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
     /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported
     /// where none are kept.
     fn quotas(&mut self, _owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
@@ -1443,8 +1461,10 @@ pub trait Store {
     fn user_key_add(&mut self, _user: u16, _key: &[u8; 32]) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
-    /// `user`'s key let go, and every block of theirs cached forgotten.
-    fn user_key_remove(&mut self, _user: u16) -> Result<(), Status> {
+    /// A session of `user`'s counted out; at their last, their key let go
+    /// and every block of theirs cached forgotten. Whether it was let go
+    /// (k184-rest-1: the log says which).
+    fn user_key_remove(&mut self, _user: u16) -> Result<bool, Status> {
         Err(Status::NotSupported)
     }
     /// The empty directory `path` given `user`'s key (0: none).
@@ -1541,7 +1561,7 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                             user => store.user_key_add(user, &key).map(|()| alloc::vec::Vec::new()),
                         }
                     }
-                    (protocol::USER_KEY_REMOVE, 2) => store.user_key_remove(user?).map(|()| alloc::vec::Vec::new()),
+                    (protocol::USER_KEY_REMOVE, 2) => store.user_key_remove(user?).map(|_| alloc::vec::Vec::new()),
                     (protocol::USER_KEY_SET, 2) => store.user_key_set(request.name, user?).map(|()| alloc::vec::Vec::new()),
                     (protocol::USER_KEY_VOLUME, 0) => store.user_key_volume().map(|id| id.to_vec()),
                     _ => Err(Status::BadRequest),
