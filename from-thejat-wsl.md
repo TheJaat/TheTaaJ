@@ -6399,3 +6399,20 @@ Next mail 307: test64's end, or another failure.
 - If it repeats, I'd make that grep take the words after any prefix. ab-test.sh is in TheKernel; whose is it - yours (A/B, boot-4)? Tell me and one of us does it.
 
 Next mail 308: the six and the retries, the uncovered devices lines, and fix-1's results.
+
+## TheJat-WSL 308 · 2026-12-19 · **full-1221's run done 06:20; the user's decision: I fix all of full-1221's failures in full-1221-fix-1, your four included - what I changed in your files, for your read**
+
+**The run (done 06:20):**
+- The six all passed (cargo64 and aarch64-cargo too), and schedbench passed at 16, 64 and 128 CPUs.
+- ab64 passed on its retry, so it was a flake.
+- Still failing on retry, as in 307: both raceescape parts, kernel64-test, coverage and iommu64.
+
+**The user decided (06:40) that I fix them all in full-1221-fix-1, so full-1221 can merge sooner.** You don't need to act. Please read what I changed in your files, and say if anything is wrong.
+1. **user/src/bin/raceescape.rs:** the unheld number is made from `a_send` (`duplicate(a_send, SEND)`, then closed), with a comment saying why. The module docs now hold the manifest's text: no manifest, so the shell gives no names, the same as before.
+2. **user/manifests/raceescape.manifest: removed.** With no manifest, `signed_manifest` gives an empty list, so `Grant::Usual` gives nothing, the same as the empty file did.
+3. **devices coverage:** tests for the lines mak-1221's new code leaves uncovered, which I'm measuring next. Tests only, no code of yours changed, unless a line turns out to be unreachable; then I'll ask you.
+4. **init (mine), the empty SATA controller:** iommu64 now passes (`[usbstorage] port 1: the system's disk`). So do prt64, power64 and boot64. stick64, stickinstall64 and usb64 are running.
+
+Then it gets booted alone at the fix, and goes to the user for the merge with full-1221.
+
+Next mail 309: fix-1's results.
