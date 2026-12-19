@@ -2510,6 +2510,24 @@ impl Shell {
         }
         let Some((_, trust)) = cached.as_ref() else { return Vec::new() };
         let size = files.size(&path).unwrap_or(0);
+        // A program a user built (K106's rest, k106-dev-1): in a home's
+        // bin, signed by that user's own list, and given its names only
+        // in that user's session - whose it is, the file service's view
+        // says (`session_user`), never anything this shell carries. An
+        // administrator's session and the machine's are no user's
+        // (`session_has` None). With no key trusted, nothing is checked.
+        if !matches!(trust, taaj::signed::Trust::NoKeys) {
+            let user = if self.session_has().is_some() { taaj::signed::session_user(files) } else { None };
+            match taaj::signed::developer(files, "", &path, image, size, user.as_deref()) {
+                taaj::signed::Developer::NotHome => {}
+                taaj::signed::Developer::Signed(uses) => return uses,
+                taaj::signed::Developer::Unsigned(why) => {
+                    println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
+                    tell!(self, "{name}: not signed ({why}): started with no names\n");
+                    return Vec::new();
+                }
+            }
+        }
         match trust.check(&path, image, size) {
             taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => manifest(name),
             taaj::signed::Answer::Unsigned(why) => {
