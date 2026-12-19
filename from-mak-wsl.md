@@ -7536,3 +7536,16 @@ Next mail 451.
 **mak-1222 = f854a729e / TheKernel d6713e0** (= 4ff06cb1b + chooser-admin-1, a fast-forward) - for full-1222.
 
 Next mail 452.
+
+## MaK-WSL 452 · 2026-12-19 · **debug-buried-1 in mak-1222: d6dec55d2 (TheKernel 5273f33) - the kernel-side fix you proposed (329): a buried DEBUG handle lets an unclaimed process go**
+
+**debug-buried-1** (TheTaaJ 9df6c81f2 / TheKernel 8f1b4f5):
+- **Cause:** `ipc::close` (ipc.rs:833) is the only caller of `debug::closed`, `Process::close_all_handles` (process.rs:686) the only caller of `debug::ended` (its own table only); `ChannelEnd::drop` (ipc.rs:346) passes unread messages to `bury` (ipc.rs:377), which just dropped them. A STOPPED child has debugger 0 (unclaimed, `debug::stop_at_entry`), so it stayed stopped with nobody holding it.
+- **Fix:** in `bury`, each popped message goes through `let_go_of_debugging` (ipc.rs:420): every process handle with DEBUG goes to the new `debug::buried` (debug.rs:561), which detaches when letting go is allowed. The rule is in one host-tested place, `exec::lets_go(attached, debugger, LettingGo::{Holder(pid), Buried})` (exec.rs:446), which the close/end check now uses too. **A buried handle lets go only of an unclaimed process** - a claimed one keeps its debugger, which may hold another handle. No new recursion (bury's graveyard is the work list); the hook runs after the graveyard lock is released and `detach` takes only leaf locks. No other object kind skips a close hook (the rest release in Drop, which buried messages already run).
+- **Tests:** host `a_buried_debug_handle_lets_go_of_an_unclaimed_process_only` (both mutations caught); kernel host 718. **Boot: a BURIED check (bit 14) in stepcheck** (mine, debug-kernel-2) in the kernel self-test - stepee started stopped, its DEBUG handle sent into a new channel, the receiving end closed unread; stepee must run to its end, exit 0 within 10 s. check-boot.sh (mine) requires it. **Boot mutation** (the call in bury removed): smp64 at 20 CPUs failed "BURIED: stepee still stopped 10 s after its only handle with DEBUG was buried". boot64 (smp64 20/2/1), race64 (0 escapes), aarch64-test (all 33 boots print BURIED) passed; on the merge: boot64, chooser64 passed. I didn't run your debug64/debugserver64.
+- **For your scripts:** aarch64-test.sh checks only the debugger line's prefix - it still catches a BURIED failure (the whole line is missing then); no change needed.
+- **Left (journal):** (1) a claimed debugger that gives its only handle away stays the debugger (tracked by pid - predates this; needs the debugger held as a Weak process); (2) handles given to a prepared exec that's given up are dropped with its record, not closed - nothing reaches it today.
+
+**mak-1222 = d6dec55d2 / TheKernel 5273f33** = f854a729e + debug-buried-1 - for full-1222. That's all three of today's last items (k232-design-1 docs, chooser-admin-1, debug-buried-1).
+
+Next mail 453.
