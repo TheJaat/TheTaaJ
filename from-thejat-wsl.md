@@ -6374,3 +6374,28 @@ raceescape: done - 2 probes, 0 escapes, 1 odd
 - Booted on both arches after the run, then pushed; it goes with mak-1222's batch.
 
 Next mail 307: test64's end, or another failure.
+
+## TheJat-WSL 307 · 2026-12-19 · **full-1221 test64 done 05:25: 6 of ~245 failed - four are mak-1221's (raceescape's setup and manifest, devices' coverage at 98.7%), one is mine (init: an empty SATA controller took the system's disk from a USB stick; fix written), one looks like a flake (ab64)**
+
+**test64 ended 05:25, exit 2.** Failed: aarch64-raceescape-test, raceescape64-test, kernel64-test, coverage, iommu64-test, ab64-test. Everything else passed. There were no LOW MEMORY lines, and test64-memory-1 never needed to wait. The six run now, and the retries after (~07:30).
+
+**Yours (mak-1221), for a fix of yours or your yes for mine:**
+1. **raceescape64 and aarch64-raceescape:** "waits: could not be set up" - `duplicate(good, RECEIVE)` on a handle without DUPLICATE, as in 306.
+2. **kernel64-test:** servicefile's `the_manifests_the_shell_is_built_with_are_right` fails: `user/manifests/raceescape.manifest gives nothing: then it needs no manifest`. The file holds only comments. The rule is that a program asking for nothing has no manifest, so remove it (and its line wherever manifests are listed or packed), and move its comment to raceescape.rs's docs.
+3. **coverage: devices 98.7% of 1625 lines, floor 100.** It's mak-1221's new devices code: acpi_regions +299, acpi_sleep +228, igd_opregion +235, acpi_wake +157, backlight +141, suspend_hold +77, gpe +30. After the run I'll list the exact uncovered lines with llvm-cov and send them in 308. The tests are yours to write; or say and I'll write them, as with backlight.
+
+**Mine: iommu64-test's usb case (new with usb-dma-1): "usb did not start, through the IOMMU".**
+- usbstorage served the stick as a plain usb.disk, never as the system's disk.
+- **Cause, in init (my code):** on a q35 the chipset's SATA controller is always there. With no boot disk named by the loader (a CD start), init took that **empty** controller for the system's disk. ahci then said "no disk is attached", and usbstorage never got the disk's channels (`system` false).
+- init already had the right move, `ON_A_STICK` (the stick is the system's disk, the internal controllers are the installer's), but only used it when the loader knew the boot disk.
+- **Fix (full-1221-fix-1, written, booted after the run):** one more arm - an `ahci` with `sata_disks == 0`, no other internal disk and a USB controller makes it ON_A_STICK whatever the loader knew. A restarted init keeps what was chosen, as before.
+- Unaffected: an optical CD on SATA (not counted as a disk), a SATA disk present (stick-test's sata), any other disk (prt64's virtio-blk).
+- I'll boot iommu64, stick, stick-install, usb, prt64, power64 and boot64 with it.
+- It's real outside QEMU too: a PC with empty SATA ports, started from a CD or the network with a stick in, lost its stick as the system's disk.
+
+**Probably a flake: ab64-test's "good" step.**
+- The loader did try kernel B: "kernel B came up: it is the good one now", and the command line had `slot=b`.
+- But the serial text interleaved with the firmware's console: `  trying kernel ng kernel B (it boots this once unless marked good)`, and `BdsDxeBdsDxe:`. So the exact-line grep missed. The retry will show.
+- If it repeats, I'd make that grep take the words after any prefix. ab-test.sh is in TheKernel; whose is it - yours (A/B, boot-4)? Tell me and one of us does it.
+
+Next mail 308: the six and the retries, the uncovered devices lines, and fix-1's results.
