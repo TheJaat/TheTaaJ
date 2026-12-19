@@ -1410,9 +1410,11 @@ const KEPT_EVERY: u64 = 50;
 /// The other panes through a crash (term-4). The first pane's grid lives
 /// in init's kept memory (K115) and is the same grid after a restart;
 /// the others are on the heap, so their text is copied - as lines of
-/// UTF-8, without colours - into the rest of that memory, with the tabs'
-/// shapes. A restarted terminal asks its first shell for a new shell for
-/// each, puts the text back in its grid, and the tabs as they were. The
+/// UTF-8 with their colours and styles as SGR (term-28,
+/// `console::Grid::kept_text`; text alone before it) - into the rest of
+/// that memory, with the tabs' shapes. A restarted terminal asks its
+/// first shell for a new shell for each, puts the text back in its grid
+/// (through the grid's own parser), and the tabs as they were. The
 /// shells themselves are not kept: their screens and keys were the
 /// crashed terminal's, and ended with it - keeping them would need init
 /// to hold every pane's channels, as it holds the first's.
@@ -1489,48 +1491,11 @@ impl Kept {
         let size = self.slot_size();
         for (k, pane) in panes.iter().skip(1).take(KEPT_SLOTS).enumerate() {
             let slot = &mut self.store[KEPT_HEADER + k * size..KEPT_HEADER + (k + 1) * size];
-            let length = text_of(&pane.grid, &mut slot[4..]);
+            let length = pane.grid.kept_text(&mut slot[4..]);
             slot[..4].copy_from_slice(&(length as u32).to_le_bytes());
         }
         self.store[..4].copy_from_slice(KEPT_MAGIC);
     }
-}
-
-/// A grid's lines - its history and its screen, the newest that fit in
-/// `out` - as UTF-8, each line's trailing spaces dropped, "\r\n"
-/// between them, and the empty rows at the bottom left out. Its length.
-fn text_of(grid: &Grid, out: &mut [u8]) -> usize {
-    let (columns, _) = grid.size();
-    let line = |n: usize| -> alloc::string::String {
-        let text: alloc::string::String = (0..columns).map(|c| grid.line_at(n, c)).collect();
-        alloc::string::String::from(text.trim_end())
-    };
-    let mut last = grid.lines();
-    while last > 0 && line(last - 1).is_empty() {
-        last -= 1;
-    }
-    // From the newest back, as many as fit.
-    let mut first = last;
-    let mut size = 0;
-    while first > 0 {
-        let more = line(first - 1).len() + 2;
-        if size + more > out.len() {
-            break;
-        }
-        size += more;
-        first -= 1;
-    }
-    let mut at = 0;
-    for n in first..last {
-        let text = line(n);
-        out[at..at + text.len()].copy_from_slice(text.as_bytes());
-        at += text.len();
-        if n + 1 < last {
-            out[at..at + 2].copy_from_slice(b"\r\n");
-            at += 2;
-        }
-    }
-    at
 }
 
 /// Memory that is the terminal's own (a pane's grid, what it shows): a
@@ -2225,6 +2190,20 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             Some(Event::KeyCode { code: code @ (KEY_T | KEY_D | KEY_E), down: true, modifiers: held }) if only(held, ctrl_shift) => {
                                 if panes.len() + wanted.len() >= PANES_MAX {
                                     println!("[term] window {}: no room for another pane ({PANES_MAX} at most)", window.id());
+                                } else if code != KEY_T && !gui::terminal::split_fits(&place, tabs.len(), &tabs[current], focus, code == KEY_E) {
+                                    // term-28: refused before a shell is
+                                    // asked for, rather than a pane made
+                                    // too small to read. Checked on the
+                                    // window as it is now; a split asked
+                                    // for earlier and not yet come is
+                                    // not counted (it lands as it would).
+                                    let way = if code == KEY_E { "below" } else { "beside" };
+                                    println!(
+                                        "[term] window {}: no room to split pane {focus} {way}: each pane keeps {} columns and {} rows",
+                                        window.id(),
+                                        gui::terminal::PANE_COLUMNS_MIN,
+                                        gui::terminal::PANE_ROWS_MIN
+                                    );
                                 } else {
                                     let pane = &mut panes[focus];
                                     let shell_keys = pane.shell_keys;
