@@ -55,6 +55,9 @@
 #define FILES_OP_CLONE 110
 #define FILES_OP_ROLLBACK 111
 #define FILES_OP_USER_KEY 113
+#define FILES_OP_SHM_OPEN 114
+#define FILES_OP_SHM_SIZE 115
+#define FILES_OP_SHM_UNLINK 116
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -777,6 +780,51 @@ static inline size_t files_user_key_encode(unsigned char *out, size_t room, cons
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 113))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A shared memory object (J59, POSIX shm_open), by name: `name` one name - 1 to 255 bytes, no '/' or NUL, not `.` or `..` (BadName) - in the file service's /shm, kept in memory only: gone when the service is, never on a disk. `number` 1 CREATE (made if not there, `data` its mode, u32 LE, kept as a file's is), 2 EXCLUSIVE (with CREATE: Exists if there), 4 WRITE (to write it). As for files, the channel is the permission: CREATE and WRITE need one that may change files (ReadOnly). A Described: its size (0 until a ShmSize) and mode, and as its stamp the object's id - never given twice while the service runs, and brought back by ShmSize; and, once it has a size, the object - the same one for everyone who opens the name, so what one writes all see: with WRITE and READ if WRITE was asked, READ alone if not. NotFound without CREATE for a name not there; Full past 256 names. Any other service: NotSupported. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_shm_open_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 114))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A shared memory object's size (J59, POSIX ftruncate on it), `number` bytes, 1 to 1 GiB (TooBig), `data` the object's id from its ShmOpen (u64 LE; BadRequest without): NotFound if the name is now another object's, so a program never sizes an object it did not open. The object is made then, zero-filled, and given as with ShmOpen - a Written of its size, and the object. Once made its size does not change (others may have it mapped): the same size again is Ok, another NotSupported. Full past the service's limit on all of /shm together (whole pages), or past an eighth of the memory the service has left; ReadOnly on a channel that may not change files; NotFound for a name not there. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_shm_size_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 115))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A shared memory object's name removed (J59, POSIX shm_unlink): the name is free at once - a ShmOpen with CREATE makes a new object - and the object itself stays for as long as anyone holds it. ReadOnly on a channel that may not change files; NotFound if not there. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_shm_unlink_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 116))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;

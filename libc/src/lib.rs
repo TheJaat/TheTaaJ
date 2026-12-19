@@ -129,6 +129,7 @@ pub mod string;
 pub mod words;
 pub mod sh;
 pub mod sh_system;
+pub mod shm;
 pub mod signals;
 pub mod system;
 pub mod terminal;

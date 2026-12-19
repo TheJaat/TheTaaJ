@@ -39,6 +39,24 @@
  *                      and executable, and code only from a program's
  *                      own file
  *   MAP_FIXED          fails (EINVAL): the place cannot be chosen
+ *   a shm_open descriptor, MAP_SHARED
+ *                      the shared memory object itself, whole: every
+ *                      program's mapping of it is the same memory, a
+ *                      write seen by all at once (J59). From offset 0
+ *                      only (EINVAL), no longer than its size rounded up
+ *                      to a page (ENXIO), and not before its size is
+ *                      set with ftruncate (ENXIO). The length asked
+ *                      for is the mapping's: munmap of it gives the
+ *                      whole object's mapping back. Shared, it is read,
+ *                      or read and written: PROT_NONE, or PROT_WRITE
+ *                      alone, fails (EACCES). MAP_PRIVATE copies its
+ *                      bytes as they are
+ *
+ * shm_open(name, O_RDONLY or O_RDWR [| O_CREAT [| O_EXCL]], mode) and
+ * shm_unlink(name): shared memory objects by name, kept by the file
+ * service in memory (/shm) until removed and no longer mapped or open.
+ * An object's size is set once, by its first ftruncate; another size
+ * after that fails (ENOTSUP). close keeps its mappings.
  *
  * munmap with a mapping's start and its whole length gives it back,
  * address space and every page. Asked for part of one, it gives that
@@ -114,6 +132,8 @@ int munlock(const void *address, size_t length);
 int mlockall(int flags);
 int munlockall(void);
 int posix_madvise(void *address, size_t length, int advice);
+int shm_open(const char *name, int oflag, mode_t mode);
+int shm_unlink(const char *name);
 
 #ifdef __cplusplus
 }
