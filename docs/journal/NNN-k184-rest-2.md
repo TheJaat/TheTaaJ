@@ -37,6 +37,7 @@ The third, an administrator's own key, is login.rs and useradd in the shell (MaK
 ## Bugs
 
 - **Found in self-review before any boot:** mkvol's first version had a plain mode, which mnt would have mounted read only, and which no test made. It was taken out (above), and the design changed to say so.
+- **A slip in the boot test, found by it:** once mkvol required `--encrypt`, the test's last step (`mkvol install.disk.2 --erase-target`, meant to be refused for the volume already there) was refused for its words instead, and the check failed. The step now asks for `--encrypt`, so it reaches the disk.
 - **A misleading log line, not fixed:** right after mkvol makes a volume, mnt logs `waiting for the key ring` although the ring is unlocked, and mounts it at once. Every first look at an encrypted volume (`Later::new`) notes keyd's slot without asking keyd, and asks `WaitUnlocked`, which keyd answers at once when unlocked. That was right for /mnt at mnt's start, when keyd may not be running yet. For a disk looked at later it could ask keyd straight away. It is the same for sticks, so it is left for its own change.
 
 ## Testing note
