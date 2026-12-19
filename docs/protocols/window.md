@@ -208,6 +208,34 @@ Program to server, on "windows": kind 2 (NOTIFY), a notification of 1 to NOTICE_
 | 0 | kind | u8 |
 | 1 | text | text |
 
+## Session (a reply)
+
+Log-in to server, on "windows" - the machine's door only (K279, chooser-session-2): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On a session's door, or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+Handles, in order: channel, channel, channel.
+
+## SessionRegistered (a reply)
+
+Server to log-in, on a session's hold: kind 1, registered as this session.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | id | u32 |
+
+## SessionRefused (a reply)
+
+Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | why | u8 |
+
 ## Opened (a reply)
 
 Server to program: kind 1 (OPENED), the window's number and the screen's pixel format.
