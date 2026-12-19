@@ -92,6 +92,12 @@ pressure() {
 
 echo "J115: small files on TheTaaJ (x86-64, then AArch64 emulated), on Linux's ext4, and on the host (logs: $WORK)..."
 disk "$WORK/disk.x86_64" "$FSBENCH"
+# memuser for the pressure step: built beside fsbench (a disk program).
+if [ -n "$PRESSURE" ]; then
+    MEMUSER=$(dirname "$FSBENCH")/memuser
+    [ -f "$MEMUSER" ] || fail "no $MEMUSER for the pressure step (PRESSURE= leaves it out)"
+    "$TFSTOOL" put "$WORK/disk.x86_64" bin/memuser "$MEMUSER" > /dev/null || fail "cannot put memuser on the disk"
+fi
 QUICK=${QUICK:-}
 SIZES=${SIZES:-0 100 4096}
 # COUNTS: the PC's file counts instead (j115-9: a few hundred files, all
