@@ -175,6 +175,9 @@ done
     echo
     echo "A request's floor on TheTaaJ (STAT of dev/null; STAT on an open file), us each:"
     grep -a "a request's floor" "$WORK/x86_64.log.text" | sed "s/.*fsbench: small \([0-9]*\) B x \([0-9]*\): a request's floor - STAT of dev\/null \([0-9.a-z]*\) us, STAT on an open file \([0-9.]*\) us.*/- \1 B x \2: \3; \4/"
+    echo
+    echo "A read's parts on TheTaaJ (j115-10), each timed alone over the same files, us each:"
+    grep -a "a read's parts" "$WORK/x86_64.log.text" | sed "s/.*fsbench: small \([0-9]*\) B x \([0-9]*\): a read's parts - /- \1 B x \2: /"
     if [ -n "${TIMES:-}" ]; then
         echo
         echo "The file service's steps (TIMES=1), each line the last 1000 requests of a kind:"

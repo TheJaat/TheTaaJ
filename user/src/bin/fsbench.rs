@@ -244,6 +244,7 @@ fn small_sized(files: &Files, size: usize, count: usize) -> Result<(), (&'static
     if total != (count * size) as u64 || sizes != total {
         return Err(("reading the small files back: not every byte came", FileError::Refused(taaj::files::Status::BadRequest)));
     }
+    let parts = read_parts(files, size, count, &name)?;
     // What a request costs apart from TaajFS: STAT of dev/null (the same
     // protocol, answered by `dev`, which looks nothing up on a disk), and
     // STAT on a file already open (`fs`, with no path to resolve).
@@ -270,7 +271,42 @@ fn small_sized(files: &Files, size: usize, count: usize) -> Result<(), (&'static
         "fsbench: small {size} B x {count}: a request's floor - STAT of dev/null {floor} us, STAT on an open file {} us each",
         mean(on_open, count)
     );
+    println!("fsbench: small {size} B x {count}: a read's parts - {parts}");
     Ok(())
+}
+
+/// J115 (j115-10): what a whole read of each file is made of, each part
+/// timed alone over the same files, so the read's mean can be taken
+/// apart: one READ from 0 (a message's worth), one READ from READ_MAX
+/// (the second message's worth; nothing for a file that fits one), a
+/// memory object of the file's size made, mapped, unmapped and closed
+/// (what a read past a message made each time), and the file read into
+/// an object of its size kept for all of them (`Files::read_into`: its
+/// READ_INTO, after the READ that `read_into` asks first).
+fn read_parts(files: &Files, size: usize, count: usize, name: &impl Fn(usize) -> String) -> Result<String, (&'static str, FileError)> {
+    let read_max = fileserver::protocol::READ_MAX as u64;
+    let first = timed(count, |n| files.read_from(&name(n), 0, |_| {}).map(|_| ())).map_err(|e| ("a READ from 0", e))?;
+    let second = timed(count, |n| files.read_from(&name(n), read_max, |_| {}).map(|_| ())).map_err(|e| ("a READ from READ_MAX", e))?;
+    let object = timed(count, |_| {
+        let memory = taaj::memory_create(size.max(1) as u64).map_err(FileError::Unreachable)?;
+        let mapped = taaj::memory_map(memory, false).map(|base| {
+            let _ = taaj::memory_unmap(base);
+        });
+        let _ = taaj::close(memory);
+        mapped.map_err(FileError::Unreachable)
+    })
+    .map_err(|e| ("an object made and mapped", e))?;
+    let kept = taaj::memory_create(size.max(1) as u64).map_err(|e| ("an object to read into", FileError::Unreachable(e)))?;
+    let into = timed(count, |n| files.read_into(&name(n), kept).map(|_| ()));
+    let _ = taaj::close(kept);
+    let into = into.map_err(|e| ("reading into an object", e))?;
+    Ok(format!(
+        "READ from 0 {} us, READ from READ_MAX {} us, an object made, mapped, unmapped, closed {} us, read_into a kept object {} us",
+        mean(first, count),
+        mean(second, count),
+        mean(object, count),
+        mean(into, count)
+    ))
 }
 
 /// TaajFS's own code, here, as `fs` runs it (built as every program
