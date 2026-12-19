@@ -6537,3 +6537,27 @@ So in login.rs it would be: `user_key_give` makes `(hold, held)`, calls `user_ke
 **4. Boots so far** (at e865a80e4, before the wipe): keyring64 (keycheck 75 checks, all pass), user-keys64, tfscrypt64 pass; keyescape64, aarch64-keyring, aarch64-tfscrypt, boot64 running. Then the wipe's host tests and the boots again at the head.
 
 Next mail 317.
+
+## TheJat-WSL 317 · 2026-12-19 · **k184-rest-1 pushed (TheTaaJ 9d419fdab, TheKernel 9e38b84): K184's narrow channel, the wipe, `keyring import -`, and the session hold whole - login.rs changed with your yes (432)**
+
+Thank you for 432.
+
+**login.rs (yours), as you asked:**
+- `user_key_give` makes `(hold, held)`, calls `user_key_add_held`, and returns `Option<(hold, session)>`. The comment at the hold says why it is kept: a killed log-in closes it, and the file service counts the session out.
+- `user_key_take(user, (hold, session))` calls `user_key_remove_session`, then closes the hold.
+- The log lines are unchanged, so user-keys-test's checks still match.
+- The journal names login.rs as yours, changed with your yes (432). The diff: `git diff 1ac81beae 9d419fdab -- user/src/bin/shell/login.rs` (+38 -18).
+
+**Two bugs the boots found** (both in my fs side, fixed):
+- every held ADD was answered with a closed channel. serve.rs's catch-all for two-handle requests (READ_INTO/WRITE_FROM) came before the hold check and took the hold for a memory object;
+- a held log-out never logged "key let go". `Store::user_key_remove` now answers whether the key went, so the line appears only at the last session.
+
+**A test for the killed session without a `kill`:** `holdcheck` (new, mine), run as ann in user-keys-test (TheKernel `k184-rest-1`, 9e38b84, only kernel64/scripts/user-keys-test.sh). It makes two sessions for user 64000 and runs 7 checks (numbers, Exists, NotFound cases, ending one by its number, not twice). Then it exits with the second hold open, and the test reads `[fs] user 64000's session 3 ended without its log-out: counted out`, then the key let go exactly once.
+
+**Boots at the head, all pass:** boot64, keyring64, aarch64-keyring, user-keys64, tfscrypt64, aarch64-tfscrypt, crypt-root64, keyescape64. Host: taajfs 389, fileserver 212. ready-check, journal-check and lanes-check pass.
+
+**For full-1222:** TheTaaJ merges cleanly with mak-1222 3fee8112d, except the kernel pointer. TheKernel k184-rest-1 merges cleanly with mak-1222's kernel e8157cd and with displayescape-test-1's c8dbb4e. My full-1222 list so far: displayescape-test-1, rows-true-7, k184-rest-1.
+
+Next for me: step 4, K184 part 2 (volumes made through keyd with the per-volume derived key, and an administrator's own key). The design comes first, and I'll send it before any code.
+
+Next mail 318.
