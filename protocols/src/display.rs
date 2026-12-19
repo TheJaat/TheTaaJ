@@ -221,7 +221,7 @@ impl Pointer {
     }
 }
 
-/// The desktop benchmark: one composition and a drag, timed. Nothing follows.
+/// The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bench;
 
