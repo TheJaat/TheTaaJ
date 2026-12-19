@@ -268,12 +268,13 @@ rm -f "$LOG.pass"
 LOG5="$LOG.mkvol"
 echo "Booting $ARCH on two CPUs: mkvol makes an encrypted volume on a blank disk through keyd (log: $LOG5)..."
 EXTRA="$NEW" boot "$LOG5" "see:[shell],ready see:[keyd],ready $(names 'keyring unlock < pass') ret see~~:keyring:,unlocked \
-$(names 'mkvol install.disk.2 --encrypt --recovery') ret ~ $(names 'mkvol install.disk.2 --encrypt --recovery --erase-target') ret ~ \
+$(names 'mkvol install.disk.2 --erase-target') ret ~ $(names 'mkvol install.disk.2 --encrypt --recovery') ret ~ $(names 'mkvol install.disk.2 --encrypt --recovery --erase-target') ret ~ \
 $(names 'ls /mnt') ret ~ $(names 'ls /mnt/disk.2') ret ~ $(names 'write /mnt/disk.2/made.txt made by mkvol and sealed') ret ~ \
 $(names 'cat /mnt/disk.2/made.txt') ret ~ $(names 'mkvol install.disk.2 --erase-target') ret ~ $(names 'echo == end ==') ret ~"
 stopped "$LOG5"
 has "$LOG5" '^== end ==$' "the mkvol boot's steps did not all run"
 has "$LOG5" '^mkvol: install\.disk\.2 \(16 MiB\) would become an encrypted TaajFS volume, its key keyd.s \(keyd-volume\), with a recovery key, the whole disk; nothing written' "mkvol without --erase-target did not say what it would do"
+has "$LOG5" '^mkvol: only an encrypted volume is made \(--encrypt\)' "mkvol made, or did not refuse, a plain volume"
 has "$LOG5" '\[keyd\] a keyd-volume slot wrapped for a new volume$' "keyd did not wrap the new volume's key"
 has "$LOG5" '^mkvol: install\.disk\.2: the recovery key, shown once and kept nowhere - write it down: [0-9a-f]{64}$' "mkvol did not show the recovery key"
 has "$LOG5" '^mkvol: install\.disk\.2: an encrypted TaajFS volume, its key keyd.s \(keyd-volume\), with a recovery key, [0-9]+ blocks' "mkvol did not make the volume"

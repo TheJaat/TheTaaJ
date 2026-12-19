@@ -181,17 +181,17 @@ A cut between the commits leaves a volume either key opens. The data is not touc
 - **The limit, said plainly:** a `keyd-volume` volume opens only on the machine whose system ring made it. If that ring is lost (the passphrase forgotten, no TPM copy), so is the volume, unless it has a second slot. Hence 2's `--recovery`.
 
 *2. A volume made on TheTaaJ: `mkvol`.*
-- `mkvol DISK [--encrypt [--recovery]] --erase-target`, where DISK is one of the disks besides the system's: `install.disk`, `.2`, `.3`, as the installer's.
+- `mkvol DISK --encrypt [--recovery] [--erase-target]`, where DISK is one of the disks besides the system's: `install.disk`, `.2`, `.3`, as the installer's.
   - Without `--erase-target` it says what it would do and writes nothing, as `install` does.
-  - Plain: `taajfs::format` over the whole disk.
-  - With `--encrypt`: a random master key and volume id. keyd's `WrapVolume` makes the `keyd-volume` slot, then `Sealed::create` and `format_encrypted`.
+  - **Encrypted only** (decided while building): a plain whole-disk volume on these disks is mounted read only, as an installed system's (mnt-disks-1), so a plain mode would make a volume no one could write. `--encrypt` is still asked for by name, so that a plain mode can come later without changing what the words mean.
+  - A random master key and volume id. keyd's `WrapVolume` makes the `keyd-volume` slot, then `Sealed::create` and `format_encrypted`.
   - `--recovery` adds a second slot, `recovery`, wrapped under a new random key. That key is printed once, as 64 hex digits, and never stored. It opens the volume on the host (`tfstool --key-file`) or through mnt's key file, if the ring is ever lost.
 - **What it refuses:**
   - a disk that already holds a TaajFS volume, plain or encrypted: mnt may have it mounted, and two writers would ruin it. Such a disk is emptied first by another means, which is not part of this step;
   - the system's own disk, which it is not given (its manifest names only the other disks).
 - **Afterwards: mnt mounts it.**
   - Today mnt's other disks (mnt-disks-1) are only installed ones, a GPT with TaajFS, mounted read only. A whole-disk volume is mounted only if it is the first disk with one at mnt's start, as /mnt itself.
-  - So their look grows. A disk that is not an installed one but holds a whole-disk TaajFS volume, plain or encrypted, is opened as /mnt's own is (the same `open`, with keyd's keys and its wait), at /mnt/disk.N, **read-write**, since nothing else writes it: mkvol refuses a disk with a volume.
+  - So their look grows. A disk that is not an installed one but holds an encrypted TaajFS volume is opened as /mnt's own is (the same `open`, with keyd's keys and its wait), at /mnt/disk.N, **read-write**, since nothing else writes it: mkvol refuses a disk with a volume.
   - mnt looks when /mnt is listed, as it does for those disks now, so `ls /mnt` after mkvol shows it.
 - **Who may run it:** whoever has keyring.admin and the disks, i.e. an administrator's session.
 

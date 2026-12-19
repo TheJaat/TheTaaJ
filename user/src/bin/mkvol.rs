@@ -2,7 +2,7 @@
 //! (K184's rest, k184-rest-2), the whole disk.
 //!
 //! ```text
-//! mkvol DISK [--encrypt [--recovery]] [--erase-target]
+//! mkvol DISK --encrypt [--recovery] [--erase-target]
 //! ```
 //!
 //! DISK is a registry name of one of those disks: `install.disk`,
@@ -10,8 +10,10 @@
 //!
 //! - **Without `--erase-target`** it says what it would make, and writes
 //!   nothing (as `install`): with it, everything on the disk is lost.
-//! - **Plain:** TaajFS (version 17's limits), as the installer makes.
-//! - **`--encrypt`:** a new master key and volume id, the master key
+//! - **`--encrypt`**, asked for by name: the only kind it makes. A plain
+//!   volume on these disks is mounted read only, as an installed
+//!   system's is (mnt-disks-1), so it would be of no use made here.
+//!   Encrypted: a new master key and volume id, the master key
 //!   wrapped by keyd (`WrapVolume`) under the system ring's key derived
 //!   for this volume: a slot named `keyd-volume`. The derived key never
 //!   leaves keyd; the master key is wiped here once the volume is made.
@@ -47,6 +49,7 @@ taaj::program!(main);
 
 /// The disks it may make a volume on: the installer's.
 const DISKS: [&str; 3] = ["install.disk", "install.disk.2", "install.disk.3"];
+const USAGE: &str = "usage: mkvol install.disk|install.disk.2|install.disk.3 --encrypt [--recovery] [--erase-target]";
 /// The recovery slot's name.
 const RECOVERY_SLOT: &str = "recovery";
 const SECTOR: u64 = abi::block::SECTOR as u64;
@@ -69,14 +72,14 @@ fn parse(arguments: &[String]) -> Result<Asked<'_>, &'static str> {
             "--recovery" => asked.recovery = true,
             "--erase-target" => asked.erase = true,
             disk if DISKS.contains(&disk) && asked.disk.is_empty() => asked.disk = disk,
-            _ => return Err("usage: mkvol install.disk|install.disk.2|install.disk.3 [--encrypt [--recovery]] [--erase-target]"),
+            _ => return Err(USAGE),
         }
     }
     if asked.disk.is_empty() {
-        return Err("usage: mkvol install.disk|install.disk.2|install.disk.3 [--encrypt [--recovery]] [--erase-target]");
+        return Err(USAGE);
     }
-    if asked.recovery && !asked.encrypt {
-        return Err("mkvol: --recovery is a second key's slot: only with --encrypt");
+    if !asked.encrypt {
+        return Err("mkvol: only an encrypted volume is made (--encrypt): a plain one on these disks is mounted read only, as an installed system's");
     }
     Ok(asked)
 }
@@ -139,10 +142,10 @@ fn main() -> i64 {
         return 1;
     }
     let blocks = (sectors / BLOCK_SECTORS).min(u64::from(taajfs::format::max_blocks(taajfs::format::VERSION_LIMITS)));
-    let what = match (asked.encrypt, asked.recovery) {
-        (false, _) => "a TaajFS volume",
-        (true, false) => "an encrypted TaajFS volume, its key keyd's (keyd-volume)",
-        (true, true) => "an encrypted TaajFS volume, its key keyd's (keyd-volume), with a recovery key",
+    let what = if asked.recovery {
+        "an encrypted TaajFS volume, its key keyd's (keyd-volume), with a recovery key"
+    } else {
+        "an encrypted TaajFS volume, its key keyd's (keyd-volume)"
     };
     let mib = sectors * SECTOR >> 20;
     if !asked.erase {
@@ -154,7 +157,7 @@ fn main() -> i64 {
         return 1;
     };
     let region = Region::new(disk, window, 0, sectors);
-    let made = if asked.encrypt { encrypted(name, region, blocks, asked.recovery) } else { plain(region, blocks) };
+    let made = encrypted(name, region, blocks, asked.recovery);
     match made {
         Ok(total) => {
             println!("mkvol: {name}: {what}, {total} blocks - listed in /mnt from now on");
@@ -165,14 +168,6 @@ fn main() -> i64 {
             1
         }
     }
-}
-
-/// A plain volume, as the installer makes one: how many blocks.
-fn plain(mut region: Region, blocks: u64) -> Result<u64, String> {
-    let blocks = u32::try_from(blocks).map_err(|_| String::from("too big"))?;
-    taajfs::format_volume17(&mut region, blocks).map_err(|error| alloc::format!("making TaajFS: {error}"))?;
-    taajfs::Volume::mount(region).map_err(|error| alloc::format!("the new volume did not mount: {error}"))?;
-    Ok(u64::from(blocks))
 }
 
 /// An encrypted volume, its master key wrapped by keyd; a recovery slot
