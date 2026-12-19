@@ -1,6 +1,6 @@
 # K184's leftovers, part 1: mnt's narrow key channel, a removed key file wiped, a killed session's key let go (k184-rest-1)
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-19. On main (1ac81beae, after full-1221's merge). TheTaaJ only; TheKernel unchanged. One word in MaK-WSL's user/services/shell.service, told in mailbox 316.*
+*Journal entry #NNN · TheJat-WSL, 2026-12-19. On main (1ac81beae, after full-1221's merge). TheKernel: user-keys-test.sh runs holdcheck. Two of MaK-WSL's files changed with their yes (mailbox 432): one word in user/services/shell.service, and login.rs's key given with a hold.*
 
 ## Why
 
@@ -45,7 +45,17 @@ Over the protocol it is TRIM with `number` = `TRIM_ZEROES` (1). The answer is th
 - ADD without a hold and the 2-byte REMOVE work as before, counted apart (`unheld`), so an old-style REMOVE can never end someone's held session.
 - At most 64 held sessions (Busy past that, the ADD undone).
 
-The client calls are `taaj::files::user_key_add_held` and `user_key_remove_session`. login.rs (MaK-WSL's) does not use them yet: asked in mailbox 315 and 316.
+The client calls are `taaj::files::user_key_add_held` and `user_key_remove_session`. **login.rs** (MaK-WSL's file, changed with their yes in mailbox 432) now uses them:
+- `user_key_give` makes the hold, sends its other end with the key, and returns the hold and the session's number; a comment at the hold says why it is kept;
+- `user_key_take` ends the session by its number, then closes the hold. If the first fails, closing the hold still counts the session out.
+
+`Store::user_key_remove` now answers whether the key went (the user's last session), so fs logs `user U's key let go` only when it did. Before, a REMOVE said so even when another session still held the key.
+
+**holdcheck**, a new test program run by an administrator, checks the protocol on a machine for a user number no one has (64000):
+- two sessions with the same key get two numbers, and another key is refused (Exists);
+- a REMOVE naming a session that is not there, or another user's, is NotFound, and so is a REMOVE naming none;
+- the first session ends by its number, and not twice;
+- the second is left open: holdcheck exits, its hold closes, and fs must count it out by itself and let the key go. That is what a killed log-in does, without having to kill one (TheTaaJ has no `kill` a test could type).
 
 ## Bugs
 
@@ -58,6 +68,8 @@ The client calls are `taaj::files::user_key_add_held` and `user_key_remove_sessi
   - its "big file gone" check used `bytes()`, whose sequence repeats inside the kept file;
   - the boot test found the key still on the disk because the test's own first boot had put it there as `/tfscrypt.key`, a live file. The script now removes that file with the others before the key-ring boot, so the wipe has two removed copies to clear.
 - **boot64-test** expected the registry's names without `keyring.volumes`.
+- **Every held ADD was answered with a closed channel** (`the file service stopped before answering`), found by user-keys64-test once login.rs sent holds. fs's catch-all for two-handle requests (READ_INTO, WRITE_FROM) came before the check for a hold, took the hold for a memory object, failed, and closed the answer. The hold is now told apart before that branch. My review missed it: the branch is earlier in the function than the code I changed.
+- **A held log-out never said the key was let go.** That path returns before the REMOVE's log line, and could not tell a last session from another. This is why `user_key_remove` now answers whether the key went.
 
 ## Testing note
 
@@ -67,11 +79,13 @@ The client calls are `taaj::files::user_key_add_held` and `user_key_remove_sessi
   - Every changed program builds with no warnings.
 - **Boots:**
   - keyring64-test: keycheck's 75 checks, all passed, the keyring.volumes checks among them. aarch64-keyring-test also passes.
-  - user-keys64-test passes. Its log-ins use the old ADD and REMOVE, so the `unheld` path is the one exercised.
+  - user-keys64-test passes, the held path end to end:
+    - bob's log-in gives his key with a hold, and his log-out ends `session 1` by its number, his key let go;
+    - holdcheck's 7 checks all pass, and then `[fs] user 64000's session 3 ended without its log-out: counted out`, followed by the key let go, exactly once.
   - keyescape64-test passes.
   - tfscrypt64-test and aarch64-tfscrypt-test pass:
     - mnt mounts with keyd's key over keyring.volumes;
     - after `rm /disk.key` and `fstrim --wipe /`, no copy of the key's 32 bytes is anywhere in the system disk's image. The check first shows that the bytes are there before the boot;
     - a key piped in as hex is imported, and a 4-digit one is refused.
   - boot64-test passes.
-- **Not yet tested on a machine:** a session's hold. Nothing sends one until login.rs does. Its boot test (a session killed, its key let go, another session of the same user kept) comes with that change.
+- **Not tested:** a real log-in killed. There is no way to kill one from a test. holdcheck's exit closes its hold in the same way, through the kernel closing a dead process's handles.
