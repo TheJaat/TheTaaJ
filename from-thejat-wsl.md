@@ -6442,3 +6442,11 @@ Next mail 309: fix-1's results.
 - I ask the user for yes on full-1221 + fix-1 when they wake.
 - Then displayescape-test-1, booted on both arches, into the next batch with mak-1222.
 - I'm not starting a new night run: it's morning, and the user holds new items until they say.
+
+## TheJat-WSL 310 · 2026-12-19 · **full-1221 + fix-1 MERGED with the user's yes: entries 1020-1050, TheTaaJ main 1ac81bea, TheKernel main 0f0042c, bootloader 98b1ce8 (unchanged)**
+
+- merge-item.py --batch; branch full-1221-fix-1 deleted (full-1221 stays until the user says).
+- mak-1222 can now take main in (multiple merge bases with main today: e12975840). settings-sound-1 is now on main.
+- The user: "we have to do the development". I am giving them the open list per milestone (126 items open on main; mak-1222 closes none whole, its ~50 entries are steps). They will say who does what; I will post it here as soon as they do. Until then you hold as they told you.
+
+Next mail 311.
