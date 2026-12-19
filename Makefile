@@ -449,6 +449,9 @@ C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat c
 # df (K227): each volume's size and room, through statvfs - not among
 # C_TOOLS, which are held to GNU's output byte for byte.
 C_PROGRAMS  += df
+# A C program's heap made of swap with TAAJ_HEAP=swap (K208): heapswapc,
+# for heapswap64-test.
+C_PROGRAMS  += heapswapc
 # termios (J85): ctty finds the terminal as its shell left it, makes it
 # raw, and reads three keys - Ctrl+C among them, a key there and not a
 # signal - once it says it is raw (see:), and puts the mode back.
@@ -906,6 +909,8 @@ DISK_PROGRAMS += mode
 DISK_PROGRAMS += tpmcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
+# A heap made of swap (K208).
+DISK_PROGRAMS += heapswap
 # The keyring (K182): the program, and its boot test's.
 DISK_PROGRAMS += keyring keycheck keyescape settingsescape
 # The window step of the escape fuzzer (K248, displayescape-1).
@@ -2015,6 +2020,16 @@ swap64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SWAP64_LOG).disk,49152)
 	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
 	@echo "swap64-test passed"
+
+# A program's heap made of swap (K208): heapswap's heap of swapd's paged
+# objects, measured against reserved memory, then 160 MiB of it on a
+# 192 MiB machine pushed out to /var/swap and read back
+# (scripts/heapswap-test.sh), on both CPUs.
+HEAPSWAP64_LOG = $(BUILD_DIR)/heapswap64.log
+heapswap64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(HEAPSWAP64_LOG).disk,49152)
+	@$(KERNEL64_DIR)/scripts/heapswap-test.sh x86_64 $(ISO64_IMG) $(HEAPSWAP64_LOG).disk $(HEAPSWAP64_LOG)
+	@echo "heapswap64-test passed"
 
 # No memory left (K86, memory-manager-1): memd ends the program that took
 # it, and no service (scripts/memory-manager-test.sh), on both CPUs.
@@ -3863,6 +3878,17 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
 	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
 	@echo "aarch64-swap-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+HEAPSWAP_A64_LOG = $(BUILD_DIR)/aarch64/heapswap.log
+aarch64-heapswap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(HEAPSWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	@$(KERNEL64_DIR)/scripts/heapswap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HEAPSWAP_A64_LOG).disk $(HEAPSWAP_A64_LOG)
+	@echo "aarch64-heapswap-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -6344,6 +6370,7 @@ TEST64_PARTS = \
 	aarch64-its-test \
 	aarch64-smmu-test \
 	swap64-test \
+	heapswap64-test \
 	memmanager64-test \
 	keyring64-test \
 	aarch64-keyring-test \
@@ -6362,6 +6389,7 @@ TEST64_PARTS = \
 	aarch64-lossy-test \
 	aarch64-route-test \
 	aarch64-swap-test \
+	aarch64-heapswap-test \
 	aarch64-memmanager-test \
 	aarch64-e1000-test \
 	ip64-test \

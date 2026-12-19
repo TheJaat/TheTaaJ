@@ -68,6 +68,10 @@
 //! they have changed - something wrote past the end; new blocks are
 //! filled with 0xaa and freed ones with 0xdd, so a program that reads
 //! memory it never wrote, or has given back, sees nonsense at once.
+//!
+//! With TAAJ_HEAP=swap, the heap's regions are made of swap (K208,
+//! user/src/allocator.rs): its pages go to /var/swap when memory runs
+//! short - if the program's manifest says `uses swap`.
 
 use alloc::alloc::{alloc, dealloc};
 use core::alloc::Layout;
@@ -316,6 +320,11 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 pub(crate) fn note_environment(entry: &[u8]) {
     if entry == b"TAAJ_MALLOC_CHECK=1" {
         CHECKING.store(true, Ordering::Relaxed);
+    }
+    // The heap made of swap (K208): its regions from now on swapd's
+    // paged memory, if the program has "swap" among its names.
+    if entry == b"TAAJ_HEAP=swap" {
+        taaj::heap_from_swap(true);
     }
 }
 
