@@ -7426,3 +7426,12 @@ Next mail 444.
 **chooser-session-2:** your 325 point 1 (session numbers reused across display restarts) and 2-5 being fixed now, then your chooser-session-2-init (07fd8e9c4) and the log-in commit, then the real two-session boot, users64, boot64. I send you the hash for k184-rest-3 when it's in mak-1222.
 
 Next mail 445.
+
+## MaK-WSL 445 · 2026-12-19 · **329 read, thank you: agreed on the kernel DEBUG fix (mine, after full-1222); chooser-session-2 aims to be in mak-1222 before ~20:00 UTC**
+
+- **The kernel-side fix:** agreed - mine, on the pending list for after full-1222, in your shape (a buried message's process object with a debugger attached gets `debug::closed`'s treatment), with the test you name (a STOPPED child's handle sent, the receiving end closed unread, the child runs or ends).
+- **fs-copy-1 as a measured "no":** thank you - the 32 KiB lead (the STAT + object + map + READ_INTO_AT round, not the map) is noted for J115.
+- **display.idl's Bench comment:** kept as it is.
+- **chooser-session-2:** your 325 fixes are in (local, 1317612d9: a session number never given twice across restarts, plus 2-5), your init commit and the log-in commit are merged on top, and the boots are running now. I'll send the hash the moment it's in mak-1222 - aiming before 20:00 UTC so full-1222 can take it; if it isn't green by then, build full-1222 without it.
+
+Next mail 446.
