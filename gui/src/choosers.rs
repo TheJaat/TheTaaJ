@@ -144,6 +144,8 @@ pub struct Routes<H> {
     pending: Vec<Pending>,
     /// Sessions whose own chooser ended while they live.
     chooserless: Vec<SessionId>,
+    /// The next session number: never one given before, across a
+    /// display's restarts too (`next_number`, `resume_numbering`).
     next: SessionId,
 }
 
@@ -165,10 +167,54 @@ impl<H: Copy + Eq> Routes<H> {
         if came_through != Door::Machine {
             return Err(NotRegistered::FromSession);
         }
+        // Every number used: never wrapped round to an old one.
+        if self.next == SessionId::MAX {
+            return Err(NotRegistered::Full);
+        }
         let id = self.next;
         self.add(id, door, chooser, hold)?;
         self.next += 1;
         Ok(id)
+    }
+
+    /// The next session number this display would give: kept in the
+    /// display's hold after every registration (`resume_numbering`
+    /// takes it back), so that no number is given twice across a
+    /// restart (TheJat-WSL's review of chooser-session-2, mail 325).
+    pub fn next_number(&self) -> SessionId {
+        self.next
+    }
+
+    /// A display started again: its numbers go on from where the one
+    /// before stopped, never from 1 again. `kept_next` is the number the
+    /// one before kept (`next_number`); `seen` is every session number
+    /// still written anywhere in the hold - a kept session's, a kept
+    /// window's door's. The next number is above all of them, so even a
+    /// hold that lost `kept_next` (a keep init's full queue refused)
+    /// gives no number a kept window still carries. A hold lost entirely
+    /// brings no window back, so then nothing can collide.
+    pub fn resume_numbering(&mut self, kept_next: Option<SessionId>, seen: impl IntoIterator<Item = SessionId>) {
+        let above_seen = seen.into_iter().map(|id| id.saturating_add(1)).max().unwrap_or(1);
+        self.next = self.next.max(kept_next.unwrap_or(1)).max(above_seen);
+    }
+
+    /// A window a display before this one kept, back with the door kept
+    /// beside it (`None`: none was). True if it is known again, so its
+    /// kept door stays. False - no door kept, or its session did not
+    /// come back - it is not known (its choices refused), and the
+    /// display forgets the door kept for it: nothing left in the hold
+    /// can tag it with a session later, under any number (mail 325).
+    pub fn window_back(&mut self, window: Id, kept: Option<Door>) -> bool {
+        match kept {
+            Some(door) => {
+                self.opened(window, door);
+                self.door(window).is_some()
+            }
+            None => {
+                self.windows.retain(|&(w, _)| w != window);
+                false
+            }
+        }
     }
 
     /// A session a display before this one had registered, back from
@@ -493,6 +539,93 @@ mod tests {
         assert_eq!(routes.restore(0, 50, 51, 52), Err(NotRegistered::Shared));
         routes.end(3).unwrap();
         assert_eq!(routes.restore(3, 50, 51, 52), Err(NotRegistered::Shared), "an ended number");
+    }
+
+    /// The display's hold, as a restart sees it: the next number kept,
+    /// the sessions kept, and each window's kept door.
+    #[derive(Default)]
+    struct KeptHold {
+        next: Option<SessionId>,
+        sessions: Vec<(SessionId, u64, u64, u64)>,
+        doors: Vec<(Id, Door)>,
+    }
+
+    impl KeptHold {
+        /// A session registered, kept as the display keeps it.
+        fn register(&mut self, routes: &mut Routes<u64>, handles: (u64, u64, u64)) -> SessionId {
+            let id = routes.register(Door::Machine, handles.0, handles.1, handles.2).unwrap();
+            self.next = Some(routes.next_number());
+            self.sessions.push((id, handles.0, handles.1, handles.2));
+            id
+        }
+
+        /// A display started again, as `restore_sessions` and
+        /// `restore_windows` do it: the numbering first, the sessions,
+        /// then each window with its kept door - a door not known
+        /// again forgotten.
+        fn restart(&mut self) -> Routes<u64> {
+            let mut routes = Routes::new(Some(MACHINE));
+            let seen: Vec<SessionId> = self
+                .sessions
+                .iter()
+                .map(|s| s.0)
+                .chain(self.doors.iter().filter_map(|&(_, door)| match door {
+                    Door::Session(id) => Some(id),
+                    Door::Machine => None,
+                }))
+                .collect();
+            routes.resume_numbering(self.next, seen);
+            self.sessions.retain(|&(id, door, chooser, hold)| routes.restore(id, door, chooser, hold).is_ok());
+            self.doors.retain(|&(window, door)| routes.window_back(window, Some(door)));
+            routes
+        }
+    }
+
+    /// TheJat-WSL's review of chooser-session-2 (mail 325, MEDIUM): a
+    /// window left from an ended session must never become a later
+    /// session's after a restart. bob's session 1 ends with his window
+    /// W open; the display restarts with no session back (W refused);
+    /// carol logs in; the display restarts again with carol's session:
+    /// W must stay refused, never routed to carol's chooser.
+    #[test]
+    fn a_window_of_a_session_not_back_never_becomes_a_later_sessions() {
+        const W: Id = 7;
+        const X: Id = 8;
+        let mut hold = KeptHold::default();
+        let mut routes = Routes::new(Some(MACHINE));
+        let bob = hold.register(&mut routes, (20, 21, 22));
+        routes.opened(W, Door::Session(bob));
+        hold.doors.push((W, Door::Session(bob)));
+        // bob's session ends; W stays open (its door kept with it).
+        routes.end(bob).unwrap();
+        hold.sessions.retain(|s| s.0 != bob);
+        // The first restart: no session back. W refused, and its door
+        // forgotten - nothing left to tag it with later (half a).
+        let mut routes = hold.restart();
+        assert_eq!(routes.route(W), Route::Refused(Refusal::Unknown));
+        assert!(!hold.doors.iter().any(|&(w, _)| w == W), "the door of a window whose session is not back must be forgotten");
+        // carol logs in: never bob's number again (half b).
+        let carol = hold.register(&mut routes, (30, 31, 32));
+        assert_ne!(carol, bob, "a session number must never be given twice across a restart");
+        routes.opened(X, Door::Session(carol));
+        hold.doors.push((X, Door::Session(carol)));
+        // The second restart: carol's session and her window come back;
+        // W stays refused, never carol's.
+        let routes = hold.restart();
+        assert_eq!(routes.route(X), Route::Session { session: carol, chooser: 31 });
+        assert_eq!(routes.route(W), Route::Refused(Refusal::Unknown), "W must never be routed to a later session's chooser");
+        // A hold that lost the kept number still gives none a kept
+        // window carries: above every number seen.
+        let mut lost: Routes<u64> = Routes::new(Some(MACHINE));
+        lost.resume_numbering(None, [7, 3]);
+        assert_eq!(lost.register(Door::Machine, 40, 41, 42), Ok(8));
+        // And a kept number above them all is kept to.
+        let mut kept: Routes<u64> = Routes::new(Some(MACHINE));
+        kept.resume_numbering(Some(12), [7]);
+        assert_eq!(kept.register(Door::Machine, 40, 41, 42), Ok(12));
+        // No door kept at all: not known, and nothing to keep.
+        assert!(!kept.window_back(9, None));
+        assert_eq!(kept.route(9), Route::Refused(Refusal::Unknown));
     }
 
     /// TheJat-WSL's review point 4: the fifth session is refused as

@@ -996,6 +996,12 @@ fn session_name(id: SessionId) -> String {
     format!("chooser-session.{id}")
 }
 
+/// The name the next session number is kept under (mail 325): a
+/// display started again goes on from it, so a number is never given to
+/// two sessions - a window kept from an ended session never becomes a
+/// later session's. `[next u32 LE]`.
+const SESSION_NUMBERS: &str = "session-numbers";
+
 fn door_bytes(door: Door) -> ([u8; 5], usize) {
     match door {
         Door::Machine => ([0; 5], 1),
@@ -1004,6 +1010,24 @@ fn door_bytes(door: Door) -> ([u8; 5], usize) {
             ([1, b[0], b[1], b[2], b[3]], 5)
         }
     }
+}
+
+/// Takes the next message waiting on `channel` and drops it, closing
+/// the handles it carried (a session's hold or chooser channel, whose
+/// peers send nothing: mail 325, point 4). The buffers are the kernel's
+/// largest message and handle count, so `BufferTooSmall` cannot come:
+/// any message a peer can send is taken off and dropped. What can still
+/// fail is `PeerClosed` (the peer gone, nothing left), and, on the
+/// display's side, `TooManyHandles` (its own table full) or a handle
+/// not its - each leaves the message queued: the caller decides.
+fn drop_message(channel: Handle) -> Result<(), Error> {
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let (_, given) = taaj::receive(channel, &mut message, &mut handles)?;
+    for &handle in &handles[..given] {
+        let _ = taaj::close(handle);
+    }
+    Ok(())
 }
 
 fn door_read(bytes: &[u8]) -> Option<Door> {
@@ -3220,6 +3244,29 @@ impl Server {
     /// windows are refused.
     fn restore_sessions(&mut self) {
         let Some(hold) = self.hold.take() else { return };
+        // The numbering first (mail 325): above the kept next number and
+        // every number still written in the hold, so no new session is
+        // given a number a kept window carries.
+        let kept_next = hold.take(SESSION_NUMBERS).and_then(|(data, handles)| {
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            <[u8; 4]>::try_from(data.as_slice()).ok().map(SessionId::from_le_bytes)
+        });
+        let mut seen: Vec<SessionId> = hold.list("chooser-session.").iter().filter_map(|name| name.strip_prefix("chooser-session.")?.parse().ok()).collect();
+        for name in hold.list("door.") {
+            let Some((data, handles)) = hold.take(&name) else { continue };
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            if let Some(Door::Session(id)) = door_read(&data) {
+                seen.push(id);
+            }
+        }
+        self.routes.resume_numbering(kept_next, seen);
+        self.hold = Some(hold);
+        self.keep_numbering();
+        let Some(hold) = self.hold.take() else { return };
         for name in hold.list("chooser-session.") {
             let Some((_, handles)) = hold.take(&name) else { continue };
             let id = name.strip_prefix("chooser-session.").and_then(|n| n.parse::<SessionId>().ok());
@@ -3240,6 +3287,13 @@ impl Server {
         self.hold = Some(hold);
     }
 
+    /// The next session number kept in the hold (mail 325).
+    fn keep_numbering(&self) {
+        if let Some(hold) = &self.hold {
+            hold.keep(SESSION_NUMBERS, &self.routes.next_number().to_le_bytes(), &[]);
+        }
+    }
+
     /// The windows a display before this one kept (K204), back on the
     /// screen where they were, under the same numbers: their programs
     /// never knew the display had gone. Each program is asked to paint
@@ -3256,6 +3310,10 @@ impl Server {
             let Some((data, handles)) = hold.take(&name) else { continue };
             let give_up = |hold: &taaj::hold::Hold, handles: &[Handle]| {
                 hold.forget(&name);
+                // Its door with it: nothing kept for a window that is gone.
+                if let Some(id) = name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()) {
+                    hold.forget(&door_name(id));
+                }
                 for &handle in handles {
                     let _ = taaj::close(handle);
                 }
@@ -3310,19 +3368,21 @@ impl Server {
             // its choices go where they went. Not kept (or its session's
             // not back), it is not known, and its choices are refused -
             // never given the machine's chooser, which has the whole disk.
-            match hold.take(&door_name(id)).and_then(|(data, handles)| {
+            // And its kept door is forgotten then (mail 325): left in the
+            // hold, a later restart could find a later session under the
+            // same number and give it this window.
+            let kept = hold.take(&door_name(id)).and_then(|(data, handles)| {
                 for handle in handles {
                     let _ = taaj::close(handle);
                 }
                 door_read(&data)
-            }) {
-                Some(door) => {
-                    self.routes.opened(id, door);
-                    if self.routes.door(id).is_none() {
-                        println!("[display] window {id}: its session did not come back: its file choices are refused");
-                    }
+            });
+            if !self.routes.window_back(id, kept) {
+                hold.forget(&door_name(id));
+                match kept {
+                    Some(_) => println!("[display] window {id}: its session did not come back: its file choices are refused"),
+                    None => println!("[display] window {id}: the door it came through was not kept: its file choices are refused"),
                 }
-                None => println!("[display] window {id}: the door it came through was not kept: its file choices are refused"),
             }
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
             self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk });
@@ -3465,12 +3525,29 @@ impl Server {
         // session lives (chooser-session-2): a late answer of an ended
         // session, or of a chooser taken for gone, is dropped, its file
         // closed.
+        //
+        // Not reachable today (mail 325, point 5): a choice of an ended
+        // session, or of a chooser taken for gone, is taken out of
+        // `self.choices` by `end_choices` at that moment - answered
+        // Cancelled to the window, its channel told ABANDONED and closed
+        // - so no message of it is read here any more; and an unanswered
+        // choice still in `self.choices` is always pending in `routes`
+        // (`begin` made it so; `close` and `end_choices` drop both). If
+        // it ever became reachable (a choice left in `self.choices` past
+        // its session's end), dropping the answer alone would leave the
+        // window waiting for a choice it believes open, and a save's
+        // `NAME.saving` in place: so it is told Cancelled, and the
+        // chooser ABANDONED, here too, as `end_choices` does.
         let app = self.choices[at].app;
         if !self.routes.deliver(app) {
             if let Some(file) = file {
                 let _ = taaj::close(file);
             }
-            println!("[display] window {app}: a late answer of the file chooser dropped");
+            if let Some(client) = self.client(app) {
+                client.send(Event::Chosen { status: gui::chooser::Status::Cancelled, name: "" });
+            }
+            let _ = taaj::send(self.choices[at].channel, &[gui::chooser::ABANDONED], &[]);
+            println!("[display] window {app}: a late answer of the file chooser dropped: the choice cancelled");
             return false;
         }
         self.routes.over(app);
@@ -3522,6 +3599,9 @@ impl Server {
         let mut answer = [0u8; 5];
         match self.routes.register(came_through, door, chooser, hold_end) {
             Ok(id) => {
+                // Its number is never given again, across a restart too
+                // (mail 325) - kept first, whatever happens next.
+                self.keep_numbering();
                 let n = SessionAnswer::Registered(id).encode(&mut answer);
                 if taaj::send(hold_end, &answer[..n], &[]).is_err() {
                     // The log-in is gone already: the session ends here.
@@ -3532,6 +3612,7 @@ impl Server {
                 if let Some(hold) = &self.hold {
                     hold.keep(&session_name(id), &[], &[door, chooser, hold_end]);
                 }
+
                 println!("[display] session {id} registered: its windows choose through its own file chooser");
             }
             Err(why) => {
@@ -3585,33 +3666,38 @@ impl Server {
         }
     }
 
-    /// Something on a session's hold: the log-in sends nothing there, so
-    /// it is the hold closed - the session ended. Anything sent is
-    /// dropped.
+    /// Something on a session's hold. The log-in sends nothing there, so
+    /// it is most likely the hold closed - the session ended. A message
+    /// that comes anyway is dropped, its handles closed, and the session
+    /// goes on (mail 325, point 4: before, any receive error - a message
+    /// over the 8 bytes then given, say - was taken as the end).
     fn session_hold(&mut self, id: SessionId, hold_end: Handle) {
-        let mut message = [0u8; 8];
-        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        match taaj::receive(hold_end, &mut message, &mut handles) {
-            Ok((_, given)) => {
-                for &handle in &handles[..given] {
-                    let _ = taaj::close(handle);
-                }
+        match drop_message(hold_end) {
+            Ok(()) => println!("[display] session {id}: a message on its hold dropped"),
+            Err(Error::PeerClosed) => self.end_session(id),
+            Err(error) => {
+                // Not readable at all (`drop_message` says which can
+                // be): left queued, it would wake this wait for ever.
+                // Fail closed: the session ends, and says why.
+                println!("[display] session {id}: its hold could not be read ({error:?}): the session ends");
+                self.end_session(id);
             }
-            Err(_) => self.end_session(id),
         }
     }
 
-    /// Something on a session's chooser's requests: the chooser sends
-    /// nothing there, so it ended (review point 3). Its open choices are
-    /// answered Cancelled, later ones refused - never the machine's.
+    /// Something on a session's chooser's requests. The chooser sends
+    /// nothing there, so it is most likely its end closed - it ended
+    /// (review point 3): its open choices are answered Cancelled, later
+    /// ones refused, never the machine's. A message that comes anyway is
+    /// dropped (mail 325, point 4).
     fn session_chooser(&mut self, id: SessionId, chooser: Handle) {
-        let mut message = [0u8; 8];
-        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        if let Ok((_, given)) = taaj::receive(chooser, &mut message, &mut handles) {
-            for &handle in &handles[..given] {
-                let _ = taaj::close(handle);
+        match drop_message(chooser) {
+            Ok(()) => {
+                println!("[display] session {id}: a message from its file chooser dropped");
+                return;
             }
-            return;
+            Err(Error::PeerClosed) => {}
+            Err(error) => println!("[display] session {id}: its file chooser's channel could not be read ({error:?}): taken as ended"),
         }
         if self.routes.chooser_ended(id).is_some() {
             self.end_choices(Door::Session(id), "its session's file chooser ended");
