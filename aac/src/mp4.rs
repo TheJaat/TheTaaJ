@@ -7,10 +7,15 @@
 //!
 //! - top level: `moov` (the index, before or after the samples) and
 //!   `moof`, refused (fragmented files are not read);
+//! - `moov/mvhd`: the movie's timescale, which an edit's length is in;
 //! - `moov/trak/mdia`: `hdlr` (the first track whose handler is `soun`),
 //!   `mdhd` (its timescale and duration), and `trak/edts/elst` (one
-//!   plain edit, whose start is the encoder's delay to skip; anything
-//!   else is refused);
+//!   plain edit: its start is the encoder's delay to skip, its length
+//!   what to play - the padding after it is not; anything else is
+//!   refused);
+//! - `udta/meta/ilst/----` (in `moov`, else in the track): iTunes'
+//!   gapless information, `iTunSMPB`, used only when there is no edit
+//!   list (m4a-2, `Audio::trim`);
 //! - `minf/stbl`: `stsd`'s first entry, `mp4a`, with its `esds`
 //!   (ES_Descriptor -> DecoderConfigDescriptor -> DecoderSpecificInfo:
 //!   for AAC, the AudioSpecificConfig - `config::read`), and the sample
@@ -21,6 +26,12 @@
 //! The samples are found by walking those tables together (`Samples`),
 //! without a copy of them: a chunk's samples lie one after another from
 //! its offset. `mdat` itself is never looked for.
+//!
+//! A whole file in memory is read with `read`. A big one need not be
+//! (m4a-2): its top-level boxes' headers are read one by one where they
+//! lie (`header`), `moov` alone is read, and `read_moov` reads that -
+//! the samples' offsets are still the file's, and each sample is read
+//! from the file where `Samples` says it is.
 //!
 //! # Untrusted input
 //!
@@ -36,6 +47,38 @@ use crate::Error;
 /// A box (or descriptor) running past its parent or the file.
 const CUT: Error = Error::Malformed("an MP4 box cut short");
 const FRAGMENTED: Error = Error::Unsupported("fragmented MP4 not supported");
+
+/// `a * b / c`, rounded to the nearest (halves away from 0), as
+/// ffmpeg's av_rescale does; in u128, so no product overflows, and at
+/// most u64::MAX. `c` is never 0 where it is called (0 gives 0).
+pub fn rescale(a: u64, b: u64, c: u64) -> u64 {
+    if c == 0 {
+        return 0;
+    }
+    let c = u128::from(c);
+    ((u128::from(a) * u128::from(b) + c / 2) / c).min(u128::from(u64::MAX)) as u64
+}
+
+/// A top-level box's header, read where it lies in a file (m4a-2): its
+/// type, the header's length (8, or 16 with a 64-bit size), and the
+/// whole box's size (None: to the end of the file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub kind: [u8; 4],
+    pub length: u64,
+    pub size: Option<u64>,
+}
+
+/// The header of the box starting `bytes` (16 of them, or what is left
+/// of the file if fewer). A size smaller than the header is refused, so
+/// a walk from box to box always moves on.
+pub fn header(bytes: &[u8]) -> Result<Header, Error> {
+    if bytes.len() < 8 {
+        return Err(CUT);
+    }
+    let (kind, length, size) = Boxes::header(bytes)?;
+    Ok(Header { kind, length: length as u64, size })
+}
 
 fn be16(d: &[u8], at: usize) -> Result<u16, Error> {
     let b = d.get(at..at.checked_add(2).ok_or(CUT)?).ok_or(CUT)?;
@@ -78,6 +121,7 @@ impl<'a> Boxes<'a> {
         Boxes { data, at: 0, top: true }
     }
 
+    /// `rest` is at least 8 bytes (both callers check).
     fn header(rest: &[u8]) -> Result<([u8; 4], usize, Option<u64>), Error> {
         let size = be32(rest, 0)?;
         let kind = [rest[4], rest[5], rest[6], rest[7]];
@@ -174,7 +218,14 @@ impl Sizes<'_> {
 /// its samples are.
 #[derive(Clone, Copy, Debug)]
 pub struct Audio<'a> {
+    /// The whole file, if it was given (`read`); empty if only `moov`
+    /// was (`read_moov`).
     file: &'a [u8],
+    /// The file's length: every sample must lie inside it.
+    length: u64,
+    /// The movie's timescale (`mvhd`), which the edit's length is in; 0
+    /// if there was none to read.
+    pub movie_timescale: u32,
     /// The track's units of time a second, and its length in them
     /// (`mdhd`).
     pub timescale: u32,
@@ -192,6 +243,17 @@ pub struct Audio<'a> {
     /// The edit list's start, in the track's timescale: the encoder's
     /// delay, to be skipped (0 without one).
     pub skip: u64,
+    /// Whether there was an edit list (with an edit): then it, not
+    /// iTunSMPB, says what to play.
+    pub edited: bool,
+    /// The edit's length, in the track's timescale (from the movie's,
+    /// rounded): how much to play after the delay, the encoder's
+    /// padding after it not. None: no edit, an edit of length 0, or no
+    /// movie timescale to make it the track's.
+    pub keep: Option<u64>,
+    /// iTunes' gapless information (`iTunSMPB`), if it was there and
+    /// read cleanly.
+    pub gapless: Option<Gapless>,
     /// How many samples, and the sum of their durations (`stts`).
     pub samples: u32,
     pub stts_duration: u64,
@@ -201,6 +263,25 @@ pub struct Audio<'a> {
     /// `stco`'s (4 bytes each) or `co64`'s (8) chunk offsets.
     offsets: &'a [u8],
     wide: bool,
+}
+
+/// iTunes' gapless information, the `iTunSMPB` tag's text (" 00000000
+/// 00000840 000001CA 0000000000046E00 ...", hex): the encoder's delay
+/// and padding, and the original length, in samples at the track's
+/// rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gapless {
+    pub delay: u32,
+    pub padding: u32,
+    pub length: u64,
+}
+
+/// What to play of the decoded frames, at a rate (`Audio::trim`): skip
+/// `skip` frames first, then play at most `keep` (None: to the end).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trim {
+    pub skip: u64,
+    pub keep: Option<u64>,
 }
 
 /// Reads `file`, a whole MP4 file, for its first audio track.
@@ -220,13 +301,82 @@ pub fn read(file: &[u8]) -> Result<Audio<'_>, Error> {
         }
     }
     let moov = moov.ok_or(Error::Malformed("no moov box: not an MP4 file, or one cut short"))?;
+    audio_in(moov, file, file.len() as u64)
+}
+
+/// The most top-level boxes `locate_moov` passes before giving up: a
+/// file of nothing but 8-byte boxes would otherwise be a read each.
+/// Real files have a handful (ftyp, free, mdat, moov, udta, uuid ...).
+pub const TOP_MOST: u32 = 4096;
+
+/// The read `locate_moov` was given failed (the caller knows why).
+pub const UNREADABLE: Error = Error::Malformed("an MP4 file that could not be read");
+
+/// Where `moov`'s body is in a file of `length` bytes - its offset and
+/// length - found by reading only the top-level boxes' headers (m4a-2),
+/// each with `read(offset, buffer)`: how many bytes it put in `buffer`
+/// (fewer at the end of the file), None if it failed. As `read` walks
+/// the top level: the first `moov`, which must be all there; a `moof`
+/// before it is a fragmented file, refused; a box to the end of the
+/// file, or past it (a cut `mdat`), or a partial header, is the last.
+pub fn locate_moov(length: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Result<(u64, u64), Error> {
+    const NO_MOOV: Error = Error::Malformed("no moov box: not an MP4 file, or one cut short");
+    let mut at = 0u64;
+    for _ in 0..TOP_MOST {
+        let left = length.saturating_sub(at);
+        if left < 8 {
+            return Err(NO_MOOV);
+        }
+        let mut bytes = [0u8; 16];
+        let want = left.min(16) as usize;
+        let got = read(at, &mut bytes[..want]).ok_or(UNREADABLE)?.min(want);
+        let h = match header(&bytes[..got]) {
+            Ok(h) => h,
+            Err(CUT) => return Err(NO_MOOV),
+            Err(e) => return Err(e),
+        };
+        let size = h.size.unwrap_or(left);
+        match &h.kind {
+            b"moov" if size > left => return Err(CUT),
+            b"moov" => return Ok((at + h.length, size - h.length)),
+            b"moof" => return Err(FRAGMENTED),
+            _ if size >= left => return Err(NO_MOOV),
+            _ => at += size,
+        }
+    }
+    Err(Error::Unsupported("more boxes at an MP4 file's top level than are looked through for moov"))
+}
+
+/// Reads `moov`, the body of a file's `moov` box (after its header),
+/// for the first audio track (m4a-2): the file is `length` bytes, and
+/// the samples' offsets are in it, not in `moov`. `Audio::bytes` gives
+/// nothing then - each sample is read from the file where `samples`
+/// says. A file whose top level has a `moof` is fragmented, and must be
+/// refused by the caller (its `moov` has `mvex`, refused here, too).
+pub fn read_moov(moov: &[u8], length: u64) -> Result<Audio<'_>, Error> {
+    audio_in(moov, &[], length)
+}
+
+fn audio_in<'a>(moov: &'a [u8], file: &'a [u8], length: u64) -> Result<Audio<'a>, Error> {
     if find(moov, b"mvex")?.is_some() {
         return Err(FRAGMENTED);
     }
+    // The movie's timescale: only an edit's length needs it, so a
+    // missing or bad mvhd leaves the end untrimmed, as before m4a-2.
+    let movie_timescale = match find(moov, b"mvhd") {
+        Ok(Some(mvhd)) => match mvhd.first() {
+            Some(0) => be32(mvhd, 12).unwrap_or(0),
+            Some(1) => be32(mvhd, 20).unwrap_or(0),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let gapless = udta_gapless(moov);
+    let movie = Movie { file, length, timescale: movie_timescale, gapless };
     for atom in Boxes::new(moov) {
         let atom = atom?;
         if &atom.kind == b"trak" {
-            if let Some(audio) = track(file, atom.body)? {
+            if let Some(audio) = track(&movie, atom.body)? {
                 return Ok(audio);
             }
         }
@@ -234,19 +384,78 @@ pub fn read(file: &[u8]) -> Result<Audio<'_>, Error> {
     Err(Error::Unsupported("an MP4 file with no audio track"))
 }
 
+/// What a track needs of the movie around it.
+struct Movie<'a> {
+    file: &'a [u8],
+    length: u64,
+    timescale: u32,
+    gapless: Option<Gapless>,
+}
+
+/// `iTunSMPB` in a box's `udta` (moov's, or a track's), if it is there
+/// and reads cleanly: anything odd about it, and it is not used - it is
+/// a hint, never a reason to refuse a file.
+fn udta_gapless(parent: &[u8]) -> Option<Gapless> {
+    let udta = find(parent, b"udta").ok()??;
+    let meta = find(udta, b"meta").ok()??;
+    // `meta` is a full box in MP4 files (4 bytes of version and flags
+    // first), a plain one in QuickTime's: there its first child, `hdlr`,
+    // starts at once.
+    let children = if meta.get(4..8) == Some(b"hdlr") { meta } else { meta.get(4..)? };
+    let ilst = find(children, b"ilst").ok()??;
+    for item in Boxes::new(ilst) {
+        let item = item.ok()?;
+        if &item.kind != b"----" {
+            continue;
+        }
+        // `mean` and `name` (full boxes: then the text), `data` (a type
+        // and a locale, 4 bytes each: then the value).
+        let (mut mean, mut name, mut data) = (None, None, None);
+        for part in Boxes::new(item.body) {
+            let part = part.ok()?;
+            match &part.kind {
+                b"mean" => mean = part.body.get(4..),
+                b"name" => name = part.body.get(4..),
+                b"data" if data.is_none() => data = part.body.get(8..),
+                _ => {}
+            }
+        }
+        if mean == Some(&b"com.apple.iTunes"[..]) && name == Some(&b"iTunSMPB"[..]) {
+            return smpb(data?);
+        }
+    }
+    None
+}
+
+/// iTunSMPB's text: hex words split by spaces - a reserved word, the
+/// delay, the padding, the original length (64 bits), then more not
+/// read. A delay of 16384 or more is not believed (as ffmpeg).
+pub fn smpb(text: &[u8]) -> Option<Gapless> {
+    let text = core::str::from_utf8(text).ok()?.trim_end_matches('\0');
+    let mut words = text.split_ascii_whitespace();
+    let mut hex = |most: usize| words.next().filter(|w| w.len() <= most && w.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|w| u64::from_str_radix(w, 16).ok());
+    hex(8)?;
+    let (delay, padding, length) = (hex(8)?, hex(8)?, hex(16)?);
+    if delay >= 16384 {
+        return None;
+    }
+    Some(Gapless { delay: delay as u32, padding: padding as u32, length })
+}
+
 /// A `trak`: its audio, if its handler is `soun`.
-fn track<'a>(file: &'a [u8], trak: &'a [u8]) -> Result<Option<Audio<'a>>, Error> {
+fn track<'a>(movie: &Movie<'a>, trak: &'a [u8]) -> Result<Option<Audio<'a>>, Error> {
     let Some(mdia) = find(trak, b"mdia")? else { return Ok(None) };
     let Some(hdlr) = find(mdia, b"hdlr")? else { return Ok(None) };
     if be32(hdlr, 8)? != u32::from_be_bytes(*b"soun") {
         return Ok(None);
     }
-    let skip = match find(trak, b"edts")? {
+    let (file, length) = (movie.file, movie.length);
+    let edited = match find(trak, b"edts")? {
         Some(edts) => match find(edts, b"elst")? {
             Some(elst) => edit(elst)?,
-            None => 0,
+            None => None,
         },
-        None => 0,
+        None => None,
     };
     let mdhd = need(mdia, b"mdhd", "an MP4 track with no mdhd")?;
     let (timescale, duration) = match mdhd.first() {
@@ -258,6 +467,15 @@ fn track<'a>(file: &'a [u8], trak: &'a [u8]) -> Result<Option<Audio<'a>>, Error>
     if timescale == 0 {
         return Err(Error::Malformed("an MP4 track's timescale is 0"));
     }
+    // The edit's length, from the movie's timescale to the track's (an
+    // edit of length 0 says nothing of the end).
+    let (skip, keep) = match edited {
+        Some((start, 0)) => (start, None),
+        Some((start, _)) if movie.timescale == 0 => (start, None),
+        Some((start, length)) => (start, Some(rescale(length, u64::from(timescale), u64::from(movie.timescale)))),
+        None => (0, None),
+    };
+    let gapless = movie.gapless.or_else(|| udta_gapless(trak));
     let minf = need(mdia, b"minf", "an MP4 track with no minf")?;
     let stbl = need(minf, b"stbl", "an MP4 track with no sample table")?;
 
@@ -290,7 +508,7 @@ fn track<'a>(file: &'a [u8], trak: &'a [u8]) -> Result<Option<Audio<'a>>, Error>
             (count, Sizes::Table { bits: 32, data: table(stsz, 12, count, 4)? })
         } else {
             // All one size: as many as the file could hold, no more.
-            if count > 0 && u64::from(count) * u64::from(size) > file.len() as u64 {
+            if count > 0 && u64::from(count) * u64::from(size) > length {
                 return Err(Error::Malformed("an MP4 track says more sample data than the file holds"));
             }
             (count, Sizes::Fixed(size))
@@ -334,27 +552,50 @@ fn track<'a>(file: &'a [u8], trak: &'a [u8]) -> Result<Option<Audio<'a>>, Error>
     if samples > 0 && runs.is_empty() {
         return Err(Error::Malformed("an MP4 track with samples but no stsc runs"));
     }
-    Ok(Some(Audio { file, timescale, duration, channels, rate, object_type, specific, skip, samples, stts_duration, sizes, runs, offsets, wide }))
+    let movie_timescale = movie.timescale;
+    Ok(Some(Audio {
+        file,
+        length,
+        movie_timescale,
+        timescale,
+        duration,
+        channels,
+        rate,
+        object_type,
+        specific,
+        skip,
+        edited: edited.is_some(),
+        keep,
+        gapless,
+        samples,
+        stts_duration,
+        sizes,
+        runs,
+        offsets,
+        wide,
+    }))
 }
 
 /// An edit list: one plain edit (rate 1, not empty) is the encoder's
-/// delay to skip - what AAC files' writers put there. More is refused.
-fn edit(elst: &[u8]) -> Result<u64, Error> {
+/// delay to skip, and its length what to play (in the movie's
+/// timescale) - what AAC files' writers put there. More is refused.
+/// None: no edit (a list of none).
+fn edit(elst: &[u8]) -> Result<Option<(u64, u64)>, Error> {
     const REFUSED: Error = Error::Unsupported("an MP4 edit list other than one plain edit");
     let version = *elst.first().ok_or(CUT)?;
     match be32(elst, 4)? {
-        0 => Ok(0),
+        0 => Ok(None),
         1 => {
-            let (start, rate) = match version {
-                0 => (i64::from(be32(elst, 12)? as i32), be32(elst, 16)?),
-                1 => (be64(elst, 16)? as i64, be32(elst, 24)?),
+            let (length, start, rate) = match version {
+                0 => (u64::from(be32(elst, 8)?), i64::from(be32(elst, 12)? as i32), be32(elst, 16)?),
+                1 => (be64(elst, 8)?, be64(elst, 16)? as i64, be32(elst, 24)?),
                 _ => return Err(Error::Unsupported("an elst box of a version after 1")),
             };
             // -1 is an empty edit (silence first); rate 1.0 is 0x00010000.
             if start < 0 || rate != 0x0001_0000 {
                 return Err(REFUSED);
             }
-            Ok(start as u64)
+            Ok(Some((start as u64, length)))
         }
         _ => Err(REFUSED),
     }
@@ -453,13 +694,48 @@ fn esds_config(d: &[u8]) -> Result<(u8, &[u8]), Error> {
 }
 
 impl<'a> Audio<'a> {
+    /// What to play of the frames decoded at `rate` (m4a-2): the edit
+    /// list's start and length if there is one (as ffmpeg, it comes
+    /// first), else iTunSMPB's delay and original length (in samples at
+    /// the track's rate, so `rate` should be it), else everything. A
+    /// start at or past the whole track (`stts`), which would leave
+    /// nothing, is not believed: then everything plays; a length that
+    /// comes to 0 frames, neither: then the end is not trimmed. Nothing here
+    /// can trim more than is decoded - `keep` is at most what to play,
+    /// and the player stops at the decoder's end whichever comes first.
+    pub fn trim(&self, rate: u32) -> Trim {
+        const ALL: Trim = Trim { skip: 0, keep: None };
+        let rate = u64::from(rate);
+        let timescale = u64::from(self.timescale);
+        let whole = rescale(self.stts_duration, rate, timescale);
+        let trim = if self.edited {
+            Trim { skip: rescale(self.skip, rate, timescale), keep: self.keep.map(|keep| rescale(keep, rate, timescale)) }
+        } else if let Some(g) = self.gapless {
+            Trim { skip: u64::from(g.delay), keep: (g.length > 0).then_some(g.length) }
+        } else {
+            ALL
+        };
+        if whole > 0 && trim.skip >= whole {
+            return ALL;
+        }
+        // An edit so short it rounds to no frame would play nothing:
+        // not believed either, the end is left as it is.
+        Trim { keep: trim.keep.filter(|&keep| keep > 0), ..trim }
+    }
+
+    /// The file's length, as given (`read`: the file's own).
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
     /// Each sample's place in the file, in order.
     pub fn samples(&self) -> Samples<'a> {
         Samples { audio: *self, index: 0, chunk: 0, run: 0, left: 0, offset: 0, done: false }
     }
 
     /// The bytes of a sample `Samples` gave (empty if it is not in the
-    /// file, which `Samples` has checked it is).
+    /// file, which `Samples` has checked it is - or if only `moov` was
+    /// given, `read_moov`: then the caller reads them from the file).
     pub fn bytes(&self, (offset, size): (u64, u32)) -> &'a [u8] {
         let Ok(start) = usize::try_from(offset) else { return &[] };
         self.file.get(start..).and_then(|s| s.get(..size as usize)).unwrap_or(&[])
@@ -517,7 +793,7 @@ impl Samples<'_> {
             self.chunk += 1;
         }
         let size = a.sizes.get(self.index);
-        let end = self.offset.checked_add(u64::from(size)).filter(|&end| end <= a.file.len() as u64);
+        let end = self.offset.checked_add(u64::from(size)).filter(|&end| end <= a.length);
         let Some(end) = end else { return Err(Error::Malformed("an MP4 sample lies past the end of the file (cut short?)")) };
         let sample = (self.offset, size);
         self.offset = end;

@@ -3,7 +3,9 @@
 //! `stsz` and `stz2`, 64-bit box sizes, `moov` before and after `mdat`,
 //! an edit list - read back to the same blocks and the same samples as
 //! the ADTS frames; then cut at every byte, changed, and given bad
-//! counts: refused or read, never a panic.
+//! counts: refused or read, never a panic. m4a-2: the edit's length
+//! and iTunSMPB trimmed (`Audio::trim`), and `moov` found by its headers
+//! and read alone (`locate_moov`, `read_moov`).
 
 use super::samples::{dominant_bin, tone_plans};
 use super::*;
@@ -34,11 +36,22 @@ struct Layout {
     /// A QuickTime sound description, version 1 (16 bytes more), its
     /// esds inside a `wave` box.
     quicktime: bool,
+    /// The movie's timescale in `mvhd` (0: as m4a-1's files, none).
+    movie_scale: u32,
+    /// The edit's length in the movie's timescale (else the samples'
+    /// length less the start, as m4a-1's files).
+    edit_length: Option<u32>,
+    /// An elst of version 1 (64-bit length and start).
+    edit_v1: bool,
+    /// An mvhd of version 1 (64-bit times: the timescale at 20).
+    mvhd_v1: bool,
+    /// An iTunSMPB tag with this text in moov/udta/meta/ilst (m4a-2).
+    smpb: Option<&'static str>,
 }
 
 impl Default for Layout {
     fn default() -> Layout {
-        Layout { chunks: std::vec![5, 5, 5, 3, 3, 1], co64: false, large: false, moov_first: false, stz2: None, fixed: false, edit: None, video_first: false, long_sizes: false, mdat_to_end: false, quicktime: false }
+        Layout { chunks: std::vec![5, 5, 5, 3, 3, 1], co64: false, large: false, moov_first: false, stz2: None, fixed: false, edit: None, video_first: false, long_sizes: false, mdat_to_end: false, quicktime: false, movie_scale: 0, edit_length: None, edit_v1: false, mvhd_v1: false, smpb: None }
     }
 }
 
@@ -156,7 +169,12 @@ fn trak(l: &Layout, handler: &[u8; 4], sizes: &[usize], base: u64) -> Vec<u8> {
     let mdia = b(b"mdia", &cat(&[&mdhd, &hdlr, &minf]));
     let mut parts: Vec<Vec<u8>> = std::vec![b(b"tkhd", &full(0, &[0; 80]))];
     if let Some(start) = l.edit {
-        let elst = b(b"elst", &full(0, &cat(&[&be32(1), &be32(n * 1024 - start), &be32(start), &be32(0x0001_0000)])));
+        let length = l.edit_length.unwrap_or_else(|| n * 1024 - start);
+        let elst = if l.edit_v1 {
+            b(b"elst", &full(1, &cat(&[&be32(1), &u64::from(length).to_be_bytes(), &u64::from(start).to_be_bytes(), &be32(0x0001_0000)])))
+        } else {
+            b(b"elst", &full(0, &cat(&[&be32(1), &be32(length), &be32(start), &be32(0x0001_0000)])))
+        };
         parts.push(b(b"edts", &elst));
     }
     parts.push(mdia);
@@ -164,12 +182,36 @@ fn trak(l: &Layout, handler: &[u8; 4], sizes: &[usize], base: u64) -> Vec<u8> {
 }
 
 fn moov(l: &Layout, sizes: &[usize], base: u64) -> Vec<u8> {
-    let mut body = bx(l.large, b"mvhd", &full(0, &[0; 96]));
+    let mut body = if l.mvhd_v1 {
+        let mut mvhd = [0u8; 108];
+        mvhd[16..20].copy_from_slice(&be32(l.movie_scale));
+        bx(l.large, b"mvhd", &full(1, &mvhd))
+    } else {
+        let mut mvhd = [0u8; 96];
+        mvhd[8..12].copy_from_slice(&be32(l.movie_scale));
+        bx(l.large, b"mvhd", &full(0, &mvhd))
+    };
     if l.video_first {
         body.extend(trak(l, b"vide", sizes, base));
     }
     body.extend(trak(l, b"soun", sizes, base));
+    if let Some(text) = l.smpb {
+        body.extend(udta_smpb(l.large, text, false));
+    }
     bx(l.large, b"moov", &body)
+}
+
+/// A `udta` holding iTunes' gapless tag: `meta` a full box (MP4's) or,
+/// `quicktime`, a plain one starting with its `hdlr`.
+fn udta_smpb(large: bool, text: &str, quicktime: bool) -> Vec<u8> {
+    let b = |k: &[u8; 4], body: &[u8]| bx(large, k, body);
+    let item = b(b"----", &cat(&[&b(b"mean", &full(0, b"com.apple.iTunes")), &b(b"name", &full(0, b"iTunSMPB")), &b(b"data", &cat(&[&be32(1), &be32(0), text.as_bytes()]))]));
+    // Another tag first, to be passed over.
+    let title = b(b"\xA9nam", &b(b"data", &cat(&[&be32(1), &be32(0), b"Tone"])));
+    let ilst = b(b"ilst", &cat(&[&title, &item]));
+    let hdlr = b(b"hdlr", &full(0, &cat(&[&[0; 4], b"mdir", b"appl", &[0; 9]])));
+    let meta = if quicktime { b(b"meta", &cat(&[&hdlr, &ilst])) } else { b(b"meta", &full(0, &cat(&[&hdlr, &ilst]))) };
+    b(b"udta", &meta)
 }
 
 /// A whole `.m4a` around `samples`, laid out as `l` says.
@@ -456,4 +498,237 @@ fn the_testdata_m4a_is_made_here_and_plays_as_the_aac_file() {
         at += stream.decode(&adts[at..], &mut out).unwrap();
     }
     assert_eq!(play(&file).unwrap(), out);
+}
+
+/// m4a-2: decodes as `play` does, trimmed as `Audio::trim` says.
+fn play_trimmed(file: &[u8]) -> Result<Vec<i16>, Error> {
+    let trim = mp4::read(file)?.trim(44100);
+    let all = play(file)?;
+    let start = (trim.skip as usize).min(all.len());
+    let end = trim.keep.map_or(all.len(), |keep| start.saturating_add(keep as usize).min(all.len()));
+    Ok(all[start..end].to_vec())
+}
+
+#[test]
+fn an_edit_trims_the_delay_and_the_padding_in_the_tracks_timescale() {
+    let blocks = tone_blocks(10);
+    let all = play(&m4a(&blocks, &Layout { chunks: std::vec![10], ..Layout::default() })).unwrap();
+    assert_eq!(all.len(), 10 * 1024);
+    // 2112 delay, 7000 kept (the 1080 after them padding): movie and
+    // track timescales both 44100, then the movie's 1000 (ms) and 600
+    // (QuickTime's), a 64-bit elst too.
+    for (scale, length, keep, v1) in [(44100u32, 7000u32, 7000u64, false), (1000, 158, 6968, false), (600, 95, 6983, true), (44100, 7000, 7000, true)] {
+        let l = Layout { chunks: std::vec![10], edit: Some(2112), movie_scale: scale, edit_length: Some(length), edit_v1: v1, ..Layout::default() };
+        let file = m4a(&blocks, &l);
+        let audio = mp4::read(&file).unwrap();
+        assert_eq!((audio.skip, audio.edited, audio.keep, audio.movie_timescale), (2112, true, Some(keep), scale), "scale {scale}");
+        // 158 ms at 44.1 kHz is 6967.8: rounded to 6968, as ffmpeg's
+        // av_rescale; 95/600 s is 6982.5: halves away from 0, 6983.
+        assert_eq!(audio.trim(44100), mp4::Trim { skip: 2112, keep: Some(keep) });
+        let played = play_trimmed(&file).unwrap();
+        assert_eq!(played.len() as u64, keep);
+        assert_eq!(&played[..], &all[2112..2112 + keep as usize]);
+    }
+    // mvhd of version 1: its timescale is further on.
+    let l = Layout { chunks: std::vec![10], edit: Some(2112), movie_scale: 1000, edit_length: Some(158), mvhd_v1: true, ..Layout::default() };
+    let file = m4a(&blocks, &l);
+    assert_eq!(mp4::read(&file).unwrap().trim(44100), mp4::Trim { skip: 2112, keep: Some(6968) });
+    // The track at 44100, played at 22050 (made up: the rate given is
+    // what the frames are counted in): halved, rounded.
+    let l = Layout { chunks: std::vec![10], edit: Some(2113), movie_scale: 44100, edit_length: Some(7001), ..Layout::default() };
+    let file = m4a(&blocks, &l);
+    let audio = mp4::read(&file).unwrap();
+    assert_eq!(audio.trim(22050), mp4::Trim { skip: 1057, keep: Some(3501) });
+    // No movie timescale (m4a-1's files), or an edit of length 0: the
+    // delay only, the end untrimmed.
+    for (scale, length) in [(0, 7000), (44100, 0)] {
+        let l = Layout { chunks: std::vec![10], edit: Some(2112), movie_scale: scale, edit_length: Some(length), ..Layout::default() };
+        let file = m4a(&blocks, &l);
+        let audio = mp4::read(&file).unwrap();
+        assert_eq!(audio.trim(44100), mp4::Trim { skip: 2112, keep: None }, "{scale} {length}");
+    }
+    // A length past the samples: as many as there are play, no more.
+    let l = Layout { chunks: std::vec![10], edit: Some(2112), movie_scale: 44100, edit_length: Some(u32::MAX), ..Layout::default() };
+    let file = m4a(&blocks, &l);
+    assert_eq!(play_trimmed(&file).unwrap(), &all[2112..]);
+    // A start at or past the whole track would leave nothing: not
+    // believed, everything plays. A huge timescale ratio: no overflow.
+    let l = Layout { chunks: std::vec![10], edit: Some(10 * 1024), movie_scale: 44100, edit_length: Some(10), ..Layout::default() };
+    assert_eq!(mp4::read(&m4a(&blocks, &l)).unwrap().trim(44100), mp4::Trim { skip: 0, keep: None });
+    let l = Layout { chunks: std::vec![10], edit: Some(1), movie_scale: 1, edit_length: Some(u32::MAX), ..Layout::default() };
+    let file = m4a(&blocks, &l);
+    let audio = mp4::read(&file).unwrap();
+    assert_eq!(audio.keep, Some(u64::from(u32::MAX) * 44100));
+    // 4294967295 / 44100 is 97391.55: 97392.
+    assert_eq!(audio.trim(u32::MAX).skip, 97392);
+    assert_eq!(mp4::rescale(u64::MAX, u64::MAX, 1), u64::MAX);
+    assert_eq!(mp4::rescale(5, 1, 2), 3);
+    assert_eq!(mp4::rescale(5, 1, 0), 0);
+    // A length that rounds to no frame: the end left untrimmed.
+    let l = Layout { chunks: std::vec![10], edit: Some(1024), movie_scale: u32::MAX, edit_length: Some(1), ..Layout::default() };
+    let file = m4a(&blocks, &l);
+    let audio = mp4::read(&file).unwrap();
+    assert_eq!((audio.keep, audio.trim(44100)), (Some(0), mp4::Trim { skip: 1024, keep: None }));
+}
+
+#[test]
+fn itunsmpb_trims_when_there_is_no_edit_list_and_the_edit_list_comes_first() {
+    let blocks = tone_blocks(10);
+    let all = play(&m4a(&blocks, &Layout { chunks: std::vec![10], ..Layout::default() })).unwrap();
+    let text = " 00000000 00000840 000001CA 0000000000001B58 00000000 00000000\0";
+    let l = Layout { chunks: std::vec![10], smpb: Some(text), ..Layout::default() };
+    let file = m4a(&blocks, &l);
+    let audio = mp4::read(&file).unwrap();
+    assert_eq!(audio.gapless, Some(mp4::Gapless { delay: 0x840, padding: 0x1CA, length: 7000 }));
+    assert_eq!(audio.trim(44100), mp4::Trim { skip: 2112, keep: Some(7000) });
+    assert_eq!(play_trimmed(&file).unwrap(), &all[2112..2112 + 7000]);
+    // An edit list too: it says what plays (as ffmpeg).
+    let l = Layout { chunks: std::vec![10], smpb: Some(text), edit: Some(1024), movie_scale: 44100, edit_length: Some(5000), ..Layout::default() };
+    assert_eq!(mp4::read(&m4a(&blocks, &l)).unwrap().trim(44100), mp4::Trim { skip: 1024, keep: Some(5000) });
+    // Odd texts: not used, and never a refusal.
+    for odd in ["", " 0 840", " 0 840 1CA", " 00000000 0000G840 000001CA 0000000000001B58", " 00000000 00004000 000001CA 0000000000001B58", " 0 840 1CA 11111111111111111", "\u{FF}"] {
+        let l = Layout { chunks: std::vec![10], smpb: Some(odd), ..Layout::default() };
+        let file = m4a(&blocks, &l);
+        let audio = mp4::read(&file).unwrap();
+        assert_eq!((audio.gapless, audio.trim(44100)), (None, mp4::Trim { skip: 0, keep: None }), "{odd:?}");
+    }
+    assert_eq!(mp4::smpb(b"\xFF\xFE"), None);
+    // A length of 0: the delay only.
+    assert_eq!(mp4::smpb(b" 0 840 1CA 0").map(|g| (g.delay, g.length)), Some((0x840, 0)));
+    // QuickTime's plain `meta`, in the track's udta.
+    let mut file = m4a(&blocks, &Layout { chunks: std::vec![10], ..Layout::default() });
+    let trak_at = body_of(&file, b"trak") - 8;
+    let udta = udta_smpb(false, text, true);
+    let trak_size = u32::from_be_bytes(file[trak_at..trak_at + 4].try_into().unwrap());
+    let moov_at = body_of(&file, b"moov") - 8;
+    let moov_size = u32::from_be_bytes(file[moov_at..moov_at + 4].try_into().unwrap());
+    let trak_end = trak_at + trak_size as usize;
+    file.splice(trak_end..trak_end, udta.iter().copied());
+    file[trak_at..trak_at + 4].copy_from_slice(&be32(trak_size + udta.len() as u32));
+    file[moov_at..moov_at + 4].copy_from_slice(&be32(moov_size + udta.len() as u32));
+    assert_eq!(mp4::read(&file).unwrap().trim(44100), mp4::Trim { skip: 2112, keep: Some(7000) });
+}
+
+/// The top level walked as `play` walks a file it does not hold:
+/// headers only, then `moov` alone.
+fn moov_only(file: &[u8]) -> Result<(u64, u64), Error> {
+    mp4::locate_moov(file.len() as u64, |at, buffer| {
+        let from = file.get(at as usize..)?;
+        let n = from.len().min(buffer.len());
+        buffer[..n].copy_from_slice(&from[..n]);
+        Some(n)
+    })
+}
+
+#[test]
+fn moov_read_alone_gives_the_samples_at_their_places_in_the_file() {
+    let blocks = tone_blocks(22);
+    let layouts = [
+        Layout::default(),
+        Layout { moov_first: true, ..Layout::default() },
+        Layout { large: true, co64: true, ..Layout::default() },
+        Layout { moov_first: true, mdat_to_end: true, stz2: Some(16), ..Layout::default() },
+        Layout { edit: Some(2112), movie_scale: 44100, edit_length: Some(20000), smpb: Some(" 0 840 1CA 4E20"), ..Layout::default() },
+    ];
+    for (i, l) in layouts.iter().enumerate() {
+        let file = m4a(&blocks, l);
+        let whole = mp4::read(&file).unwrap();
+        let (at, length) = moov_only(&file).unwrap();
+        let moov = &file[at as usize..(at + length) as usize];
+        let alone = mp4::read_moov(moov, file.len() as u64).unwrap();
+        assert_eq!(alone.length(), file.len() as u64);
+        let a: Vec<_> = whole.samples().collect();
+        let b: Vec<_> = alone.samples().collect();
+        assert_eq!(a, b, "layout {i}");
+        assert_eq!(whole.trim(44100), alone.trim(44100), "layout {i}");
+        // Read from the file where they are: the same blocks.
+        let read: Vec<Vec<u8>> = b.iter().map(|s| { let (o, n) = s.unwrap(); assert!(alone.bytes((o, n)).is_empty()); file[o as usize..o as usize + n as usize].to_vec() }).collect();
+        assert_eq!(read, blocks, "layout {i}");
+    }
+    // A file shorter than its samples say: the walk ends at the first
+    // past the end, as with the whole file.
+    let file = m4a(&blocks, &Layout { moov_first: true, ..Layout::default() });
+    let (at, length) = moov_only(&file).unwrap();
+    let alone = mp4::read_moov(&file[at as usize..(at + length) as usize], file.len() as u64 - 100).unwrap();
+    assert!(alone.samples().last().unwrap().is_err());
+    // Refusals: a moof first, no moov, moov cut, a read failing, too
+    // many boxes before moov, a box smaller than its header.
+    let file = m4a(&blocks, &Layout::default());
+    let mut moof = bx(false, b"moof", &[0; 8]);
+    moof.extend_from_slice(&file);
+    assert_eq!(moov_only(&moof).unwrap_err(), Error::Unsupported("fragmented MP4 not supported"));
+    let moov_at = body_of(&file, b"moov") - 8;
+    assert_eq!(moov_only(&file[..moov_at]).unwrap_err(), Error::Malformed("no moov box: not an MP4 file, or one cut short"));
+    assert_eq!(moov_only(&file[..moov_at + 20]).unwrap_err(), Error::Malformed("an MP4 box cut short"));
+    assert_eq!(mp4::locate_moov(file.len() as u64, |_, _| None).unwrap_err(), mp4::UNREADABLE);
+    let mut many: Vec<u8> = (0..mp4::TOP_MOST).flat_map(|_| bx(false, b"free", &[])).collect();
+    many.extend_from_slice(&file);
+    assert_eq!(moov_only(&many).unwrap_err(), Error::Unsupported("more boxes at an MP4 file's top level than are looked through for moov"));
+    let mut small = file.clone();
+    small[..4].copy_from_slice(&be32(3));
+    assert_eq!(moov_only(&small).unwrap_err(), Error::Malformed("an MP4 box smaller than its header"));
+    // Every cut and change: refused, or moov found inside the file.
+    for l in [Layout::default(), Layout { large: true, moov_first: true, ..Layout::default() }] {
+        let file = m4a(&blocks, &l);
+        for cut in 0..file.len() {
+            if let Ok((at, length)) = moov_only(&file[..cut]) {
+                assert!(at + length <= cut as u64);
+            }
+        }
+        for at in 0..file.len() {
+            for change in [0xFFu8, 0x80, 0x01] {
+                let mut bad = file.clone();
+                bad[at] ^= change;
+                if let Ok((start, length)) = moov_only(&bad) {
+                    assert!(start + length <= bad.len() as u64);
+                    if let Ok(audio) = mp4::read_moov(&bad[start as usize..(start + length) as usize], bad.len() as u64) {
+                        for s in audio.samples().flatten() {
+                            assert!(s.0 + u64::from(s.1) <= bad.len() as u64);
+                        }
+                        let _ = audio.trim(44100);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn odd_edit_and_timescale_values_never_panic() {
+    let blocks = tone_blocks(2);
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let pick = |rng: &mut Rng| match rng.below(4) { 0 => 0, 1 => u32::MAX, 2 => 1, _ => rng.below(u32::MAX as u64) as u32 };
+    for _ in 0..3000 {
+        let l = Layout { chunks: std::vec![2], edit: Some(pick(&mut rng) & 0x7FFF_FFFF), movie_scale: pick(&mut rng), edit_length: Some(pick(&mut rng)), edit_v1: rng.below(2) == 0, ..Layout::default() };
+        let file = m4a(&blocks, &l);
+        if let Ok(audio) = mp4::read(&file) {
+            for rate in [1, 8000, 44100, 96000, u32::MAX] {
+                let t = audio.trim(rate);
+                let whole = mp4::rescale(audio.stts_duration, u64::from(rate), u64::from(audio.timescale));
+                assert!(whole == 0 || t.skip < whole);
+                assert_ne!(t.keep, Some(0));
+            }
+            let _ = play_trimmed(&file);
+        }
+    }
+}
+
+/// `aac/testdata/tone441-gapless.m4a` (m4a-2): the same 22 blocks, moov
+/// first, one plain edit (2112 skipped, 20000 kept: the 416 after them
+/// padding) - for a boot's audio test to see both ends trimmed: `play`
+/// says 454 ms where tone441.m4a says 511. Written if missing, else it
+/// must be what is made here.
+#[test]
+fn the_gapless_testdata_m4a_is_made_here_and_trims_both_ends() {
+    let l = Layout { moov_first: true, edit: Some(2112), movie_scale: 44100, edit_length: Some(20000), ..Layout::default() };
+    let file = m4a(&tone_blocks(22), &l);
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tone441-gapless.m4a");
+    match std::fs::read(path) {
+        Ok(kept) => assert!(kept == file, "{path} is not what the tests make (delete it to write it again)"),
+        Err(_) => std::fs::write(path, &file).unwrap(),
+    }
+    let all = play(&file).unwrap();
+    assert_eq!(play_trimmed(&file).unwrap(), &all[2112..22112]);
+    // play's line: (20000 * 1000 + 22050) / 44100 ms.
+    assert_eq!((20000u64 * 1000 + 22050) / 44100, 454);
 }
