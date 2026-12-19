@@ -86,7 +86,8 @@ if [ "$WHO" = taaj ]; then
         echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g'
     }
     KEYS="see:this,machine,is $(keys "netbench 10.0.2.2 $sink $source $close $MIB") ret \
-see~~:netbench:,TCP,out see~~:netbench:,TCP,in see~~:netbench:,connections see~~:netbench:,ping see~~:netbench:,done"
+see~~:netbench:,TCP,out see~~:netbench:,TCP,in see~~:netbench:,connections see~~:netbench:,ping see~~:netbench:,done \
+$(keys netinfo) ret see:sent,again"
     echo "Booting TheTaaJ, $NIC on a tap, vhost=$VHOST, $MIB MiB (log: $LOG)..."
     DISK="$DISK" SMP=${SMP:-1} KEYS="$KEYS" QEMU_ARGS="-netdev $NETDEV -device $DEVICE" \
         "$HERE/../../kernel/kernel64/scripts/qemu-boot.sh" "$ISO" "$LOG" 120
@@ -107,6 +108,10 @@ kill -TERM $peer 2>/dev/null
 wait $peer
 
 grep -a '^netbench: ' "$LOG" | tr -d '\r'
+# What was sent again: by the guest (TheTaaJ's netinfo), and by this
+# side (the namespace's own counters: segments sent, and sent again).
+grep -a '^tcp  .*sent again' "$LOG" | tr -d '\r' | sed 's/^/guest: /'
+awk '/^Tcp:/ { if (names) { print "host: tcp " $12 " segments out, " $13 " sent again" } else names = 1 }' /proc/net/snmp
 grep -a '^netbench: .*FAILED' "$LOG" && fail "a measurement failed"
 grep -aEq "^netbench: TCP out, $MIB MiB: [0-9]+ MB/s" "$LOG" || fail "TCP out was not measured"
 grep -aEq "^netbench: TCP in, $MIB MiB: [0-9]+ MB/s" "$LOG" || fail "TCP in was not measured"

@@ -401,6 +401,19 @@ static int as_init(void)
             usleep(100000);
         }
         client(host, (uint16_t)sink, (uint16_t)source, (uint16_t)closing, mib, 1);
+        /* What was sent again, as TheTaaJ's netinfo says it. */
+        FILE *snmp = fopen("/proc/net/snmp", "r");
+        char line[1024];
+        int seen = 0;
+        while (snmp && fgets(line, sizeof line, snmp)) {
+            unsigned long v[13];
+            if (strncmp(line, "Tcp: ", 5) == 0 && seen++ == 1 &&
+                sscanf(line + 5, "%lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu", &v[0], &v[1], &v[2], &v[3], &v[4],
+                       &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11]) == 12)
+                printf("tcp      %lu segments in, %lu sent again\n", v[9], v[11]);
+        }
+        if (snmp)
+            fclose(snmp);
     } else {
         printf("netbench-peer: no network, or no nb= on the command line\n");
     }
