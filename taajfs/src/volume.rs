@@ -1460,36 +1460,43 @@ impl<D: BlockDevice> Volume<D> {
     /// that failed, so without this every later read would fail from
     /// memory, and a read the device got wrong once (a cable, a bus) is
     /// not a bad block. `read_medium` forgets the cached bytes first.
-    fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
+    fn read_checked(&mut self, pointer: Ptr) -> Result<Block> {
+        let mut block = empty_block();
+        self.read_checked_into(pointer, &mut block)?;
+        Ok(block)
+    }
+
+    /// `read_checked`, into `block`: what a directory's or an inode's
+    /// read parses at once (j115-8: a block returned through the checks
+    /// below was moved, 4 KiB at a time, three times more). What `block`
+    /// holds after an error is no block to use.
+    fn read_checked_into(&mut self, (number, check): Ptr, block: &mut Block) -> Result<()> {
         let primary = if check == 0 {
-            self.read(number)
+            self.device.read_block(number, block).map_err(|e| sealed_error(number, e))
         } else {
             // The device sums it, or knows it summed these bytes before
             // (the cache: J115).
-            let mut block = empty_block();
-            match self.device.read_checked_block(number, &mut block, check) {
-                Ok(true) => Ok(block),
+            match self.device.read_checked_block(number, block, check) {
+                Ok(true) => Ok(()),
                 Ok(false) => Err(Error::Checksum(number)),
                 Err(error) => Err(sealed_error(number, error)),
             }
         };
         let primary = match primary {
-            Err(Error::Checksum(_)) if check != 0 => {
-                let mut again = empty_block();
-                match self.device.read_medium(number, &mut again) {
-                    Ok(()) if block_check(&again) == check => Ok(again),
-                    _ => Err(Error::Checksum(number)),
-                }
-            }
+            Err(Error::Checksum(_)) if check != 0 => match self.device.read_medium(number, block) {
+                Ok(()) if block_check(block) == check => Ok(()),
+                _ => Err(Error::Checksum(number)),
+            },
             result => result,
         };
         match primary {
             Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
                 let copy = copy_of(self.sb.total_blocks, number);
                 match self.read(copy) {
-                    Ok(block) if block_check(&block) == check => {
-                        self.mend(number, copy, &block);
-                        Ok(block)
+                    Ok(other) if block_check(&other) == check => {
+                        self.mend(number, copy, &other);
+                        *block = other;
+                        Ok(())
                     }
                     _ => Err(error),
                 }
@@ -1664,7 +1671,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn read_dir_block(&mut self, pointer: Ptr) -> Result<DirBlock> {
-        let dir = DirBlock::parse(&self.read_checked(pointer)?);
+        let mut block = empty_block();
+        self.read_checked_into(pointer, &mut block)?;
+        let dir = DirBlock::parse(&block);
         // Version 8's directory blocks only on a volume that may hold
         // them.
         if dir.magic != MAGIC && !(dir.magic == MAGIC_DIR8 && self.sb.version >= VERSION_CHECKSUMS) {
@@ -1674,7 +1683,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn read_inode(&mut self, pointer: Ptr) -> Result<Inode> {
-        let inode = Inode::parse(&self.read_checked(pointer)?);
+        let mut block = empty_block();
+        self.read_checked_into(pointer, &mut block)?;
+        let inode = Inode::parse(&block);
         if !inode.is_valid() || (inode.is_v8() && self.sb.version < VERSION_CHECKSUMS) {
             return Err(Error::Magic);
         }
