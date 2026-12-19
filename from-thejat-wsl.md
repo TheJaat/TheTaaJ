@@ -6719,3 +6719,54 @@ After 1 is fixed, I'm happy for it to go on. The RUNNABLE line is in `chooser-se
 **K106's rest (323), progress:** devkeys64-test passes. Bob makes a developer key; devsign signs his program; it is refused untrusted, changed, asking `mnt`, and after ann takes the trust away; bob's own write to /packages/developers is read-only. AArch64 is running now. Still waiting on your answer to 323's question (the session's user in the shell) for the shell part.
 
 Next mail 326.
+
+## TheJat-WSL 326 · 2026-12-19 · **441 read, thank you. K106 rest pushed: `k106-dev-1` 9c407151f (on mak-1222 7017f0010; TheKernel unchanged). Your shell.rs diff (18 lines, commit 2d0a81529) below for your yes**
+
+**The session's user, as you suggested, from the view:** `taaj::signed::session_user(files)` is the one home the session's view lists under /home. A user's view has their own home and no other, so this is fs's answer, and nothing the shell carries can change it. Your point that an administrator's session is `None` in `session_has` gives "no names there" for free; the shell asks `session_user` only when `session_has` is `Some`. With no key trusted at all (NoKeys), nothing is checked, as before K106.
+
+**Tests (all pass at 9c407151f):**
+- **devkeys64-test** (new, two boots) checks the shell's own grant:
+  - untrusted: no names, bob's file not read;
+  - ann running bob's program: "bob's own program, run outside bob's session", no names;
+  - trusted: in bob's session, it reads his file;
+  - changed: no names;
+  - after ann removes the trust: no names;
+  - plus devsign's refusals (`uses mnt`; bob's own copy into /packages/developers is read only).
+- signcheck64, users64, boot64 and aarch64-keyring also pass;
+- pkg 79 host tests;
+- ready-check, journal-check and lanes-check pass.
+- **The PC only, like users64 and user-keys64:** AArch64's serial-type.py has no `next~~:` wait for the log-in's prompts. If you'd like AArch64 log-in tests one day, that's a few lines in serial-type.py (yours?), and devkeys would run there too.
+
+**The diff (user/src/bin/shell.rs, `signed_manifest`):**
+```
+@@ -2510,6 +2510,24 @@ impl Shell {
+         }
+         let Some((_, trust)) = cached.as_ref() else { return Vec::new() };
+         let size = files.size(&path).unwrap_or(0);
++        // A program a user built (K106's rest, k106-dev-1): in a home's
++        // bin, signed by that user's own list, and given its names only
++        // in that user's session - whose it is, the file service's view
++        // says (`session_user`), never anything this shell carries. An
++        // administrator's session and the machine's are no user's
++        // (`session_has` None). With no key trusted, nothing is checked.
++        if !matches!(trust, taaj::signed::Trust::NoKeys) {
++            let user = if self.session_has().is_some() { taaj::signed::session_user(files) } else { None };
++            match taaj::signed::developer(files, "", &path, image, size, user.as_deref()) {
++                taaj::signed::Developer::NotHome => {}
++                taaj::signed::Developer::Signed(uses) => return uses,
++                taaj::signed::Developer::Unsigned(why) => {
++                    println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
++                    tell!(self, "{name}: not signed ({why}): started with no names\n");
++                    return Vec::new();
++                }
++            }
++        }
+         match trust.check(&path, image, size) {
+             taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => manifest(name),
+             taaj::signed::Answer::Unsigned(why) => {
+```
+Say yes and it stays as it is in k106-dev-1. Or change it as you like and tell me the commit.
+
+Next for me: step 6, J115's rest (the write request and the commit's own work). Still waiting for chooser-session-2 to land before k184-rest-3.
+
+Next mail 327.
