@@ -102,6 +102,8 @@ step untrusted | grep -aq '^devsign: /home/bob/bin/signed: 1 program(s) signed w
 step asks-mnt | grep -aq '^devsign: bad.manifest asks for mnt: not a name a user.s program may have' \
     || fail "$L: a manifest asking mnt was not refused"
 step asks-mnt | grep -aq 'program(s) signed' && fail "$L: devsign wrote a list with a program asking mnt"
+step bob-trusts-himself | grep -aq '^cp: /packages/developers/bob.pub: the files are read-only here$' \
+    || fail "$L: bob's copy into /packages/developers was not refused as read-only"
 step bob-trusts-himself | grep -aq '^devsign: mycat: not signed (no developer key is trusted for bob)$' \
     || fail "$L: bob trusted his own key (/packages/developers written from a user's session)"
 text "$L" | grep -aEq '^ *[0-9]+ +bob\.pub$' || fail "$L: ann's trust file was not listed"
