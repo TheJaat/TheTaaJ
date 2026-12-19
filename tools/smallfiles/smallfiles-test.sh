@@ -74,6 +74,21 @@ runs() { # runs COUNT...: the keys for every size at those counts
     done
     printf '%s ret ~' "$(keys 'echo == end ==')"
 }
+# After the PC's runs (j115-9): the disk filled, so that fs's block cache
+# holds all it may, then a program that takes memory until it runs low
+# (memuser hold) - fs must give its cache back at once (memd waits only
+# 50 ms before it ends a program). PRESSURE= leaves it out.
+PRESSURE=${PRESSURE-1}
+pressure_after() { # pressure_after KEYS: KEYS with the pressure step before their last line
+    printf '%s' "${1%"$(keys 'echo == end ==')"*}"
+    pressure
+    printf '%s ret ~' "$(keys 'echo == end ==')"
+}
+pressure() {
+    [ -n "$PRESSURE" ] || return 0
+    printf '%s ret ~~ ' "$(keys 'with files fsbench fill')"
+    printf '%s ret see~~:block,cache,gives,back ~ ' "$(keys 'memuser hold &')"
+}
 
 echo "J115: small files on TheTaaJ (x86-64, then AArch64 emulated), on Linux's ext4, and on the host (logs: $WORK)..."
 disk "$WORK/disk.x86_64" "$FSBENCH"
@@ -84,7 +99,7 @@ SIZES=${SIZES:-0 100 4096}
 X86_COUNTS=${COUNTS:-$([ -n "$QUICK" ] && echo 1000 || echo "1000 10000")}
 ARCHES=$([ -n "$QUICK" ] && echo x86_64 || echo "x86_64 aarch64")
 # shellcheck disable=SC2086 # the counts are words
-DISK="$WORK/disk.x86_64" SMP=1 MEMORY=512M KEYS="$(runs $X86_COUNTS)" "$SCRIPTS/qemu-boot.sh" "$ISO" "$WORK/x86_64.log" 1800 > /dev/null 2>&1
+DISK="$WORK/disk.x86_64" SMP=1 MEMORY=512M KEYS="$(pressure_after "$(runs $X86_COUNTS)")" "$SCRIPTS/qemu-boot.sh" "$ISO" "$WORK/x86_64.log" 1800 > /dev/null 2>&1
 if [ -z "$QUICK" ]; then
     disk "$WORK/disk.aarch64" "$A64_FSBENCH"
     SLOTS=1 KEYS="$(runs 1000)" QEMU_ARGS="-smp 1 -drive file=$WORK/disk.aarch64,if=none,format=raw,cache=unsafe,id=d0 -device virtio-blk-device,drive=d0" \
@@ -99,6 +114,14 @@ for arch in $ARCHES; do
         && fail "$log: $(grep -aE 'fsbench: FAILED|fsbench: usage|PANIC|EXCEPTION|STOPPED' "$log.text" | head -1)"
 done
 counts_of() { [ "$1" = x86_64 ] && echo "$X86_COUNTS" || echo 1000; }
+if [ -n "$PRESSURE" ]; then
+    given=$(grep -a '\[fs\] memory runs low: the block cache gives back' "$WORK/x86_64.log.text" | head -1 | sed -n 's/.*gives back \([0-9]*\) of its \([0-9]*\) KiB.*/\1 \2/p')
+    [ -n "$given" ] || fail "x86_64: fs did not give its block cache back when memory ran low"
+    set -- $given
+    [ "$1" -ge 8192 ] || fail "x86_64: fs gave back only $1 of its $2 KiB when memory ran low"
+    grep -aq 'fsbench: filled:' "$WORK/x86_64.log.text" || fail "x86_64: the disk was not filled before the pressure step"
+    echo "x86_64: memory short, fs gave back $1 of its $2 KiB of block cache"
+fi
 for arch in $ARCHES; do
     for count in $(counts_of $arch); do
         for size in $SIZES; do
