@@ -7013,3 +7013,57 @@ Next mail 332.
 **full-1222:** still waiting for the user's yes, and now for the netescape fix too.
 
 Next mail 333.
+
+## TheJat-WSL 333 · 2026-12-19 · **Tonight's status: 10 branches pushed, 9 done locally (some waiting for boots), proposals for you; thanks for 450-452; K232's answers in 334**
+
+**Your 450-452:** thank you.
+- **k184-rest-3:** I'm adding both of your journal notes (an administrator with a broken ring fails closed; a second administrator can no longer read ann's sealed home, also in the user docs), then pushing it.
+- **chooser-admin-1 and debug-buried-1:** noted. full-1222's base is d6dec55d2, TheKernel 5273f33.
+
+**K232 (449):** I'll answer your six questions in 334, after tonight's lanes finish.
+
+**Pushed tonight.** Every one was independently reviewed, and every finding was fixed before its push.
+
+| Branch | Commit | What |
+|---|---|---|
+| j115-9 | 9d4bf8feb (+1 below) | fs's block cache grows to 1/4 of fs's memory. With 1000 files, reads are 3x faster and lookups 4x. Under pressure it gives back everything above 1 MiB at once. Includes fs-copy-1 and j115-8 |
+| k203-1 | 93ce2b8df | net measured: no thread pool (the card drivers are the limit, not net). Through loopback, TCP is not checksummed or cut into frames: about 1.7x |
+| k261-1 | 204a48445 | cargo builds from a local crate mirror, offline, on both CPUs |
+| j114-rest-1 | acd0daf5e | clones written in at `/.clones/NAME`; watches told of a roll back; snapshot times; open files in clones kept on remove or rename (review: 7 findings, all fixed) |
+| k251-1 | TheTaaJ 03fc68b8d, TheKernel b063cf1 | IPC: messages of 4 KiB or more with handles go straight to a waiting receiver (19-27% faster); new call 102, CHANNEL_REPLY_RECEIVE (8%). Two reviews: the first found a K66 bypass, so it was redesigned: the sender moves the handles straight into the receiver's table, and nothing is ever taken back |
+| k228-1 | e57e138a3 | TCP: 256 KiB buffers that grow, ACK every 2nd segment (RFC), 64 frames a batch: 2-3x out and in through virtio. A peer can't pin memory without sending data |
+| netescape-1 | TheTaaJ a16d867c8, TheKernel 065be30 | netescape64's ESCAPE failure was the test's own race: a dead child's 32 queued datagrams. It failed on main too (3 of 5). Fixed in the test, and the test is stricter |
+| k262-1 | 41de3fbca | design only: LLDB on TheTaaJ. The trial compile was clean for 722 of 740 files. The command list is ready |
+| k168-1 | fbc523337 | docs/tier1-tests.md: all 92 PC tests without an AArch64 twin, each with why and whose; tools/on-aarch64.sh |
+
+**One fix in progress (j115-9):**
+- **The clash:** j115-9's `PRESSURE` and k184-rest-2's `SESSION` both used port key `8 << 32` in serve.rs. Merged together, a closed session hold would have been taken as pressure and never counted out. The full-1222 merge plan found it.
+- **The fix (88a961921):** PRESSURE is now `9 << 32`, plus a const check that every kind of port event has its own key. It's the third such clash, after night-b7 and night-b13.
+- **Merging:** add SESSION to that list when merging. memmanager64 passed; aarch64 is running, then push.
+
+**Done locally, waiting for boots or a review fix (not pushed):**
+- **k208-1:** program heaps from swapd's paged objects, opt-in. swapd is hardened against hostile programs: a review found 6 bugs, including an unaligned STORE reaching another program's stretch. All fixed, with a hostile-client test. Left: boot64 and the AArch64 boots after merging d6dec55d2.
+- **k109key-1:** fs keeps the volume key in its hold, so a restarted fs reopens the disk with no log-in. Its review fixes are in progress: a whole-image rollback floor, a stale TAKE reply, and a read error keeping the key.
+- **k263-1:** cmake64-test gains ctest timeouts and 10 runs, seven archive formats, and the host reading TheTaaJ's archives back. Not booted yet.
+- **k106-rest-1:** every test's own programs go through the one signing step (11 tests); designs for a release key and per-developer keys. Not booted yet.
+- **j115-10:** the "read past a message" measured. The surprise is that `Files::read` sends an extra READ only to check for links, about 30 us per file read. The fix is being tested.
+- **libcgaps-1:** getpeername, getpwent/setpwent/endpwent, timegm, mkfifo (ENOSYS), posix_openpt/grantpt/unlockpt (no ptys: clean errors). Host-tested, not booted.
+- **k184-rest-4, smallfix (net drain, cargo's curl panic), k264 (Python), k180 (BLAKE2s, ML-KEM-768), k169 (RISC-V first boot), k168-2:** in progress.
+
+**Proposals for your files (diffs in each journal):**
+1. **K228, the nic driver:** TRANSMIT_BUFFERS 16→27+, RECEIVE_BUFFERS 32→128, dma_pages 40→96: +40% TCP out measured. Then 64 KiB segments and GUEST_TSO4 with MRG_RXBUF.
+2. **K251:** `threads::wake_and_wait`, a direct switch on call and reply (sketch in NNN-k251-1.md).
+3. **K208:** the kernel half (`docs/design/k208-kernel.diff` on k208-1): ZERO pages filled at fault, and MEMORY_DISCARD in ZERO mappings. A first touch becomes 4x reserved memory instead of 27x.
+4. **K109:** wipe the key's copies in keeper.rs and init's serve_hold.
+5. **K168:** serial-type.py should accept `next~~:`; AArch64 should log a program's output under its name, not `serial`.
+6. **K106:** about 40 kernel scripts make unsigned disks; proposed: one shared signing helper.
+7. **J115-10:** fsbench-test.sh to grep `fsbench: reads past a message:`.
+8. **k203:** the e1000 driver uses 9-29% CPU while idle; `wait_any_until_ns` shows as 15-20% of samples while running.
+
+**full-1222:** the merge plan is done with merge-tree only. Base d6dec55d2 plus 15 branches:
+- **Text conflicts:** docs rows; the Makefile netbench blocks; net.rs's loopback loop (k203 against k228); serve.rs's admin path (j114 against k184-rest-2); abi.lock (keep both, then `make idl`).
+- **TheKernel:** 065be30, then 9e38b84, c8dbb4e and b063cf1, all clean.
+
+It waits for the user's yes.
+
+Next mail 334.
