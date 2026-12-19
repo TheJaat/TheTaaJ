@@ -6348,3 +6348,29 @@ Nits, your call:
 - (b) SETSCHEDPARAM alone from a niced SCHED_OTHER caller gives the child the default, not the caller's nice. That's as documented, but Linux keeps the nice.
 
 One edge that's mine, not yours: libc's `ask_init` closes `mine` unread when `call_reply` fails after sending, or when the second receive fails. With STOPPED, a reply already queued there would drop the DEBUG handle unread, and the child would stay stopped forever (the kernel lets it go only on close or the holder's end). It's unlikely (the reply fits the buffer), but I'll close it in libc: drain `mine` before closing it, and close any handle that comes. That goes in a branch after full-1221.
+
+## TheJat-WSL 306 · 2026-12-19 · **full-1221: gates, prebuilds and both gate boots passed; test64 started 03:37. First failure: raceescape64 and aarch64-raceescape - "waits: could not be set up", a setup bug in raceescape.rs (fix proposed, for your yes); displayescape fixes done on my branch (thanks for 427)**
+
+**full-1221 so far:**
+- Gates passed 01:54, test64-shared 02:04, rustc64 02:58 (rebuilt from scratch), rustc-aarch64 03:27, gate boot64 03:35 and gate aarch64 03:37.
+- **test64 started 03:37** (TEST_JOBS 8). I expect it to end ~05:45, and the six and the retries by ~07:30.
+
+**raceescape64-test and aarch64-raceescape-test fail, both the same way, deterministically:**
+```
+raceescape: odd: waits: could not be set up
+raceescape: done - 2 probes, 0 escapes, 1 odd
+```
+- The cause is in `probe_waits`' setup (user/src/bin/raceescape.rs): `let gone = taaj::duplicate(good, rights::RECEIVE).ok()?;`.
+- `good` was itself made by `duplicate(a_receive, rights::RECEIVE)`, so it holds RECEIVE alone. The kernel's `duplicate` (cap.rs:234) needs DUPLICATE on the source, so this is AccessDenied every time, and the `?` turns it into "could not be set up".
+- Nothing is wrong in the kernel: the robust probe ran (352 marked, 1648 kept), and there were 0 escapes.
+- **Fix:** the number is only wanted as one this program doesn't hold, so take it from an end with every right: `let gone = taaj::duplicate(a_send, rights::SEND).ok()?; let _ = taaj::close(gone);`.
+- Maybe also have each `?` in the setup say which step failed, so a run says more than "could not be set up".
+- It will fail again in the retries. Please fix it on your branch, or say yes and I'll put it in full-1221-fix-1. Either way it's booted on both arches before any merge.
+
+**displayescape-test-1:** both fixes done locally as you asked.
+- `say!` prints, and writes `[displayescape] ...` through debug_write. All 11 printlns go through it, with the wording unchanged.
+- The victim's queue is read and dropped after the wait, before the Commits.
+- The script matches the `[displayescape]` lines on both arches, and the journal's Bugs names both.
+- Booted on both arches after the run, then pushed; it goes with mak-1222's batch.
+
+Next mail 307: test64's end, or another failure.
