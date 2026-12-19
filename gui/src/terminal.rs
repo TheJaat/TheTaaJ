@@ -374,13 +374,19 @@ pub fn clipboard_write_allowed(value: Option<&str>) -> bool {
 /// A tab's name in the tabs' bar (K271, term-17): its number, and the
 /// title its pane with the keys set (OSC 0, 2, cleaned by the console),
 /// or what it holds - " 2:make " or " 1:split " - cut to `cells`.
-pub fn tab_label(number: usize, title: Option<&str>, split: bool, cells: usize) -> alloc::string::String {
+///
+/// `unseen` (term-tabs-1): a tab not shown whose shells wrote since it
+/// was last shown - "+3:make ", the `+` in the space before the number,
+/// so a label is as wide marked as not, and the number stays where it
+/// was: the bar does not shift under the pointer when output comes.
+pub fn tab_label(number: usize, title: Option<&str>, split: bool, unseen: bool, cells: usize) -> alloc::string::String {
     let what = match title {
         Some(title) if !title.trim().is_empty() => title.trim(),
         _ if split => "split",
         _ => "shell",
     };
-    let mut label: alloc::string::String = alloc::format!(" {number}:{what}");
+    let mark = if unseen { '+' } else { ' ' };
+    let mut label: alloc::string::String = alloc::format!("{mark}{number}:{what}");
     // A cell each (the console's titles are cleaned of controls; a wide
     // character counts as two).
     let mut used = 0;
@@ -1443,12 +1449,22 @@ mod tests {
         for no in [None, Some(""), Some("yes"), Some("Allow"), Some("allow,always"), Some("1"), Some("deny")] {
             assert!(!clipboard_write_allowed(no), "{no:?}");
         }
-        assert_eq!(tab_label(1, None, false, 8), " 1:shell");
-        assert_eq!(tab_label(2, None, true, 10), " 2:split  ");
-        assert_eq!(tab_label(3, Some("make -j4 all"), false, 8), " 3:make ");
-        assert_eq!(tab_label(4, Some("   "), false, 8), " 4:shell");
-        assert_eq!(tab_label(5, Some("中文中文"), false, 8), " 5:中文 ", "wide characters cut whole");
-        assert_eq!(tab_label(1, Some("x"), false, 8).chars().count(), 8);
+        assert_eq!(tab_label(1, None, false, false, 8), " 1:shell");
+        assert_eq!(tab_label(2, None, true, false, 10), " 2:split  ");
+        assert_eq!(tab_label(3, Some("make -j4 all"), false, false, 8), " 3:make ");
+        assert_eq!(tab_label(4, Some("   "), false, false, 8), " 4:shell");
+        assert_eq!(tab_label(5, Some("中文中文"), false, false, 8), " 5:中文 ", "wide characters cut whole");
+        assert_eq!(tab_label(1, Some("x"), false, false, 8).chars().count(), 8);
+        // term-tabs-1: a tab with output not yet seen - the mark in the
+        // space before the number, the width the same, cut the same.
+        assert_eq!(tab_label(2, Some("make"), false, true, 8), "+2:make ");
+        assert_eq!(tab_label(3, Some("make -j4 all"), false, true, 8), "+3:make ");
+        assert_eq!(tab_label(12, None, true, true, 4), "+12:");
+        // A wide character cut whole the same way, marked or not: the two
+        // labels differ only in their first character.
+        let (plain, marked) = (tab_label(7, Some("中文中文"), false, false, 8), tab_label(7, Some("中文中文"), false, true, 8));
+        assert_eq!(plain, " 7:中文 ");
+        assert_eq!(marked, "+7:中文 ");
     }
 
     #[test]

@@ -1050,15 +1050,23 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
     let mut surface = window.surface();
     surface.fill(Rect::new(0, 0, width, height), colours.background);
     let arranged = gui::terminal::arrange(place, tabs.len(), &tabs[current]);
+    // What the tab shown wrote has now been seen (term-tabs-1): cleared
+    // here, where every switch of tab (keys, a click on the bar, a tab
+    // closed) ends up, so no way to a tab can leave its mark on.
+    for p in tabs[current].panes() {
+        panes[p].unseen = false;
+    }
     if arranged.bar.is_some() {
         // Each tab's number and how many shells it holds; the one shown
-        // inverted, the pane with the keys' tab underlined.
+        // inverted, the pane with the keys' tab underlined, one with
+        // output not yet seen marked (term-tabs-1).
         for (n, tab) in tabs.iter().enumerate() {
             // Named by the title of its pane with the keys, or its first
             // (term-17); else what it holds.
             let held = tab.panes();
             let named = if held.contains(&focus) { focus } else { held[0] };
-            let name = gui::terminal::tab_label(n + 1, panes[named].title.as_deref(), held.len() > 1, TAB_CELLS);
+            let unseen = held.iter().any(|&p| panes[p].unseen);
+            let name = gui::terminal::tab_label(n + 1, panes[named].title.as_deref(), held.len() > 1, unseen, TAB_CELLS);
             let look = if n == current { console::INVERSE } else { 0 } | if tab.contains(focus) { console::UNDERLINE } else { 0 };
             for (k, c) in name.chars().take(TAB_CELLS).enumerate() {
                 let column = n * TAB_CELLS + k;
@@ -1538,6 +1546,11 @@ struct Pane {
     /// Its shell's directory, as the shell last told it (term-18,
     /// display::DIRECTORY): kept for the next start's layout.
     directory: Option<String>,
+    /// Its program wrote while its tab was not shown (term-tabs-1): its
+    /// tab's name is marked in the bar ("+3:make") until the tab is
+    /// shown again (`paint` clears it). Set once - output flooding in a
+    /// tab not shown asks for one repaint of the bar, not one a message.
+    unseen: bool,
 }
 
 impl Pane {
@@ -1668,6 +1681,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         rect: Rect::new(0, 0, place.content_width, place.content_height),
         title: None,
         directory: None,
+        unseen: false,
     });
     // The tabs (K271), each the panes in it, left to right; the one
     // shown, and the pane with the keys.
@@ -1893,7 +1907,10 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 };
                 let (handles, message) = (&handles[..given], &message[..n]);
                 let mut taken_handles = false;
-                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, title, directory, .. } = &mut panes[p];
+                // Whether this pane's tab is shown (term-tabs-1): if not,
+                // what it writes marks the tab in the bar.
+                let hidden = !tabs[current].contains(p);
+                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, title, directory, unseen, .. } = &mut panes[p];
                 let shell_keys = *shell_keys;
                 // The screen reader hears the pane with the keys.
                 let mut no_voice = None;
@@ -1910,6 +1927,13 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             *selection = Selection::default();
                         }
                         grid.write_all(bytes, &mut |_| {});
+                        // Written in a tab not shown (term-tabs-1): the
+                        // tab marked - one repaint when it first writes,
+                        // none for the rest of a flood.
+                        if hidden && !bytes.is_empty() && !*unseen {
+                            *unseen = true;
+                            repaint = true;
+                        }
                         // What the program asked of the terminal (term-6:
                         // CSI 6 n, CSI c): the answers, typed back to it -
                         // as the mouse's reports are, past the line
@@ -2862,6 +2886,7 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         rect: Rect::default(),
         title: None,
         directory: None,
+        unseen: false,
     });
     match want {
         Want::Split { pane, below } if tabs.iter_mut().any(|tab| tab.split(pane, at, below)) => {}
