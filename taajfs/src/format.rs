@@ -2275,8 +2275,15 @@ pub const SNAPSHOTS_DIR: &str = "\x7fsnapshots";
 /// directories - the inode table, the indexes, the snapshots - not a
 /// user's.
 pub fn hidden_in_root(name: &str) -> bool {
-    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR || name == QUOTAS_FILE
+    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR || name == QUOTAS_FILE || name == WIPE_OWED_FILE
 }
+
+/// The record that a wipe of the free space is owed (k184-rest-4,
+/// `Volume::delete_wiped`): an empty file in the root, made in the same
+/// commit as a key file's removal and removed once the wipe is done. A
+/// mount that finds it wipes first (`Volume::wipe_owed`). Hidden as the
+/// other names; older code sees a file of its own name and nothing else.
+pub const WIPE_OWED_FILE: &str = "\x7fwipe-owed";
 
 /// The quotas' file in the root (version 18, J117): DEL first, as the
 /// other hidden names.

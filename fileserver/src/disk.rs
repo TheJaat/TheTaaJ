@@ -129,6 +129,11 @@ impl<D: BlockDevice> DiskStore<D> {
         // the superblock goes with the tree, one flush a commit, not two.
         // From the first change, as above.
         volume.set_record_raise(true);
+        // A key file's removal whose wipe a crash cut short (k184-rest-4,
+        // `Volume::delete_wiped`'s record): wiped now, before anything
+        // else is written. Nothing is written when none is owed; a disk
+        // refusing writes keeps the record for the next mount.
+        let _ = volume.wipe_owed();
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
         Ok(DiskStore { volume, scrub: None, trim: None, resting: None, sessions: alloc::collections::BTreeMap::new() })
@@ -890,6 +895,39 @@ mod tests {
         assert!(file.time > 0 && file.stamp > 0, "a timed, stamped file: {file:?}");
         assert_eq!((s.stat_all("d", true).unwrap().time, s.metadata("d").unwrap().changed > 0), (0, true), "a directory: time 0 in STAT, though it has times");
         assert_eq!(s.stat_all("d/f", true).map(|all| (all.kind, all.size, all.meta.links)), Ok((Kind::File, 11, 2)));
+    }
+
+    #[test]
+    fn a_mount_finishes_a_key_files_wipe_a_crash_cut_short() {
+        const KEY: [u8; 32] = *b"k184-rest-4: a key the fs wipes!";
+        let holds = |device: &MemDevice| device.blocks.iter().any(|b| b.windows(KEY.len()).any(|w| w == KEY));
+        let mut store = fresh();
+        store.write("disk.key", 0, &KEY).unwrap();
+        store.write("keep", 0, b"kept").unwrap();
+        let base = store.into_device();
+        let mut owed = 0;
+        for allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(allowed) };
+            let mut volume = Volume::mount(device).unwrap();
+            let done = volume.delete_wiped("disk.key").is_ok();
+            let mut device = volume.into_device();
+            device.writes_left = None;
+            let cut_with_bytes = holds(&device);
+            let mut store = DiskStore::mount(device).unwrap();
+            let mut kept = [0u8; 16];
+            let n = store.read("keep", 0, &mut kept).unwrap();
+            assert_eq!(&kept[..n], b"kept");
+            let gone = store.metadata("disk.key").is_err();
+            let device = store.into_device();
+            if gone {
+                owed += usize::from(cut_with_bytes);
+                assert!(!holds(&device), "removed, so wiped at the mount: after {allowed} writes");
+            }
+            if done {
+                break;
+            }
+        }
+        assert!(owed > 0, "some cut left the removal with its wipe owed");
     }
 
     #[test]
