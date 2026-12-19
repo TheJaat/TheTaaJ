@@ -55,7 +55,7 @@ All found in my review of the work-in-progress diff, before the first commit.
 
 - `_FPS`'s trip point field (the `_ACx` a state goes with) is read but not used: the mapping is proportional. Firmware that fills the field in could be followed exactly.
 - `_FIF`'s low speed notification is read but not used (no Notify 0x80 handling for fans).
-- A fan listed by two zones is driven by each zone's policy separately, the last to change wins. thermal-1's on/off fans have the same limit.
+- ~~A fan listed by two zones is driven by each zone's policy separately, the last to change wins. thermal-1's on/off fans have the same limit.~~ Done in fan-shared-1 (NNN-fan-shared-1.md): the most demanding zone wins, and shared power resources are counted.
 - No speed control without ACPI: the device tree's fans (`pwm-fan`) on ARM, and fans behind an embedded controller that firmware does not describe.
 
 ## The goals

@@ -26,6 +26,14 @@
 //! each change, for the speed it really runs at. A fan without them is
 //! switched on and off as before.
 //!
+//! A fan listed by several zones (fan-shared-1): each zone's policy says
+//! what it wants of the fan, with its own hysteresis; the fan runs as
+//! the most demanding of them asks (`Demands`) - on while any wants it
+//! on, at the fastest speed any asks for - so a cool zone never switches
+//! off what a hot one needs. A power resource shared by several fans is
+//! counted the same way (`PowerHolders`): `_OFF` only when no fan still
+//! needs it, as ACPI's power resources are meant to be used.
+//!
 //! Each trip has a hysteresis of `HYSTERESIS` (2 K) on the way down, so
 //! a fan at its threshold does not switch on and off every reading.
 //!
@@ -365,10 +373,52 @@ fn fan_demand(active: &[(u64, Vec<String>)], on: &[bool], fan: &String) -> Optio
     Some((rank, listing.len()))
 }
 
+/// Which fans hold each power resource on (fan-shared-1): ACPI's power
+/// resources (chapter 7) are shared, and the OS counts their users - one
+/// is on while any device that needs it is on, and only the last one
+/// off runs its `_OFF`. Without the count, two fans sharing a resource (one `_PR0`
+/// package naming the same `PFAN`) fight: one switched off runs
+/// `PFAN._OFF` and stops the other, still wanted on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PowerHolders {
+    /// (resource, the devices holding it on).
+    held: Vec<(String, Vec<String>)>,
+}
+
+impl PowerHolders {
+    /// Device `device` now needs `resource` on (`on`) or no longer does;
+    /// None if the resource's `_ON` / `_OFF` is to be run, or Some(another
+    /// device that holds it on) if not: on already for it, or kept on for
+    /// it. A device switched off that never held the resource still runs
+    /// `_OFF` when nobody else holds it (the first reading's "off", as
+    /// firmware left it unknown). Call `hold` after an `_ON` that ran
+    /// well, or for one skipped as on already.
+    pub fn other_holder(&mut self, resource: &str, device: &str, on: bool) -> Option<String> {
+        let index = self.held.iter().position(|(r, _)| r == resource);
+        if !on {
+            if let Some(i) = index {
+                self.held[i].1.retain(|d| d != device);
+            }
+        }
+        index.and_then(|i| self.held[i].1.iter().find(|d| *d != device).cloned())
+    }
+
+    /// Records `device` holding `resource` on (its `_ON` run, or on
+    /// already for another).
+    pub fn hold(&mut self, resource: &str, device: &str) {
+        match self.held.iter_mut().find(|(r, _)| r == resource) {
+            Some((_, devices)) if devices.iter().any(|d| d == device) => {}
+            Some((_, devices)) => devices.push(device.into()),
+            None => self.held.push((resource.into(), alloc::vec![device.into()])),
+        }
+    }
+}
+
 /// Switches cooling device `device` on or off: its `_PR0` power
 /// resources' `_ON` or `_OFF`, or without them its `_PS0` / `_PS3`.
-/// Ok(what was run), or the AML's error.
-pub fn set_fan(aml: &mut Interpreter, device: &str, on: bool, host: &mut dyn Host) -> Result<String, aml::Error> {
+/// A resource another device holds on (`holders`, fan-shared-1) is left
+/// as it is and said so. Ok(what was run), or the AML's error.
+pub fn set_fan(aml: &mut Interpreter, device: &str, on: bool, holders: &mut PowerHolders, host: &mut dyn Host) -> Result<String, aml::Error> {
     let resources = names(aml, &alloc::format!("{device}._PR0"), host);
     let method = if on { "_ON_" } else { "_OFF" };
     if resources.is_empty() {
@@ -378,10 +428,22 @@ pub fn set_fan(aml: &mut Interpreter, device: &str, on: bool, host: &mut dyn Hos
     }
     let mut ran = String::new();
     for resource in resources {
-        let path = alloc::format!("{resource}.{method}");
-        aml.evaluate(&path, &[], host)?;
         if !ran.is_empty() {
             ran.push_str(", ");
+        }
+        if let Some(other) = holders.other_holder(&resource, device, on) {
+            if on {
+                holders.hold(&resource, device);
+                ran.push_str(&alloc::format!("{resource} on already, for {other}"));
+            } else {
+                ran.push_str(&alloc::format!("{resource} kept on, for {other}"));
+            }
+            continue;
+        }
+        let path = alloc::format!("{resource}.{method}");
+        aml.evaluate(&path, &[], host)?;
+        if on {
+            holders.hold(&resource, device);
         }
         ran.push_str(&path);
     }
@@ -440,23 +502,83 @@ impl FanSpeeds {
     ///     with fewer states than levels several levels share one. One
     ///     state only: that one, whatever the demand.
     pub fn level(&self, demand: Option<(usize, usize)>) -> u64 {
+        self.control(self.speed(demand))
+    }
+
+    /// How fast `demand` runs the fan, comparable across zones
+    /// (fan-shared-1: two zones with different numbers of levels listing
+    /// the same fan): None for no level on; else, with fine grain
+    /// control, the percent `level` gives; with states, the index of the
+    /// state (slowest 0). A higher one is never slower. A demand that
+    /// is no rank (r ≥ n, which the policy never gives) is the slowest
+    /// speed, on.
+    pub fn speed(&self, demand: Option<(usize, usize)>) -> Option<u64> {
+        let (r, n) = demand?;
+        if r >= n {
+            return Some(0);
+        }
         if self.fine_grain {
-            let Some((r, n)) = demand.filter(|&(r, n)| r < n) else { return 0 };
             let percent = (100 * (n - r) as u64).div_ceil(n as u64);
             let step = self.step.max(1);
-            return (percent.div_ceil(step) * step).min(100);
+            return Some((percent.div_ceil(step) * step).min(100));
         }
-        let Some(slowest) = self.states.first() else { return 0 };
-        let Some((r, n)) = demand.filter(|&(r, n)| r < n) else { return slowest.control };
-        let s = self.states.len() as u64 - 1;
-        let index = (((n - r) as u64) * s).div_ceil(n as u64) as usize;
-        self.states[index.min(self.states.len() - 1)].control
+        let s = (self.states.len() as u64).saturating_sub(1);
+        Some((((n - r) as u64) * s).div_ceil(n as u64).min(s))
+    }
+
+    /// `_FSL`'s argument for a `speed`: the percent itself (None 0 %),
+    /// or that state's control (None the slowest).
+    pub fn control(&self, speed: Option<u64>) -> u64 {
+        if self.fine_grain {
+            return speed.unwrap_or(0);
+        }
+        let Some(last) = self.states.len().checked_sub(1) else { return 0 };
+        self.states[speed.map_or(0, |i| (i as usize).min(last))].control
     }
 
     /// The speed in RPM the state `_FSL` was given `control` for runs at,
     /// if it is one of `_FPS`'s.
     pub fn rpm(&self, control: u64) -> Option<u64> {
         self.states.iter().find(|s| s.control == control).map(|s| s.rpm)
+    }
+}
+
+/// What the zones listing one fan want of it (fan-shared-1). Each
+/// zone's policy keeps its own hysteresis and says only its changes
+/// (`Action::Fan`, `Action::FanSpeed`); here they are put together: the
+/// fan runs at the highest any zone asks for. A device in several
+/// zones' `_ALx` lists is the OS's to arbitrate, and the only safe
+/// answer is the most cooling: a zone cooled must not stop a fan
+/// another still needs - driving the fan by each zone in turn left it
+/// as the last zone read said, and a hot zone beside a cool one switched
+/// it on and off at every look.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Demands {
+    /// Per zone, in the order they first spoke: (its path; what it wants
+    /// - None off, Some(speed) on: 0 for an on/off fan, `FanSpeeds::speed`
+    /// for a variable one; its temperature when it said so).
+    zones: Vec<(String, Option<u64>, u64)>,
+}
+
+impl Demands {
+    /// Zone `zone` (at `t`, tenths of a kelvin) now wants `want`.
+    pub fn set(&mut self, zone: &str, want: Option<u64>, t: u64) {
+        match self.zones.iter_mut().find(|(z, _, _)| z == zone) {
+            Some(entry) => (entry.1, entry.2) = (want, t),
+            None => self.zones.push((zone.into(), want, t)),
+        }
+    }
+
+    /// What the fan is to do: the highest want (None below Some(0)), and
+    /// the zone that set it with its temperature - `current` (the zone
+    /// just read) where it is among those at the highest, so one zone
+    /// alone is always named as before; else the first of them. None
+    /// before any zone has spoken.
+    pub fn result(&self, current: &str) -> Option<(Option<u64>, &str, u64)> {
+        let highest = self.zones.iter().map(|(_, want, _)| *want).max()?;
+        let at = |(zone, want, _): &&(String, Option<u64>, u64)| *want == highest && zone == current;
+        let entry = self.zones.iter().find(at).or_else(|| self.zones.iter().find(|(_, want, _)| *want == highest))?;
+        Some((highest, entry.0.as_str(), entry.2))
     }
 }
 
@@ -589,9 +711,10 @@ mod tests {
     fn the_fan_is_switched_through_its_power_resource() {
         let mut aml = loaded(WARM);
         assert_eq!(fan_on(&mut aml, "\\_SB_.FAN0", &mut Nothing), Some(false));
-        assert_eq!(set_fan(&mut aml, "\\_SB_.FAN0", true, &mut Nothing).as_deref(), Ok("\\_SB_.PFAN._ON_"));
+        let holders = &mut PowerHolders::default();
+        assert_eq!(set_fan(&mut aml, "\\_SB_.FAN0", true, holders, &mut Nothing).as_deref(), Ok("\\_SB_.PFAN._ON_"));
         assert_eq!(fan_on(&mut aml, "\\_SB_.FAN0", &mut Nothing), Some(true));
-        set_fan(&mut aml, "\\_SB_.FAN0", false, &mut Nothing).unwrap();
+        set_fan(&mut aml, "\\_SB_.FAN0", false, holders, &mut Nothing).unwrap();
         assert_eq!(fan_on(&mut aml, "\\_SB_.FAN0", &mut Nothing), Some(false));
     }
 
