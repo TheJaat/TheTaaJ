@@ -42,12 +42,12 @@ None found in what was there before. An independent review of this branch before
 ## Tests
 
 - servicefile host tests: config.rs's 4 (both kinds of function, Intel's bridge and not AMD's, the range's limits and errors, signs refused, a condition, the grant required, the message encoded and decoded), and the parser's limit of 4 lines.
-- To come, after full-1220's run (nothing may be compiled during it):
-  - the host tests;
-  - prt64-test (q35): init's lines `[init] power: a configuration window on 00:1f.0, 0x60-0x63` and `..., 0x68-0x6b`, and the kernel's;
-  - boot64: on QEMU's i440fx the PIIX3 (00:01.0) is an Intel ISA bridge too, with its PIRQ registers at 0x60-0x63, so that window is made and logged; 00:1f.0 doesn't exist there, so there's no second window;
-  - aarch64: no ISA bridge, so no window and no change.
+- On main 9365f7a59 (TheKernel 48f0b98) merged in, 2026-12-19, each alone:
+  - servicefile: 35 host tests passed. Its doctests failed first: config.rs's grammar line, indented in the module's docs, was taken for Rust. It's a `text` block now, and they pass;
+  - prt64-test (q35) passed. The ICH9 at 00:1f.0 got both windows: `[device] 00:1f.0: configuration window 0x60-0x63 made, by init (49)`, `[init] power: a configuration window on 00:1f.0, 0x60-0x63`, and the same for 0x68-0x6b;
+  - boot64-test passed. On i440fx the PIIX3 (00:01.0) got 0x60-0x63; 00:1f.0 doesn't exist there, so no second window and no line for it;
+  - aarch64-test passed: no ISA bridge, no window.
 
 ## Testing note
 
-- To come (above). Until power reads the channel, the windows wait in it unread; a restart takes them back.
+- All above passed. Until power reads the channel, the windows wait in it unread; a restart takes them back.
