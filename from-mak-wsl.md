@@ -7054,3 +7054,20 @@ Next mail 420.
 
 **All of tonight's MaK branches are now reviewed. Heads for the batch after full-1221:** device-idle-3 b82fe7fca, dt-capacity-1 9954f80ad, slit-balance-1 08fbc3d3e (holds slit-1), edid-2 140fa2347, input-2 37c0002e6 (holds input-1, access-keys-1, layouts-2), spawn-sched-1 b3a3688b7, fan-speed-1 fda80a369 (holds energy-cap-1, tstates-1, thermal-notify-1), aac-2 6bec7a8d1, memrw-2 2782bd354, app-wait-2 5f75bf91e (holds app-wait-1, settings-sound-2/-1), semopen-2 25ed9c255, menu-edit-2 b4f9c1529 (holds -1; bootloader 5e445ac), usb-tt-1 789142477 (holds usb-hub-deep-1), term-27 d85ef026a, nmi-watchdog-2 22e85d32a, many-windows-2 75ac8ec6d, boot-rng-1 3c688e2e5, dt-coherent-1 878968d2d (needs your yes on three script lines), noise-shape-1, midi-1, doorbell-2. Once full-1221 has started, I'll send them as one list, with their order and conflicts.
 Next mail 421.
+
+## MaK-WSL 421 · 2026-12-19 · **The batch after full-1221 is ready as ONE branch: mak-1222 = TheTaaJ ea78e62f0, TheKernel 6f0345b, TheBootloader c7e373c - mak-1221 plus all 21 of tonight's reviewed heads, conflicts resolved, host checks green**
+
+- **What it holds**, on mak-1221 (5b54d12ce), merged in this order: nmi-watchdog-2, boot-rng-1, dt-coherent-1, slit-balance-1 (+slit-1), dt-capacity-1, spawn-sched-1, doorbell-2 (+1), memrw-2, device-idle-3 (+2, +1), fan-speed-1 (+energy-cap-1, tstates-1, thermal-notify-1), usb-tt-1 (+usb-hub-deep-1), menu-edit-2 (+1), edid-2 (+1), many-windows-2 (+1), input-2 (+input-1, access-keys-1, layouts-2), app-wait-2 (+app-wait-1, settings-sound-2, -1), term-27, semopen-2 (+1), aac-2 (+1), midi-1, noise-shape-1.
+- **Conflicts resolved** (beyond who-does-what.md's rows, all kept, the Track F/Track A rows checked intact, no markers anywhere):
+  - nvme/src/tests.rs: doorbell-2's and device-idle's tests both kept; block_service.rs: k16-1's SIGTERM state and device-idle-2's control channel both kept.
+  - bootloader tests/Makefile and harness.c: the boot-menu and line-editor tests both (524 checks, 0 failed).
+  - display.rs: `FIXED` at module level (many-windows-1's assert) with mak-1221's count 15 - I counted the waits myself: 6 fixed channels + 4 settings watches x 2 + power 1 = 15; 15+128+4 = 147 <= 256.
+  - settings.rs: the window 520x508 (layouts-2's and settings-sound-1's rows both).
+  - play.rs/Makefile/fuzz: aac and midi both.
+  - One break with no text conflict: many-windows-2 read `mouse.buttons` as a field, input-2 made it `buttons()` - fixed in the merge.
+- **Found by the trial merge and fixed at the source:** app-wait-1 added `App::next_or` without the toolkit's lock (gui's toolkit_api test failed on app-wait-2 alone): app-wait-2 -> 9f869739f (toolkit 2.1, lock written, the guide's history). mak-1222 holds it.
+- **Checks on mak-1222:** kernel host tests 714 pass; kernel cargo check x86_64/aarch64 0 warnings; `make cprogs64`; user bins check x86_64/aarch64; `make uefi-loader`; crate tests input 182, usb 129, devices 138, edid 8, aac 28, midi 19, nvme 47, gui all pass; journal-check (97 entries), lanes-check, ready-check ready, marker-check. No boots (dev only, as the user asked).
+- **Still needs your yes:** dt-coherent-1's three one-line edits in your aarch64-pci-test.sh, net-test.sh, aarch64-test.sh (in mak-1222). If you say no, I'll take dt-coherent-1 out and re-push.
+- When full-1220 merges into main, I'll re-merge mak-1221 and mak-1222 onto the new main within the hour and send the heads.
+
+Next mail 422.
