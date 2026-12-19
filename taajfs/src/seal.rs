@@ -714,6 +714,16 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         Ok(sealed)
     }
 
+    /// The user slot block checked (`check_user_slots`), and each copy's
+    /// MAC under the volume's key too: None on a volume without user
+    /// slots. A slot change not yet committed is not on the disk, and
+    /// not checked.
+    pub fn check_user_slots(&mut self) -> Option<SlotsReport> {
+        self.users.as_ref()?;
+        let super_key = self.super_key;
+        check_slots(&mut self.inner, &mut self.crypto, Some(&super_key))
+    }
+
     /// Whether the volume's master key is opened by users' passwords.
     pub fn has_user_slots(&self) -> bool {
         self.users.is_some()
@@ -1532,6 +1542,152 @@ pub fn holds_user_slots<D: BlockDevice>(device: &mut D) -> bool {
         Ok((blocks, encrypted)) => (0..2).any(|s| encrypted[s] && binding_of(&blocks[s]).is_some()),
         Err(_) => false,
     }
+}
+
+/// What `tfstool fsck` finds of a volume's user slot block (K109).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotsReport {
+    /// What superblocks A and B name, as they say it (None: neither a
+    /// user-slot superblock nor a binding that reads).
+    pub bindings: [Option<Binding>; 2],
+    /// Which superblock is the newest (by its generation): its copy is
+    /// the one every log-in reads.
+    pub newest: usize,
+    /// The slots in the newest superblock's copy (0 if it does not read).
+    pub slots: usize,
+    /// Whether the copies' MACs were checked: only with the volume open.
+    pub macs_checked: bool,
+    /// Every problem, in words, each naming the superblock it is under.
+    pub problems: Vec<String>,
+    /// What was not checked, and why (not problems).
+    pub notes: Vec<String>,
+}
+
+impl SlotsReport {
+    pub fn is_clean(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+/// The user slot block of the volume on `device` checked with no key
+/// (K109, `tfstool fsck`): None if no superblock is a user-slot one.
+/// For each valid encrypted superblock: key slot 1 named `users` and
+/// FEATURE_USER_SLOTS together; its binding reads; its two places are
+/// the two blocks after its seal tree, on the device; the copy at the
+/// current place has the BLAKE2b and generation the binding says, and
+/// is a slot block (`slots::check_block`). Across the two: the older
+/// superblock names the same copy or an older one at the other place
+/// (what a cut during a slot change falls back to). Every superblock's
+/// copy is checked, not only the newest's: the older one's is the
+/// fallback (TheJat-WSL 177) - but not an older superblock from before a
+/// resize (a note says so), whose copy may be cut off with the device.
+/// The MACs need the key: `Sealed::check_user_slots`.
+pub fn check_user_slots<D: BlockDevice, C: Crypto>(device: &mut D, crypto: &mut C) -> Option<SlotsReport> {
+    check_slots(device, crypto, None)
+}
+
+fn check_slots<D: BlockDevice, C: Crypto>(device: &mut D, crypto: &mut C, super_key: Option<&[u8; 32]>) -> Option<SlotsReport> {
+    let (blocks, encrypted) = read_heads(device).ok()?;
+    let letter = |s: usize| if s == 0 { 'A' } else { 'B' };
+    let named_users = |block: &[u8]| {
+        let name = &block[SLOTS_AT..SLOTS_AT + KEY_NAME_MAX];
+        let length = name.iter().position(|&b| b == 0).unwrap_or(KEY_NAME_MAX);
+        &name[..length] == USERS_KEY_NAME.as_bytes()
+    };
+    let featured = |block: &[u8]| Superblock::parse(block).features() & FEATURE_USER_SLOTS != 0;
+    let users: Vec<usize> = (0..2).filter(|&s| encrypted[s] && (named_users(&blocks[s]) || featured(&blocks[s]))).collect();
+    if users.is_empty() {
+        return None;
+    }
+    let mut problems = Vec::new();
+    let mut notes = Vec::new();
+    let device_blocks = device.blocks();
+    let generation = |s: usize| Superblock::parse(&blocks[s]).generation;
+    let newest = if users.len() == 2 { usize::from(generation(1) > generation(0)) } else { users[0] };
+    let mut bindings = [None, None];
+    let mut slots_in = [None, None];
+    for s in 0..2 {
+        if !encrypted[s] {
+            continue;
+        }
+        let block = &blocks[s];
+        let x = letter(s);
+        match (named_users(block), featured(block)) {
+            (true, true) => {}
+            (false, false) => {
+                problems.push(alloc::format!("superblock {x} names no slot block, but the other superblock does"));
+                continue;
+            }
+            (true, false) => problems.push(alloc::format!("superblock {x}: its key slot 1 is the users', but it lacks the user-slots feature")),
+            (false, true) => problems.push(alloc::format!("superblock {x}: it has the user-slots feature, but its key slot 1 is not the users'")),
+        }
+        let Some(binding) = Binding::from_bytes(block[SLOTS_AT + KEY_NAME_MAX..SLOTS_AT + SLOT_SIZE].try_into().expect("72 bytes")) else {
+            problems.push(alloc::format!("superblock {x}: its binding of the slot block does not read (a current place past 1, one place twice, or spare bytes set)"));
+            continue;
+        };
+        bindings[s] = Some(binding);
+        let sb = Superblock::parse(block);
+        let copies = if block[HEADER_AT] == 1 { 1 } else { block[COPIES_AT] };
+        if (1..=SEAL_COPIES).contains(&copies) {
+            let first = u64::from(sb.total_blocks) + u64::from(copies) * copy_blocks(sb.total_blocks);
+            if binding.places != [first, first + 1] {
+                problems.push(alloc::format!(
+                    "superblock {x}: the slot block's places are {} and {}, not the two blocks after the seal tree ({first} and {})",
+                    binding.places[0],
+                    binding.places[1],
+                    first + 1
+                ));
+            }
+        }
+        if s != newest && sb.total_blocks != Superblock::parse(&blocks[newest]).total_blocks {
+            // From before a resize: its volume and seal tree are not the
+            // device's now (a shrunk image is cut short past the new end),
+            // so its copy is no fallback. The next commit replaces it.
+            notes.push(alloc::format!("superblock {x} is from before a resize ({} blocks, now {}): its copy is not checked", sb.total_blocks, Superblock::parse(&blocks[newest]).total_blocks));
+            continue;
+        }
+        let place = binding.place();
+        if device_blocks.is_some_and(|n| place >= u64::from(n)) || u32::try_from(place).is_err() {
+            problems.push(alloc::format!("superblock {x}: its slot block copy at {place} is past the device's end"));
+            continue;
+        }
+        let mut copy = empty_block();
+        if let Err(error) = device.read_block(place as u32, &mut copy) {
+            problems.push(alloc::format!("superblock {x}: its slot block copy at {place} does not read: {error}"));
+            continue;
+        }
+        if slots::hash(crypto, &copy) != binding.hash {
+            problems.push(alloc::format!("superblock {x}: the copy at {place} is not the one it names (its BLAKE2b differs)"));
+            continue;
+        }
+        let (parsed, found) = slots::check_block(&copy);
+        for why in found {
+            problems.push(alloc::format!("superblock {x}: the copy at {place}: {why}"));
+        }
+        let Some(parsed) = parsed else { continue };
+        if parsed.generation != binding.generation {
+            problems.push(alloc::format!("superblock {x}: the copy at {place} is generation {}, not the {} it names", parsed.generation, binding.generation));
+        }
+        if let Some(key) = super_key {
+            if !slots::mac_holds(crypto, key, &copy) {
+                problems.push(alloc::format!("superblock {x}: the copy at {place}: its MAC does not hold under the volume's key"));
+            }
+        }
+        slots_in[s] = Some(parsed.slots.len());
+    }
+    if let (Some(new), Some(old)) = (bindings[newest], bindings[1 - newest]) {
+        let (n, o) = (letter(newest), letter(1 - newest));
+        if new.places != old.places {
+            // A resize between them: each names its own places, checked above.
+        } else if old.generation > new.generation {
+            problems.push(alloc::format!("superblock {o}, the older, names a newer slot block (generation {}) than {n} (generation {})", old.generation, new.generation));
+        } else if old.generation == new.generation && old != new {
+            problems.push(alloc::format!("superblocks {n} and {o} name generation {} differently", new.generation));
+        } else if old.generation < new.generation && old.current == new.current {
+            problems.push(alloc::format!("superblocks {n} and {o} name two generations at one place: the older's copy was written over"));
+        }
+    }
+    Some(SlotsReport { bindings, newest, slots: slots_in[newest].unwrap_or(0), macs_checked: super_key.is_some(), problems, notes })
 }
 
 /// Both superblocks read, and which are an encrypted volume's.
