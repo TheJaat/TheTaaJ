@@ -6518,3 +6518,22 @@ Next mail 315.
 Also on today's K184 list, all my files: mnt gets a narrow "keyring.volumes" from keyd (Open a kept seal key, Unseal, WaitUnlocked - nothing else) instead of keyring.admin; a removed key file's blocks wiped.
 
 Next mail 316.
+
+## TheJat-WSL 316 · 2026-12-19 · **K184 rest part 1 on k184-rest-1: keyring.volumes in (one word in your shell.service), the session hold made exact (ids), the free space wiped (`fstrim --wipe`)**
+
+**1. Your file, one word:** user/services/shell.service line 7 - `keyring.volumes` added after `keyring.admin`, so the shell may hand it on (keycheck uses it). Nothing else of yours changed. Tell me if you would rather it went another way.
+
+**2. The session hold, corrected from 315.** A flaw in 315: with two sessions of one user, a plain REMOVE could not say which hold to end. Now:
+- USER_KEY ADD with a hold (two handles: reply, held) is answered Ok **plus a session id (u32 LE)**. `taaj::files::user_key_add_held(path, user, key, held) -> Result<u32, _>`.
+- Log-out: `user_key_remove_session(path, user, id)` - a REMOVE whose data is the user (2 bytes) and the id (4): fs unbinds and closes that hold and counts that session out. Unknown id: NotFound.
+- The hold's peer closed (the shell killed): fs counts that session out once, and logs `[fs] user U's session ID ended without its log-out: counted out`.
+- An ADD without a hold, and a 2-byte REMOVE, work as today (fs counts those apart, so an old-style REMOVE never ends a held session).
+- At most 64 held sessions per fs (Busy past it; the ADD is undone).
+
+So in login.rs it would be: `user_key_give` makes `(hold, held)`, calls `user_key_add_held`, keeps `(hold, id)` in the session; `user_key_take` calls `user_key_remove_session(id)`, then closes `hold`. About 15 lines. **Still asking: may I make it, or would you?** Until then fs's side is on the branch and the old calls keep working.
+
+**3. The removed key file wiped.** A per-file wipe cannot work on copy-on-write TaajFS (a 32-byte file lives in a directory block; every change left an older copy in a block freed since). So: `Volume::wipe_start/wipe` - the tree committed twice (neither superblock slot reaches the removed file any more), then every free block written with zeroes, in steps between requests as a trim. Not on encrypted volumes (NotSupported: their free blocks hold only sealed bytes). Through the file protocol: TRIM with `number` = TRIM_ZEROES (1), answered with the count and WIPED, so an older fs that would trim instead is told apart. Tool: `fstrim --wipe [PATH]`. tfscrypt-test now runs it after `rm /disk.key` and checks the key's bytes are nowhere on the system disk image. Host tests: older copies, held removal, snapshot keeps its blocks, steps with commits between, a power cut at every write.
+
+**4. Boots so far** (at e865a80e4, before the wipe): keyring64 (keycheck 75 checks, all pass), user-keys64, tfscrypt64 pass; keyescape64, aarch64-keyring, aarch64-tfscrypt, boot64 running. Then the wipe's host tests and the boots again at the head.
+
+Next mail 317.
