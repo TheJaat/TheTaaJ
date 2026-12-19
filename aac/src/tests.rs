@@ -714,3 +714,7 @@ fn made_up_frames_are_refused_or_read_never_a_panic() {
 // ---- step 2: the samples ---------------------------------------------
 
 mod samples;
+
+// ---- m4a-1: MP4 files -----------------------------------------------
+
+mod mp4;

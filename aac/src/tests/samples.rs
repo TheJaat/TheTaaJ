@@ -339,7 +339,7 @@ fn one_line(line: usize, value: i16, window_shape: u8) -> Vec<u8> {
 }
 
 /// The strongest of the DFT's bins, by magnitude, in `x`.
-fn dominant_bin(x: &[f64]) -> usize {
+pub(super) fn dominant_bin(x: &[f64]) -> usize {
     let n = x.len();
     (1..n / 2)
         .max_by(|&a, &b| {
@@ -361,7 +361,7 @@ fn dominant_bin(x: &[f64]) -> usize {
 /// `cycles` per 4096 samples (so a 4096-sample DFT has it in one bin),
 /// each 2048-sample frame windowed with the long sine window, its MDCT
 /// quantized with every band in book 11 at scalefactor 140.
-fn tone_plans(cycles: usize, amplitude: f64, frames: usize) -> (Vec<f64>, Vec<Plan>) {
+pub(super) fn tone_plans(cycles: usize, amplitude: f64, frames: usize) -> (Vec<f64>, Vec<Plan>) {
     let (long, _) = tables::bands(4).unwrap();
     let x: Vec<f64> = (0..1024 * (frames + 1)).map(|i| amplitude * (2.0 * PI * (cycles * i) as f64 / 4096.0).sin()).collect();
     let win = long_window(ONLY_LONG, SINE, SINE);

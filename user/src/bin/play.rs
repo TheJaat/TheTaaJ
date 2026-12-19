@@ -3,7 +3,11 @@
 //! and AAC K238). AAC (the `aac` crate, aac-2): AAC-LC in ADTS frames
 //! (`.aac`), known by the ADTS sync (layer 0, where MP3's is 1-3) or an
 //! ID3v2 tag before it; one to six channels and 7.1, 8-96 kHz; a
-//! damaged frame plays as silence and the next sync is found. MP3 (the `mp3` crate, k238-3): MPEG-1, 2 and 2.5 Layer III,
+//! damaged frame plays as silence and the next sync is found. AAC in
+//! MP4 (`.m4a`, m4a-1): known by `ftyp` at byte 4; the file is gathered
+//! whole (at most `MP4_FILE_MOST`: its index, `moov`, may come after
+//! the samples), then its first audio track's samples are decoded one
+//! by one (`aac::mp4`), its edit's encoder delay skipped. MP3 (the `mp3` crate, k238-3): MPEG-1, 2 and 2.5 Layer III,
 //! known by its frame sync or an ID3v2 tag before it (stepped over, as
 //! a tag before FLAC is), LAME's gapless delay and padding trimmed; a
 //! damaged frame plays as silence, as the decoder makes it. Vorbis
@@ -387,6 +391,88 @@ fn adts_sync(bytes: &[u8]) -> bool {
     matches!(bytes, [0xFF, b, ..] if b & 0xF6 == 0xF0)
 }
 
+/// The most of an MP4 file gathered before it plays (m4a-1): as
+/// `player`'s FILE_MAX. Its `moov` (the index of where each sample is)
+/// may come after the samples, so it is read whole; 32 MiB is over half
+/// an hour of AAC at 128 kbit/s.
+const MP4_FILE_MOST: usize = 32 << 20;
+
+/// How an MP4 file played: frames, rate, channels, damaged samples, and
+/// whether the file ended before its samples did.
+struct Mp4Played {
+    frames: u64,
+    rate: u32,
+    channels: usize,
+    damaged: u64,
+    cut: bool,
+}
+
+/// An MP4 (`.m4a`) file, all of it: its first audio track's AAC samples
+/// decoded through `Stream::decode_raw`, the channels put in the WAVE
+/// order as for ADTS. A sample that does not decode plays as silence;
+/// the sample tables running out, or past the file, end the playing.
+fn play_mp4(card: &Audio, file: &[u8]) -> Result<Mp4Played, State> {
+    let track = aac::mp4::read(file).map_err(|why| State::Failed(why.describe()))?;
+    match track.object_type {
+        // MPEG-4 audio, and MPEG-2 AAC (Main, LC, SSR: the config says
+        // which, and only LC is decoded).
+        0x40 | 0x66..=0x68 => {}
+        0x69 | 0x6B => return Err(State::Failed("MP3 in an MP4 file (only AAC is played from one)")),
+        _ => return Err(State::Failed("an MP4 audio track that is not AAC")),
+    }
+    let config = aac::config::read(track.specific).map_err(|why| State::Failed(why.describe()))?;
+    let channels = aac::channels(config.channels_config);
+    let rate = aac::tables::RATES.get(usize::from(config.rate_index)).copied().ok_or(State::Failed("a reserved sampling rate index"))?;
+    if track.samples == 0 {
+        return Err(State::Failed("an MP4 audio track with no samples"));
+    }
+    let kept = start_ogg(card, rate, channels).map_err(State::CardFailed)?;
+    let order = aac_to_wave_order(channels);
+    // The edit's start (the encoder's delay) in the track's timescale,
+    // as frames at the decoded rate.
+    let mut skip = (u128::from(track.skip) * u128::from(rate) / u128::from(track.timescale)).min(u128::from(u64::MAX)) as u64;
+    let mut stream = aac::Stream::new();
+    let (mut decoded, mut out) = (Vec::new(), Vec::new());
+    let mut played = Mp4Played { frames: 0, rate, channels, damaged: 0, cut: false };
+    let mut any = false;
+    for sample in track.samples() {
+        let Ok(sample) = sample else {
+            played.cut = true;
+            break;
+        };
+        decoded.clear();
+        match stream.decode_raw(&config, track.bytes(sample), &mut decoded) {
+            Ok(()) => any = true,
+            Err(aac::Error::Unsupported(what)) if !any => return Err(State::Failed(what)),
+            Err(_) => {
+                played.damaged += 1;
+                decoded.clear();
+                decoded.resize(1024 * channels, 0);
+            }
+        }
+        for frame in decoded.chunks(channels) {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            for &from in &order[..kept] {
+                out.extend_from_slice(&frame[from].to_le_bytes());
+            }
+            played.frames += 1;
+        }
+        let whole = out.len() - out.len() % SAMPLES_MAX;
+        if whole > 0 {
+            card.samples(&out[..whole]).map_err(State::CardFailed)?;
+            out.drain(..whole);
+        }
+    }
+    card.samples(&out).map_err(State::CardFailed)?;
+    if !any {
+        return Err(State::Failed("no AAC sample in it that decodes"));
+    }
+    Ok(played)
+}
+
 /// An Ogg Vorbis file being played (k238-3).
 struct Vorbis {
     decoder: vorbis::Decoder,
@@ -537,6 +623,8 @@ enum State {
     Tag { skip: u64, next: Vec<u8> },
     Mp3(alloc::boxed::Box<Mp3>),
     Aac(alloc::boxed::Box<Aac>),
+    /// An MP4 file, gathered whole (m4a-1).
+    Mp4(Vec<u8>),
     Done,
     Failed(&'static str),
     CardFailed(AudioError),
@@ -582,6 +670,10 @@ fn main() -> i64 {
                 state = State::Mp3(alloc::boxed::Box::new(Mp3 { decoder: mp3::Decoder::new(), pending: Vec::new(), decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, frames: 0, damaged: 0 }));
             } else if bytes.is_empty() && adts_sync(piece) {
                 state = State::Aac(alloc::boxed::Box::new(Aac::new(Vec::new())));
+            } else if bytes.is_empty() && piece.get(4..8) == Some(b"ftyp") {
+                // An MP4 file (m4a-1): its first box is `ftyp` (M4A,
+                // mp42, isom, ... - what is in it decides).
+                state = State::Mp4(Vec::new());
             } else if bytes.is_empty() && piece.starts_with(b"OggS") {
                 // An Ogg file: Opus, if its first page says OpusHead;
                 // else Vorbis (k238-3).
@@ -615,6 +707,16 @@ fn main() -> i64 {
             m.pending.extend_from_slice(piece);
             if let Err(failed) = m.pump(&card, false) {
                 state = failed;
+            }
+            return;
+        }
+        if let State::Mp4(file) = &mut state {
+            if file.len() + piece.len() > MP4_FILE_MOST {
+                state = State::Failed("an MP4 file bigger than 32 MiB");
+            } else if file.try_reserve(piece.len()).is_err() {
+                state = State::Failed("not enough memory to hold the MP4 file");
+            } else {
+                file.extend_from_slice(piece);
             }
             return;
         }
@@ -816,6 +918,17 @@ fn main() -> i64 {
             Err(failed) => state = failed,
         }
     }
+    // An MP4 file: all of it here, played now.
+    let mut mp4_played = None;
+    if let State::Mp4(file) = &state {
+        match play_mp4(&card, file) {
+            Ok(played) => {
+                mp4_played = Some(played);
+                state = State::Done;
+            }
+            Err(failed) => state = failed,
+        }
+    }
     // A Vorbis file: what is left of it.
     let mut vorbis_played = None;
     if let State::Vorbis(v) = &mut state {
@@ -873,7 +986,7 @@ fn main() -> i64 {
             eprintln!("play: {}", why.describe());
             return 1;
         }
-        State::Samples { .. } | State::Flac(_) | State::Opus(_) | State::Vorbis(_) | State::Mp3(_) | State::Aac(_) => unreachable!(),
+        State::Samples { .. } | State::Flac(_) | State::Opus(_) | State::Vorbis(_) | State::Mp3(_) | State::Aac(_) | State::Mp4(_) => unreachable!(),
     }
     if let Err(why) = card.drain() {
         eprintln!("play: {}", why.describe());
@@ -889,6 +1002,13 @@ fn main() -> i64 {
         let rate = u64::from(rate);
         let damaged = if damaged > 0 { alloc::format!(", {damaged} damaged frame(s) played as silence") } else { alloc::string::String::new() };
         println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), AAC-LC{damaged}, played", (frames * 1000 + rate / 2) / rate);
+        return 0;
+    }
+    if let Some(Mp4Played { frames, rate, channels, damaged, cut }) = mp4_played {
+        let rate = u64::from(rate);
+        let damaged = if damaged > 0 { alloc::format!(", {damaged} damaged frame(s) played as silence") } else { alloc::string::String::new() };
+        let cut = if cut { ", cut short" } else { "" };
+        println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), AAC-LC (MP4){damaged}{cut}, played", (frames * 1000 + rate / 2) / rate);
         return 0;
     }
     if let Some((frames, rate, channels)) = vorbis_played {
