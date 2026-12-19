@@ -571,6 +571,47 @@ static void *sched_seen(void *unused)
     seen_runs++;
     return NULL;
 }
+
+/* threads-sched-2: a thread waiting at pthread_create's gate blocks
+ * every signal. The sender sends SIGUSR1 to the process again and
+ * again, blocking it itself, while the main thread - which takes it -
+ * makes threads pthread_create refuses (EPERM): each waits at its gate
+ * and is dropped, never the program's. The handler must run on the main
+ * thread only; on any other, it ran on a gated thread. */
+static pthread_t gated_main;
+static int gated_stop, gated_handled, gated_wrong;
+static sigset_t gated_seen_mask;
+
+static void gated_handler(int signal)
+{
+    (void)signal;
+    __atomic_fetch_add(&gated_handled, 1, __ATOMIC_SEQ_CST);
+    if (!pthread_equal(pthread_self(), gated_main))
+        __atomic_fetch_add(&gated_wrong, 1, __ATOMIC_SEQ_CST);
+}
+
+static void *gated_sender(void *unused)
+{
+    (void)unused;
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+    while (!__atomic_load_n(&gated_stop, __ATOMIC_SEQ_CST)) {
+        kill(getpid(), SIGUSR1);
+        usleep(500);
+    }
+    return NULL;
+}
+
+/* A thread let go at its gate: the mask it starts its function with. */
+static void *gated_mask_seen(void *unused)
+{
+    (void)unused;
+    pthread_sigmask(SIG_BLOCK, NULL, &gated_seen_mask);
+    return NULL;
+}
+
 static void scheduling(void)
 {
     errno = 0;
@@ -686,6 +727,46 @@ static void scheduling(void)
               && pthread_join(thread, NULL) == 0 && seen_policy == SCHED_OTHER && seen_priority == 0,
           "pthread_create with SCHED_OTHER 0: the thread sees SCHED_OTHER, 0");
     check(seen_runs == 1, "pthread_create: the refused threads ran nothing");
+
+    /* threads-sched-2: let go, a gated thread has its creator's mask
+     * (SIGUSR2 blocked, SIGUSR1 not), not the every-signal one it
+     * waited with. */
+    sigset_t usr2, before;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, &before);
+    sigemptyset(&gated_seen_mask);
+    check(pthread_create(&thread, &attr, gated_mask_seen, NULL) == 0 && pthread_join(thread, NULL) == 0
+              && sigismember(&gated_seen_mask, SIGUSR2) && !sigismember(&gated_seen_mask, SIGUSR1)
+              && !sigismember(&gated_seen_mask, SIGTERM),
+          "a gated thread starts with its creator's mask");
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+
+    /* And while it waits, no handler runs on it (`gated_handler`). */
+    struct sched_param high = {50};
+    pthread_t sender;
+    gated_main = pthread_self();
+    gated_stop = gated_handled = gated_wrong = 0;
+    signal(SIGUSR1, gated_handler);
+    int refused = 0;
+    if (pthread_attr_setschedpolicy(&attr, SCHED_RR) == 0 && pthread_attr_setschedparam(&attr, &high) == 0
+        && pthread_create(&sender, NULL, gated_sender, NULL) == 0) {
+        for (int i = 0; i < 20; i++)
+            refused += pthread_create(&thread, &attr, sched_seen, NULL) == EPERM;
+        long long until = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+        while (__atomic_load_n(&gated_handled, __ATOMIC_SEQ_CST) == 0 && now_ns(CLOCK_MONOTONIC) < until)
+            usleep(1000);
+        __atomic_store_n(&gated_stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(sender, NULL);
+    }
+    /* Ignored a moment first: a SIGUSR1 still on its way must not end
+     * the program once it is back at its default. */
+    signal(SIGUSR1, SIG_IGN);
+    usleep(20000);
+    signal(SIGUSR1, SIG_DFL);
+    check(refused == 20 && __atomic_load_n(&gated_handled, __ATOMIC_SEQ_CST) > 0
+              && __atomic_load_n(&gated_wrong, __ATOMIC_SEQ_CST) == 0 && seen_runs == 1,
+          "a process signal sent while threads wait at the gate: handled, never on them");
     pthread_attr_destroy(&attr);
 
     /* mlock and friends: nothing is paged out, so arguments only. */

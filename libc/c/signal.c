@@ -273,10 +273,26 @@ void __taaj_signal_inherit(uint64_t mask, uint64_t ignored)
 }
 
 /* pthread_create, before the thread starts: a slot for it, with the
- * creating thread's mask (POSIX). -1 if every slot is taken. */
-int __taaj_signal_thread_new(void)
+ * creating thread's mask (POSIX). -1 if every slot is taken.
+ *
+ * `hold` non-null: the thread starts at threads.rs's gate, waiting for
+ * its creator to give it its scheduling policy (threads-sched-1). It
+ * then starts with every signal blocked, and the creator's mask, read
+ * now - at pthread_create, as POSIX has it - goes in *hold, which the
+ * thread takes as its own once let go (`__taaj_signal_thread_go`).
+ * With the creator's mask from the start, a signal sent to the process
+ * could run a handler of the program's on the thread while it waits,
+ * before its policy is set, or on a thread whose creation then fails
+ * and which never was the program's (TheJat-WSL's review, mail 302;
+ * threads-sched-2). Blocked, such a signal is handed to another thread
+ * or kept pending for the process, as for any thread blocking it. */
+int __taaj_signal_thread_new(sigset_t *hold)
 {
     sigset_t mask = load(&me()->blocked);
+    if (hold) {
+        *hold = mask;
+        mask = ~UNBLOCKABLE;
+    }
     for (int i = 1; i < SLOTS; i++) {
         uint32_t free = 0;
         if (!__atomic_compare_exchange_n(&slots[i].used, &free, 2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
@@ -293,6 +309,16 @@ int __taaj_signal_thread_new(void)
         return i;
     }
     return -1;
+}
+
+/* A thread let go at its gate (threads-sched-1): its creator's mask,
+ * kept by `__taaj_signal_thread_new`, becomes its own, and what came
+ * for it or the process while it held every signal and is not blocked
+ * now runs here (sigprocmask's deliver_pending) - before the program's
+ * start function, as a signal pending at a thread's start would. */
+void __taaj_signal_thread_go(sigset_t mask)
+{
+    sigprocmask(SIG_SETMASK, &mask, 0);
 }
 
 /* A slot pthread_create took for a thread it could not start. */
