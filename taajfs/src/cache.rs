@@ -68,6 +68,16 @@
 //!     so the share's orders hold only blocks the device has, and
 //!     making room in it never writes.
 //!
+//! A limit below what the arena holds (j115-9): the file service's
+//! cache may grow to a quarter of its memory, and gives back when the
+//! machine runs short. `set_limit` lets go of clean blocks - the data
+//! share's read once, then its protected part, then the metadata, the
+//! oldest of each first, never a block held to be written - and hands
+//! their pages to a hook (`with_discard`: the file service's
+//! MEMORY_DISCARD), so the frames go back to the machine. The share
+//! keeps its proportion of the limit. Lifted (None), the cache grows
+//! again as it is used.
+//!
 //! Every path that changes a block on the device goes through this
 //! cache, and through `remember` or `forget`: `write_block`, and the
 //! trait's `write_blocks` and `write_runs`, which come to it block by
@@ -225,8 +235,15 @@ pub struct Cache<D: BlockDevice> {
     probation: BTreeMap<u64, u32>,
     protected: BTreeMap<u64, u32>,
     capacity: usize,
-    /// The most blocks of data kept (0: none, as before cache-data-1).
+    /// The most blocks kept now: `capacity`, or less while a limit is
+    /// set (j115-9).
+    limit: usize,
+    /// The most blocks of data kept at the whole capacity (0: none, as
+    /// before cache-data-1); `share` scales it to the limit.
     data_share: usize,
+    /// What is told of slots let go by `set_limit`: the address and
+    /// length of each run of them, whose pages may be given back.
+    discard: Option<fn(*mut u8, usize)>,
     clock: u64,
     hits: u64,
     misses: u64,
@@ -253,7 +270,9 @@ impl<D: BlockDevice> Cache<D> {
             probation: BTreeMap::new(),
             protected: BTreeMap::new(),
             capacity,
+            limit: capacity,
             data_share: data_share.min(capacity),
+            discard: None,
             clock: 0,
             hits: 0,
             misses: 0,
@@ -275,10 +294,35 @@ impl<D: BlockDevice> Cache<D> {
         }
     }
 
+    /// The most blocks of data kept now: the share, in proportion to the
+    /// limit (all of it with no limit set).
+    fn share(&self) -> usize {
+        if self.limit == self.capacity {
+            self.data_share
+        } else {
+            // At most a block count times another: no overflow for any
+            // cache an arena could hold.
+            (self.data_share as u128 * self.limit as u128 / self.capacity as u128) as usize
+        }
+    }
+
     /// The most protected blocks: three quarters of the share, so that a
     /// quarter is always there for blocks read once to be read again in.
     fn protected_most(&self) -> usize {
-        self.data_share * 3 / 4
+        self.share() * 3 / 4
+    }
+
+    /// The oldest protected blocks back on probation, while the protected
+    /// part is past its bound - each keeping its time of last use: the
+    /// oldest on probation too, if not used again first.
+    fn demote_protected(&mut self) {
+        while self.protected.len() > self.protected_most() {
+            let Some((used, oldest)) = self.protected.pop_first() else { break };
+            self.probation.insert(used, oldest);
+            if let Some(entry) = self.blocks.get_mut(&oldest) {
+                entry.kind = Kind::Probation;
+            }
+        }
     }
 
     /// Block `number`, kept, used now: its entry moved to the newest
@@ -297,16 +341,7 @@ impl<D: BlockDevice> Cache<D> {
         let (now, slot) = (entry.kind, entry.slot);
         self.order_of(was).remove(&old);
         self.order_of(now).insert(clock, number);
-        if self.protected.len() > self.protected_most() {
-            if let Some((used, oldest)) = self.protected.pop_first() {
-                // Its time of last use kept: it is the oldest on
-                // probation too, if not used again first.
-                self.probation.insert(used, oldest);
-                if let Some(entry) = self.blocks.get_mut(&oldest) {
-                    entry.kind = Kind::Probation;
-                }
-            }
-        }
+        self.demote_protected();
         Some(slot)
     }
 
@@ -314,8 +349,7 @@ impl<D: BlockDevice> Cache<D> {
     /// False if none is kept. (Never held to be written: nothing to
     /// write first.)
     fn evict_data(&mut self) -> bool {
-        let oldest = self.probation.first_key_value().or_else(|| self.protected.first_key_value()).map(|(_, &number)| number);
-        match oldest {
+        match self.oldest_data() {
             Some(number) => {
                 self.forget(number);
                 true
@@ -324,13 +358,91 @@ impl<D: BlockDevice> Cache<D> {
         }
     }
 
+    /// The block of data to let go first: the oldest on probation, else
+    /// the oldest protected.
+    fn oldest_data(&self) -> Option<u32> {
+        self.probation.first_key_value().or_else(|| self.protected.first_key_value()).map(|(_, &number)| number)
+    }
+
+    /// The metadata block to let go first: the oldest not held to be
+    /// written.
+    fn oldest_clean_meta(&self) -> Option<u32> {
+        self.order.values().copied().find(|number| self.blocks.get(number).is_some_and(|entry| !entry.dirty))
+    }
+
+    /// Tells the hook (`with_discard`) of `slots`, let go: in runs of
+    /// neighbouring slots, one call a run.
+    fn discard_slots(&self, mut slots: Vec<u32>) {
+        let Some(discard) = self.discard else { return };
+        slots.sort_unstable();
+        let mut runs = slots.iter().copied().peekable();
+        while let Some(first) = runs.next() {
+            let mut last = first;
+            while runs.peek() == Some(&(last + 1)) {
+                last += 1;
+                runs.next();
+            }
+            discard(self.arena.at(first).cast(), (last - first + 1) as usize * BLOCK_SIZE);
+        }
+    }
+
+    /// At most `blocks` kept from now (Some), or as many as the cache
+    /// was made for (None) - never under one, nor over the capacity
+    /// (j115-9). Lowered, the cache lets go of clean blocks until it
+    /// holds no more than that: the data share's first (to its share of
+    /// the new limit, then further), read once before read again, then
+    /// the metadata - the oldest of each first. A block held to be
+    /// written is never let go; past the limit with nothing else to let
+    /// go, they stay. The pages of the slots let go are told to the
+    /// hook. Returns how many blocks were let go.
+    pub fn set_limit(&mut self, blocks: Option<usize>) -> usize {
+        self.limit = blocks.unwrap_or(self.capacity).clamp(1, self.capacity);
+        let mut gone = Vec::new();
+        while self.data_held() > self.share() {
+            let Some(number) = self.oldest_data() else { break };
+            gone.extend(self.forget(number));
+        }
+        self.demote_protected();
+        while self.blocks.len() > self.limit {
+            let Some(number) = self.oldest_data().or_else(|| self.oldest_clean_meta()) else { break };
+            gone.extend(self.forget(number));
+        }
+        let count = gone.len();
+        self.discard_slots(gone);
+        count
+    }
+
+    /// The most blocks kept now (`set_limit`).
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// How many blocks are kept now.
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Whether no block is kept.
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// The cache, told of slots `set_limit` lets go through `hook`: the
+    /// address and length of each run (whole blocks, block-aligned), for
+    /// their pages to be given back. Nothing in the cache reaches a slot
+    /// let go until it is taken again and written whole.
+    pub fn with_discard(mut self, hook: fn(*mut u8, usize)) -> Cache<D> {
+        self.discard = Some(hook);
+        self
+    }
+
     /// Keeps block `number` of a run just read from the device, on
     /// probation - if it can without letting go of anything but data.
     fn keep_data(&mut self, number: u32, data: &[u8]) {
-        if self.data_share == 0 || self.blocks.contains_key(&number) {
+        if self.share() == 0 || self.blocks.contains_key(&number) {
             return;
         }
-        if (self.data_held() >= self.data_share || self.blocks.len() >= self.capacity) && !self.evict_data() {
+        if (self.data_held() >= self.share() || self.blocks.len() >= self.limit) && !self.evict_data() {
             // Full of metadata and held writes: never let go for data.
             return;
         }
@@ -392,7 +504,7 @@ impl<D: BlockDevice> Cache<D> {
             return Ok(());
         }
         // Data first: the cheaper to lose, and never held to be written.
-        if self.blocks.len() >= self.capacity && !self.evict_data() {
+        if self.blocks.len() >= self.limit && !self.evict_data() {
             if self.blocks.values().all(|entry| entry.dirty) {
                 self.write_back()?;
             }
@@ -414,12 +526,13 @@ impl<D: BlockDevice> Cache<D> {
     }
 
     /// Block `number` no longer kept: its entry, its place in the order
-    /// of use, and its slot, all let go together.
-    fn forget(&mut self, number: u32) {
-        if let Some(entry) = self.blocks.remove(&number) {
-            self.order_of(entry.kind).remove(&entry.used);
-            self.arena.give(entry.slot);
-        }
+    /// of use, and its slot, all let go together. The slot, if it was
+    /// kept.
+    fn forget(&mut self, number: u32) -> Option<u32> {
+        let entry = self.blocks.remove(&number)?;
+        self.order_of(entry.kind).remove(&entry.used);
+        self.arena.give(entry.slot);
+        Some(entry.slot)
     }
 
     /// How many blocks wait to be written.
@@ -583,6 +696,14 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
 
     fn cache_counts(&self) -> Option<(u64, u64)> {
         Some(self.stats())
+    }
+
+    fn cache_held(&self) -> usize {
+        self.len()
+    }
+
+    fn cache_limit(&mut self, blocks: Option<usize>) -> usize {
+        self.set_limit(blocks)
     }
 
     fn key_block(&mut self, number: u32, user: u16) {
@@ -1062,7 +1183,7 @@ mod tests {
         }
         // cache-data-1's bounds: the share, its protected part, and no
         // block of the share held to be written.
-        assert!(cache.data_held() <= cache.data_share, "the data share overfull");
+        assert!(cache.data_held() <= cache.share(), "the data share overfull");
         assert!(cache.protected.len() <= cache.protected_most(), "the protected part overfull");
         assert!(cache.blocks.values().all(|entry| entry.kind == Kind::Meta || !entry.dirty), "a block of the data share held to be written");
         assert!(cache.blocks.len() <= cache.capacity);
@@ -1622,5 +1743,170 @@ mod tests {
         for slot in 0..taken as u32 {
             assert!(cache.arena.get(slot).iter().all(|&b| b == 0), "slot {slot} not wiped");
         }
+    }
+
+    std::thread_local! {
+        /// The runs `zeroing_discard` was told of, as (address, length).
+        static DISCARDED: core::cell::RefCell<Vec<(usize, usize)>> = const { core::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A discard hook as the file service's: the pages given back read
+    /// as zeros afterwards (MEMORY_DISCARD) - so a slot the cache still
+    /// thought it held would read back wrong - and each run noted.
+    fn zeroing_discard(start: *mut u8, length: usize) {
+        // SAFETY: the cache hands over only runs of whole slots it let
+        // go, inside its arena.
+        unsafe { core::ptr::write_bytes(start, 0, length) };
+        DISCARDED.with(|runs| runs.borrow_mut().push((start as usize, length)));
+    }
+
+    fn discarded() -> Vec<(usize, usize)> {
+        DISCARDED.with(|runs| core::mem::take(&mut *runs.borrow_mut()))
+    }
+
+    /// Every block the cache keeps is the device's, or what was written
+    /// to it here and is held.
+    fn kept_blocks_are_right(cache: &mut Cache<Counting>, held: &[(u32, Block)]) {
+        let numbers: Vec<u32> = cache.blocks.keys().copied().collect();
+        for number in numbers {
+            let mut block = empty_block();
+            cache.read_block(number, &mut block).unwrap();
+            let expected = held.iter().find(|(n, _)| *n == number).map(|(_, b)| *b).unwrap_or(cache.device.inner.blocks[number as usize]);
+            assert!(block == expected, "block {number} read back wrong");
+        }
+    }
+
+    /// j115-9: a lower limit lets go of the data share's blocks read once,
+    /// then those read again, then the metadata, the oldest first - and
+    /// never a block held to be written, which stays past the limit and
+    /// reaches the device at the flush.
+    #[test]
+    fn a_lowered_limit_lets_go_of_data_before_metadata_and_never_a_held_write() {
+        discarded();
+        let mut cache = Cache::new(numbered(64), 16).with_discard(zeroing_discard);
+        let mut block = empty_block();
+        for number in 0..4 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        let written = filled(0xee);
+        cache.write_block(5, &written).unwrap();
+        read_run(&mut cache, 10, 4);
+        read_run(&mut cache, 10, 2); // 10 and 11 read again: protected
+        consistent(&cache);
+        assert_eq!((cache.len(), cache.data_held(), cache.protected.len()), (9, 4, 2));
+
+        // Limit 6: the share at 6 is 3 (8 of 16), so 12 (probation)
+        // goes; then 13 (probation) and 10 (the oldest protected) to
+        // reach 6. The metadata and the held write stay.
+        assert_eq!(cache.set_limit(Some(6)), 3);
+        consistent(&cache);
+        let kept: Vec<u32> = cache.blocks.keys().copied().collect();
+        assert_eq!(kept, [0, 1, 2, 3, 5, 11]);
+        assert!(cache.blocks[&5].dirty);
+        kept_blocks_are_right(&mut cache, &[(5, written)]);
+
+        // Limit 2: the data first (11), then the oldest metadata - but
+        // not the held write. Limit 0 is 1: only the held write left.
+        assert_eq!(cache.set_limit(Some(2)), 4);
+        consistent(&cache);
+        assert_eq!(cache.blocks.keys().copied().collect::<Vec<_>>(), [3, 5]);
+        assert_eq!(cache.set_limit(Some(0)), 1);
+        assert_eq!(cache.limit(), 1);
+        assert_eq!(cache.blocks.keys().copied().collect::<Vec<_>>(), [5]);
+        consistent(&cache);
+        // Nothing else to let go: held writes stay past the limit. (A
+        // write that finds the cache full of held ones writes them all
+        // first, as before: so the second is written with no limit.)
+        cache.set_limit(None);
+        cache.write_block(6, &written).unwrap();
+        assert_eq!(cache.set_limit(Some(1)), 0);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.held(), 2);
+        consistent(&cache);
+
+        cache.flush().unwrap();
+        assert!(cache.device.inner.blocks[5] == written && cache.device.inner.blocks[6] == written);
+        // Every slot let go was told, and nothing kept reads as zeros.
+        let told: usize = discarded().iter().map(|&(_, length)| length / BLOCK_SIZE).sum();
+        assert_eq!(told, 3 + 4 + 1);
+        kept_blocks_are_right(&mut cache, &[]);
+        // Read again after all that: each block is the device's.
+        for number in 0..20 {
+            cache.read_block(number, &mut block).unwrap();
+            assert!(block == cache.device.inner.blocks[number as usize], "block {number} after the limits");
+        }
+        consistent(&cache);
+    }
+
+    /// The hook hears of exactly the slots let go, in runs of
+    /// neighbouring ones: a call a run, not a call a block.
+    #[test]
+    fn the_hook_is_told_of_the_slots_let_go_in_runs() {
+        discarded();
+        let mut cache = Cache::new(numbered(64), 16).with_discard(zeroing_discard);
+        let mut block = empty_block();
+        for number in 0..8 {
+            cache.read_block(number, &mut block).unwrap(); // slots 0..8, in order
+        }
+        cache.read_block(1, &mut block).unwrap();
+        cache.read_block(3, &mut block).unwrap();
+        // Oldest first: 0, 2, 4, 5, 6 go (7, 1 and 3 used last).
+        assert_eq!(cache.set_limit(Some(3)), 5);
+        let base = cache.arena.at(0) as usize;
+        let runs: Vec<(usize, usize)> = discarded().into_iter().map(|(start, length)| ((start - base) / BLOCK_SIZE, length / BLOCK_SIZE)).collect();
+        assert_eq!(runs, [(0, 1), (2, 1), (4, 3)]);
+        assert_eq!(cache.blocks.keys().copied().collect::<Vec<_>>(), [1, 3, 7]);
+        kept_blocks_are_right(&mut cache, &[]);
+        // Lifted: nothing more let go, and nothing told.
+        assert_eq!(cache.set_limit(None), 0);
+        assert!(discarded().is_empty());
+        consistent(&cache);
+    }
+
+    /// A limit stops the cache growing - metadata and data both, the
+    /// share in proportion - and lifted, it grows again to its capacity.
+    #[test]
+    fn a_limit_stops_growth_until_it_is_lifted() {
+        let mut cache = Cache::new(numbered(64), 16);
+        assert_eq!(cache.set_limit(Some(4)), 0);
+        let mut block = empty_block();
+        for number in 0..10 {
+            cache.read_block(number, &mut block).unwrap();
+            consistent(&cache);
+        }
+        assert_eq!(cache.len(), 4);
+        read_run(&mut cache, 20, 8);
+        // The share at 4 is 2 (8 of 16): metadata is never let go for data.
+        assert!(cache.data_held() <= 2);
+        assert!(cache.len() <= 4);
+        consistent(&cache);
+        assert_eq!(cache.set_limit(None), 0);
+        assert_eq!(cache.limit(), 16);
+        for number in 30..50 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        assert_eq!(cache.len(), 16);
+        consistent(&cache);
+    }
+
+    /// The share keeps its proportion of a lower limit even when the
+    /// cache is already within the limit: data past the new share goes,
+    /// the metadata stays.
+    #[test]
+    fn a_lowered_limit_keeps_the_data_share_in_proportion() {
+        let mut cache = Cache::new(numbered(64), 16);
+        let mut block = empty_block();
+        for number in 0..2 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        read_run(&mut cache, 20, 8);
+        assert_eq!((cache.len(), cache.data_held()), (10, 8));
+        // 12 of 16: within it at 10, but the share is 6 now.
+        assert_eq!(cache.set_limit(Some(12)), 2);
+        assert_eq!((cache.len(), cache.data_held()), (8, 6));
+        assert!(cache.blocks.contains_key(&0) && cache.blocks.contains_key(&1));
+        // The oldest of the run went: 20 and 21.
+        assert!(!cache.blocks.contains_key(&20) && !cache.blocks.contains_key(&21));
+        consistent(&cache);
     }
 }

@@ -1701,6 +1701,14 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
         self.inner.cache_counts()
     }
 
+    fn cache_held(&self) -> usize {
+        self.inner.cache_held()
+    }
+
+    fn cache_limit(&mut self, blocks: Option<usize>) -> usize {
+        self.inner.cache_limit(blocks)
+    }
+
     fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
         if !self.discarding || first < 2 || first.saturating_add(count) > self.total {
             return Ok(());
