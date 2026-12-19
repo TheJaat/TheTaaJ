@@ -7,10 +7,14 @@
 //! (`.aac`), known by the ADTS sync (layer 0, where MP3's is 1-3) or an
 //! ID3v2 tag before it; one to six channels and 7.1, 8-96 kHz; a
 //! damaged frame plays as silence and the next sync is found. AAC in
-//! MP4 (`.m4a`, m4a-1): known by `ftyp` at byte 4; the file is gathered
-//! whole (at most `MP4_FILE_MOST`: its index, `moov`, may come after
-//! the samples), then its first audio track's samples are decoded one
-//! by one (`aac::mp4`), its edit's encoder delay skipped. MP3 (the `mp3` crate, k238-3): MPEG-1, 2 and 2.5 Layer III,
+//! MP4 (`.m4a`, m4a-1): known by `ftyp` at byte 4 of the first piece,
+//! read before the rest; then, by reads at offsets (m4a-2), its
+//! top-level boxes' headers are read to find its index, `moov` (before
+//! or after the samples; at most `MOOV_MOST`), that is read alone, and
+//! its first audio track's samples are read from where they lie, a run
+//! of them at a time, and decoded one by one (`aac::mp4`) - however big
+//! the file, only `moov` and `RUN_MOST` bytes of it are held. The edit
+//! list's encoder delay and padding (else iTunSMPB's) are trimmed. MP3 (the `mp3` crate, k238-3): MPEG-1, 2 and 2.5 Layer III,
 //! known by its frame sync or an ID3v2 tag before it (stepped over, as
 //! a tag before FLAC is), LAME's gapless delay and padding trimmed; a
 //! damaged frame plays as silence, as the decoder makes it. Vorbis
@@ -444,11 +448,68 @@ fn adts_sync(bytes: &[u8]) -> bool {
     matches!(bytes, [0xFF, b, ..] if b & 0xF6 == 0xF0)
 }
 
-/// The most of an MP4 file gathered before it plays (m4a-1): as
-/// `player`'s FILE_MAX. Its `moov` (the index of where each sample is)
-/// may come after the samples, so it is read whole; 32 MiB is over half
-/// an hour of AAC at 128 kbit/s.
-const MP4_FILE_MOST: usize = 32 << 20;
+/// The biggest `moov` (an MP4 file's index) read (m4a-2): its sample
+/// tables are about 12 bytes a sample at most - stsz, stts and stco
+/// with a sample a chunk - so 8 MiB is some 700000 samples of 1024
+/// frames, over four hours at 44.1 kHz. (m4a-1 read the whole file, at
+/// most 32 MiB.)
+const MOOV_MOST: u64 = 8 << 20;
+
+/// The most of the file read at once for its samples (m4a-2): from the
+/// sample wanted on, so the samples after it in the chunk (and the
+/// chunks after, which writers put one after another) come with it.
+const RUN_MOST: usize = 256 << 10;
+
+/// The biggest sample read: an AAC raw data block is at most 6144 bits
+/// a channel (ISO/IEC 14496-3, 4.5.3.1), 6 KiB for 8 channels. A
+/// bigger one is damaged, played as silence, and not read.
+const SAMPLE_MOST: u32 = 64 << 10;
+
+/// An MP4 file read where its bytes are (m4a-2): `buffer` holds the
+/// file's bytes from `start`, read through `window` (READ_INTO_AT for
+/// more than a message).
+struct At<'f> {
+    file: &'f taaj::files::File,
+    window: taaj::files::ReadWindow,
+    buffer: Vec<u8>,
+    start: u64,
+}
+
+impl At<'_> {
+    /// Up to `out.len()` bytes from `offset`: fewer only at the end of
+    /// the file.
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, taaj::files::FileError> {
+        let mut got = 0;
+        while got < out.len() {
+            let n = self.file.read_at_with(offset + got as u64, &mut out[got..], &mut self.window)?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        Ok(got)
+    }
+
+    /// The `size` bytes from `offset` (`Samples` has checked they are
+    /// inside the file): from the buffer, else read into it from
+    /// `offset`, `RUN_MOST` bytes (or to `length`, the file's end).
+    /// None: the file ended sooner after all.
+    fn sample(&mut self, offset: u64, size: u32, length: u64) -> Result<Option<&[u8]>, taaj::files::FileError> {
+        let size = size as usize;
+        let have = offset >= self.start && offset - self.start + size as u64 <= self.buffer.len() as u64;
+        if !have {
+            let want = (RUN_MOST.max(size) as u64).min(length.saturating_sub(offset)) as usize;
+            let mut buffer = core::mem::take(&mut self.buffer);
+            buffer.resize(want, 0);
+            let got = self.read(offset, &mut buffer);
+            buffer.truncate(*got.as_ref().unwrap_or(&0));
+            (self.buffer, self.start) = (buffer, offset);
+            got?;
+        }
+        let from = (offset - self.start) as usize;
+        Ok(self.buffer.get(from..from + size))
+    }
+}
 
 /// How an MP4 file played: frames, rate, channels, damaged samples, and
 /// whether the file ended before its samples did.
@@ -460,12 +521,42 @@ struct Mp4Played {
     cut: bool,
 }
 
-/// An MP4 (`.m4a`) file, all of it: its first audio track's AAC samples
-/// decoded through `Stream::decode_raw`, the channels put in the WAVE
-/// order as for ADTS. A sample that does not decode plays as silence;
-/// the sample tables running out, or past the file, end the playing.
-fn play_mp4(card: &Audio, file: &[u8]) -> Result<Mp4Played, State> {
-    let track = aac::mp4::read(file).map_err(|why| State::Failed(why.describe()))?;
+/// An MP4 (`.m4a`) file, read where its bytes are (m4a-2): `moov` found
+/// and read alone, its first audio track's AAC samples read from the
+/// file as they are decoded through `Stream::decode_raw`, the channels
+/// put in the WAVE order as for ADTS. A sample that does not decode
+/// plays as silence; the sample tables running out, or past the file,
+/// end the playing. What plays is trimmed as `Audio::trim` says.
+fn play_mp4(card: &Audio, files: &taaj::files::Files, name: &str) -> Result<Mp4Played, State> {
+    let failed = |why: taaj::files::FileError| State::Failed(why.describe());
+    let file = files.open(name, taaj::files::open::READ).map_err(failed)?;
+    let length = file.stat().map_err(failed)?.1;
+    let mut at = At { file: &file, window: taaj::files::ReadWindow::new(), buffer: Vec::new(), start: 0 };
+    // The top level, a header at a time; a failed read's own reason is
+    // kept to say.
+    let mut read_failed = None;
+    let place = aac::mp4::locate_moov(length, |offset, out| match at.read(offset, out) {
+        Ok(n) => Some(n),
+        Err(why) => {
+            read_failed = Some(why);
+            None
+        }
+    });
+    let (offset, size) = match (place, read_failed) {
+        (_, Some(why)) => return Err(failed(why)),
+        (Err(why), None) => return Err(State::Failed(why.describe())),
+        (Ok(place), None) => place,
+    };
+    if size > MOOV_MOST {
+        return Err(State::Failed("an MP4 file whose index (moov) is bigger than 8 MiB"));
+    }
+    let mut moov = Vec::new();
+    moov.try_reserve_exact(size as usize).map_err(|_| State::Failed("not enough memory to hold the MP4 file's index (moov)"))?;
+    moov.resize(size as usize, 0);
+    if at.read(offset, &mut moov).map_err(failed)? < moov.len() {
+        return Err(State::Failed("an MP4 box cut short"));
+    }
+    let track = aac::mp4::read_moov(&moov, length).map_err(|why| State::Failed(why.describe()))?;
     match track.object_type {
         // MPEG-4 audio, and MPEG-2 AAC (Main, LC, SSR: the config says
         // which, and only LC is decoded).
@@ -481,20 +572,35 @@ fn play_mp4(card: &Audio, file: &[u8]) -> Result<Mp4Played, State> {
     }
     let kept = start_ogg(card, rate, channels).map_err(State::CardFailed)?;
     let order = aac_to_wave_order(channels);
-    // The edit's start (the encoder's delay) in the track's timescale,
-    // as frames at the decoded rate.
-    let mut skip = (u128::from(track.skip) * u128::from(rate) / u128::from(track.timescale)).min(u128::from(u64::MAX)) as u64;
+    // The encoder's delay and padding, as frames at the decoded rate:
+    // `skip` first, then at most `keep` (m4a-2).
+    let trim = track.trim(rate);
+    let (mut skip, keep) = (trim.skip, trim.keep.unwrap_or(u64::MAX));
     let mut stream = aac::Stream::new();
     let (mut decoded, mut out) = (Vec::new(), Vec::new());
     let mut played = Mp4Played { frames: 0, rate, channels, damaged: 0, cut: false };
     let mut any = false;
     for sample in track.samples() {
-        let Ok(sample) = sample else {
+        if played.frames >= keep {
+            break;
+        }
+        let Ok((offset, size)) = sample else {
             played.cut = true;
             break;
         };
         decoded.clear();
-        match stream.decode_raw(&config, track.bytes(sample), &mut decoded) {
+        let bytes = if size > SAMPLE_MOST {
+            Err(aac::Error::Malformed("an MP4 sample bigger than an AAC block can be"))
+        } else {
+            match at.sample(offset, size, length).map_err(failed)? {
+                Some(bytes) => stream.decode_raw(&config, bytes, &mut decoded),
+                None => {
+                    played.cut = true;
+                    break;
+                }
+            }
+        };
+        match bytes {
             Ok(()) => any = true,
             Err(aac::Error::Unsupported(what)) if !any => return Err(State::Failed(what)),
             Err(_) => {
@@ -507,6 +613,9 @@ fn play_mp4(card: &Audio, file: &[u8]) -> Result<Mp4Played, State> {
             if skip > 0 {
                 skip -= 1;
                 continue;
+            }
+            if played.frames >= keep {
+                break;
             }
             for &from in &order[..kept] {
                 out.extend_from_slice(&frame[from].to_le_bytes());
@@ -678,8 +787,9 @@ enum State {
     Tag { skip: u64, next: Vec<u8> },
     Mp3(alloc::boxed::Box<Mp3>),
     Aac(alloc::boxed::Box<Aac>),
-    /// An MP4 file, gathered whole (m4a-1).
-    Mp4(Vec<u8>),
+    /// An MP4 file, known by its first piece: read by offsets, not as
+    /// it comes (m4a-2).
+    Mp4,
     Done,
     Failed(&'static str),
     CardFailed(AudioError),
@@ -707,254 +817,259 @@ fn main() -> i64 {
     // The file's size, for a MIDI file's buffer (midi-2): asked before
     // the read, not during it. Unknown is fine: the buffer then grows.
     let midi_size = files.size(name).ok().and_then(|size| usize::try_from(size).ok());
-    let read = files.read(name, |piece| {
-        let mut piece = piece;
-        // A FLAC file, by its first bytes; an MP3 file by its frame sync
-        // (k238-3), an AAC file by ADTS's (aac-2); any may have an ID3v2
-        // tag first, stepped over
-        // here; a WAV file starts "RIFF".
-        if let State::Header(bytes) = &mut state {
-            if bytes.is_empty() && piece.starts_with(b"fLaC") {
-                state = State::FlacHeader(Vec::new());
-            } else if bytes.is_empty() && midi::smf::is_midi(piece) {
-                // Its size known, its buffer reserved at once (midi-2).
-                let mut buffer = Vec::new();
-                if let Some(size) = midi_size.filter(|&size| size <= MIDI_MOST) {
-                    buffer.reserve_exact(size);
+    // An MP4 file (m4a-1): its first box is `ftyp` (M4A, mp42, isom, ...
+    // - what is in it decides). Known by the first piece, read alone:
+    // it is then read by offsets, not all of it as it comes (m4a-2).
+    let mut mp4 = false;
+    if let Err(why) = files.read_from(name, 0, |piece| mp4 = piece.get(4..8) == Some(b"ftyp")) {
+        eprintln!("play: {name}: {}", why.describe());
+        return 1;
+    }
+    if mp4 {
+        state = State::Mp4;
+    }
+    let read = if mp4 {
+        Ok(0)
+    } else {
+        files.read(name, |piece| {
+            let mut piece = piece;
+            // A FLAC file, by its first bytes; an MP3 file by its frame sync
+            // (k238-3), an AAC file by ADTS's (aac-2); any may have an ID3v2
+            // tag first, stepped over
+            // here; a WAV file starts "RIFF".
+            if let State::Header(bytes) = &mut state {
+                if bytes.is_empty() && piece.starts_with(b"fLaC") {
+                    state = State::FlacHeader(Vec::new());
+                } else if bytes.is_empty() && midi::smf::is_midi(piece) {
+                    // Its size known, its buffer reserved at once (midi-2).
+                    let mut buffer = Vec::new();
+                    if let Some(size) = midi_size.filter(|&size| size <= MIDI_MOST) {
+                        buffer.reserve_exact(size);
+                    }
+                    state = State::Midi(buffer);
+                } else if bytes.is_empty() && piece.starts_with(b"ID3") {
+                    match id3_length(piece) {
+                        Some(skip) => state = State::Tag { skip, next: Vec::new() },
+                        None => {
+                            state = State::Failed("an ID3 tag that is not right, or a first piece too short to tell");
+                            return;
+                        }
+                    }
+                } else if bytes.is_empty() && mp3_sync(piece) {
+                    state = State::Mp3(alloc::boxed::Box::new(Mp3 { decoder: mp3::Decoder::new(), pending: Vec::new(), decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, frames: 0, damaged: 0 }));
+                } else if bytes.is_empty() && adts_sync(piece) {
+                    state = State::Aac(alloc::boxed::Box::new(Aac::new(Vec::new())));
+                } else if bytes.is_empty() && piece.get(4..8) == Some(b"ftyp") {
+                    // The first piece, looked at before, said otherwise.
+                    state = State::Failed("the file changed while it was read");
+                    return;
+                } else if bytes.is_empty() && piece.starts_with(b"OggS") {
+                    // An Ogg file: Opus, if its first page says OpusHead;
+                    // else Vorbis (k238-3).
+                    state = State::OpusHeader(Vec::new());
                 }
-                state = State::Midi(buffer);
-            } else if bytes.is_empty() && piece.starts_with(b"ID3") {
-                match id3_length(piece) {
-                    Some(skip) => state = State::Tag { skip, next: Vec::new() },
-                    None => {
-                        state = State::Failed("an ID3 tag that is not right, or a first piece too short to tell");
+            }
+            if let State::Tag { skip, next } = &mut state {
+                let stepped = (*skip).min(piece.len() as u64) as usize;
+                *skip -= stepped as u64;
+                piece = &piece[stepped..];
+                // The four bytes after the tag (`next` is shorter until then).
+                let taken = (4 - next.len()).min(piece.len());
+                next.extend_from_slice(&piece[..taken]);
+                piece = &piece[taken..];
+                if next.len() < 4 {
+                    return;
+                }
+                let start = core::mem::take(next);
+                if start.starts_with(b"fLaC") {
+                    state = State::FlacHeader(start);
+                } else if mp3_sync(&start) {
+                    state = State::Mp3(alloc::boxed::Box::new(Mp3 { decoder: mp3::Decoder::new(), pending: start, decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, frames: 0, damaged: 0 }));
+                } else if adts_sync(&start) {
+                    state = State::Aac(alloc::boxed::Box::new(Aac::new(start)));
+                } else {
+                    state = State::Failed("an ID3 tag, then neither FLAC, MP3 nor AAC");
+                    return;
+                }
+            }
+            if let State::Midi(bytes) = &mut state {
+                if bytes.len() + piece.len() > MIDI_MOST {
+                    state = State::Failed("too long for a MIDI file");
+                    return;
+                }
+                midi_room(bytes, piece.len());
+                bytes.extend_from_slice(piece);
+                return;
+            }
+            if let State::Mp3(m) = &mut state {
+                m.pending.extend_from_slice(piece);
+                if let Err(failed) = m.pump(&card, false) {
+                    state = failed;
+                }
+                return;
+            }
+            if let State::Aac(a) = &mut state {
+                a.pending.extend_from_slice(piece);
+                if let Err(failed) = a.pump(&card, false) {
+                    state = failed;
+                }
+                return;
+            }
+            if let State::OpusHeader(bytes) = &mut state {
+                if bytes.len() + piece.len() > OPUS_PENDING_MOST {
+                    state = State::Failed("its first Ogg page is too long");
+                    return;
+                }
+                bytes.extend_from_slice(piece);
+                match opus::ogg::header(bytes) {
+                    Ok(None) => return,
+                    Err(opus::Error::NotOpus) => {
+                        // The decoder knows its own first page: it is given
+                        // what came, and starts the card once its headers
+                        // are read.
+                        let pending = core::mem::take(bytes);
+                        state = State::Vorbis(alloc::boxed::Box::new(Vorbis { decoder: vorbis::Decoder::new(), pending, decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, kept: 0, frames: 0 }));
+                        piece = &[];
+                    }
+                    Err(why) => {
+                        state = State::Failed(why.describe());
                         return;
                     }
+                    Ok(Some((head, start))) => {
+                        let channels = head.channels;
+                        let kept = match start_ogg(&card, 48000, channels) {
+                            Ok(kept) => kept,
+                            Err(why) => {
+                                state = State::CardFailed(why);
+                                return;
+                            }
+                        };
+                        let stream = match opus::ogg::Stream::new(head) {
+                            Ok(stream) => stream,
+                            Err(why) => {
+                                state = State::Failed(why.describe());
+                                return;
+                            }
+                        };
+                        let pending = bytes.split_off(start);
+                        state = State::Opus(alloc::boxed::Box::new(Opus { stream, pending, decoded: Vec::new(), out: Vec::new(), channels, kept, frames: 0 }));
+                        piece = &[];
+                    }
                 }
-            } else if bytes.is_empty() && mp3_sync(piece) {
-                state = State::Mp3(alloc::boxed::Box::new(Mp3 { decoder: mp3::Decoder::new(), pending: Vec::new(), decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, frames: 0, damaged: 0 }));
-            } else if bytes.is_empty() && adts_sync(piece) {
-                state = State::Aac(alloc::boxed::Box::new(Aac::new(Vec::new())));
-            } else if bytes.is_empty() && piece.get(4..8) == Some(b"ftyp") {
-                // An MP4 file (m4a-1): its first box is `ftyp` (M4A,
-                // mp42, isom, ... - what is in it decides).
-                state = State::Mp4(Vec::new());
-            } else if bytes.is_empty() && piece.starts_with(b"OggS") {
-                // An Ogg file: Opus, if its first page says OpusHead;
-                // else Vorbis (k238-3).
-                state = State::OpusHeader(Vec::new());
             }
-        }
-        if let State::Tag { skip, next } = &mut state {
-            let stepped = (*skip).min(piece.len() as u64) as usize;
-            *skip -= stepped as u64;
-            piece = &piece[stepped..];
-            // The four bytes after the tag (`next` is shorter until then).
-            let taken = (4 - next.len()).min(piece.len());
-            next.extend_from_slice(&piece[..taken]);
-            piece = &piece[taken..];
-            if next.len() < 4 {
-                return;
-            }
-            let start = core::mem::take(next);
-            if start.starts_with(b"fLaC") {
-                state = State::FlacHeader(start);
-            } else if mp3_sync(&start) {
-                state = State::Mp3(alloc::boxed::Box::new(Mp3 { decoder: mp3::Decoder::new(), pending: start, decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, frames: 0, damaged: 0 }));
-            } else if adts_sync(&start) {
-                state = State::Aac(alloc::boxed::Box::new(Aac::new(start)));
-            } else {
-                state = State::Failed("an ID3 tag, then neither FLAC, MP3 nor AAC");
-                return;
-            }
-        }
-        if let State::Midi(bytes) = &mut state {
-            if bytes.len() + piece.len() > MIDI_MOST {
-                state = State::Failed("too long for a MIDI file");
-                return;
-            }
-            midi_room(bytes, piece.len());
-            bytes.extend_from_slice(piece);
-            return;
-        }
-        if let State::Mp3(m) = &mut state {
-            m.pending.extend_from_slice(piece);
-            if let Err(failed) = m.pump(&card, false) {
-                state = failed;
-            }
-            return;
-        }
-        if let State::Mp4(file) = &mut state {
-            if file.len() + piece.len() > MP4_FILE_MOST {
-                state = State::Failed("an MP4 file bigger than 32 MiB");
-            } else if file.try_reserve(piece.len()).is_err() {
-                state = State::Failed("not enough memory to hold the MP4 file");
-            } else {
-                file.extend_from_slice(piece);
-            }
-            return;
-        }
-        if let State::Aac(a) = &mut state {
-            a.pending.extend_from_slice(piece);
-            if let Err(failed) = a.pump(&card, false) {
-                state = failed;
-            }
-            return;
-        }
-        if let State::OpusHeader(bytes) = &mut state {
-            if bytes.len() + piece.len() > OPUS_PENDING_MOST {
-                state = State::Failed("its first Ogg page is too long");
-                return;
-            }
-            bytes.extend_from_slice(piece);
-            match opus::ogg::header(bytes) {
-                Ok(None) => return,
-                Err(opus::Error::NotOpus) => {
-                    // The decoder knows its own first page: it is given
-                    // what came, and starts the card once its headers
-                    // are read.
-                    let pending = core::mem::take(bytes);
-                    state = State::Vorbis(alloc::boxed::Box::new(Vorbis { decoder: vorbis::Decoder::new(), pending, decoded: Vec::new(), out: Vec::new(), rate: 0, channels: 0, kept: 0, frames: 0 }));
-                    piece = &[];
+            if let State::Opus(o) = &mut state {
+                o.pending.extend_from_slice(piece);
+                if let Err(failed) = o.pump(&card, false) {
+                    state = failed;
                 }
-                Err(why) => {
-                    state = State::Failed(why.describe());
+                return;
+            }
+            if let State::Vorbis(v) = &mut state {
+                v.pending.extend_from_slice(piece);
+                if let Err(failed) = v.pump(&card, false) {
+                    state = failed;
+                }
+                return;
+            }
+            if let State::FlacHeader(bytes) = &mut state {
+                if bytes.len() + piece.len() > 1 << 20 {
+                    // Its tags and pictures: a megabyte at most, here.
+                    state = State::Failed("its metadata is too long");
                     return;
                 }
-                Ok(Some((head, start))) => {
-                    let channels = head.channels;
-                    let kept = match start_ogg(&card, 48000, channels) {
-                        Ok(kept) => kept,
-                        Err(why) => {
+                bytes.extend_from_slice(piece);
+                match flac::header(bytes) {
+                    Ok(None) => return,
+                    Err(why) => {
+                        state = State::Failed(why.describe());
+                        return;
+                    }
+                    Ok(Some((info, start))) => {
+                        // More than CD's 16 bits or two channels: all of it,
+                        // if what plays it takes 24 bits (K242).
+                        let mut wide = info.bits > 16 || info.channels > 2;
+                        if wide && card.start_bits(info.rate, info.channels, 24).is_err() {
+                            wide = false;
+                        }
+                        if !wide {
+                            if let Err(why) = card.start(info.rate, info.channels.min(2)) {
+                                state = State::CardFailed(why);
+                                return;
+                            }
+                        }
+                        let pending = bytes.split_off(start);
+                        state = State::Flac(alloc::boxed::Box::new(Flac { info, pending, decoded: Vec::new(), out: Vec::new(), wide, frames: 0 }));
+                        piece = &[];
+                    }
+                }
+            }
+            if let State::Flac(f) = &mut state {
+                f.pending.extend_from_slice(piece);
+                if let Err(failed) = f.pump(&card, false) {
+                    state = failed;
+                }
+                return;
+            }
+            if let State::Header(bytes) = &mut state {
+                // A header longer than 64 KiB is not one this reads. (What
+                // was gathered, not the piece: a piece may be megabytes,
+                // the header and the samples after it - cp-big-2.)
+                if bytes.len() >= 65536 {
+                    state = State::Failed("the header is too long");
+                    return;
+                }
+                bytes.extend_from_slice(piece);
+                match wav::header(bytes) {
+                    Ok(None) => return,
+                    Err(why) => {
+                        state = State::Failed(why);
+                        return;
+                    }
+                    Ok(Some((found, start))) => {
+                        // 8-bit, float, A-law and mu-law are sent as the
+                        // PCM `sent_bits` says, converted below.
+                        if let Err(why) = card.start_bits(found.rate, found.channels, found.sent_bits()) {
                             state = State::CardFailed(why);
                             return;
                         }
-                    };
-                    let stream = match opus::ogg::Stream::new(head) {
-                        Ok(stream) => stream,
-                        Err(why) => {
-                            state = State::Failed(why.describe());
-                            return;
-                        }
-                    };
-                    let pending = bytes.split_off(start);
-                    state = State::Opus(alloc::boxed::Box::new(Opus { stream, pending, decoded: Vec::new(), out: Vec::new(), channels, kept, frames: 0 }));
-                    piece = &[];
-                }
-            }
-        }
-        if let State::Opus(o) = &mut state {
-            o.pending.extend_from_slice(piece);
-            if let Err(failed) = o.pump(&card, false) {
-                state = failed;
-            }
-            return;
-        }
-        if let State::Vorbis(v) = &mut state {
-            v.pending.extend_from_slice(piece);
-            if let Err(failed) = v.pump(&card, false) {
-                state = failed;
-            }
-            return;
-        }
-        if let State::FlacHeader(bytes) = &mut state {
-            if bytes.len() + piece.len() > 1 << 20 {
-                // Its tags and pictures: a megabyte at most, here.
-                state = State::Failed("its metadata is too long");
-                return;
-            }
-            bytes.extend_from_slice(piece);
-            match flac::header(bytes) {
-                Ok(None) => return,
-                Err(why) => {
-                    state = State::Failed(why.describe());
-                    return;
-                }
-                Ok(Some((info, start))) => {
-                    // More than CD's 16 bits or two channels: all of it,
-                    // if what plays it takes 24 bits (K242).
-                    let mut wide = info.bits > 16 || info.channels > 2;
-                    if wide && card.start_bits(info.rate, info.channels, 24).is_err() {
-                        wide = false;
+                        format = Some(found);
+                        // The samples that came with the header, taken below.
+                        let partial = bytes.split_off(start);
+                        state = State::Samples { left: found.length, format: found, partial, pending: Vec::new() };
+                        piece = &[];
                     }
-                    if !wide {
-                        if let Err(why) = card.start(info.rate, info.channels.min(2)) {
-                            state = State::CardFailed(why);
-                            return;
-                        }
-                    }
-                    let pending = bytes.split_off(start);
-                    state = State::Flac(alloc::boxed::Box::new(Flac { info, pending, decoded: Vec::new(), out: Vec::new(), wide, frames: 0 }));
-                    piece = &[];
                 }
             }
-        }
-        if let State::Flac(f) = &mut state {
-            f.pending.extend_from_slice(piece);
-            if let Err(failed) = f.pump(&card, false) {
-                state = failed;
-            }
-            return;
-        }
-        if let State::Header(bytes) = &mut state {
-            // A header longer than 64 KiB is not one this reads. (What
-            // was gathered, not the piece: a piece may be megabytes,
-            // the header and the samples after it - cp-big-2.)
-            if bytes.len() >= 65536 {
-                state = State::Failed("the header is too long");
-                return;
-            }
-            bytes.extend_from_slice(piece);
-            match wav::header(bytes) {
-                Ok(None) => return,
-                Err(why) => {
-                    state = State::Failed(why);
-                    return;
-                }
-                Ok(Some((found, start))) => {
-                    // 8-bit, float, A-law and mu-law are sent as the
-                    // PCM `sent_bits` says, converted below.
-                    if let Err(why) = card.start_bits(found.rate, found.channels, found.sent_bits()) {
+            if let State::Samples { left, format, partial, pending } = &mut state {
+                // No more than the data chunk says (a file may go on after
+                // it), converted in whole frames.
+                partial.extend_from_slice(&piece[..(piece.len() as u64).min(*left) as usize]);
+                let whole = partial.len() - partial.len() % format.frame();
+                wav::convert(format, &partial[..whole], pending);
+                partial.drain(..whole);
+                *left -= whole as u64;
+                // Sent a full message at a time; the last, short one once
+                // the data chunk has all come.
+                let full = pending.len() - pending.len() % SAMPLES_MAX;
+                for message in pending[..full].chunks(SAMPLES_MAX) {
+                    if let Err(why) = card.samples(message) {
                         state = State::CardFailed(why);
                         return;
                     }
-                    format = Some(found);
-                    // The samples that came with the header, taken below.
-                    let partial = bytes.split_off(start);
-                    state = State::Samples { left: found.length, format: found, partial, pending: Vec::new() };
-                    piece = &[];
+                }
+                pending.drain(..full);
+                if *left < format.frame() as u64 {
+                    // The data chunk is all here (but a cut-off last frame,
+                    // which is not played).
+                    if let Err(why) = card.samples(pending) {
+                        state = State::CardFailed(why);
+                        return;
+                    }
+                    state = State::Done;
                 }
             }
-        }
-        if let State::Samples { left, format, partial, pending } = &mut state {
-            // No more than the data chunk says (a file may go on after
-            // it), converted in whole frames.
-            partial.extend_from_slice(&piece[..(piece.len() as u64).min(*left) as usize]);
-            let whole = partial.len() - partial.len() % format.frame();
-            wav::convert(format, &partial[..whole], pending);
-            partial.drain(..whole);
-            *left -= whole as u64;
-            // Sent a full message at a time; the last, short one once
-            // the data chunk has all come.
-            let full = pending.len() - pending.len() % SAMPLES_MAX;
-            for message in pending[..full].chunks(SAMPLES_MAX) {
-                if let Err(why) = card.samples(message) {
-                    state = State::CardFailed(why);
-                    return;
-                }
-            }
-            pending.drain(..full);
-            if *left < format.frame() as u64 {
-                // The data chunk is all here (but a cut-off last frame,
-                // which is not played).
-                if let Err(why) = card.samples(pending) {
-                    state = State::CardFailed(why);
-                    return;
-                }
-                state = State::Done;
-            }
-        }
-    });
+        })
+    };
     if let Err(why) = read {
         eprintln!("play: {name}: {}", why.describe());
         return 1;
@@ -1006,8 +1121,8 @@ fn main() -> i64 {
     }
     // An MP4 file: all of it here, played now.
     let mut mp4_played = None;
-    if let State::Mp4(file) = &state {
-        match play_mp4(&card, file) {
+    if let State::Mp4 = state {
+        match play_mp4(&card, &files, name) {
             Ok(played) => {
                 mp4_played = Some(played);
                 state = State::Done;
@@ -1072,7 +1187,7 @@ fn main() -> i64 {
             eprintln!("play: {}", why.describe());
             return 1;
         }
-        State::Samples { .. } | State::Midi(_) | State::Flac(_) | State::Opus(_) | State::Vorbis(_) | State::Mp3(_) | State::Aac(_) | State::Mp4(_) => unreachable!(),
+        State::Samples { .. } | State::Midi(_) | State::Flac(_) | State::Opus(_) | State::Vorbis(_) | State::Mp3(_) | State::Aac(_) | State::Mp4 => unreachable!(),
     }
     if let Err(why) = card.drain() {
         eprintln!("play: {}", why.describe());

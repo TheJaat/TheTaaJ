@@ -107,8 +107,8 @@ None reached a commit. Found while writing:
 ## What is still missing
 
 - **Real files.** As for aac-2, there is no AAC encoder on this machine, so the MP4 files are this repository's own. A real iTunes or ffmpeg `.m4a` should be played by hand (below) before this is called done.
-- **Files over 32 MiB.** `play` reads the whole file first. Reading `moov` alone, then the samples in pieces with `Files::read_from`, would lift the limit and the memory cost. `mp4::read` would then need a "moov only" entry.
-- **The edit's end** (the encoder's padding in the last frame) is not trimmed. Only the start is.
+- **Files over 32 MiB.** `play` reads the whole file first. Reading `moov` alone, then the samples in pieces with `Files::read_from`, would lift the limit and the memory cost. `mp4::read` would then need a "moov only" entry. Done in m4a-2 (NNN-m4a-2.md): `mp4::read_moov`, samples read by offset.
+- **The edit's end** (the encoder's padding in the last frame) is not trimmed. Only the start is. Done in m4a-2 (NNN-m4a-2.md), with iTunSMPB when there is no edit list.
 - **Fragmented MP4** (`moof`/`traf`/`trun`, as DASH and some recorders write it) and edit lists with real edits are refused.
 - **Other codecs in MP4:** the reader is codec-neutral up to the `mp4a` entry. MP3-in-MP4, ALAC (`alac`) and Opus (`Opus`/`dOps`) would need their own entries and decoders' raw paths.
 - The fuzz corpus wants tone441.m4a as a seed (above); seeding is TheJat-WSL's script's call.
