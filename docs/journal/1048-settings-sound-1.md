@@ -1,6 +1,6 @@
 # A Sound page in the settings window (settings-sound-1)
 
-*Journal entry #NNN · MaK-WSL/sched (the devices lane's K237), 2026-12-18. Overnight, my pick from K237's left part. On main 63ee58680.*
+*Journal entry #1048 · MaK-WSL/sched (the devices lane's K237), 2026-12-18. Overnight, my pick from K237's left part. On main 63ee58680.*
 
 ## Why
 

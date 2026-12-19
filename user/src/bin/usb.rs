@@ -18,6 +18,9 @@
 //!     configured, with a buffer of DMA memory of their own: the bulk
 //!     transfers and the two control requests the class needs are asked
 //!     of this program, checked against what was handed out, and done;
+//!     a disk request's data in the client's own memory where it can be
+//!     mapped for the controller (usb-dma-1, K80: `Lend`, `BulkLent`,
+//!     `Unlend` in `usb::class`);
 //!   - serial adapters (FTDI, CDC-ACM) to `usbserial`, configured and set
 //!     to 115200 8N1 here: what it writes comes as `SerialOut`, sent from
 //!     this program's own memory - nothing shared, nothing read back;
@@ -67,7 +70,7 @@
 use abi::PciDeviceInfo;
 use taaj::{println, Error, Handle};
 use usb::audio;
-use usb::class::{self, Message, Place, Sound, What, MESSAGE_MAX};
+use usb::class::{self, Lent, Message, Place, Sound, What, MESSAGE_MAX};
 use usb::descriptor;
 use usb::device::{self, Attached, Kind};
 use usb::storage::{self, Pipes};
@@ -202,6 +205,15 @@ struct Driver {
     /// The controller's interrupt, if it has one: what the kernel asks
     /// of a driver that wants its state dump (K222, for usbhid).
     interrupt: Option<Handle>,
+    /// The controller's device handle, for mapping a stick's client's
+    /// memory (usb-dma-1, K80) - if its DMA sees the CPUs' caches
+    /// (`device::coherent`, K164): this program could not make memory
+    /// that is not its own agree with them. None: every request copied.
+    lends_through: Option<Handle>,
+    /// The memory lent for the stick request in flight: what it may
+    /// move, the mapping, and the mapping's address for the controller.
+    /// One at a time: usbstorage has one request out at once.
+    lent: Option<(Lent, Handle, u64)>,
 }
 
 impl Driver {
@@ -215,6 +227,85 @@ impl Driver {
             self.not_driven[word] |= bit;
         } else {
             self.not_driven[word] &= !bit;
+        }
+    }
+
+    /// The lent memory's mapping closed, if there is one: the kernel
+    /// flushes the IOMMU in the close, so the controller reaches those
+    /// pages no more. Nothing of the controller's points there by now:
+    /// each transfer was waited for, or stopped (`bulk_at`'s recovery),
+    /// before its answer.
+    fn unlend(&mut self) {
+        if let Some((_, mapping, _)) = self.lent.take() {
+            let _ = taaj::close(mapping);
+        }
+    }
+
+    /// usbstorage's `Lend` (usb-dma-1): `memory` mapped for the
+    /// controller. Ok(1) mapped; Ok(0) not here, ever - no IOMMU, or not
+    /// coherent - so usbstorage stops asking; an error for this request
+    /// alone (it is then copied).
+    fn lend(&mut self, slot: u8, length: u32, write: bool, memory: Option<Handle>) -> Result<u32, Failure> {
+        // Whatever was lent before is done with: usbstorage asks one
+        // request at a time, and a new Lend means the last one's Unlend
+        // was lost (a restart of usbstorage's, say).
+        self.unlend();
+        if self.stick(slot).is_none() {
+            return Err(refused(slot, "a device that is not its own"));
+        }
+        let Some(memory) = memory else { return Err(refused(slot, "a lend without memory")) };
+        let Some(device) = self.lends_through else { return Ok(0) };
+        // No more than the buffer would have taken (`storage::transfer`
+        // refuses longer), and the memory holds it: the controller is
+        // never told of bytes past the object's end.
+        if length == 0 || length as usize > storage::DATA_SIZE || !taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(length)) {
+            return Err(refused(slot, "a lend of a length its memory does not hold"));
+        }
+        // Below 4 GiB: every device's window is (the kernel's iommu.rs).
+        match taaj::device::dma_map_for(device, memory, 32) {
+            // A disk read into memory lent read-only: the controller
+            // could not fill it. Copied instead, and refused there.
+            Ok((mapping, _, false)) if !write => {
+                let _ = taaj::close(mapping);
+                Err(Failure::Code(0))
+            }
+            // A disk write lent with WRITE (the disk client lends writes
+            // READ only, `disk.rs`, but a client may send more): mapped
+            // again through a READ-only copy, so the IOMMU itself keeps
+            // the controller from writing the client's memory - not only
+            // `Lent.writable`'s check in software (the review of
+            // usb-dma-1). The copy is closed at once: the mapping holds
+            // the memory itself; `memory`, with its rights, goes back.
+            // No DUPLICATE on it: refused for this request (copied).
+            Ok((mapping, _, true)) if write => {
+                let _ = taaj::close(mapping);
+                let Ok(read_only) = taaj::duplicate(memory, abi::rights::READ) else {
+                    return Err(Failure::Code(0));
+                };
+                let mapped = taaj::device::dma_map_for(device, read_only, 32);
+                let _ = taaj::close(read_only);
+                match mapped {
+                    Ok((mapping, at, false)) => {
+                        self.lent = Some((Lent { slot, length, writable: false }, mapping, at));
+                        Ok(1)
+                    }
+                    Ok((mapping, _, true)) => {
+                        let _ = taaj::close(mapping);
+                        Err(refused(slot, "a write's memory the IOMMU would map writable"))
+                    }
+                    Err(_) => Err(Failure::Code(0)),
+                }
+            }
+            Ok((mapping, at, writable)) => {
+                self.lent = Some((Lent { slot, length, writable: writable && !write }, mapping, at));
+                Ok(1)
+            }
+            Err(Error::NotFound) => {
+                println!("[usb] no IOMMU for the controller: sticks' requests copied through the buffer");
+                self.lends_through = None;
+                Ok(0)
+            }
+            Err(_) => Err(Failure::Code(0)),
         }
     }
 
@@ -332,7 +423,11 @@ impl Driver {
 
     /// A class driver says it has (re)started: Welcome - with its
     /// buffer, to usbstorage - and every device of its class.
-    fn welcome(&self, class: ClassOf, nonce: u32) {
+    fn welcome(&mut self, class: ClassOf, nonce: u32) {
+        // usbstorage started again: what it had lent is done with.
+        if class == ClassOf::Storage {
+            self.unlend();
+        }
         let mut given = [0u64; 1];
         let given_buffer = match class {
             ClassOf::Storage => &self.buffer,
@@ -398,8 +493,33 @@ impl Driver {
 
     /// A message from a class driver: Hello, or a stick's request -
     /// checked against what was handed out, then done and answered.
-    fn from_class(&mut self, class: ClassOf, message: Message) {
+    fn from_class(&mut self, class: ClassOf, message: Message, memory: Option<Handle>) {
         let (seq, result) = match (class, message) {
+            // The memory goes back with the answer, mapped or not: it is
+            // the client's, which usbstorage answers and lets go of. The
+            // mapping holds the memory itself until `Unlend`.
+            (ClassOf::Storage, Message::Lend { seq, slot, length, write }) => {
+                let result = self.lend(slot, length, write, memory);
+                self.tell(class, Message::Done { seq, result }, memory.as_slice());
+                return;
+            }
+            (ClassOf::Storage, Message::BulkLent { seq, slot, dci, at, length }) => {
+                let result = match (self.stick(slot), self.lent) {
+                    (Some(pipes), Some((lent, _, mapped))) if class::lent_bulk_allowed(&pipes, &lent, slot, dci, at, length) => {
+                        self.controller.bulk_at(slot, dci, mapped + u64::from(at), length as usize).map(|n| n as u32)
+                    }
+                    _ => Err(refused(slot, "a transfer of memory it did not lend")),
+                };
+                (seq, result)
+            }
+            (ClassOf::Storage, Message::Unlend { seq, slot }) => {
+                match self.lent {
+                    Some((lent, _, _)) if lent.slot == slot => self.unlend(),
+                    Some(_) => println!("[usb] usbstorage gave back memory of another stick's (slot {slot}) - kept"),
+                    None => {}
+                }
+                (seq, Ok(0))
+            }
             (_, Message::Hello { nonce }) => return self.welcome(class, nonce),
             // A keyboard's Ctrl+Alt+SysRq (K222): asked with the
             // controller's interrupt, which usbhid does not hold.
@@ -723,6 +843,9 @@ impl Driver {
             }
         }
         self.controller.disable_slot(slot);
+        if self.lent.is_some_and(|(lent, _, _)| lent.slot == slot) {
+            self.unlend();
+        }
         if attached.storage.is_some() {
             self.tell(ClassOf::Storage, Message::Detached { slot }, &[]);
         } else if attached.serial.is_some() {
@@ -1261,6 +1384,8 @@ fn main() -> i64 {
         suspend_after: None,
         beneath: usb::suspend::Beneath::default(),
         interrupt,
+        lends_through: taaj::device::coherent(handle).then_some(handle),
+        lent: None,
     };
     // power's policy for selective suspend (usb-suspend-1): handle 7,
     // after usbserial's. Nothing is suspended until it comes.
@@ -1343,11 +1468,25 @@ fn main() -> i64 {
                 let (class, channel) = (kinds[n], waiting[n]);
                 match taaj::receive(channel, &mut message, &mut handles) {
                     Ok((got, given)) => {
-                        for &handle in &handles[..given] {
+                        let m = Message::decode(&message[..got]);
+                        // A stick's Lend's one handle is the client's
+                        // memory (usb-dma-1); nothing else carries any.
+                        // Only usbstorage's: from any other class it
+                        // would be kept by nothing and closed by no one.
+                        let memory = match m {
+                            Some(Message::Lend { .. }) if given == 1 && class == ClassOf::Storage => Some(handles[0]),
+                            _ => None,
+                        };
+                        for &handle in &handles[usize::from(memory.is_some())..given] {
                             let _ = taaj::close(handle);
                         }
-                        if let Some(m) = Message::decode(&message[..got]) {
-                            driver.from_class(class, m);
+                        match m {
+                            Some(m) => driver.from_class(class, m, memory),
+                            None => {
+                                if let Some(memory) = memory {
+                                    let _ = taaj::close(memory);
+                                }
+                            }
                         }
                     }
                     // init keeps both ends: closed only as the system

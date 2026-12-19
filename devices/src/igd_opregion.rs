@@ -190,6 +190,10 @@ mod tests {
         assert_eq!(field_at(ASLE + asle::ARDY), Some("the ASLE mailbox's ARDY (driver ready)"));
         assert_eq!(field_at(ASLE + asle::TCHE), Some("the ASLE mailbox's TCHE (what the driver handles)"));
         assert_eq!(field_at(ASLE + asle::CBLV), Some("the ASLE mailbox's CBLV (the level now)"));
+        assert_eq!(field_at(ASLE + asle::ALSI), Some("the ASLE mailbox's ALSI (ambient light)"));
+        assert_eq!(field_at(ASLE + asle::PFIT), Some("the ASLE mailbox's PFIT (panel fitting)"));
+        assert_eq!(field_at(ASLE + asle::CPFM), Some("the ASLE mailbox's CPFM"));
+        assert_eq!(field_at(ASLE + asle::EPFM), Some("the ASLE mailbox's EPFM"));
         assert_eq!(field_at(ASLE + asle::BCLM + 6), Some("the ASLE mailbox's BCLM (the levels map)"));
         assert_eq!(field_at(ASLE + 0x80), Some("the ASLE mailbox"));
         assert_eq!(field_at(0), Some("the header's signature"));

@@ -39,6 +39,19 @@
 //!     class's sticks, one of its two bulk endpoints, inside the buffer.
 //!     The class driver never names a control request of its own: the
 //!     two the class needs are asked for by name.
+//!   - `Lend`, `BulkLent`, `Unlend` (usbstorage -> bus; usb-dma-1, K80):
+//!     a disk request's data moved straight between the stick and the
+//!     client's memory, not copied through the buffer. `Lend` carries
+//!     the client's memory object: the bus maps it for the controller
+//!     through the IOMMU (`DMA_MAP`), keeps only the mapping, and gives
+//!     the object back with its `Done` - Ok(1) mapped, Ok(0) never here
+//!     (no IOMMU, or a controller whose DMA does not see the caches),
+//!     an error for this request only. `BulkLent` is `Bulk` in the
+//!     mapped memory, checked as `Bulk` is and against the memory's
+//!     length and rights (`lent_bulk_allowed`). `Unlend` closes the
+//!     mapping - the kernel flushes the IOMMU then, so the controller
+//!     reaches the client's pages no more - before the client is
+//!     answered. One stick's memory is lent at a time.
 //!   - `NetIn` (bus -> usbnet): what a network adapter's bulk IN brought,
 //!     a piece of a frame (at most `net::PIECE` bytes) - or that a
 //!     transfer failed, and the frame it was in is lost. The bus asks for
@@ -173,6 +186,14 @@ pub enum Message {
     Bulk { seq: u32, slot: u8, dci: u8, at: u32, length: u32 },
     ClearStall { seq: u32, slot: u8, dci: u8 },
     Reset { seq: u32, slot: u8 },
+    /// The client's memory object (the message's handle) mapped for the
+    /// controller for one disk request of `length` bytes on the stick in
+    /// `slot`: `write` a disk write (the controller only reads it).
+    Lend { seq: u32, slot: u8, length: u32, write: bool },
+    /// As `Bulk`, `length` bytes from `at` in the lent memory.
+    BulkLent { seq: u32, slot: u8, dci: u8, at: u32, length: u32 },
+    /// The lent memory's mapping closed.
+    Unlend { seq: u32, slot: u8 },
     /// `frames` frames of `frame` bytes at `at` in the sound buffer, in
     /// `packets` packets (K240).
     Iso { seq: u32, slot: u8, dci: u8, at: u32, frames: u32, frame: u8, packets: u8 },
@@ -230,6 +251,11 @@ const ISO: u8 = 17;
 // 18: Track E's line 13 numbers its messages 10 to 16, and ISO
 // (usb-iso-1) is 17 - docs/merge-plans/devices.md, J; drivers.md, U.
 const DUMP: u8 = 18;
+// usb-dma-1 (K80): no branch on origin numbered a message 19 to 21 when
+// these were (2026-12-18).
+const LEND: u8 = 19;
+const BULK_LENT: u8 = 20;
+const UNLEND: u8 = 21;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
@@ -290,6 +316,9 @@ impl Message {
             | Message::Bulk { slot, .. }
             | Message::ClearStall { slot, .. }
             | Message::Reset { slot, .. }
+            | Message::Lend { slot, .. }
+            | Message::BulkLent { slot, .. }
+            | Message::Unlend { slot, .. }
             | Message::Iso { slot, .. }
             | Message::SerialOut { slot, .. }
             | Message::NetIn { slot, .. }
@@ -513,6 +542,26 @@ impl Message {
                 put.u32(seq);
                 put.u8(slot);
             }
+            Message::Lend { seq, slot, length, write } => {
+                put.u8(LEND);
+                put.u32(seq);
+                put.u8(slot);
+                put.u32(length);
+                put.u8(u8::from(write));
+            }
+            Message::BulkLent { seq, slot, dci, at, length } => {
+                put.u8(BULK_LENT);
+                put.u32(seq);
+                put.u8(slot);
+                put.u8(dci);
+                put.u32(at);
+                put.u32(length);
+            }
+            Message::Unlend { seq, slot } => {
+                put.u8(UNLEND);
+                put.u32(seq);
+                put.u8(slot);
+            }
             Message::Done { seq, result } => {
                 put.u8(DONE);
                 put.u32(seq);
@@ -699,6 +748,18 @@ impl Message {
             },
             CLEAR_STALL => Message::ClearStall { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)? },
             RESET => Message::Reset { seq: u32_at(b, 1)?, slot: *b.get(5)? },
+            LEND => Message::Lend {
+                seq: u32_at(b, 1)?,
+                slot: *b.get(5)?,
+                length: u32_at(b, 6)?,
+                write: match *b.get(10)? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                },
+            },
+            BULK_LENT => Message::BulkLent { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)?, at: u32_at(b, 7)?, length: u32_at(b, 11)? },
+            UNLEND => Message::Unlend { seq: u32_at(b, 1)?, slot: *b.get(5)? },
             DONE => {
                 let (seq, failed, value) = (u32_at(b, 1)?, *b.get(5)?, u32_at(b, 6)?);
                 let result = match (failed, value as i32) {
@@ -758,6 +819,32 @@ impl core::fmt::Display for Place {
 /// every `Bulk` with this before it moves a byte.
 pub fn bulk_allowed(pipes: &Pipes, dci: u8, at: u32, length: u32) -> bool {
     pipes.has(dci) && (at as usize).checked_add(length as usize).is_some_and(|end| end <= crate::storage::BUFFER)
+}
+
+/// What the bus holds for a `Lend` (usb-dma-1, K80): the stick it is
+/// for, the bytes it may move, and whether the controller may write the
+/// memory - a disk read (`write` false) mapped from memory the client
+/// lent writable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lent {
+    pub slot: u8,
+    pub length: u32,
+    pub writable: bool,
+}
+
+/// Whether a stick's `BulkLent` asks only for what it lent: its own
+/// bulk endpoint, inside the lent bytes, and into the memory (an IN
+/// endpoint: odd DCI) only if it was lent writable. A disk write's
+/// memory is mapped read-only (usb's `lend` maps it through a READ copy
+/// if the client lent it with WRITE), so the device could not fill it
+/// anyway; refused here, the request fails before the controller faults
+/// on it.
+pub fn lent_bulk_allowed(pipes: &Pipes, lent: &Lent, slot: u8, dci: u8, at: u32, length: u32) -> bool {
+    let inward = dci & 1 == 1;
+    slot == lent.slot
+        && pipes.has(dci)
+        && (!inward || lent.writable)
+        && at.checked_add(length).is_some_and(|end| end <= lent.length)
 }
 
 /// Whether a speaker's batch asks only for what its class driver was
@@ -820,6 +907,10 @@ mod tests {
             Message::Bulk { seq: 0x0102_0304, slot: 7, dci: 4, at: 0x1000, length: 0x2_0000 },
             Message::ClearStall { seq: 9, slot: 7, dci: 3 },
             Message::Reset { seq: 10, slot: 7 },
+            Message::Lend { seq: 19, slot: 7, length: 0x2_0000, write: false },
+            Message::Lend { seq: 20, slot: 39, length: 512, write: true },
+            Message::BulkLent { seq: 0x0102_0305, slot: 7, dci: 3, at: 0x200, length: 0x1_FE00 },
+            Message::Unlend { seq: 21, slot: 7 },
             Message::Attached(device(What::Radio { interface: 0, dci: 3, packet: 16, acl_in_dci: 5, acl_out_dci: 4, acl_out_packet: 64 })),
             Message::Command { seq: 14, slot: 7, length: 3, data: { let mut d = [0u8; HCI_COMMAND_MAX]; d[..3].copy_from_slice(&[0x03, 0x0C, 0]); d } },
             Message::Command { seq: 15, slot: 7, length: HCI_COMMAND_MAX as u16, data: [0x5A; HCI_COMMAND_MAX] },
@@ -965,5 +1056,31 @@ mod tests {
         assert!(!bulk_allowed(&pipes, 5, 0, 8), "an endpoint not its own");
         assert!(!bulk_allowed(&pipes, 3, buffer - 4, 8), "past the buffer");
         assert!(!bulk_allowed(&pipes, 3, u32::MAX, 2), "wrapping round");
+    }
+
+    #[test]
+    fn a_stick_reaches_only_the_memory_it_lent_and_fills_it_only_if_writable() {
+        let pipes = Pipes { slot: 7, interface: 0, out_dci: 4, in_dci: 3, out_address: 0x02, in_address: 0x81 };
+        let read = Lent { slot: 7, length: 8192, writable: true };
+        assert!(lent_bulk_allowed(&pipes, &read, 7, 3, 0, 8192), "a disk read into all of it");
+        assert!(lent_bulk_allowed(&pipes, &read, 7, 4, 512, 512), "out of it");
+        assert!(!lent_bulk_allowed(&pipes, &read, 8, 3, 0, 512), "another stick's slot");
+        assert!(!lent_bulk_allowed(&pipes, &read, 7, 1, 0, 8), "endpoint 0");
+        assert!(!lent_bulk_allowed(&pipes, &read, 7, 5, 0, 8), "an endpoint not its own");
+        assert!(!lent_bulk_allowed(&pipes, &read, 7, 3, 4096, 4097), "past the lent bytes");
+        assert!(!lent_bulk_allowed(&pipes, &read, 7, 3, u32::MAX, 2), "wrapping round");
+        let write = Lent { slot: 7, length: 8192, writable: false };
+        assert!(lent_bulk_allowed(&pipes, &write, 7, 4, 0, 8192), "a disk write out of read-only memory");
+        assert!(!lent_bulk_allowed(&pipes, &write, 7, 3, 0, 512), "into read-only memory");
+    }
+
+    #[test]
+    fn a_lend_with_a_direction_that_is_not_one_is_not_a_message() {
+        let mut b = [0u8; MESSAGE_MAX];
+        let n = Message::Lend { seq: 1, slot: 7, length: 512, write: true }.encode(&mut b);
+        assert_eq!(n, 11);
+        b[10] = 2;
+        assert_eq!(Message::decode(&b[..n]), None);
+        assert_eq!(Message::decode(&b[..n - 1]), None, "cut short");
     }
 }

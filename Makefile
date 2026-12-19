@@ -1685,7 +1685,10 @@ sdhci64-test: iso64 cprogs64 tfstool-rs
 # QEMU's VT-d, the disk on NVMe through it, and QEMU's edu device, whose
 # driver checks what a device may and may not reach
 # (scripts/iommu-test.sh). At once, the same on an SD card (sdhci-k80-1:
-# its ADMA2 told the clients' memory), on a 16 MiB disk as sdhci64-test's.
+# its ADMA2 told the clients' memory), on a 16 MiB disk as sdhci64-test's,
+# and on a USB stick (usb-dma-2: usbstorage lends the clients' memory to
+# usb, which maps it for the xHCI controller - usb64-test has no IOMMU,
+# so only this boot takes that path).
 IOMMU64_LOG = $(BUILD_DIR)/iommu64.log
 iommu64-test: iso64 cprogs64 tfstool-rs
 ifneq ($(HAVE_CLANG),yes)
@@ -1693,9 +1696,11 @@ ifneq ($(HAVE_CLANG),yes)
 endif
 	$(call make-test-disk,$(IOMMU64_LOG).disk)
 	$(call make-test-disk,$(IOMMU64_LOG).sd.disk,$(TEST_DISK_BLOCKS))
+	$(call make-test-disk,$(IOMMU64_LOG).usb.disk)
 	@DISK_ON=sdhci OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).sd.disk $(IOMMU64_LOG).sdhci & sd=$$!; \
+	DISK_ON=usb OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).usb.disk $(IOMMU64_LOG).usb & usb=$$!; \
 	OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG); nvme=$$?; \
-	wait $$sd && [ $$nvme = 0 ]
+	wait $$sd; sd=$$?; wait $$usb; usb=$$?; [ $$sd = 0 ] && [ $$usb = 0 ] && [ $$nvme = 0 ]
 	@echo "iommu64-test passed"
 
 # Interrupt remapping (K27) for every interrupt, not only the IOMMU

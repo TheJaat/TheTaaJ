@@ -1027,6 +1027,37 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1017 | [ls colours by itself on the screen, never into a file or a pipe (colour-auto-1, K268)](1017-colour-auto-1.md) | written | `b4f5799c` (TheKernel `48f0b98`) |
 | 1018 | [full-1220-fix-1: a sealed object may be sealed again through any handle - a kept program image was "not signed", and started without its names](1018-full-1220-fix-1.md) | written | `39e22cee` (TheKernel `48f0b98`) |
 | 1019 | [full-1220-fix-2: an aml test that read files under Miri, the leak check's late watch of power's settings, devices' coverage floor, and cargo's stale crates after a new std](1019-full-1220-fix-2.md) | written | `957f249f` (TheKernel `48f0b98`) |
+| 1020 | [K9 (AHCI: NCQ, more than one disk, 4Kn disks) found done; its rows say so (k9-done-1)](1020-k9-done-1.md) | written | `f78b1ace` (TheKernel `0f0042c`) |
+| 1021 | [rows-true-mak-2: fourteen of MaK-WSL's item rows said "left" for work already merged - corrected, each with its entry](1021-rows-true-mak-2.md) | written | `cb2fa58d` (TheKernel `0f0042c`) |
+| 1022 | [Two busy threads on one core's two hyper-threads spread to a free core (smt-spread-1)](1022-smt-spread-1.md) | written | `da0c5786` (TheKernel `0f0042c`) |
+| 1023 | [The free-core check at a slice's end made linear (smt-spread-2)](1023-smt-spread-2.md) | written | `d4d46e29` (TheKernel `0f0042c`) |
+| 1024 | [Round robin said as it is: sched_rr_get_interval, pthread_setschedprio, and SCHED_RR read back (k253-rr-1)](1024-k253-rr-1.md) | written | `64b8dd91` (TheKernel `0f0042c`) |
+| 1025 | [irq-share-1: every holder of a shared wired line hears each firing](1025-irq-share-1.md) | written | `22e4112d` (TheKernel `0f0042c`) |
+| 1026 | [k249-usercopy-1: system calls' handling of user memory, checked against Linux's bug classes (K249)](1026-k249-usercopy-1.md) | written | `af6990f1` (TheKernel `0f0042c`) |
+| 1027 | [k249-lifetime-1: object and handle lifetimes, checked against Linux's bug classes (K249)](1027-k249-lifetime-1.md) | written | `40c626a0` (TheKernel `0f0042c`) |
+| 1028 | [s3-msrs-1: every CPU's MSRs as they were after an S3 wake - SPEC_CTRL (the speculation guard) and the HWP request put back, the rest read back and compared (K18, K158)](1028-s3-msrs-1.md) | written | `3e111974` (TheKernel `0f0042c`) |
+| 1029 | [s3-perf-1: after an S3 wake each CPU's speed is written again - the governor forgets the P-state its wake reset (K18); the screen after a wake on QEMU's VGA, found dark, proposed for init](1029-s3-perf-1.md) | written | `3c43d7c4` (TheKernel `0f0042c`) |
+| 1030 | [s3-steps-1: a sleep's other firmware steps - `\_TTS`, `\_SI._SST`, and what `\_WAK` answers (K18, K158)](1030-s3-steps-1.md) | written | `0dcf8218` (TheKernel `0f0042c`) |
+| 1031 | [wake-why-1: why the machine woke from S3 - PM1's wake bits and the wake GPEs, said as `[power] woke by: ...` (K18 step 2)](1031-wake-why-1.md) | written | `f1b502c8` (TheKernel `0f0042c`) |
+| 1032 | [backlight-2: the brightness at a change of power source - `_DOS` told, `_BCL`'s defaults applied unless the user moved it; 0x88 and 0x89 said (K220)](1032-backlight-2.md) | written | `6f00e5cd` (TheKernel `0f0042c`) |
+| 1033 | [backlight-3: what a refused `_BCM` needed, said exactly - each access noted and named by its AML region and, in Intel's IGD OpRegion, its field; the OpRegion's layout host-tested; the design for serving it (K220)](1033-backlight-3.md) | written | `c67709be` (TheKernel `0f0042c`) |
+| 1034 | [term-find-wrap-1: the terminal's search runs across a wrapped line (K274)](1034-term-find-wrap-1.md) | written | `1235163a` (TheKernel `0f0042c`) |
+| 1035 | [Tab stops, the soft reset, and search across wide characters (term-26)](1035-term-26.md) | written | `fcedd943` (TheKernel `0f0042c`) |
+| 1036 | [Ordinary boots take the quick self-tests: a menu for use on the run CD, the stick and installed disks; every test boot unchanged (boot-11, K259)](1036-boot-11.md) | written | `e6c68859` (TheKernel `0f0042c`) |
+| 1037 | [Named semaphores, the half before `/shm` (semopen-1)](1037-semopen-1.md) | written | `41ca58d8` (TheKernel `0f0042c`) |
+| 1038 | [A new thread's policy before it runs, and mlock (threads-sched-1)](1038-threads-sched-1.md) | written | `5a80981f` (TheKernel `0f0042c`) |
+| 1039 | [raceescape: K248's race step - a wait's list and a dying thread's robust list rewritten while the kernel reads them, their page given back under it (raceescape-1)](1039-raceescape-1.md) | written | `fd94fbfa` (TheKernel `0f0042c`) |
+| 1040 | [raceescape's boot test: raceescape-test.sh and its two Make targets, on the ordinary test disk (raceescape-2)](1040-raceescape-2.md) | written | `88724d08` (TheKernel `0f0042c`) |
+| 1041 | [A tab with output not yet seen is marked in the bar (term-tabs-1)](1041-term-tabs-1.md) | written | `a431a4d5` (TheKernel `0f0042c`) |
+| 1042 | [notes-selftest-1: the collected testing notes say how to see every self-test, now that an ordinary boot runs the quick ones](1042-notes-selftest-1.md) | written | `77073d3f` (TheKernel `0f0042c`) |
+| 1043 | [shm-idl-1: shared memory by name - shm_open, shm_unlink, and /shm in the file service](1043-shm-idl-1.md) | written | `4154ad5e` (TheKernel `0f0042c`) |
+| 1044 | [device-config-1: init makes the configuration windows a service file asks for, and hands them to the service at each start (K14, init's half of prt-2)](1044-device-config-1.md) | written | `b93efd86` (TheKernel `0f0042c`) |
+| 1045 | [test64-memory-1: a test64 part's next line waits while the host is short of memory](1045-test64-memory-1.md) | written | `e5f07537` (TheKernel `0f0042c`) |
+| 1046 | [USB sticks moving data in the client's memory (usb-dma-1)](1046-usb-dma-1.md) | written | `ea6e4399` (TheKernel `0f0042c`) |
+| 1047 | [The USB stick's lent path booted behind the IOMMU (usb-dma-2)](1047-usb-dma-2.md) | written | `e59f1ee0` (TheKernel `0f0042c`) |
+| 1048 | [A Sound page in the settings window (settings-sound-1)](1048-settings-sound-1.md) | written | `32176bdd` (TheKernel `0f0042c`) |
+| 1049 | [suspend-wait-1: how long a suspend waits for its holders is a setting - `power.suspend-wait`, 100 to 10000 ms, 2 s when not set (K18 step 5, K158)](1049-suspend-wait-1.md) | written | `8745c5b1` (TheKernel `0f0042c`) |
+| 1050 | [full-1221-fix-1: init gave the system's disk to an empty SATA controller, raceescape's waits probe never ran, an empty manifest, and devices' coverage floor](1050-full-1221-fix-1.md) | written | `2cd4e86b` (TheKernel `0f0042c`) |
 
 ## How to run what the entries describe
 

@@ -1,6 +1,6 @@
 # Two busy threads on one core's two hyper-threads spread to a free core (smt-spread-1)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-18 (K256, the user's "rapidly develop next workitems"). On main (TheTaaJ 63ee58680, TheKernel 0c2b8b6).*
+*Journal entry #1022 · MaK-WSL/sched, 2026-12-18 (K256, the user's "rapidly develop next workitems"). On main (TheTaaJ 63ee58680, TheKernel 0c2b8b6).*
 
 ## Why
 

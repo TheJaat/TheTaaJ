@@ -86,6 +86,18 @@ pub trait Device {
     fn transfer_at(&mut self, _write: bool, _sector: u64, _count: u32, _at: u64) -> Option<u8> {
         None
     }
+    /// K80 for a driver whose controller is another program's
+    /// (usbstorage: usb has it): the transfer straight on the client's
+    /// memory object, which the driver lends on to that program for it
+    /// (usb-dma-1). Checked against the disk already, and `lent` holds
+    /// the transfer. The driver may send `lent` away; it leaves in it
+    /// the handle it holds afterwards - the same object, perhaps under
+    /// another number - or 0 if it is gone, and then answers Some: no
+    /// copy can be made of memory not held. None (the default; nothing
+    /// done, `lent` unchanged): copied through the data buffer.
+    fn transfer_lent(&mut self, _write: bool, _sector: u64, _count: u32, _lent: &mut Handle) -> Option<u8> {
+        None
+    }
 }
 
 /// Checks a DISCARD against the disk and its limits, then does it.
@@ -139,8 +151,9 @@ fn copy_to_lent(lent: Handle, from: &[u8]) -> Result<(), u8> {
 }
 
 /// READ_MANY or WRITE_MANY: `count` sectors between the disk and the
-/// client's memory object `lent`. Returns a block status.
-fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32, lent: Handle) -> u8 {
+/// client's memory object `lent`. Returns a block status. `lent` may be
+/// renumbered, or 0 if it is gone (`Device::transfer_lent`).
+fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32, lent: &mut Handle) -> u8 {
     if count == 0 || count > block::SECTORS_MAX {
         return block::BAD_REQUEST;
     }
@@ -148,16 +161,17 @@ fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32,
     // Is it a memory object, and big enough? Asked before mapping:
     // copying past the end of a smaller one would be a fault - in this
     // process, the driver.
-    if !crate::memory_size(lent).is_ok_and(|size| size >= length as u64) {
+    if !crate::memory_size(*lent).is_ok_and(|size| size >= length as u64) {
         return block::BAD_REQUEST;
     }
-    // Straight on the client's memory (K80), if the device can: checked
-    // against the disk first, as `transfer` does before the copy.
+    // Checked against the disk first, as `transfer` does before the copy:
+    // the direct ways below are told only of requests it would take.
+    if let Some(status) = refused(device.sectors(), device.read_only(), write, sector, count) {
+        return status;
+    }
+    // Straight on the client's memory (K80), if the device can.
     if device.direct().is_some() {
-        if let Some(status) = refused(device.sectors(), device.read_only(), write, sector, count) {
-            return status;
-        }
-        match map_direct(device.direct(), write, lent) {
+        match map_direct(device.direct(), write, *lent) {
             Some(Ok((mapping, at))) => {
                 let status = device.transfer_at(write, sector, count, at);
                 // Done: the device reaches the client's pages no more
@@ -175,7 +189,15 @@ fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32,
             None => {}
         }
     }
+    // Or lent on to the program with the controller (usb-dma-1).
+    if let Some(status) = device.transfer_lent(write, sector, count, lent) {
+        if status == block::OK {
+            direct_works();
+        }
+        return status;
+    }
     // Copied through the device's buffer (memrw-1: no mapping).
+    let lent = *lent;
     if write {
         if let Err(status) = copy_from_lent(lent, device.data(length)) {
             return status;
@@ -197,7 +219,7 @@ fn transfer_many(device: &mut impl Device, write: bool, sector: u64, count: u32,
 
 /// Answers one request; returns the reply's length in `reply`. `lent`
 /// is the memory object that came with it, if one did.
-fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write: bool, lent: Option<Handle>) -> usize {
+fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write: bool, lent: Option<&mut Handle>) -> usize {
     if !device.present() {
         reply[0] = block::NO_MEDIUM;
         return 1;
@@ -314,7 +336,7 @@ fn die_mid_write(device: &mut impl Device, name: &str, request: &[u8], lent: Opt
         let count = u32::from_le_bytes(request[9..13].try_into().unwrap_or([0; 4]));
         let written = count / 2;
         if written > 0 {
-            let _ = transfer_many(device, true, sector, written, lent);
+            let _ = transfer_many(device, true, sector, written, &mut { lent });
         }
         println!("[{name}] dying mid-write, as asked: {written} of {count} sectors from sector {sector} written");
     } else {
@@ -331,7 +353,7 @@ fn die_mid_write(device: &mut impl Device, name: &str, request: &[u8], lent: Opt
 /// Answers one request, start to finish - everything but the queued
 /// transfers of `serve_queued`. Returns the answer's length in `reply`,
 /// and how many ticks to stall for after sending it (STALL).
-fn answer_other(device: &mut impl Device, name: &str, request: &[u8], reply: &mut [u8], may_write: bool, lent: Option<Handle>) -> (usize, u64) {
+fn answer_other(device: &mut impl Device, name: &str, request: &[u8], reply: &mut [u8], may_write: bool, lent: Option<&mut Handle>) -> (usize, u64) {
     let n = request.len();
     // The test of a driver that has stopped: answered first.
     let mut stall = 0;
@@ -375,7 +397,7 @@ fn answer_other(device: &mut impl Device, name: &str, request: &[u8], reply: &mu
         (1, 0)
     } else {
         if crash_due(request) {
-            die_mid_write(device, name, request, lent);
+            die_mid_write(device, name, request, lent.as_deref().copied());
         }
         (answer(device, request, reply, may_write, lent), 0)
     }
@@ -423,11 +445,14 @@ fn serve_request(device: &mut impl Device, name: &str, requests: Handle, may_wri
         }
         return (Served::Answered, None, 0);
     }
-    let lent = (count == 2).then_some(handles[1]);
-    let (length, stall) = answer_other(device, name, &message[..n], &mut reply, may_write, lent);
+    // The client's memory, as the driver holds it after the request:
+    // perhaps under another number (`Device::transfer_lent`), 0 if gone.
+    let mut lent = (count == 2).then_some(handles[1]);
+    let (length, stall) = answer_other(device, name, &message[..n], &mut reply, may_write, lent.as_mut());
     let _ = crate::send(handles[0], &reply[..length], &[]);
-    for &handle in &handles[..count] {
-        let _ = crate::close(handle);
+    let _ = crate::close(handles[0]);
+    if let Some(lent) = lent.filter(|&lent| lent != 0) {
+        let _ = crate::close(lent);
     }
     if stall > 0 {
         println!("[{name}] asked to stall: answering nothing for {stall} ticks");
@@ -1087,7 +1112,10 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             // second, and is answered at once).
             _ => {
                 let mut answer_bytes = [0u8; abi::MESSAGE_MAX as usize];
-                let (length, stall) = answer_other(&mut OneAtATime(device), name, request, &mut answer_bytes, may_write, lent);
+                // OneAtATime lends nothing on (`transfer_lent`'s default):
+                // `lent` stays as it came.
+                let mut lent = lent;
+                let (length, stall) = answer_other(&mut OneAtATime(device), name, request, &mut answer_bytes, may_write, lent.as_mut());
                 send_answer(reply, lent, &answer_bytes[..length]);
                 if stall > 0 {
                     println!("[{name}] asked to stall: answering nothing for {stall} ticks");

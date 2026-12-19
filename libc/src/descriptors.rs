@@ -90,6 +90,10 @@ pub(crate) enum Open {
     /// the descriptors `dup` made of it.
     PipeRead(crate::pipes::ReadEnd),
     PipeWrite(crate::pipes::WriteEnd),
+    /// A shared memory object shm_open gave (J59, shm.rs): mapped, sized
+    /// and looked at, not read or written. Shared with the descriptors
+    /// `dup` made of it.
+    Shm(Shared<crate::shm::ShmObject>),
 }
 
 /// Something the descriptors that `dup` made share, with a lock of its
@@ -1440,6 +1444,18 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             state.set_cloexec(slot, command == F_DUPFD_CLOEXEC);
             slot as c_int
         });
+    }
+    // A shared memory object's (J59): asked with the table let go - its
+    // lock is taken before the table's where the service is asked
+    // (shm.rs), so never the other way round here.
+    if command == F_GETFL {
+        let shm = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+            Some(Open::Shm(shm)) => Some(shm.clone()),
+            _ => None,
+        });
+        if let Some(shm) = shm {
+            return crate::shm::flags(&shm);
+        }
     }
     with(|state| {
         let slot = fd as usize;

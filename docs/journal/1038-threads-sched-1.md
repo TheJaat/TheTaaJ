@@ -1,6 +1,6 @@
 # A new thread's policy before it runs, and mlock (threads-sched-1)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-18. On `k253-rr-1` (64b8dd91c, TheKernel dc35ab2), whose sched.rs helpers it uses.*
+*Journal entry #1038 · MaK-WSL/sched, 2026-12-18. On `k253-rr-1` (64b8dd91c, TheKernel dc35ab2), whose sched.rs helpers it uses.*
 
 ## Why
 

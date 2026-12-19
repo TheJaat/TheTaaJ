@@ -1,6 +1,6 @@
 # Named semaphores, the half before `/shm` (semopen-1)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-18 (J59, the user's "go ahead with the agreed items both MaK-WSL and TheJat-WSL"). On main 63ee58680.*
+*Journal entry #1037 · MaK-WSL/sched, 2026-12-18 (J59, the user's "go ahead with the agreed items both MaK-WSL and TheJat-WSL"). On main 63ee58680.*
 
 ## Why
 

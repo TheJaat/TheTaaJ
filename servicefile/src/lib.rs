@@ -73,6 +73,7 @@ use alloc::vec::Vec;
 use abi::rights::{DEBUG, DUPLICATE, KILL, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
 pub mod audit;
+pub mod config;
 pub mod alive;
 pub mod crashes;
 pub mod memory;
@@ -252,6 +253,9 @@ pub struct Service<'a> {
     pub stays: bool,
     /// Seconds between SIGTERM and SIGKILL when it is stopped (stop-1).
     pub stop_grace: u64,
+    /// Its `config-window` lines (K14, device-config-1): windows on PCI
+    /// functions' configuration space, sent on `config.windows`.
+    pub config_windows: Vec<config::Window<'a>>,
 }
 
 /// `stop after`'s default: time to save a file or two, short enough that
@@ -387,6 +391,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         finish: Vec::new(),
         stays: false,
         stop_grace: STOP_GRACE_DEFAULT,
+        config_windows: Vec::new(),
     };
     let mut program = false;
     for (line, words) in lines(text) {
@@ -456,6 +461,13 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 };
                 service.finish.push(FinishStep { finish, only });
             }
+            "config-window" => {
+                let (end, only) = condition(&words).map_err(fail)?;
+                if service.config_windows.len() == config::WINDOWS_MAX {
+                    return Err(fail("at most 4 config-window lines"));
+                }
+                service.config_windows.push(config::window(&words[1..end], only).map_err(fail)?);
+            }
             "stop" => match words[..] {
                 [_, "never"] => service.stays = true,
                 [_, "after", seconds] => {
@@ -477,6 +489,12 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
     }
     if !service.uses.is_empty() && !service.grants.iter().any(|grant| grant.handle == "names") {
         return Err(Error { line: 0, what: "uses names, but is not granted its names channel" });
+    }
+    // Windows reach a service only on `config.windows`: without it, init
+    // would make them and keep them, never handed over (the review of
+    // device-config-1).
+    if !service.config_windows.is_empty() && !service.grants.iter().any(|grant| grant.handle == "config.windows") {
+        return Err(Error { line: 0, what: "asks for config windows, but is not granted config.windows" });
     }
     Ok(service)
 }
