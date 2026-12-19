@@ -1621,8 +1621,11 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             return Served::Answer(answer(handles[0], &[status as u8]));
         }
         // A REMOVE naming none: only a session counted in without a hold.
+        // (Who may not ask at all is told so first, not whether there is
+        // such a session.)
         (Some(user), Some(None)) if !service.unheld.iter().any(|&(of, count)| of == user && count > 0) => {
-            return Served::Answer(answer(handles[0], &[Status::NotFound as u8]));
+            let status = fileserver::admin_allowed(access, root).err().unwrap_or(Status::NotFound);
+            return Served::Answer(answer(handles[0], &[status as u8]));
         }
         _ => {}
     }
