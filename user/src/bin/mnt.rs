@@ -248,7 +248,8 @@ struct Volume<'a> {
     start: u64,
     sectors: u64,
     files: Option<&'a Files>,
-    /// "keyring.admin" (tfs-crypt-4): keyd opens a keyd slot's key.
+    /// "keyring.volumes" (k184-rest-1; keyring.admin before): keyd opens
+    /// a keyd slot's key, which unwraps the volume's master key alone.
     keyring: Option<&'a Keyring>,
 }
 
@@ -990,7 +991,7 @@ fn main() -> i64 {
     // have started yet, and is asked only when it is needed). mnt keeps
     // both as long as it runs: its volumes, sticks' too, hold them.
     let files: Option<&'static Files> = taaj::startup_handle(5).map(|handle| &*Box::leak(Box::new(Files::new(handle))));
-    let keyring: Option<&'static Keyring> = services.as_ref().and_then(|services| services.lookup("keyring.admin").ok()).map(|handle| &*Box::leak(Box::new(Keyring::on(handle))));
+    let keyring: Option<&'static Keyring> = services.as_ref().and_then(|services| services.lookup("keyring.volumes").ok()).map(|handle| &*Box::leak(Box::new(Keyring::on(handle))));
     // The other disks', at /mnt itself: the first with a volume, looked
     // for once (they are there from the boot, or not at all).
     let mut base: Option<Box<dyn Store>> = None;

@@ -131,6 +131,13 @@ impl Keyring {
         Keyring::named("keyring.admin")
     }
 
+    /// "keyring.volumes" (k184-rest-1), if this program was given it:
+    /// a volume's sealing key opened, which unwraps the volume's master
+    /// key alone, and the wait for the ring.
+    pub fn volumes() -> Option<Keyring> {
+        Keyring::named("keyring.volumes")
+    }
+
     fn named(name: &str) -> Option<Keyring> {
         let channel = crate::services()?.lookup(name).ok()?;
         Some(Keyring { channel })

@@ -22,6 +22,15 @@
 //! let go of (the session ended). `Rewrap` follows a password changed;
 //! `Retire` sets a ring aside when its user goes.
 //!
+//! **keyring.volumes** (k184-rest-1, K184): what mounting an encrypted
+//! volume needs, and nothing else - for mnt, which held keyring.admin and
+//! so could also unlock, lock, list, forget and import. On it a kept key
+//! of the system ring is opened only if it is a sealing key, and the key
+//! so opened only unseals a volume's wrapped master key (the AAD
+//! `taaj::sealed::aad` makes: WRAP_AAD and a volume id) - not whatever
+//! else was sealed with it. WaitUnlocked and State are answered as on
+//! keyring.admin, every other request refused.
+//!
 //! Kept keys are sealed under a ring's master key, which nothing keeps but
 //! keyd's memory, while unlocked. Everything but the channels is the
 //! `keyring` crate, host-tested. Real secrets, through `crypto::Chosen`
@@ -110,6 +119,9 @@ const HIBERNATE: u64 = u64::MAX - 2;
 /// tpmd's answer to the random bytes asked at the start (k182-3): it is
 /// there, and the TPM's copy can be unsealed.
 const TPM_PROBE: u64 = u64::MAX - 3;
+/// keyring.volumes's (k184-rest-1). Like the others above, it has
+/// SESSION_BIT set: the loop names it before it asks for that bit.
+const VOLUMES: u64 = u64::MAX - 4;
 /// The PCRs the TPM's copy is sealed to: the firmware (0), Secure Boot's
 /// state (7), TheTaaJ's kernel as boot-4 measures it (9).
 const TPM_PCRS: [u8; 3] = [0, 7, 9];
@@ -242,6 +254,9 @@ enum Scope {
     Plain,
     Admin,
     User(u32),
+    /// keyring.volumes (k184-rest-1): the system ring's sealing keys, for
+    /// a volume's master key alone.
+    Volumes,
 }
 
 /// A user's ring (users-4) and what keyd keeps for it: how many session
@@ -271,6 +286,9 @@ struct Key {
     origin: Origin,
     /// Which of its slot's keys this is (`port_key`).
     generation: u32,
+    /// Opened on keyring.volumes (k184-rest-1): it unseals a volume's
+    /// wrapped master key and nothing else.
+    volume_only: bool,
 }
 
 /// Why the TPM's copy did not do what was asked (k182-3).
@@ -348,7 +366,7 @@ impl Keyd {
 
     /// `secret` handed out on `channel`; or `channel` closed, if keyd
     /// holds as many keys as it may, or cannot listen to it.
-    fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin) -> Result<(), &'static str> {
+    fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin, volume_only: bool) -> Result<(), &'static str> {
         if origin == Origin::Moment && self.keys.iter().flatten().filter(|key| key.origin == Origin::Moment).count() >= MOMENT_MAX {
             let _ = taaj::close(channel);
             return Err("keyd holds as many keys for the moment as it may");
@@ -371,7 +389,7 @@ impl Keyd {
             let _ = taaj::close(channel);
             return Err("keyd cannot listen to another key's channel");
         }
-        self.keys[index] = Some(Key { channel, kind, secret, origin, generation });
+        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only });
         Ok(())
     }
 
@@ -586,6 +604,19 @@ impl Keyd {
         let mut used_key = false;
         let mut kept_answer = false;
         let mut woken = false;
+        if scope == Scope::Volumes
+            && !matches!(
+                protocol::Request::decode(message),
+                Some(protocol::Request::Ping(_) | protocol::Request::Version(_) | protocol::Request::State(_) | protocol::Request::WaitUnlocked(_) | protocol::Request::Open(_))
+            )
+        {
+            reply.push(REFUSED);
+            reply.extend_from_slice(b"not a request on keyring.volumes: it opens a volume's sealing key, and waits for the ring, alone");
+            if let Some(channel) = key_channel {
+                let _ = taaj::close(channel);
+            }
+            return false;
+        }
         match protocol::Request::decode(message) {
             Some(protocol::Request::Ping(_)) => reply.push(OK),
             Some(protocol::Request::Version(_)) => {
@@ -658,11 +689,15 @@ impl Keyd {
                 }
             }
             Some(protocol::Request::Open(protocol::Open { name })) if key_channel.is_some() && keeps => {
+                let volumes = scope == Scope::Volumes;
                 let opened = match self.parts(scope) {
                     Some((ring, disk)) => ring.open_kept::<Chosen>(name, disk).map(|(kind, secret)| (kind, secret, origin)),
                     None => Err(Error::Locked),
                 };
-                used_key = self.handed(opened, key_channel, reply);
+                // keyring.volumes: a sealing key alone - a volume's slot is
+                // wrapped by one (the secret wiped by its drop).
+                let opened = opened.and_then(|(kind, secret, origin)| if volumes && kind != Kind::Seal { Err(Error::WrongKind) } else { Ok((kind, secret, origin)) });
+                used_key = self.handed_as(opened, key_channel, reply, volumes);
             }
             Some(protocol::Request::List(_)) if keeps => match self.parts(scope).map(|(ring, disk)| ring.names(disk)) {
                 Some(Ok(names)) => {
@@ -761,6 +796,8 @@ impl Keyd {
                     Scope::Admin => b"not a request on keyring.admin",
                     Scope::Plain => b"not a request on keyring: kept keys, and the ring, are keyring.admin's",
                     Scope::User(_) => b"not a request on a session's keyring: its ring is unlocked and locked with the session",
+                    // Refused above already.
+                    Scope::Volumes => b"not a request on keyring.volumes",
                 });
             }
             None => reply.push(REFUSED),
@@ -963,12 +1000,18 @@ impl Keyd {
     /// A made, opened or derived key handed out on `channel`, and the
     /// answer said: whether the channel is now the key's.
     fn handed(&mut self, made: Result<(Kind, Secret, Origin), Error>, channel: Option<Handle>, reply: &mut Vec<u8>) -> bool {
+        self.handed_as(made, channel, reply, false)
+    }
+
+    /// As `handed`, the key marked as a volume's alone if `volume_only`
+    /// (opened on keyring.volumes).
+    fn handed_as(&mut self, made: Result<(Kind, Secret, Origin), Error>, channel: Option<Handle>, reply: &mut Vec<u8>, volume_only: bool) -> bool {
         let Some(channel) = channel else {
             reply.push(REFUSED);
             return false;
         };
         match made {
-            Ok((kind, secret, origin)) => match self.add(channel, kind, secret, origin) {
+            Ok((kind, secret, origin)) => match self.add(channel, kind, secret, origin, volume_only) {
                 Ok(()) => {
                     reply.push(OK);
                     reply.push(kind as u8);
@@ -993,6 +1036,24 @@ impl Keyd {
         let Some(key) = self.keys[index].as_ref() else { return };
         let (kind, origin) = (key.kind, key.origin);
         let new_channel = handles.get(1).copied();
+        // Opened on keyring.volumes (k184-rest-1): Unseal with a volume's
+        // AAD, and Describe; nothing else, so mnt cannot open what else
+        // the key sealed, or seal with it.
+        if key.volume_only {
+            let allowed = match protocol::Request::decode(message) {
+                Some(protocol::Request::Unseal(protocol::Unseal { aad, .. })) => is_volume_aad(aad),
+                Some(protocol::Request::Describe(_)) => true,
+                _ => false,
+            };
+            if !allowed {
+                reply.push(REFUSED);
+                reply.extend_from_slice(b"a key opened on keyring.volumes unseals a volume's master key alone");
+                if let Some(channel) = new_channel {
+                    let _ = taaj::close(channel);
+                }
+                return;
+            }
+        }
         let result: Result<Vec<u8>, Error> = match protocol::Request::decode(message) {
             Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Chosen>(&key.secret, aad, data, &mut TaajRandom),
             Some(protocol::Request::Unseal(protocol::Unseal { aad, sealed })) if kind == Kind::Seal => keyring::open::<Chosen>(&key.secret, aad, sealed),
@@ -1047,6 +1108,12 @@ impl Keyd {
 }
 
 /// Whether the client that gave `answer` let go of its end.
+/// Whether `aad` is a volume's wrapped master key's: WRAP_AAD, then the
+/// 16 bytes of a volume id (`taaj::sealed::aad`).
+fn is_volume_aad(aad: &[u8]) -> bool {
+    aad.len() == taaj::sealed::WRAP_AAD.len() + 16 && aad.starts_with(taaj::sealed::WRAP_AAD)
+}
+
 fn gone(answer: Handle) -> bool {
     let mut nothing = [0u8; 1];
     matches!(taaj::poll(&[answer]), Ok(Some(_))) && taaj::receive(answer, &mut nothing, &mut []).is_err()
@@ -1081,6 +1148,11 @@ fn main() -> i64 {
     let hibernate = taaj::startup_handle(3);
     if let Some(channel) = hibernate {
         keyd.bind(channel, HIBERNATE);
+    }
+    // keyring.volumes (k184-rest-1): handle 5, if keyd.service grants it.
+    let volumes = taaj::startup_handle(5);
+    if let Some(channel) = volumes {
+        keyd.bind(channel, VOLUMES);
     }
     let there = keyd.disk.read(keyring::RING_FILE).map(|ring| ring.is_some());
     // The TPM's copy (k182-3): tpmd asked for random bytes, the answer not
@@ -1137,12 +1209,16 @@ fn main() -> i64 {
                 continue;
             }
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
-            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which & SESSION_BIT != 0;
+            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which & SESSION_BIT != 0;
             let (channel, scope) = match which {
                 REQUESTS => (requests, Scope::Plain),
                 ADMIN => (admin, Scope::Admin),
                 HIBERNATE => match hibernate {
                     Some(channel) => (channel, Scope::Plain),
+                    None => continue,
+                },
+                VOLUMES => match volumes {
+                    Some(channel) => (channel, Scope::Volumes),
                     None => continue,
                 },
                 // A user's session channel (users-4), if still the one.
@@ -1168,13 +1244,17 @@ fn main() -> i64 {
                 // Nobody holds keyring.hibernate's other end: init's, so
                 // it has gone; not listened to again.
                 Err(_) if which == HIBERNATE => continue,
+                // keyring.volumes: every sender gone (init's and its
+                // clients'), it is not listened to again. Any other error
+                // is the request's, retried below as the others' are.
+                Err(taaj::Error::PeerClosed) if which == VOLUMES => continue,
                 // A session's holder let go (it ended): the user's ring
                 // locked if it was their last.
                 Err(_) if session => {
                     keyd.drop_session(slot);
                     continue;
                 }
-                Err(_) if which != REQUESTS && which != ADMIN => {
+                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES => {
                     keyd.drop_key(slot);
                     continue;
                 }
@@ -1187,7 +1267,12 @@ fn main() -> i64 {
                 // and asked again a tick later rather than at once.
                 Err(error) => {
                     if !core::mem::replace(&mut told, true) {
-                        println!("[keyd] a request on {} could not be received: {error:?}", if which == ADMIN { "keyring.admin" } else { "keyring" });
+                        let on = match which {
+                            ADMIN => "keyring.admin",
+                            VOLUMES => "keyring.volumes",
+                            _ => "keyring",
+                        };
+                        println!("[keyd] a request on {on} could not be received: {error:?}");
                     }
                     taaj::sleep(1);
                     keyd.bind(channel, which);
@@ -1198,7 +1283,7 @@ fn main() -> i64 {
             let mut answer = handles[..given].first().copied();
             if answer.is_some() {
                 match which {
-                    _ if which == REQUESTS || which == ADMIN || session => {
+                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || session => {
                         // Kept to be answered later (WaitUnlocked).
                         if keyd.request(scope, &message[..length], &handles[..given], &mut reply) {
                             answer = None;
@@ -1227,7 +1312,7 @@ fn main() -> i64 {
             crypto::ct::wipe(&mut reply);
             // The request channels and a key still held: listen again.
             match which {
-                REQUESTS | ADMIN | HIBERNATE => keyd.bind(channel, which),
+                REQUESTS | ADMIN | HIBERNATE | VOLUMES => keyd.bind(channel, which),
                 _ if session => {
                     if keyd.sessions.get(slot).and_then(Option::as_ref).is_some_and(|held| SESSION_BIT | port_key(slot, held.generation) == which) {
                         keyd.bind(channel, which);
