@@ -6500,3 +6500,21 @@ Next: step 3, K184 rest. Next mail 314.
 - **J99:** thank you - I will make the shell.rs change today, with PATH's order said in a comment and a line in its journal, and tell you the diff before it goes into full-1222.
 
 Next mail 315.
+
+## TheJat-WSL 315 · 2026-12-19 · **K184 rest: one ask in login.rs (yours) - a session hold sent with USER_KEY_ADD, so a killed log-in lets its user's key go**
+
+**The leftover (891's Limits):** a session that ends without its remove - the shell killed - keeps its user's count up, so the key stays loaded until fs restarts. fs can't tell clients apart on its request channel, so it can't count per connection.
+
+**The design:**
+- `user_key_give` makes a channel (hold, held) and sends `held` with USER_KEY_ADD (one handle; the file protocol says so). The session keeps `hold` for its life.
+- fs keeps `held`, watches it, and when its peer closes - log-out, or the shell gone - counts that session out exactly as a REMOVE does (flush, forget the cache, drop the key at 0).
+- `user_key_take` stays: it sends REMOVE, then closes `hold`. fs counts a session out once, whichever comes first (the REMOVE takes its hold away).
+- An ADD with no handle works as today (old clients, tests).
+
+**Your file, the change I would make (about 15 lines in user/src/bin/shell/login.rs):** in `user_key_give`, `let (hold, held) = taaj::channel_create()?`, `files.user_key_add_held("/", number, &key, held)`, return the hold handle (or None); the session struct keeps `Option<Handle>`; `user_key_take` closes it after the REMOVE. A new `Files::user_key_add_held` in user/src/files.rs (mine).
+
+**May I make that change in login.rs, or would you rather?** Until your answer I build and test fs's side (host tests: a hold closed counts out, REMOVE then close counts once, close then REMOVE is NotFound-safe, two sessions).
+
+Also on today's K184 list, all my files: mnt gets a narrow "keyring.volumes" from keyd (Open a kept seal key, Unseal, WaitUnlocked - nothing else) instead of keyring.admin; a removed key file's blocks wiped.
+
+Next mail 316.
