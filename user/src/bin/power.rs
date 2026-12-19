@@ -110,6 +110,9 @@ struct ZoneWatch {
     /// on/off; kept in `Firmware::fans`): not at a first reading without
     /// a temperature, which steps no policy.
     fans_read: bool,
+    /// Its `_TMP` failing read after read (fan-shared-2): what it last
+    /// asked of its fans stays (`acpi_thermal::Staleness`), said once.
+    stale: acpi_thermal::Staleness,
 }
 
 /// A fan any zone lists in an `_ALx` (fan-shared-1), by its ACPI path:
@@ -123,6 +126,20 @@ struct SharedFan {
     applied: Option<Option<u64>>,
     /// How it is driven by speed, if it is (fan-speed-1).
     speed: Option<SpeedFan>,
+}
+
+impl SharedFan {
+    /// Whether power has switched it on (Some(true)) or off, or None if
+    /// it has not driven it yet - then its state is the firmware's, as
+    /// at the start (fan-shared-2: what a wake puts back).
+    fn driven(&self) -> Option<bool> {
+        match &self.speed {
+            None => self.applied.map(|want| want.is_some()),
+            // Powered at the start without a level given: not driven yet.
+            Some(speed) if speed.powered && speed.level.is_none() => None,
+            Some(speed) => Some(speed.powered),
+        }
+    }
 }
 
 /// A fan driven by speed (fan-speed-1): how, and what was last done.
@@ -281,7 +298,7 @@ impl Firmware {
         let now = taaj::ticks();
         let zones = acpi_thermal::zones(&aml)
             .into_iter()
-            .map(|path| ZoneWatch { path, policy: acpi_thermal::Policy::default(), passive: acpi_thermal::Passive::default(), cap_said: None, next: now, last: None, said: false, notify_said: false, fans_read: false })
+            .map(|path| ZoneWatch { path, policy: acpi_thermal::Policy::default(), passive: acpi_thermal::Passive::default(), cap_said: None, next: now, last: None, said: false, notify_said: false, fans_read: false, stale: acpi_thermal::Staleness::default() })
             .collect();
         let batteries = acpi_battery::batteries(&mut aml, &mut machine);
         let adapters = acpi_battery::adapters(&mut aml, &mut machine);
@@ -827,6 +844,15 @@ impl Firmware {
             let first = !watch.said;
             watch.said = true;
             watch.last = Some(now);
+            // A zone whose _TMP stops answering keeps what it last asked
+            // of its fans (fan-shared-2: failing safe is cooling - see
+            // acpi_thermal::Staleness); said once, and when it is back.
+            // Never said while _TMP answers, so such logs are unchanged.
+            match watch.stale.read(zone.temperature.is_some()) {
+                Some(acpi_thermal::Stale::Gone(reads)) => println!("[power] thermal: {path}: no temperature for {reads} reads - its fans kept as they were"),
+                Some(acpi_thermal::Stale::Back) => println!("[power] thermal: {path}: its temperature read again - its fans as it asks"),
+                None => {}
+            }
             let Some(t) = zone.temperature else {
                 if first {
                     // thermal-test.sh matches this line whole: the
@@ -951,6 +977,49 @@ impl Firmware {
             watch.next = now + zone.period(watch.policy.slowed, abi::TICKS_PER_SECOND);
         }
         read_any
+    }
+
+    /// The fans power has driven (fan-shared-2): devpower-2's wake
+    /// leaves their `_PS0` to `fans_after_wake`.
+    fn kept_fans(&self) -> alloc::vec::Vec<alloc::string::String> {
+        self.fans.iter().filter(|f| f.driven().is_some()).map(|f| f.device.clone()).collect()
+    }
+
+    /// After a wake, or a sleep that did not happen (fan-shared-2): the
+    /// fans as power left them before. S3 takes the power from every
+    /// device and power resource, whatever `PowerHolders` counted, so
+    /// the resources some fan holds are put back on (`restore`: only
+    /// where `_STA` says off, and only those held - a resource no fan
+    /// holds stays off, a fan that was off is not started); a fan on
+    /// without resources gets its `_PS0` again; a variable fan on, its
+    /// `_FSL` level again (the controller lost it with the power).
+    /// Said in one line, only if anything was run - on QEMU, whose
+    /// `PFAN` keeps its `_STA` in AML across the sleep, nothing is.
+    fn fans_after_wake(&mut self, when: &str) {
+        let mut ran: alloc::vec::Vec<(alloc::string::String, Option<aml::Error>)> = self.power_holders.restore(&mut self.aml, &mut self.machine);
+        for fan in &self.fans {
+            if fan.driven() != Some(true) {
+                continue;
+            }
+            let has = |name: &str| self.aml.get(&alloc::format!("{}.{name}", fan.device)).is_some();
+            if !has("_PR0") && has("_PS0") {
+                let path = alloc::format!("{}._PS0", fan.device);
+                let result = self.aml.evaluate(&path, &[], &mut self.machine);
+                ran.push((path, result.err()));
+            }
+            if let Some(level) = fan.speed.as_ref().and_then(|s| s.level) {
+                let result = acpi_thermal::set_fan_level(&mut self.aml, &fan.device, level, &mut self.machine);
+                ran.push((alloc::format!("{}._FSL({level})", fan.device), result.err()));
+            }
+        }
+        if ran.is_empty() {
+            return;
+        }
+        let what: alloc::vec::Vec<alloc::string::String> = ran.iter().map(|(path, error)| match error {
+            None => path.clone(),
+            Some(error) => alloc::format!("{path} failed ({error:?})"),
+        }).collect();
+        println!("[power] suspend: {when}, the fans as they were: {}", what.join(", "));
     }
 
     /// Fan `device` driven as every zone listing it asks together
@@ -1327,8 +1396,11 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
             // Not asleep: the firmware is told the machine is awake.
             if let Some(f) = firmware.as_deref_mut() {
                 let _ = f.aml.evaluate("\\_WAK", &three, &mut f.machine);
-                let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered);
+                let kept = f.kept_fans();
+                let kept: alloc::vec::Vec<&str> = kept.iter().map(|k| k.as_str()).collect();
+                let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered, &kept);
                 say_done("not asleep after all", &done);
+                f.fans_after_wake("not asleep after all");
                 f.gpes.rearm(&mut f.machine.ports);
             }
             return alloc::format!("suspend: the kernel did not ({error:?})");
@@ -1356,8 +1428,14 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
             }
         }
         let gpes = f.gpes.rearm(&mut f.machine.ports);
-        let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered);
+        // The fans power drives are not devpower-2's to wake: put back
+        // as they were, their power resources by the count
+        // (fan-shared-2).
+        let kept = f.kept_fans();
+        let kept: alloc::vec::Vec<&str> = kept.iter().map(|k| k.as_str()).collect();
+        let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered, &kept);
         say_done("after the wake", &done);
+        f.fans_after_wake("after the wake");
         // The EC was reset with the rest: its handshake state and any
         // count of timeouts start again.
         if let Some(ec) = f.machine.ec.as_mut() {

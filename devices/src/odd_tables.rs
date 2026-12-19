@@ -365,6 +365,90 @@ fn a_power_resource_two_fans_share_stays_on_while_either_needs_it() {
     assert_eq!(set(&mut aml, "\\_SB_.FAN0", true), "\\_SB_.PFAN._ON_", "on again from nobody");
 }
 
+/// `Method (NAME) { Store (One/Zero, TARGET) }`.
+fn stores(method: &str, on: bool, target: &str) -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([method.as_bytes(), &[0x00, 0x70, u8::from(on)], target.as_bytes()].concat()));
+    out
+}
+
+#[test]
+fn a_wake_puts_back_exactly_the_resources_fans_hold() {
+    // fan-shared-2: FAN0 and FAN1 share PFAN, FAN2 alone has PFN2, and
+    // FAN3 has no resources but _PS0/_PS3 (so devpower-2 lists it;
+    // PSTA 0 in D0, 1 in D3).
+    let pr0 = |r: &str| name("_PR0", package(&[string(r)]));
+    let resource = |n: &str| device(n, &[name("_STA", int(0)), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
+    let mut aml = firmware(&[
+        resource("PFAN"),
+        resource("PFN2"),
+        device("FAN0", &[pr0("\\_SB_.PFAN")]),
+        device("FAN1", &[pr0("\\_SB_.PFAN")]),
+        device("FAN2", &[pr0("\\_SB_.PFN2")]),
+        device("FAN3", &[name("PSTA", int(1)), stores("_PS0", false, "PSTA"), stores("_PS3", true, "PSTA")]),
+    ]);
+    let host = &mut Nothing;
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    let sta = |aml: &mut Interpreter, path: &str| match aml.evaluate(path, &[], &mut Nothing) {
+        Ok(Object::Integer(n)) => n,
+        other => panic!("{path}: {other:?}"),
+    };
+    // Before the sleep: FAN0 and FAN1 on (PFAN held twice), FAN2 off.
+    acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN2", false, holders, host).unwrap();
+    acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", true, holders, host).unwrap();
+    acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN1", true, holders, host).unwrap();
+    assert!(holders.holds("\\_SB_.FAN0") && holders.holds("\\_SB_.FAN1") && !holders.holds("\\_SB_.FAN2"));
+    assert!(holders.restore(&mut aml, host).is_empty(), "awake, all as held: nothing to do");
+    // FAN3 switched off by power (by its _PS3), then the sleep: S3 takes the power from every resource.
+    acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN3", false, holders, host).unwrap();
+    let list = acpi_power::devices(&mut aml, host);
+    assert_eq!(list.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(), ["\\_SB_.FAN3"]);
+    acpi_power::to_sleep(&mut aml, host, &list, 3);
+    aml.evaluate("\\_SB_.PFAN._OFF", &[], host).unwrap();
+    assert_eq!((sta(&mut aml, "\\_SB_.PFAN._STA"), sta(&mut aml, "\\_SB_.PFN2._STA")), (0, 0));
+    // The wake: devpower-2's _PS0s leave the fan power keeps, and the
+    // count puts back what it held - PFAN, not PFN2 (FAN2 was off).
+    let done = acpi_power::to_wake(&mut aml, host, &list, &["\\_SB_.FAN3"]);
+    assert!(done.is_empty(), "FAN3 was off: not started by the wake ({done:?})");
+    assert_eq!(sta(&mut aml, "\\_SB_.FAN3.PSTA"), 1, "still in D3");
+    let ran = holders.restore(&mut aml, host);
+    assert_eq!(ran, [(String::from("\\_SB_.PFAN._ON_"), None)], "once, for both fans");
+    assert_eq!((sta(&mut aml, "\\_SB_.PFAN._STA"), sta(&mut aml, "\\_SB_.PFN2._STA")), (1, 0));
+    assert!(holders.restore(&mut aml, host).is_empty(), "on again: not run twice");
+    // The count is as before the sleep: FAN0 off keeps it on for FAN1.
+    assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", false, holders, host).unwrap(), "\\_SB_.PFAN kept on, for \\_SB_.FAN1");
+    // Without `kept`, as devpower-2 did: the off fan started by the wake.
+    let done = acpi_power::to_wake(&mut aml, host, &list, &[]);
+    assert_eq!(done.iter().map(|(p, m, _)| (p.as_str(), *m)).collect::<Vec<_>>(), [("\\_SB_.FAN3", "_PS0")]);
+    assert_eq!(sta(&mut aml, "\\_SB_.FAN3.PSTA"), 0);
+}
+
+#[test]
+fn a_zone_without_a_temperature_keeps_its_fans_and_is_said_once() {
+    use acpi_thermal::{Stale, Staleness, STALE_READS};
+    // fan-shared-2: a zone that never answered is said by thermal-1's line, not here.
+    let mut never = Staleness::default();
+    assert!((0..10).all(|_| never.read(false).is_none()) && !never.is_stale());
+    // One that answered, then stops: said at the third failure in a row, once.
+    let mut zone = Staleness::default();
+    assert_eq!(zone.read(true), None);
+    assert_eq!((zone.read(false), zone.read(true)), (None, None), "one failure: nothing");
+    let said: Vec<Option<Stale>> = (0..6).map(|_| zone.read(false)).collect();
+    assert_eq!(said, [None, None, Some(Stale::Gone(STALE_READS)), None, None, None]);
+    assert!(zone.is_stale());
+    assert_eq!((zone.read(true), zone.read(true)), (Some(Stale::Back), None), "back, said once");
+    assert!(!zone.is_stale());
+    // While it is stale its demand stays: zone A held the shared fan on
+    // when it last answered, B is cool - the fan stays on, A named.
+    let mut demands = acpi_thermal::Demands::default();
+    demands.set("\\_TZ_.TZA", Some(0), 3332);
+    demands.set("\\_TZ_.TZB", None, 3082);
+    for _ in 0..STALE_READS {
+        demands.set("\\_TZ_.TZB", None, 3072);
+        assert_eq!(demands.result("\\_TZ_.TZB"), Some((Some(0), "\\_TZ_.TZA", 3332)));
+    }
+}
+
 #[test]
 fn devices_with_half_a_wake() {
     let mut aml = firmware(&[

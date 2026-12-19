@@ -412,6 +412,33 @@ impl PowerHolders {
             None => self.held.push((resource.into(), alloc::vec![device.into()])),
         }
     }
+
+    /// Whether `device` holds any resource on.
+    pub fn holds(&self, device: &str) -> bool {
+        self.held.iter().any(|(_, devices)| devices.iter().any(|d| d == device))
+    }
+
+    /// After a wake (fan-shared-2): every resource some device holds put
+    /// back on - its `_ON` run where its `_STA` does not say on (or
+    /// cannot be read). S3 takes the power from everything, resources
+    /// too, whatever the count said; ACPI 6.5 7.2 and 16.1 leave it to
+    /// the OS to bring back those that were on, and only those: a
+    /// resource nobody holds stays as the wake left it, so a fan that
+    /// was off is not started by the wake. The holders themselves are
+    /// unchanged - they held it before the sleep and still do. Gives
+    /// each `_ON` run, with its error if it failed.
+    pub fn restore(&self, aml: &mut Interpreter, host: &mut dyn Host) -> Vec<(String, Option<aml::Error>)> {
+        let mut ran = Vec::new();
+        for (resource, devices) in &self.held {
+            if devices.is_empty() || integer(aml, &alloc::format!("{resource}._STA"), host).is_some_and(|s| s & 1 != 0) {
+                continue;
+            }
+            let path = alloc::format!("{resource}._ON_");
+            let result = aml.evaluate(&path, &[], host);
+            ran.push((path, result.err()));
+        }
+        ran
+    }
 }
 
 /// Switches cooling device `device` on or off: its `_PR0` power
@@ -579,6 +606,70 @@ impl Demands {
         let at = |(zone, want, _): &&(String, Option<u64>, u64)| *want == highest && zone == current;
         let entry = self.zones.iter().find(at).or_else(|| self.zones.iter().find(|(_, want, _)| *want == highest))?;
         Some((highest, entry.0.as_str(), entry.2))
+    }
+}
+
+/// How many reads in a row a zone's `_TMP` may fail before that is said
+/// (fan-shared-2).
+pub const STALE_READS: u32 = 3;
+
+/// A zone's temperature gone stale (fan-shared-2): `_TMP` failing read
+/// after read, after it had answered. What its policy last asked of its
+/// fans stays in their `Demands` - a zone with no temperature is not
+/// taken to be cool. Failing safe is cooling: a fan it held on stays on
+/// (and, shared, runs as fast as that zone last asked), and nothing is
+/// switched on its account either, since nothing new is known. That is
+/// what thermal-1 did with one zone (nothing is done without a
+/// temperature), and what Linux's thermal core does when a zone's
+/// temperature cannot be read (the cooling devices left as they are).
+/// Dropping the zone's demand instead would let a sensor that stopped
+/// answering in a hot moment switch off the fan cooling it. Here only
+/// the mark is kept, so that it is said once, and said again when the
+/// zone answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Staleness {
+    /// It has answered at least once: a zone that never did is said by
+    /// thermal-1's own line ("its temperature cannot be read").
+    answered: bool,
+    /// Failed reads in a row.
+    misses: u32,
+    /// Said stale, not yet said back.
+    stale: bool,
+}
+
+/// What a read changed (`Staleness::read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stale {
+    /// No temperature for this many reads in a row: its fans kept.
+    Gone(u32),
+    /// It answers again, after `Gone`.
+    Back,
+}
+
+impl Staleness {
+    /// One read of the zone's `_TMP`, `answered` or not: Some when that
+    /// is to be said - the `STALE_READS`th failure in a row, once, or the
+    /// first answer after it.
+    pub fn read(&mut self, answered: bool) -> Option<Stale> {
+        if answered {
+            self.answered = true;
+            self.misses = 0;
+            return core::mem::take(&mut self.stale).then_some(Stale::Back);
+        }
+        if !self.answered {
+            return None;
+        }
+        self.misses = self.misses.saturating_add(1);
+        if self.misses == STALE_READS {
+            self.stale = true;
+            return Some(Stale::Gone(STALE_READS));
+        }
+        None
+    }
+
+    /// Whether it is stale now: said gone, not yet back.
+    pub fn is_stale(&self) -> bool {
+        self.stale
     }
 }
 
