@@ -14,6 +14,11 @@
 //!     packages are;
 //!   - `system/...`: signed already - the packages service shows only
 //!     packages whose signatures it checked, read-only;
+//!   - `home/USER/bin/NAME`, a program a user built (K106's rest,
+//!     docs/design/developer-programs.md): the user's own list
+//!     `home/USER/bin/signed`, checked against the one key an
+//!     administrator trusts for that user, `/packages/developers/USER.pub`
+//!     - asked apart, by [`developer`], and only in that user's session;
 //!   - anything else (a file in the root, /tmp, /mnt, a path from here):
 //!     not signed.
 //!
@@ -30,6 +35,7 @@ use alloc::vec::Vec;
 use crypto::Chosen;
 use fileserver::protocol::{Kind, Status};
 use pkg::active;
+use pkg::developer;
 use pkg::programs::{self, Verdict};
 use pkg::signature::{Policy, PublicKey, PUBLIC, PUBLIC_HYBRID};
 
@@ -58,13 +64,110 @@ pub fn trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
             }
         }
     }
+    (keys, policy(files, root))
+}
+
+/// The policy in `packages/policy`: the strictest if it cannot be read,
+/// never loosened by a failure.
+fn policy(files: &Files, root: &str) -> Policy {
     let mut text = Vec::new();
-    let policy = match files.read(&alloc::format!("{root}{}", active::POLICY), |bytes| text.extend_from_slice(bytes)) {
+    match files.read(&alloc::format!("{root}{}", active::POLICY), |bytes| text.extend_from_slice(bytes)) {
         Ok(_) => active::policy(Some(&text)),
         Err(FileError::Refused(Status::NotFound)) => active::policy(None),
         Err(_) => Policy::RequireHybrid,
+    }
+}
+
+/// A file of at most `most` bytes, whole; why not as words.
+fn read_small(files: &Files, path: &str, most: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut too_long = false;
+    let read = files.read(path, |piece| {
+        if bytes.len() + piece.len() > most {
+            too_long = true;
+        } else {
+            bytes.extend_from_slice(piece);
+        }
+    });
+    match read {
+        Ok(_) if too_long => Err(alloc::format!("/{path} is larger than it may be")),
+        Ok(_) => Ok(bytes),
+        Err(FileError::Refused(Status::NotFound)) => Err(alloc::format!("there is no /{path}")),
+        Err(error) => Err(alloc::format!("/{path}: {}", error.describe())),
+    }
+}
+
+/// What [`developer`] says of a program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Developer {
+    /// Not a program in a home's `bin`: for [`Trust::check`].
+    NotHome,
+    /// Signed by its user's trusted key, run in its user's session: these
+    /// names, each one a user's program may have
+    /// (`pkg::developer::ALLOWED`) - the caller still cuts them to the
+    /// session's.
+    Signed(Vec<(&'static str, &'static str)>),
+    /// In a home's `bin`, and not to be given names: why.
+    Unsigned(String),
+}
+
+/// A program a user built (K106's rest): `path` from the disk's root (no
+/// '/' in front, as the shell's `program_path` gives it), read into
+/// `image`, `size` bytes, to run in the session of `session_user` (None:
+/// no user's session - the machine's shell, init).
+///
+/// `home/USER/bin/NAME` is signed when, in this order: it runs in USER's
+/// own session; an administrator trusts a key for USER
+/// (`packages/developers/USER.pub`); `home/USER/bin/signed` is signed by
+/// that key, under the disk's policy, and is USER's; it names NAME with
+/// this size and, once `image` is sealed, this SHA-256. Anything else in
+/// a home's `bin` is Unsigned, and anything not there NotHome. No key in
+/// `packages/trusted` is asked: those sign for /bin and packages, never
+/// for a user.
+pub fn developer(files: &Files, root: &str, path: &str, image: Handle, size: u64, session_user: Option<&str>) -> Developer {
+    let path = path.trim_start_matches('/');
+    let Some((user, name)) = path.strip_prefix("home/").and_then(|rest| rest.split_once("/bin/")) else {
+        return Developer::NotHome;
     };
-    (keys, policy)
+    if user.contains('/') || name.contains('/') {
+        return Developer::NotHome;
+    }
+    if !developer::valid_user(user) {
+        return Developer::Unsigned(String::from("not in a user's home"));
+    }
+    if session_user != Some(user) {
+        return Developer::Unsigned(alloc::format!("{user}'s own program, run outside {user}'s session"));
+    }
+    let key_path = alloc::format!("{root}{}/{user}.pub", developer::DEVELOPERS);
+    let key = match read_small(files, &key_path, PUBLIC_HYBRID) {
+        Ok(bytes) => match PublicKey::from_bytes(&bytes) {
+            Some(key) => key,
+            None => return Developer::Unsigned(alloc::format!("/{key_path} is not a public key")),
+        },
+        Err(_) => return Developer::Unsigned(alloc::format!("no developer key is trusted for {user}")),
+    };
+    let list_path = alloc::format!("{root}home/{user}/{}", developer::LIST);
+    let list = match read_small(files, &list_path, programs::LIST_MAX) {
+        Ok(bytes) => match developer::open::<Chosen>(&bytes, user, &key, policy(files, root)) {
+            Ok(list) => list,
+            Err(why) => return Developer::Unsigned(alloc::format!("/{list_path}: {why}")),
+        },
+        Err(why) => return Developer::Unsigned(why),
+    };
+    match list.size_ok(name, size) {
+        Verdict::Signed => {}
+        verdict => return Developer::Unsigned(alloc::format!("{verdict}")),
+    }
+    if crate::memory_seal(image).is_err() {
+        return Developer::Unsigned(String::from("its image could not be sealed, so it could change after the check"));
+    }
+    match digest(image, size) {
+        Ok(digest) => match list.check(name, size, &digest) {
+            Ok(uses) => Developer::Signed(uses.to_vec()),
+            Err(verdict) => Developer::Unsigned(alloc::format!("{verdict}")),
+        },
+        Err(why) => Developer::Unsigned(String::from(why)),
+    }
 }
 
 /// A number that changes whenever anything `Trust::load` reads changes:
