@@ -1,6 +1,6 @@
 # backlight-3: what a refused `_BCM` needed, said exactly - each access noted and named by its AML region and, in Intel's IGD OpRegion, its field; the OpRegion's layout host-tested; the design for serving it (K220)
 
-*Journal entry #NNN · MaK-WSL/devices, 2026-12-18. On `backlight-2` (6f00e5cd8). TheTaaJ: devices/src/acpi_regions.rs (new), devices/src/igd_opregion.rs (new), devices/src/lib.rs, user/src/bin/power.rs. TheKernel unchanged.*
+*Journal entry #1033 · MaK-WSL/devices, 2026-12-18. On `backlight-2` (6f00e5cd8). TheTaaJ: devices/src/acpi_regions.rs (new), devices/src/igd_opregion.rs (new), devices/src/lib.rs, user/src/bin/power.rs. TheKernel unchanged.*
 
 ## Why
 

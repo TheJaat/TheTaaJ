@@ -1,6 +1,6 @@
 # device-config-1: init makes the configuration windows a service file asks for, and hands them to the service at each start (K14, init's half of prt-2)
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-18. On full-1220 (TheTaaJ 4252f6ea3). TheTaaJ: servicefile/src/config.rs (new), servicefile/src/lib.rs, user/src/device.rs, user/src/bin/init.rs, user/services/power.service (two lines; MaK asked for them, mail 399).*
+*Journal entry #1044 · TheJat-WSL, 2026-12-18. On full-1220 (TheTaaJ 4252f6ea3). TheTaaJ: servicefile/src/config.rs (new), servicefile/src/lib.rs, user/src/device.rs, user/src/bin/init.rs, user/services/power.service (two lines; MaK asked for them, mail 399).*
 
 ## Why
 

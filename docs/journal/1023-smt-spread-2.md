@@ -1,6 +1,6 @@
 # The free-core check at a slice's end made linear (smt-spread-2)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-18 (K256, smt-spread-1's open point). On `smt-spread-1` (TheTaaJ da0c5786c, TheKernel 187d4ed).*
+*Journal entry #1023 · MaK-WSL/sched, 2026-12-18 (K256, smt-spread-1's open point). On `smt-spread-1` (TheTaaJ da0c5786c, TheKernel 187d4ed).*
 
 ## Why
 

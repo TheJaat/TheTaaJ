@@ -1,6 +1,6 @@
 # raceescape: K248's race step - a wait's list and a dying thread's robust list rewritten while the kernel reads them, their page given back under it (raceescape-1)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-18 (night). On `main` (63ee58680, TheKernel 0c2b8b6). K248's race step, promised to TheJat-WSL in mail 398. TheTaaJ: user/src/bin/raceescape.rs (new), user/manifests/raceescape.manifest (new, asks nothing), racecheck/ (new crate, host-tested), user/Cargo.toml and Cargo.lock (the dependency), Makefile (DISK_PROGRAMS, and `cd racecheck && cargo test` among the host tests).*
+*Journal entry #1039 · MaK-WSL/sched, 2026-12-18 (night). On `main` (63ee58680, TheKernel 0c2b8b6). K248's race step, promised to TheJat-WSL in mail 398. TheTaaJ: user/src/bin/raceescape.rs (new), user/manifests/raceescape.manifest (new, asks nothing), racecheck/ (new crate, host-tested), user/Cargo.toml and Cargo.lock (the dependency), Makefile (DISK_PROGRAMS, and `cd racecheck && cargo test` among the host tests).*
 
 ## Why
 

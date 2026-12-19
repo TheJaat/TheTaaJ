@@ -1,6 +1,6 @@
 # The USB stick's lent path booted behind the IOMMU (usb-dma-2)
 
-*Journal entry #NNN · MaK-WSL/sched (the devices lane's K80), 2026-12-18. On `usb-dma-1` (a4548a041).*
+*Journal entry #1047 · MaK-WSL/sched (the devices lane's K80), 2026-12-18. On `usb-dma-1` (a4548a041).*
 
 ## Why
 

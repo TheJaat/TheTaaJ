@@ -1,6 +1,6 @@
 # backlight-2: the brightness at a change of power source - `_DOS` told, `_BCL`'s defaults applied unless the user moved it; 0x88 and 0x89 said (K220)
 
-*Journal entry #NNN · MaK-WSL/devices, 2026-12-18. On `backlight-1` (d80475cf7). TheTaaJ: devices/src/acpi_backlight.rs, user/src/bin/power.rs. TheKernel unchanged.*
+*Journal entry #1032 · MaK-WSL/devices, 2026-12-18. On `backlight-1` (d80475cf7). TheTaaJ: devices/src/acpi_backlight.rs, user/src/bin/power.rs. TheKernel unchanged.*
 
 ## Why
 

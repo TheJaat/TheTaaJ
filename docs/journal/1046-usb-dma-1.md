@@ -1,6 +1,6 @@
 # USB sticks moving data in the client's memory (usb-dma-1)
 
-*Journal entry #NNN · MaK-WSL/sched (the devices lane's K80), 2026-12-18. The overnight list agreed with TheJat-WSL (mails 294, 398). On main 63ee58680.*
+*Journal entry #1046 · MaK-WSL/sched (the devices lane's K80), 2026-12-18. The overnight list agreed with TheJat-WSL (mails 294, 398). On main 63ee58680.*
 
 ## Why
 

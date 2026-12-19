@@ -1,6 +1,6 @@
 # test64-memory-1: a test64 part's next line waits while the host is short of memory
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-18. On mak-1221 (TheTaaJ 73932af72). TheTaaJ: tools/part-time.sh.*
+*Journal entry #1045 · TheJat-WSL, 2026-12-18. On mak-1221 (TheTaaJ 73932af72). TheTaaJ: tools/part-time.sh.*
 
 ## Why
 

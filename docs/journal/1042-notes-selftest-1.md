@@ -1,6 +1,6 @@
 # notes-selftest-1: the collected testing notes say how to see every self-test, now that an ordinary boot runs the quick ones
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-18. On mak-1221 (TheTaaJ 65d7ff8ce), for boot-11. TheTaaJ: tools/testing-notes.py.*
+*Journal entry #1042 · TheJat-WSL, 2026-12-18. On mak-1221 (TheTaaJ 65d7ff8ce), for boot-11. TheTaaJ: tools/testing-notes.py.*
 
 ## Why
 

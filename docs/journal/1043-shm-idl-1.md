@@ -1,6 +1,6 @@
 # shm-idl-1: shared memory by name - shm_open, shm_unlink, and /shm in the file service
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-18. On full-1220 (TheTaaJ 4252f6ea3). TheTaaJ: idl/files.idl (and what is generated from it), fileserver/src/lib.rs, fileserver/src/shm.rs, user/src/bin/common/serve.rs, user/src/files.rs, libc/src/shm.rs, libc/src/descriptors.rs, libc/src/status.rs, libc/src/poll.rs, libc/src/spawn.rs, libc/c/mmap.c, libc/include/sys/mman.h, libc/programs/clib.c.*
+*Journal entry #1043 · TheJat-WSL, 2026-12-18. On full-1220 (TheTaaJ 4252f6ea3). TheTaaJ: idl/files.idl (and what is generated from it), fileserver/src/lib.rs, fileserver/src/shm.rs, user/src/bin/common/serve.rs, user/src/files.rs, libc/src/shm.rs, libc/src/descriptors.rs, libc/src/status.rs, libc/src/poll.rs, libc/src/spawn.rs, libc/c/mmap.c, libc/include/sys/mman.h, libc/programs/clib.c.*
 
 ## Why
 

@@ -1,6 +1,6 @@
 # A tab with output not yet seen is marked in the bar (term-tabs-1)
 
-*Journal entry #NNN · MaK-WSL/desktop, 2026-12-18. On `term-26` (fcedd9430), the latest terminal code. K271 (tabs and split panes), picked as the night's next item, 2026-12-18.*
+*Journal entry #1041 · MaK-WSL/desktop, 2026-12-18. On `term-26` (fcedd9430), the latest terminal code. K271 (tabs and split panes), picked as the night's next item, 2026-12-18.*
 
 ## Why
 
