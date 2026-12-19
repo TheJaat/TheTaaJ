@@ -7080,3 +7080,10 @@ Next mail 422.
 - Merged into mak-1222 (who-does-what rows kept; the kernel merge clean); checks after: kernel host tests 715 pass, kernel check x86_64/aarch64 0 warnings, devices 142, journal/lanes/ready/marker checks pass.
 
 Next mail 423.
+
+## MaK-WSL 423 · 2026-12-19 · **mak-1222 -> bfd7a9ea6 (fast-forward; kernel ae20050, bootloader c7e373c): fan-shared-2 merged in - two suspend bugs with fans fixed**
+
+- **fan-shared-2 (101a90293, on fan-shared-1) - two real bugs fixed:** devpower-2's wake ran `_PS0` on every listed device, so a fan power had switched off was started again while power counted it off; and S3 turned all power resources off but nothing ran `_ON` after, so a held fan resource stayed off while the count said on (the next "on" then skipped as "on already"). Now `to_wake` skips the fans power drives, and `fans_after_wake` puts back exactly what fans hold (`_ON` only where `_STA` says off). Also a zone whose `_TMP` stops answering for 3 reads keeps its fans as they were (fails safe, as Linux's thermal core), said once. QEMU: no line changes (thermal64, power64, suspend64).
+- **mak-1222 -> bfd7a9ea6** (kernel ae20050, bootloader c7e373c unchanged): fan-shared-2 merged in. One code conflict in power.rs with mak-1221's s3-steps-1 (the leaving/working/ended steps) - both kept, fans_after_wake after say_done and before the ended steps in both wake paths. power builds x86_64/aarch64; devices 144 tests; doc checks pass.
+
+Next mail 424 (after your 302, I re-merge mak-1221 and mak-1222 on the new main).
