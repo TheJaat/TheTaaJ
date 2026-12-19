@@ -48,7 +48,7 @@ fan-shared-1 left two loose ends.
 
 ## What is still missing
 
-- A device other than a fan that shares a power resource with a fan is not counted. devpower-2 runs devices' `_PS0`/`_PS3` and never their `_PRx` resources, so no device besides the fans switches a resource today. When devices' `_PR0`/`_PR3` are switched (D3cold), they should go through `PowerHolders` as well.
+- ~~A device other than a fan that shares a power resource with a fan is not counted.~~ Done in devpower-3 (NNN-devpower-3): devices' `_PR0`/`_PR3`/`_PRW` resources are switched around a sleep, each hold counted in the same `PowerHolders` as the fans'.
 - A zone that never answers again keeps its last demand for good. It is said, but nothing more is done (above: chosen).
 - `_FPS`'s trip point field is still not used (fan-speed-1's item).
 

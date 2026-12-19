@@ -377,14 +377,17 @@ fn a_wake_puts_back_exactly_the_resources_fans_hold() {
     // fan-shared-2: FAN0 and FAN1 share PFAN, FAN2 alone has PFN2, and
     // FAN3 has no resources but _PS0/_PS3 (so devpower-2 lists it;
     // PSTA 0 in D0, 1 in D3).
+    // ACPI fans (PNP0C0B): since devpower-3 acpi_power lists devices
+    // with _PR0 too, but never a fan's resources (the fan policy's).
     let pr0 = |r: &str| name("_PR0", package(&[string(r)]));
+    let fan = || name("_HID", string("PNP0C0B"));
     let resource = |n: &str| device(n, &[name("_STA", int(0)), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
     let mut aml = firmware(&[
         resource("PFAN"),
         resource("PFN2"),
-        device("FAN0", &[pr0("\\_SB_.PFAN")]),
-        device("FAN1", &[pr0("\\_SB_.PFAN")]),
-        device("FAN2", &[pr0("\\_SB_.PFN2")]),
+        device("FAN0", &[fan(), pr0("\\_SB_.PFAN")]),
+        device("FAN1", &[fan(), pr0("\\_SB_.PFAN")]),
+        device("FAN2", &[fan(), pr0("\\_SB_.PFN2")]),
         device("FAN3", &[name("PSTA", int(1)), stores("_PS0", false, "PSTA"), stores("_PS3", true, "PSTA")]),
     ]);
     let host = &mut Nothing;
@@ -403,12 +406,12 @@ fn a_wake_puts_back_exactly_the_resources_fans_hold() {
     acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN3", false, holders, host).unwrap();
     let list = acpi_power::devices(&mut aml, host);
     assert_eq!(list.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(), ["\\_SB_.FAN3"]);
-    acpi_power::to_sleep(&mut aml, host, &list, 3);
+    acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
     aml.evaluate("\\_SB_.PFAN._OFF", &[], host).unwrap();
     assert_eq!((sta(&mut aml, "\\_SB_.PFAN._STA"), sta(&mut aml, "\\_SB_.PFN2._STA")), (0, 0));
     // The wake: devpower-2's _PS0s leave the fan power keeps, and the
     // count puts back what it held - PFAN, not PFN2 (FAN2 was off).
-    let done = acpi_power::to_wake(&mut aml, host, &list, &["\\_SB_.FAN3"]);
+    let done = acpi_power::to_wake(&mut aml, host, &list, &["\\_SB_.FAN3"], holders);
     assert!(done.is_empty(), "FAN3 was off: not started by the wake ({done:?})");
     assert_eq!(sta(&mut aml, "\\_SB_.FAN3.PSTA"), 1, "still in D3");
     let ran = holders.restore(&mut aml, host);
@@ -418,9 +421,115 @@ fn a_wake_puts_back_exactly_the_resources_fans_hold() {
     // The count is as before the sleep: FAN0 off keeps it on for FAN1.
     assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", false, holders, host).unwrap(), "\\_SB_.PFAN kept on, for \\_SB_.FAN1");
     // Without `kept`, as devpower-2 did: the off fan started by the wake.
-    let done = acpi_power::to_wake(&mut aml, host, &list, &[]);
+    let done = acpi_power::to_wake(&mut aml, host, &list, &[], holders);
     assert_eq!(done.iter().map(|(p, m, _)| (p.as_str(), *m)).collect::<Vec<_>>(), [("\\_SB_.FAN3", "_PS0")]);
     assert_eq!(sta(&mut aml, "\\_SB_.FAN3.PSTA"), 0);
+}
+
+#[test]
+fn devices_power_resources_shared_with_a_fan_and_each_other_across_a_sleep() {
+    // devpower-3: DEVA has _PR0 (PSHR) and _PR3 (PA3R, D3hot); DEVB has
+    // _PR0 (PSHR, PBR_), no _PR3 (D3cold), and wakes the machine from S3
+    // (_PRW GPE 0x0E with PWKR, _PSW); DEVB.DEVC has only _PR0 (PBR_);
+    // FAN0, an ACPI fan, also names PSHR. PSHR and PBR_ are on at the
+    // start (the firmware left the devices in D0), PA3R and PWKR off.
+    let resource = |n: &str, on: bool| device(n, &[name("_STA", int(u64::from(on))), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
+    let names = |items: &[&str]| package(&items.iter().map(|r| string(r)).collect::<Vec<_>>());
+    // Method (_PSW, 1) { Store (Arg0, WAKE) }
+    let psw = [&[0x14u8][..], &sized([&b"_PSW"[..], &[0x01, 0x70, 0x68], b"WAKE"].concat())].concat();
+    let d_state = || [name("PSTA", int(0)), stores("_PS0", false, "PSTA"), stores("_PS3", true, "PSTA")];
+    let mut deva = std::vec![name("_HID", string("ODD0A00")), name("_PR0", names(&["\\_SB_.PSHR"])), name("_PR3", names(&["\\_SB_.PA3R"]))];
+    deva.extend(d_state());
+    let devc = device("DEVC", &[name("_ADR", int(0)), name("_PR0", names(&["\\_SB_.PBR_"]))]);
+    let mut devb = std::vec![name("_HID", string("ODD0B00")), name("_PR0", names(&["\\_SB_.PSHR", "\\_SB_.PBR_"])), name("WAKE", int(0)), psw];
+    devb.push(name("_PRW", package(&[int(0x0E), int(3), string("\\_SB_.PWKR")])));
+    devb.extend(d_state());
+    devb.push(devc);
+    let mut aml = firmware(&[
+        resource("PSHR", true),
+        resource("PBR_", true),
+        resource("PA3R", false),
+        resource("PWKR", false),
+        device("DEVA", &deva),
+        device("DEVB", &devb),
+        device("FAN0", &[name("_HID", string("PNP0C0B")), name("_PR0", names(&["\\_SB_.PSHR"]))]),
+    ]);
+    let host = &mut Nothing;
+    let int_at = |aml: &mut Interpreter, path: &str| match aml.evaluate(path, &[], &mut Nothing) {
+        Ok(Object::Integer(n)) => n,
+        other => panic!("{path}: {other:?}"),
+    };
+    let on = |aml: &mut Interpreter| ["PSHR", "PBR_", "PA3R", "PWKR"].map(|r| int_at(aml, &std::format!("\\_SB_.{r}._STA")));
+    let steps = |done: &acpi_power::Done| done.iter().map(|(p, m, e)| {
+        assert!(e.is_none(), "{p}.{m}: {e:?}");
+        std::format!("{p}.{m}")
+    }).collect::<Vec<_>>();
+
+    let list = acpi_power::devices(&mut aml, host);
+    let found: Vec<_> = list.iter().map(|d| (d.path.as_str(), d.pr0.len(), d.pr3.len(), d.wake_power.as_slice())).collect();
+    assert_eq!(
+        found,
+        [
+            ("\\_SB_.DEVA", 1, 1, &[][..]),
+            ("\\_SB_.DEVB", 2, 0, &[String::from("\\_SB_.PWKR")][..]),
+            ("\\_SB_.DEVB.DEVC", 1, 0, &[][..]),
+        ],
+        "the fan's _PR0 is the fan policy's: a fan without methods is not listed at all"
+    );
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    acpi_power::hold_at_start(&mut aml, host, &list, holders);
+    assert_eq!(holders.held_by("\\_SB_.DEVB"), ["\\_SB_.PSHR", "\\_SB_.PBR_"]);
+    assert_eq!(holders.held_by("\\_SB_.DEVB.DEVC"), ["\\_SB_.PBR_"]);
+    assert_eq!(on(&mut aml), [1, 1, 0, 0], "holding switches nothing");
+    // The fan on: PSHR is on already, for a device - counted with the fan's.
+    assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", true, holders, host).unwrap(), "\\_SB_.PSHR on already, for \\_SB_.DEVA");
+
+    // To S3 with the fan on. The wake device's _PRW resource on before
+    // its _PSW(1); children first; each _PR3 on before its _PS3, the
+    // rest let go after; PSHR kept for the fan, PBR_ off when DEVB (its
+    // last holder after DEVC) lets go.
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    assert_eq!(steps(&done), ["\\_SB_.PWKR._ON_", "\\_SB_.DEVB._PSW(1)", "\\_SB_.PA3R._ON_", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PBR_._OFF"]);
+    assert_eq!(on(&mut aml), [1, 0, 1, 1], "PSHR for the fan, PA3R for D3hot, PWKR for the wake");
+    assert_eq!((int_at(&mut aml, "\\_SB_.DEVA.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.WAKE")), (1, 1, 1));
+    assert_eq!(holders.held_by("\\_SB_.DEVA"), ["\\_SB_.PA3R"]);
+    assert_eq!(holders.held_by("\\_SB_.DEVB"), ["\\_SB_.PWKR"]);
+    assert!(holders.held_by("\\_SB_.DEVB.DEVC").is_empty());
+
+    // S3 takes the power from every resource.
+    for r in ["PSHR", "PA3R", "PWKR"] {
+        aml.evaluate(&std::format!("\\_SB_.{r}._OFF"), &[], host).unwrap();
+    }
+    // The wake: parents first, each _PR0 on (where _STA says off) before
+    // its _PS0; then _PSW(0); then what was kept for the sleep let go.
+    let done = acpi_power::to_wake(&mut aml, host, &list, &["\\_SB_.FAN0"], holders);
+    assert_eq!(
+        steps(&done),
+        ["\\_SB_.PSHR._ON_", "\\_SB_.DEVA._PS0", "\\_SB_.PBR_._ON_", "\\_SB_.DEVB._PS0", "\\_SB_.DEVB._PSW(0)", "\\_SB_.PA3R._OFF", "\\_SB_.PWKR._OFF"]
+    );
+    assert_eq!(on(&mut aml), [1, 1, 0, 0], "as at the start");
+    assert_eq!((int_at(&mut aml, "\\_SB_.DEVA.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.WAKE")), (0, 0, 0));
+    assert_eq!(holders.held_by("\\_SB_.DEVB.DEVC"), ["\\_SB_.PBR_"]);
+    assert!(holders.restore(&mut aml, host).is_empty(), "every held resource on: nothing for the fans' restore");
+    // The fan off: PSHR kept, for a device (fan-shared-2's missing item).
+    assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", false, holders, host).unwrap(), "\\_SB_.PSHR kept on, for \\_SB_.DEVA");
+
+    // To S3 with the fan off: PSHR goes off with its last device.
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    assert_eq!(
+        steps(&done),
+        ["\\_SB_.PWKR._ON_", "\\_SB_.DEVB._PSW(1)", "\\_SB_.PA3R._ON_", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PSHR._OFF", "\\_SB_.PBR_._OFF"]
+    );
+    assert_eq!(on(&mut aml), [0, 0, 1, 1]);
+    let done = acpi_power::to_wake(&mut aml, host, &list, &[], holders);
+    assert_eq!(on(&mut aml), [1, 1, 0, 0], "{:?}", steps(&done));
+
+    // To S4, which DEVB does not wake from: not armed, so PWKR is not
+    // taken, and DEVB (no _PR3) keeps nothing - D3cold.
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 4, holders);
+    assert_eq!(steps(&done), ["\\_SB_.PA3R._ON_", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PSHR._OFF", "\\_SB_.PBR_._OFF"]);
+    assert_eq!(on(&mut aml), [0, 0, 1, 0]);
+    assert!(holders.held_by("\\_SB_.DEVB").is_empty());
 }
 
 #[test]
