@@ -92,6 +92,10 @@ pub const ARP_KEEP_MS: u64 = 60_000;
 pub const TCP_CONNECTIONS: usize = 64;
 pub const TCP_LISTENERS: usize = 16;
 pub const TCP_BACKLOG: usize = 16;
+/// What each TCP connection keeps each way (K228): the most it has on
+/// its way unacknowledged, and the most window it offers. 16 KiB each
+/// way held a connection through a card to 16 KiB a round trip.
+pub const TCP_BUFFERS: Buffers = Buffers { send: 256 * 1024, receive: 256 * 1024 };
 /// The longest TCP segment over IPv6 (K36): a frame less the two
 /// headers, IPv6's being 40 bytes.
 pub const MSS6: u16 = (FRAME_MAX - INNER6_AT - tcp::HEADER) as u16;
@@ -1714,7 +1718,7 @@ impl Stack {
             return Err(Sent::NoRoute);
         }
         let n = self.connections.iter().position(Option::is_none).ok_or(Sent::NoRoom)?;
-        let mut connection = Connection::connect(self.first_number(local_port, remote, remote_port, now), Buffers::default());
+        let mut connection = Connection::connect(self.first_number(local_port, remote, remote_port, now), TCP_BUFFERS);
         // Probed after two hours of quiet (K35, RFC 1122), so that a
         // connection whose other end is gone does not stay for ever.
         connection.set_keepalive(Some(crate::tcp::Keepalive::USUAL));
@@ -1870,7 +1874,7 @@ impl Stack {
             let place = self.connections.iter().position(Option::is_none);
             if let (Some(n), true) = (place, waiting < TCP_BACKLOG) {
                 let first = self.first_number(segment.destination_port, from, segment.source_port, now);
-                let mut connection = Connection::accept(first, segment, Buffers::default());
+                let mut connection = Connection::accept(first, segment, TCP_BUFFERS);
                 connection.set_keepalive(Some(crate::tcp::Keepalive::USUAL));
                 if matches!(from, Ip::V6(_)) {
                     connection.set_mss_ours(MSS6);

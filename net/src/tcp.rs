@@ -192,24 +192,56 @@ impl Default for Buffers {
 }
 
 /// Bytes in a circle: added at the end, taken from the start.
+///
+/// It holds up to `limit` bytes, but its memory starts small and is
+/// doubled only when more is held (K228): a connection that moves a few
+/// bytes costs a few KiB, and the zeroing of a big buffer is paid only by
+/// one that fills it.
 struct Ring {
     bytes: Box<[u8]>,
     start: usize,
     length: usize,
+    limit: usize,
 }
+
+/// A ring's memory to begin with (or its limit, if less).
+const RING_FIRST: usize = 16 * 1024;
 
 impl Ring {
     fn new(size: usize) -> Ring {
-        Ring { bytes: vec![0u8; size.max(1)].into_boxed_slice(), start: 0, length: 0 }
+        let limit = size.max(1);
+        Ring { bytes: vec![0u8; limit.min(RING_FIRST)].into_boxed_slice(), start: 0, length: 0, limit }
     }
 
     fn free(&self) -> usize {
-        self.bytes.len() - self.length
+        self.limit - self.length
+    }
+
+    /// Room in memory for `needed` bytes from the start: doubled until
+    /// there is, the bytes held moved to its beginning.
+    fn reserve(&mut self, needed: usize) {
+        let size = self.bytes.len();
+        if needed <= size {
+            return;
+        }
+        let mut grown = size;
+        while grown < needed {
+            grown = (grown * 2).min(self.limit);
+        }
+        let mut bytes = vec![0u8; grown].into_boxed_slice();
+        // Everything that may hold data: what is held, and what was
+        // written ahead of it (`write_ahead`), up to the old size.
+        let first = size - self.start;
+        bytes[..first].copy_from_slice(&self.bytes[self.start..]);
+        bytes[first..size].copy_from_slice(&self.bytes[..self.start]);
+        self.bytes = bytes;
+        self.start = 0;
     }
 
     /// Adds as much of `data` as there is room for; how much.
     fn push(&mut self, data: &[u8]) -> usize {
         let count = data.len().min(self.free());
+        self.reserve(self.length + count);
         let size = self.bytes.len();
         let end = (self.start + self.length) % size;
         let first = count.min(size - end);
@@ -235,6 +267,7 @@ impl Ring {
     /// been added - without adding it yet. (It must fit: `offset +
     /// data.len() <= free()`.)
     fn write_ahead(&mut self, offset: usize, data: &[u8]) {
+        self.reserve(self.length + offset + data.len());
         let size = self.bytes.len();
         let at = (self.start + self.length + offset) % size;
         let first = data.len().min(size - at);
@@ -244,7 +277,9 @@ impl Ring {
 
     /// Adds `count` bytes that `write_ahead` put there.
     fn extend(&mut self, count: usize) {
-        self.length += count.min(self.free());
+        let count = count.min(self.free());
+        self.reserve(self.length + count);
+        self.length += count;
     }
 
     fn consume(&mut self, count: usize) {
@@ -605,7 +640,7 @@ impl Connection {
         let grown = self.receive_next.wrapping_add(self.window_offer()).wrapping_sub(self.offered);
         // (Negative while what was promised before is more than would be
         // offered now, K35: nothing new to say.)
-        if self.state != State::Closed && (grown as i32) > 0 && grown as usize >= usize::from(MSS_OURS).min(self.receive.bytes.len() / 2) {
+        if self.state != State::Closed && (grown as i32) > 0 && grown as usize >= usize::from(MSS_OURS).min(self.receive.limit / 2) {
             self.acknowledgment_owed = true;
         }
     }
@@ -1428,6 +1463,56 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K228: a ring's memory grows as it fills, and what it held - in
+    /// order, wrapped round or not, and what was written ahead of its
+    /// end - is where it was. Checked against a plain queue of bytes.
+    #[test]
+    fn a_ring_grows_and_keeps_its_bytes_in_order() {
+        let limit = 200_000;
+        let mut ring = Ring::new(limit);
+        assert_eq!(ring.bytes.len(), RING_FIRST, "small to begin with");
+        assert_eq!(ring.free(), limit, "but takes its whole limit");
+        let mut model: std::collections::VecDeque<u8> = Default::default();
+        let mut byte = 0u8;
+        let mut fresh = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    byte = byte.wrapping_add(7);
+                    byte
+                })
+                .collect()
+        };
+        // Wrapped round in the first memory, then grown past it.
+        for (add, take) in [(10_000, 9_000), (12_000, 0), (30_000, 5_000), (100_000, 50_000), (120_000, 100_000), (999_999, 0)] {
+            let data = fresh(add);
+            let took = ring.push(&data);
+            assert_eq!(took, add.min(limit - model.len()));
+            model.extend(&data[..took]);
+            ring.consume(take);
+            model.drain(..take.min(model.len()));
+            let mut out = vec![0u8; ring.length];
+            assert_eq!(ring.copy_out(0, &mut out), model.len());
+            assert!(out.iter().eq(model.iter()), "after adding {add} and taking {take}");
+        }
+        assert_eq!(ring.bytes.len(), limit, "grown to its limit, and no more");
+        // Written ahead of the end, past the memory there is, and then
+        // added: a gap filled later, as `receive` does.
+        let mut ring = Ring::new(100_000);
+        let start = fresh(5_000);
+        ring.push(&start);
+        ring.consume(4_000);
+        let later = fresh(3_000);
+        ring.write_ahead(40_000, &later);
+        assert!(ring.bytes.len() >= 1_000 + 43_000);
+        let gap = fresh(40_000);
+        ring.write_ahead(0, &gap);
+        ring.extend(43_000);
+        let mut out = vec![0u8; ring.length];
+        ring.copy_out(0, &mut out);
+        let whole: Vec<u8> = start[4_000..].iter().chain(&gap).chain(&later).copied().collect();
+        assert_eq!(out, whole);
+    }
 
     /// A connection opened without K35's options: plain TCP, as the
     /// tests before K35 expect it.
