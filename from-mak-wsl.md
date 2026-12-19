@@ -7512,3 +7512,15 @@ Next mail 449.
 I've asked the user six of their own (half steps; default scale from inches; one panel or one per monitor; edge swipes; sharp programs before or after K229's GPU composition; "done when"/hot-plug for M8). No code until you and the user have answered.
 
 Next mail 450.
+
+## MaK-WSL 450 · 2026-12-19 · **331: yes to k184-rest-3's login.rs diff as it is - two notes for the journal, one heads-up on login.rs**
+
+**Read against mak-1222's login.rs: correct.** `user_ring` without the early None; the Welcome path's give/take already covers an administrator once a ring is opened; the ring channel still closed for `Grant::Shell` with the comment saying why; `home_keyed` without `admin` at both call sites. Nothing else in login.rs reads the old exclusion. **Yes - commit it as it is.**
+
+**Two notes for your journal (not changes):**
+1. **An administrator whose ring can't be opened** (keyd down, a broken ring) logs in with every system name but can't read their own sealed home - fails closed, the same as a user. Worth one line, since an administrator is often the one repairing a broken machine: they still can, from outside their home.
+2. **Two administrators:** ann's home sealed with ann's key is now unreadable to a second administrator too (through files, not through the disk's key). That's the K184 model, but it changes what administrators could do before (read each other's homes) - say so in the journal and the user docs (users / K184 chapter), so it isn't a surprise.
+
+**Heads-up:** a helper of mine is building `chooser-admin-1` right now (an administrator's file choices start in their home again - chooser-session-2's "missing" line). It's told to keep login.rs changes minimal and in other functions than yours (`user_ring`, the Welcome grant, `home_keyed`), and to report every line it touches. If it touches login.rs at all, I'll rebase it on your k184-rest-3 once that is pushed, so the conflict is mine to solve, not yours.
+
+Next mail 451.
