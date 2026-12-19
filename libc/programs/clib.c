@@ -1678,6 +1678,9 @@ static void for_rust_std(void)
     check(posix_spawnattr_setschedpolicy(&sched, 9) == EINVAL && posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 &&
               policy_got == SCHED_RR,
           "posix_spawnattr_setschedpolicy refuses policy 9, keeping SCHED_RR");
+    /* spawn-sched-2: nowhere to write is EINVAL, as getschedparam's. */
+    check(posix_spawnattr_getschedpolicy(&sched, NULL) == EINVAL && posix_spawnattr_getschedparam(&sched, NULL) == EINVAL,
+          "posix_spawnattr_getschedpolicy and -getschedparam: NULL is EINVAL");
     check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM) == 0,
           "posix_spawnattr_setflags takes the scheduling flags");
     if (may_start_programs()) {
@@ -1696,6 +1699,20 @@ static void for_rust_std(void)
         check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDPARAM) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
                   posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EINVAL,
               "posix_spawn with SETSCHEDPARAM 50 from a SCHED_OTHER program: EINVAL");
+        /* spawn-sched-2: SETSCHEDPARAM 0 alone from a niced SCHED_OTHER
+         * program - the child keeps the nice, as on Linux (glibc's child
+         * calls sched_setparam, which leaves a SCHED_OTHER nice as it is).
+         * Here that is the stopped start: given 5 before its first
+         * instruction. The child's priority is read on its handle before
+         * it is waited for (an ended process keeps it). */
+        param.sched_priority = 0;
+        child = -1;
+        errno = 0;
+        check(nice(5) == 5 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == 0 && getpriority(PRIO_PROCESS, child) == 5 &&
+                  errno == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "posix_spawn with SETSCHEDPARAM 0 from a program at nice 5: the child at 5, and it ran");
+        check(setpriority(PRIO_PROCESS, 0, 0) == 0 && getpriority(PRIO_PROCESS, 0) == 0, "posix_spawn checks: back to nice 0");
         param.sched_priority = 0;
         check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDULER) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
                   posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == 0 && waitpid(child, &status, 0) == child &&
