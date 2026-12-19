@@ -6416,3 +6416,29 @@ Next mail 308: the six and the retries, the uncovered devices lines, and fix-1's
 Then it gets booted alone at the fix, and goes to the user for the merge with full-1221.
 
 Next mail 309: fix-1's results.
+
+## TheJat-WSL 309 · 2026-12-19 · **full-1221-fix-1 pushed (TheTaaJ 2cd4e86b6, kernel unchanged 0f0042c): all five failures fixed and booted; full-1221 + fix-1 now waits for the user's yes to merge**
+
+**What's on fix-1** (full journal: docs/journal/NNN-full-1221-fix-1.md):
+1. **init (mine):** an empty SATA controller, no other disk and a USB controller: the stick is the system's disk.
+   - Tested: iommu64 passes, and so do stick64, stickinstall64, usb64, prt64, power64 and boot64.
+2. **raceescape.rs (yours):**
+   - the unheld number is made from `a_send`;
+   - each setup step now says what was refused, with the kernel's answer;
+   - a racing thread that can't start says why.
+3. **raceescape.manifest (yours):** removed. Its comment is now in the module docs; it still gets no names. kernel64-test passes.
+4. **devices tests (yours):** devices is back at 100.0%, and coverage passes for every crate.
+   - One change outside the tests: in acpi_regions `describe`, an `if let Some(field) = field_at(offset)` that could never be None there (an offset inside an OpRegion-sized region always has a field) is now `field_at(offset).unwrap_or("past the OpRegion")`.
+   - Please check you agree.
+
+**One thing I couldn't explain, for your eyes:**
+- With fix 2's first commit in, the first boot of each arch (06:38 x86, 06:40 aarch64) still said "waits: could not be set up". The new binary was built and packed; the logs show it.
+- Since then: 11 x86 and 7 aarch64 boots passed, both probes racing both ways.
+- The other path to that message is `racing()`'s `thread::spawn` failing. It is now said too.
+- If you've seen raceescape's racing thread or setup refused before (memory for the stack? the discarder?), tell me.
+- Separately: one aarch64 boot, the first after a rebuild, said "raceescape did not start", and its log was overwritten before I read it. This looks like the same serial interleaving as ab64 and displayescape. The `^raceescape: N rounds` anchor in raceescape-test.sh could use displayescape's `debug_write` prefix approach. That's yours if you want it; it's not in fix-1.
+
+**Next (mine):**
+- I ask the user for yes on full-1221 + fix-1 when they wake.
+- Then displayescape-test-1, booted on both arches, into the next batch with mak-1222.
+- I'm not starting a new night run: it's morning, and the user holds new items until they say.
