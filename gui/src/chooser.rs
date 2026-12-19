@@ -390,6 +390,69 @@ pub fn ending(message: Option<&[u8]>) -> Ending {
     }
 }
 
+/// A folder named to the chooser from outside it - a session's chooser's
+/// argument (its user's home), or the home in the session file
+/// (`MachineStart`): a plain path from the top, as `Browser`'s folders
+/// are. Not empty, no `/` first, no empty, `.` or `..` part, within
+/// PATH_MAX and DEPTH_MAX. Only a starting folder: what the chooser can
+/// reach is its files, whatever it is named.
+pub fn plain_folder(folder: &str) -> bool {
+    folder.len() <= PATH_MAX && folder.split('/').count() <= DEPTH_MAX && folder.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Where the machine's chooser starts a choice (chooser-admin-1, K279):
+/// in an administrator's home when their session is new to it, and
+/// otherwise in the folder last used.
+///
+/// The machine's chooser serves only windows of the machine's door
+/// (chooser-session-2): init's programs and administrators' sessions.
+/// The display routes by door, and every administrator's session has
+/// the same one, so neither the display nor the chooser can tell whose
+/// window asks. What the chooser has is the session file the log-in
+/// writes at each session's start (`users::session`, read by hibernate
+/// too): the last to log in, administrator or user. Only an
+/// administrator's home is taken from it - a user's windows never
+/// reach this chooser, and a user's home is no folder for an
+/// administrator to start in.
+///
+/// **A starting folder, never a view.** The machine's chooser chooses
+/// through the whole disk whatever the file says, and only windows that
+/// already have the whole disk reach it; so a file damaged, stale or
+/// naming another administrator moves where a choice starts, and
+/// nothing it can reach. chooser-session-1's over-grant was the file
+/// deciding a *view*; that is not brought back.
+///
+/// **Two administrators at once** share this chooser, as they share the
+/// machine's door: the next choice after one logs in starts in that
+/// one's home - the latest to log in, as the file says - and every later
+/// one in the folder last used, by either.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineStart {
+    /// The administrator's home last started in, while the file still
+    /// names that session: a different one, or the same after a session
+    /// of anyone else (or none) in between, starts in its home again.
+    home: Option<String>,
+}
+
+impl MachineStart {
+    /// A choice is about to be served: `session` is what the session
+    /// file says now (an administrator, true, or a user, and their home;
+    /// None for nobody logged in, or the file not one). `last`, the
+    /// folder the choice starts in, is moved to an administrator's home
+    /// the first time their session is seen; left alone otherwise.
+    pub fn choice(&mut self, session: Option<(bool, &str)>, last: &mut String) {
+        match session {
+            Some((true, home)) if plain_folder(home) => {
+                if self.home.as_deref() != Some(home) {
+                    *last = String::from(home);
+                    self.home = Some(String::from(home));
+                }
+            }
+            _ => self.home = None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +627,65 @@ mod tests {
         assert_eq!(ending(Some(&[DONE, 1, 0])), Ending::Remove);
         assert_eq!(ending(None), Ending::Remove, "the channel closed: the display or the application went");
         assert_eq!(Status::from_byte(4), None);
+    }
+
+    /// chooser-admin-1: the machine's chooser, the choices it serves in
+    /// turn, with what the session file says at each.
+    fn starts(sessions: &[Option<(bool, &str)>], used: &[&str]) -> Vec<String> {
+        let mut start = MachineStart::default();
+        let mut last = String::new();
+        let mut started = Vec::new();
+        for (n, session) in sessions.iter().enumerate() {
+            start.choice(*session, &mut last);
+            started.push(last.clone());
+            // The user walks to a folder and picks there.
+            if let Some(folder) = used.get(n) {
+                last = folder.to_string();
+            }
+        }
+        started
+    }
+
+    #[test]
+    fn an_administrators_first_choice_starts_in_their_home_then_where_they_left() {
+        let ann = Some((true, "home/ann"));
+        assert_eq!(starts(&[ann, ann, ann], &["home/ann/pics", "etc"]), ["home/ann", "home/ann/pics", "etc"], "the home at first, then the folder last used");
+        assert_eq!(starts(&[None, None], &["tmp"]), ["", "tmp"], "nobody logged in: the top, then the folder last used, as before");
+    }
+
+    #[test]
+    fn a_users_session_never_moves_the_machines_chooser() {
+        let (ann, bob) = (Some((true, "home/ann")), Some((false, "home/bob")));
+        // bob's windows have a chooser of their own; this one serves
+        // init's programs and administrators. bob's log-in moves nothing.
+        assert_eq!(starts(&[bob, bob], &["tmp"]), ["", "tmp"], "a user's home is not taken");
+        assert_eq!(starts(&[ann, bob, bob], &["home/ann/pics", "etc"]), ["home/ann", "home/ann/pics", "etc"], "ann's choices after bob logs in stay where she was");
+    }
+
+    #[test]
+    fn two_administrators_each_new_session_starts_in_its_home() {
+        let (ann, carl) = (Some((true, "home/ann")), Some((true, "home/carl")));
+        // carl logs in while ann's session goes on: the next choice (of
+        // either: the chooser cannot tell whose window asks) starts in
+        // carl's home, the latest log-in's; the ones after, where it was left.
+        assert_eq!(starts(&[ann, carl, carl], &["home/ann/pics", "srv"]), ["home/ann", "home/carl", "srv"]);
+        // ann logs out and in again, a choice with nobody logged in
+        // between: her new session starts in her home again.
+        assert_eq!(starts(&[ann, None, ann], &["home/ann/pics", "tmp"]), ["home/ann", "home/ann/pics", "home/ann"]);
+        // A user's session between two of hers: the same.
+        assert_eq!(starts(&[ann, Some((false, "home/bob")), ann], &["home/ann/pics", "tmp"]), ["home/ann", "home/ann/pics", "home/ann"]);
+    }
+
+    #[test]
+    fn only_a_plain_folder_is_a_starting_folder() {
+        for good in ["home/ann", "a", "home/ann/pics"] {
+            assert!(plain_folder(good), "{good}");
+        }
+        let deep = ["d"; DEPTH_MAX + 1].join("/");
+        let long = "x".repeat(PATH_MAX + 1);
+        for bad in ["", "/home/ann", "home/", "home//ann", "home/./ann", "home/../etc", "..", ".", deep.as_str(), long.as_str()] {
+            assert!(!plain_folder(bad), "{bad:?}");
+            assert_eq!(starts(&[Some((true, bad))], &[]), [""], "{bad:?} is not taken: the top");
+        }
     }
 }
