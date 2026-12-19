@@ -1,0 +1,2 @@
+# udpdrain: net-drain-1's measurement. It uses the network.
+uses net
