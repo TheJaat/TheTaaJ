@@ -79,7 +79,9 @@ echo "J115: small files on TheTaaJ (x86-64, then AArch64 emulated), on Linux's e
 disk "$WORK/disk.x86_64" "$FSBENCH"
 QUICK=${QUICK:-}
 SIZES=${SIZES:-0 100 4096}
-X86_COUNTS=$([ -n "$QUICK" ] && echo 1000 || echo "1000 10000")
+# COUNTS: the PC's file counts instead (j115-9: a few hundred files, all
+# of them in fs's cache, against a thousand that are not).
+X86_COUNTS=${COUNTS:-$([ -n "$QUICK" ] && echo 1000 || echo "1000 10000")}
 ARCHES=$([ -n "$QUICK" ] && echo x86_64 || echo "x86_64 aarch64")
 # shellcheck disable=SC2086 # the counts are words
 DISK="$WORK/disk.x86_64" SMP=1 MEMORY=512M KEYS="$(runs $X86_COUNTS)" "$SCRIPTS/qemu-boot.sh" "$ISO" "$WORK/x86_64.log" 1800 > /dev/null 2>&1
@@ -127,7 +129,8 @@ row() { # row LABEL FILE COUNT SIZE PATTERN-PREFIX
     removed=$(echo "$line" | sed -n 's/.*removed \([0-9.]*\) us.*/\1/p')
     echo "| $1 | $3 | $4 | $made | $looked | $read | $removed |" >> "$SUMMARY"
 }
-for count in 1000 10000; do
+# shellcheck disable=SC2086 # the counts are words
+for count in $(echo $X86_COUNTS 1000 10000 | tr ' ' '\n' | sort -nu); do
     for size in $SIZES; do
         row "TheTaaJ, TaajFS (PC, ${TAAJ_ACCEL:-tcg})" "$WORK/x86_64.log.text" $count $size "fsbench: small $size B x $count: made"
         [ -n "$LINUX" ] && row "Linux, ext4, fsync each" "$LINUX" $count $size "smallfiles: small $size B x $count (sync)"
