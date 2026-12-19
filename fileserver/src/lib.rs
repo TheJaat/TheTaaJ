@@ -1499,6 +1499,33 @@ pub fn admin_allowed(access: Access, root: bool) -> Result<(), Status> {
     Ok(())
 }
 
+/// The root of the tree an admin request replaces behind the requests,
+/// if it is one (j114-rest-1): a ROLLBACK the live tree's, ""; a CLONE
+/// made or deleted the clone's, `.clones/NAME`. Whatever watches, live
+/// queries, the MAP cache and open nodes knew of it must be worked out
+/// again once it answers OK. None for a channel it is not allowed on
+/// (`admin_allowed`): the service then looks at nothing for it - a
+/// refused request costs no look at every watched path.
+pub fn replaced_tree(access: Access, root: bool, message: &[u8]) -> Option<alloc::string::String> {
+    admin_allowed(access, root).ok()?;
+    let request = Request::decode(message)?;
+    match request.op {
+        protocol::ROLLBACK => Some(alloc::string::String::new()),
+        protocol::CLONE => {
+            let clone = match request.number {
+                protocol::SNAP_TAKE => match protocol::text8_list(request.data).as_deref() {
+                    Some([_, clone]) => alloc::string::String::from(*clone),
+                    _ => return None,
+                },
+                protocol::SNAP_DELETE => alloc::string::String::from(core::str::from_utf8(request.data).ok()?),
+                _ => return None,
+            };
+            Some(alloc::format!("{}/{clone}", crate::disk::CLONES))
+        }
+        _ => None,
+    }
+}
+
 /// QUOTA_GET, QUOTA_SET and RESIZE answered (fstools-1), `root` whether
 /// the message came on a root channel: the reply's length - or None if
 /// the message is none of them, for the rest of the service to answer.
@@ -2789,6 +2816,34 @@ mod tests {
         assert_eq!(admin(&mut ram, rw, true, protocol::ROLLBACK, 0, &protocol::text8s(&["s"])).0, Status::NotSupported);
         let mut device = store.into_device();
         assert!(taajfs::check::check(&mut device).unwrap().problems.is_empty());
+    }
+
+    /// The tree a request replaces (j114-rest-1): a roll back the live
+    /// one, a clone made or deleted the clone's, anything else none - and
+    /// none on a channel the request will be refused on, so that the
+    /// service looks at nothing for it.
+    #[test]
+    fn the_tree_a_request_replaces() {
+        let message = |op, number, data: &[u8]| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op, name: "", number, data }.encode(&mut message).unwrap();
+            message[..n].to_vec()
+        };
+        let rollback = message(protocol::ROLLBACK, 0, &protocol::text8s(&["s"]));
+        let made = message(protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["s", "c"]));
+        let deleted = message(protocol::CLONE, protocol::SNAP_DELETE, b"c");
+        let listed = message(protocol::CLONE, protocol::SNAP_LIST, &[]);
+        let snapshot = message(protocol::SNAPSHOT, protocol::SNAP_TAKE, b"s");
+        let allowed = |m: &[u8]| replaced_tree(Access::ReadWrite, true, m);
+        assert_eq!(allowed(&rollback).as_deref(), Some(""));
+        assert_eq!(allowed(&made).as_deref(), Some(".clones/c"));
+        assert_eq!(allowed(&deleted).as_deref(), Some(".clones/c"));
+        assert_eq!(allowed(&listed), None);
+        assert_eq!(allowed(&snapshot), None, "a snapshot taken changes no tree");
+        for m in [&rollback, &made, &deleted] {
+            assert_eq!(replaced_tree(Access::ReadOnly, true, m), None, "a read-only root channel is refused");
+            assert_eq!(replaced_tree(Access::ReadWrite, false, m), None, "a file's channel is refused");
+        }
     }
 
     /// SNAP_LIST_TIMED (j114-rest-1): each name with when it was taken or

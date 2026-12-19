@@ -51,6 +51,15 @@ The changes are deduplicated and told through `Watchers::tell`, so views (K108) 
 - **Protocol:** SNAPSHOT and CLONE get a new op 3, `SNAP_LIST_TIMED`: each record is the time (u64 LE) then the name as a text8. Op 1 is unchanged, so an older client still works, and the new client falls back to op 1 on BadRequest from an older service. No new request number.
 - **Shown by:** `snap list` / `snap clones` (`  NAME  taken YYYY-MM-DD HH:MM:SS UTC`), and tfstool's `snapshot IMAGE list` / `clones` (same column).
 
+### 4. After the review: each tree its own REMOVED
+
+An independent review of the first commit found that a file open in a clone could be neither removed nor replaced as in the live tree (Bugs 5 and 6). The file service keeps a file removed while open in REMOVED (`.taaj-removed`), and that was the live root's alone. A file is set aside by a rename, and a rename from a clone into the live tree is refused (CrossMount).
+
+- **Each tree keeps its own:** the live tree `.taaj-removed`, a clone `.clones/NAME/.taaj-removed` (`nodes::removed_dir`). A set aside is then a rename within one tree.
+- **Hidden in each:** a clone root's LIST, QUERY and live query leave its REMOVED out, as the live root's do. It can't be reached by name (`nodes::in_removed`), a watch never hears of it, and the MAP cache never keeps its files.
+- **Cleaned up:** `Nodes::new` empties every clone's REMOVED as well as the live one, as a stopped service left them.
+- **A tree replaced** (`Nodes::tree_replaced`, after a ROLLBACK or a clone made or deleted answers OK; `fileserver::replaced_tree` says which tree): the files that waited in its REMOVED went with the old tree, so their nodes find nothing. What its REMOVED holds now is removed: the snapshot's own, which waited for nodes closed long ago. A clone deleted takes every node in it, so one made again by its name is never read through an old node.
+
 ## What changed
 
 **taajfs (`volume.rs`).**
@@ -74,6 +83,14 @@ The changes are deduplicated and told through `Watchers::tell`, so views (K108) 
 
 **tfstool.** `snapshot IMAGE list` and `clones` show the times (`when`, `date`).
 
+**After the review (second commit).**
+- `nodes.rs`: `removed_dir`, `in_removed`, `holds_removed`, `tidy_removed`, `tree_replaced`. `set_aside`, `put_back` and `close` use the file's own tree's REMOVED. `resolve` refuses a name in any REMOVED, and `dispatch` hides REMOVED at every tree's root.
+- `watch.rs`: a directory too big to compare is still compared for itself, so a file's watch on it hears its own change. Its directory watches hear OVERFLOWED through a new `What::Overflowed` change, told with the others after the commit. `replaced` sends nothing itself and no longer takes the channels.
+- `lib.rs`: `replaced_tree(access, root, message)`, which is None on a channel the request will be refused on.
+- `live.rs` and `mapcache.rs`: a clone's REMOVED, as the live one's.
+- `common/serve.rs`: the look is taken only when `replaced_tree` says a tree will be replaced, so a refused request looks at nothing. After OK it calls `Nodes::tree_replaced`.
+- tfstool: `host_time`'s doc comment is back above it.
+
 **tools/snapshot-test.sh.**
 - First boot: `snapcheck service` runs after `snapcheck /snap.key`, and its three lines are checked. The host checks the times of the volumes' snapshots and clones.
 - Second boot: the shell makes two clones and writes in both at `/.clones/...`, reads one back, checks the live `app.cfg` is unchanged, lists `/.clones`, and is refused `mkdir /.clones/sneaky`. `snap list` and `snap clones` must show times.
@@ -87,6 +104,17 @@ The changes are deduplicated and told through `Watchers::tell`, so views (K108) 
 4. **Boot setup, not code:** with `kernel` a symlink to a worktree elsewhere, the kernel's `path = "../../heap"` dependencies resolved beside the worktree, and `make iso64` failed. The kernel and bootloader worktrees were moved (`git worktree move`) into the branch's own `kernel/` and `bootloader/`.
 
 Every other test passed on its first run. Both snapshot boots passed on their first run.
+
+**Found by an independent review of the first commit** (each now has a test that fails without its fix; see the mutations):
+
+5. **A file open in a clone couldn't be replaced by a rename.** `Nodes::rename` sets the open file aside in REMOVED first. REMOVED was the live root's, so the rename from `.clones/c/b` into it was refused (CrossMount), and so was the whole RENAME. An editor's save (write `b.tmp`, rename it over `b`) failed in a clone while `b` was open. Fix: each tree its own REMOVED (Design 4). Test: `a_file_open_in_a_clone_is_kept_when_replaced_or_removed`.
+6. **A file open in a clone and removed went at once.** The same failed set aside fell back to removing it, so its readers lost it (POSIX keeps it until the last close). The first commit listed this as not done. Same fix and test.
+7. **A clone showed its snapshot's REMOVED and never cleaned it.** A snapshot taken while a file waited has a `.taaj-removed` at its root, and so did every clone made from it. Only the live root's was hidden and cleaned. Fix: hidden at every tree's root (listing, query, live query, watches, by name), emptied when a clone is made and at the start. Tests: the clone test above, `a_tree_s_removed_is_tidied_when_the_tree_changes`, and `a_clone_made_and_deleted_is_told` (its snapshot now has a REMOVED).
+8. **A file's watch on a directory too big to compare heard nothing.** With a file watch and a directory watch on one directory of more than 1024 names, a roll back that removed it told the directory watch OVERFLOWED and the file watch nothing. The comparison was skipped for the path, and OVERFLOWED went to directory watches only. Fix: the path itself is always compared, only its names are skipped. Test: `every_watch_on_a_directory_too_big_hears_of_it`.
+9. **OVERFLOWED from a roll back went out before the commit**, while the other changes waited for the group commit. A client could look again before the disk had what it was told of. Fix: `What::Overflowed`, noted and told with the others. Test: `a_directory_too_big_to_compare_is_told_overflowed` checks nothing is sent before `tell`.
+10. **The look came before the access check.** A ROLLBACK or CLONE on a channel that would be refused (a file's, or the read-only root) still made the service stat every watched path, and every name of every watched directory. Fix: `replaced_tree` checks `admin_allowed` first. Test: `the_tree_a_request_replaces`.
+11. **`host_time`'s doc comment had ended up above `fn when`** in tfstool when `when` and `date` were put in.
+12. **A roll back brought back the snapshot's REMOVED** (from snap-3, before this item). The files that waited in the live REMOVED went with the tree, but their nodes still pointed at `REMOVED/N`. A service started since numbers from 0 again, so such a node could read the snapshot's different file of that name, and its close removed that file. The REMOVED itself stayed, cleaned only at the next start. It was contained, so it's fixed here: `Nodes::tree_replaced`. Test: `a_tree_s_removed_is_tidied_when_the_tree_changes`, which also reads through a node in a deleted clone after another is made by its name.
 
 ## How I checked it
 
@@ -110,6 +138,7 @@ Every other test passed on its first run. Both snapshot boots passed on their fi
   - The view and MAP cache tests were extended.
 - `cd tools/tfstool-rs && cargo test`: 19 pass. `a_time_is_said_as_a_utc_date` is new (leap days of 2000 and 2100). The clone test now checks the times against the host's clock.
 - `make idl-check` passes.
+- After the review: `cd fileserver && cargo test`: 224 pass, with 4 new tests and 2 extended (listed under Bugs 5-12). `cd tools/tfstool-rs && cargo test`: 19 pass.
 
 **Mutations** (a scratch script, not committed: each applied, its test filter run, the file restored): 10 deliberate bugs, each caught by a failing test:
 - the clone's commit writing time 0;
@@ -122,6 +151,21 @@ Every other test passed on its first run. Both snapshot boots passed on their fi
 - the view's `.clones` rule removed;
 - the timed list answering names only;
 - Replaced told to watches.
+
+After the review, 13 more, each caught:
+- a clone's file set aside into the live REMOVED;
+- the last close leaving a clone's REMOVED;
+- every path taken as the live tree's;
+- a file's watch skipped on a big directory;
+- the big directory's own change dropped;
+- a clone root's listing showing REMOVED;
+- a clone's REMOVED reachable by name;
+- a watch's look showing it;
+- `Nodes::new` not cleaning clones;
+- a roll back keeping the waiting nodes (caught only once the test read through a node numbered as the snapshot's file: added);
+- a deleted clone keeping its nodes;
+- `replaced_tree` without the access check;
+- OVERFLOWED never told.
 
 **Boots** (each under `flock /tmp/taaj-test64.lock`):
 - `make snapshot64-test` passed both boots on two CPUs (KVM). The first boot's new lines:
@@ -146,18 +190,21 @@ Every other test passed on its first run. Both snapshot boots passed on their fi
   snap-2's lines are as before (plain 4031 → 4030 free, encrypted 3899 → 3898, 2 seal-tree pieces sound). The host read back the clone `keep`'s `kept.txt` and the times, and fsck was clean. A clone's write, with its walk of every tree, took 3 ms on the system disk.
 - `make boot64-test` passed (with `smp64-test`).
 - `make aarch64-snapshot-test` passed both boots (two CPUs, TCG), with the same lines. The clone's first write took 16 ms there.
+- After the review, on the second commit: `make snapshot64-test`, `make aarch64-snapshot-test` and `make boot64-test` (with `smp64-test`, disk check 10 of 10) passed again. `snapcheck service`'s lines are the same, the clone's first write taking 1 ms on x86_64 and 24 ms on AArch64.
 
 ## Not done
 
 - **Promoting a clone** to the live tree: not asked for, as snap-2 said.
-- **A file open in a clone and removed** is removed at once: its open nodes then find nothing. It isn't set aside until closed, as in the live tree, because the file service's REMOVED directory is the live tree's, and a rename from a clone into it is refused (CrossMount). Nodes already fall back to removing, so nothing is left behind. A REMOVED per clone would need `Nodes::new`'s clean-up to walk every clone.
+- **`.clones` is claimed on every TaajFS volume** the file service serves, the system disk's and any mounted one's. A volume's own `.clones` (only possible offline) is shadowed while served, and tfstool still reaches it.
+- **A clone's writes aren't counted in quotas** (the review's finding, not changed here). Clones are made only on the root channel, by the administrator.
+- **On mnt, `usb/.clones`** isn't hidden by a user's view. `View::visible` hides `.clones` by the first name of a path from the file service's root, and on mnt that's the mount's name. Hiding it there would need the view to know the mounts' names.
 - **A clone's writes walk every tree** for the free map, one walk per commit (snap-2's rule). That's 3 ms on the test's system disk (16 ms on AArch64 under TCG), more on a full one.
 - **A snapshot's files** aren't reachable by path (a read-only `.snapshots/NAME`): `tfstool snapshot IMAGE ls|get`, or a clone of it.
-- **Symbolic links in a clone** that point to an absolute path lead into the live tree, as links in ZFS's `.zfs` do: a client resolves them from its root.
+- **Symbolic links in a clone** that point to an absolute path lead into the live tree, as links in ZFS's `.zfs` do: a client resolves them from its root. A relative link stays in the clone.
 - **tfstool dump** doesn't show a snapshot's time: its walk tells a snapshot's entry as any directory's, without knowing its parent.
 
 ## Testing note
 
-- `cd taajfs && cargo test a_snapshot_keeps_when`; `cd fileserver && cargo test clone`, `cargo test watch::`, `cargo test live::`, `cargo test listed_with_their_times`; `cd tools/tfstool-rs && cargo test`.
+- `cd taajfs && cargo test a_snapshot_keeps_when`; `cd fileserver && cargo test clone`, `cargo test watch::`, `cargo test live::`, `cargo test listed_with_their_times`, `cargo test removed`, `cargo test the_tree_a_request_replaces`; `cd tools/tfstool-rs && cargo test`.
 - `make snapshot64-test` / `make aarch64-snapshot-test`: two boots each, on two CPUs. The first runs `snapcheck service` too.
-- By hand at TheTaaJ's shell: `snap take s`, `snap list` (shows `taken ... UTC`), `snap clone s c`, `write /.clones/c/f hello`, `cat /.clones/c/f`, `ls /.clones`; `ls /` doesn't list `.clones`; `mkdir /.clones/x` is refused. A program watching a directory (`watchcheck`'s kind) hears what a `snap rollback s` changed in it.
+- By hand at TheTaaJ's shell: `snap take s`, `snap list` (shows `taken ... UTC`), `snap clone s c`, `write /.clones/c/f hello`, `cat /.clones/c/f`, `ls /.clones`; `ls /` doesn't list `.clones`; `mkdir /.clones/x` is refused. `mv /.clones/c/f2 /.clones/c/f` works in a clone as in the live tree, and `ls /.clones/c` never shows `.taaj-removed`. A program watching a directory (`watchcheck`'s kind) hears what a `snap rollback s` changed in it.

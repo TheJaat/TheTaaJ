@@ -47,6 +47,11 @@ pub enum What {
     /// live query runs again, the MAP cache forgets - never told to a
     /// watch as it is: each hears what `Watchers::replaced` found.
     Replaced,
+    /// The directory at the path changed behind the requests in ways not
+    /// worked out - too many names to compare (`LOOK_MAX`): a watch on
+    /// it hears OVERFLOWED, with the other changes, once they are on the
+    /// disk (j114-rest-1).
+    Overflowed,
 }
 
 /// One change a request made: what, to which path from the root, and -
@@ -83,8 +88,10 @@ fn message(code: u8, name: &str) -> Vec<u8> {
 /// The event a watch on `watched` (a directory, or a file) hears of
 /// `change`, if any: the message to send on its channel.
 pub fn event(watched: &str, directory: bool, change: &Change) -> Option<Vec<u8>> {
-    if change.what == What::Replaced {
-        return None;
+    match change.what {
+        What::Replaced => return None,
+        What::Overflowed => return (directory && change.path == watched).then(|| alloc::vec![event::OVERFLOWED]),
+        _ => {}
     }
     let to = change.to.as_deref();
     // What is watched, itself.
@@ -93,7 +100,7 @@ pub fn event(watched: &str, directory: bool, change: &Change) -> Option<Vec<u8>>
             What::Made => message(event::MADE, ""),
             What::Changed => message(event::CHANGED, ""),
             What::Removed => message(event::REMOVED, ""),
-            What::Replaced => return None,
+            What::Replaced | What::Overflowed => return None,
             What::Renamed => {
                 let mut bytes = message(event::RENAMED, "");
                 bytes.push(0);
@@ -295,8 +302,8 @@ fn look_at(store: &mut impl Store, path: &str, directory: bool) -> Looked {
                 too_many = listed.len() > LOOK_MAX;
                 !too_many
             });
-            // The file service's own, at the root: never told of.
-            listed.retain(|name| !(path.is_empty() && name == crate::nodes::REMOVED));
+            // The file service's own, at a tree's root: never told of.
+            listed.retain(|name| !(crate::nodes::holds_removed(path) && name == crate::nodes::REMOVED));
             match too_many {
                 true => None,
                 false => Some(
@@ -349,7 +356,12 @@ fn differences(before: &Looked, after: &Looked, out: &mut Vec<Change>) {
         (Some(old), Some(new)) if old.kind != Kind::Directory && old != new => itself.push(Change::new(What::Changed, path)),
         _ => {}
     }
-    // Its names: none where it is no directory.
+    // Its names: none where it is no directory; not compared where it
+    // has too many, before or after (`replaced` says OVERFLOWED).
+    if before.too_many || after.too_many {
+        out.extend(itself);
+        return;
+    }
     let empty = BTreeMap::new();
     let mut names = Vec::new();
     names_differ(path, before.names.as_ref().unwrap_or(&empty), after.names.as_ref().unwrap_or(&empty), &mut names);
@@ -457,16 +469,16 @@ impl Watchers {
     /// the differences as the changes requests note - each once, in the
     /// order found - for the caller to note with the request's
     /// (`Nodes::note`), so that every watch is told once they are on the
-    /// disk, as of any change. A watch on a directory too big to compare,
-    /// before or after, is told OVERFLOWED now instead.
-    pub fn replaced(&mut self, store: &mut impl Store, before: Look, channels: &mut impl WatchChannels) -> Vec<Change> {
+    /// disk, as of any change. A directory too big to compare, before or
+    /// after: what happened to it itself, and Overflowed - its watches
+    /// hear OVERFLOWED, a watch on it as a file its own change.
+    pub fn replaced(&self, store: &mut impl Store, before: Look) -> Vec<Change> {
         let mut changes: Vec<Change> = Vec::new();
-        let mut overflowed: Vec<String> = Vec::new();
+        let mut overflowed: Vec<Change> = Vec::new();
         for old in &before.looked {
             let new = look_at(store, &old.path, old.directory);
             if old.too_many || new.too_many {
-                overflowed.push(old.path.clone());
-                continue;
+                overflowed.push(Change::new(What::Overflowed, &old.path));
             }
             let mut found = Vec::new();
             differences(old, &new, &mut found);
@@ -493,23 +505,8 @@ impl Watchers {
             };
             (phase(a), order(a), &a.path).cmp(&(phase(b), order(b), &b.path))
         });
-        let mut index = 0;
-        while index < self.list.len() {
-            let watcher = &mut self.list[index];
-            let keep = match overflowed.contains(&watcher.path) && watcher.directory {
-                true => {
-                    watcher.overflowed = true;
-                    tell_one(watcher, &[], channels)
-                }
-                false => true,
-            };
-            if keep {
-                index += 1;
-            } else {
-                let gone = self.list.remove(index);
-                channels.let_go(gone.channel, gone.key);
-            }
-        }
+        // OVERFLOWED last: a watch hears anything else first.
+        changes.extend(overflowed);
         changes
     }
 
@@ -546,8 +543,7 @@ impl Watchers {
     }
 }
 
-/// Sends one event to a watch; false if its client has gone. No bytes:
-/// only OVERFLOWED, if it is owed.
+/// Sends one event to a watch; false if its client has gone.
 fn tell_one(watcher: &mut Watcher, bytes: &[u8], channels: &mut impl WatchChannels) -> bool {
     if watcher.overflowed {
         match channels.send(watcher.channel, &[event::OVERFLOWED]) {
@@ -555,9 +551,6 @@ fn tell_one(watcher: &mut Watcher, bytes: &[u8], channels: &mut impl WatchChanne
             Sent::Full => return true,
             Sent::Gone => return false,
         }
-    }
-    if bytes.is_empty() {
-        return true;
     }
     match channels.send(watcher.channel, bytes) {
         Sent::Done => true,
@@ -764,7 +757,7 @@ mod tests {
         let look = watchers.look(&mut s);
         assert_eq!(look.looked.len(), 5, "each path looked at once");
         s.roll_back("s", None).unwrap();
-        let changes = watchers.replaced(&mut s, look, &mut channels);
+        let changes = watchers.replaced(&mut s, look);
         assert!(channels.sent.is_empty(), "nothing told before the caller tells");
         watchers.tell(&changes, &mut channels);
         let d = [
@@ -795,7 +788,7 @@ mod tests {
         watch_as(&mut watchers, &mut channels, 3, "e", true);
         let look = watchers.look(&mut s);
         s.roll_back("with-e", None).unwrap();
-        let changes = watchers.replaced(&mut s, look, &mut channels);
+        let changes = watchers.replaced(&mut s, look);
         watchers.tell(&changes, &mut channels);
         assert_eq!(heard(&channels, 3), [(MADE, String::new()), (MADE, String::from("y"))], "itself, then its names");
     }
@@ -820,20 +813,48 @@ mod tests {
         watch_as(&mut watchers, &mut channels, 2, "small", false);
         let look = watchers.look(&mut s);
         s.roll_back("s", None).unwrap();
-        let changes = watchers.replaced(&mut s, look, &mut channels);
-        assert_eq!(heard(&channels, 1), [(OVERFLOWED, String::new())]);
+        let changes = watchers.replaced(&mut s, look);
+        assert!(channels.sent.is_empty(), "nothing told before the changes are on the disk, OVERFLOWED neither");
         watchers.tell(&changes, &mut channels);
-        assert_eq!(heard(&channels, 1), [(OVERFLOWED, String::new())], "nothing more");
+        assert_eq!(heard(&channels, 1), [(OVERFLOWED, String::new())], "told with the others");
         assert_eq!(heard(&channels, 2), [(CHANGED, String::new())]);
         assert!(!watchers.list[0].overflowed, "told, not owed");
     }
 
+    /// A file's watch and a directory's on one directory too big to
+    /// compare, which a roll back removes: each hears something - the
+    /// directory's OVERFLOWED and the removal, the file's the removal.
+    #[test]
+    fn every_watch_on_a_directory_too_big_hears_of_it() {
+        let mut s = disk(8192);
+        s.snapshot_take("s").unwrap();
+        s.make_directory("big").unwrap();
+        s.hold();
+        for n in 0..=LOOK_MAX {
+            s.write(&alloc::format!("big/{n}"), 0, b"").unwrap();
+        }
+        s.commit_held().unwrap();
+        let mut watchers = Watchers::new();
+        let mut channels = Pretend::default();
+        watch_as(&mut watchers, &mut channels, 1, "big", true);
+        watch_as(&mut watchers, &mut channels, 2, "big", false);
+        let look = watchers.look(&mut s);
+        s.roll_back("s", None).unwrap();
+        let changes = watchers.replaced(&mut s, look);
+        watchers.tell(&changes, &mut channels);
+        assert_eq!(heard(&channels, 1), [(REMOVED, String::new()), (OVERFLOWED, String::new())]);
+        assert_eq!(heard(&channels, 2), [(REMOVED, String::new())], "the file's watch is not left out");
+    }
+
     /// A clone made and deleted: a watch on .clones hears it made and
-    /// removed; one in the clone hears its names go with it.
+    /// removed; one in the clone hears its names go with it - not the
+    /// REMOVED its snapshot had, the file service's own in a clone too.
     #[test]
     fn a_clone_made_and_deleted_is_told() {
         let mut s = disk(2048);
         s.write("f", 0, b"f").unwrap();
+        s.make_directory(crate::nodes::REMOVED).unwrap();
+        s.write(&alloc::format!("{}/0", crate::nodes::REMOVED), 0, b"waits").unwrap();
         s.snapshot_take("s").unwrap();
         let mut watchers = Watchers::new();
         let mut channels = Pretend::default();
@@ -841,14 +862,14 @@ mod tests {
         watch_as(&mut watchers, &mut channels, 2, ".clones/c", true);
         let look = watchers.look(&mut s);
         s.clone_make("s", "c").unwrap();
-        let changes = watchers.replaced(&mut s, look, &mut channels);
+        let changes = watchers.replaced(&mut s, look);
         watchers.tell(&changes, &mut channels);
         assert_eq!(heard(&channels, 1), [(MADE, String::from("c"))]);
         assert_eq!(heard(&channels, 2), [(MADE, String::new()), (MADE, String::from("f"))]);
         let mut channels = Pretend::default();
         let look = watchers.look(&mut s);
         s.clone_delete("c").unwrap();
-        let changes = watchers.replaced(&mut s, look, &mut channels);
+        let changes = watchers.replaced(&mut s, look);
         watchers.tell(&changes, &mut channels);
         assert_eq!(heard(&channels, 1), [(REMOVED, String::from("c"))]);
         assert_eq!(heard(&channels, 2), [(REMOVED, String::from("f")), (REMOVED, String::new())]);

@@ -27,7 +27,6 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::nodes::REMOVED;
 use crate::watch::{Change, What};
 
 /// Most bytes of copies kept at once.
@@ -73,7 +72,7 @@ impl<H: Copy> Default for MapCache<H> {
 /// name, and not a removed file still open (whose place in REMOVED a
 /// later one may have once this one is closed, with no change told).
 pub fn cacheable(path: &str, links: u32) -> bool {
-    links <= 1 && !under(path, REMOVED)
+    links <= 1 && !crate::nodes::in_removed(path)
 }
 
 /// Whether `path` is `place` or something in it.
@@ -172,6 +171,8 @@ fn stales(change: &Change, path: &str) -> bool {
         // nothing under it already there.
         What::Made | What::Changed => path == place,
         What::Removed | What::Renamed | What::Replaced => under(path, place),
+        // Nothing of its own: what changed is told beside it.
+        What::Overflowed => false,
     };
     at(&change.path) || change.to.as_deref().is_some_and(at)
 }
@@ -179,6 +180,7 @@ fn stales(change: &Change, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nodes::REMOVED;
 
     fn key(path: &str, length: u64) -> Key {
         Key { path: String::from(path), stamp: 7, size: 100, offset: 0, length }
@@ -250,6 +252,8 @@ mod tests {
         assert!(!cacheable(REMOVED, 1));
         assert!(!cacheable(&alloc::format!("{REMOVED}/3"), 1), "a removed file still open");
         assert!(cacheable(&alloc::format!("{REMOVED}x/3"), 1));
+        assert!(!cacheable(&alloc::format!(".clones/c/{REMOVED}/3"), 1), "a clone's (j114-rest-1)");
+        assert!(cacheable(&alloc::format!("d/{REMOVED}/3"), 1), "a REMOVED only at a tree's root");
         assert!(under("a/b", "") && under("a/b", "a") && under("a/b", "a/b") && !under("ab", "a") && !under("a", "a/b"));
     }
 }

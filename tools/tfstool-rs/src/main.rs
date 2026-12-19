@@ -939,8 +939,6 @@ fn open(image: &str) -> Result<Volume<Disk>, String> {
     Ok(volume)
 }
 
-/// Nanoseconds since 1970, from the host's clock (0 if it says the
-/// time is before then).
 /// When a snapshot was taken or a clone made (j114-rest-1): "taken
 /// 2026-12-19 10:00:00 UTC", or that it is not known - one from before
 /// times were kept, or taken with no clock.
@@ -968,6 +966,8 @@ fn date(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}", second / 3600, second / 60 % 60, second % 60)
 }
 
+/// Nanoseconds since 1970, from the host's clock (0 if it says the
+/// time is before then).
 fn host_time() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

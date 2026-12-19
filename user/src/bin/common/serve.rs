@@ -1529,11 +1529,13 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     let access = if node == ROOT { Access::ReadWrite } else { Access::ReadOnly };
     // A roll back, or a clone made or deleted (j114-rest-1), changes files
     // behind the requests: what every watch can see is looked at first,
-    // to be told after what changed (`Watchers::replaced`).
-    let behind = replaces_trees(&message[..n]);
-    let look = (behind && !service.watchers.is_empty()).then(|| service.watchers.look(store));
+    // to be told after what changed (`Watchers::replaced`) - only for a
+    // channel the request is allowed on: one that will be refused makes
+    // the service look at nothing.
+    let behind = fileserver::replaced_tree(access, root, &message[..n]);
+    let look = (behind.is_some() && !service.watchers.is_empty()).then(|| service.watchers.look(store));
     if let Some(length) = fileserver::serve_admin(store, access, root, &message[..n], reply) {
-        if behind && reply[0] == Status::Ok as u8 {
+        if let Some(tree) = behind.filter(|_| reply[0] == Status::Ok as u8) {
             // Every copy the MAP cache keeps forgotten: every file may
             // have changed at once (a clone's, at its paths).
             let_go(service.maps.cache.clear());
@@ -1541,11 +1543,14 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             // with the group's once on the disk; a live query runs again
             // whatever it finds (Replaced concerns every one).
             if let Some(look) = look {
-                for change in service.watchers.replaced(store, look, &mut Channels { hold: service.hold.as_ref() }) {
+                for change in service.watchers.replaced(store, look) {
                     nodes.note(change);
                 }
             }
             nodes.note(Change::new(What::Replaced, ""));
+            // The files removed while open that waited in the tree went
+            // with it; a clone deleted takes its open nodes.
+            nodes.tree_replaced(store, &tree);
         }
         if message[0] == protocol::RESIZE && reply[0] == Status::Ok as u8 {
             let (old, new) = (protocol::number(&reply[1..]).unwrap_or(0), protocol::number(&reply[9..]).unwrap_or(0));
@@ -2028,17 +2033,6 @@ fn send_on(channel: Handle, overflowed: &mut bool, event: &[u8]) -> bool {
             true
         }
         Err(_) => false,
-    }
-}
-
-/// Whether `message` asks for what changes files behind the requests
-/// (j114-rest-1): a roll back, which changes the live tree, or a clone
-/// made or deleted, which changes what is under `.clones`.
-fn replaces_trees(message: &[u8]) -> bool {
-    match message.first() {
-        Some(&protocol::ROLLBACK) => true,
-        Some(&protocol::CLONE) => Request::decode(message).is_some_and(|request| matches!(request.number, protocol::SNAP_TAKE | protocol::SNAP_DELETE)),
-        _ => false,
     }
 }
 

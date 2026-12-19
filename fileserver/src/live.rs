@@ -51,7 +51,7 @@ pub struct Live {
 /// the files that wait, removed but open, in REMOVED.
 pub fn matches(store: &mut impl Store, dir: &str, text: &str, view: Option<&View>) -> Result<BTreeSet<String>, Status> {
     let found = store.query(dir, text)?;
-    let hidden = |path: &String| dir.is_empty() && path.strip_prefix(REMOVED).is_some_and(|rest| rest.starts_with('/'));
+    let hidden = |path: &String| crate::nodes::holds_removed(dir) && path.strip_prefix(REMOVED).is_some_and(|rest| rest.starts_with('/'));
     let seen = |path: &String| view.is_none_or(|view| view.visible(&if dir.is_empty() { path.clone() } else { alloc::format!("{dir}/{path}") }));
     Ok(found.into_iter().filter(|path| !hidden(path) && seen(path)).collect())
 }
