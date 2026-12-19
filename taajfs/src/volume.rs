@@ -2773,16 +2773,22 @@ impl<D: BlockDevice> Volume<D> {
                     (chains(self, old, old_hash, &mut gone), chains(self, new, new_hash, &mut came))
                 }
             };
-            let mut before = alloc::collections::BTreeMap::new();
+            let mut before = Vec::new();
             for chain in old_chains {
                 let mut blocks = Vec::new();
                 self.follow_chain(chain, &mut BTreeSet::new(), &mut blocks)?;
                 for (number, dir) in blocks {
                     self.push_meta(&mut gone, number);
-                    for entry in dir.entries.into_iter().filter(|e| e.inode != 0) {
-                        before.insert(entry.name, entry);
-                    }
+                    before.extend(dir.entries.into_iter().filter(|e| e.inode != 0));
                 }
+            }
+            // The old entries by name: each name's place in `before`, not
+            // a copy of the entry keyed by a copy of its name - a map of
+            // whole entries moved 500 bytes for each it shifted, a fifth
+            // of a small file's commit (j115-8). A name twice: the last.
+            let mut by_name = alloc::collections::BTreeMap::new();
+            for (at, entry) in before.iter().enumerate() {
+                by_name.insert(&entry.name[..], at);
             }
             let mut after = Vec::new();
             for chain in new_chains {
@@ -2794,20 +2800,20 @@ impl<D: BlockDevice> Volume<D> {
                 }
             }
             for entry in after {
-                match before.remove(&entry.name) {
+                match by_name.remove(&entry.name[..]).map(|at| &before[at]) {
                     Some(old) if old.inode == entry.inode && old.kind == entry.kind => {}
                     Some(old) if old.kind == TYPE_DIR && entry.kind == TYPE_DIR => {
                         pairs.push(((old.inode, old.check), (entry.inode, entry.check), depth + 1))
                     }
                     Some(old) => {
-                        self.subtree_blocks(&old, depth, &mut gone)?;
+                        self.subtree_blocks(old, depth, &mut gone)?;
                         self.subtree_blocks(&entry, depth, &mut came)?;
                     }
                     None => self.subtree_blocks(&entry, depth, &mut came)?,
                 }
             }
-            for old in before.into_values() {
-                self.subtree_blocks(&old, depth, &mut gone)?;
+            for at in by_name.into_values() {
+                self.subtree_blocks(&before[at], depth, &mut gone)?;
             }
         }
         Ok((gone, came))
