@@ -2,6 +2,12 @@
 //! the kernel reads them, and their page given back under it, by a
 //! program that holds nothing it may use to get out.
 //!
+//! It has no manifest, so the shell gives it no names: every call it
+//! races (OBJECT_WAIT_FOR, ROBUST_LIST_SET, MEMORY_DISCARD) needs only
+//! what a program always has, so a way out found by it is one any
+//! program has. (An empty manifest said the same and broke the rule
+//! that a manifest gives something: servicefile's test.)
+//!
 //!   raceescape [ROUNDS [SEED|random]]
 //!
 //! `race` (K249, race-1) races three calls a program uses to move things
@@ -211,21 +217,38 @@ fn racing(racer: impl FnOnce() + Send + 'static, work: impl FnOnce()) -> bool {
 /// The waits probe: how many waits timed out (good) and were refused;
 /// answers neither good nor a refusal go into `odd`.
 fn probe_waits(rounds: u64, seed: u64, odd: &mut Vec<String>) -> Option<(u64, u64)> {
+    // Which step could not be done, and the kernel's answer: said, so a
+    // setup that fails says why (full-1221-fix-1).
+    macro_rules! step {
+        ($what:literal, $call:expr) => {
+            match $call {
+                Ok(value) => value,
+                Err(error) => {
+                    println!("raceescape: waits: {} refused: {error:?}", $what);
+                    return None;
+                }
+            }
+        };
+    }
     // The good end: RECEIVE only, on a channel with nothing in it - not
     // ready for READY; its peer has room, so it would be ready for
     // WRITABLE, which it may not wait for (no SEND).
-    let (a_send, a_receive) = taaj::channel_create().ok()?;
-    let good = taaj::duplicate(a_receive, rights::RECEIVE).ok()?;
+    let (a_send, a_receive) = step!("the first channel", taaj::channel_create());
+    let good = step!("the RECEIVE end", taaj::duplicate(a_receive, rights::RECEIVE));
     let _ = taaj::close(a_receive);
     // The other end: a channel with a message in it and room for more -
     // ready both ways - held with TRANSFER alone, so neither may be
     // waited for.
-    let (b_send, b_receive) = taaj::channel_create().ok()?;
-    taaj::send(b_send, b"ready", &[]).ok()?;
-    let no_rights = taaj::duplicate(b_receive, rights::TRANSFER).ok()?;
+    let (b_send, b_receive) = step!("the second channel", taaj::channel_create());
+    step!("the message", taaj::send(b_send, b"ready", &[]));
+    let no_rights = step!("the TRANSFER end", taaj::duplicate(b_receive, rights::TRANSFER));
     let _ = taaj::close(b_receive);
-    let gone = taaj::duplicate(good, rights::RECEIVE).ok()?;
-    let _ = taaj::close(gone); // a number this program does not hold
+    // A number this program does not hold: one made and closed. From an
+    // end with every right - `good` has RECEIVE alone, and a duplicate
+    // needs DUPLICATE, so making it from `good` was refused every time
+    // and the probe never ran (full-1221's night run).
+    let gone = step!("the number to close", taaj::duplicate(a_send, rights::SEND));
+    let _ = taaj::close(gone);
     GOOD.store(good, Ordering::SeqCst);
     NO_RIGHTS.store(no_rights, Ordering::SeqCst);
     NOT_HELD.store(gone, Ordering::SeqCst);
