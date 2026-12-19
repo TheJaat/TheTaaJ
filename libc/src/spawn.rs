@@ -1495,6 +1495,26 @@ fn process_name(name: &str) -> &str {
     &last[..end]
 }
 
+/// Takes every message waiting at `end`, without waiting for any, and
+/// closes the handles they carry (libc-drain-1): what `ask_init` does
+/// before it closes an answer channel it did not read. Stops at the
+/// first receive that fails - the peer gone with nothing left, or no
+/// room in this program's table for a message's handles.
+fn drain(end: Handle) {
+    let mut bytes = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    while let Ok(Some(_)) = taaj::poll(&[end]) {
+        match taaj::receive(end, &mut bytes, &mut handles) {
+            Ok((_, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 fn ask_init(
     file: &str,
     directory: &str,
@@ -1684,6 +1704,16 @@ fn ask_init(
         Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
         Err(failed) => Err(failed.error),
     };
+    // No answer taken, the request sent: it may still be at `mine` (one
+    // too big for `answer`, no room for its handle; call-reply-1's
+    // BufferTooSmall keeps it there). Taken and its handle closed first
+    // (libc-drain-1): a process handle with DEBUG closed with the
+    // channel, unread, would leave a child started stopped stopped for
+    // ever - the kernel lets it go when a holder closes it, not when a
+    // message carrying it is dropped.
+    if reply.is_err() {
+        drain(mine);
+    }
     let _ = taaj::close(mine);
     match reply {
         Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),
