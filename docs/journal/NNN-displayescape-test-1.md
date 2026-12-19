@@ -36,8 +36,12 @@ The first boots of this step, on full-1221's tree (2026-12-19), found two bugs i
 
 ## Tests
 
-- RESULTS.
-- Seen failing: MUTATION.
+- On main 1ac81bea (TheKernel c8dbb4e, main's 0f0042c merged in), 2026-12-19:
+  - displayescape64-test passes: 7 attempts (and 200 random messages), every one refused; the window server still serves.
+  - aarch64-displayescape-test passes, with the verdict now read from its `[displayescape]` serial lines.
+- Seen failing:
+  - before the two fixes, x86 said ESCAPED falsely (the victim's queue not drained), and AArch64's verdict never reached the serial log (full-1221's first boots, 01:40-01:49);
+  - a copy of the passing log with one `... - ESCAPED` line planted makes the script's escape check fail ("a program got past the window server").
 
 ## Testing note
 
