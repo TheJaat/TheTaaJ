@@ -219,6 +219,10 @@ struct CacheKeep {
     pressure: Option<Handle>,
     /// A limit set: memory was short at the last look.
     limited: bool,
+    /// Blocks were given back since the limit was set: said, and its
+    /// lifting said too. (A cache already at its floor gives nothing,
+    /// and says nothing - memory runs short often on a busy machine.)
+    told: bool,
     /// Batches served since the last look, while limited.
     batches: u32,
     /// When to look again if no request comes first, while limited.
@@ -237,7 +241,7 @@ const CACHE_WATCH_REST: u64 = abi::TICKS_PER_SECOND / 10;
 impl CacheKeep {
     /// Nothing watched, nothing held down.
     fn none() -> CacheKeep {
-        CacheKeep { heard: None, pressure: None, limited: false, batches: 0, look_at: None }
+        CacheKeep { heard: None, pressure: None, limited: false, told: false, batches: 0, look_at: None }
     }
 
     /// Watching started if the store keeps a cache (the port made).
@@ -247,7 +251,7 @@ impl CacheKeep {
         if let Some(channel) = heard {
             bind(channel, PRESSURE);
         }
-        CacheKeep { heard, pressure, limited: false, batches: 0, look_at: None }
+        CacheKeep { heard, pressure, limited: false, told: false, batches: 0, look_at: None }
     }
 
     /// The deadline for the next look while held down, set if there is
@@ -269,14 +273,17 @@ impl CacheKeep {
         if short {
             let held = store.cache_bytes();
             let gone = store.cache_limit(Some(CACHE_FLOOR));
-            if !self.limited {
+            if gone > 0 {
                 println!("[{name}] memory runs low: the block cache gives back {} of its {} KiB", gone / 1024, held / 1024);
+                self.told = true;
             }
             self.limited = true;
         } else if self.limited {
             store.cache_limit(None);
             self.limited = false;
-            println!("[{name}] memory is no longer short: the block cache may grow again");
+            if core::mem::take(&mut self.told) {
+                println!("[{name}] memory is no longer short: the block cache may grow again");
+            }
         }
     }
 }
