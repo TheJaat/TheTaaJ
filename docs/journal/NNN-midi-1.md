@@ -29,7 +29,7 @@ K242 ("better sound") lists MIDI with the 24- and 32-bit samples, surround and t
     - **Integer arithmetic only**, like the mixer's resampler, so a file gives the same samples on every machine.
     - **Pitch:** equal temperament from a 13-entry table of 2^(k/12). Between semitones the bend is interpolated linearly, off by at most about 1.5 cents.
   - **Limits on what a file can cost:**
-    - at most 2^18 events kept (4 MiB); more is `TooBig`, never grown;
+    - at most 2^18 events kept (4 MiB); more is `TooBig`. That 4 MiB counted the events only: with the file's buffer growing and the sort's scratch, the most was 12-16 MiB (TheJat-WSL's review, mail 302). midi-2 makes it 8 MiB at most, measured by a test;
     - every length checked against what is left of the file;
     - a data byte must be below 0x80;
     - rendering stops at a limit the caller gives (`play`: an hour), so a file that says it lasts a day costs no more than that.

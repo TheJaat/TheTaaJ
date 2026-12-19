@@ -17,7 +17,10 @@
 //! gives the same samples on every machine. No allocation the file
 //! sizes past `smf::EVENTS_MOST` events; rendering stops at a limit
 //! the caller gives, so a file that says it is a day long costs no
-//! more than the limit. A SoundFont reader is the later step.
+//! more than the limit, and a silence of more than
+//! `SILENCE_MOST_SECONDS` before the next note ends the song (midi-2).
+//! Reading allocates at most `smf::READ_BYTES_MOST`. A SoundFont reader
+//! is the later step.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -29,7 +32,7 @@ mod synth;
 #[cfg(test)]
 mod tests;
 
-pub use synth::{Player, VOICES};
+pub use synth::{Player, SILENCE_MOST_SECONDS, VOICES};
 
 /// Why a file could not be played.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

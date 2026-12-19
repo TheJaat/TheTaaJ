@@ -11,8 +11,10 @@
 //!   channel) and one or two data bytes; "running status" lets a run of
 //!   messages of one status leave the status byte out;
 //! - SysEx (0xF0, 0xF7): a length, then that many bytes - stepped over;
+//!   running status ends, as the specification says;
 //! - meta events (0xFF): a type, a length, the data - the tempo (0x51)
-//!   is kept, the end of the track (0x2F) ends it, the rest stepped over.
+//!   is kept, the end of the track (0x2F) ends it, the rest stepped over;
+//!   running status carries on across them, as most players do (midi-2).
 //!
 //! The bytes are not trusted: every length is checked against what is
 //! left, a variable-length number has at most four bytes, a data byte
@@ -27,6 +29,20 @@ use crate::Error;
 /// The most events kept from one file: 16 bytes each, 4 MiB. A long
 /// piano piece is some tens of thousands.
 pub const EVENTS_MOST: usize = 1 << 18;
+
+/// The most `read` allocates (midi-2): the event list, reserved once at
+/// its final size and never grown, and nothing else - the tracks are
+/// merged in place, with no scratch (the stable sort of midi-1 could
+/// take as much again). 4 MiB: with the file's own bytes (`play` holds
+/// at most 4 MiB of them, freed before the song plays) the most a MIDI
+/// file costs is 8 MiB. A host test measures it.
+pub const READ_BYTES_MOST: usize = EVENTS_MOST * core::mem::size_of::<Event>();
+
+/// The fewest bytes one kept event takes in a file: a delta time of at
+/// least one byte and, with running status, at least one data byte (a
+/// program change). So a file of N bytes keeps at most N / 2 events,
+/// and the list is reserved at that (or `EVENTS_MOST`) before reading.
+const EVENT_FILE_BYTES_FEWEST: usize = 2;
 
 /// One thing a song does, at its time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -173,7 +189,11 @@ pub fn read(bytes: &[u8]) -> Result<Song, Error> {
         2 => return Err(Error::Unsupported("format 2 (independent sequences)")),
         _ => return Err(Error::Corrupt("an unknown format")),
     }
-    let mut events = Vec::new();
+    // Reserved once, exactly: never grown, so never twice its size.
+    let mut events = Vec::with_capacity((bytes.len() / EVENT_FILE_BYTES_FEWEST).min(EVENTS_MOST));
+    // Each track's events are in time order already (its delta times
+    // only add): a run, merged with the runs before it as it comes.
+    let mut runs = Runs::default();
     let mut found = 0u16;
     while found < tracks && !file.done() {
         if file.bytes.len() - file.at < 8 {
@@ -185,16 +205,106 @@ pub fn read(bytes: &[u8]) -> Result<Song, Error> {
         if kind != b"MTrk" {
             continue;
         }
+        let start = events.len();
         track(body, &mut events)?;
+        let length = events.len() - start;
+        runs.push(&mut events, length);
         found += 1;
     }
     if found < tracks {
         return Err(Error::Truncated);
     }
-    // Stable: at one tick, the tracks' events stay in their order (a
-    // note off before the same key's next note on, in one track).
-    events.sort_by_key(|event: &Event| event.tick);
+    runs.finish(&mut events);
     Ok(Song { format, tracks, division, events })
+}
+
+/// The tracks' runs not yet merged, oldest first, by their lengths (the
+/// event list holds them one after another). Each is kept more than
+/// twice the next, merging the last two until it is, so there are
+/// never more than log2(EVENTS_MOST) + 1 = 19 of them (32 kept room), and the merges
+/// are of runs of like sizes: O(n log n) merges' worth of work, not the
+/// O(tracks x n) of merging each track into all before it.
+#[derive(Default)]
+struct Runs {
+    lengths: [usize; 32],
+    count: usize,
+}
+
+impl Runs {
+    fn push(&mut self, events: &mut [Event], length: usize) {
+        if length == 0 {
+            return;
+        }
+        self.lengths[self.count] = length;
+        self.count += 1;
+        while self.count >= 2 && self.lengths[self.count - 2] <= 2 * self.lengths[self.count - 1] {
+            self.merge_last(events);
+        }
+    }
+
+    /// The last two runs (at the end of `events`) merged into one.
+    fn merge_last(&mut self, events: &mut [Event]) {
+        let (a, b) = (self.lengths[self.count - 2], self.lengths[self.count - 1]);
+        // The runs not yet merged are the list's last events.
+        let end = events.len();
+        merge(&mut events[end - a - b..], a);
+        self.count -= 1;
+        self.lengths[self.count - 1] = a + b;
+    }
+
+    fn finish(&mut self, events: &mut [Event]) {
+        while self.count >= 2 {
+            self.merge_last(events);
+        }
+    }
+}
+
+/// `v[..mid]` and `v[mid..]`, each in tick order, merged in place and
+/// stably - at one tick the first part's events stay before the
+/// second's, so a track's note off stays before a later track's note on
+/// of that key at that tick, in the file's order. No scratch memory:
+/// rotations (libstdc++'s merge without a buffer, written from the
+/// idea): the bigger part split in half, the other at the matching
+/// tick, the middle rotated, the two halves merged the same way.
+fn merge(mut v: &mut [Event], mut mid: usize) {
+    loop {
+        let (left, right) = (mid, v.len() - mid);
+        if left == 0 || right == 0 {
+            return;
+        }
+        if left + right == 2 {
+            if v[1].tick < v[0].tick {
+                v.swap(0, 1);
+            }
+            return;
+        }
+        let (cut_left, cut_right) = if left > right {
+            let cut_left = left / 2;
+            let tick = v[cut_left].tick;
+            // The second part's first event not before it: equal ticks
+            // stay after the first part's.
+            (cut_left, mid + v[mid..].partition_point(|e| e.tick < tick))
+        } else {
+            let cut_right = mid + right / 2;
+            let tick = v[cut_right].tick;
+            // The first part's first event after it.
+            (v[..mid].partition_point(|e| e.tick <= tick), cut_right)
+        };
+        v[cut_left..cut_right].rotate_left(mid - cut_left);
+        let new_mid = cut_left + (cut_right - mid);
+        // The smaller side by recursion (depth at most log2 of the
+        // length), the bigger by the loop.
+        let (low, high) = core::mem::take(&mut v).split_at_mut(new_mid);
+        if new_mid < high.len() {
+            merge(low, cut_left);
+            v = high;
+            mid = cut_right - new_mid;
+        } else {
+            merge(high, cut_right - new_mid);
+            v = low;
+            mid = cut_left;
+        }
+    }
 }
 
 /// One track's events, appended.
@@ -256,7 +366,12 @@ fn track(body: &[u8], events: &mut Vec<Event>) -> Result<(), Error> {
                 reader.take(length)?;
             }
             0xFF => {
-                running = None;
+                // Running status carries on across a meta event (midi-2).
+                // The specification says a meta event cancels it, but
+                // files with a text or marker mid-run exist and players
+                // play them (FluidSynth keeps it across both meta and
+                // SysEx). No file that keeps the rule changes: after a
+                // meta event it has a status byte anyway.
                 let kind = reader.byte()?;
                 let length = reader.number()?;
                 let data = reader.take(length)?;
