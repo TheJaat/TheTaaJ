@@ -98,6 +98,21 @@ BUILT=$OUT/target/$TARGET/release/cargo
 if [ -f "$BUILT" ] && [ "$LIBC" -nt "$BUILT" ]; then
     find "$OUT/target/$TARGET/release" -samefile "$BUILT" -delete
 fi
+# Nor does cargo track the std it is given (--sysroot): a std built again
+# (tools/build-rustc.sh, which x.py's steps make build it again - in
+# full-1220's night run rustc64-test did, at 22:05, mid-test64) left
+# every crate built for TARGET against the old one, and rustc refused
+# them ("found possibly newer version of crate `std`", E0460). So the
+# std's files, by name, size and time, are written down; when they
+# change, what was built for TARGET goes - and when none was written down
+# (a tree built before this), as that std is not known. The host's build
+# scripts, built with the host's std, stay.
+std_stamp=$(ls -l --time-style=+%s "$STD_SYSROOT/lib/rustlib/$TARGET/lib" | sha256sum | cut -d' ' -f1)
+if [ -d "$OUT/target/$TARGET" ] && [ "$(cat "$OUT/.std-stamp" 2>/dev/null)" != "$std_stamp" ] && [ -n "$TARGET" ]; then
+    echo "build-cargo: std for $TARGET was built again: its crates too"
+    rm -rf "$OUT/target/$TARGET"
+fi
+echo "$std_stamp" > "$OUT/.std-stamp"
 # The release's vendored crates, and nothing from the network.
 cat > "$OUT/home/config.toml" <<EOF
 [source.crates-io]
