@@ -188,6 +188,9 @@ fn main() -> i64 {
         eprintln!("devsign: started without the file service");
         return 1;
     };
+    // Every name here is from the root: a program is started in its
+    // shell's directory, and "home" from /home/bob is /home/bob/home.
+    let files = files.moved_to("/");
     let user = match user(&files, asked.user) {
         Ok(user) => user,
         Err(why) => {
