@@ -306,10 +306,48 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         Err(crate::CallReplyError { error: crate::Error::Interrupted, .. }) => crate::receive(mine, &mut answer, &mut process),
         Err(failed) => Err(failed.error),
     };
+    // Sent but no answer taken (an error other than Interrupted, or the
+    // receive after it failing - e.g. BufferTooSmall): the answer may be
+    // waiting in `mine`, with the new process's handle in it. Closed
+    // unread, the kernel buries the message and drops that handle - and
+    // a DEBUG handle dropped that way reaches neither `debug::closed`
+    // nor `debug::ended`, so a STOPPED child (`given.stopped`) would
+    // wait before its first instruction for ever (TheJat-WSL's mail 328,
+    // the same bug libc-drain-1 fixed in libc's ask_init). So: read
+    // whatever came and close every handle in it first. Only on this
+    // path - a normal start pays nothing.
+    if reply.is_err() {
+        drain(mine);
+    }
     let _ = crate::close(mine);
     match reply {
         Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),
-        Ok((n, _)) => Err(String::from(core::str::from_utf8(&answer[..n]).unwrap_or("error"))),
+        Ok((n, count)) => {
+            // Not "ok", but a handle came with it: ours to close (as
+            // libc's `count > 0`), never left open.
+            if count > 0 {
+                let _ = crate::close(process[0]);
+            }
+            Err(String::from(core::str::from_utf8(&answer[..n.min(answer.len())]).unwrap_or("error")))
+        }
         Err(error) => Err(format!("no answer from init: {error:?}")),
+    }
+}
+
+/// Reads every message waiting in `end` and closes every handle that
+/// came with them - so nothing sent to us is dropped unread by the
+/// kernel (see the caller). Stops at the first empty poll or error.
+fn drain(end: Handle) {
+    let mut bytes = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    while let Ok(Some(_)) = crate::poll(&[end]) {
+        match crate::receive(end, &mut bytes, &mut handles) {
+            Ok((_, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = crate::close(handle);
+                }
+            }
+            Err(_) => return,
+        }
     }
 }
