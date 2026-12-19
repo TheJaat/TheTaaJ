@@ -46,8 +46,21 @@
 //! `choice C: /PATH saved`, `choice C: /PATH not
 //! saved: /PATH.saving removed`.
 //!
+//! **A session's own chooser** (K279, chooser-session-2): started for a
+//! user's session with its requests on its standard input and its names
+//! only the session's `files` - the user's view, exactly what their
+//! shell has. It chooses through those files only, from their top (the
+//! user's home), and never reads `/var/session`. The display sends it
+//! only the choices of windows opened through that session's door
+//! (`gui::choosers`), so a later log-in - an administrator's - never
+//! widens it. When the display closes its requests (the session ended),
+//! its saves still waiting are given up, and it exits. Until the log-in
+//! starts one for each user's session, the machine's chooser keeps
+//! chooser-session-1's rule above.
+//!
 //! Startup handles (chooser.service): 0 its requests (`chooser.in`), 1
-//! the file service (`files.out`).
+//! the file service (`files.out`). A session's: its requests as standard
+//! input, `files` from its names.
 
 #![no_std]
 #![no_main]
@@ -342,9 +355,19 @@ fn end_save(files: &Files, saving: Saving, message: Option<&[u8]>) {
     let _ = taaj::close(saving.channel);
 }
 
+/// Where this chooser's requests come from, and through which files it
+/// chooses: a session's (standard input, its names' `files`; true), or
+/// the machine's service's (startup handles 0 and 1; false).
+fn started() -> Option<(Handle, Handle, bool)> {
+    if let (Some(requests), Some(names)) = (taaj::stdin(), taaj::services()) {
+        return names.lookup("files").ok().map(|files| (requests, files, true));
+    }
+    Some((taaj::startup_handle(0)?, taaj::startup_handle(1)?, false))
+}
+
 fn main() -> i64 {
-    let (Some(requests), Some(files)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
-        log!("not started as a service: no requests or files");
+    let Some((requests, files, for_session)) = started() else {
+        log!("not started as a service or for a session: no requests or files");
         return 1;
     };
     let files = Files::new(files);
@@ -353,7 +376,7 @@ fn main() -> i64 {
     let mut last_session: Option<users::session::Session> = None;
     let mut saves: Vec<Saving> = Vec::new();
     let mut number = 0u64;
-    log!("ready");
+    log!("ready ({})", if for_session { "for a session, through its files only" } else { "for the machine" });
     loop {
         let mut waited: Vec<Handle> = alloc::vec![requests];
         waited.extend(saves.iter().map(|s| s.channel));
@@ -382,7 +405,21 @@ fn main() -> i64 {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, given) = match taaj::receive(requests, &mut message, &mut handles) {
             Ok(received) => received,
-            Err(_) => return 0,
+            Err(_) => {
+                // The display let go of this chooser (a session's ended,
+                // chooser-session-2): a save still waiting for its Done
+                // is given up - its NAME.saving removed.
+                for saving in saves.drain(..) {
+                    let view = saving.view;
+                    let through = view.map(Files::new);
+                    end_save(through.as_ref().unwrap_or(&files), saving, None);
+                    if let Some(view) = view {
+                        let _ = taaj::close(view);
+                    }
+                }
+                log!("its requests ended: done");
+                return 0;
+            }
         };
         let (Some(forward), &[channel]) = (Forward::decode(&message[..n]), &handles[..given]) else {
             for &handle in &handles[..given] {
@@ -397,8 +434,10 @@ fn main() -> i64 {
             let _ = taaj::close(channel);
             continue;
         }
-        // Through whose files (chooser-session-1), and from where.
-        let session = match whose(&files) {
+        // Through whose files (chooser-session-1), and from where. A
+        // session's own chooser has only its session's files, from their
+        // top: no file to read.
+        let session = match if for_session { Whose::Machine } else { whose(&files) } {
             Whose::Machine => None,
             Whose::Session(session) => Some(session),
             Whose::Unknown => {

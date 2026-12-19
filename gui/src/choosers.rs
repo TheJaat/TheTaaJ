@@ -74,6 +74,10 @@ pub enum Refusal {
     Unknown,
     /// The machine has no chooser.
     NoChooser,
+    /// The window's session's own chooser ended (crashed, or exited)
+    /// while the session lives (TheJat-WSL's review point 3): refused,
+    /// never the machine's chooser.
+    ChooserGone,
 }
 
 /// Which chooser a window's choice goes to.
@@ -96,6 +100,17 @@ pub enum NotRegistered {
     /// One of its handles is another session's already: two sessions
     /// never share a door, a chooser or a hold.
     Shared,
+}
+
+impl NotRegistered {
+    /// The byte the display answers on the hold (gui::protocol).
+    pub fn why(self) -> u8 {
+        match self {
+            NotRegistered::FromSession => crate::protocol::SESSION_FROM_SESSION,
+            NotRegistered::Full => crate::protocol::SESSION_FULL,
+            NotRegistered::Shared => crate::protocol::SESSION_SHARED,
+        }
+    }
 }
 
 /// A session, as the display holds it.
@@ -127,6 +142,8 @@ pub struct Routes<H> {
     /// known.
     windows: Vec<(Id, Door)>,
     pending: Vec<Pending>,
+    /// Sessions whose own chooser ended while they live.
+    chooserless: Vec<SessionId>,
     next: SessionId,
 }
 
@@ -134,7 +151,7 @@ impl<H: Copy + Eq> Routes<H> {
     /// The machine's chooser's requests, if there is one (startup handle
     /// 11).
     pub fn new(machine: Option<H>) -> Routes<H> {
-        Routes { machine, sessions: Vec::new(), ended: Vec::new(), windows: Vec::new(), pending: Vec::new(), next: 1 }
+        Routes { machine, sessions: Vec::new(), ended: Vec::new(), windows: Vec::new(), pending: Vec::new(), chooserless: Vec::new(), next: 1 }
     }
 
     /// The sessions registered and not ended.
@@ -148,6 +165,26 @@ impl<H: Copy + Eq> Routes<H> {
         if came_through != Door::Machine {
             return Err(NotRegistered::FromSession);
         }
+        let id = self.next;
+        self.add(id, door, chooser, hold)?;
+        self.next += 1;
+        Ok(id)
+    }
+
+    /// A session a display before this one had registered, back from
+    /// the display's hold (K204) under its own number - so the windows
+    /// kept with that number are its windows again. Refused as
+    /// `register` refuses, and if the number is in use or has ended.
+    pub fn restore(&mut self, id: SessionId, door: H, chooser: H, hold: H) -> Result<(), NotRegistered> {
+        if id == 0 || self.ended.contains(&id) || self.sessions.iter().any(|s| s.id == id) {
+            return Err(NotRegistered::Shared);
+        }
+        self.add(id, door, chooser, hold)?;
+        self.next = self.next.max(id + 1);
+        Ok(())
+    }
+
+    fn add(&mut self, id: SessionId, door: H, chooser: H, hold: H) -> Result<(), NotRegistered> {
         if self.sessions.len() >= SESSIONS_MAX {
             return Err(NotRegistered::Full);
         }
@@ -157,10 +194,44 @@ impl<H: Copy + Eq> Routes<H> {
         if !distinct || taken {
             return Err(NotRegistered::Shared);
         }
-        let id = self.next;
-        self.next += 1;
         self.sessions.push(Session { id, door, chooser, hold });
-        Ok(id)
+        Ok(())
+    }
+
+    /// Which session a chooser's requests' channel is (the display waits
+    /// on it to see the chooser end).
+    pub fn chooser_of(&self, chooser: H) -> Option<SessionId> {
+        self.sessions.iter().find(|s| s.chooser == chooser).map(|s| s.id)
+    }
+
+    /// A session's own chooser ended while the session lives (review
+    /// point 3): its windows' choices are refused from now on
+    /// (`ChooserGone`) - never sent to the machine's chooser. Returns the
+    /// windows whose choices were pending, each to be answered
+    /// `Cancelled`, and the chooser's handle, for the display to close.
+    pub fn chooser_ended(&mut self, id: SessionId) -> Option<(H, Vec<Id>)> {
+        let chooser = self.sessions.iter().find(|s| s.id == id)?.chooser;
+        if !self.chooserless.contains(&id) {
+            self.chooserless.push(id);
+        }
+        Some((chooser, self.take_pending(id)))
+    }
+
+    /// Whether a live session's own chooser is still taken to be there.
+    pub fn has_chooser(&self, id: SessionId) -> bool {
+        self.sessions.iter().any(|s| s.id == id) && !self.chooserless.contains(&id)
+    }
+
+    fn take_pending(&mut self, id: SessionId) -> Vec<Id> {
+        let mut cancelled = Vec::new();
+        self.pending.retain(|p| {
+            let mine = p.door == Door::Session(id);
+            if mine {
+                cancelled.push(p.window);
+            }
+            !mine
+        });
+        cancelled
     }
 
     /// Which door a handle the display waits on is: a session's.
@@ -207,6 +278,7 @@ impl<H: Copy + Eq> Routes<H> {
                 None => Route::Refused(Refusal::NoChooser),
             },
             Some(Door::Session(id)) => match self.sessions.iter().find(|s| s.id == id) {
+                Some(_) if self.chooserless.contains(&id) => Route::Refused(Refusal::ChooserGone),
                 Some(session) => Route::Session { session: id, chooser: session.chooser },
                 None if self.ended.contains(&id) => Route::Refused(Refusal::Ended),
                 None => Route::Refused(Refusal::Unknown),
@@ -233,7 +305,7 @@ impl<H: Copy + Eq> Routes<H> {
         self.door(window) == Some(pending.door)
             && match pending.door {
                 Door::Machine => true,
-                Door::Session(id) => self.sessions.iter().any(|s| s.id == id),
+                Door::Session(id) => self.sessions.iter().any(|s| s.id == id) && !self.chooserless.contains(&id),
             }
     }
 
@@ -250,14 +322,8 @@ impl<H: Copy + Eq> Routes<H> {
         let at = self.sessions.iter().position(|s| s.id == id)?;
         let session = self.sessions.remove(at);
         self.ended.push(id);
-        let mut cancelled = Vec::new();
-        self.pending.retain(|p| {
-            let mine = p.door == Door::Session(id);
-            if mine {
-                cancelled.push(p.window);
-            }
-            !mine
-        });
+        self.chooserless.retain(|&s| s != id);
+        let cancelled = self.take_pending(id);
         Some((session, cancelled))
     }
 }
@@ -371,6 +437,81 @@ mod tests {
         let c = routes.register(Door::Machine, 30, 31, 32).unwrap();
         assert_ne!(c, b);
         assert_eq!(routes.route(2), Route::Refused(Refusal::Ended));
+    }
+
+    /// TheJat-WSL's review point 3: a session's chooser that crashes or
+    /// exits while its session lives - its open choices are answered
+    /// Cancelled, and later ones refused, never the machine's chooser.
+    #[test]
+    fn a_sessions_chooser_ending_cancels_its_choices_and_never_falls_back() {
+        let (mut routes, a, b) = two_sessions();
+        routes.opened(1, Door::Session(a));
+        routes.opened(2, Door::Session(b));
+        routes.opened(3, Door::Machine);
+        routes.begin(1);
+        routes.begin(2);
+        routes.begin(3);
+        assert_eq!(routes.chooser_of(21), Some(a));
+        assert!(routes.has_chooser(a));
+        let (chooser, cancelled) = routes.chooser_ended(a).unwrap();
+        assert_eq!((chooser, cancelled), (21, vec![1]));
+        assert!(!routes.has_chooser(a));
+        assert!(routes.has_chooser(b));
+        assert!(!routes.deliver(1), "a late answer of the dead chooser is not handed out");
+        assert_eq!(routes.begin(1), Route::Refused(Refusal::ChooserGone));
+        assert_eq!(routes.route(1), Route::Refused(Refusal::ChooserGone));
+        // Not another's: B's and the machine's choices go on.
+        assert!(routes.deliver(2));
+        assert!(routes.deliver(3));
+        assert_eq!(routes.route(2), Route::Session { session: b, chooser: 31 });
+        assert_eq!(routes.route(3), Route::Machine(MACHINE));
+        // The session itself still lives (its windows open, its door
+        // waited on) until its hold closes; then it ends as any.
+        assert_eq!(routes.door_of(20), Some(a));
+        assert!(routes.end(a).is_some());
+        assert_eq!(routes.route(1), Route::Refused(Refusal::Ended));
+        assert!(routes.chooser_ended(a).is_none());
+    }
+
+    /// A display started again (K204): the sessions and each window's
+    /// door come back from its hold under their own numbers; a window
+    /// whose session did not come back is refused, never the machine's.
+    #[test]
+    fn a_restarted_display_keeps_routing_or_refuses() {
+        let mut routes = Routes::new(Some(MACHINE));
+        assert_eq!(routes.restore(3, 20, 21, 22), Ok(()));
+        routes.opened(1, Door::Session(3));
+        routes.opened(2, Door::Session(2)); // its session was not kept
+        routes.opened(4, Door::Machine);
+        assert_eq!(routes.route(1), Route::Session { session: 3, chooser: 21 });
+        assert_eq!(routes.route(2), Route::Refused(Refusal::Unknown));
+        assert_eq!(routes.route(4), Route::Machine(MACHINE));
+        // A new session never takes a kept number.
+        assert_eq!(routes.register(Door::Machine, 30, 31, 32), Ok(4));
+        assert_eq!(routes.restore(3, 40, 41, 42), Err(NotRegistered::Shared), "a number in use");
+        assert_eq!(routes.restore(5, 20, 41, 42), Err(NotRegistered::Shared), "a handle in use");
+        assert_eq!(routes.restore(0, 50, 51, 52), Err(NotRegistered::Shared));
+        routes.end(3).unwrap();
+        assert_eq!(routes.restore(3, 50, 51, 52), Err(NotRegistered::Shared), "an ended number");
+    }
+
+    /// TheJat-WSL's review point 4: the fifth session is refused as
+    /// full, with the byte the log-in shows the user why.
+    #[test]
+    fn the_fifth_session_is_refused_as_full() {
+        let mut routes: Routes<u64> = Routes::new(Some(MACHINE));
+        for n in 0..SESSIONS_MAX as u64 {
+            routes.register(Door::Machine, 100 + 10 * n, 101 + 10 * n, 102 + 10 * n).unwrap();
+        }
+        let fifth = routes.register(Door::Machine, 200, 201, 202);
+        assert_eq!(fifth, Err(NotRegistered::Full));
+        assert_eq!(NotRegistered::Full.why(), crate::protocol::SESSION_FULL);
+        let mut out = [0u8; 5];
+        let n = crate::protocol::SessionAnswer::Refused(NotRegistered::Full.why()).encode(&mut out);
+        assert_eq!(&out[..n], &[2, crate::protocol::SESSION_FULL]);
+        // One ends: there is room again.
+        routes.end(1).unwrap();
+        assert!(routes.register(Door::Machine, 200, 201, 202).is_ok());
     }
 
     #[test]

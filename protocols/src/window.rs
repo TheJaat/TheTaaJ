@@ -642,6 +642,86 @@ impl<'a> Notify<'a> {
     }
 }
 
+/// Log-in to server, on "windows" - the machine's door only (K279, chooser-session-2): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On a session's door, or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
+///
+/// Its handles, in order: channel, channel, channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Session {
+    pub kind: u8,
+}
+
+impl Session {
+    pub const HANDLES: usize = 3;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Session { kind })
+    }
+}
+
+/// Server to log-in, on a session's hold: kind 1, registered as this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRegistered {
+    pub kind: u8,
+    pub id: u32,
+}
+
+impl SessionRegistered {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.id)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let id = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(SessionRegistered { kind, id })
+    }
+}
+
+/// Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRefused {
+    pub kind: u8,
+    pub why: u8,
+}
+
+impl SessionRefused {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.why)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let why = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(SessionRefused { kind, why })
+    }
+}
+
 /// Server to program: kind 1 (OPENED), the window's number and the screen's pixel format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opened {
@@ -1368,6 +1448,18 @@ mod written_tests {
         let sent = Notify { kind: 7, text: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Notify::decode(&out[..n]), Some(sent));
+        let sent = Session { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Session::decode(&out[..n]), Some(sent));
+        assert_eq!(Session::decode(&out[..n + 1]), None);
+        let sent = SessionRegistered { kind: 7, id: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SessionRegistered::decode(&out[..n]), Some(sent));
+        assert_eq!(SessionRegistered::decode(&out[..n + 1]), None);
+        let sent = SessionRefused { kind: 7, why: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SessionRefused::decode(&out[..n]), Some(sent));
+        assert_eq!(SessionRefused::decode(&out[..n + 1]), None);
         let sent = Opened { kind: 7, id: 0x1234_5678, red_size: 7, red_shift: 7, green_size: 7, green_shift: 7, blue_size: 7, blue_shift: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Opened::decode(&out[..n]), Some(sent));

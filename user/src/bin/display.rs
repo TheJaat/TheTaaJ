@@ -11,7 +11,10 @@
 //!      the terminal's bytes itself, from the keys (K116); the drivers'
 //!      are for the serial terminal, where there is no display
 //!   5  the window server's channel (the registry's "windows"): OPEN
-//!      requests from programs (gui::protocol)
+//!      requests from programs (gui::protocol) - the machine's door;
+//!      and SESSION from the log-in (K279, chooser-session-2): a user's
+//!      session's own door, chooser and hold, so that its windows'
+//!      choices go to its own chooser (`gui::choosers::Routes`)
 //!   6  the link from the terminal (`term`, K115): the terminal's OPEN
 //!      comes on it, and what the shell asks of the display (STALL,
 //!      BENCH, KEYS, LAYOUT), which the terminal passes on (K44): the
@@ -79,7 +82,8 @@ use gui::gesture::{self, Gestures, Pointing};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
 use gui::idle::{Blanker, Input as IdleInput};
-use gui::protocol::{Event, Notice, Open, Request};
+use gui::choosers::{Door, Refusal, Route, Routes, SessionId, SESSIONS_MAX};
+use gui::protocol::{Event, Notice, Open, Request, SessionAnswer};
 use gui::trusted::{Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
 use gui::toolkit::{draw_frame, draw_grip, draw_menu_entry, draw_notice_box, draw_task, Theme, GLYPH_WIDTH, TEXT_SCALE};
@@ -534,6 +538,9 @@ struct Choice {
     window: Option<Id>,
     save: bool,
     answered: bool,
+    /// The door its window came through (chooser-session-2): a
+    /// session's choices end with the session.
+    door: Door,
 }
 
 /// Requests for files waiting at once, for all windows together - one
@@ -564,9 +571,15 @@ const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
 /// have overflowed its array (many-windows-1, which made it 12;
 /// theme-2's and power's waits make it 15 here).
 const FIXED: usize = 6 + 2 * 4 + 1;
+/// Each user's session's waits (K279, chooser-session-2): its door, its
+/// hold (closed: the session ended) and its chooser's requests (closed:
+/// its chooser ended, review point 3).
+const SESSION_WAITS: usize = 3 * SESSIONS_MAX;
+/// Every wait.
+const WAITS: usize = FIXED + WINDOWS_MAX + CHOICES_MAX + SESSION_WAITS;
 // Every wait in one list: the kernel takes at most WAIT_HANDLES_MAX
 // (many-windows-1: WINDOWS_MAX may grow only as far as this allows).
-const _: () = assert!(FIXED + WINDOWS_MAX + CHOICES_MAX <= abi::WAIT_HANDLES_MAX as usize);
+const _: () = assert!(WAITS <= abi::WAIT_HANDLES_MAX as usize);
 // The chooser's answer is display message 27 (abi), as gui's chooser
 // writes it.
 const _: () = assert!(abi::display::CHOSEN == gui::chooser::CHOSEN);
@@ -928,9 +941,15 @@ struct Server {
     /// program gave one; whether it is on (Ctrl+Space); and the window
     /// its text goes to - the one with the focus when it was turned on.
     ime: Option<Id>,
-    /// The file chooser's requests (K279): startup handle 11, a channel
-    /// only the display and the chooser have.
-    chooser: Option<Handle>,
+    /// Which chooser each window's choices go to (K279,
+    /// chooser-session-2): the machine's (startup handle 11, a channel
+    /// only the display and the machine's chooser have) for a window
+    /// opened through the machine's door, its own session's for one
+    /// opened through a session's door - never another's.
+    routes: Routes<Handle>,
+    /// Sessions whose door was closed by every program that had it: no
+    /// longer waited on (the session lives until its hold closes).
+    shut_doors: Vec<SessionId>,
     choices: Vec<Choice>,
     /// The power events (K159's `power.watch`), if the display's manifest
     /// uses it; closed by the power service, dropped. And what they told,
@@ -960,6 +979,39 @@ struct Server {
 /// The name a window is kept under.
 fn kept_name(id: Id) -> String {
     format!("window.{id}")
+}
+
+/// The name the door a window came through is kept under (K204,
+/// chooser-session-2): `[0]` the machine's, `[1, session u32 LE]` a
+/// session's. A window brought back without it is not known, and its
+/// choices are refused - never given the machine's chooser.
+fn door_name(id: Id) -> String {
+    format!("door.{id}")
+}
+
+/// The name a user's session is kept under (chooser-session-2): its
+/// door, its chooser's requests and its hold, so that a display started
+/// again routes its windows' choices as before.
+fn session_name(id: SessionId) -> String {
+    format!("chooser-session.{id}")
+}
+
+fn door_bytes(door: Door) -> ([u8; 5], usize) {
+    match door {
+        Door::Machine => ([0; 5], 1),
+        Door::Session(id) => {
+            let b = id.to_le_bytes();
+            ([1, b[0], b[1], b[2], b[3]], 5)
+        }
+    }
+}
+
+fn door_read(bytes: &[u8]) -> Option<Door> {
+    match bytes {
+        [0] => Some(Door::Machine),
+        [1, a, b, c, d] => Some(Door::Session(u32::from_le_bytes([*a, *b, *c, *d]))),
+        _ => None,
+    }
 }
 
 /// The panel's menu (K119): the programs it starts, in its order - the
@@ -2583,7 +2635,7 @@ impl Server {
 
     /// An OPEN request, with the handles it brought: a program's, on
     /// "windows", or the terminal's, on the link (`terminal`).
-    fn open(&mut self, message: &[u8], handles: &[Handle], terminal: bool) {
+    fn open(&mut self, message: &[u8], handles: &[Handle], terminal: bool, door: Door) {
         let (request, &[channel, memory]) = (Open::decode(message), handles) else {
             for &handle in handles {
                 let _ = taaj::close(handle);
@@ -2639,6 +2691,9 @@ impl Server {
             client.send(Event::Reader(true));
         }
         self.clients[slot] = Some(client);
+        // The door it came through is its for its whole life
+        // (chooser-session-2): which chooser its choices go to.
+        self.routes.opened(id, door);
         if terminal {
             self.terminal = Some(id);
             // The terminal takes the focus when it opens, as it always
@@ -2672,6 +2727,10 @@ impl Server {
         self.tell_wm(WmReport::Opened { id, width: request.width, height: request.height, closable: !terminal, at });
         if !terminal {
             self.keep_window(id);
+            if let Some(hold) = &self.hold {
+                let (bytes, n) = door_bytes(door);
+                hold.keep(&door_name(id), &bytes[..n], &[]);
+            }
         }
         // Its content fades in (K231) - the window takes keys and clicks
         // already.
@@ -3153,6 +3212,34 @@ impl Server {
         hold.keep(&kept_name(id), &window.kept(), &[client.channel, client.memory]);
     }
 
+    /// The users' sessions a display before this one had registered
+    /// (chooser-session-2), back under their own numbers - before the
+    /// windows, which are tagged with them. A session that cannot be
+    /// taken back (handles missing, its numbers in use) is let go: its
+    /// handles closed, so its log-in sees the hold closed, and its
+    /// windows are refused.
+    fn restore_sessions(&mut self) {
+        let Some(hold) = self.hold.take() else { return };
+        for name in hold.list("chooser-session.") {
+            let Some((_, handles)) = hold.take(&name) else { continue };
+            let id = name.strip_prefix("chooser-session.").and_then(|n| n.parse::<SessionId>().ok());
+            let restored = match (id, handles.as_slice()) {
+                (Some(id), &[door, chooser, hold_end]) => self.routes.restore(id, door, chooser, hold_end).is_ok(),
+                _ => false,
+            };
+            if restored {
+                println!("[display] session {} kept across the restart", id.unwrap_or(0));
+            } else {
+                hold.forget(&name);
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] {name}: not taken back: its windows' file choices are refused");
+            }
+        }
+        self.hold = Some(hold);
+    }
+
     /// The windows a display before this one kept (K204), back on the
     /// screen where they were, under the same numbers: their programs
     /// never knew the display had gone. Each program is asked to paint
@@ -3219,6 +3306,24 @@ impl Server {
             client.send(Event::Reader(self.reader));
             client.send(Event::Redraw);
             self.clients[slot] = Some(client);
+            // The door it came through, kept with it (chooser-session-2):
+            // its choices go where they went. Not kept (or its session's
+            // not back), it is not known, and its choices are refused -
+            // never given the machine's chooser, which has the whole disk.
+            match hold.take(&door_name(id)).and_then(|(data, handles)| {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                door_read(&data)
+            }) {
+                Some(door) => {
+                    self.routes.opened(id, door);
+                    if self.routes.door(id).is_none() {
+                        println!("[display] window {id}: its session did not come back: its file choices are refused");
+                    }
+                }
+                None => println!("[display] window {id}: the door it came through was not kept: its file choices are refused"),
+            }
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
             self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk });
             if motion {
@@ -3260,23 +3365,42 @@ impl Server {
         if self.choices.len() >= CHOICES_MAX {
             return refuse(self, "too many are open");
         }
-        let Some(chooser) = self.chooser else { return refuse(self, "there is no file chooser") };
-        let Ok((ours, theirs)) = taaj::channel_create() else { return refuse(self, "no channel for it") };
+        // The chooser of the door the window came through
+        // (chooser-session-2): the machine's for the machine's door, its
+        // session's own for a session's - never another's, and never the
+        // machine's for a session's window, even once its session ended
+        // or its chooser did.
+        let (chooser, door, whose) = match self.routes.begin(id) {
+            Route::Machine(chooser) => (chooser, Door::Machine, String::new()),
+            Route::Session { session, chooser } => (chooser, Door::Session(session), format!(" of session {session}")),
+            Route::Refused(Refusal::NoChooser) => return refuse(self, "there is no file chooser"),
+            Route::Refused(Refusal::Ended) => return refuse(self, "its session ended"),
+            Route::Refused(Refusal::ChooserGone) => return refuse(self, "its session's file chooser ended"),
+            Route::Refused(Refusal::Unknown) => return refuse(self, "whose session it is not known"),
+        };
+        let given_up = |server: &mut Self, why: &str| {
+            server.routes.over(id);
+            refuse(server, why);
+        };
+        let Ok((ours, theirs)) = taaj::channel_create() else { return given_up(self, "no channel for it") };
         let mut message = [0u8; 8 + gui::chooser::TITLE_MAX + gui::chooser::NAME_MAX];
+        // The window it names is the one asking - this server's number
+        // for it, never anything the program said (review point 2).
         let Some(n) = (gui::chooser::Forward { window: id, save, title, name }).encode(&mut message) else {
             let _ = taaj::close(ours);
             let _ = taaj::close(theirs);
-            return refuse(self, "the request does not fit");
+            return given_up(self, "the request does not fit");
         };
-        // The channel outlives a chooser that ends (init keeps it, and
-        // starts the chooser again): a request waits there for it.
+        // The machine's channel outlives a chooser that ends (init keeps
+        // it, and starts the chooser again): a request waits there for
+        // it. A session's chooser that ended takes nothing.
         if taaj::send(chooser, &message[..n], &[theirs]).is_err() {
             let _ = taaj::close(ours);
             let _ = taaj::close(theirs);
-            return refuse(self, "the file chooser's channel did not take it");
+            return given_up(self, "the file chooser's channel did not take it");
         }
-        self.choices.push(Choice { app: id, channel: ours, window: None, save, answered: false });
-        println!("[display] window {id} asks for a file to {}: passed to the file chooser", if save { "save" } else { "open" });
+        self.choices.push(Choice { app: id, channel: ours, window: None, save, answered: false, door });
+        println!("[display] window {id} asks for a file to {}: passed to the file chooser{whose}", if save { "save" } else { "open" });
     }
 
     /// A message on choice `at`'s channel, from the chooser: the OPEN of
@@ -3290,21 +3414,25 @@ impl Server {
         let (n, given) = match taaj::receive(channel, &mut message, &mut handles) {
             Ok(received) => received,
             Err(_) => {
-                // The chooser ended. Before it answered: failed.
+                // The chooser ended. Before it answered: failed - and a
+                // session's chooser, cancelled (review point 3: nothing
+                // is picked, and nothing falls back to the machine's).
                 let choice = &self.choices[at];
                 if !choice.answered {
+                    let status = if choice.door == Door::Machine { gui::chooser::Status::Failed } else { gui::chooser::Status::Cancelled };
                     if let Some(client) = self.client(choice.app) {
-                        client.send(Event::Chosen { status: gui::chooser::Status::Failed, name: "" });
+                        client.send(Event::Chosen { status, name: "" });
                     }
                     println!("[display] window {}: the file chooser ended before it answered", choice.app);
                 }
+                self.routes.over(self.choices[at].app);
                 return false;
             }
         };
         let handles = &handles[..given];
         if Open::decode(&message[..n]).is_some() && self.choices[at].window.is_none() && !self.choices[at].answered {
             let before: Vec<Id> = self.clients.iter().flatten().map(|c| c.id).collect();
-            self.open(&message[..n], handles, false);
+            self.open(&message[..n], handles, false, Door::Machine);
             let opened = self.clients.iter_mut().flatten().find(|c| !before.contains(&c.id)).map(|client| {
                 client.chooser = true;
                 client.id
@@ -3312,7 +3440,11 @@ impl Server {
             if let Some(id) = opened {
                 if let Some(hold) = &self.hold {
                     hold.forget(&kept_name(id));
+                    hold.forget(&door_name(id));
                 }
+                // Opened on a choice's channel, through no door: it never
+                // asks a chooser (it is the chooser's), so no route.
+                self.routes.closed(id);
                 self.choices[at].window = Some(id);
                 println!("[display] window {id} is the file chooser's, for window {}", self.choices[at].app);
             }
@@ -3329,6 +3461,19 @@ impl Server {
                 return true; // nothing that means anything: ignored
             }
         };
+        // Handed out only while the choice is pending and the window's
+        // session lives (chooser-session-2): a late answer of an ended
+        // session, or of a chooser taken for gone, is dropped, its file
+        // closed.
+        let app = self.choices[at].app;
+        if !self.routes.deliver(app) {
+            if let Some(file) = file {
+                let _ = taaj::close(file);
+            }
+            println!("[display] window {app}: a late answer of the file chooser dropped");
+            return false;
+        }
+        self.routes.over(app);
         let choice = &mut self.choices[at];
         choice.answered = true;
         let (app, save) = (choice.app, choice.save);
@@ -3361,6 +3506,119 @@ impl Server {
         println!("[display] window {id}: its save {}", if kept { "is done" } else { "is given up" });
     }
 
+    /// SESSION (chooser-session-2): a user's session registered by the
+    /// log-in - its door, its chooser's requests, its hold - when it came
+    /// through the machine's door (`came_through`), with exactly those
+    /// three handles. Answered on the hold: registered, with its number,
+    /// or why not; refused, all three are closed.
+    fn register_session(&mut self, came_through: Door, handles: &[Handle]) {
+        let &[door, chooser, hold_end] = handles else {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+            println!("[display] a session refused: not the three handles");
+            return;
+        };
+        let mut answer = [0u8; 5];
+        match self.routes.register(came_through, door, chooser, hold_end) {
+            Ok(id) => {
+                let n = SessionAnswer::Registered(id).encode(&mut answer);
+                if taaj::send(hold_end, &answer[..n], &[]).is_err() {
+                    // The log-in is gone already: the session ends here.
+                    println!("[display] session {id}: its hold did not take the answer");
+                    self.end_session(id);
+                    return;
+                }
+                if let Some(hold) = &self.hold {
+                    hold.keep(&session_name(id), &[], &[door, chooser, hold_end]);
+                }
+                println!("[display] session {id} registered: its windows choose through its own file chooser");
+            }
+            Err(why) => {
+                let n = SessionAnswer::Refused(why.why()).encode(&mut answer);
+                let _ = taaj::send(hold_end, &answer[..n], &[]);
+                for handle in [door, chooser, hold_end] {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] a session refused: {}", SessionAnswer::why(why.why()));
+            }
+        }
+    }
+
+    /// A session ended - its hold closed by the log-in (or by the kernel,
+    /// the log-in gone): every choice of its windows ends. One not yet
+    /// answered is answered Cancelled; its channel told ABANDONED and
+    /// closed (a save waiting for Done is removed by the chooser), the
+    /// chooser's window for it closed. Its door, chooser channel and hold
+    /// closed: its chooser sees its requests end, and exits. Its windows
+    /// stay, but their choices are refused from now on.
+    fn end_session(&mut self, id: SessionId) {
+        let Some((session, _)) = self.routes.end(id) else { return };
+        self.shut_doors.retain(|&s| s != id);
+        if let Some(hold) = &self.hold {
+            hold.forget(&session_name(id));
+        }
+        for handle in [session.door, session.chooser, session.hold] {
+            let _ = taaj::close(handle);
+        }
+        self.end_choices(Door::Session(id), "its session ended");
+        println!("[display] session {id} ended");
+    }
+
+    /// Every choice routed through `door` ended (its session, or its
+    /// session's chooser, ended): as `end_session` says.
+    fn end_choices(&mut self, door: Door, why: &str) {
+        while let Some(at) = self.choices.iter().position(|c| c.door == door) {
+            let choice = self.choices.remove(at);
+            if !choice.answered {
+                if let Some(client) = self.client(choice.app) {
+                    client.send(Event::Chosen { status: gui::chooser::Status::Cancelled, name: "" });
+                }
+            }
+            let _ = taaj::send(choice.channel, &[gui::chooser::ABANDONED], &[]);
+            let _ = taaj::close(choice.channel);
+            self.routes.over(choice.app);
+            println!("[display] window {}: {why}: the choice cancelled", choice.app);
+            if let Some(slot) = choice.window.and_then(|w| self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.id == w))) {
+                self.close(slot);
+            }
+        }
+    }
+
+    /// Something on a session's hold: the log-in sends nothing there, so
+    /// it is the hold closed - the session ended. Anything sent is
+    /// dropped.
+    fn session_hold(&mut self, id: SessionId, hold_end: Handle) {
+        let mut message = [0u8; 8];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(hold_end, &mut message, &mut handles) {
+            Ok((_, given)) => {
+                for &handle in &handles[..given] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            Err(_) => self.end_session(id),
+        }
+    }
+
+    /// Something on a session's chooser's requests: the chooser sends
+    /// nothing there, so it ended (review point 3). Its open choices are
+    /// answered Cancelled, later ones refused - never the machine's.
+    fn session_chooser(&mut self, id: SessionId, chooser: Handle) {
+        let mut message = [0u8; 8];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        if let Ok((_, given)) = taaj::receive(chooser, &mut message, &mut handles) {
+            for &handle in &handles[..given] {
+                let _ = taaj::close(handle);
+            }
+            return;
+        }
+        if self.routes.chooser_ended(id).is_some() {
+            self.end_choices(Door::Session(id), "its session's file chooser ended");
+            println!("[display] session {id}: its file chooser ended: its windows' choices are refused");
+        }
+    }
+
     /// Closes a program's window: its handles, its mapping, its place.
     fn close(&mut self, slot: usize) {
         let Some(client) = self.clients[slot].take() else { return };
@@ -3376,6 +3634,9 @@ impl Server {
             let _ = taaj::close(choice.channel);
             println!("[display] window {}: its file choice given up", client.id);
         }
+        // Its door forgotten with it: a later window of the same number
+        // is not this one's (chooser-session-2).
+        self.routes.closed(client.id);
         // Its press, and a drag it started (K233), end with it: the
         // manager may never send their release, and a later click's
         // release must not drop this window's text.
@@ -3390,6 +3651,7 @@ impl Server {
         }
         if let Some(hold) = &self.hold {
             hold.forget(&kept_name(client.id));
+            hold.forget(&door_name(client.id));
         }
         if self.terminal == Some(client.id) {
             self.terminal = None;
@@ -4139,7 +4401,11 @@ fn main() -> i64 {
         reader: false,
         acceleration: Acceleration::DEFAULT,
         ime: None,
-        chooser: None,
+        // The machine's file chooser's channel (K279), its service
+        // file's grant after the names - known before the windows and
+        // sessions kept are back.
+        routes: Routes::new(taaj::startup_handle(11)),
+        shut_doors: Vec::new(),
         choices: Vec::new(),
         power_watch: None,
         power: Power::default(),
@@ -4158,6 +4424,7 @@ fn main() -> i64 {
     let session = server.restore_session();
     server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: server.desktop.desk() });
     // The windows the display before this one kept (K204).
+    server.restore_sessions();
     server.restore_windows();
     server.restore_wallpaper();
     // Reduce motion as kept (K231): asked of settingsd, the answer taken
@@ -4169,9 +4436,6 @@ fn main() -> i64 {
     // The theme as kept (theme-2): after the session's restore, so that
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
-    // The file chooser's channel (K279), its service file's grant after
-    // the names.
-    server.chooser = taaj::startup_handle(11);
     // The batteries' charge and the source, for the panel (K159): asked
     // now, and again each minute while there is none (`tick`); without
     // `power.watch` in the manifest, or with no power service, None, and
@@ -4226,6 +4490,10 @@ fn main() -> i64 {
         ThemeSetting,
         Client(usize),
         Choice(usize),
+        /// A user's session's door, hold, chooser (chooser-session-2).
+        Door(SessionId),
+        Hold(SessionId),
+        SessionChooser(SessionId),
     }
     loop {
         // First, between batches, whoever asks if this loop is turning.
@@ -4234,8 +4502,8 @@ fn main() -> i64 {
                 pings = None;
             }
         }
-        let mut waited = [0 as Handle; FIXED + WINDOWS_MAX + CHOICES_MAX];
-        let mut from = [From::Messages; FIXED + WINDOWS_MAX + CHOICES_MAX];
+        let mut waited = [0 as Handle; WAITS];
+        let mut from = [From::Messages; WAITS];
         let mut count = 0;
         let mut wait_on = |handle: Handle, what: From| {
             waited[count] = handle;
@@ -4282,6 +4550,15 @@ fn main() -> i64 {
         }
         for (at, choice) in server.choices.iter().enumerate() {
             wait_on(choice.channel, From::Choice(at));
+        }
+        for session in server.routes.sessions() {
+            if !server.shut_doors.contains(&session.id) {
+                wait_on(session.door, From::Door(session.id));
+            }
+            wait_on(session.hold, From::Hold(session.id));
+            if server.routes.has_chooser(session.id) {
+                wait_on(session.chooser, From::SessionChooser(session.id));
+            }
         }
         let waited = &waited[..count];
         // Key events a window had no room for, again; while any are held,
@@ -4370,8 +4647,14 @@ fn main() -> i64 {
                         // On the windows channel, with no handles: a
                         // notification (K126).
                         Ok((n, 0)) => server.notice(&message[..n]),
+                        // A user's session, from the log-in
+                        // (chooser-session-2): its waits added.
+                        Ok((n, given)) if !on_link && gui::protocol::is_session(&message[..n]) => {
+                            server.register_session(Door::Machine, &handles[..given]);
+                            break;
+                        }
                         Ok((n, given)) => {
-                            server.open(&message[..n], &handles[..given], on_link);
+                            server.open(&message[..n], &handles[..given], on_link, Door::Machine);
                             // A new window: wait again with its channel.
                             break;
                         }
@@ -4417,6 +4700,35 @@ fn main() -> i64 {
                     if server.choices.len() != choices {
                         break;
                     }
+                }
+                // A session's door (chooser-session-2): as the machine's,
+                // its windows tagged with it. SESSION on it is refused.
+                From::Door(id) => {
+                    let door = waited[ready];
+                    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                    match taaj::receive(door, &mut message, &mut handles) {
+                        Ok((n, 0)) => server.notice(&message[..n]),
+                        Ok((n, given)) if gui::protocol::is_session(&message[..n]) => server.register_session(Door::Session(id), &handles[..given]),
+                        Ok((n, given)) => {
+                            server.open(&message[..n], &handles[..given], false, Door::Session(id));
+                            break;
+                        }
+                        // Every program that had it let go of it: not
+                        // waited on again; the session lives on until
+                        // its hold closes.
+                        Err(_) => {
+                            server.shut_doors.push(id);
+                            break;
+                        }
+                    }
+                }
+                From::Hold(id) => {
+                    server.session_hold(id, waited[ready]);
+                    break;
+                }
+                From::SessionChooser(id) => {
+                    server.session_chooser(id, waited[ready]);
+                    break;
                 }
                 // The file chooser, about one choice (K279).
                 From::Choice(at) => {

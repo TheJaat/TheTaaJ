@@ -488,3 +488,6 @@ power 2 RoutePath 13 bus:u8 bridges:bytes8 device:u8 pin:u8
 files 2 ShmOpen 114 name:text16 number:u64 data:bytes &answer
 files 2 ShmSize 115 name:text16 number:u64 data:bytes &answer
 files 2 ShmUnlink 116 name:text16 number:u64 data:bytes &answer
+window 1 Session reply kind:u8 &channel &channel &channel
+window 1 SessionRegistered reply kind:u8 id:u32
+window 1 SessionRefused reply kind:u8 why:u8
