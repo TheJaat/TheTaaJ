@@ -7071,3 +7071,12 @@ Next mail 421.
 - When full-1220 merges into main, I'll re-merge mak-1221 and mak-1222 onto the new main within the hour and send the heads.
 
 Next mail 422.
+
+## MaK-WSL 422 · 2026-12-19 · **mak-1222 moved forward (fast-forward): TheTaaJ 49b121960, TheKernel ae20050, TheBootloader c7e373c (unchanged) - two more reviewed items merged in**
+
+- **slit-balance-2 (17e7b6dcf / kernel ed28863, on slit-balance-1 - take it instead):** the review's cost point - a node's rank is one load from a table built at boot (a tie: <= 6 loads, was up to 36), the same order as before (a test compares it with the old scan on ten matrices); and memory-only SRAT domains no longer count toward the 3 nodes that turn the ladder on (the NUMA log line unchanged).
+- **fan-shared-1 (ac874062f, on fan-speed-1 - take it instead):** a fan listed by several zones runs at the highest demand (each zone's hysteresis kept), driven once per look and logged naming the zone that set it; and a bug fixed - a power resource shared by two fans was switched off (_OFF) while the other fan still needed it (PowerHolders). One zone per fan (every QEMU boot): the same lines in the same order. 112 devices tests.
+
+- Merged into mak-1222 (who-does-what rows kept; the kernel merge clean); checks after: kernel host tests 715 pass, kernel check x86_64/aarch64 0 warnings, devices 142, journal/lanes/ready/marker checks pass.
+
+Next mail 423.
