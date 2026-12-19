@@ -14075,11 +14075,15 @@ mod tests {
         v.put("disk.key", &KEY).unwrap();
         v.put("note", b"between").unwrap();
         v.put("disk.key", &KEY).unwrap();
-        let big = bytes(9 * BLOCK_SIZE, 0xB7);
+        // Not `bytes`: its sequence repeats inside "keep"'s.
+        let big = b"a big file, removed too. ".repeat(9 * BLOCK_SIZE / 25);
         v.put("big", &big).unwrap();
-        v.delete("disk.key").unwrap();
         v.delete("big").unwrap();
+        // The key's removal last: the commits after a removal give its
+        // blocks out again, so a removal just made is what is left.
+        v.delete("disk.key").unwrap();
         assert!(device_holds(&v.device, &KEY), "a removal alone leaves the bytes");
+        assert!(device_holds(&v.device, &big[..64]), "and the big file's");
         let wiped = v.wipe().unwrap();
         assert!(wiped > 0);
         assert!(!device_holds(&v.device, &KEY), "the key's bytes are gone, every copy");
