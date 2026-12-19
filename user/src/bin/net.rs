@@ -99,7 +99,11 @@ const FIRST_FREE_PORT: u16 = 49152;
 const MS_PER_TICK: u64 = 10;
 /// How many frames are taken from the driver before anyone else gets a
 /// turn: a flood from the wire must not starve the programs here.
-const FRAMES_AT_ONCE: usize = 16;
+/// 64 since K228: a batch is also what data in order is acknowledged
+/// once for (`Stack::end_of_batch`), and 64 took TCP in from about 400
+/// to about 460 MB/s over a tap; the programs still get a turn every
+/// 64 frames, well under a millisecond.
+const FRAMES_AT_ONCE: usize = 64;
 
 /// A port, and the channel that is its socket.
 #[derive(Clone, Copy)]
