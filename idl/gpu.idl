@@ -1,0 +1,52 @@
+# The gpu protocol: the private channel from the display to the driver of a virtio GPU (`gpu`, K123), both MaK-WSL's (k229-1, K229's step 1, agreed in mail 321 as a description of the channel as it is). init makes the channel, gives the driver its receiving end and the display a sending end with Info (idl/display.idl); the driver never answers on it. A message is one byte (Power), or one or more records of 16 bytes, each four u32s; a record's first u32 says what it is: a value below Report is a rectangle's x (Flush). Shape takes the rest of its message after its record. A driver started again (desktop-8) reads on from where the last stopped. No first byte of its own, so every message here is a reply; request 0, Version, is every protocol's and is not served on this channel.
+protocol gpu 1
+
+# Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFFB; cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
+reply Flush
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+
+# Display to driver (`display bench`): print what the flushes since the last report cost, `part` naming the part it closes (0: what came before the bench). mark is 0xFFFFFFFF; the rest 0.
+reply Report
+    mark: u32
+    part: u32
+    unused: u32
+    unused2: u32
+
+# Display to driver (K232): the monitors laid out again - `count` (1 to 4) Flush-shaped records follow, each a monitor's rectangle of the new resource, side by side. mark is 0xFFFFFFFE; the rest 0. What was waiting is dropped: the display draws everything again.
+reply Layout
+    mark: u32
+    count: u32
+    unused: u32
+    unused2: u32
+
+# Display to driver (K244): the screen off (0) or on (1), on every scanout showing it. The whole message is this one byte.
+reply Power
+    on: u8
+
+# Display to driver (k229-1): the arrow's tip at (x, y) of the screen's resource on the cursor plane, the shape last sent; `shown` 0 hides it. mark is 0xFFFFFFFD. The driver shows it on the scanout whose rectangle holds (x, y), at (x, y) less that rectangle's corner; before any Shape, or without a cursor plane, it is only remembered.
+reply Cursor
+    mark: u32
+    x: u32
+    y: u32
+    shown: u32
+
+# Display to driver (k229-1): does this driver have a cursor plane? mark is 0xFFFFFFFC, sent alone, with the sending end of a channel the driver answers on: one byte, 1 (the cursor queue and a 64x64 cursor resource are set up: the display stops drawing the arrow) or 0 (not: it goes on drawing it). The driver keeps that end while it runs: the display sees it closed when the driver ends, draws the arrow again, and asks the next. The cursor is hidden until the next Cursor.
+reply Hello
+    mark: u32
+    unused: u32
+    unused2: u32
+    unused3: u32
+    handle answer
+
+# Display to driver (k229-1): the arrow's picture, `width` x `height` (1 to 64 each) pixels of 32-bit ARGB, alpha in the top byte (0 clear, 255 solid), row after row; (hot_x, hot_y) its tip, inside it. mark is 0xFFFFFFFB. Sent when the shape changes (a monitor of another scale), and again after each Hello answered 1. Shown at the last Cursor's place, if it was shown.
+reply Shape
+    mark: u32
+    width: u16
+    height: u16
+    hot_x: u16
+    hot_y: u16
+    unused: u32
+    pixels: bytes

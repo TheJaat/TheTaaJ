@@ -488,3 +488,11 @@ power 2 RoutePath 13 bus:u8 bridges:bytes8 device:u8 pin:u8
 files 2 ShmOpen 114 name:text16 number:u64 data:bytes &answer
 files 2 ShmSize 115 name:text16 number:u64 data:bytes &answer
 files 2 ShmUnlink 116 name:text16 number:u64 data:bytes &answer
+gpu 1 Version 0 version:u16 &answer
+gpu 1 Flush reply x:u32 y:u32 width:u32 height:u32
+gpu 1 Report reply mark:u32 part:u32 unused:u32 unused2:u32
+gpu 1 Layout reply mark:u32 count:u32 unused:u32 unused2:u32
+gpu 1 Power reply on:u8
+gpu 1 Cursor reply mark:u32 x:u32 y:u32 shown:u32
+gpu 1 Hello reply mark:u32 unused:u32 unused2:u32 unused3:u32 &answer
+gpu 1 Shape reply mark:u32 width:u16 height:u16 hot_x:u16 hot_y:u16 unused:u32 pixels:bytes

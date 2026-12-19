@@ -1,0 +1,127 @@
+/* The `gpu` protocol, version 1. The gpu protocol: the private channel from the display to the driver of a virtio GPU (`gpu`, K123), both MaK-WSL's (k229-1, K229's step 1, agreed in mail 321 as a description of the channel as it is). init makes the channel, gives the driver its receiving end and the display a sending end with Info (idl/display.idl); the driver never answers on it. A message is one byte (Power), or one or more records of 16 bytes, each four u32s; a record's first u32 says what it is: a value below Report is a rectangle's x (Flush). Shape takes the rest of its message after its record. A driver started again (desktop-8) reads on from where the last stopped. No first byte of its own, so every message here is a reply; request 0, Version, is every protocol's and is not served on this channel.
+ * Written by tools/idl from idl/gpu.idl: change that, not this. */
+#ifndef TAAJ_PROTOCOL_GPU_H
+#define TAAJ_PROTOCOL_GPU_H
+
+#include <taaj/wire.h>
+
+#define GPU_VERSION 1
+#define GPU_OP_VERSION 0
+
+/* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t gpu_version_encode(unsigned char *out, size_t room, uint16_t version)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 0))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, version))
+        return 0;
+    return at;
+}
+
+/* Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFFB; cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_flush_encode(unsigned char *out, size_t room, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Display to driver (`display bench`): print what the flushes since the last report cost, `part` naming the part it closes (0: what came before the bench). mark is 0xFFFFFFFF; the rest 0. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_report_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t part, uint32_t unused, uint32_t unused2)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, part))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused2))
+        return 0;
+    return at;
+}
+
+/* Display to driver (K232): the monitors laid out again - `count` (1 to 4) Flush-shaped records follow, each a monitor's rectangle of the new resource, side by side. mark is 0xFFFFFFFE; the rest 0. What was waiting is dropped: the display draws everything again. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_layout_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t count, uint32_t unused, uint32_t unused2)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, count))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused2))
+        return 0;
+    return at;
+}
+
+/* Display to driver (K244): the screen off (0) or on (1), on every scanout showing it. The whole message is this one byte. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_power_encode(unsigned char *out, size_t room, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-1): the arrow's tip at (x, y) of the screen's resource on the cursor plane, the shape last sent; `shown` 0 hides it. mark is 0xFFFFFFFD. The driver shows it on the scanout whose rectangle holds (x, y), at (x, y) less that rectangle's corner; before any Shape, or without a cursor plane, it is only remembered. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_cursor_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t x, uint32_t y, uint32_t shown)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, shown))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-1): does this driver have a cursor plane? mark is 0xFFFFFFFC, sent alone, with the sending end of a channel the driver answers on: one byte, 1 (the cursor queue and a 64x64 cursor resource are set up: the display stops drawing the arrow) or 0 (not: it goes on drawing it). The driver keeps that end while it runs: the display sees it closed when the driver ends, draws the arrow again, and asks the next. The cursor is hidden until the next Cursor. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t gpu_hello_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t unused, uint32_t unused2, uint32_t unused3)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused2))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused3))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-1): the arrow's picture, `width` x `height` (1 to 64 each) pixels of 32-bit ARGB, alpha in the top byte (0 clear, 255 solid), row after row; (hot_x, hot_y) its tip, inside it. mark is 0xFFFFFFFB. Sent when the shape changes (a monitor of another scale), and again after each Hello answered 1. Shown at the last Cursor's place, if it was shown. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_shape_encode(unsigned char *out, size_t room, uint32_t mark, uint16_t width, uint16_t height, uint16_t hot_x, uint16_t hot_y, uint32_t unused, const void *pixels, size_t pixels_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, height))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, hot_x))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, hot_y))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, pixels, pixels_length))
+        return 0;
+    return at;
+}
+
+#endif

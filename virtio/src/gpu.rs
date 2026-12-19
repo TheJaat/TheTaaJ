@@ -21,6 +21,13 @@
 //! real card reads over DDC, read by the same `edid` crate. A device
 //! without the feature is never asked: GET_EDID is not one of its
 //! commands, and the driver keeps the sizes it chose before.
+//!
+//! The cursor plane (k229-1, K229's step 1): a device's second queue,
+//! the cursor queue, takes UPDATE_CURSOR - a 64x64 resource (ARGB, its
+//! pixels copied to the host as any resource's) becomes the cursor of a
+//! scanout, with its hot spot, at a place - and MOVE_CURSOR, only the
+//! place. The host draws the cursor over the scanout itself: moving it
+//! copies no pixels. Its commands have no answer and no fence.
 
 /// The header every command and answer begins with.
 pub const HEADER: usize = 24;
@@ -34,6 +41,9 @@ pub const TRANSFER_TO_HOST_2D: u32 = 0x0105;
 pub const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 /// GET_EDID (virtio 1.2, 5.7.6.8): only with FEATURE_EDID accepted.
 pub const GET_EDID: u32 = 0x010a;
+/// The cursor queue's two commands (k229-1).
+pub const UPDATE_CURSOR: u32 = 0x0300;
+pub const MOVE_CURSOR: u32 = 0x0301;
 
 pub const OK_NODATA: u32 = 0x1100;
 pub const OK_DISPLAY_INFO: u32 = 0x1101;
@@ -56,6 +66,16 @@ pub const FLAG_FENCE: u32 = 1;
 /// Bytes B, G, R, X: in a little-endian u32, 0x00RRGGBB - the PC's own
 /// framebuffers' format (`gfx::Format::XRGB8888`).
 pub const FORMAT_B8G8R8X8: u32 = 2;
+/// The cursor's: B8G8R8A8 - a pixel read as a little-endian u32 is
+/// ARGB, alpha in the top byte (Linux's virtio-gpu cursor is the same).
+pub const FORMAT_B8G8R8A8: u32 = 1;
+/// A cursor's resource is this many pixels square: QEMU makes a cursor
+/// of exactly 64x64 from it.
+pub const CURSOR_SIZE: u32 = 64;
+/// UPDATE_CURSOR and MOVE_CURSOR (struct virtio_gpu_update_cursor):
+/// the header, the position (scanout, x, y, padding), the resource, the
+/// hot spot, padding.
+pub const CURSOR_COMMAND_SIZE: usize = HEADER + 32;
 
 /// How many scanouts GET_DISPLAY_INFO describes.
 pub const SCANOUTS_MAX: usize = 16;
@@ -207,6 +227,60 @@ pub fn transfer(out: &mut [u8], id: u32, r: Rect, stride: u32) -> Option<usize> 
 pub fn flush(out: &mut [u8], id: u32, r: Rect, fence: Option<u64>) -> Option<usize> {
     Some(Writer::command(out, RESOURCE_FLUSH, fence)?.rect(r)?.u32(id)?.u32(0)?.length())
 }
+
+/// UPDATE_CURSOR (k229-1): scanout `scanout`'s cursor becomes resource
+/// `id`'s picture, its hot spot (`hot_x`, `hot_y`) at (`x`, `y`) of the
+/// scanout. `id` 0 hides it.
+pub fn update_cursor(out: &mut [u8], scanout: u32, x: u32, y: u32, id: u32, hot_x: u32, hot_y: u32) -> Option<usize> {
+    Some(Writer::command(out, UPDATE_CURSOR, None)?.u32(scanout)?.u32(x)?.u32(y)?.u32(0)?.u32(id)?.u32(hot_x)?.u32(hot_y)?.u32(0)?.length())
+}
+
+/// MOVE_CURSOR (k229-1): scanout `scanout`'s cursor to (`x`, `y`), the
+/// picture as it was. QEMU takes whether it is shown from `id` here too
+/// (0 hides it), so the cursor's resource is named again.
+pub fn move_cursor(out: &mut [u8], scanout: u32, x: u32, y: u32, id: u32) -> Option<usize> {
+    Some(Writer::command(out, MOVE_CURSOR, None)?.u32(scanout)?.u32(x)?.u32(y)?.u32(0)?.u32(id)?.u32(0)?.u32(0)?.u32(0)?.length())
+}
+
+/// Where the cursor goes for (`x`, `y`) of the screen's resource
+/// (k229-1): the first scanout in `shown` (each a scanout and its
+/// rectangle of the resource) whose rectangle holds it, and the place
+/// in that scanout. None if none does: the cursor is then hidden.
+pub fn cursor_place(shown: &[(u32, Rect)], x: u32, y: u32) -> Option<(u32, u32, u32)> {
+    shown.iter().find(|(_, r)| x >= r.x && y >= r.y && x - r.x < r.width && y - r.y < r.height).map(|&(scanout, r)| (scanout, x - r.x, y - r.y))
+}
+
+/// A cursor's picture (k229-1): `pixels`, `width` x `height` of 32-bit
+/// ARGB as bytes (little-endian, row after row), into the top-left of
+/// `out` - CURSOR_SIZE square, row after row - the rest clear. False,
+/// and `out` all clear, if it is bigger than the cursor or `pixels` is
+/// not exactly its size.
+pub fn cursor_image(pixels: &[u8], width: u32, height: u32, out: &mut [u32]) -> bool {
+    let side = CURSOR_SIZE as usize;
+    let (w, h) = (width as usize, height as usize);
+    out.fill(0);
+    if w == 0 || h == 0 || w > side || h > side || out.len() < side * side || pixels.len() != w * h * 4 {
+        return false;
+    }
+    for (row, line) in pixels.chunks_exact(w * 4).enumerate() {
+        for (column, pixel) in line.as_chunks::<4>().0.iter().enumerate() {
+            out[row * side + column] = u32::from_le_bytes(*pixel);
+        }
+    }
+    true
+}
+
+/// The display's channel to the driver (idl/gpu.idl): records of
+/// RECORD bytes, four u32s, the first saying what each is - a
+/// rectangle's x (a Flush), or one of these marks, all above any x.
+pub const RECORD: usize = 16;
+pub const MARK_REPORT: u32 = u32::MAX;
+pub const MARK_LAYOUT: u32 = u32::MAX - 1;
+/// The cursor plane's (k229-1): the arrow's place, whether the driver
+/// has a plane, and the arrow's picture.
+pub const MARK_CURSOR: u32 = u32::MAX - 2;
+pub const MARK_HELLO: u32 = u32::MAX - 3;
+pub const MARK_SHAPE: u32 = u32::MAX - 4;
 
 /// The most rectangles a batch holds (gpu-2, K229's first step). Each
 /// is a TRANSFER_TO_HOST_2D and a RESOURCE_FLUSH, two descriptors each:
@@ -468,6 +542,58 @@ mod tests {
         // Too small a buffer: None.
         assert_eq!(create_2d(&mut out[..30], 1, 2, 3, 4), None);
         assert_eq!(get_display_info(&mut out[..10]), None);
+    }
+
+    #[test]
+    fn the_cursor_s_commands_are_laid_out_as_the_specification_has_them() {
+        let mut out = [0u8; 64];
+        // update_cursor: header, scanout, x, y, padding, resource, hot
+        // spot x and y, padding: 56 bytes.
+        assert_eq!(update_cursor(&mut out, 1, 30, 40, 3, 2, 5), Some(CURSOR_COMMAND_SIZE));
+        assert_eq!((word(&out, 0), word(&out, 4)), (0x0300, 0)); // no fence
+        assert_eq!((word(&out, 24), word(&out, 28), word(&out, 32), word(&out, 36)), (1, 30, 40, 0));
+        assert_eq!((word(&out, 40), word(&out, 44), word(&out, 48), word(&out, 52)), (3, 2, 5, 0));
+        // move_cursor: the same layout, the resource named, no hot spot.
+        assert_eq!(move_cursor(&mut out, 0, 7, 8, 3), Some(CURSOR_COMMAND_SIZE));
+        assert_eq!((word(&out, 0), word(&out, 24), word(&out, 28), word(&out, 32), word(&out, 40), word(&out, 44)), (0x0301, 0, 7, 8, 3, 0));
+        assert_eq!(update_cursor(&mut out[..55], 0, 0, 0, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn the_cursor_goes_on_the_scanout_that_holds_it() {
+        let left = Rect { x: 0, y: 0, width: 2560, height: 1440 };
+        let right = Rect { x: 2560, y: 0, width: 1024, height: 768 };
+        let shown = [(0, left), (1, right)];
+        assert_eq!(cursor_place(&shown, 0, 0), Some((0, 0, 0)));
+        assert_eq!(cursor_place(&shown, 2559, 1439), Some((0, 2559, 1439)));
+        // Across the edge: the second scanout, at its own place.
+        assert_eq!(cursor_place(&shown, 2560, 10), Some((1, 0, 10)));
+        assert_eq!(cursor_place(&shown, 3583, 767), Some((1, 1023, 767)));
+        // Below the shorter one, past the right: on none.
+        assert_eq!(cursor_place(&shown, 3000, 800), None);
+        assert_eq!(cursor_place(&shown, 3584, 0), None);
+        assert_eq!(cursor_place(&[], 0, 0), None);
+    }
+
+    #[test]
+    fn a_cursor_s_picture_goes_top_left_the_rest_clear() {
+        let side = CURSOR_SIZE as usize;
+        let mut out = std::vec![7u32; side * side];
+        // 2x3: each pixel its own value, little-endian bytes.
+        let pixels: std::vec::Vec<u8> = (1u32..=6).flat_map(|p| (0xFF00_0000 | p).to_le_bytes()).collect();
+        assert!(cursor_image(&pixels, 2, 3, &mut out));
+        assert_eq!((out[0], out[1], out[side], out[2 * side + 1]), (0xFF00_0001, 0xFF00_0002, 0xFF00_0003, 0xFF00_0006));
+        assert_eq!(out.iter().filter(|&&p| p != 0).count(), 6);
+        // Too big, or the bytes not its size: refused, all clear.
+        out.fill(7);
+        assert!(!cursor_image(&std::vec![0xFF; 65 * 4], 65, 1, &mut out));
+        assert!(out.iter().all(|&p| p == 0));
+        assert!(!cursor_image(&pixels[..20], 2, 3, &mut out));
+        assert!(!cursor_image(&[], 0, 0, &mut out));
+        assert!(!cursor_image(&pixels, 2, 3, &mut out[..side]));
+        // The whole 64x64.
+        assert!(cursor_image(&std::vec![0xFF; side * side * 4], 64, 64, &mut out));
+        assert!(out.iter().all(|&p| p == u32::MAX));
     }
 
     #[test]

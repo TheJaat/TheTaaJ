@@ -267,6 +267,28 @@ struct Screen {
     /// kept apart (gpu-2), so the host copies only what changed.
     gpu: Option<Handle>,
     changed: virtio::gpu::Batch,
+    /// The GPU's cursor plane (k229-1): asked for once the screen is up,
+    /// on when the driver answers 1 - the arrow is then the host's to
+    /// draw over the screen, not drawn into it.
+    plane: Plane,
+    /// What the driver was last told (idl/gpu.idl): the scale of the
+    /// arrow's picture, and where its tip is (None: hidden).
+    plane_shape: Option<u32>,
+    plane_at: Option<(u32, u32)>,
+    /// A Cursor record for the next flush, after its rectangles.
+    plane_record: Option<[u8; virtio::gpu::RECORD]>,
+}
+
+/// The GPU's cursor plane (k229-1): the channel the driver answers on
+/// and keeps while it runs - its closing says the driver ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plane {
+    /// None: no GPU, no answer channel to be had, or the driver has no
+    /// plane. The arrow is drawn into the screen.
+    None,
+    /// Asked; drawn into the screen until the answer.
+    Asked(Handle),
+    On(Handle),
 }
 
 impl Screen {
@@ -294,12 +316,14 @@ impl Screen {
 
     /// What changed, told to the GPU's driver (K123): it copies it to the
     /// host's screen and shows it. One message, every rectangle in it.
+    /// And where the arrow is now, on the cursor plane (k229-1): a
+    /// record after the rectangles.
     fn flush(&mut self) {
         let Some(gpu) = self.gpu else { return };
-        if self.changed.is_empty() {
+        if self.changed.is_empty() && self.plane_record.is_none() {
             return;
         }
-        let mut message = [0u8; 16 * virtio::gpu::BATCH_MAX];
+        let mut message = [0u8; virtio::gpu::RECORD * (virtio::gpu::BATCH_MAX + 1)];
         let mut length = 0;
         for r in self.changed.rects() {
             for field in [r.x, r.y, r.width, r.height] {
@@ -307,10 +331,111 @@ impl Screen {
                 length += 4;
             }
         }
+        if let Some(record) = self.plane_record {
+            message[length..length + record.len()].copy_from_slice(&record);
+            length += record.len();
+        }
         // A driver with no room: these join the next flush.
         if taaj::send(gpu, &message[..length], &[]).is_ok() {
             self.changed = virtio::gpu::Batch::default();
+            self.plane_record = None;
         }
+    }
+
+    /// Whether the arrow is on the GPU's cursor plane (k229-1).
+    fn plane(&self) -> bool {
+        matches!(self.plane, Plane::On(_))
+    }
+
+    /// The channel the GPU's driver answers on, while there is one.
+    fn plane_channel(&self) -> Option<Handle> {
+        match self.plane {
+            Plane::Asked(channel) | Plane::On(channel) => Some(channel),
+            Plane::None => None,
+        }
+    }
+
+    /// The GPU's driver asked whether it has a cursor plane (k229-1,
+    /// Hello): a channel made, its sending end sent along for the
+    /// answer. Drawn into the screen until then.
+    fn ask_plane(&mut self) {
+        let Some(gpu) = self.gpu else { return };
+        let Ok((ours, theirs)) = taaj::channel_create() else {
+            println!("[display] no channel for the GPU's answer: the arrow drawn into the screen");
+            return;
+        };
+        let mut record = [0u8; virtio::gpu::RECORD];
+        let hello = protocols::gpu::Hello { mark: virtio::gpu::MARK_HELLO, unused: 0, unused2: 0, unused3: 0 };
+        let sent = hello.encode(&mut record).is_some() && taaj::send(gpu, &record, &[theirs]).is_ok();
+        if sent {
+            self.plane = Plane::Asked(ours);
+        } else {
+            let _ = (taaj::close(ours), taaj::close(theirs));
+            println!("[display] the GPU's driver took no question about its cursor plane: the arrow drawn into the screen");
+        }
+    }
+
+    /// The GPU's driver answered, or ended (k229-1). Answered 1: the
+    /// arrow, if drawn, taken out of the screen and put on the plane.
+    /// Answered 0: drawn as before. Ended (its end closed - init starts
+    /// a new one, desktop-8): the arrow drawn into the screen at once,
+    /// where the host's cursor went with the driver, and the next driver
+    /// asked. False if the channel waited on changed.
+    fn plane_event(&mut self, arrow: &mut Pointer, x: i32, y: i32) -> bool {
+        let Some(channel) = self.plane_channel() else { return false };
+        let mut answer = [0u8; 1];
+        match taaj::receive(channel, &mut answer, &mut []) {
+            Ok((1, _)) if answer[0] == 1 && self.plane == Plane::Asked(channel) => {
+                let drawn = arrow.shown().is_some();
+                self.hide_arrow(arrow);
+                self.plane = Plane::On(channel);
+                (self.plane_shape, self.plane_at) = (None, None);
+                if drawn {
+                    self.show_arrow(arrow, x, y);
+                }
+                println!("[display] the arrow on the GPU's cursor plane");
+                true
+            }
+            Ok((1, _)) if answer[0] == 0 => {
+                let _ = taaj::close(channel);
+                self.plane = Plane::None;
+                println!("[display] the GPU's driver has no cursor plane: the arrow drawn into the screen");
+                false
+            }
+            // Nothing else is ever sent: a second answer is ignored.
+            Ok(_) => true,
+            Err(_) => {
+                let _ = taaj::close(channel);
+                let shown = self.plane() && self.plane_at.is_some();
+                self.plane = Plane::None;
+                (self.plane_shape, self.plane_at, self.plane_record) = (None, None, None);
+                if shown {
+                    self.show_arrow(arrow, x, y);
+                }
+                println!("[display] the GPU's driver ended: the arrow drawn into the screen until the next one answers");
+                self.ask_plane();
+                false
+            }
+        }
+    }
+
+    /// The arrow on the cursor plane hidden (the magnifier draws its
+    /// own; the screen put away): told with the next flush.
+    fn plane_hide(&mut self) {
+        if self.plane() && self.plane_at.take().is_some() {
+            self.plane_record = cursor_record(0, 0, false);
+        }
+    }
+
+    /// Whether the arrow is shown, drawn or on the plane.
+    fn arrow_drawn(&self, arrow: &Pointer) -> bool {
+        arrow.shown().is_some() || (self.plane() && self.plane_at.is_some())
+    }
+
+    /// The arrow hidden, on either path.
+    fn put_arrow_away(&mut self, arrow: &mut Pointer) {
+        self.hide_arrow(arrow);
+        self.plane_hide();
     }
 
     /// A virtio GPU's screen off or on (K244): one byte to its driver,
@@ -361,14 +486,51 @@ impl Screen {
     /// The arrow, its tip at (x, y) of the desktop: on the monitor that
     /// shows that point, where that pixel's square starts, as big as
     /// that monitor's scale.
+    ///
+    /// On the GPU's cursor plane (k229-1): the arrow's picture sent if
+    /// its scale changed, then its place - nothing drawn, nothing
+    /// copied to the host. Damage never holds the arrow there.
     fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
         let (x, y, scale) = self.layout.to_screen(x, y);
+        if self.plane() {
+            if self.plane_shape != Some(scale) && self.send_shape(scale) {
+                self.plane_shape = Some(scale);
+            }
+            let at = (x.max(0) as u32, y.max(0) as u32);
+            if self.plane_at != Some(at) {
+                self.plane_at = Some(at);
+                self.plane_record = cursor_record(at.0, at.1, true);
+            }
+            return;
+        }
         if scale != self.arrow_scale {
             *arrow = Pointer::scaled(self.format.pixel(0, 0, 0), self.format.pixel(0xFF, 0xFF, 0xFF), scale);
             self.arrow_scale = scale;
         }
         arrow.show(&mut self.surface(), x, y);
         self.touch_arrow(x, y);
+    }
+
+    /// The arrow's picture at `scale`, to the GPU's driver (k229-1,
+    /// Shape): black outline, white inside, solid; clear around it; its
+    /// tip the hot spot. Whether it was sent (a full channel: tried
+    /// again at the next move).
+    fn send_shape(&mut self, scale: u32) -> bool {
+        let Some(gpu) = self.gpu else { return false };
+        // The biggest arrow (36x57 at scale 3): 8 KiB, well inside a
+        // message and inside the plane's 64x64.
+        const MOST: usize = gfx::ARROW_PIXELS_MAX;
+        let mut picture = [0u32; MOST];
+        let Some((width, height)) = gfx::arrow_image(scale, 0xFF00_0000, 0xFFFF_FFFF, 0, &mut picture) else { return false };
+        let mut pixels = [0u8; 4 * MOST];
+        let count = (width * height) as usize;
+        for (bytes, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&picture[..count]) {
+            *bytes = pixel.to_le_bytes();
+        }
+        let shape = protocols::gpu::Shape { mark: virtio::gpu::MARK_SHAPE, width: width as u16, height: height as u16, hot_x: 0, hot_y: 0, unused: 0, pixels: &pixels[..4 * count] };
+        let mut message = [0u8; virtio::gpu::RECORD + 4 * MOST];
+        let Some(length) = shape.encode(&mut message) else { return false };
+        length <= abi::MESSAGE_MAX as usize && taaj::send(gpu, &message[..length], &[]).is_ok()
     }
 
     /// The desktop's `area` of `back` to the screen: each part on the
@@ -396,6 +558,14 @@ impl Screen {
         let most = gfx::SCALE_MAX;
         self.touch(Rect::new(x, y, gfx::POINTER_WIDTH as u32 * most, gfx::POINTER_HEIGHT as u32 * most));
     }
+}
+
+/// A Cursor record (idl/gpu.idl, k229-1): the arrow's tip at (x, y) of
+/// the screen, shown or hidden.
+fn cursor_record(x: u32, y: u32, shown: bool) -> Option<[u8; virtio::gpu::RECORD]> {
+    let mut record = [0u8; virtio::gpu::RECORD];
+    let cursor = protocols::gpu::Cursor { mark: virtio::gpu::MARK_CURSOR, x, y, shown: u32::from(shown) };
+    cursor.encode(&mut record).map(|_| record)
 }
 
 /// The desktop behind the windows: a function of y alone (and the name
@@ -562,8 +732,9 @@ const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
 /// settings and left so when the volume's came - with every window open,
 /// the choosers' four and all the settings mid-read, the wait list would
 /// have overflowed its array (many-windows-1, which made it 12;
-/// theme-2's and power's waits make it 15 here).
-const FIXED: usize = 6 + 2 * 4 + 1;
+/// theme-2's and power's waits make it 15 here). And the GPU's driver's
+/// answer about its cursor plane (k229-1): 16.
+const FIXED: usize = 6 + 2 * 4 + 1 + 1;
 // Every wait in one list: the kernel takes at most WAIT_HANDLES_MAX
 // (many-windows-1: WINDOWS_MAX may grow only as far as this allows).
 const _: () = assert!(FIXED + WINDOWS_MAX + CHOICES_MAX <= abi::WAIT_HANDLES_MAX as usize);
@@ -2294,6 +2465,9 @@ impl Server {
         }
         self.screen.hide_arrow(&mut mouse.arrow);
         self.screen.changed = virtio::gpu::Batch::default();
+        // The cursor plane's place is in the old layout's pixels: told
+        // again at the next draw (k229-1).
+        self.screen.plane_at = None;
         self.screen.fb.width = width;
         self.screen.fb.height = height;
         self.screen.fb.pitch = width * 4;
@@ -2415,6 +2589,9 @@ impl Server {
         let (to_x, to_y) = (m.x as i32, m.y as i32);
         self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, to_x, to_y);
         let s = scale as i32;
+        // The magnifier draws its own arrow, as big as the view: the
+        // cursor plane's hidden meanwhile (k229-1).
+        self.screen.plane_hide();
         mouse.arrow.show(&mut self.screen.surface(), to_x + (x - left) * s, to_y + (y - top) * s);
         let whole = Rect::new(0, 0, self.screen.fb.width, self.screen.fb.height);
         self.screen.touch(whole);
@@ -3578,10 +3755,21 @@ impl Server {
     /// drag's rate is what composing can do, not what a mouse sends:
     /// QEMU's mouse moves come far slower. The terminal ends where it
     /// was; the arrow is put back.
-    fn bench(&mut self, mouse: &mut Mouse) {
-        let drawn = mouse.arrow.shown().is_some();
+    fn bench(&mut self, mouse: &mut Mouse, pings: Option<Handle>) {
+        let drawn = self.screen.arrow_drawn(&mouse.arrow);
         self.screen.hide_arrow(&mut mouse.arrow);
 
+        // init's pings answered between the bench's steps (k229-1): the
+        // bench runs inside one batch of the main loop, which answers
+        // them only between batches, and init replaces a display that
+        // has not answered for 2 s - under TCG on 4 CPUs the drag alone
+        // took longer (a poll, a microsecond, against a frame's
+        // hundreds).
+        let answer = |pings: Option<Handle>| {
+            if let Some(channel) = pings {
+                let _ = taaj::answer_pings(channel);
+            }
+        };
         // On a virtio GPU: what was flushed before the bench, apart.
         self.screen.report(0);
         const TIMES: usize = 21;
@@ -3591,8 +3779,9 @@ impl Server {
             self.compose(self.desktop.screen());
             *time = taaj::monotonic_ns() - start;
             // To the GPU, if there is one - outside the composition's
-            // time.
+            // time. And init's pings, as after each step below.
             self.screen.flush();
+            answer(pings);
         }
         took.sort_unstable();
         let screen = self.desktop.screen();
@@ -3624,6 +3813,7 @@ impl Server {
             server.apply(response);
             server.flush();
             server.screen.flush();
+            answer(pings);
         };
         step(self, x, LEFT);
         for dx in (1..=STEPS).chain((0..STEPS).rev()) {
@@ -3657,6 +3847,41 @@ impl Server {
             STEPS as u64 * 1_000_000_000 / elapsed
         );
         self.screen.report(3);
+
+        // The pointer moved a pixel at a time, 100 to the right and back
+        // (k229-1): what each move costs to show the arrow - the
+        // display's CPU (this process's, not the time between moves),
+        // and on a virtio GPU what its driver did for it (part 4). Only
+        // the arrow's own work, as the main loop does it on a move:
+        // what a move tells the window manager is not part of it. A
+        // tick's sleep after each move, as moves come from a mouse: the
+        // driver runs between them, and each move is a batch of its own
+        // - not 200 joined because the channel filled. Two seconds in
+        // all: init's pings answered meanwhile, as `display deaf` does,
+        // or it takes the display for stuck and replaces it.
+        let (home, was) = ((mouse.x, mouse.y), self.pointer_at);
+        let cpu = taaj::process_cpu_ns();
+        for dx in (1..=STEPS).chain((0..STEPS).rev()) {
+            mouse.x = home.0 + dx;
+            self.pointer_at = (mouse.x, mouse.y);
+            self.screen.hide_arrow(&mut mouse.arrow);
+            self.flush();
+            self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
+            self.screen.flush();
+            taaj::sleep(1);
+            answer(pings);
+        }
+        let moves = 2 * STEPS as u64;
+        let used = taaj::process_cpu_ns().saturating_sub(cpu);
+        println!(
+            "[display] the pointer moved {moves} times: {} ns of the display's CPU a move ({})",
+            used / moves,
+            if self.screen.plane() { "on the GPU's cursor plane" } else { "the arrow drawn into the screen" }
+        );
+        self.screen.report(4);
+        (mouse.x, mouse.y) = home;
+        self.pointer_at = was;
+        self.screen.put_arrow_away(&mut mouse.arrow);
 
         if drawn {
             self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
@@ -4083,7 +4308,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -4196,6 +4421,9 @@ fn main() -> i64 {
         }
         println!("[display] {} key events from before the screen was set up taken, {} lost", early.count, early.lost);
     }
+    // On a virtio GPU: is there a cursor plane for the arrow (k229-1)?
+    // Drawn into the screen until the driver answers.
+    server.screen.ask_plane();
     // The pointer starts in the middle; it is drawn once something
     // moves it - a screen with no mouse shows no arrow.
     let mut mouse = Mouse {
@@ -4224,6 +4452,7 @@ fn main() -> i64 {
         VolumeSetting,
         Power,
         ThemeSetting,
+        Plane,
         Client(usize),
         Choice(usize),
     }
@@ -4269,6 +4498,9 @@ fn main() -> i64 {
         }
         if let Some(channel) = server.power_watch {
             wait_on(channel, From::Power);
+        }
+        if let Some(channel) = server.screen.plane_channel() {
+            wait_on(channel, From::Plane);
         }
         if let Some(watched) = &server.theme_setting {
             for channel in watched.waits() {
@@ -4406,6 +4638,13 @@ fn main() -> i64 {
                 }
                 // The theme, as kept or as changed (K231, theme-2).
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
+                // The GPU's driver about its cursor plane (k229-1).
+                From::Plane => {
+                    if !server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y) {
+                        // Its channel changed: wait again with the new one.
+                        break;
+                    }
+                }
                 From::Client(slot) => {
                     let choices = server.choices.len();
                     if !server.request(slot) {
@@ -4501,7 +4740,7 @@ fn main() -> i64 {
             server.held += 1;
         }
         let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
-        let drawn = mouse.arrow.shown().is_some();
+        let drawn = server.screen.arrow_drawn(&mouse.arrow);
         // The screen off (K244): nothing drawn; waking draws it all.
         if server.blanker.blank() {
             batch.moved = false;
@@ -4544,7 +4783,7 @@ fn main() -> i64 {
             server.key_times.shown(core::mem::take(&mut server.terminal_drew));
         }
         if batch.bench {
-            server.bench(&mut mouse);
+            server.bench(&mut mouse, pings);
         }
         // The test of keys typed while the display lags (K?-lost-key):
         // nothing read - the keyboards' drivers find the queue full and

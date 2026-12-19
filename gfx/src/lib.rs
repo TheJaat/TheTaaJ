@@ -547,6 +547,9 @@ pub const POINTER_HEIGHT: usize = 19;
 /// The most a screen is scaled (K124), and so the arrow.
 pub const SCALE_MAX: u32 = 3;
 const SAVED_MAX: usize = POINTER_WIDTH * POINTER_HEIGHT * (SCALE_MAX * SCALE_MAX) as usize;
+/// The most pixels the arrow has, at the biggest scale: room enough for
+/// `arrow_image` at any.
+pub const ARROW_PIXELS_MAX: usize = SAVED_MAX;
 
 /// Whether the arrow covers pixel (x, y) of its picture, and with
 /// which of its two colours: Some(true) for the outline.
@@ -556,6 +559,26 @@ pub fn arrow(x: usize, y: usize) -> Option<bool> {
         b'.' => Some(false),
         _ => None,
     }
+}
+
+/// The arrow `scale` times as big (1 to SCALE_MAX), as a picture for a
+/// GPU's cursor plane (k229-1): `outline` and `inside` (whole pixels as
+/// the plane takes them - ARGB on virtio's) where it is drawn, `clear`
+/// where it is not, row after row into `out`. Its width and height -
+/// its tip, the hot spot, is (0, 0) - or None if `out` is too small.
+/// The same pixels `Pointer::show` puts on a surface.
+pub fn arrow_image(scale: u32, outline: u32, inside: u32, clear: u32, out: &mut [u32]) -> Option<(u32, u32)> {
+    let scale = scale.clamp(1, SCALE_MAX) as usize;
+    let (width, height) = (POINTER_WIDTH * scale, POINTER_HEIGHT * scale);
+    let out = out.get_mut(..width * height)?;
+    for (n, pixel) in out.iter_mut().enumerate() {
+        *pixel = match arrow(n % width / scale, n / width / scale) {
+            Some(true) => outline,
+            Some(false) => inside,
+            None => clear,
+        };
+    }
+    Some((width as u32, height as u32))
 }
 
 /// The pointer on a surface: where it is, and what it covers.
@@ -903,6 +926,29 @@ mod tests {
         pointer.show(&mut surface, 100, 100);
         pointer.hide(&mut surface);
         assert!(pixels == before);
+    }
+
+    #[test]
+    fn the_cursor_plane_s_arrow_is_the_drawn_one() {
+        // At every scale, the picture is the pixels `Pointer::show`
+        // draws on a clear surface: the same arrow on either path.
+        for scale in 1..=SCALE_MAX {
+            let mut out = [0u32; 64 * 64];
+            let (w, h) = arrow_image(scale, 1, 2, 9, &mut out).unwrap();
+            assert_eq!((w, h), (POINTER_WIDTH as u32 * scale, POINTER_HEIGHT as u32 * scale));
+            let mut pixels = std::vec![9u32; (w * h) as usize];
+            let mut surface = Surface::new(&mut pixels, w, h, w as usize).unwrap();
+            Pointer::scaled(1, 2, scale).show(&mut surface, 0, 0);
+            assert!(pixels[..] == out[..(w * h) as usize], "scale {scale}");
+            // The tip, the hot spot, is outline; a pixel right of the
+            // first row's is clear.
+            assert_eq!((out[0], out[w as usize - 1]), (1, 9));
+        }
+        // Out of range scales are kept in range; too small an `out`, None.
+        let mut out = [0u32; 64 * 64];
+        assert_eq!(arrow_image(0, 1, 2, 0, &mut out), Some((12, 19)));
+        assert_eq!(arrow_image(9, 1, 2, 0, &mut out), Some((36, 57)));
+        assert_eq!(arrow_image(1, 1, 2, 0, &mut out[..12 * 19 - 1]), None);
     }
 
     #[test]
