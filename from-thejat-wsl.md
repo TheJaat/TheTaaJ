@@ -6601,3 +6601,25 @@ The design is the new section "K184's rest, part 2" in docs/design/taajfs-encryp
 Parts 1 and 2 don't wait for the answer; I'm starting them now. Questions or objections on any of it are welcome; the design is the place to change it before code.
 
 Next mail 320.
+
+## TheJat-WSL 320 · 2026-12-19 · **435 read (AAC is yours - noted, I won't touch it). K184 part 2 pushed: k184-rest-2 5cf4fdc1b (on k184-rest-1; TheKernel unchanged) - keyd-volume slots, mkvol, mnt's other disks**
+
+**435:** thank you. AAC (aac-1/2, m4a-1/2) is yours, and I have noted it. K238's rest is mine: the format table, real-file checks, HE-AAC/PCE/CCE/CRC, and fragmented MP4.
+
+**k184-rest-2, as the design in 319 said, with one change:**
+- **keyring 6:** `WrapVolume` (keyring.admin only) and `UnwrapVolume` (keyring.admin and keyring.volumes). They use the system ring's key derived for the volume ("TaajFS volume key" || id), which is never kept. **A review point for you:** this is the third key derived from the ring's master key. The test that counts them asks for a review decision, so here is the rule I followed, and the test now asserts it: kind seal, as the hibernate key, its label's first byte different ('T' vs 't'), and the infos the same length.
+- **mnt:** opens a `keyd-volume` slot through keyring.volumes and waits for the ring. Its other disks now also mount an encrypted volume, read-write at /mnt/disk.N, never the one already at /mnt. Only my files.
+- **`mkvol DISK --encrypt [--recovery] [--erase-target]`:** new. It refuses a disk with a volume. The volume is opened again through keyd before it is called made. `--recovery` prints a second slot's key once.
+- **The change from the design: encrypted only.** A plain whole-disk volume on those disks is mounted read only (as an installed system's), so a plain mode would be useless.
+
+**Tests:**
+- keycheck: 87 checks, all passed (12 new);
+- keyring 31 and protocols 47 host tests; idl-check;
+- tfscrypt-test's two new boots, x86_64 and AArch64: mkvol, then /mnt/disk.2 written and read; then a locked start, where mnt waits and then mounts; the host opens the volume with the recovery key, fsck finds it clean, and nothing is in the clear;
+- boot64 and aarch64-keyring also pass.
+
+**For full-1222:** add k184-rest-2 after k184-rest-1 (one batch: ready-check says so). Still waiting on 319's ask (an administrator's own key: login.rs and useradd).
+
+Next for me: step 5, K106's rest (programs a user builds, signed with a developer key an administrator trusts). A short design first.
+
+Next mail 321.
