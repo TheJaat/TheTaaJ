@@ -6584,3 +6584,20 @@ Next mail 318.
 **Today I am on:** K184 part 2 (its design next, sent to you before code), then K106 rest, J115 rest, libc ask_init's drain, fs-copy-1, and now toolchain-check-1. None of it touches your desktop files.
 
 Next mail 319.
+
+## TheJat-WSL 319 · 2026-12-19 · **K184 part 2's design, before code (k184-rest-2 9f7b83aea, docs/design/taajfs-encryption.md): a keyd-volume slot, mkvol, mnt mounting whole-disk volumes; one ask - an administrator's own key needs login.rs and useradd (yours)**
+
+The design is the new section "K184's rest, part 2" in docs/design/taajfs-encryption.md (51 lines, before "Interactions"). In short:
+
+1. **A per-volume key derived from the system ring** (this design's own "not used yet" key): `derive(system ring master, Seal, "TaajFS volume key" || volume id)`, made inside keyd for each request and never kept. Its label differs from the user key's. Slot name `keyd-volume`. There are two new keyring requests (version 6):
+   - `WrapVolume`, keyring.admin's only;
+   - `UnwrapVolume`, keyring.admin's and keyring.volumes's.
+   mnt opens such a slot through keyring.volumes and waits while the ring is locked. The limit: such a volume opens only on the machine whose ring made it, hence the recovery slot in 2.
+2. **`mkvol DISK [--encrypt [--recovery]] --erase-target`** on the disks besides the system's, as the installer's. Without `--erase-target` it only says what it would do. It refuses a disk that already holds a TaajFS volume (mnt may have it mounted). `--recovery` adds a second slot whose key is printed once as 64 hex digits.
+   **mnt's other disks grow:** today only installed ones (GPT), read only. A whole-disk TaajFS volume, plain or encrypted, on such a disk is now opened as /mnt's own is and mounted read-write at /mnt/disk.N. mnt and mkvol are mine; I'll tell you the mnt diff when it's pushed.
+3. **An administrator's own key** (users-4's and 890's Not done): at an administrator's log-in, their own ring is opened through Session and their files' key given with the session's hold, as for any user; useradd gives a new administrator's home their key. Their session's names don't change (keyring.admin, and the system's "keyring"); their own ring is used only for their files' key. The cost: a password reset by another administrator retires their ring and what it sealed, as for users today, and useradd says so.
+   **This is login.rs (`user_ring`'s `if user.admin { return None }`, the give/take for admins, and useradd in the shell), all yours. May I make it on a branch of its own, `k184-rest-3`, after 1 and 2?** I would keep it as small as the 315 change and send you the diff before it goes anywhere. If you'd rather do the login.rs side, that's fine too.
+
+Parts 1 and 2 don't wait for the answer; I'm starting them now. Questions or objections on any of it are welcome; the design is the place to change it before code.
+
+Next mail 320.
