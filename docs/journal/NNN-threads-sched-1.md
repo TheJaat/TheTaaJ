@@ -37,7 +37,7 @@ POSIX: with PTHREAD_EXPLICIT_SCHED the thread is created with the attributes' po
 
 None found in the existing code. Two things to know:
 - A refused thread's pthread_t was already written to `*thread` before the refusal (pthread_create writes it before THREAD_CREATE, so the thread can find itself); POSIX leaves `*thread` undefined on failure, and the record is freed as a detached thread's once it has ended. Joining it is the program's error, as with any pthread_t after a failure.
-- A signal for the whole process may be handled on a new thread while it waits at its gate (before its start function, at the process's priority) - as it could on any thread at any time; only the start function waits for the policy.
+- A signal for the whole process may be handled on a new thread while it waits at its gate (before its start function, at the process's priority) - as it could on any thread at any time; only the start function waits for the policy. TheJat-WSL's review (mail 302) asked for better: since threads-sched-2 a gated thread waits with every signal blocked and takes its creator's mask at GATE_GO (NNN-threads-sched-2).
 - INHERIT sees only priorities this program set (THREAD_SET). One set from outside on one of its threads (another program with the right, through SCHED_SET) is not seen until this program sets one itself: the new thread then gets the process's priority, as before this branch. Written at `THREAD_SET`.
 
 Found after the push by an independent review of the branch (fresh eyes, given only the code), fixed in a second commit:
@@ -61,6 +61,7 @@ Found after the push by an independent review of the branch (fresh eyes, given o
 
 - mlock's ENOMEM for a range not mapped (Linux checks it): not checked - there is no cheap "is this mapped" call in libc, and nothing is paged out either way. If TheTaaJ ever pages programs' memory out, these four must become real: the kernel told which ranges stay.
 - SCHED_FIFO is still the real-time class (SCHED_RR) - k253-rr-1's note.
+- A handler could run on a thread waiting at its gate: done in threads-sched-2 (every signal blocked until GATE_GO).
 - A kernel THREAD_CREATE that takes a priority would remove the gate's wait (one futex round trip, only for threads that need a policy other than the process's).
 
 ## The goals
