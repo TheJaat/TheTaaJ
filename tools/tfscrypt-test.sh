@@ -156,6 +156,9 @@ echo "tfscrypt: the encrypted volume mounted at /mnt by mnt with the key in /etc
 # gone from /etc/mnt, the key and a passphrase on the system disk.
 "$TFSTOOL" --key-file "$KEY" rekey "$VOLUME" "$KEY" keyd:disk > "$LOG.rekey" 2>&1 || { cat "$LOG.rekey"; fail "the key's slot could not be renamed keyd:disk"; }
 "$TFSTOOL" rm "$DISK" etc/mnt/key > /dev/null || fail "/etc/mnt/key could not be removed"
+# The first boot's copy too (k184-rest-1): after this the key is in no
+# file but /disk.key - and the wipe must leave no copy of either.
+"$TFSTOOL" rm "$DISK" tfscrypt.key > /dev/null || fail "/tfscrypt.key could not be removed"
 "$TFSTOOL" put "$DISK" disk.key "$KEY" > /dev/null || fail "the key could not be put on the system disk"
 printf 'tfscrypt-passphrase\n' > "$LOG.pass"
 "$TFSTOOL" put "$DISK" pass "$LOG.pass" > /dev/null || fail "the passphrase's file could not be put on the system disk"
@@ -203,7 +206,9 @@ LOG3="$LOG.keyd"
 echo "Booting $ARCH on two CPUs: the key taken into the key ring, its file removed and the free space wiped (log: $LOG3)..."
 boot "$LOG3" "see:[shell],ready see:[keyd],ready $(names 'ls /mnt') ret ~ \
 $(names 'keyring unlock < pass') ret see~~:keyring:,unlocked $(names 'keyring import seal disk /disk.key') ret ~ $(names 'rm /disk.key') ret ~ \
-$(names 'fstrim --wipe /') ret ~ $(names 'ls /mnt') ret ~ $(names 'cat /mnt/hello.txt') ret ~ $(names 'write /mnt/keyd.txt sealed by the key ring') ret ~ \
+$(names 'fstrim --wipe /') ret ~ \
+$(names 'echo 00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF | keyring import seal piped -') ret ~ \
+$(names 'echo 0123 | keyring import seal short -') ret ~ $(names 'ls /mnt') ret ~ $(names 'cat /mnt/hello.txt') ret ~ $(names 'write /mnt/keyd.txt sealed by the key ring') ret ~ \
 $(names 'cat /mnt/keyd.txt') ret ~ $(names 'echo == end ==') ret ~"
 stopped "$LOG3"
 has "$LOG3" '^== end ==$' "the third boot's steps did not all run"
@@ -219,6 +224,11 @@ has "$LOG3" '^sealed by the key ring' "keyd.txt was not written and read back"
 # anywhere on the system disk, older copies copy-on-write left included.
 has "$LOG3" '^fstrim: /: [0-9]+ free blocks written with zeroes' "fstrim --wipe did not wipe the system disk's free space"
 ! holds_key || fail "the key's bytes are still on the system disk after rm /disk.key and fstrim --wipe"
+# A key from standard input, as hex (k184-rest-1): no file at all; and
+# one too short refused, nothing kept.
+has "$LOG3" '^keyring: imported piped, a seal key, from standard input$' "keyring import NAME - did not take a key piped in as hex"
+has "$LOG3" '^keyring: a key is 32 bytes, or 64 hex digits$' "keyring import NAME - did not refuse 4 hex digits"
+grep -aq 'imported short' "$LOG3.text" && fail "the key ring's: 4 hex digits were kept as a key"
 # /mnt absent, then there: the refused ls before the import, the mount after.
 [ "$(at "$LOG3" '^ls: /mnt: ')" -lt "$(at "$LOG3" 'imported disk')" ] || fail "the key ring's: ls /mnt was not refused before the import"
 [ "$(at "$LOG3" 'imported disk')" -lt "$(at "$LOG3" "$READY")" ] || fail "the key ring's: mnt mounted before the key was taken in"

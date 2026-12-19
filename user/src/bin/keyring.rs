@@ -25,7 +25,13 @@
 //!                                  the key in FILE (32 bytes, made
 //!                                  elsewhere: an encrypted volume's, by
 //!                                  tfstool) kept as NAME (K184); FILE
-//!                                  can then go (rm it)
+//!                                  can then go (rm it, then
+//!                                  `fstrim --wipe` for its older copies)
+//!   keyring import seal|sign|derive NAME -
+//!                                  the key from standard input instead
+//!                                  (k184-rest-1): 32 bytes, or 64 hex
+//!                                  digits on one line - piped, or typed
+//!                                  (shown as it is typed); never a file
 //!
 //!   keyring tpm seal               the system ring's master key kept a
 //!                                  second time, sealed to the TPM's PCRs
@@ -87,8 +93,81 @@ fn read_passphrase(out: &mut [u8; PASSPHRASE_MAX + 2]) -> Option<usize> {
     Some(end)
 }
 
+/// The most standard input `import NAME -` reads: 64 hex digits and a
+/// line's end, with room to tell more from that.
+const IMPORT_MAX: usize = 80;
+
+/// `keyring import KIND NAME -` (k184-rest-1): the key read from standard
+/// input into a buffer that never grows and is wiped - 32 bytes as they
+/// are, or 64 hex digits (a line typed or pasted; spaces and the line's
+/// end around them left out). From the keyboard, the first line; from a
+/// pipe, everything until its end.
+fn import_input(key: &mut [u8; 32]) -> Result<(), &'static str> {
+    let mut input = taaj::input();
+    if !input.is_given() {
+        return Err("no standard input: pipe the key in, or type it as 64 hex digits");
+    }
+    let keyboard = taaj::input_is_keyboard();
+    let mut buffer = [0u8; IMPORT_MAX];
+    let mut length = 0;
+    let mut more = false;
+    loop {
+        if length == buffer.len() {
+            let mut spill = [0u8; 1];
+            more = input.read(&mut spill) != 0;
+            crypto::ct::wipe(&mut spill);
+            break;
+        }
+        let got = input.read(&mut buffer[length..]);
+        if got == 0 {
+            break;
+        }
+        length += got;
+        if keyboard && buffer[..length].contains(&b'\n') {
+            break;
+        }
+    }
+    let result = decode_key(&buffer[..length], more, !keyboard, key);
+    crypto::ct::wipe(&mut buffer);
+    result
+}
+
+/// What standard input gave, made the key: 32 bytes as they are (if
+/// `raw`: not typed - 31 characters and Enter are 32 bytes too), else 64
+/// hex digits with only spaces and line ends around them.
+fn decode_key(given: &[u8], more: bool, raw: bool, key: &mut [u8; 32]) -> Result<(), &'static str> {
+    if more {
+        return Err("more than a key on standard input");
+    }
+    if raw && given.len() == key.len() {
+        key.copy_from_slice(given);
+        return Ok(());
+    }
+    let blank = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let start = given.iter().position(|b| !blank(b)).unwrap_or(given.len());
+    let end = given.iter().rposition(|b| !blank(b)).map_or(start, |at| at + 1);
+    let digits = &given[start..end];
+    if digits.len() != 2 * key.len() {
+        return Err("a key is 32 bytes, or 64 hex digits");
+    }
+    let value = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    for (byte, pair) in key.iter_mut().zip(digits.chunks_exact(2)) {
+        let (Some(high), Some(low)) = (value(pair[0]), value(pair[1])) else {
+            crypto::ct::wipe(key);
+            return Err("not hex digits: a key is 32 bytes, or 64 hex digits");
+        };
+        *byte = high << 4 | low;
+    }
+    Ok(())
+}
+
 fn usage() -> i64 {
-    eprintln!("usage: keyring state | unlock [shown] | lock | tpm seal|forget|unlock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|derive NAME FILE");
+    eprintln!("usage: keyring state | unlock [shown] | lock | tpm seal|forget|unlock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME | import seal|sign|derive NAME FILE|-");
     2
 }
 
@@ -209,6 +288,17 @@ fn main() -> i64 {
         }
         ["sign", name, ref context @ ..] if !context.is_empty() => return sign(&ring, name, &context.join(" ")),
         ["forget", name] => ring.forget(name).map(|()| println!("keyring: forgot {name}")),
+        ["import", which, name, "-"] => {
+            let Some(kind) = kind(which) else { return usage() };
+            let mut key = [0u8; 32];
+            if let Err(why) = import_input(&mut key) {
+                eprintln!("keyring: {why}");
+                return 1;
+            }
+            let result = ring.import(kind, name, &key).map(|()| println!("keyring: imported {name}, a {which} key, from standard input"));
+            crypto::ct::wipe(&mut key);
+            result
+        }
         ["import", which, name, file] => {
             let Some(kind) = kind(which) else { return usage() };
             let Some(files) = taaj::file_service() else {
