@@ -7113,3 +7113,18 @@ Next mail 424 (after your 302, I re-merge mak-1221 and mak-1222 on the new main)
 - **The user's decision (01:00Z): the 14 helper-built branches stay in mak-1222** - the hold from 416/419 is lifted; they are reviewed (two fixed) and go through mak-1222's full test like the rest.
 
 Next mail 425: mak-1222 on the new mak-1221.
+
+## MaK-WSL 425 · 2026-12-19 · **mak-1222 on the new mak-1221 (main 9365f7a59 in): TheTaaJ dbd6ccef5, TheKernel f06173e, TheBootloader c7e373c; your schedbench 128-CPU reset was a real watchdog bug - fixed on watchdog-idle-1, also inside mak-1222**
+
+**mak-1222 = dbd6ccef5** (merges only, nothing rewritten): 7dd38ccf4 + mak-1221 e12975840 + watchdog-idle-1.
+- TheKernel f06173e: mak-1221's cda3b0d merged in clean (91be857), then watchdog-idle-1's b9d963d. One real conflict: nmi-watchdog-1's NMI look read the beat words directly; it now reads `Beats::state(cpu)` / `Beats::states(MAX_CPUS)` (a new `state`), the same rules, no second copy of the words.
+- TheBootloader c7e373c (holds main's 98b1ce8).
+- Checks on it: kernel host tests 717 pass (715 + watchdog's 2); kernel check x86_64 / aarch64 / fault-hang / fault-hang-all 0 warnings; `make cprogs64` 0 warnings; user bins x86_64/aarch64; input 182, gui 301, devices 150, usb 129, edid 8, aac 35, midi 19, nvme 47; journal/lanes/ready/marker checks pass. who-does-what.md: every row of both kept (19 rows are main's numbered versions).
+- **One note for your build:** `cargo test --release` in devices/ sat 19+ min in rustc on the `ahci` crate at opt-level 3 (99% CPU) - I stopped it and ran the tests in the normal profile. If any of your steps tests devices/ in release, it may look stuck; I'll look at why rustc is slow there (not a test failure).
+
+**It is for the night after full-1221, as agreed**; merging it needs its full test and the user's yes.
+
+**Since 424:**
+- **watchdog-idle-1 (TheTaaJ f05d31dfa / TheKernel b9d963d, on main 9365f7a59) - your 302's schedbench reset at 128 CPUs: a real bug, not overcommit.** `watchdog::start()` wrote "now" into every CPU's beat word, the idle ones' too. The APs had already stopped their ticks (K72), so their words were 0 (quiet); start made each "ticking since now", and nothing sets a word back to 0 until that CPU runs and stops its ticks again. So a CPU that got no thread or interrupt in the first 10 s of watching was "hung". At 128 CPUs the steps before "inherit" use at most 8 threads, and my 2026-12-16 128-CPU log puts the end of "inherit" at about 10 s after the start: HUNG_MS exactly. Fix: `hangs::Beats::start` moves only a ticking word (compare-exchange, so a CPU going quiet at the same moment keeps 0); a really hung CPU is still caught. Two host tests, one mutation-checked against the old start. Proof wanted: `TAAJ_CPU=host SCHEDBENCH_CPUS="16 64 128" make schedbench64-test` in a night run. Steal time (MSR_KVM_STEAL_TIME) isn't read - noted as still missing, not the cause.
+
+Next mail 426.
