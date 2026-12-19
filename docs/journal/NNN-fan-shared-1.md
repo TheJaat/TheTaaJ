@@ -46,8 +46,8 @@ The same flaw sat one level down. A fan is switched through its `_PR0` power res
 
 ## What is still missing
 
-- A zone whose `_TMP` stops answering keeps its last demand, so it can hold a shared fan on. That is what thermal-1 did with one zone (nothing is done without a temperature); a zone that never answers again could be dropped after a while.
-- devpower-2's devices (`acpi_power::Powered`) switch power resources around a suspend by themselves, not through `PowerHolders`. A fan's resource shared with such a device is not counted across the two.
+- ~~A zone whose `_TMP` stops answering keeps its last demand, so it can hold a shared fan on.~~ Kept on purpose, marked stale and said: fan-shared-2 (NNN-fan-shared-2).
+- ~~devpower-2's devices (`acpi_power::Powered`) switch power resources around a suspend by themselves, not through `PowerHolders`.~~ Done in fan-shared-2 (NNN-fan-shared-2): the wake leaves the fans power drives to it, and puts back the resources they hold.
 - `_FPS`'s trip point field is still not used (fan-speed-1's item).
 
 ## The goals

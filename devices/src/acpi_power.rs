@@ -87,10 +87,15 @@ pub fn to_sleep(aml: &mut Interpreter, host: &mut dyn Host, list: &[Powered], st
     done
 }
 
-/// After the wake: every `_PS0`, parents first, then `_PSW(0)`.
-pub fn to_wake(aml: &mut Interpreter, host: &mut dyn Host, list: &[Powered]) -> Done {
+/// After the wake: every `_PS0`, parents first, then `_PSW(0)`. The
+/// devices in `kept` are left out of the `_PS0`s: another part of the
+/// power service keeps their state and puts it back itself - the fans
+/// it has switched (fan-shared-2), so a fan that was off before the
+/// sleep is not started by the wake, nor its power resource taken from
+/// under the count (`acpi_thermal::PowerHolders::restore`).
+pub fn to_wake(aml: &mut Interpreter, host: &mut dyn Host, list: &[Powered], kept: &[&str]) -> Done {
     let mut done = Vec::new();
-    let mut order: Vec<&Powered> = list.iter().filter(|d| d.ps0).collect();
+    let mut order: Vec<&Powered> = list.iter().filter(|d| d.ps0 && !kept.contains(&d.path.as_str())).collect();
     order.sort_by_key(|d| depth(&d.path));
     for d in order {
         let result = aml.evaluate(&alloc::format!("{}._PS0", d.path), &[], host);
@@ -147,7 +152,7 @@ mod tests {
         assert!(done.iter().all(|(_, _, e)| e.is_none()), "{done:?}");
         assert_eq!(done.iter().map(|(_, m, _)| *m).collect::<Vec<_>>(), ["_PSW(1)", "_PS3"]);
         assert_eq!((int(&mut aml, "\\_SB_.PWR1.PSTA"), int(&mut aml, "\\_SB_.PWR1.WAKE")), (3, 1));
-        let done = to_wake(&mut aml, &mut Nothing, &list);
+        let done = to_wake(&mut aml, &mut Nothing, &list, &[]);
         assert_eq!(done.iter().map(|(_, m, _)| *m).collect::<Vec<_>>(), ["_PS0", "_PSW(0)"]);
         assert_eq!((int(&mut aml, "\\_SB_.PWR1.PSTA"), int(&mut aml, "\\_SB_.PWR1.WAKE")), (0, 0));
         // To S4 the device does not wake: not told to.
