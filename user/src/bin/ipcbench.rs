@@ -65,6 +65,13 @@ const ANSWERS: u8 = b'A';
 /// The same, but each answered end is closed only after the next wait:
 /// the wait is the server's next system call (call-reply-1's journal).
 const ANSWERS_WAIT_FIRST: u8 = b'W';
+/// As ANSWERS, but each request received at once, with no wait first
+/// (K251): the server waits in its receive, so a request and the end it
+/// carries go straight to it - one copy, none queued.
+const ANSWERS_AT_ONCE: u8 = b'D';
+/// As CALLS, but each answer sent and the next request waited for in
+/// one system call, channel_reply_receive (K251).
+const REPLY_RECEIVE: u8 = b'Y';
 
 /// Clients at once, and each one's requests, for the pool.
 const CLIENTS: usize = 4;
@@ -105,6 +112,8 @@ fn serve(requests: Handle, replies: Handle) {
                 let _ = send(replies, &sum.to_le_bytes(), &[]);
             }
             Some(CALLS) if count == 1 => serve_calls(handles[0]),
+            Some(REPLY_RECEIVE) if count == 1 => serve_replying(handles[0]),
+            Some(ANSWERS_AT_ONCE) if count == 1 => serve_answers_at_once(handles[0]),
             Some(ANSWERS) if count == 1 => serve_answers(handles[0], false),
             Some(ANSWERS_WAIT_FIRST) if count == 1 => serve_answers(handles[0], true),
             Some(POOL) if length == 2 && count > 0 => {
@@ -225,6 +234,47 @@ fn serve_calls(channel: Handle) {
     let _ = taaj::close(channel);
 }
 
+/// `serve_calls` with each answer and the next wait one system call
+/// (channel_reply_receive, K251). A kernel without it: `serve_calls`.
+fn serve_replying(channel: Handle) {
+    let mut message = [0u8; 16];
+    let mut answer = [0u8; 16];
+    let mut length = None;
+    loop {
+        let (reply_end, answered) = match length {
+            Some(n) => (channel, n),
+            None => (0, 0),
+        };
+        answer[..answered].copy_from_slice(&message[..answered]);
+        match taaj::reply_receive(channel, reply_end, &answer[..answered], &[], &mut message, &mut [], None) {
+            Ok((n, _)) => length = Some(n),
+            Err(taaj::CallReplyError { error: Error::UnknownCall, .. }) => return serve_calls(channel),
+            Err(_) => break,
+        }
+    }
+    let _ = taaj::close(channel);
+}
+
+/// As `serve_answers`, but each request received at once, with no wait
+/// first (K251): a request and the end it carries go straight to this
+/// server, waiting in its receive.
+fn serve_answers_at_once(shared: Handle) {
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut carried = [0u64; 1];
+    loop {
+        match taaj::receive(shared, &mut message, &mut carried) {
+            Ok((length, 1)) => {
+                let (answer, n) = answer_for(&message[..length]);
+                let _ = send(carried[0], &answer[..n], &[]);
+                let _ = taaj::close(carried[0]);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = taaj::close(shared);
+}
+
 /// Answers each request on `shared` on the channel end it carries, as
 /// init answers a start: waited for as init waits (OBJECT_WAIT, then
 /// the receive), until `shared` closes. `wait_first`: the answered end
@@ -233,7 +283,9 @@ fn serve_calls(channel: Handle) {
 /// system call after the answer (K199): a close there lets the caller
 /// go to another CPU before the server waits.
 fn serve_answers(shared: Handle, wait_first: bool) {
-    let mut message = [0u8; 16];
+    // Requests of up to a whole message (K251's sizes); answered with
+    // their first 16 bytes.
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut carried = [0u64; 1];
     let mut answered: Option<Handle> = None;
     while matches!(taaj::object_wait_until(&[shared], abi::wait::FOREVER), Ok(Some(_))) {
@@ -242,7 +294,8 @@ fn serve_answers(shared: Handle, wait_first: bool) {
         }
         match taaj::receive(shared, &mut message, &mut carried) {
             Ok((length, 1)) => {
-                let _ = send(carried[0], &message[..length], &[]);
+                let (answer, n) = answer_for(&message[..length]);
+                let _ = send(carried[0], &answer[..n], &[]);
                 if wait_first {
                     answered = Some(carried[0]);
                 } else {
@@ -277,6 +330,46 @@ fn answered(shared: Handle, one: bool) -> Option<Vec<u64>> {
             send(shared, &request, &[theirs]).ok()?;
             taaj::receive(mine, &mut reply, &mut []).ok()?;
         }
+        let _ = taaj::close(mine);
+        times.push(taaj::monotonic_ns() - start);
+    }
+    Some(times)
+}
+
+/// The answer the servers of requests with handles give: up to 16 bytes
+/// the request itself, longer ones a hash of it and its length - so that
+/// every byte of a big request is checked, in 16 bytes (K251). A word at
+/// a time, so that hashing 16 KiB costs the server about a microsecond,
+/// not the round trip's time many times over.
+fn answer_for(request: &[u8]) -> ([u8; 16], usize) {
+    let mut answer = [0u8; 16];
+    if request.len() <= 16 {
+        answer[..request.len()].copy_from_slice(request);
+        return (answer, request.len());
+    }
+    let (words, rest) = request.as_chunks::<8>();
+    let hash = words
+        .iter()
+        .map(|w| u64::from_le_bytes(*w))
+        .chain(rest.iter().map(|&b| b as u64))
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(5));
+    answer[..8].copy_from_slice(&hash.to_le_bytes());
+    answer[8..].copy_from_slice(&(request.len() as u64).to_le_bytes());
+    (answer, 16)
+}
+
+/// Round trips in init's shape with requests of `size` bytes, each
+/// carrying its answer end, answered with 16 bytes (K251's sizes): as
+/// channel_call_reply's. Their times in ns.
+fn answered_sized(shared: Handle, size: usize, rounds: usize) -> Option<Vec<u64>> {
+    let mut request = alloc::vec![0u8; size];
+    request[0] = ROUND_TRIP;
+    let mut reply = [0u8; 16];
+    let mut times = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let start = taaj::monotonic_ns();
+        let (mine, theirs) = taaj::channel_create().ok()?;
+        taaj::call_reply(shared, &request, &[theirs], mine, &mut reply, &mut [], None).ok()?;
         let _ = taaj::close(mine);
         times.push(taaj::monotonic_ns() - start);
     }
@@ -393,11 +486,30 @@ fn all() -> i64 {
     }
     let _ = taaj::close(mine);
 
+    // 1b'. The same calls, the server answering and waiting in one system
+    // call (channel_reply_receive, K251).
+    let Ok((mine, theirs)) = taaj::channel_create() else {
+        eprintln!("ipcbench: no channels");
+        return 1;
+    };
+    if send(to_it, &[REPLY_RECEIVE], &[theirs]).is_err() {
+        eprintln!("ipcbench: the channel for calls could not be sent");
+        return 1;
+    }
+    match calls(mine) {
+        Some(mut one) => {
+            let (median, p99) = spread(&mut one);
+            println!("ipcbench: round trip, two programs, one channel, the server answering with channel_reply_receive: channel_call median {median} ns, 99% {p99} ns");
+        }
+        None => println!("ipcbench: the round trips on one channel failed"),
+    }
+    let _ = taaj::close(mine);
+
     // 1c. In init's shape (call-reply-1): a shared request channel, an
     // answer channel of the caller's own each time - a send and a
     // receive, then one channel_call_reply; with a server that closes
     // the answered end at once, then one that waits first.
-    for (kind, server) in [(ANSWERS, "closes, then waits"), (ANSWERS_WAIT_FIRST, "waits, then closes")] {
+    for (kind, server) in [(ANSWERS, "closes, then waits"), (ANSWERS_WAIT_FIRST, "waits, then closes"), (ANSWERS_AT_ONCE, "receives at once, no wait first")] {
         let Ok((shared, theirs)) = taaj::channel_create() else {
             eprintln!("ipcbench: no channels");
             return 1;
@@ -415,6 +527,29 @@ fn all() -> i64 {
             _ => println!("ipcbench: the round trips in init's shape failed"),
         }
         let _ = taaj::close(shared);
+    }
+
+    // 1d. The same with bigger requests (K251): what one copy instead of
+    // two is worth by size, a server waiting first (queued) against one
+    // receiving at once (straight to it).
+    for size in [1024usize, 4096, abi::MESSAGE_MAX as usize] {
+        let mut medians = [0u64; 2];
+        for (n, kind) in [ANSWERS, ANSWERS_AT_ONCE].into_iter().enumerate() {
+            let Ok((shared, theirs)) = taaj::channel_create() else {
+                eprintln!("ipcbench: no channels");
+                return 1;
+            };
+            if send(to_it, &[kind], &[theirs]).is_err() {
+                eprintln!("ipcbench: the shared channel could not be sent");
+                return 1;
+            }
+            match answered_sized(shared, size, ROUND_TRIPS / 5) {
+                Some(mut times) => medians[n] = spread(&mut times).0,
+                None => println!("ipcbench: the round trips in init's shape failed"),
+            }
+            let _ = taaj::close(shared);
+        }
+        println!("ipcbench: round trip, two programs, init's shape, {size}-byte requests: channel_call_reply median {} ns, the server waiting first; {} ns, the server receiving at once", medians[0], medians[1]);
     }
 
     // 2. Round trips, to a thread of this program.
@@ -557,6 +692,14 @@ fn paced_calls() -> i64 {
         taaj::sleep(1);
     }
     let _ = taaj::close(mine);
+    match both_ways_k251(to_it) {
+        Ok(true) => println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals"),
+        Ok(false) => println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet gave the same answers and refusals; no channel_reply_receive in this kernel"),
+        Err(why) => {
+            eprintln!("ipcbench: the two ways differ: {why}");
+            return 1;
+        }
+    }
     let (median, p99) = spread(&mut times);
     println!("ipcbench: calls, {CALLS_A_TICK} a tick: {} round trips, median {median} ns, 99% {p99} ns", times.len());
     // The cost of entering the kernel and leaving it, nothing done there:
@@ -686,6 +829,114 @@ fn both_ways(channel: Handle) -> Result<(), &'static str> {
         return Err("a closed handle");
     }
     Ok(())
+}
+
+/// K251's both ways: (1) the same requests, each carrying the end its
+/// answer comes on, to a server waiting in its receive - so they go
+/// straight to it, one copy - and to one that waits first, so they are
+/// queued; (2) calls to a server answering with channel_reply_receive
+/// and to one answering with a send and a receive. The answers must be
+/// the same byte for byte, and so must the refusals. The other program
+/// serves one channel at a time, so each way is run in turn. Ok(false):
+/// the kernel has no channel_reply_receive (its part not checked).
+fn both_ways_k251(to_it: Handle) -> Result<bool, &'static str> {
+    type Answers = Vec<(usize, [u8; 16])>;
+    let request_for = |length: usize| -> Vec<u8> { (0..length).map(|i| (length * 13 + i * 5) as u8 | 2).collect() };
+    // 0 to 16 bytes, and big ones (each answered with its hash): a
+    // message with handles goes straight to a waiting receiver only from
+    // the kernel's DIRECT_CARRYING_MIN (4 KiB) up.
+    let lengths: Vec<usize> = (0..=16).chain([4095, 4096, 9000, abi::MESSAGE_MAX as usize]).collect();
+    // (1) Handles to a receiver waiting and to one not yet: the answers,
+    // and the refusals of a handle that may not travel (no TRANSFER), a
+    // handle twice and the channel's own end sent through it.
+    let with_handles = |kind: u8| -> Result<(Answers, [Option<Error>; 3]), &'static str> {
+        let (shared, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+        send(to_it, &[kind], &[theirs]).map_err(|_| "the shared channel could not be sent")?;
+        let mut answers = Vec::new();
+        for &length in &lengths {
+            let request = request_for(length);
+            let mut answer = [0u8; 16];
+            let (mine, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+            let got = taaj::call_reply(shared, &request, &[theirs], mine, &mut answer, &mut [], None).map_err(|_| "a request with a handle failed")?;
+            answers.push((got.0, answer));
+            let _ = taaj::close(mine);
+        }
+        let (a, b) = taaj::channel_create().map_err(|_| "no channels")?;
+        let fixed = taaj::duplicate(a, abi::rights::SEND).map_err(|_| "no duplicate")?;
+        let own = taaj::duplicate(shared, abi::rights::SEND | abi::rights::TRANSFER).map_err(|_| "no duplicate")?;
+        // Big, so that a server waiting would be sent them straight.
+        let big = request_for(abi::MESSAGE_MAX as usize);
+        let refusals = [taaj::send(shared, &big, &[fixed]).err(), taaj::send(shared, &big, &[b, b]).err(), taaj::send(shared, &big, &[own]).err()];
+        // Each refused handle still the sender's: closed now, as its own.
+        if [fixed, b, own].iter().any(|&h| taaj::close(h).is_err()) {
+            return Err("a refused handle was not still the sender's");
+        }
+        for handle in [a, shared] {
+            let _ = taaj::close(handle);
+        }
+        Ok((answers, refusals))
+    };
+    let (at_once, at_once_refused) = with_handles(ANSWERS_AT_ONCE)?;
+    let (queued, queued_refused) = with_handles(ANSWERS)?;
+    if at_once != queued || lengths.iter().zip(&at_once).any(|(&n, got)| (got.1, got.0) != answer_for(&request_for(n))) {
+        return Err("an answer to a request with a handle");
+    }
+    if at_once_refused != queued_refused || at_once_refused != [Some(Error::AccessDenied), Some(Error::InvalidArgument), Some(Error::InvalidArgument)] {
+        eprintln!("ipcbench: refused {at_once_refused:?} and {queued_refused:?}");
+        return Err("a refusal of a request with a handle");
+    }
+
+    // (2) channel_reply_receive against a send and a receive.
+    let calls_to = |kind: u8| -> Result<Answers, &'static str> {
+        let (mine, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+        send(to_it, &[kind], &[theirs]).map_err(|_| "the channel for calls could not be sent")?;
+        let mut answers = Vec::new();
+        for length in 0..=16 {
+            let request = request_for(length);
+            let mut answer = [0u8; 16];
+            let got = taaj::call(mine, &request, &[], &mut answer, &mut [], None).map_err(|_| "a call failed")?;
+            answers.push((got.0, answer));
+        }
+        let _ = taaj::close(mine);
+        Ok(answers)
+    };
+    // Its refusals, each as its send's or its receive's: a receive end
+    // without RECEIVE (nothing to send first), an answer end closed, an
+    // answer end without SEND - nothing received after either.
+    let (end, far) = taaj::channel_create().map_err(|_| "no channels")?;
+    let mut answer = [0u8; 16];
+    let send_only = taaj::duplicate(end, abi::rights::SEND).map_err(|_| "no duplicate")?;
+    let by_new = taaj::reply_receive(send_only, 0, &[], &[], &mut answer, &mut [], None).err();
+    if by_new.is_some_and(|e| e.error == Error::UnknownCall) {
+        for handle in [send_only, end, far] {
+            let _ = taaj::close(handle);
+        }
+        return Ok(false);
+    }
+    let by_old = taaj::receive(send_only, &mut answer, &mut []).err();
+    if by_old.is_none() || by_new.map(|e| (e.error, e.sent)) != by_old.map(|e| (e, true)) {
+        return Err("a receive end without RECEIVE");
+    }
+    let closed = taaj::duplicate(end, abi::rights::SEND | abi::rights::RECEIVE).map_err(|_| "no duplicate")?;
+    let _ = taaj::close(closed);
+    let receive_only = taaj::duplicate(end, abi::rights::RECEIVE).map_err(|_| "no duplicate")?;
+    for (what, reply_end) in [("a closed answer end", closed), ("an answer end without SEND", receive_only)] {
+        let by_new = taaj::reply_receive(end, reply_end, b"R", &[], &mut answer, &mut [], None).err();
+        let by_old = taaj::send(reply_end, b"R", &[]).err();
+        if by_old.is_none() || by_new.map(|e| (e.error, e.sent)) != by_old.map(|e| (e, false)) {
+            eprintln!("ipcbench: {what}: {by_new:?} and {by_old:?}");
+            return Err("a refused answer");
+        }
+    }
+    for handle in [send_only, receive_only, end, far] {
+        let _ = taaj::close(handle);
+    }
+    let by_new = calls_to(REPLY_RECEIVE)?;
+    let by_old = calls_to(CALLS)?;
+    if by_new != by_old || (0..=16).any(|n| by_new[n].0 != n || by_new[n].1[..n] != request_for(n)[..]) {
+        return Err("an answer by channel_reply_receive");
+    }
+    Ok(true)
 }
 
 fn main() -> i64 {
