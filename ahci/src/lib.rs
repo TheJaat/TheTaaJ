@@ -544,10 +544,24 @@ pub fn serving_order(found: u32, first: usize) -> ([usize; 32], usize) {
     if first >= count {
         return (order, 0);
     }
-    for (place, n) in order.iter_mut().zip((0..32).filter(|n| found & 1 << n != 0)) {
-        *place = n;
+    // Placed in one pass, the `first`th at 0 and the others after it,
+    // not filled in port order and then `order[..=first].rotate_right(1)`
+    // (ahci-build-1): that pair - a zip-and-filter fill of the array
+    // followed by the rotate - sends LLVM 22's loop-idiom pass (rustc
+    // 1.97, this crate's standalone `cargo build --release` at opt-level
+    // 3) into a loop that did not end in 7 minutes. LLVM 23 (rustc
+    // 1.100, the repository's pinned toolchain) and opt-level 2 or "s"
+    // compile it at once; the order is the same.
+    let (mut seen, mut next) = (0, 1);
+    for n in (0..32).filter(|n| found & 1 << n != 0) {
+        if seen == first {
+            order[0] = n;
+        } else {
+            order[next] = n;
+            next += 1;
+        }
+        seen += 1;
     }
-    order[..=first].rotate_right(1);
     (order, count)
 }
 
