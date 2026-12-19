@@ -607,11 +607,18 @@ impl Keyd {
         if scope == Scope::Volumes
             && !matches!(
                 protocol::Request::decode(message),
-                Some(protocol::Request::Ping(_) | protocol::Request::Version(_) | protocol::Request::State(_) | protocol::Request::WaitUnlocked(_) | protocol::Request::Open(_))
+                Some(
+                    protocol::Request::Ping(_)
+                        | protocol::Request::Version(_)
+                        | protocol::Request::State(_)
+                        | protocol::Request::WaitUnlocked(_)
+                        | protocol::Request::Open(_)
+                        | protocol::Request::UnwrapVolume(_)
+                )
             )
         {
             reply.push(REFUSED);
-            reply.extend_from_slice(b"not a request on keyring.volumes: it opens a volume's sealing key, and waits for the ring, alone");
+            reply.extend_from_slice(b"not a request on keyring.volumes: it opens a volume's sealing key or keyd-volume slot, and waits for the ring, alone");
             if let Some(channel) = key_channel {
                 let _ = taaj::close(channel);
             }
@@ -790,6 +797,8 @@ impl Keyd {
             Some(protocol::Request::Rewrap(protocol::Rewrap { user, password })) if admin => self.rewrap(user, password, reply),
             Some(protocol::Request::VolumeKey(protocol::VolumeKey { user, volume })) if admin => self.volume_key(user, volume, reply),
             Some(protocol::Request::Retire(protocol::Retire { user })) if admin => self.retire(user, reply),
+            Some(protocol::Request::WrapVolume(protocol::WrapVolume { volume, master })) if admin => self.wrap_volume(volume, master, reply),
+            Some(protocol::Request::UnwrapVolume(protocol::UnwrapVolume { volume, wrapped })) if admin || scope == Scope::Volumes => self.unwrap_volume(volume, wrapped, reply),
             Some(_) => {
                 reply.push(REFUSED);
                 reply.extend_from_slice(match scope {
@@ -970,6 +979,50 @@ impl Keyd {
                 Ok(false) => reply.push(NO_SUCH),
                 Err(error) => reply.push(status(error)),
             },
+        }
+    }
+
+    /// WrapVolume (k184-rest-2): a new volume's `master` key wrapped for
+    /// the volume `volume` under the system ring's key derived for it - a
+    /// `keyd-volume` slot. The derived key lives for this request alone
+    /// (a Secret, wiped when dropped); the request's bytes are wiped by
+    /// the loop after.
+    fn wrap_volume(&mut self, volume: &[u8], master: &[u8], reply: &mut Vec<u8>) {
+        if master.len() != 32 {
+            reply.push(status(Error::Length));
+            return;
+        }
+        let wrapped = self.ring.volume_wrap_key::<Chosen>(volume).and_then(|key| keyring::seal::<Chosen>(&key, &[taaj::sealed::WRAP_AAD, volume].concat(), master, &mut TaajRandom));
+        match wrapped {
+            Ok(wrapped) => {
+                println!("[keyd] a keyd-volume slot wrapped for a new volume");
+                reply.push(OK);
+                reply.extend_from_slice(&wrapped);
+            }
+            Err(error) => reply.push(status(error)),
+        }
+    }
+
+    /// UnwrapVolume (k184-rest-2): a `keyd-volume` slot's master key, for
+    /// mnt to mount the volume. FORGED if this ring did not wrap it for
+    /// this volume. Never logged; wiped from the reply after the send.
+    fn unwrap_volume(&mut self, volume: &[u8], wrapped: &[u8], reply: &mut Vec<u8>) {
+        if wrapped.len() != taajfs::seal::WRAPPED_SIZE {
+            reply.push(status(Error::Length));
+            return;
+        }
+        let opened = self.ring.volume_wrap_key::<Chosen>(volume).and_then(|key| keyring::open::<Chosen>(&key, &[taaj::sealed::WRAP_AAD, volume].concat(), wrapped));
+        match opened {
+            Ok(mut master) if master.len() == 32 => {
+                reply.push(OK);
+                reply.extend_from_slice(&master);
+                crypto::ct::wipe(&mut master);
+            }
+            Ok(mut other) => {
+                crypto::ct::wipe(&mut other);
+                reply.push(status(Error::Length));
+            }
+            Err(error) => reply.push(status(error)),
         }
     }
 

@@ -1,11 +1,11 @@
-/* The `keyring` protocol, version 5. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Version 5 (k184-2, K184): VolumeKey (33), on keyring.admin, the key a user's files on a TaajFS volume are sealed with. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+/* The `keyring` protocol, version 6. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Version 5 (k184-2, K184): VolumeKey (33), on keyring.admin, the key a user's files on a TaajFS volume are sealed with. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
  * Written by tools/idl from idl/keyring.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_KEYRING_H
 #define TAAJ_PROTOCOL_KEYRING_H
 
 #include <taaj/wire.h>
 
-#define KEYRING_VERSION 5
+#define KEYRING_VERSION 6
 #define KEYRING_OP_VERSION 0
 #define KEYRING_OP_PING 1
 #define KEYRING_OP_MAKE 2
@@ -33,6 +33,8 @@
 #define KEYRING_OP_TPM_FORGET 29
 #define KEYRING_OP_TPM_UNLOCK 30
 #define KEYRING_OP_VOLUME_KEY 33
+#define KEYRING_OP_WRAP_VOLUME 34
+#define KEYRING_OP_UNWRAP_VOLUME 35
 #define KEYRING_OP_WAIT_UNLOCKED 24
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
@@ -332,6 +334,32 @@ static inline size_t keyring_volume_key_encode(unsigned char *out, size_t room, 
     if (!taaj_put_u32(out, room, &at, user))
         return 0;
     if (!taaj_put_bytes8(out, room, &at, volume, volume_length))
+        return 0;
+    return at;
+}
+
+/* Since version 6 (k184-rest-2, K184). keyring.admin's - mkvol's: `master` (32 bytes, a new encrypted TaajFS volume's master key, wiped after) wrapped for the volume `volume` (its 16-byte id) under the system ring's key derived for it (HKDF-SHA256, kind seal, "TaajFS volume key" then the id), bound to "TaajFS master key" and the id - a key slot named `keyd-volume`. The derived key is made for the request and never kept. LOCKED while the ring is locked; LENGTH if either is the wrong length. Answered Answer with the 72 wrapped bytes. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_wrap_volume_encode(unsigned char *out, size_t room, const void *volume, size_t volume_length, const void *master, size_t master_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 34))
+        return 0;
+    if (!taaj_put_bytes8(out, room, &at, volume, volume_length))
+        return 0;
+    if (!taaj_put_bytes8(out, room, &at, master, master_length))
+        return 0;
+    return at;
+}
+
+/* Since version 6 (k184-rest-2, K184). keyring.admin's and keyring.volumes's - mnt's: a `keyd-volume` slot's `wrapped` (72 bytes) opened for the volume `volume` (16 bytes) with the same derived key. FORGED if it does not open (another machine's ring, another volume, a changed byte); LOCKED while the ring is locked; LENGTH as WrapVolume. Answered Answer with the master key's 32 bytes. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_unwrap_volume_encode(unsigned char *out, size_t room, const void *volume, size_t volume_length, const void *wrapped, size_t wrapped_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 35))
+        return 0;
+    if (!taaj_put_bytes8(out, room, &at, volume, volume_length))
+        return 0;
+    if (!taaj_put_bytes8(out, room, &at, wrapped, wrapped_length))
         return 0;
     return at;
 }

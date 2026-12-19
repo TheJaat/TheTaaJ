@@ -34,6 +34,8 @@ fn round(request: Request, out: &mut [u8]) {
         Request::HibernateUser(m) => m.encode(out),
         Request::WaitUser(m) => m.encode(out),
         Request::VolumeKey(m) => m.encode(out),
+        Request::WrapVolume(m) => m.encode(out),
+        Request::UnwrapVolume(m) => m.encode(out),
     }
     .expect("fits");
     assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
@@ -83,6 +85,8 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::HibernateUser(HibernateUser { salt: &[7; 16], user: 1001 }),
         Request::WaitUser(WaitUser { user: 1001 }),
         Request::VolumeKey(VolumeKey { user: 1001, volume: b"sixteen byte id!" }),
+        Request::WrapVolume(WrapVolume { volume: b"sixteen byte id!", master: &[9; 32] }),
+        Request::UnwrapVolume(UnwrapVolume { volume: b"sixteen byte id!", wrapped: &[9; 72] }),
     ] {
         round(request, &mut out);
     }
@@ -97,7 +101,7 @@ fn every_keyring_request_reads_back_as_itself() {
     // Version 3 (users-4): Session gives the answer and the ring's channel.
     assert_eq!((Session::OP, Rewrap::OP, Retire::OP, Session::HANDLES, Rewrap::HANDLES, Retire::HANDLES), (25, 26, 27, 2, 1, 1));
     // Version 4 (k182-3): the system ring's copy sealed to the TPM.
-    assert_eq!(VERSION, 5);
+    assert_eq!(VERSION, 6);
     assert_eq!((TpmSeal::OP, TpmForget::OP, TpmUnlock::OP, TpmSeal::HANDLES, TpmForget::HANDLES, TpmUnlock::HANDLES), (28, 29, 30, 1, 1, 1));
     assert_eq!(Request::decode(&[30]), Some(Request::TpmUnlock(TpmUnlock)));
     assert_eq!(TpmSeal::decode(&[28, 0]), None);
@@ -106,6 +110,8 @@ fn every_keyring_request_reads_back_as_itself() {
     assert_eq!(WaitUser::decode(&[32, 1, 0, 0]), None, "a user number is 4 bytes");
     // Version 5 (k184-2): a user's volume key.
     assert_eq!((VolumeKey::OP, VolumeKey::HANDLES), (33, 1));
+    // Version 6 (k184-rest-2): a keyd-volume slot wrapped and opened.
+    assert_eq!((WrapVolume::OP, UnwrapVolume::OP, WrapVolume::HANDLES, UnwrapVolume::HANDLES), (34, 35, 1, 1));
     // A name that is not UTF-8, and additional data longer than its byte says.
     assert_eq!(Open::decode(&[3, 0xff]), None);
     assert_eq!(Seal::decode(&[16, 5, 1, 2]), None);

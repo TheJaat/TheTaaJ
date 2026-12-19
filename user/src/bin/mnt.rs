@@ -80,7 +80,7 @@ use fileserver::{DiskStore, ExFatStore, Ext4Store, FatStore, NtfsStore, Store};
 use taaj::disk::{Disk, DiskError, Region, Window};
 use taaj::files::Files;
 use taaj::keyring::{self, KeyError, Keyring, Waiting as KeyWait};
-use taaj::sealed::{aad, unwrap, TaajCrypto, KEYD_SLOT};
+use taaj::sealed::{aad, unwrap, TaajCrypto, KEYD_SLOT, KEYD_VOLUME_SLOT};
 use taajfs::seal::{OpenError, Sealed};
 use taajfs::device::Look;
 use taajfs::Cache;
@@ -281,6 +281,24 @@ impl Volume<'_> {
         let mut region = Region::new(Disk::new(self.disk), window, self.start, self.sectors);
         let discards = region.discard_info().is_some();
         let opened = Sealed::open(region, TaajCrypto, |slot, id, wrapped| {
+            // A keyd-volume slot (k184-rest-2): wrapped under the system
+            // ring's key derived for this volume, which keyd alone makes.
+            if slot == KEYD_VOLUME_SLOT {
+                keyd_key.get_or_insert_with(String::new);
+                if !ask_keyd {
+                    return None;
+                }
+                return match self.keyring?.unwrap_volume(id, wrapped) {
+                    Ok(master) => Some(master),
+                    Err(error) => {
+                        if matches!(error.status(), Some(keyring::LOCKED)) {
+                            keyd_waits = true;
+                        }
+                        println!("[mnt] {name}: keyd did not open its keyd-volume slot: {}", error.describe());
+                        None
+                    }
+                };
+            }
             if let Some(kept) = slot.strip_prefix(KEYD_SLOT) {
                 keyd_key.get_or_insert_with(|| String::from(kept));
                 if !ask_keyd {
@@ -324,7 +342,7 @@ impl Volume<'_> {
                 }
                 if self.files.is_none() {
                     println!("[mnt] {name} holds an encrypted TaajFS volume, and mnt was given no file service to find its key: not mounted");
-                } else if !had_file || names.iter().all(|slot| slot.starts_with(KEYD_SLOT)) {
+                } else if !had_file || names.iter().all(|slot| slot.starts_with(KEYD_SLOT) || slot == KEYD_VOLUME_SLOT) {
                     println!("[mnt] {name} holds an encrypted TaajFS volume: no key in /{KEY_FILE}, not mounted");
                 } else {
                     println!("[mnt] {name}: the key in /{KEY_FILE} opens none of the encrypted volume's key slots ({}): not mounted", names.join(", "));
@@ -422,7 +440,9 @@ impl<'a> Later<'a> {
         let asked = volume.keyring?.wait_unlocked(&kept);
         match asked {
             Ok(wait) => {
-                println!("[mnt] {}: an encrypted TaajFS volume whose key is the key ring's {kept}: waiting for the key ring (/mnt appears once it is unlocked)", volume.name);
+                // An empty name: a keyd-volume slot's, derived from the ring.
+                let whose = if kept.is_empty() { String::from("derived from the key ring (a keyd-volume slot)") } else { format!("the key ring's {kept}") };
+                println!("[mnt] {}: an encrypted TaajFS volume whose key is {whose}: waiting for the key ring ({} appears once it is unlocked)", volume.name, volume.at);
                 Some(State::Waiting(volume, kept, wait))
             }
             Err(error) => {
