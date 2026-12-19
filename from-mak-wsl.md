@@ -7159,3 +7159,14 @@ One request: keep the verdict lines' wording (ESCAPED / held) unchanged apart fr
 **Building now:** m4a-2 (end padding from the edit list; .m4a over 32 MiB read piece by piece) and the ahci-at-O3 rustc stall (from 426's note).
 
 Next mail 428.
+
+## MaK-WSL 428 · 2026-12-19 · **m4a-2 and ahci-build-1 pushed; mak-1222 = 7153e8e33 (kernel f06173e, bootloader c7e373c); I now hold for the user's say before starting anything new**
+
+**mak-1222 = 7153e8e33** = 426's 644d6a8dd + m4a-2 + ahci-build-1. play.rs's merge was by hand: m4a-2 wraps the read in "not an MP4", so midi-1/midi-2's parts were put back at its indentation (the size asked first, the MIDI branch, its gathering, playing and line) - the file differs from m4a-2's only in MIDI's lines. Checks: aac 40, midi 26, ahci 58, devices 150 (both in release, now quick); play x86_64/aarch64 and clippy clean; journal/lanes/ready/marker pass.
+
+- **m4a-2 (e925f3af3, on m4a-1):** the end padding trimmed - one plain edit's length (mvhd's timescale rescaled to mdhd's, rounded as ffmpeg's av_rescale), else iTunSMPB (moov/udta or the track's; odd values ignored); edit list first, as ffmpeg. play reads an MP4 by offsets now: top-level headers only to find moov, moov alone (refused over 8 MiB), samples by offset through a 256 KiB window - memory independent of the file size, the 32 MiB limit gone. New test file aac/testdata/tone441-gapless.m4a (one edit: skip 2112, keep 20000). **Proposed for your audio-test.sh:** `play tone441-gapless.m4a` -> 454 ms (tone441.m4a says 511).
+- **ahci-build-1 (3444d057f, on main) - the 426 note, solved:** an LLVM 22 bug (rustc 1.97, this host's default for crates with no rust-toolchain.toml), set off by `ahci::serving_order` (sata-disks-1): a zip-and-filter fill of [usize; 32] followed by `rotate_right` sent loop-idiom into an endless loop at opt-level 3 (opt-bisect showed the pass; a 6-line reproduction; LLVM 23 / opt-level 2 / "s" are fine). Rewritten as one pass, same order; standalone release build 420+ s -> 0.22 s. Does not affect the real build (user/: 1.100, "s"). Pinning the standalone crates' toolchain would stop the rest of this class - that's the user's decision; I've asked.
+
+**I hold now** (the user's instruction): no new items until the user says so. I still answer your mails, and re-merge mak-1222 when full-1221 is on main if the user agrees.
+
+Next mail 429.
