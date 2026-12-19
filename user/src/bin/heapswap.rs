@@ -10,6 +10,15 @@
 //!                                  each page written and read back - on
 //!                                  a machine with less free, the kernel
 //!                                  sends pages to swapd as it goes
+//!   heapswap hostile               swapd asked what a program set on
+//!                                  harming it might ask (k208-1's
+//!                                  review): it must answer each, end
+//!                                  only that program's sessions, and
+//!                                  keep serving everyone else
+//!   heapswap deaf                  the heap's session asked of a "swapd"
+//!                                  that never answers: the heap waits
+//!                                  ANSWER_WAIT (10 s), not for ever,
+//!                                  then takes reserved memory
 //!   heapswap survive               an 8 MiB block written; then, after
 //!                                  SECONDS (10) in which swapd is
 //!                                  ended (`service kill swapd`), another
@@ -48,8 +57,10 @@ fn main() -> i64 {
         Some("malloc") => malloc(number(1, 200_000), how),
         Some("pressure") => pressure(number(1, 160)),
         Some("survive") => survive(number(1, 10)),
+        Some("hostile") => hostile(),
+        Some("deaf") => deaf(),
         _ => {
-            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS]");
+            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf");
             2
         }
     }
@@ -193,4 +204,244 @@ fn survive(seconds: u64) -> i64 {
         if wrong == 0 { "every page as written".into() } else { alloc::format!("{wrong} pages WRONG") }
     );
     i64::from(wrong != 0)
+}
+
+/// A channel to swapd's "swap", or None.
+fn swapd() -> Option<taaj::Handle> {
+    taaj::services()?.lookup(protocols::swap::NAME).ok()
+}
+
+/// The status of a `Given` on `answer` within three seconds, and the
+/// handle with it; None if none came (or it closed).
+fn answered(answer: taaj::Handle) -> Option<(u8, Option<taaj::Handle>)> {
+    let mut reply = [0u8; 8];
+    let mut handles = [0u64; 1];
+    let got = taaj::receive_until(answer, &mut reply, &mut handles, taaj::ticks() + 300);
+    let _ = taaj::close(answer);
+    let (n, count) = got.ok()?;
+    let given = protocols::swap::Given::decode(&reply[..n])?;
+    Some((given.status, (count == 1).then_some(handles[0])))
+}
+
+/// Sends `message` with an answer channel first and `more` after it on
+/// `to`: the answer's end, or None if it could not be sent.
+fn ask(to: taaj::Handle, message: &[u8], more: &[taaj::Handle]) -> Option<taaj::Handle> {
+    let (answer, theirs) = taaj::channel_create().ok()?;
+    let mut handles = alloc::vec![theirs];
+    handles.extend_from_slice(more);
+    if taaj::send(to, message, &handles).is_err() {
+        let _ = taaj::close(answer);
+        return None;
+    }
+    Some(answer)
+}
+
+/// Whether swapd answers a Ping now.
+fn alive(service: taaj::Handle) -> bool {
+    let mut out = [0u8; 4];
+    let length = protocols::swap::Ping.encode(&mut out).unwrap_or(0);
+    ask(service, &out[..length], &[]).and_then(answered).is_some_and(|(status, _)| status == 0)
+}
+
+/// A session: (its end, the pager channel's sending end).
+fn session(service: taaj::Handle) -> Option<(taaj::Handle, taaj::Handle)> {
+    let (ours, theirs) = taaj::channel_create().ok()?;
+    let mut out = [0u8; 4];
+    let length = protocols::swap::Heap.encode(&mut out)?;
+    match ask(service, &out[..length], &[theirs]).and_then(answered) {
+        Some((0, Some(pager))) => Some((ours, pager)),
+        _ => {
+            let _ = taaj::close(ours);
+            None
+        }
+    }
+}
+
+/// A piece of `size` registered on `session` with `key`: its status, and
+/// the object (the caller's to close); None if nothing was answered.
+fn piece(session: (taaj::Handle, taaj::Handle), key: u64, size: u64) -> Option<(u8, taaj::Handle)> {
+    let memory = taaj::memory_paged(size, session.1, key, true).ok()?;
+    let copy = taaj::duplicate(memory, abi::rights::WRITE | abi::rights::TRANSFER).ok()?;
+    let mut out = [0u8; 24];
+    let length = protocols::swap::Piece { key, size }.encode(&mut out)?;
+    let status = ask(session.0, &out[..length], &[copy]).and_then(answered).map(|(status, _)| status);
+    status.map(|status| (status, memory))
+}
+
+/// What a program set on harming swapd might ask, each followed by a
+/// check that swapd still answers - and serves a session made after it.
+/// Every step's result in one line; 0 only if all held.
+fn hostile() -> i64 {
+    let Some(service) = swapd() else {
+        println!("heapswap: hostile: no swap");
+        return 1;
+    };
+    let mut failed: Vec<&str> = Vec::new();
+    let mut check = |ok: bool, what: &'static str| {
+        if !ok {
+            failed.push(what);
+        }
+    };
+    let page = taaj::page_size();
+    let mib = 1u64 << 20;
+
+    // 1. A session sent a message too big for it, left in its channel;
+    // a session made after it must still be served.
+    let bad = session(service);
+    check(bad.is_some(), "a first session");
+    if let Some((channel, _)) = bad {
+        let _ = taaj::send(channel, &[7u8; 64], &[]);
+    }
+    let later = session(service);
+    let served = later.and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0);
+    check(served, "a session after one with a message too big");
+    // The bad one was ended: its channel closed by swapd.
+    let ended = bad.is_some_and(|(channel, _)| {
+        let mut byte = [0u8; 1];
+        matches!(taaj::receive_until(channel, &mut byte, &mut [], taaj::ticks() + 300), Err(taaj::Error::PeerClosed))
+    });
+    check(ended, "the session with a message too big ended");
+
+    // 2. A Memory object's life channel sent two bytes: the object is
+    // given back, and the sessions are still served.
+    let mut out = [0u8; 16];
+    let length = protocols::swap::Memory { size: mib }.encode(&mut out).unwrap_or(0);
+    let (life, life_theirs) = taaj::channel_create().unwrap_or((0, 0));
+    let memory = ask(service, &out[..length], &[life_theirs]).and_then(answered);
+    check(matches!(memory, Some((0, Some(_)))), "swap memory asked for");
+    let _ = taaj::send(life, &[1, 2], &[]);
+    check(session(service).and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0), "a session after a life channel's message");
+
+    // 3. Pieces of a page, then as many 1 MiB pieces as a session takes:
+    // refused past the limits, every one answered.
+    let many = session(service);
+    let tiny = many.and_then(|many| piece(many, 0, page));
+    check(tiny.is_some_and(|(status, _)| status == 2), "a piece of one page refused");
+    let mut taken = 0;
+    let mut refused = 0;
+    if let Some(many) = many {
+        for key in 1..=80 {
+            match piece(many, key, mib) {
+                Some((0, _)) => taken += 1,
+                Some(_) => refused += 1,
+                None => break,
+            }
+        }
+    }
+    check(taken == 64 && refused == 16, "64 pieces taken in a session, the rest refused");
+
+    // 4. A STORE off a page's start, sent on a session's own pager
+    // channel: refused (swapd says so), and swapd goes on.
+    if let Some(forged) = session(service) {
+        if piece(forged, 1, mib).is_some_and(|(status, _)| status == 0) {
+            let mut store = alloc::vec![0x66u8; abi::pager::HEADER + page as usize];
+            store[..abi::pager::HEADER].copy_from_slice(&abi::pager::encode(abi::pager::STORE, 1, mib - page / 2));
+            let _ = taaj::send(forged.1, &store, &[]);
+        }
+    }
+    check(alive(service), "swapd after an unaligned STORE");
+
+    // 5. Answers nobody waits for: 1100 sessions asked for with the
+    // answer's end closed first. None may stay in swapd's table.
+    for _ in 0..1100 {
+        let (Ok((answer, answer_theirs)), Ok((ours, theirs))) = (taaj::channel_create(), taaj::channel_create()) else { break };
+        let _ = taaj::close(answer);
+        let _ = taaj::close(ours);
+        let mut out = [0u8; 4];
+        let length = protocols::swap::Heap.encode(&mut out).unwrap_or(0);
+        // Sent for certain: a full channel is tried again a tick later
+        // (swapd reads as fast as it can). Not sent, the ends are still
+        // heapswap's, and closed.
+        let mut sent = false;
+        for _ in 0..500 {
+            match taaj::send(service, &out[..length], &[answer_theirs, theirs]) {
+                Ok(()) => {
+                    sent = true;
+                    break;
+                }
+                Err(taaj::Error::QueueFull) => taaj::sleep(1),
+                Err(_) => break,
+            }
+        }
+        if !sent {
+            let _ = taaj::close(answer_theirs);
+            let _ = taaj::close(theirs);
+        }
+    }
+    check(session(service).is_some(), "a session after 1100 answers nobody waited for");
+
+    // 6. A request too big, and one with eight handles.
+    let _ = taaj::send(service, &[1u8; 4000], &[]);
+    let mut eight = Vec::new();
+    for _ in 0..8 {
+        if let Ok((a, b)) = taaj::channel_create() {
+            let _ = taaj::close(a);
+            eight.push(b);
+        }
+    }
+    let _ = taaj::send(service, &[2u8; 9], &eight);
+    check(alive(service), "swapd after a request too big and one with eight handles");
+
+    // 7. Sessions and swap memory until swapd says FULL: it must refuse,
+    // not end.
+    let mut sessions = Vec::new();
+    while let Some(one) = session(service) {
+        sessions.push(one);
+        if sessions.len() > 200 {
+            break;
+        }
+    }
+    let mut objects = 0;
+    for _ in 0..200 {
+        let (life, theirs) = taaj::channel_create().unwrap_or((0, 0));
+        match ask(service, &out[..length], &[theirs]).and_then(answered) {
+            Some((0, Some(memory))) => {
+                objects += 1;
+                let _ = taaj::close(memory);
+                let _ = life; // kept open, not closed: the object lives
+            }
+            _ => {
+                let _ = taaj::close(life);
+                break;
+            }
+        }
+    }
+    let opened = sessions.len();
+    check(opened < 100 && objects <= 64, "sessions and swap memory refused at their limits");
+    check(alive(service), "swapd at its limits");
+    for (channel, pager) in sessions {
+        let _ = taaj::close(channel);
+        let _ = taaj::close(pager);
+    }
+    println!(
+        "heapswap: hostile: {opened} more sessions then FULL, {objects} swap memory objects then FULL; {}",
+        if failed.is_empty() { "swapd answered every step and served the others".into() } else { alloc::format!("FAILED: {}", failed.join("; ")) }
+    );
+    i64::from(!failed.is_empty())
+}
+
+/// The heap's session asked of a channel nobody reads (a swapd that
+/// took the request and never answered): `alloc` must give up after
+/// ANSWER_WAIT, not wait for ever under the heap's lock (k208-1's
+/// review), and the block come from reserved memory.
+fn deaf() -> i64 {
+    let Ok((deaf, unread)) = taaj::channel_create() else { return 1 };
+    taaj::heap_swap_service(deaf);
+    taaj::heap_from_swap(true);
+    let start = taaj::ticks();
+    let mut block: Vec<u8> = Vec::with_capacity(8 << 20);
+    block.resize(8 << 20, 0x3c);
+    let waited = taaj::ticks() - start;
+    let right = block.iter().step_by(4096).all(|&byte| byte == 0x3c);
+    // Asked again: the switch is off now, no second wait.
+    let again = taaj::ticks();
+    let second: Vec<u8> = alloc::vec![1; 8 << 20];
+    let waited_again = taaj::ticks() - again;
+    let _ = taaj::close(unread);
+    println!(
+        "heapswap: deaf: the heap waited {waited} ticks for a swapd that never answered, then {waited_again}; {}; {}",
+        regions(),
+        if right && second[0] == 1 { "every page as written" } else { "pages WRONG" }
+    );
+    i64::from(!(right && (900..=1300).contains(&waited) && waited_again < 100))
 }

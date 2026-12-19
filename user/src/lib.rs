@@ -55,7 +55,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use abi::{call, rights, Error};
-pub use allocator::{heap_free_blocks, heap_from_swap, heap_regions, heap_usage};
+pub use allocator::{heap_free_blocks, heap_from_swap, heap_regions, heap_swap_service, heap_usage};
 
 /// A handle: a number naming an entry in this process's handle table.
 pub type Handle = u64;

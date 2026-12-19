@@ -60,6 +60,9 @@ const PAGER_ZERO: u64 = 2;
 
 /// Whether the heap is to grow from swap (K208): `heap_from_swap`.
 static SWAP_WANTED: AtomicBool = AtomicBool::new(false);
+/// A channel to ask for a session on instead of the registry's "swap"
+/// (0: none): `heap_swap_service`, for tests.
+static SWAP_SERVICE: AtomicU64 = AtomicU64::new(0);
 /// Regions made of swap pieces, and of reserved memory, so far: for
 /// tests and measurements (`heap_regions`).
 static SWAP_PIECES: AtomicU64 = AtomicU64::new(0);
@@ -173,6 +176,10 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
                 swap.session = 0;
                 swap.pager = 0;
             }
+            Err(crate::Error::TimedOut) => {
+                swap.off = true;
+                return None;
+            }
             Err(_) => return None,
             Ok(start) => return Some(start),
         }
@@ -185,7 +192,10 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
 fn given(answer: crate::Handle) -> Result<Option<crate::Handle>, crate::Error> {
     let mut reply = [0u8; 8];
     let mut handles = [0u64; 1];
-    let received = crate::receive(answer, &mut reply, &mut handles);
+    // Not for ever: this waits under the heap's lock, and every thread
+    // that allocates would wait with it (k208-1 review, 6). A swapd that
+    // does not answer in ANSWER_WAIT is TimedOut, and the switch goes off.
+    let received = crate::receive_until(answer, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT);
     let _ = crate::close(answer);
     let (n, count) = received?;
     let handle = (count == 1).then_some(handles[0]);
@@ -203,7 +213,12 @@ fn given(answer: crate::Handle) -> Result<Option<crate::Handle>, crate::Error> {
 /// A heap's session asked of swapd on "swap": (the session, the pager
 /// channel's sending end).
 fn open_session() -> Option<(crate::Handle, crate::Handle)> {
-    let service = crate::services()?.lookup(protocols::swap::NAME).ok()?;
+    // A small buffer for the name: this runs inside `alloc`, on whatever
+    // stack the allocating thread has (k208-1 review).
+    let service = match SWAP_SERVICE.swap(0, Ordering::Relaxed) {
+        0 => crate::services()?.lookup_short(protocols::swap::NAME).ok()?,
+        given => given,
+    };
     let mut message = [0u8; 8];
     let sent = crate::channel_create().and_then(|(answer, answer_theirs)| {
         let (session, session_theirs) = match crate::channel_create() {
@@ -248,6 +263,16 @@ fn add_piece(swap: &mut SwapSession, size: u64) -> Result<*mut u8, crate::Error>
         Err(crate::Error::InvalidArgument) => crate::memory_paged(size, swap.pager, key, true)?,
         made => made?,
     };
+    // Mapped before it is registered: a piece swapd keeps a stretch for
+    // is then never one the heap cannot use (k208-1 review). Nothing
+    // touches it until it is registered.
+    let start = match crate::memory_map(memory, true) {
+        Ok(start) => start,
+        Err(error) => {
+            let _ = crate::close(memory);
+            return Err(error);
+        }
+    };
     let registered = crate::duplicate(memory, abi::rights::WRITE | abi::rights::TRANSFER).and_then(|theirs| {
         let (answer, answer_theirs) = match crate::channel_create() {
             Ok(ends) => ends,
@@ -266,11 +291,16 @@ fn add_piece(swap: &mut SwapSession, size: u64) -> Result<*mut u8, crate::Error>
         }
         given(answer).map(|_| ())
     });
-    let mapped = registered.and_then(|()| crate::memory_map(memory, true));
     // The mapping holds the piece (and swapd its copy): the handle is not
-    // needed again.
+    // needed again. Not registered: not used either.
     let _ = crate::close(memory);
-    mapped
+    match registered {
+        Ok(()) => Ok(start),
+        Err(error) => {
+            let _ = crate::memory_unmap(start);
+            Err(error)
+        }
+    }
 }
 
 // SAFETY: `alloc` returns null or a block of the heap of at least
@@ -316,6 +346,13 @@ unsafe impl GlobalAlloc for UserHeap {
 /// it were off.
 pub fn heap_from_swap(on: bool) {
     SWAP_WANTED.store(on, Ordering::Relaxed);
+}
+
+/// For tests (heapswap's `deaf`): the heap's next session is asked for
+/// on `service` - which it then owns - not on the registry's "swap".
+#[doc(hidden)]
+pub fn heap_swap_service(service: crate::Handle) {
+    SWAP_SERVICE.store(service, Ordering::Relaxed);
 }
 
 /// (regions made of swap pieces, regions of reserved memory, sessions
