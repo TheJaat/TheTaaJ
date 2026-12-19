@@ -1909,6 +1909,15 @@ fn main() -> i64 {
         let several = name == "ahci" && sata_disks(kept[0]) > 1;
         let (chosen, first) = match keeper.take(BOOTED_FROM) {
             Some((data, _)) => (data.first().copied().unwrap_or(0), data.get(1).copied().unwrap_or(0)),
+            // A SATA controller with no disk on it, no other internal
+            // disk, and a USB controller: the stick is the system's disk
+            // whatever the loader knew - an empty controller never is.
+            // Before, with no boot disk named (a start from a CD or the
+            // network), the empty controller was chosen and the stick
+            // served as a plain usb.disk: iommu64-test's usb case on a
+            // q35, whose SATA controller is always there (usb-dma-1,
+            // found by full-1221's night run).
+            None if !recovering && !others && name == "ahci" && usb_controller.is_some() && sata_disks(kept[0]) == 0 => (ON_A_STICK, 0),
             None if recovering || (boot.is_none() && id.is_none()) || !(others || several || usb_controller.is_some()) => (0, 0),
             None => {
                 let mut asked: Vec<Internal> = Vec::new();
