@@ -422,6 +422,7 @@ mod tests {
         let above = adapters(&found);
         assert_eq!(above, ["\\_SB_.PCI0.GFX0"]);
         assert_eq!(adapters(&[String::from("\\_SB_.PCI0.GFX0.LCD0"), String::from("\\_SB_.PCI0.GFX0.LCD1")]), ["\\_SB_.PCI0.GFX0"], "each adapter once");
+        assert!(adapters(&[String::from("LCD0")]).is_empty(), "a name with no scope above it has no adapter");
         assert_eq!(tell_adapter(&mut aml, &above[0], host), Some(Ok(())));
         assert!(matches!(aml.get("\\_SB_.PCI0.GFX0.DOSV"), Some(Object::Integer(4))), "_DOS(0b100): outputs switched by the firmware, brightness not changed by it at a source change");
         assert_eq!(tell_adapter(&mut aml, "\\_SB_.PCI0", host), None, "no _DOS: nothing called");

@@ -116,15 +116,16 @@ pub fn describe(aml: &Interpreter, access: &Access) -> String {
     };
     line.push_str(&format!(" - in {path} at +{offset:#X}"));
     if access.space == aml::space::SYSTEM_MEMORY && length == igd_opregion::SIZE {
-        if let Some(field) = igd_opregion::field_at(offset) {
-            line.push_str(&format!(": {field}"));
-            if offset & !3 == igd_opregion::ASLE + igd_opregion::asle::BCLP {
-                if let Some(level) = access.written.and_then(|v| igd_opregion::bclp_level(v as u32)) {
-                    line.push_str(&format!(", level {level} of 255"));
-                }
+        // Inside a region of the OpRegion's size, so `field_at` always
+        // names it (full-1221-fix-1: its None was never reachable here).
+        let field = igd_opregion::field_at(offset).unwrap_or("past the OpRegion");
+        line.push_str(&format!(": {field}"));
+        if offset & !3 == igd_opregion::ASLE + igd_opregion::asle::BCLP {
+            if let Some(level) = access.written.and_then(|v| igd_opregion::bclp_level(v as u32)) {
+                line.push_str(&format!(", level {level} of 255"));
             }
-            line.push_str(" (as Intel's IGD OpRegion is laid out)");
         }
+        line.push_str(" (as Intel's IGD OpRegion is laid out)");
     }
     line
 }
@@ -279,6 +280,52 @@ mod tests {
         assert_eq!(past, "SystemMemory 0x7F8E2000 (32 bits), a read - in no region the tables declare");
         assert_eq!(region_at(&aml, aml::space::PCI_CONFIG, ASLB), None, "PCI configuration offsets are not addresses");
         assert_eq!(space_name(aml::space::EMBEDDED_CONTROL), "EmbeddedControl");
+    }
+
+    /// Every space by ACPI's name; the OpRegion's other fields, a read of
+    /// BCLP (no level to say), and a region of another size (no fields);
+    /// Noting passes a sleep on (full-1221-fix-1: devices' floor).
+    #[test]
+    fn every_space_and_each_kind_of_access_is_said() {
+        use aml::space::*;
+        for (space, name) in [
+            (SYSTEM_MEMORY, "SystemMemory"),
+            (SYSTEM_IO, "SystemIO"),
+            (PCI_CONFIG, "PCI_Config"),
+            (EMBEDDED_CONTROL, "EmbeddedControl"),
+            (SMBUS, "SMBus"),
+            (CMOS, "SystemCMOS"),
+            (PCI_BAR_TARGET, "PciBarTarget"),
+            (IPMI, "IPMI"),
+            (GPIO, "GeneralPurposeIO"),
+            (GENERIC_SERIAL_BUS, "GenericSerialBus"),
+            (PCC, "PCC"),
+            (0x80, "a vendor's space"),
+        ] {
+            assert_eq!(space_name(space), name);
+        }
+        let aml = intel();
+        let ardy = describe(&aml, &Access { space: SYSTEM_MEMORY, address: ASLB + 0x300, bits: 32, written: None });
+        assert_eq!(ardy, "SystemMemory 0x7F8E0300 (32 bits), a read - in \\_SB_.PCI0.GFX0.IGDM at +0x300: the ASLE mailbox's ARDY (driver ready) (as Intel's IGD OpRegion is laid out)");
+        let bclp = describe(&aml, &Access { space: SYSTEM_MEMORY, address: ASLB + 0x310, bits: 32, written: None });
+        assert!(bclp.ends_with(": the ASLE mailbox's BCLP (the level asked for) (as Intel's IGD OpRegion is laid out)"), "a read: no level - {bclp}");
+        let invalid = describe(&aml, &Access { space: SYSTEM_MEMORY, address: ASLB + 0x310, bits: 32, written: Some(0x40) });
+        assert!(!invalid.contains("level"), "a write without BCLP's valid bit asks for no level - {invalid}");
+        // A region of another size: where, and nothing of the OpRegion's.
+        let region = [vec![0x5B, 0x80], b"SMAL".to_vec(), vec![SYSTEM_IO], int(0x500), int(0x10)].concat();
+        let mut table = b"SSDT\0\0\0\0\x02\0TAAJ  SMALREG".to_vec();
+        table.resize(36, 0);
+        table.push(0x10);
+        table.extend(sized([&b"\\_SB_"[..], &region].concat()));
+        let length = (table.len() as u32).to_le_bytes();
+        table[4..8].copy_from_slice(&length);
+        table[9] = 0u8.wrapping_sub(table.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+        let mut small = Interpreter::new();
+        small.load(&table, &mut Nothing).expect("the made table loads");
+        let io = describe(&small, &Access { space: SYSTEM_IO, address: 0x504, bits: 8, written: Some(1) });
+        assert_eq!(io, "SystemIO 0x504 (8 bits), a write of 0x1 - in \\_SB_.SMAL at +0x4");
+        let mut nothing = Nothing;
+        Noting::new(&mut nothing).sleep(1);
     }
 
     #[test]
