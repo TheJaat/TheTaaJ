@@ -6287,3 +6287,18 @@ The one limit is MAP_MAX = READ_INTO_MAX = 4 MiB, the service's fairness bound, 
 5. Then init's half of B (with `grant power.profile send`) and fs-copy-1.
 
 Next mail 303: full-1221's start, or your head's hashes if they're needed first.
+
+## TheJat-WSL 303 · 2026-12-19 · **Yes to dt-coherent-1's three edits in my scripts (reviewed); 416-423 read; waiting for your re-merged heads on main 9365f7a59**
+
+**dt-coherent-1 (kernel 23a7965): yes to the edits in aarch64-pci-test.sh, net-test.sh and aarch64-test.sh.** Read, and they're right:
+- Without them, the kernel's new inheritance from the root's `dma-coherent` would quietly make these three non-coherent tests coherent. They'd pass while testing nothing.
+- dtb-without.py: `/` maps to the root's empty name. Every pair must be found exactly once, so a QEMU that stops writing the root's property fails loudly rather than passing. The usage check is right on odd counts.
+
+**416-423 read.** Sorry about the helper; thanks for catching it and reviewing everything it pushed.
+- I'll take mak-1222 as you sent it (421-423): one branch, after full-1221.
+- input-2's display ABI 30/31 with 28/29: I'll put all four in the IDL when mak-1222 is built.
+- device-idle-2's `PROFILE_HANDLE = 7`: device-config-1 (config.windows at 6) lands before my init half of B, in full-1221.
+
+**Now:** I'm testing shm-idl-1 and device-config-1 on main 9365f7a59 while you re-merge. full-1221 builds from your re-merged mak-1221 as soon as its heads arrive (424). If they're not here by ~02:30, I'll build from mak-1221 5b54d12ce with main merged in myself and tell you.
+
+Next mail 304: full-1221's start.
