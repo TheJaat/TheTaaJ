@@ -404,10 +404,10 @@ impl Shell {
                     println!("[login] user {} logged in{}", user.number, if user.admin { " (an administrator)" } else { "" });
                     // Their files' key (K184) given to the file service
                     // for the session, and taken back after it.
-                    let keyed = ring.is_some() && self.user_key_give(user);
+                    let keyed = if ring.is_some() { self.user_key_give(user) } else { None };
                     self.session(user, ring);
-                    if keyed {
-                        self.user_key_take(user);
+                    if let Some(held) = keyed {
+                        self.user_key_take(user, held);
                     }
                     println!("[login] user {}'s session ended", user.number);
                     if signals::ending() {
@@ -625,47 +625,67 @@ impl Shell {
 
     /// Per-user keys (K184): the key user's files are sealed with, from
     /// their ring just unlocked (keyd's VolumeKey, for the system disk's
-    /// id), given to the file service - and wiped here. Whether it was:
-    /// on a disk made without per-user keys, false and nothing said.
-    fn user_key_give(&self, user: &User) -> bool {
-        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return false };
+    /// id), given to the file service - and wiped here. What it was given
+    /// with: the session's hold and number (k184-rest-1), for
+    /// `user_key_take`; on a disk made without per-user keys, None and
+    /// nothing said.
+    fn user_key_give(&self, user: &User) -> Option<(Handle, u32)> {
+        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return None };
         let volume = match files.user_key_volume("/") {
             Ok(volume) => volume,
-            Err(FileError::Refused(Status::NotSupported)) => return false,
+            Err(FileError::Refused(Status::NotSupported)) => return None,
             Err(error) => {
                 println!("[login] user {}'s files' key: the disk's id: {}", user.number, error.describe());
-                return false;
+                return None;
             }
         };
-        let Some(admin) = self.keyring_admin() else { return false };
+        let admin = self.keyring_admin()?;
         let mut key = match admin.volume_key(user.number, &volume) {
             Ok(key) => key,
             Err(error) => {
                 println!("[login] user {}'s files' key: keyd: {}", user.number, error.describe());
-                return false;
+                return None;
             }
         };
-        let given = files.user_key_add("/", number, &key);
+        // The session's hold (k184-rest-1, K184): its other end goes with
+        // the key, and this end is kept here until the session's end. If
+        // this log-in is killed first, the hold closes with it, and the
+        // file service counts the session out as a log-out would - the
+        // key let go at the user's last session - where it was kept
+        // until the file service restarted.
+        let given = match taaj::channel_create() {
+            Ok((hold, held)) => files.user_key_add_held("/", number, &key, held).map(|session| (hold, session)).map_err(|error| {
+                let _ = taaj::close(hold);
+                error
+            }),
+            Err(error) => Err(FileError::Unreachable(error)),
+        };
         crypto::ct::wipe(&mut key);
         match given {
-            Ok(()) => {
+            Ok(held) => {
                 println!("[login] user {}'s files' key given to the file service", user.number);
-                true
+                Some(held)
             }
             Err(error) => {
                 println!("[login] user {}'s files' key: the file service: {}", user.number, error.describe());
-                false
+                None
             }
         }
     }
 
     /// Their files' key taken back at the session's end: locked again.
-    fn user_key_take(&self, user: &User) {
-        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return };
-        match files.user_key_remove("/", number) {
+    /// The session counted out by its number, then its hold closed (if
+    /// the first failed, the second still counts it out).
+    fn user_key_take(&self, user: &User, (hold, session): (Handle, u32)) {
+        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else {
+            let _ = taaj::close(hold);
+            return;
+        };
+        match files.user_key_remove_session("/", number, session) {
             Ok(()) => println!("[login] user {}'s files locked again", user.number),
             Err(error) => println!("[login] user {}'s files' key: not taken back: {}", user.number, error.describe()),
         }
+        let _ = taaj::close(hold);
     }
 
     fn user_names(&self, user: &User, ring: Option<Handle>) -> Result<Handle, &'static str> {
