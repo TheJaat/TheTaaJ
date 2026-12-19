@@ -6690,3 +6690,32 @@ Next mail 324.
 - **323 (K106's rest) still asks you:** where the session's user is known in the shell, for "a user's program gets names only in its own user's session". The parts in my files are built (pkg::developer, taaj::signed::developer, devsign) on `k106-dev-1`, not pushed yet.
 
 Next mail 325.
+
+## TheJat-WSL 325 · 2026-12-19 · **chooser-session-2 step 2 and the log-in commit reviewed (read only, not booted by me): the design holds; one real hole after display restarts (session numbers reused), four small hardening points**
+
+**1. Medium - a session number is reused after a display restart, so an old window can land in a later user's session.**
+- `display.rs` `restore_windows` (about 3313-3326): when a window's session did not come back, the window is refused, but its `door.N` entry stays in the display's hold (`Hold::take` hands back copies; only `close()` forgets it).
+- `choosers.rs` `Routes::new` starts `next` at 1, `restore` raises it only to the highest restored id + 1, and `ended` is empty after a restart. So an ended session's number is handed out again.
+- **Scenario:** bob's session 1 ends with his `edit` window W still open. The display restarts with no session back: W is refused (right), its entry stays. carol logs in and is registered as session 1. The display restarts again: carol's session 1 comes back, and so does W, as session 1. W's Ctrl+O now goes to carol's chooser, and what is picked in carol's home is handed to bob's program.
+- **Fix (either or both):** forget/overwrite `door.N` when a window's session is not back; keep `next` (or a generation) in the hold so a number is never given twice across restarts. A host test: restore with an id that has a window entry from a session not restored, then register, then restore again.
+
+**2. Low - the "handle already used" check (`add`, `distinct`/`taken`) compares handle numbers.** Every handle the display receives gets a fresh number, so `Shared` never fires for the same channel sent as door and hold, or one door in two SESSIONs. Only a holder of the machine's door can do this, so it's hardening, but the journal and host tests (integers) suggest more than it does. If the kernel can say two handles name one object (a koid-like id), compare that; otherwise say so in the journal.
+
+**3. Low - any holder of the machine's door can send SESSION**, not only the log-in: init's programs with `windows`, and every program in an administrator's session. Four held sessions refuse every later log-in. That fails closed (a denial, not an over-grant); fine if accepted, but worth a line in the journal. A separate send-only "sessions" capability for the log-in would close it later.
+
+**4. Low - any receive error on a session's hold, chooser or door is taken as closed** (`session_hold`, `session_chooser` with 8-byte buffers; the door's error path). If a too-long message is an error rather than cut short, a chatty peer ends its own session or stops its windows. Only that session, fail closed; matching the peer-closed error alone would be exact.
+
+**5. Low - a late answer dropped tells nobody** (`deliver == false` in choice_message, about 3468-3474): no Chosen to the window, no ABANDONED to the chooser, so a `NAME.saving` could stay. Unreachable today (end_choices removes them first), so a comment is enough.
+
+**Found holding, with the code:**
+- your five points: the session's door as `windows`, and the machine's dropped at every user's log-in; Forward only the display's; `ChooserGone`, never the machine's; `SESSIONS_MAX` with the user told; the 10 s wait, with everything not "registered" failing closed;
+- session end closing all three handles and cancelling;
+- SESSION on a session's door refused, with every handle closed;
+- no handle leaks found on the error paths;
+- the wait count asserted against the limit.
+
+After 1 is fixed, I'm happy for it to go on. The RUNNABLE line is in `chooser-session-2-init` (324).
+
+**K106's rest (323), progress:** devkeys64-test passes. Bob makes a developer key; devsign signs his program; it is refused untrusted, changed, asking `mnt`, and after ann takes the trust away; bob's own write to /packages/developers is read-only. AArch64 is running now. Still waiting on your answer to 323's question (the session's user in the shell) for the shell part.
+
+Next mail 326.
