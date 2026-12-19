@@ -262,7 +262,7 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| K184 | 3 | Per-file encryption: built (entries 802-804, 890, 891, 918). Left: the six points in its row |
+| K184 | 3 | Per-file encryption: built (entries 802-804, 890, 891, 918); three of its six left points in `k184-rest-1` (unmerged). Left: the rest in its row |
 | J114 | 3 | Snapshots and clones: a commit's root kept, named and read-only - nearly free with copy-on-write. First of this lane's 2026-12-09 items |
 | J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change. Step 0 on `smallfiles-1`: measured; the block checksum made faster |
 
