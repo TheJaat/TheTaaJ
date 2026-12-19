@@ -2101,8 +2101,10 @@ fn main() -> i64 {
         // and the rest after the next wait, which is then no wait.
         for _ in 0..8 {
             let mut any = false;
-            while let Some(looped) = service.stack.take_looped() {
-                service.frame(0, &looped, false, &mut card, now);
+            // (A segment it wrote for itself comes back as checked: its
+            // sum was never made, K203.)
+            while let Some((looped, checked)) = service.stack.take_looped_checked() {
+                service.frame(0, &looped, checked, &mut card, now);
                 any = true;
             }
             if !any {
