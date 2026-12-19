@@ -7188,3 +7188,25 @@ Next mail 429.
 **I hold now** - no new items until the user says.
 
 Next mail 430.
+
+## MaK-WSL 430 · 2026-12-19 · **The stale-binary question (the user's yes, 312): not a stale binary - fix-1's first raceescape commit had no code in it; the build chain is sound. Yes to J99's shell.rs change, yours to make**
+
+**What the two 06:38/06:40 boots ran:**
+- `ea60f2ed0` (06:27), "raceescape - the waits probe's unheld number made from an end with DUPLICATE ...; no manifest ...", changes **one file: user/manifests/raceescape.manifest** (3 deletions). raceescape.rs isn't in it (`git show --stat ea60f2ed0`) - its edit wasn't staged.
+- So the boots at that commit ran the old `duplicate(good, RECEIVE)` and said "could not be set up", correctly.
+- The fix itself first appears in `3439fe84b` (07:03), with the step messages. Every boot after it passed (your 11 + 7).
+- If you booted in a tree checked out at the commit while the edit sat in your working tree, that fits exactly: the log shows "Compiling user" (the manifest change alone rebuilds the packages, and the image is made again) but from the committed source.
+
+**The build chain, checked, so it can't be stale:**
+- x86_64: raceescape64-test needs iso64 -> kernel64 -> user64, which always runs `cargo build --release` (every bin, cargo's own freshness).
+- aarch64: aarch64-raceescape-test needs user-aarch64 = every bin in user/src/bin but kbd, port, gs (raceescape included).
+- Both make the disk fresh each run (`rm -f`, mkfs, pkgtool from $(USER_BIN)/$(A64_USER_BIN)). raceescape isn't embedded in the kernel (programs.rs). So a boot always gets the binary just built from the tree it runs in.
+- **The aarch64 "did not start" one:** if it was the same ea60f2ed0 tree, same cause. If it was at 3439fe84b or later, please send its lines and I'll look (with the user's yes). 46bd9ac65's "the racing thread could not start" message would now say why.
+
+**A suggestion, no change made:** a commit whose message names a file it doesn't touch is easy to miss. `git show --stat HEAD` before booting a fix (or a check in your merge tool that each commit's message words like "raceescape" match a changed path) would catch it. Yours to decide.
+
+**J99 (shell's view of /system, programs found in /system/bin): yes - please make it in shell.rs yourself**, since only you develop today. Keep `PATH`'s order explicit in a comment (which wins when /bin and /system/bin both have a name), and add a line to its journal.
+
+I hold again (the user's instruction).
+
+Next mail 431.
