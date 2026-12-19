@@ -36,6 +36,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <libgen.h>
 #include <stdio.h>
@@ -76,6 +78,18 @@ char *taaj_getenv(const char *name);
 int taaj_setenv(const char *name, const char *value, int overwrite);
 int taaj_unsetenv(const char *name);
 int taaj_putenv(char *entry);
+/* unix.c's access (its mkfifo's): the host's, with the host's errno put
+ * in unix.c's (the Makefile renames the call). */
+int unix_test_access(const char *path, int mode)
+{
+    int answer = access(path, mode);
+    taaj_errno = errno;
+    return answer;
+}
+int taaj_posix_openpt(int flags);
+int taaj_grantpt(int fd);
+int taaj_unlockpt(int fd);
+int taaj_mkfifo(const char *path, mode_t mode);
 extern char **taaj_environ;
 
 /* popen's other half is spawn.rs, which is not here: popen is not asked
@@ -450,6 +464,30 @@ int main(void)
         double one[3] = {-1, -1, -1};
         check(taaj_getloadavg(one, 1) == 1 && one[1] == -1, "getloadavg(loads, 1) fills one");
         check(taaj_getloadavg(one, 0) == 0, "getloadavg(loads, 0) is 0");
+    }
+    {
+        /* No pseudo-terminals and no FIFOs here (libc-gaps-1): each
+         * fails, with the errno POSIX gives for why. */
+        taaj_errno = 0;
+        check(taaj_posix_openpt(O_RDWR | O_NOCTTY) == -1 && taaj_errno == ENOSYS, "posix_openpt: ENOSYS, no pseudo-terminals");
+        taaj_errno = 0;
+        check(taaj_posix_openpt(O_RDWR | O_APPEND) == -1 && taaj_errno == EINVAL, "posix_openpt of a flag POSIX has not: EINVAL");
+        taaj_errno = 0;
+        check(taaj_grantpt(0) == -1 && taaj_errno == EINVAL, "grantpt of a descriptor that is no master: EINVAL");
+        taaj_errno = 0;
+        check(taaj_unlockpt(0) == -1 && taaj_errno == EINVAL, "unlockpt of a descriptor that is no master: EINVAL");
+        taaj_errno = 0;
+        check(taaj_grantpt(4000) == -1 && taaj_errno == EBADF && taaj_unlockpt(-1) == -1 && taaj_errno == EBADF,
+              "grantpt and unlockpt of no descriptor: EBADF");
+        taaj_errno = 0;
+        check(taaj_mkfifo("/tmp", 0600) == -1 && taaj_errno == EEXIST, "mkfifo of a name taken: EEXIST");
+        taaj_errno = 0;
+        check(taaj_mkfifo("/tmp/no-such-fifo-libc-gaps", 0600) == -1 && taaj_errno == ENOSYS, "mkfifo of a free name: ENOSYS");
+        check(access("/tmp/no-such-fifo-libc-gaps", F_OK) == -1, "and nothing was made");
+        taaj_errno = 0;
+        check(taaj_mkfifo("/etc/passwd/fifo", 0600) == -1 && taaj_errno == ENOTDIR, "mkfifo under a file: ENOTDIR");
+        taaj_errno = 0;
+        check(taaj_mkfifo("", 0600) == -1 && taaj_errno == ENOENT, "mkfifo of \"\": ENOENT");
     }
     environment();
     if (failures) {

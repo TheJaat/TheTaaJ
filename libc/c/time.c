@@ -706,6 +706,15 @@ time_t mktime(struct tm *t)
     return when;
 }
 
+/* mktime with no zone (not POSIX until 2024, but in every libc): the
+ * same seconds, read as UTC, and the fields put right by gmtime_r. */
+time_t timegm(struct tm *t)
+{
+    time_t when = (time_t)local_seconds(t);
+    gmtime_r(&when, t);
+    return when;
+}
+
 double difftime(time_t end, time_t start)
 {
     return (double)(end - start);

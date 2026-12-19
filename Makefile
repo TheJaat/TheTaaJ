@@ -2758,7 +2758,7 @@ FORMAT_RENAMED = -Dvsnprintf=taaj_vsnprintf -Dsnprintf=taaj_snprintf -Dvsprintf=
 # What unix.c defines, renamed taaj_NAME for its test on the host (its
 # calls to malloc, fprintf and the rest go to the host's).
 UNIX_NAMES = __errno_location basename dirname getopt getopt_long getopt_long_only getloadavg sendmsg recvmsg socketpair scandir alphasort optarg optind opterr optopt environ getenv setenv unsetenv putenv \
-             fnmatch glob globfree popen pclose errno
+             fnmatch glob globfree popen pclose errno posix_openpt grantpt unlockpt mkfifo
 # wide.c's functions, renamed for the host (wide_test.c).
 WIDE_RENAMED = $(foreach f,swprintf vswprintf fwprintf vfwprintf wprintf vwprintf wcscoll wcsxfrm wcstol wcstoul wcstoll \
                  wcstoull wcstod wcstof wcstold fgetwc getwc getwchar fputwc putwc putwchar ungetwc fgetws fputws fwide,-D$(f)=taaj_$(f))
@@ -2839,7 +2839,9 @@ ifeq ($(HAVE_CC),yes)
 	$(LIBC_DIR)/target/host/wide-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/unix.c -o $(LIBC_DIR)/target/host/unix.o
-	objcopy $(foreach name,$(UNIX_NAMES),--redefine-sym $(name)=taaj_$(name)) $(LIBC_DIR)/target/host/unix.o
+	@# access is the host's, wrapped to put its errno where unix.c reads it.
+	objcopy $(foreach name,$(UNIX_NAMES),--redefine-sym $(name)=taaj_$(name)) --redefine-sym access=unix_test_access \
+	    $(LIBC_DIR)/target/host/unix.o
 	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/unix_test.c -o $(LIBC_DIR)/target/host/unix_test.o
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/unix.o $(LIBC_DIR)/target/host/unix_test.o \
 	    -o $(LIBC_DIR)/target/host/unix-test

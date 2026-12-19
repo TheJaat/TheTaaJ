@@ -28,6 +28,7 @@
 #include <sys/uio.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
 #include <sys/wait.h>
@@ -80,6 +81,7 @@ extern uintptr_t __stack_chk_guard;
 #include <langinfo.h>
 #include <sys/param.h>
 #include <sys/times.h>
+#include <pwd.h>
 
 static int checks;
 static int failures;
@@ -4089,6 +4091,93 @@ static void shared_memory(void)
  * at random in the terabyte from 4 GiB (its ASLR self-test checks that
  * range and that the place changes); linked at 4 MiB (user.ld), it is
  * there - with "aslr=off", or built for a fixed address. */
+/* What LLDB needs of the library (libc-gaps-1, from K262's trial
+ * compile): getpeername, the users one by one, timegm, and mkfifo and the
+ * pseudo-terminal calls - which fail here, with POSIX's reasons. */
+static void for_lldb(void)
+{
+    struct tm t;
+    memset(&t, 0, sizeof t);
+    t.tm_year = 126;
+    t.tm_mon = 11;
+    t.tm_mday = 19;
+    t.tm_hour = 12;
+    t.tm_isdst = 1;
+    check(timegm(&t) == 1797681600 && t.tm_isdst == 0 && t.tm_wday == 6 && t.tm_yday == 352,
+          "timegm: 2026-12-19 12:00 UTC, its weekday and day of the year");
+    t.tm_mon = 13; /* February of the next year */
+    t.tm_mday = 29; /* is 1 March */
+    t.tm_hour = -1;
+    check(timegm(&t) == 1803855600 && t.tm_mon == 1 && t.tm_mday == 28 && t.tm_hour == 23 && t.tm_year == 127,
+          "timegm puts fields out of range right");
+
+    setpwent();
+    errno = 0;
+    check(getpwent() == NULL && errno == 0, "getpwent: no users, as getpwnam finds none");
+    endpwent();
+
+    errno = 0;
+    check(mkfifo("welcome", 0600) == -1 && errno == EEXIST, "mkfifo of a name taken: EEXIST");
+    errno = 0;
+    check(mkfifo("clib-fifo", 0600) == -1 && errno == ENOSYS && access("clib-fifo", F_OK) == -1,
+          "mkfifo: ENOSYS, no FIFOs here, and nothing made");
+    errno = 0;
+    check(posix_openpt(O_RDWR | O_NOCTTY) == -1 && errno == ENOSYS, "posix_openpt: ENOSYS, no pseudo-terminals");
+    int file = open("welcome", O_RDONLY);
+    errno = 0;
+    check(file >= 0 && grantpt(file) == -1 && errno == EINVAL && unlockpt(file) == -1 && errno == EINVAL,
+          "grantpt, unlockpt: a file is no master (EINVAL)");
+    errno = 0;
+    check(grantpt(999) == -1 && errno == EBADF, "grantpt of no descriptor: EBADF");
+
+    struct sockaddr_in peer;
+    socklen_t length = sizeof peer;
+    errno = 0;
+    check(getpeername(file, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTSOCK, "getpeername of a file: ENOTSOCK");
+    close(file);
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    if (l < 0)
+        return; /* no network for this program */
+    struct sockaddr_in here;
+    memset(&here, 0, sizeof here);
+    here.sin_family = AF_INET;
+    here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    length = sizeof here;
+    errno = 0;
+    check(getpeername(l, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTCONN, "getpeername of a fresh socket: ENOTCONN");
+    check(bind(l, (struct sockaddr *)&here, sizeof here) == 0 && listen(l, 1) == 0 &&
+              getsockname(l, (struct sockaddr *)&here, &length) == 0,
+          "a listening socket on 127.0.0.1");
+    here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    errno = 0;
+    check(getpeername(l, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTCONN, "getpeername of a listener: ENOTCONN");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(c, (struct sockaddr *)&here, sizeof here) == 0, "connected to it");
+    int a = accept(l, NULL, NULL);
+    memset(&peer, 0, sizeof peer);
+    length = sizeof peer;
+    check(getpeername(c, (struct sockaddr *)&peer, &length) == 0 && length == sizeof peer && peer.sin_family == AF_INET &&
+              peer.sin_port == here.sin_port && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+          "getpeername: the listener's address and port");
+    struct sockaddr_in mine;
+    socklen_t mine_length = sizeof mine;
+    length = sizeof peer;
+    check(a >= 0 && getsockname(c, (struct sockaddr *)&mine, &mine_length) == 0 &&
+              getpeername(a, (struct sockaddr *)&peer, &length) == 0 && peer.sin_port == mine.sin_port &&
+              peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+          "and the accepted end's: the connecting port");
+    close(a);
+    close(c);
+    close(l);
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&peer, 0, sizeof peer);
+    length = sizeof peer;
+    check(u >= 0 && connect(u, (struct sockaddr *)&here, sizeof here) == 0 &&
+              getpeername(u, (struct sockaddr *)&peer, &length) == 0 && peer.sin_port == here.sin_port,
+          "getpeername of a connected datagram socket: where it was connected");
+    close(u);
+}
+
 int main(int argc, char **argv);
 
 static void placement(void)
@@ -4157,6 +4246,7 @@ int main(int argc, char **argv)
     child_signals();
     masked_wait_race();
     shared_memory();
+    for_lldb();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

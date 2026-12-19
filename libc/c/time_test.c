@@ -21,6 +21,7 @@
 
 struct tm *taaj_localtime_r(const time_t *when, struct tm *out);
 time_t taaj_mktime(struct tm *t);
+time_t taaj_timegm(struct tm *t);
 void taaj_tzset(void);
 size_t taaj_strftime(char *to, size_t size, const char *format, const struct tm *t);
 extern char *taaj_tzname[2];
@@ -194,6 +195,39 @@ static void spoiled(const char *from)
     unlink(path);
 }
 
+/* timegm (libc-gaps-1) against glibc's: fields out of range both ways,
+ * years 1700 to 2300, and tm_isdst anything - ignored, in any TZ (set
+ * to one with daylight time, which timegm must not look at). */
+static void timegm_against_host(void)
+{
+    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+    tzset();
+    taaj_tzset();
+    for (int round = 0; round < 200000; round++) {
+        struct tm t;
+        memset(&t, 0, sizeof t);
+        t.tm_year = (int)(next() % 600) - 200;
+        t.tm_mon = (int)(next() % 40) - 14;
+        t.tm_mday = (int)(next() % 80) - 20;
+        t.tm_hour = (int)(next() % 60) - 15;
+        t.tm_min = (int)(next() % 200) - 70;
+        t.tm_sec = (int)(next() % 200) - 70;
+        t.tm_isdst = (int)(next() % 3) - 1;
+        t.tm_wday = 9;
+        t.tm_yday = 999;
+        struct tm o = t;
+        time_t mine = taaj_timegm(&o), host = timegm(&t);
+        checks++;
+        if (mine != host || !same_tm(&o, &t)) {
+            char what[160];
+            snprintf(what, sizeof what, "timegm of %d-%d-%d %d:%d:%d: %lld, the host's %lld", t.tm_year, t.tm_mon, t.tm_mday,
+                     t.tm_hour, t.tm_min, t.tm_sec, (long long)mine, (long long)host);
+            fail("timegm", what);
+        }
+    }
+    unsetenv("TZ");
+}
+
 int main(void)
 {
     static const char *const zones[] = {
@@ -235,6 +269,7 @@ int main(void)
         zone_file(files[i]);
     spoiled("/usr/share/zoneinfo/America/New_York");
     spoiled("/usr/share/zoneinfo/Europe/Dublin");
+    timegm_against_host();
     if (failures) {
         printf("time: %ld of %ld checks differ from the host's\n", failures, checks);
         return 1;

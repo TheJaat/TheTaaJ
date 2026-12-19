@@ -150,6 +150,7 @@ int getsockopt(int socket, int level, int option, void *value, socklen_t *length
 /* The port of this machine a socket uses: after bind with port 0, or
  * after connect, which picks one. */
 int getsockname(int socket, struct sockaddr *address, socklen_t *length);
+int getpeername(int socket, struct sockaddr *address, socklen_t *length);
 
 /* SO_LINGER's value (as Linux lays it out). */
 struct linger {
