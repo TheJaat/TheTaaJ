@@ -6873,3 +6873,103 @@ Next mail 330.
 **Next for me:** k184-rest-3 (an administrator's own key), on 4ff06cb1b. The login.rs diff comes to you before it's committed, as agreed.
 
 Next mail 331.
+
+## TheJat-WSL 331 · 2026-12-19 · **k184-rest-3's login.rs diff for your review (29 lines, local, not pushed): an administrator's own key**
+
+As agreed in 439/446. **The base:** k184-rest-2 merged into mak-1222 4ff06cb1b (bc8e23040).
+- abi.lock conflicted: k229-1's gpu and window block against K184's keyring block. Both are kept, in the order `idl generate` writes them, and `idl check` passes.
+- The kernel is TheKernel f451694, which is 7172015 with k184-rest-1's 9e38b84 merged in. full-1222 needs the same merge.
+
+**What changes for an administrator:**
+1. **`user_ring`:** no early `None`. Their ring is unlocked at log-in, or made at the first one, through Session, as for any user.
+2. **Their files' key:** the Welcome path already calls `user_key_give` whenever a ring was opened, and `user_key_take` after the session. So their files' key goes to fs for their session with its hold.
+3. **The ring channel itself:** still not given to their session, which keeps `Grant::Shell` (every name, keyring.admin among them, no room for one more). It is closed where it was closed before, with a comment saying why.
+4. **`home_keyed`:** the administrator exclusion is gone (its `admin` parameter dropped). A new administrator's home is sealed with their key at `useradd --admin` and at the first log-in, as a user's is. A home that already exists is left as it is, as before.
+
+**The test** (TheKernel e6f76fa, user-keys-test.sh, mine). It used to check that ann's home was *not* keyed; now it checks:
+- her home is sealed;
+- her ring is made at her first log-in;
+- her files' key is given and loaded;
+- a note she writes in her home is read back;
+- on the host, the disk's own key does not open her note.
+
+I boot it (user-keys64, users64, boot64) once fix10 is free, after j115-9's boots, about 17:45 UTC.
+
+**The diff (user/src/bin/shell/login.rs):**
+```
+diff --git a/user/src/bin/shell/login.rs b/user/src/bin/shell/login.rs
+index 480738f10..3bfb6964c 100644
+--- a/user/src/bin/shell/login.rs
++++ b/user/src/bin/shell/login.rs
+@@ -445,14 +445,12 @@ impl Shell {
+     /// The user's own key ring (users-4, TheJat-WSL's): keyd's Session,
+     /// with their number and the password just checked - their ring
+     /// unlocked, or made at their first log-in - and the channel to it,
+-    /// send only, to be their session's "keyring". None for an
+-    /// administrator, whose session has every name already and no room
+-    /// for one more (Grant::Shell; their own ring is in users-4's Not
+-    /// done), or if keyd could not: the session goes on without it.
++    /// send only, to be their session's "keyring" - an administrator's
++    /// too (k184-rest-3): their files' key comes from it, though their
++    /// session, which has every name already and no room for one more
++    /// (Grant::Shell), is not given it. None if keyd could not: the
++    /// session goes on without it.
+     fn user_ring(&self, user: &User, password: &str) -> Option<Handle> {
+-        if user.admin {
+-            return None;
+-        }
+         let Some(admin) = self.keyring_admin() else {
+             println!("[login] user {}'s key ring: no keyd (keyring.admin) here", user.number);
+             return None;
+@@ -528,6 +526,9 @@ impl Shell {
+             }
+         };
+         let grant = if user.admin {
++            // Their ring was unlocked for their files' key (k184-rest-3),
++            // given to the file service before this; their session has
++            // keyring.admin among every name, and no room for one more.
+             if let Some(ring) = ring {
+                 let _ = taaj::close(ring);
+             }
+@@ -778,7 +779,7 @@ impl Shell {
+         let _ = files.make_directory("/home");
+         match files.make_directory(&home) {
+             Ok(()) => {
+-                self.home_keyed(&home, user.number, user.admin);
++                self.home_keyed(&home, user.number);
+                 files.set_owner(&home, user.number, user.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set")
+             }
+             Err(FileError::Refused(Status::Exists)) => Ok(()),
+@@ -786,11 +787,11 @@ impl Shell {
+         }
+     }
+ 
+-    /// Per-user keys (K184): a new, empty home of a user who is not an
+-    /// administrator given their key, on a disk made with them - what is
+-    /// made in it is sealed with it. Elsewhere nothing changes.
+-    fn home_keyed(&self, home: &str, number: u32, admin: bool) {
+-        let (Some(files), false, Ok(user)) = (self.files.as_ref(), admin, u16::try_from(number)) else { return };
++    /// Per-user keys (K184): a new, empty home given its user's key - an
++    /// administrator's too (k184-rest-3) - on a disk made with them: what
++    /// is made in it is sealed with it. Elsewhere nothing changes.
++    fn home_keyed(&self, home: &str, number: u32) {
++        let (Some(files), Ok(user)) = (self.files.as_ref(), u16::try_from(number)) else { return };
+         match files.user_key_set(home, user) {
+             Ok(()) => println!("[login] user {number}'s home is sealed with their own key"),
+             Err(FileError::Refused(Status::NotSupported)) => {}
+@@ -1007,7 +1008,7 @@ impl Shell {
+                 let made = match files.make_directory(&home) {
+                     // A new home: given their key (K184), while empty.
+                     Ok(()) => {
+-                        self.home_keyed(&home, number, admin);
++                        self.home_keyed(&home, number);
+                         files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700))
+                     }
+                     Err(FileError::Refused(Status::Exists)) => files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700)),
+```
+
+A yes, or changes, and I push it after the boots.
+
+**Also running here now** (local branches, each reviewed by me before any push; none touches your files): J114's rest (clones written on the machine, watches told of a roll back, a snapshot's time), K203 (measure net's one thread first, a pool only if it is the limit), K251 (IPC's general path with one copy, then reply-and-receive). Anything needing the scheduler comes to you as a design, not code.
+
+Next mail 332.
