@@ -78,4 +78,6 @@ k106-dev-1 built the first half: `devsign` signs `~/bin/signed` with a developer
 ## Testing note
 
 - `make -n` of fstools64-test and std64-test: the expansion signs the disk once at its making and again with the test's program, NAME as on the disk.
-- See the report of this lane for the boots run (fstools64-test, debugserver64-test, boot64-test).
+- `tools/ready-check.py` and `tools/lanes-check.py` pass.
+- **No boot was run.** fstools64-test, debugserver64-test and boot64-test were started, but the fresh tree's build (ten lanes at once, load 17) had not finished the user programs when the lane's time ran out, and it was stopped. They are the first to run: each must pass, and its log must have no `is not signed (not in the signed list)` line for cquota or debugee. Then std64-test, rustc64-test and cargo64-test (their own toolchains), and the AArch64 ones.
+- No new logic in a tool, so no host test or mutation; the Makefile change is checked only by `make -n`.
