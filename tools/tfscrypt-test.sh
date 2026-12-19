@@ -270,7 +270,7 @@ echo "Booting $ARCH on two CPUs: mkvol makes an encrypted volume on a blank disk
 EXTRA="$NEW" boot "$LOG5" "see:[shell],ready see:[keyd],ready $(names 'keyring unlock < pass') ret see~~:keyring:,unlocked \
 $(names 'mkvol install.disk.2 --erase-target') ret ~ $(names 'mkvol install.disk.2 --encrypt --recovery') ret ~ $(names 'mkvol install.disk.2 --encrypt --recovery --erase-target') ret ~ \
 $(names 'ls /mnt') ret ~ $(names 'ls /mnt/disk.2') ret ~ $(names 'write /mnt/disk.2/made.txt made by mkvol and sealed') ret ~ \
-$(names 'cat /mnt/disk.2/made.txt') ret ~ $(names 'mkvol install.disk.2 --erase-target') ret ~ $(names 'echo == end ==') ret ~"
+$(names 'cat /mnt/disk.2/made.txt') ret ~ $(names 'mkvol install.disk.2 --encrypt --erase-target') ret ~ $(names 'echo == end ==') ret ~"
 stopped "$LOG5"
 has "$LOG5" '^== end ==$' "the mkvol boot's steps did not all run"
 has "$LOG5" '^mkvol: install\.disk\.2 \(16 MiB\) would become an encrypted TaajFS volume, its key keyd.s \(keyd-volume\), with a recovery key, the whole disk; nothing written' "mkvol without --erase-target did not say what it would do"
