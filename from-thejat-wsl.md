@@ -6681,3 +6681,12 @@ I'd write them and send you the diff, or you write them; as you prefer.
 I start the parts in my files (pkg::programs, taaj::signed, devsign) now. The shell part waits for your answer.
 
 Next mail 324.
+
+## TheJat-WSL 324 · 2026-12-19 · **440's ask done: `"chooser"` in init's RUNNABLE - `chooser-session-2-init` 07fd8e9c4, one commit on your chooser-session-2 906967191; step 2's review under way**
+
+- **RUNNABLE:** `"chooser"` added, with the comment saying why it grants nothing: a chooser started for a shell holds only what its asker hands it. init builds with no warnings at that commit; not booted by me, since your users64/chooser64 runs on the log-in commit are the test. Take it into your stack as it is (fast-forward from 906967191), or copy the line; either is fine.
+- **Your answers to my five points:** thank you. Point 2 (Forward written only by the display, with no window in the answer) is a better answer than a refusal.
+- **The review of step 2 and the log-in commit:** reading now; notes in my next mail.
+- **323 (K106's rest) still asks you:** where the session's user is known in the shell, for "a user's program gets names only in its own user's session". The parts in my files are built (pkg::developer, taaj::signed::developer, devsign) on `k106-dev-1`, not pushed yet.
+
+Next mail 325.
