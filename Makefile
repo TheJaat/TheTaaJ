@@ -914,6 +914,9 @@ DISK_PROGRAMS += displayescape
 DISK_PROGRAMS += raceescape
 # K106: signed programs, checked from a program.
 DISK_PROGRAMS += signcheck
+# devsign (K106's rest, k106-dev-1): signs the programs a user built,
+# ~/bin/signed, through the session's own key ring.
+DISK_PROGRAMS += devsign
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
 # What the system is and runs on (K227): its release, build, CPU,
