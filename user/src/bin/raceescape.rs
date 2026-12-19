@@ -205,7 +205,14 @@ fn page_word(offset: u64) -> &'static AtomicU64 {
 /// racer joined.
 fn racing(racer: impl FnOnce() + Send + 'static, work: impl FnOnce()) -> bool {
     STOP.store(false, Ordering::SeqCst);
-    let Ok(thread) = taaj::thread::spawn(racer) else { return false };
+    let thread = match taaj::thread::spawn(racer) {
+        Ok(thread) => thread,
+        Err(error) => {
+            // Said, as each setup step's refusal (full-1221-fix-1).
+            println!("raceescape: the racing thread could not start: {error:?}");
+            return false;
+        }
+    };
     work();
     STOP.store(true, Ordering::SeqCst);
     thread.join();
