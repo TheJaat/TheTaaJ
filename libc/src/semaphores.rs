@@ -6,14 +6,19 @@
 //! a memory object two programs map (`sem_init`'s `pshared`) is woken
 //! by either, and one in a program's own memory is its own, as before.
 //!
-//! Named semaphores (`sem_open`) would need a name every process can
-//! find: ENOSYS until something keeps such names.
+//! Named semaphores (`sem_open`, semopen-1): the name's checks, the
+//! flags, this process's table of open names and the creator's "ready"
+//! handshake are built (named.rs, host-tested); the memory a name stands
+//! for comes from one seam, `shm_object`, which says ENOSYS until
+//! TheJat-WSL's `/shm` (fs's SHM_OPEN, libc's shm_open and
+//! mmap(MAP_SHARED) - agreed in their mail 292) is there.
 
 use core::ffi::{c_char, c_int, c_uint};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::descriptors::fail;
-use crate::errno::{EAGAIN, EBUSY, EINVAL, ENOSYS, EOVERFLOW, ETIMEDOUT};
+use crate::errno::{EAGAIN, EBUSY, EEXIST, EINVAL, EMFILE, ENAMETOOLONG, ENOSYS, EOVERFLOW, ETIMEDOUT};
+use crate::named::{self, NameError, TableError};
 use crate::threads::{ns_at_realtime, pthread_testcancel, Timespec};
 
 /// The most a semaphore counts to: SEM_VALUE_MAX.
@@ -140,20 +145,191 @@ pub unsafe extern "C" fn sem_getvalue(sem: *mut Semaphore, value: *mut c_int) ->
     0
 }
 
-#[no_mangle]
-pub extern "C" fn sem_open(_name: *const c_char, _flags: c_int) -> *mut Semaphore {
-    crate::errno::errno.store(ENOSYS, Ordering::Relaxed);
-    core::ptr::null_mut() // SEM_FAILED
+// ---- named semaphores (semopen-1) --------------------------------------
+
+// named.rs's Object begins as a sem_t: what sem_open returns is used by
+// sem_wait and the rest as any other semaphore.
+const _: () = assert!(core::mem::size_of::<Semaphore>() == 8 && named::OBJECT_SIZE >= 8);
+
+/// The names this process has open (named::Table), under `NAMES_LOCK`.
+struct Names(core::cell::UnsafeCell<named::Table<NAMES_MOST>>);
+// SAFETY: reached only with NAMES_LOCK held (`with_names`).
+unsafe impl Sync for Names {}
+/// How many names one process may have open at once: Linux has no such
+/// limit, but a program with more than this many named semaphores is
+/// rare - EMFILE past it.
+const NAMES_MOST: usize = 32;
+static NAMES: Names = Names(core::cell::UnsafeCell::new(named::Table::new()));
+
+struct NamesLock(core::cell::UnsafeCell<crate::threads::PthreadMutex>);
+// SAFETY: a mutex, made to be shared; reached only through lock/unlock.
+unsafe impl Sync for NamesLock {}
+static NAMES_LOCK: NamesLock = NamesLock(core::cell::UnsafeCell::new(crate::threads::PthreadMutex::new()));
+
+/// `f` with the table, the lock held: two threads opening one name at
+/// once map it once, and the second gets the first's address.
+fn with_names<R>(f: impl FnOnce(&mut named::Table<NAMES_MOST>) -> R) -> R {
+    // SAFETY: a mutex made by PthreadMutex::new, never destroyed.
+    unsafe { crate::threads::pthread_mutex_lock(NAMES_LOCK.0.get()) };
+    // SAFETY: the lock is held, so this is the table's only reference.
+    let result = f(unsafe { &mut *NAMES.0.get() });
+    // SAFETY: held by this thread, just above.
+    unsafe { crate::threads::pthread_mutex_unlock(NAMES_LOCK.0.get()) };
+    result
 }
 
-#[no_mangle]
-pub extern "C" fn sem_close(_sem: *mut Semaphore) -> c_int {
-    fail(ENOSYS)
+/// The one place a name becomes memory: `name`'s object in `/shm` (the
+/// part after its '/'), made if `create` - and only if it isn't there
+/// when `exclusive` (EEXIST) - `size` bytes, mapped shared, read and
+/// write. Ok((address, made here)). ENOENT for a name not there without
+/// `create`.
+///
+/// ENOSYS until TheJat-WSL's `/shm` is there: then this is
+/// `shm_open("/name", O_RDWR | (create ? O_CREAT : 0) | (exclusive ?
+/// O_EXCL : 0), 0600)`, `ftruncate(fd, size)` when it made it (O_EXCL
+/// tells: a creator that raced another sees EEXIST and opens again
+/// without O_CREAT), `mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+/// fd, 0)`, `close(fd)` - "made here" being the O_EXCL open's success.
+fn shm_object(_name: &[u8], _create: bool, _exclusive: bool, _size: usize) -> Result<(*mut u8, bool), c_int> {
+    Err(ENOSYS)
 }
 
+/// A named semaphore's memory given back (`munmap(address, size)` with
+/// `/shm`); nothing to do before it, as nothing is ever mapped.
+fn shm_unmap(_address: *mut u8, _size: usize) {}
+
+/// The name taken out of `/shm` (`shm_unlink`): ENOSYS until it is
+/// there.
+fn shm_unlink(_name: &[u8]) -> Result<(), c_int> {
+    Err(ENOSYS)
+}
+
+/// A C string's bytes, without its NUL, read no further than a name may
+/// be (with its '/' and one more, to tell "too long"). None for null.
+///
+/// # Safety
+/// `name` is null or a NUL-terminated string.
+unsafe fn name_bytes<'a>(name: *const c_char) -> Option<&'a [u8]> {
+    if name.is_null() {
+        return None;
+    }
+    let most = named::NAME_LONGEST + 2;
+    let mut length = 0;
+    // SAFETY: the caller's promise: readable up to and with its NUL, and
+    // the loop stops at the NUL or `most`, whichever comes first.
+    while length < most && unsafe { *name.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: as above: `length` bytes were just read.
+    Some(unsafe { core::slice::from_raw_parts(name.cast::<u8>(), length) })
+}
+
+fn name_errno(error: NameError) -> c_int {
+    match error {
+        NameError::Invalid => EINVAL,
+        NameError::TooLong => ENAMETOOLONG,
+    }
+}
+
+fn table_errno(error: TableError) -> c_int {
+    match error {
+        TableError::Full | TableError::TooManyOpens => EMFILE,
+        TableError::NotOurs => EINVAL,
+    }
+}
+
+/// The futex calls the handshake uses: the shared ones (K211), since
+/// the creator and its openers are different programs.
+struct SharedWaits;
+
+impl named::Waits for SharedWaits {
+    fn wait(&self, word: &AtomicU32, expected: u32, deadline: u64) {
+        let _ = taaj::futex_wait_shared_once(word, expected, deadline);
+    }
+    fn wake_all(&self, word: &AtomicU32) {
+        taaj::futex_wake_shared(word, u32::MAX);
+    }
+    fn now(&self) -> u64 {
+        taaj::monotonic_ns()
+    }
+}
+
+/// sem_open(name, flags) or sem_open(name, flags, mode, value) - C's is
+/// variadic. Taken here as four fixed arguments: on every ABI TheTaaJ
+/// builds for (System V x86-64, AAPCS64, RISC-V and LoongArch LP64) an
+/// integer passed through `...` is in the same register a named one
+/// would be, and `mode` and `value` are read only with O_CREAT, when
+/// the caller passed them. `mode` waits for `/shm` (its permission).
+///
+/// # Safety
+/// `name` is null or a NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn sem_unlink(_name: *const c_char) -> c_int {
-    fail(ENOSYS)
+pub unsafe extern "C" fn sem_open(name: *const c_char, flags: c_int, _mode: c_uint, value: c_uint) -> *mut Semaphore {
+    let failed = |error: c_int| {
+        crate::errno::errno.store(error, Ordering::Relaxed);
+        core::ptr::null_mut() // SEM_FAILED
+    };
+    // SAFETY: the caller's promise.
+    let Some(bytes) = (unsafe { name_bytes(name) }) else { return failed(EINVAL) };
+    let name = match named::check_name(bytes) {
+        Ok(name) => name,
+        Err(error) => return failed(name_errno(error)),
+    };
+    let Ok(asked) = named::asked(flags, value) else { return failed(EINVAL) };
+    let opened = with_names(|names| -> Result<*mut Semaphore, c_int> {
+        if asked.exclusive && names.has(name) {
+            return Err(EEXIST);
+        }
+        if let Some(address) = names.open_again(name).map_err(table_errno)? {
+            return Ok(address as *mut Semaphore);
+        }
+        if !names.has_room() {
+            return Err(EMFILE);
+        }
+        let (memory, made) = shm_object(name, asked.create, asked.exclusive, named::OBJECT_SIZE)?;
+        // SAFETY: shm_object mapped OBJECT_SIZE bytes, shared, writable,
+        // aligned to a page.
+        let object = unsafe { &*memory.cast::<named::Object>() };
+        if made {
+            named::publish(object, asked.value, &SharedWaits);
+        } else if named::await_ready(object, &SharedWaits, named::READY_PATIENCE_NS).is_err() {
+            shm_unmap(memory, named::OBJECT_SIZE);
+            return Err(EAGAIN);
+        }
+        if let Err(error) = names.insert(name, memory as usize) {
+            shm_unmap(memory, named::OBJECT_SIZE);
+            return Err(table_errno(error));
+        }
+        Ok(memory.cast())
+    });
+    opened.unwrap_or_else(failed)
+}
+
+/// One close of a semaphore sem_open gave: unmapped at its last.
+#[no_mangle]
+pub extern "C" fn sem_close(sem: *mut Semaphore) -> c_int {
+    match with_names(|names| names.close(sem as usize)) {
+        Ok(Some(address)) => {
+            shm_unmap(address as *mut u8, named::OBJECT_SIZE);
+            0
+        }
+        Ok(None) => 0,
+        Err(error) => fail(table_errno(error)),
+    }
+}
+
+/// The name removed: programs that have it open keep it.
+///
+/// # Safety
+/// `name` is null or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn sem_unlink(name: *const c_char) -> c_int {
+    // SAFETY: the caller's promise.
+    let Some(bytes) = (unsafe { name_bytes(name) }) else { return fail(EINVAL) };
+    match named::check_name(bytes) {
+        Ok(name) => shm_unlink(name).map_or_else(fail, |()| 0),
+        Err(error) => fail(name_errno(error)),
+    }
 }
 
 // ---- barriers -------------------------------------------------------

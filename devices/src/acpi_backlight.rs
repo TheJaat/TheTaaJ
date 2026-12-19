@@ -11,11 +11,18 @@
 //!
 //! The brightness keys come as a Notify on the output device - or, on
 //! some machines, on the adapter above it (B.7): 0x85 cycle, 0x86 up,
-//! 0x87 down (0x88 "zero" and 0x89 "display off" are not acted on: a
-//! key that blanks the panel with no way back on the same key is worse
-//! than one that does nothing). As Linux does, the level now is read
+//! 0x87 down, 0x88 zero brightness, 0x89 display off. 0x88 and 0x89 are
+//! taken (so nothing else misreads them) but only said, not acted on
+//! (backlight-2): a key that blanks the panel with no way back on the
+//! same key is worse than one that does nothing, and what "zero" means
+//! differs between firmwares. As Linux does, the level now is read
 //! (`_BQC`) before stepping, so a firmware that moved it itself is
 //! stepped from where it is, not from where power last put it.
+//!
+//! At start the adapter is told by `_DOS` (B.4.1) that the operating
+//! system sets the panel's brightness at a change of power source
+//! (`DOS_ARGUMENT`), and power applies `_BCL`'s two defaults itself at
+//! such a change, unless the user has moved the brightness (backlight-2).
 
 use alloc::format;
 use alloc::string::String;
@@ -26,6 +33,38 @@ use aml::{Host, Interpreter, Object};
 pub const CYCLE: u64 = 0x85;
 pub const UP: u64 = 0x86;
 pub const DOWN: u64 = 0x87;
+pub const ZERO: u64 = 0x88;
+pub const OFF: u64 = 0x89;
+
+/// `_DOS`'s argument (ACPI 6.5, B.4.1). Bits 1:0 = 0: the firmware
+/// switches outputs itself on its display-switch key, as it does with no
+/// operating system - power has no output switching to offer instead.
+/// Bit 2 = 1: the firmware does not change the panel's brightness when
+/// the power source changes - power applies `_BCL`'s defaults itself
+/// (`default_after_change`), so the two would otherwise fight. Linux's
+/// acpi_video writes the same bits (`acpi_video_bus_DOS(video, 0, 1)`)
+/// on firmware made for Windows 8 and later, which is every laptop this
+/// is for.
+pub const DOS_ARGUMENT: u64 = 0b100;
+
+/// What a brightness Notify asks (B.7): a step, or 0x88 / 0x89 - taken
+/// from the list, said, not acted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Step(Press),
+    Zero,
+    Off,
+}
+
+impl Asked {
+    pub fn from_notify(value: u64) -> Option<Asked> {
+        match value {
+            ZERO => Some(Asked::Zero),
+            OFF => Some(Asked::Off),
+            _ => Press::from_notify(value).map(Asked::Step),
+        }
+    }
+}
 
 /// What `set` says of a level `_BCL` does not list.
 pub const NOT_LISTED: &str = "a level _BCL does not list";
@@ -102,6 +141,14 @@ impl Levels {
         next.filter(|&n| n != now || (press == Press::Cycle && first != last))
     }
 
+    /// The level for a source: `on_battery`'s or `on_mains`' default, or
+    /// - firmware lists defaults that are not among the levels - the
+    /// nearest listed level (the brighter of two as near: readable).
+    pub fn default_for(&self, on_battery: bool) -> Option<u64> {
+        let wanted = if on_battery { self.on_battery } else { self.on_mains };
+        self.levels.iter().copied().min_by_key(|&l| (l.abs_diff(wanted), u64::MAX - l))
+    }
+
     /// Whether `level` is one `_BCM` may be given.
     pub fn has(&self, level: u64) -> bool {
         self.levels.binary_search(&level).is_ok()
@@ -114,6 +161,39 @@ impl Levels {
             _ => String::from("none"),
         }
     }
+}
+
+/// The level to set at a change of power source (backlight-2): `now`
+/// the source now (true: the battery), `before` the source known before.
+/// None - leave it - unless the source was known and changed, and the
+/// user has not moved this panel's brightness: a first look at the
+/// source (at start) keeps the level the firmware started with, and a
+/// level the user chose is theirs until power starts again.
+pub fn default_after_change(levels: &Levels, before: Option<bool>, now: bool, user_moved: bool) -> Option<u64> {
+    if user_moved || before != Some(!now) {
+        return None;
+    }
+    levels.default_for(now)
+}
+
+/// The adapters above `outputs`, each once: where `_DOS` is.
+pub fn adapters(outputs: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for output in outputs {
+        if let Some((parent, _)) = output.rsplit_once('.') {
+            if !found.iter().any(|f| f == parent) {
+                found.push(String::from(parent));
+            }
+        }
+    }
+    found
+}
+
+/// `_DOS(DOS_ARGUMENT)` on `adapter`: None if it has no `_DOS`.
+pub fn tell_adapter(aml: &mut Interpreter, adapter: &str, host: &mut dyn Host) -> Option<Result<(), aml::Error>> {
+    let method = format!("{adapter}._DOS");
+    aml.get(&method)?;
+    Some(aml.evaluate(&method, &[Object::Integer(DOS_ARGUMENT)], host).map(|_| ()))
 }
 
 /// Every output device with both `_BCL` and `_BCM` - a panel whose
@@ -162,10 +242,10 @@ pub fn set(aml: &mut Interpreter, path: &str, levels: &Levels, level: u64, host:
 /// other one (the processors' are `acpi_notify::take`'s, after this):
 /// each with the output it is for. A Notify on an adapter goes to every
 /// output under it that has levels, in `outputs`' order.
-pub fn take(notified: &mut Vec<(String, u64)>, outputs: &[String]) -> Vec<(String, Press)> {
+pub fn take(notified: &mut Vec<(String, u64)>, outputs: &[String]) -> Vec<(String, Asked)> {
     let mut asked = Vec::new();
     notified.retain(|(path, value)| {
-        let Some(press) = Press::from_notify(*value) else { return true };
+        let Some(press) = Asked::from_notify(*value) else { return true };
         let mut hit = false;
         for output in outputs {
             let parent = output.rsplit_once('.').map_or("", |(p, _)| p);
@@ -285,7 +365,9 @@ mod tests {
             ],
         );
         let outside = device("DD02", &[name("_ADR", int(0x100))]);
-        let gfx = device("GFX0", &[name("_ADR", int(0x0002_0000)), lcd, outside]);
+        // _DOS stores its argument in DOSV, for the test to read.
+        let dos = method("_DOS", 1, [vec![0x70, 0x68], b"DOSV".to_vec()].concat());
+        let gfx = device("GFX0", &[name("_ADR", int(0x0002_0000)), name("DOSV", int(0xFF)), dos, lcd, outside]);
         let pci = device("PCI0", &[gfx]);
         let up = method("UPKY", 0, notify(b"\\/\x04_SB_PCI0GFX0LCD0", UP as u8));
         let adapter = method("ADKY", 0, notify(b"\\/\x03_SB_PCI0GFX0", DOWN as u8));
@@ -333,6 +415,51 @@ mod tests {
     }
 
     #[test]
+    fn the_adapter_is_told_by_dos_that_the_system_sets_the_brightness() {
+        let mut aml = laptop();
+        let host = &mut Nothing;
+        let found = outputs(&aml);
+        let above = adapters(&found);
+        assert_eq!(above, ["\\_SB_.PCI0.GFX0"]);
+        assert_eq!(adapters(&[String::from("\\_SB_.PCI0.GFX0.LCD0"), String::from("\\_SB_.PCI0.GFX0.LCD1")]), ["\\_SB_.PCI0.GFX0"], "each adapter once");
+        assert_eq!(tell_adapter(&mut aml, &above[0], host), Some(Ok(())));
+        assert!(matches!(aml.get("\\_SB_.PCI0.GFX0.DOSV"), Some(Object::Integer(4))), "_DOS(0b100): outputs switched by the firmware, brightness not changed by it at a source change");
+        assert_eq!(tell_adapter(&mut aml, "\\_SB_.PCI0", host), None, "no _DOS: nothing called");
+    }
+
+    #[test]
+    fn the_sources_default_is_set_at_a_change_unless_the_user_moved_it() {
+        let levels = Levels::from_package(&[80, 40, 5, 10, 20, 40, 60, 80, 100].map(Object::Integer)).unwrap();
+        assert_eq!(levels.default_for(false), Some(80), "mains");
+        assert_eq!(levels.default_for(true), Some(40), "battery");
+        // Defaults not among the levels: the nearest, the brighter of two.
+        let odd = Levels::from_package(&[70, 15, 10, 20, 60, 80].map(Object::Integer)).unwrap();
+        assert_eq!(odd.default_for(false), Some(80), "70 between 60 and 80: the brighter");
+        assert_eq!(odd.default_for(true), Some(20), "15 between 10 and 20: the brighter");
+        let past = Levels::from_package(&[250, 0, 10, 20].map(Object::Integer)).unwrap();
+        assert_eq!((past.default_for(false), past.default_for(true)), (Some(20), Some(10)), "past the ends: the end");
+        assert_eq!(default_after_change(&levels, Some(false), true, false), Some(40), "unplugged: the battery's");
+        assert_eq!(default_after_change(&levels, Some(true), false, false), Some(80), "plugged in: mains'");
+        assert_eq!(default_after_change(&levels, Some(false), true, true), None, "the user moved it: theirs");
+        assert_eq!(default_after_change(&levels, None, true, false), None, "the first look at start: the firmware's level kept");
+        assert_eq!(default_after_change(&levels, Some(true), true, false), None, "no change");
+    }
+
+    #[test]
+    fn zero_and_display_off_are_taken_but_only_asked() {
+        let found = alloc::vec![String::from("\\_SB_.PCI0.GFX0.LCD0")];
+        let mut notified = alloc::vec![
+            (String::from("\\_SB_.PCI0.GFX0.LCD0"), ZERO),
+            (String::from("\\_SB_.PCI0.GFX0"), OFF),
+            (String::from("\\_SB_.LID0"), ZERO),
+        ];
+        let asked = take(&mut notified, &found);
+        assert_eq!(asked, [(found[0].clone(), Asked::Zero), (found[0].clone(), Asked::Off)]);
+        assert_eq!(notified, [(String::from("\\_SB_.LID0"), ZERO)], "another device's 0x88 is not this module's");
+        assert_eq!(Asked::from_notify(0x80), None);
+    }
+
+    #[test]
     fn a_bcl_that_says_too_little_is_no_list() {
         assert_eq!(Levels::from_package(&[Object::Integer(80), Object::Integer(40)]), None, "the defaults alone");
         assert_eq!(Levels::from_package(&[Object::Integer(80), Object::Integer(40), Object::String(String::from("x"))]), None, "not a number");
@@ -351,7 +478,7 @@ mod tests {
         // A 0x86 on something that is no output's: left.
         aml.notified.push((String::from("\\_SB_.BAT0"), UP));
         let asked = take(&mut aml.notified, &found);
-        assert_eq!(asked, [(found[0].clone(), Press::Up), (found[0].clone(), Press::Down)], "the panel's, and the adapter's for its panel");
+        assert_eq!(asked, [(found[0].clone(), Asked::Step(Press::Up)), (found[0].clone(), Asked::Step(Press::Down))], "the panel's, and the adapter's for its panel");
         assert_eq!(aml.notified, [(String::from("\\_SB_.CPX0"), 0x81), (String::from("\\_SB_.BAT0"), UP)]);
     }
 

@@ -53,6 +53,7 @@
 #include <pthread.h>
 #include <stdatomic.h> /* tcc: the __atomic builtins */
 #include <sched.h>
+#include <semaphore.h> /* semopen-1 */
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -557,6 +558,19 @@ static void timers(void)
     raise_beside_the_timer_thread();
 }
 
+
+/* threads-sched-1: what a new thread finds its policy to be. */
+static int seen_policy, seen_priority, seen_runs;
+
+static void *sched_seen(void *unused)
+{
+    (void)unused;
+    struct sched_param param = {-1};
+    pthread_getschedparam(pthread_self(), &seen_policy, &param);
+    seen_priority = param.sched_priority;
+    seen_runs++;
+    return NULL;
+}
 static void scheduling(void)
 {
     errno = 0;
@@ -626,6 +640,65 @@ static void scheduling(void)
     check(pthread_getschedparam(pthread_self(), &policy, &param) == 0 && policy == SCHED_OTHER && param.sched_priority == 0,
           "pthread_getschedparam: SCHED_OTHER, 0");
     check(sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_FIFO) == 99, "sched_get_priority_*");
+    /* k253-rr-1: the slice threads of one priority take turns at - the
+     * kernel's 20 ms (abi::sched::SLICE_NS). */
+    struct timespec slice = {-1, -1};
+    check(sched_rr_get_interval(0, &slice) == 0 && slice.tv_sec == 0 && slice.tv_nsec == 20000000,
+          "sched_rr_get_interval: 20 ms");
+    errno = 0;
+    check(sched_rr_get_interval(0, NULL) == -1 && errno == EINVAL, "sched_rr_get_interval with no room: EINVAL");
+    errno = 0;
+    check(sched_rr_get_interval(999999, &slice) == -1 && errno == ESRCH, "sched_rr_get_interval of nobody: ESRCH");
+    check(pthread_setschedprio(pthread_self(), 0) == 0, "pthread_setschedprio: 0 in SCHED_OTHER");
+    check(pthread_setschedprio(pthread_self(), 5) == EINVAL, "pthread_setschedprio: 5 in SCHED_OTHER is EINVAL");
+    check(pthread_setschedprio(pthread_self(), -1) == EINVAL, "pthread_setschedprio: -1 is EINVAL");
+    check(pthread_getschedparam(pthread_self(), &policy, &param) == 0 && policy == SCHED_OTHER && param.sched_priority == 0,
+          "pthread_getschedparam after pthread_setschedprio: SCHED_OTHER, 0");
+
+    /* threads-sched-1: a new thread's policy from its attributes. */
+    pthread_attr_t attr;
+    int inherit = -1;
+    check(pthread_attr_init(&attr) == 0 && pthread_attr_getinheritsched(&attr, &inherit) == 0
+              && inherit == PTHREAD_INHERIT_SCHED,
+          "pthread_attr_getinheritsched: PTHREAD_INHERIT_SCHED at first");
+    check(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0
+              && pthread_attr_getinheritsched(&attr, &inherit) == 0 && inherit == PTHREAD_EXPLICIT_SCHED
+              && pthread_attr_setinheritsched(&attr, 7) == EINVAL,
+          "pthread_attr_setinheritsched: EXPLICIT kept, 7 EINVAL");
+    struct sched_param asked = {50};
+    check(pthread_attr_setschedpolicy(&attr, SCHED_RR) == 0 && pthread_attr_getschedpolicy(&attr, &policy) == 0
+              && policy == SCHED_RR && pthread_attr_setschedpolicy(&attr, 9) == EINVAL
+              && pthread_attr_setschedparam(&attr, &asked) == 0 && (asked.sched_priority = 0, 1)
+              && pthread_attr_getschedparam(&attr, &asked) == 0 && asked.sched_priority == 50,
+          "pthread_attr_set/getschedpolicy and -schedparam: SCHED_RR, 50");
+    /* SCHED_RR 50 is above an ordinary program's ceiling (the default,
+     * the kernel's abi::sched::CEILING): pthread_create says EPERM, and
+     * the thread never runs its start function. */
+    pthread_t thread;
+    seen_policy = -1;
+    check(pthread_create(&thread, &attr, sched_seen, NULL) == EPERM, "pthread_create with SCHED_RR 50: EPERM");
+    asked.sched_priority = 5;
+    check(pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0 && pthread_attr_setschedparam(&attr, &asked) == 0
+              && pthread_create(&thread, &attr, sched_seen, NULL) == EINVAL,
+          "pthread_create with SCHED_OTHER 5: EINVAL");
+    asked.sched_priority = 0;
+    check(pthread_attr_setschedparam(&attr, &asked) == 0 && pthread_create(&thread, &attr, sched_seen, NULL) == 0
+              && pthread_join(thread, NULL) == 0 && seen_policy == SCHED_OTHER && seen_priority == 0,
+          "pthread_create with SCHED_OTHER 0: the thread sees SCHED_OTHER, 0");
+    check(seen_runs == 1, "pthread_create: the refused threads ran nothing");
+    pthread_attr_destroy(&attr);
+
+    /* mlock and friends: nothing is paged out, so arguments only. */
+    errno = 0;
+    check(mlockall(MCL_CURRENT) == 0 && mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) == 0 && munlockall() == 0,
+          "mlockall(MCL_CURRENT): 0");
+    check(mlockall(0) == -1 && errno == EINVAL, "mlockall(0): EINVAL");
+    errno = 0;
+    check(mlockall(MCL_ONFAULT) == -1 && errno == EINVAL && (errno = 0, mlockall(8) == -1) && errno == EINVAL,
+          "mlockall(MCL_ONFAULT alone, 8): EINVAL");
+    check(mlock(&attr, sizeof attr) == 0 && munlock(&attr, sizeof attr) == 0, "mlock of a stack variable: 0");
+    errno = 0;
+    check(mlock((void *)~(uintptr_t)4095, 8192) == -1 && errno == EINVAL, "mlock of a range that wraps: EINVAL");
 }
 
 static void clocks_and_dates(void)
@@ -3328,6 +3401,39 @@ static void *waited_interrupter(void *main_thread)
     return NULL;
 }
 
+/* semopen-1 (J59): named semaphores' checks before the memory a name
+ * stands for - /shm, TheJat-WSL's, not there yet: a bad name, a value
+ * too big and a close of what sem_open never gave are refused as POSIX
+ * says; a good name reaches the one step that waits for /shm, ENOSYS.
+ * When /shm is there, the ENOSYS lines become the real checks. */
+static void named_semaphores(void)
+{
+    char long_name[300];
+    memset(long_name, 'x', sizeof long_name - 1);
+    long_name[0] = '/';
+    long_name[sizeof long_name - 1] = '\0';
+    sem_t local;
+    errno = 0;
+    check(sem_open("nosl", 0) == SEM_FAILED && errno == EINVAL, "sem_open of a name without '/': EINVAL");
+    errno = 0;
+    check(sem_open("/a/b", O_CREAT, 0600, 1u) == SEM_FAILED && errno == EINVAL, "sem_open of a name with a second '/': EINVAL");
+    errno = 0;
+    check(sem_open("/", O_CREAT, 0600, 1u) == SEM_FAILED && errno == EINVAL, "sem_open of '/' alone: EINVAL");
+    errno = 0;
+    check(sem_open(long_name, O_CREAT, 0600, 1u) == SEM_FAILED && errno == ENAMETOOLONG, "sem_open of a long name: ENAMETOOLONG");
+    errno = 0;
+    check(sem_open("/clib-sem", O_CREAT, 0600, (unsigned)SEM_VALUE_MAX + 1u) == SEM_FAILED && errno == EINVAL,
+          "sem_open with a value past SEM_VALUE_MAX: EINVAL");
+    errno = 0;
+    check(sem_open("/clib-sem", O_CREAT | O_EXCL, 0600, 1u) == SEM_FAILED && errno == ENOSYS, "sem_open of a good name: ENOSYS until /shm");
+    errno = 0;
+    check(sem_close(&local) == -1 && errno == EINVAL, "sem_close of a semaphore sem_open never gave: EINVAL");
+    errno = 0;
+    check(sem_unlink("/clib-sem") == -1 && errno == ENOSYS, "sem_unlink of a good name: ENOSYS until /shm");
+    errno = 0;
+    check(sem_unlink("clib-sem") == -1 && errno == EINVAL, "sem_unlink of a name without '/': EINVAL");
+}
+
 static void sigwait_checks(void)
 {
     alarm(120);
@@ -3740,6 +3846,7 @@ int main(int argc, char **argv)
     thread_masks();
     pipes_nonblocking();
     sigwait_checks();
+    named_semaphores();
     child_signals();
     masked_wait_race();
     if (failures == 0)

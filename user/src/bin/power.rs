@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_backlight, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal};
+use devices::{acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -153,6 +153,10 @@ struct Firmware {
     /// The panels whose brightness the firmware sets (backlight-1, K220):
     /// each output with `_BCL` and `_BCM`, and its levels.
     backlights: alloc::vec::Vec<(alloc::string::String, acpi_backlight::Levels)>,
+    /// The panels whose brightness the user has moved by a key since
+    /// power started (backlight-2): their level is the user's, and a
+    /// change of power source no longer sets `_BCL`'s default on them.
+    brightness_moved: alloc::vec::Vec<alloc::string::String>,
 }
 
 /// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
@@ -260,6 +264,17 @@ impl Firmware {
                 None => println!("[power] backlight: {output}: _BCL unreadable or too short - its keys are not acted on"),
             }
         }
+        // backlight-2: the adapters told (`_DOS`) that the system sets the
+        // panel's brightness at a change of power source - power does,
+        // in look_at_batteries - so the firmware doesn't as well.
+        let panels: alloc::vec::Vec<alloc::string::String> = backlights.iter().map(|(o, _)| o.clone()).collect();
+        for adapter in acpi_backlight::adapters(&panels) {
+            match acpi_backlight::tell_adapter(&mut aml, &adapter, &mut machine) {
+                Some(Ok(())) => println!("[power] backlight: {adapter}: _DOS({}) - the brightness at a change of source is the system's", acpi_backlight::DOS_ARGUMENT),
+                Some(Err(error)) => println!("[power] backlight: {adapter}: _DOS failed ({error:?}) - the firmware may change the brightness at a change of source too"),
+                None => {}
+            }
+        }
         Some(Firmware {
             aml,
             zones,
@@ -286,6 +301,7 @@ impl Firmware {
             to_init: alloc::vec::Vec::new(),
             routing,
             backlights,
+            brightness_moved: alloc::vec::Vec::new(),
         })
     }
 
@@ -337,8 +353,13 @@ impl Firmware {
         // The brightness keys first (backlight-1): taken out, the rest
         // left for the processors' take, which drops what it doesn't use.
         let outputs: alloc::vec::Vec<alloc::string::String> = self.backlights.iter().map(|(o, _)| o.clone()).collect();
-        for (output, press) in acpi_backlight::take(&mut self.aml.notified, &outputs) {
-            self.brightness(&output, press);
+        for (output, asked) in acpi_backlight::take(&mut self.aml.notified, &outputs) {
+            match asked {
+                acpi_backlight::Asked::Step(press) => self.brightness(&output, press),
+                // backlight-2: said, not acted on (acpi_backlight's note).
+                acpi_backlight::Asked::Zero => println!("[power] backlight: {output}: the firmware asks for zero brightness (Notify 0x88) - not acted on"),
+                acpi_backlight::Asked::Off => println!("[power] backlight: {output}: the firmware asks for the display off (Notify 0x89) - not acted on"),
+            }
         }
         let cpus = acpi_cstate::processors(&mut self.aml, &mut self.machine);
         let asked = acpi_notify::take(&mut self.aml.notified, &cpus);
@@ -352,22 +373,49 @@ impl Firmware {
         }
     }
 
+    /// `_BCM(level)` on `output`, each access the machine refused noted
+    /// (backlight-3): what the firmware needed that power cannot give.
+    fn set_brightness(&mut self, output: &str, levels: &acpi_backlight::Levels, level: u64) -> (Result<(), aml::Error>, alloc::vec::Vec<acpi_regions::Access>) {
+        let mut noting = acpi_regions::Noting::new(&mut self.machine);
+        let result = acpi_backlight::set(&mut self.aml, output, levels, level, &mut noting);
+        (result, noting.into_refused())
+    }
+
+    /// Each refused access in words: the space, the address, the region
+    /// the tables declare it in, and - in Intel's IGD OpRegion - the
+    /// field. The real PC's log then says what to serve (K3).
+    fn say_refused(&self, output: &str, refused: &[acpi_regions::Access]) {
+        for access in refused {
+            println!("[power] backlight: {output}: the firmware tried {}", acpi_regions::describe(&self.aml, access));
+        }
+    }
+
     /// A brightness key (backlight-1): the panel's level now read
     /// (`_BQC` - a firmware may have moved it itself), the next level in
     /// the key's direction set by `_BCM`, and said. At an end, nothing.
     fn brightness(&mut self, output: &str, press: acpi_backlight::Press) {
         let Some((_, levels)) = self.backlights.iter().find(|(o, _)| o == output) else { return };
         let levels = levels.clone();
+        // The user's from now on (backlight-2) - a press at an end too:
+        // it says where they want it.
+        if !self.brightness_moved.iter().any(|o| o == output) {
+            self.brightness_moved.push(alloc::string::String::from(output));
+        }
         let now = acpi_backlight::current(&mut self.aml, output, &mut self.machine);
         let Some(next) = levels.step(now, press) else {
             println!("[power] backlight: {output}: {} at the end ({}) - left as it is", press.word(), now.map_or(alloc::string::String::from("not known"), |n| alloc::format!("{n}")));
             return;
         };
-        match acpi_backlight::set(&mut self.aml, output, &levels, next, &mut self.machine) {
+        let (result, refused) = self.set_brightness(output, &levels, next);
+        match result {
             Ok(()) => println!("[power] backlight: {output}: {} - {} to {next}", press.word(), now.map_or(alloc::string::String::from("?"), |n| alloc::format!("{n}"))),
             // Often a region power's machine doesn't serve (the graphics
-            // card's registers, an SMI port): said, so the gap is seen.
-            Err(error) => println!("[power] backlight: {output}: {} to {next} failed ({error:?})", press.word()),
+            // card's OpRegion, an SMI port): said, with each access the
+            // firmware tried (backlight-3), so the gap is seen exactly.
+            Err(error) => {
+                println!("[power] backlight: {output}: {} to {next} failed ({error:?})", press.word());
+                self.say_refused(output, &refused);
+            }
         }
     }
 
@@ -602,6 +650,24 @@ impl Firmware {
                 if now == Some(true) { "the battery" } else { "mains" },
                 if done { " - told to the kernel" } else { " (not told: no system handle)" }
             );
+            // backlight-2: each panel to its default for the new source,
+            // unless the user moved it (acpi_backlight::default_after_change).
+            if let Some(battery) = now {
+                for i in 0..self.backlights.len() {
+                    let (output, levels) = self.backlights[i].clone();
+                    let moved = self.brightness_moved.iter().any(|o| *o == output);
+                    let Some(level) = acpi_backlight::default_after_change(&levels, self.on_battery, battery, moved) else { continue };
+                    let source = if battery { "the battery" } else { "mains" };
+                    let (result, refused) = self.set_brightness(&output, &levels, level);
+                    match result {
+                        Ok(()) => println!("[power] backlight: {output}: {level}, the default on {source}"),
+                        Err(error) => {
+                            println!("[power] backlight: {output}: the default on {source} ({level}) failed ({error:?})");
+                            self.say_refused(&output, &refused);
+                        }
+                    }
+                }
+            }
             self.on_battery = now;
         }
         // K159: the source and the charge, as changes, to the watchers.
@@ -983,6 +1049,23 @@ fn say_done(when: &str, done: &acpi_power::Done) {
     }
 }
 
+/// One line for a sleep's firmware steps (s3-steps-1): those run, and
+/// those that failed - which stop nothing. Steps the firmware does not
+/// have are not named; with none run, nothing is said.
+fn say_steps(when: &str, ran: &[(acpi_sleep::Step, acpi_sleep::Ran)]) {
+    let name = |step: &acpi_sleep::Step| alloc::format!("{}({})", step.path, step.argument);
+    let run: alloc::vec::Vec<_> = ran.iter().filter(|(_, r)| matches!(r, acpi_sleep::Ran::Ran(_))).map(|(s, _)| name(s)).collect();
+    let failed: alloc::vec::Vec<_> = ran.iter().filter_map(|(s, r)| match r {
+        acpi_sleep::Ran::Failed(error) => Some(alloc::format!("{} ({error:?})", name(s))),
+        _ => None,
+    }).collect();
+    if run.is_empty() && failed.is_empty() {
+        return;
+    }
+    let or_none = |names: alloc::vec::Vec<alloc::string::String>| if names.is_empty() { alloc::string::String::from("none") } else { names.join(", ") };
+    println!("[power] suspend: {when}: ran {}; failed: {} - going on", or_none(run), or_none(failed));
+}
+
 /// Suspends the machine to RAM (K18, suspend-1): `\_PTS(3)`, the
 /// kernel's SUSPEND with S3's sleep types - and, back, what the sleep
 /// lost put back: ACPI mode and the power button, `\_WAK(3)`, the GPEs,
@@ -1019,23 +1102,37 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         return alloc::string::String::from("suspend: this machine cannot (no \\_S3, or no FACS)");
     };
     let mut firmware = firmware;
-    let three = [aml::Object::Integer(3)];
     if let Some(f) = firmware.as_deref_mut() {
+        // \_TTS(3) before anything (s3-steps-1): the firmware told a
+        // sleep is coming while every device is still up.
+        say_steps("starting", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::starting(3)));
         // The devices first (devpower-2): to D3, those that wake told
         // so and their GPEs enabled - the lid's, the button's - then
-        // \_PTS.
+        // \_PTS and the indicator.
         let done = acpi_power::to_sleep(&mut f.aml, &mut f.machine, &f.powered, 3);
         say_done("before the sleep", &done);
         let wakes = acpi_power::wake_gpes(&f.powered, 3);
+        // Each one's status cleared first (wake-why-1): what is set after
+        // the wake is then this wake's (`acpi_wake`).
+        for &n in &wakes {
+            f.gpes.clear(&mut f.machine.ports, n);
+        }
         let armed = wakes.iter().filter(|&&n| f.gpes.set_enabled(&mut f.machine.ports, n, true)).count();
         if !wakes.is_empty() {
             println!("[power] suspend: {armed} of {} wake GPEs enabled", wakes.len());
         }
-        if f.aml.get("\\_PTS").is_some() {
-            if let Err(error) = f.aml.evaluate("\\_PTS", &three, &mut f.machine) {
-                println!("[power] suspend: \\_PTS(3) failed ({error:?}) - going on");
-            }
-        }
+        say_steps("entering", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::entering(3)));
+    }
+    // PM1's wake bits cleared (wake-why-1), as ACPI asks before SLP_EN:
+    // read again after the wake, they say what woke it this time.
+    #[cfg(target_arch = "x86_64")]
+    let events = match way {
+        Way::Acpi(_, _, Some((events, _))) => Some(*events),
+        _ => None,
+    };
+    #[cfg(target_arch = "x86_64")]
+    if let Some(events) = &events {
+        acpi::clear_wake_status(&mut Ports, events);
     }
     println!("[power] suspend: to S3 (sleep type {}/{})", types.0, types.1);
     taaj::sleep(SAID);
@@ -1044,15 +1141,33 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         Err(error) => {
             // Not asleep: the firmware is told the machine is awake.
             if let Some(f) = firmware.as_deref_mut() {
-                let _ = f.aml.evaluate("\\_WAK", &three, &mut f.machine);
+                say_steps("not asleep after all", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::leaving(3)));
                 let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered);
                 say_done("not asleep after all", &done);
                 f.gpes.rearm(&mut f.machine.ports);
+                let back: alloc::vec::Vec<_> = acpi_sleep::working().into_iter().chain(acpi_sleep::ended()).collect();
+                say_steps("not asleep after all", &acpi_sleep::run(&mut f.aml, &mut f.machine, &back));
             }
             return alloc::format!("suspend: the kernel did not ({error:?})");
         }
     };
     println!("[power] suspend: awake after {slept} s");
+    // Why (wake-why-1, K18): PM1 status and the GPEs' read now, before
+    // anything clears them - arming the button again clears PWRBTN_STS,
+    // `rearm` every GPE's status.
+    #[cfg(target_arch = "x86_64")]
+    let pm1 = events.as_ref().map(|events| acpi::wake_status(&mut Ports, events));
+    #[cfg(not(target_arch = "x86_64"))]
+    let pm1: Option<u16> = None;
+    let why = match firmware.as_deref_mut() {
+        Some(f) => {
+            let set = f.gpes.set_status(&mut f.machine.ports);
+            let wakes: alloc::vec::Vec<(u32, alloc::string::String)> = f.powered.iter().filter_map(|d| d.wake.map(|(gpe, _)| (gpe, d.path.clone()))).collect();
+            acpi_wake::reason(pm1, &set, &wakes, &acpi_power::wake_gpes(&f.powered, 3))
+        }
+        None => acpi_wake::reason(pm1, &[], &[], &[]),
+    };
+    println!("[power] woke by: {}", why.describe());
     #[cfg(target_arch = "x86_64")]
     if let Way::Acpi(controls, _, button) = way {
         // The chipset was reset: ACPI mode and the button again.
@@ -1068,14 +1183,21 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
     #[cfg(not(target_arch = "x86_64"))]
     let _ = way;
     if let Some(f) = firmware {
-        if f.aml.get("\\_WAK").is_some() {
-            if let Err(error) = f.aml.evaluate("\\_WAK", &three, &mut f.machine) {
-                println!("[power] suspend: \\_WAK(3) failed ({error:?})");
-            }
+        // "Waking" and \_WAK(3) (s3-steps-1), and what \_WAK says went
+        // wrong, if anything.
+        let left = acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::leaving(3));
+        say_steps("waking", &left);
+        if let Some(trouble) = left.iter().find_map(|(step, ran)| match ran {
+            acpi_sleep::Ran::Ran(value) if acpi_sleep::is_wak(step) => acpi_sleep::wake_trouble(value),
+            _ => None,
+        }) {
+            println!("[power] suspend: \\_WAK says {trouble}");
         }
         let gpes = f.gpes.rearm(&mut f.machine.ports);
+        say_steps("working", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::working()));
         let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered);
         say_done("after the wake", &done);
+        say_steps("ended", &acpi_sleep::run(&mut f.aml, &mut f.machine, &acpi_sleep::ended()));
         // The EC was reset with the rest: its handshake state and any
         // count of timeouts start again.
         if let Some(ec) = f.machine.ec.as_mut() {

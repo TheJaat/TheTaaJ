@@ -62,6 +62,131 @@ pub fn prepare(aml: &mut Interpreter, host: &mut dyn Host, state: u8) -> Prepare
     }
 }
 
+// ---- A sleep's firmware steps (K18/K158, s3-steps-1) -------------------
+//
+// suspend-1 ran `\_PTS(3)` before the sleep and `\_WAK(3)` after it, and
+// nothing else. ACPI (6.5, 7.3 and 16.1) and what Linux does through
+// ACPICA have three more, each one some firmware relies on:
+// - `\_TTS(n)`, "transition to state", at the very start - before any
+//   device is put to sleep - and `\_TTS(0)` at the very end, after they
+//   are back. Laptops' firmware uses it to know a sleep is coming before
+//   `\_PTS`: some save the EC's or the keyboard light's state there.
+// - `\_SI._SST(n)`, the system status indicator (the power LED's blink):
+//   3 "sleeping" for S1-S3, 4 "sleeping with context saved" for S4, as
+//   the last thing before the sleep; 2 "waking" first after it, before
+//   `\_WAK`; 1 "working" once the machine is back.
+// - `\_WAK`'s answer: a package whose first element says a wake was
+//   signalled but failed - for want of power (bit 0) or for a thermal
+//   condition (bit 1). Ignored before; now said.
+// `\_BFS` (ACPI 1.0-4.0) is left out, as ACPICA left it out when ACPI 5
+// removed it. Every step is run only if the firmware has it, and a
+// failure stops nothing: the sleep goes on, as with `\_PTS`.
+
+/// `\_SI._SST`'s values (ACPI 6.5, 9.1.1).
+pub const SST_OFF: u8 = 0;
+pub const SST_WORKING: u8 = 1;
+pub const SST_WAKING: u8 = 2;
+pub const SST_SLEEPING: u8 = 3;
+pub const SST_SLEEPING_WITH_CONTEXT: u8 = 4;
+
+/// The indicator for a sleep state: as ACPICA's `acpi_enter_sleep_state_prep`.
+pub fn indicator(state: u8) -> u8 {
+    match state {
+        0 => SST_WORKING,
+        1..=3 => SST_SLEEPING,
+        4 => SST_SLEEPING_WITH_CONTEXT,
+        _ => SST_OFF,
+    }
+}
+
+/// One firmware step of a sleep: a method and its one argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    pub path: &'static str,
+    pub argument: u8,
+}
+
+const TTS: &str = "\\_TTS";
+const PTS: &str = "\\_PTS";
+const SST: &str = "\\_SI_._SST";
+const WAK: &str = "\\_WAK";
+
+/// First, before any device is put to sleep: `\_TTS(state)`.
+pub fn starting(state: u8) -> [Step; 1] {
+    [Step { path: TTS, argument: state }]
+}
+
+/// Last before the sleep, after the devices: `\_PTS(state)`, then the
+/// indicator.
+pub fn entering(state: u8) -> [Step; 2] {
+    [Step { path: PTS, argument: state }, Step { path: SST, argument: indicator(state) }]
+}
+
+/// First after the wake (or after a sleep that did not happen), before
+/// the devices: the indicator "waking", then `\_WAK(state)`.
+pub fn leaving(state: u8) -> [Step; 2] {
+    [Step { path: SST, argument: SST_WAKING }, Step { path: WAK, argument: state }]
+}
+
+/// Once the machine's events are put back (its GPEs): "working".
+pub fn working() -> [Step; 1] {
+    [Step { path: SST, argument: SST_WORKING }]
+}
+
+/// Last, after the devices are back: `\_TTS(0)`.
+pub fn ended() -> [Step; 1] {
+    [Step { path: TTS, argument: 0 }]
+}
+
+/// What one step did.
+#[derive(Debug, PartialEq)]
+pub enum Ran {
+    NotThere,
+    Ran(Object),
+    Failed(aml::Error),
+}
+
+/// Runs `steps` in order, each only if the firmware has it; a failure
+/// does not stop the rest.
+pub fn run(aml: &mut Interpreter, host: &mut dyn Host, steps: &[Step]) -> alloc::vec::Vec<(Step, Ran)> {
+    steps
+        .iter()
+        .map(|&step| {
+            let ran = if aml.get(step.path).is_none() {
+                Ran::NotThere
+            } else {
+                match aml.evaluate(step.path, &[Object::Integer(u64::from(step.argument))], host) {
+                    Ok(value) => Ran::Ran(value),
+                    Err(error) => Ran::Failed(error),
+                }
+            };
+            (step, ran)
+        })
+        .collect()
+}
+
+/// Whether `step` is `\_WAK`: only its answer is read for trouble.
+pub fn is_wak(step: &Step) -> bool {
+    step.path == WAK
+}
+
+/// What `\_WAK`'s answer says went wrong, if anything: its package's
+/// first element, bit 0 a wake signalled but failed for want of power,
+/// bit 1 for a thermal condition (ACPI 6.5, 7.4.5). Firmware that
+/// returns nothing, an integer or zero has nothing to say.
+pub fn wake_trouble(value: &Object) -> Option<&'static str> {
+    let Object::Package(elements) = value else { return None };
+    match elements.first() {
+        Some(Object::Integer(status)) => match status & 3 {
+            0 => None,
+            1 => Some("a wake was signalled but failed: not enough power"),
+            2 => Some("a wake was signalled but failed: a thermal condition"),
+            _ => Some("a wake was signalled but failed: not enough power, and a thermal condition"),
+        },
+        _ => None,
+    }
+}
+
 /// Which sleep types to write: the interpreter's when it has them; the
 /// byte scan's otherwise. A disagreement is reported (`Some(text)`) and
 /// the interpreter wins: it read what the firmware defines, where the
@@ -202,6 +327,109 @@ mod tests {
         inner.extend_from_slice(b"NOPE");
         let mut aml = loaded(&with_length(0x14, &inner));
         assert!(matches!(prepare(&mut aml, &mut Nothing, 5), Prepared::Failed(_)));
+    }
+
+    /// Method (NAME, 1) { Store (Arg0, KEEP) } and Name (KEEP, 0xFF),
+    /// both under the root: what the method was given is read back.
+    fn keeper(method: &[u8], keep: &[u8; 4]) -> Vec<u8> {
+        let mut body = vec![0x08, b'\\'];
+        body.extend_from_slice(keep);
+        body.extend_from_slice(&[0x0A, 0xFF]);
+        let mut inner = method.to_vec();
+        inner.push(1);
+        inner.extend_from_slice(&[0x70, 0x68, b'\\']);
+        inner.extend_from_slice(keep);
+        body.extend(with_length(0x14, &inner));
+        body
+    }
+
+    #[test]
+    fn the_steps_are_acpicas_order() {
+        assert_eq!(starting(3).map(|s| (s.path, s.argument)), [("\\_TTS", 3)]);
+        assert_eq!(entering(3).map(|s| (s.path, s.argument)), [("\\_PTS", 3), ("\\_SI_._SST", SST_SLEEPING)]);
+        assert_eq!(leaving(3).map(|s| (s.path, s.argument)), [("\\_SI_._SST", SST_WAKING), ("\\_WAK", 3)]);
+        assert_eq!(working().map(|s| (s.path, s.argument)), [("\\_SI_._SST", SST_WORKING)]);
+        assert_eq!(ended().map(|s| (s.path, s.argument)), [("\\_TTS", 0)]);
+        assert_eq!(entering(4)[1].argument, SST_SLEEPING_WITH_CONTEXT);
+        assert_eq!(entering(5)[1].argument, SST_OFF);
+        assert_eq!(indicator(0), SST_WORKING);
+        assert_eq!(indicator(1), SST_SLEEPING);
+    }
+
+    #[test]
+    fn each_step_runs_with_its_argument_and_a_missing_one_is_passed_over() {
+        // \_TTS and \_SI._SST there, \_PTS and \_WAK not.
+        let mut body = keeper(b"\\_TTS", b"TTSA");
+        body.extend(keeper(b"SSTX", b"SSTA")); // a decoy at the root: not \_SI._SST
+        let mut scope = b"\\_SI_".to_vec();
+        let mut inner = b"_SST".to_vec();
+        inner.push(1);
+        inner.extend_from_slice(&[0x70, 0x68, b'\\']);
+        inner.extend_from_slice(b"SSTA");
+        scope.extend(with_length(0x14, &inner));
+        body.extend(with_length(0x10, &scope));
+        let mut aml = loaded(&body);
+        let ran = run(&mut aml, &mut Nothing, &starting(3));
+        assert!(matches!(ran[0].1, Ran::Ran(_)));
+        assert_eq!(aml.evaluate("\\TTSA", &[], &mut Nothing), Ok(Object::Integer(3)));
+        let ran = run(&mut aml, &mut Nothing, &entering(3));
+        assert_eq!(ran[0].1, Ran::NotThere, "no \\_PTS");
+        assert!(matches!(ran[1].1, Ran::Ran(_)));
+        assert_eq!(aml.evaluate("\\SSTA", &[], &mut Nothing), Ok(Object::Integer(u64::from(SST_SLEEPING))));
+        let ran = run(&mut aml, &mut Nothing, &leaving(3));
+        assert_eq!(aml.evaluate("\\SSTA", &[], &mut Nothing), Ok(Object::Integer(u64::from(SST_WAKING))));
+        assert_eq!(ran[1].1, Ran::NotThere, "no \\_WAK");
+        run(&mut aml, &mut Nothing, &working());
+        assert_eq!(aml.evaluate("\\SSTA", &[], &mut Nothing), Ok(Object::Integer(u64::from(SST_WORKING))));
+        run(&mut aml, &mut Nothing, &ended());
+        assert_eq!(aml.evaluate("\\TTSA", &[], &mut Nothing), Ok(Object::Integer(0)));
+        // A firmware with none of them: every step passed over.
+        let mut none = loaded(&[]);
+        let all: Vec<Step> = starting(3).into_iter().chain(entering(3)).chain(leaving(3)).chain(working()).chain(ended()).collect();
+        assert!(run(&mut none, &mut Nothing, &all).iter().all(|(_, r)| *r == Ran::NotThere));
+    }
+
+    #[test]
+    fn a_failing_step_does_not_stop_the_next() {
+        // Method (\_TTS, 1) { Store (Arg0, NOPE) } - NOPE is nowhere.
+        let mut inner = b"\\_TTS".to_vec();
+        inner.push(1);
+        inner.extend_from_slice(&[0x70, 0x68]);
+        inner.extend_from_slice(b"NOPE");
+        let mut body = with_length(0x14, &inner);
+        body.extend(keeper(b"\\_PTS", b"PTSA"));
+        let mut aml = loaded(&body);
+        let steps = [starting(3)[0], entering(3)[0]];
+        let ran = run(&mut aml, &mut Nothing, &steps);
+        assert!(matches!(ran[0].1, Ran::Failed(_)));
+        assert!(matches!(ran[1].1, Ran::Ran(_)));
+        assert_eq!(aml.evaluate("\\PTSA", &[], &mut Nothing), Ok(Object::Integer(3)));
+    }
+
+    #[test]
+    fn wak_says_what_went_wrong() {
+        let package = |status: u64| Object::Package(vec![Object::Integer(status), Object::Integer(0)]);
+        assert_eq!(wake_trouble(&package(0)), None);
+        assert!(wake_trouble(&package(1)).unwrap().contains("power"));
+        assert!(wake_trouble(&package(2)).unwrap().contains("thermal"));
+        assert!(wake_trouble(&package(3)).unwrap().contains("and a thermal"));
+        assert_eq!(wake_trouble(&package(4)), None, "only the two defined bits");
+        assert_eq!(wake_trouble(&Object::Integer(1)), None, "not a package");
+        assert_eq!(wake_trouble(&Object::Package(vec![])), None);
+        // Method (\_WAK, 1) { Return (Package (2) { 2, 0 }) }
+        let mut inner = b"\\_WAK".to_vec();
+        inner.push(1);
+        inner.push(0xA4);
+        inner.extend(package_of(&[&[0x0A, 2], &[0x00]]));
+        let mut aml = loaded(&with_length(0x14, &inner));
+        let ran = run(&mut aml, &mut Nothing, &leaving(3));
+        assert!(is_wak(&ran[1].0) && !is_wak(&ran[0].0));
+        let Ran::Ran(value) = &ran[1].1 else { panic!("\\_WAK ran: {:?}", ran[1].1) };
+        assert!(wake_trouble(value).unwrap().contains("thermal"));
+    }
+
+    fn package_of(elements: &[&[u8]]) -> Vec<u8> {
+        package(elements)
     }
 
     #[test]

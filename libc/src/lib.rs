@@ -119,6 +119,8 @@ pub mod poll;
 pub mod random;
 pub mod sched;
 pub mod semaphores;
+/// Named semaphores' deciding (semopen-1): host-tested on its own.
+pub mod named;
 pub mod spawn;
 pub mod status;
 pub mod statvfs;

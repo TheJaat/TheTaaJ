@@ -1,0 +1,3 @@
+# raceescape: K248's race step. It asks for no service: every call it
+# races (OBJECT_WAIT_FOR, ROBUST_LIST_SET, MEMORY_DISCARD) needs only what
+# a program always has, so a way out found by it is one any program has.

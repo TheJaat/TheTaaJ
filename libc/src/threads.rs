@@ -172,7 +172,24 @@ pub struct Thread {
     /// A signal that comes then waits in signal.c's `pending` until the
     /// part is left (wake-lost-1).
     signals_wait: AtomicU32,
+    /// Whether it may run its start function yet (threads-sched-1): 0
+    /// (no wait), GATE_WAIT while pthread_create gives it the policy its
+    /// attributes ask, GATE_GO once given, GATE_DROP if the kernel would
+    /// not - then it ends without running a line of the program's.
+    gate: AtomicU32,
+    /// 1 while pthread_create still touches the record after starting
+    /// its thread (the kernel number stored, the gate opened or closed
+    /// and woken), 0 once it never will again. The thread may end - and
+    /// another thread's free_ended or pthread_join reach for the record
+    /// - before that: neither frees it while this is 1, so the creator
+    /// never writes or wakes freed memory (the independent review of
+    /// threads-sched-1; `kernel`'s store had the same window before).
+    creator: AtomicU32,
 }
+
+const GATE_WAIT: u32 = 1;
+const GATE_GO: u32 = 2;
+const GATE_DROP: u32 = 3;
 
 /// locale.h's LC_GLOBAL_LOCALE: ((locale_t)-1).
 const LC_GLOBAL_LOCALE: *mut c_void = usize::MAX as *mut c_void;
@@ -204,6 +221,8 @@ impl Thread {
             locale: LC_GLOBAL_LOCALE,
             signal_slot: 0,
             signals_wait: AtomicU32::new(0),
+            gate: AtomicU32::new(0),
+            creator: AtomicU32::new(0),
         }
     }
 }
@@ -695,7 +714,7 @@ fn free_ended() {
         let mut detached = DETACHED.lock();
         // SAFETY: a detached record lives until this frees it.
         let (gone, left): (Vec<_>, Vec<_>) =
-            detached.0.iter().partition(|&&t| unsafe { (*t).running.load(Ordering::Acquire) } == 0);
+            detached.0.iter().partition(|&&t| unsafe { (*t).running.load(Ordering::Acquire) == 0 && (*t).creator.load(Ordering::Acquire) == 0 });
         detached.0 = left;
         gone
     };
@@ -732,18 +751,33 @@ unsafe fn free_thread(thread: *mut Thread) {
 #[repr(C)]
 pub struct Attributes {
     detached: c_int,
-    _unused: c_int,
+    /// PTHREAD_INHERIT_SCHED (0, the default) or PTHREAD_EXPLICIT_SCHED
+    /// (threads-sched-1).
+    inherit: c_int,
     stack_size: usize,
     /// The lowest address of a stack the program gave; 0 for none.
     stack_address: usize,
     guard_size: usize,
-    _spare: [usize; 3],
+    /// With PTHREAD_EXPLICIT_SCHED: the policy and priority the thread
+    /// starts with (pthread_attr_setschedpolicy, -setschedparam).
+    policy: c_int,
+    priority: c_int,
+    _spare: [usize; 2],
 }
 
 
 impl Attributes {
     const fn new() -> Attributes {
-        Attributes { detached: 0, _unused: 0, stack_size: 0, stack_address: 0, guard_size: GUARD_DEFAULT, _spare: [0; 3] }
+        Attributes {
+            detached: 0,
+            inherit: crate::sched::INHERIT_SCHED,
+            stack_size: 0,
+            stack_address: 0,
+            guard_size: GUARD_DEFAULT,
+            policy: 0,
+            priority: 0,
+            _spare: [0; 2],
+        }
     }
 
     fn detached(&self) -> bool {
@@ -868,6 +902,89 @@ pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const Attributes, size
     0
 }
 
+/// `pthread_attr_setinheritsched(attr, inherit)` (threads-sched-1):
+/// PTHREAD_INHERIT_SCHED (the creator's policy, the default) or
+/// PTHREAD_EXPLICIT_SCHED (the attributes'); EINVAL for anything else.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setinheritsched(attr: *mut Attributes, inherit: c_int) -> c_int {
+    if inherit != crate::sched::INHERIT_SCHED && inherit != crate::sched::EXPLICIT_SCHED {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attr).inherit = inherit };
+    0
+}
+
+/// `pthread_attr_getinheritsched(attr, inherit)`.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`; `inherit` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getinheritsched(attr: *const Attributes, inherit: *mut c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { *inherit = (*attr).inherit };
+    0
+}
+
+/// `pthread_attr_setschedpolicy(attr, policy)`: SCHED_OTHER, SCHED_FIFO
+/// or SCHED_RR (used with PTHREAD_EXPLICIT_SCHED); EINVAL for others.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setschedpolicy(attr: *mut Attributes, policy: c_int) -> c_int {
+    if !crate::sched::policy_known(policy) {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attr).policy = policy };
+    0
+}
+
+/// `pthread_attr_getschedpolicy(attr, policy)`.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`; `policy` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getschedpolicy(attr: *const Attributes, policy: *mut c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { *policy = (*attr).policy };
+    0
+}
+
+/// `pthread_attr_setschedparam(attr, param)`: the priority (with
+/// PTHREAD_EXPLICIT_SCHED). Whether it suits the policy is checked when
+/// the thread is made (pthread_create's EINVAL), as glibc does.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`; `param` null or a `struct sched_param`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setschedparam(attr: *mut Attributes, param: *const c_int) -> c_int {
+    if param.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise; struct sched_param's one int.
+    unsafe { (*attr).priority = *param };
+    0
+}
+
+/// `pthread_attr_getschedparam(attr, param)`.
+///
+/// # Safety
+/// `attr` from `pthread_attr_init`; `param` a writable `struct sched_param`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getschedparam(attr: *const Attributes, param: *mut c_int) -> c_int {
+    if param.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { *param = (*attr).priority };
+    0
+}
+
 /// Where the main thread's stack ends: the page boundary above `_start`'s
 /// frame (K25: the kernel lowers it by a random number of pages). 0 until
 /// `_start` says.
@@ -930,6 +1047,21 @@ pub unsafe extern "C" fn pthread_getattr_np(thread: usize, attr: *mut Attributes
 extern "C" fn begin(thread: *mut Thread) -> ! {
     // SAFETY: the record is this thread's own.
     unsafe { record_kernel_id(thread) };
+    // Its policy first, if its attributes asked one (threads-sched-1):
+    // pthread_create gives it and says go - or drop, if the kernel would
+    // not, and then nothing of the program's runs on this thread.
+    // SAFETY: the record is this thread's own, alive until it ends.
+    let gate = unsafe { &(*thread).gate };
+    loop {
+        match gate.load(Ordering::Acquire) {
+            GATE_WAIT => {
+                let _ = taaj::futex_wait(gate, GATE_WAIT, 0);
+            }
+            // SAFETY: a thread may always end itself; it ran nothing.
+            GATE_DROP => unsafe { pthread_exit(ptr::null_mut()) },
+            _ => break,
+        }
+    }
     // SAFETY: pthread_create made the record for this thread.
     let (start, argument) = unsafe { ((*thread).start, (*thread).argument) };
     let result = start.map_or(ptr::null_mut(), |start| start(argument));
@@ -953,6 +1085,16 @@ pub unsafe extern "C" fn pthread_create(
     free_ended();
     // SAFETY: the caller's promise: null or valid.
     let attr = unsafe { attr.as_ref() };
+    // The policy it must start with, if not its process's (threads-
+    // sched-1): worked out before anything is made, so EINVAL costs
+    // nothing; whether it may be given, only the kernel says, below.
+    let level = match attr {
+        Some(a) => match crate::sched::start_level(a.inherit, a.policy, a.priority) {
+            Ok(level) => level,
+            Err(error) => return error,
+        },
+        None => crate::sched::start_level(crate::sched::INHERIT_SCHED, 0, 0).unwrap_or(None),
+    };
     let given = attr.map_or(0, |attr| attr.stack_address);
     let (stack, base, size) = if given != 0 {
         // The program's own stack: used as it is, never unmapped here.
@@ -978,6 +1120,12 @@ pub unsafe extern "C" fn pthread_create(
     record.stack = stack;
     record.stack_area = (base, size);
     record.guard = attr.map_or(GUARD_DEFAULT, |attr| attr.guard_size);
+    if level.is_some() {
+        record.gate = AtomicU32::new(GATE_WAIT);
+    }
+    // Cleared once this function has touched the record for the last
+    // time after starting its thread (`creator`'s comment).
+    record.creator = AtomicU32::new(1);
     let thread = Box::into_raw(record);
     let Some((area, layout, tp)) = tls_area(thread) else {
         // SAFETY: just made, never shared; this unmaps its stack too.
@@ -1016,7 +1164,36 @@ pub unsafe extern "C" fn pthread_create(
         Ok(id) => {
             // SAFETY: the record lives until the thread is joined.
             unsafe { (*thread).kernel.store(id, Ordering::Release) };
-            0
+            // The last touch of the record: from here it may be freed.
+            // SAFETY: still held by `creator` until this store.
+            let done = || unsafe { (*thread).creator.store(0, Ordering::Release) };
+            let Some(level) = level else {
+                done();
+                return 0;
+            };
+            // Its policy given while it waits at the gate (begin): POSIX's
+            // pthread_create fails with EPERM if the policy may not be
+            // given, and the thread must not have run the program's code.
+            let given = crate::sched::give(id, level);
+            // SAFETY: the record lives until the thread ends - and, once
+            // dropped, until free_ended frees it.
+            let gate = unsafe { &(*thread).gate };
+            if given == 0 {
+                gate.store(GATE_GO, Ordering::Release);
+                let _ = taaj::futex_wake(gate, 1);
+                done();
+                return 0;
+            }
+            // Not given: the thread ends at its gate; freed as a detached
+            // one is, once it has (`free_ended`). Nobody may join it - its
+            // pthread_t is not the program's (POSIX: *out undefined).
+            if !detached {
+                DETACHED.lock().0.push(thread);
+            }
+            gate.store(GATE_DROP, Ordering::Release);
+            let _ = taaj::futex_wake(gate, 1);
+            done();
+            given
         }
         Err(_) => {
             if detached {
@@ -1105,6 +1282,13 @@ pub unsafe extern "C" fn pthread_join(thread: usize, result: *mut *mut c_void) -
     while running.load(Ordering::Acquire) != 0 {
         let _ = taaj::futex_wait_ns_once(running, 1, 0);
         pthread_testcancel(); // cancelled while waiting (J59)
+    }
+    // Its creator may not have finished with the record yet (`creator`'s
+    // comment): a few instructions, unless it was preempted - so yield
+    // rather than wait on a word the creator would have to wake.
+    // SAFETY: a joinable thread's record lives until it is joined.
+    while unsafe { (*record).creator.load(Ordering::Acquire) } != 0 {
+        taaj::yield_now();
     }
     if !result.is_null() {
         // SAFETY: the caller's promise; the record is still there.

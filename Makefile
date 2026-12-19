@@ -910,6 +910,8 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck keyescape settingsescape
 # The window step of the escape fuzzer (K248, displayescape-1).
 DISK_PROGRAMS += displayescape
+# K248's race step (raceescape-1): a wait's list and a dying thread's robust list rewritten while the kernel reads them.
+DISK_PROGRAMS += raceescape
 # K106: signed programs, checked from a program.
 DISK_PROGRAMS += signcheck
 # Attributes (J111): a file's named, typed values.
@@ -1215,6 +1217,10 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs r
 	$(call put-complete,$(RUN_DISK))
 ifeq ($(RUN_DISK_BOOT),yes)
 	$(call put-boot,$(RUN_DISK))
+	@# The menu for use (boot-11): `install` copies /boot/menu.cfg to the ESP. Not in put-boot: the tests' disks keep none.
+	$(call use-menu,$(RUN_DISK).menu)
+	@$(TFSTOOL_RS) rm $(RUN_DISK) boot/menu.cfg > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) put $(RUN_DISK) boot/menu.cfg $(RUN_DISK).menu > /dev/null && rm -f $(RUN_DISK).menu
 endif
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
@@ -1441,6 +1447,55 @@ else
 	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(ISO64_IMG) $(ISO64_DIR)
 endif
 
+# The boot menu for use (K259 step 2, boot-11; the user, 2026-12-18:
+# "yes, make selftest=quick the default for ordinary boots"): the quick
+# self-tests first. Only what a person boots gets it - make run64's and
+# run64-uefi's CD (run-iso64), the stick (stick64), and the /boot that a
+# run disk or stick carries for `install` (run-disk with RUN_DISK_BOOT=
+# yes), so an installed system boots quick too. Every test image stays
+# without a menu: the loaders then boot with no command line and every
+# self-test runs, exactly as before (no test script changes).
+#   - "default", not \kernel\kernel.elf: A/B's kernel (K132) - a path
+#     would bypass it, and an installed system would never try a new one.
+#   - timeout 0: no wait, the point of K259. A 2 or 3 pressed while the
+#     machine starts is still read first, by both loaders (the UEFI menu's
+#     first ReadKeyStroke, the BIOS menu's Key with no ticks left).
+#   - Recovery keeps every self-test: it is for a machine that is not well.
+# use-menu FILE writes it.
+define use-menu
+	@printf '%s\n' '# The boot for use (K259, boot-11): the quick self-tests.' \
+	    '# 2 or 3 pressed as the machine starts: every self-test, or recovery.' \
+	    'timeout 0' \
+	    'entry TheTaaJ | default | selftest=quick' \
+	    'entry TheTaaJ, every self-test | default |' \
+	    'entry Recovery, every self-test | default | recovery' > $(1)
+endef
+
+# The CD make run64 and run64-uefi boot (boot-11): the tests' ISO copied,
+# with use-menu's menu.cfg where each loader reads it - the ESP's
+# \kernel\menu.cfg (UEFI) and the ISO 9660 tree's KERNEL/MENU.CFG (the
+# BIOS loader, once k133-bios-1 is in: before it, the BIOS loader reads
+# no menu and boots with every self-test, as it always did). The tests'
+# own ISO (ISO64_IMG) is not touched.
+RUN64_DIR = $(BUILD_DIR)/run64
+RUN64_IMG = $(RUN64_DIR)/run64.iso
+# `make run64 RUN_SELFTEST=full` (or run64-uefi): the tests' own CD, with
+# no menu - every self-test, as every boot had before boot-11. The
+# testing notes' steps that read a `[selftest]` line after make run64 need
+# it (or 2 pressed as the machine starts).
+RUN_SELFTEST ?= quick
+RUN64_CD = $(if $(filter full,$(RUN_SELFTEST)),$(ISO64_IMG),$(RUN64_IMG))
+.PHONY: run-iso64
+run-iso64: iso64
+	@rm -rf $(RUN64_DIR) && mkdir -p $(RUN64_DIR) && cp -r $(ISO64_DIR) $(RUN64_DIR)/iso
+	$(call use-menu,$(RUN64_DIR)/iso/kernel/menu.cfg)
+ifeq ($(HAVE_CLANG),yes)
+	@mcopy -o -i $(RUN64_DIR)/iso/efiboot.img $(RUN64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(RUN64_DIR)/iso/efiboot.img -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
+else
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
+endif
+
 # A USB stick to boot from and keep files on: the hybrid ISO, and after
 # it a third partition (type 0x7F, "for experimental operating
 # systems") holding a TaajFS volume - fs finds it there. STICK_DISK is
@@ -1451,12 +1506,14 @@ endif
 # a USB stick with no CD: make run64-stick (BIOS), run64-stick-uefi.
 STICK64_IMG = $(BUILD_DIR)/stick64.img
 STICK_DISK ?= $(BUILD_DIR)/stick-disk.img
-stick64: iso64
+stick64: run-iso64
 ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(STICK_DISK) RUN_DISK_BOOT=yes
-	$(call hybrid64,$(STICK64_IMG),--append 3 0x7f $(STICK_DISK))
+	@# The run CD's tree and ESP, with the menu for use (boot-11) - hybrid64 as the tests' image is, from run-iso64's copy.
+	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img \
+		--append 2 0xef $(RUN64_DIR)/iso/efiboot.img --append 3 0x7f $(STICK_DISK) -o $(STICK64_IMG) $(RUN64_DIR)/iso
 	@echo "Made $(STICK64_IMG): write it to a USB stick (see the Makefile) or boot it with make run64-stick"
 
 # How many CPUs `make run64` gives the machine: `make run64 RUN_CPUS=1`.
@@ -1472,14 +1529,14 @@ RUN_MEMORY ?= 512M
 # and read by the test scripts) sets it too.
 RUN_ACCEL ?= $(TAAJ_ACCEL)
 
-run64: iso64 run-disk
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
+run64: run-iso64 run-disk
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(RUN64_CD) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
 
-run64-uefi: iso64 run-disk
+run64-uefi: run-iso64 run-disk
 ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader in the ISO - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS)
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -cdrom $(RUN64_CD) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS)
 
 # Booted from the USB stick (make stick64), with no CD and no other
 # disk: a USB keyboard and mouse beside it. The files written land in
@@ -2622,6 +2679,7 @@ kernel64-test:
 	cd ttf && cargo test
 	cd image && cargo test --release
 	cd gui && cargo test
+	cd racecheck && cargo test
 	cd speech && cargo test --release
 	@# gl in debug, overflow checked: --release hid an overflow (gl-2, bug 1).
 	cd gl && cargo test
@@ -2706,6 +2764,8 @@ libc-test:
 	$(LIBC_DIR)/target/sh-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/imaged.rs -o $(LIBC_DIR)/target/imaged-test
 	$(LIBC_DIR)/target/imaged-test
+	rustc --edition 2021 --test $(LIBC_DIR)/src/named.rs -o $(LIBC_DIR)/target/named-test
+	$(LIBC_DIR)/target/named-test
 	@# dlsym's and dladdr's reading of the objects' symbol tables (shlib-7).
 	rustc --edition 2021 --test $(LIBC_DIR)/src/symbols.rs -o $(LIBC_DIR)/target/symbols-test
 	$(LIBC_DIR)/target/symbols-test
@@ -5343,6 +5403,32 @@ else
 	@echo "NOTE: aarch64-race-test skipped - it needs qemu-system-aarch64"
 endif
 
+# The race step of the escape fuzzer (K248, raceescape-1): a program
+# holding nothing it may use rewrites OBJECT_WAIT_FOR's list and its
+# robust list while the kernel reads them, and gives the list page back
+# under the call; no wait may succeed on an object it may not wait on,
+# and the kernel may mark only the dying thread's own lock word. Four CPUs
+# (scripts/raceescape-test.sh). The ordinary test disk, not race's own:
+# raceescape is a DISK_PROGRAM, so it is signed in /bin with its empty
+# manifest packaged, and it runs with exactly that - nothing - as
+# keyescape does.
+RACEESCAPE64_LOG   = $(BUILD_DIR)/raceescape64.log
+RACEESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/raceescape.log
+raceescape64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(RACEESCAPE64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/raceescape-test.sh x86_64 $(ISO64_IMG) $(RACEESCAPE64_LOG).disk $(RACEESCAPE64_LOG)
+	@echo "raceescape64-test passed"
+
+aarch64-raceescape-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(RACEESCAPE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/raceescape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(RACEESCAPE_A64_LOG).disk $(RACEESCAPE_A64_LOG)
+	@echo "aarch64-raceescape-test passed"
+else
+	@echo "NOTE: aarch64-raceescape-test skipped - it needs qemu-system-aarch64"
+endif
+
 # The sandbox-escape fuzzer (K248): programs handed a few handles with
 # few rights try every way past them; none may get one.
 # The view-escape fuzzer (K248's file step, escape-files-1): programs
@@ -6190,6 +6276,8 @@ TEST64_PARTS = \
 	aarch64-escape-test \
 	race64-test \
 	aarch64-race-test \
+	raceescape64-test \
+	aarch64-raceescape-test \
 	viewescape64-test \
 	aarch64-viewescape-test \
 	keyescape64-test \

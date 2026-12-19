@@ -101,6 +101,18 @@ int mprotect(void *address, size_t length, int protection);
 int msync(void *address, size_t length, int flags);
 /* Advice: taken, and not acted on. */
 int madvise(void *address, size_t length, int advice);
+
+/* Memory locking (threads-sched-1): nothing of a program's memory is
+ * ever written out to make room, so every page already stays; these
+ * check their arguments (EINVAL for a range that wraps, mlockall's flags
+ * as Linux's) and succeed. */
+#define MCL_CURRENT 1
+#define MCL_FUTURE 2
+#define MCL_ONFAULT 4
+int mlock(const void *address, size_t length);
+int munlock(const void *address, size_t length);
+int mlockall(int flags);
+int munlockall(void);
 int posix_madvise(void *address, size_t length, int advice);
 
 #ifdef __cplusplus

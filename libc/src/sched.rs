@@ -17,18 +17,22 @@
 //!
 //! The policies (K253): SCHED_OTHER is the kernel's fair and background
 //! classes (priorities 0 to 19, `nice`'s numbers). SCHED_FIFO and
-//! SCHED_RR are its real-time class (K99: priorities -20 to -1, each a
-//! FIFO, strict), POSIX's 1..99 mapped onto it by `abi::sched::realtime`
+//! SCHED_RR are its real-time class (K99: priorities -20 to -1, strict
+//! between priorities), POSIX's 1..99 mapped onto it by `abi::sched::realtime`
 //! - so a program written for Linux's numbers keeps them. They are
 //! within the caller's ceiling like any priority: EPERM above it, which
 //! for anything the shell or posix_spawn starts means every real-time
 //! request, as on Linux without CAP_SYS_NICE. Only a program its starter
 //! trusted with a better ceiling (init gives its watched services one)
-//! gets real time. The kernel has no time slice among real-time equals,
-//! so SCHED_RR is SCHED_FIFO here, and reads back as SCHED_FIFO.
+//! gets real time. Threads of one real-time priority take turns when a
+//! slice ends (the kernel's `tick_slice`: one of the same real-time
+//! priority may take the CPU then), every `abi::sched::SLICE_NS` (20 ms)
+//! - round robin. So SCHED_FIFO is SCHED_RR here, reads back as
+//! SCHED_RR, and `sched_rr_get_interval` says the slice (k253-rr-1; until
+//! then this said the opposite, and both read back as SCHED_FIFO).
 
 use crate::descriptors::fail;
-use crate::errno::{EACCES, EINVAL, EPERM, ESRCH};
+use crate::errno::{EACCES, EAGAIN, EINVAL, EPERM, ESRCH};
 use core::ffi::c_int;
 use taaj::Error;
 
@@ -243,12 +247,12 @@ fn wanted(policy: c_int, param: *const SchedParam, current: i64) -> Result<i64, 
 }
 
 /// The policy and POSIX priority of a kernel priority: the real-time
-/// class is SCHED_FIFO - its threads run in order, each until it blocks
-/// or gives way (a scheduling context, K97, bounds one), so a thread
-/// asked SCHED_RR reads back SCHED_FIFO.
+/// class is SCHED_RR - its threads run until they block or give way, or
+/// until their slice ends with another of the same priority waiting
+/// (the module's note), so a thread asked SCHED_FIFO reads back SCHED_RR.
 fn policy_of(priority: i64) -> (c_int, c_int) {
     match abi::sched::posix(priority) {
-        Some(posix) => (SCHED_FIFO, posix as c_int),
+        Some(posix) => (SCHED_RR, posix as c_int),
         None => (SCHED_OTHER, 0),
     }
 }
@@ -262,7 +266,12 @@ fn set_policy(target: u64, id: u64, policy: c_int, param: *const SchedParam) -> 
         Err(error) => return error,
     };
     match taaj::sched_set(target, id, abi::sched::PRIORITY, abi::sched::level(priority)) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if target == abi::sched::THREAD {
+                THREAD_SET.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
+            0
+        }
         Err(Error::AccessDenied) => EPERM,
         Err(_) => ESRCH,
     }
@@ -288,7 +297,7 @@ pub extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *const Sc
     }
 }
 
-/// `sched_getscheduler(pid)`: SCHED_FIFO for the real-time class, else
+/// `sched_getscheduler(pid)`: SCHED_RR for the real-time class, else
 /// SCHED_OTHER.
 #[no_mangle]
 pub extern "C" fn sched_getscheduler(pid: c_int) -> c_int {
@@ -349,6 +358,32 @@ pub extern "C" fn sched_get_priority_min(policy: c_int) -> c_int {
     }
 }
 
+/// `sched_rr_get_interval(pid, interval)` (K253): the slice after which
+/// a thread of `pid` gives the CPU to another of its priority waiting -
+/// `abi::sched::SLICE_NS`, the kernel's own, for every policy (fair
+/// threads take turns at the same slice). ESRCH for a `pid` this program
+/// can't reach (`policy_target`'s rule), EINVAL for no `interval`.
+///
+/// # Safety
+/// `interval` must be valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn sched_rr_get_interval(pid: c_int, interval: *mut crate::system::Timespec) -> c_int {
+    let Some((target, id)) = policy_target(pid) else { return fail(ESRCH) };
+    if interval.is_null() {
+        return fail(EINVAL);
+    }
+    if get_policy(target, id).is_none() {
+        return fail(ESRCH);
+    }
+    let ns = abi::sched::SLICE_NS;
+    // SAFETY: not null; the rest is the caller's promise.
+    unsafe {
+        (*interval).tv_sec = (ns / 1_000_000_000) as core::ffi::c_long;
+        (*interval).tv_nsec = (ns % 1_000_000_000) as core::ffi::c_long;
+    }
+    0
+}
+
 /// A pthread's kernel thread: 0 for the caller.
 fn thread_target(thread: usize) -> Option<u64> {
     if thread == crate::threads::pthread_self() { Some(0) } else { crate::threads::kernel_id(thread) }
@@ -360,6 +395,17 @@ fn thread_target(thread: usize) -> Option<u64> {
 pub extern "C" fn pthread_setschedparam(thread: usize, policy: c_int, param: *const SchedParam) -> c_int {
     let Some(id) = thread_target(thread) else { return ESRCH };
     set_policy(abi::sched::THREAD, id, policy, param)
+}
+
+/// `pthread_setschedprio(thread, priority)` (K253): a new priority in the
+/// policy the thread has - 0 alone for SCHED_OTHER, 1..99 for the
+/// real-time class, within the ceiling; an error number, not errno.
+#[no_mangle]
+pub extern "C" fn pthread_setschedprio(thread: usize, priority: c_int) -> c_int {
+    let Some(id) = thread_target(thread) else { return ESRCH };
+    let Some((policy, _)) = get_policy(abi::sched::THREAD, id) else { return ESRCH };
+    let param = SchedParam { sched_priority: priority };
+    set_policy(abi::sched::THREAD, id, policy, &param)
 }
 
 /// `pthread_getschedparam(thread, policy, param)`.
@@ -378,5 +424,123 @@ pub unsafe extern "C" fn pthread_getschedparam(thread: usize, policy: *mut c_int
         *policy = which;
         (*param).sched_priority = priority;
     }
+    0
+}
+
+// ---- A new thread's policy (threads-sched-1) --------------------------
+//
+// pthread_attr_setinheritsched and friends (threads.rs) decide here what
+// a thread pthread_create makes must be given before it runs. The
+// kernel starts a program's new thread at its *process's* priority, not
+// its creator's: so PTHREAD_INHERIT_SCHED (the default) needs a word
+// only when the creator's own priority differs from the process's (it
+// called pthread_setschedparam on itself), and PTHREAD_EXPLICIT_SCHED
+// only when what it asks differs from that.
+
+/// Whether this program has set a thread's own priority (set_policy on
+/// a THREAD target, or `give` to a new thread): from then on a new
+/// thread may need its creator's.
+/// A priority set from outside (another program's sched_set on one of
+/// this program's threads) is not seen - inheriting then gives the
+/// process's, as before threads-sched-1.
+static THREAD_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// pthread.h's PTHREAD_INHERIT_SCHED and PTHREAD_EXPLICIT_SCHED (glibc's
+/// values).
+pub(crate) const INHERIT_SCHED: c_int = 0;
+pub(crate) const EXPLICIT_SCHED: c_int = 1;
+
+/// A policy pthread_attr_setschedpolicy takes.
+pub(crate) fn policy_known(policy: c_int) -> bool {
+    matches!(policy, SCHED_OTHER | SCHED_FIFO | SCHED_RR)
+}
+
+/// The kernel's level a new thread must be given before it runs, or
+/// None when the kernel's own choice - its process's priority - is
+/// already it (no word, no wait: pthread_create as before). EINVAL for
+/// a policy or priority that is no use; whether the caller may give it
+/// (EPERM) only the kernel says, when it is given (`give`).
+pub(crate) fn start_level(inherit: c_int, policy: c_int, priority: c_int) -> Result<Option<u64>, c_int> {
+    // A thread's priority differs from its process's only once one was
+    // set alone (THREAD_SET): until then inheriting needs nothing, and
+    // pthread_create asks the kernel nothing more than it did.
+    if inherit != EXPLICIT_SCHED && !THREAD_SET.load(core::sync::atomic::Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let Ok(process) = taaj::sched_get(abi::sched::PROCESS, 0, abi::sched::PRIORITY) else { return Ok(None) };
+    let wanted_level = if inherit == EXPLICIT_SCHED {
+        let param = SchedParam { sched_priority: priority };
+        abi::sched::level(wanted(policy, &param, abi::sched::priority(process))?)
+    } else {
+        // The creator's own, as POSIX's PTHREAD_INHERIT_SCHED says.
+        let Ok(creator) = taaj::sched_get(abi::sched::THREAD, 0, abi::sched::PRIORITY) else { return Ok(None) };
+        creator
+    };
+    Ok((wanted_level != process).then_some(wanted_level))
+}
+
+/// Gives thread `id` (the kernel's number) `level`: 0, EPERM above the
+/// caller's ceiling, EAGAIN if the kernel would not for another reason.
+pub(crate) fn give(id: u64, level: u64) -> c_int {
+    match taaj::sched_set(abi::sched::THREAD, id, abi::sched::PRIORITY, level) {
+        Ok(()) => {
+            // A thread now runs at a priority not its process's, so its
+            // own children must look (PTHREAD_INHERIT_SCHED): without
+            // this a thread started EXPLICIT gave its NULL-attribute
+            // children the process's priority, not its own (the
+            // independent review of threads-sched-1).
+            THREAD_SET.store(true, core::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        Err(Error::AccessDenied) => EPERM,
+        Err(_) => EAGAIN,
+    }
+}
+
+// ---- Memory locking (threads-sched-1, POSIX's _POSIX_MEMLOCK) -----------
+//
+// Nothing of a program's memory is ever written out to make room (no
+// swap; a mapped file's clean pages are read again, never a program's
+// own): every page is already locked in the sense mlock promises. So
+// these check their arguments as Linux does and succeed. If paging out
+// ever comes, they must become real: the kernel told which ranges stay.
+
+const MCL_CURRENT: c_int = 1;
+const MCL_FUTURE: c_int = 2;
+const MCL_ONFAULT: c_int = 4;
+
+/// The range `[address, address + length)` does not wrap: EINVAL if it
+/// does, as Linux's mlock. (Linux's ENOMEM for a range not mapped is not
+/// checked: nothing of it is paged out either way.)
+fn range_ok(address: *const core::ffi::c_void, length: usize) -> bool {
+    (address as usize).checked_add(length).is_some()
+}
+
+/// `mlock(address, length)`: 0 - every page already stays (above).
+#[no_mangle]
+pub extern "C" fn mlock(address: *const core::ffi::c_void, length: usize) -> c_int {
+    if range_ok(address, length) { 0 } else { fail(EINVAL) }
+}
+
+/// `munlock(address, length)`.
+#[no_mangle]
+pub extern "C" fn munlock(address: *const core::ffi::c_void, length: usize) -> c_int {
+    if range_ok(address, length) { 0 } else { fail(EINVAL) }
+}
+
+/// `mlockall(flags)`: MCL_CURRENT and/or MCL_FUTURE, MCL_ONFAULT only
+/// with one of them (Linux's rule); anything else is EINVAL.
+#[no_mangle]
+pub extern "C" fn mlockall(flags: c_int) -> c_int {
+    let known = MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT;
+    if flags & !known != 0 || flags & (MCL_CURRENT | MCL_FUTURE) == 0 {
+        return fail(EINVAL);
+    }
+    0
+}
+
+/// `munlockall()`.
+#[no_mangle]
+pub extern "C" fn munlockall() -> c_int {
     0
 }
