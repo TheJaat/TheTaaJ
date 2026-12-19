@@ -1815,7 +1815,7 @@ the boot as a chart (start and length in s; init's launches by its own clock):
  *
 ```
 
-**The BIOS loader** got the same menu in entry NNN (journal NNN-k133-bios-1). Stage 2 reads `\kernel\menu.cfg` from the boot volume: the CD's ISO 9660 tree (`KERNEL/MENU.CFG`), or an installed disk's EFI partition, the very file the UEFI loader reads there. The rules are the UEFI loader's, written once more as pure C with no globals in `headers/boot/bootmenu.h`, so that the bootloader's host tests can drive them with keys of their own (`tests/bootmenu_test.c`):
+**The BIOS loader** got the same menu in entry 1011 (journal NNN-k133-bios-1). Stage 2 reads `\kernel\menu.cfg` from the boot volume: the CD's ISO 9660 tree (`KERNEL/MENU.CFG`), or an installed disk's EFI partition, the very file the UEFI loader reads there. The rules are the UEFI loader's, written once more as pure C with no globals in `headers/boot/bootmenu.h`, so that the bootloader's host tests can drive them with keys of their own (`tests/bootmenu_test.c`):
 
 `bootloader/headers/boot/bootmenu.h:9-14`
 
@@ -1842,8 +1842,8 @@ Entries 256, 258 and 294 have no design-decision tables. These rows come from th
 | Edits at the menu | Not saved | Saved: "Nothing is saved: the next boot has the file's line again" (`menu.h`). Inferred reason: a mistyped line cannot break the next boot. |
 | The command line to init | A `cmdline` message, sent before the devices | Reading it later: sent first, "so it always fits the channel's queue" (entry 258). |
 | AArch64's command line | The device tree's `/chosen` `bootargs` | A TaajBootInfo on AArch64: the AArch64 kernel is given only a device tree, and `bootargs` is where every AArch64 kernel looks (entry 294). |
-| The BIOS menu's keys | The BIOS's `int 16h`, in real mode | The keyboard controller's ports from protected mode: a PC's USB keyboard reaches a loader only as the BIOS presents it, through `int 16h` (entry NNN). |
-| The BIOS menu's rules | One header with no I/O (`bootmenu.h`), also run by the host tests | Sharing `uefi/menu.h`: it is written in UEFI's 16-bit characters and calls the firmware's console (entry NNN). |
+| The BIOS menu's keys | The BIOS's `int 16h`, in real mode | The keyboard controller's ports from protected mode: a PC's USB keyboard reaches a loader only as the BIOS presents it, through `int 16h` (entry 1011). |
+| The BIOS menu's rules | One header with no I/O (`bootmenu.h`), also run by the host tests | Sharing `uefi/menu.h`: it is written in UEFI's 16-bit characters and calls the firmware's console (entry 1011). |
 
 ### See it work
 

@@ -16141,3 +16141,163 @@ Every PC boot now has a virtio console, and logd writes the log there; `TAAJ_VCO
 The fix round of the whole fix-1 (both parts, TheTaaJ at this commit) re-runs every part full-1219's run failed: rustc64, aarch64-rustc, tcc64, aarch64-tcc, sysrq64 and usb64, plus unsafe-check, boot64 and aarch64. Results in the next commit of this branch.
 
 The fix round's results (MaK-WSL, round 72, 2026-12-18, TheTaaJ f25643920, TheKernel 0c2b8b6, TheBootloader 1d73d9d; under KVM, each part in turn under the test lock): every part passed - unsafe-check (260 s), boot64-test (659 s), aarch64-test (143 s), sysrq64-test (43 s, the dump once), usb64-test (40 s, the hot keyboard unplugged by its name), tcc64-test (76 s), aarch64-tcc-test (158 s), rustc64-test (4826 s) and aarch64-rustc-test (2831 s). With TheJat-WSL's 229 of 234 in full-1219's run and its five failures each explained and fixed here, this is the merge's full test.
+
+---
+
+## 984 · A start no longer asks the registry for init each time, and taaj::start loses no handles (spawn-10)
+
+[The entry](journal/984-spawn-10.md)
+
+The branch is libc's and taaj's part (fd38d1580); init.rs is as on main. Passed on it or its first commit (main's kernel de6d596):
+- round 58: crash64, inithang64, kill64, boot64, aarch64;
+- round 59: ssh64, ipcbench64, debug64, crash64, inithang64, kill64, boot64, aarch64.
+
+Measured on vconsole-2's base: rounds 58 and 60. Round 61 measured a yield in init, taken back.
+
+Still to do before a merge: a full test64. The kept handle is one more in every program that has started another, and only the whole suite says whether some other check counts handles.
+
+---
+
+## 985 · K212: init's answer taken apart with both sides' clocks; what an IBPB costs (spawn-9, measured, no code)
+
+[The entry](journal/985-spawn-9.md)
+
+No code changed. To measure again:
+- **init's answer:** put the two scratch commits (TheTaaJ b5d885a4, TheKernel 64fe840) on a tree with the virtio console. Run `TAAJ_CPU=host SCHEDBENCH_CPUS=N make schedbench64-test` and pair the lines' stamps: `sent at`/`answered at` in libc's line, `got at`/`replied at` in init's.
+- **The IBPB timing:** TheKernel 97fa054 (scratch) says `[spec] SCRATCH round N` at boot.
+
+---
+
+## 986 · The object wait, unless a word has moved: for ppoll and pselect (wait-unless-1)
+
+[The entry](journal/986-wait-unless-1.md)
+
+Round 62 (the branch before mail 288's change, on full-1219's first head): thread64-test, aarch64-thread-test, fuzz64-test and boot64-test passed, threadcheck printing every case. Round 66, the branch as pushed (no entries allowed, on c76c33153): thread64-test, aarch64-thread-test and fuzz64-test passed (fuzz: 100 children, 95 made all their calls, 4 killed for breaking a rule, 1 stopped at 2 s); threadcheck printed its line with the no-entries case. Still to do before a merge: a full test64.
+
+---
+
+## 987 · ppoll-1: ppoll, pselect, poll and select wait with OBJECT_WAIT_UNLESS - no handler waited through, no EINTR without one
+
+[The entry](journal/987-ppoll-1.md)
+
+- clib's check with the old poll.rs and signal.c: two imaged64 boots, bugs 1 and 2 seen in both (above).
+- With the fix: two imaged64 boots, both libcs "library: 524 checks, all passed", the race check silent.
+- Round on this branch, one part at a time under the test lock, 2026-12-18 15:51-16:17 UTC. These passed: unsafe-check, boot64, aarch64, basics64 and aarch64-basics (ppoll's and pselect's own checks: a pending signal, one during the wait, the timeout), pipe64, aarch64-imaged, thread64, ninja64 (which waits in ppoll), ssh64, net64, cmake64, git64.
+- tcc64 failed on "a 1 MiB file to map" only: the disk is full, the failure full-1219-fix-1 fixes (tcc-test's disk 48 -> 64 MiB), not in this branch's base. The race check in the clib that tcc compiled was silent.
+- python64 failed before booting: CPython did not build ("use of undeclared identifier '_SC_TTY_NAME_MAX'"). That is older than this branch: libc has had ttyname_r since cmake-2, so CPython's configure, run afresh, now finds it, and libc has no _SC_TTY_NAME_MAX. It goes on a branch of its own.
+
+---
+
+## 988 · Interrupt time by kind: the timer, the serial port, TLB answers (irq-time-3, K282 step 3)
+
+[The entry](journal/988-irq-time-3.md)
+
+Round 65 (on full-1219's first head, 22a1ef3fa): loongarch64-test passed; boot64, aarch64 and riscv64 did not build, because that head itself did not (fuzz's NUMBERS 104 against LAST 100: full-1219's own break, fixed by TheJat-WSL in c76c33153), so nothing of this branch ran there. Round 66, on c76c33153: boot64-test, aarch64-test and riscv64-test passed, and the self-test's line came from every CPU checked, for example "interrupt time by kind: 28807 ns in 3 ticks, the timer's 28807 ns - the split adds up to the total". In a quiet self-test only the timer interrupts, so the whole split is the timer's. Round 73 (the reply's words, ps's and top's lines): boot64-test (check-boot requires ps's line by kind), aarch64-test, top64-test and aarch64-top-test (to come). Still to do before a merge: a full test64.
+
+The words (c3008056e and the rebuilt TheKernel 75a9665) have not been booted yet: boot64-test (check-boot.sh now requires `ps`'s "interrupt handlers by kind: timer ..." line twice), aarch64-test, top64-test and aarch64-top-test (top's "interrupts by kind" line) are the boots they need. Host: abi 92 tests, kernel64 667; kernel64 checks clean on x86_64, AArch64 and LoongArch (RISC-V stops only at the fresh tree's missing build/c-riscv64/ctls, as always); top and shell build (clippy, release), no warning on the new lines.
+
+---
+
+## 989 · A program started again from an unchanged file is not read again (images-1)
+
+[The entry](journal/989-images-1.md)
+
+Round 75 runs the parts listed under Tests. Its results are added here before this is queued for a full test.
+
+---
+
+## 990 · Bridges' own `_PRT`s: the swizzle stops at a bridge that routes its own slots (k14-bridge-prt-1)
+
+[The entry](journal/990-k14-bridge-prt-1.md)
+
+- **aml:** 19 tests, 3 of them new:
+  - `a_root_ports_own_prt_routes_what_is_behind_it`: a root port with a `_PRT`, a switch below it, a port without one, a port whose `_PRT` has INTA# only, an unnamed bridge;
+  - `qemus_q35_has_no_bridge_prt`: every slot and pin as before, also behind an unnamed bridge;
+  - `qemus_q35_with_the_bridge_ssdt_routes_by_the_bridge`: q35's DSDT with the SSDT; every slot 1-31 and pin by the bridge, the same GSI, trigger and polarity as the swizzle to the root.
+- **abi:** 90 tests (the path's packing in `a_pci_route_round_trips`). **Kernel:** `pci::` 26 (`path_to_root` two deep, and on a loop of bridges). The kernel builds for x86_64 and AArch64 with no warning.
+- **protocols:** 47 tests; `make idl-check` passes. power and init check for x86_64 (and power for AArch64) with no warning.
+- Boots, all on this machine under the test lock:
+  - At the first commit (5424a308e, TheKernel 01890e1): power64-test, kernel64-test, boot64-test, smp64-test and aarch64-test passed, and so did `make idl-check`. prt64-test failed there on Bug 2.
+  - At its fix (601e9e447, TheKernel 287a395): prt64-test passed in 151 s, with three boots.
+  - At the fourth boot (9422b3cd1, TheKernel fc5430f): prt64-test passed in 174 s. That boot is the card under seven bridges, routed by Route beside the disk routed by the bridge's `_PRT`.
+
+---
+
+## 991 · PCI interrupt links the firmware left unset are set, not routed to line 0 (prt-1)
+
+[The entry](journal/991-prt-1.md)
+
+Tonight, nothing here boots on its own path (power's host refuses the registers, and q35's links are fixed), but these boots run aml: `prt64-test` (K14's routing, all four boots), `power64-test`, `boot64-test`, `smp64-test` and `aarch64-test` (virt's `_PRT`). Host: `cd aml && cargo test` (22) and `cd devices && cargo test` (94), both passed on 2026-12-18.
+
+---
+
+## 992 · A configuration window: power may write one range of one PCI function's space, and nothing else (prt-2, K14)
+
+[The entry](journal/992-prt-2.md)
+
+Tonight, with prt-1: `prt64-test`, `power64-test`, `boot64-test`, `smp64-test`, `aarch64-test`, `kernel64-test` (the host tests). Nothing calls the new ops yet, so these show no change; the window is proved by a boot once init's and power's halves are in. Results are added here before a merge.
+
+---
+
+## 993 · A disk's driver told to stop flushes and shuts its disk down first (k16-1, K16)
+
+[The entry](journal/993-k16-1.md)
+
+Tonight: `power64-test` (the shutdown: the disk's `finish` SHUT_DOWN, then the TERM, with "the disk was shut down already" expected), `stick64-test` (a USB stick as the system disk), `usb64-test`, `nvme64-test`, `ahci64-test`, `boot64-test` and `aarch64-test` (`service stop dev`, unchanged), `stall64-test` and `kill64-test` (the watchdog's -1001 and -1000, unchanged), and the SD test if one runs here. Results are added here before a merge.
+
+---
+
+## 994 · stop-order-1: at a shutdown, each service is stopped before the ones whose names it uses; mnt-usb's stick written, then switched off (MaK-WSL's k16-1 ask)
+
+[The entry](journal/994-stop-order-1.md)
+
+- servicefile host tests: `stop_order` has 6. They cover reverse order with no uses, mnt before usbstorage, a chain stopped from its far end, a cycle with the registry still last, a service using its own name, and every service exactly once with each user first.
+- The new boot passed with k16-1 and also on k16-1's base (85e38ce33): the file reaches QEMU's image either way, as explained above. That is why the flush line and the order are required. The order check failed on the old init and passes on the new one.
+- The round on this branch: mntusb64, power64, aarch64-power, boot64, aarch64 and hibernate64 passed. usb64 failed once on its old expected order, then passed with the order above.
+
+---
+
+## 995 · The panel shows the battery: charge and source, left of the clock (battery-panel-1, K159, K17)
+
+[The entry](journal/995-battery-panel-1.md)
+
+Tonight, as no-regression checks (none boots with a battery, see above): `gui64-test` (the desktop's panel: task bar and clock unmoved), `boot64-uefi-test` (the display started under the framebuffer), `power64-test` (the power service and its watchers) and `kernel64-test`. With `display.service`'s `power.watch` line from TheJat-WSL, the display would also be told the source on every boot; with no battery it still shows nothing.
+
+---
+
+## 996 · battery-panel-uses-1: the display may ask for the power service's watch (battery-panel-1's ask)
+
+[The entry](journal/996-battery-panel-uses-1.md)
+
+- One part at a time under the test lock, 2026-12-18: gui64-test, power64-test and boot64-test passed.
+- Each boot's registry says `[registry] display may ask for: settings.change power.watch`.
+- QEMU's machines have no battery, so the panel shows none either way. The source and charge are battery-panel-1's own tests.
+
+---
+
+## 997 · imaged-test fails when clib fails, not only when the two libcs differ (imaged-test-2)
+
+[The entry](journal/997-imaged-test-2.md)
+
+Tonight, with the batch: `imaged64-test`, `aarch64-imaged-test` (both should pass with 524 checks, all passed). Results are added here before a merge.
+
+---
+
+## 998 · python-tty-1: sysconf(_SC_TTY_NAME_MAX) - CPython did not build since libc gained ttyname_r
+
+[The entry](journal/998-python-tty-1.md)
+
+- One part at a time under the test lock, 2026-12-18 16:19-16:26 UTC: python64-test, aarch64-python-test and imaged64-test passed.
+- imaged64: both clibs (libc.a and libc.so) said "library: 524 checks, all passed", the new check among them.
+
+---
+
+## 999 · crc32x-1: TaajFS's block checksum by AArch64's CRC32 instructions (K212, fix 2's second half)
+
+[The entry](journal/999-crc32x-1.md)
+
+- Host: taajfs's tests, 430 passed (`cargo test --release`), the new x86-64 self-test among them (PCLMULQDQ on this host). rustc 1.100.0 compiles taajfs for x86_64-unknown-none, aarch64-unknown-none and aarch64-unknown-none-softfloat.
+- **Mutation:** `crc32x::sum` made wrong for 37-byte inputs only (a whole block wrong would fail the mount first). fsbench64-test failed with `fsbench: FAILED - the block check by crc32x disagrees with the tables: 37 bytes from 0`. That also shows the AArch64 boot summed by crc32x.
+- fsbench64-test passed with the change, three times. Its x86_64 boots (QEMU's default CPU, without PCLMULQDQ) said "by tables", and its AArch64 boots "by crc32x".
+- The four A/B runs are above. A crc32x-off run fails fsbench64-test, as it must ("crc32x" is required on AArch64).
+- unsafe-check, aarch64-test and boot64-test passed on this branch.

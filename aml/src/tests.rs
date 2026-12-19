@@ -716,7 +716,7 @@ fn qemus_q35_has_no_bridge_prt() {
 /// wiring takes it, the swizzle to the root's slot 8 (the same GSI,
 /// trigger and polarity), so the devices behind it work as before.
 #[test]
-fn q35_with_the_bridge_ssdt_routes_by_the_bridge() {
+fn qemus_q35_with_the_bridge_ssdt_routes_by_the_bridge() {
     use crate::routing::{self, route_path, swizzle};
     let mut aml = Interpreter::new();
     let mut m = Machine::default();
