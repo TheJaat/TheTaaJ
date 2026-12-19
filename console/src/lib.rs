@@ -649,6 +649,13 @@ fn decimal(mut value: u64, buffer: &mut [u8; 20]) -> &[u8] {
     }
 }
 
+/// `;` and `value` in decimal, given to `put` (an SGR's number, for
+/// `Grid::kept_look`).
+fn put_number(value: u8, put: &mut impl FnMut(&[u8])) {
+    put(b";");
+    put(decimal(u64::from(value), &mut [0; 20]));
+}
+
 /// Set in `Grid::defaults`' words once the terminal has said its colours.
 const COLOUR_KNOWN: u32 = 1 << 24;
 /// The most palette entries one OSC 4 is answered for: each answer is
@@ -1844,6 +1851,115 @@ impl Grid {
                 _ => return Some((line, column)),
             }
         }
+    }
+
+    /// The grid's lines - its history and its screen, the newest that
+    /// fit in `out` - as bytes that, written to a grid of the same size,
+    /// show them again (term-28, K271: a pane's text kept through a
+    /// terminal's crash). Its length. Each line as UTF-8 with its marks,
+    /// its looks as SGR (`kept_look`) - colours and styles, not links -
+    /// each line starting and ending with the plain look, so the oldest
+    /// one kept needs nothing before it. A line that ends has its plain
+    /// blanks dropped and "\r\n" after it; a wrapped one (term-19's marks)
+    /// is written its whole width with nothing after it, so it wraps
+    /// again where it did. The empty lines at the bottom are left out.
+    /// Before term-28 the terminal kept the text alone, a wide
+    /// character's second cell written as a space after it.
+    pub fn kept_text(&self, out: &mut [u8]) -> usize {
+        let mut last = self.lines();
+        while last > 0 && self.kept_line(last - 1, &mut |_| {}) == 0 {
+            last -= 1;
+        }
+        // From the newest back, as many as fit.
+        let mut first = last;
+        let mut size = 0;
+        while first > 0 {
+            let more = self.kept_line(first - 1, &mut |_| {}) + if first < last { self.kept_end(first - 1).len() } else { 0 };
+            if size + more > out.len() {
+                break;
+            }
+            size += more;
+            first -= 1;
+        }
+        let mut at = 0;
+        for n in first..last {
+            self.kept_line(n, &mut |bytes| {
+                out[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+            });
+            if n + 1 < last {
+                let end = self.kept_end(n);
+                out[at..at + end.len()].copy_from_slice(end);
+                at += end.len();
+            }
+        }
+        at
+    }
+
+    /// What follows line `line` in `kept_text`: nothing if it goes on.
+    fn kept_end(&self, line: usize) -> &'static [u8] {
+        if self.goes_on(line).is_some() { b"" } else { b"\r\n" }
+    }
+
+    /// Line `line` of `kept_text`, given to `put` in pieces; its length.
+    fn kept_line(&self, line: usize, put: &mut impl FnMut(&[u8])) -> usize {
+        let history = self.history_len();
+        let mut size = 0;
+        let mut put = |bytes: &[u8]| {
+            size += bytes.len();
+            put(bytes);
+        };
+        let blank = |column: usize| matches!(self.shown(history, column, line), (Cell::Char { c: ' ', count: 0, .. }, Attr(0)));
+        let end = if self.goes_on(line).is_some() {
+            self.columns
+        } else {
+            (0..self.columns).rev().find(|&column| !blank(column)).map_or(0, |column| column + 1)
+        };
+        let mut pen = Attr(0);
+        for column in 0..end {
+            let (cell, look) = self.shown(history, column, line);
+            if cell == Cell::WideTail {
+                continue;
+            }
+            if look != pen {
+                self.kept_look(look, &mut put);
+                pen = look;
+            }
+            for c in cell.chars() {
+                put(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+        if pen != Attr(0) {
+            put(b"\x1b[m");
+        }
+        size
+    }
+
+    /// `look` as one SGR from the plain look: reset, its styles, its
+    /// colours (an index as 38;5 / 48;5, 24 bits as 38;2 / 48;2).
+    fn kept_look(&self, look: Attr, put: &mut impl FnMut(&[u8])) {
+        put(b"\x1b[0");
+        for (on, code) in [(look.bold(), &b";1"[..]), (look.italic(), b";3"), (look.underline(), b";4"), (look.inverse(), b";7")] {
+            if on {
+                put(code);
+            }
+        }
+        for (colour, kind) in [(self.foreground(look), b'3'), (self.background(look), b'4')] {
+            match colour {
+                Colour::Default => {}
+                Colour::Index(i) => {
+                    put(&[b';', kind, b'8', b';', b'5']);
+                    put_number(i, put);
+                }
+                Colour::Rgb(r, g, b) => {
+                    put(&[b';', kind, b'8', b';', b'2']);
+                    for part in [r, g, b] {
+                        put_number(part, put);
+                    }
+                }
+            }
+        }
+        put(b"m");
     }
 
     /// Whether `needle` is at `column` of line `line`, running on across
@@ -4396,6 +4512,64 @@ mod tests {
         assert_eq!(screen(&g), ["abcf", ""]);
         write(&mut g, "\x1b[?7h\rabcdef");
         assert_eq!(screen(&g), ["abcd", "ef"]);
+    }
+
+    /// Every line of `g` as read back: its cells, their looks' colours
+    /// and styles, and whether it goes on; the empty lines at the bottom
+    /// left out (as `kept_text` leaves them).
+    fn read_back(g: &Grid) -> Vec<(Vec<Cell>, Vec<(Colour, Colour, bool, bool, bool, bool)>, Option<usize>)> {
+        let history = g.history_len();
+        let mut out: Vec<_> = (0..g.lines())
+            .map(|line| {
+                let cells = (0..g.columns).map(|column| g.shown(history, column, line).0).collect();
+                let looks = (0..g.columns)
+                    .map(|column| {
+                        let a = g.shown(history, column, line).1;
+                        (g.foreground(a), g.background(a), a.bold(), a.italic(), a.underline(), a.inverse())
+                    })
+                    .collect();
+                (cells, looks, g.goes_on(line))
+            })
+            .collect();
+        while out.last().is_some_and(|(_, looks, _): &(Vec<Cell>, Vec<_>, _)| looks.iter().all(|l| *l == (Colour::Default, Colour::Default, false, false, false, false))) && out.last().is_some_and(|(cells, _, _)| cells.iter().all(|c| matches!(c, Cell::Char { c: ' ', count: 0, .. }))) {
+            out.pop();
+        }
+        out
+    }
+
+    #[test]
+    fn a_grid_kept_as_text_shows_the_same_cells_and_looks_again() {
+        // term-28 (K271): a pane's text through a terminal's crash. Its
+        // colours (16, 256, 24-bit; text and background), styles, a wide
+        // character, a mark, a wrapped line, a coloured background past
+        // the text, and lines scrolled into the history.
+        let mut a = grid(12, 4);
+        write(&mut a, "plain\r\n\x1b[31mred\x1b[0m and \x1b[1;3;4;7mall\x1b[m\r\n");
+        write(&mut a, "\x1b[38;5;196;48;2;1;2;3mx\x1b[38;2;255;128;0my\x1b[m\u{4e2d}z e\u{301}\r\n");
+        write(&mut a, "\x1b[44mbg\x1b[K\x1b[m\r\n");
+        write(&mut a, "a line long enough to wrap twice here\r\n");
+        write(&mut a, "\x1b[32mlast\x1b[m");
+        assert!(a.history_len() > 0, "some lines scrolled into the history");
+        let mut kept = vec![0u8; 4096];
+        let n = a.kept_text(&mut kept);
+        let mut b = grid(12, 4);
+        b.write_all(&kept[..n], &mut |_| {});
+        assert_eq!(read_back(&b), read_back(&a));
+        // A wide character's second cell is not written as a space.
+        let text = core::str::from_utf8(&kept[..n]).unwrap();
+        assert!(text.contains("\u{4e2d}z"), "{text:?}");
+        // Each line starts and ends plain, so the newest that fit stand
+        // alone: kept in less room, the oldest lines go, whole.
+        let mut small = vec![0u8; 80];
+        let m = a.kept_text(&mut small);
+        assert!(m <= 80 && m > 0);
+        let mut c = grid(12, 4);
+        c.write_all(&small[..m], &mut |_| {});
+        let (all, newest) = (read_back(&a), read_back(&c));
+        assert!(newest.len() < all.len());
+        assert_eq!(newest[..], all[all.len() - newest.len()..]);
+        // Nothing for an empty grid.
+        assert_eq!(grid(12, 4).kept_text(&mut kept), 0);
     }
 
     #[test]
