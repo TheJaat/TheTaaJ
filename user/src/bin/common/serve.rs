@@ -201,63 +201,74 @@ impl Maps {
 
 /// The block cache kept no bigger than the machine can spare (j115-9):
 /// it grows with use up to what the store was made with (fs: a quarter
-/// of its memory), and while memory runs low (K86's signal) it is
-/// halved at each look, to no less than CACHE_FLOOR, and held there
-/// until memory is no longer short. The signal is a handle a port
-/// cannot wait on, so it is looked at: every CACHE_LOOK_BATCHES batches
-/// of requests, and - while the cache holds more than the floor, or is
-/// held down - when idle, at a deadline of the loop's wait.
+/// of its memory); when memory runs low (K86's signal) it gives back
+/// every clean block past CACHE_FLOOR at once, and is held there until
+/// memory is no longer short. At once, because memd lets a program that
+/// waits for a page wait only GRACE (50 ms) for memory to come back by
+/// itself before it ends one - and fs, a service, is never the one
+/// ended. The signal is a handle a port cannot wait on, so a thread of
+/// this service waits on it and wakes the loop (`watch_pressure`). Held
+/// down, the cache is looked at again - each CACHE_LOOK_BATCHES batches
+/// of requests, or at a deadline of the loop's wait when idle - and the
+/// limit lifted once memory is not short.
 struct CacheKeep {
+    /// The channel the watching thread wakes the loop on, under
+    /// PRESSURE; None without one (no cache, no signal, no thread).
+    heard: Option<Handle>,
+    /// This service's own pressure handle, to look at.
+    pressure: Option<Handle>,
     /// A limit set: memory was short at the last look.
     limited: bool,
-    /// Batches served since the last look.
+    /// Batches served since the last look, while limited.
     batches: u32,
-    /// When to look if no request comes first.
+    /// When to look again if no request comes first, while limited.
     look_at: Option<u64>,
 }
 
 /// The least the block cache is held to: 1 MiB, the least fs gives it.
 const CACHE_FLOOR: u64 = 1 << 20;
 const CACHE_LOOK_BATCHES: u32 = 64;
-/// Ticks between looks while idle: a second; a tenth of one while
-/// memory is short, so that the cache comes down to what is needed
-/// within a second.
+/// Ticks between looks while held down and idle: a second.
 const CACHE_LOOK_IDLE: u64 = abi::TICKS_PER_SECOND;
-const CACHE_LOOK_SHORT: u64 = abi::TICKS_PER_SECOND / 10;
+/// Ticks the watching thread rests after each wake it sends, while
+/// memory stays short: the signal stays ready until there is room.
+const CACHE_WATCH_REST: u64 = abi::TICKS_PER_SECOND / 10;
 
 impl CacheKeep {
-    fn new() -> CacheKeep {
-        CacheKeep { limited: false, batches: 0, look_at: None }
+    /// Nothing watched, nothing held down.
+    fn none() -> CacheKeep {
+        CacheKeep { heard: None, pressure: None, limited: false, batches: 0, look_at: None }
     }
 
-    /// Whether there is anything to look for: a cache past its floor, or
-    /// one held down.
-    fn wants_look(&self, store: &impl Store) -> bool {
-        self.limited || store.cache_bytes() > CACHE_FLOOR
+    /// Watching started if the store keeps a cache (the port made).
+    fn new(store: &impl Store) -> CacheKeep {
+        let pressure = taaj::memory_pressure().ok();
+        let heard = if store.cache_bytes() > 0 { pressure.and_then(|_| watch_pressure()) } else { None };
+        if let Some(channel) = heard {
+            bind(channel, PRESSURE);
+        }
+        CacheKeep { heard, pressure, limited: false, batches: 0, look_at: None }
     }
 
-    /// The deadline for the next look, set if there is none and one is
-    /// wanted.
-    fn arm(&mut self, store: &impl Store) {
-        if self.look_at.is_none() && self.wants_look(store) {
-            let every = if self.limited { CACHE_LOOK_SHORT } else { CACHE_LOOK_IDLE };
-            self.look_at = Some(taaj::ticks() + every);
+    /// The deadline for the next look while held down, set if there is
+    /// none.
+    fn arm(&mut self) {
+        if self.limited && self.look_at.is_none() {
+            self.look_at = Some(taaj::ticks() + CACHE_LOOK_IDLE);
         }
     }
 
-    /// Looks at the signal: short, the cache halved (to the floor at
-    /// least) and held there; not short, a limit set before lifted.
-    fn look(&mut self, name: &str, store: &mut impl Store, pressure: Option<Handle>) {
+    /// Looks at the signal: short, every clean block past the floor let
+    /// go and the cache held there; not short, a limit set before
+    /// lifted.
+    fn look(&mut self, name: &str, store: &mut impl Store) {
         self.batches = 0;
         self.look_at = None;
-        let Some(pressure) = pressure else { return };
-        if !self.wants_look(store) {
-            return;
-        }
+        let Some(pressure) = self.pressure else { return };
         let short = matches!(taaj::poll(&[pressure]), Ok(Some(_)));
         if short {
             let held = store.cache_bytes();
-            let gone = store.cache_limit(Some((held / 2).max(CACHE_FLOOR)));
+            let gone = store.cache_limit(Some(CACHE_FLOOR));
             if !self.limited {
                 println!("[{name}] memory runs low: the block cache gives back {} of its {} KiB", gone / 1024, held / 1024);
             }
@@ -268,6 +279,62 @@ impl CacheKeep {
             println!("[{name}] memory is no longer short: the block cache may grow again");
         }
     }
+}
+
+/// A thread that waits on the memory-pressure signal (a handle of its
+/// own) and, each time it is ready, sends a byte on a channel whose
+/// other end is returned, to be bound to the port - then rests
+/// CACHE_WATCH_REST before waiting again, since the signal stays ready
+/// until there is room. It ends when the loop's end is closed. None if
+/// it could not be started: the cache then gives back only when a
+/// request finds memory short (`CacheKeep::look` on the request path is
+/// only while limited - so not at all; said once).
+fn watch_pressure() -> Option<Handle> {
+    let pressure = taaj::memory_pressure().ok()?;
+    let Ok((sending, receiving)) = taaj::channel_create() else {
+        let _ = taaj::close(pressure);
+        return None;
+    };
+    let started = taaj::thread::spawn_with(16 * 1024, move || loop {
+        if taaj::object_wait(&[pressure]).is_err() {
+            return;
+        }
+        if matches!(taaj::send(sending, &[1], &[]), Err(Error::PeerClosed)) {
+            return;
+        }
+        taaj::sleep(CACHE_WATCH_REST);
+    });
+    match started {
+        // Left to run as long as the service: dropping the handle does
+        // not stop it.
+        Ok(_) => Some(receiving),
+        Err(error) => {
+            println!("[fs] no thread to watch memory ({error:?}): the block cache does not give back when it runs low");
+            let _ = taaj::close(sending);
+            let _ = taaj::close(receiving);
+            let _ = taaj::close(pressure);
+            None
+        }
+    }
+}
+
+/// The watching thread's wakes taken, and the cache looked at; the
+/// channel bound again. The thread gone (its end closed): no more
+/// wakes.
+fn pressure_heard<S: Store>(service: &mut Service<S>) -> Served {
+    let Some(channel) = service.keep.heard else { return Served::Nothing };
+    let mut byte = [0u8; 1];
+    while matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+        if taaj::receive(channel, &mut byte, &mut []).is_err() {
+            let _ = taaj::port_unbind(port(), PRESSURE);
+            let _ = taaj::close(channel);
+            service.keep.heard = None;
+            return Served::Nothing;
+        }
+    }
+    service.keep.look(service.name, service.store);
+    bind(channel, PRESSURE);
+    Served::Nothing
 }
 
 impl Maps {
@@ -534,6 +601,8 @@ struct Service<'a, S: Store> {
     hold: Option<taaj::hold::Hold>,
     /// The copies kept for MAP (J79).
     maps: Maps,
+    /// The block cache held down while memory is short (j115-9).
+    keep: CacheKeep,
     /// /shm's shared memory objects (J59): the file service's alone -
     /// None in tmp, dev and proc, which answer NotSupported.
     shm: Option<fileserver::shm::Shared>,
@@ -601,6 +670,9 @@ const WAITER: u64 = 5 << 32;
 const POWER: u64 = 6 << 32;
 /// One of the `Extra` channels (K109): the low half is its index.
 const EXTRA: u64 = 7 << 32;
+/// The thread watching memory woke the loop (j115-9): the block cache
+/// gives back.
+const PRESSURE: u64 = 8 << 32;
 /// The power watch's name in the hold (K146).
 const POWER_HOLD: &str = "power";
 /// Power not there yet: asked again after this many ticks (a second),
@@ -896,6 +968,8 @@ pub fn serve_extra<'a, S: Store>(
         crashes: None,
         hold: taaj::hold::Hold::find(),
         maps: Maps::new(),
+        // Watching starts once the port is there, below.
+        keep: CacheKeep::none(),
         shm: (name == "fs").then(|| fileserver::shm::Shared::new(fileserver::shm::TOTAL_DEFAULT, taaj::page_size())),
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
@@ -921,6 +995,7 @@ pub fn serve_extra<'a, S: Store>(
     };
     PORT.store(port, core::sync::atomic::Ordering::Relaxed);
     bind(requests, REQUESTS);
+    service.keep = CacheKeep::new(&*service.store);
     if let Some(look) = look {
         bind(look, LOOK);
     }
@@ -1048,7 +1123,6 @@ pub fn serve_extra<'a, S: Store>(
     // Power not found yet (fs-suspend-1): when to ask again, and how
     // many more times.
     let mut power_try = (service.power.is_none() && find_power.is_some()).then(|| (taaj::ticks() + POWER_TRY, POWER_TRIES));
-    let mut keep = CacheKeep::new();
     if service.power.is_some() {
         println!("[{name}] holds suspends: what it holds committed and the disk flushed before each");
     }
@@ -1103,8 +1177,8 @@ pub fn serve_extra<'a, S: Store>(
         // the commit of files made held back (smallfiles-3), a look for
         // power again (fs-suspend-1), and a look at memory for the block
         // cache (j115-9).
-        keep.arm(&*service.store);
-        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(keep.look_at).min();
+        service.keep.arm();
+        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).min();
         let mut from = match taaj::port_wait(port, &mut keys, until) {
             Ok(Some(_)) => keys[0],
             Ok(None) => {
@@ -1128,8 +1202,8 @@ pub fn serve_extra<'a, S: Store>(
                     // (J113; smallfiles-3's commit on its own predates them).
                     tell_lives(&mut service.lives, service.store, &changes, service.hold.as_ref());
                 }
-                if keep.look_at.is_some_and(|when| taaj::ticks() >= when) {
-                    keep.look(name, service.store, service.maps.pressure);
+                if service.keep.look_at.is_some_and(|when| taaj::ticks() >= when) {
+                    service.keep.look(name, service.store);
                 }
                 scrub_step(&mut service);
                 trim_step(&mut service);
@@ -1235,9 +1309,11 @@ pub fn serve_extra<'a, S: Store>(
         // of it, if memory runs low.
         service.maps.forget_changed(&service.nodes);
         service.maps.give_back_if_short();
-        keep.batches += 1;
-        if keep.batches >= CACHE_LOOK_BATCHES {
-            keep.look(name, service.store, service.maps.pressure);
+        if service.keep.limited {
+            service.keep.batches += 1;
+            if service.keep.batches >= CACHE_LOOK_BATCHES {
+                service.keep.look(name, service.store);
+            }
         }
         let changes = service.nodes.take_changes();
         service.maps.seen = 0;
@@ -1307,6 +1383,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         ROOM => return Served::Nothing,
         // Power: a suspend coming, or the wake after one (fs-suspend-1).
         POWER => return power_events(service),
+        PRESSURE => return pressure_heard(service),
         EXTRA => return extra_message(service, (key & !KIND) as usize),
         // A watch's channel: its client gone, the watch goes now - not
         // at the next change it would hear of (watch-sweep-1).
