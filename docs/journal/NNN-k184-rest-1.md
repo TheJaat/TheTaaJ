@@ -31,7 +31,7 @@ So the wipe is of the whole volume's free space, done the way a trim is:
 - what a snapshot reaches is not free, so it stays;
 - it is refused on an encrypted volume (`Error::Encrypted`, NotSupported over the protocol): its free blocks hold only what its key sealed, and they would have to be written through the seal tree.
 
-Over the protocol it is TRIM with `number` = `TRIM_ZEROES` (1). The answer is the count followed by `WIPED`, two u64s where a trim's answer is one. A file service from before this ignores the number and trims; the client sees the one-number answer and reports NotSupported rather than claiming a wipe. A wipe step looks at 256 blocks, where a trim step looks at 4096, because every block a wipe looks at is a block written. With the trim's budget, steps took 66 ms on AArch64. The tool is `fstrim --wipe [PATH]`.
+Over the protocol it is TRIM with `number` = `TRIM_ZEROES` (1). The answer is the count followed by `WIPED`, two u64s where a trim's answer is one. A file service from before this ignores the number and trims; the client sees the one-number answer and reports NotSupported rather than claiming a wipe. A wipe step looks at 256 blocks, where a trim step looks at 4096, because every block a wipe looks at is a block written. With the trim's budget, a step took 66 ms on AArch64; with 256, the longest is 7 ms there, and 2 ms on x86_64. The tool is `fstrim --wipe [PATH]`.
 
 **`keyring import KIND NAME -` (point 3).** The key comes from standard input: 32 bytes piped in, or 64 hex digits on a line, piped or typed (typed, it is shown on the screen).
 - It is read into a fixed buffer that never grows, and wiped.
