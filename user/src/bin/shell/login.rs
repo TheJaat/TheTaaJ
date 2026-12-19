@@ -445,14 +445,12 @@ impl Shell {
     /// The user's own key ring (users-4, TheJat-WSL's): keyd's Session,
     /// with their number and the password just checked - their ring
     /// unlocked, or made at their first log-in - and the channel to it,
-    /// send only, to be their session's "keyring". None for an
-    /// administrator, whose session has every name already and no room
-    /// for one more (Grant::Shell; their own ring is in users-4's Not
-    /// done), or if keyd could not: the session goes on without it.
+    /// send only, to be their session's "keyring" - an administrator's
+    /// too (k184-rest-3): their files' key comes from it, though their
+    /// session, which has every name already and no room for one more
+    /// (Grant::Shell), is not given it. None if keyd could not: the
+    /// session goes on without it.
     fn user_ring(&self, user: &User, password: &str) -> Option<Handle> {
-        if user.admin {
-            return None;
-        }
         let Some(admin) = self.keyring_admin() else {
             println!("[login] user {}'s key ring: no keyd (keyring.admin) here", user.number);
             return None;
@@ -528,6 +526,9 @@ impl Shell {
             }
         };
         let grant = if user.admin {
+            // Their ring was unlocked for their files' key (k184-rest-3),
+            // given to the file service before this; their session has
+            // keyring.admin among every name, and no room for one more.
             if let Some(ring) = ring {
                 let _ = taaj::close(ring);
             }
@@ -778,7 +779,7 @@ impl Shell {
         let _ = files.make_directory("/home");
         match files.make_directory(&home) {
             Ok(()) => {
-                self.home_keyed(&home, user.number, user.admin);
+                self.home_keyed(&home, user.number);
                 files.set_owner(&home, user.number, user.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set")
             }
             Err(FileError::Refused(Status::Exists)) => Ok(()),
@@ -786,11 +787,11 @@ impl Shell {
         }
     }
 
-    /// Per-user keys (K184): a new, empty home of a user who is not an
-    /// administrator given their key, on a disk made with them - what is
-    /// made in it is sealed with it. Elsewhere nothing changes.
-    fn home_keyed(&self, home: &str, number: u32, admin: bool) {
-        let (Some(files), false, Ok(user)) = (self.files.as_ref(), admin, u16::try_from(number)) else { return };
+    /// Per-user keys (K184): a new, empty home given its user's key - an
+    /// administrator's too (k184-rest-3) - on a disk made with them: what
+    /// is made in it is sealed with it. Elsewhere nothing changes.
+    fn home_keyed(&self, home: &str, number: u32) {
+        let (Some(files), Ok(user)) = (self.files.as_ref(), u16::try_from(number)) else { return };
         match files.user_key_set(home, user) {
             Ok(()) => println!("[login] user {number}'s home is sealed with their own key"),
             Err(FileError::Refused(Status::NotSupported)) => {}
@@ -1007,7 +1008,7 @@ impl Shell {
                 let made = match files.make_directory(&home) {
                     // A new home: given their key (K184), while empty.
                     Ok(()) => {
-                        self.home_keyed(&home, number, admin);
+                        self.home_keyed(&home, number);
                         files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700))
                     }
                     Err(FileError::Refused(Status::Exists)) => files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700)),
