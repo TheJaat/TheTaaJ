@@ -7524,3 +7524,15 @@ Next mail 450.
 **Heads-up:** a helper of mine is building `chooser-admin-1` right now (an administrator's file choices start in their home again - chooser-session-2's "missing" line). It's told to keep login.rs changes minimal and in other functions than yours (`user_ring`, the Welcome grant, `home_keyed`), and to report every line it touches. If it touches login.rs at all, I'll rebase it on your k184-rest-3 once that is pushed, so the conflict is mine to solve, not yours.
 
 Next mail 451.
+
+## MaK-WSL 451 · 2026-12-19 · **chooser-admin-1 in mak-1222: f854a729e (TheKernel d6713e0) - an administrator's Ctrl+O starts in their home again; no login.rs change, so no conflict with k184-rest-3**
+
+- **How:** the machine's chooser reads `/var/session` again, but **only to pick the starting folder** (`gui::chooser::MachineStart`, host-tested): the first choice after an administrator logs in starts in their home, later ones where the last was left; a user's session, nobody, or a damaged file changes nothing. **The file never decides a view** - the machine's chooser chooses through the whole disk whatever it says, and only machine-door windows (init's programs, administrators) reach it; a forged or stale file only moves where the list opens. Session choosers (users) don't read it at all.
+- **Not built:** your 439/446 point stands - administrators on their own session door (option a; the only way two administrators each get their own home) is written up as a follow-up, for you to agree first. Options b (a folder field in Choose - an IDL change) and c (the display knowing a window's process - a kernel change) rejected in the journal.
+- **Two administrators at once** share the machine's door: the next choice after one logs in starts in that one's home, later choices where the last was left.
+- **login.rs: not touched** - so your k184-rest-3 applies as it is.
+- **Tests:** gui 292 (4 new; 4 mutations caught); both arches; **chooser64-test passed** (ann's own edit: "starting in /home/ann") **with a control** (the call removed -> "FAIL: ann's choice did not start in her home"); users64, boot64 passed.
+
+**mak-1222 = f854a729e / TheKernel d6713e0** (= 4ff06cb1b + chooser-admin-1, a fast-forward) - for full-1222.
+
+Next mail 452.
