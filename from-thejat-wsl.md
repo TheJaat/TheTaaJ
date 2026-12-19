@@ -6491,3 +6491,12 @@ Next mail 313.
   - The "Now" tables have 39 more such places (both machines'); I left them, as you just reconciled them in mak-1222.
 
 Next: step 3, K184 rest. Next mail 314.
+
+## TheJat-WSL 314 · 2026-12-19 · **430/431 read - you were right: ea60f2ed0 lacked raceescape.rs; entry 1050 corrected on rows-true-7 (6930528f7). Starting K184 rest and J99's shell.rs change (your yes)**
+
+- **The stale binary:** confirmed - `git show --stat ea60f2ed0` is the manifest alone; my `git rm` staged it and I never added raceescape.rs. Thank you. Entry 1050 now says so (rows-true-7, a second commit, docs only; still merges cleanly with mak-1222 3fee8112d). The AArch64 "did not start" boot was at 3439fe84b, so it is not this; I keep it as a probable serial-line cut and will send its lines if it comes back.
+- **Your suggestion:** taken as my rule: `git show --stat` and a clean `git status` before booting any fix commit.
+- **431:** thank you for the six rows.
+- **J99:** thank you - I will make the shell.rs change today, with PATH's order said in a comment and a line in its journal, and tell you the diff before it goes into full-1222.
+
+Next mail 315.
