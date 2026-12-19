@@ -848,10 +848,20 @@ fn supers(disk: &Disk, start: u64) -> Option<Supers> {
     Some(supers)
 }
 
+/// The disks besides the system's, by their names in the registry (K76).
+const OTHER_DISKS: [&str; DISKS] = ["install.disk", "install.disk.2", "install.disk.3"];
+
 /// The disks besides the system's (mnt-disks-1), looked up once: they are
 /// there from the start, or not at all.
 struct OtherDisks {
     disks: [Option<Handle>; DISKS],
+    /// The one mounted at /mnt itself (an encrypted volume, the first
+    /// disk with one at mnt's start): never mounted a second time here.
+    base: Option<usize>,
+    /// Each one mounted that holds an encrypted whole-disk volume
+    /// (k184-rest-2: made by mkvol), read-write: its superblocks change
+    /// with each commit, so it is there while its disk is.
+    sealed: [bool; DISKS],
     /// Each one mounted: where its volume starts, and its superblocks
     /// then. Nobody writes such a disk but the installer, so while they
     /// are the same it is the same volume.
@@ -862,10 +872,12 @@ struct OtherDisks {
 }
 
 impl OtherDisks {
-    fn arrive(&mut self, n: usize) -> Option<Mounted> {
+    fn arrive(&mut self, n: usize, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
         let handle = self.disks[n]?;
         let disk = Disk::new(handle);
-        let (start, count, supers) = installed(&disk)?;
+        let Some((start, count, supers)) = installed(&disk) else {
+            return self.arrive_sealed(n, handle, files, keyring);
+        };
         if self.refused[n] == Some(supers) {
             return None;
         }
@@ -885,13 +897,49 @@ impl OtherDisks {
         }
     }
 
+    /// An encrypted volume on the whole disk (or its TaajFS partition),
+    /// not the one at /mnt (k184-rest-2: one mkvol made): opened as /mnt's
+    /// own is - keyd's key, or the key file, waiting for the ring - and
+    /// mounted read-write, as nothing else writes it. One that did not
+    /// open is said once, until its superblocks change.
+    fn arrive_sealed(&mut self, n: usize, handle: Handle, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
+        if self.base == Some(n) {
+            return None;
+        }
+        let disk = Disk::new(handle);
+        let (sectors, _) = disk.info().ok()?;
+        let start = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).map_or(0, |(start, _)| start);
+        if !is_encrypted(&disk, start) {
+            return None;
+        }
+        let supers = supers(&disk, start)?;
+        if self.refused[n] == Some(supers) {
+            return None;
+        }
+        let at = format!("/mnt/{}", mount_name(STICKS + n));
+        match open(OTHER_DISKS[n], handle, &at, false, false, files, keyring) {
+            Some((volume, read_only)) => {
+                self.sealed[n] = true;
+                Some(Mounted { volume, read_only })
+            }
+            None => {
+                self.refused[n] = Some(supers);
+                None
+            }
+        }
+    }
+
     fn present(&self, n: usize) -> bool {
+        if self.sealed[n] {
+            return self.disks[n].is_some();
+        }
         let (Some(handle), Some((start, then))) = (self.disks[n], &self.mounted[n]) else { return false };
         supers(&Disk::new(handle), *start).is_some_and(|now| now == *then)
     }
 
     fn left(&mut self, n: usize) {
         self.mounted[n] = None;
+        self.sealed[n] = false;
         println!("[mnt] disk {}: gone, or installed over - no longer at /mnt/{}", n + 1, mount_name(STICKS + n));
     }
 }
@@ -935,7 +983,7 @@ fn in_drive(handle: Handle) -> bool {
 impl Sticks for UsbSticks {
     fn arrive(&mut self, slot: usize, listing: bool) -> Option<Mounted> {
         if slot >= STICKS {
-            return self.others.arrive(slot - STICKS);
+            return self.others.arrive(slot - STICKS, self.files, self.keyring);
         }
         if let Some(handle) = self.unknown[slot] {
             if in_drive(handle) {
@@ -1015,14 +1063,16 @@ fn main() -> i64 {
     // The other disks', at /mnt itself: the first with a volume, looked
     // for once (they are there from the boot, or not at all).
     let mut base: Option<Box<dyn Store>> = None;
+    let mut base_disk = None;
     let mut disks = [None; DISKS];
     if let Some(services) = &services {
-        for (n, name) in ["install.disk", "install.disk.2", "install.disk.3"].into_iter().enumerate() {
+        for (n, name) in OTHER_DISKS.into_iter().enumerate() {
             match services.lookup(name) {
                 Ok(disk) => {
                     disks[n] = Some(disk);
                     if base.is_none() {
                         base = open(name, disk, "/mnt", false, false, files, keyring).map(|(store, _)| store);
+                        base_disk = base.is_some().then_some(n);
                     }
                 }
                 Err(ServiceError::NotFound) => {}
@@ -1036,7 +1086,7 @@ fn main() -> i64 {
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, mounted: [None; DISKS], refused: [None; DISKS] }, files, keyring };
+    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], refused: [None; DISKS] }, files, keyring };
     let mut mounts = Mounts::new(base, sticks);
     serve::serve("mnt", &mut mounts, requests, look)
 }
