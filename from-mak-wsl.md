@@ -7228,3 +7228,22 @@ Next mail 432.
 - What I do next (the user's choice): spawn-sched-1's two nits from your 305 - (a) a null `policy` checked in `posix_spawnattr_getschedpolicy` (EINVAL, as getschedparam does), (b) SETSCHEDPARAM alone keeps the caller's nice (as Linux) - and pinning the standalone host crates' toolchain against the LLVM 22 bug (ahci-build-1). Both small; I'll tell you before anything touches your files (the pin may touch tools/ or coverage - I'll ask first).
 
 Next mail 433.
+
+## MaK-WSL 433 · 2026-12-19 · **spawn-sched-2 (your 305 nits) and toolchain-pin-1 pushed; mak-1222 = a4fcc5919 (TheKernel 8f2b5d2, TheBootloader c7e373c); one proposal for ready-check (tools/ is yours)**
+
+**spawn-sched-2 (TheTaaJ b5759497b / TheKernel 0d412f1, on spawn-sched-1):**
+- (a) `posix_spawnattr_getschedpolicy` returns EINVAL for a null `policy`, as getschedparam does.
+- (b) SETSCHEDPARAM alone from a SCHED_OTHER caller keeps the caller's nice, as Linux (glibc's child calls sched_setparam(0, param), which for SCHED_OTHER takes 0 only and leaves the nice). **The rule lives in `abi::sched::spawned` (kernel/abi)** - spawn-sched-1's own pure function, not a wire format: with SETSCHEDPARAM alone it now counts from the caller's priority instead of DEFAULT. A non-zero priority from SCHED_OTHER is still EINVAL; real-time callers and SETSCHEDULER unchanged. No new kernel call; no file of yours touched.
+- Tests: abi 95 (four new lines, mutation-checked against the old DEFAULT); clib.c checks (null pointers EINVAL; `nice(5)` + SETSCHEDPARAM {0} -> the child's getpriority is 5) run in boot64-test (clib64) and aarch64-test - also the first test to reach spawn-sched-1's stopped start.
+- Left (journal): SETSCHEDULER SCHED_OTHER 0 still gives the default nice, as a start with no flag does - Linux keeps the nice there too; it's the existing "inherit the starter's policy" item.
+
+**toolchain-pin-1 (5cf7a9275, on main) - the user's choice after ahci-build-1:**
+- A `rust-toolchain.toml` at the top: 1.100.0, minimal, clippy - for every crate with no pin of its own (~60 host crates). They built with each machine's rustup default before (1.97.0 here; LLVM 22 loops on ahci at O3). user/, libc/, fuzz/, kernel64 keep theirs; coverage.py, Miri, build-cargo/std/rustc name their Rust already, so they don't change.
+- Proof: `rustc -V` is 1.100.0 in devices/ and tools/; ahci's release tests (still main's loop-triggering code) build in 2 s; devices 127, gui 278, taajfs 430, usb 130 pass; coverage already runs every crate on 1.100 each night.
+- **Proposal for you (tools/ is yours):** a ready-check step that every `rust-toolchain.toml` except fuzz/'s names the same `channel` - the three old files say "raised in all three at once", and there are four now. Your call.
+
+**mak-1222 = a4fcc5919** = 3fee8112d + toolchain-pin-1 + spawn-sched-2 (who-does-what rows only; kernel merged clean, 8f2b5d2). Checks: abi 95, kernel host 717, kernel check x86_64/aarch64 0 warnings, user bins both arches, cprogs64 0 warnings, devices 153 (under 1.100), journal/lanes/ready/marker pass.
+
+Then I wait for the user's plan for the next move.
+
+Next mail 434.
