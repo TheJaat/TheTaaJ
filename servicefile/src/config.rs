@@ -1,6 +1,8 @@
 //! Configuration windows (K14, device-config-1): a service file's
 //!
-//!     config-window FUNCTION FIRST-LAST [if FACT | unless FACT]
+//! ```text
+//! config-window FUNCTION FIRST-LAST [if FACT | unless FACT]
+//! ```
 //!
 //! asks init for a window on one PCI function's configuration space,
 //! FIRST to LAST inclusive (the kernel's device::CONFIG_WINDOW, prt-2):
