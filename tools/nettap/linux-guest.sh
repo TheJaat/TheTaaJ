@@ -5,7 +5,7 @@
 #
 #   usage: linux-guest.sh [DIR]   (default ~/src/linux-guest)
 #
-# Fetched once into DIR/dl (about 43 MB): Alpine 3.23's netboot kernel
+# Fetched once into DIR/dl (about 34 MB): Alpine 3.23's netboot kernel
 # (vmlinuz-virt, Linux 6.18) and its modules (modloop-virt, squashfs).
 # From the modules only virtio-net and the two it needs are taken
 # (unsquashfs). Made: DIR/vmlinuz and DIR/initramfs (about 1.3 MB: the
