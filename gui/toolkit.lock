@@ -1,6 +1,6 @@
 # The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
 # TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
-version 2.0
+version 2.1
 app: App.pub format: Format
 app: App.pub glyphs: Option<Glyphs>
 app: App.pub looks: Looks
@@ -15,6 +15,7 @@ app: App::pub fn choose_save(&self, title: &str, name: &str) -> bool
 app: App::pub fn draw(&mut self, form: &Form)
 app: App::pub fn draw_with(&mut self, form: &Form, also: impl FnOnce(&mut Surface, &Theme, &mut Option<Glyphs>, &Format))
 app: App::pub fn next(&mut self) -> AppEvent
+app: App::pub fn next_or(&mut self, extra: &[crate::Handle], until: Option<u64>) -> Next
 app: App::pub fn next_until(&mut self, at: u64) -> Option<AppEvent>
 app: App::pub fn notify(&self, text: &str)
 app: App::pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError>
@@ -33,7 +34,12 @@ app: AppEvent.Paste(Vec<u8>)
 app: AppEvent.Pointer { x: i32, y: i32, buttons: u8 }
 app: AppEvent.Theme
 app: AppEvent.Wheel { x: i32, y: i32, clicks: i8 }
+app: Next.Event(AppEvent)
+app: Next.Failed(crate::Error)
+app: Next.Ready(usize)
+app: Next.Timeout
 app: pub enum AppEvent
+app: pub enum Next
 app: pub fn draw_picture(surface: &mut Surface, format: &Format, x: i32, y: i32, picture: &Picture, under: u32)
 app: pub fn icon(name: &str, bytes: &[u8]) -> Option<Picture>
 app: pub struct App
