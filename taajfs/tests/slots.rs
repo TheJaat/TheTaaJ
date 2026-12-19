@@ -14,7 +14,7 @@ use std::rc::Rc;
 use crypto::{Ours, Suite};
 use taajfs::device::MemDevice;
 use taajfs::format::{block_check, Superblock, FEATURE_ENCRYPTED, FEATURE_USER_SLOTS, SUPER8_SIZE};
-use taajfs::seal::{Crypto, OpenError, Sealed};
+use taajfs::seal::{check_user_slots, Crypto, OpenError, Sealed, SlotsReport};
 use taajfs::slots::{self, Costs, SlotBlock, SLOTS_MAX};
 use taajfs::{format_encrypted, Volume};
 
@@ -459,6 +459,12 @@ fn a_full_volume_and_a_shrunk_one_keep_their_slot_block_whole() {
     let d = disk(v);
     let binding = binding_of(&d, newest(&d).0 as usize);
     assert!(binding.places.iter().all(|&p| p >= u64::from(target) && p < u64::from(old)), "{binding:?}");
+    // fsck's check: the older superblock names the old places, the newer
+    // the moved ones; both sound.
+    let report = clean_slots(&d);
+    assert_ne!(report.bindings[0].unwrap().places, report.bindings[1].unwrap().places, "{report:?}");
+    assert_eq!(report.notes.len(), 1, "the older superblock, from before the shrink: {report:?}");
+    assert!(report.notes[0].contains("from before a resize"), "{report:?}");
     let mut v = mounted(d.clone_blocks(), "ann", "sesame");
     assert_eq!(v.superblock().total_blocks, target);
     let file = v.lookup("kept.txt").unwrap();
@@ -494,6 +500,7 @@ fn a_disk_with_user_slots_grows_and_its_slot_block_moves_past_the_new_seal_tree(
     let binding = binding_of(&d, newest(&d).0 as usize);
     assert!(binding.places.iter().all(|&p| p >= u64::from(target) + 2 && p < 2048), "{binding:?}");
     assert!(binding.places.iter().all(|&p| p > old_end), "{binding:?} after the old end {old_end}");
+    clean_slots(&d);
     // Both users still open it; the file is there; a fsck is clean.
     assert!(unlock(d.clone_blocks(), "bob", "bobs", &Derive::default()).is_ok());
     let mut v = mounted(d, "ann", "sesame");
@@ -608,6 +615,8 @@ fn after_slot_changes_in_a_row_a_newest_superblock_gone_bad_opens_the_older_stat
             let copy = &cut.blocks[usize::try_from(b.place()).unwrap()];
             assert_eq!(slots::hash(&mut Test::new(), copy), b.hash, "cut after {allowed} of {total}: superblock {number}'s slot block is there");
         }
+        // And fsck's check finds nothing wrong at any cut.
+        clean_slots(&cut);
         let (newest_number, _) = newest(&cut);
         let mut rotten = cut.clone_blocks();
         rotten.blocks[newest_number as usize].fill(0);
@@ -704,4 +713,166 @@ fn a_newest_superblock_with_a_bad_mac_opens_at_the_older_one_with_no_second_run_
         assert_eq!(unlock(d.clone_blocks(), name, password, &derive).is_ok(), opens, "{name} after the repair");
         assert_eq!(derive.runs().len(), 1, "{name}: one run");
     }
+}
+
+/// fsck's check of the slot block (K109): with no key, it must be clean.
+fn clean_slots(disk: &MemDevice) -> SlotsReport {
+    let report = check_user_slots(&mut disk.clone_blocks(), &mut Test::new()).expect("a disk with user slots");
+    assert!(report.is_clean(), "{:?}", report.problems);
+    assert!(!report.macs_checked);
+    report
+}
+
+/// A superblock changed as anyone without the key can: its CRCs set again
+/// (its MAC cannot be).
+fn forge(disk: &mut MemDevice, number: usize, change: impl FnOnce(&mut [u8])) {
+    let block = &mut disk.blocks[number];
+    change(&mut block[..]);
+    let check = block_check(&block[..SUPER8_SIZE - 4]);
+    block[SUPER8_SIZE - 4..SUPER8_SIZE].copy_from_slice(&check.to_le_bytes());
+    let at = taajfs::format::VOLUME_ID_AT + 16;
+    let check = block_check(&block[..at]);
+    block[at..at + 4].copy_from_slice(&check.to_le_bytes());
+    assert!(Superblock::block_is_valid(block));
+}
+
+/// The copy a superblock names replaced by `bytes`, and the binding's
+/// hash forged to match, as anyone without the key can.
+fn forge_copy(disk: &mut MemDevice, number: usize, bytes: &[u8; 4096]) {
+    let mut binding = binding_of(disk, number);
+    disk.blocks[usize::try_from(binding.place()).unwrap()] = *bytes;
+    binding.hash = slots::hash(&mut Test::new(), bytes);
+    forge_binding(disk, number, &binding);
+}
+
+fn problems(disk: &MemDevice) -> Vec<String> {
+    check_user_slots(&mut disk.clone_blocks(), &mut Test::new()).expect("a disk with user slots").problems
+}
+
+fn says(problems: &[String], words: &str) -> bool {
+    problems.iter().any(|p| p.contains(words))
+}
+
+#[test]
+fn fsck_checks_a_sound_slot_block_and_with_the_key_its_macs() {
+    // A plain volume and an encrypted one with a key: no slot block.
+    let mut plain = MemDevice::new(256);
+    taajfs::format_volume(&mut plain, 256).unwrap();
+    assert_eq!(check_user_slots(&mut plain, &mut Test::new()), None);
+    let mut v = made(1024, "ann", "a");
+    // Fresh: one superblock written, one slot.
+    let report = clean_slots(&disk_of(&mut v));
+    assert_eq!(report.slots, 1);
+    set(&mut v, "bob", "b", 2);
+    set(&mut v, "cat", "c", 3);
+    let d = disk(v);
+    let report = clean_slots(&d);
+    assert_eq!(report.slots, 3);
+    let (newest_number, _) = newest(&d);
+    assert_eq!(report.newest, newest_number as usize);
+    assert_eq!(report.bindings[newest_number as usize], Some(binding_of(&d, newest_number as usize)));
+    assert!(report.bindings.iter().all(Option::is_some));
+    // Opened: the MACs checked too.
+    let mut sealed = unlock(d.clone_blocks(), "bob", "b", &Derive::default()).unwrap();
+    let opened = sealed.check_user_slots().unwrap();
+    assert!(opened.macs_checked && opened.is_clean(), "{opened:?}");
+    assert_eq!(opened.slots, 3);
+    // A volume with a key's slot, not users': None, open or not.
+    let mut keyed = Sealed::create(MemDevice::new(512), Test::new(), 512, &[7; 32], ID, "key-file", &[1; 72]).unwrap();
+    let total = keyed.blocks();
+    format_encrypted(&mut keyed, total, ID).unwrap();
+    assert_eq!(keyed.check_user_slots(), None);
+    assert_eq!(check_user_slots(&mut keyed.into_inner(), &mut Test::new()), None);
+}
+
+/// The disk of a mounted volume, copied, the volume kept.
+fn disk_of(v: &mut Volume<Disk>) -> MemDevice {
+    v.device().inner_ref().clone_blocks()
+}
+
+#[test]
+fn fsck_finds_each_kind_of_damage_to_the_slot_block() {
+    let mut v = made(1024, "ann", "a");
+    set(&mut v, "bob", "b", 2);
+    set(&mut v, "cat", "c", 3);
+    let d = disk(v);
+    let (newest_number, _) = newest(&d);
+    let n = newest_number as usize;
+    let place = usize::try_from(binding_of(&d, n).place()).unwrap();
+
+    // One byte of the copy changed: not the one named.
+    let mut bad = d.clone_blocks();
+    bad.blocks[place][100] ^= 1;
+    let found = problems(&bad);
+    assert!(says(&found, "is not the one it names"), "{found:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+
+    // The copy unreadable as slots, the hash forged to match.
+    let mut bad = d.clone_blocks();
+    forge_copy(&mut bad, n, &[0u8; 4096]);
+    assert!(says(&problems(&bad), "not a slot block"), "{:?}", problems(&bad));
+
+    // Changed slots, the hash forged: costs out of bounds, a tag twice,
+    // bytes set past the last slot, a generation the binding does not
+    // name, and no slot at all - each said.
+    let block = SlotBlock::parse(&d.blocks[place]).unwrap();
+    let mut changed = block.clone();
+    changed.slots[1].costs.memory = 4 * 1024 * 1024;
+    changed.slots[2].tag = changed.slots[0].tag;
+    let mut bytes = changed.to_block(&mut Test::new(), &[0; 32]);
+    bytes[24 + 3 * 124 + 5] = 9;
+    let mut bad = d.clone_blocks();
+    forge_copy(&mut bad, n, &bytes);
+    let found = problems(&bad);
+    assert!(says(&found, "slot 1's Argon2id costs are out of bounds"), "{found:?}");
+    assert!(says(&found, "slots 0 and 2 have one tag"), "{found:?}");
+    assert!(says(&found, "bytes past its 3 slots are not zeros"), "{found:?}");
+    assert_eq!(found.len(), 3, "{found:?}");
+    let mut bad = d.clone_blocks();
+    forge_copy(&mut bad, n, &SlotBlock { generation: block.generation + 5, slots: block.slots.clone() }.to_block(&mut Test::new(), &[0; 32]));
+    assert!(says(&problems(&bad), &format!("is generation {}, not the {} it names", block.generation + 5, block.generation)), "{:?}", problems(&bad));
+    let mut bad = d.clone_blocks();
+    forge_copy(&mut bad, n, &SlotBlock { generation: block.generation, slots: Vec::new() }.to_block(&mut Test::new(), &[0; 32]));
+    assert!(says(&problems(&bad), "holds no slot"), "{:?}", problems(&bad));
+
+    // The binding's places not after the seal tree.
+    let mut bad = d.clone_blocks();
+    let mut moved = binding_of(&d, n);
+    moved.places = [moved.places[0] - 10, moved.places[1] - 10];
+    forge_binding(&mut bad, n, &moved);
+    assert!(says(&problems(&bad), "not the two blocks after the seal tree"), "{:?}", problems(&bad));
+    // Past the device's end.
+    let mut bad = d.clone_blocks();
+    let mut past = binding_of(&d, n);
+    past.places = [5000, 5001];
+    forge_binding(&mut bad, n, &past);
+    assert!(says(&problems(&bad), "past the device's end"), "{:?}", problems(&bad));
+    // A binding that does not read (spare bytes set).
+    let mut bad = d.clone_blocks();
+    forge(&mut bad, n, |b| b[184 + 64 + 71] = 1);
+    assert!(says(&problems(&bad), "its binding of the slot block does not read"), "{:?}", problems(&bad));
+    // The users' key slot without the feature, and the feature without it.
+    let mut bad = d.clone_blocks();
+    forge(&mut bad, n, |b| b[184] = b'U');
+    assert!(says(&problems(&bad), "lacks the user-slots feature") || says(&problems(&bad), "key slot 1 is not the users'"), "{:?}", problems(&bad));
+    // The older superblock naming a newer copy than the newest.
+    let mut bad = d.clone_blocks();
+    let mut ahead = binding_of(&d, 1 - n);
+    ahead.generation = binding_of(&d, n).generation + 1;
+    forge_binding(&mut bad, 1 - n, &ahead);
+    assert!(says(&problems(&bad), "the older, names a newer slot block"), "{:?}", problems(&bad));
+
+    // The older superblock's copy (the fallback) changed, its hash forged:
+    // with no key, only the structure is checked, and it holds; opened,
+    // its MAC does not.
+    let older_place = usize::try_from(binding_of(&d, 1 - n).place()).unwrap();
+    let older = SlotBlock::parse(&d.blocks[older_place]).unwrap();
+    let mut bad = d.clone_blocks();
+    forge_copy(&mut bad, 1 - n, &older.to_block(&mut Test::new(), &[1; 32]));
+    clean_slots(&bad);
+    let mut sealed = unlock(bad, "ann", "a", &Derive::default()).unwrap();
+    let opened = sealed.check_user_slots().unwrap();
+    assert!(opened.macs_checked);
+    assert_eq!(opened.problems.len(), 1, "{opened:?}");
+    assert!(says(&opened.problems, &format!("superblock {}: the copy at {older_place}: its MAC does not hold", if n == 0 { 'B' } else { 'A' })), "{opened:?}");
 }

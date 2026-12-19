@@ -448,8 +448,14 @@ fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
         .open(image)
         .map_err(|e| format!("cannot open {image}: {e}"))?;
     let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
-    let device = Disk::open(device, key().as_ref())?;
-    let (_, status) = tfstool::fsck::fsck(device, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
+    let mut device = Disk::open(device, key().as_ref())?;
+    let slots = device.check_user_slots();
+    if let (Disk::Plain(_), Some(slots)) = (&device, &slots) {
+        // A system disk with no user given (K109): its slot block alone.
+        let status = tfstool::fsck::slots_only(slots, repair || upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
+        return Ok(ExitCode::from(status));
+    }
+    let (_, status) = tfstool::fsck::fsck_with(device, slots, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
     Ok(ExitCode::from(status))
 }
 
@@ -1242,7 +1248,21 @@ mod tests {
         // read back.
         by("bob", &ann, &["fsck", &image.0]).unwrap();
         by("bob", &ann, &["shrink", &image.0, "700"]).unwrap();
-        by("bob", &ann, &["fsck", &image.0]).unwrap();
+        assert_eq!(by("bob", &ann, &["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        // With no user: the slot block alone, clean. One byte of the copy
+        // the newest superblock names changed: 1, and a repair cannot.
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        let mut bytes = fs::read(&image.0).unwrap();
+        let superblock = |n: usize| tfstool::format::Superblock::parse(&bytes[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE]);
+        let newest = usize::from(superblock(1).generation > superblock(0).generation);
+        let binding = taajfs::seal::user_slot_binding(&bytes[newest * BLOCK_SIZE..(newest + 1) * BLOCK_SIZE]).unwrap();
+        let saved = bytes.clone();
+        bytes[binding.place() as usize * BLOCK_SIZE + 30] ^= 1;
+        fs::write(&image.0, &bytes).unwrap();
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::from(1));
+        assert_eq!(run(&["fsck", &image.0, "--repair"]).unwrap(), ExitCode::from(2));
+        fs::write(&image.0, &saved).unwrap();
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
         sealed::set_user("bob", b"ann's pass".to_vec());
         let mut v = open(&image.0).unwrap();
         let file = v.lookup("note").unwrap();
