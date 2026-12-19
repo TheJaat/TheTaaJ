@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake};
+use devices::{acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -843,8 +843,9 @@ fn event_text(kind: u8, value: u32, summary: &acpi_battery::Summary) -> alloc::s
 /// passed by init from "power.watch". A watcher whose end is closed is
 /// forgotten; one whose queue is full (it does not read) misses that
 /// event and is kept - power never waits for a watcher, except for a
-/// holder before a suspend, and then for SUSPEND_WAIT_MS at most
-/// (suspend-3).
+/// holder before a suspend, and then for `power.suspend-wait` at most
+/// (suspend-3; the setting since suspend-wait-1, SUSPEND_WAIT_MS when
+/// not set).
 struct Watchers(alloc::vec::Vec<Watcher>);
 
 struct Watcher {
@@ -905,14 +906,14 @@ impl Watchers {
     }
 
     /// After EVENT_SUSPENDING is told (suspend-3): every holder's READY,
-    /// waited for SUSPEND_WAIT_MS at most in all. What happened, for
-    /// the log.
-    fn wait_for_holders(&mut self) -> alloc::string::String {
+    /// waited for `wait_ms` at most in all (the setting,
+    /// suspend-wait-1). What happened, for the log.
+    fn wait_for_holders(&mut self, wait_ms: u32) -> alloc::string::String {
         let holders: alloc::vec::Vec<usize> = (0..self.0.len()).filter(|&n| self.0[n].holds.is_some()).collect();
         if holders.is_empty() {
             return alloc::string::String::new();
         }
-        let mut round = devices::suspend_hold::Round::new(holders.iter().copied(), taaj::ticks(), abi::TICKS_PER_SECOND);
+        let mut round = devices::suspend_hold::Round::new(holders.iter().copied(), taaj::ticks(), abi::TICKS_PER_SECOND, wait_ms);
         let mut message = [0u8; 128];
         while !round.over(taaj::ticks()) {
             let waiting: alloc::vec::Vec<usize> = round.waiting().to_vec();
@@ -935,7 +936,7 @@ impl Watchers {
                 "{} of {} holders ready; not answered in {} ms, suspending anyway: {}",
                 holders.len() - late.len(),
                 holders.len(),
-                power::SUSPEND_WAIT_MS,
+                wait_ms,
                 late.join(", ")
             )
         }
@@ -1076,14 +1077,14 @@ fn say_steps(when: &str, ran: &[(acpi_sleep::Step, acpi_sleep::Ran)]) {
 /// back; after, what the wake found (a lid opened) and that it is back,
 /// or that it did not sleep. Nothing is told where it cannot suspend at
 /// all.
-fn suspended(way: &Way, mut firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u8, u8))>, requests: Handle, watchers: &mut Watchers) -> alloc::string::String {
+/// `wait_ms`: how long the holders are waited for (`power.suspend-wait`).
+fn suspended(way: &Way, mut firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u8, u8))>, requests: Handle, watchers: &mut Watchers, wait_ms: u32) -> alloc::string::String {
     if sleep.is_some() {
         // suspend-3 (K158): who holds is read first, then everyone is
-        // told, then the holders are waited for - at most
-        // SUSPEND_WAIT_MS.
+        // told, then the holders are waited for - at most `wait_ms`.
         watchers.read_holds();
         watchers.tell(power::EVENT_SUSPENDING, 0, "suspending to RAM");
-        let waited = watchers.wait_for_holders();
+        let waited = watchers.wait_for_holders(wait_ms);
         if !waited.is_empty() {
             println!("[power] suspend: {waited}");
         }
@@ -1334,6 +1335,9 @@ struct Settings {
     events: Option<Handle>,
     /// The button's action. (The lid's is the Firmware's: the lids are.)
     button: acpi_lid::Action,
+    /// How long a suspend waits for its holders, in ms
+    /// (`power.suspend-wait`, suspend-wait-1).
+    suspend_wait: u32,
     /// While settingsd is away: when to look again, the gap doubling
     /// (`acpi_lid::Retry`, host-tested).
     retry: acpi_lid::Retry,
@@ -1341,7 +1345,7 @@ struct Settings {
 
 impl Settings {
     fn new() -> Settings {
-        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, retry: acpi_lid::Retry::new(SETTINGS_RETRY_FIRST, SETTINGS_RETRY_MOST) }
+        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, suspend_wait: power::SUSPEND_WAIT_MS, retry: acpi_lid::Retry::new(SETTINGS_RETRY_FIRST, SETTINGS_RETRY_MOST) }
     }
 
     /// The watch, and both settings as they are now. False without
@@ -1372,7 +1376,7 @@ impl Settings {
             return false;
         }
         let mut firmware = firmware;
-        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING] {
+        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING, suspend_hold::WAIT_SETTING] {
             if let Some(value) = ask_settings(settings, abi::settings::GET, name, None) {
                 let line = alloc::format!("{name}={}", core::str::from_utf8(&value).unwrap_or(""));
                 // Said once by the caller, as it then is.
@@ -1413,6 +1417,21 @@ impl Settings {
                     }
                 }
                 None => println!("[power] battery: {line:?} {NO_ACTION}: kept at {}", f.critical_action.word()),
+            }
+        } else if let Some(wait) = suspend_hold::wait_from_setting(line) {
+            match wait {
+                Some(ms) => {
+                    self.suspend_wait = ms;
+                    if say {
+                        println!("[power] suspend: {} - holders waited for {ms} ms at most", suspend_hold::WAIT_SETTING);
+                    }
+                }
+                None => println!(
+                    "[power] suspend: {line:?} is no wait ({} to {} ms): kept at {} ms",
+                    suspend_hold::WAIT_MIN_MS,
+                    suspend_hold::WAIT_MAX_MS,
+                    self.suspend_wait
+                ),
             }
         } else if let Some(button) = acpi_lid::button_from_setting(line) {
             match button {
@@ -1716,7 +1735,9 @@ fn main() -> i64 {
     // `power.lid` and `power.button` in settingsd, read now and watched -
     // on a machine with a lid or a button.
     let mut settings = Settings::new();
-    if button.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty() || !f.batteries.is_empty()) {
+    // Watched also where the machine can only suspend (suspend-wait-1):
+    // the holders' wait is a setting too.
+    if button.is_some() || sleep.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty() || !f.batteries.is_empty()) {
         if !settings.watch(firmware.as_mut()) && !settings.retry.waiting() {
             println!("[power] no settings service: the defaults");
         }
@@ -1728,6 +1749,9 @@ fn main() -> i64 {
         }
         if let Some(f) = firmware.as_ref().filter(|f| !f.batteries.is_empty()) {
             println!("[power] battery: {} - {}", acpi_battery::CRITICAL_SETTING, f.critical_setting());
+        }
+        if sleep.is_some() {
+            println!("[power] suspend: {} - holders waited for {} ms at most", suspend_hold::WAIT_SETTING, settings.suspend_wait);
         }
     }
     // When the machine last woke (power-setting-2: the press that woke it).
@@ -1785,7 +1809,7 @@ fn main() -> i64 {
             if let Some(f) = firmware.as_mut() {
                 f.wants_suspend = false;
             }
-            let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers);
+            let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers, settings.suspend_wait);
             println!("[power] {said}");
             woke_at = Some(taaj::ticks());
             continue;
@@ -1947,7 +1971,7 @@ fn main() -> i64 {
         // `suspend` (suspend-1), from the shell through init: answered
         // when back - or at once, if it cannot.
         if &message[..n] == power::ASK_SUSPEND {
-            let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers);
+            let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers, settings.suspend_wait);
             woke_at = Some(taaj::ticks());
             let _ = taaj::send(requests, said.as_bytes(), &[]);
             continue;

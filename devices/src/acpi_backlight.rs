@@ -265,6 +265,20 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    /// Each brightness key's Notify value read as its press, and said
+    /// by its word in power's log; any other value is no press (for
+    /// coverage's floor: devices stays at 100% of its lines -
+    /// full-1220-fix-2).
+    #[test]
+    fn a_press_is_read_from_its_notify_value_and_said_by_its_word() {
+        for (value, press, word) in [(UP, Press::Up, "up"), (DOWN, Press::Down, "down"), (CYCLE, Press::Cycle, "cycle")] {
+            assert_eq!(Press::from_notify(value), Some(press));
+            assert_eq!(press.word(), word);
+        }
+        assert_eq!(Press::from_notify(0x88), None, "0x88, a display's 'zero brightness': no press here");
+        assert_eq!(Press::from_notify(0x80), None);
+    }
+
     /// No machine: the made tables keep their level in a Name.
     struct Nothing;
     impl Host for Nothing {
@@ -408,6 +422,7 @@ mod tests {
         let above = adapters(&found);
         assert_eq!(above, ["\\_SB_.PCI0.GFX0"]);
         assert_eq!(adapters(&[String::from("\\_SB_.PCI0.GFX0.LCD0"), String::from("\\_SB_.PCI0.GFX0.LCD1")]), ["\\_SB_.PCI0.GFX0"], "each adapter once");
+        assert!(adapters(&[String::from("LCD0")]).is_empty(), "a name with no scope above it has no adapter");
         assert_eq!(tell_adapter(&mut aml, &above[0], host), Some(Ok(())));
         assert!(matches!(aml.get("\\_SB_.PCI0.GFX0.DOSV"), Some(Object::Integer(4))), "_DOS(0b100): outputs switched by the firmware, brightness not changed by it at a source change");
         assert_eq!(tell_adapter(&mut aml, "\\_SB_.PCI0", host), None, "no _DOS: nothing called");
@@ -466,5 +481,31 @@ mod tests {
         let asked = take(&mut aml.notified, &found);
         assert_eq!(asked, [(found[0].clone(), Asked::Step(Press::Up)), (found[0].clone(), Asked::Step(Press::Down))], "the panel's, and the adapter's for its panel");
         assert_eq!(aml.notified, [(String::from("\\_SB_.CPX0"), 0x81), (String::from("\\_SB_.BAT0"), UP)]);
+    }
+
+    /// A firmware's mistakes: a `_BCL` with no `_BCM` (no output), a
+    /// `_BCL` that is no package, an output with no `_BQC`, a `_BQC` that
+    /// answers no number - each read as nothing
+    /// known, never a level; and an empty list (only made by hand: `_BCL`
+    /// gives none) says so and goes nowhere.
+    #[test]
+    fn what_a_firmware_gets_wrong_is_read_as_nothing_known() {
+        let bcm = [vec![0x70, 0x68], b"LVL_".to_vec()].concat();
+        let odd = device("LCD1", &[name("_ADR", int(0x400)), name("LVL_", int(60)), name("_BCL", int(5)), method("_BCM", 1, bcm.clone())]);
+        let bqc = [vec![0xA4], package(&[1, 2])].concat();
+        let wrong = device("LCD2", &[name("_ADR", int(0x410)), name("LVL_", int(60)), name("_BCL", package(&[80, 40, 50])), method("_BCM", 1, bcm), method("_BQC", 0, bqc)]);
+        let unset = device("LCD3", &[name("_ADR", int(0x420)), name("_BCL", package(&[80, 40, 50]))]);
+        let mut aml = firmware(&[device("GFX1", &[name("_ADR", int(0x0002_0000)), odd, wrong, unset])]);
+        let host = &mut Nothing;
+        let found = outputs(&aml);
+        assert_eq!(found, ["\\_SB_.GFX1.LCD1", "\\_SB_.GFX1.LCD2"], "LCD3 has no _BCM");
+        assert_eq!(levels(&mut aml, &found[0], host), None, "_BCL no package");
+        assert_eq!(current(&mut aml, &found[0], host), None, "no _BQC");
+        assert!(levels(&mut aml, &found[1], host).is_some());
+        assert_eq!(current(&mut aml, &found[1], host), None, "_BQC answered a package");
+        let empty = Levels { on_mains: 0, on_battery: 0, levels: Vec::new() };
+        assert_eq!(empty.describe(), "none");
+        assert_eq!(empty.step(Some(5), Press::Up), None);
+        assert!(!empty.has(5));
     }
 }

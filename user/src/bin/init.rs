@@ -626,6 +626,52 @@ struct Service {
     /// Its record of the requests it died serving (K148), if its file
     /// grants it one.
     crashes: Option<Handle>,
+    /// Its configuration windows (K14, device-config-1), if its file
+    /// grants `config.windows`: init's end of that channel, the
+    /// service's end (to take back what an earlier start left unread),
+    /// and which of the windows made (`MadeWindow`) are its.
+    config_windows: Option<(Handle, Handle, alloc::vec::Vec<usize>)>,
+}
+
+/// A configuration window made for a service (K14, device-config-1):
+/// whose, the line that asked, the message it is sent with, and the
+/// window, kept for as long as init runs - each start of the service
+/// is given a fresh copy.
+struct MadeWindow {
+    service: &'static str,
+    line: servicefile::config::Window<'static>,
+    message: [u8; servicefile::config::MESSAGE],
+    window: Handle,
+}
+
+/// Most windows made for one service: a line naming `isa-bridge`
+/// makes one for each such bridge, and a machine has one.
+const WINDOWS_MADE_MAX: usize = 8;
+
+/// The windows the service files ask for on the PCI function `info`,
+/// whose device handle is `device`, made and kept in `made` (K14,
+/// device-config-1). Each made, or refused, is said: the kernel says
+/// each window made too, and the range a file asked for is worth
+/// seeing when the kernel refuses it.
+fn make_windows(lines: &[(&'static str, servicefile::config::Window<'static>)], info: &PciDeviceInfo, device: Handle, made: &mut alloc::vec::Vec<MadeWindow>) {
+    for &(service, line) in lines {
+        if !line.function.matches(info.bus, info.device, info.function, info.vendor_id, info.class, info.subclass) {
+            continue;
+        }
+        let at = alloc::format!("{:02x}:{:02x}.{}", info.bus, info.device, info.function);
+        if made.iter().filter(|window| window.service == service).count() == WINDOWS_MADE_MAX {
+            println!("[init] {service}: no configuration window on {at}: it has {WINDOWS_MADE_MAX} already");
+            continue;
+        }
+        match taaj::device::config_window(device, u16::from(line.first), line.length()) {
+            Ok(window) => {
+                println!("[init] {service}: a configuration window on {at}, {:#x}-{:#x}", line.first, line.last);
+                let message = servicefile::config::encode(info.bus, info.device, info.function, line.first, line.last);
+                made.push(MadeWindow { service, line, message, window });
+            }
+            Err(error) => println!("[init] {service}: no configuration window on {at}, {:#x}-{:#x}: {error:?}", line.first, line.last),
+        }
+    }
 }
 
 /// The services on the way from a key to the screen (`priority
@@ -1604,6 +1650,18 @@ fn main() -> i64 {
     // shorter message leaves them zero, none): lent to usbstorage,
     // which serves the stick bearing them as the system's disk.
     let mut boot_disk = [0u8; abi::BOOT_RECORD_SIZE];
+    // The service files' `config-window` lines (K14, device-config-1),
+    // and the windows made as their functions come: every PCI function
+    // comes here once, with its device handle, driver or not.
+    let window_lines: alloc::vec::Vec<(&'static str, servicefile::config::Window<'static>)> = SERVICE_FILES
+        .iter()
+        .filter_map(|&(name, text)| servicefile::service(name, text).ok())
+        .flat_map(|file| {
+            let name = file.name;
+            file.config_windows.into_iter().map(move |line| (name, line))
+        })
+        .collect();
+    let mut made_windows: alloc::vec::Vec<MadeWindow> = alloc::vec::Vec::new();
     loop {
         // Room for the longest message: "cmdline" and a command line.
         let mut message = [0u8; 8 + abi::COMMAND_LINE_MAX];
@@ -1628,6 +1686,11 @@ fn main() -> i64 {
             command_line[..command_line_len].copy_from_slice(&line[..command_line_len]);
             used = true;
         } else if let Some(mut info) = message.strip_prefix(b"pci").and_then(PciDeviceInfo::from_bytes) {
+            // Its configuration windows first, from the handle that is
+            // then given to its driver or closed (device-config-1).
+            if count == 1 && !window_lines.is_empty() {
+                make_windows(&window_lines, &info, handles[0], &mut made_windows);
+            }
             // Every PCI function comes here (K75), with its device handle:
             // which ones get a driver is the device manager's table (K76,
             // the `devices` crate), not the kernel's - nor, since K76,
@@ -1846,6 +1909,15 @@ fn main() -> i64 {
         let several = name == "ahci" && sata_disks(kept[0]) > 1;
         let (chosen, first) = match keeper.take(BOOTED_FROM) {
             Some((data, _)) => (data.first().copied().unwrap_or(0), data.get(1).copied().unwrap_or(0)),
+            // A SATA controller with no disk on it, no other internal
+            // disk, and a USB controller: the stick is the system's disk
+            // whatever the loader knew - an empty controller never is.
+            // Before, with no boot disk named (a start from a CD or the
+            // network), the empty controller was chosen and the stick
+            // served as a plain usb.disk: iommu64-test's usb case on a
+            // q35, whose SATA controller is always there (usb-dma-1,
+            // found by full-1221's night run).
+            None if !recovering && !others && name == "ahci" && usb_controller.is_some() && sata_disks(kept[0]) == 0 => (ON_A_STICK, 0),
             None if recovering || (boot.is_none() && id.is_none()) || !(others || several || usb_controller.is_some()) => (0, 0),
             None => {
                 let mut asked: Vec<Internal> = Vec::new();
@@ -2680,6 +2752,7 @@ fn main() -> i64 {
         let mut wrong = None;
         let mut hold = None;
         let mut crashes = None;
+        let mut config_windows = None;
         for grant in file.granted(holds) {
             let given = match grant.handle {
                 "names" => names.map(|(tx, _)| tx),
@@ -2696,6 +2769,19 @@ fn main() -> i64 {
                     crashes = keeper.memory(&alloc::format!("crashes.{name}"), taaj::page_size()).ok();
                     crashes
                 }
+                // Its configuration windows (K14, device-config-1): a
+                // channel init fills before each start, one message for
+                // each window made for it whose line holds here.
+                "config.windows" => keeper.pair(&alloc::format!("config.windows.{name}")).ok().map(|(ours, theirs)| {
+                    let mine = made_windows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, made)| made.service == name && servicefile::counts(made.line.only, holds))
+                        .map(|(n, _)| n)
+                        .collect();
+                    config_windows = Some((ours, theirs, mine));
+                    theirs
+                }),
                 _ => handle(grant.handle),
             };
             match given {
@@ -2742,6 +2828,7 @@ fn main() -> i64 {
             finish,
             hold,
             crashes,
+            config_windows,
         });
     }
 
@@ -2844,6 +2931,36 @@ fn main() -> i64 {
                     for &copy in &copies[..made] {
                         let _ = taaj::close(copy);
                     }
+                }
+            }
+        }
+        // Its configuration windows (K14, device-config-1), before it
+        // starts: fresh copies, which carry no right but to be handed
+        // over - a window needs none to be used. What an earlier start
+        // left unread is taken back and closed first: the same windows
+        // twice would be a second copy of each. A window that cannot be
+        // handed over (no handle left here, the channel full) is said
+        // and done without, as a hid device above is: the service starts
+        // all the same - an error here would give it up for good (the
+        // review of device-config-1).
+        if let Some((ours, theirs, mine)) = &service.config_windows {
+            let mut stale = [0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            while let Ok(Some(_)) = taaj::poll(&[*theirs]) {
+                let Ok((_, count)) = taaj::receive(*theirs, &mut stale, &mut handles) else { break };
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            for &n in mine {
+                let made = &made_windows[n];
+                let sent = taaj::duplicate(made.window, TRANSFER).and_then(|copy| {
+                    taaj::send(*ours, &made.message, &[copy]).inspect_err(|_| {
+                        let _ = taaj::close(copy);
+                    })
+                });
+                if let Err(error) = sent {
+                    println!("[init] {}: its configuration window {:#x}-{:#x} not handed over ({error:?}): started without it", service.name, made.line.first, made.line.last);
                 }
             }
         }

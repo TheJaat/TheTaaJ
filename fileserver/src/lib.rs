@@ -40,6 +40,7 @@ pub mod fat;
 pub mod live;
 pub mod locks;
 pub mod mapcache;
+pub mod shm;
 pub mod mounts;
 pub mod nodes;
 pub mod packages;
@@ -423,6 +424,31 @@ pub mod protocol {
     pub const USER_KEY_REMOVE: u64 = 1;
     pub const USER_KEY_SET: u64 = 2;
     pub const USER_KEY_VOLUME: u64 = 3;
+
+    /// Shared memory objects by name (J59, POSIX shm_open, shm_unlink and
+    /// ftruncate on one), in the file service's /shm: kept in memory
+    /// only, the same object for everyone who opens a name. SHM_OPEN's
+    /// `number` is SHM_CREATE, SHM_EXCLUSIVE and SHM_WRITE together;
+    /// with SHM_CREATE its `data` is the mode (u32 LE). Answered a
+    /// Described - and, once the object has a size, the object.
+    /// SHM_SIZE's `number` is the size (SHM_SIZE_MAX at most), set once:
+    /// a Written and the object. SHM_UNLINK frees the name; the object
+    /// stays for whoever holds it.
+    pub const SHM_OPEN: u8 = LONG + 50;
+    pub const SHM_SIZE: u8 = LONG + 51;
+    pub const SHM_UNLINK: u8 = LONG + 52;
+    pub const SHM_CREATE: u64 = 1;
+    pub const SHM_EXCLUSIVE: u64 = 2;
+    pub const SHM_WRITE: u64 = 4;
+    /// The largest shared object: 1 GiB.
+    pub const SHM_SIZE_MAX: u64 = 1 << 30;
+
+    /// Whether `name` may name a shared object: one name, 1 to 255 bytes,
+    /// with no '/' and no NUL in it, and not `.` or `..` - POSIX's
+    /// "/name" with its '/' taken off by libc.
+    pub fn shm_name_ok(name: &str) -> bool {
+        (1..=255).contains(&name.len()) && !name.contains(['/', '\0']) && name != "." && name != ".."
+    }
 
     /// Names as SNAPSHOT's list (and ROLLBACK's data) lays them out: each
     /// a text8.
@@ -2073,7 +2099,20 @@ mod idl_tests {
             Trim = protocol::TRIM, QuotaGet = protocol::QUOTA_GET, QuotaSet = protocol::QUOTA_SET, Resize = protocol::RESIZE,
             WriteWhole = protocol::WRITE_WHOLE, ReadIntoAt = protocol::READ_INTO_AT,
             Snapshot = protocol::SNAPSHOT, Clone = protocol::CLONE, Rollback = protocol::ROLLBACK, UserKey = protocol::USER_KEY,
+            ShmOpen = protocol::SHM_OPEN, ShmSize = protocol::SHM_SIZE, ShmUnlink = protocol::SHM_UNLINK,
         );
+    }
+
+    #[test]
+    fn a_shared_objects_name_is_one_name() {
+        for good in ["a", "sem.lock", "x y", &"n".repeat(255)] {
+            assert!(protocol::shm_name_ok(good), "{good}");
+        }
+        for bad in ["", "/a", "a/b", "a/", ".", "..", "a\0b", &"n".repeat(256)] {
+            assert!(!protocol::shm_name_ok(bad), "{bad:?}");
+        }
+        assert_eq!(protocol::SHM_CREATE & protocol::SHM_EXCLUSIVE & protocol::SHM_WRITE, 0);
+        assert_eq!(protocol::SHM_CREATE | protocol::SHM_EXCLUSIVE | protocol::SHM_WRITE, 7);
     }
 
     #[test]

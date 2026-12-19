@@ -30,6 +30,25 @@ pub fn config_read(handle: Handle, offset: u64, width: u64) -> Result<u64, Error
     device(handle, op::CONFIG_READ, op::config(offset, width), 0)
 }
 
+/// A window on the function's configuration space (K14, prt-2's
+/// device::CONFIG_WINDOW): a new handle that reads the whole space, as
+/// this one does, and writes `length` bytes from `first` alone - no BAR,
+/// no interrupt, no DMA. init makes them from its device handles for
+/// the services whose files ask (`config-window`, device-config-1).
+/// AccessDenied for a range over the standard header or a capability;
+/// InvalidArgument for an empty range, one past 256 bytes, or a device
+/// not on PCI.
+pub fn config_window(handle: Handle, first: u16, length: u16) -> Result<Handle, Error> {
+    device(handle, op::CONFIG_WINDOW, op::window(first, length), 0)
+}
+
+/// Writes `value`, `width` bytes (1, 2 or 4, `offset` aligned to it),
+/// through a configuration window (`config_window`): an access of that
+/// width alone. AccessDenied outside the window, or on a device handle.
+pub fn config_write(window: Handle, offset: u16, width: u8, value: u32) -> Result<(), Error> {
+    device(window, op::CONFIG_WRITE, op::config_write(offset, width, value), 0).map(|_| ())
+}
+
 /// BAR `n`: a handle to it (I/O ports, or memory to map), and what it is.
 pub fn bar(handle: Handle, n: u64) -> Result<(Handle, Bar), Error> {
     let mut out = [0u8; Bar::SIZE];

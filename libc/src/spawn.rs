@@ -731,8 +731,10 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 }
                 // The keyboard is not handed down, as standard input
                 // is not when it is the keyboard (above): a child has
-                // its own way to the keyboard and the screen.
-                Some(Open::Socket(_) | Open::Terminal) | None => None,
+                // its own way to the keyboard and the screen. A shared
+                // memory object (J59) neither: the child opens the name
+                // again with shm_open.
+                Some(Open::Socket(_) | Open::Terminal | Open::Shm(_)) | None => None,
             };
             if let Some(source) = source {
                 table.push((fd as c_int, source, state.is_cloexec(fd)));

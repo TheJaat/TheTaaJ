@@ -90,6 +90,13 @@ pub trait Transport {
     fn reset(&mut self) -> Result<(), Failure>;
     /// The buffer, `BUFFER` bytes.
     fn buffer(&mut self) -> &mut [u8];
+    /// A bulk transfer of `length` bytes from `at` in memory lent for
+    /// this command - a client's, mapped for the controller (usb-dma-1,
+    /// K80) - instead of the buffer. Only `transfer_lent` asks, and only
+    /// once the memory is lent; a transport that cannot lend says so.
+    fn bulk_lent(&mut self, _dci: u8, _at: usize, _length: usize) -> Result<usize, Failure> {
+        Err(Failure::Code(0))
+    }
 }
 
 /// `Transport::clear_stall`, on the controller itself - for
@@ -149,6 +156,12 @@ pub enum Data {
     None,
     In(usize),
     Out(usize),
+    /// As `In` and `Out`, the data in the lent memory
+    /// (`Transport::bulk_lent`), not the buffer: a disk request's only.
+    /// A command's other steps - CBW, CSW, and REQUEST SENSE's data
+    /// after a failure - always use the buffer.
+    InLent(usize),
+    OutLent(usize),
 }
 
 /// Why a command did not do what it was asked.
@@ -295,11 +308,27 @@ impl Storage {
     /// Reads (or writes) `count` sectors from `sector` on, into (or from)
     /// the controller's storage buffer.
     pub fn transfer(&mut self, t: &mut impl Transport, write: bool, sector: u64, count: u32) -> Result<(), Error> {
+        self.read_write(t, write, sector, count, false)
+    }
+
+    /// As `transfer`, the data in the memory lent for it
+    /// (`Transport::bulk_lent`, usb-dma-1): no copy through the buffer.
+    /// No bigger than the buffer, as `transfer`: the bus lends no more.
+    pub fn transfer_lent(&mut self, t: &mut impl Transport, write: bool, sector: u64, count: u32) -> Result<(), Error> {
+        self.read_write(t, write, sector, count, true)
+    }
+
+    fn read_write(&mut self, t: &mut impl Transport, write: bool, sector: u64, count: u32, lent: bool) -> Result<(), Error> {
         let bytes = count as usize * SECTOR as usize;
         if count == 0 || bytes > DATA_SIZE {
             return Err(Error::Transport("a transfer bigger than the buffer"));
         }
-        let data = if write { Data::Out(bytes) } else { Data::In(bytes) };
+        let data = match (write, lent) {
+            (false, false) => Data::In(bytes),
+            (true, false) => Data::Out(bytes),
+            (false, true) => Data::InLent(bytes),
+            (true, true) => Data::OutLent(bytes),
+        };
         let n = match u32::try_from(sector) {
             Ok(lba) if sector + u64::from(count) <= 1 << 32 && count <= 0xFFFF => {
                 let opcode = if write { 0x2A } else { 0x28 };
@@ -351,8 +380,8 @@ impl Storage {
         self.tag = self.tag.wrapping_add(1);
         let (length, flags) = match data {
             Data::None => (0, 0x00),
-            Data::In(n) => (n, 0x80),
-            Data::Out(n) => (n, 0x00),
+            Data::In(n) | Data::InLent(n) => (n, 0x80),
+            Data::Out(n) | Data::OutLent(n) => (n, 0x00),
         };
         let mut cbw = [0u8; CBW_LENGTH];
         cbw[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
@@ -376,8 +405,12 @@ impl Storage {
         // clear it, then read the CSW.
         let mut moved = 0;
         if length > 0 {
-            let dci = if matches!(data, Data::In(_)) { self.pipes.in_dci } else { self.pipes.out_dci };
-            match t.bulk(dci, DATA, length) {
+            let dci = if matches!(data, Data::In(_) | Data::InLent(_)) { self.pipes.in_dci } else { self.pipes.out_dci };
+            let step = match data {
+                Data::InLent(_) | Data::OutLent(_) => t.bulk_lent(dci, 0, length),
+                _ => t.bulk(dci, DATA, length),
+            };
+            match step {
                 Ok(n) => moved = n,
                 Err(Failure::Code(xhci::code::STALL)) => self.clear_stall(t, dci)?,
                 Err(Failure::Code(_)) | Err(Failure::TimedOut) => {

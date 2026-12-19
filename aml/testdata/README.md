@@ -1,7 +1,7 @@
 # QEMU's own AML tables
 
 - `q35-dsdt.aml`: the DSDT of `qemu-system-x86_64 -machine q35 -m 64M -nodefaults` (QEMU 10.2.1, SeaBIOS). It has no serial port, as `-nodefaults` gives none.
-- `prt-bridge-ssdt.aml`: not QEMU's - written by `tools/prt-ssdt.py` (K14's bridges): an SSDT giving q35's PCI bridge in slot 8 a `_PRT` of its own, routed where q35's wiring takes each pin. `prt-test.sh`'s third boot gives it to QEMU (`-acpitable`); `q35_with_the_bridge_ssdt_routes_by_the_bridge` checks it against `q35-dsdt.aml`.
+- `prt-bridge-ssdt.aml`: not QEMU's - written by `tools/prt-ssdt.py` (K14's bridges): an SSDT giving q35's PCI bridge in slot 8 a `_PRT` of its own, routed where q35's wiring takes each pin. `prt-test.sh`'s third boot gives it to QEMU (`-acpitable`); `qemus_q35_with_the_bridge_ssdt_routes_by_the_bridge` checks it against `q35-dsdt.aml`.
 - `virt-dsdt.aml`: the DSDT of `qemu-system-aarch64 -machine virt -cpu cortex-a57 -m 128M -nodefaults` (QEMU 10.2.1, AAVMF without Secure Boot).
 
 How they were taken:
