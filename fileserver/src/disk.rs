@@ -18,12 +18,52 @@
 //!
 //! Each name in a path is shorter on TaajFS than the protocol allows:
 //! 27 bytes. Directories are TaajFS's own; a path is handed to it whole.
+//!
+//! A writable clone's files (J114, j114-rest-1) are at `.clones/NAME/...`:
+//! `.clones` is this store's, not the volume's - no such directory is on
+//! the disk - and each method runs the volume's own operation on the rest
+//! of the path inside `Volume::in_clone` (`DiskStore::on`). Hidden from
+//! the root's listing, as ZFS's `.zfs`; reached by name.
 
 use taajfs::format::LONG_NAME_MAX as TAAJFS_NAME_MAX;
 use taajfs::{BlockDevice, Error, Volume};
 
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::protocol::{self, Kind, Status};
 use crate::{names, valid_directory, valid_path, Store};
+
+/// The directory a volume's writable clones are reached by, at the root
+/// (j114-rest-1): `.clones/NAME/...` is the clone NAME's tree.
+pub const CLONES: &str = ".clones";
+
+/// Where a path is (j114-rest-1).
+#[derive(Debug, PartialEq, Eq)]
+enum Place<'a> {
+    /// In the live tree: the path as it was given.
+    Live(&'a str),
+    /// `.clones` itself.
+    Clones,
+    /// In the clone `name`: the path from its root ("" the root itself).
+    Clone { name: &'a str, rest: String },
+}
+
+fn place(path: &str) -> Place<'_> {
+    let mut parts = names(path);
+    if parts.next() != Some(CLONES) {
+        return Place::Live(path);
+    }
+    match parts.next() {
+        None => Place::Clones,
+        Some(name) => Place::Clone { name, rest: parts.collect::<Vec<_>>().join("/") },
+    }
+}
+
+/// What `.clones` says of itself: a directory of root's that nobody
+/// writes in - clones are made and deleted with CLONE.
+const CLONES_META: protocol::FileMeta = protocol::FileMeta { owner: 0, group: 0, mode: 0o555, changed: 0, accessed: 0, links: 2 };
 
 pub struct DiskStore<D: BlockDevice> {
     volume: Volume<D>,
@@ -39,6 +79,10 @@ pub struct DiskStore<D: BlockDevice> {
     /// logged in on two terminals who logs out of one keeps their files
     /// on the other.
     sessions: alloc::collections::BTreeMap<u16, u32>,
+    /// Each clone a file's identity was asked in (j114-rest-1), and the
+    /// number that tells its files from the live tree's and another
+    /// clone's: a clone's inode table numbers its own files from 1 too.
+    clone_ids: BTreeMap<String, u64>,
 }
 
 /// What a TaajFS error means to a client.
@@ -131,7 +175,7 @@ impl<D: BlockDevice> DiskStore<D> {
         volume.set_record_raise(true);
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        Ok(DiskStore { volume, scrub: None, trim: None, resting: None, sessions: alloc::collections::BTreeMap::new() })
+        Ok(DiskStore { volume, scrub: None, trim: None, resting: None, sessions: alloc::collections::BTreeMap::new(), clone_ids: BTreeMap::new() })
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -213,11 +257,66 @@ impl<D: BlockDevice> DiskStore<D> {
 
     /// The size of the file `name`, or None if there is nothing there.
     fn existing(&mut self, name: &str) -> Result<Option<u64>, Status> {
-        match self.volume.lookup(name) {
+        match self.on(name, |v, path| v.lookup(path)) {
             Ok(file) if kind(&file) == Kind::Directory => Err(Status::IsDirectory),
             Ok(file) => Ok(Some(file.size)),
-            Err(Error::NotFound) => Ok(None),
-            Err(error) => Err(status(error)),
+            Err(Status::NotFound) => Ok(None),
+            Err(status) => Err(status),
+        }
+    }
+
+    /// `work` done on the tree `path` is in, given the path in that tree
+    /// (j114-rest-1): the live tree's, or a clone's - inside
+    /// `Volume::in_clone`, so what it reads is the clone's and what it
+    /// changes goes to the clone, one commit as any change. `.clones`
+    /// itself is no tree: NotPermitted (what it may answer, each caller
+    /// says first).
+    fn on<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+        match place(path) {
+            Place::Live(path) => work(&mut self.volume, path).map_err(status),
+            Place::Clones => Err(Status::NotPermitted),
+            Place::Clone { name, rest } => self.volume.in_clone(name, |v| work(v, &rest)).map_err(status),
+        }
+    }
+
+    /// `on`, for a change: refused while the disk rests (`changed`).
+    fn on_changed<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+        self.changed()?;
+        self.on(path, work)
+    }
+
+    /// `on_changed`, for a change that makes, removes or renames what
+    /// `path` names: never `.clones`, nor a clone's root - a clone is
+    /// made and deleted with CLONE, by its name.
+    fn on_named<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+        match place(path) {
+            Place::Clones => Err(Status::NotPermitted),
+            Place::Clone { rest, .. } if rest.is_empty() => Err(Status::NotPermitted),
+            _ => self.on_changed(path, work),
+        }
+    }
+
+    /// `work` on two paths in one tree (a rename, a link): both the live
+    /// tree's or both one clone's. Between trees: CrossMount (EXDEV), as
+    /// between volumes - they are different trees, which share blocks
+    /// but no names.
+    fn on_two(&mut self, from: &str, to: &str, work: impl FnOnce(&mut Volume<D>, &str, &str) -> Result<(), Error>) -> Result<(), Status> {
+        self.changed()?;
+        let named = |place: &Place| match place {
+            Place::Clones => false,
+            Place::Clone { rest, .. } => !rest.is_empty(),
+            Place::Live(_) => true,
+        };
+        let (from, to) = (place(from), place(to));
+        if !named(&from) || !named(&to) {
+            return Err(Status::NotPermitted);
+        }
+        match (from, to) {
+            (Place::Live(from), Place::Live(to)) => work(&mut self.volume, from, to).map_err(status),
+            (Place::Clone { name, rest: from }, Place::Clone { name: other, rest: to }) if name == other => {
+                self.volume.in_clone(name, |v| work(v, &from, &to)).map_err(status)
+            }
+            _ => Err(Status::CrossMount),
         }
     }
 }
@@ -242,7 +341,24 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     ) -> Result<(), Status> {
         // On disk, a directory is in the order things were made; the
         // protocol promises name order, so that paging is stable.
-        let mut files = self.volume.list_in(check_directory(directory)?).map_err(status)?;
+        let directory = check_directory(directory)?;
+        // `.clones`: each clone, a directory.
+        if place(directory) == Place::Clones {
+            let mut clones = self.volume.clone_times().map_err(status)?;
+            clones.sort();
+            for (name, _) in clones.iter().skip(from) {
+                if !each(name, Kind::Directory, 0) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let mut files = self.on(directory, |v, path| v.list_in(path))?;
+        // The root's: `.clones` is not listed (nor a `.clones` of the
+        // volume's own, which it shadows).
+        if names(directory).next().is_none() {
+            files.retain(|file| file.name != CLONES);
+        }
         files.sort_by(|a, b| a.name.cmp(&b.name));
         for file in files.iter().skip(from) {
             if !each(&file.name, kind(file), file.size) {
@@ -253,22 +369,38 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status> {
-        let file = self.volume.lookup(check_directory(path)?).map_err(status)?;
+        let path = check_directory(path)?;
+        if place(path) == Place::Clones {
+            return Ok((Kind::Directory, 0));
+        }
+        let file = self.on(path, |v, path| v.lookup(path))?;
         Ok((kind(&file), file.size))
     }
 
     fn stamp(&mut self, path: &str) -> Result<u64, Status> {
-        let file = self.volume.lookup(check_directory(path)?).map_err(status)?;
-        self.volume.stamp(&file).map_err(status)
+        let path = check_directory(path)?;
+        if place(path) == Place::Clones {
+            return Ok(0);
+        }
+        self.on(path, |v, path| {
+            let file = v.lookup(path)?;
+            v.stamp(&file)
+        })
     }
 
     fn time(&mut self, path: &str) -> Result<u64, Status> {
-        let file = self.volume.lookup(check_directory(path)?).map_err(status)?;
-        self.volume.time(&file).map_err(status)
+        let path = check_directory(path)?;
+        if place(path) == Place::Clones {
+            return Ok(0);
+        }
+        self.on(path, |v, path| {
+            let file = v.lookup(path)?;
+            v.time(&file)
+        })
     }
 
     fn touch(&mut self, name: &str) -> Result<(), Status> {
-        self.changed()?.touch(check(name)?).map_err(status)
+        self.on_named(check(name)?, |v, path| v.touch(path))
     }
 
     /// STAT's answer from one walk of the path (smallfiles-2, J115): the
@@ -276,7 +408,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// request's work. The same answer: a directory's stamp and time are
     /// 0, as `stamp` and `time` say.
     fn stat_all(&mut self, path: &str, follow: bool) -> Result<crate::StatAll, Status> {
-        let meta = self.volume.metadata(check_directory(path)?).map_err(status)?;
+        let path = check_directory(path)?;
+        if place(path) == Place::Clones {
+            return Ok(crate::StatAll { kind: Kind::Directory, size: 0, stamp: 0, time: 0, meta: CLONES_META });
+        }
+        let meta = self.on(path, |v, path| v.metadata(path))?;
         let kind = kind_of(meta.kind);
         if kind == Kind::Symlink && follow {
             return Err(Status::Link);
@@ -301,7 +437,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// TaajFS keeps them (version 8, J76); an older layout reads as
     /// the volume's defaults.
     fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
-        let meta = self.volume.metadata(check_directory(path)?).map_err(status)?;
+        let path = check_directory(path)?;
+        if place(path) == Place::Clones {
+            return Ok(CLONES_META);
+        }
+        let meta = self.on(path, |v, path| v.metadata(path))?;
         Ok(protocol::FileMeta {
             owner: meta.owner,
             group: meta.group,
@@ -313,34 +453,40 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
-        self.changed()?.set_mode(check_directory(path)?, mode).map_err(status)
+        self.on_changed(check_directory(path)?, |v, path| v.set_mode(path, mode))
     }
 
     fn set_owner(&mut self, path: &str, owner: u32, group: u32) -> Result<(), Status> {
-        self.changed()?.set_owner(check_directory(path)?, owner, group).map_err(status)
+        self.on_changed(check_directory(path)?, |v, path| v.set_owner(path, owner, group))
     }
 
     fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
-        self.changed()?.set_times(check_directory(path)?, accessed, modified).map_err(status)
+        self.on_changed(check_directory(path)?, |v, path| v.set_times(path, accessed, modified))
     }
 
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<crate::Attribute>, Status> {
-        self.volume.attributes(check(path)?).map_err(status)
+        self.on(check(path)?, |v, path| v.attributes(path))
     }
 
     fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
-        self.changed()?.set_attribute(check(path)?, attribute).map_err(status)
+        self.on_changed(check(path)?, |v, path| v.set_attribute(path, attribute))
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
-        match self.changed()?.remove_attribute(check(path)?, name).map_err(status)? {
+        match self.on_changed(check(path)?, |v, path| v.remove_attribute(path, name))? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }
     }
 
+    /// In a clone, from the clone's own indexes. `.clones` holds no files
+    /// of its own to find.
     fn query(&mut self, path: &str, text: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
-        self.volume.query(check_directory(path)?, text).map_err(status)
+        let path = check_directory(path)?;
+        if place(path) == Place::Clones {
+            return Err(Status::NotSupported);
+        }
+        self.on(path, |v, path| v.query(path, text))
     }
 
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
@@ -377,21 +523,33 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     /// A file with more than one name: its number in TaajFS's inode
     /// table (J109), the same for each name.
+    /// In a clone (j114-rest-1), the number in the clone's own table with
+    /// the clone's place among those asked about above it: never a live
+    /// file's, nor another clone's.
     fn identity(&mut self, path: &str) -> Option<u64> {
         let path = check_directory(path).ok()?;
-        self.volume.link_number(path).ok().flatten().map(u64::from)
+        let number = u64::from(self.on(path, |v, path| v.link_number(path)).ok().flatten()?);
+        match place(path) {
+            Place::Clone { name, .. } => {
+                let next = self.clone_ids.len() as u64 + 1;
+                let id = *self.clone_ids.entry(String::from(name)).or_insert(next);
+                Some(id << 32 | number)
+            }
+            _ => Some(number),
+        }
     }
 
     fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
-        self.changed()?.link(check(from)?, check(to)?).map_err(status)
+        let (from, to) = (check(from)?, check(to)?);
+        self.on_two(from, to, |v, from, to| v.link(from, to))
     }
 
     fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
-        self.changed()?.symlink(check(path)?, target).map_err(status)
+        self.on_named(check(path)?, |v, path| v.symlink(path, target))
     }
 
     fn read_link(&mut self, path: &str) -> Result<alloc::vec::Vec<u8>, Status> {
-        self.volume.read_link(check(path)?).map_err(status)
+        self.on(check(path)?, |v, path| v.read_link(path))
     }
 
     /// Each name on the way down, looked up in turn, until one is a
@@ -404,9 +562,15 @@ impl<D: BlockDevice> Store for DiskStore<D> {
                 return None;
             }
             let prefix = parts[..at].join("/");
-            let file = self.volume.lookup(&prefix).ok()?;
+            // `.clones` and a clone's root are directories, never links.
+            match place(&prefix) {
+                Place::Clones => continue,
+                Place::Clone { rest, .. } if rest.is_empty() => continue,
+                _ => {}
+            }
+            let file = self.on(&prefix, |v, path| v.lookup(path)).ok()?;
             if file.kind == taajfs::format::TYPE_SYMLINK {
-                let target = self.volume.read_link(&prefix).ok()?;
+                let target = self.on(&prefix, |v, path| v.read_link(path)).ok()?;
                 return Some((prefix.len(), target));
             }
             if file.kind != taajfs::format::TYPE_DIR {
@@ -416,13 +580,20 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         None
     }
 
+    /// `.clones` is there already (Exists); a clone is made with CLONE.
     fn make_directory(&mut self, path: &str) -> Result<(), Status> {
-        self.changed()?.make_directory(check(path)?).map_err(status)
+        let path = check(path)?;
+        if place(path) == Place::Clones {
+            return Err(Status::Exists);
+        }
+        self.on_named(path, |v, path| v.make_directory(path))
     }
 
     fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
-        let file = self.volume.lookup(check(name)?).map_err(status)?;
-        self.volume.read_at(&file, offset, out).map_err(status)
+        self.on(check(name)?, |v, path| {
+            let file = v.lookup(path)?;
+            v.read_at(&file, offset, out)
+        })
     }
 
     fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status> {
@@ -434,12 +605,12 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let end = start.checked_add(data.len() as u64).filter(|&end| end <= self.volume.max_file_size()).ok_or(Status::TooBig)?;
         match size {
             Some(size) => {
-                self.changed()?.write_at(name, start, data).map_err(status)?;
+                self.on_changed(name, |v, path| v.write_at(path, start, data))?;
                 Ok(size.max(end))
             }
             None => {
                 // New: made and filled in one commit.
-                self.changed()?.put_at(name, start, data).map_err(status)?;
+                self.on_named(name, |v, path| v.put_at(path, start, data))?;
                 Ok(end)
             }
         }
@@ -453,7 +624,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if data.len() as u64 > self.volume.max_file_size() {
             return Err(Status::TooBig);
         }
-        self.changed()?.put(name, data).map_err(status)?;
+        self.on_named(name, |v, path| v.put(path, data))?;
         Ok(data.len() as u64)
     }
 
@@ -462,13 +633,13 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         // Cut or grown in place - what it keeps is not read - or, not
         // there yet, made that long.
         match self.existing(name)? {
-            Some(_) => self.changed()?.truncate(name, length).map_err(status),
-            None => self.changed()?.put_at(name, length, &[]).map_err(status),
+            Some(_) => self.on_changed(name, |v, path| v.truncate(path, length)),
+            None => self.on_named(name, |v, path| v.put_at(path, length, &[])),
         }
     }
 
     fn remove(&mut self, name: &str) -> Result<(), Status> {
-        self.changed()?.delete(check(name)?).map_err(status)
+        self.on_named(check(name)?, |v, path| v.delete(path))
     }
 
     fn hold(&mut self) {
@@ -494,7 +665,8 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         // TaajFS does it in one commit, replacing what was there if
         // POSIX allows it: see Volume::rename.
-        self.changed()?.rename(check(from)?, check(to)?).map_err(status)
+        let (from, to) = (check(from)?, check(to)?);
+        self.on_two(from, to, |v, from, to| v.rename(from, to))
     }
 
     /// One scrub at a time: a second one asked for while it runs is
@@ -612,8 +784,8 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.changed()?.snapshot(name).map_err(status)
     }
 
-    fn snapshot_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
-        self.volume.snapshots().map_err(status)
+    fn snapshot_list(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u64)>, Status> {
+        self.volume.snapshot_times().map_err(status)
     }
 
     fn snapshot_delete(&mut self, name: &str) -> Result<(), Status> {
@@ -626,8 +798,8 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.changed()?.clone_snapshot(snapshot, name).map_err(status)
     }
 
-    fn clone_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
-        self.volume.clones().map_err(status)
+    fn clone_list(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u64)>, Status> {
+        self.volume.clone_times().map_err(status)
     }
 
     fn clone_delete(&mut self, name: &str) -> Result<(), Status> {
@@ -701,7 +873,13 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if !self.volume.has_user_keys() {
             return Err(Status::NotSupported);
         }
-        self.changed()?.set_key(path, user).map_err(status)
+        // A clone's files keep the keys they were sealed with: a key is
+        // given to the live tree's directories.
+        match place(path) {
+            Place::Live(path) => self.changed()?.set_key(path, user).map_err(status),
+            Place::Clones => Err(Status::NotPermitted),
+            Place::Clone { .. } => Err(Status::NotSupported),
+        }
     }
 
     fn user_key_volume(&mut self) -> Result<[u8; 16], Status> {
@@ -1461,5 +1639,168 @@ mod tests {
         assert_eq!(Status::from_u8(reply[0]), Status::Ok);
         assert_eq!(ram.size("r"), Ok(9));
     }
-}
 
+    // ---- a clone's files at .clones/NAME (j114-rest-1) --------------------
+
+    fn names_in(s: &mut DiskStore<MemDevice>, directory: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        s.list(directory, 0, &mut |name, _, _| {
+            names.push(String::from(name));
+            true
+        })
+        .unwrap();
+        names
+    }
+
+    fn big() -> DiskStore<MemDevice> {
+        let mut device = MemDevice::new(2048);
+        format_volume(&mut device, 2048).unwrap();
+        DiskStore::mount(device).unwrap()
+    }
+
+    /// Every kind of request, in a clone, through its path: what it reads
+    /// is the clone's, what it changes goes to the clone alone, and
+    /// `.clones` itself and a clone's root are not to be made, removed or
+    /// renamed. On the disk after a remount, and clean.
+    #[test]
+    fn a_clone_is_read_and_written_at_its_path() {
+        use taajfs::format::attribute_type::INT32;
+        let mut s = big();
+        s.write("app.cfg", 0, b"version 1").unwrap();
+        s.make_directory("d").unwrap();
+        s.write("d/x", 0, b"x").unwrap();
+        s.link("d/x", "d/y").unwrap();
+        s.make_index("rating", INT32).unwrap();
+        s.snapshot_take("before").unwrap();
+        s.clone_make("before", "trial").unwrap();
+        // .clones: a directory of root's, not written in, not in the
+        // root's listing; each clone a directory in it.
+        assert_eq!(names_in(&mut s, ""), ["app.cfg", "d"]);
+        assert_eq!(names_in(&mut s, ".clones"), ["trial"]);
+        assert_eq!(names_in(&mut s, "/.clones/"), ["trial"], "the path's slashes as anywhere");
+        assert_eq!(s.stat(".clones"), Ok((Kind::Directory, 0)));
+        assert_eq!(s.metadata(".clones").unwrap().mode, 0o555);
+        assert_eq!(s.stat_all(".clones", true).unwrap().kind, Kind::Directory);
+        assert_eq!(s.stat(".clones/trial").unwrap().0, Kind::Directory);
+        assert_eq!(names_in(&mut s, ".clones/trial"), ["app.cfg", "d"]);
+        assert_eq!(contents(&mut s, ".clones/trial/app.cfg"), b"version 1");
+        // Every kind of change, in the clone.
+        s.write(".clones/trial/app.cfg", 0, b"version 2").unwrap();
+        s.write(".clones/trial/app.cfg", APPEND, b", patched").unwrap();
+        s.write_whole(".clones/trial/whole", b"whole").unwrap();
+        s.write(".clones/trial/new", 0, b"new").unwrap();
+        s.make_directory(".clones/trial/e").unwrap();
+        s.rename(".clones/trial/new", ".clones/trial/e/new").unwrap();
+        s.truncate(".clones/trial/whole", 3).unwrap();
+        s.truncate(".clones/trial/made-by-truncate", 2).unwrap();
+        s.set_mode(".clones/trial/app.cfg", 0o600).unwrap();
+        s.set_owner(".clones/trial/app.cfg", 5, 6).unwrap();
+        s.set_times(".clones/trial/app.cfg", None, Some(7_000_000_000)).unwrap();
+        s.touch(".clones/trial/whole").unwrap();
+        s.set_attribute(".clones/trial/app.cfg", crate::Attribute::new("rating", INT32, &5i32.to_le_bytes())).unwrap();
+        s.set_attribute(".clones/trial/whole", crate::Attribute::new("other", INT32, &1i32.to_le_bytes())).unwrap();
+        s.remove_attribute(".clones/trial/whole", "other").unwrap();
+        s.symlink(".clones/trial/l", b"d").unwrap();
+        s.remove(".clones/trial/d/y").unwrap();
+        s.link(".clones/trial/d/x", ".clones/trial/z").unwrap();
+        // The clone reads as changed...
+        assert_eq!(contents(&mut s, ".clones/trial/app.cfg"), b"version 2, patched");
+        assert_eq!(contents(&mut s, ".clones/trial/e/new"), b"new");
+        assert_eq!(contents(&mut s, ".clones/trial/whole"), b"who");
+        assert_eq!(contents(&mut s, ".clones/trial/made-by-truncate"), [0, 0]);
+        let meta = s.metadata(".clones/trial/app.cfg").unwrap();
+        assert_eq!((meta.mode, meta.owner, meta.group), (0o600, 5, 6));
+        assert_eq!(s.time(".clones/trial/app.cfg"), Ok(7_000_000_000));
+        assert_eq!(s.attributes(".clones/trial/app.cfg").unwrap().len(), 1);
+        assert!(s.attributes(".clones/trial/whole").unwrap().is_empty());
+        assert_eq!(s.query(".clones/trial", "rating == 5"), Ok(vec![String::from("app.cfg")]), "from the clone's own index");
+        assert_eq!(s.read_link(".clones/trial/l"), Ok(b"d".to_vec()));
+        assert_eq!(s.find_link(".clones/trial/l/x", true), Some((".clones/trial/l".len(), b"d".to_vec())));
+        assert_eq!(s.find_link(".clones/trial/d/x", true), None);
+        assert_eq!(names_in(&mut s, ".clones/trial"), ["app.cfg", "d", "e", "l", "made-by-truncate", "whole", "z"]);
+        // ...and the live tree as it was.
+        assert_eq!(contents(&mut s, "app.cfg"), b"version 1");
+        assert_eq!(names_in(&mut s, ""), ["app.cfg", "d"]);
+        assert_eq!(names_in(&mut s, "d"), ["x", "y"]);
+        assert!(s.query("", "rating == 5").unwrap().is_empty());
+        assert_eq!(s.metadata("app.cfg").unwrap().mode, 0o644);
+        // Two names of one file: the same identity in the clone, never the
+        // live file's of the same number.
+        let live = s.identity("d/x").unwrap();
+        let cloned = s.identity(".clones/trial/d/x").unwrap();
+        assert_eq!(s.identity(".clones/trial/z"), Some(cloned));
+        assert_eq!(s.identity("d/y"), Some(live));
+        assert_ne!(live, cloned);
+        assert_eq!(cloned & 0xffff_ffff, live, "the clone's table number, with the clone's id above it");
+        // Refused: .clones and a clone's root, as names; across trees.
+        assert_eq!(s.make_directory(".clones"), Err(Status::Exists));
+        assert_eq!(s.make_directory(".clones/other"), Err(Status::NotPermitted));
+        assert_eq!(s.write(".clones/other", 0, b"x"), Err(Status::NotPermitted));
+        assert_eq!(s.remove(".clones/trial"), Err(Status::NotPermitted));
+        assert_eq!(s.remove(".clones"), Err(Status::NotPermitted));
+        assert_eq!(s.rename(".clones/trial", "t"), Err(Status::NotPermitted));
+        assert_eq!(s.rename("app.cfg", ".clones"), Err(Status::NotPermitted));
+        assert_eq!(s.set_mode(".clones", 0o777), Err(Status::NotPermitted));
+        assert_eq!(s.read(".clones", 0, &mut [0; 4]), Err(Status::NotPermitted));
+        assert_eq!(s.query(".clones", "rating == 5"), Err(Status::NotSupported));
+        assert_eq!(s.rename("app.cfg", ".clones/trial/live"), Err(Status::CrossMount));
+        assert_eq!(s.rename(".clones/trial/app.cfg", "from-clone"), Err(Status::CrossMount));
+        assert_eq!(s.link("app.cfg", ".clones/trial/live"), Err(Status::CrossMount));
+        assert_eq!(s.write(".clones/none/f", 0, b"x"), Err(Status::NotFound));
+        assert_eq!(s.stat(".clones/none"), Err(Status::NotFound));
+        assert_eq!(s.stat(".clones/trial/nothing"), Err(Status::NotFound));
+        // Held: a clone's change and a live one in one commit.
+        s.hold();
+        s.write(".clones/trial/held", 0, b"held in the clone").unwrap();
+        s.write("held", 0, b"held live").unwrap();
+        s.commit_held().unwrap();
+        // On the disk: remounted, as left; clean.
+        let mut s = remount(s);
+        assert_eq!(contents(&mut s, ".clones/trial/held"), b"held in the clone");
+        assert_eq!(contents(&mut s, "held"), b"held live");
+        assert_eq!(contents(&mut s, ".clones/trial/app.cfg"), b"version 2, patched");
+        assert_eq!(contents(&mut s, "app.cfg"), b"version 1");
+        // The clone deleted: its paths are gone, the live tree is not.
+        s.clone_delete("trial").unwrap();
+        assert!(names_in(&mut s, ".clones").is_empty());
+        assert_eq!(s.stat(".clones/trial"), Err(Status::NotFound));
+        assert_eq!(contents(&mut s, "held"), b"held live");
+        let mut device = s.into_device();
+        let report = taajfs::check::check(&mut device).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+    }
+
+    /// A clone's paths through the protocol, as a program asks: WRITE,
+    /// READ, STAT, LIST; the root's listing leaves .clones out; a
+    /// volume's own .clones (written offline) is shadowed, not listed.
+    #[test]
+    fn a_clone_through_the_protocol_and_a_volume_s_own_clones_shadowed() {
+        let rw = crate::Access::ReadWrite;
+        let mut s = big();
+        // A `.clones` the volume itself has (as tfstool could write).
+        s.volume.make_directory(".clones").unwrap();
+        s.volume.put(".clones/own", b"the volume's own").unwrap();
+        s.write("f", 0, b"live").unwrap();
+        s.snapshot_take("s").unwrap();
+        s.clone_make("s", "c").unwrap();
+        let ask = |s: &mut DiskStore<MemDevice>, op: u8, name: &str, data: &[u8]| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op, name, number: 0, data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            let length = serve(s, rw, &message[..n], &mut reply);
+            (Status::from_u8(reply[0]), reply[1..length].to_vec())
+        };
+        assert_eq!(ask(&mut s, protocol::WRITE, ".clones/c/f", b"in the clone").0, Status::Ok);
+        assert_eq!(contents(&mut s, ".clones/c/f"), b"in the clone");
+        assert_eq!(contents(&mut s, "f"), b"live");
+        assert_eq!(ask(&mut s, protocol::STAT, ".clones/c", &[]).0, Status::Ok);
+        assert_eq!(ask(&mut s, protocol::STAT, ".clones", &[]).0, Status::Ok);
+        assert_eq!(names_in(&mut s, ""), ["f"], "neither .clones listed");
+        assert_eq!(names_in(&mut s, ".clones"), ["c"], "the clones, not the volume's own directory");
+        assert_eq!(s.stat(".clones/own"), Err(Status::NotFound));
+        assert_eq!(ask(&mut s, LIST, ".clones/c", &[]).0, Status::Ok);
+        // The volume's own is still there, untouched, for tfstool.
+        let own = s.volume.lookup(".clones/own").unwrap();
+        assert_eq!(s.volume.read_all(&own).unwrap(), b"the volume's own");
+    }
+}

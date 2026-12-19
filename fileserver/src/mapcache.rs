@@ -171,7 +171,7 @@ fn stales(change: &Change, path: &str) -> bool {
         // Only the file itself: something made in a directory changes
         // nothing under it already there.
         What::Made | What::Changed => path == place,
-        What::Removed | What::Renamed => under(path, place),
+        What::Removed | What::Renamed | What::Replaced => under(path, place),
     };
     at(&change.path) || change.to.as_deref().is_some_and(at)
 }
@@ -213,6 +213,10 @@ mod tests {
         assert_eq!(cache.forget(&[Change::renamed("q", "f")]), [4], "replaced by a rename");
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.find(&key("dd/x", 4096)), Some((3, 1)));
+        // Replaced (j114-rest-1): everything under it - the root's, all.
+        assert!(cache.forget(&[Change::new(What::Replaced, "d")]).is_empty(), "not dd's");
+        assert_eq!(cache.forget(&[Change::new(What::Replaced, "")]), [3]);
+        assert_eq!(cache.insert(key("dd/x", 4096), 100, 3u32), Vec::<u32>::new());
         assert_eq!(cache.clear(), [3]);
         assert_eq!((cache.len(), cache.bytes()), (0, 0));
     }

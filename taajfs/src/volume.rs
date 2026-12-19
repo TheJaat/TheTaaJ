@@ -977,8 +977,9 @@ pub struct Volume<D: BlockDevice> {
     pinned: Option<(Ptr, Bitmap)>,
     /// The writable clone (snap-2) changes go to, inside `in_clone`: its
     /// entry's name in the snapshots' directory, and its root as it is
-    /// now - what `root` reads, and what `commit` puts back in that entry.
-    clone: Option<(String, Ptr)>,
+    /// now - what `root` reads, and what `commit` puts back in that entry -
+    /// and when it was made (j114-rest-1), which that entry keeps.
+    clone: Option<(String, Ptr, u64)>,
     /// A scrub under way: what each commit freed, for it (scrub-steps-1).
     scrub_log: Option<ScrubLog>,
     /// What the commit under way frees and writes, worked out with its
@@ -2951,15 +2952,16 @@ impl<D: BlockDevice> Volume<D> {
         // and the whole volume's root committed. A clone is charged to no
         // one's quota: it is the snapshot's files, and their owners' use
         // was counted where they live.
-        if let Some((entry_name, _)) = self.clone.clone() {
-            let entry = DirEntry::new(&entry_name, new_root.0, 0, TYPE_DIR).checked(new_root.1);
+        if let Some((entry_name, _, made)) = self.clone.clone() {
+            // (When the clone was made stays in its entry.)
+            let entry = DirEntry::new(&entry_name, new_root.0, made, TYPE_DIR).checked(new_root.1);
             let whole = self.rewrite_path_from(self.whole_root(), &[SNAPSHOTS_DIR], &entry_name, Some(entry))?;
             if self.holding {
                 self.pending = Some(whole);
             } else {
                 self.commit_as(whole, self.sb.version)?;
             }
-            self.clone = Some((entry_name, new_root));
+            self.clone = Some((entry_name, new_root, made));
             return Ok(());
         }
         let (new_root, counted) = self.count_quotas(new_root)?;
@@ -3581,7 +3583,7 @@ impl<D: BlockDevice> Volume<D> {
     /// the clone's (snap-2).
     fn root(&self) -> Ptr {
         match &self.clone {
-            Some((_, root)) => *root,
+            Some((_, root, _)) => *root,
             None => self.whole_root(),
         }
     }
@@ -4304,6 +4306,13 @@ impl<D: BlockDevice> Volume<D> {
     /// `time_now`, not moved on past it: a directory's time orders
     /// nothing (stamps and files' times do), and a name added takes the
     /// same time as the file it names.
+    /// The volume's clock now, nanoseconds since 1970: 0 with none. What
+    /// a snapshot's time says (j114-rest-1) - never a file's time taken
+    /// for it, as `time_seen` may.
+    fn clock_now(&self) -> u64 {
+        self.clock.map_or(0, |clock| clock())
+    }
+
     fn time_seen(&mut self) -> u64 {
         let now = self.clock.map_or(0, |clock| clock()).max(self.newest);
         self.newest = now;
@@ -7365,6 +7374,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.allow_checksums()?;
         self.raise_version(VERSION_SNAPSHOTS)?;
+        let taken = self.clock_now();
         self.change(|v| {
             let root = v.root();
             let (kept, root) = match v.find_in(root, SNAPSHOTS_DIR)? {
@@ -7379,7 +7389,9 @@ impl<D: BlockDevice> Volume<D> {
                     (root, v.rewrite_path_from(root, &[], SNAPSHOTS_DIR, Some(entry))?)
                 }
             };
-            let entry = DirEntry::new(name, kept.0, 0, TYPE_DIR).checked(kept.1);
+            // When it was taken (j114-rest-1): in its entry's size, which
+            // a directory's entry has no other use for.
+            let entry = DirEntry::new(name, kept.0, taken, TYPE_DIR).checked(kept.1);
             let root = v.rewrite_path_from(root, &[SNAPSHOTS_DIR], name, Some(entry))?;
             v.commit(root)
         })
@@ -7449,13 +7461,14 @@ impl<D: BlockDevice> Volume<D> {
         // must not be shut by what the update deleted. The use is
         // counted, and the limits are today's.)
         self.over_quota_allowed = true;
+        let taken = self.clock_now();
         let result = self.spending(Spending::Removal, |v| {
             v.change(|v| {
                 if let Some(keep) = keep {
                     // The live tree less the snapshots, as `snapshot`
                     // keeps it; its entry in the snapshots' directory.
                     let old = v.rewrite_path_from(root, &[], SNAPSHOTS_DIR, None)?;
-                    let entry = DirEntry::new(keep, old.0, 0, TYPE_DIR).checked(old.1);
+                    let entry = DirEntry::new(keep, old.0, taken, TYPE_DIR).checked(old.1);
                     let with = v.rewrite_path_from(root, &[SNAPSHOTS_DIR], keep, Some(entry))?;
                     snapshots = v.find_in(with, SNAPSHOTS_DIR)?.ok_or(Error::NotFound)?;
                 }
@@ -7502,8 +7515,9 @@ impl<D: BlockDevice> Volume<D> {
         if self.find_in(dir, &entry_name)?.is_some() {
             return Err(Error::Exists);
         }
+        let made = self.clock_now();
         self.change(|v| {
-            let entry = DirEntry::new(&entry_name, from.0, 0, TYPE_DIR).checked(from.1);
+            let entry = DirEntry::new(&entry_name, from.0, made, TYPE_DIR).checked(from.1);
             let root = v.rewrite_path_from(root, &[SNAPSHOTS_DIR], &entry_name, Some(entry))?;
             v.commit(root)
         })
@@ -7514,6 +7528,25 @@ impl<D: BlockDevice> Volume<D> {
         let root = self.whole_root();
         let Some(dir) = self.snapshots_dir(root)? else { return Ok(Vec::new()) };
         Ok(self.entries(dir)?.iter().filter_map(|e| e.name_lossy().strip_prefix(CLONE_MARK).map(String::from)).collect())
+    }
+
+    /// Each snapshot's name and when it was taken (j114-rest-1), in
+    /// nanoseconds since 1970 by the volume's clock: 0 if not known - one
+    /// taken by older code, or with no clock. In no particular order.
+    pub fn snapshot_times(&mut self) -> Result<Vec<(String, u64)>> {
+        Ok(self.trees()?.into_iter().filter(|(name, _)| !name.starts_with(CLONE_MARK)).collect())
+    }
+
+    /// Each clone's name and when it was made, as `snapshot_times`.
+    pub fn clone_times(&mut self) -> Result<Vec<(String, u64)>> {
+        Ok(self.trees()?.into_iter().filter_map(|(name, time)| name.strip_prefix(CLONE_MARK).map(|name| (String::from(name), time))).collect())
+    }
+
+    /// Every entry of the snapshots' directory: its name and its time.
+    fn trees(&mut self) -> Result<Vec<(String, u64)>> {
+        let root = self.whole_root();
+        let Some(dir) = self.snapshots_dir(root)? else { return Ok(Vec::new()) };
+        Ok(self.entries(dir)?.iter().map(|entry| (entry.name_lossy(), entry.size)).collect())
     }
 
     /// Deletes the clone `name`: what only it reached is free.
@@ -7542,7 +7575,7 @@ impl<D: BlockDevice> Volume<D> {
         if entry.kind != TYPE_DIR {
             return Err(Error::Corrupt(format!("the clone {name:?} is no tree")));
         }
-        self.clone = Some((entry_name, (entry.inode, entry.check)));
+        self.clone = Some((entry_name, (entry.inode, entry.check), entry.size));
         let result = work(self);
         self.clone = None;
         result
@@ -12452,6 +12485,93 @@ mod tests {
         assert!(v.snapshots().unwrap().is_empty());
         assert_eq!(read(&mut v, "a"), b"new");
         assert_eq!(read(&mut v, "keep"), b"kept");
+    }
+
+    // ---- when a snapshot was taken (j114-rest-1) ---------------------------
+
+    std::thread_local! {
+        /// The clock `set_now` sets, this test's alone.
+        static NOW: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+
+    fn now() -> u64 {
+        NOW.with(core::cell::Cell::get)
+    }
+
+    fn set_now(seconds: u64) {
+        NOW.with(|now| now.set(seconds * 1_000_000_000));
+    }
+
+    fn sorted_times(mut times: Vec<(String, u64)>) -> Vec<(String, u64)> {
+        times.sort();
+        times
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    /// A snapshot keeps when it was taken, a clone when it was made, a roll
+    /// back's kept tree when it was rolled back: through writes in the
+    /// clone (held or not), other snapshots taken and deleted, a remount and
+    /// the check - and older entries, or none with no clock, read 0.
+    #[test]
+    fn a_snapshot_keeps_when_it_was_taken() {
+        let mut v = checked();
+        v.set_clock(now);
+        v.put("a", b"one").unwrap();
+        set_now(1_765_000_000);
+        v.snapshot("first").unwrap();
+        set_now(1_765_000_100);
+        v.put("a", b"two").unwrap();
+        v.snapshot("second").unwrap();
+        set_now(1_765_000_200);
+        v.clone_snapshot("first", "c").unwrap();
+        assert_eq!(sorted_times(v.snapshot_times().unwrap()), [(String::from("first"), 1_765_000_000 * S), (String::from("second"), 1_765_000_100 * S)]);
+        assert_eq!(v.clone_times().unwrap(), [(String::from("c"), 1_765_000_200 * S)]);
+        // Written in, later: the clone was still made when it was.
+        set_now(1_765_000_300);
+        v.in_clone("c", |v| v.put("new", b"in the clone")).unwrap();
+        v.hold();
+        v.in_clone("c", |v| v.put("held", b"held in the clone")).unwrap();
+        v.put("live", b"live").unwrap();
+        v.commit_held().unwrap();
+        v.in_clone("c", |v| v.delete("new")).unwrap();
+        assert_eq!(v.clone_times().unwrap(), [(String::from("c"), 1_765_000_200 * S)]);
+        assert_eq!(clone_bytes(&mut v, "c", "held"), b"held in the clone");
+        // Others taken and deleted: each keeps its own.
+        set_now(1_765_000_400);
+        v.snapshot("third").unwrap();
+        v.delete_snapshot("second").unwrap();
+        // A roll back's kept tree: when it was rolled back.
+        set_now(1_765_000_500);
+        v.roll_back_keeping("first", Some("undone")).unwrap();
+        let want = [
+            (String::from("first"), 1_765_000_000 * S),
+            (String::from("third"), 1_765_000_400 * S),
+            (String::from("undone"), 1_765_000_500 * S),
+        ];
+        assert_eq!(sorted_times(v.snapshot_times().unwrap()), want);
+        assert_eq!(read(&mut v, "a"), b"one");
+        // On the disk: a remount reads the same, and the check is clean.
+        let mut v = remount(v);
+        assert_eq!(sorted_times(v.snapshot_times().unwrap()), want);
+        assert_eq!(v.clone_times().unwrap(), [(String::from("c"), 1_765_000_200 * S)]);
+        assert_eq!(sorted_names_of(v.snapshots().unwrap()), ["first", "third", "undone"], "the names as before");
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        // No clock: not known, 0 - as an entry older code wrote.
+        let mut v = Volume::mount(device).unwrap();
+        v.snapshot("unclocked").unwrap();
+        assert!(v.snapshot_times().unwrap().contains(&(String::from("unclocked"), 0)));
+        // The clone deleted: gone from the list, nothing else.
+        v.delete_clone("c").unwrap();
+        assert!(v.clone_times().unwrap().is_empty());
+        assert_eq!(v.snapshot_times().unwrap().len(), 4);
+    }
+
+    fn sorted_names_of(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
     }
 
     // ---- writable clones and roll back (snap-2) ---------------------------

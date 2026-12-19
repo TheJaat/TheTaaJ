@@ -1527,7 +1527,26 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // not to any other).
     let root = node == ROOT || node == ROOT_READ_ONLY;
     let access = if node == ROOT { Access::ReadWrite } else { Access::ReadOnly };
+    // A roll back, or a clone made or deleted (j114-rest-1), changes files
+    // behind the requests: what every watch can see is looked at first,
+    // to be told after what changed (`Watchers::replaced`).
+    let behind = replaces_trees(&message[..n]);
+    let look = (behind && !service.watchers.is_empty()).then(|| service.watchers.look(store));
     if let Some(length) = fileserver::serve_admin(store, access, root, &message[..n], reply) {
+        if behind && reply[0] == Status::Ok as u8 {
+            // Every copy the MAP cache keeps forgotten: every file may
+            // have changed at once (a clone's, at its paths).
+            let_go(service.maps.cache.clear());
+            // The watches' changes noted as a request's are, and told
+            // with the group's once on the disk; a live query runs again
+            // whatever it finds (Replaced concerns every one).
+            if let Some(look) = look {
+                for change in service.watchers.replaced(store, look, &mut Channels { hold: service.hold.as_ref() }) {
+                    nodes.note(change);
+                }
+            }
+            nodes.note(Change::new(What::Replaced, ""));
+        }
         if message[0] == protocol::RESIZE && reply[0] == Status::Ok as u8 {
             let (old, new) = (protocol::number(&reply[1..]).unwrap_or(0), protocol::number(&reply[9..]).unwrap_or(0));
             let how = if new < old { "shrunk" } else { "grown" };
@@ -1548,10 +1567,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                 _ => {}
             }
         }
-        // A roll back (snap-3) changed every file at once, behind the
-        // changes the MAP cache follows: every copy it keeps forgotten.
+        // A roll back (snap-3): said.
         if message[0] == protocol::ROLLBACK && reply[0] == Status::Ok as u8 {
-            let_go(service.maps.cache.clear());
             let to = Request::decode(&message[..n]).and_then(|request| protocol::text8_list(request.data)).and_then(|names| names.first().map(|n| String::from(*n))).unwrap_or_default();
             match core::str::from_utf8(&reply[1..length]) {
                 Ok(kept) if !kept.is_empty() => println!("[{name}] rolled back to the snapshot {to}; the tree before kept as {kept}"),
@@ -2011,6 +2028,17 @@ fn send_on(channel: Handle, overflowed: &mut bool, event: &[u8]) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+/// Whether `message` asks for what changes files behind the requests
+/// (j114-rest-1): a roll back, which changes the live tree, or a clone
+/// made or deleted, which changes what is under `.clones`.
+fn replaces_trees(message: &[u8]) -> bool {
+    match message.first() {
+        Some(&protocol::ROLLBACK) => true,
+        Some(&protocol::CLONE) => Request::decode(message).is_some_and(|request| matches!(request.number, protocol::SNAP_TAKE | protocol::SNAP_DELETE)),
+        _ => false,
     }
 }
 

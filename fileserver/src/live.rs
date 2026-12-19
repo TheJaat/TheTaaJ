@@ -222,6 +222,26 @@ mod tests {
         assert_eq!(Live::new(&mut store, "", "rating >", None).map(|_| ()), Err(Status::BadQuery));
     }
 
+    /// A roll back (j114-rest-1) changes what a query finds behind the
+    /// requests: Replaced, from the root, concerns every live query, and
+    /// each runs again - only the differences sent.
+    #[test]
+    fn a_roll_back_runs_every_live_query_again() {
+        let mut store = store();
+        let mut live = Live::new(&mut store, "d", "rating > 3", None).unwrap();
+        let mut elsewhere = Live::new(&mut store, "other", "rating > 3", None).unwrap();
+        store.snapshot_take("s").unwrap();
+        rate(&mut store, "d/a", 0);
+        rate(&mut store, "d/b", 9);
+        let changes = [Change::new(What::Changed, "d/a"), Change::new(What::Changed, "d/b")];
+        assert_eq!(said(&live.update(&mut store, &changes).unwrap()), [(event::LEFT, "a".into()), (event::ENTERED, "b".into())]);
+        store.roll_back("s", None).unwrap();
+        let replaced = [Change::new(What::Replaced, "")];
+        assert!(live.concerns(&replaced[0]) && elsewhere.concerns(&replaced[0]));
+        assert_eq!(said(&live.update(&mut store, &replaced).unwrap()), [(event::LEFT, "b".into()), (event::ENTERED, "a".into())]);
+        assert!(elsewhere.update(&mut store, &replaced).unwrap().is_empty(), "asked again, nothing changed");
+    }
+
     #[test]
     fn what_a_hold_keeps_is_read_back() {
         let live = Live { dir: "a/b".into(), text: "x == \"y\"".into(), matches: BTreeSet::new(), view: None };
