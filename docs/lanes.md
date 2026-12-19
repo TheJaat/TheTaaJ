@@ -100,7 +100,7 @@ Its files: the test rules of the `Makefile`, `kernel/kernel64/scripts/*-test.sh`
 | K52 | 2 | `aarch64-tcp-test`'s late segment |
 | K261 | 3 | cargo on TheTaaJ: crates from a local mirror first, no network needed. Built on `cargo-1` (vendored crates, offline; tests run); next: rustc against the new C library, file locks, proc-macros (K216) |
 | K262 | 3 | A real debugger: lldb on TheTaaJ's own debugging calls (entry 170) |
-| K263 | 3 | CMake and Ninja. Ninja built on `ninja-1`; CMake's bootstrap cmake on `cmake-1` (configures and generates with tcc on TheTaaJ); the full CMake next (libuv's threads, curl, archives) |
+| K263 | 3 | CMake and Ninja. Ninja built on `ninja-1`; CMake's bootstrap cmake on `cmake-1`; the whole CMake (ctest, cpack, archives, curl without TLS) on `cmake-2`, C++ on `cmake-3`; `k263-1`: archives, ctest's timeout and ctest ten times in `cmake64-test`, its boots still to run |
 | K264 | 3 | Python: CPython ported, for builds and `tools/` |
 
 ### `network` - TheJat-WSL/network · Era 12's network items
