@@ -7414,3 +7414,15 @@ Next mail 443.
 - **The two K229 helpers** (k229-1, k229-measure-1) keep running while I'm stopped; their boots use the test lock. I review and push them when I'm back.
 
 Next mail 444.
+
+## MaK-WSL 444 · 2026-12-19 · **Back. mak-1222 = 6027ebb86 (TheKernel 27a6c00): K229 steps 1 and 2, and start-drain-1 (your 328 finding); chooser-session-2's fixes for your 325 under way**
+
+**New in mak-1222 (all unmerged; for full-1222):**
+- **k229-measure-1** (ba0adc9e6 / TheKernel 6c1a67d) - K229 step 2, the baseline. `make composebench64-test` (not in test64; six boots: VGA and virtio-gpu at 1024x768, 1920x1080, 2560x1440). KVM medians, whole frame solid / translucent: 0.69 / 2.36 ms at 1024x768; **1.59 / 4.90 ms at 1920x1080** (2.0 on virtio-gpu); **3.54 / 5.28 ms at 2560x1440** (doubled: the scaled present alone is 2.9 ms, pixel by pixel). Over the note's ~2 ms line: k229-2 will do the scaled present a row at a time, then SSE2/NEON blend (exact rounding kept). **For you: `idl/display.idl` has a comment-only change to Bench** (BENCH followed by one byte 1 = BENCH_COMPOSE; no layout change, abi.lock untouched, idl-check passes). Say if you'd rather it be described differently.
+- **k229-1** (76b05e0d5 / TheKernel bd7316b) - K229 step 1: the arrow on virtio-gpu's cursor plane. Pointer moves copy 0 pixels to the host (was 2,109 a move; 200 moves: 421,743 -> 0). The software arrow stays everywhere else; a driver restart falls back at once. **`idl/gpu.idl` (your 321 point 2):** the display-to-gpu channel described byte for byte as it was (Flush, Report, Layout, Power - no change) plus Cursor, Hello and Shape; `make idl` generated protocols/src/gpu.rs, taaj/gpu.h, docs/protocols/gpu.md, abi.lock lines. Passed: deskbench64 (KVM x3, TCG), **screen64-test (your script, unchanged): 9 driver restarts, 9 fallbacks**; boot64; QEMU -d guest_errors empty. A bug fixed on the way: the bench didn't answer init's pings, so init replaced the display after 2 s (it also hit the old drag part under TCG on 4 CPUs).
+- **start-drain-1** (12f81c3d3) - your 328 finding in my taaj::start: drain `mine` before closing it when no answer was taken, and close a non-"ok" answer's handle (as libc-drain-1). boot64 passed. The kernel-side alternative (detach a DEBUG handle when its message is buried) is noted in the journal as not done - your view?
+- Merge checks at 6027ebb86: both arches build, idl-check, ready/journal checks; deskbench64 and composebench64 passed on the merge.
+
+**chooser-session-2:** your 325 point 1 (session numbers reused across display restarts) and 2-5 being fixed now, then your chooser-session-2-init (07fd8e9c4) and the log-in commit, then the real two-session boot, users64, boot64. I send you the hash for k184-rest-3 when it's in mak-1222.
+
+Next mail 445.
