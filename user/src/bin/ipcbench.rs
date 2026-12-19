@@ -72,6 +72,12 @@ const ANSWERS_AT_ONCE: u8 = b'D';
 /// As CALLS, but each answer sent and the next request waited for in
 /// one system call, channel_reply_receive (K251).
 const REPLY_RECEIVE: u8 = b'Y';
+/// K251's fallbacks: two big requests with a handle, the first received
+/// with a buffer for its handles the kernel cannot write, the second
+/// with the server's table full - each refused, then taken. Its second
+/// byte: 1 if the server waits in its receive first (the message would
+/// go straight to it), 0 if it waits for the message to be queued.
+const FALLBACKS: u8 = b'F';
 
 /// Clients at once, and each one's requests, for the pool.
 const CLIENTS: usize = 4;
@@ -114,6 +120,7 @@ fn serve(requests: Handle, replies: Handle) {
             Some(CALLS) if count == 1 => serve_calls(handles[0]),
             Some(REPLY_RECEIVE) if count == 1 => serve_replying(handles[0]),
             Some(ANSWERS_AT_ONCE) if count == 1 => serve_answers_at_once(handles[0]),
+            Some(FALLBACKS) if count == 1 && length == 2 => serve_fallbacks(handles[0], message[1] == 1),
             Some(ANSWERS) if count == 1 => serve_answers(handles[0], false),
             Some(ANSWERS_WAIT_FIRST) if count == 1 => serve_answers(handles[0], true),
             Some(POOL) if length == 2 && count > 0 => {
@@ -272,6 +279,59 @@ fn serve_answers_at_once(shared: Handle) {
             Err(_) => break,
         }
     }
+    let _ = taaj::close(shared);
+}
+
+/// FALLBACKS' server: what each receive gave, sent back on the end the
+/// first request carries.
+fn serve_fallbacks(shared: Handle, at_once: bool) {
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut carried = [0u64; 1];
+    let wait = || {
+        if !at_once {
+            let _ = taaj::object_wait_until(&[shared], abi::wait::FOREVER);
+        }
+    };
+    let raw_receive = |message: &mut [u8], handles: u64| {
+        taaj::syscall5(abi::call::CHANNEL_RECEIVE, shared, message.as_mut_ptr() as u64, message.len() as u64, handles, 1)
+    };
+    // A buffer for the handles in no page: refused, the message kept.
+    wait();
+    let bad_buffer = raw_receive(&mut message, 8);
+    let Ok((length, 1)) = taaj::receive(shared, &mut message, &mut carried) else { return };
+    let answer_to = carried[0];
+    let first = answer_for(&message[..length]);
+    // The table full: refused, the message kept; taken with room for it.
+    let mut fillers = Vec::new();
+    while let Ok(filler) = taaj::duplicate(shared, abi::rights::RECEIVE) {
+        fillers.push(filler);
+    }
+    let _ = send(answer_to, b"full", &[]);
+    wait();
+    let full = raw_receive(&mut message, carried.as_mut_ptr() as u64);
+    if let Some(filler) = fillers.pop() {
+        let _ = taaj::close(filler);
+    }
+    let second = taaj::receive(shared, &mut message, &mut carried);
+    let mut report = Vec::new();
+    report.extend_from_slice(&bad_buffer.to_le_bytes());
+    report.extend_from_slice(&full.to_le_bytes());
+    report.extend_from_slice(&first.0);
+    report.push(first.1 as u8);
+    match second {
+        Ok((length, 1)) => {
+            let _ = taaj::close(carried[0]);
+            let (hash, n) = answer_for(&message[..length]);
+            report.extend_from_slice(&hash);
+            report.push(n as u8);
+        }
+        _ => report.extend_from_slice(&[0xff; 17]),
+    }
+    for filler in fillers {
+        let _ = taaj::close(filler);
+    }
+    let _ = send(answer_to, &report, &[]);
+    let _ = taaj::close(answer_to);
     let _ = taaj::close(shared);
 }
 
@@ -693,7 +753,7 @@ fn paced_calls() -> i64 {
     }
     let _ = taaj::close(mine);
     match both_ways_k251(to_it) {
-        Ok(true) => println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals"),
+        Ok(true) => println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals, a cycle through another channel and a receiver that cannot take the handles among them"),
         Ok(false) => println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet gave the same answers and refusals; no channel_reply_receive in this kernel"),
         Err(why) => {
             eprintln!("ipcbench: the two ways differ: {why}");
@@ -849,7 +909,7 @@ fn both_ways_k251(to_it: Handle) -> Result<bool, &'static str> {
     // (1) Handles to a receiver waiting and to one not yet: the answers,
     // and the refusals of a handle that may not travel (no TRANSFER), a
     // handle twice and the channel's own end sent through it.
-    let with_handles = |kind: u8| -> Result<(Answers, [Option<Error>; 3]), &'static str> {
+    let with_handles = |kind: u8| -> Result<(Answers, [Option<Error>; 4]), &'static str> {
         let (shared, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
         send(to_it, &[kind], &[theirs]).map_err(|_| "the shared channel could not be sent")?;
         let mut answers = Vec::new();
@@ -866,11 +926,22 @@ fn both_ways_k251(to_it: Handle) -> Result<bool, &'static str> {
         let own = taaj::duplicate(shared, abi::rights::SEND | abi::rights::TRANSFER).map_err(|_| "no duplicate")?;
         // Big, so that a server waiting would be sent them straight.
         let big = request_for(abi::MESSAGE_MAX as usize);
-        let refusals = [taaj::send(shared, &big, &[fixed]).err(), taaj::send(shared, &big, &[b, b]).err(), taaj::send(shared, &big, &[own]).err()];
+        // A cycle through another channel (K66): an end of this one in
+        // the other's inbox, then an end of the other sent through this.
+        let (y0, y1) = taaj::channel_create().map_err(|_| "no channels")?;
+        let inside = taaj::duplicate(shared, abi::rights::SEND | abi::rights::TRANSFER).map_err(|_| "no duplicate")?;
+        send(y0, b"", &[inside]).map_err(|_| "an end could not be put in another channel")?;
+        let refusals = [
+            taaj::send(shared, &big, &[fixed]).err(),
+            taaj::send(shared, &big, &[b, b]).err(),
+            taaj::send(shared, &big, &[own]).err(),
+            taaj::send(shared, &big, &[y1]).err(),
+        ];
         // Each refused handle still the sender's: closed now, as its own.
-        if [fixed, b, own].iter().any(|&h| taaj::close(h).is_err()) {
+        if [fixed, b, own, y1].iter().any(|&h| taaj::close(h).is_err()) {
             return Err("a refused handle was not still the sender's");
         }
+        let _ = taaj::close(y0);
         for handle in [a, shared] {
             let _ = taaj::close(handle);
         }
@@ -881,9 +952,52 @@ fn both_ways_k251(to_it: Handle) -> Result<bool, &'static str> {
     if at_once != queued || lengths.iter().zip(&at_once).any(|(&n, got)| (got.1, got.0) != answer_for(&request_for(n))) {
         return Err("an answer to a request with a handle");
     }
-    if at_once_refused != queued_refused || at_once_refused != [Some(Error::AccessDenied), Some(Error::InvalidArgument), Some(Error::InvalidArgument)] {
+    if at_once_refused != queued_refused || at_once_refused != [Some(Error::AccessDenied), Some(Error::InvalidArgument), Some(Error::InvalidArgument), Some(Error::InvalidArgument)] {
         eprintln!("ipcbench: refused {at_once_refused:?} and {queued_refused:?}");
         return Err("a refusal of a request with a handle");
+    }
+
+    // (1b) The fallbacks: a receiver that cannot take a message's handles
+    // gets the same refusal, and then the same message, either way.
+    let fallbacks = |at_once: bool| -> Result<Vec<u8>, &'static str> {
+        let (shared, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+        send(to_it, &[FALLBACKS, at_once as u8], &[theirs]).map_err(|_| "the shared channel could not be sent")?;
+        let (mine, answer_end) = taaj::channel_create().map_err(|_| "no channels")?;
+        // Time for the server to be waiting in its receive.
+        let settle = || {
+            if at_once {
+                taaj::sleep(2);
+            }
+        };
+        settle();
+        send(shared, &request_for(9000), &[answer_end]).map_err(|_| "the first request failed")?;
+        let mut report = [0u8; 64];
+        // A deadline, so that a server that never got a request fails the
+        // test, not hangs it.
+        let by = || taaj::ticks() + 30 * abi::TICKS_PER_SECOND;
+        let Ok((4, 0)) = taaj::receive_until(mine, &mut report, &mut [], by()) else { return Err("no word that the table is full") };
+        settle();
+        let (x, y) = taaj::channel_create().map_err(|_| "no channels")?;
+        send(shared, &request_for(abi::MESSAGE_MAX as usize), &[y]).map_err(|_| "the second request failed")?;
+        let got = taaj::receive_until(mine, &mut report, &mut [], by()).map_err(|_| "no report from the server")?;
+        for handle in [x, mine, shared] {
+            let _ = taaj::close(handle);
+        }
+        Ok(report[..got.0].to_vec())
+    };
+    let straight = fallbacks(true)?;
+    let queued_way = fallbacks(false)?;
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&abi::encode(Err(Error::BadAddress)).to_le_bytes());
+    expected.extend_from_slice(&abi::encode(Err(Error::TooManyHandles)).to_le_bytes());
+    for length in [9000, abi::MESSAGE_MAX as usize] {
+        let (hash, n) = answer_for(&request_for(length));
+        expected.extend_from_slice(&hash);
+        expected.push(n as u8);
+    }
+    if straight != queued_way || straight != expected {
+        eprintln!("ipcbench: fallbacks {straight:?} and {queued_way:?}, not {expected:?}");
+        return Err("a receiver that could not take a message's handles");
     }
 
     // (2) channel_reply_receive against a send and a receive.
