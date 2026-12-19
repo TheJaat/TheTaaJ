@@ -853,7 +853,9 @@ impl Service {
     }
 
     /// A batch of frames is over (K228): the connections that took data
-    /// in it are answered, once each.
+    /// in it and were not answered yet are; batching is off until the
+    /// next `begin_batch`, so that no other receive (DHCP's) holds an
+    /// acknowledgment back.
     fn end_of_batch(&mut self, card: &mut [Nic], now: u64) {
         let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         self.stack.end_of_batch(now * MS_PER_TICK, &mut wire);
@@ -2087,9 +2089,6 @@ fn main() -> i64 {
     for on in 0..card.len() {
         service.stack.enable_ipv6(on, taaj::ticks() * MS_PER_TICK);
     }
-    // Frames are taken in batches from here on (K228): data in order
-    // is acknowledged once a batch, not once a segment.
-    service.stack.batch_acks(true);
 
     let mut frame = [0u8; abi::nic::FRAME_MAX];
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -2115,6 +2114,9 @@ fn main() -> i64 {
         // and the rest after the next wait, which is then no wait.
         for _ in 0..8 {
             let mut any = false;
+            // A batch (K228): data in order acknowledged at its end, or
+            // every second segment.
+            service.stack.begin_batch();
             while let Some(looped) = service.stack.take_looped() {
                 service.frame(0, &looped, false, &mut card, now);
                 any = true;
@@ -2196,6 +2198,8 @@ fn main() -> i64 {
             }
             key if KEY_FRAMES_OF.contains(&key) => {
                 let on = KEY_FRAMES_OF.iter().position(|&k| k == key).unwrap_or(0);
+                // A batch (K228), ended below whatever happens in it.
+                service.stack.begin_batch();
                 for _ in 0..FRAMES_AT_ONCE {
                     let Some(listened) = frames.get_mut(on).and_then(Option::as_mut) else { break };
                     if !listened.ready() {
@@ -2211,6 +2215,10 @@ fn main() -> i64 {
                         // nothing until one has - so not waited for here;
                         // its INFO's answer brings the next.
                         Err(_) if service.usb_slot == Some(on) => {
+                            // (The batch ends first: `usb_changed` may ask
+                            // DHCP, which receives, and must not hold an
+                            // acknowledgment back while it waits.)
+                            service.end_of_batch(&mut card, now);
                             let change = usb.plug.lost();
                             if let Some(driver) = usb.driver {
                                 service.usb_changed(change, driver, &mut card, &mut frames, now);
