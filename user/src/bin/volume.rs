@@ -18,9 +18,7 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-use taaj::audio::{kept_volume, Audio, KEPT_VOLUME};
+use taaj::audio::{keep_volume, Audio};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -58,35 +56,11 @@ fn main() -> i64 {
             eprintln!("volume: {}", why.describe());
             return 1;
         }
-        if !keep(level, muted) {
+        if !keep_volume(level, muted) {
             eprintln!("volume: not kept for the next start (no settings service, or it refused)");
         }
     }
     let (level, muted) = wanted.unwrap_or(now);
     println!("volume: {level}%{}", if muted { ", muted" } else { "" });
     0
-}
-
-/// Writes `audio.volume` (K237), as `setting set` does: waited for (5 s
-/// at most), so that a `volume 30` typed just before switching off is on
-/// the disk - settingsd answers once the file is written. False if there
-/// is no settings service, no answer, or it refused.
-fn keep(level: u8, muted: bool) -> bool {
-    let Some(settings) = taaj::services().and_then(|services| services.lookup("settings").ok()) else { return false };
-    let mut value = [0u8; 10];
-    let mut request = alloc::vec![abi::settings::SET];
-    request.extend_from_slice(KEPT_VOLUME.as_bytes());
-    request.push(b'=');
-    request.extend_from_slice(kept_volume(level, muted, &mut value).as_bytes());
-    let Ok((answer, theirs)) = taaj::channel_create() else { return false };
-    let kept = if taaj::send(settings, &request, &[theirs]).is_ok() {
-        let mut reply = [0u8; 8];
-        matches!(taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 500), Ok((1.., _)) if reply[0] == abi::settings::OK)
-    } else {
-        let _ = taaj::close(theirs);
-        false
-    };
-    let _ = taaj::close(answer);
-    let _ = taaj::close(settings);
-    kept
 }

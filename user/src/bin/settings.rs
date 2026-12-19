@@ -8,6 +8,12 @@
 //! the build, the machine, its firmware, the CPU, memory and uptime -
 //! read from the kernel (`taaj::machine`) with the system's handle, to
 //! look. "Back" returns to the settings.
+//!
+//! "Sound" (K237, settings-sound-1) shows the whole sound's volume and
+//! changes it: 10 quieter or louder, a level from 0 to 100, mute and
+//! unmute - told to the audio service (`mixer`) at once, so it is
+//! heard, and kept in settingsd's `audio.volume` for the next start, as
+//! the shell's `volume` does (`taaj::audio::keep_volume`).
 
 #![no_std]
 #![no_main]
@@ -21,14 +27,42 @@ use core::fmt::Write;
 use gui::toolkit::Button;
 use gui::widgets::{column, inset, row, Form, FormEvent, Size, Widget};
 use taaj::app::{App, AppEvent};
+use taaj::audio::{keep_volume, Audio};
 use taaj::{eprintln, Buffer};
 
 taaj::program!(main);
 
 const WIDTH: u32 = 440;
-/// Seven rows of settings, the About button and the status line, each
-/// row as tall as when there were five (theme-1, then settings-layouts-1).
-const HEIGHT: u32 = 420;
+/// Seven rows of settings, the Sound and About buttons and the status
+/// line, each row as tall as when there were five (theme-1, then
+/// settings-layouts-1, then settings-sound-1: 32 pixels a row - 16 on
+/// each side, nine rows with 12 between, the 24 of the status line).
+const HEIGHT: u32 = 464;
+
+/// The Sound page's buttons: what each does to (level, muted).
+#[derive(Clone, Copy)]
+enum Change {
+    By(i8),
+    To(u8),
+    Mute,
+    Unmute,
+}
+
+/// Its two rows of buttons.
+const STEPS: [(&str, Change); 4] = [("-10", Change::By(-10)), ("+10", Change::By(10)), ("mute", Change::Mute), ("unmute", Change::Unmute)];
+const LEVELS: [(&str, Change); 5] = [("0", Change::To(0)), ("25", Change::To(25)), ("50", Change::To(50)), ("75", Change::To(75)), ("100", Change::To(100))];
+
+impl Change {
+    /// The volume after it, 0 to 100: a step past either end stops there.
+    fn applied(self, (level, muted): (u8, bool)) -> (u8, bool) {
+        match self {
+            Change::By(step) => ((i16::from(level) + i16::from(step)).clamp(0, 100) as u8, muted),
+            Change::To(to) => (to.min(100), muted),
+            Change::Mute => (level, true),
+            Change::Unmute => (level, false),
+        }
+    }
+}
 
 /// Each row: its name, and its buttons - their words, and the setting
 /// each asks for (the display's message, and its value).
@@ -74,12 +108,15 @@ enum Part {
     /// "About this system", and "Back" from it.
     About,
     Back,
+    /// "Volume and mute", and a button of the Sound page.
+    Sound,
+    Volume(Change),
 }
 
 /// The settings: a row each, "About this system", and the status line
 /// (the last widget).
 fn settings(bounds: gfx::Rect) -> (Form, Vec<Part>) {
-    let mut sizes = Vec::from([Size::Fill(1); ROWS.len() + 1]);
+    let mut sizes = Vec::from([Size::Fill(1); ROWS.len() + 2]);
     sizes.push(Size::Fixed(24));
     let parts = column(inset(bounds, 16), &sizes, 12);
     let mut widgets = Vec::new();
@@ -96,11 +133,16 @@ fn settings(bounds: gfx::Rect) -> (Form, Vec<Part>) {
         }
     }
     let places = row(parts[ROWS.len()], &[Size::Fixed(170), Size::Fill(1)], 8);
+    widgets.push(Widget::Label { rect: places[0], text: String::from("Sound") });
+    what.push(Part::Text);
+    widgets.push(Widget::Button(Button::new(places[1], b"Volume and mute")));
+    what.push(Part::Sound);
+    let places = row(parts[ROWS.len() + 1], &[Size::Fixed(170), Size::Fill(1)], 8);
     widgets.push(Widget::Label { rect: places[0], text: String::from("This system") });
     what.push(Part::Text);
     widgets.push(Widget::Button(Button::new(places[1], b"About this system")));
     what.push(Part::About);
-    widgets.push(Widget::Label { rect: parts[ROWS.len() + 1], text: String::from("Tab, Enter: from the keyboard") });
+    widgets.push(Widget::Label { rect: parts[ROWS.len() + 2], text: String::from("Tab, Enter: from the keyboard") });
     what.push(Part::Text);
     (Form::new(widgets), what)
 }
@@ -122,6 +164,47 @@ fn about(bounds: gfx::Rect) -> (Form, Vec<Part>) {
     widgets.push(Widget::Button(Button::new(back[1], b"Back")));
     what.push(Part::Back);
     (Form::new(widgets), what)
+}
+
+/// The Sound page: the volume now, a row of steps, a row of levels,
+/// "Back", and its status line (the last widget). `now` is why not,
+/// without an audio service: then only that, and "Back".
+fn sound(bounds: gfx::Rect, now: Result<(u8, bool), &'static str>) -> (Form, Vec<Part>) {
+    let parts = column(inset(bounds, 16), &[Size::Fixed(24), Size::Fixed(32), Size::Fixed(32), Size::Fill(1), Size::Fixed(28), Size::Fixed(24)], 12);
+    let mut widgets = Vec::new();
+    let mut what = Vec::new();
+    widgets.push(Widget::Label { rect: parts[0], text: volume_text(now) });
+    what.push(Part::Text);
+    if now.is_ok() {
+        for (n, buttons) in [&STEPS[..], &LEVELS[..]].into_iter().enumerate() {
+            let places = row(parts[1 + n], &Vec::from([Size::Fill(1)]).repeat(buttons.len()), 8);
+            for (place, (word, change)) in places.into_iter().zip(buttons) {
+                widgets.push(Widget::Button(Button::new(place, word.as_bytes())));
+                what.push(Part::Volume(*change));
+            }
+        }
+    }
+    let back = row(parts[4], &[Size::Fill(1), Size::Fixed(100)], 8);
+    widgets.push(Widget::Button(Button::new(back[1], b"Back")));
+    what.push(Part::Back);
+    widgets.push(Widget::Label { rect: parts[5], text: String::new() });
+    what.push(Part::Text);
+    (Form::new(widgets), what)
+}
+
+/// "Volume: 70%" (", muted"), or why there is none.
+fn volume_text(now: Result<(u8, bool), &'static str>) -> String {
+    match now {
+        Ok((level, muted)) => alloc::format!("Volume: {level}%{}", if muted { ", muted" } else { "" }),
+        Err(why) => alloc::format!("No volume to set: {why}"),
+    }
+}
+
+/// The audio service, and the whole sound's volume.
+fn card() -> Result<(Audio, (u8, bool)), &'static str> {
+    let card = Audio::find().map_err(|why| why.describe())?;
+    let (all, _) = card.volume().map_err(|why| why.describe())?;
+    Ok((card, all))
 }
 
 /// The lines of the About page.
@@ -163,6 +246,8 @@ fn main() -> i64 {
         }
     };
     let (mut form, mut what) = settings(app.bounds());
+    // The audio service while the Sound page is shown, and the volume.
+    let mut audio: Option<(Audio, (u8, bool))> = None;
     app.draw(&form);
     log!("window {} open, {}x{}", app.window.id(), WIDTH, HEIGHT);
     loop {
@@ -201,8 +286,44 @@ fn main() -> i64 {
                         app.say("About this system");
                     }
                     Part::Back => {
+                        audio = None;
                         (form, what) = settings(app.bounds());
                         log!("back to the settings");
+                    }
+                    Part::Sound => {
+                        let found = card();
+                        (form, what) = sound(app.bounds(), found.as_ref().map(|(_, now)| *now).map_err(|why| *why));
+                        let text = volume_text(found.as_ref().map(|(_, now)| *now).map_err(|why| *why));
+                        log!("sound: {text}");
+                        app.say(&text);
+                        audio = found.ok();
+                    }
+                    Part::Volume(change) => {
+                        if let Some((card, now)) = audio.as_mut() {
+                            let wanted = change.applied(*now);
+                            let said = match card.set_volume(true, wanted.0, wanted.1) {
+                                Ok(()) => {
+                                    *now = wanted;
+                                    let text = volume_text(Ok(wanted));
+                                    // Kept for the next start; the change
+                                    // is heard either way.
+                                    if keep_volume(wanted.0, wanted.1) {
+                                        text
+                                    } else {
+                                        alloc::format!("{text} (not kept for the next start)")
+                                    }
+                                }
+                                Err(why) => alloc::format!("Not changed: {}", why.describe()),
+                            };
+                            log!("{said}");
+                            if let Some(Widget::Label { text, .. }) = form.widgets.first_mut() {
+                                *text = volume_text(Ok(*now));
+                            }
+                            if let Some(Widget::Label { text, .. }) = form.widgets.last_mut() {
+                                text.clone_from(&said);
+                            }
+                            app.say(&said);
+                        }
                     }
                     Part::Text => {}
                 }
