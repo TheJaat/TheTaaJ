@@ -125,18 +125,35 @@ const OPUS_PENDING_MOST: usize = 1 << 20;
 
 /// The most of a MIDI file read (midi-1): its events are three bytes or
 /// so each, and the `midi` crate keeps at most 2^18 - a bigger file is
-/// not one it would play.
+/// not one it would play. Held at its size, never more (midi-2): the
+/// buffer is reserved exactly, so with the reader's events
+/// (`midi::smf::READ_BYTES_MOST`, 4 MiB) a MIDI file costs at most
+/// 8 MiB, and the file's bytes are freed before the song plays.
 const MIDI_MOST: usize = 4 << 20;
+
+/// A MIDI file's buffer grown for `more` bytes (midi-2): reserved
+/// exactly - the file's size, known first, else twice what it holds -
+/// never past `MIDI_MOST`, so `Vec`'s own doubling cannot make it 8 MiB.
+fn midi_room(bytes: &mut Vec<u8>, more: usize) {
+    if bytes.capacity() - bytes.len() >= more {
+        return;
+    }
+    let want = (bytes.len() + more).max(bytes.capacity() * 2).min(MIDI_MOST);
+    bytes.reserve_exact(want - bytes.len());
+}
 
 /// The longest a MIDI file plays: an hour. A file's times are its own
 /// to say; a song that says it lasts a day stops here.
 const MIDI_SECONDS_MOST: u64 = 3600;
 
 /// A MIDI file played (midi-1): read, rendered at 48 kHz stereo (the
-/// mixer's rate, so it needs no resampling) and sent - what it gave, or
-/// why it could not.
-fn play_midi(card: &Audio, bytes: &[u8]) -> Result<(u64, u16, usize), State> {
-    let song = midi::smf::read(bytes).map_err(|why| State::Failed(why.describe()))?;
+/// mixer's rate, so it needs no resampling) and sent - what it gave
+/// (frames, tracks, voices at most, ended at a long silence), or why it
+/// could not.
+fn play_midi(card: &Audio, bytes: Vec<u8>) -> Result<(u64, u16, usize, bool), State> {
+    let song = midi::smf::read(&bytes).map_err(|why| State::Failed(why.describe()))?;
+    // The events are all that is needed now (midi-2): the file freed.
+    drop(bytes);
     let tracks = song.tracks;
     card.start(48000, 2).map_err(State::CardFailed)?;
     let mut player = midi::Player::new(song, 48000, MIDI_SECONDS_MOST * 48000);
@@ -153,7 +170,7 @@ fn play_midi(card: &Audio, bytes: &[u8]) -> Result<(u64, u16, usize), State> {
         }
         card.samples(&out).map_err(State::CardFailed)?;
     }
-    Ok((player.frames(), tracks, player.voices_most()))
+    Ok((player.frames(), tracks, player.voices_most(), player.ended_at_silence()))
 }
 
 /// Where each channel of an Ogg file - Vorbis's order, which Opus's
@@ -464,6 +481,9 @@ fn main() -> i64 {
     };
     let mut state = State::Header(Vec::new());
     let mut format = None;
+    // The file's size, for a MIDI file's buffer (midi-2): asked before
+    // the read, not during it. Unknown is fine: the buffer then grows.
+    let midi_size = files.size(name).ok().and_then(|size| usize::try_from(size).ok());
     let read = files.read(name, |piece| {
         let mut piece = piece;
         // A FLAC file, by its first bytes; an MP3 file by its frame sync
@@ -473,7 +493,12 @@ fn main() -> i64 {
             if bytes.is_empty() && piece.starts_with(b"fLaC") {
                 state = State::FlacHeader(Vec::new());
             } else if bytes.is_empty() && midi::smf::is_midi(piece) {
-                state = State::Midi(Vec::new());
+                // Its size known, its buffer reserved at once (midi-2).
+                let mut buffer = Vec::new();
+                if let Some(size) = midi_size.filter(|&size| size <= MIDI_MOST) {
+                    buffer.reserve_exact(size);
+                }
+                state = State::Midi(buffer);
             } else if bytes.is_empty() && piece.starts_with(b"ID3") {
                 match id3_length(piece) {
                     Some(skip) => state = State::Tag { skip, next: Vec::new() },
@@ -516,6 +541,7 @@ fn main() -> i64 {
                 state = State::Failed("too long for a MIDI file");
                 return;
             }
+            midi_room(bytes, piece.len());
             bytes.extend_from_slice(piece);
             return;
         }
@@ -686,7 +712,8 @@ fn main() -> i64 {
     }
     // A MIDI file: all here now, played.
     let mut midi_played = None;
-    if let State::Midi(bytes) = &state {
+    if matches!(state, State::Midi(_)) {
+        let State::Midi(bytes) = core::mem::replace(&mut state, State::Done) else { unreachable!() };
         match play_midi(&card, bytes) {
             Ok(played) => {
                 midi_played = Some(played);
@@ -780,8 +807,11 @@ fn main() -> i64 {
         eprintln!("play: {}", why.describe());
         return 1;
     }
-    if let Some((frames, tracks, voices)) = midi_played {
-        println!("play: {name}: {} ms at 48000 Hz, 2 channel(s), MIDI ({tracks} track(s), {voices} voice(s) at most), played", (frames + 24) / 48);
+    if let Some((frames, tracks, voices, silence)) = midi_played {
+        // A song that ended at a long silence before its next note
+        // (midi-2) says so, as MP3's damaged frames do.
+        let silence = if silence { alloc::format!(", ended at a {} s silence", midi::SILENCE_MOST_SECONDS) } else { alloc::string::String::new() };
+        println!("play: {name}: {} ms at 48000 Hz, 2 channel(s), MIDI ({tracks} track(s), {voices} voice(s) at most){silence}, played", (frames + 24) / 48);
         return 0;
     }
     if let Some((frames, rate, channels, damaged)) = mp3_played {

@@ -330,3 +330,225 @@ fn garbage_after_a_header_is_refused_or_played_never_a_panic() {
         }
     }
 }
+
+// midi-2: the three notes of TheJat-WSL's review (mail 302).
+
+/// Played whole at `rate`, for at most an hour (`play`'s limit): the
+/// frames, and whether it ended at a long silence.
+fn played(bytes: &[u8], rate: u32) -> (u64, bool) {
+    let mut player = Player::new(smf::read(bytes).unwrap(), rate, 3600 * u64::from(rate));
+    let mut buffer = [0i16; 2 * 1024];
+    while player.render(&mut buffer) > 0 {}
+    (player.frames(), player.ended_at_silence())
+}
+
+#[test]
+fn the_reviews_40_byte_hour_of_silence_ends_at_once() {
+    // Division 1, the slowest tempo (0xFFFFFF us a quarter), one note
+    // at tick 216: 216 x 16.8 s, past the hour. It held `play` for the
+    // whole hour, in silence; now nothing is played.
+    let bytes = file(0, 1, &[track(&[(0, &[0xFF, 0x51, 3, 0xFF, 0xFF, 0xFF]), (216, &[0x90, 60, 100])])]);
+    assert!(bytes.len() <= 40, "{} bytes", bytes.len());
+    assert_eq!(played(&bytes, 8000), (0, true));
+}
+
+#[test]
+fn two_notes_2_to_the_28_ticks_apart_end_after_the_first() {
+    // The second note about 2^28 ticks (155 hours at 480 a quarter) on.
+    let bytes = file(0, 480, &[track(&[(0, &[0x90, 60, 100]), (480, &[0x80, 60, 0]), (0x0FFF_FFFF, &[0x90, 62, 100])])]);
+    let (frames, silence) = played(&bytes, 8000);
+    assert!(silence);
+    // Half a second held, the piano's 250 ms release, a block's look.
+    assert!((4000..4000 + 2000 + 1024).contains(&frames), "{frames}");
+}
+
+#[test]
+fn a_rest_of_59_seconds_is_kept_and_61_is_not() {
+    // 960 ticks a second; a note of a second, a rest, a second note.
+    let song = |rest_s: u32| file(0, 480, &[track(&[(0, &[0x90, 60, 100]), (960, &[0x80, 60, 0]), (rest_s * 960, &[0x90, 62, 100]), (960, &[0x80, 62, 0])])]);
+    let (frames, silence) = played(&song(59), 1000);
+    assert!(!silence);
+    assert!(frames >= 61_000, "{frames}");
+    let (frames, silence) = played(&song(61), 1000);
+    assert!(silence);
+    assert!(frames < 3000, "{frames}");
+    // The gap is to the next note, not to the song's last event: a 30 s
+    // rest is played, then the song ends at a 90 s one.
+    let bytes = file(0, 480, &[track(&[(0, &[0x90, 60, 100]), (960, &[0x80, 60, 0]), (30 * 960, &[0x90, 62, 100]), (960, &[0x80, 62, 0]), (90 * 960, &[0x90, 64, 100])])]);
+    let (frames, silence) = played(&bytes, 1000);
+    assert!(silence && (32_000..35_000).contains(&frames), "{frames}");
+}
+
+#[test]
+fn the_silence_is_reckoned_through_tempo_changes_and_held_notes_are_not_silence() {
+    // Tempo events every 30 s in a 150 s rest: not notes - the gap to
+    // the next note is still 150 s, and the song ends at it.
+    let tempo: &[u8] = &[0xFF, 0x51, 3, 0x07, 0xA1, 0x20];
+    let bytes = file(0, 480, &[track(&[(0, &[0x90, 60, 100]), (960, &[0x80, 60, 0]), (30 * 960, tempo), (30 * 960, tempo), (30 * 960, tempo), (30 * 960, tempo), (29 * 960, &[0x90, 62, 100])])]);
+    let (frames, silence) = played(&bytes, 1000);
+    assert!(silence && frames < 3000, "{frames}");
+    // A tempo change in the rest making it shorter: 120 s at 120 beats a
+    // minute halved to 60 s from tick 960 on by a tempo four times as
+    // fast... that is, 30 s of rest at 500000 us, then 90 s of ticks at
+    // a quarter of the time: 30 + 22.5 = 52.5 s - kept.
+    let fast: &[u8] = &[0xFF, 0x51, 3, 0x01, 0xE8, 0x48]; // 125000 us
+    let bytes = file(0, 480, &[track(&[(0, &[0x90, 60, 100]), (960, &[0x80, 60, 0]), (30 * 960, fast), (90 * 960, &[0x90, 62, 100]), (960, &[0x80, 62, 0])])]);
+    let (frames, silence) = played(&bytes, 1000);
+    assert!(!silence && frames > 53_000, "{frames}");
+    // A note held over the gap (an organ: sustain at full) is not
+    // silence: played to its note off, two minutes on.
+    let bytes = file(0, 480, &[track(&[(0, &[0xC0, 16]), (0, &[0x90, 60, 100]), (120 * 960, &[0x80, 60, 0])])]);
+    let (frames, silence) = played(&bytes, 1000);
+    assert!(!silence && frames >= 120_000, "{frames}");
+    // Nor is a key let go under the pedal.
+    let bytes = file(0, 480, &[track(&[(0, &[0xB0, 64, 127]), (0, &[0x90, 60, 100]), (960, &[0x80, 60, 0]), (120 * 960, &[0xB0, 64, 0])])]);
+    let (frames, silence) = played(&bytes, 1000);
+    assert!(!silence && frames >= 121_000, "{frames}");
+}
+
+#[test]
+fn running_status_carries_on_across_a_meta_event() {
+    // A marker and a text mid-run: the run goes on.
+    let bytes = file(0, 480, &[track(&[(0, &[0x90, 60, 9]), (0, &[0xFF, 0x06, 1, b'A']), (10, &[61, 9]), (0, &[0xFF, 0x01, 2, b'h', b'i']), (10, &[61, 0])])]);
+    let song = smf::read(&bytes).unwrap();
+    let got: Vec<(u64, Kind)> = song.events.iter().map(|e| (e.tick, e.kind)).collect();
+    assert_eq!(got, vec![(0, Kind::On(0, 60, 9)), (10, Kind::On(0, 61, 9)), (20, Kind::Off(0, 61))]);
+    // A tempo (a meta event that is kept) mid-run too.
+    let bytes = file(0, 480, &[track(&[(0, &[0xB0, 7, 100]), (0, &[0xFF, 0x51, 3, 0x07, 0xA1, 0x20]), (0, &[10, 0])])]);
+    let kinds: Vec<Kind> = smf::read(&bytes).unwrap().events.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, vec![Kind::Control(0, 7, 100), Kind::Tempo(500_000), Kind::Control(0, 10, 0)]);
+    // A meta event before any status: still no status to run on.
+    let bytes = file(0, 480, &[track(&[(0, &[0xFF, 0x01, 1, b'x']), (0, &[60, 9])])]);
+    assert_eq!(smf::read(&bytes), Err(Error::Corrupt("a data byte with no status before it")));
+}
+
+/// The bytes this thread has allocated and not freed, and the most at
+/// once since `Counting::reset` - per thread, as the tests run side by
+/// side.
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub struct Counting;
+
+    fn grew(by: usize) {
+        let _ = NOW.try_with(|now| {
+            now.set(now.get() + by);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now.get())));
+        });
+    }
+
+    fn shrank(by: usize) {
+        let _ = NOW.try_with(|now| now.set(now.get().saturating_sub(by)));
+    }
+
+    // SAFETY: every call is passed to the system's allocator unchanged;
+    // only counted on the side (thread locals with no destructor, which
+    // allocate nothing).
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            grew(layout.size());
+            // SAFETY: the caller's promises for `alloc`, passed on.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            shrank(layout.size());
+            // SAFETY: `ptr` came from `System` with `layout` (every
+            // allocation here is the system's).
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
+            // Counted as a move: old and new both held for a moment.
+            grew(new);
+            // SAFETY: as `dealloc`, and the caller's promises for
+            // `realloc` passed on.
+            let moved = unsafe { System.realloc(ptr, layout, new) };
+            shrank(layout.size());
+            moved
+        }
+    }
+
+    /// The most allocated at once by `run`, past what was held before.
+    pub fn peak_of<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        let before = NOW.with(Cell::get);
+        PEAK.with(|peak| peak.set(before));
+        let out = run();
+        (out, PEAK.with(Cell::get) - before)
+    }
+}
+
+#[global_allocator]
+static COUNTING: counting::Counting = counting::Counting;
+
+#[test]
+fn reading_costs_no_more_than_read_bytes_most() {
+    assert_eq!(std::mem::size_of::<Event>(), 16);
+    assert_eq!(smf::READ_BYTES_MOST, 4 << 20);
+    // The densest file: every event a program change of two bytes (a
+    // delta, a data byte, by running status), as many as are kept.
+    let mut body = vec![0, 0xC0, 0];
+    for n in 1..smf::EVENTS_MOST {
+        body.extend_from_slice(&[0, (n % 128) as u8]);
+    }
+    let bytes = file(0, 480, &[body]);
+    let (song, peak) = counting::peak_of(|| smf::read(&bytes));
+    assert_eq!(song.unwrap().events.len(), smf::EVENTS_MOST);
+    assert!(peak <= smf::READ_BYTES_MOST, "{peak} bytes");
+    // Two tracks of half each, merged: midi-1's stable sort took half
+    // again (or as much again) for its scratch; the merge takes none.
+    let half = |channel: u8| {
+        let mut body = vec![0, 0xC0 | channel, 0];
+        for n in 1..smf::EVENTS_MOST / 2 {
+            body.extend_from_slice(&[(n % 3) as u8, (n % 128) as u8]);
+        }
+        body
+    };
+    let bytes = file(1, 480, &[half(0), half(1)]);
+    let (song, peak) = counting::peak_of(|| smf::read(&bytes));
+    let song = song.unwrap();
+    assert_eq!(song.events.len(), smf::EVENTS_MOST);
+    assert!(song.events.windows(2).all(|w| w[0].tick <= w[1].tick));
+    assert!(peak <= smf::READ_BYTES_MOST, "{peak} bytes");
+    // A small file reserves for its own size, not the most.
+    let small = sample_song();
+    let (_, peak) = counting::peak_of(|| smf::read(&small));
+    assert!(peak <= small.len() / 2 * 16, "{peak} bytes");
+}
+
+#[test]
+fn the_merge_keeps_the_order_a_stable_sort_gives() {
+    // Many tracks of random lengths and small random deltas (so many
+    // ticks are equal): the in-place merge against std's stable sort,
+    // each event told apart by its channel (the track) and key (its
+    // place in the track).
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    for round in 0..60 {
+        let tracks = 1 + (noise(&mut state) % 40) as usize;
+        let mut all = Vec::new();
+        for t in 0..tracks {
+            let length = (noise(&mut state) % if round % 3 == 0 { 200 } else { 12 }) as usize;
+            let mut body = Vec::new();
+            for k in 0..length {
+                body.extend(number((noise(&mut state) % 4) as u32));
+                body.extend_from_slice(&[0x90 | (t % 16) as u8, (k % 128) as u8, 1 + (t / 16) as u8]);
+            }
+            all.push(body);
+        }
+        let bytes = file(1, 480, &all);
+        let merged = smf::read(&bytes).unwrap().events;
+        // The same events in file order, sorted stably.
+        let mut expected = Vec::new();
+        for (t, body) in all.iter().enumerate() {
+            let one = smf::read(&file(0, 480, std::slice::from_ref(body))).unwrap().events;
+            assert!(one.iter().all(|e| matches!(e.kind, Kind::On(c, _, v) if c == (t % 16) as u8 && v == 1 + (t / 16) as u8)));
+            expected.extend(one);
+        }
+        expected.sort_by_key(|e| e.tick);
+        assert_eq!(merged, expected, "round {round}");
+    }
+}

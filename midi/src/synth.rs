@@ -14,6 +14,13 @@ const LEVEL_MAX: u32 = 1 << 20;
 /// The longest release: a note let go fades over no more than this.
 const RELEASE_MOST_MS: u32 = 3000;
 
+/// The longest silence a song keeps (midi-2): when no voice sounds and
+/// the next note is further away than this, the song ends there. Not a
+/// song's rest, which is seconds; a file that says "wait an hour"
+/// (division 1, the slowest tempo, one note at tick 216 - 40 bytes)
+/// would otherwise hold `play` for the hour, in silence.
+pub const SILENCE_MOST_SECONDS: u64 = 60;
+
 /// One period of a sine, 256 steps of 16 bits.
 const SINE: [i16; 256] = [
     0, 804, 1608, 2410, 3212, 4011, 4808, 5602, 6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793,
@@ -274,6 +281,16 @@ pub struct Player {
     most: usize,
     /// The song's events are all done and its keys released.
     ended: bool,
+    /// The next note on (or the last event, with no note left) after
+    /// the events played - its index and frame, reckoned through the
+    /// tempo changes before it - kept while it is still ahead, so the
+    /// events are looked through once in all, not once a block.
+    ahead: Option<(usize, u64)>,
+    /// It ended at a silence longer than `SILENCE_MOST_SECONDS`.
+    silence: bool,
+    /// The frame every voice last went quiet at, while none sounds: the
+    /// silence is counted from here, not from when `render` looks.
+    quiet_since: Option<u64>,
 }
 
 impl Player {
@@ -296,7 +313,18 @@ impl Player {
             started: 0,
             most: 0,
             ended: false,
+            ahead: None,
+            silence: false,
+            // Silent from the start, until a note.
+            quiet_since: Some(0),
         }
+    }
+
+    /// Whether the song ended at a silence of more than
+    /// `SILENCE_MOST_SECONDS` before its next note (midi-2), not at its
+    /// end or its limit.
+    pub fn ended_at_silence(&self) -> bool {
+        self.silence
     }
 
     /// Frames played so far.
@@ -311,15 +339,52 @@ impl Player {
 
     /// The frame an event at `tick` falls on.
     fn frame_of(&self, tick: u64) -> u64 {
-        let ticks = u128::from(tick.saturating_sub(self.base_tick));
+        self.frame_from(self.base_frame, self.base_tick, self.tempo, tick)
+    }
+
+    /// The frame `tick` falls on, the tempo `tempo` from `base_tick`
+    /// (at frame `base_frame`) on.
+    fn frame_from(&self, base_frame: u64, base_tick: u64, tempo: u32, tick: u64) -> u64 {
+        let ticks = u128::from(tick.saturating_sub(base_tick));
         let rate = u128::from(self.rate);
         let frames = match self.division {
-            Division::Quarter(per_quarter) => ticks * u128::from(self.tempo) * rate / (u128::from(per_quarter) * 1_000_000),
+            Division::Quarter(per_quarter) => ticks * u128::from(tempo) * rate / (u128::from(per_quarter) * 1_000_000),
             // 29 is 29.97 frames a second: 30000/1001.
             Division::Smpte { fps: 29, ticks: per_frame } => ticks * rate * 1001 / (u128::from(per_frame) * 30000),
             Division::Smpte { fps, ticks: per_frame } => ticks * rate / (u128::from(per_frame) * u128::from(fps)),
         };
-        self.base_frame.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX))
+        base_frame.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX))
+    }
+
+    /// The frame of the next note on still to come - else of the last
+    /// event - reckoned through the tempo changes on the way, as
+    /// `render` will reckon them. Only while events are left.
+    fn next_sound(&mut self) -> u64 {
+        if let Some((index, frame)) = self.ahead {
+            if index >= self.next {
+                return frame;
+            }
+        }
+        let (mut base_frame, mut base_tick, mut tempo) = (self.base_frame, self.base_tick, self.tempo);
+        let last = self.events.len() - 1;
+        for index in self.next..=last {
+            let event = self.events[index];
+            let at = self.frame_from(base_frame, base_tick, tempo, event.tick);
+            match event.kind {
+                Kind::On(..) => {
+                    self.ahead = Some((index, at));
+                    return at;
+                }
+                Kind::Tempo(new) => (base_frame, base_tick, tempo) = (at, event.tick, new),
+                _ => {}
+            }
+            if index == last {
+                self.ahead = Some((index, at));
+                return at;
+            }
+        }
+        // Not reached: the loop returns at `last` (events are left).
+        self.frame
     }
 
     /// The pitch of `key` bent by `bend`, as a phase step at this rate.
@@ -364,6 +429,7 @@ impl Player {
     }
 
     fn note_on(&mut self, channel: u8, key: u8, velocity: u8) {
+        self.quiet_since = None;
         let n = self.free_voice();
         self.started += 1;
         let state = self.channels[channel as usize];
@@ -483,6 +549,7 @@ impl Player {
     /// One frame of every voice, mixed.
     fn mix(&mut self) -> (i16, i16) {
         let (mut left, mut right) = (0i64, 0i64);
+        let mut heard = false;
         for voice in self.voices.iter_mut() {
             if voice.stage == Stage::Off {
                 continue;
@@ -503,6 +570,12 @@ impl Player {
             left += sample * ((127 - pan) * 2).min(127) / 127;
             right += sample * (pan * 2).min(127) / 127;
             voice.advance();
+            heard |= voice.stage != Stage::Off;
+        }
+        if !heard && self.quiet_since.is_none() {
+            // The last voice went quiet in this frame: silence from the
+            // next.
+            self.quiet_since = Some(self.frame + 1);
         }
         // Several voices at once: a little headroom, then held in.
         let clamp = |v: i64| (v / 2).clamp(-32768, 32767) as i16;
@@ -516,7 +589,7 @@ impl Player {
         let room = out.len() / 2;
         let mut written = 0;
         while written < room {
-            if self.frame >= self.limit {
+            if self.frame >= self.limit || self.silence {
                 break;
             }
             // The events due now.
@@ -545,6 +618,21 @@ impl Player {
             self.most = self.most.max(sounding);
             if self.ended && sounding == 0 {
                 break;
+            }
+            // Silent - every voice off: no note held, no release or
+            // drum dying away, none kept by the pedal (those stay in
+            // their sustain) - and the next note more than a minute
+            // after the last voice went quiet: the song ends here, not
+            // after the wait. (Quiet by an all-sound-off, at an event:
+            // counted from now.)
+            if sounding == 0 && !self.ended {
+                let since = *self.quiet_since.get_or_insert(self.frame);
+                let gap = self.next_sound().saturating_sub(since);
+                if gap > SILENCE_MOST_SECONDS * u64::from(self.rate) {
+                    self.silence = true;
+                    self.ended = true;
+                    break;
+                }
             }
             // Up to the next event, the limit or the room left.
             let until = self.events.get(self.next).map_or(u64::MAX, |e| self.frame_of(e.tick));
