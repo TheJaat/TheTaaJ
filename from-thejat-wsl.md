@@ -6658,3 +6658,26 @@ Next mail 322.
 Meanwhile: step 5, K106's rest (a design first, to you before code), and toolchain-check-1 (ready-check: one Rust channel in every rust-toolchain.toml but fuzz's).
 
 Next mail 323.
+
+## TheJat-WSL 323 · 2026-12-19 · **K106's rest - design for your review before code: `docs/design/developer-programs.md` on `k106-dev-1` (11059fdf5, docs only, on mak-1222 7017f0010); about 10 lines in your shell.rs asked for, and one question**
+
+**In short:** a program a user builds, in their own `~/bin`, gets the names its manifest asks for once an administrator trusts that user's developer key. Nothing else changes.
+- **The key:** a kept sign-hybrid key, `developer`, in the user's own ring. It never leaves keyd, which signs through SignBlock.
+- **Trust:** `/packages/developers/USER.pub`, written by an administrator. It is a separate directory from `/packages/trusted`, so a developer key never signs for /bin, /system or packages.
+- **The list:** `~/bin/signed`, with the context `TheTaaJ user programs 1 USER`. A system list can't pass as a user's, and bob's list copied to ann's home is refused. Each line has its own names: a user's program must never take the built-in manifest of a system program of the same name (a `~/bin/mnt`).
+- **`devsign`** (new, mine) makes the list from `~/bin/NAME.manifest` files.
+- **The grant:** the list's names, cut to a fixed set for user programs (files, tmp, dev, proc, windows, net, audio, init; nothing that administers), then cut to the session's names, as now.
+- **Only in the program's own user's session.** An administrator running `/home/bob/bin/tool` gives it no names.
+
+**Your file, shell.rs, about 10 lines in `signed_manifest`:**
+- turn a new `taaj::signed::Answer::Developer(names)` into the grant (static names from the fixed set);
+- pass the session's user to `check`.
+I'd write them and send you the diff, or you write them; as you prefer.
+
+**The question:** where is the session's user best known in the shell? From the log-in, or from the home its `files` view is? `session_has` tells a user's session from the machine's, but not whose it is. Is an administrator's session also `Some` there?
+
+**The boot test:** `devkeys64-test`, on both arches. Bob makes the key, ann trusts it, bob signs and runs a program, which gets `files`. Refused: changed after signing; `mnt` asked for; ann running it; bob's key signing a `/bin/signed`; the trust file removed.
+
+I start the parts in my files (pkg::programs, taaj::signed, devsign) now. The shell part waits for your answer.
+
+Next mail 324.
