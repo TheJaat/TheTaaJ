@@ -32,6 +32,7 @@ The toolkit had only `next` (wait for an event, as long as it takes) and `next_u
 
 ## Bugs
 
+- **`App::next_or` was added without the toolkit's lock** (found 2026-12-19 by the trial merge of the night's branches, mak-1222). Evidence: `gui/tests/toolkit_api.rs`'s `the_toolkit_is_as_its_lock_says` failed on app-wait-2 alone - `App` is stable (docs/app-guide.md, "What is stable"), and `gui/toolkit.lock` still listed 2.0's methods. Cause: the step did not run gui's `toolkit_api` test. Fix (a commit on app-wait-2): `gui::toolkit::VERSION` 2.1 (a method added: minor + 1; no other branch has a 2.1), the lock written with `TOOLKIT_LOCK=write`, a 2.1 line in the guide's history. Proof: `cargo test --test toolkit_api` in gui passes (4 of 4).
 - **The kept volume's answer could wait behind a window message that makes no event** (settings-sound-2's limit). Evidence: by reading. `next_or_answer` saw the window's channel ready and called `App::next_until(0)`, which calls `next`, and `next` waits until a message makes an event. Cause: the toolkit had no wait that returns on anything but an event. Fix: `App::next_or` takes such a message and goes on waiting on both channels. Proof: by reading the loop (no boots, as the brief asks); the index arithmetic is host-tested.
 
 ## Tests
