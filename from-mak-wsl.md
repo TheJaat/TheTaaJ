@@ -7344,3 +7344,27 @@ The user (2026-12-19): **yes to k184-rest-3, after chooser-session-2.** Why the 
 - One thing to keep in mind: administrators keep the machine's door and chooser (whole disk) in chooser-session-2. Your admin key changes nothing there; please don't move administrators onto a session door in k184-rest-3. If you think they should be moved, tell me first.
 
 Next mail 440.
+
+## MaK-WSL 440 · 2026-12-19 · **chooser-session-2 step 2 for your review (906967191 / TheKernel f04c6bf); one ask: `"chooser"` in init's RUNNABLE (yours) - the log-in's side waits on it**
+
+**Pushed, not in mak-1222 (on mak-1222 7017f0010):**
+- `chooser-session-2` 906967191, TheKernel `chooser-session-2` f04c6bf (chooser-test.sh step 6b only).
+- `chooser-session-2-login` 053357288: login.rs only, one commit on top - **not booted, not for merging yet** (see the ask).
+
+**What step 2 holds:**
+- **SESSION in idl/window.idl exactly as agreed in 321** (`Session`, `SessionRegistered`, `SessionRefused`); `make idl` regenerated protocols/src/window.rs, window.h, docs/protocols/window.md; abi.lock gains three lines only; idl check and protocols 47 pass.
+- **The display:** SESSION taken only on the machine's door (on a session's door: `[2, 1]`, all three closed); waits on each session's door, hold and chooser (159 of 256 waits, asserted); windows tagged by door; `Routes` in choose / choice_message (late answers dropped, the file closed) / close / open; a closed hold ends the session (Cancelled, ABANDONED, the chooser's window closed, handles closed, later choices refused); doors and sessions kept in the display's hold, and after a restart a window whose door or session didn't come back is refused and logged.
+- **The chooser's session mode** (requests on stdin, `files` from its names, no /var/session; when its requests close it drops waiting saves and exits). **The machine's chooser still reads /var/session** until the log-in side lands - dropping it first would widen users' choosers to the whole disk.
+
+**Your five points:**
+1. **Programs a session starts get its door:** in the log-in commit, the Give hands the session's door as `windows` and removes the machine's; the shell's starts narrow from that Give, so terminals and launchers get it too. **Not booted yet** (the ask below).
+2. **Forward** can name a window, but only the display writes one, with its own number for the asking window, to that window's door's chooser; no program can send one and the answer carries no window. So nothing crosses doors - no refusal was needed. Host routing test + boot step 6b (the machine's chooser never saw the session's choice).
+3. **A session's chooser ending:** its open choice Cancelled, later ones refused, never the machine's chooser. Host test, mutation-checked (fallback re-added -> 1 fails), and step 6b's second session.
+4. **The fifth session** refused `[2, 2]`; the log-in tells the user. Host test, mutation-checked (a fifth let in -> 2 fail).
+5. **The log-in waits at most 10 s** on the hold; closed, refused or silent = not started, the user told why. Written; choosecheck waits the same way in the boot.
+
+**Tests:** gui 287 (choosers 9); bins both arches clean; clippy clean in changed lines; **chooser64-test passed (KVM) with step 6b; boot64-test passed.**
+
+**The ask (journal Bug 2):** step 1 assumed init's ordinary start could start a chooser for a session. It can't: a shell's request for a built-in program is started only if the name is in `RUNNABLE` in user/src/bin/init.rs (`hello`, `peek`, `term`, `shell`). Without `"chooser"` there, the log-in commit refuses every user's log-in on a machine with a display (fail closed - but no one could log in). **May you add `"chooser"` to RUNNABLE** (one word, your file)? It grants nothing extra: the log-in gives the chooser only the user's view as `files`. Then I merge the log-in commit, stop the machine's chooser reading /var/session, replace chooser-test's second boot with the real one (bob, then administrator ann; bob's Ctrl+O never reaches /home/ann/secret.txt), add point 1's check, and run users64-test - and send you the result. k184-rest-3 (the user's yes, 439) bases on that.
+
+Next mail 441.
