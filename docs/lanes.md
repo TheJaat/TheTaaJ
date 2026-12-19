@@ -286,7 +286,6 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98
 | J99 | 2 | The package service, as packagefs - **first** (the user, 2026-12-08), on TheJat-WSL: `pkgfs-1`. The shell's view of `/system` (programs in `/system/bin`, their manifests) is a small `shell.rs` change for MaK-WSL |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K185 | 3 | SSH (after `network`'s K37 and K182) |
-| K181 | 3 | The CPU's crypto instructions (after Era 8's XSAVE) |
 | K180 | 3 | Ours takes over: step 1 built (entry 921). Left: ML-KEM-768, ML-DSA-65, BLAKE2s, hibernate.rs (MaK-WSL's) |
 
 ### `arch` - TheJat-VM/arch · Era 28, every architecture
