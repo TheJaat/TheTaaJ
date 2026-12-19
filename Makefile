@@ -5891,6 +5891,68 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# K168 (k168-2): more of the PC's tests on AArch64, each script
+# unchanged and booted through tools/on-aarch64.sh; the C program a test
+# puts on its disk built with AArch64's libc. docs/tier1-tests.md says
+# which pass and are in test64.
+SCREENOFF_A64_LOG = $(BUILD_DIR)/aarch64/screenoff.log
+aarch64-screenoff-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SCREENOFF_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-screenoff screenoff-test.sh $(KERNEL_A64_IMAGE) $(SCREENOFF_A64_LOG).disk $(SCREENOFF_A64_LOG)
+	@echo "aarch64-screenoff-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+WAKEPARTS_A64_LOG = $(BUILD_DIR)/aarch64/wakeparts.log
+aarch64-wakeparts-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(WAKEPARTS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@clang $(TAAJ_A64_CFLAGS) -c $(SCHEDBENCH_C) -o $(C_A64_BIN)/schedbench.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/schedbench.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/schedbench
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-wakeparts wakeparts-test.sh $(KERNEL_A64_IMAGE) $(WAKEPARTS_A64_LOG).disk $(WAKEPARTS_A64_LOG) $(C_A64_BIN)/schedbench
+	@echo "aarch64-wakeparts-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy or clang not found: the AArch64 boots are not run"
+endif
+
+LONGNAMES_A64_LOG = $(BUILD_DIR)/aarch64/longnames.log
+aarch64-longnames-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@clang $(TAAJ_A64_CFLAGS) -c $(LIBC_DIR)/programs/clong.c -o $(C_A64_BIN)/clong.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/clong.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/clong
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-longnames longnames-test.sh $(KERNEL_A64_IMAGE) $(LONGNAMES_A64_LOG).disk $(LONGNAMES_A64_LOG) $(A64_USER_BIN) $(C_A64_BIN)/clong
+	@echo "aarch64-longnames-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy or clang not found: the AArch64 boots are not run"
+endif
+
+# fstools and trimdisk give QEMU their own disk on virtio-blk-pci (and
+# trimdisk's second boot NVMe): on the virt machine's PCIe.
+FSTOOLS_A64_LOG = $(BUILD_DIR)/aarch64/fstools.log
+aarch64-fstools-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(FSTOOLS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@clang $(TAAJ_A64_CFLAGS) -c $(LIBC_DIR)/programs/cquota.c -o $(C_A64_BIN)/cquota.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/cquota.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/cquota
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-fstools fstools-test.sh $(KERNEL_A64_IMAGE) $(FSTOOLS_A64_LOG).disk $(FSTOOLS_A64_LOG) $(C_A64_BIN)/cquota
+	@echo "aarch64-fstools-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy or clang not found: the AArch64 boots are not run"
+endif
+
+TRIMDISK_A64_LOG = $(BUILD_DIR)/aarch64/trimdisk.log
+aarch64-trimdisk-test: kernel-aarch64 user-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-trimdisk trimdisk-test.sh $(KERNEL_A64_IMAGE) $(TRIMDISK_A64_LOG).disk $(TRIMDISK_A64_LOG) $(A64_USER_BIN)
+	@echo "aarch64-trimdisk-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 aarch64-pages-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
