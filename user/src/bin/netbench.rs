@@ -25,13 +25,28 @@
 //!
 //! Only the numbers are printed, and "netbench: done": whether they are
 //! good is for the journal.
+//!
+//!   netbench -p STREAMS [-l] HOST SINK SOURCE CLOSE [MIB]
+//!
+//! measures instead several connections at once (K203): STREAMS of them
+//! to SINK, from SOURCE, and STREAMS pairs through loopback, each with
+//! MIB, every connection on a thread of its own - the total, each
+//! connection's, and the CPU each of the busiest processes used while
+//! they ran (the network service's above all: one thread, it can use
+//! one CPU at most, 100%), with the whole machine's busy share (all its
+//! CPUs: 100% each). With 1, the same done one at a time, to compare.
+//! -l: through loopback alone - the service with no card, long enough
+//! for `profile` (started meanwhile) to say where its time goes.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use abi::ProcessEntry;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use taaj::net::{Ipv4, Net, NetError, TcpStream};
 use taaj::{eprintln, println};
 
@@ -158,8 +173,196 @@ fn loopback(net: &Net, bulk: u64) -> Result<(u64, &'static str, &'static str), N
     Ok((megabytes_per_second(bulk, ns), write_way, read_way))
 }
 
+/// The first port of the pairs through loopback, one each (-p).
+const PARALLEL_PORT: u16 = 9200;
+/// The most connections at once (-p): each direction's, and loopback's
+/// pairs, are two each in the service's 64.
+const STREAMS_MAX: u16 = 16;
+
+/// What the processes and the CPUs have done so far: the processes'
+/// CPU time by pid (with the name), and the machine's busy ticks.
+struct Usage {
+    processes: Vec<(u64, [u8; 16], u64)>,
+    busy_ticks: u64,
+    ticks: u64,
+    cpus: u64,
+}
+
+fn usage_now(system: Option<taaj::Handle>) -> Option<Usage> {
+    let system = system?;
+    let mut entries = [ProcessEntry::default(); 32];
+    let total = taaj::process_list(system, &mut entries).ok()?;
+    let info = taaj::system_info(system).ok()?;
+    let processes = entries[..total.min(entries.len())].iter().filter(|e| e.exit_code.is_none()).map(|e| (e.pid, e.name, e.cpu_ns)).collect();
+    Some(Usage { processes, busy_ticks: info.busy_ticks, ticks: info.ticks, cpus: info.cpus })
+}
+
+/// "net 97%, virtio-net 40%, netbench 120%; the machine 61% of 4 CPUs":
+/// the three busiest processes over `ns`, in percent of one CPU, and
+/// the machine's busy share.
+fn usage_said(before: &Option<Usage>, after: &Option<Usage>, ns: u64) -> alloc::string::String {
+    let (Some(before), Some(after)) = (before, after) else {
+        return alloc::string::String::from("CPU not known (no system handle)");
+    };
+    let mut used: Vec<(u64, &str)> = after
+        .processes
+        .iter()
+        .map(|(pid, name, cpu)| {
+            let earlier = before.processes.iter().find(|(p, _, _)| p == pid).map_or(0, |(_, _, c)| *c);
+            let end = name.iter().position(|&b| b == 0).unwrap_or(16);
+            (cpu.saturating_sub(earlier) * 100 / ns.max(1), core::str::from_utf8(&name[..end]).unwrap_or("?"))
+        })
+        .collect();
+    used.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut said = alloc::string::String::new();
+    let net = used.iter().find(|(_, name)| *name == "net").map_or(0, |(p, _)| *p);
+    said.push_str(&alloc::format!("net {net}%"));
+    for (percent, name) in used.iter().filter(|(_, name)| *name != "net").take(3) {
+        said.push_str(&alloc::format!(", {name} {percent}%"));
+    }
+    let ticks = after.ticks.saturating_sub(before.ticks).max(1) * after.cpus.max(1);
+    said.push_str(&alloc::format!("; the machine {}% of {} CPUs", after.busy_ticks.saturating_sub(before.busy_ticks) * 100 / ticks, after.cpus));
+    said
+}
+
+/// Each connection's (start, end) in nanoseconds, 0 if it failed.
+type Times = Arc<Vec<(AtomicU64, AtomicU64)>>;
+
+fn times(n: usize) -> Times {
+    Arc::new((0..n).map(|_| (AtomicU64::new(0), AtomicU64::new(0))).collect())
+}
+
+/// One line: the total, from the first start to the last end, and each
+/// connection's own rate - or what failed.
+fn parallel_said(what: &str, streams: usize, mib: u64, times: &Times, system: Option<taaj::Handle>, before: &Option<Usage>) {
+    let after = usage_now(system);
+    let done: Vec<(u64, u64)> = times.iter().map(|(s, e)| (s.load(Ordering::Relaxed), e.load(Ordering::Relaxed))).filter(|&(s, e)| s != 0 && e != 0).collect();
+    if done.len() != streams {
+        println!("netbench: {what}, {streams} at once: FAILED - {} of {streams} connections finished", done.len());
+        return;
+    }
+    let first = done.iter().map(|d| d.0).min().unwrap_or(0);
+    let last = done.iter().map(|d| d.1).max().unwrap_or(0);
+    let each: Vec<alloc::string::String> = done.iter().map(|&(s, e)| alloc::format!("{}", megabytes_per_second(mib << 20, e - s))).collect();
+    println!(
+        "netbench: {what}, {streams} at once of {mib} MiB: {} MB/s in all; each {} MB/s; {}",
+        megabytes_per_second(streams as u64 * (mib << 20), last - first),
+        each.join(" "),
+        usage_said(before, &after, last - first)
+    );
+}
+
+fn stamp(times: &Times, i: usize, start: u64, ok: bool) {
+    if ok {
+        times[i].0.store(start, Ordering::Relaxed);
+        times[i].1.store(taaj::monotonic_ns(), Ordering::Relaxed);
+    }
+}
+
+/// `streams` connections at once to SINK, then as many from SOURCE.
+fn to_and_from(host: Ipv4, sink: u16, source: u16, mib: u64, streams: usize, system: Option<taaj::Handle>) {
+    let bulk = mib << 20;
+    // Out.
+    let out = times(streams);
+    let before = usage_now(system);
+    let threads: Vec<_> = (0..streams)
+        .filter_map(|i| {
+            let out = Arc::clone(&out);
+            taaj::thread::spawn(move || {
+                let Some(net) = Net::find() else { return };
+                let start = taaj::monotonic_ns();
+                stamp(&out, i, start, to_sink(&net, host, sink, bulk).is_ok());
+            })
+            .ok()
+        })
+        .collect();
+    threads.into_iter().for_each(taaj::thread::JoinHandle::join);
+    parallel_said("TCP out", streams, mib, &out, system, &before);
+    // In.
+    let into = times(streams);
+    let before = usage_now(system);
+    let threads: Vec<_> = (0..streams)
+        .filter_map(|i| {
+            let into = Arc::clone(&into);
+            taaj::thread::spawn(move || {
+                let Some(net) = Net::find() else { return };
+                let start = taaj::monotonic_ns();
+                stamp(&into, i, start, from_source(&net, host, source, bulk).is_ok());
+            })
+            .ok()
+        })
+        .collect();
+    threads.into_iter().for_each(taaj::thread::JoinHandle::join);
+    parallel_said("TCP in", streams, mib, &into, system, &before);
+}
+
+/// `streams` connections at once (K203): out to SINK, in from SOURCE,
+/// and pairs through loopback, each `mib` MiB on threads of their own.
+fn parallel(net: &Net, host: Ipv4, sink: u16, source: u16, mib: u64, streams: usize, loopback_only: bool) {
+    let system = taaj::services().and_then(|s| s.lookup("system").ok());
+    let bulk = mib << 20;
+    if !loopback_only {
+        to_and_from(host, sink, source, mib, streams, system);
+    }
+    // Through loopback: a reader and a writer for each pair, timed by
+    // the reader (from the writer's start to all read).
+    let pairs = times(streams);
+    let before = usage_now(system);
+    let mut threads = Vec::new();
+    for i in 0..streams {
+        let port = PARALLEL_PORT + i as u16;
+        let Ok(mut listener) = net.tcp_listen(port) else { continue };
+        let started = Arc::new(AtomicU64::new(0));
+        let (pairs, theirs) = (Arc::clone(&pairs), Arc::clone(&started));
+        threads.extend(
+            taaj::thread::spawn(move || {
+                if let Ok(Some(mut stream)) = listener.accept_until(u64::MAX) {
+                    let ok = matches!(read_all(&mut stream), Ok(n) if n == bulk);
+                    stamp(&pairs, i, theirs.load(Ordering::Relaxed), ok);
+                }
+            })
+            .ok(),
+        );
+        threads.extend(
+            taaj::thread::spawn(move || {
+                let Some(net) = Net::find() else { return };
+                started.store(taaj::monotonic_ns(), Ordering::Relaxed);
+                if let Ok(mut stream) = net.tcp_connect(Ipv4([127, 0, 0, 1]), port) {
+                    let _ = send_all(&mut stream, bulk).and_then(|()| stream.shutdown());
+                }
+            })
+            .ok(),
+        );
+    }
+    threads.into_iter().for_each(taaj::thread::JoinHandle::join);
+    parallel_said("TCP through loopback", streams, mib, &pairs, system, &before);
+}
+
 fn main() -> i64 {
-    let arguments = taaj::arguments();
+    let mut arguments = taaj::arguments();
+    // -p STREAMS (K203): several connections at once; -l with it, only
+    // through loopback (the service alone, for `profile` to look at).
+    let mut streams = None;
+    let mut loopback_only = false;
+    loop {
+        match arguments.as_slice() {
+            [flag, count, ..] if flag == "-p" => match count.parse::<u16>() {
+                Ok(n) if (1..=STREAMS_MAX).contains(&n) => {
+                    arguments.drain(..2);
+                    streams = Some(usize::from(n));
+                }
+                _ => {
+                    eprintln!("usage: netbench [-p STREAMS [-l]] HOST SINK SOURCE CLOSE [MIB]  (STREAMS 1 to {STREAMS_MAX})");
+                    return 2;
+                }
+            },
+            [flag, ..] if flag == "-l" => {
+                arguments.remove(0);
+                loopback_only = true;
+            }
+            _ => break,
+        }
+    }
     let numbers: Vec<u16> = arguments.iter().skip(1).filter_map(|a| a.parse().ok()).collect();
     let (Some(host), [sink, source, close, rest @ ..]) = (arguments.first().and_then(|a| Ipv4::parse(a)), numbers.as_slice()) else {
         eprintln!("usage: netbench HOST SINK SOURCE CLOSE [MIB]");
@@ -178,6 +381,11 @@ fn main() -> i64 {
         }
     };
     let bulk = mib << 20;
+    if let Some(streams) = streams {
+        parallel(&net, host, *sink, *source, mib, streams, loopback_only);
+        println!("netbench: done");
+        return 0;
+    }
     match to_sink(&net, host, *sink, bulk) {
         Ok((rate, way)) => println!("netbench: TCP out, {mib} MiB: {rate} MB/s ({way})"),
         Err(error) => println!("netbench: TCP out: FAILED - {}", error.describe()),
