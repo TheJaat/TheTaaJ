@@ -1473,13 +1473,25 @@ impl DirEntry {
         DirEntry { check, ..self }
     }
 
+    /// An unused slot's entry: all zeros.
+    pub const UNUSED: DirEntry = DirEntry { name: [0; LONG_NAME_MAX], inode: 0, check: 0, size: 0, kind: 0 };
+
     /// A version-8 slot's entry (see DIR8_ENTRY_SIZE); the bytes of the
     /// slots after it are added by `DirBlock`.
     pub fn parse8(bytes: &[u8]) -> DirEntry {
-        let mut name = [0u8; LONG_NAME_MAX];
-        name[..NAME8].copy_from_slice(&bytes[..NAME8]);
-        let (inode, check) = get_pointer(bytes, NAME8).unwrap_or((0, 0));
-        DirEntry { name, inode, check, size: get_u64(bytes, NAME8 + POINTER), kind: get_u32(bytes, DIR8_ENTRY_SIZE - 4) }
+        let mut entry = DirEntry::UNUSED;
+        entry.fill8(bytes);
+        entry
+    }
+
+    /// The same, into an entry of `UNUSED`'s zeros where it is kept
+    /// (j115-8: a block's entries, parsed aside, were copied in one by
+    /// one, 280 bytes each).
+    fn fill8(&mut self, bytes: &[u8]) {
+        self.name[..NAME8].copy_from_slice(&bytes[..NAME8]);
+        (self.inode, self.check) = get_pointer(bytes, NAME8).unwrap_or((0, 0));
+        self.size = get_u64(bytes, NAME8 + POINTER);
+        self.kind = get_u32(bytes, DIR8_ENTRY_SIZE - 4);
     }
 
     /// Writes the entry's version-8 slots: `bytes` is room for
@@ -1662,7 +1674,11 @@ impl DirBlock {
                 i += 1;
                 continue;
             }
-            let mut entry = DirEntry::parse8(slot(i));
+            // Parsed where it is kept, its name finished there (j115-8:
+            // an entry is 280 bytes, and one parsed aside was copied in).
+            entries.push(DirEntry::UNUSED);
+            let entry = entries.last_mut().expect("the entry just pushed");
+            entry.fill8(slot(i));
             // The slots after it that go on with its name: each 60 bytes
             // of it (a version-8 one 24, NUL padded), up to 255 bytes.
             let mut more = 0;
@@ -1673,7 +1689,6 @@ impl DirBlock {
                 more += 1;
                 i += 1;
             }
-            entries.push(entry);
             i += 1;
         }
         // A pointer past what a volume reaches: no next block, and the
@@ -2925,6 +2940,25 @@ mod tests {
         assert_eq!(back.entries[9].name_bytes().len(), LONG_NAME_MAX);
         // Twelve names of 255 bytes fill a block of 63 slots.
         assert_eq!(DIR8_ENTRIES / DIR8_NAME_SLOTS, 12);
+    }
+
+    /// Each entry is parsed where the block's list keeps it (j115-8):
+    /// a short name after a long one, or an unused slot after either,
+    /// carries nothing of the entry before it.
+    #[test]
+    fn a_version_8_entry_parsed_in_place_holds_nothing_of_the_one_before() {
+        let long = "L".repeat(LONG_NAME_MAX);
+        let mut entries = Vec::new();
+        for (i, n) in [LONG_NAME_MAX, 3, 100, 39, 0, 41, 1].into_iter().enumerate() {
+            entries.push(match n {
+                0 => DirEntry::UNUSED,
+                n => DirEntry::new(&long[..n], i as u32 + 7, 1000 + i as u64, TYPE_FILE).checked(0x5000 + i as u32),
+            });
+        }
+        let back = DirBlock::parse(&DirBlock::new8(entries.clone(), 0, 0, None).to_block());
+        assert_eq!(back.entries, entries);
+        assert_eq!(back.entries[1].name, DirEntry::new("LLL", 0, 0, 0).name);
+        assert_eq!(back.entries[4], DirEntry::UNUSED);
     }
 
     #[test]

@@ -442,6 +442,20 @@ fn join(dirs: &[&str], leaf: &str) -> String {
     if dirs.is_empty() { String::from(leaf) } else { format!("{}/{leaf}", dirs.join("/")) }
 }
 
+/// The live entries of a directory block (`entries`, as parsed), after
+/// those of the blocks before it in `into`: the first block's own vector
+/// kept, its unused slots taken out in place (j115-8: an entry is 280
+/// bytes, and every one of a block's was copied once more into a new
+/// vector, on each read of a directory).
+fn gather_live(into: &mut Vec<DirEntry>, mut entries: Vec<DirEntry>) {
+    if into.is_empty() {
+        entries.retain(|entry| entry.inode != 0);
+        *into = entries;
+    } else {
+        into.extend(entries.into_iter().filter(|entry| entry.inode != 0));
+    }
+}
+
 /// A directory's entries cut into blocks, in order: as many as fit each
 /// block's DIR_ENTRIES slots, a long name counting two, and never split
 /// between blocks. Always at least one block, if an empty one: an empty
@@ -1460,36 +1474,43 @@ impl<D: BlockDevice> Volume<D> {
     /// that failed, so without this every later read would fail from
     /// memory, and a read the device got wrong once (a cable, a bus) is
     /// not a bad block. `read_medium` forgets the cached bytes first.
-    fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
+    fn read_checked(&mut self, pointer: Ptr) -> Result<Block> {
+        let mut block = empty_block();
+        self.read_checked_into(pointer, &mut block)?;
+        Ok(block)
+    }
+
+    /// `read_checked`, into `block`: what a directory's or an inode's
+    /// read parses at once (j115-8: a block returned through the checks
+    /// below was moved, 4 KiB at a time, three times more). What `block`
+    /// holds after an error is no block to use.
+    fn read_checked_into(&mut self, (number, check): Ptr, block: &mut Block) -> Result<()> {
         let primary = if check == 0 {
-            self.read(number)
+            self.device.read_block(number, block).map_err(|e| sealed_error(number, e))
         } else {
             // The device sums it, or knows it summed these bytes before
             // (the cache: J115).
-            let mut block = empty_block();
-            match self.device.read_checked_block(number, &mut block, check) {
-                Ok(true) => Ok(block),
+            match self.device.read_checked_block(number, block, check) {
+                Ok(true) => Ok(()),
                 Ok(false) => Err(Error::Checksum(number)),
                 Err(error) => Err(sealed_error(number, error)),
             }
         };
         let primary = match primary {
-            Err(Error::Checksum(_)) if check != 0 => {
-                let mut again = empty_block();
-                match self.device.read_medium(number, &mut again) {
-                    Ok(()) if block_check(&again) == check => Ok(again),
-                    _ => Err(Error::Checksum(number)),
-                }
-            }
+            Err(Error::Checksum(_)) if check != 0 => match self.device.read_medium(number, block) {
+                Ok(()) if block_check(block) == check => Ok(()),
+                _ => Err(Error::Checksum(number)),
+            },
             result => result,
         };
         match primary {
             Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
                 let copy = copy_of(self.sb.total_blocks, number);
                 match self.read(copy) {
-                    Ok(block) if block_check(&block) == check => {
-                        self.mend(number, copy, &block);
-                        Ok(block)
+                    Ok(other) if block_check(&other) == check => {
+                        self.mend(number, copy, &other);
+                        *block = other;
+                        Ok(())
                     }
                     _ => Err(error),
                 }
@@ -1664,7 +1685,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn read_dir_block(&mut self, pointer: Ptr) -> Result<DirBlock> {
-        let dir = DirBlock::parse(&self.read_checked(pointer)?);
+        let mut block = empty_block();
+        self.read_checked_into(pointer, &mut block)?;
+        let dir = DirBlock::parse(&block);
         // Version 8's directory blocks only on a volume that may hold
         // them.
         if dir.magic != MAGIC && !(dir.magic == MAGIC_DIR8 && self.sb.version >= VERSION_CHECKSUMS) {
@@ -1674,7 +1697,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn read_inode(&mut self, pointer: Ptr) -> Result<Inode> {
-        let inode = Inode::parse(&self.read_checked(pointer)?);
+        let mut block = empty_block();
+        self.read_checked_into(pointer, &mut block)?;
+        let inode = Inode::parse(&block);
         if !inode.is_valid() || (inode.is_v8() && self.sb.version < VERSION_CHECKSUMS) {
             return Err(Error::Magic);
         }
@@ -1824,18 +1849,21 @@ impl<D: BlockDevice> Volume<D> {
     fn chain_entries(&mut self, first: Ptr) -> Result<Vec<DirEntry>> {
         let mut chain = Vec::new();
         self.follow_chain(first, &mut BTreeSet::new(), &mut chain)?;
-        Ok(chain.into_iter().flat_map(|(_, dir)| dir.entries).filter(|entry| entry.inode != 0).collect())
+        let mut entries = Vec::new();
+        for (_, dir) in chain {
+            gather_live(&mut entries, dir.entries);
+        }
+        Ok(entries)
     }
 
     /// Every live entry of the directory that starts at block `first`
     /// (unused slots skipped).
     fn entries(&mut self, first: Ptr) -> Result<Vec<DirEntry>> {
-        Ok(self
-            .directory_chain(first)?
-            .into_iter()
-            .flat_map(|(_, dir)| dir.entries)
-            .filter(|entry| entry.inode != 0)
-            .collect())
+        let mut entries = Vec::new();
+        for (_, dir) in self.directory_chain(first)? {
+            gather_live(&mut entries, dir.entries);
+        }
+        Ok(entries)
     }
 
     // ---- the free map -----------------------------------------------
@@ -2773,16 +2801,22 @@ impl<D: BlockDevice> Volume<D> {
                     (chains(self, old, old_hash, &mut gone), chains(self, new, new_hash, &mut came))
                 }
             };
-            let mut before = alloc::collections::BTreeMap::new();
+            let mut before = Vec::new();
             for chain in old_chains {
                 let mut blocks = Vec::new();
                 self.follow_chain(chain, &mut BTreeSet::new(), &mut blocks)?;
                 for (number, dir) in blocks {
                     self.push_meta(&mut gone, number);
-                    for entry in dir.entries.into_iter().filter(|e| e.inode != 0) {
-                        before.insert(entry.name, entry);
-                    }
+                    gather_live(&mut before, dir.entries);
                 }
+            }
+            // The old entries by name: each name's place in `before`, not
+            // a copy of the entry keyed by a copy of its name - a map of
+            // whole entries moved 500 bytes for each it shifted, a fifth
+            // of a small file's commit (j115-8). A name twice: the last.
+            let mut by_name = alloc::collections::BTreeMap::new();
+            for (at, entry) in before.iter().enumerate() {
+                by_name.insert(&entry.name[..], at);
             }
             let mut after = Vec::new();
             for chain in new_chains {
@@ -2790,24 +2824,24 @@ impl<D: BlockDevice> Volume<D> {
                 self.follow_chain(chain, &mut BTreeSet::new(), &mut blocks)?;
                 for (number, dir) in blocks {
                     self.push_meta(&mut came, number);
-                    after.extend(dir.entries.into_iter().filter(|e| e.inode != 0));
+                    gather_live(&mut after, dir.entries);
                 }
             }
-            for entry in after {
-                match before.remove(&entry.name) {
+            for entry in &after {
+                match by_name.remove(&entry.name[..]).map(|at| &before[at]) {
                     Some(old) if old.inode == entry.inode && old.kind == entry.kind => {}
                     Some(old) if old.kind == TYPE_DIR && entry.kind == TYPE_DIR => {
                         pairs.push(((old.inode, old.check), (entry.inode, entry.check), depth + 1))
                     }
                     Some(old) => {
-                        self.subtree_blocks(&old, depth, &mut gone)?;
-                        self.subtree_blocks(&entry, depth, &mut came)?;
+                        self.subtree_blocks(old, depth, &mut gone)?;
+                        self.subtree_blocks(entry, depth, &mut came)?;
                     }
-                    None => self.subtree_blocks(&entry, depth, &mut came)?,
+                    None => self.subtree_blocks(entry, depth, &mut came)?,
                 }
             }
-            for old in before.into_values() {
-                self.subtree_blocks(&old, depth, &mut gone)?;
+            for at in by_name.into_values() {
+                self.subtree_blocks(&before[at], depth, &mut gone)?;
             }
         }
         Ok((gone, came))
@@ -5565,8 +5599,9 @@ impl<D: BlockDevice> Volume<D> {
                 entry.check = self.check_of(entry.inode, entry.check);
             }
         }
-        let chunks = pack_as(&entries, eight);
-        if chunks.len() > MAX_DIR_BLOCKS {
+        // Where each block's entries start.
+        let starts: Vec<usize> = pack_as(&entries, eight).iter().scan(0, |at, chunk| Some(core::mem::replace(at, *at + chunk.len()))).collect();
+        if starts.len() > MAX_DIR_BLOCKS {
             return Err(Error::Full);
         }
 
@@ -5575,16 +5610,24 @@ impl<D: BlockDevice> Volume<D> {
         // previous block's `next` afterwards - to keep a 4 KB-per-entry
         // array off a small ring-3 stack. The host has room, and the
         // blocks come out identical either way.
-        let mut numbers = Vec::with_capacity(chunks.len());
-        for _ in 0..chunks.len() {
+        let mut numbers = Vec::with_capacity(starts.len());
+        for _ in 0..starts.len() {
             numbers.push(self.allocate_meta()?);
         }
 
+        // Each block's entries taken off the end of the list, the first
+        // block's the list itself (j115-8: not each 280-byte entry copied
+        // once more into a block's own list).
+        let mut blocks = Vec::with_capacity(starts.len());
+        for &start in starts.iter().rev() {
+            blocks.push(if start == 0 { core::mem::take(&mut entries) } else { entries.split_off(start) });
+        }
+        blocks.reverse();
         if !eight {
             let mut check = 0;
-            for (i, chunk) in chunks.iter().enumerate() {
+            for (i, chunk) in blocks.into_iter().enumerate() {
                 let next = numbers.get(i + 1).copied().unwrap_or(0);
-                let block = DirBlock::new(chunk.to_vec(), next).to_block();
+                let block = DirBlock::new(chunk, next).to_block();
                 let written = self.write_meta_at(numbers[i], &block)?.1;
                 if i == 0 {
                     check = written;
@@ -5595,8 +5638,8 @@ impl<D: BlockDevice> Volume<D> {
         // Version 8: the last block first, so that each block, written
         // once, carries the check of the one after it.
         let mut next = (0, 0);
-        for (i, chunk) in chunks.iter().enumerate().rev() {
-            let block = DirBlock::new8(chunk.to_vec(), next.0, next.1, if i == 0 { meta } else { None }).to_block();
+        for (i, chunk) in blocks.into_iter().enumerate().rev() {
+            let block = DirBlock::new8(chunk, next.0, next.1, if i == 0 { meta } else { None }).to_block();
             next = self.write_meta_at(numbers[i], &block)?;
         }
         Ok(next)
@@ -9184,6 +9227,42 @@ mod tests {
         ];
         device.blocks[root as usize] = DirBlock::new(entries, 0).to_block();
         assert!(matches!(Volume::mount(device), Err(Error::Corrupt(_))));
+    }
+
+    /// A slot whose inode is 0 is unused: never a name, whether it is
+    /// the directory's first entry or not - in a lookup, a listing, a
+    /// change of the directory and the free map that change keeps
+    /// (j115-8: the first block's entries are kept in their own vector,
+    /// the unused ones taken out in place).
+    #[test]
+    fn an_unused_slot_is_no_name_wherever_it_is() {
+        let mut v = fresh();
+        for name in ["a", "b", "c", "d"] {
+            v.put(name, name.as_bytes()).unwrap();
+        }
+        let root = v.superblock().root_dir;
+        let mut device = v.into_device();
+        let mut dir = DirBlock::parse(&device.blocks[root as usize]);
+        assert_eq!(dir.entries.len(), 4);
+        dir.entries[0].inode = 0;
+        dir.entries[2].inode = 0;
+        device.blocks[root as usize] = dir.to_block();
+        let mut v = Volume::mount(device).unwrap();
+        let names = |v: &mut Volume<MemDevice>| v.list().unwrap().into_iter().map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(names(&mut v), ["b", "d"]);
+        assert!(matches!(v.lookup("a"), Err(Error::NotFound)));
+        assert!(matches!(v.lookup("c"), Err(Error::NotFound)));
+        // Changes to the directory: each commit's free map is checked
+        // against a walk of the tree (the test build).
+        v.put("a", b"new a").unwrap();
+        v.delete("b").unwrap();
+        v.put("e", b"e").unwrap();
+        let mut v = remount(v);
+        assert_eq!(names(&mut v), ["d", "a", "e"]);
+        assert_eq!(contents(&mut v, "a"), b"new a");
+        assert_eq!(contents(&mut v, "d"), b"d");
+        assert!(matches!(v.lookup("b"), Err(Error::NotFound)));
+        assert!(matches!(v.lookup("c"), Err(Error::NotFound)));
     }
 
     /// The superblock slots an implementation that knows only version 1
