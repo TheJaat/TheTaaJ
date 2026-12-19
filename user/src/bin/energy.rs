@@ -48,6 +48,12 @@ fn main() -> i64 {
             );
         }
     }
+    // The speed cap (energy-cap-1), read by length: a kernel before it
+    // has no such word. Said only while there is one (never in QEMU,
+    // which has no thermal zones), so the lines above stay as they were.
+    if let Some(&cap) = w.get(abi::energy::CAP_PERCENT).filter(|&&c| (1..100).contains(&c)) {
+        println!("energy: the CPU's speed capped at {cap} % of its fastest (passive cooling or the firmware's throttling limit)");
+    }
     match devices::idle_stats::parse(&w) {
         Some(stats) => taaj::print!("{}", devices::idle_stats::describe(&stats)),
         None => println!("idle: this kernel does not count its idle states"),

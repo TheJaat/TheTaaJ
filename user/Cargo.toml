@@ -46,10 +46,14 @@ gitwire = { path = "../gitwire" }
 mail = { path = "../mail" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
+# MIDI files for play (K242, midi-1).
+midi = { path = "../midi" }
 # K238: Opus and Ogg Opus, for play.
 opus = { path = "../opus" }
 vorbis = { path = "../vorbis" }
 mp3 = { path = "../mp3" }
+# AAC-LC in ADTS frames, for play (K238, aac-2).
+aac = { path = "../aac" }
 wav = { path = "../wav" }
 script = { path = "../script" }
 heap = { path = "../heap" }
@@ -68,6 +72,8 @@ ntfs = { path = "../ntfs" }
 virtio = { path = "../virtio" }
 # QEMU's standard VGA's modes (K217), for `bochs`.
 bochs = { path = "../bochs" }
+# A monitor's EDID read (edid-1), for `bochs` and `gpu` (edid-2).
+edid = { path = "../edid" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }

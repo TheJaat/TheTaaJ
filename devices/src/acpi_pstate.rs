@@ -70,9 +70,15 @@ const SYSTEM_IO: u8 = 1;
 const GENERIC_REGISTER: u8 = 0x82;
 
 fn register(object: &Object) -> Result<Register, &'static str> {
-    let Object::Buffer(b) = object else { return Err("a _PCT register is not a buffer") };
+    register_as(object, "a _PCT register is not a buffer", "a _PCT register is not a Generic Register descriptor")
+}
+
+/// A register buffer of `_PCT`'s or `_PTC`'s (the same form), with the
+/// object's own words for why it is refused.
+fn register_as(object: &Object, not_buffer: &'static str, not_generic: &'static str) -> Result<Register, &'static str> {
+    let Object::Buffer(b) = object else { return Err(not_buffer) };
     if b.len() < 15 || b[0] != GENERIC_REGISTER || u16::from_le_bytes([b[1], b[2]]) < 12 {
-        return Err("a _PCT register is not a Generic Register descriptor");
+        return Err(not_generic);
     }
     let address = u64::from_le_bytes(b[7..15].try_into().unwrap_or([0; 8]));
     Ok(match b[3] {
@@ -160,14 +166,32 @@ impl Dependency {
 /// `_PSD`'s value: a package holding one package of five integers
 /// (entries 5, revision 0, domain, coordination type, processors).
 pub fn parse_psd(psd: &Object) -> Result<Dependency, &'static str> {
-    let Object::Package(outer) = psd else { return Err("_PSD is not a package") };
-    let Some(Object::Package(inner)) = outer.first() else { return Err("_PSD holds no package") };
+    dependency(psd).map_err(|why| match why {
+        Odd::NotPackage => "_PSD is not a package",
+        Odd::NoPackage => "_PSD holds no package",
+        Odd::NotFive => "_PSD is not five integers",
+        Odd::Coordination => "_PSD's coordination type is none of SW_ALL, SW_ANY, HW_ALL",
+    })
+}
+
+/// Why a `_PSD` or a `_TSD` (the same form, ACPI 6.5, 8.4.4.4) is
+/// refused - each said in its own object's name.
+enum Odd {
+    NotPackage,
+    NoPackage,
+    NotFive,
+    Coordination,
+}
+
+fn dependency(object: &Object) -> Result<Dependency, Odd> {
+    let Object::Package(outer) = object else { return Err(Odd::NotPackage) };
+    let Some(Object::Package(inner)) = outer.first() else { return Err(Odd::NoPackage) };
     let words: Vec<u64> = inner.iter().filter_map(|o| if let Object::Integer(n) = o { Some(*n) } else { None }).collect();
     if inner.len() != 5 || words.len() != 5 || words[0] != 5 {
-        return Err("_PSD is not five integers");
+        return Err(Odd::NotFive);
     }
     if ![SW_ALL, SW_ANY, HW_ALL].contains(&words[3]) {
-        return Err("_PSD's coordination type is none of SW_ALL, SW_ANY, HW_ALL");
+        return Err(Odd::Coordination);
     }
     Ok(Dependency { domain: words[2], coordination: words[3], processors: words[4] })
 }
@@ -230,6 +254,185 @@ pub fn describe(p: &PStates) -> String {
         (0, _) => line.push_str("; _PPC 0: all allowed"),
         (n, Some(s)) => line.push_str(&format!("; _PPC {n}: up to {} MHz", s.mhz)),
         (n, None) => line.push_str(&format!("; _PPC {n}: past the last state - ignored")),
+    }
+    line
+}
+
+// ---------------------------------------------------------------------
+// Throttling (T-states, tstates-1; K243 with K157): ACPI 6.5, 8.4.4.
+//
+// A T-state runs the processor's clock for only part of the time - on
+// Intel, the duty cycle of IA32_CLOCK_MODULATION (MSR 0x19A). It saves
+// little power next to a P-state (the voltage stays), so firmware uses
+// it as the last brake when a zone is too hot and the P-states are
+// already at their slowest. Four objects:
+// - `_PTC`: (control, status) registers, as `_PCT`'s; Functional Fixed
+//   Hardware means the clock-modulation MSR. Optional: without it the
+//   processor block's P_CNT (FADT's duty cycle) is the register - not
+//   read here, said as such.
+// - `_TSS`: a package per state, fastest first, each five integers -
+//   the share of the clock (percent), power (mW), latency (us), the
+//   control value to write and the status value that says it took.
+// - `_TPC`: the fastest state allowed now, an index (0: all), changed
+//   by the firmware (when hot) and said with Notify 0x82 on the
+//   processor (acpi_notify).
+// - `_TSD`: the domain whose CPUs throttle together, as `_PSD`.
+//
+// The clock-modulation MSR is not written: `_TPC`'s share is handed to
+// the kernel as the speed cap instead (energy-cap-1, ENERGY_INFO's
+// CAP_SET; `TStates::cap_percent`), a P-state ceiling, which saves more
+// power than skipping clocks at the same voltage.
+// ---------------------------------------------------------------------
+
+/// The longest a T-state change may take that is believed: clock
+/// modulation takes effect within microseconds; a second is a table's
+/// garbage, not a latency.
+pub const TSTATE_LATENCY_MAX_US: u64 = 1_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TState {
+    /// The share of the clock the processor runs, 1-100.
+    pub percent: u32,
+    pub power_mw: u32,
+    pub latency_us: u32,
+    pub control: u64,
+    pub status: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TStates {
+    /// `_PTC`'s (control, status); None: no `_PTC` - the processor
+    /// block's P_CNT is the register (not read here).
+    pub registers: Option<(Register, Register)>,
+    pub states: Vec<TState>,
+    /// `_TPC`: the fastest state allowed, an index into `states`.
+    pub limit: u64,
+}
+
+impl TStates {
+    /// The speed cap `_TPC` asks for (energy-cap-1), in percent: its
+    /// state's share of the clock - 100 for `_TPC` 0, and for an index
+    /// past the last state (ignored, as `describe_tstates` says). The
+    /// kernel applies it as a P-state ceiling (abi::energy::CAP_SET),
+    /// not by clock modulation: it lowers the speed - and the power -
+    /// where modulation only skips clocks at the same voltage.
+    pub fn cap_percent(&self) -> u64 {
+        match (self.limit, self.states.get(self.limit as usize)) {
+            (0, _) | (_, None) => 100,
+            (_, Some(s)) => u64::from(s.percent),
+        }
+    }
+}
+
+/// `_PTC`'s value: (control, status).
+pub fn parse_ptc(ptc: &Object) -> Result<(Register, Register), &'static str> {
+    let Object::Package(items) = ptc else { return Err("_PTC is not a package") };
+    let [control, status] = &items[..] else { return Err("_PTC is not (control, status)") };
+    let one = |r| register_as(r, "a _PTC register is not a buffer", "a _PTC register is not a Generic Register descriptor");
+    Ok((one(control)?, one(status)?))
+}
+
+/// `_TSS`'s value: its states in its order. Refused, with why, unless
+/// every share is 1-100 and each slower than the one before (the order
+/// `_TPC`'s index counts in), every latency under a second.
+pub fn parse_tss(tss: &Object) -> Result<Vec<TState>, &'static str> {
+    let Object::Package(items) = tss else { return Err("_TSS is not a package") };
+    if items.is_empty() {
+        return Err("_TSS has no states");
+    }
+    if items.len() > STATES_MAX {
+        return Err("_TSS has more states than any processor");
+    }
+    let clamp = |v: u64| v.min(u64::from(u32::MAX)) as u32;
+    let mut states: Vec<TState> = Vec::with_capacity(items.len());
+    for item in items {
+        let Object::Package(fields) = item else { return Err("a T-state is not a package") };
+        let [Object::Integer(percent), Object::Integer(power), Object::Integer(latency), Object::Integer(control), Object::Integer(status)] = &fields[..] else {
+            return Err("a T-state is not five integers");
+        };
+        if !(1..=100).contains(percent) {
+            return Err("a T-state's share of the clock is not 1-100 percent");
+        }
+        if *latency > TSTATE_LATENCY_MAX_US {
+            return Err("a T-state's latency is over a second");
+        }
+        if states.last().is_some_and(|last| u64::from(last.percent) <= *percent) {
+            return Err("_TSS's states are not each slower than the one before");
+        }
+        states.push(TState { percent: *percent as u32, power_mw: clamp(*power), latency_us: *latency as u32, control: *control, status: *status });
+    }
+    Ok(states)
+}
+
+/// `_TSD`'s value: the domain that throttles together.
+pub fn parse_tsd(tsd: &Object) -> Result<Dependency, &'static str> {
+    dependency(tsd).map_err(|why| match why {
+        Odd::NotPackage => "_TSD is not a package",
+        Odd::NoPackage => "_TSD holds no package",
+        Odd::NotFive => "_TSD is not five integers",
+        Odd::Coordination => "_TSD's coordination type is none of SW_ALL, SW_ANY, HW_ALL",
+    })
+}
+
+/// Processor `path`'s T-states: None if it has no `_TSS`. `_PTC` may be
+/// absent (the processor block's register); `_TPC` is 0 when absent.
+pub fn read_tstates(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<Result<TStates, String>> {
+    let tss_name = format!("{path}._TSS");
+    aml.get(&tss_name)?;
+    let mut eval = |what: &str| -> Option<Result<Object, String>> {
+        let name = format!("{path}.{what}");
+        aml.get(&name)?;
+        Some(aml.evaluate(&name, &[], host).map_err(|e| format!("{what}: {e:?}")))
+    };
+    let result = (|| {
+        let states = parse_tss(&eval("_TSS").unwrap_or_else(|| Err(String::from("no _TSS")))?)?;
+        let registers = match eval("_PTC") {
+            None => None,
+            Some(value) => Some(parse_ptc(&value?)?),
+        };
+        let limit = match eval("_TPC") {
+            None => 0,
+            Some(Ok(Object::Integer(n))) => n,
+            Some(Ok(_)) => return Err(String::from("_TPC is not an integer")),
+            Some(Err(e)) => return Err(e),
+        };
+        Ok(TStates { registers, states, limit })
+    })();
+    Some(result)
+}
+
+/// Processor `path`'s `_TSD`: None if it has none (each CPU its own).
+pub fn read_tsd(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<Result<Dependency, String>> {
+    let name = format!("{path}._TSD");
+    aml.get(&name)?;
+    Some(aml.evaluate(&name, &[], host).map_err(|e| format!("_TSD: {e:?}")).and_then(|v| parse_tsd(&v).map_err(String::from)))
+}
+
+/// `100% 4000 mW, 50% 2500 mW, 25% 1800 mW (5 us); control the CPU's
+/// MSRs; _TPC 1: at most 50%`.
+pub fn describe_tstates(t: &TStates) -> String {
+    let mut line = String::new();
+    for (n, s) in t.states.iter().enumerate() {
+        if n > 0 {
+            line.push_str(", ");
+        }
+        line.push_str(&format!("{}% {} mW", s.percent, s.power_mw));
+    }
+    let latency = t.states.iter().map(|s| s.latency_us).max().unwrap_or(0);
+    line.push_str(&format!(" ({latency} us); "));
+    match t.registers {
+        None => line.push_str("no _PTC: the processor block's register"),
+        Some((control, status)) => {
+            line.push_str(&format!("control {}", register_name(control)));
+            if status != control {
+                line.push_str(&format!(", status {}", register_name(status)));
+            }
+        }
+    }
+    match (t.limit, t.states.get(t.limit as usize)) {
+        (0, _) => line.push_str("; _TPC 0: all allowed"),
+        (n, Some(s)) => line.push_str(&format!("; _TPC {n}: at most {}%", s.percent)),
+        (n, None) => line.push_str(&format!("; _TPC {n}: past the last state - ignored")),
     }
     line
 }
@@ -342,4 +545,58 @@ mod tests {
         assert_eq!(describe(&p(0)), "2000 MHz 1000 mW (10 us); control I/O 0xb2 (8 bits), status I/O 0xb3 (8 bits); _PPC 0: all allowed");
         assert!(describe(&p(5)).ends_with("; _PPC 5: past the last state - ignored"));
     }
+
+    fn tstate(percent: u64, latency: u64) -> Object {
+        Object::Package(vec![Object::Integer(percent), Object::Integer(percent * 40), Object::Integer(latency), Object::Integer(percent), Object::Integer(0)])
+    }
+
+    #[test]
+    fn t_states_are_parsed_and_checked() {
+        let tss = Object::Package(vec![tstate(100, 5), tstate(50, 5), tstate(25, 3)]);
+        let states = parse_tss(&tss).unwrap();
+        assert_eq!(states.iter().map(|s| s.percent).collect::<Vec<_>>(), [100, 50, 25]);
+        let msr = || generic(FIXED_HARDWARE, 0, 0);
+        let t = TStates { registers: Some(parse_ptc(&Object::Package(vec![msr(), msr()])).unwrap()), states, limit: 1 };
+        assert_eq!(describe_tstates(&t), "100% 4000 mW, 50% 2000 mW, 25% 1000 mW (5 us); control the CPU's MSRs; _TPC 1: at most 50%");
+        let none = TStates { registers: None, limit: 7, ..t.clone() };
+        assert_eq!(describe_tstates(&none), "100% 4000 mW, 50% 2000 mW, 25% 1000 mW (5 us); no _PTC: the processor block's register; _TPC 7: past the last state - ignored");
+        let io = TStates { registers: Some((Register::Io { port: 0x410, bits: 4 }, Register::Io { port: 0x410, bits: 4 })), limit: 0, ..t.clone() };
+        assert!(describe_tstates(&io).ends_with("control I/O 0x410 (4 bits); _TPC 0: all allowed"));
+        // The cap each asks for (energy-cap-1): _TPC 1's 50%; past the
+        // end, ignored; 0, none.
+        assert_eq!(t.cap_percent(), 50);
+        assert_eq!(none.cap_percent(), 100);
+        assert_eq!(io.cap_percent(), 100);
+        assert_eq!(TStates { limit: 2, ..io }.cap_percent(), 25);
+    }
+
+    #[test]
+    fn what_is_not_a_tss_ptc_or_tsd() {
+        let tss = |states: Vec<Object>| parse_tss(&Object::Package(states));
+        assert_eq!(parse_tss(&Object::Integer(1)), Err("_TSS is not a package"));
+        assert_eq!(tss(vec![]), Err("_TSS has no states"));
+        assert_eq!(tss(vec![tstate(100, 1); STATES_MAX + 1]), Err("_TSS has more states than any processor"));
+        assert_eq!(tss(vec![Object::Integer(100)]), Err("a T-state is not a package"));
+        assert_eq!(tss(vec![state(800)]), Err("a T-state is not five integers"), "a P-state's six are not a T-state's five");
+        assert_eq!(tss(vec![tstate(0, 1)]), Err("a T-state's share of the clock is not 1-100 percent"));
+        assert_eq!(tss(vec![tstate(101, 1)]), Err("a T-state's share of the clock is not 1-100 percent"));
+        assert_eq!(tss(vec![tstate(100, TSTATE_LATENCY_MAX_US + 1)]), Err("a T-state's latency is over a second"));
+        assert!(tss(vec![tstate(100, TSTATE_LATENCY_MAX_US)]).is_ok(), "a second exactly is believed");
+        assert_eq!(tss(vec![tstate(50, 1), tstate(100, 1)]), Err("_TSS's states are not each slower than the one before"));
+        assert_eq!(tss(vec![tstate(100, 1), tstate(100, 1)]), Err("_TSS's states are not each slower than the one before"), "two the same: _TPC's index would mean nothing");
+        assert_eq!(parse_ptc(&Object::Integer(0)), Err("_PTC is not a package"));
+        assert_eq!(parse_ptc(&Object::Package(vec![generic(FIXED_HARDWARE, 0, 0)])), Err("_PTC is not (control, status)"));
+        assert_eq!(parse_ptc(&Object::Package(vec![Object::Integer(0), Object::Integer(0)])), Err("a _PTC register is not a buffer"));
+        let short = Object::Buffer(vec![GENERIC_REGISTER, 12, 0]);
+        assert_eq!(parse_ptc(&Object::Package(vec![short.clone(), short])), Err("a _PTC register is not a Generic Register descriptor"));
+        let tsd = |words: &[u64]| Object::Package(vec![Object::Package(words.iter().map(|w| Object::Integer(*w)).collect())]);
+        assert_eq!(parse_tsd(&tsd(&[5, 0, 1, SW_ALL, 2])), Ok(Dependency { domain: 1, coordination: SW_ALL, processors: 2 }));
+        assert_eq!(parse_tsd(&Object::Integer(5)), Err("_TSD is not a package"));
+        assert_eq!(parse_tsd(&Object::Package(vec![])), Err("_TSD holds no package"));
+        assert_eq!(parse_tsd(&tsd(&[4, 0, 1, SW_ALL, 2])), Err("_TSD is not five integers"));
+        assert_eq!(parse_tsd(&tsd(&[5, 0, 1, 7, 2])), Err("_TSD's coordination type is none of SW_ALL, SW_ANY, HW_ALL"));
+        // _PSD keeps its own words.
+        assert_eq!(parse_psd(&tsd(&[5, 0, 1, 7, 2])), Err("_PSD's coordination type is none of SW_ALL, SW_ANY, HW_ALL"));
+    }
+
 }

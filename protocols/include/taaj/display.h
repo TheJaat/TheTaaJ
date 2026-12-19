@@ -115,7 +115,7 @@ static inline size_t display_pointer_encode(unsigned char *out, size_t room, uin
     return at;
 }
 
-/* The desktop benchmark: one composition and a drag, timed. Nothing follows. Handles: none. Its length, or 0 if it does not fit. */
+/* The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t display_bench_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;

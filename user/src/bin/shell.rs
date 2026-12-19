@@ -297,7 +297,7 @@ const HELP: &[(&str, &str)] = &[
     ("with", "with files COMMAND   run COMMAND with the files too (readonly: to read)\nwith programs COMMAND   the files, and it may start programs (clang x.c -o x)\n"),
     ("fs", "fs stall SECONDS   a test: the file service goes silent\n"),
     ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk fail SECONDS [writes] [at N]   a test: every read and write of the disk, or every write, fails (from the Nth write)\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
-    ("display", "display layout NAME   the keyboard's layout: us, dvorak\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
+    ("display", "display layout NAME   the keyboard's layout: us, dvorak, colemak,\n  de, fr, uk, es, it, se, fi, pt, ch, ru\n  (Alt+Shift, pressed and let go alone, switches it to us and back)\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay sticky on|off   sticky keys (Shift five times): a modifier held for the next key\ndisplay slowkeys on|off|MS   slow keys (right Shift 8 s): a key counts once held MS ms (300)\ndisplay bouncekeys on|off|MS   bounce keys: a key pressed again within MS ms (300) ignored\ndisplay mousekeys on|off   mouse keys (Shift+Alt+NumLock): the keypad moves the pointer,\n  5 clicks, + twice, / * - left, middle, right, 0 holds, . lets go\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
     ("services", "services [NAME]   the services the shell can ask for; ask for one\n"),
     ("poweroff reboot", "poweroff, reboot   stop the services, then switch the machine off or reset it\n"),
 ];
@@ -1493,6 +1493,14 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
+                // The composition benchmark (k229-measure-1): each frame
+                // timed, the windows solid and translucent.
+                _ if rest.trim() == "bench compose" => match self.screen {
+                    Some(screen) => {
+                        let _ = taaj::send(screen, &[abi::display::BENCH, abi::display::BENCH_COMPOSE], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
                 // ... and key to screen: the next N keys, from their
                 // arrival at the display to their echo on the screen.
                 _ if rest.starts_with("keys ") => {
@@ -1548,6 +1556,71 @@ impl Shell {
                     }
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display reader on|off\n"),
+                },
+                // Sticky keys (K127, access-keys-1): a modifier pressed
+                // and let go alone held for the next key; Shift pressed
+                // five times does the same.
+                _ if rest.starts_with("sticky") => match (rest["sticky".len()..].trim(), self.screen) {
+                    (on @ ("on" | "off"), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::STICKY_KEYS, u8::from(on == "on")], &[]);
+                        say!(self, "display: sticky keys {on}\n");
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display sticky on|off\n"),
+                },
+                // Slow keys (K127): a key counts once held that long - in
+                // ms, sent in ticks of 10 ms (abi::display::SLOW_KEYS'
+                // byte), so 10 to 2550; `on` is X's default, 300 ms.
+                _ if rest.starts_with("slowkeys") => {
+                    let ticks = match rest["slowkeys".len()..].trim() {
+                        "on" => Some(input::access::SLOW_DEFAULT as u8),
+                        "off" => Some(0),
+                        ms => ms.parse::<u64>().ok().filter(|ms| (10..=2550).contains(ms)).map(|ms| (ms * abi::TICKS_PER_SECOND / 1000) as u8),
+                    };
+                    match (ticks, self.screen) {
+                        (Some(ticks), Some(screen)) => {
+                            let _ = taaj::send(screen, &[abi::display::SLOW_KEYS, ticks], &[]);
+                            if ticks == 0 {
+                                self.write(b"display: slow keys off\n");
+                            } else {
+                                say!(self, "display: slow keys on, {} ms\n", u64::from(ticks) * 1000 / abi::TICKS_PER_SECOND);
+                            }
+                        }
+                        (Some(_), None) => self.write(b"no display\n"),
+                        (None, _) => self.write(b"usage: display slowkeys on|off|MS (10 to 2550)\n"),
+                    }
+                }
+                // Bounce keys (K127, bounce-mouse-keys-1): a key pressed again
+                // within that long of its release is ignored - in ms, sent
+                // in ticks as slow keys' are; `on` is X's default, 300 ms.
+                _ if rest.starts_with("bouncekeys") => {
+                    let ticks = match rest["bouncekeys".len()..].trim() {
+                        "on" => Some(input::access::BOUNCE_DEFAULT as u8),
+                        "off" => Some(0),
+                        ms => ms.parse::<u64>().ok().filter(|ms| (10..=2550).contains(ms)).map(|ms| (ms * abi::TICKS_PER_SECOND / 1000) as u8),
+                    };
+                    match (ticks, self.screen) {
+                        (Some(ticks), Some(screen)) => {
+                            let _ = taaj::send(screen, &[abi::display::BOUNCE_KEYS, ticks], &[]);
+                            if ticks == 0 {
+                                self.write(b"display: bounce keys off\n");
+                            } else {
+                                say!(self, "display: bounce keys on, {} ms\n", u64::from(ticks) * 1000 / abi::TICKS_PER_SECOND);
+                            }
+                        }
+                        (Some(_), None) => self.write(b"no display\n"),
+                        (None, _) => self.write(b"usage: display bouncekeys on|off|MS (10 to 2550)\n"),
+                    }
+                }
+                // Mouse keys (K127): the keypad moves the pointer;
+                // Shift+Alt+NumLock does the same.
+                _ if rest.starts_with("mousekeys") => match (rest["mousekeys".len()..].trim(), self.screen) {
+                    (on @ ("on" | "off"), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::MOUSE_KEYS, u8::from(on == "on")], &[]);
+                        say!(self, "display: mouse keys {on}\n");
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display mousekeys on|off\n"),
                 },
                 _ if rest.starts_with("zoom") => match (rest["zoom".len()..].trim().parse::<u8>().ok().filter(|zoom| (1..=3).contains(zoom)), self.screen) {
                     (Some(zoom), Some(screen)) => {
@@ -1619,7 +1692,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME, display theme light|dark, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

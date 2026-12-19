@@ -37,8 +37,15 @@
 //! program's descriptors, and it gets what comes out. As 0, 1 or 2, a
 //! file is a stream the file service keeps (STREAM_OUT, STREAM_IN), so
 //! that whatever the program writes reaches the file with nobody here
-//! to copy it; as 3 and up, the file itself. Not attributes:
-//! posix_spawn fails with ENOSYS if any were asked for.
+//! to copy it; as 3 and up, the file itself.
+//!
+//! Attributes (`check_attributes`): those that ask what a new program
+//! is anyway are taken; a signal mask or a process group it cannot have
+//! is refused. The scheduling ones (POSIX_SPAWN_SETSCHEDULER and
+//! POSIX_SPAWN_SETSCHEDPARAM, spawn-sched-1) are given before the
+//! program's first instruction: it is started stopped
+//! (abi::init::STOPPED), given its priority, then let go
+//! (`give_scheduling`).
 //!
 //! `system` and `popen` run a command line through the same: a
 //! pipeline of programs with redirections (words.rs) is started from
@@ -52,7 +59,7 @@
 
 use crate::descriptors::with;
 use crate::descriptors::reason;
-use crate::errno::{E2BIG, EACCES, EBADF, ECHILD, EINVAL, EIO, ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EPERM};
+use crate::errno::{E2BIG, EACCES, EAGAIN, EBADF, ECHILD, EINVAL, EIO, ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EPERM};
 
 // open's flags (fcntl.h), as descriptors.rs has them.
 const O_RDONLY: c_int = 0;
@@ -113,7 +120,11 @@ pub struct Attributes {
     /// as an int.
     mask: [c_int; 2],
     defaults: [c_int; 2],
-    _reserved: [c_int; 2],
+    /// POSIX_SPAWN_SETSCHEDULER's policy, and the sched_param's priority
+    /// both flags use (spawn-sched-1: what were two reserved ints, so a
+    /// zeroed or posix_spawnattr_init'ed one is SCHED_OTHER, 0).
+    policy: c_int,
+    priority: c_int,
 }
 
 // posix_spawnattr_setflags' flags (Linux's numbers, spawn.h).
@@ -121,7 +132,17 @@ const POSIX_SPAWN_RESETIDS: c_int = 0x01;
 const POSIX_SPAWN_SETPGROUP: c_int = 0x02;
 const POSIX_SPAWN_SETSIGDEF: c_int = 0x04;
 const POSIX_SPAWN_SETSIGMASK: c_int = 0x08;
+const POSIX_SPAWN_SETSCHEDPARAM: c_int = 0x10;
+const POSIX_SPAWN_SETSCHEDULER: c_int = 0x20;
 const POSIX_SPAWN_SETSID: c_int = 0x80;
+/// Every flag posix_spawnattr_setflags takes.
+const KNOWN_FLAGS: c_int = POSIX_SPAWN_RESETIDS
+    | POSIX_SPAWN_SETPGROUP
+    | POSIX_SPAWN_SETSIGDEF
+    | POSIX_SPAWN_SETSIGMASK
+    | POSIX_SPAWN_SETSCHEDPARAM
+    | POSIX_SPAWN_SETSCHEDULER
+    | POSIX_SPAWN_SETSID;
 
 fn set_of(halves: [c_int; 2]) -> u64 {
     (halves[0] as u32 as u64) | ((halves[1] as u32 as u64) << 32)
@@ -137,10 +158,9 @@ fn halves_of(set: u64) -> [c_int; 2] {
 /// its own process group and session, as user and group 0. So
 /// SETSIGDEF, SETSID and RESETIDS ask what is so; SETSIGMASK only the
 /// empty mask, SETPGROUP only the child's own group (0); anything else
-/// cannot be done here.
+/// cannot be done here. (The scheduling flags are `scheduling`'s.)
 fn check_attributes(attributes: &Attributes) -> c_int {
-    let known = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID;
-    if attributes.flags & !known != 0 {
+    if attributes.flags & !KNOWN_FLAGS != 0 {
         return ENOSYS;
     }
     if attributes.flags & POSIX_SPAWN_SETSIGMASK != 0 && set_of(attributes.mask) != 0 {
@@ -150,6 +170,21 @@ fn check_attributes(attributes: &Attributes) -> c_int {
         return EPERM;
     }
     0
+}
+
+/// The level the new program must be given before it runs, from the
+/// scheduling flags (sched::spawn_level: POSIX_SPAWN_SETSCHEDULER the
+/// attributes' policy and priority, POSIX_SPAWN_SETSCHEDPARAM alone the
+/// attributes' priority in this process's policy - from a niced
+/// SCHED_OTHER process, its nice, as Linux; spawn-sched-2), or None. EINVAL and
+/// EPERM before anything is started.
+fn scheduling(attributes: &Attributes) -> Result<Option<u64>, c_int> {
+    crate::sched::spawn_level(
+        attributes.flags & POSIX_SPAWN_SETSCHEDULER != 0,
+        attributes.flags & POSIX_SPAWN_SETSCHEDPARAM != 0,
+        attributes.policy,
+        attributes.priority,
+    )
 }
 
 /// The children not yet waited for: their numbers, and their processes.
@@ -379,7 +414,7 @@ fn open_root(path: &str) -> Result<taaj::files::File, c_int> {
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawnattr_init(attributes: *mut Attributes) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { attributes.write(Attributes { flags: 0, group: 0, mask: [0; 2], defaults: [0; 2], _reserved: [0; 2] }) };
+    unsafe { attributes.write(Attributes { flags: 0, group: 0, mask: [0; 2], defaults: [0; 2], policy: 0, priority: 0 }) };
     0
 }
 
@@ -392,8 +427,7 @@ pub unsafe extern "C" fn posix_spawnattr_init(attributes: *mut Attributes) -> c_
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawnattr_setflags(attributes: *mut Attributes, flags: core::ffi::c_short) -> c_int {
     let flags = c_int::from(flags) & 0xffff;
-    let known = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID;
-    if flags & !known != 0 {
+    if flags & !KNOWN_FLAGS != 0 {
         return EINVAL;
     }
     // SAFETY: the caller's promise.
@@ -473,6 +507,65 @@ pub unsafe extern "C" fn posix_spawnattr_getsigdefault(attributes: *const Attrib
     0
 }
 
+/// `posix_spawnattr_setschedpolicy(attributes, policy)`:
+/// POSIX_SPAWN_SETSCHEDULER's policy - SCHED_OTHER, SCHED_FIFO or
+/// SCHED_RR (those sched.rs knows), EINVAL for any other.
+///
+/// # Safety
+/// `attributes` made by posix_spawnattr_init.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setschedpolicy(attributes: *mut Attributes, policy: c_int) -> c_int {
+    if !crate::sched::policy_known(policy) {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attributes).policy = policy };
+    0
+}
+
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `policy` valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getschedpolicy(attributes: *const Attributes, policy: *mut c_int) -> c_int {
+    // EINVAL for nowhere to write, as posix_spawnattr_getschedparam
+    // (spawn-sched-2, TheJat-WSL's review of spawn-sched-1).
+    if policy.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { policy.write((*attributes).policy) };
+    0
+}
+
+/// `posix_spawnattr_setschedparam(attributes, param)`: the priority both
+/// scheduling flags give. Any number: whether it suits the policy is
+/// posix_spawn's EINVAL, as pthread_attr_setschedparam's is
+/// pthread_create's (and glibc's).
+///
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `param` a sched_param.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setschedparam(attributes: *mut Attributes, param: *const crate::sched::SchedParam) -> c_int {
+    if param.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attributes).priority = (*param).sched_priority };
+    0
+}
+
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `param` valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getschedparam(attributes: *const Attributes, param: *mut crate::sched::SchedParam) -> c_int {
+    if param.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*param).sched_priority = (*attributes).priority };
+    0
+}
+
 /// `posix_spawnattr_destroy(attributes)`: 0.
 #[no_mangle]
 pub extern "C" fn posix_spawnattr_destroy(_attributes: *mut Attributes) -> c_int {
@@ -531,12 +624,20 @@ unsafe fn spawn(
     command: bool,
 ) -> c_int {
     // SAFETY: the caller's promise: null, or made by posix_spawnattr_init.
-    if let Some(attributes) = unsafe { attributes.as_ref() } {
+    let attributes = unsafe { attributes.as_ref() };
+    if let Some(attributes) = attributes {
         match check_attributes(attributes) {
             0 => {}
             refused => return refused,
         }
     }
+    // The priority it must start with, if any: refused here (EINVAL,
+    // EPERM) before anything is read or started.
+    let level = match attributes.map(scheduling) {
+        Some(Err(refused)) => return refused,
+        Some(Ok(level)) => level,
+        None => None,
+    };
     // SAFETY: the caller's promise: null, or made by
     // posix_spawn_file_actions_init and added to.
     let actions: &[Action] = match unsafe { actions.as_ref() } {
@@ -562,7 +663,7 @@ unsafe fn spawn(
     }
     // SAFETY: the caller's promise: null, or strings ending in null.
     let environment = unsafe { environment_of(envp) };
-    match run(&path, &words, actions, command, &environment) {
+    match run(&path, &words, actions, command, &environment, level) {
         Ok(id) => {
             if !pid.is_null() {
                 // SAFETY: the caller's promise.
@@ -577,7 +678,9 @@ unsafe fn spawn(
 /// Starts the program `path` with `words` (argv, its name first) and
 /// the file actions done: its number, for waitpid, or an error number.
 /// (posix_spawn, and system and popen, which build their own actions.)
-pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8]) -> Result<c_int, c_int> {
+/// `level`: the priority it gets before its first instruction
+/// (`give_scheduling`), or None for the kernel's own, DEFAULT.
+pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<u64>) -> Result<c_int, c_int> {
     let name = words.first().cloned().unwrap_or_else(|| String::from(path));
     // The last Root action, if any: the new program's tree.
     let root = match actions.iter().rev().find_map(|action| if let Action::Root(path) = action { Some(path) } else { None }) {
@@ -592,7 +695,7 @@ pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: boo
         return Err(ENOSYS);
     }
     let standard = standard_for(actions)?;
-    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir, false)?;
+    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir, false, level)?;
     Ok(adopt(process))
 }
 
@@ -1019,6 +1122,7 @@ fn start(
     root: Option<taaj::files::File>,
     chdir: &[String],
     exec: bool,
+    level: Option<u64>,
 ) -> Result<Handle, c_int> {
     // The file, as a path from the root ("" is the root): a command is
     // a file in the root; anything else is a path from here.
@@ -1106,7 +1210,12 @@ fn start(
                 }
             };
             times.mark(5);
-            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec);
+            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some());
+            // Started stopped (ask_init's `stopped`): its priority, then let go.
+            let asked = match (asked, level) {
+                (Ok(process), Some(level)) => give_scheduling(process, level),
+                (asked, _) => asked,
+            };
             times.mark(6);
             times.say();
             asked
@@ -1120,6 +1229,61 @@ fn start(
 
 extern "C" {
     fn getenv(name: *const c_char) -> *const c_char;
+}
+
+/// A child started stopped for posix_spawn's scheduling attributes
+/// (`ask_init`'s `stopped`): given `level` - every thread of it, and
+/// those it makes - while it waits before its first instruction, then
+/// let go. So none of the program's code runs at any other priority.
+/// The handle returned is the one to wait for it by: init's, without
+/// DEBUG - closing the last handle with DEBUG to a process is what lets
+/// a process started stopped go (the kernel's debug.rs, `closed`), and
+/// libc never debugs its children.
+///
+/// Refused (EPERM: this program's ceiling, though `spawn_level` asked
+/// it first - only whoever started this program can lower it between),
+/// or the copy without DEBUG not made: the child is ended and waited
+/// for before posix_spawn returns the error - nothing of it ran, and
+/// nothing is left running. POSIX: posix_spawn then returns the error
+/// and no child is reported.
+fn give_scheduling(started: Handle, level: u64) -> Result<Handle, c_int> {
+    use abi::rights::{DUPLICATE, KILL, TRANSFER};
+    let kept = match taaj::duplicate(started, DUPLICATE | TRANSFER | KILL) {
+        Ok(kept) => kept,
+        Err(_) => {
+            end_unstarted(started, None);
+            return Err(EAGAIN);
+        }
+    };
+    match crate::sched::give_child(kept, level) {
+        0 => {
+            // Its last handle with DEBUG: the child goes on from its
+            // first instruction, at `level`.
+            let _ = taaj::close(started);
+            Ok(kept)
+        }
+        refused => {
+            end_unstarted(kept, Some(started));
+            Err(refused)
+        }
+    }
+}
+
+/// Ends a child that waits stopped before its first instruction and
+/// waits until it has ended: `process` a handle with KILL, `debug` the
+/// one with DEBUG if it is another. Killed first, then let go (`debug`
+/// closed): a killed process stopped by a debugger ends where it waits
+/// (debug.rs's `entry`), never reaching its first instruction.
+fn end_unstarted(process: Handle, debug: Option<Handle>) {
+    let _ = taaj::kill(process);
+    if let Some(debug) = debug {
+        let _ = taaj::close(debug);
+    }
+    // A signal handler can interrupt the wait (Interrupted): wait again,
+    // so posix_spawn returns only once the killed child has ended (the
+    // review of spawn-sched-1).
+    while let Err(taaj::Error::Interrupted) = taaj::object_wait(&[process]) {}
+    let _ = taaj::close(process);
 }
 
 /// What init is handed for the program in `memory` (its sealed file,
@@ -1341,6 +1505,7 @@ fn ask_init(
     environment: &[u8],
     root: Option<&taaj::files::File>,
     exec: bool,
+    stopped: bool,
 ) -> Result<Handle, c_int> {
     use abi::startup::{SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
@@ -1455,6 +1620,12 @@ fn ask_init(
     let kind = if taaj::may_log() { kind | abi::init::LOG } else { kind };
     // An exec's preparing (J57): see the ticket below.
     let kind = if exec { kind | abi::init::EXEC } else { kind };
+    // Stopped before its first instruction (abi::init::STOPPED, K262's,
+    // made for a debugger), for posix_spawn's scheduling attributes: the
+    // process handle comes back with DEBUG, `give_scheduling` sets its
+    // priority and lets it go. Never with EXEC (init refuses it: an exec
+    // is not started stopped) - no caller asks both.
+    let kind = if stopped && !exec { kind | abi::init::STOPPED } else { kind };
     // The name the process goes by (logs, listings): what it was started
     // by, at most abi::PROGRAM_NAME_MAX bytes, which the kernel holds to.
     // A longer one - a deep path: cargo runs its tests by theirs (K261) -
@@ -1602,7 +1773,7 @@ impl abi::exec::Steps for Exec<'_> {
     fn prepare(&mut self, given: Standard) -> Result<Handle, c_int> {
         // `start` sends `given` with the request, or closes it.
         let name = self.words.first().map_or(self.path, String::as_str);
-        start(self.path, name, self.words.get(1..).unwrap_or(&[]), self.command, given, self.environment, None, &[], true)
+        start(self.path, name, self.words.get(1..).unwrap_or(&[]), self.command, given, self.environment, None, &[], true, None)
     }
 
     fn exec(&mut self, prepared: Handle) -> c_int {
@@ -2119,7 +2290,7 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
                 complain(&alloc::format!("{who}: {name}: a redirection's file cannot be opened: {}\n", describe(code)));
             })
             .and_then(|standard| {
-                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false).inspect_err(|&code| {
+                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false, None).inspect_err(|&code| {
                     // system says nothing of EPERM: its -1 says it.
                     if code != EPERM || who != "system" {
                         complain(&alloc::format!("{who}: {name}: {}\n", describe(code)));

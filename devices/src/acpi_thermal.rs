@@ -16,8 +16,39 @@
 //!     run (or, without `_PR0`, their `_PS0`); below, `_OFF` (`_PS3`).
 //!     `_AC0` is the hottest, with the most cooling.
 //!
+//! Variable-speed fans (ACPI 4.0's fan device, ACPI 6.5 11.3; fan-speed-1):
+//! a fan with `_FSL` and either `_FPS` (its performance states) or
+//! `_FIF`'s fine grain control is driven by speed, not only on and off.
+//! The active levels that list it are mapped onto its speeds: the
+//! hottest of them that is on runs it fastest, each cooler one slower,
+//! and below the coolest it runs at its slowest state (or 0 % with fine
+//! grain control) - `FanSpeeds::level` says how. `_FST` is read after
+//! each change, for the speed it really runs at. A fan without them is
+//! switched on and off as before.
+//!
+//! A fan listed by several zones (fan-shared-1): each zone's policy says
+//! what it wants of the fan, with its own hysteresis; the fan runs as
+//! the most demanding of them asks (`Demands`) - on while any wants it
+//! on, at the fastest speed any asks for - so a cool zone never switches
+//! off what a hot one needs. A power resource shared by several fans is
+//! counted the same way (`PowerHolders`): `_OFF` only when no fan still
+//! needs it, as ACPI's power resources are meant to be used.
+//!
 //! Each trip has a hysteresis of `HYSTERESIS` (2 K) on the way down, so
 //! a fan at its threshold does not switch on and off every reading.
+//!
+//! How often a zone is read (thermal-notify-1): its `_TZP`, in tenths of
+//! a second, bounded to `POLL_MIN_S`..`POLL_MAX_S`; `_TZP` 0 says "I
+//! notify, do not poll" - still read every `POLL_SAFETY_S`, as firmware
+//! that forgets a Notify is common and a missed critical trip is not
+//! a risk worth taking; no `_TZP`, every `POLL_DEFAULT_S` (as before).
+//! A `Notify (zone, 0x80/0x81/0x82)` reads it at once (`acpi_notify`).
+//!
+//! The passive formula (ACPI 6.5, 11.1.5.1): while passive cooling is on,
+//! every `_TSP` tenths of a second, the performance to take away is
+//! ΔP[%] = `_TC1` × (Tn − Tn−1) + `_TC2` × (Tn − `_PSV`), temperatures in
+//! kelvin. With ACPI's tenths of a kelvin the same sum is in tenths of a
+//! percent - `Passive` keeps the cap in those, so no division is lost.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,6 +59,19 @@ use aml::{Host, Interpreter, Object};
 pub const HYSTERESIS: u64 = 20;
 /// The most active-cooling levels ACPI has.
 pub const ACTIVE_LEVELS: usize = 10;
+/// A zone with no `_TZP`: read every 2 s (thermal-1's rate, kept).
+pub const POLL_DEFAULT_S: u64 = 2;
+/// `_TZP` bounded: never more often than once a second (each read runs
+/// the firmware's AML, often through the EC), never less than once a
+/// minute (a zone heats faster than that).
+pub const POLL_MIN_S: u64 = 1;
+pub const POLL_MAX_S: u64 = 60;
+/// `_TZP` 0 ("notified, not polled"): read every 30 s all the same.
+pub const POLL_SAFETY_S: u64 = 30;
+/// The lowest performance cap the passive formula may reach, in percent:
+/// a CPU held at nothing would never finish what heats it, nor cool it
+/// by finishing.
+pub const PASSIVE_FLOOR: u64 = 10;
 
 /// One thermal zone, as read.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -40,6 +84,124 @@ pub struct Zone {
     pub passive: Option<u64>,
     /// (`_ACx`'s trip, `_ALx`'s devices), x from 0.
     pub active: Vec<(u64, Vec<String>)>,
+    /// `_TZP`: how often to read it, in tenths of a second (0: it
+    /// notifies instead) - thermal-notify-1.
+    pub polling: Option<u64>,
+    /// `_TC1`, `_TC2`: the passive formula's constants.
+    pub tc1: Option<u64>,
+    pub tc2: Option<u64>,
+    /// `_TSP`: the passive formula's sampling period, tenths of a second.
+    pub sample: Option<u64>,
+}
+
+impl Zone {
+    /// How many ticks (of `per_second` a second) until this zone is read
+    /// again: its `_TZP` bounded, the safety poll for `_TZP` 0, the
+    /// default without one; while `slowed`, at most its `_TSP` (bounded
+    /// the same), so a read is there at each of the passive formula's
+    /// samples - which are taken only every `_TSP` (`Passive::sample`),
+    /// however often the zone is read.
+    pub fn period(&self, slowed: bool, per_second: u64) -> u64 {
+        let poll = match self.polling {
+            None => POLL_DEFAULT_S * per_second,
+            Some(0) => POLL_SAFETY_S * per_second,
+            Some(tenths) => bounded_ticks(tenths, per_second),
+        };
+        match self.sample_ticks(per_second) {
+            Some(sample) if slowed => poll.min(sample),
+            _ => poll,
+        }
+    }
+
+    /// The passive formula's sampling period in ticks: `_TSP` bounded as
+    /// `_TZP` is - None without `_TSP` (or 0), `_TC1` or `_TC2`.
+    pub fn sample_ticks(&self, per_second: u64) -> Option<u64> {
+        match self.sample {
+            Some(tenths) if tenths > 0 && self.tc1.is_some() && self.tc2.is_some() => Some(bounded_ticks(tenths, per_second)),
+            _ => None,
+        }
+    }
+
+    /// What `period` follows, said: "read every 10 s (_TZP)". The exact
+    /// period, tenths and all, as `period` reads it (a review of
+    /// thermal-notify-1: it used to say whole seconds - "every 1 s" for
+    /// a `_TZP` of 15, read every 1.5 s).
+    pub fn period_text(&self) -> String {
+        match self.polling {
+            None => alloc::format!("read every {POLL_DEFAULT_S} s (no _TZP)"),
+            Some(0) => alloc::format!("notified (_TZP 0), read every {POLL_SAFETY_S} s all the same"),
+            Some(tenths) => {
+                let used = tenths.clamp(POLL_MIN_S * 10, POLL_MAX_S * 10);
+                let s = if used % 10 == 0 { alloc::format!("{}", used / 10) } else { alloc::format!("{}.{}", used / 10, used % 10) };
+                if used == tenths {
+                    alloc::format!("read every {s} s (_TZP {tenths})")
+                } else {
+                    alloc::format!("read every {s} s (_TZP {tenths}, bounded to {POLL_MIN_S}-{POLL_MAX_S} s)")
+                }
+            }
+        }
+    }
+}
+
+/// `tenths` of a second in ticks of `per_second` a second, bounded to
+/// POLL_MIN_S..POLL_MAX_S - `_TZP` and `_TSP` alike.
+fn bounded_ticks(tenths: u64, per_second: u64) -> u64 {
+    (tenths.saturating_mul(per_second) / 10).clamp(POLL_MIN_S * per_second, POLL_MAX_S * per_second)
+}
+
+/// The passive formula's state for one zone (thermal-notify-1): the
+/// performance cap, in tenths of a percent, and the last temperature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Passive {
+    cap: i64,
+    last: Option<u64>,
+    /// When the next sample is due (ticks): ACPI defines the formula per
+    /// `_TSP`, so reads in between - a short `_TZP`, a Notify - take none.
+    next: Option<u64>,
+}
+
+impl Default for Passive {
+    fn default() -> Self {
+        Passive { cap: 1000, last: None, next: None }
+    }
+}
+
+impl Passive {
+    /// One sample at temperature `t` (tenths of a kelvin) against `_PSV`
+    /// `psv` with constants `tc1`, `tc2`: the cap moved by ΔP and
+    /// bounded to PASSIVE_FLOOR..100 %. The new cap in whole percent.
+    /// The first sample has no Tn−1: only `_TC2`'s term counts.
+    pub fn step(&mut self, t: u64, psv: u64, tc1: u64, tc2: u64) -> u64 {
+        // Firmware's integers are 64 bits: anything past i64 is taken as
+        // i64's most (never wrapped to a negative, which would undo the
+        // cap where the firmware asked for more).
+        let wide = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let t_now = wide(t);
+        let last = self.last.map_or(t_now, wide);
+        let delta = wide(tc1).saturating_mul(t_now.saturating_sub(last)).saturating_add(wide(tc2).saturating_mul(t_now.saturating_sub(wide(psv))));
+        self.cap = self.cap.saturating_sub(delta).clamp(PASSIVE_FLOOR as i64 * 10, 1000);
+        self.last = Some(t);
+        self.percent()
+    }
+
+    /// A read of the zone at `now` (ticks): a sample - `step` - only if
+    /// `every` ticks (`_TSP`, `Zone::sample_ticks`) have passed since the
+    /// last one, else None and nothing moves. Tn−1 is the last sample's
+    /// temperature, not the last read's. (A review of thermal-notify-1:
+    /// it stepped at every read, so a `_TZP` of 1 s with a `_TSP` of 10 s
+    /// counted `_TC2`'s term ten times over, and Notifys added more.)
+    pub fn sample(&mut self, now: u64, every: u64, t: u64, psv: u64, tc1: u64, tc2: u64) -> Option<u64> {
+        if self.next.is_some_and(|next| now < next) {
+            return None;
+        }
+        self.next = Some(now.saturating_add(every.max(1)));
+        Some(self.step(t, psv, tc1, tc2))
+    }
+
+    /// The cap now, in whole percent (rounded down).
+    pub fn percent(&self) -> u64 {
+        (self.cap / 10) as u64
+    }
 }
 
 /// Every thermal zone's path in the namespace.
@@ -47,7 +209,7 @@ pub fn zones(aml: &Interpreter) -> Vec<String> {
     aml.names().filter(|(_, object)| matches!(object, Object::ThermalZone)).map(|(path, _)| path.clone()).collect()
 }
 
-fn integer(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<u64> {
+pub(crate) fn integer(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<u64> {
     match aml.evaluate(path, &[], host) {
         Ok(Object::Integer(v)) => Some(v),
         _ => None,
@@ -55,7 +217,7 @@ fn integer(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<u64
 }
 
 /// A package of names (`_ALx`, `_PR0`): the paths in it.
-fn names(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Vec<String> {
+pub(crate) fn names(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Vec<String> {
     match aml.evaluate(path, &[], host) {
         Ok(Object::Package(items)) => items
             .into_iter()
@@ -78,13 +240,18 @@ pub fn read(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Zone {
     let critical = at("_CRT");
     let hot = at("_HOT");
     let passive = at("_PSV");
+    // Not `sane`: _TZP 0 means something, and these are no temperatures.
+    let polling = integer(aml, &alloc::format!("{path}._TZP"), host);
+    let tc1 = integer(aml, &alloc::format!("{path}._TC1"), host);
+    let tc2 = integer(aml, &alloc::format!("{path}._TC2"), host);
+    let sample = integer(aml, &alloc::format!("{path}._TSP"), host);
     let mut active = Vec::new();
     for x in 0..ACTIVE_LEVELS {
         let Some(trip) = sane(integer(aml, &alloc::format!("{path}._AC{x}"), host)) else { break };
         let fans = names(aml, &alloc::format!("{path}._AL{x}"), host);
         active.push((trip, fans));
     }
-    Zone { path: path.into(), temperature, critical, hot, passive, active }
+    Zone { path: path.into(), temperature, critical, hot, passive, active, polling, tc1, tc2, sample }
 }
 
 /// Tenths of a kelvin as degrees Celsius, to one decimal: "45.0".
@@ -102,6 +269,11 @@ pub enum Action {
     Slow(bool),
     /// A cooling device on or off.
     Fan(String, bool),
+    /// A variable-speed fan (fan-speed-1, `Policy::variable`): the
+    /// hottest of its levels that is on, as (its rank among the levels
+    /// that list it, 0 the hottest; how many levels list it) - or None,
+    /// none on. `FanSpeeds::level` turns it into `_FSL`'s argument.
+    FanSpeed(String, Option<(usize, usize)>),
 }
 
 /// What has been done so far, per zone: the policy's memory.
@@ -113,6 +285,12 @@ pub struct Policy {
     pub switching_off: bool,
     /// Each cooling device as last set: only changes are acted on.
     pub fans: Vec<(String, bool)>,
+    /// The devices driven by speed, not on and off (fan-speed-1): those
+    /// whose `read_fan_speeds` said how. Set by the caller before the
+    /// first step.
+    pub variable: Vec<String>,
+    /// Each variable-speed fan's demand as last said (`Action::FanSpeed`).
+    pub speeds: Vec<(String, Option<(usize, usize)>)>,
 }
 
 impl Policy {
@@ -153,6 +331,21 @@ impl Policy {
             }
         }
         for (fan, on) in wanted {
+            if self.variable.contains(&fan) {
+                let demand = fan_demand(&zone.active, &self.active_on, &fan);
+                match self.speeds.iter_mut().find(|(f, _)| *f == fan) {
+                    Some(known) if known.1 == demand => {}
+                    Some(known) => {
+                        known.1 = demand;
+                        out.push(Action::FanSpeed(fan, demand));
+                    }
+                    None => {
+                        self.speeds.push((fan.clone(), demand));
+                        out.push(Action::FanSpeed(fan, demand));
+                    }
+                }
+                continue;
+            }
             match self.fans.iter_mut().find(|(f, _)| *f == fan) {
                 Some(known) if known.1 == on => {}
                 Some(known) => {
@@ -169,10 +362,113 @@ impl Policy {
     }
 }
 
+/// Fan `fan`'s demand in `active` given which levels are on: the hottest
+/// level listing it that is on, as its rank among the levels listing it
+/// (0 the hottest) and how many list it; None if none of them is on.
+fn fan_demand(active: &[(u64, Vec<String>)], on: &[bool], fan: &String) -> Option<(usize, usize)> {
+    // `active` is hottest first (_AC0 first), so the order of the levels
+    // that list the fan is already hottest first.
+    let listing: Vec<usize> = active.iter().enumerate().filter(|(_, (_, fans))| fans.contains(fan)).map(|(x, _)| x).collect();
+    let rank = listing.iter().position(|&x| on.get(x).copied().unwrap_or(false))?;
+    Some((rank, listing.len()))
+}
+
+/// Which fans hold each power resource on (fan-shared-1): ACPI's power
+/// resources (chapter 7) are shared, and the OS counts their users - one
+/// is on while any device that needs it is on, and only the last one
+/// off runs its `_OFF`. Without the count, two fans sharing a resource (one `_PR0`
+/// package naming the same `PFAN`) fight: one switched off runs
+/// `PFAN._OFF` and stops the other, still wanted on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PowerHolders {
+    /// (resource, the holders keeping it on): the fans power drives
+    /// (fan-shared-1), and since devpower-3 every other device with
+    /// `_PR0`/`_PR3`/`_PRW` power resources (`acpi_power`), each by its
+    /// ACPI path - one count for all, so a resource a fan and a device
+    /// share goes off only when neither needs it (ACPI 6.5 7.2: a power
+    /// resource is off only when no device that references it is in a
+    /// state needing it).
+    held: Vec<(String, Vec<String>)>,
+}
+
+impl PowerHolders {
+    /// Device `device` now needs `resource` on (`on`) or no longer does;
+    /// None if the resource's `_ON` / `_OFF` is to be run, or Some(another
+    /// device that holds it on) if not: on already for it, or kept on for
+    /// it. A device switched off that never held the resource still runs
+    /// `_OFF` when nobody else holds it (the first reading's "off", as
+    /// firmware left it unknown). Call `hold` after an `_ON` that ran
+    /// well, or for one skipped as on already.
+    pub fn other_holder(&mut self, resource: &str, device: &str, on: bool) -> Option<String> {
+        let index = self.held.iter().position(|(r, _)| r == resource);
+        if !on {
+            if let Some(i) = index {
+                self.held[i].1.retain(|d| d != device);
+            }
+        }
+        index.and_then(|i| self.held[i].1.iter().find(|d| *d != device).cloned())
+    }
+
+    /// Records `device` holding `resource` on (its `_ON` run, or on
+    /// already for another).
+    pub fn hold(&mut self, resource: &str, device: &str) {
+        match self.held.iter_mut().find(|(r, _)| r == resource) {
+            Some((_, devices)) if devices.iter().any(|d| d == device) => {}
+            Some((_, devices)) => devices.push(device.into()),
+            None => self.held.push((resource.into(), alloc::vec![device.into()])),
+        }
+    }
+
+    /// Whether `device` holds any resource on.
+    pub fn holds(&self, device: &str) -> bool {
+        self.held.iter().any(|(_, devices)| devices.iter().any(|d| d == device))
+    }
+
+    /// The resources `holder` holds on (devpower-3).
+    pub fn held_by(&self, holder: &str) -> Vec<String> {
+        self.held.iter().filter(|(_, holders)| holders.iter().any(|h| h == holder)).map(|(r, _)| r.clone()).collect()
+    }
+
+    /// `holder` no longer needs `resource` (devpower-3): true if it held
+    /// it and nobody else does now - its `_OFF` is to be run. Unlike
+    /// `other_holder`'s "off" for a fan, a holder that never held the
+    /// resource turns nothing off: a device's hold is taken only from a
+    /// state that was read (`acpi_power::hold_at_start`) or switched.
+    pub fn release(&mut self, resource: &str, holder: &str) -> bool {
+        let Some((_, holders)) = self.held.iter_mut().find(|(r, _)| r == resource) else { return false };
+        let before = holders.len();
+        holders.retain(|h| h != holder);
+        before != holders.len() && holders.is_empty()
+    }
+
+    /// After a wake (fan-shared-2): every resource some device holds put
+    /// back on - its `_ON` run where its `_STA` does not say on (or
+    /// cannot be read). S3 takes the power from everything, resources
+    /// too, whatever the count said; ACPI 6.5 7.2 and 16.1 leave it to
+    /// the OS to bring back those that were on, and only those: a
+    /// resource nobody holds stays as the wake left it, so a fan that
+    /// was off is not started by the wake. The holders themselves are
+    /// unchanged - they held it before the sleep and still do. Gives
+    /// each `_ON` run, with its error if it failed.
+    pub fn restore(&self, aml: &mut Interpreter, host: &mut dyn Host) -> Vec<(String, Option<aml::Error>)> {
+        let mut ran = Vec::new();
+        for (resource, devices) in &self.held {
+            if devices.is_empty() || integer(aml, &alloc::format!("{resource}._STA"), host).is_some_and(|s| s & 1 != 0) {
+                continue;
+            }
+            let path = alloc::format!("{resource}._ON_");
+            let result = aml.evaluate(&path, &[], host);
+            ran.push((path, result.err()));
+        }
+        ran
+    }
+}
+
 /// Switches cooling device `device` on or off: its `_PR0` power
 /// resources' `_ON` or `_OFF`, or without them its `_PS0` / `_PS3`.
-/// Ok(what was run), or the AML's error.
-pub fn set_fan(aml: &mut Interpreter, device: &str, on: bool, host: &mut dyn Host) -> Result<String, aml::Error> {
+/// A resource another device holds on (`holders`, fan-shared-1) is left
+/// as it is and said so. Ok(what was run), or the AML's error.
+pub fn set_fan(aml: &mut Interpreter, device: &str, on: bool, holders: &mut PowerHolders, host: &mut dyn Host) -> Result<String, aml::Error> {
     let resources = names(aml, &alloc::format!("{device}._PR0"), host);
     let method = if on { "_ON_" } else { "_OFF" };
     if resources.is_empty() {
@@ -182,10 +478,22 @@ pub fn set_fan(aml: &mut Interpreter, device: &str, on: bool, host: &mut dyn Hos
     }
     let mut ran = String::new();
     for resource in resources {
-        let path = alloc::format!("{resource}.{method}");
-        aml.evaluate(&path, &[], host)?;
         if !ran.is_empty() {
             ran.push_str(", ");
+        }
+        if let Some(other) = holders.other_holder(&resource, device, on) {
+            if on {
+                holders.hold(&resource, device);
+                ran.push_str(&alloc::format!("{resource} on already, for {other}"));
+            } else {
+                ran.push_str(&alloc::format!("{resource} kept on, for {other}"));
+            }
+            continue;
+        }
+        let path = alloc::format!("{resource}.{method}");
+        aml.evaluate(&path, &[], host)?;
+        if on {
+            holders.hold(&resource, device);
         }
         ran.push_str(&path);
     }
@@ -204,6 +512,273 @@ pub fn fan_on(aml: &mut Interpreter, device: &str, host: &mut dyn Host) -> Optio
         all &= integer(aml, &alloc::format!("{resource}._STA"), host)? & 1 != 0;
     }
     Some(all)
+}
+
+/// One of a fan's performance states (`_FPS`, ACPI 6.5 11.3.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanState {
+    /// What `_FSL` is given for it.
+    pub control: u64,
+    /// The active level it goes with (`_ACx`'s x), or 0xFFFFFFFF: none.
+    pub trip: u64,
+    pub rpm: u64,
+    /// Tenths of a decibel, and milliwatts.
+    pub noise: u64,
+    pub milliwatts: u64,
+}
+
+/// How a variable-speed fan is driven (fan-speed-1): `_FIF` and `_FPS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanSpeeds {
+    /// `_FIF`'s fine grain control: `_FSL` takes a percent, 0..=100.
+    pub fine_grain: bool,
+    /// `_FIF`'s step size in percent (the specification's 1..=9; 1
+    /// without `_FIF`): the percents `_FSL` is given are multiples of it.
+    pub step: u64,
+    /// `_FPS`'s states, slowest first (sorted: firmware lists them in
+    /// any order).
+    pub states: Vec<FanState>,
+}
+
+impl FanSpeeds {
+    /// `_FSL`'s argument for `demand` (`Action::FanSpeed`'s): rank r of n
+    /// levels on, or None.
+    ///   - Fine grain: None is 0 %; else 100 × (n − r) / n, rounded up to
+    ///     a multiple of the step, at most 100 - one level: 100 %; three:
+    ///     100, 67 (→ 68 with a step of 2), 34.
+    ///   - States (S of them, slowest first): None is the slowest; else
+    ///     state ⌈(n − r) × (S − 1) / n⌉ - the hottest level always the
+    ///     fastest state, the coolest the slowest above the "off" one;
+    ///     with fewer states than levels several levels share one. One
+    ///     state only: that one, whatever the demand.
+    pub fn level(&self, demand: Option<(usize, usize)>) -> u64 {
+        self.control(self.speed(demand))
+    }
+
+    /// How fast `demand` runs the fan, comparable across zones
+    /// (fan-shared-1: two zones with different numbers of levels listing
+    /// the same fan): None for no level on; else, with fine grain
+    /// control, the percent `level` gives; with states, the index of the
+    /// state (slowest 0). A higher one is never slower. A demand that
+    /// is no rank (r ≥ n, which the policy never gives) is the slowest
+    /// speed, on.
+    pub fn speed(&self, demand: Option<(usize, usize)>) -> Option<u64> {
+        let (r, n) = demand?;
+        if r >= n {
+            return Some(0);
+        }
+        if self.fine_grain {
+            let percent = (100 * (n - r) as u64).div_ceil(n as u64);
+            let step = self.step.max(1);
+            return Some((percent.div_ceil(step) * step).min(100));
+        }
+        let s = (self.states.len() as u64).saturating_sub(1);
+        Some((((n - r) as u64) * s).div_ceil(n as u64).min(s))
+    }
+
+    /// `_FSL`'s argument for a `speed`: the percent itself (None 0 %),
+    /// or that state's control (None the slowest).
+    pub fn control(&self, speed: Option<u64>) -> u64 {
+        if self.fine_grain {
+            return speed.unwrap_or(0);
+        }
+        let Some(last) = self.states.len().checked_sub(1) else { return 0 };
+        self.states[speed.map_or(0, |i| (i as usize).min(last))].control
+    }
+
+    /// The speed in RPM the state `_FSL` was given `control` for runs at,
+    /// if it is one of `_FPS`'s.
+    pub fn rpm(&self, control: u64) -> Option<u64> {
+        self.states.iter().find(|s| s.control == control).map(|s| s.rpm)
+    }
+}
+
+/// What the zones listing one fan want of it (fan-shared-1). Each
+/// zone's policy keeps its own hysteresis and says only its changes
+/// (`Action::Fan`, `Action::FanSpeed`); here they are put together: the
+/// fan runs at the highest any zone asks for. A device in several
+/// zones' `_ALx` lists is the OS's to arbitrate, and the only safe
+/// answer is the most cooling: a zone cooled must not stop a fan
+/// another still needs - driving the fan by each zone in turn left it
+/// as the last zone read said, and a hot zone beside a cool one switched
+/// it on and off at every look.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Demands {
+    /// Per zone, in the order they first spoke: (its path; what it wants
+    /// - None off, Some(speed) on: 0 for an on/off fan, `FanSpeeds::speed`
+    /// for a variable one; its temperature when it said so).
+    zones: Vec<(String, Option<u64>, u64)>,
+}
+
+impl Demands {
+    /// Zone `zone` (at `t`, tenths of a kelvin) now wants `want`.
+    pub fn set(&mut self, zone: &str, want: Option<u64>, t: u64) {
+        match self.zones.iter_mut().find(|(z, _, _)| z == zone) {
+            Some(entry) => (entry.1, entry.2) = (want, t),
+            None => self.zones.push((zone.into(), want, t)),
+        }
+    }
+
+    /// What the fan is to do: the highest want (None below Some(0)), and
+    /// the zone that set it with its temperature - `current` (the zone
+    /// just read) where it is among those at the highest, so one zone
+    /// alone is always named as before; else the first of them. None
+    /// before any zone has spoken.
+    pub fn result(&self, current: &str) -> Option<(Option<u64>, &str, u64)> {
+        let highest = self.zones.iter().map(|(_, want, _)| *want).max()?;
+        let at = |(zone, want, _): &&(String, Option<u64>, u64)| *want == highest && zone == current;
+        let entry = self.zones.iter().find(at).or_else(|| self.zones.iter().find(|(_, want, _)| *want == highest))?;
+        Some((highest, entry.0.as_str(), entry.2))
+    }
+}
+
+/// How many reads in a row a zone's `_TMP` may fail before that is said
+/// (fan-shared-2).
+pub const STALE_READS: u32 = 3;
+
+/// A zone's temperature gone stale (fan-shared-2): `_TMP` failing read
+/// after read, after it had answered. What its policy last asked of its
+/// fans stays in their `Demands` - a zone with no temperature is not
+/// taken to be cool. Failing safe is cooling: a fan it held on stays on
+/// (and, shared, runs as fast as that zone last asked), and nothing is
+/// switched on its account either, since nothing new is known. That is
+/// what thermal-1 did with one zone (nothing is done without a
+/// temperature), and what Linux's thermal core does when a zone's
+/// temperature cannot be read (the cooling devices left as they are).
+/// Dropping the zone's demand instead would let a sensor that stopped
+/// answering in a hot moment switch off the fan cooling it. Here only
+/// the mark is kept, so that it is said once, and said again when the
+/// zone answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Staleness {
+    /// It has answered at least once: a zone that never did is said by
+    /// thermal-1's own line ("its temperature cannot be read").
+    answered: bool,
+    /// Failed reads in a row.
+    misses: u32,
+    /// Said stale, not yet said back.
+    stale: bool,
+}
+
+/// What a read changed (`Staleness::read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stale {
+    /// No temperature for this many reads in a row: its fans kept.
+    Gone(u32),
+    /// It answers again, after `Gone`.
+    Back,
+}
+
+impl Staleness {
+    /// One read of the zone's `_TMP`, `answered` or not: Some when that
+    /// is to be said - the `STALE_READS`th failure in a row, once, or the
+    /// first answer after it.
+    pub fn read(&mut self, answered: bool) -> Option<Stale> {
+        if answered {
+            self.answered = true;
+            self.misses = 0;
+            return core::mem::take(&mut self.stale).then_some(Stale::Back);
+        }
+        if !self.answered {
+            return None;
+        }
+        self.misses = self.misses.saturating_add(1);
+        if self.misses == STALE_READS {
+            self.stale = true;
+            return Some(Stale::Gone(STALE_READS));
+        }
+        None
+    }
+
+    /// Whether it is stale now: said gone, not yet back.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+}
+
+/// The integers of package `object`, or None if it is no package, has
+/// not exactly `count` items, or any of them is no integer: the fan
+/// packages of revision 0 have fixed sizes, and one of another size is
+/// a firmware this code does not understand.
+fn integers(object: &Object, count: usize) -> Option<Vec<u64>> {
+    let Object::Package(items) = object else { return None };
+    if items.len() != count {
+        return None;
+    }
+    items.iter().map(|item| if let Object::Integer(v) = item { Some(*v) } else { None }).collect()
+}
+
+/// Fan `device` as a variable-speed fan (fan-speed-1): None if it has no
+/// `_FSL` method (switched on and off, as before); Some(Err(why)) if it
+/// has one but what goes with it is missing or wrong - then also
+/// switched on and off, and the reason logged.
+pub fn read_fan_speeds(aml: &mut Interpreter, device: &str, host: &mut dyn Host) -> Option<Result<FanSpeeds, String>> {
+    if !matches!(aml.get(&alloc::format!("{device}._FSL")), Some(Object::Method(_))) {
+        return None;
+    }
+    let present = |aml: &Interpreter, name: &str| aml.get(&alloc::format!("{device}.{name}")).is_some();
+    // _FIF: Package { Revision, FineGrainControl, StepSize, LowSpeedNotificationSupport }.
+    let (fine_grain, step) = if present(aml, "_FIF") {
+        match aml.evaluate(&alloc::format!("{device}._FIF"), &[], host) {
+            Ok(object) => match integers(&object, 4) {
+                // Revision 0 is the only one there is (ACPI 6.5 11.3.1).
+                Some(words) if words[0] != 0 => return Some(Err(alloc::format!("_FIF revision {} unknown", words[0]))),
+                Some(words) => (words[1] != 0, words[2].clamp(1, 9)),
+                None => return Some(Err("_FIF is not a package of four integers".into())),
+            },
+            Err(error) => return Some(Err(alloc::format!("_FIF: {error:?}"))),
+        }
+    } else {
+        (false, 1)
+    };
+    // _FPS: Package { Revision, Package { Control, TripPoint, Speed, NoiseLevel, Power }, ... }.
+    let mut states = Vec::new();
+    if present(aml, "_FPS") {
+        let items = match aml.evaluate(&alloc::format!("{device}._FPS"), &[], host) {
+            Ok(Object::Package(items)) => items,
+            Ok(_) => return Some(Err("_FPS is not a package".into())),
+            Err(error) => return Some(Err(alloc::format!("_FPS: {error:?}"))),
+        };
+        // The revision first: 0, the only one there is (ACPI 6.5
+        // 11.3.3). Another, or none, and the states' layout is not known:
+        // the fan is better switched on and off than given wrong levels.
+        match items.first() {
+            Some(Object::Integer(0)) => {}
+            Some(Object::Integer(r)) => return Some(Err(alloc::format!("_FPS revision {r} unknown"))),
+            _ => return Some(Err("_FPS has no revision".into())),
+        }
+        for item in &items[1..] {
+            let Some(w) = integers(item, 5) else { return Some(Err("an _FPS state is not five integers".into())) };
+            states.push(FanState { control: w[0], trip: w[1], rpm: w[2], noise: w[3], milliwatts: w[4] });
+        }
+        states.sort_by_key(|s| (s.rpm, s.control));
+    }
+    if !fine_grain && states.is_empty() {
+        return Some(Err("_FSL without _FPS's states or _FIF's fine grain control".into()));
+    }
+    Some(Ok(FanSpeeds { fine_grain, step, states }))
+}
+
+/// Sets fan `device`'s speed: `_FSL (level)`.
+pub fn set_fan_level(aml: &mut Interpreter, device: &str, level: u64, host: &mut dyn Host) -> Result<(), aml::Error> {
+    aml.evaluate(&alloc::format!("{device}._FSL"), &[Object::Integer(level)], host).map(|_| ())
+}
+
+/// Fan `device`'s `_FST`: (the control it runs at, its speed in RPM -
+/// None where it does not know, 0xFFFFFFFF), or None if it does not say.
+pub fn fan_status(aml: &mut Interpreter, device: &str, host: &mut dyn Host) -> Option<(u64, Option<u64>)> {
+    if aml.get(&alloc::format!("{device}._FST")).is_none() {
+        return None;
+    }
+    let object = aml.evaluate(&alloc::format!("{device}._FST"), &[], host).ok()?;
+    let words = integers(&object, 3)?;
+    Some((words[1], (words[2] != 0xFFFF_FFFF).then_some(words[2])))
+}
+
+/// Whether `device` can be powered on at all (`_PR0` or `_PS0`): a
+/// variable-speed fan is put in D0 before its speed is set.
+pub fn fan_powered(aml: &Interpreter, device: &str) -> bool {
+    aml.get(&alloc::format!("{device}._PR0")).is_some() || aml.get(&alloc::format!("{device}._PS0")).is_some()
 }
 
 #[cfg(test)]
@@ -250,16 +825,17 @@ mod tests {
     fn the_fan_is_switched_through_its_power_resource() {
         let mut aml = loaded(WARM);
         assert_eq!(fan_on(&mut aml, "\\_SB_.FAN0", &mut Nothing), Some(false));
-        assert_eq!(set_fan(&mut aml, "\\_SB_.FAN0", true, &mut Nothing).as_deref(), Ok("\\_SB_.PFAN._ON_"));
+        let holders = &mut PowerHolders::default();
+        assert_eq!(set_fan(&mut aml, "\\_SB_.FAN0", true, holders, &mut Nothing).as_deref(), Ok("\\_SB_.PFAN._ON_"));
         assert_eq!(fan_on(&mut aml, "\\_SB_.FAN0", &mut Nothing), Some(true));
-        set_fan(&mut aml, "\\_SB_.FAN0", false, &mut Nothing).unwrap();
+        set_fan(&mut aml, "\\_SB_.FAN0", false, holders, &mut Nothing).unwrap();
         assert_eq!(fan_on(&mut aml, "\\_SB_.FAN0", &mut Nothing), Some(false));
     }
 
     #[test]
     fn the_policy_cools_slows_and_switches_off() {
         let fan = String::from("\\_SB_.FAN0");
-        let mut zone = Zone { path: "z".into(), temperature: Some(2932), critical: Some(3732), hot: None, passive: Some(3332), active: std::vec![(3132, std::vec![fan.clone()])] };
+        let mut zone = Zone { path: "z".into(), temperature: Some(2932), critical: Some(3732), hot: None, passive: Some(3332), active: std::vec![(3132, std::vec![fan.clone()])], ..Default::default() };
         let mut p = Policy::default();
         // 20 °C: the fan said off (the first reading says each device).
         assert_eq!(p.step(&zone), [Action::Fan(fan.clone(), false)]);
@@ -280,6 +856,101 @@ mod tests {
         assert_eq!(p.step(&zone), [Action::Slow(true), Action::Fan(fan.clone(), true)], "switching off once; then cooling while it goes");
         zone.temperature = None;
         assert!(p.step(&zone).is_empty());
+    }
+
+    #[test]
+    fn a_zone_is_read_as_often_as_its_tzp_says_within_bounds() {
+        let tps = 100;
+        let mut zone = Zone::default();
+        assert_eq!(zone.period(false, tps), 200, "no _TZP: every 2 s, as before");
+        zone.polling = Some(0);
+        assert_eq!(zone.period(false, tps), 3000, "notified: still every 30 s");
+        zone.polling = Some(100);
+        assert_eq!(zone.period(false, tps), 1000, "_TZP 100: 10 s");
+        zone.polling = Some(3);
+        assert_eq!(zone.period(false, tps), 100, "0.3 s: at most once a second");
+        zone.polling = Some(9000);
+        assert_eq!(zone.period(false, tps), 6000, "15 minutes: at least once a minute");
+        zone.polling = Some(u64::MAX);
+        assert_eq!(zone.period(false, tps), 6000, "no overflow");
+        assert_eq!(zone.period_text(), "read every 60 s (_TZP 18446744073709551615, bounded to 1-60 s)");
+        zone.polling = Some(100);
+        assert_eq!(zone.period_text(), "read every 10 s (_TZP 100)");
+        // What is said is what is read, tenths and all (the review: a
+        // _TZP of 15 was said as 1 s and read every 1.5 s).
+        zone.polling = Some(15);
+        assert_eq!(zone.period(false, tps), 150);
+        assert_eq!(zone.period_text(), "read every 1.5 s (_TZP 15)");
+        zone.polling = Some(3);
+        assert_eq!(zone.period(false, tps), 100);
+        assert_eq!(zone.period_text(), "read every 1 s (_TZP 3, bounded to 1-60 s)");
+        zone.polling = Some(100);
+        // Passive cooling on, with the formula's constants: _TSP's period.
+        zone.sample = Some(50);
+        assert_eq!(zone.period(false, tps), 1000, "not slowed: _TSP does not count");
+        assert_eq!(zone.period(true, tps), 1000, "no _TC1/_TC2: no formula to sample");
+        zone.tc1 = Some(4);
+        zone.tc2 = Some(3);
+        assert_eq!(zone.period(true, tps), 500, "slowed: every _TSP (5 s)");
+        zone.sample = Some(0);
+        assert_eq!(zone.period(true, tps), 1000, "_TSP 0: the zone's own period");
+    }
+
+    #[test]
+    fn the_passive_formula_moves_the_cap_by_its_two_terms() {
+        // Worked by hand (ACPI 11.1.5.1): _TC1 4, _TC2 3, _PSV 90.0 °C
+        // (3632). Temperatures in tenths of a kelvin give ΔP in tenths of
+        // a percent.
+        let (tc1, tc2, psv) = (4, 3, 3632);
+        let mut p = Passive::default();
+        assert_eq!(p.percent(), 100);
+        // 92.0 °C, the first sample: only _TC2's term, 3 × 20 = 60 (6 %).
+        assert_eq!(p.step(3652, psv, tc1, tc2), 94);
+        // 93.0 °C: 4 × 10 + 3 × 30 = 130 (13 %): 94.0 - 13.0 = 81.0.
+        assert_eq!(p.step(3662, psv, tc1, tc2), 81);
+        // 92.5 °C, cooling: 4 × −5 + 3 × 25 = 55 (5.5 %): 75.5 -> 75.
+        assert_eq!(p.step(3657, psv, tc1, tc2), 75);
+        // 88.0 °C, under _PSV and falling: 4 × −45 + 3 × −20 = −240:
+        // +24.0 %, 99.5 -> 99.
+        assert_eq!(p.step(3612, psv, tc1, tc2), 99);
+        // Still 88.0 °C: 3 × −20 = −60, 105.5 - bounded to 100.
+        assert_eq!(p.step(3612, psv, tc1, tc2), 100);
+        // Far over: bounded below at the floor, never 0.
+        assert_eq!(p.step(4500, psv, tc1, tc2), PASSIVE_FLOOR);
+        assert_eq!(p.step(u64::MAX / 4, psv, u64::MAX, u64::MAX), PASSIVE_FLOOR, "no overflow");
+    }
+
+    #[test]
+    fn the_passive_formula_is_sampled_only_every_tsp() {
+        // The review of thermal-notify-1: a zone read every second (_TZP
+        // 10) with a _TSP of 10 s stepped the formula at every read -
+        // _TC2's term counted ten times over. Now: one sample per _TSP.
+        let tps = 100;
+        let (tc1, tc2, psv) = (4, 3, 3632);
+        let zone = Zone { polling: Some(10), sample: Some(100), tc1: Some(tc1), tc2: Some(tc2), ..Zone::default() };
+        let every = zone.sample_ticks(tps).unwrap();
+        assert_eq!(every, 1000);
+        assert_eq!(zone.period(true, tps), 100, "read every second all the same");
+        let mut p = Passive::default();
+        let mut samples = 0;
+        // 92.0 °C, read every second for 30 s: three samples (0, 10, 20 s).
+        for second in 0..30u64 {
+            if p.sample(second * tps, every, 3652, psv, tc1, tc2).is_some() {
+                samples += 1;
+            }
+        }
+        assert_eq!(samples, 3);
+        // Each sample at 2.0 °C over _PSV took 6 %: 100 - 18 = 82.
+        assert_eq!(p.percent(), 82);
+        // A Notify's read between samples (at 25.3 s, hotter) moves nothing.
+        assert_eq!(p.sample(2530, every, 3700, psv, tc1, tc2), None);
+        assert_eq!(p.percent(), 82);
+        // At 30 s the next sample: Tn-1 is the 20 s sample's 92.0 °C, not
+        // the Notify's read: 4 × 10 + 3 × 30 = 130 -> 82 - 13 = 69.
+        assert_eq!(p.sample(3000, every, 3662, psv, tc1, tc2), Some(69));
+        // Without _TSP (or its constants) there is no sample period.
+        assert_eq!(Zone { sample: Some(0), ..zone.clone() }.sample_ticks(tps), None);
+        assert_eq!(Zone { tc2: None, ..zone }.sample_ticks(tps), None);
     }
 
     #[test]

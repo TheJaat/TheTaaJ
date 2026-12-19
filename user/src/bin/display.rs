@@ -11,7 +11,10 @@
 //!      the terminal's bytes itself, from the keys (K116); the drivers'
 //!      are for the serial terminal, where there is no display
 //!   5  the window server's channel (the registry's "windows"): OPEN
-//!      requests from programs (gui::protocol)
+//!      requests from programs (gui::protocol) - the machine's door;
+//!      and SESSION from the log-in (K279, chooser-session-2): a user's
+//!      session's own door, chooser and hold, so that its windows'
+//!      choices go to its own chooser (`gui::choosers::Routes`)
 //!   6  the link from the terminal (`term`, K115): the terminal's OPEN
 //!      comes on it, and what the shell asks of the display (STALL,
 //!      BENCH, KEYS, LAYOUT), which the terminal passes on (K44): the
@@ -79,7 +82,8 @@ use gui::gesture::{self, Gestures, Pointing};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
 use gui::idle::{Blanker, Input as IdleInput};
-use gui::protocol::{Event, Notice, Open, Request};
+use gui::choosers::{Door, Refusal, Route, Routes, SessionId, SESSIONS_MAX};
+use gui::protocol::{Event, Notice, Open, Request, SessionAnswer};
 use gui::trusted::{Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
 use gui::toolkit::{draw_frame, draw_grip, draw_menu_entry, draw_notice_box, draw_task, Theme, GLYPH_WIDTH, TEXT_SCALE};
@@ -87,8 +91,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use input::access::{Access, Out as AccessOut};
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
+use input::mousekeys::{Buttons, Event as MouseKeysEvent, MouseKeys};
 use input::pointer::Acceleration;
 use input::Layout;
 use taaj::{print, println, Buffer, Error, Handle};
@@ -265,6 +271,28 @@ struct Screen {
     /// kept apart (gpu-2), so the host copies only what changed.
     gpu: Option<Handle>,
     changed: virtio::gpu::Batch,
+    /// The GPU's cursor plane (k229-1): asked for once the screen is up,
+    /// on when the driver answers 1 - the arrow is then the host's to
+    /// draw over the screen, not drawn into it.
+    plane: Plane,
+    /// What the driver was last told (idl/gpu.idl): the scale of the
+    /// arrow's picture, and where its tip is (None: hidden).
+    plane_shape: Option<u32>,
+    plane_at: Option<(u32, u32)>,
+    /// A Cursor record for the next flush, after its rectangles.
+    plane_record: Option<[u8; virtio::gpu::RECORD]>,
+}
+
+/// The GPU's cursor plane (k229-1): the channel the driver answers on
+/// and keeps while it runs - its closing says the driver ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plane {
+    /// None: no GPU, no answer channel to be had, or the driver has no
+    /// plane. The arrow is drawn into the screen.
+    None,
+    /// Asked; drawn into the screen until the answer.
+    Asked(Handle),
+    On(Handle),
 }
 
 impl Screen {
@@ -292,12 +320,14 @@ impl Screen {
 
     /// What changed, told to the GPU's driver (K123): it copies it to the
     /// host's screen and shows it. One message, every rectangle in it.
+    /// And where the arrow is now, on the cursor plane (k229-1): a
+    /// record after the rectangles.
     fn flush(&mut self) {
         let Some(gpu) = self.gpu else { return };
-        if self.changed.is_empty() {
+        if self.changed.is_empty() && self.plane_record.is_none() {
             return;
         }
-        let mut message = [0u8; 16 * virtio::gpu::BATCH_MAX];
+        let mut message = [0u8; virtio::gpu::RECORD * (virtio::gpu::BATCH_MAX + 1)];
         let mut length = 0;
         for r in self.changed.rects() {
             for field in [r.x, r.y, r.width, r.height] {
@@ -305,10 +335,111 @@ impl Screen {
                 length += 4;
             }
         }
+        if let Some(record) = self.plane_record {
+            message[length..length + record.len()].copy_from_slice(&record);
+            length += record.len();
+        }
         // A driver with no room: these join the next flush.
         if taaj::send(gpu, &message[..length], &[]).is_ok() {
             self.changed = virtio::gpu::Batch::default();
+            self.plane_record = None;
         }
+    }
+
+    /// Whether the arrow is on the GPU's cursor plane (k229-1).
+    fn plane(&self) -> bool {
+        matches!(self.plane, Plane::On(_))
+    }
+
+    /// The channel the GPU's driver answers on, while there is one.
+    fn plane_channel(&self) -> Option<Handle> {
+        match self.plane {
+            Plane::Asked(channel) | Plane::On(channel) => Some(channel),
+            Plane::None => None,
+        }
+    }
+
+    /// The GPU's driver asked whether it has a cursor plane (k229-1,
+    /// Hello): a channel made, its sending end sent along for the
+    /// answer. Drawn into the screen until then.
+    fn ask_plane(&mut self) {
+        let Some(gpu) = self.gpu else { return };
+        let Ok((ours, theirs)) = taaj::channel_create() else {
+            println!("[display] no channel for the GPU's answer: the arrow drawn into the screen");
+            return;
+        };
+        let mut record = [0u8; virtio::gpu::RECORD];
+        let hello = protocols::gpu::Hello { mark: virtio::gpu::MARK_HELLO, unused: 0, unused2: 0, unused3: 0 };
+        let sent = hello.encode(&mut record).is_some() && taaj::send(gpu, &record, &[theirs]).is_ok();
+        if sent {
+            self.plane = Plane::Asked(ours);
+        } else {
+            let _ = (taaj::close(ours), taaj::close(theirs));
+            println!("[display] the GPU's driver took no question about its cursor plane: the arrow drawn into the screen");
+        }
+    }
+
+    /// The GPU's driver answered, or ended (k229-1). Answered 1: the
+    /// arrow, if drawn, taken out of the screen and put on the plane.
+    /// Answered 0: drawn as before. Ended (its end closed - init starts
+    /// a new one, desktop-8): the arrow drawn into the screen at once,
+    /// where the host's cursor went with the driver, and the next driver
+    /// asked. False if the channel waited on changed.
+    fn plane_event(&mut self, arrow: &mut Pointer, x: i32, y: i32) -> bool {
+        let Some(channel) = self.plane_channel() else { return false };
+        let mut answer = [0u8; 1];
+        match taaj::receive(channel, &mut answer, &mut []) {
+            Ok((1, _)) if answer[0] == 1 && self.plane == Plane::Asked(channel) => {
+                let drawn = arrow.shown().is_some();
+                self.hide_arrow(arrow);
+                self.plane = Plane::On(channel);
+                (self.plane_shape, self.plane_at) = (None, None);
+                if drawn {
+                    self.show_arrow(arrow, x, y);
+                }
+                println!("[display] the arrow on the GPU's cursor plane");
+                true
+            }
+            Ok((1, _)) if answer[0] == 0 => {
+                let _ = taaj::close(channel);
+                self.plane = Plane::None;
+                println!("[display] the GPU's driver has no cursor plane: the arrow drawn into the screen");
+                false
+            }
+            // Nothing else is ever sent: a second answer is ignored.
+            Ok(_) => true,
+            Err(_) => {
+                let _ = taaj::close(channel);
+                let shown = self.plane() && self.plane_at.is_some();
+                self.plane = Plane::None;
+                (self.plane_shape, self.plane_at, self.plane_record) = (None, None, None);
+                if shown {
+                    self.show_arrow(arrow, x, y);
+                }
+                println!("[display] the GPU's driver ended: the arrow drawn into the screen until the next one answers");
+                self.ask_plane();
+                false
+            }
+        }
+    }
+
+    /// The arrow on the cursor plane hidden (the magnifier draws its
+    /// own; the screen put away): told with the next flush.
+    fn plane_hide(&mut self) {
+        if self.plane() && self.plane_at.take().is_some() {
+            self.plane_record = cursor_record(0, 0, false);
+        }
+    }
+
+    /// Whether the arrow is shown, drawn or on the plane.
+    fn arrow_drawn(&self, arrow: &Pointer) -> bool {
+        arrow.shown().is_some() || (self.plane() && self.plane_at.is_some())
+    }
+
+    /// The arrow hidden, on either path.
+    fn put_arrow_away(&mut self, arrow: &mut Pointer) {
+        self.hide_arrow(arrow);
+        self.plane_hide();
     }
 
     /// A virtio GPU's screen off or on (K244): one byte to its driver,
@@ -359,14 +490,51 @@ impl Screen {
     /// The arrow, its tip at (x, y) of the desktop: on the monitor that
     /// shows that point, where that pixel's square starts, as big as
     /// that monitor's scale.
+    ///
+    /// On the GPU's cursor plane (k229-1): the arrow's picture sent if
+    /// its scale changed, then its place - nothing drawn, nothing
+    /// copied to the host. Damage never holds the arrow there.
     fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
         let (x, y, scale) = self.layout.to_screen(x, y);
+        if self.plane() {
+            if self.plane_shape != Some(scale) && self.send_shape(scale) {
+                self.plane_shape = Some(scale);
+            }
+            let at = (x.max(0) as u32, y.max(0) as u32);
+            if self.plane_at != Some(at) {
+                self.plane_at = Some(at);
+                self.plane_record = cursor_record(at.0, at.1, true);
+            }
+            return;
+        }
         if scale != self.arrow_scale {
             *arrow = Pointer::scaled(self.format.pixel(0, 0, 0), self.format.pixel(0xFF, 0xFF, 0xFF), scale);
             self.arrow_scale = scale;
         }
         arrow.show(&mut self.surface(), x, y);
         self.touch_arrow(x, y);
+    }
+
+    /// The arrow's picture at `scale`, to the GPU's driver (k229-1,
+    /// Shape): black outline, white inside, solid; clear around it; its
+    /// tip the hot spot. Whether it was sent (a full channel: tried
+    /// again at the next move).
+    fn send_shape(&mut self, scale: u32) -> bool {
+        let Some(gpu) = self.gpu else { return false };
+        // The biggest arrow (36x57 at scale 3): 8 KiB, well inside a
+        // message and inside the plane's 64x64.
+        const MOST: usize = gfx::ARROW_PIXELS_MAX;
+        let mut picture = [0u32; MOST];
+        let Some((width, height)) = gfx::arrow_image(scale, 0xFF00_0000, 0xFFFF_FFFF, 0, &mut picture) else { return false };
+        let mut pixels = [0u8; 4 * MOST];
+        let count = (width * height) as usize;
+        for (bytes, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&picture[..count]) {
+            *bytes = pixel.to_le_bytes();
+        }
+        let shape = protocols::gpu::Shape { mark: virtio::gpu::MARK_SHAPE, width: width as u16, height: height as u16, hot_x: 0, hot_y: 0, unused: 0, pixels: &pixels[..4 * count] };
+        let mut message = [0u8; virtio::gpu::RECORD + 4 * MOST];
+        let Some(length) = shape.encode(&mut message) else { return false };
+        length <= abi::MESSAGE_MAX as usize && taaj::send(gpu, &message[..length], &[]).is_ok()
     }
 
     /// The desktop's `area` of `back` to the screen: each part on the
@@ -394,6 +562,14 @@ impl Screen {
         let most = gfx::SCALE_MAX;
         self.touch(Rect::new(x, y, gfx::POINTER_WIDTH as u32 * most, gfx::POINTER_HEIGHT as u32 * most));
     }
+}
+
+/// A Cursor record (idl/gpu.idl, k229-1): the arrow's tip at (x, y) of
+/// the screen, shown or hidden.
+fn cursor_record(x: u32, y: u32, shown: bool) -> Option<[u8; virtio::gpu::RECORD]> {
+    let mut record = [0u8; virtio::gpu::RECORD];
+    let cursor = protocols::gpu::Cursor { mark: virtio::gpu::MARK_CURSOR, x, y, shown: u32::from(shown) };
+    cursor.encode(&mut record).map(|_| record)
 }
 
 /// The desktop behind the windows: a function of y alone (and the name
@@ -532,11 +708,49 @@ struct Choice {
     window: Option<Id>,
     save: bool,
     answered: bool,
+    /// The door its window came through (chooser-session-2): a
+    /// session's choices end with the session.
+    door: Door,
 }
 
 /// Requests for files waiting at once, for all windows together - one
 /// per window at most.
 const CHOICES_MAX: usize = 4;
+
+/// Reports held for the window manager when its channel is full
+/// (many-windows-2's review). A new manager's Hello is answered at once
+/// with a Reset, one Existing a window, one Motion a window that asks for
+/// every move, and the focus - 2 * WINDOWS_MAX + 2 reports. A channel
+/// holds 32; with 64 held, past about 95 windows the newest were dropped
+/// and the new manager's copy of the windows lacked some (with WINDOWS_MAX
+/// 32, many-windows-1 raised it to 128). Sized so the whole Hello fits
+/// here even with the channel already full, and a few reports besides:
+/// 272 of 32 bytes, about 11 KiB.
+const WM_HELD: usize = 2 * WINDOWS_MAX + 16;
+const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
+
+/// The waits before the windows': messages, keys, windows, the link,
+/// the manager's decisions, pings (6), two each for the four settings
+/// watched (a watch's changes and a read's answer): reduce motion, the
+/// screen-off time (K244), the volume (K237) and the theme (theme-2);
+/// and the power events (K159). Counted, not rounded: the windows' and
+/// choices' waits fill the rest exactly, and one short `waited[count]`
+/// overruns once every channel is open. It was 10, written for two
+/// settings and left so when the volume's came - with every window open,
+/// the choosers' four and all the settings mid-read, the wait list would
+/// have overflowed its array (many-windows-1, which made it 12;
+/// theme-2's and power's waits make it 15 here). And the GPU's driver's
+/// answer about its cursor plane (k229-1): 16.
+const FIXED: usize = 6 + 2 * 4 + 1 + 1;
+/// Each user's session's waits (K279, chooser-session-2): its door, its
+/// hold (closed: the session ended) and its chooser's requests (closed:
+/// its chooser ended, review point 3).
+const SESSION_WAITS: usize = 3 * SESSIONS_MAX;
+/// Every wait.
+const WAITS: usize = FIXED + WINDOWS_MAX + CHOICES_MAX + SESSION_WAITS;
+// Every wait in one list: the kernel takes at most WAIT_HANDLES_MAX
+// (many-windows-1: WINDOWS_MAX may grow only as far as this allows).
+const _: () = assert!(WAITS <= abi::WAIT_HANDLES_MAX as usize);
 // The chooser's answer is display message 27 (abi), as gui's chooser
 // writes it.
 const _: () = assert!(abi::display::CHOSEN == gui::chooser::CHOSEN);
@@ -629,7 +843,9 @@ fn sent(result: Result<(), Error>) -> Sent {
 struct Mouse {
     x: i32,
     y: i32,
-    buttons: u8,
+    /// A mouse's and mouse keys' buttons, each its own share
+    /// (bounce-mouse-keys-1): windows see the two together (`buttons`).
+    held: Buttons,
     arrow: Pointer,
     /// What a mouse's moves are multiplied by when fast (K46).
     acceleration: Acceleration,
@@ -650,7 +866,8 @@ impl Mouse {
             self.x = self.x.saturating_add(dx).clamp(0, right);
             self.y = self.y.saturating_add(dy).clamp(0, bottom);
         }
-        self.press(report.buttons);
+        let pressed = self.held.device(report.buttons);
+        self.said(pressed);
     }
 
     /// A touchscreen's gesture's report (`gui::gesture`): the pointer at
@@ -659,13 +876,28 @@ impl Mouse {
     fn place(&mut self, x: i32, y: i32, buttons: u8, width: u32, height: u32) {
         self.x = x.clamp(0, width as i32 - 1);
         self.y = y.clamp(0, height as i32 - 1);
-        self.press(buttons);
+        let pressed = self.held.device(buttons);
+        self.said(pressed);
     }
 
-    /// The buttons now down.
-    fn press(&mut self, buttons: u8) {
-        let pressed = buttons & !self.buttons;
-        self.buttons = buttons;
+    /// Mouse keys' move or buttons (K127): the pointer at (x, y), mouse
+    /// keys holding `keys` - only its own share; what the mouse holds
+    /// stays held (bounce-mouse-keys-1).
+    fn keys(&mut self, x: i32, y: i32, keys: u8, width: u32, height: u32) {
+        self.x = x.clamp(0, width as i32 - 1);
+        self.y = y.clamp(0, height as i32 - 1);
+        let pressed = self.held.keys(keys);
+        self.said(pressed);
+    }
+
+    /// The buttons down, the mouse's and mouse keys' together: what
+    /// windows are told.
+    fn buttons(&self) -> u8 {
+        self.held.down()
+    }
+
+    /// The buttons that went down, said.
+    fn said(&self, pressed: u8) {
         for (bit, name) in [(1, "left"), (2, "right"), (4, "middle"), (8, "side"), (16, "extra")] {
             if pressed & bit != 0 {
                 println!("[display] {name} button at ({}, {})", self.x, self.y);
@@ -803,6 +1035,17 @@ struct Server {
     /// Every keyboard's keys, one state (K116): the layout, Shift and
     /// Caps Lock, the held key's repeat, the terminal's bytes.
     keyboard: Keyboard,
+    /// Sticky keys and slow keys (K127, access-keys-1), in front of the
+    /// keyboard: both off unless turned on (`display sticky on`,
+    /// `display slowkeys on`, a window's Setting, five Shift presses, the
+    /// right Shift held 8 s) - off, every key goes through unchanged.
+    access: Access,
+    /// Mouse keys (K127, bounce-mouse-keys-1): the keypad moves the pointer,
+    /// after sticky, slow and bounce keys and before the keyboard. Off
+    /// unless turned on (`display mousekeys on`, a window's Setting,
+    /// Shift+Alt+NumLock) - off, it takes no key. What it makes waits in
+    /// it until `mouse_keys_flush`, which has the pointer.
+    mouse_keys: MouseKeys,
     /// For each key code down now, the window its down was told to -
     /// 0 for nobody. Its up goes there and nowhere
     /// else: a window is never told of an up whose down it did not see
@@ -814,8 +1057,18 @@ struct Server {
     /// and - read in the main loop - its decisions. None without one.
     wm: Option<Handle>,
     /// Reports the manager had no room for yet, in order: a press or a
-    /// release among the pointer's moves must not be lost.
-    wm_held: Held<64, WM_MESSAGE_MAX>,
+    /// release among the pointer's moves must not be lost - nor a window
+    /// of a new manager's Hello (`WM_HELD`).
+    wm_held: Held<WM_HELD, WM_MESSAGE_MAX>,
+    /// The keys whose presses the list behind "+N" took (many-windows-2's
+    /// review): their releases are held back too, so that the window
+    /// brought forward by Enter is not told of an Enter let go that it
+    /// never saw pressed. One bit a key code below 512.
+    list_took: [u64; 8],
+    /// The pointer's buttons as last reported: a press is a button that
+    /// was not down (the list behind "+N" closed here at once, as the
+    /// manager's copy closes it on any press).
+    last_buttons: u8,
     /// The trusted path (K125): Ctrl+Alt+Delete's screen, and the lock.
     trusted: Trusted,
     /// The notifications shown (K126): their text, and the tick each goes.
@@ -859,9 +1112,15 @@ struct Server {
     /// program gave one; whether it is on (Ctrl+Space); and the window
     /// its text goes to - the one with the focus when it was turned on.
     ime: Option<Id>,
-    /// The file chooser's requests (K279): startup handle 11, a channel
-    /// only the display and the chooser have.
-    chooser: Option<Handle>,
+    /// Which chooser each window's choices go to (K279,
+    /// chooser-session-2): the machine's (startup handle 11, a channel
+    /// only the display and the machine's chooser have) for a window
+    /// opened through the machine's door, its own session's for one
+    /// opened through a session's door - never another's.
+    routes: Routes<Handle>,
+    /// Sessions whose door was closed by every program that had it: no
+    /// longer waited on (the session lives until its hold closes).
+    shut_doors: Vec<SessionId>,
     choices: Vec<Choice>,
     /// The power events (K159's `power.watch`), if the display's manifest
     /// uses it; closed by the power service, dropped. And what they told,
@@ -891,6 +1150,63 @@ struct Server {
 /// The name a window is kept under.
 fn kept_name(id: Id) -> String {
     format!("window.{id}")
+}
+
+/// The name the door a window came through is kept under (K204,
+/// chooser-session-2): `[0]` the machine's, `[1, session u32 LE]` a
+/// session's. A window brought back without it is not known, and its
+/// choices are refused - never given the machine's chooser.
+fn door_name(id: Id) -> String {
+    format!("door.{id}")
+}
+
+/// The name a user's session is kept under (chooser-session-2): its
+/// door, its chooser's requests and its hold, so that a display started
+/// again routes its windows' choices as before.
+fn session_name(id: SessionId) -> String {
+    format!("chooser-session.{id}")
+}
+
+/// The name the next session number is kept under (mail 325): a
+/// display started again goes on from it, so a number is never given to
+/// two sessions - a window kept from an ended session never becomes a
+/// later session's. `[next u32 LE]`.
+const SESSION_NUMBERS: &str = "session-numbers";
+
+fn door_bytes(door: Door) -> ([u8; 5], usize) {
+    match door {
+        Door::Machine => ([0; 5], 1),
+        Door::Session(id) => {
+            let b = id.to_le_bytes();
+            ([1, b[0], b[1], b[2], b[3]], 5)
+        }
+    }
+}
+
+/// Takes the next message waiting on `channel` and drops it, closing
+/// the handles it carried (a session's hold or chooser channel, whose
+/// peers send nothing: mail 325, point 4). The buffers are the kernel's
+/// largest message and handle count, so `BufferTooSmall` cannot come:
+/// any message a peer can send is taken off and dropped. What can still
+/// fail is `PeerClosed` (the peer gone, nothing left), and, on the
+/// display's side, `TooManyHandles` (its own table full) or a handle
+/// not its - each leaves the message queued: the caller decides.
+fn drop_message(channel: Handle) -> Result<(), Error> {
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let (_, given) = taaj::receive(channel, &mut message, &mut handles)?;
+    for &handle in &handles[..given] {
+        let _ = taaj::close(handle);
+    }
+    Ok(())
+}
+
+fn door_read(bytes: &[u8]) -> Option<Door> {
+    match bytes {
+        [0] => Some(Door::Machine),
+        [1, a, b, c, d] => Some(Door::Session(u32::from_le_bytes([*a, *b, *c, *d]))),
+        _ => None,
+    }
 }
 
 /// The panel's menu (K119): the programs it starts, in its order - the
@@ -1032,16 +1348,148 @@ impl Server {
         }
     }
 
-    /// A key went down or up, at tick `now` (K42, K116): through the
+    /// A key went down or up, at tick `now` (K42, K116): through sticky
+    /// and slow keys (K127: unchanged while both are off), then the
     /// keyboard (a keyboard's own repeats dropped), then told.
     fn key_code(&mut self, code: u16, down: bool, now: u64) {
-        if let Some(press) = self.keyboard.key(code, down, now) {
-            self.press(press);
+        let outs = self.access.key(code, down, now);
+        self.access_outs(outs, now);
+    }
+
+    /// What sticky and slow keys passed on: each key through the
+    /// keyboard and told; a shortcut's news said and shown.
+    fn access_outs(&mut self, outs: input::access::Outs, now: u64) {
+        for out in outs {
+            match out {
+                AccessOut::Key { code, down } => {
+                    // The keypad with mouse keys on (K127): the pointer's,
+                    // not the keyboard's - it no longer types digits.
+                    if self.mouse_keys.key(code, down, now) {
+                        continue;
+                    }
+                    if let Some(press) = self.keyboard.key(code, down, now) {
+                        self.press(press);
+                    }
+                }
+                AccessOut::StickyKeys(on) => self.access_said("Sticky keys", on, "Shift pressed five times"),
+                AccessOut::SlowKeys(on) => self.access_said("Slow keys", on, "The right Shift held 8 seconds"),
+            }
+        }
+        // Alt+Shift switched to US or back (layouts-2): said once - in the
+        // log, aloud with the screen reader on, and in the panel
+        // (layout-shown-1, `shown_layout`).
+        if let Some((from, to)) = self.keyboard.take_switch() {
+            println!("[display] layout: {} -> {} (Alt+Shift)", from.name(), to.name());
+            self.say(&format!("Keyboard layout {}.", to.name()));
+            let clock = self.desktop.clock();
+            self.damage.add(clock);
         }
     }
 
-    /// The held key, pressed again if its time has come.
+    /// What mouse keys made (K127): its moves and buttons through the
+    /// pointer's own path, as a mouse's report goes (`take`) - the screen
+    /// woken if off, the window manager told, so that windows see
+    /// ordinary pointer events; its shortcut's news said and shown.
+    fn mouse_keys_flush(&mut self, mouse: &mut Mouse, batch: &mut Batch) {
+        for event in self.mouse_keys.take() {
+            let (x, y, buttons) = match event {
+                MouseKeysEvent::MouseKeys(on) => {
+                    // The same line as `set_mouse_keys`: the log shows
+                    // either way of turning it on or off.
+                    println!("[display] mouse keys {}", if on { "on" } else { "off" });
+                    self.access_said("Mouse keys", on, "Shift+Alt+NumLock");
+                    continue;
+                }
+                // Without the mouse's acceleration: mouse keys has its own.
+                MouseKeysEvent::Move { dx, dy } => (mouse.x.saturating_add(dx), mouse.y.saturating_add(dy), mouse.held.keys_held()),
+                // Only mouse keys' own buttons: a mouse's stay as they are.
+                MouseKeysEvent::Buttons(buttons) => (mouse.x, mouse.y, buttons),
+            };
+            let (width, height) = self.screen.desktop();
+            mouse.keys(x, y, buttons, width, height);
+            if self.blanker.pointer(taaj::ticks()) == IdleInput::Wake {
+                self.pointer_at = (mouse.x, mouse.y);
+                self.wake();
+                continue;
+            }
+            self.pointed(mouse, batch, 0);
+        }
+    }
+
+    /// Mouse keys' next move due (K127), and what it made, at `now`.
+    fn mouse_keys_tick(&mut self, now: u64, mouse: &mut Mouse, batch: &mut Batch) {
+        if self.mouse_keys.next().is_some_and(|at| at <= now) {
+            self.mouse_keys.due(now);
+        }
+        self.mouse_keys_flush(mouse, batch);
+    }
+
+    /// Sticky keys or slow keys turned on or off by the keyboard's own
+    /// shortcut (K127): the user may not have meant it - Shift pressed
+    /// five times by chance - so it is shown as a notification and said
+    /// (with the screen reader on), as Windows asks; no window is told.
+    fn access_said(&mut self, what: &str, on: bool, how: &str) {
+        let state = if on { "on" } else { "off" };
+        self.show_notice(&format!("{what} {state}. {how} turns them {}.", if on { "off" } else { "on" }));
+    }
+
+    /// Sticky keys on or off (K127): from the shell or a window's
+    /// Setting. Turned off, a latched or locked modifier is let go.
+    fn set_sticky(&mut self, on: bool) {
+        if self.access.sticky() == on {
+            return;
+        }
+        let outs = self.access.set_sticky(on);
+        self.access_outs(outs, taaj::ticks());
+        println!("[display] sticky keys {}", if on { "on" } else { "off" });
+        self.say(if on { "Sticky keys on." } else { "Sticky keys off." });
+    }
+
+    /// Slow keys (K127): `ticks` a key is held before it counts, 0 off.
+    fn set_slow(&mut self, ticks: u8) {
+        let delay = (ticks > 0).then_some(u64::from(ticks));
+        if self.access.slow() == delay {
+            return;
+        }
+        self.access.set_slow(delay);
+        match delay {
+            Some(ticks) => println!("[display] slow keys on: {} ms", ticks * 1000 / abi::TICKS_PER_SECOND),
+            None => println!("[display] slow keys off"),
+        }
+        self.say(if delay.is_some() { "Slow keys on." } else { "Slow keys off." });
+    }
+
+    /// Bounce keys (K127, bounce-mouse-keys-1): `ticks` within which a key's
+    /// second press is ignored, 0 off.
+    fn set_bounce(&mut self, ticks: u8) {
+        let delay = (ticks > 0).then_some(u64::from(ticks));
+        if self.access.bounce() == delay {
+            return;
+        }
+        self.access.set_bounce(delay);
+        match delay {
+            Some(ticks) => println!("[display] bounce keys on: {} ms", ticks * 1000 / abi::TICKS_PER_SECOND),
+            None => println!("[display] bounce keys off"),
+        }
+        self.say(if delay.is_some() { "Bounce keys on." } else { "Bounce keys off." });
+    }
+
+    /// Mouse keys on or off (K127): from the shell or a window's Setting.
+    /// Turned off, a button it held is let go (`mouse_keys_flush`).
+    fn set_mouse_keys(&mut self, on: bool) {
+        if self.mouse_keys.on() == on {
+            return;
+        }
+        self.mouse_keys.set(on);
+        println!("[display] mouse keys {}", if on { "on" } else { "off" });
+        self.say(if on { "Mouse keys on." } else { "Mouse keys off." });
+    }
+
+    /// The held key, pressed again if its time has come; and a key slow
+    /// keys was waiting to accept, or the right Shift's 8 s (K127).
     fn repeat(&mut self, now: u64) {
+        let outs = self.access.due(now);
+        self.access_outs(outs, now);
         if let Some(press) = self.keyboard.due(now) {
             self.press(press);
         }
@@ -1263,6 +1711,60 @@ impl Server {
             }
             return true;
         }
+        // The list behind "+N" open (many-windows-2): Up and Down choose a
+        // row, Left and Right a column's; Enter brings the chosen window
+        // forward - told to the window manager by its number, so that a
+        // list that changed meanwhile picks nothing wrong. Any other key
+        // closes it, and reaches no window: the list has the keys while
+        // it is shown, as the menu has.
+        // A key whose press the list took (many-windows-2's review): its
+        // release is the list's too, open or closed since - an Enter let
+        // go after a Pick must not reach the window it brought forward,
+        // which never saw that Enter pressed.
+        if !down && Self::list_took(&mut self.list_took, code, false) {
+            return true;
+        }
+        if self.desktop.task_list_open() && down {
+            Self::list_took(&mut self.list_took, code, true);
+            let rows = self.desktop.task_list_rows() as isize;
+            let step = match code {
+                KEY_UP => Some(-1),
+                KEY_DOWN => Some(1),
+                KEY_LEFT => Some(-rows),
+                KEY_RIGHT => Some(rows),
+                _ => None,
+            };
+            if let Some(by) = step {
+                if self.desktop.task_list_step(by) {
+                    self.task_list_chosen();
+                }
+                return true;
+            }
+            // A modifier alone closes nothing (Shift before a letter, or
+            // the Ctrl of Ctrl+Escape): held back from windows, as the
+            // menu does.
+            let modifier = matches!(code, 42 | 54 | 29 | 97 | 56 | 100 | 125 | 126);
+            if pressed && !modifier {
+                let shortcut = match code {
+                    KEY_ENTER | KEY_KEYPAD_ENTER => self.desktop.task_list_chosen().map(Shortcut::Pick),
+                    _ => Some(Shortcut::Dismiss),
+                };
+                if let Some(shortcut) = shortcut {
+                    println!("[display] key for the window manager: {shortcut:?}");
+                    self.tell_wm(WmReport::Shortcut(shortcut));
+                }
+                // Closed here at once, not when the manager answers
+                // (many-windows-2's review): the two copies can disagree
+                // - each closes its own list when the windows change, and
+                // a window closed here is told to the manager after - and
+                // an open list here with the manager's closed took every
+                // key for good, Escape and Enter deciding nothing there.
+                // The manager answers either with the list closed anyway.
+                let closed = self.show_task_list(false);
+                self.apply(closed);
+            }
+            return true;
+        }
         // The menu open (K233): letters search its programs, Up and Down
         // choose among what was found, Enter starts the chosen one -
         // through the window manager, as a digit does (`Choose`), so it
@@ -1450,12 +1952,18 @@ impl Server {
     /// for NOTICE_TICKS - the oldest goes if there are NOTICES already.
     fn notice(&mut self, message: &[u8]) {
         let Some(notice) = Notice::decode(message) else { return };
+        self.show_notice(notice.text);
+    }
+
+    /// A notification's text shown and said: a program's (`notice`) or
+    /// the display's own (sticky and slow keys' shortcuts, K127).
+    fn show_notice(&mut self, text: &str) {
         if self.notices.len() == NOTICES {
             self.notices.remove(0);
         }
-        self.notices.push((String::from(notice.text), taaj::ticks() + NOTICE_TICKS));
-        println!("[display] notification: {}", notice.text);
-        self.say(&format!("Notification: {}", notice.text));
+        self.notices.push((String::from(text), taaj::ticks() + NOTICE_TICKS));
+        println!("[display] notification: {text}");
+        self.say(&format!("Notification: {text}"));
         let area = self.notice_area();
         self.damage.add(area);
     }
@@ -1575,7 +2083,10 @@ impl Server {
             return;
         }
         let Some(frame) = self.desktop.window(id).map(|window| window.frame()) else { return };
-        let button = self.task_button(id).unwrap_or(frame);
+        // A window with no button (many-windows-1) goes to and comes
+        // from "+N", where it is in the bar.
+        let overflow = self.desktop.task_overflow().filter(|_| self.desktop.task_hidden().any(|hidden| hidden == id)).map(|(button, _)| button);
+        let button = self.task_button(id).or(overflow).unwrap_or(frame);
         let (from, to) = match kind {
             Kind::Open => (frame, frame),
             Kind::Minimise => (frame, button),
@@ -2030,6 +2541,9 @@ impl Server {
         }
         self.screen.hide_arrow(&mut mouse.arrow);
         self.screen.changed = virtio::gpu::Batch::default();
+        // The cursor plane's place is in the old layout's pixels: told
+        // again at the next draw (k229-1).
+        self.screen.plane_at = None;
         self.screen.fb.width = width;
         self.screen.fb.height = height;
         self.screen.fb.pitch = width * 4;
@@ -2151,6 +2665,9 @@ impl Server {
         let (to_x, to_y) = (m.x as i32, m.y as i32);
         self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, to_x, to_y);
         let s = scale as i32;
+        // The magnifier draws its own arrow, as big as the view: the
+        // cursor plane's hidden meanwhile (k229-1).
+        self.screen.plane_hide();
         mouse.arrow.show(&mut self.screen.surface(), to_x + (x - left) * s, to_y + (y - top) * s);
         let whole = Rect::new(0, 0, self.screen.fb.width, self.screen.fb.height);
         self.screen.touch(whole);
@@ -2173,6 +2690,57 @@ impl Server {
     /// drawn again, the log told (the tests read it), and the reader
     /// says the chosen program and how many were found - or that none
     /// was.
+    /// The list behind "+N"'s chosen row moved (many-windows-2): drawn
+    /// again, and said - the window's title, and where it is in the list.
+    /// The list behind "+N" opened or closed (many-windows-2): the
+    /// manager's decision, or closed here first (a Pick or Dismiss sent,
+    /// a press). Said only when it really changed - the manager answers
+    /// a Pick or Dismiss with the list closed even when it is already,
+    /// and that is no news.
+    fn show_task_list(&mut self, open: bool) -> Response {
+        let response = self.desktop.set_task_list(open);
+        match response.task_list {
+            Some(true) => {
+                let titles: Vec<String> = self.desktop.task_list().filter_map(|(id, _)| self.desktop.window(id)).map(|window| String::from_utf8_lossy(window.title()).into_owned()).collect();
+                println!("[display] window list opened: {} window(s) - {}", titles.len(), titles.join(", "));
+                let first = titles.first().cloned().unwrap_or_default();
+                self.say(&format!("Windows not in the task bar: {}. {first}, 1 of {}.", titles.len(), titles.len()));
+            }
+            Some(false) => {
+                println!("[display] window list closed");
+                self.hush();
+            }
+            None => {}
+        }
+        response
+    }
+
+    /// Notes (`take` false: asks and forgets) a key whose press the list
+    /// behind "+N" took: true if it had. Codes past 511 are not kept.
+    /// The bits alone, not `self`: `system_key` holds `self.modifiers`
+    /// in a closure across these calls.
+    fn list_took(took: &mut [u64; 8], code: u16, take: bool) -> bool {
+        let (word, bit) = (usize::from(code) / 64, 1u64 << (code % 64));
+        let Some(slot) = took.get_mut(word) else { return false };
+        let had = *slot & bit != 0;
+        if take {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+        had
+    }
+
+    fn task_list_chosen(&mut self) {
+        self.damage.add(self.desktop.task_list_area());
+        let count = self.desktop.task_list().count();
+        let Some(id) = self.desktop.task_list_chosen() else { return };
+        let at = self.desktop.task_list().position(|(shown, _)| shown == id).unwrap_or(0);
+        let title = self.desktop.window(id).map(|window| String::from_utf8_lossy(window.title()).into_owned()).unwrap_or_default();
+        println!("[display] window list: {title} chosen ({} of {count})", at + 1);
+        self.say(&format!("{title}, {} of {count}", at + 1));
+    }
+
     fn menu_searched(&mut self) {
         self.damage.add(self.desktop.menu_area());
         self.damage.add(self.desktop.menu_button());
@@ -2245,6 +2813,9 @@ impl Server {
             Some(layout) => {
                 self.keyboard.set_layout(layout);
                 println!("[display] keyboard layout: {}", layout.name());
+                // The panel's layout name drawn again (layout-shown-1).
+                let clock = self.desktop.clock();
+                self.damage.add(clock);
             }
             None => println!("[display] no keyboard layout named \"{}\"", core::str::from_utf8(name).unwrap_or("?")),
         }
@@ -2265,7 +2836,7 @@ impl Server {
 
     /// An OPEN request, with the handles it brought: a program's, on
     /// "windows", or the terminal's, on the link (`terminal`).
-    fn open(&mut self, message: &[u8], handles: &[Handle], terminal: bool) {
+    fn open(&mut self, message: &[u8], handles: &[Handle], terminal: bool, door: Door) {
         let (request, &[channel, memory]) = (Open::decode(message), handles) else {
             for &handle in handles {
                 let _ = taaj::close(handle);
@@ -2321,6 +2892,9 @@ impl Server {
             client.send(Event::Reader(true));
         }
         self.clients[slot] = Some(client);
+        // The door it came through is its for its whole life
+        // (chooser-session-2): which chooser its choices go to.
+        self.routes.opened(id, door);
         if terminal {
             self.terminal = Some(id);
             // The terminal takes the focus when it opens, as it always
@@ -2354,6 +2928,10 @@ impl Server {
         self.tell_wm(WmReport::Opened { id, width: request.width, height: request.height, closable: !terminal, at });
         if !terminal {
             self.keep_window(id);
+            if let Some(hold) = &self.hold {
+                let (bytes, n) = door_bytes(door);
+                hold.keep(&door_name(id), &bytes[..n], &[]);
+            }
         }
         // Its content fades in (K231) - the window takes keys and clicks
         // already.
@@ -2596,15 +3174,12 @@ impl Server {
         // shell), and the label from its start. The memory is sealed by
         // `Window::drag`, but this side checks what it maps, whoever made
         // it. None: not to be taken.
+        // Copied, not mapped (memrw-2, K281): at most CLIPBOARD_MAX bytes,
+        // one MEMORY_READ, where a mapping's unmap flushed its pages.
         let looked = |memory: Handle| -> Option<Vec<u8>> {
-            let base = taaj::memory_map(memory, false).ok()?;
-            // SAFETY: a read-only mapping of the object, which holds at
-            // least `length` bytes (`fits`, checked first); unmapped
-            // before this returns.
-            let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length as usize) };
-            let label = gui::drag::safe(text).then(|| gui::drag::label(text));
-            let _ = taaj::memory_unmap(base);
-            label
+            let mut text = alloc::vec![0u8; length as usize];
+            taaj::memory_read_or_map(memory, 0, &mut text).ok()?;
+            gui::drag::safe(&text).then(|| gui::drag::label(&text))
         };
         let why = match *handles {
             [memory] if self.pressed == Some(id) && self.drag.is_none() && fits(memory) && looked(memory).is_some() => {
@@ -2838,6 +3413,64 @@ impl Server {
         hold.keep(&kept_name(id), &window.kept(), &[client.channel, client.memory]);
     }
 
+    /// The users' sessions a display before this one had registered
+    /// (chooser-session-2), back under their own numbers - before the
+    /// windows, which are tagged with them. A session that cannot be
+    /// taken back (handles missing, its numbers in use) is let go: its
+    /// handles closed, so its log-in sees the hold closed, and its
+    /// windows are refused.
+    fn restore_sessions(&mut self) {
+        let Some(hold) = self.hold.take() else { return };
+        // The numbering first (mail 325): above the kept next number and
+        // every number still written in the hold, so no new session is
+        // given a number a kept window carries.
+        let kept_next = hold.take(SESSION_NUMBERS).and_then(|(data, handles)| {
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            <[u8; 4]>::try_from(data.as_slice()).ok().map(SessionId::from_le_bytes)
+        });
+        let mut seen: Vec<SessionId> = hold.list("chooser-session.").iter().filter_map(|name| name.strip_prefix("chooser-session.")?.parse().ok()).collect();
+        for name in hold.list("door.") {
+            let Some((data, handles)) = hold.take(&name) else { continue };
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            if let Some(Door::Session(id)) = door_read(&data) {
+                seen.push(id);
+            }
+        }
+        self.routes.resume_numbering(kept_next, seen);
+        self.hold = Some(hold);
+        self.keep_numbering();
+        let Some(hold) = self.hold.take() else { return };
+        for name in hold.list("chooser-session.") {
+            let Some((_, handles)) = hold.take(&name) else { continue };
+            let id = name.strip_prefix("chooser-session.").and_then(|n| n.parse::<SessionId>().ok());
+            let restored = match (id, handles.as_slice()) {
+                (Some(id), &[door, chooser, hold_end]) => self.routes.restore(id, door, chooser, hold_end).is_ok(),
+                _ => false,
+            };
+            if restored {
+                println!("[display] session {} kept across the restart", id.unwrap_or(0));
+            } else {
+                hold.forget(&name);
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] {name}: not taken back: its windows' file choices are refused");
+            }
+        }
+        self.hold = Some(hold);
+    }
+
+    /// The next session number kept in the hold (mail 325).
+    fn keep_numbering(&self) {
+        if let Some(hold) = &self.hold {
+            hold.keep(SESSION_NUMBERS, &self.routes.next_number().to_le_bytes(), &[]);
+        }
+    }
+
     /// The windows a display before this one kept (K204), back on the
     /// screen where they were, under the same numbers: their programs
     /// never knew the display had gone. Each program is asked to paint
@@ -2854,6 +3487,10 @@ impl Server {
             let Some((data, handles)) = hold.take(&name) else { continue };
             let give_up = |hold: &taaj::hold::Hold, handles: &[Handle]| {
                 hold.forget(&name);
+                // Its door with it: nothing kept for a window that is gone.
+                if let Some(id) = name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()) {
+                    hold.forget(&door_name(id));
+                }
                 for &handle in handles {
                     let _ = taaj::close(handle);
                 }
@@ -2904,6 +3541,26 @@ impl Server {
             client.send(Event::Reader(self.reader));
             client.send(Event::Redraw);
             self.clients[slot] = Some(client);
+            // The door it came through, kept with it (chooser-session-2):
+            // its choices go where they went. Not kept (or its session's
+            // not back), it is not known, and its choices are refused -
+            // never given the machine's chooser, which has the whole disk.
+            // And its kept door is forgotten then (mail 325): left in the
+            // hold, a later restart could find a later session under the
+            // same number and give it this window.
+            let kept = hold.take(&door_name(id)).and_then(|(data, handles)| {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                door_read(&data)
+            });
+            if !self.routes.window_back(id, kept) {
+                hold.forget(&door_name(id));
+                match kept {
+                    Some(_) => println!("[display] window {id}: its session did not come back: its file choices are refused"),
+                    None => println!("[display] window {id}: the door it came through was not kept: its file choices are refused"),
+                }
+            }
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
             self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk });
             if motion {
@@ -2945,23 +3602,42 @@ impl Server {
         if self.choices.len() >= CHOICES_MAX {
             return refuse(self, "too many are open");
         }
-        let Some(chooser) = self.chooser else { return refuse(self, "there is no file chooser") };
-        let Ok((ours, theirs)) = taaj::channel_create() else { return refuse(self, "no channel for it") };
+        // The chooser of the door the window came through
+        // (chooser-session-2): the machine's for the machine's door, its
+        // session's own for a session's - never another's, and never the
+        // machine's for a session's window, even once its session ended
+        // or its chooser did.
+        let (chooser, door, whose) = match self.routes.begin(id) {
+            Route::Machine(chooser) => (chooser, Door::Machine, String::new()),
+            Route::Session { session, chooser } => (chooser, Door::Session(session), format!(" of session {session}")),
+            Route::Refused(Refusal::NoChooser) => return refuse(self, "there is no file chooser"),
+            Route::Refused(Refusal::Ended) => return refuse(self, "its session ended"),
+            Route::Refused(Refusal::ChooserGone) => return refuse(self, "its session's file chooser ended"),
+            Route::Refused(Refusal::Unknown) => return refuse(self, "whose session it is not known"),
+        };
+        let given_up = |server: &mut Self, why: &str| {
+            server.routes.over(id);
+            refuse(server, why);
+        };
+        let Ok((ours, theirs)) = taaj::channel_create() else { return given_up(self, "no channel for it") };
         let mut message = [0u8; 8 + gui::chooser::TITLE_MAX + gui::chooser::NAME_MAX];
+        // The window it names is the one asking - this server's number
+        // for it, never anything the program said (review point 2).
         let Some(n) = (gui::chooser::Forward { window: id, save, title, name }).encode(&mut message) else {
             let _ = taaj::close(ours);
             let _ = taaj::close(theirs);
-            return refuse(self, "the request does not fit");
+            return given_up(self, "the request does not fit");
         };
-        // The channel outlives a chooser that ends (init keeps it, and
-        // starts the chooser again): a request waits there for it.
+        // The machine's channel outlives a chooser that ends (init keeps
+        // it, and starts the chooser again): a request waits there for
+        // it. A session's chooser that ended takes nothing.
         if taaj::send(chooser, &message[..n], &[theirs]).is_err() {
             let _ = taaj::close(ours);
             let _ = taaj::close(theirs);
-            return refuse(self, "the file chooser's channel did not take it");
+            return given_up(self, "the file chooser's channel did not take it");
         }
-        self.choices.push(Choice { app: id, channel: ours, window: None, save, answered: false });
-        println!("[display] window {id} asks for a file to {}: passed to the file chooser", if save { "save" } else { "open" });
+        self.choices.push(Choice { app: id, channel: ours, window: None, save, answered: false, door });
+        println!("[display] window {id} asks for a file to {}: passed to the file chooser{whose}", if save { "save" } else { "open" });
     }
 
     /// A message on choice `at`'s channel, from the chooser: the OPEN of
@@ -2975,21 +3651,25 @@ impl Server {
         let (n, given) = match taaj::receive(channel, &mut message, &mut handles) {
             Ok(received) => received,
             Err(_) => {
-                // The chooser ended. Before it answered: failed.
+                // The chooser ended. Before it answered: failed - and a
+                // session's chooser, cancelled (review point 3: nothing
+                // is picked, and nothing falls back to the machine's).
                 let choice = &self.choices[at];
                 if !choice.answered {
+                    let status = if choice.door == Door::Machine { gui::chooser::Status::Failed } else { gui::chooser::Status::Cancelled };
                     if let Some(client) = self.client(choice.app) {
-                        client.send(Event::Chosen { status: gui::chooser::Status::Failed, name: "" });
+                        client.send(Event::Chosen { status, name: "" });
                     }
                     println!("[display] window {}: the file chooser ended before it answered", choice.app);
                 }
+                self.routes.over(self.choices[at].app);
                 return false;
             }
         };
         let handles = &handles[..given];
         if Open::decode(&message[..n]).is_some() && self.choices[at].window.is_none() && !self.choices[at].answered {
             let before: Vec<Id> = self.clients.iter().flatten().map(|c| c.id).collect();
-            self.open(&message[..n], handles, false);
+            self.open(&message[..n], handles, false, Door::Machine);
             let opened = self.clients.iter_mut().flatten().find(|c| !before.contains(&c.id)).map(|client| {
                 client.chooser = true;
                 client.id
@@ -2997,7 +3677,11 @@ impl Server {
             if let Some(id) = opened {
                 if let Some(hold) = &self.hold {
                     hold.forget(&kept_name(id));
+                    hold.forget(&door_name(id));
                 }
+                // Opened on a choice's channel, through no door: it never
+                // asks a chooser (it is the chooser's), so no route.
+                self.routes.closed(id);
                 self.choices[at].window = Some(id);
                 println!("[display] window {id} is the file chooser's, for window {}", self.choices[at].app);
             }
@@ -3014,6 +3698,36 @@ impl Server {
                 return true; // nothing that means anything: ignored
             }
         };
+        // Handed out only while the choice is pending and the window's
+        // session lives (chooser-session-2): a late answer of an ended
+        // session, or of a chooser taken for gone, is dropped, its file
+        // closed.
+        //
+        // Not reachable today (mail 325, point 5): a choice of an ended
+        // session, or of a chooser taken for gone, is taken out of
+        // `self.choices` by `end_choices` at that moment - answered
+        // Cancelled to the window, its channel told ABANDONED and closed
+        // - so no message of it is read here any more; and an unanswered
+        // choice still in `self.choices` is always pending in `routes`
+        // (`begin` made it so; `close` and `end_choices` drop both). If
+        // it ever became reachable (a choice left in `self.choices` past
+        // its session's end), dropping the answer alone would leave the
+        // window waiting for a choice it believes open, and a save's
+        // `NAME.saving` in place: so it is told Cancelled, and the
+        // chooser ABANDONED, here too, as `end_choices` does.
+        let app = self.choices[at].app;
+        if !self.routes.deliver(app) {
+            if let Some(file) = file {
+                let _ = taaj::close(file);
+            }
+            if let Some(client) = self.client(app) {
+                client.send(Event::Chosen { status: gui::chooser::Status::Cancelled, name: "" });
+            }
+            let _ = taaj::send(self.choices[at].channel, &[gui::chooser::ABANDONED], &[]);
+            println!("[display] window {app}: a late answer of the file chooser dropped: the choice cancelled");
+            return false;
+        }
+        self.routes.over(app);
         let choice = &mut self.choices[at];
         choice.answered = true;
         let (app, save) = (choice.app, choice.save);
@@ -3046,6 +3760,128 @@ impl Server {
         println!("[display] window {id}: its save {}", if kept { "is done" } else { "is given up" });
     }
 
+    /// SESSION (chooser-session-2): a user's session registered by the
+    /// log-in - its door, its chooser's requests, its hold - when it came
+    /// through the machine's door (`came_through`), with exactly those
+    /// three handles. Answered on the hold: registered, with its number,
+    /// or why not; refused, all three are closed.
+    fn register_session(&mut self, came_through: Door, handles: &[Handle]) {
+        let &[door, chooser, hold_end] = handles else {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+            println!("[display] a session refused: not the three handles");
+            return;
+        };
+        let mut answer = [0u8; 5];
+        match self.routes.register(came_through, door, chooser, hold_end) {
+            Ok(id) => {
+                // Its number is never given again, across a restart too
+                // (mail 325) - kept first, whatever happens next.
+                self.keep_numbering();
+                let n = SessionAnswer::Registered(id).encode(&mut answer);
+                if taaj::send(hold_end, &answer[..n], &[]).is_err() {
+                    // The log-in is gone already: the session ends here.
+                    println!("[display] session {id}: its hold did not take the answer");
+                    self.end_session(id);
+                    return;
+                }
+                if let Some(hold) = &self.hold {
+                    hold.keep(&session_name(id), &[], &[door, chooser, hold_end]);
+                }
+
+                println!("[display] session {id} registered: its windows choose through its own file chooser");
+            }
+            Err(why) => {
+                let n = SessionAnswer::Refused(why.why()).encode(&mut answer);
+                let _ = taaj::send(hold_end, &answer[..n], &[]);
+                for handle in [door, chooser, hold_end] {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] a session refused: {}", SessionAnswer::why(why.why()));
+            }
+        }
+    }
+
+    /// A session ended - its hold closed by the log-in (or by the kernel,
+    /// the log-in gone): every choice of its windows ends. One not yet
+    /// answered is answered Cancelled; its channel told ABANDONED and
+    /// closed (a save waiting for Done is removed by the chooser), the
+    /// chooser's window for it closed. Its door, chooser channel and hold
+    /// closed: its chooser sees its requests end, and exits. Its windows
+    /// stay, but their choices are refused from now on.
+    fn end_session(&mut self, id: SessionId) {
+        let Some((session, _)) = self.routes.end(id) else { return };
+        self.shut_doors.retain(|&s| s != id);
+        if let Some(hold) = &self.hold {
+            hold.forget(&session_name(id));
+        }
+        for handle in [session.door, session.chooser, session.hold] {
+            let _ = taaj::close(handle);
+        }
+        self.end_choices(Door::Session(id), "its session ended");
+        println!("[display] session {id} ended");
+    }
+
+    /// Every choice routed through `door` ended (its session, or its
+    /// session's chooser, ended): as `end_session` says.
+    fn end_choices(&mut self, door: Door, why: &str) {
+        while let Some(at) = self.choices.iter().position(|c| c.door == door) {
+            let choice = self.choices.remove(at);
+            if !choice.answered {
+                if let Some(client) = self.client(choice.app) {
+                    client.send(Event::Chosen { status: gui::chooser::Status::Cancelled, name: "" });
+                }
+            }
+            let _ = taaj::send(choice.channel, &[gui::chooser::ABANDONED], &[]);
+            let _ = taaj::close(choice.channel);
+            self.routes.over(choice.app);
+            println!("[display] window {}: {why}: the choice cancelled", choice.app);
+            if let Some(slot) = choice.window.and_then(|w| self.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.id == w))) {
+                self.close(slot);
+            }
+        }
+    }
+
+    /// Something on a session's hold. The log-in sends nothing there, so
+    /// it is most likely the hold closed - the session ended. A message
+    /// that comes anyway is dropped, its handles closed, and the session
+    /// goes on (mail 325, point 4: before, any receive error - a message
+    /// over the 8 bytes then given, say - was taken as the end).
+    fn session_hold(&mut self, id: SessionId, hold_end: Handle) {
+        match drop_message(hold_end) {
+            Ok(()) => println!("[display] session {id}: a message on its hold dropped"),
+            Err(Error::PeerClosed) => self.end_session(id),
+            Err(error) => {
+                // Not readable at all (`drop_message` says which can
+                // be): left queued, it would wake this wait for ever.
+                // Fail closed: the session ends, and says why.
+                println!("[display] session {id}: its hold could not be read ({error:?}): the session ends");
+                self.end_session(id);
+            }
+        }
+    }
+
+    /// Something on a session's chooser's requests. The chooser sends
+    /// nothing there, so it is most likely its end closed - it ended
+    /// (review point 3): its open choices are answered Cancelled, later
+    /// ones refused, never the machine's. A message that comes anyway is
+    /// dropped (mail 325, point 4).
+    fn session_chooser(&mut self, id: SessionId, chooser: Handle) {
+        match drop_message(chooser) {
+            Ok(()) => {
+                println!("[display] session {id}: a message from its file chooser dropped");
+                return;
+            }
+            Err(Error::PeerClosed) => {}
+            Err(error) => println!("[display] session {id}: its file chooser's channel could not be read ({error:?}): taken as ended"),
+        }
+        if self.routes.chooser_ended(id).is_some() {
+            self.end_choices(Door::Session(id), "its session's file chooser ended");
+            println!("[display] session {id}: its file chooser ended: its windows' choices are refused");
+        }
+    }
+
     /// Closes a program's window: its handles, its mapping, its place.
     fn close(&mut self, slot: usize) {
         let Some(client) = self.clients[slot].take() else { return };
@@ -3061,6 +3897,9 @@ impl Server {
             let _ = taaj::close(choice.channel);
             println!("[display] window {}: its file choice given up", client.id);
         }
+        // Its door forgotten with it: a later window of the same number
+        // is not this one's (chooser-session-2).
+        self.routes.closed(client.id);
         // Its press, and a drag it started (K233), end with it: the
         // manager may never send their release, and a later click's
         // release must not drop this window's text.
@@ -3075,6 +3914,7 @@ impl Server {
         }
         if let Some(hold) = &self.hold {
             hold.forget(&kept_name(client.id));
+            hold.forget(&door_name(client.id));
         }
         if self.terminal == Some(client.id) {
             self.terminal = None;
@@ -3182,6 +4022,10 @@ impl Server {
                 response
             }
             // The panel's menu (K119).
+            // The list of the windows with no task bar button
+            // (many-windows-2): said as the menu is - how many, and the
+            // first, which is chosen.
+            Decision::TaskList { open } => self.show_task_list(open),
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
                 if open {
@@ -3259,10 +4103,21 @@ impl Server {
     /// drag's rate is what composing can do, not what a mouse sends:
     /// QEMU's mouse moves come far slower. The terminal ends where it
     /// was; the arrow is put back.
-    fn bench(&mut self, mouse: &mut Mouse) {
-        let drawn = mouse.arrow.shown().is_some();
+    fn bench(&mut self, mouse: &mut Mouse, pings: Option<Handle>) {
+        let drawn = self.screen.arrow_drawn(&mouse.arrow);
         self.screen.hide_arrow(&mut mouse.arrow);
 
+        // init's pings answered between the bench's steps (k229-1): the
+        // bench runs inside one batch of the main loop, which answers
+        // them only between batches, and init replaces a display that
+        // has not answered for 2 s - under TCG on 4 CPUs the drag alone
+        // took longer (a poll, a microsecond, against a frame's
+        // hundreds).
+        let answer = |pings: Option<Handle>| {
+            if let Some(channel) = pings {
+                let _ = taaj::answer_pings(channel);
+            }
+        };
         // On a virtio GPU: what was flushed before the bench, apart.
         self.screen.report(0);
         const TIMES: usize = 21;
@@ -3272,8 +4127,9 @@ impl Server {
             self.compose(self.desktop.screen());
             *time = taaj::monotonic_ns() - start;
             // To the GPU, if there is one - outside the composition's
-            // time.
+            // time. And init's pings, as after each step below.
             self.screen.flush();
+            answer(pings);
         }
         took.sort_unstable();
         let screen = self.desktop.screen();
@@ -3305,6 +4161,7 @@ impl Server {
             server.apply(response);
             server.flush();
             server.screen.flush();
+            answer(pings);
         };
         step(self, x, LEFT);
         for dx in (1..=STEPS).chain((0..STEPS).rev()) {
@@ -3339,9 +4196,175 @@ impl Server {
         );
         self.screen.report(3);
 
+        // The pointer moved a pixel at a time, 100 to the right and back
+        // (k229-1): what each move costs to show the arrow - the
+        // display's CPU (this process's, not the time between moves),
+        // and on a virtio GPU what its driver did for it (part 4). Only
+        // the arrow's own work, as the main loop does it on a move:
+        // what a move tells the window manager is not part of it. A
+        // tick's sleep after each move, as moves come from a mouse: the
+        // driver runs between them, and each move is a batch of its own
+        // - not 200 joined because the channel filled. Two seconds in
+        // all: init's pings answered meanwhile, as `display deaf` does,
+        // or it takes the display for stuck and replaces it.
+        let (home, was) = ((mouse.x, mouse.y), self.pointer_at);
+        let cpu = taaj::process_cpu_ns();
+        for dx in (1..=STEPS).chain((0..STEPS).rev()) {
+            mouse.x = home.0 + dx;
+            self.pointer_at = (mouse.x, mouse.y);
+            self.screen.hide_arrow(&mut mouse.arrow);
+            self.flush();
+            self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
+            self.screen.flush();
+            taaj::sleep(1);
+            answer(pings);
+        }
+        let moves = 2 * STEPS as u64;
+        let used = taaj::process_cpu_ns().saturating_sub(cpu);
+        println!(
+            "[display] the pointer moved {moves} times: {} ns of the display's CPU a move ({})",
+            used / moves,
+            if self.screen.plane() { "on the GPU's cursor plane" } else { "the arrow drawn into the screen" }
+        );
+        self.screen.report(4);
+        (mouse.x, mouse.y) = home;
+        self.pointer_at = was;
+        self.screen.put_arrow_away(&mut mouse.arrow);
+
         if drawn {
             self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
         }
+    }
+
+    /// The composition benchmark (k229-measure-1, `display bench
+    /// compose`): what composing in software costs on this screen - the
+    /// baseline every step of K229 (the screen drawn by the GPU) is
+    /// compared with (docs/design/k229-gpu-screen.md, step 2). Apart
+    /// from `bench` (K114), whose lines the deskbench test reads.
+    ///
+    /// Each part is timed frame by frame and printed as the least, the
+    /// median and the 99th percentile - a frame's cost, not an average
+    /// that hides the slow ones. The parts, with every window solid and
+    /// then every window's content translucent (199 of 255, desktop-17's
+    /// blend), the opacities put back after:
+    ///   - the whole screen composed and presented (the most a frame
+    ///     costs);
+    ///   - the back buffer to the screen alone (`Screen::present`), so
+    ///     that composing and copying can be told apart;
+    ///   - one line of the terminal (a band of its content's width, 18
+    ///     pixels high: what a printed line damages when nothing scrolls);
+    ///   - the terminal's whole content (what a scrolling `cat` damages);
+    ///   - the terminal dragged a pixel at a time, 100 right and back,
+    ///     each frame as a mouse's drag (`Desktop::pointer`, the damage,
+    ///     the compositions).
+    /// On a virtio GPU, the driver reports after each part what its
+    /// uploads cost (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, `report`),
+    /// parts numbered from 10 so as not to meet `bench`'s.
+    ///
+    /// It takes seconds (a translucent frame at 1920x1080 is ~5 ms, and
+    /// there are ~1,800 frames), longer than init waits for a ping (2 s):
+    /// init's pings are answered after each frame, outside its time -
+    /// the first run was stopped as hung half-way.
+    fn compose_bench(&mut self, mouse: &mut Mouse, pings: Option<Handle>) {
+        let drawn = mouse.arrow.shown().is_some();
+        self.screen.hide_arrow(&mut mouse.arrow);
+        self.screen.report(0);
+        let screen = self.desktop.screen();
+        let shown: Vec<(Id, u8)> = self.desktop.stack().filter(|window| !window.hidden()).map(|window| (window.id, window.opacity)).collect();
+        let content: u64 = self.desktop.stack().filter(|window| !window.hidden()).map(|window| window.content.clip(&screen)).map(|r| u64::from(r.width) * u64::from(r.height)).sum();
+        let scale = self.screen.layout.monitors().first().map_or(1, |m| m.scale);
+        println!(
+            "[display] compose-bench: a {}x{} screen, the desktop {}x{} (each pixel {scale}x{scale}), {} windows, their content {}% of the desktop",
+            self.screen.fb.width,
+            self.screen.fb.height,
+            screen.width,
+            screen.height,
+            shown.len(),
+            content * 100 / (u64::from(screen.width) * u64::from(screen.height)).max(1)
+        );
+        let terminal = self.terminal.and_then(|id| self.desktop.window(id)).map(|window| (window.frame(), window.content));
+        let mut part = 10;
+        for translucent in [false, true] {
+            let look = if translucent { "translucent" } else { "solid" };
+            if translucent {
+                for &(id, _) in &shown {
+                    self.desktop.set_opacity(id, 199);
+                }
+            }
+            let mut took = self.frames(FRAMES, pings, |server| server.compose(screen));
+            println!("[display] compose-bench: {look}, the whole screen: {}", summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+            if !translucent {
+                let mut took = self.frames(FRAMES, pings, |server| {
+                    let Server { back, screen: to, .. } = server;
+                    to.present(&back.image(), screen);
+                });
+                println!("[display] compose-bench: the back buffer to the screen alone: {}", summary(&mut took));
+                self.screen.report(part);
+                part += 1;
+            }
+            let Some((frame, inside)) = terminal else {
+                println!("[display] compose-bench: no terminal's window: no line, scroll or drag");
+                continue;
+            };
+            let line = Rect::new(inside.x, inside.y + inside.height as i32 - 18, inside.width, 18);
+            let mut took = self.frames(FRAMES, pings, |server| server.compose(line));
+            println!("[display] compose-bench: {look}, a line of the terminal ({}x18): {}", inside.width, summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+            let mut took = self.frames(FRAMES, pings, |server| server.compose(inside));
+            println!("[display] compose-bench: {look}, the terminal's content ({}x{}): {}", inside.width, inside.height, summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+            // As `bench`'s drag: on the title bar, clear of the close box.
+            const STEPS: i32 = 100;
+            let (x, y) = (frame.x + 60, frame.y + (BORDER + TITLE_HEIGHT / 2) as i32);
+            let step = |server: &mut Server, x: i32, buttons: u8| {
+                let response = server.desktop.pointer(x, y, buttons);
+                server.apply(response);
+                server.flush();
+            };
+            step(self, x, LEFT);
+            self.screen.flush();
+            let mut moves = (1..=STEPS).chain((0..STEPS).rev());
+            let mut took = self.frames(2 * STEPS as usize, pings, |server| {
+                if let Some(dx) = moves.next() {
+                    step(server, x + dx, LEFT);
+                }
+            });
+            step(self, x, 0);
+            self.screen.flush();
+            println!("[display] compose-bench: {look}, the terminal dragged a pixel a frame: {}", summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+        }
+        for &(id, opacity) in &shown {
+            self.desktop.set_opacity(id, opacity);
+        }
+        self.compose(screen);
+        if drawn {
+            self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
+        }
+        self.screen.flush();
+        println!("[display] compose-bench: done");
+    }
+
+    /// `frame` done `times` times, each timed (nanoseconds); what it drew
+    /// told to the GPU, if there is one, and init's pings answered, after
+    /// each - outside its time.
+    fn frames(&mut self, times: usize, pings: Option<Handle>, mut frame: impl FnMut(&mut Server)) -> Vec<u64> {
+        let mut took = Vec::with_capacity(times);
+        for _ in 0..times {
+            let start = taaj::monotonic_ns();
+            frame(self);
+            took.push(taaj::monotonic_ns() - start);
+            self.screen.flush();
+            if let Some(channel) = pings {
+                taaj::answer_pings(channel);
+            }
+        }
+        took
     }
 
     /// Composes `rect` of the screen into the back buffer - desktop,
@@ -3362,6 +4385,7 @@ impl Server {
         let now = self.animated_at;
         let over = self.animations.outlines(now).any(|outline| !outline.clip(&area).is_empty())
             || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
+            || (self.desktop.task_list_open() && !self.desktop.task_list_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
             || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty());
         // By frame and shadow (K231): a window whose shadow alone falls
@@ -3373,6 +4397,9 @@ impl Server {
             self.compose_trusted(area);
             return;
         }
+        // The keyboard layout in use, by the clock (layout-shown-1): only
+        // when the chosen one is not US (`Keyboard::shown_layout`).
+        let shown_layout = self.keyboard.shown_layout();
         {
             let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, .. } = self;
             let mut back = back.surface();
@@ -3395,6 +4422,14 @@ impl Server {
                                 let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
                                 draw_task(&mut region, button, window.title(), focus == Some(id), window.minimised, attention, theme, -area.x, -area.y);
                             }
+                        }
+                        // The windows with no button (many-windows-1):
+                        // "+N" in the bar's last place - marked if any of
+                        // them asks for attention (K126).
+                        if let Some((button, hidden)) = desktop.task_overflow().filter(|(button, _)| !button.clip(&area).is_empty()) {
+                            let attention = desktop.task_hidden().any(|id| clients.iter().flatten().any(|client| client.id == id && client.attention));
+                            let label = format!("+{hidden}");
+                            draw_task(&mut region, button, label.as_bytes(), false, false, attention, theme, -area.x, -area.y);
                         }
                     }
                     for window in desktop.stack() {
@@ -3437,6 +4472,14 @@ impl Server {
                         let y = clock.y + (clock.height as i32 - 8 * TEXT_SCALE as i32) / 2;
                         let width = region.text(clock.x - area.x, y - area.y, &text, TEXT_SCALE, backdrop.navy);
                         region.text(clock.x + width as i32 + 6 - area.x, y + 8 - area.y, b"UTC", 1, backdrop.navy);
+                        // The layout's short name above "UTC", small
+                        // (layout-shown-1): `ru`, or `us` after Alt+Shift.
+                        // Six letters at most fit before the clock's end
+                        // (`Layout::short`). Nothing with US chosen, so the
+                        // band is drawn as it always was.
+                        if let Some(layout) = shown_layout {
+                            region.text(clock.x + width as i32 + 6 - area.x, y - area.y, layout.short().as_bytes(), 1, backdrop.navy);
+                        }
                     }
                     // The power indicator (K159), left of the clock, as
                     // the clock is drawn: the charge, then its label
@@ -3489,6 +4532,19 @@ impl Server {
                             region.text(b.x + 8, y, &line, TEXT_SCALE, theme.title_focused);
                         }
                     }
+                    // The list behind "+N" (many-windows-2), over the
+                    // windows: each row as a task bar button, the chosen
+                    // one as the focused button is, one asking for
+                    // attention marked as its button would be.
+                    if desktop.task_list_open() {
+                        let chosen = desktop.task_list_chosen();
+                        for (id, row) in desktop.task_list() {
+                            if let Some(window) = desktop.window(id).filter(|_| !row.clip(&area).is_empty()) {
+                                let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
+                                draw_task(&mut region, row, window.title(), chosen == Some(id), window.minimised, attention, theme, -area.x, -area.y);
+                            }
+                        }
+                    }
                     // The notifications (K126), over everything, newest
                     // last - their text beyond ASCII too, in DejaVu.
                     for ((text, _), rect) in notices.iter().zip(notice_rects) {
@@ -3525,6 +4581,19 @@ impl Server {
         let back = self.back.image();
         self.screen.present(&back, area);
     }
+}
+
+/// How many times `display bench compose` times each of its whole
+/// frames, lines and scrolls (k229-measure-1): enough for a 99th
+/// percentile that is not simply the worst.
+const FRAMES: usize = 201;
+
+/// Frame times (nanoseconds) as the least, the median and the 99th
+/// percentile, in microseconds (k229-measure-1).
+fn summary(took: &mut [u64]) -> String {
+    took.sort_unstable();
+    let at = |share: usize| took.get((took.len() * share / 100).min(took.len().saturating_sub(1))).copied().unwrap_or(0);
+    format!("least {} us, median {} us, p99 {} us ({} frames)", at(0) / 1000, at(50) / 1000, at(99) / 1000, took.len())
 }
 
 /// How dark a shadow is where it is darkest, of 255 (K231): a hint of
@@ -3731,7 +4800,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -3764,9 +4833,13 @@ fn main() -> i64 {
         modifiers: 0,
         key_mode: false,
         keyboard: Keyboard::new(),
+        access: Access::new(),
+        mouse_keys: MouseKeys::new(),
         key_window: [0; KEY_CODES],
         wm,
         wm_held: Held::new(),
+        list_took: [0; 8],
+        last_buttons: 0,
         trusted: Trusted::new(salt(), |input| crypto::sha2::sha256(input)),
         notices: Vec::new(),
         glyphs: None,
@@ -3783,7 +4856,11 @@ fn main() -> i64 {
         reader: false,
         acceleration: Acceleration::DEFAULT,
         ime: None,
-        chooser: None,
+        // The machine's file chooser's channel (K279), its service
+        // file's grant after the names - known before the windows and
+        // sessions kept are back.
+        routes: Routes::new(taaj::startup_handle(11)),
+        shut_doors: Vec::new(),
         choices: Vec::new(),
         power_watch: None,
         power: Power::default(),
@@ -3802,6 +4879,7 @@ fn main() -> i64 {
     let session = server.restore_session();
     server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: server.desktop.desk() });
     // The windows the display before this one kept (K204).
+    server.restore_sessions();
     server.restore_windows();
     server.restore_wallpaper();
     // Reduce motion as kept (K231): asked of settingsd, the answer taken
@@ -3813,15 +4891,18 @@ fn main() -> i64 {
     // The theme as kept (theme-2): after the session's restore, so that
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
-    // The file chooser's channel (K279), its service file's grant after
-    // the names.
-    server.chooser = taaj::startup_handle(11);
     // The batteries' charge and the source, for the panel (K159): asked
     // now, and again each minute while there is none (`tick`); without
     // `power.watch` in the manifest, or with no power service, None, and
     // the panel shows no indicator, as before.
     server.power_watch = taaj::power_watch();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
+    // The blend's SIMD path checked against the scalar one on this CPU,
+    // once (k229-2; 16,256 pixels, tens of microseconds). The host tests
+    // check every value, but only on the host's CPU: this line is how an
+    // AArch64 boot shows that NEON mixes as `mix_bytes` does.
+    let (checked, wrong) = gfx::mix_check();
+    println!("[display] the blend's SIMD: {}, {wrong} of {checked} checked pixels differ from one at a time", gfx::MIX_SIMD);
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());
         for m in layout.monitors() {
@@ -3840,12 +4921,15 @@ fn main() -> i64 {
         }
         println!("[display] {} key events from before the screen was set up taken, {} lost", early.count, early.lost);
     }
+    // On a virtio GPU: is there a cursor plane for the arrow (k229-1)?
+    // Drawn into the screen until the driver answers.
+    server.screen.ask_plane();
     // The pointer starts in the middle; it is drawn once something
     // moves it - a screen with no mouse shows no arrow.
     let mut mouse = Mouse {
         x: width as i32 / 2,
         y: height as i32 / 2,
-        buttons: 0,
+        held: Buttons::new(),
         arrow: Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), screen_scale),
         acceleration: Acceleration::new(server.acceleration),
     };
@@ -3868,17 +4952,14 @@ fn main() -> i64 {
         VolumeSetting,
         Power,
         ThemeSetting,
+        Plane,
         Client(usize),
         Choice(usize),
+        /// A user's session's door, hold, chooser (chooser-session-2).
+        Door(SessionId),
+        Hold(SessionId),
+        SessionChooser(SessionId),
     }
-    // The waits before the windows': messages, keys, windows, the link,
-    // the manager's decisions, pings (6), two each for the four settings
-    // watched (a watch's changes and a read's answer): reduce motion, the
-    // screen-off time (K244), the volume (K237) and the theme (theme-2);
-    // and the power events (K159). Counted, not rounded: the windows' and
-    // choices' waits fill the rest exactly, and one short `waited[count]`
-    // overruns once every channel is open.
-    const FIXED: usize = 6 + 2 * 4 + 1;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -3886,8 +4967,8 @@ fn main() -> i64 {
                 pings = None;
             }
         }
-        let mut waited = [0 as Handle; FIXED + WINDOWS_MAX + CHOICES_MAX];
-        let mut from = [From::Messages; FIXED + WINDOWS_MAX + CHOICES_MAX];
+        let mut waited = [0 as Handle; WAITS];
+        let mut from = [From::Messages; WAITS];
         let mut count = 0;
         let mut wait_on = |handle: Handle, what: From| {
             waited[count] = handle;
@@ -3922,6 +5003,9 @@ fn main() -> i64 {
         if let Some(channel) = server.power_watch {
             wait_on(channel, From::Power);
         }
+        if let Some(channel) = server.screen.plane_channel() {
+            wait_on(channel, From::Plane);
+        }
         if let Some(watched) = &server.theme_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::ThemeSetting);
@@ -3935,6 +5019,15 @@ fn main() -> i64 {
         for (at, choice) in server.choices.iter().enumerate() {
             wait_on(choice.channel, From::Choice(at));
         }
+        for session in server.routes.sessions() {
+            if !server.shut_doors.contains(&session.id) {
+                wait_on(session.door, From::Door(session.id));
+            }
+            wait_on(session.hold, From::Hold(session.id));
+            if server.routes.has_chooser(session.id) {
+                wait_on(session.chooser, From::SessionChooser(session.id));
+            }
+        }
         let waited = &waited[..count];
         // Key events a window had no room for, again; while any are held,
         // the next tick is looked at too (K?-lost-key).
@@ -3945,7 +5038,11 @@ fn main() -> i64 {
         }
         // And the window manager's reports (K?-window-manager).
         holding |= server.flush_wm();
-        let next = match (server.keyboard.next(), holding) {
+        // A held key's repeat, or sticky and slow keys' next moment
+        // (K127: a key being accepted, the right Shift's 8 s).
+        // And mouse keys' next move (K127), while a keypad key moves it.
+        let keys_next = [server.keyboard.next(), server.access.next(), server.mouse_keys.next()].into_iter().flatten().min();
+        let next = match (keys_next, holding) {
             (Some(at), true) => Some(at.min(taaj::ticks() + 1)),
             (None, true) => Some(taaj::ticks() + 1),
             (at, false) => at,
@@ -3984,6 +5081,9 @@ fn main() -> i64 {
         let mut taken = 0;
         let mut batch = Batch::default();
         server.touch_tick(&mut mouse, &mut batch);
+        // Mouse keys' move due, and whatever the keys taken at the wake
+        // (a repeat, slow keys' acceptance) made of the keypad (K127).
+        server.mouse_keys_tick(taaj::ticks(), &mut mouse, &mut batch);
         while taken < BATCH {
             let Ok(Some(ready)) = taaj::poll(waited) else { break };
             taken += 1;
@@ -4015,8 +5115,14 @@ fn main() -> i64 {
                         // On the windows channel, with no handles: a
                         // notification (K126).
                         Ok((n, 0)) => server.notice(&message[..n]),
+                        // A user's session, from the log-in
+                        // (chooser-session-2): its waits added.
+                        Ok((n, given)) if !on_link && gui::protocol::is_session(&message[..n]) => {
+                            server.register_session(Door::Machine, &handles[..given]);
+                            break;
+                        }
                         Ok((n, given)) => {
-                            server.open(&message[..n], &handles[..given], on_link);
+                            server.open(&message[..n], &handles[..given], on_link, Door::Machine);
                             // A new window: wait again with its channel.
                             break;
                         }
@@ -4051,6 +5157,13 @@ fn main() -> i64 {
                 }
                 // The theme, as kept or as changed (K231, theme-2).
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
+                // The GPU's driver about its cursor plane (k229-1).
+                From::Plane => {
+                    if !server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y) {
+                        // Its channel changed: wait again with the new one.
+                        break;
+                    }
+                }
                 From::Client(slot) => {
                     let choices = server.choices.len();
                     if !server.request(slot) {
@@ -4062,6 +5175,35 @@ fn main() -> i64 {
                     if server.choices.len() != choices {
                         break;
                     }
+                }
+                // A session's door (chooser-session-2): as the machine's,
+                // its windows tagged with it. SESSION on it is refused.
+                From::Door(id) => {
+                    let door = waited[ready];
+                    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                    match taaj::receive(door, &mut message, &mut handles) {
+                        Ok((n, 0)) => server.notice(&message[..n]),
+                        Ok((n, given)) if gui::protocol::is_session(&message[..n]) => server.register_session(Door::Session(id), &handles[..given]),
+                        Ok((n, given)) => {
+                            server.open(&message[..n], &handles[..given], false, Door::Session(id));
+                            break;
+                        }
+                        // Every program that had it let go of it: not
+                        // waited on again; the session lives on until
+                        // its hold closes.
+                        Err(_) => {
+                            server.shut_doors.push(id);
+                            break;
+                        }
+                    }
+                }
+                From::Hold(id) => {
+                    server.session_hold(id, waited[ready]);
+                    break;
+                }
+                From::SessionChooser(id) => {
+                    server.session_chooser(id, waited[ready]);
+                    break;
                 }
                 // The file chooser, about one choice (K279).
                 From::Choice(at) => {
@@ -4086,7 +5228,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -4146,7 +5288,7 @@ fn main() -> i64 {
             server.held += 1;
         }
         let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
-        let drawn = mouse.arrow.shown().is_some();
+        let drawn = server.screen.arrow_drawn(&mouse.arrow);
         // The screen off (K244): nothing drawn; waking draws it all.
         if server.blanker.blank() {
             batch.moved = false;
@@ -4189,7 +5331,10 @@ fn main() -> i64 {
             server.key_times.shown(core::mem::take(&mut server.terminal_drew));
         }
         if batch.bench {
-            server.bench(&mut mouse);
+            server.bench(&mut mouse, pings);
+        }
+        if batch.compose_bench {
+            server.compose_bench(&mut mouse, pings);
         }
         // The test of keys typed while the display lags (K?-lost-key):
         // nothing read - the keyboards' drivers find the queue full and
@@ -4270,6 +5415,8 @@ struct Batch {
     moved: bool,
     /// `display bench`.
     bench: bool,
+    /// `display bench compose` (k229-measure-1).
+    compose_bench: bool,
     /// Ticks to read nothing for, answering pings (`display deaf`).
     deaf: u64,
     /// `display crash` (K204): end after this batch.
@@ -4293,9 +5440,20 @@ impl Server {
         if self.trusted.active() {
             return;
         }
+        // A press with the list behind "+N" open closes it here at once
+        // (many-windows-2's review), as the manager's copy closes it on
+        // any press - so a list open only here (the copies disagreed) is
+        // put away by a click, not only by a key. On a row, the manager
+        // brings that window forward by its own copy as ever.
+        let pressed = mouse.buttons() & !self.last_buttons;
+        self.last_buttons = mouse.buttons();
+        if pressed != 0 && self.desktop.task_list_open() {
+            let closed = self.show_task_list(false);
+            self.apply(closed);
+        }
         // What it does to the windows is the window manager's to say
         // (K?-window-manager); the arrow is drawn here, now.
-        self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons });
+        self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons() });
         if wheel != 0 {
             self.wheel(mouse.x, mouse.y, wheel);
         }
@@ -4382,14 +5540,24 @@ impl Server {
             }
             [abi::display::KEY, low, high, down] if down <= 1 => {
                 self.key_code(u16::from_le_bytes([low, high]), down == 1, taaj::ticks());
+                // The keypad's moves and clicks with mouse keys on (K127).
+                self.mouse_keys_flush(mouse, batch);
             }
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
+            [abi::display::BENCH, abi::display::BENCH_COMPOSE] => batch.compose_bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
+            [abi::display::STICKY_KEYS, on] if on <= 1 => self.set_sticky(on == 1),
+            [abi::display::SLOW_KEYS, ticks] => self.set_slow(ticks),
+            [abi::display::BOUNCE_KEYS, ticks] => self.set_bounce(ticks),
+            [abi::display::MOUSE_KEYS, on] if on <= 1 => {
+                self.set_mouse_keys(on == 1);
+                self.mouse_keys_flush(mouse, batch);
+            }
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             // The screen off when idle (K244): `display blank N`.
             [abi::display::BLANK, minutes] => self.set_blank(minutes, true),

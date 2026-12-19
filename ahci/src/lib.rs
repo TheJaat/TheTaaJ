@@ -544,10 +544,24 @@ pub fn serving_order(found: u32, first: usize) -> ([usize; 32], usize) {
     if first >= count {
         return (order, 0);
     }
-    for (place, n) in order.iter_mut().zip((0..32).filter(|n| found & 1 << n != 0)) {
-        *place = n;
+    // Placed in one pass, the `first`th at 0 and the others after it,
+    // not filled in port order and then `order[..=first].rotate_right(1)`
+    // (ahci-build-1): that pair - a zip-and-filter fill of the array
+    // followed by the rotate - sends LLVM 22's loop-idiom pass (rustc
+    // 1.97, this crate's standalone `cargo build --release` at opt-level
+    // 3) into a loop that did not end in 7 minutes. LLVM 23 (rustc
+    // 1.100, the repository's pinned toolchain) and opt-level 2 or "s"
+    // compile it at once; the order is the same.
+    let (mut seen, mut next) = (0, 1);
+    for n in (0..32).filter(|n| found & 1 << n != 0) {
+        if seen == first {
+            order[0] = n;
+        } else {
+            order[next] = n;
+            next += 1;
+        }
+        seen += 1;
     }
-    order[..=first].rotate_right(1);
     (order, count)
 }
 
@@ -702,18 +716,37 @@ pub mod lpm {
     /// `ahci.lpm=` on the kernel's command line: `off` (Linux:
     /// `ahci.mobile_lpm_policy=1`, max_power), or `force` - on despite a
     /// quirk. Anything else: as if absent, given back to be said.
+    ///
+    /// The power profiles' policies (device-idle-1, K83/K246), by Linux's
+    /// names for them (`link_power_management_policy`), so each profile's
+    /// choice is a word the driver already reads (`devices::power`):
+    /// `max_performance` is `off`; `med_power_with_dipm` the default
+    /// (partial first: PxCMD.ASP left clear); `min_power` the same with
+    /// aggressive slumber (PxCMD.ASP set: an idle link goes straight to
+    /// slumber, deeper and slower to wake than partial).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Option<'a> {
         Default,
         Off,
         Force,
+        MinPower,
         Unknown(&'a str),
+    }
+
+    /// A run-time `options` message's choice (device-idle-2): None when
+    /// it has no `ahci.lpm=` word - a message about NVMe alone leaves the
+    /// link as it is - where `option` says Default, which is also
+    /// `med_power_with_dipm`'s.
+    pub fn given(options: &str) -> core::option::Option<Option<'_>> {
+        options.split(' ').any(|w| w.starts_with("ahci.lpm=")).then(|| option(options))
     }
 
     pub fn option(options: &str) -> Option<'_> {
         match options.split(' ').filter_map(|w| w.strip_prefix("ahci.lpm=")).last() {
             None => Option::Default,
-            Some("off") => Option::Off,
+            Some("off" | "max_performance") => Option::Off,
+            Some("med_power_with_dipm") => Option::Default,
+            Some("min_power") => Option::MinPower,
             Some("force") => Option::Force,
             Some(other) => Option::Unknown(other),
         }
@@ -849,8 +882,11 @@ pub mod lpm {
     pub enum Plan {
         Off(Off),
         /// ALPE on (HIPM); DIPM enabled on the disk; SControl's IPM bits
-        /// (the transitions not allowed); and the quirk overridden.
-        On { hipm: bool, dipm: bool, ipm: u32, forced: core::option::Option<&'static Quirk> },
+        /// (the transitions not allowed); the quirk overridden; and
+        /// `slumber_first`: PxCMD.ASP set (`min_power`, device-idle-1) -
+        /// only with HIPM (ASP means nothing without ALPE) and slumber
+        /// allowed (AHCI 1.3.1 3.3.7: ASP chooses slumber over partial).
+        On { hipm: bool, dipm: bool, ipm: u32, forced: core::option::Option<&'static Quirk>, slumber_first: bool },
     }
 
     /// The plan for one port: the HBA's CAP and CAP2, the port's PxCMD,
@@ -888,7 +924,8 @@ pub mod lpm {
         if !devsleep {
             ipm |= port::SCTL_IPM_NO_DEVSLEEP;
         }
-        Plan::On { hipm, dipm, ipm, forced }
+        let slumber_first = option == Option::MinPower && hipm && slumber;
+        Plan::On { hipm, dipm, ipm, forced, slumber_first }
     }
 }
 
@@ -1028,6 +1065,26 @@ pub struct Disk<H: Hba> {
     lpm: core::option::Option<bool>,
     lpm_dropped: bool,
     dipm_to_disable: bool,
+    /// device-idle-2: the plan carried out while link power management
+    /// is on (None while the link is kept awake) - what `change_lpm`
+    /// compares with; and whether a link error kept the link awake,
+    /// which no later profile change undoes (as Linux's EH, once it
+    /// fell back to max_power for a link that failed).
+    lpm_given: core::option::Option<lpm::Plan>,
+    lpm_failed: bool,
+}
+
+/// What `Disk::change_lpm` did, for the driver's log line (device-idle-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LpmChange {
+    /// Nothing done: the port has this plan already.
+    Unchanged,
+    /// On, as the plan says.
+    On,
+    /// The link kept awake.
+    Off,
+    /// Asked on, but a link error kept the link awake: left so.
+    KeptAwake,
 }
 
 impl<H: Hba> Disk<H> {
@@ -1158,6 +1215,8 @@ impl<H: Hba> Disk<H> {
             lpm: None,
             lpm_dropped: false,
             dipm_to_disable: false,
+            lpm_given: None,
+            lpm_failed: false,
         };
         disk.version = hba::version(disk.hba.read(hba::VS));
         disk.issue(ata::IDENTIFY, 0, 0, SECTOR as u32, false).map_err(|_| "the disk did not answer IDENTIFY")?;
@@ -1368,9 +1427,13 @@ impl<H: Hba> Disk<H> {
     /// then ALPE, then DIPM on. Only with nothing in flight (at the
     /// driver's start). On a failure, the link is put back awake.
     pub fn enable_lpm(&mut self, plan: lpm::Plan) -> Result<(), Failure> {
-        let lpm::Plan::On { hipm, dipm, ipm, .. } = plan else { return Ok(()) };
+        let lpm::Plan::On { hipm, dipm, ipm, slumber_first, .. } = plan else { return Ok(()) };
         let n = self.port;
         let at = move |offset| port::register(n, offset);
+        // What this driver set before, at run time (device-idle-2): a
+        // plan replacing one with ASP must clear it - leaving the
+        // firmware's ASP alone holds only for what the firmware set.
+        let had_asp = matches!(self.lpm_given, Some(lpm::Plan::On { slumber_first: true, .. }));
         if self.identity.dipm {
             self.set_feature(ata::SATA_DISABLE, ata::SATA_DIPM)?;
         }
@@ -1378,10 +1441,21 @@ impl<H: Hba> Disk<H> {
         self.hba.write(at(port::SCTL), control | ipm);
         self.hba.write(at(port::SERR), port::SERR_PHYRDY_CHANGE);
         if hipm {
+            // ASP with ALPE, in one write: the HBA reads them together
+            // when the link next goes idle (`min_power`, device-idle-1).
+            // Otherwise ASP is left as the firmware set it, as before
+            // (Linux's med_power_with_dipm does the same) - unless this
+            // driver set it (`had_asp`): then cleared, so balanced is
+            // partial-first again. (Linux's ahci_set_lpm keeps PxCMD.ASP
+            // for med_power_with_dipm and clears it only for
+            // min_power_with_partial; here the ASP is ours to undo.)
             let command = self.hba.read(at(port::CMD));
-            self.hba.write(at(port::CMD), command | port::CMD_ALPE);
+            let command = if had_asp && !slumber_first { command & !port::CMD_ASP } else { command };
+            let asp = if slumber_first { port::CMD_ASP } else { 0 };
+            self.hba.write(at(port::CMD), command | port::CMD_ALPE | asp);
         }
         self.lpm = Some(dipm);
+        self.lpm_given = Some(plan);
         if dipm {
             if let Err(failure) = self.set_feature(ata::SATA_ENABLE, ata::SATA_DIPM) {
                 self.link_awake();
@@ -1390,6 +1464,43 @@ impl<H: Hba> Disk<H> {
             }
         }
         Ok(())
+    }
+
+    /// A new plan at run time (device-idle-2: a power profile changed),
+    /// with nothing in flight. Nothing is done when the port has it
+    /// already (the quirk a forced plan names does not count). On to
+    /// off: DIPM disabled on the disk first, then the link kept awake
+    /// (`link_awake`) - Linux's ata_eh_set_lpm order, the device's side
+    /// before the host's. Off to on, or one on plan to another:
+    /// `enable_lpm`, which goes through the same order again (DIPM off,
+    /// SControl, ALPE and ASP, DIPM on). After a link error the link
+    /// stays awake, whatever is asked.
+    pub fn change_lpm(&mut self, plan: lpm::Plan) -> Result<LpmChange, Failure> {
+        let carried = |plan: lpm::Plan| match plan {
+            lpm::Plan::On { hipm, dipm, ipm, slumber_first, .. } => Some((hipm, dipm, ipm, slumber_first)),
+            lpm::Plan::Off(_) => None,
+        };
+        if carried(plan) == self.lpm_given.and_then(carried) {
+            return Ok(LpmChange::Unchanged);
+        }
+        if let lpm::Plan::Off(_) = plan {
+            // DIPM off now, with nothing in flight; refused, it is owed
+            // (`dipm_to_disable`, sent before the next command) - the
+            // link is kept awake either way.
+            let refused = if self.lpm == Some(true) { self.set_feature(ata::SATA_DISABLE, ata::SATA_DIPM).err() } else { None };
+            if self.lpm.is_some() {
+                self.lpm = Some(refused.is_some());
+                self.link_awake();
+            }
+            return match refused {
+                Some(failure) => Err(failure),
+                None => Ok(LpmChange::Off),
+            };
+        }
+        if self.lpm_failed {
+            return Ok(LpmChange::KeptAwake);
+        }
+        self.enable_lpm(plan).map(|()| LpmChange::On)
     }
 
     /// Whether link power management was switched off since the last
@@ -1421,6 +1532,7 @@ impl<H: Hba> Disk<H> {
             self.dipm_to_disable = true;
         }
         self.lpm = None;
+        self.lpm_given = None;
     }
 
     /// SET FEATURES with `features` and `count` (DIPM on or off).
@@ -1590,6 +1702,7 @@ impl<H: Hba> Disk<H> {
         if link_error && self.lpm.is_some() {
             self.link_awake();
             self.lpm_dropped = true;
+            self.lpm_failed = true;
         }
         self.recover();
         // A queued command the disk refused (ahci-ncq-log-1): the disk

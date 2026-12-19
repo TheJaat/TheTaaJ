@@ -139,6 +139,74 @@ impl<'a> Notice<'a> {
     }
 }
 
+/// On the server's channel, the machine's only (K279, chooser-session-2):
+/// a user's session registered by the log-in - one byte, SESSION, and
+/// exactly three handles, in this order: the session's door (a channel's
+/// receiving end: its programs' `windows`), its own chooser's requests (a
+/// channel's sending end), and its hold (one end of a channel; the log-in
+/// keeps the other, and closes it when the session ends). Taken only on
+/// the machine's door: on a session's door, or with other handles, all
+/// three are closed and nothing is registered. Answered on the hold
+/// (`SessionAnswer`).
+pub const SESSION: u8 = 3;
+
+/// The display's answer to SESSION, on the session's hold: `[1, id u32
+/// LE]` registered, or `[2, why u8]` refused (`SESSION_FROM_SESSION`,
+/// `SESSION_FULL`, `SESSION_SHARED`). Anything else - the hold closed, or
+/// no answer in time - the log-in takes as refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionAnswer {
+    Registered(u32),
+    Refused(u8),
+}
+
+/// SESSION came through a session's door, not the machine's.
+pub const SESSION_FROM_SESSION: u8 = 1;
+/// SESSIONS_MAX sessions are registered already (`gui::choosers`).
+pub const SESSION_FULL: u8 = 2;
+/// One of its handles is another session's, or the machine's, already.
+pub const SESSION_SHARED: u8 = 3;
+
+impl SessionAnswer {
+    pub fn encode(&self, out: &mut [u8; 5]) -> usize {
+        match *self {
+            SessionAnswer::Registered(id) => {
+                out[0] = 1;
+                out[1..5].copy_from_slice(&id.to_le_bytes());
+                5
+            }
+            SessionAnswer::Refused(why) => {
+                out[0] = 2;
+                out[1] = why;
+                2
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<SessionAnswer> {
+        match bytes {
+            [1, a, b, c, d] => Some(SessionAnswer::Registered(u32::from_le_bytes([*a, *b, *c, *d]))),
+            [2, why] => Some(SessionAnswer::Refused(*why)),
+            _ => None,
+        }
+    }
+
+    /// Why, in words for a person.
+    pub fn why(why: u8) -> &'static str {
+        match why {
+            SESSION_FROM_SESSION => "it was not asked on the machine's door",
+            SESSION_FULL => "the display has as many sessions as it can hold",
+            SESSION_SHARED => "a handle of it is another session's",
+            _ => "refused",
+        }
+    }
+}
+
+/// True for a SESSION message: the one byte, nothing after it.
+pub fn is_session(bytes: &[u8]) -> bool {
+    bytes == [SESSION]
+}
+
 fn valid_size(width: u32, height: u32) -> bool {
     (1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)
 }
@@ -936,6 +1004,28 @@ mod tests {
         assert_eq!(Request::decode(b"\x03"), None);
         assert_eq!(Request::Commit(b"").encode(&mut out), None, "nothing to commit");
         assert_eq!(Request::decode(b"\x0b\x01\x00"), None, "a caret cut short");
+    }
+
+    #[test]
+    fn a_session_and_its_answers() {
+        assert!(is_session(&[SESSION]));
+        assert!(!is_session(&[SESSION, 0]), "nothing after it");
+        assert!(!is_session(&[OPEN]));
+        assert!(!is_session(&[]));
+        // Not an OPEN, nor a notice.
+        assert_eq!(Open::decode(&[SESSION]), None);
+        assert_eq!(Notice::decode(&[SESSION]), None);
+        let mut out = [0u8; 5];
+        for answer in [SessionAnswer::Registered(7), SessionAnswer::Registered(u32::MAX), SessionAnswer::Refused(SESSION_FULL)] {
+            let n = answer.encode(&mut out);
+            assert_eq!(SessionAnswer::decode(&out[..n]), Some(answer));
+        }
+        assert_eq!(&out[..2], &[2, SESSION_FULL]);
+        assert_eq!(SessionAnswer::decode(&[1, 7, 0, 0]), None, "cut short");
+        assert_eq!(SessionAnswer::decode(&[2]), None);
+        assert_eq!(SessionAnswer::decode(&[2, 1, 0]), None);
+        assert_eq!(SessionAnswer::decode(&[3, 1]), None);
+        assert_eq!(SessionAnswer::decode(&[]), None);
     }
 
     #[test]

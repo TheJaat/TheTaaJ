@@ -140,34 +140,14 @@ fn transfer(device: &mut impl Device, write: bool, sector: u64, count: u32) -> u
 /// take (a paged one, WrongType): mapped, copied and unmapped, as
 /// before. BAD_REQUEST if neither works (the handle lacks READ, say).
 fn copy_from_lent(lent: Handle, into: &mut [u8]) -> Result<(), u8> {
-    match crate::memory_read(lent, 0, into) {
-        Ok(()) => return Ok(()),
-        Err(Error::WrongType) => {}
-        Err(_) => return Err(block::BAD_REQUEST),
-    }
-    let theirs = crate::memory_map(lent, false).map_err(|_| block::BAD_REQUEST)?;
-    // SAFETY: `theirs` maps the whole object, at least `into.len()` bytes
-    // (the caller checked its size), until the unmap below. The client
-    // may change the bytes meanwhile; then it writes its own garbage.
-    unsafe { theirs.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
-    let _ = crate::memory_unmap(theirs);
-    Ok(())
+    crate::memory_read_or_map(lent, 0, into).map_err(|_| block::BAD_REQUEST)
 }
 
 /// `from` copied into the start of the client's memory object `lent` (a
 /// read's data): by MEMORY_WRITE, else mapped writable, as
 /// `copy_from_lent`. BAD_REQUEST if the handle lacks WRITE.
 fn copy_to_lent(lent: Handle, from: &[u8]) -> Result<(), u8> {
-    match crate::memory_write(lent, 0, from) {
-        Ok(()) => return Ok(()),
-        Err(Error::WrongType) => {}
-        Err(_) => return Err(block::BAD_REQUEST),
-    }
-    let theirs = crate::memory_map(lent, true).map_err(|_| block::BAD_REQUEST)?;
-    // SAFETY: as in `copy_from_lent`, the other way.
-    unsafe { theirs.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
-    let _ = crate::memory_unmap(theirs);
-    Ok(())
+    crate::memory_write_or_map(lent, 0, from).map_err(|_| block::BAD_REQUEST)
 }
 
 /// READ_MANY or WRITE_MANY: `count` sectors between the disk and the
@@ -625,6 +605,20 @@ pub trait Queued {
     }
     /// After its interrupt came, before `finished` is asked.
     fn interrupt_seen(&mut self) {}
+    /// device-idle-2: the channel init sent the driver's description on,
+    /// if run-time messages may come on it (an `options` message: a power
+    /// profile's disk choices). None (the default): not listened to.
+    /// Waited on only with nothing in flight - what it asks is done
+    /// with commands of the driver's own (NVMe's SET FEATURES, SATA's
+    /// DIPM), which `start` must not overlap.
+    fn control(&self) -> Option<Handle> {
+        None
+    }
+    /// A message that came on `control`, with nothing in flight.
+    fn control_message(&mut self, _message: &[u8]) {}
+    /// With nothing in flight, before the wait: for a change another
+    /// thread took in (ahci's other disks, device-idle-2).
+    fn idle(&mut self) {}
     /// As `Device::flush` and `shut_down`. Called only with nothing in
     /// flight.
     fn flush(&mut self) -> u8;
@@ -913,6 +907,8 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
     crate::stop::serve_here();
     let mut shut = Shut::default();
     let mut stopping = false;
+    // device-idle-2: init's channel, until it closes or fails.
+    let mut control = device.control();
     loop {
         while let Some((slot, status)) = device.finished() {
             if let Some(flight) = slots.get_mut(slot).and_then(Option::take) {
@@ -947,6 +943,21 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
                 }
             }
         }
+        // device-idle-2: init's run-time messages, with nothing in
+        // flight only (`Queued::control`) - a disk kept busy hears them
+        // at its next pause. `idle` for every disk, listening or not:
+        // ahci's other disks have no channel and take a change there.
+        if busy == 0 && barrier.is_none() {
+            device.idle();
+        }
+        let control_at = match control {
+            Some(channel) if busy == 0 && barrier.is_none() => {
+                waiting[count] = channel;
+                count += 1;
+                Some(count - 1)
+            }
+            _ => None,
+        };
         let interrupt = if busy > 0 { device.interrupt() } else { None };
         let lines_from = count;
         if let Some(line) = interrupt {
@@ -1001,6 +1012,26 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         if interrupt.is_some() && which >= lines_from {
             let _ = crate::interrupt_wait(waiting[which]); // pending: returns at once
             device.interrupt_seen();
+            continue;
+        }
+        if Some(which) == control_at {
+            let channel = waiting[which];
+            match crate::receive(channel, &mut message, &mut handles) {
+                Ok((n, received)) => {
+                    // None are expected: any that come are not kept.
+                    for &handle in &handles[..received] {
+                        let _ = crate::close(handle);
+                    }
+                    device.control_message(&message[..n]);
+                }
+                // Init gone, or the channel unusable: the disk is served
+                // all the same, with what it has.
+                Err(Error::PeerClosed) => control = None,
+                Err(error) => {
+                    println!("[{name}] init's channel: {error:?} - no more run-time options");
+                    control = None;
+                }
+            }
             continue;
         }
 

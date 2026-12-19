@@ -519,3 +519,14 @@ keyring 6 WrapVolume 34 volume:bytes8 master:bytes8 &answer
 keyring 6 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
 keyring 6 WaitUnlocked 24 name:text8 &answer
 keyring 6 Answer reply status:u8 data:bytes
+gpu 1 Version 0 version:u16 &answer
+gpu 1 Flush reply x:u32 y:u32 width:u32 height:u32
+gpu 1 Report reply mark:u32 part:u32 unused:u32 unused2:u32
+gpu 1 Layout reply mark:u32 count:u32 unused:u32 unused2:u32
+gpu 1 Power reply on:u8
+gpu 1 Cursor reply mark:u32 x:u32 y:u32 shown:u32
+gpu 1 Hello reply mark:u32 unused:u32 unused2:u32 unused3:u32 &answer
+gpu 1 Shape reply mark:u32 width:u16 height:u16 hot_x:u16 hot_y:u16 unused:u32 pixels:bytes
+window 1 Session reply kind:u8 &channel &channel &channel
+window 1 SessionRegistered reply kind:u8 id:u32
+window 1 SessionRefused reply kind:u8 why:u8

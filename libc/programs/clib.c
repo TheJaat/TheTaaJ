@@ -572,6 +572,47 @@ static void *sched_seen(void *unused)
     seen_runs++;
     return NULL;
 }
+
+/* threads-sched-2: a thread waiting at pthread_create's gate blocks
+ * every signal. The sender sends SIGUSR1 to the process again and
+ * again, blocking it itself, while the main thread - which takes it -
+ * makes threads pthread_create refuses (EPERM): each waits at its gate
+ * and is dropped, never the program's. The handler must run on the main
+ * thread only; on any other, it ran on a gated thread. */
+static pthread_t gated_main;
+static int gated_stop, gated_handled, gated_wrong;
+static sigset_t gated_seen_mask;
+
+static void gated_handler(int signal)
+{
+    (void)signal;
+    __atomic_fetch_add(&gated_handled, 1, __ATOMIC_SEQ_CST);
+    if (!pthread_equal(pthread_self(), gated_main))
+        __atomic_fetch_add(&gated_wrong, 1, __ATOMIC_SEQ_CST);
+}
+
+static void *gated_sender(void *unused)
+{
+    (void)unused;
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+    while (!__atomic_load_n(&gated_stop, __ATOMIC_SEQ_CST)) {
+        kill(getpid(), SIGUSR1);
+        usleep(500);
+    }
+    return NULL;
+}
+
+/* A thread let go at its gate: the mask it starts its function with. */
+static void *gated_mask_seen(void *unused)
+{
+    (void)unused;
+    pthread_sigmask(SIG_BLOCK, NULL, &gated_seen_mask);
+    return NULL;
+}
+
 static void scheduling(void)
 {
     errno = 0;
@@ -687,6 +728,46 @@ static void scheduling(void)
               && pthread_join(thread, NULL) == 0 && seen_policy == SCHED_OTHER && seen_priority == 0,
           "pthread_create with SCHED_OTHER 0: the thread sees SCHED_OTHER, 0");
     check(seen_runs == 1, "pthread_create: the refused threads ran nothing");
+
+    /* threads-sched-2: let go, a gated thread has its creator's mask
+     * (SIGUSR2 blocked, SIGUSR1 not), not the every-signal one it
+     * waited with. */
+    sigset_t usr2, before;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, &before);
+    sigemptyset(&gated_seen_mask);
+    check(pthread_create(&thread, &attr, gated_mask_seen, NULL) == 0 && pthread_join(thread, NULL) == 0
+              && sigismember(&gated_seen_mask, SIGUSR2) && !sigismember(&gated_seen_mask, SIGUSR1)
+              && !sigismember(&gated_seen_mask, SIGTERM),
+          "a gated thread starts with its creator's mask");
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+
+    /* And while it waits, no handler runs on it (`gated_handler`). */
+    struct sched_param high = {50};
+    pthread_t sender;
+    gated_main = pthread_self();
+    gated_stop = gated_handled = gated_wrong = 0;
+    signal(SIGUSR1, gated_handler);
+    int refused = 0;
+    if (pthread_attr_setschedpolicy(&attr, SCHED_RR) == 0 && pthread_attr_setschedparam(&attr, &high) == 0
+        && pthread_create(&sender, NULL, gated_sender, NULL) == 0) {
+        for (int i = 0; i < 20; i++)
+            refused += pthread_create(&thread, &attr, sched_seen, NULL) == EPERM;
+        long long until = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+        while (__atomic_load_n(&gated_handled, __ATOMIC_SEQ_CST) == 0 && now_ns(CLOCK_MONOTONIC) < until)
+            usleep(1000);
+        __atomic_store_n(&gated_stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(sender, NULL);
+    }
+    /* Ignored a moment first: a SIGUSR1 still on its way must not end
+     * the program once it is back at its default. */
+    signal(SIGUSR1, SIG_IGN);
+    usleep(20000);
+    signal(SIGUSR1, SIG_DFL);
+    check(refused == 20 && __atomic_load_n(&gated_handled, __ATOMIC_SEQ_CST) > 0
+              && __atomic_load_n(&gated_wrong, __ATOMIC_SEQ_CST) == 0 && seen_runs == 1,
+          "a process signal sent while threads wait at the gate: handled, never on them");
     pthread_attr_destroy(&attr);
 
     /* mlock and friends: nothing is paged out, so arguments only. */
@@ -1667,6 +1748,64 @@ static void for_rust_std(void)
     check(posix_spawnattr_setpgroup(&spawn, 0) == 0 && posix_spawnattr_getpgroup(&spawn, &group_got) == 0 && group_got == 0,
           "posix_spawnattr_setpgroup");
     posix_spawnattr_destroy(&spawn);
+
+    /* The scheduling attributes (spawn-sched-1). */
+    posix_spawnattr_t sched;
+    int policy_got = -1;
+    struct sched_param param = {50}, param_got = {-1};
+    check(posix_spawnattr_init(&sched) == 0 && posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 &&
+              policy_got == SCHED_OTHER && posix_spawnattr_getschedparam(&sched, &param_got) == 0 &&
+              param_got.sched_priority == 0,
+          "posix_spawnattr: SCHED_OTHER, 0 at first");
+    check(posix_spawnattr_setschedpolicy(&sched, SCHED_RR) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+              posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 && policy_got == SCHED_RR &&
+              posix_spawnattr_getschedparam(&sched, &param_got) == 0 && param_got.sched_priority == 50,
+          "posix_spawnattr: SCHED_RR and 50 kept");
+    check(posix_spawnattr_setschedpolicy(&sched, 9) == EINVAL && posix_spawnattr_getschedpolicy(&sched, &policy_got) == 0 &&
+              policy_got == SCHED_RR,
+          "posix_spawnattr_setschedpolicy refuses policy 9, keeping SCHED_RR");
+    /* spawn-sched-2: nowhere to write is EINVAL, as getschedparam's. */
+    check(posix_spawnattr_getschedpolicy(&sched, NULL) == EINVAL && posix_spawnattr_getschedparam(&sched, NULL) == EINVAL,
+          "posix_spawnattr_getschedpolicy and -getschedparam: NULL is EINVAL");
+    check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM) == 0,
+          "posix_spawnattr_setflags takes the scheduling flags");
+    if (may_start_programs()) {
+        char *arguments[] = {"sh", "-c", "true", NULL};
+        pid_t child = -1;
+        int status = -1;
+        /* Real time is above an ordinary program's ceiling: refused
+         * before anything starts. */
+        check(posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EPERM, "posix_spawn with SCHED_RR 50: EPERM");
+        param.sched_priority = 5;
+        check(posix_spawnattr_setschedpolicy(&sched, SCHED_OTHER) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EINVAL,
+              "posix_spawn with SCHED_OTHER 5: EINVAL");
+        /* SETSCHEDPARAM alone: this program's policy, SCHED_OTHER, which takes 0 only. */
+        param.sched_priority = 50;
+        check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDPARAM) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == EINVAL,
+              "posix_spawn with SETSCHEDPARAM 50 from a SCHED_OTHER program: EINVAL");
+        /* spawn-sched-2: SETSCHEDPARAM 0 alone from a niced SCHED_OTHER
+         * program - the child keeps the nice, as on Linux (glibc's child
+         * calls sched_setparam, which leaves a SCHED_OTHER nice as it is).
+         * Here that is the stopped start: given 5 before its first
+         * instruction. The child's priority is read on its handle before
+         * it is waited for (an ended process keeps it). */
+        param.sched_priority = 0;
+        child = -1;
+        errno = 0;
+        check(nice(5) == 5 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == 0 && getpriority(PRIO_PROCESS, child) == 5 &&
+                  errno == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "posix_spawn with SETSCHEDPARAM 0 from a program at nice 5: the child at 5, and it ran");
+        check(setpriority(PRIO_PROCESS, 0, 0) == 0 && getpriority(PRIO_PROCESS, 0) == 0, "posix_spawn checks: back to nice 0");
+        param.sched_priority = 0;
+        check(posix_spawnattr_setflags(&sched, POSIX_SPAWN_SETSCHEDULER) == 0 && posix_spawnattr_setschedparam(&sched, &param) == 0 &&
+                  posix_spawnp(&child, "sh", NULL, &sched, arguments, environ) == 0 && waitpid(child, &status, 0) == child &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "posix_spawn with SCHED_OTHER 0: started, and it ran");
+    }
+    posix_spawnattr_destroy(&sched);
 }
 
 static void zones(void)

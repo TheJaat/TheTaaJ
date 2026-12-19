@@ -209,13 +209,34 @@ fn fans_by_device_state_and_by_two_resources() {
         zone("TZ00", &[name("_TMP", int(3000)), name("_CRT", string("hot")), name("_AC0", int(3100))]),
     ]);
     let host = &mut Nothing;
-    assert_eq!(acpi_thermal::set_fan(&mut aml, fan, true, host).as_deref(), Ok("\\_SB_.FAN0._PS0"));
-    assert_eq!(acpi_thermal::set_fan(&mut aml, fan, false, host).as_deref(), Ok("\\_SB_.FAN0._PS3"));
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    assert_eq!(acpi_thermal::set_fan(&mut aml, fan, true, holders, host).as_deref(), Ok("\\_SB_.FAN0._PS0"));
+    assert_eq!(acpi_thermal::set_fan(&mut aml, fan, false, holders, host).as_deref(), Ok("\\_SB_.FAN0._PS3"));
     assert_eq!(acpi_thermal::fan_on(&mut aml, fan, host), None);
-    assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN1", true, host).as_deref(), Ok("\\_SB_.RES0._ON_, \\_SB_.RES1._ON_"));
+    assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN1", true, holders, host).as_deref(), Ok("\\_SB_.RES0._ON_, \\_SB_.RES1._ON_"));
     assert_eq!(acpi_thermal::fan_on(&mut aml, "\\_SB_.FAN1", host), Some(false), "one of its two resources is off");
     let zone = acpi_thermal::read(&mut aml, "\\_SB_.TZ00", host);
     assert_eq!((zone.temperature, zone.critical, &zone.active[..]), (Some(3000), None, &[(3100, Vec::new())][..]), "a trip with no _AL0: no fans");
+}
+
+#[test]
+fn a_zones_polling_and_passive_constants() {
+    let mut aml = firmware(&[
+        zone("TZ00", &[name("_TMP", int(3000)), name("_TZP", int(150)), name("_TC1", int(4)), name("_TC2", int(3)), name("_TSP", int(20)), name("_PSV", int(3632))]),
+        // _TZP 0 (notified); a _TC1 that is no number, a _TSP that fails.
+        zone("TZ01", &[name("_TMP", int(3000)), name("_TZP", int(0)), name("_TC1", string("4")), failing("_TSP")]),
+        // None of them.
+        zone("TZ02", &[name("_TMP", int(3000))]),
+    ]);
+    let host = &mut Nothing;
+    let z0 = acpi_thermal::read(&mut aml, "\\_SB_.TZ00", host);
+    assert_eq!((z0.polling, z0.tc1, z0.tc2, z0.sample, z0.passive), (Some(150), Some(4), Some(3), Some(20), Some(3632)));
+    assert_eq!((z0.period(false, 100), z0.period(true, 100)), (1500, 200), "15 s; every 2 s while slowed");
+    let z1 = acpi_thermal::read(&mut aml, "\\_SB_.TZ01", host);
+    assert_eq!((z1.polling, z1.tc1, z1.tc2, z1.sample), (Some(0), None, None, None));
+    assert_eq!(z1.period(true, 100), acpi_thermal::POLL_SAFETY_S * 100, "notified: the safety poll; no formula without its constants");
+    let z2 = acpi_thermal::read(&mut aml, "\\_SB_.TZ02", host);
+    assert_eq!((z2.polling, z2.period(false, 100)), (None, acpi_thermal::POLL_DEFAULT_S * 100));
 }
 
 #[test]
@@ -228,6 +249,395 @@ fn a_fan_in_two_levels_is_on_if_either_wants_it() {
     assert_eq!(p.step(&zone(3150, None)), [Fan(fan(), true)], "over the cooler trip only");
     assert!(p.step(&zone(3350, None)).is_empty(), "over both: on already");
     assert_eq!(p.step(&zone(2900, None)), [Fan(fan(), false)]);
+}
+
+#[test]
+fn a_fan_two_zones_list_runs_as_the_hotter_asks() {
+    // fan-shared-1: zones A and B both list FAN0 (on/off). Each policy
+    // keeps its own hysteresis; the fan is on while either wants it.
+    let fan = || String::from("\\_SB_.FAN0");
+    let zone = |path: &str, t| acpi_thermal::Zone { path: path.into(), temperature: Some(t), active: std::vec![(3300, std::vec![fan()])], ..Default::default() };
+    let (mut a, mut b) = (acpi_thermal::Policy::default(), acpi_thermal::Policy::default());
+    let mut demands = acpi_thermal::Demands::default();
+    // A look: each zone due read, its changes told, then the result.
+    let mut look = |ta: u64, tb: u64| {
+        for (policy, path, t) in [(&mut a, "A", ta), (&mut b, "B", tb)] {
+            for action in policy.step(&zone(path, t)) {
+                let acpi_thermal::Action::Fan(_, on) = action else { panic!("{action:?}") };
+                demands.set(path, on.then_some(0), t);
+            }
+        }
+        demands.result("B").map(|(want, by, t)| (want.is_some(), String::from(by), t))
+    };
+    assert_eq!(look(3000, 3000), Some((false, "B".into(), 3000)), "both cool: off, said by the zone just read");
+    assert_eq!(look(3400, 3000), Some((true, "A".into(), 3400)), "A hot, B cool: on, A named - B's off does not win by being read last");
+    assert_eq!(look(3400, 3000), Some((true, "A".into(), 3400)), "the same next look: no flapping");
+    assert_eq!(look(3290, 3000), Some((true, "A".into(), 3400)), "A within its hysteresis: says nothing, still holds it on");
+    assert_eq!(look(3270, 3350), Some((true, "B".into(), 3350)), "A cooled as B heated in one look: on throughout, now B's");
+    assert_eq!(look(3270, 3000), Some((false, "B".into(), 3000)), "both cool: off");
+}
+
+#[test]
+fn a_variable_fan_two_zones_list_runs_at_the_fastest_asked() {
+    // fan-shared-1: zone A lists FAN0 in one level, zone B in three; the
+    // speeds compared as FanSpeeds::speed, not as each zone's rank.
+    let state = |control: u64, rpm: u64| package(&[int(control), int(0xFFFF_FFFF), int(rpm), int(300), int(rpm / 2)]);
+    let mut aml = firmware(&[device("FAN0", &[name("_FPS", package(&[int(0), state(0, 0), state(1, 1800), state(2, 3600), state(3, 5400)])), name("LVL_", int(0)), fsl_storing()])]);
+    let speeds = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN0", &mut Nothing).unwrap().unwrap();
+    let mut demands = acpi_thermal::Demands::default();
+    let level = |d: &acpi_thermal::Demands, current| d.result(current).map(|(want, by, _)| (speeds.control(want), String::from(by)));
+    demands.set("B", speeds.speed(Some((2, 3))), 3150); // B's coolest level: state 1
+    assert_eq!(level(&demands, "B"), Some((1, "B".into())));
+    demands.set("A", speeds.speed(Some((0, 1))), 3600); // A's only level: the fastest
+    assert_eq!(level(&demands, "A"), Some((3, "A".into())));
+    assert_eq!(level(&demands, "B"), Some((3, "A".into())), "B read after: A still sets it");
+    demands.set("B", speeds.speed(Some((0, 3))), 3600); // B at its hottest too: a tie
+    assert_eq!(level(&demands, "B"), Some((3, "B".into())), "a tie names the zone just read");
+    demands.set("A", speeds.speed(None), 3000);
+    demands.set("B", speeds.speed(Some((1, 3))), 3350);
+    assert_eq!(level(&demands, "A"), Some((2, "B".into())), "A off: B's middle level");
+    demands.set("B", speeds.speed(None), 3000);
+    assert_eq!(demands.result("B"), Some((None, "B", 3000)), "none on: the slowest, then off");
+    assert_eq!(speeds.control(None), 0);
+}
+
+#[test]
+fn one_zone_alone_is_driven_as_before() {
+    // fan-shared-1: a fan listed by one zone (every QEMU boot) - the
+    // result is that zone's own demand, the zone named, at every step;
+    // and FanSpeeds::level is control(speed) for every demand.
+    let fan = || String::from("\\_SB_.FAN0");
+    let zone = |t| acpi_thermal::Zone { path: "\\_TZ_.TZ00".into(), temperature: Some(t), active: std::vec![(3300, std::vec![fan()]), (3100, std::vec![fan()])], ..Default::default() };
+    let mut p = acpi_thermal::Policy::default();
+    let mut demands = acpi_thermal::Demands::default();
+    for t in [3000, 3150, 3350, 3320, 2900, 3700] {
+        for action in p.step(&zone(t)) {
+            let acpi_thermal::Action::Fan(_, on) = action else { panic!("{action:?}") };
+            demands.set("\\_TZ_.TZ00", on.then_some(0), t);
+            assert_eq!(demands.result("\\_TZ_.TZ00"), Some((on.then_some(0), "\\_TZ_.TZ00", t)));
+        }
+    }
+    let state = |control: u64, rpm: u64| acpi_thermal::FanState { control, trip: 0xFFFF_FFFF, rpm, noise: 0, milliwatts: 0 };
+    for speeds in [
+        acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(5, 0), state(7, 900), state(6, 1800), state(9, 2700)] },
+        acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(4, 1000)] },
+        acpi_thermal::FanSpeeds { fine_grain: true, step: 3, states: Vec::new() },
+    ] {
+        for n in 1..=4 {
+            for r in 0..=n {
+                let d = Some((r, n));
+                assert_eq!(speeds.level(d), speeds.control(speeds.speed(d)));
+            }
+        }
+        assert_eq!(speeds.level(None), speeds.control(speeds.speed(None)));
+    }
+    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| acpi_thermal::FanSpeeds { fine_grain: false, step: 1, states: std::vec![state(5, 0), state(7, 900), state(6, 1800), state(9, 2700)] }.level(d)), [5, 7, 6, 9], "states by speed, not by control");
+}
+
+/// `Method (NAME) { Store (One/Zero, _STA) }`: a power resource that
+/// remembers whether it is on.
+fn sets_sta(method: &str, on: bool) -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([method.as_bytes(), &[0x00, 0x70, u8::from(on)], b"_STA"].concat()));
+    out
+}
+
+#[test]
+fn a_power_resource_two_fans_share_stays_on_while_either_needs_it() {
+    // fan-shared-1: FAN0 and FAN1 both name PFAN in _PR0. Switching one
+    // off must not run PFAN._OFF while the other is on.
+    let pr0 = || name("_PR0", package(&[string("\\_SB_.PFAN")]));
+    let mut aml = firmware(&[device("PFAN", &[name("_STA", int(0)), sets_sta("_ON_", true), sets_sta("_OFF", false)]), device("FAN0", &[pr0()]), device("FAN1", &[pr0()])]);
+    let host = &mut Nothing;
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    let mut set = |aml: &mut Interpreter, fan: &str, on| acpi_thermal::set_fan(aml, fan, on, holders, host).unwrap();
+    // The first readings: both off, nobody holds it - _OFF run for each, as before.
+    assert_eq!(set(&mut aml, "\\_SB_.FAN0", false), "\\_SB_.PFAN._OFF");
+    assert_eq!(set(&mut aml, "\\_SB_.FAN1", false), "\\_SB_.PFAN._OFF");
+    assert_eq!(set(&mut aml, "\\_SB_.FAN0", true), "\\_SB_.PFAN._ON_");
+    assert_eq!(set(&mut aml, "\\_SB_.FAN1", true), "\\_SB_.PFAN on already, for \\_SB_.FAN0");
+    assert_eq!(set(&mut aml, "\\_SB_.FAN0", false), "\\_SB_.PFAN kept on, for \\_SB_.FAN1");
+    assert_eq!(acpi_thermal::fan_on(&mut aml, "\\_SB_.FAN1", &mut Nothing), Some(true), "FAN1 still running");
+    assert_eq!(set(&mut aml, "\\_SB_.FAN0", true), "\\_SB_.PFAN on already, for \\_SB_.FAN1");
+    assert_eq!(set(&mut aml, "\\_SB_.FAN1", false), "\\_SB_.PFAN kept on, for \\_SB_.FAN0");
+    assert_eq!(set(&mut aml, "\\_SB_.FAN0", false), "\\_SB_.PFAN._OFF", "the last one off");
+    assert_eq!(acpi_thermal::fan_on(&mut aml, "\\_SB_.FAN1", &mut Nothing), Some(false));
+    assert_eq!(set(&mut aml, "\\_SB_.FAN0", true), "\\_SB_.PFAN._ON_", "on again from nobody");
+}
+
+/// `Method (NAME) { Store (One/Zero, TARGET) }`.
+fn stores(method: &str, on: bool, target: &str) -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([method.as_bytes(), &[0x00, 0x70, u8::from(on)], target.as_bytes()].concat()));
+    out
+}
+
+#[test]
+fn a_wake_puts_back_exactly_the_resources_fans_hold() {
+    // fan-shared-2: FAN0 and FAN1 share PFAN, FAN2 alone has PFN2, and
+    // FAN3 has no resources but _PS0/_PS3 (so devpower-2 lists it;
+    // PSTA 0 in D0, 1 in D3).
+    // ACPI fans (PNP0C0B): since devpower-3 acpi_power lists devices
+    // with _PR0 too, but never a fan's resources (the fan policy's).
+    let pr0 = |r: &str| name("_PR0", package(&[string(r)]));
+    let fan = || name("_HID", string("PNP0C0B"));
+    let resource = |n: &str| device(n, &[name("_STA", int(0)), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
+    let mut aml = firmware(&[
+        resource("PFAN"),
+        resource("PFN2"),
+        device("FAN0", &[fan(), pr0("\\_SB_.PFAN")]),
+        device("FAN1", &[fan(), pr0("\\_SB_.PFAN")]),
+        device("FAN2", &[fan(), pr0("\\_SB_.PFN2")]),
+        device("FAN3", &[name("PSTA", int(1)), stores("_PS0", false, "PSTA"), stores("_PS3", true, "PSTA")]),
+    ]);
+    let host = &mut Nothing;
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    let sta = |aml: &mut Interpreter, path: &str| match aml.evaluate(path, &[], &mut Nothing) {
+        Ok(Object::Integer(n)) => n,
+        other => panic!("{path}: {other:?}"),
+    };
+    // Before the sleep: FAN0 and FAN1 on (PFAN held twice), FAN2 off.
+    acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN2", false, holders, host).unwrap();
+    acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", true, holders, host).unwrap();
+    acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN1", true, holders, host).unwrap();
+    assert!(holders.holds("\\_SB_.FAN0") && holders.holds("\\_SB_.FAN1") && !holders.holds("\\_SB_.FAN2"));
+    assert!(holders.restore(&mut aml, host).is_empty(), "awake, all as held: nothing to do");
+    // FAN3 switched off by power (by its _PS3), then the sleep: S3 takes the power from every resource.
+    acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN3", false, holders, host).unwrap();
+    let list = acpi_power::devices(&mut aml, host);
+    assert_eq!(list.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(), ["\\_SB_.FAN3"]);
+    acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    aml.evaluate("\\_SB_.PFAN._OFF", &[], host).unwrap();
+    assert_eq!((sta(&mut aml, "\\_SB_.PFAN._STA"), sta(&mut aml, "\\_SB_.PFN2._STA")), (0, 0));
+    // The wake: devpower-2's _PS0s leave the fan power keeps, and the
+    // count puts back what it held - PFAN, not PFN2 (FAN2 was off).
+    let done = acpi_power::to_wake(&mut aml, host, &list, &["\\_SB_.FAN3"], holders);
+    assert!(done.is_empty(), "FAN3 was off: not started by the wake ({done:?})");
+    assert_eq!(sta(&mut aml, "\\_SB_.FAN3.PSTA"), 1, "still in D3");
+    let ran = holders.restore(&mut aml, host);
+    assert_eq!(ran, [(String::from("\\_SB_.PFAN._ON_"), None)], "once, for both fans");
+    assert_eq!((sta(&mut aml, "\\_SB_.PFAN._STA"), sta(&mut aml, "\\_SB_.PFN2._STA")), (1, 0));
+    assert!(holders.restore(&mut aml, host).is_empty(), "on again: not run twice");
+    // The count is as before the sleep: FAN0 off keeps it on for FAN1.
+    assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", false, holders, host).unwrap(), "\\_SB_.PFAN kept on, for \\_SB_.FAN1");
+    // Without `kept`, as devpower-2 did: the off fan started by the wake.
+    let done = acpi_power::to_wake(&mut aml, host, &list, &[], holders);
+    assert_eq!(done.iter().map(|(p, m, _)| (p.as_str(), *m)).collect::<Vec<_>>(), [("\\_SB_.FAN3", "_PS0")]);
+    assert_eq!(sta(&mut aml, "\\_SB_.FAN3.PSTA"), 0);
+}
+
+#[test]
+fn devices_power_resources_shared_with_a_fan_and_each_other_across_a_sleep() {
+    // devpower-3: DEVA has _PR0 (PSHR) and _PR3 (PA3R); DEVB has
+    // _PR0 (PSHR, PBR_), no _PR3 (D3cold), and wakes the machine from S3
+    // (_PRW GPE 0x0E with PWKR, _PSW); DEVB.DEVC has only _PR0 (PBR_);
+    // FAN0, an ACPI fan, also names PSHR. PSHR and PBR_ are on at the
+    // start (the firmware left the devices in D0), PA3R and PWKR off.
+    // Since devpower-4 DEVA, which does not wake, goes to D3cold - the
+    // deepest it may (it has no _S3D) - so PA3R is not taken; the D3hot
+    // and D2 cases are `a_sleep_state_by_s3d_and_s3w`.
+    let resource = |n: &str, on: bool| device(n, &[name("_STA", int(u64::from(on))), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
+    let names = |items: &[&str]| package(&items.iter().map(|r| string(r)).collect::<Vec<_>>());
+    // Method (_PSW, 1) { Store (Arg0, WAKE) }
+    let psw = [&[0x14u8][..], &sized([&b"_PSW"[..], &[0x01, 0x70, 0x68], b"WAKE"].concat())].concat();
+    let d_state = || [name("PSTA", int(0)), stores("_PS0", false, "PSTA"), stores("_PS3", true, "PSTA")];
+    let mut deva = std::vec![name("_HID", string("ODD0A00")), name("_PR0", names(&["\\_SB_.PSHR"])), name("_PR3", names(&["\\_SB_.PA3R"]))];
+    deva.extend(d_state());
+    let devc = device("DEVC", &[name("_ADR", int(0)), name("_PR0", names(&["\\_SB_.PBR_"]))]);
+    let mut devb = std::vec![name("_HID", string("ODD0B00")), name("_PR0", names(&["\\_SB_.PSHR", "\\_SB_.PBR_"])), name("WAKE", int(0)), psw];
+    devb.push(name("_PRW", package(&[int(0x0E), int(3), string("\\_SB_.PWKR")])));
+    devb.extend(d_state());
+    devb.push(devc);
+    let mut aml = firmware(&[
+        resource("PSHR", true),
+        resource("PBR_", true),
+        resource("PA3R", false),
+        resource("PWKR", false),
+        device("DEVA", &deva),
+        device("DEVB", &devb),
+        device("FAN0", &[name("_HID", string("PNP0C0B")), name("_PR0", names(&["\\_SB_.PSHR"]))]),
+    ]);
+    let host = &mut Nothing;
+    let int_at = |aml: &mut Interpreter, path: &str| match aml.evaluate(path, &[], &mut Nothing) {
+        Ok(Object::Integer(n)) => n,
+        other => panic!("{path}: {other:?}"),
+    };
+    let on = |aml: &mut Interpreter| ["PSHR", "PBR_", "PA3R", "PWKR"].map(|r| int_at(aml, &std::format!("\\_SB_.{r}._STA")));
+    let steps = |done: &acpi_power::Done| done.iter().map(|(p, m, e)| {
+        assert!(e.is_none(), "{p}.{m}: {e:?}");
+        std::format!("{p}.{m}")
+    }).collect::<Vec<_>>();
+
+    let list = acpi_power::devices(&mut aml, host);
+    let found: Vec<_> = list.iter().map(|d| (d.path.as_str(), d.pr0.len(), d.pr3.len(), d.wake_power.as_slice())).collect();
+    assert_eq!(
+        found,
+        [
+            ("\\_SB_.DEVA", 1, 1, &[][..]),
+            ("\\_SB_.DEVB", 2, 0, &[String::from("\\_SB_.PWKR")][..]),
+            ("\\_SB_.DEVB.DEVC", 1, 0, &[][..]),
+        ],
+        "the fan's _PR0 is the fan policy's: a fan without methods is not listed at all"
+    );
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    acpi_power::hold_at_start(&mut aml, host, &list, holders);
+    assert_eq!(holders.held_by("\\_SB_.DEVB"), ["\\_SB_.PSHR", "\\_SB_.PBR_"]);
+    assert_eq!(holders.held_by("\\_SB_.DEVB.DEVC"), ["\\_SB_.PBR_"]);
+    assert_eq!(on(&mut aml), [1, 1, 0, 0], "holding switches nothing");
+    // The fan on: PSHR is on already, for a device - counted with the fan's.
+    assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", true, holders, host).unwrap(), "\\_SB_.PSHR on already, for \\_SB_.DEVA");
+
+    // To S3 with the fan on. The wake device's _PRW resource on before
+    // its _PSW(1); children first; each _PS3, the rest let go after;
+    // PSHR kept for the fan, PBR_ off when DEVB (its last holder after
+    // DEVC) lets go.
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    assert_eq!(steps(&done), ["\\_SB_.PWKR._ON_", "\\_SB_.DEVB._PSW(1)", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PBR_._OFF"]);
+    assert_eq!(on(&mut aml), [1, 0, 0, 1], "PSHR for the fan, PWKR for the wake; DEVA in D3cold");
+    assert_eq!((int_at(&mut aml, "\\_SB_.DEVA.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.WAKE")), (1, 1, 1));
+    assert!(holders.held_by("\\_SB_.DEVA").is_empty());
+    assert_eq!(holders.held_by("\\_SB_.DEVB"), ["\\_SB_.PWKR"]);
+    assert!(holders.held_by("\\_SB_.DEVB.DEVC").is_empty());
+
+    // S3 takes the power from every resource.
+    for r in ["PSHR", "PA3R", "PWKR"] {
+        aml.evaluate(&std::format!("\\_SB_.{r}._OFF"), &[], host).unwrap();
+    }
+    // The wake: parents first, each _PR0 on (where _STA says off) before
+    // its _PS0; then _PSW(0); then what was kept for the sleep let go.
+    let done = acpi_power::to_wake(&mut aml, host, &list, &["\\_SB_.FAN0"], holders);
+    assert_eq!(
+        steps(&done),
+        ["\\_SB_.PSHR._ON_", "\\_SB_.DEVA._PS0", "\\_SB_.PBR_._ON_", "\\_SB_.DEVB._PS0", "\\_SB_.DEVB._PSW(0)", "\\_SB_.PWKR._OFF"]
+    );
+    assert_eq!(on(&mut aml), [1, 1, 0, 0], "as at the start");
+    assert_eq!((int_at(&mut aml, "\\_SB_.DEVA.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.WAKE")), (0, 0, 0));
+    assert_eq!(holders.held_by("\\_SB_.DEVB.DEVC"), ["\\_SB_.PBR_"]);
+    assert!(holders.restore(&mut aml, host).is_empty(), "every held resource on: nothing for the fans' restore");
+    // The fan off: PSHR kept, for a device (fan-shared-2's missing item).
+    assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", false, holders, host).unwrap(), "\\_SB_.PSHR kept on, for \\_SB_.DEVA");
+
+    // To S3 with the fan off: PSHR goes off with its last device.
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    assert_eq!(
+        steps(&done),
+        ["\\_SB_.PWKR._ON_", "\\_SB_.DEVB._PSW(1)", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PSHR._OFF", "\\_SB_.PBR_._OFF"]
+    );
+    assert_eq!(on(&mut aml), [0, 0, 0, 1]);
+    let done = acpi_power::to_wake(&mut aml, host, &list, &[], holders);
+    assert_eq!(on(&mut aml), [1, 1, 0, 0], "{:?}", steps(&done));
+
+    // To S4, which DEVB does not wake from: not armed, so PWKR is not
+    // taken, and DEVB (no _PR3) keeps nothing - D3cold.
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 4, holders);
+    assert_eq!(steps(&done), ["\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PSHR._OFF", "\\_SB_.PBR_._OFF"]);
+    assert_eq!(on(&mut aml), [0, 0, 0, 0]);
+    assert!(holders.held_by("\\_SB_.DEVB").is_empty());
+}
+
+/// `Method (NAME) { Store (value, TARGET) }`, any byte value.
+fn stores_byte(method: &str, value: u8, target: &str) -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([method.as_bytes(), &[0x00, 0x70, 0x0A, value], target.as_bytes()].concat()));
+    out
+}
+
+#[test]
+fn a_sleep_state_by_s3d_and_s3w() {
+    // devpower-4 (ACPI 6.5 7.3, _SxD/_SxW): all three wake from S3
+    // (_PRW GPE 0x0E to S3, with PWKR) and record their D-state in PSTA.
+    // DEVD: _S3D 2, no _S3W - exactly D2: PDR2 (its _PR2) on before
+    // _PS2, PD0R (its _PR0) let go. DEVE: _S3D 2, _S3W 3, _PR3 PE3R -
+    // D2 or D3: D3hot, PE3R kept. DEVF: _S3W 2 and no D2 or D1 at all -
+    // D0, D1 or D2: stays in D0, nothing run, PF0R kept.
+    let resource = |n: &str, on: bool| device(n, &[name("_STA", int(u64::from(on))), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
+    let names = |items: &[&str]| package(&items.iter().map(|r| string(r)).collect::<Vec<_>>());
+    let prw = || name("_PRW", package(&[int(0x0E), int(3), string("\\_SB_.PWKR")]));
+    let d_states = || [name("PSTA", int(0)), stores_byte("_PS0", 0, "PSTA"), stores_byte("_PS2", 2, "PSTA"), stores_byte("_PS3", 3, "PSTA")];
+    let mut devd = std::vec![name("_HID", string("ODD0D00")), name("_PR0", names(&["\\_SB_.PD0R"])), name("_PR2", names(&["\\_SB_.PDR2"])), name("_S3D", int(2)), prw()];
+    devd.extend(d_states());
+    let mut deve = std::vec![name("_HID", string("ODD0E00")), name("_PR3", names(&["\\_SB_.PE3R"])), name("_S3D", int(2)), name("_S3W", int(3)), prw()];
+    deve.extend(d_states());
+    let devf = [name("_HID", string("ODD0F00")), name("_PR0", names(&["\\_SB_.PF0R"])), name("_S3W", int(2)), prw(), name("PSTA", int(0)), stores_byte("_PS3", 3, "PSTA")];
+    let mut aml = firmware(&[
+        resource("PD0R", true),
+        resource("PDR2", false),
+        resource("PE3R", false),
+        resource("PF0R", true),
+        resource("PWKR", false),
+        device("DEVD", &devd),
+        device("DEVE", &deve),
+        device("DEVF", &devf),
+    ]);
+    let host = &mut Nothing;
+    let int_at = |aml: &mut Interpreter, path: &str| match aml.evaluate(path, &[], &mut Nothing) {
+        Ok(Object::Integer(n)) => n,
+        other => panic!("{path}: {other:?}"),
+    };
+    let on = |aml: &mut Interpreter| ["PD0R", "PDR2", "PE3R", "PF0R", "PWKR"].map(|r| int_at(aml, &std::format!("\\_SB_.{r}._STA")));
+    let psta = |aml: &mut Interpreter| ["DEVD", "DEVE", "DEVF"].map(|d| int_at(aml, &std::format!("\\_SB_.{d}.PSTA")));
+    let steps = |done: &acpi_power::Done| done.iter().map(|(p, m, e)| {
+        assert!(e.is_none(), "{p}.{m}: {e:?}");
+        std::format!("{p}.{m}")
+    }).collect::<Vec<_>>();
+    let list = acpi_power::devices(&mut aml, host);
+    assert_eq!(list.iter().map(|d| (d.path.as_str(), d.supports())).collect::<Vec<_>>(), [
+        ("\\_SB_.DEVD", acpi_power::Supports { d1: false, d2: true, d3hot: false }),
+        ("\\_SB_.DEVE", acpi_power::Supports { d1: false, d2: true, d3hot: true }),
+        ("\\_SB_.DEVF", acpi_power::Supports::default()),
+    ]);
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    acpi_power::hold_at_start(&mut aml, host, &list, holders);
+
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    assert_eq!(steps(&done), [
+        "\\_SB_.PWKR._ON_",
+        "\\_SB_.PDR2._ON_", "\\_SB_.DEVD._PS2", "\\_SB_.PD0R._OFF",
+        "\\_SB_.PE3R._ON_", "\\_SB_.DEVE._PS3",
+    ], "DEVF in D0: nothing run, nothing let go");
+    assert_eq!(psta(&mut aml), [2, 3, 0]);
+    assert_eq!(on(&mut aml), [0, 1, 1, 1, 1]);
+    assert_eq!(holders.held_by("\\_SB_.DEVD"), ["\\_SB_.PWKR", "\\_SB_.PDR2"]);
+
+    // The wake: each to D0 and its _PR0 again; what the sleep's state needed let go.
+    let done = acpi_power::to_wake(&mut aml, host, &list, &[], holders);
+    assert_eq!(steps(&done), [
+        "\\_SB_.PD0R._ON_", "\\_SB_.DEVD._PS0", "\\_SB_.DEVE._PS0",
+        "\\_SB_.PDR2._OFF", "\\_SB_.PE3R._OFF", "\\_SB_.PWKR._OFF",
+    ]);
+    assert_eq!(psta(&mut aml), [0, 0, 0]);
+    assert_eq!(on(&mut aml), [1, 0, 0, 1, 0], "as at the start");
+
+    // To S4, which none wakes from: _S4D/_S4W absent - each to D3cold.
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 4, holders);
+    assert_eq!(steps(&done), ["\\_SB_.DEVD._PS3", "\\_SB_.PD0R._OFF", "\\_SB_.DEVE._PS3", "\\_SB_.DEVF._PS3", "\\_SB_.PF0R._OFF"]);
+    assert_eq!(on(&mut aml), [0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn a_zone_without_a_temperature_keeps_its_fans_and_is_said_once() {
+    use acpi_thermal::{Stale, Staleness, STALE_READS};
+    // fan-shared-2: a zone that never answered is said by thermal-1's line, not here.
+    let mut never = Staleness::default();
+    assert!((0..10).all(|_| never.read(false).is_none()) && !never.is_stale());
+    // One that answered, then stops: said at the third failure in a row, once.
+    let mut zone = Staleness::default();
+    assert_eq!(zone.read(true), None);
+    assert_eq!((zone.read(false), zone.read(true)), (None, None), "one failure: nothing");
+    let said: Vec<Option<Stale>> = (0..6).map(|_| zone.read(false)).collect();
+    assert_eq!(said, [None, None, Some(Stale::Gone(STALE_READS)), None, None, None]);
+    assert!(zone.is_stale());
+    assert_eq!((zone.read(true), zone.read(true)), (Some(Stale::Back), None), "back, said once");
+    assert!(!zone.is_stale());
+    // While it is stale its demand stays: zone A held the shared fan on
+    // when it last answered, B is cool - the fan stays on, A named.
+    let mut demands = acpi_thermal::Demands::default();
+    demands.set("\\_TZ_.TZA", Some(0), 3332);
+    demands.set("\\_TZ_.TZB", None, 3082);
+    for _ in 0..STALE_READS {
+        demands.set("\\_TZ_.TZB", None, 3072);
+        assert_eq!(demands.result("\\_TZ_.TZB"), Some((Some(0), "\\_TZ_.TZA", 3332)));
+    }
 }
 
 #[test]
@@ -316,4 +726,167 @@ fn objects_compare() {
     // The builder's numbers come back as they went in.
     let mut aml = firmware(&[name("ODD0", package(&[int(u64::from(u32::MAX) + 1), string("s")]))]);
     assert_eq!(aml.evaluate("\\_SB_.ODD0", &[], &mut Nothing), Ok(Object::Package(std::vec![Object::Integer(1 << 32), Object::String("s".into())])));
+}
+
+#[test]
+fn t_states_with_and_without_what_goes_with_them() {
+    // tstates-1: _TSS, _PTC, _TPC and _TSD as firmware writes them, and
+    // as it gets them wrong.
+    let state = |percent: u64| package(&[int(percent), int(percent * 30), int(5), int(percent), int(0)]);
+    let tss = || name("_TSS", package(&[state(100), state(75), state(50)]));
+    let msr = || {
+        let mut out = std::vec![0x11];
+        out.extend(sized([&[0x0A, 17][..], &[0x82, 12, 0, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x79, 0]].concat()));
+        out
+    };
+    let ptc = || name("_PTC", package(&[msr(), msr()]));
+    let tsd = |words: &[u64]| name("_TSD", package(&[package(&words.iter().map(|w| int(*w)).collect::<Vec<_>>())]));
+    let mut aml = firmware(&[
+        device("CPU0", &[tss(), ptc(), name("_TPC", int(1)), tsd(&[5, 0, 0, acpi_pstate::SW_ANY, 2])]),
+        device("CPU1", &[tss()]),
+        device("CPU2", &[tss(), ptc(), name("_TPC", string("1"))]),
+        device("CPU3", &[tss(), ptc(), failing("_TPC")]),
+        device("CPU4", &[name("_TSS", package(&[state(50), state(100)])), ptc()]),
+        device("CPU5", &[name("_TSS", package(&[state(0)]))]),
+        device("CPU6", &[tss(), name("_PTC", int(0))]),
+        device("CPU7", &[failing("_TSS")]),
+        device("CPU8", &[ptc(), failing("_TSD")]),
+    ]);
+    let host = &mut Nothing;
+    let mut read = |cpu: &str| acpi_pstate::read_tstates(&mut aml, cpu, host);
+    let t = read("\\_SB_.CPU0").unwrap().unwrap();
+    assert_eq!(t.states.iter().map(|s| s.percent).collect::<Vec<_>>(), [100, 75, 50]);
+    assert_eq!(t.registers, Some((acpi_pstate::Register::FixedHardware, acpi_pstate::Register::FixedHardware)));
+    assert_eq!(acpi_pstate::describe_tstates(&t), "100% 3000 mW, 75% 2250 mW, 50% 1500 mW (5 us); control the CPU's MSRs; _TPC 1: at most 75%");
+    let bare = read("\\_SB_.CPU1").unwrap().unwrap();
+    assert_eq!((bare.registers, bare.limit), (None, 0), "no _PTC: the processor block's register; no _TPC: all allowed");
+    assert_eq!(read("\\_SB_.CPU2").unwrap().unwrap_err(), "_TPC is not an integer");
+    assert!(read("\\_SB_.CPU3").unwrap().unwrap_err().starts_with("_TPC: "));
+    assert_eq!(read("\\_SB_.CPU4").unwrap().unwrap_err(), "_TSS's states are not each slower than the one before");
+    assert_eq!(read("\\_SB_.CPU5").unwrap().unwrap_err(), "a T-state's share of the clock is not 1-100 percent");
+    assert_eq!(read("\\_SB_.CPU6").unwrap().unwrap_err(), "_PTC is not a package");
+    assert!(read("\\_SB_.CPU7").unwrap().unwrap_err().starts_with("_TSS: "), "a _TSS that fails");
+    assert_eq!(read("\\_SB_.CPU8"), None, "no _TSS: no T-states, whatever else is there");
+
+    let mut read = |cpu: &str| acpi_pstate::read_tsd(&mut aml, cpu, host);
+    assert_eq!(read("\\_SB_.CPU0"), Some(Ok(acpi_pstate::Dependency { domain: 0, coordination: acpi_pstate::SW_ANY, processors: 2 })));
+    assert_eq!(read("\\_SB_.CPU1"), None, "no _TSD: each CPU its own");
+    assert!(read("\\_SB_.CPU8").unwrap().unwrap_err().starts_with("_TSD: "));
+}
+
+/// `Method (_FSL, 1) { Store (Arg0, LVL_) }`: the level set kept where a
+/// test can read it.
+fn fsl_storing() -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([&b"_FSL"[..], &[0x01, 0x70, 0x68], b"LVL_"].concat()));
+    out
+}
+
+#[test]
+fn variable_speed_fans_by_their_states_and_by_percent() {
+    // fan-speed-1: ACPI 4.0's fan - _FPS's states (listed out of order,
+    // as firmware may), _FIF's fine grain control, _FST, _FSL.
+    let state = |control: u64, rpm: u64| package(&[int(control), int(0xFFFF_FFFF), int(rpm), int(300), int(rpm / 2)]);
+    let mut aml = firmware(&[
+        device(
+            "FAN0",
+            &[
+                name("_FIF", package(&[int(0), int(0), int(0), int(0)])),
+                name("_FPS", package(&[int(0), state(30, 3000), state(0, 0), state(20, 2000), state(10, 1000)])),
+                name("LVL_", int(0)),
+                fsl_storing(),
+                name("_FST", package(&[int(0), int(20), int(1980)])),
+            ],
+        ),
+        // Fine grain, a step of 5; no _FPS; _FST that does not know its speed.
+        device("FAN1", &[name("_FIF", package(&[int(0), int(1), int(5), int(0)])), name("LVL_", int(0)), fsl_storing(), name("_FST", package(&[int(0), int(50), int(0xFFFF_FFFF)]))]),
+        // No _FSL: on and off, as before, whatever else it has.
+        device("FAN2", &[empty("_PS0"), empty("_PS3"), name("_FPS", package(&[int(0), state(1, 100)]))]),
+        // _FSL with nothing to say what to give it; and states that are no states.
+        device("FAN3", &[name("LVL_", int(0)), fsl_storing()]),
+        device("FAN4", &[name("LVL_", int(0)), fsl_storing(), name("_FPS", package(&[int(0), package(&[int(1), int(2)])]))]),
+        // Malformed: a revision not known, no revision, a state of six
+        // items, _FIF of a revision not known, _FIF of three items.
+        device("FAN5", &[name("LVL_", int(0)), fsl_storing(), name("_FPS", package(&[int(1), state(10, 1000)]))]),
+        device("FAN6", &[name("LVL_", int(0)), fsl_storing(), name("_FPS", package(&[state(10, 1000), state(20, 2000)]))]),
+        device("FAN7", &[name("LVL_", int(0)), fsl_storing(), name("_FPS", package(&[int(0), package(&[int(10), int(0xFFFF_FFFF), int(1000), int(300), int(500), int(7)])]))]),
+        device("FAN8", &[name("LVL_", int(0)), fsl_storing(), name("_FIF", package(&[int(2), int(1), int(5), int(0)]))]),
+        device("FAN9", &[name("LVL_", int(0)), fsl_storing(), name("_FIF", package(&[int(0), int(1), int(5)]))]),
+    ]);
+    let host = &mut Nothing;
+    let fan0 = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN0", host).unwrap().unwrap();
+    assert_eq!((fan0.fine_grain, fan0.states.iter().map(|s| (s.control, s.rpm)).collect::<Vec<_>>()), (false, std::vec![(0, 0), (10, 1000), (20, 2000), (30, 3000)]), "sorted slowest first");
+    assert_eq!(fan0.rpm(20), Some(2000));
+    // Four states over three levels: off the slowest, the coolest level
+    // the slowest above it, the hottest the fastest.
+    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fan0.level(d)), [0, 10, 20, 30]);
+    assert_eq!([Some((1, 2)), Some((0, 2)), Some((0, 1))].map(|d| fan0.level(d)), [20, 30, 30]);
+    let fan1 = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN1", host).unwrap().unwrap();
+    assert_eq!((fan1.fine_grain, fan1.step), (true, 5));
+    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fan1.level(d)), [0, 35, 70, 100], "34 and 67 rounded up to the step of 5");
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN2", host), None, "no _FSL");
+    assert!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN3", host).unwrap().is_err(), "_FSL alone");
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN4", host), Some(Err("an _FPS state is not five integers".into())));
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN5", host), Some(Err("_FPS revision 1 unknown".into())));
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN6", host), Some(Err("_FPS has no revision".into())));
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN7", host), Some(Err("an _FPS state is not five integers".into())), "six items");
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN8", host), Some(Err("_FIF revision 2 unknown".into())));
+    assert_eq!(acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN9", host), Some(Err("_FIF is not a package of four integers".into())));
+
+    acpi_thermal::set_fan_level(&mut aml, "\\_SB_.FAN0", 20, host).unwrap();
+    assert!(matches!(aml.evaluate("\\_SB_.FAN0.LVL_", &[], host), Ok(Object::Integer(20))), "_FSL given the level");
+    assert_eq!(acpi_thermal::fan_status(&mut aml, "\\_SB_.FAN0", host), Some((20, Some(1980))));
+    assert_eq!(acpi_thermal::fan_status(&mut aml, "\\_SB_.FAN1", host), Some((50, None)), "0xFFFFFFFF: the speed not known");
+    assert_eq!(acpi_thermal::fan_status(&mut aml, "\\_SB_.FAN2", host), None);
+    assert!(acpi_thermal::fan_powered(&aml, "\\_SB_.FAN2") && !acpi_thermal::fan_powered(&aml, "\\_SB_.FAN0"));
+}
+
+#[test]
+fn the_policy_drives_a_variable_fan_by_its_hottest_level() {
+    // fan-speed-1: three levels list the fan; the policy says which is the
+    // hottest on, once per change, with each level's hysteresis.
+    let fan = || String::from("\\_SB_.FAN0");
+    let other = || String::from("\\_SB_.FAN9");
+    let zone = |t| acpi_thermal::Zone { path: "z".into(), temperature: Some(t), active: std::vec![(3500, std::vec![fan()]), (3300, std::vec![fan(), other()]), (3100, std::vec![fan()])], ..Default::default() };
+    let mut p = acpi_thermal::Policy { variable: std::vec![fan()], ..Default::default() };
+    use acpi_thermal::Action::{Fan, FanSpeed};
+    assert_eq!(p.step(&zone(3000)), [FanSpeed(fan(), None), Fan(other(), false)], "the first reading says each");
+    assert_eq!(p.step(&zone(3150)), [FanSpeed(fan(), Some((2, 3)))]);
+    assert_eq!(p.step(&zone(3350)), [FanSpeed(fan(), Some((1, 3))), Fan(other(), true)], "the fixed fan switched as before");
+    assert!(p.step(&zone(3340)).is_empty(), "no change, nothing said");
+    assert_eq!(p.step(&zone(3600)), [FanSpeed(fan(), Some((0, 3)))]);
+    assert!(p.step(&zone(3490)).is_empty(), "within _AC0's hysteresis");
+    assert_eq!(p.step(&zone(3470)), [FanSpeed(fan(), Some((1, 3)))]);
+    assert_eq!(p.step(&zone(2900)), [FanSpeed(fan(), None), Fan(other(), false)]);
+}
+
+#[test]
+fn four_fan_states_across_three_active_levels() {
+    // fan-speed-1, end to end: the policy's demands through FanSpeeds::level
+    // into _FSL, and _FST read back - warming through _AC2, _AC1, _AC0 and
+    // cooling back down.
+    let state = |control: u64, rpm: u64| package(&[int(control), int(0xFFFF_FFFF), int(rpm), int(300), int(rpm / 2)]);
+    let mut aml = firmware(&[device(
+        "FAN0",
+        &[name("_FPS", package(&[int(0), state(0, 0), state(1, 1800), state(2, 3600), state(3, 5400)])), name("LVL_", int(0)), fsl_storing()],
+    )]);
+    let host = &mut Nothing;
+    let speeds = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN0", host).unwrap().unwrap();
+    let fan = || String::from("\\_SB_.FAN0");
+    let zone = |t| acpi_thermal::Zone { path: "z".into(), temperature: Some(t), active: std::vec![(3500, std::vec![fan()]), (3300, std::vec![fan()]), (3100, std::vec![fan()])], ..Default::default() };
+    let mut p = acpi_thermal::Policy { variable: std::vec![fan()], ..Default::default() };
+    let mut levels = Vec::new();
+    for t in [3000, 3150, 3350, 3600, 3400, 3200, 3000] {
+        for action in p.step(&zone(t)) {
+            let acpi_thermal::Action::FanSpeed(_, demand) = action else { panic!("{action:?}") };
+            let level = speeds.level(demand);
+            acpi_thermal::set_fan_level(&mut aml, "\\_SB_.FAN0", level, host).unwrap();
+            let Ok(Object::Integer(set)) = aml.evaluate("\\_SB_.FAN0.LVL_", &[], host) else { panic!() };
+            levels.push((set, speeds.rpm(set)));
+        }
+    }
+    assert_eq!(levels, [(0, Some(0)), (1, Some(1800)), (2, Some(3600)), (3, Some(5400)), (2, Some(3600)), (1, Some(1800)), (0, Some(0))]);
+    // Fine grain over the same three levels: 100 x (levels - index) / levels.
+    let fine = acpi_thermal::FanSpeeds { fine_grain: true, step: 1, states: Vec::new() };
+    assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fine.level(d)), [0, 34, 67, 100]);
 }

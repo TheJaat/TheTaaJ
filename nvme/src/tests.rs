@@ -155,8 +155,38 @@ struct State {
     vid: u16,
     power_states: Vec<PowerState>,
     apst_given: Option<Vec<u64>>,
+    /// device-idle-2: how many APST SET FEATURES came, and whether the
+    /// last one had APSTE on.
+    apst_sets: usize,
+    apst_on: bool,
     /// J117: it takes Dataset Management (ONCS bit 2).
     dataset_management: bool,
+    /// doorbell-2: it offers Doorbell Buffer Config (OACS bit 8), refuses
+    /// the command though it offers it, and how it keeps the EventIdx.
+    dbbuf: bool,
+    dbbuf_refuse: bool,
+    dbbuf_mode: EventMode,
+    /// The shadow page and the EventIdx page it was given.
+    shadow: Option<(u64, u64)>,
+    /// Doorbell Buffer Config commands carried out.
+    dbbuf_configs: u32,
+    /// Writes to the I/O queues' doorbell registers, and to the admin
+    /// queue's.
+    io_doorbells: u32,
+    admin_doorbells: u32,
+}
+
+/// How a simulated controller with doorbell buffers keeps its EventIdx
+/// (doorbell-2).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum EventMode {
+    /// As QEMU's: told by the register, it writes the EventIdx up to
+    /// where it ran - so every next entry is asked for, and rung.
+    #[default]
+    Rung,
+    /// A controller that looks at the shadow page by itself (each
+    /// `pause`), and so never asks: its EventIdx just behind its head.
+    Polls,
 }
 
 #[derive(Clone)]
@@ -175,6 +205,34 @@ impl State {
 
     fn stride(&self) -> usize {
         reg::doorbell_stride(self.cap)
+    }
+
+    /// doorbell-2: a word of the shadow page (`event`: false) or of the
+    /// EventIdx page (true), at a doorbell's offset.
+    fn shadow_word(&mut self, offset: usize, event: bool) -> Option<u32> {
+        let (shadow, events) = self.shadow?;
+        Some(self.word(if event { events } else { shadow } + offset as u64))
+    }
+
+    fn set_event(&mut self, offset: usize, value: u32) {
+        let Some((_, events)) = self.shadow else { return };
+        self.at(events + offset as u64, 4).copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// After running queue `n`'s commands up to its head: the EventIdx of
+    /// its SQ tail and CQ head, as `dbbuf_mode` says.
+    fn update_events(&mut self, n: usize) {
+        if n == 0 || self.shadow.is_none() {
+            return;
+        }
+        let stride = self.stride();
+        let (sq, cq) = (self.sqs[n].unwrap(), self.cqs[n].unwrap());
+        let (sq_event, cq_event) = match self.dbbuf_mode {
+            EventMode::Rung => (sq.head, cq.head),
+            EventMode::Polls => ((sq.head + sq.entries - 1) % sq.entries, (cq.head + cq.entries - 1) % cq.entries),
+        };
+        self.set_event(dbbuf::sq_tail(n, stride), sq_event);
+        self.set_event(dbbuf::cq_head(n, stride), cq_event);
     }
 
     /// The pieces of memory `bytes` of data are in, by its PRPs.
@@ -203,6 +261,15 @@ impl State {
 
     fn post(&mut self, cq: u16, sq: u16, sq_head: u32, id: u16, status: u16) {
         let mut q = self.cqs[usize::from(cq)].expect("an answer for a queue that does not exist");
+        // doorbell-2: an I/O queue's head as the shadow page says - it may
+        // be ahead of what the register was last told.
+        if cq != 0 {
+            let stride = self.stride();
+            if let Some(head) = self.shadow_word(dbbuf::cq_head(usize::from(cq), stride), false) {
+                assert!(head < q.entries, "a shadow head past the queue's end");
+                q.head = head;
+            }
+        }
         assert_ne!((q.tail + 1) % q.entries, q.head, "the completion queue is full: the driver did not read it");
         let result = core::mem::take(&mut self.result_next);
         let words = [result, 0, sq_head | u32::from(sq) << 16, u32::from(id) | u32::from(q.phase) << 16 | u32::from(status) << 17];
@@ -266,6 +333,7 @@ impl State {
             };
             self.post(sq.cq, n as u16, sq.head, id, status);
         }
+        self.update_events(n);
     }
 
     fn execute(&mut self, queue: usize, opcode: u8, c: &[u32]) -> u16 {
@@ -297,6 +365,9 @@ impl State {
                             if self.dataset_management {
                                 page[520] = ONCS_DATASET_MANAGEMENT as u8;
                             }
+                            if self.dbbuf {
+                                page[256..258].copy_from_slice(&dbbuf::OACS_DOORBELL_BUFFER.to_le_bytes());
+                            }
                         }
                         admin::CNS_NAMESPACE => {
                             let active = self.namespaces.clone().unwrap_or(vec![1]);
@@ -325,9 +396,14 @@ impl State {
                     if !self.apsta {
                         return 0x02; // invalid field
                     }
-                    assert_eq!(c[11] & 1, 1, "APSTE: on");
                     let table: Vec<u64> = self.at(prp1, 256).chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-                    self.apst_given = Some(table);
+                    self.apst_sets += 1;
+                    self.apst_on = c[11] & 1 == 1;
+                    // Off (device-idle-2): APSTE clear, the table empty.
+                    if !self.apst_on {
+                        assert!(table.iter().all(|&e| e == 0), "APST off with an empty table");
+                    }
+                    self.apst_given = self.apst_on.then_some(table);
                     0
                 }
                 admin::SET_FEATURES => {
@@ -352,7 +428,8 @@ impl State {
                     // More than one I/O queue only as many as SET FEATURES
                     // allowed (K79); one always.
                     assert!(id == 1 || self.queues_allowed.is_some_and(|n| id as u32 <= n), "CQ {id}: more queues than were allowed");
-                    let clash = self.cqs.iter().flatten().any(|q| q.address == prp1) || self.sqs.iter().flatten().any(|q| q.address == prp1);
+                    let shadow = self.shadow.is_some_and(|(a, b)| prp1 == a || prp1 == b);
+                    let clash = shadow || self.cqs.iter().flatten().any(|q| q.address == prp1) || self.sqs.iter().flatten().any(|q| q.address == prp1);
                     assert!(!clash, "two queues in one page");
                     self.cqs[id] = Some(CompletionQueue { address: prp1, entries, tail: 0, head: 0, phase: true, interrupts, vector });
                     0
@@ -364,7 +441,30 @@ impl State {
                     assert!(self.cqs[usize::from(cq)].is_some(), "an SQ for a CQ that does not exist");
                     assert!(entries <= reg::queue_entries_max(self.cap) && entries >= 2);
                     assert!(id >= 1 && self.sqs[id].is_none());
+                    assert!(!self.shadow.is_some_and(|(a, b)| prp1 == a || prp1 == b), "an SQ on a doorbell buffer");
                     self.sqs[id] = Some(SubmissionQueue { address: prp1, entries, head: 0, cq });
+                    // A controller that polls says so as the queue is made:
+                    // its EventIdx behind 0, so no doorbell is asked for.
+                    if self.dbbuf_mode == EventMode::Polls && self.cqs[id].is_some() {
+                        self.update_events(id);
+                    }
+                    0
+                }
+                admin::DOORBELL_BUFFER_CONFIG => {
+                    assert!(self.dbbuf, "Doorbell Buffer Config sent to a controller without it");
+                    assert!(self.cqs[1].is_none(), "the doorbell buffers given after I/O queues were made");
+                    if self.dbbuf_refuse {
+                        return 0x01; // invalid opcode
+                    }
+                    let page = layout::PAGE as u64;
+                    assert!(prp1 % page == 0 && prp2 % page == 0 && prp1 != prp2, "two pages of their own");
+                    for at in [prp1, prp2] {
+                        assert!(self.at(at, layout::PAGE).iter().all(|&b| b == 0), "a doorbell buffer not zeroed");
+                        let clash = at == self.asq || at == self.acq;
+                        assert!(!clash, "a doorbell buffer on an admin queue");
+                    }
+                    self.shadow = Some((prp1, prp2));
+                    self.dbbuf_configs += 1;
                     0
                 }
                 other => panic!("admin opcode {other:#x}"),
@@ -461,6 +561,7 @@ impl Bus for Sim {
                     s.sqs = [None; SIM_QUEUES];
                     s.cqs = [None; SIM_QUEUES];
                     s.queues_allowed = None;
+                    s.shadow = None;
                     s.sqs[0] = Some(SubmissionQueue { address: s.asq, entries: sq_entries, head: 0, cq: 0 });
                     let interrupts = true; // the admin CQ always may, on vector 0
                     s.cqs[0] = Some(CompletionQueue { address: s.acq, entries: cq_entries, tail: 0, head: 0, phase: true, interrupts, vector: 0 });
@@ -472,6 +573,7 @@ impl Bus for Sim {
                     s.sqs = [None; SIM_QUEUES];
                     s.cqs = [None; SIM_QUEUES];
                     s.queues_allowed = None;
+                    s.shadow = None;
                     s.csts = 0;
                 }
                 // A shutdown asked of a controller that is on: done at
@@ -488,6 +590,11 @@ impl Bus for Sim {
                 let n = (register - reg::DOORBELLS) / stride;
                 assert_eq!((register - reg::DOORBELLS) % stride, 0, "a doorbell between doorbells");
                 assert!(s.csts & reg::CSTS_READY != 0, "a doorbell rung while the controller is off");
+                if n < 2 {
+                    s.admin_doorbells += 1;
+                } else {
+                    s.io_doorbells += 1;
+                }
                 if n == 2 && s.hold_io {
                     s.held_tail = Some(value);
                 } else if n.is_multiple_of(2) {
@@ -497,6 +604,7 @@ impl Bus for Sim {
                     assert!(value < q.entries);
                     q.head = value;
                     s.cqs[n / 2] = Some(q);
+                    s.update_events(n / 2);
                 }
             }
             _ => panic!("a write of register {register:#x}"),
@@ -504,7 +612,20 @@ impl Bus for Sim {
     }
 
     fn pause(&mut self) {
-        self.0.borrow_mut().time += 1;
+        let mut s = self.0.borrow_mut();
+        s.time += 1;
+        // doorbell-2: a controller that polls finds new entries in the
+        // shadow page by itself, unrung.
+        if s.dbbuf_mode == EventMode::Polls && s.shadow.is_some() && s.csts & reg::CSTS_READY != 0 && !s.hold_io {
+            let stride = s.stride();
+            for n in 1..SIM_QUEUES {
+                let Some(sq) = s.sqs[n] else { continue };
+                let tail = s.shadow_word(dbbuf::sq_tail(n, stride), false).unwrap();
+                if tail != sq.head {
+                    s.run(n, tail);
+                }
+            }
+        }
     }
 
     fn ticks(&mut self) -> u64 {
@@ -1317,4 +1438,330 @@ fn a_discard_deallocates_the_whole_blocks_inside_it() {
     // A transfer after it works as before.
     disk.transfer(false, 0, 8).unwrap();
     assert_eq!(data(&mut disk, 8 * SECTOR), &before[..8 * SECTOR]);
+}
+
+// ---- doorbell-2: shadow doorbells (Doorbell Buffer Config) -----------------
+
+#[test]
+fn need_event_is_the_interval_just_given_going_round() {
+    // The plain definition: `event` among old, old+1, ... new-1, modulo
+    // the queue's size - checked against the 16-bit formula for every
+    // index of small queues, and the sizes this driver and QEMU use.
+    for entries in [2u32, 3, 4, 5, 7, 16, 64] {
+        for old in 0..entries {
+            for new in 0..entries {
+                for event in 0..entries {
+                    let given = (event + entries - old) % entries < (new + entries - old) % entries;
+                    assert_eq!(dbbuf::need_event(event, new, old, entries), given, "entries {entries}, old {old}, new {new}, event {event}");
+                }
+            }
+        }
+    }
+    // Nothing new: never rung. An EventIdx past the end: always.
+    assert!(!dbbuf::need_event(3, 5, 5, 16));
+    assert!(dbbuf::need_event(16, 5, 4, 16));
+    assert!(dbbuf::need_event(u32::MAX, 0, 15, 16));
+    // A queue as big as NVMe allows: 65536 entries, its wrap exact too.
+    assert!(dbbuf::need_event(65535, 1, 65534, 65536));
+    assert!(dbbuf::need_event(0, 1, 65534, 65536));
+    assert!(!dbbuf::need_event(1, 1, 65534, 65536));
+    assert!(!dbbuf::need_event(65533, 1, 65534, 65536));
+}
+
+#[test]
+fn the_shadow_slots_are_where_the_doorbells_are() {
+    for dstrd in 0..4u64 {
+        let stride = reg::doorbell_stride(dstrd << 32);
+        for q in 0..=QUEUES_MAX {
+            assert_eq!(dbbuf::sq_tail(q, stride) + reg::DOORBELLS, reg::sq_tail(q, stride));
+            assert_eq!(dbbuf::cq_head(q, stride) + reg::DOORBELLS, reg::cq_head(q, stride));
+        }
+        assert!(dbbuf::fits(QUEUES_MAX, stride), "DSTRD {dstrd}: four queues' slots in a page");
+    }
+    // 4 KiB apart: queue 1's head is past the page.
+    assert!(!dbbuf::fits(1, 4096));
+    assert!(dbbuf::fits(0, 1024));
+}
+
+fn machine_with_dbbuf(slots: usize, mode: EventMode) -> Sim {
+    let sim = machine_for(slots);
+    {
+        let mut s = sim.0.borrow_mut();
+        s.dbbuf = true;
+        s.dbbuf_mode = mode;
+    }
+    sim
+}
+
+/// Writes and reads back every shape, through slots in flight and
+/// through `transfer` - what the doorbells must carry.
+fn traffic(sim: &Sim, disk: &mut Disk<Sim>) {
+    for n in 0..20u64 {
+        let count = [1u32, 8, 9, 64][n as usize % 4];
+        let at = (n * 97) % (BLOCKS - 64);
+        let pattern: Vec<u8> = (0..count as usize * SECTOR).map(|i| (i % 251) as u8 ^ n as u8).collect();
+        data(disk, pattern.len()).copy_from_slice(&pattern);
+        disk.transfer(true, at, count).unwrap();
+        assert_eq!(disk_bytes(sim, at, u64::from(count)), pattern);
+        data(disk, pattern.len()).fill(0);
+        disk.transfer(false, at, count).unwrap();
+        assert_eq!(data(disk, pattern.len()), &pattern[..]);
+    }
+    // Every slot in flight at once, more times than the queue has entries.
+    for round in 0..5u64 {
+        for n in 0..disk.depth() {
+            disk.begin(n, false, round * 64 + n as u64 * 8, 8).unwrap();
+        }
+        let mut done = 0;
+        while done < disk.depth() {
+            if let Some((_, result)) = disk.poll() {
+                assert_eq!(result, Ok(()));
+                done += 1;
+            } else {
+                disk.bus.pause();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_controller_without_doorbell_buffers_is_not_asked() {
+    let sim = machine_for(2);
+    let mut disk = start(&sim, true).unwrap();
+    assert!(!disk.controller.doorbell_buffer);
+    assert_eq!(disk.doorbells, Doorbells::NotOffered);
+    traffic(&sim, &mut disk);
+    let s = sim.0.borrow();
+    assert_eq!(s.dbbuf_configs, 0);
+    assert!(s.io_doorbells > 0, "the registers rung as before");
+}
+
+#[test]
+fn the_doorbell_buffers_are_two_pages_before_the_more_queues() {
+    let sim = machine_with_dbbuf(2, EventMode::Rung);
+    let mut disk = start(&sim, true).unwrap();
+    assert!(disk.controller.doorbell_buffer, "OACS bit 8 read");
+    assert_eq!(disk.doorbells, Doorbells::Shadow);
+    assert_eq!(disk.depth(), 2, "the two pages cost no slot");
+    let size = layout::needed_for(2) as u64;
+    // One queue: no more queues, so the memory's last two pages.
+    let shadow = PHYSICAL + size - layout::DOORBELL_BUFFERS as u64;
+    assert_eq!(sim.0.borrow().shadow, Some((shadow, shadow + layout::PAGE as u64)));
+    // Past the scratch page: no slot's data, nor the scratch, is in them.
+    let (slot, length) = disk.slot_data(1);
+    let slot_end = PHYSICAL + (slot as usize + length - sim.0.borrow().memory.base() as usize) as u64;
+    assert!(slot_end + layout::PAGE as u64 <= shadow);
+    traffic(&sim, &mut disk);
+    // As QEMU does, it asks for every entry: rung as often as before,
+    // and the shadow page holds the queue's tail and head.
+    let mut s = sim.0.borrow_mut();
+    assert!(s.io_doorbells > 0);
+    let stride = s.stride();
+    let (sq, cq) = (s.sqs[1].unwrap(), s.cqs[1].unwrap());
+    assert_eq!(s.shadow_word(dbbuf::sq_tail(1, stride), false), Some(sq.head), "the shadow tail is the last given");
+    assert_eq!(s.shadow_word(dbbuf::cq_head(1, stride), false), Some(cq.head));
+}
+
+#[test]
+fn a_controller_that_polls_is_never_rung_for_io() {
+    let sim = machine_with_dbbuf(4, EventMode::Polls);
+    let mut disk = start(&sim, true).unwrap();
+    assert_eq!(disk.doorbells, Doorbells::Shadow);
+    let admin_before = sim.0.borrow().admin_doorbells;
+    traffic(&sim, &mut disk);
+    disk.flush().unwrap();
+    let s = sim.0.borrow();
+    assert_eq!(s.io_doorbells, 0, "every I/O command found in the shadow page, no register written");
+    assert_eq!(s.admin_doorbells, admin_before, "no admin command meanwhile");
+    assert!(s.done.len() > 40);
+}
+
+#[test]
+fn the_admin_queue_keeps_its_doorbells() {
+    let sim = machine_with_dbbuf(2, EventMode::Polls);
+    let mut disk = start(&sim, true).unwrap();
+    let before = sim.0.borrow().admin_doorbells;
+    // An admin command after the buffers were given: APST's, rung.
+    sim.0.borrow_mut().apsta = true;
+    sim.0.borrow_mut().power_states = vec![PowerState { max_power: 900, non_operational: false, entry_us: 0, exit_us: 0 }, PowerState { max_power: 100, non_operational: true, entry_us: 1000, exit_us: 1000 }];
+    disk.controller.apst = true;
+    disk.controller.power_states[..2].copy_from_slice(&sim.0.borrow().power_states);
+    disk.controller.power_state_count = 2;
+    let _ = disk.enable_apst(100_000, false);
+    assert_eq!(sim.0.borrow().admin_doorbells, before + 2, "SQ tail and CQ head, through the registers");
+    // And the admin queue's shadow slots say the same as its registers,
+    // for a controller that would read them.
+    let mut s = sim.0.borrow_mut();
+    let stride = s.stride();
+    let (sq, cq) = (s.sqs[0].unwrap(), s.cqs[0].unwrap());
+    assert_eq!(s.shadow_word(dbbuf::sq_tail(0, stride), false), Some(sq.head));
+    assert_eq!(s.shadow_word(dbbuf::cq_head(0, stride), false), Some(cq.head));
+}
+
+#[test]
+fn a_refused_doorbell_buffer_config_leaves_the_registers() {
+    let sim = machine_with_dbbuf(2, EventMode::Polls);
+    sim.0.borrow_mut().dbbuf_refuse = true;
+    let mut disk = start(&sim, true).unwrap();
+    assert_eq!(disk.doorbells, Doorbells::Refused);
+    traffic(&sim, &mut disk);
+    let s = sim.0.borrow();
+    assert!(s.shadow.is_none());
+    assert!(s.io_doorbells > 0, "rung as before");
+}
+
+#[test]
+fn one_slots_memory_has_no_room_for_the_buffers() {
+    let sim = machine();
+    sim.0.borrow_mut().dbbuf = true;
+    let mut disk = start(&sim, true).unwrap();
+    assert_eq!(disk.doorbells, Doorbells::NoRoom);
+    assert_eq!(disk.sectors_max(), (32 * layout::PAGE / SECTOR) as u32, "the data as before");
+    traffic(&sim, &mut disk);
+    assert_eq!(sim.0.borrow().dbbuf_configs, 0);
+}
+
+#[test]
+fn doorbells_too_far_apart_for_a_page_go_without() {
+    let sim = machine_with_dbbuf(2, EventMode::Polls);
+    sim.0.borrow_mut().cap = cap(64, 10); // 4 KiB apart
+    let mut disk = start(&sim, true).unwrap();
+    assert_eq!(disk.doorbells, Doorbells::NoRoom);
+    traffic(&sim, &mut disk);
+}
+
+#[test]
+fn a_reset_gives_the_buffers_again_zeroed() {
+    let sim = machine_with_dbbuf(2, EventMode::Polls);
+    let mut disk = start(&sim, true).unwrap();
+    traffic(&sim, &mut disk);
+    // The shadow page now holds tails and heads past 0; the controller
+    // reset forgets the buffers and the queues - both start again at 0
+    // (the simulator checks the pages are zero when given).
+    disk.reset().unwrap();
+    assert_eq!(disk.doorbells, Doorbells::Shadow);
+    assert_eq!(sim.0.borrow().dbbuf_configs, 2);
+    traffic(&sim, &mut disk);
+    assert_eq!(sim.0.borrow().io_doorbells, 0);
+}
+
+#[test]
+fn four_queues_shadowed_each_in_its_own_slot() {
+    let sim = machine_with_dbbuf(8, EventMode::Polls);
+    let mut disk = start_queues(&sim, 4, 4).unwrap();
+    assert_eq!((disk.queues(), disk.depth(), disk.doorbells), (4, 8, Doorbells::Shadow));
+    let size = layout::needed_for(8) as u64;
+    let shadow = PHYSICAL + size - layout::MORE_QUEUES as u64 - layout::DOORBELL_BUFFERS as u64;
+    assert_eq!(sim.0.borrow().shadow, Some((shadow, shadow + layout::PAGE as u64)));
+    sim.0.borrow_mut().hold_io = false;
+    traffic(&sim, &mut disk);
+    let mut s = sim.0.borrow_mut();
+    assert_eq!(s.io_doorbells, 0);
+    let stride = s.stride();
+    for q in 1..=4 {
+        let sq = s.sqs[q].unwrap();
+        assert_eq!(s.shadow_word(dbbuf::sq_tail(q, stride), false), Some(sq.head), "queue {q}'s own slot");
+    }
+}
+
+#[test]
+fn the_longest_wake_is_an_option() {
+    // device-idle-1 (K83/K246): a number is the longest wake an idle
+    // state may take, in microseconds, as Linux's
+    // default_ps_max_latency_us; 0 is off; the last word counts.
+    assert_eq!(apst_option("nvme.apst=5000"), ApstOption::Latency(5000));
+    assert_eq!(apst_option("nvme.apst=0"), ApstOption::Off);
+    assert_eq!(apst_option("nvme.apst=force nvme.apst=250000"), ApstOption::Latency(250_000));
+    for bad in ["+5", "5ms", "", "99999999999", "-1"] {
+        let words = format!("nvme.apst={bad}");
+        assert_eq!(apst_option(&words), ApstOption::Unknown(bad), "{bad:?}");
+    }
+    assert_eq!(apst_latency(ApstOption::Latency(5000)), 5000);
+    for other in [ApstOption::Default, ApstOption::Force, ApstOption::Unknown("x")] {
+        assert_eq!(apst_latency(other), APST_LATENCY_MAX_US);
+    }
+    // A number leaves the quirks as the default does: a NoApst drive
+    // stays off, only `force` passes it.
+    assert_eq!(apst_plan(ApstOption::Latency(5000), None), ApstPlan::On { no_deepest: None, forced: None });
+    // The profiles' choices on the laptop's states: performance's 5 ms
+    // keeps PS4 (8 ms to wake) out, the saver's 250 ms keeps it in.
+    let states = laptop_states();
+    assert_eq!(apst_table(&states, apst_latency(apst_option("nvme.apst=5000")), false).unwrap()[3], 0);
+    assert_ne!(apst_table(&states, apst_latency(apst_option("nvme.apst=250000")), false).unwrap()[3], 0);
+    assert_eq!(Wake(100_000).to_string(), "100 ms");
+    assert_eq!(Wake(1500).to_string(), "1500 µs");
+}
+
+#[test]
+fn a_profile_change_reaches_a_running_controller() {
+    // device-idle-2: a run-time `options` message asks only what it
+    // names, and keeps the start's quirk.
+    assert_eq!(apst_target(apst_option("ahci.lpm=min_power"), None), None, "nothing about APST");
+    assert_eq!(apst_target(apst_option("nvme.apst=5ms"), None), None, "not known: ignored");
+    assert_eq!(apst_target(apst_option("nvme.apst=5000"), None), Some(Some((5000, false))));
+    assert_eq!(apst_target(apst_option("nvme.apst=0"), None), Some(None));
+    let no_apst = APST_QUIRKS.iter().find(|q| q.quirk == ApstQuirk::NoApst).unwrap();
+    assert_eq!(apst_target(apst_option("nvme.apst=250000"), Some(no_apst)), Some(None), "the quirk still wins");
+    assert_eq!(apst_target(apst_option("nvme.apst=force"), Some(no_apst)), Some(Some((APST_LATENCY_MAX_US, false))));
+
+    let sim = machine();
+    {
+        let mut s = sim.0.borrow_mut();
+        s.apsta = true;
+        s.power_states = laptop_states();
+    }
+    let mut disk = start(&sim, false).unwrap();
+    let balanced = disk.enable_apst(APST_LATENCY_MAX_US, false).unwrap().unwrap();
+    assert_eq!(sim.0.borrow().apst_sets, 1);
+    // The saver's 250 ms gives the same table on these states (PS4
+    // wakes within 100 ms already): nothing sent.
+    assert_eq!(disk.set_apst(Some((250_000, false))), Ok(ApstChange::Unchanged));
+    assert_eq!(sim.0.borrow().apst_sets, 1);
+    // Performance's 5 ms: PS4 left out - a new table, sent once.
+    let ApstChange::On(quick) = disk.set_apst(Some((5000, false))).unwrap() else { panic!("not on") };
+    assert_ne!(quick, balanced);
+    assert_eq!(quick[3], 0, "no PS4");
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&quick[..]));
+    assert_eq!(disk.set_apst(Some((5000, false))), Ok(ApstChange::Unchanged), "the same words twice: no command");
+    assert_eq!(sim.0.borrow().apst_sets, 2);
+    // Nothing quick enough for 1 ms: off, not the old table kept.
+    assert_eq!(disk.set_apst(Some((1000, false))), Ok(ApstChange::NoneWithin(1000)));
+    assert!(!sim.0.borrow().apst_on);
+    // ... and a reset leaves it off.
+    disk.reset().unwrap();
+    assert_eq!(sim.0.borrow().apst_sets, 3, "nothing given again after a reset");
+    assert_eq!(disk.set_apst(None), Ok(ApstChange::Unchanged), "already off");
+    // On again, then off as asked; the reset gives the latest table.
+    assert_eq!(disk.set_apst(Some((APST_LATENCY_MAX_US, false))), Ok(ApstChange::On(balanced)));
+    sim.0.borrow_mut().apst_given = None;
+    disk.reset().unwrap();
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&balanced[..]));
+    assert_eq!(disk.set_apst(None), Ok(ApstChange::Off));
+    assert!(!sim.0.borrow().apst_on);
+    assert_eq!(sim.0.borrow().apst_sets, 6);
+    disk.transfer(false, 3, 1).unwrap();
+
+    // A reset whose APST is refused (review of device-idle-2): the
+    // driver no longer counts the old table as given, so asking for it
+    // again sends it.
+    assert_eq!(disk.set_apst(Some((APST_LATENCY_MAX_US, false))), Ok(ApstChange::On(balanced)));
+    sim.0.borrow_mut().apsta = false; // refuses SET FEATURES APST now
+    disk.reset().unwrap();
+    sim.0.borrow_mut().apsta = true;
+    assert_eq!(disk.set_apst(Some((APST_LATENCY_MAX_US, false))), Ok(ApstChange::On(balanced)));
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&balanced[..]));
+
+    // Off from the start and never on (nvme.apst=off): off again sends
+    // nothing - the firmware's own setting is left, as at the start.
+    let sim = machine();
+    sim.0.borrow_mut().apsta = true;
+    sim.0.borrow_mut().power_states = laptop_states();
+    let mut disk = start(&sim, false).unwrap();
+    assert_eq!(disk.set_apst(None), Ok(ApstChange::Unchanged));
+    assert_eq!(sim.0.borrow().apst_sets, 0);
+    // No APST offered (QEMU's): nothing, whatever is asked.
+    let sim = machine();
+    let mut disk = start(&sim, false).unwrap();
+    assert_eq!(disk.set_apst(Some((5000, false))), Ok(ApstChange::Unchanged));
+    assert_eq!(sim.0.borrow().apst_sets, 0);
 }

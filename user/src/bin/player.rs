@@ -36,7 +36,7 @@ use core::fmt::Write;
 use gui::text::Key;
 use gui::toolkit::Button;
 use gui::widgets::{column, inset, row, Form, FormEvent, Size, Widget};
-use taaj::app::{App, AppEvent};
+use taaj::app::{App, AppEvent, Next};
 use taaj::audio::{Audio, SAMPLES_MAX};
 use taaj::wav::{header, Format};
 use taaj::{eprintln, Buffer};
@@ -279,7 +279,7 @@ fn main() -> i64 {
     player.play_or_pause();
     let mut shown_second = 0;
     loop {
-        if player.playing {
+        let event = if player.playing {
             if !player.feed() {
                 player.ended();
                 continue;
@@ -291,11 +291,20 @@ fn main() -> i64 {
                 player.show();
             }
             // An event waiting is taken; none, the next message goes.
-            if !player.app.window.event_by(taaj::ticks()) {
-                continue;
+            // `next_or` with the deadline now only looks (app-wait-2):
+            // a window message that makes no event (the screen reader
+            // turned on, a resize) is taken there, where `next` after
+            // `event_by` waited for the next key or click with the sound
+            // stopped; keys already read (several from one message) come
+            // at once, not at the next message.
+            match player.app.next_or(&[], Some(taaj::ticks())) {
+                Next::Event(event) => event,
+                Next::Ready(_) | Next::Timeout | Next::Failed(_) => continue,
             }
-        }
-        match player.app.next() {
+        } else {
+            player.app.next()
+        };
+        match event {
             AppEvent::Key(Key::Char(' ')) => player.play_or_pause(),
             AppEvent::Escape => player.stop(),
             AppEvent::Key(key) => {

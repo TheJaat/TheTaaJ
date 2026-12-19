@@ -119,8 +119,11 @@ taaj::program!(main);
 /// the shell's `terminal`). Those are services when init starts them,
 /// with init's handles; started for the shell they get only what the
 /// shell hands down - a window, two channels and the shell's own names,
-/// narrowed - so a shell can start no more than it already has.
-const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
+/// narrowed - so a shell can start no more than it already has. And the
+/// file chooser, for a user's session (chooser-session-2): the log-in
+/// starts one per session, handing it only the user's own view as
+/// `files`; a chooser so started holds no more than its asker gave.
+const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell", "chooser"];
 
 /// The two groups of processes init makes at its start (K100, sched-18
 /// and sched-20): the services in one, the sessions - the shell, the

@@ -185,6 +185,11 @@ pub struct Thread {
     /// never writes or wakes freed memory (the independent review of
     /// threads-sched-1; `kernel`'s store had the same window before).
     creator: AtomicU32,
+    /// A gated thread's signal mask to be (threads-sched-2): its
+    /// creator's at pthread_create. It waits at the gate with every
+    /// signal blocked, and takes this as its mask at GATE_GO
+    /// (`__taaj_signal_thread_new`'s comment says why).
+    start_mask: u64,
 }
 
 const GATE_WAIT: u32 = 1;
@@ -223,6 +228,7 @@ impl Thread {
             signals_wait: AtomicU32::new(0),
             gate: AtomicU32::new(0),
             creator: AtomicU32::new(0),
+            start_mask: 0,
         }
     }
 }
@@ -603,8 +609,12 @@ pub(crate) fn kernel_id(pthread: usize) -> Option<u64> {
 
 extern "C" {
     /// signal.c: a slot for a thread about to start, with the caller's
-    /// mask; -1 if there is none.
-    fn __taaj_signal_thread_new() -> c_int;
+    /// mask - or, `hold` non-null (a gated thread), with every signal
+    /// blocked and the caller's mask in *hold; -1 if there is none.
+    fn __taaj_signal_thread_new(hold: *mut u64) -> c_int;
+    /// signal.c: the running thread's mask set to `mask`, as it leaves
+    /// its gate; what is pending and now unblocked runs.
+    fn __taaj_signal_thread_go(mask: u64);
     /// signal.c: a slot given back, its thread never started.
     fn __taaj_signal_thread_free(slot: c_int);
     /// signal.c: the running thread's slot given back as it ends.
@@ -1049,7 +1059,10 @@ extern "C" fn begin(thread: *mut Thread) -> ! {
     unsafe { record_kernel_id(thread) };
     // Its policy first, if its attributes asked one (threads-sched-1):
     // pthread_create gives it and says go - or drop, if the kernel would
-    // not, and then nothing of the program's runs on this thread.
+    // not, and then nothing of the program's runs on this thread. While
+    // it waits, every signal is blocked (threads-sched-2), so no handler
+    // of the program's runs on it either; at go it takes its creator's
+    // mask, and only then may one.
     // SAFETY: the record is this thread's own, alive until it ends.
     let gate = unsafe { &(*thread).gate };
     loop {
@@ -1057,8 +1070,15 @@ extern "C" fn begin(thread: *mut Thread) -> ! {
             GATE_WAIT => {
                 let _ = taaj::futex_wait(gate, GATE_WAIT, 0);
             }
-            // SAFETY: a thread may always end itself; it ran nothing.
+            // SAFETY: a thread may always end itself; it ran nothing,
+            // and blocked every signal to its end.
             GATE_DROP => unsafe { pthread_exit(ptr::null_mut()) },
+            GATE_GO => {
+                // SAFETY: written by pthread_create before the thread
+                // started; signal.c's function takes a plain mask.
+                unsafe { __taaj_signal_thread_go((*thread).start_mask) };
+                break;
+            }
             _ => break,
         }
     }
@@ -1105,8 +1125,14 @@ pub unsafe extern "C" fn pthread_create(
         (stack, stack as usize, size)
     };
 
-    // SAFETY: a C function of libc's, taking nothing.
-    let slot = unsafe { __taaj_signal_thread_new() };
+    // A gated thread (below) waits with every signal blocked, its
+    // creator's mask kept for its start (threads-sched-2): read here, at
+    // pthread_create, as POSIX has it. Null for any other thread: its
+    // slot gets the creator's mask at once, as before.
+    let mut start_mask = 0u64;
+    let hold = if level.is_some() { &mut start_mask as *mut u64 } else { ptr::null_mut() };
+    // SAFETY: a C function of libc's; `hold` null or a live u64.
+    let slot = unsafe { __taaj_signal_thread_new(hold) };
     if slot < 0 {
         if !stack.is_null() {
             let _ = taaj::memory_unmap(stack);
@@ -1122,6 +1148,7 @@ pub unsafe extern "C" fn pthread_create(
     record.guard = attr.map_or(GUARD_DEFAULT, |attr| attr.guard_size);
     if level.is_some() {
         record.gate = AtomicU32::new(GATE_WAIT);
+        record.start_mask = start_mask;
     }
     // Cleared once this function has touched the record for the last
     // time after starting its thread (`creator`'s comment).

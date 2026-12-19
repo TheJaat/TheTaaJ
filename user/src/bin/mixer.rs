@@ -204,6 +204,11 @@ impl Card {
             }
         }
         self.started = status == audio::OK;
+        // A new sound on the card: the noise shaper's memory of the last
+        // one forgotten (noise-shape-1), so it starts from nothing.
+        if self.started {
+            self.dither.reset();
+        }
         status
     }
 

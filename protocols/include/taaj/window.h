@@ -265,6 +265,37 @@ static inline size_t window_notify_encode(unsigned char *out, size_t room, uint8
     return at;
 }
 
+/* Log-in to server, on "windows" - the machine's door only (K279, chooser-session-2): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On a session's door, or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only. Handles: channel, channel, channel. Its length, or 0 if it does not fit. */
+static inline size_t window_session_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Server to log-in, on a session's hold: kind 1, registered as this session. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_session_registered_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t id)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, id))
+        return 0;
+    return at;
+}
+
+/* Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_session_refused_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t why)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, why))
+        return 0;
+    return at;
+}
+
 /* Server to program: kind 1 (OPENED), the window's number and the screen's pixel format. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_opened_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t id, uint8_t red_size, uint8_t red_shift, uint8_t green_size, uint8_t green_shift, uint8_t blue_size, uint8_t blue_shift)
 {

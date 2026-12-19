@@ -209,6 +209,7 @@ it did not open) is not part of it.
 | Ctrl+Shift+T | a new tab, with a shell of its own |
 | Ctrl+Shift+D | the pane with the keys split: a new one beside it, with a shell of its own |
 | Ctrl+Shift+E | the pane with the keys split: a new one below it (term-4) |
+| | either split is refused, and the log says `no room to split pane P beside` (or `below`), when a pane would then have less than 8 columns or 2 rows in the window as it is (term-28) |
 | Ctrl+Page Up, Ctrl+Page Down | the tab before, the next (round at the ends) |
 | Ctrl+Shift+Left, Right, Up, Down | the keys to the pane that way in the tab shown (term-9): the nearest wholly on that side, the one sharing most of the edge if several are as near, the first if they share as much; at the window's edge they stay |
 | Alt+Shift+Left, Right, Up, Down | the line nearest the pane with the keys that way (beside it for Left and Right, above or below for Up and Down) moved a twentieth of its part, a cell at least (term-11). Dragging the line with the pointer moves it too. Each pane keeps 8 columns and 2 rows; the shape is kept through a crash with the tabs |
@@ -243,7 +244,9 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   starts nothing itself: it has no right to.
 - **A crash** (term-4): the first pane's grid is init's kept memory
   itself; the other panes' text - their screen and the newest of their
-  history, about 200 KiB each, without colours - is copied into the rest
+  history, about 200 KiB each, with their colours and styles (term-28;
+  text alone before it), wrapped lines wrapped again where they were,
+  wide characters and their marks whole - is copied into the rest
   of that memory at most every half second, with the tabs' shapes. A
   restarted terminal asks its first shell for a new shell for each, puts
   each one's text back, then a line saying so, and the tabs as they

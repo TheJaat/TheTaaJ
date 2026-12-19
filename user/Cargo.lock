@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "aac"
+version = "0.1.0"
+
+[[package]]
 name = "abi"
 version = "0.1.0"
 
@@ -28,6 +32,9 @@ dependencies = [
 [[package]]
 name = "bochs"
 version = "0.1.0"
+dependencies = [
+ "edid",
+]
 
 [[package]]
 name = "console"
@@ -62,6 +69,10 @@ dependencies = [
 
 [[package]]
 name = "e1000"
+version = "0.1.0"
+
+[[package]]
+name = "edid"
 version = "0.1.0"
 
 [[package]]
@@ -173,6 +184,10 @@ dependencies = [
 
 [[package]]
 name = "mail"
+version = "0.1.0"
+
+[[package]]
+name = "midi"
 version = "0.1.0"
 
 [[package]]
@@ -302,6 +317,7 @@ version = "0.1.0"
 name = "user"
 version = "0.1.0"
 dependencies = [
+ "aac",
  "abi",
  "acpi",
  "ahci",
@@ -313,6 +329,7 @@ dependencies = [
  "crypto",
  "devices",
  "e1000",
+ "edid",
  "ext4",
  "fat",
  "fileserver",
@@ -333,6 +350,7 @@ dependencies = [
  "keyring",
  "lineedit",
  "mail",
+ "midi",
  "mp3",
  "net",
  "ntfs",

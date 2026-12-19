@@ -33,7 +33,7 @@
  *                         without O_CREAT for a file not there. `mode`
  *                         means nothing (no permissions).
  *   addclose(a, fd)       the new program does not get `fd`
- * Attributes cannot be set: posix_spawn fails with ENOSYS if any are.
+ * Attributes: see the flags below.
  * envp is the new program's environment (its environ); NULL passes this
  * program's own. It travels in init's request, so it is small: the
  * arguments and it, with the names, in 1024 bytes (else E2BIG). 
@@ -45,6 +45,9 @@
 
 #include <sys/types.h>
 #include <signal.h>
+/* struct sched_param and the SCHED_* policies (POSIX: spawn.h shall
+ * define sched_param as sched.h does). */
+#include <sched.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,19 +65,32 @@ typedef struct {
     int __group;        /* POSIX_SPAWN_SETPGROUP's */
     int __mask[2];      /* POSIX_SPAWN_SETSIGMASK's sigset_t */
     int __defaults[2];  /* POSIX_SPAWN_SETSIGDEF's sigset_t */
-    int __reserved[2];
+    int __policy;       /* POSIX_SPAWN_SETSCHEDULER's */
+    int __priority;     /* the sched_param both scheduling flags use */
 } posix_spawnattr_t;
 
 /* posix_spawnattr_setflags' flags. A new program here starts with every
  * signal at its default and none blocked, as its own process group and
  * session, as user and group 0: SETSIGDEF, SETSID and RESETIDS ask what
  * is so; SETSIGMASK can give only the empty mask, SETPGROUP only the
- * child's own group (0) - posix_spawn refuses any other (ENOSYS, EPERM). */
-#define POSIX_SPAWN_RESETIDS   0x01
-#define POSIX_SPAWN_SETPGROUP  0x02
-#define POSIX_SPAWN_SETSIGDEF  0x04
-#define POSIX_SPAWN_SETSIGMASK 0x08
-#define POSIX_SPAWN_SETSID     0x80
+ * child's own group (0) - posix_spawn refuses any other (ENOSYS, EPERM).
+ *
+ * SETSCHEDULER: the new program runs with the attributes' policy and
+ * sched_param; SETSCHEDPARAM alone: with their sched_param in this
+ * process's policy. SCHED_OTHER takes priority 0 (the default every new
+ * program has), SCHED_FIFO and SCHED_RR 1..99 (sched.h) - anything else
+ * is posix_spawn's EINVAL, and a priority above this program's ceiling
+ * its EPERM (for anything the shell starts: every real-time one), with
+ * nothing started. Given before the program's first instruction: it is
+ * started stopped, given its priority, then let go. Without either flag
+ * a new program starts at the default, whatever this one runs at. */
+#define POSIX_SPAWN_RESETIDS      0x01
+#define POSIX_SPAWN_SETPGROUP     0x02
+#define POSIX_SPAWN_SETSIGDEF     0x04
+#define POSIX_SPAWN_SETSIGMASK    0x08
+#define POSIX_SPAWN_SETSCHEDPARAM 0x10
+#define POSIX_SPAWN_SETSCHEDULER  0x20
+#define POSIX_SPAWN_SETSID        0x80
 
 int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
                 const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]);
@@ -113,6 +129,12 @@ int posix_spawnattr_setsigmask(posix_spawnattr_t *attributes, const sigset_t *ma
 int posix_spawnattr_getsigmask(const posix_spawnattr_t *attributes, sigset_t *mask);
 int posix_spawnattr_setsigdefault(posix_spawnattr_t *attributes, const sigset_t *set);
 int posix_spawnattr_getsigdefault(const posix_spawnattr_t *attributes, sigset_t *set);
+/* EINVAL for a policy other than SCHED_OTHER, SCHED_FIFO, SCHED_RR. */
+int posix_spawnattr_setschedpolicy(posix_spawnattr_t *attributes, int policy);
+int posix_spawnattr_getschedpolicy(const posix_spawnattr_t *attributes, int *policy);
+/* Any priority: whether it suits the policy is posix_spawn's EINVAL. */
+int posix_spawnattr_setschedparam(posix_spawnattr_t *attributes, const struct sched_param *param);
+int posix_spawnattr_getschedparam(const posix_spawnattr_t *attributes, struct sched_param *param);
 
 #ifdef __cplusplus
 }

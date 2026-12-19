@@ -2659,6 +2659,7 @@ kernel64-test:
 	cd bluetooth && cargo test
 	cd devices && cargo test
 	cd bochs && cargo test
+	cd edid && cargo test
 	cd aml && cargo test
 	cd servicefile && cargo test
 	cd protocols && cargo test
@@ -2699,6 +2700,12 @@ kernel64-test:
 	@# MP3 (K238, k238-3): 17 files from LAME, matched against libmpg123's
 	@# decoding (mp3/tools/mp3-fixtures.py made them).
 	cd mp3 && cargo test --release
+	@# AAC-LC (K238, aac-1): step 1, ADTS to dequantized spectra - the codebooks'
+	@# shape, frames made bit by bit read back, cut/changed/made-up frames never a panic.
+	cd aac && cargo test --release
+	@# MIDI (K242, midi-1): files made byte by byte in the tests, every cut
+	@# and changed byte of one, and garbage - refused or played, never a panic.
+	cd midi && cargo test --release
 	@# The input methods' dictionary (K234) and its generator.
 	cd imedict && cargo test
 	cd tools/mkimedict && cargo test
@@ -4421,6 +4428,18 @@ deskbench64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(DESKBENCH64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/deskbench-test.sh $(ISO64_IMG) $(DESKBENCH64_LOG).disk $(DESKBENCH64_LOG)
 	@echo "deskbench64-test passed"
+
+# The composition benchmark (k229-measure-1, K229's step 2): the display
+# composes at 1024x768, 1920x1080 and 2560x1440 on QEMU's VGA
+# and on a virtio GPU, each frame timed, the windows solid and
+# translucent - the software baseline the GPU's steps are compared with.
+# Not part of test64: a measurement (compose-bench.sh). One screen:
+# COMPOSE_BOOTS=vga-1920; emulated: TAAJ_ACCEL=tcg.
+COMPOSEBENCH64_LOG = $(BUILD_DIR)/composebench64.log
+composebench64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(COMPOSEBENCH64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/compose-bench.sh $(ISO64_IMG) $(COMPOSEBENCH64_LOG).disk $(COMPOSEBENCH64_LOG)
+	@echo "composebench64-test passed"
 
 gui64-test: iso64 cprogs64 tfstool-rs
 	@# 24 MiB: the input method, gldemo, browse, clock and calendar

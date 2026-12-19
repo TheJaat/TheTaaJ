@@ -25,6 +25,8 @@ pub mod nic_service;
 pub mod services;
 pub mod settings;
 pub mod settings_retry;
+// One write out at a time, only the latest value (settings-sound-2).
+pub mod latest_write;
 // A voice: text said through the sound card, on a thread (K127).
 pub mod speaker;
 pub mod speaker_queue;
@@ -43,6 +45,8 @@ pub mod window;
 pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
+/// `App::next_or`'s handles and what a wait found (app-wait-1).
+pub mod app_wait;
 /// The file chooser's one file, waited for and read (K279).
 pub mod chosen;
 
@@ -1669,6 +1673,53 @@ pub fn memory_read(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(),
 /// `memory_read` otherwise.
 pub fn memory_write(memory: Handle, offset: u64, bytes: &[u8]) -> Result<(), Error> {
     abi::decode(syscall5(call::MEMORY_WRITE, memory, offset, bytes.as_ptr() as u64, bytes.len() as u64, 0)).map(|_| ())
+}
+
+/// `buffer.len()` bytes of `memory` from `offset`, by MEMORY_READ - no
+/// mapping made, so no page flushed when it would be taken away again
+/// (memrw-2, K281) - or, for an object the call does not take (a paged
+/// one, a device's: WrongType), mapped read-only, copied and unmapped.
+/// For a service that takes a client's memory for one request and needs
+/// a copy of it (a paste's text, a drag's): what `block_service` does
+/// for a disk write. At most `abi::MEMORY_COPY_MAX` bytes, as the call.
+/// InvalidArgument past the object's end; the call's or the map's error
+/// otherwise.
+pub fn memory_read_or_map(memory: Handle, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
+    match memory_read(memory, offset, buffer) {
+        Err(Error::WrongType) => {}
+        done => return done,
+    }
+    let end = offset.checked_add(buffer.len() as u64).ok_or(Error::InvalidArgument)?;
+    if memory_size(memory)? < end {
+        return Err(Error::InvalidArgument);
+    }
+    let base = memory_map(memory, false)?;
+    // SAFETY: a read-only mapping of the whole object, at least `end`
+    // bytes (checked above), until the unmap below; `buffer` is ours.
+    unsafe { base.add(offset as usize).copy_to_nonoverlapping(buffer.as_mut_ptr(), buffer.len()) };
+    let _ = memory_unmap(base);
+    Ok(())
+}
+
+/// `bytes` into `memory` at `offset`: MEMORY_WRITE, or mapped writable,
+/// copied and unmapped for an object the call does not take - as
+/// `memory_read_or_map`, the other way. Needs WRITE and the object not
+/// sealed, whichever way it goes.
+pub fn memory_write_or_map(memory: Handle, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+    match memory_write(memory, offset, bytes) {
+        Err(Error::WrongType) => {}
+        done => return done,
+    }
+    let end = offset.checked_add(bytes.len() as u64).ok_or(Error::InvalidArgument)?;
+    if memory_size(memory)? < end {
+        return Err(Error::InvalidArgument);
+    }
+    let base = memory_map(memory, true)?;
+    // SAFETY: a writable mapping of the whole object, at least `end`
+    // bytes (checked above), until the unmap below.
+    unsafe { base.add(offset as usize).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    let _ = memory_unmap(base);
+    Ok(())
 }
 
 /// Removes a mapping, or reserved memory, given where it starts. Its

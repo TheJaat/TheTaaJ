@@ -37,14 +37,15 @@ use core::ffi::c_int;
 use taaj::Error;
 
 const PRIO_PROCESS: c_int = 0;
-const SCHED_OTHER: c_int = 0;
-const SCHED_FIFO: c_int = 1;
-const SCHED_RR: c_int = 2;
+// sched.h's numbers, abi's (where the policies' rules are, host-tested).
+const SCHED_OTHER: c_int = abi::sched::SCHED_OTHER;
+const SCHED_FIFO: c_int = abi::sched::SCHED_FIFO;
+const SCHED_RR: c_int = abi::sched::SCHED_RR;
 
 /// `struct sched_param`.
 #[repr(C)]
 pub struct SchedParam {
-    sched_priority: c_int,
+    pub(crate) sched_priority: c_int,
 }
 
 /// `cpu_set_t`: one bit per CPU, CPU_SETSIZE (1024, as glibc's) of them
@@ -237,13 +238,8 @@ fn wanted(policy: c_int, param: *const SchedParam, current: i64) -> Result<i64, 
     }
     // SAFETY: not null; the rest is the caller's promise.
     let asked = i64::from(unsafe { (*param).sched_priority });
-    match policy {
-        SCHED_OTHER if asked == 0 => {
-            Ok(if current <= abi::sched::REALTIME_LEAST { abi::sched::DEFAULT } else { current })
-        }
-        SCHED_FIFO | SCHED_RR => abi::sched::realtime(asked).ok_or(EINVAL),
-        _ => Err(EINVAL),
-    }
+    // abi's rule, shared with posix_spawn's attributes (spawn-sched-1).
+    abi::sched::for_policy(policy, asked, current).ok_or(EINVAL)
 }
 
 /// The policy and POSIX priority of a kernel priority: the real-time
@@ -251,10 +247,7 @@ fn wanted(policy: c_int, param: *const SchedParam, current: i64) -> Result<i64, 
 /// until their slice ends with another of the same priority waiting
 /// (the module's note), so a thread asked SCHED_FIFO reads back SCHED_RR.
 fn policy_of(priority: i64) -> (c_int, c_int) {
-    match abi::sched::posix(priority) {
-        Some(posix) => (SCHED_RR, posix as c_int),
-        None => (SCHED_OTHER, 0),
-    }
+    (abi::sched::policy_of(priority), abi::sched::posix(priority).unwrap_or(0) as c_int)
 }
 
 /// Sets `policy` for (target, id): its priority read, the new one
@@ -482,8 +475,8 @@ pub(crate) fn start_level(inherit: c_int, policy: c_int, priority: c_int) -> Res
 /// Gives thread `id` (the kernel's number) `level`: 0, EPERM above the
 /// caller's ceiling, EAGAIN if the kernel would not for another reason.
 pub(crate) fn give(id: u64, level: u64) -> c_int {
-    match taaj::sched_set(abi::sched::THREAD, id, abi::sched::PRIORITY, level) {
-        Ok(()) => {
+    match give_to(abi::sched::THREAD, id, level) {
+        0 => {
             // A thread now runs at a priority not its process's, so its
             // own children must look (PTHREAD_INHERIT_SCHED): without
             // this a thread started EXPLICIT gave its NULL-attribute
@@ -492,9 +485,63 @@ pub(crate) fn give(id: u64, level: u64) -> c_int {
             THREAD_SET.store(true, core::sync::atomic::Ordering::Relaxed);
             0
         }
+        error => error,
+    }
+}
+
+/// SCHED_SET of `level` on (target, id): 0, EPERM above the caller's
+/// ceiling, EAGAIN if the kernel would not for another reason. `give`'s,
+/// and posix_spawn's on a child it started stopped (`give_child`).
+fn give_to(target: u64, id: u64, level: u64) -> c_int {
+    match taaj::sched_set(target, id, abi::sched::PRIORITY, level) {
+        Ok(()) => 0,
         Err(Error::AccessDenied) => EPERM,
         Err(_) => EAGAIN,
     }
+}
+
+// ---- A started program's policy (spawn-sched-1) ------------------------
+//
+// posix_spawnattr_setschedpolicy and -setschedparam (spawn.rs) with
+// POSIX_SPAWN_SETSCHEDULER or POSIX_SPAWN_SETSCHEDPARAM: worked out here
+// before anything is started (`spawn_level`: EINVAL, and EPERM above
+// this program's ceiling, cost no child), given to the child while it
+// waits before its first instruction (`give_child`).
+
+/// The level a program posix_spawn starts must be given before it runs
+/// (abi::sched::spawned's rules), or None for none - the start as
+/// without the flags; EINVAL for a policy or priority that is no use;
+/// EPERM if this program may not give it (its ceiling: the kernel's own
+/// rule, asked first so that a refusal starts nothing). Asks the kernel
+/// only when a flag is set.
+pub(crate) fn spawn_level(scheduler: bool, param: bool, policy: c_int, priority: c_int) -> Result<Option<u64>, c_int> {
+    if !scheduler && !param {
+        return Ok(None);
+    }
+    // The caller's policy is needed only for SETSCHEDPARAM alone; POSIX
+    // says the calling process's (not the calling thread's). Its
+    // priority too: a niced SCHED_OTHER caller's child keeps the nice,
+    // as Linux's (abi::sched::spawned, spawn-sched-2).
+    let caller = if scheduler {
+        abi::sched::DEFAULT
+    } else {
+        let Ok(level) = taaj::sched_get(abi::sched::PROCESS, 0, abi::sched::PRIORITY) else { return Err(EAGAIN) };
+        abi::sched::priority(level)
+    };
+    let Some(wanted) = abi::sched::spawned(scheduler, param, policy, i64::from(priority), caller).map_err(|_| EINVAL)? else {
+        return Ok(None);
+    };
+    let Ok(ceiling) = taaj::sched_get(abi::sched::PROCESS, 0, abi::sched::CEILING) else { return Err(EAGAIN) };
+    if !abi::sched::within_ceiling(wanted, abi::sched::priority(ceiling)) {
+        return Err(EPERM);
+    }
+    Ok(Some(abi::sched::level(wanted)))
+}
+
+/// Gives the child `process` (its handle, with KILL) `level` - every
+/// thread of it and those it makes: 0, or EPERM/EAGAIN as `give_to`.
+pub(crate) fn give_child(process: u64, level: u64) -> c_int {
+    give_to(abi::sched::PROCESS, process, level)
 }
 
 // ---- Memory locking (threads-sched-1, POSIX's _POSIX_MEMLOCK) -----------

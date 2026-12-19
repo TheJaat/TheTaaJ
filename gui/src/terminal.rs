@@ -932,14 +932,43 @@ impl Node {
 /// pane has the window's pad round its cells, so two panes' cells are
 /// two pads apart: the line between them is drawn in that gap.
 pub fn arrange(place: &Place, tabs: usize, tab: &Node) -> Arranged {
+    let (bar, area, least) = tab_area(place, tabs);
+    let mut arranged = Arranged { bar, panes: alloc::vec::Vec::new(), lines: alloc::vec::Vec::new(), splits: alloc::vec::Vec::new() };
+    tab.place(area, least, &mut 0, &mut arranged);
+    arranged
+}
+
+/// The tabs' bar (when there is more than one tab), the part of the
+/// window a tab's panes share, and a pane's least size in pixels: its
+/// `PANE_COLUMNS_MIN` x `PANE_ROWS_MIN` cells and the pad round them
+/// (`pane`).
+fn tab_area(place: &Place, tabs: usize) -> (Option<gfx::Rect>, gfx::Rect, (u32, u32)) {
     let (width, height) = (place.content_width, place.content_height);
     let bar = (tabs > 1).then(|| gfx::Rect::new(0, 0, width, (place.cell_height + place.pad) as u32));
     let top = bar.map_or(0, |bar| bar.height);
-    let mut arranged = Arranged { bar, panes: alloc::vec::Vec::new(), lines: alloc::vec::Vec::new(), splits: alloc::vec::Vec::new() };
-    // A pane's least: its cells and the pad round them (`pane`).
     let least = ((PANE_COLUMNS_MIN * place.cell_width + 2 * place.pad) as u32, (PANE_ROWS_MIN * place.cell_height + 2 * place.pad) as u32);
-    tab.place(gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), least, &mut 0, &mut arranged);
-    arranged
+    (bar, gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), least)
+}
+
+/// Whether `pane` of `tab` may be split (term-28, K271: Ctrl+Shift+D
+/// beside, Ctrl+Shift+E below): only if, split, the tab still gives every
+/// pane its least size (`PANE_COLUMNS_MIN` columns, `PANE_ROWS_MIN`
+/// rows) in the window as it is - `arrange` keeps every pane its least
+/// exactly when the part is at least the tab's least (`Node::least`), so
+/// that is what is compared. A split that would make a pane too small to
+/// read is refused, rather than made and squeezed (before term-28 it was
+/// made: `arrange` gave the panes less than their least, down to a
+/// cell). False if `pane` is not in `tab`. A window made smaller later
+/// still squeezes them: a resize is not the terminal's to refuse.
+pub fn split_fits(place: &Place, tabs: usize, tab: &Node, pane: usize, below: bool) -> bool {
+    let mut split = tab.clone();
+    // The new pane's number is never kept or drawn: any other will do.
+    if !split.split(pane, usize::MAX, below) {
+        return false;
+    }
+    let (_, area, least) = tab_area(place, tabs);
+    let (width, height) = split.least(least);
+    width <= area.width && height <= area.height
 }
 
 /// `place`'s cells in a pane of `width` x `height` pixels (K271): its
@@ -1010,8 +1039,87 @@ pub fn neighbour(panes: &[(usize, gfx::Rect)], from: usize, direction: Direction
         .map(|(_, p)| p)
 }
 
+/// The line an underline or a bar cursor is drawn as (DECSCUSR,
+/// term-27), inside a cell `cell_width` by `cell_height` pixels drawn
+/// at `scale`: x, y, width and height from the cell's top-left. Two
+/// pixels of the font thick (so two at scale 1, four at 2), as xterm's
+/// and VTE's are about two of the screen's - never more than the cell,
+/// never less than one pixel. The underline along the cell's bottom
+/// rows, below where the bitmap font's own underline and the default
+/// cursor's line are; the bar along its left columns, where the next
+/// character typed goes.
+pub fn cursor_line(bar: bool, cell_width: usize, cell_height: usize, scale: usize) -> (usize, usize, usize, usize) {
+    let thick = 2 * scale.max(1);
+    if bar {
+        (0, 0, thick.min(cell_width).max(1), cell_height)
+    } else {
+        let thick = thick.min(cell_height).max(1);
+        (0, cell_height.saturating_sub(thick), cell_width, thick)
+    }
+}
+
+/// At most this many matches of the terminal's search are counted
+/// (term-find-count-1, K274): a query that matches most of a long
+/// history is counted no further, so no key typed in the find bar
+/// waits on it. Three digits, as the bar shows them.
+pub const FIND_COUNT_MAX: usize = 999;
+
+/// What the find bar says after the query (term-find-count-1, K274):
+/// "3 of 12" - the match found, counted from the newest, of all there
+/// are in the screen and the history (`console::Grid::count`); "999+"
+/// past FIND_COUNT_MAX (`more`); "?" for a place not known, the match
+/// found being further back than the cap. "(not found)" when there is
+/// none at all, and ", no more" when a search found none further that
+/// way (`missed`) though there are some.
+pub fn find_status(place: Option<usize>, total: usize, more: bool, missed: bool) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut text = alloc::string::String::new();
+    if total == 0 && !more {
+        text.push_str("(not found)");
+        return text;
+    }
+    match place {
+        Some(place) => {
+            let _ = write!(text, "{place} of ");
+        }
+        None => text.push_str("? of "),
+    }
+    let _ = write!(text, "{total}");
+    if more {
+        text.push('+');
+    }
+    if missed {
+        text.push_str(", no more");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_find_bar_says_which_match_of_how_many() {
+        // term-find-count-1 (K274).
+        assert_eq!(find_status(Some(3), 12, false, false), "3 of 12");
+        assert_eq!(find_status(Some(1), 1, false, false), "1 of 1");
+        assert_eq!(find_status(Some(2), FIND_COUNT_MAX, true, false), "2 of 999+", "capped");
+        assert_eq!(find_status(None, FIND_COUNT_MAX, true, false), "? of 999+", "found past the cap");
+        assert_eq!(find_status(None, 0, false, true), "(not found)");
+        assert_eq!(find_status(None, 0, false, false), "(not found)");
+        assert_eq!(find_status(Some(12), 12, false, true), "12 of 12, no more", "none further back");
+    }
+
+    #[test]
+    fn the_cursors_lines_are_two_font_pixels_at_the_cells_edge() {
+        // term-27: a bitmap cell at scale 2 is 16 by 20 pixels.
+        assert_eq!(cursor_line(false, 16, 20, 2), (0, 16, 16, 4), "underline: the bottom rows");
+        assert_eq!(cursor_line(true, 16, 20, 2), (0, 0, 4, 20), "bar: the left columns");
+        assert_eq!(cursor_line(false, 8, 10, 1), (0, 8, 8, 2));
+        assert_eq!(cursor_line(true, 8, 10, 0), (0, 0, 2, 10), "scale 0 taken as 1");
+        // Never out of the cell, however small it is.
+        assert_eq!(cursor_line(false, 1, 1, 4), (0, 0, 1, 1));
+        assert_eq!(cursor_line(true, 1, 1, 4), (0, 0, 1, 1));
+    }
+
     #[test]
     fn only_a_path_is_a_link_to_open() {
         use alloc::string::String;
@@ -1069,6 +1177,68 @@ mod tests {
         assert_eq!(neighbour(&panes, 9, Up), None, "a pane not shown");
         // One pane: nowhere to go.
         assert_eq!(neighbour(&arrange(&place, 1, &Node::Pane(0)).panes, 0, Right), None);
+    }
+
+    #[test]
+    fn a_split_that_would_leave_a_pane_too_small_is_refused() {
+        // term-28 (K271). Cells 10x20, pad 4: a pane's least is 8x2
+        // cells and its pad, 88x48 pixels.
+        let place = |width: u32, height: u32| Place { content_width: width, content_height: height, cell_width: 10, cell_height: 20, pad: 4, ..place_on(1024, 768).unwrap() };
+        let all_kept = |place: &Place, tabs: usize, tab: &Node| arrange(place, tabs, tab).panes.iter().all(|(_, r)| r.width >= 88 && r.height >= 48);
+        // Beside: four fit in 352 pixels, a fifth not; 351 holds three.
+        let mut tab = Node::Pane(0);
+        for new in 1..4 {
+            assert!(split_fits(&place(352, 48), 1, &tab, new - 1, false));
+            assert!(tab.split(new - 1, new, false));
+        }
+        assert!(all_kept(&place(352, 48), 1, &tab));
+        assert!(!split_fits(&place(352, 48), 1, &tab, 3, false), "a fifth beside: 440 pixels wanted");
+        assert!(!split_fits(&place(352, 48), 1, &tab, 0, true), "one below another: 96 rows of pixels wanted");
+        assert!(split_fits(&place(352, 96), 1, &tab, 0, true));
+        let mut three = Node::Pane(0);
+        assert!(three.split(0, 1, false) && three.split(1, 2, false));
+        assert!(!split_fits(&place(351, 48), 1, &three, 2, false), "four beside need 352");
+        assert!(!split_fits(&place(351, 48), 1, &three, 0, false), "whichever of them is split");
+        assert!(!split_fits(&place(800, 600), 1, &tab, 9, true), "a pane not in the tab");
+        // The tabs' bar takes a row (24 pixels) from every tab's part.
+        let mut two = Node::Pane(0);
+        assert!(two.split(0, 1, true));
+        assert!(split_fits(&place(200, 144), 1, &two, 1, true));
+        assert!(!split_fits(&place(200, 144), 2, &two, 1, true), "120 rows of pixels under the bar, 144 wanted");
+        assert!(split_fits(&place(200, 168), 2, &two, 1, true));
+        // Nested: 0 | (1 over 2). Splitting 0 below needs no more width;
+        // splitting 2 beside needs 88 more of the right half's, which
+        // the line between 0 and the right half gives if it can.
+        let mut nested = Node::Pane(0);
+        assert!(nested.split(0, 1, false) && nested.split(1, 2, true));
+        assert!(split_fits(&place(176, 96), 1, &nested, 0, true));
+        assert!(!split_fits(&place(263, 96), 1, &nested, 2, false));
+        assert!(split_fits(&place(264, 96), 1, &nested, 2, false));
+        let mut wider = nested.clone();
+        assert!(wider.split(2, 3, false));
+        assert!(all_kept(&place(264, 96), 1, &wider), "the line moved to keep the left pane its least");
+        // Whatever the window and however a tab is split, a split taken
+        // leaves every pane its least, and one refused would not have.
+        for width in (60..700).step_by(37) {
+            for height in (30..420).step_by(23) {
+                for tabs in 1..3 {
+                    let place = place(width, height);
+                    let mut tab = Node::Pane(0);
+                    for new in 1..8 {
+                        let panes = tab.panes();
+                        let (pane, below) = (panes[(new * 5) % panes.len()], new % 3 == 0);
+                        let mut split = tab.clone();
+                        assert!(split.split(pane, new, below));
+                        if split_fits(&place, tabs, &tab, pane, below) {
+                            assert!(all_kept(&place, tabs, &split), "{width}x{height} {tabs} {split:?}");
+                            tab = split;
+                        } else {
+                            assert!(!all_kept(&place, tabs, &split), "{width}x{height} {tabs} {split:?}: refused, but it fits");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

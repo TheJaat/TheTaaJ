@@ -331,6 +331,9 @@ impl Driver {
                 let Some(speaker) = self.speaker.filter(|_| self.buffer.is_some()) else { return give(audio::DEVICE) };
                 let Some(resampler) = Resampler::of(format, speaker.sound.rate) else { return give(audio::UNSUPPORTED) };
                 self.end(audio::OK);
+                // A new sound: the noise shaper starts from nothing
+                // (noise-shape-1).
+                self.dither.reset();
                 println!(
                     "[usbaudio] playing: {rate} Hz, {channels} channel(s), {}-bit, made {} Hz, {} channel(s), {}-bit",
                     format.bits, speaker.sound.rate, speaker.sound.channels, speaker.sound.bits
@@ -459,7 +462,8 @@ fn map_buffer(memory: Handle) -> Option<*mut u8> {
 /// first two channels left and right (one: their mean; more: silence in
 /// the rest), each sample in its bytes, little-endian, at the top (USB
 /// audio's samples are MSB-justified: 16 bits in 3 bytes are the top
-/// two). A 16-bit speaker's samples are dithered to 16 (sound-6), as the
+/// two). A 16-bit speaker's samples are dithered to 16 (sound-6) and their
+/// noise shaped (noise-shape-1), as the
 /// mixer's are for a 16-bit card: before, their low 8 bits were cut
 /// off, which is rounding's buzz and a half-step's bias too.
 fn put_frame(frame: Frame, sound: &Sound, dither: &mut mix::Dither, out: &mut [u8]) {
@@ -474,7 +478,9 @@ fn put_frame(frame: Frame, sound: &Sound, dither: &mut mix::Dither, out: &mut [u
         let sample = sample.clamp(-mix::FULL, mix::FULL - 1);
         let slot = &mut out[channel * bytes..(channel + 1) * bytes];
         if bytes == 2 {
-            slot.copy_from_slice(&dither.narrow(sample).to_le_bytes());
+            // Shaped as the mixer's are (noise-shape-1): each channel
+            // keeps its own memory of errors (mono is channel 0).
+            slot.copy_from_slice(&dither.narrow_shaped(channel, sample).to_le_bytes());
         } else {
             // The top `bytes` bytes of the 32-bit sample.
             slot.copy_from_slice(&(sample << 8).to_le_bytes()[4 - bytes..]);

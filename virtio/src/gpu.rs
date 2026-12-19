@@ -14,6 +14,20 @@
 //! Every command starts with a header (type, flags, fence id, context,
 //! ring); every answer too, its type saying OK or which error. All
 //! little-endian.
+//!
+//! The monitor's EDID (edid-2, K217): a device that offers
+//! VIRTIO_GPU_F_EDID (feature bit 1) answers GET_EDID for a scanout with
+//! the EDID of the monitor there (up to 1024 bytes) - the same blob a
+//! real card reads over DDC, read by the same `edid` crate. A device
+//! without the feature is never asked: GET_EDID is not one of its
+//! commands, and the driver keeps the sizes it chose before.
+//!
+//! The cursor plane (k229-1, K229's step 1): a device's second queue,
+//! the cursor queue, takes UPDATE_CURSOR - a 64x64 resource (ARGB, its
+//! pixels copied to the host as any resource's) becomes the cursor of a
+//! scanout, with its hot spot, at a place - and MOVE_CURSOR, only the
+//! place. The host draws the cursor over the scanout itself: moving it
+//! copies no pixels. Its commands have no answer and no fence.
 
 /// The header every command and answer begins with.
 pub const HEADER: usize = 24;
@@ -25,9 +39,26 @@ pub const SET_SCANOUT: u32 = 0x0103;
 pub const RESOURCE_FLUSH: u32 = 0x0104;
 pub const TRANSFER_TO_HOST_2D: u32 = 0x0105;
 pub const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+/// GET_EDID (virtio 1.2, 5.7.6.8): only with FEATURE_EDID accepted.
+pub const GET_EDID: u32 = 0x010a;
+/// The cursor queue's two commands (k229-1).
+pub const UPDATE_CURSOR: u32 = 0x0300;
+pub const MOVE_CURSOR: u32 = 0x0301;
 
 pub const OK_NODATA: u32 = 0x1100;
 pub const OK_DISPLAY_INFO: u32 = 0x1101;
+pub const OK_EDID: u32 = 0x1104;
+
+/// VIRTIO_GPU_F_EDID: the device answers GET_EDID.
+pub const FEATURE_EDID: u64 = 1 << 1;
+/// The features the driver asks for (`modern::start`'s `wanted`): the
+/// EDID only. VIRGL (bit 0) and the rest are 3D and blobs, not used.
+pub const WANTED: u64 = FEATURE_EDID;
+
+/// The most an EDID answer holds, and the answer's size: the header,
+/// the blob's size (u32), padding (u32), then 1024 bytes.
+pub const EDID_MAX: usize = 1024;
+pub const EDID_ANSWER_SIZE: usize = HEADER + 8 + EDID_MAX;
 
 /// The header's flag: answer when done.
 pub const FLAG_FENCE: u32 = 1;
@@ -35,6 +66,16 @@ pub const FLAG_FENCE: u32 = 1;
 /// Bytes B, G, R, X: in a little-endian u32, 0x00RRGGBB - the PC's own
 /// framebuffers' format (`gfx::Format::XRGB8888`).
 pub const FORMAT_B8G8R8X8: u32 = 2;
+/// The cursor's: B8G8R8A8 - a pixel read as a little-endian u32 is
+/// ARGB, alpha in the top byte (Linux's virtio-gpu cursor is the same).
+pub const FORMAT_B8G8R8A8: u32 = 1;
+/// A cursor's resource is this many pixels square: QEMU makes a cursor
+/// of exactly 64x64 from it.
+pub const CURSOR_SIZE: u32 = 64;
+/// UPDATE_CURSOR and MOVE_CURSOR (struct virtio_gpu_update_cursor):
+/// the header, the position (scanout, x, y, padding), the resource, the
+/// hot spot, padding.
+pub const CURSOR_COMMAND_SIZE: usize = HEADER + 32;
 
 /// How many scanouts GET_DISPLAY_INFO describes.
 pub const SCANOUTS_MAX: usize = 16;
@@ -98,6 +139,11 @@ impl<'a> Writer<'a> {
 /// GET_DISPLAY_INFO.
 pub fn get_display_info(out: &mut [u8]) -> Option<usize> {
     Some(Writer::command(out, GET_DISPLAY_INFO, None)?.length())
+}
+
+/// GET_EDID for `scanout`: the scanout's number and padding.
+pub fn get_edid(out: &mut [u8], scanout: u32) -> Option<usize> {
+    Some(Writer::command(out, GET_EDID, None)?.u32(scanout)?.u32(0)?.length())
 }
 
 /// RESOURCE_CREATE_2D: resource `id`, `width` x `height` in `format`.
@@ -181,6 +227,60 @@ pub fn transfer(out: &mut [u8], id: u32, r: Rect, stride: u32) -> Option<usize> 
 pub fn flush(out: &mut [u8], id: u32, r: Rect, fence: Option<u64>) -> Option<usize> {
     Some(Writer::command(out, RESOURCE_FLUSH, fence)?.rect(r)?.u32(id)?.u32(0)?.length())
 }
+
+/// UPDATE_CURSOR (k229-1): scanout `scanout`'s cursor becomes resource
+/// `id`'s picture, its hot spot (`hot_x`, `hot_y`) at (`x`, `y`) of the
+/// scanout. `id` 0 hides it.
+pub fn update_cursor(out: &mut [u8], scanout: u32, x: u32, y: u32, id: u32, hot_x: u32, hot_y: u32) -> Option<usize> {
+    Some(Writer::command(out, UPDATE_CURSOR, None)?.u32(scanout)?.u32(x)?.u32(y)?.u32(0)?.u32(id)?.u32(hot_x)?.u32(hot_y)?.u32(0)?.length())
+}
+
+/// MOVE_CURSOR (k229-1): scanout `scanout`'s cursor to (`x`, `y`), the
+/// picture as it was. QEMU takes whether it is shown from `id` here too
+/// (0 hides it), so the cursor's resource is named again.
+pub fn move_cursor(out: &mut [u8], scanout: u32, x: u32, y: u32, id: u32) -> Option<usize> {
+    Some(Writer::command(out, MOVE_CURSOR, None)?.u32(scanout)?.u32(x)?.u32(y)?.u32(0)?.u32(id)?.u32(0)?.u32(0)?.u32(0)?.length())
+}
+
+/// Where the cursor goes for (`x`, `y`) of the screen's resource
+/// (k229-1): the first scanout in `shown` (each a scanout and its
+/// rectangle of the resource) whose rectangle holds it, and the place
+/// in that scanout. None if none does: the cursor is then hidden.
+pub fn cursor_place(shown: &[(u32, Rect)], x: u32, y: u32) -> Option<(u32, u32, u32)> {
+    shown.iter().find(|(_, r)| x >= r.x && y >= r.y && x - r.x < r.width && y - r.y < r.height).map(|&(scanout, r)| (scanout, x - r.x, y - r.y))
+}
+
+/// A cursor's picture (k229-1): `pixels`, `width` x `height` of 32-bit
+/// ARGB as bytes (little-endian, row after row), into the top-left of
+/// `out` - CURSOR_SIZE square, row after row - the rest clear. False,
+/// and `out` all clear, if it is bigger than the cursor or `pixels` is
+/// not exactly its size.
+pub fn cursor_image(pixels: &[u8], width: u32, height: u32, out: &mut [u32]) -> bool {
+    let side = CURSOR_SIZE as usize;
+    let (w, h) = (width as usize, height as usize);
+    out.fill(0);
+    if w == 0 || h == 0 || w > side || h > side || out.len() < side * side || pixels.len() != w * h * 4 {
+        return false;
+    }
+    for (row, line) in pixels.chunks_exact(w * 4).enumerate() {
+        for (column, pixel) in line.as_chunks::<4>().0.iter().enumerate() {
+            out[row * side + column] = u32::from_le_bytes(*pixel);
+        }
+    }
+    true
+}
+
+/// The display's channel to the driver (idl/gpu.idl): records of
+/// RECORD bytes, four u32s, the first saying what each is - a
+/// rectangle's x (a Flush), or one of these marks, all above any x.
+pub const RECORD: usize = 16;
+pub const MARK_REPORT: u32 = u32::MAX;
+pub const MARK_LAYOUT: u32 = u32::MAX - 1;
+/// The cursor plane's (k229-1): the arrow's place, whether the driver
+/// has a plane, and the arrow's picture.
+pub const MARK_CURSOR: u32 = u32::MAX - 2;
+pub const MARK_HELLO: u32 = u32::MAX - 3;
+pub const MARK_SHAPE: u32 = u32::MAX - 4;
 
 /// The most rectangles a batch holds (gpu-2, K229's first step). Each
 /// is a TRANSFER_TO_HOST_2D and a RESOURCE_FLUSH, two descriptors each:
@@ -325,6 +425,45 @@ pub fn displays(bytes: &[u8]) -> Option<[Option<Rect>; SCANOUTS_MAX]> {
     Some(out)
 }
 
+/// GET_EDID's answer: the blob, as long as its size says. None if it
+/// is not that answer (an error, such as ERR_INVALID_SCANOUT), is cut
+/// short, or says a size of 0 or more than the 1024 bytes it has room
+/// for - never a slice past what the device wrote. Whether the blob is
+/// an EDID is the `edid` crate's to say.
+pub fn edid(bytes: &[u8]) -> Option<&[u8]> {
+    if answer(bytes)? != OK_EDID {
+        return None;
+    }
+    let size = u32::from_le_bytes(bytes.get(HEADER..HEADER + 4)?.try_into().ok()?) as usize;
+    if size == 0 || size > EDID_MAX {
+        return None;
+    }
+    bytes.get(HEADER + 8..HEADER + 8 + size)
+}
+
+/// `mode` with the monitor's own sizes (edid-2): `preferred` and
+/// `monitor` are what its EDID says (`edid::Edid::preferred`, and
+/// `modes` without the interlaced). The display's own size if it fits,
+/// as before; else the monitor's preferred, if it fits (no wider and no
+/// taller than the display's own); else the biggest of the monitor's
+/// that fits; else `mode`'s choice from `sizes`. A monitor's modes come
+/// before the common sizes because they are what it shows natively - a
+/// real screen may not show a common size it does not list. With no
+/// monitor (no EDID, or a device without FEATURE_EDID) it is exactly
+/// `mode`.
+pub fn mode_for_monitor(screen: Option<(u32, u32)>, preferred: Option<(u32, u32)>, monitor: &[(u32, u32)], sizes: &[(u32, u32)], room: u64) -> Option<(u32, u32)> {
+    let fits = |&(w, h): &(u32, u32)| w > 0 && h > 0 && u64::from(w) * u64::from(h) * 4 <= room && screen.is_none_or(|(sw, sh)| w <= sw && h <= sh);
+    if let Some(own) = screen.filter(|own| fits(own)) {
+        return Some(own);
+    }
+    // The first of the biggest (`max_by_key` would keep the last).
+    let biggest = || monitor.iter().copied().filter(fits).fold(None, |best: Option<(u32, u32)>, (w, h)| match best {
+        Some((bw, bh)) if u64::from(bw) * u64::from(bh) >= u64::from(w) * u64::from(h) => best,
+        _ => Some((w, h)),
+    });
+    preferred.filter(fits).or_else(biggest).or_else(|| mode(screen, sizes, room))
+}
+
 /// The biggest of `sizes` (largest first) no wider and no taller than
 /// `screen` (the display's own size, if it said), whose pixels fit in
 /// `room` bytes - the DMA memory a driver has for them.
@@ -403,6 +542,58 @@ mod tests {
         // Too small a buffer: None.
         assert_eq!(create_2d(&mut out[..30], 1, 2, 3, 4), None);
         assert_eq!(get_display_info(&mut out[..10]), None);
+    }
+
+    #[test]
+    fn the_cursor_s_commands_are_laid_out_as_the_specification_has_them() {
+        let mut out = [0u8; 64];
+        // update_cursor: header, scanout, x, y, padding, resource, hot
+        // spot x and y, padding: 56 bytes.
+        assert_eq!(update_cursor(&mut out, 1, 30, 40, 3, 2, 5), Some(CURSOR_COMMAND_SIZE));
+        assert_eq!((word(&out, 0), word(&out, 4)), (0x0300, 0)); // no fence
+        assert_eq!((word(&out, 24), word(&out, 28), word(&out, 32), word(&out, 36)), (1, 30, 40, 0));
+        assert_eq!((word(&out, 40), word(&out, 44), word(&out, 48), word(&out, 52)), (3, 2, 5, 0));
+        // move_cursor: the same layout, the resource named, no hot spot.
+        assert_eq!(move_cursor(&mut out, 0, 7, 8, 3), Some(CURSOR_COMMAND_SIZE));
+        assert_eq!((word(&out, 0), word(&out, 24), word(&out, 28), word(&out, 32), word(&out, 40), word(&out, 44)), (0x0301, 0, 7, 8, 3, 0));
+        assert_eq!(update_cursor(&mut out[..55], 0, 0, 0, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn the_cursor_goes_on_the_scanout_that_holds_it() {
+        let left = Rect { x: 0, y: 0, width: 2560, height: 1440 };
+        let right = Rect { x: 2560, y: 0, width: 1024, height: 768 };
+        let shown = [(0, left), (1, right)];
+        assert_eq!(cursor_place(&shown, 0, 0), Some((0, 0, 0)));
+        assert_eq!(cursor_place(&shown, 2559, 1439), Some((0, 2559, 1439)));
+        // Across the edge: the second scanout, at its own place.
+        assert_eq!(cursor_place(&shown, 2560, 10), Some((1, 0, 10)));
+        assert_eq!(cursor_place(&shown, 3583, 767), Some((1, 1023, 767)));
+        // Below the shorter one, past the right: on none.
+        assert_eq!(cursor_place(&shown, 3000, 800), None);
+        assert_eq!(cursor_place(&shown, 3584, 0), None);
+        assert_eq!(cursor_place(&[], 0, 0), None);
+    }
+
+    #[test]
+    fn a_cursor_s_picture_goes_top_left_the_rest_clear() {
+        let side = CURSOR_SIZE as usize;
+        let mut out = std::vec![7u32; side * side];
+        // 2x3: each pixel its own value, little-endian bytes.
+        let pixels: std::vec::Vec<u8> = (1u32..=6).flat_map(|p| (0xFF00_0000 | p).to_le_bytes()).collect();
+        assert!(cursor_image(&pixels, 2, 3, &mut out));
+        assert_eq!((out[0], out[1], out[side], out[2 * side + 1]), (0xFF00_0001, 0xFF00_0002, 0xFF00_0003, 0xFF00_0006));
+        assert_eq!(out.iter().filter(|&&p| p != 0).count(), 6);
+        // Too big, or the bytes not its size: refused, all clear.
+        out.fill(7);
+        assert!(!cursor_image(&std::vec![0xFF; 65 * 4], 65, 1, &mut out));
+        assert!(out.iter().all(|&p| p == 0));
+        assert!(!cursor_image(&pixels[..20], 2, 3, &mut out));
+        assert!(!cursor_image(&[], 0, 0, &mut out));
+        assert!(!cursor_image(&pixels, 2, 3, &mut out[..side]));
+        // The whole 64x64.
+        assert!(cursor_image(&std::vec![0xFF; side * side * 4], 64, 64, &mut out));
+        assert!(out.iter().all(|&p| p == u32::MAX));
     }
 
     #[test]
@@ -501,5 +692,153 @@ mod tests {
         for one in added.iter() {
             assert!(batch.rects().iter().any(|had| had.covers(one)), "{one:?} lost");
         }
+    }
+
+    /// A monitor's EDID 1.4 base block (edid-2): `RHT`, "QEMU Monitor",
+    /// its own mode `w` x `h` at about 60 Hz in the first descriptor,
+    /// and standard timings 1152x864 (4:3), 1280x1024 (5:4), 1600x1200
+    /// (4:3) - laid out by the VESA standard, read back by `edid`.
+    fn monitor_edid(w: u32, h: u32) -> [u8; 128] {
+        let mut b = [0u8; 128];
+        b[..8].copy_from_slice(&[0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0]);
+        b[8..10].copy_from_slice(&[0x49, 0x14]); // R H T
+        (b[18], b[19], b[20], b[21], b[22], b[24]) = (1, 4, 0x80, 32, 20, 0x02);
+        b[38..54].fill(0x01); // empty standard timing slots...
+        b[38..44].copy_from_slice(&[113, 0x4F, 129, 0x80, 169, 0x40]); // ...but three
+        // The detailed timing: blanking 160 x 30, clock for 60 Hz.
+        let (hb, vb) = (160u32, 30u32);
+        let clock = (w + hb) * (h + vb) * 60 / 10_000;
+        let d = &mut b[54..72];
+        d[0..2].copy_from_slice(&(clock as u16).to_le_bytes());
+        (d[2], d[3], d[4]) = (w as u8, hb as u8, ((w >> 8) << 4 | hb >> 8) as u8);
+        (d[5], d[6], d[7]) = (h as u8, vb as u8, ((h >> 8) << 4 | vb >> 8) as u8);
+        (d[8], d[9], d[10], d[17]) = (48, 32, 0x35, 0x18);
+        // The name, then two empty descriptors (tag 10).
+        b[72..77].copy_from_slice(&[0, 0, 0, 0xFC, 0]);
+        b[77..90].copy_from_slice(b"QEMU Monitor\n");
+        b[93] = 0x10;
+        b[111] = 0x10;
+        let sum = b[..127].iter().fold(0u8, |s, &x| s.wrapping_add(x));
+        b[127] = 0u8.wrapping_sub(sum);
+        b
+    }
+
+    /// GET_EDID's answer as a device writes it: OK_EDID, the size, the
+    /// blob, zeros after it.
+    fn edid_answer(blob: &[u8]) -> [u8; EDID_ANSWER_SIZE] {
+        let mut a = [0u8; EDID_ANSWER_SIZE];
+        a[0..4].copy_from_slice(&OK_EDID.to_le_bytes());
+        a[HEADER..HEADER + 4].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+        a[HEADER + 8..HEADER + 8 + blob.len()].copy_from_slice(blob);
+        a
+    }
+
+    /// What the driver takes from a monitor (user/src/bin/gpu.rs): the
+    /// preferred, and its modes but the interlaced.
+    type Size = (u32, u32);
+
+    fn monitor_sizes(e: &edid::Edid) -> (Option<Size>, Vec<Size>) {
+        let sizes = e.modes().filter(|m| !m.interlaced).map(|m| (m.width, m.height)).collect();
+        (e.preferred().filter(|t| !t.interlaced).map(|t| (t.h_active, t.v_active)), sizes)
+    }
+
+    #[test]
+    fn get_edid_is_laid_out_as_the_specification_has_it() {
+        // struct virtio_gpu_get_edid: the header, le32 scanout, le32
+        // padding - 32 bytes, unfenced.
+        let mut out = [0xAAu8; 64];
+        assert_eq!(get_edid(&mut out, 2), Some(32));
+        assert_eq!((word(&out, 0), word(&out, 4), word(&out, 24), word(&out, 28)), (0x010a, 0, 2, 0));
+        assert!(out[8..24].iter().all(|&b| b == 0), "fence, context and ring zero");
+        assert_eq!(get_edid(&mut out[..31], 0), None);
+        // The answer has room for it, and the feature is bit 1.
+        assert_eq!((EDID_ANSWER_SIZE, OK_EDID, FEATURE_EDID), (1056, 0x1104, 2));
+        assert_eq!(WANTED & FEATURE_EDID, FEATURE_EDID);
+    }
+
+    #[test]
+    fn an_edid_answer_gives_the_monitor() {
+        let blob = monitor_edid(1920, 1080);
+        let answer_bytes = edid_answer(&blob);
+        let got = edid(&answer_bytes).unwrap();
+        assert_eq!(got, &blob[..]);
+        let monitor = edid::Edid::parse(got).unwrap();
+        assert_eq!(monitor.summary().to_string(), "RHT \"QEMU Monitor\" (EDID 1.4), its own mode 1920x1080 at 60 Hz");
+        let (preferred, sizes) = monitor_sizes(&monitor);
+        assert_eq!(preferred, Some((1920, 1080)));
+        assert_eq!(sizes, [(1920, 1080), (1152, 864), (1280, 1024), (1600, 1200)]);
+        // A blob of 256 bytes (an extension block after the base one,
+        // as QEMU's is): all of it handed over, the base block read.
+        let mut two = [0u8; 256];
+        two[..128].copy_from_slice(&blob);
+        let answer_bytes = edid_answer(&two);
+        assert_eq!(edid(&answer_bytes).map(<[u8]>::len), Some(256));
+        assert_eq!(edid::Edid::parse(edid(&answer_bytes).unwrap()), Ok(monitor));
+    }
+
+    #[test]
+    fn a_bad_edid_answer_is_ignored() {
+        let blob = monitor_edid(1280, 800);
+        let good = edid_answer(&blob);
+        // An error (ERR_INVALID_SCANOUT, 0x1203) or another answer.
+        let mut error = good;
+        error[0..4].copy_from_slice(&0x1203u32.to_le_bytes());
+        assert_eq!(edid(&error), None);
+        let mut other = good;
+        other[0..4].copy_from_slice(&OK_NODATA.to_le_bytes());
+        assert_eq!(edid(&other), None);
+        // A size of 0, or more than the answer has room for.
+        for size in [0u32, 1025, u32::MAX] {
+            let mut bad = good;
+            bad[HEADER..HEADER + 4].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(edid(&bad), None, "size {size}");
+        }
+        // Cut short: shorter than its size says, or than a header.
+        assert_eq!(edid(&good[..HEADER + 8 + 100]), None);
+        assert_eq!(edid(&good[..HEADER + 2]), None);
+        assert_eq!(edid(&good[..3]), None);
+        // An answer that is OK but whose blob is no EDID: the parser
+        // refuses it, and the driver goes on as without one.
+        let mut broken = blob;
+        broken[60] ^= 1;
+        assert_eq!(edid::Edid::parse(edid(&edid_answer(&broken)).unwrap()), Err(edid::Error::BadChecksum(1)));
+        assert_eq!(edid::Edid::parse(edid(&edid_answer(&[0u8; 128])).unwrap()), Err(edid::Error::BadHeader));
+        // Too short to be one.
+        assert_eq!(edid::Edid::parse(edid(&edid_answer(&blob[..100])).unwrap()), Err(edid::Error::TooShort(100)));
+    }
+
+    #[test]
+    fn without_a_monitor_the_mode_is_the_old_one() {
+        // No EDID (no FEATURE_EDID, or a bad blob): exactly `mode`, for
+        // every screen and room tried.
+        let sizes = [(1920, 1080), (1280, 800), (1280, 720), (1024, 768), (800, 600), (640, 480)];
+        let screens = [None, Some((1280, 800)), Some((1100, 700)), Some((700, 500)), Some((2560, 1440)), Some((640, 480))];
+        for screen in screens {
+            for room in [1000, 1 << 20, 2 << 20, 3 << 20, 4 << 20, 8 << 20, 16 << 20, 32 << 20] {
+                assert_eq!(mode_for_monitor(screen, None, &[], &sizes, room), mode(screen, &sizes, room), "{screen:?} in {room}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_monitor_s_modes_come_before_the_common_sizes() {
+        let sizes = [(1920, 1080), (1280, 800), (1280, 720), (1024, 768), (800, 600), (640, 480)];
+        let (preferred, monitor) = monitor_sizes(&edid::Edid::parse(&monitor_edid(1920, 1080)).unwrap());
+        // Its own size fits: that, as before.
+        assert_eq!(mode_for_monitor(Some((1920, 1080)), preferred, &monitor, &sizes, 8 << 20), Some((1920, 1080)));
+        // 7 MiB: not 1920x1080 (7.9 MiB) nor 1600x1200 (7.3 MiB, and
+        // taller) - 1280x1024 (5 MiB), the monitor's biggest that fits,
+        // where the common sizes would give 1280x800.
+        assert_eq!(mode_for_monitor(Some((1920, 1080)), preferred, &monitor, &sizes, 7 << 20), Some((1280, 1024)));
+        assert_eq!(mode(Some((1920, 1080)), &sizes, 7 << 20), Some((1280, 800)));
+        // 4 MiB: 1152x864 (3.8 MiB).
+        assert_eq!(mode_for_monitor(Some((1920, 1080)), preferred, &monitor, &sizes, 4 << 20), Some((1152, 864)));
+        // 2 MiB: none of the monitor's fits - the common sizes' 800x600.
+        assert_eq!(mode_for_monitor(Some((1920, 1080)), preferred, &monitor, &sizes, 2 << 20), Some((800, 600)));
+        // The display said no size: the monitor's preferred, if it fits.
+        assert_eq!(mode_for_monitor(None, preferred, &monitor, &sizes, 8 << 20), Some((1920, 1080)));
+        // Of two of the same area the first is kept.
+        assert_eq!(mode_for_monitor(None, None, &[(1000, 600), (600, 1000)], &sizes, 4 << 20), Some((1000, 600)));
+        assert_eq!(mode_for_monitor(None, None, &[], &sizes, 0), None);
     }
 }

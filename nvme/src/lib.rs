@@ -129,6 +129,83 @@ pub mod reg {
     }
 }
 
+/// Shadow doorbells (NVMe 1.3's Doorbell Buffer Config, doorbell-2,
+/// K281). A doorbell is a write to the controller's registers: on a
+/// virtual machine, an exit to the hypervisor each time - memrw-1
+/// measured about 10 us of a write's 130 under QEMU. A controller that
+/// offers it (OACS bit 8; QEMU's, emulated ones in clouds) reads the
+/// driver's tails and heads from a page of memory instead, and says in
+/// a second page, the EventIdx, up to where it has looked. The driver
+/// writes every new tail or head to the shadow page, and rings the real
+/// doorbell only when the controller asked to be told (`need_event`):
+/// while it is still working through a queue, it finds the new entries
+/// by itself. Only the I/O queues: the admin queue keeps its doorbells,
+/// as in Linux (`nvme_dbbuf_update_and_check_event`).
+pub mod dbbuf {
+    /// OACS (IDENTIFY controller, bytes 256-257) bit 8: it takes Doorbell
+    /// Buffer Config.
+    pub const OACS_DOORBELL_BUFFER: u16 = 1 << 8;
+
+    /// Where queue `queue`'s SQ tail is in the shadow page and in the
+    /// EventIdx page: as the doorbell is in the registers, from 0
+    /// (5.8: offset 2y * (4 << CAP.DSTRD)).
+    pub const fn sq_tail(queue: usize, stride: usize) -> usize {
+        2 * queue * stride
+    }
+    /// Queue `queue`'s CQ head: offset (2y + 1) * (4 << CAP.DSTRD).
+    pub const fn cq_head(queue: usize, stride: usize) -> usize {
+        (2 * queue + 1) * stride
+    }
+    /// Whether the slots of queues up to `last` fit in one page - with a
+    /// large CAP.DSTRD they may not, and the driver goes without.
+    pub const fn fits(last: usize, stride: usize) -> bool {
+        cq_head(last, stride) + 4 <= super::layout::PAGE
+    }
+
+    /// Whether the doorbell must be rung after a tail (or head) moved
+    /// from `old` to `new`, the controller's EventIdx being `event`, in a
+    /// queue of `entries`: yes if `event` is among the entries just
+    /// given, `old` up to `new`, going round - the controller asked to
+    /// be told when the driver got past it.
+    ///
+    /// Linux's formula, `(u16)(new - event - 1) < (u16)(new - old)`, in
+    /// 16 bits though the indices go round at `entries`: still exact for
+    /// indices below `entries` (at most 65536). Without a wrap
+    /// (old <= new) it is the plain interval test. With one (new < old),
+    /// `new - old` is 65536 - (old - new), more than any `new - event -
+    /// 1` for an event below `new` (yes: given); for an event at or past
+    /// `old` it is 65536 + new - event - 1, smaller exactly when event >=
+    /// old (yes: given); for one in between, from `new` to below `old`,
+    /// not smaller (no: not given). The host tests check it against the
+    /// plain definition for every index of small queues.
+    ///
+    /// An EventIdx past the queue's end is no index at all - a broken or
+    /// not yet written page: rung, as a doorbell too many costs an exit
+    /// and one too few a command that waits for ever.
+    pub fn need_event(event: u32, new: u32, old: u32, entries: u32) -> bool {
+        if event >= entries {
+            return true;
+        }
+        let (event, new, old) = (event as u16, new as u16, old as u16);
+        new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old)
+    }
+}
+
+/// How the driver rings its I/O queues' doorbells (doorbell-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doorbells {
+    /// Through the shadow page, the register only when the controller
+    /// asks.
+    Shadow,
+    /// The controller does not take Doorbell Buffer Config (OACS bit 8).
+    NotOffered,
+    /// The DMA memory has no two pages spare, or the doorbells are too
+    /// far apart for a page (CAP.DSTRD).
+    NoRoom,
+    /// It said it takes it, and refused the command.
+    Refused,
+}
+
 /// Admin commands.
 pub mod admin {
     pub const CREATE_SQ: u8 = 0x01;
@@ -148,6 +225,9 @@ pub mod admin {
     pub const CNS_NAMESPACE: u32 = 0;
     pub const CNS_CONTROLLER: u32 = 1;
     pub const CNS_NAMESPACES: u32 = 2;
+    /// Doorbell Buffer Config (NVMe 1.3, 5.8; doorbell-2): PRP1 the
+    /// shadow doorbells' page, PRP2 the EventIdx page.
+    pub const DOORBELL_BUFFER_CONFIG: u8 = 0x7C;
 }
 
 /// NVM commands, on an I/O queue.
@@ -196,12 +276,18 @@ pub mod layout {
     /// given by one address must start a page.
     pub const MORE_QUEUES: usize = 2 * (super::QUEUES_MAX - 1) * PAGE;
 
+    /// The shadow doorbells' page and the EventIdx page (doorbell-2,
+    /// K281): just before the more queues, past the scratch page. A
+    /// memory without these two pages spare (one slot's worth, the
+    /// smallest) goes without: the doorbells are rung as before.
+    pub const DOORBELL_BUFFERS: usize = 2 * PAGE;
+
     /// How much DMA memory `slots` commands in flight at once need, each
     /// moving 128 KiB: the queues and list, a slot each, the page a
-    /// write of part of a block keeps the rest of the block in, and the
-    /// more queues. One slot is `needed(128 KiB)`.
+    /// write of part of a block keeps the rest of the block in, the two
+    /// doorbell buffers (doorbell-2) and the more queues.
     pub const fn needed_for(slots: usize) -> usize {
-        DATA + slots * SLOT_PAGES * PAGE + PAGE + MORE_QUEUES
+        DATA + slots * SLOT_PAGES * PAGE + PAGE + DOORBELL_BUFFERS + MORE_QUEUES
     }
 }
 
@@ -401,13 +487,17 @@ pub fn apst_quirk(pci_vendor: u16, pci_device: u16, vendor: u16, model: &str, dm
 
 /// `nvme.apst=` on the kernel's command line: `off` (Linux:
 /// `nvme_core.default_ps_max_latency_us=0`), or `force` - on despite a
-/// quirk (Linux: `nvme_core.force_apst=1`). Anything else: as if absent,
-/// with the word given back to be said.
+/// quirk (Linux: `nvme_core.force_apst=1`), or a number: the longest
+/// wake, in microseconds, an idle state may take (device-idle-1, K83/
+/// K246: Linux's `default_ps_max_latency_us`, 0 the same as `off`) -
+/// how the power profiles choose (`devices::power`). Anything else: as
+/// if absent, with the word given back to be said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApstOption<'a> {
     Default,
     Off,
     Force,
+    Latency(u32),
     Unknown(&'a str),
 }
 
@@ -417,8 +507,55 @@ pub fn apst_option(options: &str) -> ApstOption<'_> {
         None => ApstOption::Default,
         Some("off") => ApstOption::Off,
         Some("force") => ApstOption::Force,
+        // Digits only: "+5" or " 5" is no latency (u32's parse takes a
+        // leading '+'), and past u32 is refused, not cut.
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => match digits.parse() {
+            Ok(0) => ApstOption::Off,
+            Ok(us) => ApstOption::Latency(us),
+            Err(_) => ApstOption::Unknown(digits),
+        },
         Some(other) => ApstOption::Unknown(other),
     }
+}
+
+/// The longest wake an idle state may take under `option`: its own
+/// number, else Linux's default (`APST_LATENCY_MAX_US`).
+pub fn apst_latency(option: ApstOption) -> u32 {
+    match option {
+        ApstOption::Latency(us) => us,
+        _ => APST_LATENCY_MAX_US,
+    }
+}
+
+/// What a run-time `options` message asks of APST (device-idle-2): None
+/// if it says nothing about it - no `nvme.apst=` word, or one not known
+/// (said by the driver, and ignored, as at the start) - so a message
+/// about the SATA link alone leaves APST as it is; else the target for
+/// `Disk::set_apst`: off (None), or the longest wake and whether to
+/// leave the deepest state out. `quirk` is the one found at the start
+/// (the drive and the machine do not change): it still wins, and only
+/// `force` passes it, as at the start.
+pub fn apst_target(option: ApstOption, quirk: Option<&'static Quirk>) -> Option<Option<(u32, bool)>> {
+    if matches!(option, ApstOption::Default | ApstOption::Unknown(_)) {
+        return None;
+    }
+    Some(match apst_plan(option, quirk) {
+        ApstPlan::OffByOption | ApstPlan::OffByQuirk(_) => None,
+        ApstPlan::On { no_deepest, .. } => Some((apst_latency(option), no_deepest.is_some())),
+    })
+}
+
+/// What `Disk::set_apst` did, for the driver's log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApstChange {
+    /// Nothing sent: the controller has it already.
+    Unchanged,
+    /// On, with this table.
+    On([u64; POWER_STATES_MAX]),
+    /// Off, as asked.
+    Off,
+    /// Off: no idle state wakes within this many microseconds.
+    NoneWithin(u32),
 }
 
 /// What to do: APST off (why), or on with or without the deepest state.
@@ -458,6 +595,8 @@ pub struct Controller {
     /// It moves between power states by itself when told how (APSTA,
     /// byte 265 bit 0; nvme-apst-1).
     pub apst: bool,
+    /// It takes Doorbell Buffer Config (OACS bit 8; doorbell-2).
+    pub doorbell_buffer: bool,
     /// Its power states (NPSS, byte 263, is one less than how many),
     /// from the descriptors at byte 2048, 32 bytes each.
     pub power_states: [PowerState; POWER_STATES_MAX],
@@ -511,6 +650,20 @@ pub fn apst_table(states: &[PowerState], latency_max_us: u32, no_deepest: bool) 
         target = Some((state as u64) << 3 | idle_ms << 8);
     }
     target.map(|_| table)
+}
+
+/// A wake latency for the log (device-idle-1): whole milliseconds as
+/// "100 ms" (the line Linux's default always gave), else microseconds.
+pub struct Wake(pub u32);
+
+impl core::fmt::Display for Wake {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if self.0 % 1000 == 0 {
+            write!(f, "{} ms", self.0 / 1000)
+        } else {
+            write!(f, "{} µs", self.0)
+        }
+    }
 }
 
 /// The table in words, for the log: `PS0-PS2 to PS3 after 2 ms; PS3 to
@@ -582,6 +735,7 @@ pub fn identify_controller(data: &[u8; 4096]) -> Result<Controller, &'static str
         namespaces,
         vendor: u16::from_le_bytes([data[0], data[1]]),
         apst: data[265] & 1 != 0,
+        doorbell_buffer: u16::from_le_bytes([data[256], data[257]]) & dbbuf::OACS_DOORBELL_BUFFER != 0,
         power_states,
         power_state_count,
         dataset_management: optional & ONCS_DATASET_MANAGEMENT != 0,
@@ -810,6 +964,10 @@ pub struct Disk<B: Bus> {
     /// reset puts the controller's features back to their defaults, so
     /// the table is given again after one.
     apst_latency: Option<(u32, bool)>,
+    /// The table the controller was last given with APST on (None: off,
+    /// or never given) - what `set_apst` compares with, so a profile
+    /// change that comes to the same table sends nothing (device-idle-2).
+    apst_given: Option<[u64; POWER_STATES_MAX]>,
     pub version: (u32, u32),
     /// K10: how many slots - commands in flight at once - and how far
     /// apart their data is; where the scratch page (`transfer`) is.
@@ -822,6 +980,14 @@ pub struct Disk<B: Bus> {
     /// Slots' commands finished while `run` waited for one of its own:
     /// kept for `poll` to give.
     stash: [Option<(usize, Result<(), Failure>)>; SLOTS_MAX],
+    /// Where the two doorbell buffers can be in the DMA memory (the
+    /// shadow page, then the EventIdx page), if it has them spare.
+    shadow_room: Option<usize>,
+    /// The shadow page while the controller uses them (doorbell-2).
+    shadow: Option<usize>,
+    /// How the I/O queues' doorbells are rung, as the last start or
+    /// reset left it.
+    pub doorbells: Doorbells,
 }
 
 impl<B: Bus> Disk<B> {
@@ -872,6 +1038,12 @@ impl<B: Bus> Disk<B> {
         // all the data, as before K10.
         let depth = if data_pages > 2 * layout::SLOT_PAGES { ((data_pages - 1) / layout::SLOT_PAGES).min(SLOTS_MAX) } else { 1 };
         let slot_pages = if depth > 1 { layout::SLOT_PAGES } else { data_pages - 1 };
+        // The doorbell buffers (doorbell-2): the last two pages before
+        // the more queues, if the slots and the scratch page leave them -
+        // as `needed_for` does. With one slot, every page is data, as
+        // before: no room.
+        let spare = data_pages - depth * slot_pages - 1;
+        let shadow_room = (spare >= 2).then_some(more_at - layout::DOORBELL_BUFFERS);
         let list: [u64; 512] = core::array::from_fn(|n| dma.physical(layout::DATA + (n + 1) * layout::PAGE));
         let list_words: [u32; 1024] = core::array::from_fn(|n| (list[n / 2] >> (32 * (n % 2))) as u32);
         dma.write_words(layout::PRP_LIST, &list_words[..2 * data_pages.min(512)]);
@@ -883,6 +1055,7 @@ impl<B: Bus> Disk<B> {
             namespaces: 0,
             vendor: 0,
             apst: false,
+            doorbell_buffer: false,
             power_states: [PowerState::default(); POWER_STATES_MAX],
             power_state_count: 1,
             dataset_management: false,
@@ -907,12 +1080,16 @@ impl<B: Bus> Disk<B> {
             per_block: 1,
             shut: false,
             apst_latency: None,
+            apst_given: None,
             version: (vs >> 16, (vs >> 8) & 0xFF),
             depth,
             slot_stride: slot_pages * layout::PAGE,
             scratch: layout::DATA + depth * slot_pages * layout::PAGE,
             flight: [None; SLOTS_MAX],
             stash: [None; SLOTS_MAX],
+            shadow_room,
+            shadow: None,
+            doorbells: Doorbells::NoRoom,
         };
         disk.enable()?;
 
@@ -983,6 +1160,7 @@ impl<B: Bus> Disk<B> {
     /// More than one: the controller told first how many (K79) - and
     /// given as many as it says it allows, at least one.
     fn create_io_queues(&mut self) -> Result<(), &'static str> {
+        self.doorbell_buffers();
         let mut queues = self.asked;
         if queues > 1 {
             let n = (queues - 1) as u32; // both counts zero-based
@@ -1014,6 +1192,72 @@ impl<B: Bus> Disk<B> {
         Ok(())
     }
 
+    /// The doorbell buffers given to the controller, before its I/O
+    /// queues are made (doorbell-2) - after every enable, as a reset
+    /// forgets them. Both pages zeroed first: every queue starts with
+    /// tail and head 0, and an EventIdx of 0 asks for the first doorbell.
+    /// Not offered, no room, or refused: the doorbells as before.
+    fn doorbell_buffers(&mut self) {
+        self.shadow = None;
+        let last = usize::from(IO_QUEUE) + self.asked - 1;
+        self.doorbells = match self.shadow_room {
+            _ if !self.controller.doorbell_buffer => Doorbells::NotOffered,
+            Some(at) if dbbuf::fits(last, self.stride) => {
+                self.dma.zero(at, layout::DOORBELL_BUFFERS);
+                let prps = (self.dma.physical(at), self.dma.physical(at + layout::PAGE));
+                let mut pair = self.admin;
+                let answer = self.run(&mut pair, admin::DOORBELL_BUFFER_CONFIG, 0, prps, [0; 6]);
+                self.admin = pair;
+                match answer {
+                    Ok(_) => {
+                        // The admin queue's slots too, kept as its registers
+                        // are (`ring`): a controller that read them would
+                        // otherwise find 0 there and lose admin commands.
+                        let words = [(dbbuf::sq_tail(0, self.stride), self.admin.tail), (dbbuf::cq_head(0, self.stride), self.admin.head)];
+                        for (slot, value) in words {
+                            self.dma.write_words(at + slot, &[value]);
+                        }
+                        self.shadow = Some(at);
+                        Doorbells::Shadow
+                    }
+                    Err(_) => Doorbells::Refused,
+                }
+            }
+            _ => Doorbells::NoRoom,
+        };
+    }
+
+    /// Queue `queue`'s SQ tail (`head`: false) or CQ head (true) moved
+    /// from `old` to `new`: the controller told (doorbell-2). An I/O
+    /// queue with the doorbell buffers: the new value in the shadow page,
+    /// then - after a full fence, so that the controller, if it looks at
+    /// the EventIdx it wrote before seeing this value, will see the
+    /// value when it next looks at the shadow - the EventIdx read, and
+    /// the register written only if `need_event` says the controller
+    /// asked. Otherwise the register, as before.
+    ///
+    /// The admin queue's register is always written (Linux leaves it out
+    /// of the buffers altogether); its slots are kept too, the same
+    /// value, so that a controller reading the admin queue's shadow slot
+    /// - the standard leaves room to - finds what the register says.
+    fn ring(&mut self, queue: usize, head: bool, old: u32, new: u32, entries: u32) {
+        let register = if head { reg::cq_head(queue, self.stride) } else { reg::sq_tail(queue, self.stride) };
+        if let Some(shadow) = self.shadow {
+            let at = if head { dbbuf::cq_head(queue, self.stride) } else { dbbuf::sq_tail(queue, self.stride) };
+            self.dma.write_words(shadow + at, &[new]);
+            fence(Ordering::SeqCst);
+            if queue == 0 {
+                self.bus.write(register, new);
+                return;
+            }
+            let [event] = self.dma.read_words::<1>(shadow + layout::PAGE + at);
+            if !dbbuf::need_event(event, new, old, entries) {
+                return;
+            }
+        }
+        self.bus.write(register, new);
+    }
+
     /// How many I/O queue pairs it has (K79).
     pub fn queues(&self) -> usize {
         self.queues
@@ -1037,7 +1281,52 @@ impl<B: Bus> Disk<B> {
         self.admin_command(admin::SET_FEATURES, 0, data, [admin::FEATURE_APST, 1, 0, 0, 0, 0])
             .map_err(|_| "the controller refused APST")?;
         self.apst_latency = Some((latency_max_us, no_deepest));
+        self.apst_given = Some(table);
         Ok(Some(table))
+    }
+
+    /// APST at run time (device-idle-2): `target` is the longest wake and
+    /// whether the deepest state is left out (`apst_target`), None for
+    /// off. With nothing in flight - an admin command, as at the start.
+    /// Nothing is sent when the controller already has what it would be
+    /// given: no APST offered, or the same table (two latencies can give
+    /// one), or off and never turned on by this driver - the firmware's
+    /// own setting is left as it is then, as at the start. Off, or no
+    /// state quick enough for the new limit: APSTE cleared (CDW11 bit 0)
+    /// with an empty table - leaving the old table would keep the deep
+    /// states the new limit forbids. The reset path follows: it gives
+    /// the table again only while APST is on.
+    pub fn set_apst(&mut self, target: Option<(u32, bool)>) -> Result<ApstChange, &'static str> {
+        if !self.controller.apst {
+            return Ok(ApstChange::Unchanged);
+        }
+        let count = self.controller.power_state_count;
+        let wanted = target.and_then(|(latency, no_deepest)| apst_table(&self.controller.power_states[..count], latency, no_deepest));
+        if wanted == self.apst_given {
+            // The same table under another limit: the reset path's
+            // limit follows the new one all the same.
+            if wanted.is_some() {
+                self.apst_latency = target;
+            }
+            return Ok(ApstChange::Unchanged);
+        }
+        let Some((latency, no_deepest)) = target.filter(|_| wanted.is_some()) else {
+            self.dma.write_words(layout::DATA, &[0u32; 2 * POWER_STATES_MAX]);
+            let data = self.dma.physical(layout::DATA);
+            self.admin_command(admin::SET_FEATURES, 0, data, [admin::FEATURE_APST, 0, 0, 0, 0, 0])
+                .map_err(|_| "the controller refused APST off")?;
+            self.apst_latency = None;
+            self.apst_given = None;
+            return Ok(match target {
+                Some((latency, _)) => ApstChange::NoneWithin(latency),
+                None => ApstChange::Off,
+            });
+        };
+        // `enable_apst` builds the same table again and records it.
+        match self.enable_apst(latency, no_deepest)? {
+            Some(table) => Ok(ApstChange::On(table)),
+            None => Ok(ApstChange::Unchanged),
+        }
     }
 
     fn identify(&mut self, cns: u32, namespace: u32) -> Result<[u8; 4096], &'static str> {
@@ -1061,10 +1350,11 @@ impl<B: Bus> Disk<B> {
         self.next_id = self.next_id.wrapping_add(1);
         let entry = command(opcode, id, namespace, prps.0, prps.1, own);
         self.dma.write_words(pair.sq + 64 * pair.tail as usize, &entry);
+        let old = pair.tail;
         pair.tail = (pair.tail + 1) % pair.entries;
         // The command is in memory before the controller is told.
         fence(Ordering::SeqCst);
-        self.bus.write(reg::sq_tail(pair.id, self.stride), pair.tail);
+        self.ring(pair.id, false, old, pair.tail, pair.entries);
 
         let deadline = self.bus.ticks() + COMMAND_WAIT;
         loop {
@@ -1073,11 +1363,12 @@ impl<B: Bus> Disk<B> {
                 // Read the rest of it (and the data) only after the
                 // phase said it is new.
                 fence(Ordering::SeqCst);
+                let old = pair.head;
                 pair.head = (pair.head + 1) % pair.entries;
                 if pair.head == 0 {
                     pair.phase = !pair.phase;
                 }
-                self.bus.write(reg::cq_head(pair.id, self.stride), pair.head);
+                self.ring(pair.id, true, old, pair.head, pair.entries);
                 if answer.id != id {
                     // A slot's command (K10), finished meanwhile: kept for
                     // `poll`. Anything else is older, and nobody's.
@@ -1190,12 +1481,13 @@ impl<B: Bus> Disk<B> {
         let q = slot % self.queues;
         let mut pair = self.io[q];
         self.dma.write_words(pair.sq + 64 * pair.tail as usize, &entry);
+        let old = pair.tail;
         pair.tail = (pair.tail + 1) % pair.entries;
         self.io[q] = pair;
         self.flight[slot] = Some((id, self.bus.ticks()));
         // The command is in memory before the controller is told.
         fence(Ordering::SeqCst);
-        self.bus.write(reg::sq_tail(pair.id, self.stride), pair.tail);
+        self.ring(pair.id, false, old, pair.tail, pair.entries);
         Ok(())
     }
 
@@ -1217,13 +1509,14 @@ impl<B: Bus> Disk<B> {
             if answer.phase == pair.phase {
                 // As in `run`: the rest only after the phase said it is new.
                 fence(Ordering::SeqCst);
+                let old = pair.head;
                 pair.head = (pair.head + 1) % pair.entries;
                 if pair.head == 0 {
                     pair.phase = !pair.phase;
                 }
                 self.io[q] = pair;
                 self.next_poll = q + 1;
-                self.bus.write(reg::cq_head(pair.id, self.stride), pair.head);
+                self.ring(pair.id, true, old, pair.head, pair.entries);
                 self.keep(answer.id, answer.status);
                 return self.stash.iter_mut().find_map(Option::take);
             }
@@ -1266,6 +1559,11 @@ impl<B: Bus> Disk<B> {
         self.create_io_queues()?;
         // Its features were reset with it: APST again, if it was on. A
         // refusal now leaves it off - the disk works without.
+        // The reset turned it off: until it is given again nothing holds
+        // a table (device-idle-2: else a later `set_apst` of the same
+        // table would send nothing and leave it off). The limit is kept,
+        // so the next reset tries again.
+        self.apst_given = None;
         if let Some((latency, no_deepest)) = self.apst_latency {
             let _ = self.enable_apst(latency, no_deepest);
         }

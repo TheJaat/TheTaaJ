@@ -250,6 +250,12 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     let config = descriptor::configuration(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
     // Read from the same bytes, before the next request overwrites them.
     let found_speaker = audio::speaker(controller.control_data(n));
+    // A high-speed hub that says it has a translator per port (its
+    // device protocol 2) and the interface setting that turns them on
+    // (usb-tt-1; USB 2.0, 11.23.1).
+    let multi_tt = (matches!(speed, Speed::High) && device.protocol == descriptor::HUB_MULTI_TT)
+        .then(|| descriptor::multi_tt_interface(controller.control_data(n)))
+        .flatten();
     // A network adapter (usbnet-1): in this configuration, or - an
     // adapter with several, RNDIS's first, as QEMU's usb-net and many
     // phones have - in another. NCM is taken before ECM where a device
@@ -287,7 +293,7 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
         let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
-        (attached.hub_ports, attached.hub_status) = set_up_hub(controller, slot, config.value, status, (speed, route))?;
+        (attached.hub_ports, attached.hub_status) = set_up_hub(controller, slot, (config.value, multi_tt), status, (speed, route))?;
         return Ok(attached);
     }
     if let Some(found) = ecm {
@@ -692,10 +698,16 @@ fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuratio
 /// USB 3 hub, whose USB 2 half is a hub of its own on the USB 2 root
 /// port - has its own descriptor, is told its depth before its ports are
 /// used, and has its own port status and change bits (K2).
+///
+/// A high-speed hub's translator (usb-tt-1): its think time goes in the
+/// slot context; a multi-TT hub (`multi_tt`: the interface whose
+/// alternate setting 1 is the multi-TT one) is switched to that
+/// setting, and the controller told (MTT), as Linux's hub_configure
+/// does. One that refuses the setting stays single-TT, as in Linux.
 fn set_up_hub<B: Bus>(
     controller: &mut Controller<B>,
     slot: u8,
-    configuration: u8,
+    (configuration, multi_tt): (u8, Option<u8>),
     status: Option<(u8, u16, u8)>,
     (speed, route): (Speed, u32),
 ) -> Result<(u8, u8), &'static str> {
@@ -705,14 +717,21 @@ fn set_up_hub<B: Bus>(
     let superspeed = matches!(speed, Speed::Super);
     let asked = if superspeed { descriptor::get_ss_hub_descriptor(12) } else { descriptor::get_hub_descriptor(9) };
     let n = controller.control(slot, asked, &[]).map_err(|_| "the hub would not give its descriptor")?;
-    let (ports, power_on) = descriptor::hub(controller.control_data(n)).ok_or("the hub descriptor is not one")?;
+    let (ports, power_on, think_time) = descriptor::hub(controller.control_data(n)).ok_or("the hub descriptor is not one")?;
     let ports = ports.min(15);
     if superspeed {
         controller
             .control(slot, descriptor::set_hub_depth(descriptor::tiers(route)), &[])
             .map_err(|_| "the USB 3 hub would not take its depth")?;
     }
-    controller.make_hub(slot, ports)?;
+    // Before the controller is told: a multi-TT hub's other setting is
+    // the one whose translators it is to schedule for (MTT). Only a
+    // high-speed hub was given one (`set_up`).
+    let multi_tt = match multi_tt {
+        Some(interface) => controller.control(slot, descriptor::set_interface(interface, 1), &[]).is_ok(),
+        None => false,
+    };
+    controller.make_hub(slot, ports, think_time, multi_tt)?;
     for port in 1..=ports {
         controller
             .control(slot, descriptor::hub_port_feature(true, port, descriptor::PORT_POWER), &[])
@@ -814,6 +833,29 @@ fn hub_port_status<B: Bus>(controller: &mut Controller<B>, hub: u8, port: u8) ->
     Ok((u16::from_le_bytes([data[0], data[1]]), u16::from_le_bytes([data[2], data[3]])))
 }
 
+/// The transaction translator a device of `speed` on port `port` of a
+/// hub (`hub_speed`, in `hub_slot`, itself going through
+/// `hub_translator`) goes through, as the slot context's TT Hub Slot ID
+/// and TT Port Number (xHCI 6.2.2): only a low- or full-speed device has
+/// one. Behind a high-speed hub it is that hub's, on that port. Behind a
+/// full- or low-speed hub it is the one that hub goes through, since a
+/// full-speed hub is no translator: the split transactions are the
+/// nearest high-speed hub's, on the port that hub's branch hangs from.
+/// A full-speed hub straight on a root port has none, nor does
+/// anything behind it (usb-hub-deep-1: before, a full-speed device
+/// behind a full-speed hub behind a high-speed one was given none, and
+/// a real controller would not have reached it).
+pub fn translator_for(hub_speed: Speed, hub_slot: u8, port: u8, hub_translator: Option<(u8, u8)>, speed: Speed) -> Option<(u8, u8)> {
+    if !matches!(speed, Speed::Low | Speed::Full) {
+        return None;
+    }
+    match hub_speed {
+        Speed::High => Some((hub_slot, port)),
+        Speed::Low | Speed::Full => hub_translator,
+        _ => None,
+    }
+}
+
 /// Enumerates the device on port `port` of `hub` (from 1): the port is
 /// reset through the hub, which enables it, then the device is set up as
 /// one on a root port is - with its route string, and through the hub's
@@ -855,9 +897,10 @@ pub fn attach_below<B: Bus>(controller: &mut Controller<B>, hub: &Attached, port
     } else {
         Speed::Full
     };
-    // A slower device behind a high-speed hub goes through the hub's
-    // translator; behind a full-speed hub (QEMU's) it needs none.
-    let translator = (matches!(hub.speed, Speed::High) && matches!(speed, Speed::Low | Speed::Full)).then_some((hub.slot, port));
+    // A slower device goes through the translator of the nearest
+    // high-speed hub above it - its own hub's, or the one its full-speed
+    // hub hangs from (usb-hub-deep-1).
+    let translator = translator_for(hub.speed, hub.slot, port, controller.translator(hub.slot), speed);
     let slot = controller.enable_slot()?;
     match set_up(controller, slot, (hub.port, route, translator), speed) {
         Ok(attached) => Ok(attached),

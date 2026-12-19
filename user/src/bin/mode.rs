@@ -26,7 +26,9 @@ fn main() -> i64 {
         eprintln!("mode: the display driver did not take the request");
         return 1;
     }
-    let mut reply = [0u8; 192];
+    // As big as the driver's answer can be (its `Text`): with the
+    // monitor's modes the list is over 192 bytes (edid-1).
+    let mut reply = [0u8; 512];
     match taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 500) {
         Ok((n, _)) => {
             let text = core::str::from_utf8(&reply[..n]).unwrap_or("?");

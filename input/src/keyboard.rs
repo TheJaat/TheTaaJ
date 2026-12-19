@@ -73,6 +73,34 @@ impl Keyboard {
         self.decoder.layout()
     }
 
+    /// The layout in use: the chosen one, or US after Alt+Shift
+    /// (layouts-2, `Decoder::active`).
+    pub fn active_layout(&self) -> Layout {
+        self.decoder.active()
+    }
+
+    /// The layout the panel shows (layout-shown-1): the one in use,
+    /// whenever the chosen one is not US - so Russian shows `ru`, and `us`
+    /// after Alt+Shift, telling which of the two the keys make now. With
+    /// US chosen, nothing: Alt+Shift has nothing to switch to there, and a
+    /// panel that shows nothing for US is the panel every boot test has
+    /// always seen.
+    pub fn shown_layout(&self) -> Option<Layout> {
+        (self.layout() != Layout::Us).then(|| self.active_layout())
+    }
+
+    /// The last Alt+Shift switch, once: from, to (`Decoder::take_switch`).
+    pub fn take_switch(&mut self) -> Option<(Layout, Layout)> {
+        self.decoder.take_switch()
+    }
+
+    /// Whether a held key repeats: `repeats`, and Caps Lock where the
+    /// layout in use makes it a Backspace (layouts-2: Colemak), which
+    /// repeats as Backspace does.
+    fn repeats(&self, code: u16) -> bool {
+        repeats(code) || (code == 58 && self.decoder.active().caps_is_backspace())
+    }
+
     pub fn is_down(&self, code: u16) -> bool {
         let code = usize::from(code);
         code < KEYS && self.down[code / 64] & (1 << (code % 64)) != 0
@@ -97,7 +125,7 @@ impl Keyboard {
         let bytes = self.decode(code, down);
         // The newest key down repeats, as on every desktop; its up ends
         // that - an older key still held does not start again.
-        if down && repeats(code) {
+        if down && self.repeats(code) {
             self.repeating = Some(code);
             self.repeat.held(None, now); // a new key: its delay from now
             self.repeat.held(Some(code), now);
@@ -186,6 +214,67 @@ mod tests {
         assert_eq!(typed(&mut keyboard, &[23]), [3]);
         keyboard.key(CONTROL, false, 0);
         assert_eq!(typed(&mut keyboard, &[23]), b"c");
+    }
+
+    #[test]
+    fn colemaks_caps_lock_repeats_as_backspace() {
+        // layouts-2: Colemak's Caps Lock is a Backspace, held it repeats.
+        let mut keyboard = Keyboard::new();
+        keyboard.set_layout(Layout::Colemak);
+        let press = keyboard.key(58, true, 0).unwrap();
+        assert_eq!(press.bytes.unwrap().as_bytes(), b"\x08");
+        let due = keyboard.next().expect("a repeat is due");
+        let again = keyboard.due(due).unwrap();
+        assert!(again.repeat);
+        assert_eq!(again.bytes.unwrap().as_bytes(), b"\x08");
+        keyboard.key(58, false, due);
+        // Elsewhere Caps Lock is a lock and does not repeat.
+        keyboard.set_layout(Layout::Us);
+        keyboard.key(58, true, due);
+        assert_eq!(keyboard.next(), None);
+        keyboard.key(58, false, due);
+        // And after Alt+Shift (US in use), not either.
+        keyboard.set_layout(Layout::Colemak);
+        for (code, down) in [(56, true), (42, true), (42, false), (56, false)] {
+            keyboard.key(code, down, due);
+        }
+        assert_eq!((keyboard.layout(), keyboard.active_layout()), (Layout::Colemak, Layout::Us));
+        assert_eq!(keyboard.take_switch(), Some((Layout::Colemak, Layout::Us)));
+        keyboard.key(58, true, due);
+        assert_eq!(keyboard.next(), None);
+    }
+
+    #[test]
+    fn the_panel_shows_the_layout_in_use_unless_us_is_chosen() {
+        // layout-shown-1: US chosen, nothing - Alt+Shift switches nothing.
+        let mut keyboard = Keyboard::new();
+        assert_eq!(keyboard.shown_layout(), None);
+        for (code, down) in [(56, true), (42, true), (42, false), (56, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.take_switch(), None);
+        assert_eq!(keyboard.shown_layout(), None);
+        // Russian chosen: `ru`; Alt+Shift, `us`; again, `ru`.
+        keyboard.set_layout(Layout::Ru);
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Ru));
+        for (code, down) in [(56, true), (42, true), (42, false), (56, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.take_switch(), Some((Layout::Ru, Layout::Us)));
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Us));
+        for (code, down) in [(42, true), (56, true), (56, false), (42, false)] {
+            keyboard.key(code, down, 0);
+        }
+        assert_eq!(keyboard.shown_layout(), Some(Layout::Ru));
+        // US chosen again: nothing shown, as at the start.
+        keyboard.set_layout(Layout::Us);
+        assert_eq!(keyboard.shown_layout(), None);
+        // Every short name fits the room the clock leaves: six letters.
+        for layout in Layout::ALL {
+            assert!(layout.short().len() <= 6 && !layout.short().is_empty(), "{}", layout.name());
+        }
+        assert_eq!(Layout::Colemak.short(), "cmk");
+        assert_eq!(Layout::Ru.short(), "ru");
     }
 
     #[test]

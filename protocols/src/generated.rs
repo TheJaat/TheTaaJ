@@ -6,6 +6,7 @@ pub mod chooser;
 pub mod display;
 pub mod files;
 pub mod files_unlock;
+pub mod gpu;
 pub mod imaged;
 pub mod init;
 pub mod init_power;

@@ -406,13 +406,173 @@ fn a_configuration_shorter_than_its_own_descriptor_is_refused() {
 fn hubs_say_their_ports_and_routes_grow_a_tier_at_a_time() {
     use crate::descriptor::{hub, route_below};
     // QEMU's usb-hub: 9 bytes, 8 ports, power on in 0 * 2 ms.
-    assert_eq!(hub(&[0x09, 0x29, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]), Some((8, 0)));
+    assert_eq!(hub(&[0x09, 0x29, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]), Some((8, 0, 0)));
     assert_eq!(hub(&[0x09, 0x02, 0x08, 0x00, 0x00, 0x00, 0x00]), None);
     assert_eq!(hub(&[0x09, 0x29]), None);
     assert_eq!(route_below(0, 3), Some(0x3));
     assert_eq!(route_below(0x3, 2), Some(0x23));
     assert_eq!(route_below(0x23, 20), Some(0xF23));
     assert_eq!(route_below(0x1_2345, 1), None, "five tiers is the most");
+}
+
+/// usb-hub-deep-1: the translator is the nearest high-speed hub's - a
+/// full-speed device behind a full-speed hub behind a high-speed one
+/// goes through the high-speed hub, on the port the full-speed hub is on.
+#[test]
+fn slow_devices_go_through_the_nearest_high_speed_hub() {
+    use crate::device::translator_for;
+    // On a high-speed hub (slot 4), port 2: that hub's translator.
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::Full), Some((4, 2)));
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::Low), Some((4, 2)));
+    // A high-speed device on it needs none.
+    assert_eq!(translator_for(Speed::High, 4, 2, None, Speed::High), None);
+    // A full-speed hub (slot 5) on that hub's port 2 went through (4, 2):
+    // a keyboard on its port 7 does too - not None, not (5, 7).
+    assert_eq!(translator_for(Speed::Full, 5, 7, Some((4, 2)), Speed::Low), Some((4, 2)));
+    assert_eq!(translator_for(Speed::Full, 5, 7, Some((4, 2)), Speed::Full), Some((4, 2)));
+    // A full-speed hub on a root port (QEMU's usb-hub): none, at any depth.
+    assert_eq!(translator_for(Speed::Full, 5, 7, None, Speed::Full), None);
+    // Behind a USB 3 hub, SuperSpeed only: none.
+    assert_eq!(translator_for(Speed::Super, 6, 1, None, Speed::Super), None);
+}
+
+/// usb-tt-1: a USB 2 hub descriptor's think time is wHubCharacteristics
+/// bits 6:5 (USB 2.0, 11.23.2.1), other bits around it ignored; the
+/// multi-TT interface is alternate setting 1 of class hub, protocol 2.
+#[test]
+fn hubs_say_their_think_time_and_multi_tt_setting() {
+    use crate::descriptor::{hub, multi_tt_interface};
+    for ttt in 0..4u8 {
+        // Individual port power (bit 0), compound (bit 2), indicators
+        // (bit 7) set around it.
+        assert_eq!(hub(&[9, 0x29, 4, 0x85 | ttt << 5, 0, 50, 0, 0, 0xFF]), Some((4, 50, ttt)));
+    }
+    assert_eq!(multi_tt_interface(&hs_hub_config(true)), Some(0));
+    assert_eq!(multi_tt_interface(&hs_hub_config(false)), None, "a single-TT hub's one setting");
+    // Alternate setting 1 of another protocol is not the multi-TT one.
+    let mut other = hs_hub_config(true);
+    other[9 + 9 + 7 + 7] = 1;
+    assert_eq!(multi_tt_interface(&other), None);
+    // Cut short or broken: none, no panic.
+    assert_eq!(multi_tt_interface(&hs_hub_config(true)[..20]), None);
+    assert_eq!(multi_tt_interface(&[9, 2, 30, 0, 1, 1, 0, 0x80, 50, 0, 4]), None);
+}
+
+/// A high-speed hub's configuration: interface 0 (class hub, protocol
+/// 1 for a multi-TT hub's single-TT default, 0 for a single-TT hub),
+/// its status endpoint 0x81; a multi-TT hub's alternate setting 1 too,
+/// protocol 2, the same endpoint (as USB 2.0, 11.23.1 lays it out).
+fn hs_hub_config(multi: bool) -> Vec<u8> {
+    let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0xE0, 50];
+    c.extend_from_slice(&[9, 4, 0, 0, 1, 9, 0, u8::from(multi), 0]);
+    c.extend_from_slice(&[7, 5, 0x81, 3, 1, 0, 12]);
+    if multi {
+        c.extend_from_slice(&[9, 4, 0, 1, 1, 9, 0, 2, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 1, 0, 12]);
+    }
+    let total = (c.len() as u16).to_le_bytes();
+    c[2] = total[0];
+    c[3] = total[1];
+    c
+}
+
+/// A high-speed hub of `ports` ports: device protocol 2 (a TT per port)
+/// with its multi-TT setting if `multi`, else 1 (one TT); think time
+/// `ttt` in its hub descriptor.
+fn hs_hub(ports: usize, multi: bool, ttt: u16) -> sim::Device {
+    let mut d = sim::make::hub(ports);
+    d.speed = 3;
+    d.descriptor[6] = if multi { 2 } else { 1 };
+    d.descriptor[7] = 64;
+    d.config = hs_hub_config(multi);
+    d.hub_characteristics = ttt << 5;
+    d
+}
+
+/// The SET_INTERFACEs a device was sent: (interface, setting).
+fn set_interfaces(sim: &Sim, device: usize) -> Vec<(u16, u16)> {
+    sim.0.borrow().devices[device].requests.iter().filter(|r| r.request_type == 0x01 && r.request == 11).map(|r| (r.index, r.value)).collect()
+}
+
+/// usb-tt-1: a high-speed hub's think time, 0 to 3, reaches its slot
+/// context's TTT (dword 2 bits 17:16) when the controller is told it is
+/// a hub; a single-TT hub is sent no SET_INTERFACE and has no MTT.
+#[test]
+fn a_high_speed_hubs_think_time_reaches_its_slot_context() {
+    for ttt in 0..4u16 {
+        let sim = Sim::new(4, 2);
+        let hub = sim.plug(2, hs_hub(4, false, ttt));
+        let mut controller = start(&sim).unwrap();
+        events(&mut controller);
+        let attached = device::attach(&mut controller, 2).expect("the hub attaches");
+        assert_eq!((attached.speed, attached.hub_ports), (Speed::High, 4));
+        let s = sim.0.borrow();
+        let [s0, s1, s2] = *s.devices[hub].slot_contexts.last().expect("the hub's slot context");
+        assert_eq!(s2 >> 16 & 0b11, u32::from(ttt), "TTT {ttt}");
+        assert_eq!(s2 & 0xFFFF, 0, "a hub on a root port goes through no translator");
+        assert_eq!((s0 >> 26 & 1, s0 >> 25 & 1, s1 >> 24), (1, 0, 4), "Hub, no MTT, 4 ports");
+        drop(s);
+        assert_eq!(set_interfaces(&sim, hub), [], "a single-TT hub keeps its one setting");
+    }
+}
+
+/// usb-tt-1: a multi-TT hub is switched to its multi-TT setting
+/// (SET_INTERFACE 0, 1) before the controller is told it is a hub with
+/// MTT; a full-speed keyboard on it goes through its translator on its
+/// own port with MTT set, and so does a low-speed mouse behind a
+/// full-speed hub on it (the full-speed hub's port does not count: the
+/// translator is the high-speed hub's port 3). The same hub claiming a
+/// TT per port but offering no such setting stays single-TT.
+#[test]
+fn a_multi_tt_hub_is_used_with_a_translator_per_port() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(2, hs_hub(4, true, 2));
+    let keyboard = sim.plug_below(hub, 2, sim::make::keyboard(1));
+    let fs_hub = sim.plug_below(hub, 3, sim::make::hub(4));
+    let mouse = sim.plug_below(fs_hub, 1, sim::make::mouse(2, 8));
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 2).expect("the hub attaches");
+    assert_eq!(set_interfaces(&sim, hub), [(0, 1)], "the multi-TT setting chosen");
+    {
+        let s = sim.0.borrow();
+        let [s0, _, s2] = *s.devices[hub].slot_contexts.last().unwrap();
+        assert_eq!((s0 >> 25 & 1, s2 >> 16 & 0b11), (1, 2), "MTT and TTT 2");
+    }
+    let below = device::attach_below(&mut controller, &attached, 2).expect("the keyboard");
+    assert_eq!(below.speed, Speed::Full);
+    let fs = device::attach_below(&mut controller, &attached, 3).expect("the full-speed hub");
+    let slow = device::attach_below(&mut controller, &fs, 1).expect("the mouse behind it");
+    assert_eq!((slow.speed, slow.route), (Speed::Low, 0x13));
+    let s = sim.0.borrow();
+    let tt = |device: usize| {
+        let [s0, _, s2] = s.devices[device].slot_contexts[0];
+        (s0 >> 25 & 1, s2 & 0xFF, s2 >> 8 & 0xFF)
+    };
+    let hub_slot = u32::from(attached.slot);
+    assert_eq!(tt(keyboard), (1, hub_slot, 2));
+    assert_eq!(tt(fs_hub), (1, hub_slot, 3));
+    assert_eq!(tt(mouse), (1, hub_slot, 3));
+    // The full-speed hub's own Configure Endpoint keeps the MTT it
+    // inherited, and has no TTT.
+    let [s0, _, s2] = *s.devices[fs_hub].slot_contexts.last().unwrap();
+    assert_eq!((s0 >> 25 & 1, s2 >> 16 & 0b11, s2 & 0xFFFF), (1, 0, hub_slot | 3 << 8));
+    drop(s);
+
+    // Protocol 2 in its device descriptor, but only one setting.
+    let sim = Sim::new(4, 2);
+    let mut odd = hs_hub(4, false, 0);
+    odd.descriptor[6] = 2;
+    let hub = sim.plug(2, odd);
+    let keyboard = sim.plug_below(hub, 1, sim::make::keyboard(1));
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 2).expect("the hub attaches");
+    device::attach_below(&mut controller, &attached, 1).expect("the keyboard");
+    assert_eq!(set_interfaces(&sim, hub), []);
+    let s = sim.0.borrow();
+    assert_eq!(s.devices[hub].slot_contexts.last().unwrap()[0] >> 25 & 1, 0);
+    assert_eq!(s.devices[keyboard].slot_contexts[0][0] >> 25 & 1, 0, "single-TT: no MTT below it");
 }
 
 /// K2: a hub on a root port is configured, told to the controller,
@@ -601,7 +761,9 @@ fn hub_depth_is_the_route_strings_tiers() {
     assert_eq!(descriptor::tiers(0x31), 2);
     assert_eq!(descriptor::tiers(0x5_4321), 5);
     assert_eq!(descriptor::set_hub_depth(2).to_u64(), 0x20 | 12 << 8 | 2 << 16);
-    assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50)));
+    assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50, 0)));
+    // USB 3's wHubCharacteristics bits 6:5 are reserved: no think time.
+    assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0x60, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50, 0)));
 }
 
 /// QEMU's usb-tablet's report descriptor (hw/usb/dev-hid.c), as the
