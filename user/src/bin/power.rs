@@ -1390,9 +1390,9 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
     let mut firmware = firmware;
     let three = [aml::Object::Integer(3)];
     if let Some(f) = firmware.as_deref_mut() {
-        // The devices first (devpower-2): to D3, those that wake told
-        // so and their GPEs enabled - the lid's, the button's - then
-        // \_PTS.
+        // The devices first (devpower-2): to D3 - or the D-state their
+        // _S3D/_S3W allow (devpower-4) - those that wake told so and
+        // their GPEs enabled - the lid's, the button's - then \_PTS.
         let done = acpi_power::to_sleep(&mut f.aml, &mut f.machine, &f.powered, 3, &mut f.power_holders);
         say_done("before the sleep", &done);
         let wakes = acpi_power::wake_gpes(&f.powered, 3);

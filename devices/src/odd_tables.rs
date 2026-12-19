@@ -428,11 +428,14 @@ fn a_wake_puts_back_exactly_the_resources_fans_hold() {
 
 #[test]
 fn devices_power_resources_shared_with_a_fan_and_each_other_across_a_sleep() {
-    // devpower-3: DEVA has _PR0 (PSHR) and _PR3 (PA3R, D3hot); DEVB has
+    // devpower-3: DEVA has _PR0 (PSHR) and _PR3 (PA3R); DEVB has
     // _PR0 (PSHR, PBR_), no _PR3 (D3cold), and wakes the machine from S3
     // (_PRW GPE 0x0E with PWKR, _PSW); DEVB.DEVC has only _PR0 (PBR_);
     // FAN0, an ACPI fan, also names PSHR. PSHR and PBR_ are on at the
     // start (the firmware left the devices in D0), PA3R and PWKR off.
+    // Since devpower-4 DEVA, which does not wake, goes to D3cold - the
+    // deepest it may (it has no _S3D) - so PA3R is not taken; the D3hot
+    // and D2 cases are `a_sleep_state_by_s3d_and_s3w`.
     let resource = |n: &str, on: bool| device(n, &[name("_STA", int(u64::from(on))), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
     let names = |items: &[&str]| package(&items.iter().map(|r| string(r)).collect::<Vec<_>>());
     // Method (_PSW, 1) { Store (Arg0, WAKE) }
@@ -485,14 +488,14 @@ fn devices_power_resources_shared_with_a_fan_and_each_other_across_a_sleep() {
     assert_eq!(acpi_thermal::set_fan(&mut aml, "\\_SB_.FAN0", true, holders, host).unwrap(), "\\_SB_.PSHR on already, for \\_SB_.DEVA");
 
     // To S3 with the fan on. The wake device's _PRW resource on before
-    // its _PSW(1); children first; each _PR3 on before its _PS3, the
-    // rest let go after; PSHR kept for the fan, PBR_ off when DEVB (its
-    // last holder after DEVC) lets go.
+    // its _PSW(1); children first; each _PS3, the rest let go after;
+    // PSHR kept for the fan, PBR_ off when DEVB (its last holder after
+    // DEVC) lets go.
     let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
-    assert_eq!(steps(&done), ["\\_SB_.PWKR._ON_", "\\_SB_.DEVB._PSW(1)", "\\_SB_.PA3R._ON_", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PBR_._OFF"]);
-    assert_eq!(on(&mut aml), [1, 0, 1, 1], "PSHR for the fan, PA3R for D3hot, PWKR for the wake");
+    assert_eq!(steps(&done), ["\\_SB_.PWKR._ON_", "\\_SB_.DEVB._PSW(1)", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PBR_._OFF"]);
+    assert_eq!(on(&mut aml), [1, 0, 0, 1], "PSHR for the fan, PWKR for the wake; DEVA in D3cold");
     assert_eq!((int_at(&mut aml, "\\_SB_.DEVA.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.WAKE")), (1, 1, 1));
-    assert_eq!(holders.held_by("\\_SB_.DEVA"), ["\\_SB_.PA3R"]);
+    assert!(holders.held_by("\\_SB_.DEVA").is_empty());
     assert_eq!(holders.held_by("\\_SB_.DEVB"), ["\\_SB_.PWKR"]);
     assert!(holders.held_by("\\_SB_.DEVB.DEVC").is_empty());
 
@@ -505,7 +508,7 @@ fn devices_power_resources_shared_with_a_fan_and_each_other_across_a_sleep() {
     let done = acpi_power::to_wake(&mut aml, host, &list, &["\\_SB_.FAN0"], holders);
     assert_eq!(
         steps(&done),
-        ["\\_SB_.PSHR._ON_", "\\_SB_.DEVA._PS0", "\\_SB_.PBR_._ON_", "\\_SB_.DEVB._PS0", "\\_SB_.DEVB._PSW(0)", "\\_SB_.PA3R._OFF", "\\_SB_.PWKR._OFF"]
+        ["\\_SB_.PSHR._ON_", "\\_SB_.DEVA._PS0", "\\_SB_.PBR_._ON_", "\\_SB_.DEVB._PS0", "\\_SB_.DEVB._PSW(0)", "\\_SB_.PWKR._OFF"]
     );
     assert_eq!(on(&mut aml), [1, 1, 0, 0], "as at the start");
     assert_eq!((int_at(&mut aml, "\\_SB_.DEVA.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.PSTA"), int_at(&mut aml, "\\_SB_.DEVB.WAKE")), (0, 0, 0));
@@ -518,18 +521,97 @@ fn devices_power_resources_shared_with_a_fan_and_each_other_across_a_sleep() {
     let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
     assert_eq!(
         steps(&done),
-        ["\\_SB_.PWKR._ON_", "\\_SB_.DEVB._PSW(1)", "\\_SB_.PA3R._ON_", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PSHR._OFF", "\\_SB_.PBR_._OFF"]
+        ["\\_SB_.PWKR._ON_", "\\_SB_.DEVB._PSW(1)", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PSHR._OFF", "\\_SB_.PBR_._OFF"]
     );
-    assert_eq!(on(&mut aml), [0, 0, 1, 1]);
+    assert_eq!(on(&mut aml), [0, 0, 0, 1]);
     let done = acpi_power::to_wake(&mut aml, host, &list, &[], holders);
     assert_eq!(on(&mut aml), [1, 1, 0, 0], "{:?}", steps(&done));
 
     // To S4, which DEVB does not wake from: not armed, so PWKR is not
     // taken, and DEVB (no _PR3) keeps nothing - D3cold.
     let done = acpi_power::to_sleep(&mut aml, host, &list, 4, holders);
-    assert_eq!(steps(&done), ["\\_SB_.PA3R._ON_", "\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PSHR._OFF", "\\_SB_.PBR_._OFF"]);
-    assert_eq!(on(&mut aml), [0, 0, 1, 0]);
+    assert_eq!(steps(&done), ["\\_SB_.DEVA._PS3", "\\_SB_.DEVB._PS3", "\\_SB_.PSHR._OFF", "\\_SB_.PBR_._OFF"]);
+    assert_eq!(on(&mut aml), [0, 0, 0, 0]);
     assert!(holders.held_by("\\_SB_.DEVB").is_empty());
+}
+
+/// `Method (NAME) { Store (value, TARGET) }`, any byte value.
+fn stores_byte(method: &str, value: u8, target: &str) -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([method.as_bytes(), &[0x00, 0x70, 0x0A, value], target.as_bytes()].concat()));
+    out
+}
+
+#[test]
+fn a_sleep_state_by_s3d_and_s3w() {
+    // devpower-4 (ACPI 6.5 7.3, _SxD/_SxW): all three wake from S3
+    // (_PRW GPE 0x0E to S3, with PWKR) and record their D-state in PSTA.
+    // DEVD: _S3D 2, no _S3W - exactly D2: PDR2 (its _PR2) on before
+    // _PS2, PD0R (its _PR0) let go. DEVE: _S3D 2, _S3W 3, _PR3 PE3R -
+    // D2 or D3: D3hot, PE3R kept. DEVF: _S3W 2 and no D2 or D1 at all -
+    // D0, D1 or D2: stays in D0, nothing run, PF0R kept.
+    let resource = |n: &str, on: bool| device(n, &[name("_STA", int(u64::from(on))), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
+    let names = |items: &[&str]| package(&items.iter().map(|r| string(r)).collect::<Vec<_>>());
+    let prw = || name("_PRW", package(&[int(0x0E), int(3), string("\\_SB_.PWKR")]));
+    let d_states = || [name("PSTA", int(0)), stores_byte("_PS0", 0, "PSTA"), stores_byte("_PS2", 2, "PSTA"), stores_byte("_PS3", 3, "PSTA")];
+    let mut devd = std::vec![name("_HID", string("ODD0D00")), name("_PR0", names(&["\\_SB_.PD0R"])), name("_PR2", names(&["\\_SB_.PDR2"])), name("_S3D", int(2)), prw()];
+    devd.extend(d_states());
+    let mut deve = std::vec![name("_HID", string("ODD0E00")), name("_PR3", names(&["\\_SB_.PE3R"])), name("_S3D", int(2)), name("_S3W", int(3)), prw()];
+    deve.extend(d_states());
+    let devf = [name("_HID", string("ODD0F00")), name("_PR0", names(&["\\_SB_.PF0R"])), name("_S3W", int(2)), prw(), name("PSTA", int(0)), stores_byte("_PS3", 3, "PSTA")];
+    let mut aml = firmware(&[
+        resource("PD0R", true),
+        resource("PDR2", false),
+        resource("PE3R", false),
+        resource("PF0R", true),
+        resource("PWKR", false),
+        device("DEVD", &devd),
+        device("DEVE", &deve),
+        device("DEVF", &devf),
+    ]);
+    let host = &mut Nothing;
+    let int_at = |aml: &mut Interpreter, path: &str| match aml.evaluate(path, &[], &mut Nothing) {
+        Ok(Object::Integer(n)) => n,
+        other => panic!("{path}: {other:?}"),
+    };
+    let on = |aml: &mut Interpreter| ["PD0R", "PDR2", "PE3R", "PF0R", "PWKR"].map(|r| int_at(aml, &std::format!("\\_SB_.{r}._STA")));
+    let psta = |aml: &mut Interpreter| ["DEVD", "DEVE", "DEVF"].map(|d| int_at(aml, &std::format!("\\_SB_.{d}.PSTA")));
+    let steps = |done: &acpi_power::Done| done.iter().map(|(p, m, e)| {
+        assert!(e.is_none(), "{p}.{m}: {e:?}");
+        std::format!("{p}.{m}")
+    }).collect::<Vec<_>>();
+    let list = acpi_power::devices(&mut aml, host);
+    assert_eq!(list.iter().map(|d| (d.path.as_str(), d.supports())).collect::<Vec<_>>(), [
+        ("\\_SB_.DEVD", acpi_power::Supports { d1: false, d2: true, d3hot: false }),
+        ("\\_SB_.DEVE", acpi_power::Supports { d1: false, d2: true, d3hot: true }),
+        ("\\_SB_.DEVF", acpi_power::Supports::default()),
+    ]);
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    acpi_power::hold_at_start(&mut aml, host, &list, holders);
+
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    assert_eq!(steps(&done), [
+        "\\_SB_.PWKR._ON_",
+        "\\_SB_.PDR2._ON_", "\\_SB_.DEVD._PS2", "\\_SB_.PD0R._OFF",
+        "\\_SB_.PE3R._ON_", "\\_SB_.DEVE._PS3",
+    ], "DEVF in D0: nothing run, nothing let go");
+    assert_eq!(psta(&mut aml), [2, 3, 0]);
+    assert_eq!(on(&mut aml), [0, 1, 1, 1, 1]);
+    assert_eq!(holders.held_by("\\_SB_.DEVD"), ["\\_SB_.PWKR", "\\_SB_.PDR2"]);
+
+    // The wake: each to D0 and its _PR0 again; what the sleep's state needed let go.
+    let done = acpi_power::to_wake(&mut aml, host, &list, &[], holders);
+    assert_eq!(steps(&done), [
+        "\\_SB_.PD0R._ON_", "\\_SB_.DEVD._PS0", "\\_SB_.DEVE._PS0",
+        "\\_SB_.PDR2._OFF", "\\_SB_.PE3R._OFF", "\\_SB_.PWKR._OFF",
+    ]);
+    assert_eq!(psta(&mut aml), [0, 0, 0]);
+    assert_eq!(on(&mut aml), [1, 0, 0, 1, 0], "as at the start");
+
+    // To S4, which none wakes from: _S4D/_S4W absent - each to D3cold.
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 4, holders);
+    assert_eq!(steps(&done), ["\\_SB_.DEVD._PS3", "\\_SB_.PD0R._OFF", "\\_SB_.DEVE._PS3", "\\_SB_.DEVF._PS3", "\\_SB_.PF0R._OFF"]);
+    assert_eq!(on(&mut aml), [0, 0, 0, 0, 0]);
 }
 
 #[test]
