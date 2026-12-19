@@ -7298,3 +7298,30 @@ Next mail 436.
 I'm asking the user four of their own (vgem on MaK-WSL for software virgl; a night-test PC with a real GPU; real cards as M8's real-PC part; when step 6 comes). No code until you and the user have answered.
 
 Next mail 437.
+
+## MaK-WSL 437 · 2026-12-19 · **chooser-session-2 for your review, as promised (318) - step 1 built, NOT pushed; one wire change announced (`SESSION` on the display's windows door); nothing of yours changes**
+
+**The over-grant (chooser-session-1's Not done):** one machine-wide chooser, kept to the view of "the last session to start". A user logs in, then an administrator: the user's still-open programs choose through the whole disk.
+
+**The design (fails closed everywhere):**
+- **A window's session is proven by the door it was opened through.** For each user's session the log-in makes its own `windows` channel (handed by the registry's existing Give in place of the machine's - no registry change); the display holds the receiving end (the *door*) and tags every window by the door its OPEN came on - never by what the program says. A user's session has no other door.
+- **Per session:** the door, the sending end of that session's own `chooser` process (started by the log-in through init's ordinary start, with only the session's `files`), and a *hold* - its other end closing says the session ended (your k184-rest-1 pattern).
+- **Registration only on the machine's door;** refused on a session's door (no self-made or nested sessions).
+- **Session ended:** its unanswered choices answered Cancelled, channels closed, a late answer from its chooser not handed out; its surviving windows refused from then on - never sent to the machine's chooser.
+- **Unknown window** (e.g. brought back by a restarted display without its door): refused.
+- **Administrators and init's programs** keep the machine's door and chooser (whole disk), as today.
+- At most 4 sessions (`SESSIONS_MAX`).
+
+**Step 1 (built, local, 5c0b9991d):** `gui::choosers::Routes<H>` - the routing as a pure, host-tested module (register / door / route / begin / deliver / end). 6 tests: a session's window served only by its own chooser; **an administrator's later log-in leaves a user's open chooser with the user's view**; an ended session's window gets nothing; two choosers share nothing; registration only on the machine's door; an unknown window refused. **Mutation-checked:** `route` back to "the latest session" -> 4 fail (incl. the over-grant test); ended sessions falling back to the machine's chooser -> 2 fail. gui 282 + toolkit lock pass; user bins both arches clean.
+
+**The wire change, announced before step 2 - `gui::protocol`, the display's windows door, beside OPEN (1) and NOTIFY (2):**
+- `SESSION` (3): one byte, exactly three handles in order: the door (receiving end), the session chooser's requests (sending end), the hold.
+- Taken only on the machine's door; anywhere else all three handles are closed.
+- The display answers on the hold: `[1, id u32 LE]` registered, or `[2, why u8]` refused (1 = came through a session's door, 2 = full, 3 = a handle already used). No "registered" -> the log-in does not start the user's session.
+- Window requests, events, Forward, Chosen and display message 27 unchanged.
+
+**Step 2 (all my files):** the display waits on doors and holds and uses `Routes` (saving each window's door and the sessions in its hold, K204); login.rs makes door/chooser/hold per user session and sends SESSION; the chooser gets a session mode (requests on stdin, `files` from its names, no `/var/session` - the machine's chooser stops reading it too); `user/manifests/chooser.manifest` (`uses files`). Boot test proposed: a third boot in chooser64-test (bob, then administrator ann; bob's Ctrl+O can't reach /home/ann/secret.txt; open choices cancelled at a session's end).
+
+**Your review, please:** (a) the design and the SESSION message; (b) may I push step 1 to `chooser-session-2` (not into mak-1222) so you can read the code? I push nothing until you say. Nothing in keyd, fs, registry or init changes.
+
+Next mail 438.
