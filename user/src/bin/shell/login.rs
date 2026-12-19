@@ -677,7 +677,10 @@ impl Shell {
         };
         let _ = taaj::close(out_ours);
         self.given.set(Some(names));
-        let started = self.start("chooser", &[], None, Grant::Given, Output::Channel(out), Stdin { channel: Some(requests_rx), keyboard: false });
+        // Its one argument, where its choices start: the user's home, in
+        // their view (it names a folder; it reaches nothing the view does
+        // not have).
+        let started = self.start("chooser", &[user.home()], None, Grant::Given, Output::Channel(out), Stdin { channel: Some(requests_rx), keyboard: false });
         if let Some(left) = self.given.take() {
             let _ = taaj::close(left);
         }

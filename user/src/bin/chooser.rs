@@ -17,19 +17,18 @@
 //! starts is its own choice - the folder last used in this session, the
 //! session's home at first.
 //!
-//! **Only what the person at the keyboard may reach** (K108, chooser-session-1).
-//! The chooser is one service holding the whole disk, and a user's
-//! programs reach it too (their sessions have `windows`). So each choice
-//! is made through the session's own view: the log-in writes who is at
-//! the keyboard (`users::session::FILE`), and for a user the chooser
-//! opens that user's view (`open::VIEW` on their home - exactly what
-//! their session's `files` is) and lists, opens and saves through it.
-//! An administrator's choices, and a machine with nobody logged in, use
-//! the whole disk, as their shells do. A session file that cannot be
-//! read, or a view that cannot be opened, refuses the choice: never the
-//! whole disk for a user. Before this, a user could open or overwrite
-//! any file - another user's home, `/etc/private` - through any
-//! program's Open or Save.
+//! **Only what the session may reach** (K108). Each user's session has
+//! a chooser of its own (below, chooser-session-2) holding only that
+//! user's view, and the display sends it only the choices of that
+//! session's windows. The machine's chooser - this service, with the
+//! whole disk - is reached only by windows opened through the machine's
+//! door: init's programs, an administrator's session (which has the
+//! whole disk already), and the shell of a machine with no users. So it
+//! no longer reads who is at the keyboard (`/var/session`):
+//! chooser-session-1 kept it to the latest log-in's view, which an
+//! administrator's later log-in widened for a user's open programs; and
+//! before that, a user could open or overwrite any file - another
+//! user's home, `/etc/private` - through any program's Open or Save.
 //!
 //! **A save is put in place only when the application says so.** After
 //! the pick, the chooser waits - with the next requests - for `DONE`
@@ -49,14 +48,13 @@
 //! **A session's own chooser** (K279, chooser-session-2): started for a
 //! user's session with its requests on its standard input and its names
 //! only the session's `files` - the user's view, exactly what their
-//! shell has. It chooses through those files only, from their top (the
-//! user's home), and never reads `/var/session`. The display sends it
+//! shell has. It chooses through those files only, starting in the
+//! folder its one argument names (the log-in gives the user's home),
+//! and never reads `/var/session`. The display sends it
 //! only the choices of windows opened through that session's door
 //! (`gui::choosers`), so a later log-in - an administrator's - never
 //! widens it. When the display closes its requests (the session ended),
-//! its saves still waiting are given up, and it exits. Until the log-in
-//! starts one for each user's session, the machine's chooser keeps
-//! chooser-session-1's rule above.
+//! its saves still waiting are given up, and it exits.
 //!
 //! Startup handles (chooser.service): 0 its requests (`chooser.in`), 1
 //! the file service (`files.out`). A session's: its requests as standard
@@ -106,37 +104,6 @@ struct Saving {
     channel: Handle,
     path: String,
     place: save::Place,
-    /// The session's view it was picked through (a user's), closed when
-    /// it is done; None for the whole disk.
-    view: Option<Handle>,
-}
-
-/// Whose choice it is (chooser-session-1).
-enum Whose {
-    /// Nobody logged in (no users, or none at the keyboard): the whole
-    /// disk, as before K108.
-    Machine,
-    Session(users::session::Session),
-    /// A session file that could not be read or is not one: refused.
-    Unknown,
-}
-
-fn whose(files: &Files) -> Whose {
-    let mut bytes = Vec::new();
-    match files.read(&format!("/{}", users::session::FILE), |piece| bytes.extend_from_slice(piece)) {
-        Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) => Whose::Machine,
-        Err(_) => Whose::Unknown,
-        Ok(_) => match core::str::from_utf8(&bytes).ok().and_then(users::session::parse) {
-            Some(session) => Whose::Session(session),
-            None => Whose::Unknown,
-        },
-    }
-}
-
-/// A user's view of the disk, as their session's `files` is (login.rs):
-/// their home writable, the system read-only, no other home.
-fn view_of(files: &Files, home: &str) -> Option<Handle> {
-    files.open(&format!("/{home}"), open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()).ok()
 }
 
 /// A path as the log shows it, from the root.
@@ -320,7 +287,7 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                     Ok(handle) => {
                         log!("choice {number}: picked {}", shown(&path));
                         answer(channel, Status::Picked, &name, Some(handle));
-                        place.map(|place| Saving { number, channel, path, place, view: None })
+                        place.map(|place| Saving { number, channel, path, place })
                     }
                     Err(error) => {
                         log!("choice {number}: could not open {}: {}", shown(&path), error.describe());
@@ -371,9 +338,17 @@ fn main() -> i64 {
         return 1;
     };
     let files = Files::new(files);
+    // The folder last used: at first, the top - or, for a session, the
+    // folder the log-in named, its user's home (K279's starting folder).
+    // Only a plain path within its own files: it reaches nothing more.
     let mut last = String::new();
-    // The session `last` belongs to: a new one starts in its home.
-    let mut last_session: Option<users::session::Session> = None;
+    if for_session {
+        if let Some(home) = taaj::arguments().into_iter().next().filter(|home| !home.starts_with('/') && !home.split('/').any(|part| part.is_empty() || part == "." || part == "..")) {
+            if list(&files, &home).is_some() {
+                last = home;
+            }
+        }
+    }
     let mut saves: Vec<Saving> = Vec::new();
     let mut number = 0u64;
     log!("ready ({})", if for_session { "for a session, through its files only" } else { "for the machine" });
@@ -392,13 +367,7 @@ fn main() -> i64 {
                     let _ = taaj::close(handle);
                 }
             }
-            // Through the files it was picked through.
-            let view = saving.view;
-            let through = view.map(Files::new);
-            end_save(through.as_ref().unwrap_or(&files), saving, received.ok().map(|(n, _)| &message[..n]));
-            if let Some(view) = view {
-                let _ = taaj::close(view);
-            }
+            end_save(&files, saving, received.ok().map(|(n, _)| &message[..n]));
             continue;
         }
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -410,12 +379,7 @@ fn main() -> i64 {
                 // chooser-session-2): a save still waiting for its Done
                 // is given up - its NAME.saving removed.
                 for saving in saves.drain(..) {
-                    let view = saving.view;
-                    let through = view.map(Files::new);
-                    end_save(through.as_ref().unwrap_or(&files), saving, None);
-                    if let Some(view) = view {
-                        let _ = taaj::close(view);
-                    }
+                    end_save(&files, saving, None);
                 }
                 log!("its requests ended: done");
                 return 0;
@@ -434,46 +398,17 @@ fn main() -> i64 {
             let _ = taaj::close(channel);
             continue;
         }
-        // Through whose files (chooser-session-1), and from where. A
-        // session's own chooser has only its session's files, from their
-        // top: no file to read.
-        let session = match if for_session { Whose::Machine } else { whose(&files) } {
-            Whose::Machine => None,
-            Whose::Session(session) => Some(session),
-            Whose::Unknown => {
-                log!("choice {number} for window {}: refused, who is at the keyboard is not known ({} unreadable)", forward.window, shown(users::session::FILE));
-                answer(channel, Status::Failed, "", None);
-                let _ = taaj::close(channel);
-                continue;
-            }
-        };
-        if session != last_session {
-            last = session.as_ref().map(|s| s.home.clone()).unwrap_or_default();
-            last_session = session.clone();
-        }
-        let view = match &session {
-            Some(s) if !s.admin => match view_of(&files, &s.home) {
-                Some(view) => Some(view),
-                None => {
-                    log!("choice {number} for window {}: refused, the view of /{} could not be opened", forward.window, s.home);
-                    answer(channel, Status::Failed, "", None);
-                    let _ = taaj::close(channel);
-                    continue;
-                }
-            },
-            _ => None,
-        };
-        let through = view.map(Files::new);
-        match serve(through.as_ref().unwrap_or(&files), &forward, channel, &mut last, number) {
-            Some(mut saving) => {
-                saving.view = view;
-                saves.push(saving);
-            }
+        // Through this chooser's own files (chooser-session-2): a
+        // session's, its user's view only; the machine's, the whole disk -
+        // reached only by windows of the machine's door (init's programs,
+        // an administrator's session, a machine with no users), never a
+        // user's, whose session has a chooser of its own. Not who is at
+        // the keyboard (`/var/session`): that was chooser-session-1's
+        // rule, which a later log-in changed for windows already open.
+        match serve(&files, &forward, channel, &mut last, number) {
+            Some(saving) => saves.push(saving),
             None => {
                 let _ = taaj::close(channel);
-                if let Some(view) = view {
-                    let _ = taaj::close(view);
-                }
             }
         }
     }

@@ -458,10 +458,10 @@ impl Logins {
 }
 
 /// Who is at the keyboard (K279 with K108): written by the log-in when a
-/// session starts, removed when it ends, read by the file chooser - one
-/// service for the whole machine, holding the whole disk - so that a
-/// choice is made through the session's own view of the disk, never the
-/// system's, and starts in the session's home.
+/// session starts, removed when it ends, read by hibernate (k245-user-1).
+/// The file chooser read it too until chooser-session-2, which gave each
+/// user's session a chooser of its own: who logged in last says nothing
+/// about the session of a window already open.
 pub mod session {
     use alloc::format;
     use alloc::string::String;

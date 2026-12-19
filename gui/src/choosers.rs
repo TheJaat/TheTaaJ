@@ -234,6 +234,12 @@ impl<H: Copy + Eq> Routes<H> {
         if self.sessions.len() >= SESSIONS_MAX {
             return Err(NotRegistered::Full);
         }
+        // Handle numbers, not objects (mail 325, point 2): the kernel
+        // has no call saying whether two handles name one object, and a
+        // received handle always gets a new number. So this catches a
+        // number the display already holds registered again (a display
+        // bug), not a sender passing one channel twice - which can only
+        // confuse that sender's own session.
         let mine = [door, chooser, hold];
         let distinct = mine.iter().enumerate().all(|(at, h)| !mine[..at].contains(h));
         let taken = self.sessions.iter().any(|s| [s.door, s.chooser, s.hold].iter().any(|h| mine.contains(h))) || self.machine.is_some_and(|m| mine.contains(&m));
