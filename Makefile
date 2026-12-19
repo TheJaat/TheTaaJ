@@ -4322,6 +4322,27 @@ tfscrypt64-test: iso64 cprogs64 tfstool-rs
 	@sh tools/tfscrypt-test.sh x86_64 $(ISO64_IMG) $(TFSCRYPT64_LOG).disk $(TFSCRYPT64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
 	@echo "tfscrypt64-test passed"
 
+# Programs a user builds (K106's rest, k106-dev-1): a developer key in
+# bob's own ring, trusted by an administrator for him alone; devsign's
+# list and the shell's check (tools/devkeys-test.sh: two boots).
+DEVKEYS64_LOG = $(BUILD_DIR)/devkeys64.log
+DEVKEYS_A64_LOG = $(BUILD_DIR)/aarch64/devkeys.log
+.PHONY: devkeys64-test aarch64-devkeys-test
+devkeys64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DEVKEYS64_LOG).disk)
+	@sh tools/devkeys-test.sh x86_64 $(ISO64_IMG) $(DEVKEYS64_LOG).disk $(DEVKEYS64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "devkeys64-test passed"
+
+aarch64-devkeys-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(DEVKEYS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@sh tools/devkeys-test.sh aarch64 $(KERNEL_A64_IMAGE) $(DEVKEYS_A64_LOG).disk $(DEVKEYS_A64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "aarch64-devkeys-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 aarch64-tfscrypt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
