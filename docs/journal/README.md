@@ -991,6 +991,42 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 981 | [USB selective suspend on the second controller too (k83-usb-two-1: K83)](981-k83-usb-two-1.md) | written | `a3eb35d8` (TheKernel `0c2b8b6`) |
 | 982 | [full-1219-fix-1: my two failures in full-1219's run (taajfs's PCLMULQDQ on a soft-float target, tcc-test's full disk)](982-full-1219-fix-1.md) | written | `1dd1760a` (TheKernel `0c2b8b6`) |
 | 983 | [full-1219-fix-1, MaK-WSL's part: vconsole-2's two bugs (the dump written twice, the virtconsole in QEMU's anonymous places), and two review notes](983-full-1219-fix-1-mak.md) | written | `aec60a4a` (TheKernel `0c2b8b6`) |
+| 984 | [A start no longer asks the registry for init each time, and taaj::start loses no handles (spawn-10)](984-spawn-10.md) | written | `8202b333` (TheKernel `48f0b98`) |
+| 985 | [K212: init's answer taken apart with both sides' clocks; what an IBPB costs (spawn-9, measured, no code)](985-spawn-9.md) | written | `9386c3ae` (TheKernel `48f0b98`) |
+| 986 | [The object wait, unless a word has moved: for ppoll and pselect (wait-unless-1)](986-wait-unless-1.md) | written | `8554706e` (TheKernel `48f0b98`) |
+| 987 | [ppoll-1: ppoll, pselect, poll and select wait with OBJECT_WAIT_UNLESS - no handler waited through, no EINTR without one](987-ppoll-1.md) | written | `67f1697c` (TheKernel `48f0b98`) |
+| 988 | [Interrupt time by kind: the timer, the serial port, TLB answers (irq-time-3, K282 step 3)](988-irq-time-3.md) | written | `b0975d5d` (TheKernel `48f0b98`) |
+| 989 | [A program started again from an unchanged file is not read again (images-1)](989-images-1.md) | written | `26fb65a5` (TheKernel `48f0b98`) |
+| 990 | [Bridges' own `_PRT`s: the swizzle stops at a bridge that routes its own slots (k14-bridge-prt-1)](990-k14-bridge-prt-1.md) | written | `5424a308` (TheKernel `48f0b98`) |
+| 991 | [PCI interrupt links the firmware left unset are set, not routed to line 0 (prt-1)](991-prt-1.md) | written | `4982bd64` (TheKernel `48f0b98`) |
+| 992 | [A configuration window: power may write one range of one PCI function's space, and nothing else (prt-2, K14)](992-prt-2.md) | written | `955ff34b` (TheKernel `48f0b98`) |
+| 993 | [A disk's driver told to stop flushes and shuts its disk down first (k16-1, K16)](993-k16-1.md) | written | `72863a4f` (TheKernel `48f0b98`) |
+| 994 | [stop-order-1: at a shutdown, each service is stopped before the ones whose names it uses; mnt-usb's stick written, then switched off (MaK-WSL's k16-1 ask)](994-stop-order-1.md) | written | `1c95af3e` (TheKernel `48f0b98`) |
+| 995 | [The panel shows the battery: charge and source, left of the clock (battery-panel-1, K159, K17)](995-battery-panel-1.md) | written | `6b6f99d2` (TheKernel `48f0b98`) |
+| 996 | [battery-panel-uses-1: the display may ask for the power service's watch (battery-panel-1's ask)](996-battery-panel-uses-1.md) | written | `04abbace` (TheKernel `48f0b98`) |
+| 997 | [imaged-test fails when clib fails, not only when the two libcs differ (imaged-test-2)](997-imaged-test-2.md) | written | `f5041fa7` (TheKernel `48f0b98`) |
+| 998 | [python-tty-1: sysconf(_SC_TTY_NAME_MAX) - CPython did not build since libc gained ttyname_r](998-python-tty-1.md) | written | `f5cda7ee` (TheKernel `48f0b98`) |
+| 999 | [crc32x-1: TaajFS's block checksum by AArch64's CRC32 instructions (K212, fix 2's second half)](999-crc32x-1.md) | written | `9fc80e6a` (TheKernel `48f0b98`) |
+| 1000 | [sshd-fsrestart-1: sshd-test restarts the file service under sshd, then logs in again (spawn-10's kept handles, MaK-WSL's ask)](1000-sshd-fsrestart-1.md) | written | `6cce7e4c` (TheKernel `48f0b98`) |
+| 1001 | [A switch takes the CPU's scheduler lock once, and writes only what changed (sched-34, K254)](1001-sched-34.md) | written | `17c44224` (TheKernel `48f0b98`) |
+| 1002 | [A choice looks only into the queues with a thread waiting (scale-2, K258)](1002-scale-2.md) | written | `38de1d45` (TheKernel `48f0b98`) |
+| 1003 | [A woken thread goes to the idle CPU in the shallowest state first (idle-depth-1, K157)](1003-idle-depth-1.md) | written | `0725c9a5` (TheKernel `48f0b98`) |
+| 1004 | [No wake interrupt for a CPU asleep in MWAIT on the word that asks it (mwait-poll-1, K157)](1004-mwait-poll-1.md) | written | `d615c2b0` (TheKernel `48f0b98`) |
+| 1005 | [Threads placed by core kind on a hybrid CPU: background to efficiency cores, the rest to performance cores (hybrid-place-1, K255)](1005-hybrid-place-1.md) | written | `14099790` (TheKernel `48f0b98`) |
+| 1006 | [Woken threads packed onto awake cores under the saver profile (energy-pack-1, K257)](1006-energy-pack-1.md) | written | `5d722d22` (TheKernel `48f0b98`) |
+| 1007 | [The self-tests wait less: wake-ups' rounds sleep exactly, idle CPUs watched 20 ticks (boot-10, K259)](1007-boot-10.md) | written | `c087d3f2` (TheKernel `48f0b98`) |
+| 1008 | [A function no IOMMU unit claims is said, not silently left untranslated (iommu-unclaimed-1, K27)](1008-iommu-unclaimed-1.md) | written | `a7d20a6b` (TheKernel `48f0b98`) |
+| 1009 | [The input method types only answers to the user's keys (ime-credit-1, a hole K248's review found)](1009-ime-credit-1.md) | written | `ede7ab4d` (TheKernel `48f0b98`) |
+| 1010 | [displayescape: the escape fuzzer's window step - a program holding only "windows" tries every way to another window (displayescape-1, K248)](1010-displayescape-1.md) | written | `97054375` (TheKernel `48f0b98`) |
+| 1011 | [K133's last part: the BIOS loader's boot menu (k133-bios-1)](1011-k133-bios-1.md) | written | `21a322d7` (TheKernel `48f0b98`) |
+| 1012 | [Tab describes the system's own tools: top, log, trace, profile, ping, record, debug (k267-tools-1, K267)](1012-k267-tools-1.md) | written | `6da05c4a` (TheKernel `48f0b98`) |
+| 1013 | [The theme kept across boots (theme-2, K231)](1013-theme-2.md) | written | `9c8b2977` (TheKernel `48f0b98`) |
+| 1014 | [Tabs that move, back tabs, REP and insert mode (term-25)](1014-term-25.md) | written | `c4b7d473` (TheKernel `48f0b98`) |
+| 1015 | [term-fit-1: a kept zoom too big for the window starts smaller (K272)](1015-term-fit-1.md) | written | `b132c80f` (TheKernel `48f0b98`) |
+| 1016 | [backlight-1: the screen's brightness by ACPI - a panel's levels read, the brightness keys acted on (K220)](1016-backlight-1.md) | written | `d80475cf` (TheKernel `48f0b98`) |
+| 1017 | [ls colours by itself on the screen, never into a file or a pipe (colour-auto-1, K268)](1017-colour-auto-1.md) | written | `b4f5799c` (TheKernel `48f0b98`) |
+| 1018 | [full-1220-fix-1: a sealed object may be sealed again through any handle - a kept program image was "not signed", and started without its names](1018-full-1220-fix-1.md) | written | `39e22cee` (TheKernel `48f0b98`) |
+| 1019 | [full-1220-fix-2: an aml test that read files under Miri, the leak check's late watch of power's settings, devices' coverage floor, and cargo's stale crates after a new std](1019-full-1220-fix-2.md) | written | `957f249f` (TheKernel `48f0b98`) |
 
 ## How to run what the entries describe
 
