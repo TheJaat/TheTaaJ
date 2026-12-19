@@ -310,7 +310,7 @@ mod tests {
         let bclp = describe(&aml, &Access { space: SYSTEM_MEMORY, address: ASLB + 0x310, bits: 32, written: None });
         assert!(bclp.ends_with(": the ASLE mailbox's BCLP (the level asked for) (as Intel's IGD OpRegion is laid out)"), "a read: no level - {bclp}");
         let invalid = describe(&aml, &Access { space: SYSTEM_MEMORY, address: ASLB + 0x310, bits: 32, written: Some(0x40) });
-        assert!(!invalid.contains("level"), "a write without BCLP's valid bit asks for no level - {invalid}");
+        assert!(!invalid.contains(", level "), "a write without BCLP's valid bit asks for no level - {invalid}");
         // A region of another size: where, and nothing of the OpRegion's.
         let region = [vec![0x5B, 0x80], b"SMAL".to_vec(), vec![SYSTEM_IO], int(0x500), int(0x10)].concat();
         let mut table = b"SSDT\0\0\0\0\x02\0TAAJ  SMALREG".to_vec();
