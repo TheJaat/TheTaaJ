@@ -16,8 +16,9 @@
 //! filterbank (`filterbank`: the inverse MDCT through an FFT, the sine
 //! and KBD windows with the shape switching between frames, overlap-add
 //! for all four window sequences), then interleaved i16 samples, clipped.
-//! `play` reads `.aac` (ADTS) files with it; `.m4a` waits for an MP4 box
-//! reader.
+//! `play` reads `.aac` (ADTS) files with it, and `.m4a` files through
+//! `mp4` (m4a-1: the first audio track's AudioSpecificConfig and the
+//! place of each sample, fed to `Stream::decode_raw`).
 //!
 //! # Where it comes from
 //!
@@ -49,6 +50,7 @@ pub mod filterbank;
 pub mod huffman;
 pub mod ics;
 mod maths;
+pub mod mp4;
 pub mod tables;
 pub mod tools;
 

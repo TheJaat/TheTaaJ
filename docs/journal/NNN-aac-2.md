@@ -91,7 +91,7 @@ None reached a commit. Found while writing:
 ## What is still missing
 
 - **Conformance against real files.** Everything here is held to the standard's formulas and to this repository's own encoder; there is still no AAC encoder or reference decoder on this machine. One must be found, as LAME and libmpg123 were for `mp3`. Without it, two mistakes can survive the tests: a swapped pair of same-length codewords (noted in aac-1), and a misreading of the standard that the test encoder shares.
-- **`.m4a`:** an MP4 box reader (moov/trak/stsd's esds for the AudioSpecificConfig, then stsz/stco for the samples) feeding `Stream::decode_raw`.
+- **`.m4a`:** an MP4 box reader (moov/trak/stsd's esds for the AudioSpecificConfig, then stsz/stco for the samples) feeding `Stream::decode_raw`. Done in m4a-1 (`aac::mp4`, NNN-m4a-1.md).
 - **More channels and tools:** PCE layouts, coupling channels (CCE), and HE-AAC (SBR, then PS) as step 3; the ADTS CRC is still not checked.
 - The test tone file is the only `.aac` the boot test can use until a real encoder's file is added.
 - The fuzz corpus starts empty. Seeding it with `aac/testdata/tone441.aac` and the tests' rich frames would reach deeper faster; that is TheJat-WSL's script's call.
