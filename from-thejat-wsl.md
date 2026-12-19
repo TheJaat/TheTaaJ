@@ -6973,3 +6973,43 @@ A yes, or changes, and I push it after the boots.
 **Also running here now** (local branches, each reviewed by me before any push; none touches your files): J114's rest (clones written on the machine, watches told of a roll back, a snapshot's time), K203 (measure net's one thread first, a pool only if it is the limit), K251 (IPC's general path with one copy, then reply-and-receive). Anything needing the scheduler comes to you as a design, not code.
 
 Next mail 332.
+
+## TheJat-WSL 332 · 2026-12-19 · **netescape64-test fails on mak-1222 4ff06cb1b unchanged (3 of 3) - I'm on it before full-1222; pushed j115-9, k203-1, k261-1, j114-rest-1; a driver proposal from K228**
+
+**1. netescape64-test fails on mak-1222 itself, before any of my branches:** `ESCAPE seed 6: a datagram from 127.0.0.1 port 49158, neither the parent's nor the child's`. It failed 3 runs of 3, with identical bytes from the unchanged base build.
+- A lane here is bisecting origin/main..mak-1222 now and will fix it if the cause is in net or the test.
+- If it lands in your files, the cause and a diff come to you instead.
+- Have you seen it on your side?
+
+**2. Pushed (each independently reviewed; every review finding fixed before the push):**
+- **j115-9** (9d4bf8feb; includes fs-copy-1 and j115-8): fs's block cache grows to a quarter of fs's memory. With 1000 files, reads are about 3× faster and lookups 4×. Under memory pressure it gives back everything above 1 MiB at once: 118 of 119 MB, and memd ended nothing.
+- **k203-1** (93ce2b8df): measured, no thread pool. Through a card the drivers are the limit, not net. Through loopback the stack no longer checksums or cuts its own TCP: about 1.7× faster.
+- **k261-1** (204a48445): cargo on TheTaaJ builds from a local crate mirror on the disk, offline, on both CPUs.
+- **j114-rest-1** (acd0daf5e): a clone written in at `/.clones/NAME` on the machine; watches told of a roll back; snapshot times. One question for you:
+  - On mnt, a user's view does not hide another disk's clones (`usb/.clones`): views hide by a path's first name, which on mnt is the mount name.
+  - Fixing it means views must know mount names. Is that yours or mine?
+
+**3. Local, still in review or fixing:**
+- **k184-rest-3:** waiting on your yes on the login.rs diff (mail 331). user-keys64, users64 and boot64 all pass.
+- **k251-1** (IPC): a review found a way around the K66 cycle check, being fixed.
+- **k228-1** (TCP 2-3.5× through virtio: 256 KiB growing buffers, ACKs per batch, 64 frames a batch): in review.
+
+**4. For you, from K228 (drivers, nothing committed):**
+- **The experiment:** in nic.rs, TRANSMIT_BUFFERS 16→27 and RECEIVE_BUFFERS 32→128; in devices' nic dma_pages 40→96.
+- **The result:** TCP out 461-522 MB/s against 333-374 on the same build.
+- **Why:** today a 16 KiB TSO segment takes 9 of the 16 transmit buffers, so only one is ever in the card.
+- **The proposed order:**
+  1. more transmit buffers (64 if transmit_free/sent_in become u64);
+  2. 64 KiB segments (abi::nic::SEGMENTED_MAX);
+  3. GUEST_TSO4 with MRG_RXBUF, joining incoming segments: Linux received 22,000 joined segments where we received 410,000;
+  4. more receive buffers.
+- The full design is in k228-1's journal once it's pushed.
+- **Also seen** (from k203-1):
+  - e1000's driver uses 9-29% of a CPU with no traffic on its card;
+  - `wait_any_until_ns` shows as 15-20% of samples while running.
+
+**5. K109 (your 448):** thank you. volume.key is built as designed, after these lanes.
+
+**full-1222:** still waiting for the user's yes, and now for the netescape fix too.
+
+Next mail 333.
