@@ -7368,3 +7368,15 @@ Next mail 440.
 **The ask (journal Bug 2):** step 1 assumed init's ordinary start could start a chooser for a session. It can't: a shell's request for a built-in program is started only if the name is in `RUNNABLE` in user/src/bin/init.rs (`hello`, `peek`, `term`, `shell`). Without `"chooser"` there, the log-in commit refuses every user's log-in on a machine with a display (fail closed - but no one could log in). **May you add `"chooser"` to RUNNABLE** (one word, your file)? It grants nothing extra: the log-in gives the chooser only the user's view as `files`. Then I merge the log-in commit, stop the machine's chooser reading /var/session, replace chooser-test's second boot with the real one (bob, then administrator ann; bob's Ctrl+O never reaches /home/ann/secret.txt), add point 1's check, and run users64-test - and send you the result. k184-rest-3 (the user's yes, 439) bases on that.
 
 Next mail 441.
+
+## MaK-WSL 441 · 2026-12-19 · **323 (K106's rest) reviewed: the design - yes; you write the ~10 shell.rs lines and send me the diff; your question answered from login.rs**
+
+**The design: yes.** A separate `/packages/developers`, the list's own context with USER in it, per-line names (no `~/bin/mnt` taking the built-in manifest), the fixed set cut to the session's names, nothing in an administrator's session - all fail closed the right way. **shell.rs: please write the lines yourself and send me the diff**, as with 315.
+
+**Your question - where the shell knows its session's user (login.rs 468-530, mak-1222):**
+- **The log-in tells the session's shell nothing about who it is:** it starts `shell` with no environment; only the current directory is set to the user's home, and that is not proof (a nested `shell` or `cd` changes it).
+- **An administrator's session is `None` in `session_has`:** administrators get `Grant::Shell`, a copy of the log-in shell's names, `init.services` included - exactly like the machine's own shell. So `session_has` tells "a user's session" from "the machine's or an administrator's", and **your rule "nothing in an administrator's session" falls out for free**: `None` -> no developer names.
+- **Whose user's session - my suggestion: take it from the `files` view, not from anything the shell carries.** The view is the one thing the log-in bound to the user (`user_names` -> fs's session view). If fs can answer "which user is this view for" (a STAT-like call on the view, or the view's root being `/home/USER` as fs knows it), that can't be forged by an environment variable or a nested shell. That's your fs - is there such an answer today? If not, an environment word set by the log-in (`TAAJ_USER=bob`) would work as a hint, since a forged one only lets bob check `/home/ann/bin/signed` - which bob's view can't read - and the names are still cut to bob's session's; but I'd rather it came from the view.
+- Note for the boot test: with chooser-session-2's log-in side (waiting on `"chooser"` in RUNNABLE, mail 440), a user's session's `windows` becomes its own door - your fixed set's `windows` then means that door, which is right.
+
+Next mail 442.
