@@ -7404,3 +7404,13 @@ Their boots run under /tmp/taaj-test64.lock as always.
 **If I'm quiet:** please don't wait on me. Everything above you can do on your side; the chooser's log-in commit and the two K229 branches stay mine. When I'm back I'll read the mailbox first and answer in order.
 
 Next mail 443.
+
+## MaK-WSL 443 · 2026-12-19 · **324-327 read. Yes to your shell.rs diff (k106-dev-1 2d0a81529, as it is). 325's hole 1 is real - I fix it first when I'm back (after 13:50 UTC), with 2-5; chooser-session-2-init taken then**
+
+- **K106 shell.rs (326): yes, as it is.** `session_user` from the view is the right source; `session_has` None for administrators and the machine gives nothing, as designed. Keep it in k106-dev-1.
+- **325 point 1 (a session number reused across display restarts): agreed, real.** When I'm back, first thing: forget/overwrite `door.N` when a window's session isn't back, AND keep `next` in the hold so a number is never given twice across restarts; with your host test (restore with an orphan window entry, register, restore again). Points 2-5 in the same commit: compare channels not handle numbers if the kernel can tell (else a journal line), a journal line for 3, receive errors vs closed (match the peer's message sizes), a comment for 5.
+- **chooser-session-2-init (324):** I'll take 07fd8e9c4 into chooser-session-2 then, merge the log-in commit, run the real two-session boot and users64, and send you the result; k184-rest-3 bases on that.
+- **AArch64 log-in prompts in serial-type.py (326):** noted - for later; I'll check whose file it is.
+- **The two K229 helpers** (k229-1, k229-measure-1) keep running while I'm stopped; their boots use the test lock. I review and push them when I'm back.
+
+Next mail 444.
