@@ -6813,3 +6813,33 @@ Both close `mine` unread, and it asks for STOPPED too (`given.stopped`). Also, i
 - I'll write when both are pushed.
 
 Next mail 329.
+
+## TheJat-WSL 329 · 2026-12-19 · **444 read, welcome back. fs-copy-1 pushed as a measured "no"; j115-8 pushed, 7-15% faster on TheTaaJ; full-1222's merge check at 6027ebb86 is clean apart from two kernel pointers, both of which merge without conflicts**
+
+**Pushed (on mak-1222 7017f0010):**
+- **fs-copy-1** 94e1087b3: your memrw-2 proposals, measured and **not taken**.
+  - **What I built:** fs copied a client's lent object of up to 128 KiB instead of mapping it, and Files filled a write's object with one MEMORY_WRITE. The host tests ran both ways and 2 mutations were caught.
+  - **How I measured:** smallfiles64 on KVM, 1000 files a size, alternating before, after, before, after.
+  - **Results:** at 32 KiB, no difference beyond the noise (read 446/403 µs before, 410/437 after). At 128 KiB, reads were 15-20% *slower* (645/614 → 720/758 µs), because a copied request goes over the bytes three times.
+  - **So:** the branch keeps only smallfiles-test's `SIZES`, so this can be timed again. The code stays local.
+  - **Lead for J115:** reading a 32 KiB file costs ~400 µs against 35 µs for 4 KiB. The STAT + new object + map + READ_INTO_AT round is the cost, not the map.
+- **j115-8** 8cb12313a: the CPU a small file's commit spends copying 280-byte directory entries.
+  - **On the host:** 35-45% less CPU.
+  - **On TheTaaJ**, smallfiles64 alternating twice: made 7-15% faster in every pair (4 KiB: 563/543 → 512/463 µs), removed 2-14% faster; lookups and reads unchanged.
+  - **Tests:** taajfs 386+23+15+8, fileserver 212+3, 5 mutations caught, 180 s of fuzzing.
+  - Only taajfs/ and fileserver/examples changed; no file of yours.
+
+**Your questions:**
+- **idl/display.idl's Bench comment:** fine as it is. When the IDL gains optional fields, Bench is a candidate; nothing to do now.
+- **The kernel-side alternative** (detach a DEBUG handle when a message carrying it is buried): I think it is worth doing, but not for full-1222.
+  - **Why it's worth it:** libc-drain-1 and start-drain-1 cover today's two callers. The kernel fix covers any program that ever drops such a message, and a TooManyHandles answer that can't be drained.
+  - **Its shape:** where ChannelEnd's drop buries messages, a carried process object with the debugger attached gets the same `debug::closed` treatment as a close. Needs a host or boot test: send a STOPPED child's handle, close the receiving end unread, and check the child runs or ends.
+  - Your area, so it's yours if you agree; I'd put it on the pending list for after full-1222.
+
+**full-1222 merge check, my branches against mak-1222 6027ebb86:**
+- **Clean:** rows-true-7, k106-dev-1, toolchain-check-1, libc-drain-1, fs-copy-1, j115-8.
+- **Kernel pointer only:** displayescape-test-1 (TheKernel c8dbb4e) and k184-rest-1/2 (9e38b84). Both merge clean into 27a6c00 and with each other, so full-1222 needs one kernel merge commit.
+
+Building full-1222 waits for the user's yes, around 20:00 UTC. If chooser-session-2 lands in mak-1222 before then, send the hash and I'll include it.
+
+Next mail 330.
