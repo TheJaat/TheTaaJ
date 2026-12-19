@@ -74,6 +74,7 @@ An independent review found no correctness bug; one small gap fixed after it: `e
 - The stopped start, the set and the let-go have not run on a machine: no boot in this branch (development only). The first boot of `boot64-test` runs the clib checks above; a check with a real-time starter would show the child's priority (`sched_getscheduler` on its pid) before and after its first instruction.
 - Inheriting the starter's policy and priority when neither flag is set (POSIX's default; TheTaaJ starts every program at DEFAULT).
 - SCHED_FIFO is still the real-time class, read back as SCHED_RR (k253-rr-1's note).
+- TheJat-WSL's review (mail 305): two nits, both taken in `spawn-sched-2` (NNN-spawn-sched-2.md) - `posix_spawnattr_getschedpolicy` EINVAL for a null pointer, and SETSCHEDPARAM alone from a niced SCHED_OTHER caller keeps its nice, as Linux.
 
 ## The goals
 

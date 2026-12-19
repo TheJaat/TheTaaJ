@@ -519,7 +519,9 @@ pub(crate) fn spawn_level(scheduler: bool, param: bool, policy: c_int, priority:
         return Ok(None);
     }
     // The caller's policy is needed only for SETSCHEDPARAM alone; POSIX
-    // says the calling process's (not the calling thread's).
+    // says the calling process's (not the calling thread's). Its
+    // priority too: a niced SCHED_OTHER caller's child keeps the nice,
+    // as Linux's (abi::sched::spawned, spawn-sched-2).
     let caller = if scheduler {
         abi::sched::DEFAULT
     } else {

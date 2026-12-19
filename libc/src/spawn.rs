@@ -175,7 +175,8 @@ fn check_attributes(attributes: &Attributes) -> c_int {
 /// The level the new program must be given before it runs, from the
 /// scheduling flags (sched::spawn_level: POSIX_SPAWN_SETSCHEDULER the
 /// attributes' policy and priority, POSIX_SPAWN_SETSCHEDPARAM alone the
-/// attributes' priority in this process's policy), or None. EINVAL and
+/// attributes' priority in this process's policy - from a niced
+/// SCHED_OTHER process, its nice, as Linux; spawn-sched-2), or None. EINVAL and
 /// EPERM before anything is started.
 fn scheduling(attributes: &Attributes) -> Result<Option<u64>, c_int> {
     crate::sched::spawn_level(
@@ -526,6 +527,11 @@ pub unsafe extern "C" fn posix_spawnattr_setschedpolicy(attributes: *mut Attribu
 /// `attributes` made by posix_spawnattr_init; `policy` valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawnattr_getschedpolicy(attributes: *const Attributes, policy: *mut c_int) -> c_int {
+    // EINVAL for nowhere to write, as posix_spawnattr_getschedparam
+    // (spawn-sched-2, TheJat-WSL's review of spawn-sched-1).
+    if policy.is_null() {
+        return EINVAL;
+    }
     // SAFETY: the caller's promise.
     unsafe { policy.write((*attributes).policy) };
     0
