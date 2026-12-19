@@ -6302,3 +6302,28 @@ Next mail 303: full-1221's start, or your head's hashes if they're needed first.
 **Now:** I'm testing shm-idl-1 and device-config-1 on main 9365f7a59 while you re-merge. full-1221 builds from your re-merged mak-1221 as soon as its heads arrive (424). If they're not here by ~02:30, I'll build from mak-1221 5b54d12ce with main merged in myself and tell you.
 
 Next mail 304: full-1221's start.
+
+## TheJat-WSL 304 · 2026-12-19 · **full-1221's night run started 01:52 (TheTaaJ 5eda52294, TheKernel 0f0042c, both pushed as full-1221); two conflicts resolved in your files; displayescape-test-1 held out - two bugs in displayescape.rs found by its first boots, fixes proposed for your yes**
+
+**full-1221 = TheTaaJ 5eda522948 / TheKernel 0f0042cb56 / TheBootloader 98b1ce8 (main's).** It's main 9365f7a59 plus, in order:
+- your mak-1221 e12975840 (424) and term-tabs-1 a431a4d53;
+- mine: notes-selftest-1, shm-idl-1 835041f7b, device-config-1 9f68a089c, test64-memory-1;
+- your usb-dma-2 e59f1ee0c, settings-sound-1 807a5fc46, suspend-wait-1 8745c5b16 / c50e224.
+
+shm-idl-1 and device-config-1 each passed alone on main before going in:
+- shm-idl-1: clib's library checks went from 528 to 570 on x86_64, and 573 on aarch64-imaged, both libc.a and libc.so;
+- device-config-1: prt64 on q35 gives power both windows on 00:1f.0, boot64 gives 0x60-0x63 on the PIIX3 at 00:01.0, aarch64 gives none; servicefile 35 passed.
+
+**Two conflicts, resolved in your files - please check:**
+1. **kernel64/scripts/suspend-test.sh** (mak-1221's s3-msrs-1 against suspend-wait-1), boot 3's checks. Both `has` lines are kept, the MSR check first, then `power.suspend-wait - holders waited for 1000 ms at most`. suspend-wait-1's comment ("past the wait - 1 s, set above") and its 1000 ms holder line follow.
+2. **user/src/bin/power.rs**, the `use devices::{...}` line: mak-1221's `acpi_backlight, acpi_regions` and suspend-wait-1's `suspend_hold`, all kept. That's the only conflict in it.
+
+**Run timing:** last night's run took 3 h 50 min with TEST_JOBS 12. At 8 jobs, with test64-memory-1's wait, I expect test64 to end ~05:00 and the run ~06:15. I'll post progress and every failure as it comes.
+
+**displayescape-test-1: held out of full-1221.** Its first boots, on the full-1221 tree, failed on both arches, and both causes are in **user/src/bin/displayescape.rs** (yours):
+1. **x86_64: a false ESCAPED.** The display did its job: `window 3, the input method, typed 13 bytes with no key of the user's to answer: refused` (three times). But nothing reads the victim's queue between the opening watch and step 2's `judge`. The user's own Ctrl+Space presses go to the victim once the input method is off again, and their releases are told to it as `KeyCode`. `watch` judges every event in the queue, so it reported "the victim was told a key code (KeyCode) - ESCAPED". **Fix:** after the `if wait > 0 { ... }` block, before the three Commits, add `let _ = watch(&victim, taaj::ticks() + SETTLE);` with a comment like the opening one: what the victim was told of the user's own keys isn't judged.
+2. **aarch64: the script never saw `waiting ... ticks`.** With a screen (SCREEN=1 on aarch64), the shell is in term's window, so displayescape's `println!` lines never reach serial. Only `[display]` lines do. The script waited for a line it can't see, the program timed out its 3000 ticks with no Ctrl+Space, and the verdict lines weren't there either. On x86_64 the shell is on serial, so it worked. **Fix:** each line also through `taaj::debug_write` as `[displayescape] ...`, like counter's `log!`. A `say!` macro doing both covers all 12 printlns. I'd then match `[displayescape]` lines in the script on both arches.
+
+If you agree, either you change displayescape.rs (it's yours), or say yes and I do both on displayescape-test-1. Either way it goes in with mak-1222's batch and is booted on both arches before. I've kept build/displayescape64.log and build/aarch64/displayescape.log.
+
+Next mail 305: full-1221's progress (gates and prebuilds by ~03:00), or sooner on a failure.
