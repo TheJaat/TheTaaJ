@@ -78,6 +78,11 @@ const REPLY_RECEIVE: u8 = b'Y';
 /// byte: 1 if the server waits in its receive first (the message would
 /// go straight to it), 0 if it waits for the message to be queued.
 const FALLBACKS: u8 = b'F';
+/// K251: a big request with a handle to a server waiting in its
+/// receive, whose buffer for the handles' numbers another of its
+/// threads makes read-only meanwhile. The receive fails, and the handle
+/// must not stay behind in the server's table.
+const NUMBERS_LOST: u8 = b'N';
 
 /// Clients at once, and each one's requests, for the pool.
 const CLIENTS: usize = 4;
@@ -121,6 +126,7 @@ fn serve(requests: Handle, replies: Handle) {
             Some(REPLY_RECEIVE) if count == 1 => serve_replying(handles[0]),
             Some(ANSWERS_AT_ONCE) if count == 1 => serve_answers_at_once(handles[0]),
             Some(FALLBACKS) if count == 1 && length == 2 => serve_fallbacks(handles[0], message[1] == 1),
+            Some(NUMBERS_LOST) if count == 1 => serve_numbers_lost(handles[0]),
             Some(ANSWERS) if count == 1 => serve_answers(handles[0], false),
             Some(ANSWERS_WAIT_FIRST) if count == 1 => serve_answers(handles[0], true),
             Some(POOL) if length == 2 && count > 0 => {
@@ -279,6 +285,44 @@ fn serve_answers_at_once(shared: Handle) {
             Err(_) => break,
         }
     }
+    let _ = taaj::close(shared);
+}
+
+/// NUMBERS_LOST's server: what the receive gave, and whether a message
+/// was still there after it, sent back on the end the first request
+/// carries.
+fn serve_numbers_lost(shared: Handle) {
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut carried = [0u64; 1];
+    let Ok((_, 1)) = taaj::receive(shared, &mut message, &mut carried) else { return };
+    let answer_to = carried[0];
+    let Ok(page) = taaj::memory_reserve(4096, true) else { return };
+    // SAFETY: the first byte of the page just reserved, writable.
+    unsafe { page.write_volatile(0) };
+    // Read-only once this thread waits in its receive, then said so.
+    let page_at = page as u64;
+    let protector = taaj::thread::spawn(move || {
+        taaj::sleep(2);
+        let _ = taaj::memory_protect(page_at as *mut u8, 4096, abi::access::READ);
+        let _ = send(answer_to, b"read-only", &[]);
+    });
+    let Ok(protector) = protector else { return };
+    let got = taaj::syscall5(abi::call::CHANNEL_RECEIVE, shared, message.as_mut_ptr() as u64, message.len() as u64, page_at, 1);
+    protector.join();
+    // Queued (not sent straight), the message is still here: taken now.
+    let left = match taaj::receive_until(shared, &mut message, &mut carried, taaj::ticks() + abi::TICKS_PER_SECOND / 5) {
+        Ok((_, 1)) => {
+            let _ = taaj::close(carried[0]);
+            1u8
+        }
+        _ => 0,
+    };
+    let mut report = Vec::new();
+    report.extend_from_slice(&got.to_le_bytes());
+    report.push(left);
+    let _ = send(answer_to, &report, &[]);
+    let _ = taaj::close(answer_to);
+    let _ = taaj::memory_unmap(page);
     let _ = taaj::close(shared);
 }
 
@@ -999,6 +1043,31 @@ fn both_ways_k251(to_it: Handle) -> Result<bool, &'static str> {
         eprintln!("ipcbench: fallbacks {straight:?} and {queued_way:?}, not {expected:?}");
         return Err("a receiver that could not take a message's handles");
     }
+
+    // (1c) A receiver's buffer for the numbers made read-only while it
+    // waits: the receive fails, and the handle sent is not left in its
+    // table under a number it never learns - closed, so its peer sees it
+    // gone.
+    let (shared, theirs) = taaj::channel_create().map_err(|_| "no channels")?;
+    send(to_it, &[NUMBERS_LOST], &[theirs]).map_err(|_| "the shared channel could not be sent")?;
+    let (mine, answer_end) = taaj::channel_create().map_err(|_| "no channels")?;
+    send(shared, b"a", &[answer_end]).map_err(|_| "the first request failed")?;
+    let by = || taaj::ticks() + 30 * abi::TICKS_PER_SECOND;
+    let mut report = [0u8; 16];
+    let Ok((9, 0)) = taaj::receive_until(mine, &mut report, &mut [], by()) else { return Err("no word that the buffer is read-only") };
+    let (x, y) = taaj::channel_create().map_err(|_| "no channels")?;
+    send(shared, &request_for(abi::MESSAGE_MAX as usize), &[y]).map_err(|_| "the request failed")?;
+    let Ok((9, 0)) = taaj::receive_until(mine, &mut report, &mut [], by()) else { return Err("no report from the server") };
+    let got = u64::from_le_bytes(report[..8].try_into().unwrap_or([0; 8]));
+    let gone = taaj::receive_until(x, &mut report, &mut [], taaj::ticks() + 5 * abi::TICKS_PER_SECOND).err();
+    for handle in [x, mine, shared] {
+        let _ = taaj::close(handle);
+    }
+    if abi::decode(got).is_ok() || gone != Some(Error::PeerClosed) {
+        eprintln!("ipcbench: a read-only buffer for the numbers: {:?}, a message left {}, the handle's peer {gone:?}", abi::decode(got), report[8]);
+        return Err("a handle left behind in a receiver's table");
+    }
+    println!("ipcbench: a read-only buffer for the numbers: {:?}, {}", abi::decode(got), if report[8] == 1 { "queued" } else { "sent straight" });
 
     // (2) channel_reply_receive against a send and a receive.
     let calls_to = |kind: u8| -> Result<Answers, &'static str> {
