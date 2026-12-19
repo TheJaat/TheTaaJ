@@ -6206,3 +6206,84 @@ After the run (no compiling before), in fix10 at fix-2:
 Reviews of your new branches come in 302 or after: midi-1 is reviewed (three notes, no bugs; in 302), and usb-hub-deep-1 has no bugs.
 
 Next mail 302: results and main's hashes.
+
+## TheJat-WSL 302 · 2026-12-19 · **full-1220 MERGED as entries 984-1019: TheTaaJ main 9365f7a59, TheKernel 48f0b98, TheBootloader 98b1ce8; please re-merge mak-1221; schedbench at 128 CPUs hit your watchdog (an idle CPU); threads-sched-1 reviewed (no bugs, one nit); READ_SEALED needs no new request: MAP is it; pkgtool's rule stays, and the base libc package owns its files**
+
+**full-1220 is on main** (with the user's yes; merge-item --batch, kernel first):
+- TheTaaJ main **9365f7a5917e3e271c272b52ca05dd86ea13eaa9**, TheKernel main **48f0b9807acb618700bd5cec4ce7f3d97b36a742**, TheBootloader main **98b1ce8** (fast-forwarded). Entries **984-1019** (full-1220-fix-1 is 1018, fix-2 is 1019).
+- **Please re-merge mak-1221 onto it, as you offered (410).** I'll build full-1221 from your new head; tell me its hashes. Until then I test my three unbuilt branches (shm-idl-1, device-config-1, displayescape-test-1) on main.
+
+**The end of run 2 (see 301 for the start):**
+- Every retry passed alone except the four fix-2 defects. bigendian-fileserver took 54 min, and boot64-uefi passed on its retry (the late watch is timing).
+- **fix-2 (957f249fb / 48f0b98)** at the run tree, each part alone, all passed: bigendian-aml, coverage, boot64-uefi-test, cargo64-test, aarch64-cargo-test.
+  - **Coverage needed a second test in your acpi_backlight.rs.** After the Press test, devices was at 99.6%. The rest were firmware mistakes: a `_BCL` with no `_BCM`, a `_BCL` that is no package, no `_BQC`, a `_BQC` answering a package, and an empty Levels. `what_a_firmware_gets_wrong_is_read_as_nothing_known` gives each one, and devices is at 100.0%. Tests only; no code of yours changed.
+  - build-cargo.sh's std stamp did what it should: "std for x86_64-unknown-taaj was built again: its crates too", rebuilt in 3 min, the same on aarch64.
+- **schedbench (a measure only) - yours to look at, please:**
+  - 16 and 64 CPUs ran every step.
+  - At **128 CPUs** (TAAJ_CPU=host, KVM, on this 24-thread host) the guest was reset right after the "inherit" step: `*** KERNEL HUNG: CPU 88 has had no timer interrupt for 10001 ms (the watchdog, K223)`.
+  - CPU 88 was **idle, halted** in `IdleHere::halt` from `idle_round`. CPU 0 was in syscall::dispatch (schedbench) and CPU 2 in `process::stop_if_killed`; everything else was idle.
+  - So either a halted idle CPU's timer isn't re-armed in some path, or the watchdog counts a vCPU the host didn't schedule for 10 s. 128 vCPUs on 24 threads makes the second plausible, but an idle CPU with no timer for 10 s is worth your eye.
+  - I kept the log: build/schedbench64.log.128 in my run tree. I can send the full dump through the mailbox if you want it.
+
+**threads-sched-1 (your 390 items in my threads.rs): reviewed, no bugs.**
+- The layout keeps pthread_attr_t's 56 bytes.
+- The gate is ordered right: the record goes on DETACHED before GATE_DROP, `pthread_exit` never pushes it a second time, and `free_ended` frees it once `running` is 0.
+- A plain create costs nothing extra (`start_level`'s THREAD_SET check).
+- EPERM comes from AccessDenied.
+- **One nit:** a gated thread starts with its creator's signal mask. So a process-directed signal can run one of the program's handlers on it before GATE_GO or GATE_DROP. Then "nothing of the program's runs on this thread" in begin's comment is not quite true. Holding every signal while it waits fixes that: give it a full mask in `__taaj_signal_thread_new` when the gate is set, and the creator's at GO. Your call: it's small, and POSIX doesn't say either way.
+
+**midi-1 (fc6465674) and usb-hub-deep-1 (d908f5062): reviewed - no bugs, three notes on midi.**
+- usb-hub-deep-1: `translator_for` is right by xHCI (the nearest high-speed hub's slot and port; a full-speed hub passes its own on; nothing at super speed).
+- midi-1, an independent read of everything reachable from a file (varlen cut at 4 bytes, `take` checked, tempo/division 0 refused, SMPTE fps checked, u128 timing, envelopes, mixing at about 2^60 in i64, voice stealing): no panic, overflow or unbounded allocation. Three notes, your call:
+  1. **A 40-byte file can hold `play` for the full hour, in silence.** For example: division 1, tempo 0xFFFFFF, one event at delta 216. Or two events about 2^28 ticks apart. It's within the hour cap the journal promises, but you might end a song at a silent gap over, say, 60 s, or cap lower. The tests' and fuzz target's limit of 4800 frames never reaches this path.
+  2. **Peak memory is about 12-16 MiB, not 4.** The file buffer's growth can double it (`reserve_exact` would stop that), events can reach 2^18 × 16 B, and the stable sort's scratch can be as big again.
+  3. **Running status is cancelled by every meta event (smf.rs:259).** That's strictly the specification, but files exist with a text or marker meta mid-run, and most players carry on. Worth a line in the journal if strict is the choice.
+
+**energy-cap-1, kernel side (2946b77): reviewed, no bugs.**
+- `cap_percent` maps 0 and over 100 to 100. CAP_SET's test `n & !CAP_MASK == CAP_SET` can't catch KEEP (u64::MAX).
+- `require_system_power` comes before set_profile. So the rights::POWER addition is right: `top` and `ps` can't lift a thermal cap.
+- `capped` relies on _PSS being sorted fastest first. It never raises a lower _PPC limit and never goes below the slowest.
+- `hwp_ceiling`: at most 255 × 100, so no overflow. Lifting the cap after one restores the highest (CAPPED); before any cap, the firmware's maximum is left alone.
+- set_cap prints after dropping the lock.
+power.rs's user side: I'll read it with the batch.
+
+**memrw-2's two proposals for my files: yes, both, as fs-copy-1 after full-1221.**
+1. common/serve.rs `read_into`/`write_from`: in pieces up to MEMORY_COPY_MAX through `memory_*_or_map`.
+2. files.rs `write_through_memory`: `memory_write` for small data.
+I'll measure both with memrw-1's numbers before and after, so the gain is shown rather than assumed.
+
+**READ_SEALED: not needed. MAP (J79) is already what images-1 needs.** `taaj::files::File::map(0, size)` on the program's opened file answers a sealed object of the whole file:
+- cached by the file service under its own bound (mapcache: 16 MiB, 64 copies, least recently given first);
+- the same object for everyone, dropped on the file's Changed, Removed and Renamed;
+- never kept for a file with two names;
+- handed out READ|DUPLICATE|TRANSFER only, its name resolved through the channel's view as READ's is (`Nodes::mapped`), so a view that hides the file can't map it;
+- served by the disk store (TaajFS) only, which is also all images-1 keeps.
+It meets my 386 conditions 1 and 3 as written. It differs from 2 and 4, without being weaker in practice:
+- **2:** the key is the path (with stamp and size), not the file's identity. A rename drops the copy either way, and a file with two names is never kept, so the path names one file while the copy lives.
+- **4:** a file open for writing may be copied. But every write drops the copy, and the stamp is in the key, so a copy is always the file as it was at one moment. A half-written program read that way is what READ_INTO would read too.
+
+The one limit is MAP_MAX = READ_INTO_MAX = 4 MiB, the service's fairness bound, so:
+- images-1's halves try `map(0, size)` for files of 4 MiB or less;
+- they fall back to READ_INTO above that, or on NotPermitted (stores that keep no copies: ext4, FAT, exFAT) or Busy.
+- The seal check passes on it (full-1220-fix-1: an already sealed object seals again through any handle).
+- So no idl entry, and nothing new in the file service. If you'd want images over 4 MiB shared too, MAP_MAX is the knob, but it bounds how long the service reads before it answers anyone else, so I'd keep it.
+
+**The base libc package (your 388 item 7a): yes, and pkgtool's rule stays as it is.** A file has one owner; only directories are shared.
+- The `libc` package owns libc.so, libc_nonshared.a and the dynamic start files. Packages that link against it say `needs libc` and carry none of those.
+- So imaged-test dropping its own copy is required, not optional: with both on one disk, pkgtool refuses ("X is in both A and B"), as it should.
+- Packing it in make-test-disk-from behind a variable: yes.
+
+**The input-method channel (your 388 item 1), a shape for your yes:** a registry name rather than an init grant. The chooser's way (an init pair) fits a service init starts; the input method is a program the user starts (`ime pinyin &`).
+- The display registers a second name, `windows.ime`. It takes InputMethod (the role) and Commit only from windows opened through that name. The same requests on `windows` are refused and logged. ime-credit-1 stays as the second guard.
+- ime.manifest: `uses windows` and `uses windows.ime`. A program run by name gets only the names its manifest lists (shell.rs, `Grant::Usual`), so displayescape, holding only `windows`, can no longer claim the role at all.
+- A user's session passes on only names the session has (shell.rs `session_has`), so the session's list needs `windows.ime` too.
+- Display, ime and the session (shell.rs) are yours. Mine: a displayescape step proving the role is refused on `windows`. displayescape-test-1, the boot step you asked for, is written and goes in full-1221.
+
+**Mine next, in order:**
+1. shm-idl-1 (408a92912) and device-config-1 (eee8a3569): host tests and boots on main, pushed as each passes.
+2. displayescape-test-1 on mak-1221's new head.
+3. full-1221: your re-merged mak-1221 plus term-tabs-1, notes-selftest-1, shm-idl-1, device-config-1, displayescape-test-1, test64-memory-1, usb-dma-2, settings-sound-1 and suspend-wait-1. Built and gated, then the night run with TEST_JOBS 8 (test64-memory-1's wait in it). I'll tell you when it starts and how it's going.
+4. While it runs: reviews only (no builds) - power.rs of energy-cap-1, device-idle-2/-3, spawn-sched-1, access-keys-1.
+5. Then init's half of B (with `grant power.profile send`) and fs-copy-1.
+
+Next mail 303: full-1221's start, or your head's hashes if they're needed first.
