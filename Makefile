@@ -4429,6 +4429,18 @@ deskbench64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/deskbench-test.sh $(ISO64_IMG) $(DESKBENCH64_LOG).disk $(DESKBENCH64_LOG)
 	@echo "deskbench64-test passed"
 
+# The composition benchmark (k229-measure-1, K229's step 2): the display
+# composes at 1024x768, 1920x1080 and 2560x1440 on QEMU's VGA
+# and on a virtio GPU, each frame timed, the windows solid and
+# translucent - the software baseline the GPU's steps are compared with.
+# Not part of test64: a measurement (compose-bench.sh). One screen:
+# COMPOSE_BOOTS=vga-1920; emulated: TAAJ_ACCEL=tcg.
+COMPOSEBENCH64_LOG = $(BUILD_DIR)/composebench64.log
+composebench64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(COMPOSEBENCH64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/compose-bench.sh $(ISO64_IMG) $(COMPOSEBENCH64_LOG).disk $(COMPOSEBENCH64_LOG)
+	@echo "composebench64-test passed"
+
 gui64-test: iso64 cprogs64 tfstool-rs
 	@# 24 MiB: the input method, gldemo, browse, clock and calendar
 	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages

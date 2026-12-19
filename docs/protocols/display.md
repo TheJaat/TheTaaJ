@@ -68,7 +68,7 @@ From a pointing device's driver: absolute 0 (moved by x, y) or 1 (at x, y, each 
 
 ## Bench (request 5)
 
-The desktop benchmark: one composition and a drag, timed. Nothing follows.
+The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed.
 
 | Byte | Field | Type |
 |---|---|---|

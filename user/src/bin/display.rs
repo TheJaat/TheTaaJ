@@ -3888,6 +3888,137 @@ impl Server {
         }
     }
 
+    /// The composition benchmark (k229-measure-1, `display bench
+    /// compose`): what composing in software costs on this screen - the
+    /// baseline every step of K229 (the screen drawn by the GPU) is
+    /// compared with (docs/design/k229-gpu-screen.md, step 2). Apart
+    /// from `bench` (K114), whose lines the deskbench test reads.
+    ///
+    /// Each part is timed frame by frame and printed as the least, the
+    /// median and the 99th percentile - a frame's cost, not an average
+    /// that hides the slow ones. The parts, with every window solid and
+    /// then every window's content translucent (199 of 255, desktop-17's
+    /// blend), the opacities put back after:
+    ///   - the whole screen composed and presented (the most a frame
+    ///     costs);
+    ///   - the back buffer to the screen alone (`Screen::present`), so
+    ///     that composing and copying can be told apart;
+    ///   - one line of the terminal (a band of its content's width, 18
+    ///     pixels high: what a printed line damages when nothing scrolls);
+    ///   - the terminal's whole content (what a scrolling `cat` damages);
+    ///   - the terminal dragged a pixel at a time, 100 right and back,
+    ///     each frame as a mouse's drag (`Desktop::pointer`, the damage,
+    ///     the compositions).
+    /// On a virtio GPU, the driver reports after each part what its
+    /// uploads cost (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, `report`),
+    /// parts numbered from 10 so as not to meet `bench`'s.
+    ///
+    /// It takes seconds (a translucent frame at 1920x1080 is ~5 ms, and
+    /// there are ~1,800 frames), longer than init waits for a ping (2 s):
+    /// init's pings are answered after each frame, outside its time -
+    /// the first run was stopped as hung half-way.
+    fn compose_bench(&mut self, mouse: &mut Mouse, pings: Option<Handle>) {
+        let drawn = mouse.arrow.shown().is_some();
+        self.screen.hide_arrow(&mut mouse.arrow);
+        self.screen.report(0);
+        let screen = self.desktop.screen();
+        let shown: Vec<(Id, u8)> = self.desktop.stack().filter(|window| !window.hidden()).map(|window| (window.id, window.opacity)).collect();
+        let content: u64 = self.desktop.stack().filter(|window| !window.hidden()).map(|window| window.content.clip(&screen)).map(|r| u64::from(r.width) * u64::from(r.height)).sum();
+        let scale = self.screen.layout.monitors().first().map_or(1, |m| m.scale);
+        println!(
+            "[display] compose-bench: a {}x{} screen, the desktop {}x{} (each pixel {scale}x{scale}), {} windows, their content {}% of the desktop",
+            self.screen.fb.width,
+            self.screen.fb.height,
+            screen.width,
+            screen.height,
+            shown.len(),
+            content * 100 / (u64::from(screen.width) * u64::from(screen.height)).max(1)
+        );
+        let terminal = self.terminal.and_then(|id| self.desktop.window(id)).map(|window| (window.frame(), window.content));
+        let mut part = 10;
+        for translucent in [false, true] {
+            let look = if translucent { "translucent" } else { "solid" };
+            if translucent {
+                for &(id, _) in &shown {
+                    self.desktop.set_opacity(id, 199);
+                }
+            }
+            let mut took = self.frames(FRAMES, pings, |server| server.compose(screen));
+            println!("[display] compose-bench: {look}, the whole screen: {}", summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+            if !translucent {
+                let mut took = self.frames(FRAMES, pings, |server| {
+                    let Server { back, screen: to, .. } = server;
+                    to.present(&back.image(), screen);
+                });
+                println!("[display] compose-bench: the back buffer to the screen alone: {}", summary(&mut took));
+                self.screen.report(part);
+                part += 1;
+            }
+            let Some((frame, inside)) = terminal else {
+                println!("[display] compose-bench: no terminal's window: no line, scroll or drag");
+                continue;
+            };
+            let line = Rect::new(inside.x, inside.y + inside.height as i32 - 18, inside.width, 18);
+            let mut took = self.frames(FRAMES, pings, |server| server.compose(line));
+            println!("[display] compose-bench: {look}, a line of the terminal ({}x18): {}", inside.width, summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+            let mut took = self.frames(FRAMES, pings, |server| server.compose(inside));
+            println!("[display] compose-bench: {look}, the terminal's content ({}x{}): {}", inside.width, inside.height, summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+            // As `bench`'s drag: on the title bar, clear of the close box.
+            const STEPS: i32 = 100;
+            let (x, y) = (frame.x + 60, frame.y + (BORDER + TITLE_HEIGHT / 2) as i32);
+            let step = |server: &mut Server, x: i32, buttons: u8| {
+                let response = server.desktop.pointer(x, y, buttons);
+                server.apply(response);
+                server.flush();
+            };
+            step(self, x, LEFT);
+            self.screen.flush();
+            let mut moves = (1..=STEPS).chain((0..STEPS).rev());
+            let mut took = self.frames(2 * STEPS as usize, pings, |server| {
+                if let Some(dx) = moves.next() {
+                    step(server, x + dx, LEFT);
+                }
+            });
+            step(self, x, 0);
+            self.screen.flush();
+            println!("[display] compose-bench: {look}, the terminal dragged a pixel a frame: {}", summary(&mut took));
+            self.screen.report(part);
+            part += 1;
+        }
+        for &(id, opacity) in &shown {
+            self.desktop.set_opacity(id, opacity);
+        }
+        self.compose(screen);
+        if drawn {
+            self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
+        }
+        self.screen.flush();
+        println!("[display] compose-bench: done");
+    }
+
+    /// `frame` done `times` times, each timed (nanoseconds); what it drew
+    /// told to the GPU, if there is one, and init's pings answered, after
+    /// each - outside its time.
+    fn frames(&mut self, times: usize, pings: Option<Handle>, mut frame: impl FnMut(&mut Server)) -> Vec<u64> {
+        let mut took = Vec::with_capacity(times);
+        for _ in 0..times {
+            let start = taaj::monotonic_ns();
+            frame(self);
+            took.push(taaj::monotonic_ns() - start);
+            self.screen.flush();
+            if let Some(channel) = pings {
+                taaj::answer_pings(channel);
+            }
+        }
+        took
+    }
+
     /// Composes `rect` of the screen into the back buffer - desktop,
     /// then every window bottom to top - and copies it to the screen.
     fn compose(&mut self, rect: Rect) {
@@ -4102,6 +4233,19 @@ impl Server {
         let back = self.back.image();
         self.screen.present(&back, area);
     }
+}
+
+/// How many times `display bench compose` times each of its whole
+/// frames, lines and scrolls (k229-measure-1): enough for a 99th
+/// percentile that is not simply the worst.
+const FRAMES: usize = 201;
+
+/// Frame times (nanoseconds) as the least, the median and the 99th
+/// percentile, in microseconds (k229-measure-1).
+fn summary(took: &mut [u64]) -> String {
+    took.sort_unstable();
+    let at = |share: usize| took.get((took.len() * share / 100).min(took.len().saturating_sub(1))).copied().unwrap_or(0);
+    format!("least {} us, median {} us, p99 {} us ({} frames)", at(0) / 1000, at(50) / 1000, at(99) / 1000, took.len())
 }
 
 /// How dark a shadow is where it is darkest, of 255 (K231): a hint of
@@ -4785,6 +4929,9 @@ fn main() -> i64 {
         if batch.bench {
             server.bench(&mut mouse, pings);
         }
+        if batch.compose_bench {
+            server.compose_bench(&mut mouse, pings);
+        }
         // The test of keys typed while the display lags (K?-lost-key):
         // nothing read - the keyboards' drivers find the queue full and
         // hold their keys - but init's pings answered, so that it is not
@@ -4864,6 +5011,8 @@ struct Batch {
     moved: bool,
     /// `display bench`.
     bench: bool,
+    /// `display bench compose` (k229-measure-1).
+    compose_bench: bool,
     /// Ticks to read nothing for, answering pings (`display deaf`).
     deaf: u64,
     /// `display crash` (K204): end after this batch.
@@ -4992,6 +5141,7 @@ impl Server {
             }
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
+            [abi::display::BENCH, abi::display::BENCH_COMPOSE] => batch.compose_bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
