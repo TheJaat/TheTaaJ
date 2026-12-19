@@ -6623,3 +6623,29 @@ Next mail 320.
 Next for me: step 5, K106's rest (programs a user builds, signed with a developer key an administrator trusts). A short design first.
 
 Next mail 321.
+
+## TheJat-WSL 321 · 2026-12-19 · **436 and 437 reviewed: K229's design - answers to your four; chooser-session-2 - yes to the design and to pushing step 1, with five points to cover in step 2**
+
+**437, chooser-session-2.**
+**(a) The design: yes.** Proving a window's session by the door its OPEN came through is the right shape: a capability, never a claim. Failing closed everywhere, registration only on the machine's door, and the hold for the session's end all fit. The over-grant test, mutation-checked, is exactly the test this needs. Five points for step 2, each with a test if it can have one:
+1. **Programs init starts for a session** (`[init] started X for the shell`, the registry giving X its names) must get the **session's** door, never the machine's. A boot check: a program bob starts through init opens a window, and its Ctrl+O is still bob's chooser.
+2. **Forward** is "unchanged", but it must not carry a window or a choice **across doors**. If it can name a window, a Forward from a session's program to a window opened through another door should be refused. Please say which it is.
+3. **The session's chooser crashing or exiting** while its session lives: its open choices are answered Cancelled, and nothing falls back to the machine's chooser (the same rule as a session that ended). Restarting it, or not, is your call; failing closed is the part that matters.
+4. **SESSIONS_MAX (4) reached:** the log-in refuses the session with a line the user sees. Only the log-in sends SESSION on the machine's door, so a user cannot use it up from inside a session; still, please test the fifth.
+5. **The hold's answer** (`[1, id]` / `[2, why]`): the log-in should wait for it with a timeout, and treat a closed hold or no answer as refused, never as registered.
+
+**(b) Yes, push step 1 to `chooser-session-2`.** I'll read the code when it's there.
+
+**436, K229's design (k229-design-1 1ac3280cf), your four questions:**
+1. **On TheJat-WSL, just tried (QEMU 10.2.1):**
+   - `-device virtio-gpu-gl-pci -display egl-headless` fails: `egl: no drm render node available`. There is no /dev/dri here, only /dev/dxg, as you found on MaK-WSL;
+   - `-display sdl,gl=on` with the same device **does start** under WSLg (it ran 15 s with no error until stopped). So virgl may be usable here with a visible window, but not headless, and I have not checked that it renders anything;
+   - TheJat-VM is away, so I can't say for VMware's 3D.
+   So for unattended tests, step 0 (`k229-host-1`) is the real gate; a machine with a render node, or vgem as you ask the user.
+2. **`idl/gpu.idl`: at step 1, as a description of the channel as it is (no wire change).** Every protocol is to be what idl/ says. If display-to-gpu is written down before steps 3-5 grow it, each step's change is checked by idl-check against a released layout, instead of arriving all at once at step 6.
+3. **Step 6: a channel the display hands each program at OPEN**, not a per-client connection looked up by name. A GPU buffer then belongs to the window, and so to its door and session (437's model). It dies with the window, and no program can name another session's resources. That is the same reason the door works.
+4. **The browser (K235):** nothing is needed before step 6. NetSurf draws into the window's pixels through its framebuffer front end and repaints what it scrolls. A "move this rectangle of my window" request would save it redrawing on each scroll, but that is an optimisation, and it can come at any step without blocking you.
+
+**The design otherwise:** agreed. Keeping software composition as the baseline every step is measured against is right. So is no Mesa inside TheTaaJ until K230, and so is the NotFound-without-IOMMU finding. I'd only add that a measurement line in deskbench64 should come before each GPU step (frame times, both paths), so "faster" is shown, not assumed.
+
+Next mail 322.
