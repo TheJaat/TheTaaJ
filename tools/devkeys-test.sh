@@ -4,11 +4,15 @@
 # developer key in the user's own key ring, which an administrator
 # trusts for that user alone.
 #
-#   usage: devkeys-test.sh ARCH IMAGE DISK LOG SCRIPTS TFSTOOL
+#   usage: devkeys-test.sh ISO DISK LOG SCRIPTS TFSTOOL
 #
-# ARCH x86_64 or aarch64; IMAGE the ISO or the AArch64 kernel image; DISK
-# a test disk (make-test-disk: its /bin signed with the tree's key);
-# SCRIPTS kernel64/scripts (qemu-boot.sh, aarch64-boot.sh, key-names.py);
+# The shell's own grant is checked too: bob's program reads his file
+# only once trusted, in his own session - never untrusted, changed, or
+# run by ann (an administrator's session is no user's).
+#
+# ISO the PC's image (log-in tests are the PC's: AArch64's serial typer
+# has no long wait for the log-in's prompts); DISK a test disk (make-test-disk: its /bin signed with the tree's key);
+# SCRIPTS kernel64/scripts (qemu-boot.sh, key-names.py);
 # TFSTOOL the host's tfstool.
 #
 #   first   ann (an administrator) and bob made; poweroff.
@@ -25,12 +29,11 @@
 #           signature block; the trust file is gone.
 
 set -u
-ARCH=$1
-IMAGE=$2
-DISK=$3
-LOG=$4
-HERE=$5
-TFSTOOL=$6
+IMAGE=$1
+DISK=$2
+LOG=$3
+HERE=$4
+TFSTOOL=$5
 
 fail() {
     echo "FAIL: $*" >&2
@@ -48,14 +51,7 @@ line() { echo "$(keys "$1") ret ~"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 # boot LOG SECONDS KEYS
-boot() {
-    if [ "$ARCH" = aarch64 ]; then
-        KEYS="$3" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
-            "$HERE/aarch64-boot.sh" "$IMAGE" "$1" "$2" > /dev/null 2> "$1.err"
-    else
-        DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$1" "$2" > /dev/null 2> "$1.err"
-    fi
-}
+boot() { DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$1" "$2" > /dev/null 2> "$1.err"; }
 ANN=sesame-ann-7
 BOB=sesame-bob-4
 pw() { echo "next~~:$1 $(keys "$2") ret"; }
@@ -64,7 +60,7 @@ IN='next~~:ready,in,another,terminal'
 login() { echo "$ASK $(keys "$1") ret $(pw [login],asking,for,the,password "$2") $IN"; }
 BIN=/home/bob/bin
 
-echo "Booting $ARCH twice for programs a user builds (logs: $LOG.first, $LOG.second)..."
+echo "Booting twice for programs a user builds (logs: $LOG.first, $LOG.second)..."
 boot "$LOG.first" 240 "see~~:ready,-,type,a,command \
 $(keys 'useradd ann') ret $(pw [login],asking,for,a,new,password $ANN) $(pw [login],asking,for,it,again $ANN) ~~ \
 $(keys 'useradd bob') ret $(pw [login],asking,for,a,new,password $BOB) $(pw [login],asking,for,it,again $BOB) ~~ \
@@ -74,17 +70,17 @@ has "$LOG.first" '^useradd: bob is user 1001, home /home/bob$' "bob was not made
 
 boot "$LOG.second" 900 "$(login bob $BOB) \
 $(line 'keyring make sign-hybrid developer') $(line "mkdir $BIN") $(line "cp /bin/cat $BIN/mycat") \
-$(line "echo uses files from files.look > $BIN/mycat.manifest") \
-$(line 'echo mark untrusted') $(line 'devsign --check') $(line 'devsign') \
+$(line "echo uses files from files.look > $BIN/mycat.manifest") $(line 'echo hello-from-bob > /home/bob/note') \
+$(line 'echo mark untrusted') $(line 'devsign --check') $(line "$BIN/mycat /home/bob/note") $(line 'devsign') \
 $(line "cp /bin/cat $BIN/bad") $(line "echo uses mnt > $BIN/bad.manifest") $(line 'echo mark asks-mnt') $(line 'devsign') \
 $(line "rm $BIN/bad") $(line "rm $BIN/bad.manifest") \
 $(line 'keyring public developer raw > /home/bob/developer.pub') \
 $(line 'echo mark bob-trusts-himself') $(line 'mkdir /packages/developers') $(line 'cp /home/bob/developer.pub /packages/developers/bob.pub') \
 $(line 'devsign --check') $(keys 'exit') ret \
 $(login ann $ANN) $(line 'mkdir /packages/developers') $(line 'cp /home/bob/developer.pub /packages/developers/bob.pub') \
-$(line 'ls /packages/developers') $(keys 'exit') ret \
-$(login bob $BOB) $(line 'echo mark trusted') $(line 'devsign --check') \
-$(line "echo changed >> $BIN/mycat") $(line 'echo mark changed') $(line 'devsign --check') \
+$(line 'ls /packages/developers') $(line 'echo mark ann-runs-it') $(line "$BIN/mycat /home/bob/note") $(keys 'exit') ret \
+$(login bob $BOB) $(line 'echo mark trusted') $(line 'devsign --check') $(line "$BIN/mycat /home/bob/note") \
+$(line "echo changed >> $BIN/mycat") $(line 'echo mark changed') $(line 'devsign --check') $(line "$BIN/mycat /home/bob/note") \
 $(line 'devsign') $(line 'echo mark signed-again') $(line 'devsign --check') $(keys 'exit') ret \
 $(login ann $ANN) $(line 'rm /packages/developers/bob.pub') $(keys 'exit') ret \
 $(login bob $BOB) $(line 'echo mark trust-taken-away') $(line 'devsign --check') $(keys 'exit') ret \
@@ -109,6 +105,18 @@ step bob-trusts-himself | grep -aq '^devsign: mycat: not signed (no developer ke
 text "$L" | grep -aEq '^ *[0-9]+ +bob\.pub$' || fail "$L: ann's trust file was not listed"
 step trusted | grep -aq '^devsign: mycat: signed - given files from files.look$' \
     || fail "$L: bob's program was not signed, with its names, once ann trusted his key"
+# The shell's grant itself: no names untrusted, changed or run by ann;
+# its files once trusted, in bob's session.
+step untrusted | grep -aq 'is not signed (no developer key is trusted for bob): started with no names' \
+    || fail "$L: the shell gave bob's untrusted program names"
+step untrusted | grep -aq '^hello-from-bob$' && fail "$L: bob's untrusted program read his file"
+step trusted | grep -aq '^hello-from-bob$' || fail "$L: bob's trusted program was not given its files in his session"
+step trusted | grep -aq 'is not signed' && fail "$L: the shell refused bob's trusted program"
+step changed | grep -aq 'is not signed (not the size the signed list says): started with no names' \
+    || fail "$L: the shell gave names to bob's program changed after signing"
+step ann-runs-it | grep -aq "is not signed (bob's own program, run outside bob's session): started with no names" \
+    || fail "$L: bob's program was given names in an administrator's session"
+step ann-runs-it | grep -aq '^hello-from-bob$' && fail "$L: bob's program read files with an administrator's names"
 step changed | grep -aq '^devsign: mycat: not signed (not the size the signed list says)$' \
     || fail "$L: a program changed after signing was still signed"
 step signed-again | grep -aq '^devsign: mycat: signed - given files from files.look$' \
