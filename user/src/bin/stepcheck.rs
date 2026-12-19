@@ -31,7 +31,11 @@
 //!   each time stopped at its entry: one image, its bias a whole number
 //!   of pages, and the entry less the bias - where `stepee` was linked
 //!   to start - the same both times, whatever each bias was. Asked with
-//!   room for none, it still says how many.
+//!   room for none, it still says how many;
+//! - **a handle with DEBUG buried** (BURIED, debug-buried-1): `stepee`
+//!   started stopped, its one handle with DEBUG sent into a channel
+//!   whose receiving end is closed unread: it is let go, and runs to
+//!   its end with 0.
 //!
 //! Its exit code: 0, or a bit for each check that failed (`FAILED`),
 //! which the kernel's self-test names.
@@ -63,6 +67,9 @@ const SAME_ID: i64 = 1 << 11;
 const HELD_BACK: i64 = 1 << 12;
 /// IMAGES (aslr-c-1): the load bias a debugger answers `qOffsets` with.
 const IMAGES: i64 = 1 << 13;
+/// A handle with DEBUG buried unread (debug-buried-1): the program it
+/// names, started stopped, must be let go, not left stopped for ever.
+const BURIED: i64 = 1 << 14;
 
 /// The step flag in a context's flags: x86's TF, AArch64's PSTATE.SS.
 #[cfg(target_arch = "x86_64")]
@@ -295,7 +302,67 @@ fn main() -> i64 {
         },
         Err(_) => d.check(DETACH, false, "no handle kept to wait for stepee"),
     }
-    d.failed.get() | images(launcher)
+    d.failed.get() | images(launcher) | buried(launcher)
+}
+
+/// BURIED (debug-buried-1; TheJat-WSL, mails 328, 329): `stepee` started
+/// stopped, and its one handle with DEBUG sent into a channel whose
+/// receiving end is then closed unread - as an answer from init left
+/// unread at its asker's channel was (libc-drain-1, start-drain-1). The
+/// kernel buries the message; nobody holds a handle with DEBUG, nobody
+/// has claimed it, so it must be let go: it runs to its end with 0
+/// (stepee alone does all its steps and exits with 0). Before the fix it
+/// stayed stopped before its first instruction for ever. Waited for
+/// with a handle that has KILL only, which lets go of nothing.
+fn buried(launcher: Handle) -> i64 {
+    let Ok(process) = taaj::spawn_from(launcher, None, "stepee", &[], 0, true) else {
+        println!("[stepcheck] FAILED: stepee not started stopped, for BURIED");
+        return BURIED;
+    };
+    let Ok(ending) = taaj::duplicate(process, abi::rights::KILL) else {
+        println!("[stepcheck] FAILED: no handle kept to wait for stepee, for BURIED");
+        let _ = taaj::kill(process);
+        let _ = taaj::close(process);
+        return BURIED;
+    };
+    let sent = taaj::channel_create().and_then(|(near, far)| {
+        let sent = taaj::send(near, b"stepee", &[process]);
+        // The receiving end first, unread: the message is buried with it.
+        let _ = taaj::close(far);
+        let _ = taaj::close(near);
+        sent
+    });
+    if let Err(e) = sent {
+        println!("[stepcheck] FAILED: stepee's handle not sent, for BURIED: {e:?}");
+        let _ = taaj::kill(process);
+        let _ = taaj::close(process);
+        let _ = taaj::kill(ending);
+        let _ = taaj::close(ending);
+        return BURIED;
+    }
+    // Ten seconds: stepee's run is a few system calls, a page fault and
+    // a signal; emulated (TCG) and on a busy host alike, far less.
+    let deadline = taaj::ticks() + 10 * abi::TICKS_PER_SECOND;
+    let failed = match taaj::object_wait_until(&[ending], deadline) {
+        Ok(Some(_)) => match taaj::wait_any(&[ending]) {
+            Ok((_, 0)) => 0,
+            other => {
+                println!("[stepcheck] FAILED: BURIED: stepee let go, but ended with {other:?}");
+                BURIED
+            }
+        },
+        other => {
+            println!("[stepcheck] FAILED: BURIED: stepee still stopped 10 s after its only handle with DEBUG was buried ({other:?})");
+            let _ = taaj::kill(ending);
+            let _ = taaj::wait_any(&[ending]);
+            BURIED
+        }
+    };
+    let _ = taaj::close(ending);
+    if failed == 0 {
+        println!("[stepcheck] BURIED: stepee, started stopped, ran to its end with 0 once its only handle with DEBUG was buried unread");
+    }
+    failed
 }
 
 /// IMAGES: two starts of `stepee`, each stopped at its entry, compared.

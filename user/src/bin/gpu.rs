@@ -22,7 +22,8 @@
 //!      `REPORT` is a request: what the flushes since the last cost,
 //!      printed (`display bench`), `y` the part of the bench it closes
 //!      (0: what came before the bench). Or one byte: the screen off
-//!      (0) or on (1) (K244: idle) - on every scanout showing it.
+//!      (0) or on (1) (K244: idle) - on every scanout showing it. Every
+//!      message on it is described in idl/gpu.idl (k229-1).
 //!
 //! Several monitors (K232): the driver asks the kernel for "pieces" - a
 //! memory object of up to 32 MiB, physically in runs of at most 2 MiB
@@ -59,6 +60,21 @@
 //! RESOURCE_FLUSH for each rectangle, are all put in the queue at once,
 //! the device told once, and only the last flush fenced: one wait a
 //! batch, where there were two a rectangle.
+//!
+//! The cursor plane (k229-1, K229's step 1): the device's second queue,
+//! the cursor queue, set up beside the control queue, and a 64x64 ARGB
+//! resource for the arrow. The display asks once (Hello, with a channel
+//! to answer on) whether there is a plane; answered 1, it stops drawing
+//! the arrow into the screen and sends its picture (Shape) when that
+//! changes and its place (Cursor) on each move: the driver copies the
+//! picture to the host once (TRANSFER_TO_HOST_2D on the control queue),
+//! then each move is one MOVE_CURSOR on the cursor queue - no pixels
+//! copied, nothing waited for. The host draws the cursor over the
+//! scanout. A device whose cursor queue cannot be set up is started
+//! with the control queue alone, as before, and answers 0: the display
+//! draws the arrow. The answer's channel is kept while the driver runs,
+//! so the display sees this driver end and draws the arrow again until
+//! the next one answers.
 
 #![no_std]
 #![no_main]
@@ -77,6 +93,18 @@ taaj::program!(main);
 /// a command and its answer.
 const QUEUE_AREA: u64 = 0x2000;
 const COMMAND_AREA: u64 = 0x1000;
+/// Below those, the cursor plane's (k229-1): its picture (64x64 of 4
+/// bytes), a page of its commands, its queue. Taken off the room for
+/// one screen in the DMA memory: 2 MiB less 40 KiB still holds 800x600.
+const CURSOR_IMAGE_AREA: u64 = (gpu::CURSOR_SIZE * gpu::CURSOR_SIZE * 4) as u64;
+const CURSOR_COMMAND_AREA: u64 = 0x1000;
+const CURSOR_QUEUE_AREA: u64 = 0x2000;
+const CURSOR_AREA: u64 = CURSOR_IMAGE_AREA + CURSOR_COMMAND_AREA + CURSOR_QUEUE_AREA;
+/// The cursor commands' slots in their page: as many may be in flight.
+const CURSOR_SLOTS: usize = CURSOR_COMMAND_AREA as usize / SLOT;
+const _: () = assert!(gpu::CURSOR_COMMAND_SIZE <= SLOT);
+/// The cursor's resource.
+const CURSOR_RESOURCE: u32 = 3;
 const ANSWER_AT: usize = 0x800;
 /// The resource's number - and the screens' in pieces (K232), another,
 /// so that a device that refused them part-way still takes the one.
@@ -146,6 +174,105 @@ struct Gpu {
     /// Whether it took VIRTIO_GPU_F_EDID (edid-2): only then is
     /// GET_EDID one of its commands.
     edid: bool,
+    /// Its cursor plane (k229-1), if its cursor queue was set up.
+    cursor: Option<Plane>,
+    /// Where the display's Hello is answered (k229-1): kept while this
+    /// driver runs - its closing tells the display the plane is gone.
+    answer: Option<Handle>,
+}
+
+/// The cursor plane (k229-1): the cursor queue and what it shows.
+struct Plane {
+    queue: Queue,
+    notify: *mut u16,
+    /// Its command page, mapped, and its physical address.
+    commands: *mut u8,
+    commands_physical: u64,
+    /// The cursor's 64x64 picture, the resource's backing.
+    image: *mut u32,
+    image_physical: u64,
+    /// The next command's slot, and how many are with the device.
+    next: usize,
+    in_flight: usize,
+    /// Whether CURSOR_RESOURCE was made and given its backing.
+    made: bool,
+    /// The picture's hot spot, once the display sent one.
+    hot: Option<(u32, u32)>,
+    /// Where the display last put the arrow's tip, in the screen's
+    /// resource, and whether shown there.
+    at: (u32, u32),
+    shown: bool,
+    /// The scanout the host shows the cursor on now, if any.
+    on: Option<u32>,
+    /// The screen off (K244): the cursor hidden with it.
+    dark: bool,
+}
+
+impl Plane {
+    /// One command into the cursor queue: its slot's bytes written by
+    /// `write`. The device does them in order and answers none, so
+    /// nothing is waited for - only a free slot, which the device gives
+    /// back as soon as it has read it. False if none came within a
+    /// second, or `write` failed.
+    fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+        let started = taaj::ticks();
+        loop {
+            while self.queue.take_used().is_some() {
+                self.in_flight = self.in_flight.saturating_sub(1);
+            }
+            taaj::device::check_queue("gpu", "cursor", &self.queue);
+            if self.in_flight < CURSOR_SLOTS && self.queue.free() >= 1 {
+                break;
+            }
+            if taaj::ticks() - started > 100 {
+                return false;
+            }
+            taaj::yield_now();
+        }
+        let slot = self.next % CURSOR_SLOTS;
+        // SAFETY: slot `slot` of the cursor's command page, not with the
+        // device: fewer than CURSOR_SLOTS are, given in turn.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(self.commands.add(slot * SLOT), SLOT) };
+        let Some(length) = write(bytes) else { return false };
+        let command = Buffer { physical: self.commands_physical + (slot * SLOT) as u64, length: length as u32, device_writes: false };
+        if self.queue.submit(&[command]).is_none() {
+            return false;
+        }
+        self.next = self.next.wrapping_add(1);
+        self.in_flight += 1;
+        // SAFETY: the cursor queue's notify register, inside the BAR.
+        unsafe { self.notify.write_volatile(1) };
+        true
+    }
+
+    /// The cursor shown where the display last put it - or hidden, if
+    /// it is not shown, the screen is dark, nothing has a picture yet,
+    /// or no scanout holds that place. `define`: the picture changed,
+    /// so UPDATE_CURSOR even on the same scanout. Whether the commands
+    /// were taken.
+    fn show(&mut self, shown: &[(u32, Rect)], define: bool) -> bool {
+        let place = match self.hot {
+            Some(_) if self.shown && !self.dark => gpu::cursor_place(shown, self.at.0, self.at.1),
+            _ => None,
+        };
+        let (hot_x, hot_y) = self.hot.unwrap_or_default();
+        let mut ok = true;
+        // Off the scanout it was on: hidden there (QEMU keeps a cursor
+        // per scanout).
+        if let Some(old) = self.on.filter(|&old| place.is_none_or(|(scanout, _, _)| scanout != old)) {
+            ok &= self.send(|out| gpu::update_cursor(out, old, 0, 0, 0, 0, 0));
+            self.on = None;
+        }
+        if let Some((scanout, x, y)) = place {
+            ok &= if self.on == Some(scanout) && !define {
+                self.send(|out| gpu::move_cursor(out, scanout, x, y, CURSOR_RESOURCE))
+            } else {
+                self.send(|out| gpu::update_cursor(out, scanout, x, y, CURSOR_RESOURCE, hot_x, hot_y))
+            };
+            self.on = Some(scanout);
+        }
+        ok
+    }
 }
 
 impl Gpu {
@@ -296,6 +423,99 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// The display's Hello (k229-1): `answer` kept (an older one let
+    /// go - a display started again asks anew), the cursor hidden until
+    /// the display says where it is, and 1 answered if there is a
+    /// cursor plane, else 0.
+    fn hello(&mut self, answer: Handle) {
+        if let Some(old) = self.answer.replace(answer) {
+            let _ = taaj::close(old);
+        }
+        let ready = self.cursor_ready();
+        let shown = &self.shown[..(self.scanouts as usize).min(MONITORS_MAX)];
+        if let Some(plane) = self.cursor.as_mut() {
+            plane.shown = false;
+            let _ = plane.show(shown, false);
+        }
+        let _ = taaj::send(answer, &[u8::from(ready)], &[]);
+        if ready {
+            println!("[gpu] the display asked for the cursor plane: the arrow is the host's to draw");
+        } else {
+            println!("[gpu] the display asked for the cursor plane: none (no cursor queue) - it draws the arrow");
+        }
+    }
+
+    /// Whether the cursor plane is ready: its resource made and given
+    /// its picture's memory, once. A device that refuses either has
+    /// none.
+    fn cursor_ready(&mut self) -> bool {
+        let Some(plane) = self.cursor.as_ref() else { return false };
+        if plane.made {
+            return true;
+        }
+        let physical = plane.image_physical;
+        let side = gpu::CURSOR_SIZE;
+        let made = gpu::create_2d(self.page(), CURSOR_RESOURCE, gpu::FORMAT_B8G8R8A8, side, side).and_then(|n| self.command(n, gpu::HEADER)) == Some(gpu::OK_NODATA)
+            && gpu::attach_backing(self.page(), CURSOR_RESOURCE, physical, side * side * 4).and_then(|n| self.command(n, gpu::HEADER)) == Some(gpu::OK_NODATA);
+        match self.cursor.as_mut() {
+            Some(plane) if made => plane.made = true,
+            _ => {
+                println!("[gpu] the device refused the cursor's resource: no cursor plane");
+                self.cursor = None;
+            }
+        }
+        made
+    }
+
+    /// The arrow's picture (k229-1, Shape): put in the cursor's
+    /// resource, copied to the host - the one copy of its pixels - and
+    /// shown where the arrow is. False if it is no picture a cursor can
+    /// be, or the device refused.
+    fn shape(&mut self, shape: &protocols::gpu::Shape) -> bool {
+        let Some(plane) = self.cursor.as_ref().filter(|plane| plane.made) else { return false };
+        let (width, height) = (u32::from(shape.width), u32::from(shape.height));
+        let (hot_x, hot_y) = (u32::from(shape.hot_x), u32::from(shape.hot_y));
+        let side = gpu::CURSOR_SIZE as usize;
+        // SAFETY: the cursor's picture, 64x64 u32s in the DMA memory,
+        // mapped; the device reads it only during a TRANSFER, and every
+        // control command is waited for.
+        let image = unsafe { core::slice::from_raw_parts_mut(plane.image, side * side) };
+        if !gpu::cursor_image(shape.pixels, width, height, image) || hot_x >= width || hot_y >= height {
+            println!("[gpu] a cursor picture of {width}x{height}, its tip at ({hot_x}, {hot_y}), refused");
+            return false;
+        }
+        let whole = Rect { x: 0, y: 0, width: gpu::CURSOR_SIZE, height: gpu::CURSOR_SIZE };
+        if gpu::transfer(self.page(), CURSOR_RESOURCE, whole, gpu::CURSOR_SIZE * 4).and_then(|n| self.command(n, gpu::HEADER)) != Some(gpu::OK_NODATA) {
+            println!("[gpu] the device refused the cursor's picture");
+            return false;
+        }
+        let shown = &self.shown[..(self.scanouts as usize).min(MONITORS_MAX)];
+        let Some(plane) = self.cursor.as_mut() else { return false };
+        plane.hot = Some((hot_x, hot_y));
+        plane.show(shown, true)
+    }
+
+    /// The arrow's tip at (x, y) of the screen's resource, shown or
+    /// hidden (k229-1, Cursor).
+    fn cursor_at(&mut self, x: u32, y: u32, visible: bool) -> bool {
+        let shown = &self.shown[..(self.scanouts as usize).min(MONITORS_MAX)];
+        let Some(plane) = self.cursor.as_mut() else { return false };
+        (plane.at, plane.shown) = ((x, y), visible);
+        plane.show(shown, false)
+    }
+
+    /// The cursor shown again, or hidden: the screen on or off (K244),
+    /// or the monitors laid out again.
+    fn cursor_again(&mut self, dark: bool) {
+        let shown = &self.shown[..(self.scanouts as usize).min(MONITORS_MAX)];
+        if let Some(plane) = self.cursor.as_mut() {
+            plane.dark = dark;
+            let _ = plane.show(shown, true);
+        }
+    }
+}
+
 /// What the flushes cost since the last report (`display bench`).
 #[derive(Default)]
 struct Costs {
@@ -307,6 +527,13 @@ struct Costs {
     joined: u64,
     nanoseconds: u64,
     longest: u64,
+    /// The cursor plane's (k229-1): Cursor records taken and the time
+    /// they took (queued, not waited for), and Shape records and theirs
+    /// (the picture copied to the host, waited for).
+    cursor_moves: u64,
+    cursor_nanoseconds: u64,
+    cursor_shapes: u64,
+    shape_nanoseconds: u64,
 }
 
 impl Costs {
@@ -322,13 +549,17 @@ impl Costs {
     fn print(&self, part: u32) {
         let batches = self.batches.max(1);
         println!(
-            "[gpu] bench part {part}: {} batches, {} rectangles, {} pixels copied to the host ({} joined into one a batch), {} us a batch, {} us the longest",
+            "[gpu] bench part {part}: {} batches, {} rectangles, {} pixels copied to the host ({} joined into one a batch), {} us a batch, {} us the longest; {} cursor moves, {} ns each; {} cursor pictures, {} us each",
             self.batches,
             self.rects,
             self.pixels,
             self.joined,
             self.nanoseconds / batches / 1000,
-            self.longest / 1000
+            self.longest / 1000,
+            self.cursor_moves,
+            self.cursor_nanoseconds / self.cursor_moves.max(1),
+            self.cursor_shapes,
+            self.shape_nanoseconds / self.cursor_shapes.max(1) / 1000
         );
     }
 }
@@ -337,7 +568,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let offset = (info.registers % taaj::page_size()) as usize;
     let mapped = taaj::memory_size(registers).unwrap_or(0);
     let size = info.registers_size.min(mapped.saturating_sub(offset as u64));
-    if !info.registers_in_memory() || size == 0 || info.dma_size < QUEUE_AREA + COMMAND_AREA + 4096 {
+    if !info.registers_in_memory() || size == 0 || info.dma_size < QUEUE_AREA + COMMAND_AREA + CURSOR_AREA + 4096 {
         return Err("no usable device description");
     }
     let bar = taaj::memory_map(registers, true).map_err(|_| "its registers cannot be mapped")?;
@@ -374,23 +605,82 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     // SAFETY: the DMA memory's last pages, mapped here.
     unsafe { memory.add(queue_at as usize).write_bytes(0, QUEUE_AREA as usize) };
     let wanted_queue = Wanted { index: 0, physical: info.dma_physical + queue_at, room: QUEUE_AREA as usize, vector: interrupt.filter(|_| info.msix).map(|_| 0) };
-    let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+    // The cursor queue (k229-1), below it: no interrupt vector - its
+    // commands are never waited for, only their slots taken back.
+    let cursor_queue_at = queue_at - CURSOR_QUEUE_AREA;
+    let cursor_commands_at = cursor_queue_at - CURSOR_COMMAND_AREA;
+    let image_at = cursor_commands_at - CURSOR_IMAGE_AREA;
+    // SAFETY: the cursor's queue, commands and picture, in the DMA
+    // memory's last pages before the control queue (`info.dma_size`
+    // checked above), mapped here.
+    unsafe { memory.add(image_at as usize).write_bytes(0, CURSOR_AREA as usize) };
+    let wanted_cursor = Wanted { index: 1, physical: info.dma_physical + cursor_queue_at, room: CURSOR_QUEUE_AREA as usize, vector: None };
+    let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
     // The EDID feature asked for (edid-2); `start` takes it only if
     // offered, so a device without it is set up exactly as before.
-    let accepted = modern::start(&mut modern::Pci(common), gpu::WANTED, &[wanted_queue], &mut given)?;
-    let notify = u64::from(given[0].notify_off) * u64::from(structures.notify_multiplier);
-    if u64::from(structures.notify.offset) + notify + 2 > size || notify + 2 > u64::from(structures.notify.length) {
-        return Err("its queue's notify register is outside the notify area");
-    }
-    // SAFETY: inside the BAR (just checked), 2-aligned.
-    let notify = unsafe { bar.add((u64::from(structures.notify.offset) + notify) as usize).cast::<u16>() };
+    // Both queues; a device that will not take the cursor queue is
+    // started again with the control queue alone, as before k229-1.
+    let (accepted, queues) = match modern::start(&mut modern::Pci(common), gpu::WANTED, &[wanted_queue, wanted_cursor], &mut given) {
+        Ok(accepted) => (accepted, 2),
+        Err(why) => {
+            println!("[gpu] no cursor queue ({why}): the control queue alone, the display draws the arrow");
+            // SAFETY: as above.
+            unsafe { memory.add(image_at as usize).write_bytes(0, CURSOR_AREA as usize) };
+            let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
+            (modern::start(&mut modern::Pci(common), gpu::WANTED, &[wanted_queue], &mut given[..1])?, 1)
+        }
+    };
+    let notify_at = |given: &Given| -> Result<*mut u16, &'static str> {
+        let notify = u64::from(given.notify_off) * u64::from(structures.notify_multiplier);
+        if u64::from(structures.notify.offset) + notify + 2 > size || notify + 2 > u64::from(structures.notify.length) {
+            return Err("its queue's notify register is outside the notify area");
+        }
+        // SAFETY: inside the BAR (just checked), 2-aligned.
+        Ok(unsafe { bar.add((u64::from(structures.notify.offset) + notify) as usize).cast::<u16>() })
+    };
+    let notify = notify_at(&given[0])?;
     // SAFETY: the queue's place in the DMA memory, zeroed above, at the
     // address the device was given.
     let queue = unsafe { Queue::new(memory.add(queue_at as usize), given[0].layout) };
+    let cursor = match (queues, notify_at(&given[1])) {
+        (2, Ok(cursor_notify)) => {
+            // SAFETY: the cursor queue's place, zeroed above, at the
+            // address the device was given.
+            let mut cursor_queue = unsafe { Queue::new(memory.add(cursor_queue_at as usize), given[1].layout) };
+            // Its answers raise no interrupt (on a pin they would share
+            // the control queue's): the slots are taken back by looking.
+            cursor_queue.quiet(true);
+            Some(Plane {
+                queue: cursor_queue,
+                notify: cursor_notify,
+                // SAFETY: the cursor's command page, inside the DMA memory.
+                commands: unsafe { memory.add(cursor_commands_at as usize) },
+                commands_physical: info.dma_physical + cursor_commands_at,
+                // SAFETY: the cursor's picture, inside the DMA memory,
+                // page-aligned (every area above is whole pages).
+                image: unsafe { memory.add(image_at as usize).cast::<u32>() },
+                image_physical: info.dma_physical + image_at,
+                next: 0,
+                in_flight: 0,
+                made: false,
+                hot: None,
+                at: (0, 0),
+                shown: false,
+                on: None,
+                dark: false,
+            })
+        }
+        (2, Err(why)) => {
+            println!("[gpu] no cursor plane: {why}");
+            None
+        }
+        _ => None,
+    };
     let commands_at = queue_at + QUEUE_AREA;
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
-    Ok((Gpu { queue, notify, interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid: accepted & gpu::FEATURE_EDID != 0 }, memory))
+    let edid = accepted & gpu::FEATURE_EDID != 0;
+    Ok((Gpu { queue, notify, interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None }, memory))
 }
 
 fn main() -> i64 {
@@ -518,7 +808,7 @@ fn main() -> i64 {
         }
         println!("[gpu] its screens' memory could not be used: one screen, in its DMA memory");
     }
-    let room = info.dma_size - QUEUE_AREA - COMMAND_AREA;
+    let room = info.dma_size - QUEUE_AREA - COMMAND_AREA - CURSOR_AREA;
     // The display's own size, else the monitor's (edid-2), else SIZES.
     let monitor = monitor_sizes(monitors[0].as_ref());
     let Some((width, height)) = gpu::mode_for_monitor(own.map(|r| (r.width, r.height)), monitor.preferred, &monitor.sizes[..monitor.count], &SIZES, room) else {
@@ -824,8 +1114,10 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
     } else {
         PinRetry::none()
     };
+    // Big enough for a cursor's picture (k229-1, Shape), the biggest
+    // message the display sends.
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
     loop {
-        let mut message = [0u8; FLUSH_SIZE * gpu::BATCH_MAX];
         let mut batch = Batch::default();
         let mut report = None;
         loop {
@@ -851,7 +1143,8 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                     continue;
                 }
             }
-            match taaj::receive(flushes, &mut message, &mut []) {
+            let mut handles = [0u64; 1];
+            match taaj::receive(flushes, &mut message, &mut handles) {
                 // The screen off or on (K244, power-2): every scanout
                 // showing the desktop shows no resource (resource 0) - the
                 // host's window, or a monitor, sees no picture - then
@@ -860,7 +1153,16 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                 // K232 the desktop may be on several.)
                 Ok((1, _)) => {
                     let on = message[0] == 1;
-                    if screen_power(&mut gpu, on) {
+                    // The cursor hidden with the screen, shown with it
+                    // (k229-1): the host keeps a scanout's cursor.
+                    if !on {
+                        gpu.cursor_again(true);
+                    }
+                    let powered = screen_power(&mut gpu, on);
+                    if on {
+                        gpu.cursor_again(false);
+                    }
+                    if powered {
                         println!("[gpu] the screen {}", if on { "on" } else { "off" });
                     } else {
                         println!("[gpu] the device refused to turn the screen {}", if on { "on" } else { "off" });
@@ -869,13 +1171,42 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                         batch.add(Rect { x: 0, y: 0, width, height });
                     }
                 }
-                Ok((n, _)) => {
+                Ok((n, got)) => {
+                    // Only a Hello brings a handle (k229-1).
+                    let mut handle = (got == 1).then_some(handles[0]);
                     let mut rects = message[..n - n % FLUSH_SIZE].chunks_exact(FLUSH_SIZE);
                     while let Some(one) = rects.next() {
                         let field = |n: usize| u32::from_le_bytes([one[4 * n], one[4 * n + 1], one[4 * n + 2], one[4 * n + 3]]);
                         if field(0) == REPORT {
                             report = Some(field(1));
                             continue;
+                        }
+                        // The cursor plane's (k229-1, idl/gpu.idl).
+                        if field(0) == gpu::MARK_HELLO {
+                            if let Some(answer) = handle.take() {
+                                gpu.hello(answer);
+                            }
+                            continue;
+                        }
+                        if field(0) == gpu::MARK_CURSOR {
+                            let start = taaj::monotonic_ns();
+                            if let Some(cursor) = protocols::gpu::Cursor::decode(one) {
+                                let _ = gpu.cursor_at(cursor.x, cursor.y, cursor.shown != 0);
+                            }
+                            costs.cursor_moves += 1;
+                            costs.cursor_nanoseconds += taaj::monotonic_ns() - start;
+                            continue;
+                        }
+                        if field(0) == gpu::MARK_SHAPE {
+                            // Its picture is the rest of the message.
+                            let start = taaj::monotonic_ns();
+                            let at = n - n % FLUSH_SIZE - (rects.len() + 1) * FLUSH_SIZE;
+                            if let Some(shape) = protocols::gpu::Shape::decode(&message[at..n]) {
+                                let _ = gpu.shape(&shape);
+                            }
+                            costs.cursor_shapes += 1;
+                            costs.shape_nanoseconds += taaj::monotonic_ns() - start;
+                            break;
                         }
                         if field(0) == LAYOUT {
                             // The monitors after it; what was waiting was
@@ -892,6 +1223,10 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                             match pieces.and_then(|(runs, room)| relayout(&mut gpu, runs, room, &monitors[..count])) {
                                 Some((w, h)) => {
                                     (width, height, stride) = (w, h, w * 4);
+                                    // The cursor where it was, on the
+                                    // new scanouts; the display sends
+                                    // its new place after the layout.
+                                    gpu.cursor_again(false);
                                     // Kept by init, for a driver started
                                     // again to show the same (desktop-8).
                                     let (bytes, n) = layout_bytes(b"layout", &monitors[..count]);
@@ -904,6 +1239,9 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                         let (x, y) = (field(0).min(width), field(1).min(height));
                         let (right, bottom) = (x.saturating_add(field(2)).min(width), y.saturating_add(field(3)).min(height));
                         batch.add(Rect { x, y, width: right - x, height: bottom - y });
+                    }
+                    if let Some(stray) = handle {
+                        let _ = taaj::close(stray);
                     }
                 }
                 Err(_) => {

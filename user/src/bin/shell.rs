@@ -1493,6 +1493,14 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
+                // The composition benchmark (k229-measure-1): each frame
+                // timed, the windows solid and translucent.
+                _ if rest.trim() == "bench compose" => match self.screen {
+                    Some(screen) => {
+                        let _ = taaj::send(screen, &[abi::display::BENCH, abi::display::BENCH_COMPOSE], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
                 // ... and key to screen: the next N keys, from their
                 // arrival at the display to their echo on the screen.
                 _ if rest.starts_with("keys ") => {
@@ -1684,7 +1692,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME, display theme light|dark, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),
