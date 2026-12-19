@@ -96,6 +96,12 @@ pub const DATA_RETRIES: u8 = 6;
 pub const FIRST_SEGMENTS: u32 = 10;
 /// How many pieces that arrived ahead of a gap are kept track of.
 const AHEAD: usize = 4;
+/// What arrives ahead of a gap grows a receive ring's memory to at most
+/// this many times the bytes held (K228).
+const AHEAD_GROWTH: usize = 4;
+/// A connection quiet this long, with nothing held either way, gives
+/// its rings' memory back (K228).
+const IDLE_SHRINK_MS: u64 = 1000;
 /// The window scale this side asks for (K35): its window read shifted
 /// left 7 - up to 8 MiB.
 pub const WINDOW_SCALE_OURS: u8 = 7;
@@ -181,7 +187,8 @@ pub struct Buffers {
     /// Written by the program, not yet acknowledged by the other side.
     pub send: usize,
     /// Arrived, not yet read by the program. (Also the largest window
-    /// ever offered: at most 65535.)
+    /// ever offered: with a window scale (K35) up to 1 MiB, the most a
+    /// receive ring is given; without one, 65535.)
     pub receive: usize,
 }
 
@@ -196,12 +203,20 @@ impl Default for Buffers {
 /// It holds up to `limit` bytes, but its memory starts small and is
 /// doubled only when more is held (K228): a connection that moves a few
 /// bytes costs a few KiB, and the zeroing of a big buffer is paid only by
-/// one that fills it.
+/// one that fills it. If the memory cannot be had, the ring stays the
+/// size it is - `limit` falls to it, and less is taken - rather than the
+/// service failing; `shrink` gives the memory back, and the limit with
+/// it, once the ring is empty.
 struct Ring {
     bytes: Box<[u8]>,
     start: usize,
     length: usize,
     limit: usize,
+    /// The limit it was made with.
+    wanted: usize,
+    /// Tests: growing fails, as when the memory cannot be had.
+    #[cfg(test)]
+    refuse_growth: bool,
 }
 
 /// A ring's memory to begin with (or its limit, if less).
@@ -210,7 +225,15 @@ const RING_FIRST: usize = 16 * 1024;
 impl Ring {
     fn new(size: usize) -> Ring {
         let limit = size.max(1);
-        Ring { bytes: vec![0u8; limit.min(RING_FIRST)].into_boxed_slice(), start: 0, length: 0, limit }
+        Ring {
+            bytes: vec![0u8; limit.min(RING_FIRST)].into_boxed_slice(),
+            start: 0,
+            length: 0,
+            limit,
+            wanted: limit,
+            #[cfg(test)]
+            refuse_growth: false,
+        }
     }
 
     fn free(&self) -> usize {
@@ -218,17 +241,32 @@ impl Ring {
     }
 
     /// Room in memory for `needed` bytes from the start: doubled until
-    /// there is, the bytes held moved to its beginning.
-    fn reserve(&mut self, needed: usize) {
+    /// there is, the bytes held moved to its beginning. Whether there is
+    /// - if the memory could not be had, the limit is now the memory
+    /// there is.
+    fn reserve(&mut self, needed: usize) -> bool {
         let size = self.bytes.len();
         if needed <= size {
-            return;
+            return true;
         }
         let mut grown = size;
         while grown < needed {
             grown = (grown * 2).min(self.limit);
+            if grown == self.limit {
+                break;
+            }
         }
-        let mut bytes = vec![0u8; grown].into_boxed_slice();
+        let mut memory: Vec<u8> = Vec::new();
+        #[cfg(test)]
+        let refused = self.refuse_growth;
+        #[cfg(not(test))]
+        let refused = false;
+        if grown < needed || refused || memory.try_reserve_exact(grown).is_err() {
+            self.limit = size.max(self.length);
+            return false;
+        }
+        memory.resize(grown, 0);
+        let mut bytes = memory.into_boxed_slice();
         // Everything that may hold data: what is held, and what was
         // written ahead of it (`write_ahead`), up to the old size.
         let first = size - self.start;
@@ -236,12 +274,27 @@ impl Ring {
         bytes[first..size].copy_from_slice(&self.bytes[..self.start]);
         self.bytes = bytes;
         self.start = 0;
+        true
+    }
+
+    /// An empty ring gives its memory back, down to RING_FIRST, and
+    /// takes its whole limit again.
+    fn shrink(&mut self) {
+        if self.length == 0 && self.bytes.len() > self.wanted.min(RING_FIRST) {
+            self.bytes = vec![0u8; self.wanted.min(RING_FIRST)].into_boxed_slice();
+            self.start = 0;
+        }
+        if self.length == 0 {
+            self.limit = self.wanted;
+        }
     }
 
     /// Adds as much of `data` as there is room for; how much.
     fn push(&mut self, data: &[u8]) -> usize {
-        let count = data.len().min(self.free());
-        self.reserve(self.length + count);
+        let mut count = data.len().min(self.free());
+        if !self.reserve(self.length + count) {
+            count = count.min(self.free());
+        }
         let size = self.bytes.len();
         let end = (self.start + self.length) % size;
         let first = count.min(size - end);
@@ -264,10 +317,9 @@ impl Ring {
     }
 
     /// Writes `data` where it will be once `offset` more bytes have
-    /// been added - without adding it yet. (It must fit: `offset +
-    /// data.len() <= free()`.)
+    /// been added - without adding it yet. (It must fit in the memory
+    /// there is: `room_ahead` says how much does.)
     fn write_ahead(&mut self, offset: usize, data: &[u8]) {
-        self.reserve(self.length + offset + data.len());
         let size = self.bytes.len();
         let at = (self.start + self.length + offset) % size;
         let first = data.len().min(size - at);
@@ -275,11 +327,21 @@ impl Ring {
         self.bytes[..data.len() - first].copy_from_slice(&data[first..]);
     }
 
+    /// How many bytes, `offset` past the end, `write_ahead` may put
+    /// there: what fits the memory there is, grown to `offset + count`
+    /// past the end only if `grow` - else (or if it cannot grow) what
+    /// fits the memory as it is.
+    fn room_ahead(&mut self, offset: usize, count: usize, grow: bool) -> usize {
+        let count = count.min(self.free().saturating_sub(offset));
+        if grow {
+            self.reserve(self.length + offset + count);
+        }
+        count.min(self.bytes.len().saturating_sub(self.length + offset))
+    }
+
     /// Adds `count` bytes that `write_ahead` put there.
     fn extend(&mut self, count: usize) {
-        let count = count.min(self.free());
-        self.reserve(self.length + count);
-        self.length += count;
+        self.length += count.min(self.bytes.len() - self.length);
     }
 
     fn consume(&mut self, count: usize) {
@@ -339,6 +401,9 @@ pub struct Connection {
     /// side's room) - and the size above which it grows slowly.
     congestion_window: u32,
     slow_start_until: u32,
+    /// Past slow start: bytes acknowledged since the window last grew
+    /// (K228, RFC 3465).
+    bytes_acknowledged: u32,
 
     /// How long an acknowledgment is waited for, as worked out from
     /// the smoothed time one took and how much that varies; and how
@@ -439,6 +504,7 @@ impl Connection {
             large: false,
             congestion_window: FIRST_SEGMENTS * u32::from(MSS_DEFAULT),
             slow_start_until: u32::MAX,
+            bytes_acknowledged: 0,
             rto: RTO_FIRST_MS,
             backoff: 0,
             smoothed: None,
@@ -647,7 +713,7 @@ impl Connection {
         let grown = self.receive_next.wrapping_add(self.window_offer()).wrapping_sub(self.offered);
         // (Negative while what was promised before is more than would be
         // offered now, K35: nothing new to say.)
-        if self.state != State::Closed && (grown as i32) > 0 && grown as usize >= usize::from(MSS_OURS).min(self.receive.limit / 2) {
+        if self.state != State::Closed && (grown as i32) > 0 && grown as usize >= usize::from(MSS_OURS).min(self.receive.wanted / 2) {
             self.acknowledgment_owed = true;
         }
     }
@@ -967,6 +1033,11 @@ impl Connection {
     /// The clock.
     pub fn tick(&mut self, now: u64) {
         self.clock = now;
+        // Quiet, nothing held: the rings' memory back (K228).
+        if now >= self.heard + IDLE_SHRINK_MS && self.send.length == 0 && self.receive.length == 0 && self.ahead_count == 0 && self.fin_ahead.is_none() {
+            self.send.shrink();
+            self.receive.shrink();
+        }
         // Keepalive (K35): quiet too long, with nothing on its way - a
         // probe; too many unanswered, and the other side is gone.
         if let (Some(keep), State::Established) = (self.keepalive, self.state) {
@@ -1014,6 +1085,7 @@ impl Connection {
             } else {
                 self.slow_start_until = self.half_of_what_was_on_its_way();
                 self.congestion_window = self.mss as u32;
+                self.bytes_acknowledged = 0;
             }
             // From the oldest unacknowledged number on (`poll` starts
             // the timer as it sends).
@@ -1125,12 +1197,24 @@ impl Connection {
         // which is the fast part), one segment more per round after.
         self.backoff = 0;
         let mss = self.mss as u32;
+        // Counted in bytes acknowledged (K228, RFC 3465's appropriate
+        // byte counting): an acknowledgment may cover many segments - a
+        // receiver that answers every second one, or a batch, or a
+        // segment the card cut up. In slow start, what it covers, up to
+        // two segments (L = 2); after it, one segment for each window's
+        // worth acknowledged, however many answers that took.
         let more = if data == 0 {
             0
         } else if self.congestion_window < self.slow_start_until {
-            (data as u32).min(mss)
+            (data as u32).min(2 * mss)
         } else {
-            (mss * mss / self.congestion_window).max(1)
+            self.bytes_acknowledged = self.bytes_acknowledged.saturating_add(data as u32);
+            if self.bytes_acknowledged >= self.congestion_window {
+                self.bytes_acknowledged -= self.congestion_window;
+                mss
+            } else {
+                0
+            }
         };
         self.congestion_window = (self.congestion_window + more).min(1 << 20);
         self.duplicates = 0;
@@ -1326,6 +1410,7 @@ impl Connection {
                     self.recovery = Some(self.unacknowledged);
                     self.slow_start_until = self.half_of_what_was_on_its_way();
                     self.congestion_window = self.slow_start_until;
+                    self.bytes_acknowledged = 0;
                 } else if self.duplicates > 3 && self.sack && self.recovery.and_then(|from| self.hole(from)).is_some_and(|(start, _)| self.lost(start)) {
                     self.resend_one = true;
                 }
@@ -1418,7 +1503,15 @@ impl Connection {
     /// Keeps `payload`, which starts at `sequence` - after a gap.
     fn keep_ahead(&mut self, sequence: u32, payload: &[u8], fin: bool) {
         let offset = sequence.wrapping_sub(self.receive_next) as usize;
-        let count = payload.len().min(self.receive.free().saturating_sub(offset));
+        // The memory grows for it only as far as AHEAD_GROWTH times what
+        // is really held - the bytes in order, those kept already and
+        // these (K228): one byte far ahead must not cost the whole
+        // buffer. Past that, only what fits the memory as it is; the
+        // rest is dropped, and will be sent again.
+        let held = self.receive.length + self.ahead[..self.ahead_count].iter().map(|&(from, to)| to.wrapping_sub(from) as usize).sum::<usize>();
+        let wanted = payload.len().min(self.receive.free().saturating_sub(offset));
+        let grow = self.receive.length + offset + wanted <= AHEAD_GROWTH * (held + wanted);
+        let count = self.receive.room_ahead(offset, wanted, grow);
         if fin && count == payload.len() {
             self.fin_ahead = Some(sequence.wrapping_add(count as u32));
         }
@@ -1510,9 +1603,12 @@ mod tests {
         ring.push(&start);
         ring.consume(4_000);
         let later = fresh(3_000);
+        assert_eq!(ring.room_ahead(40_000, 3_000, false), 0, "not past the memory there is, unless told to grow");
+        assert_eq!(ring.room_ahead(40_000, 3_000, true), 3_000);
         ring.write_ahead(40_000, &later);
         assert!(ring.bytes.len() >= 1_000 + 43_000);
         let gap = fresh(40_000);
+        assert_eq!(ring.room_ahead(0, 40_000, false), 40_000);
         ring.write_ahead(0, &gap);
         ring.extend(43_000);
         let mut out = vec![0u8; ring.length];
@@ -1894,6 +1990,101 @@ mod tests {
         b.segment(&made(A + 100_000, B + 1, ACK, 1000, b"zzz").segment(), 0);
         assert_eq!(b.readable(), 0);
         assert_eq!(drain(&mut b, 0).last().map(|one| one.out.acknowledgment), Some(A + 10));
+    }
+
+    /// K228: what arrives ahead of a gap grows the receive ring's
+    /// memory only in proportion to what is really held - one byte far
+    /// ahead costs nothing - while a real loss, with the window's worth
+    /// behind it, is still kept whole.
+    #[test]
+    fn data_far_ahead_does_not_pin_memory() {
+        let big = Buffers { send: 256 * 1024, receive: 256 * 1024 };
+        // With K35's window scale: a window of 256 KiB offered.
+        let mut a = Connection::connect(A, big);
+        let syn = drain(&mut a, 0);
+        let mut b = Connection::accept(B, &syn[0].segment(), big);
+        settle(&mut a, &mut b, 0);
+        assert!(b.window_offer() > 250_000);
+        b.timestamps = false;
+        b.sack = false;
+        // One byte at the far end of the window: not kept, no memory.
+        deliver(&mut b, &[made(A + 1 + 255_000, B + 1, ACK, 1000, b"x")], 1);
+        assert_eq!(b.receive.bytes.len(), RING_FIRST);
+        assert_eq!(b.ahead_count, 0, "dropped: it will be sent again");
+        assert_eq!(drain(&mut b, 1).last().map(|one| one.out.acknowledgment), Some(A + 1));
+        // A segment lost, and 40 behind it (58 KiB, past the first
+        // memory): all kept, the memory grown for them.
+        let data = pattern(41 * 1460, 9);
+        for k in 1..41 {
+            let piece = &data[k * 1460..(k + 1) * 1460];
+            deliver(&mut b, &[made(A + 1 + (k * 1460) as u32, B + 1, ACK, 1000, piece)], 2);
+        }
+        assert_eq!(b.ahead_count, 1);
+        assert!(b.receive.bytes.len() >= 41 * 1460);
+        deliver(&mut b, &[made(A + 1, B + 1, ACK, 1000, &data[..1460])], 3);
+        assert_eq!(read_all(&mut b), data);
+        // Quiet for a while, nothing held: the memory given back.
+        b.tick(3 + IDLE_SHRINK_MS - 1);
+        assert!(b.receive.bytes.len() > RING_FIRST, "not before it has been quiet");
+        b.tick(3 + IDLE_SHRINK_MS);
+        assert_eq!(b.receive.bytes.len(), RING_FIRST);
+    }
+
+    /// K228: memory that cannot be had is not the end of the service:
+    /// the ring takes what fits the memory it has, the rest is sent
+    /// again, and once it is empty and quiet it may grow again.
+    #[test]
+    fn a_ring_that_cannot_grow_takes_less_and_recovers() {
+        let big = Buffers { send: 256 * 1024, receive: 256 * 1024 };
+        let (_, mut b) = pair_from(A, B, big, big);
+        b.receive.refuse_growth = true;
+        let data = pattern(20 * 1460, 4);
+        for k in 0..20 {
+            deliver(&mut b, &[made(A + 1 + (k * 1460) as u32, B + 1, ACK, 1000, &data[k * 1460..(k + 1) * 1460])], 1);
+        }
+        assert_eq!(b.readable(), RING_FIRST, "what fits the memory it has");
+        assert_eq!(b.receive.limit, RING_FIRST);
+        assert_eq!(read_all(&mut b), data[..RING_FIRST]);
+        b.receive.refuse_growth = false;
+        b.tick(1 + IDLE_SHRINK_MS);
+        assert_eq!(b.receive.limit, 256 * 1024, "its whole limit again");
+        let rest = &data[RING_FIRST..];
+        deliver(&mut b, &[made(A + 1 + RING_FIRST as u32, B + 1, ACK, 1000, rest)], 2000);
+        assert_eq!(read_all(&mut b), rest);
+    }
+
+    /// K228: the congestion window grows by the bytes an
+    /// acknowledgment covers (RFC 3465): in slow start up to two
+    /// segments an answer; after it, one segment a window acknowledged,
+    /// in one answer or in many.
+    #[test]
+    fn the_window_grows_by_the_bytes_acknowledged() {
+        let big = Buffers { send: 200_000, receive: 200_000 };
+        let (mut a, mut b) = pair_from(A, B, big, big);
+        let mss = 1460u32;
+        assert_eq!(a.congestion_window, 10 * mss);
+        a.write(&pattern(60 * mss as usize, 1));
+        let sent = drain(&mut a, 0);
+        assert_eq!(sent.len(), 10, "the first window");
+        // One answer to two segments: two segments more.
+        deliver(&mut b, &sent[..2], 1);
+        deliver(&mut a, &drain(&mut b, 1), 1);
+        assert_eq!(a.congestion_window, 12 * mss);
+        // One answer to the other eight: still two (L = 2), not eight.
+        deliver(&mut b, &sent[2..], 2);
+        deliver(&mut a, &drain(&mut b, 2), 2);
+        assert_eq!(a.congestion_window, 14 * mss);
+        // Past slow start: a whole window acknowledged, in two answers,
+        // is one segment more - half of it is none.
+        a.slow_start_until = 0;
+        let sent = drain(&mut a, 3);
+        assert_eq!(sent.len(), 14);
+        deliver(&mut b, &sent[..7], 4);
+        deliver(&mut a, &drain(&mut b, 4), 4);
+        assert_eq!(a.congestion_window, 14 * mss, "half a window: not yet");
+        deliver(&mut b, &sent[7..], 5);
+        deliver(&mut a, &drain(&mut b, 5), 5);
+        assert_eq!(a.congestion_window, 15 * mss);
     }
 
     #[test]
