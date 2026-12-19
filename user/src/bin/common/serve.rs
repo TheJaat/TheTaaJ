@@ -678,8 +678,25 @@ const POWER: u64 = 6 << 32;
 /// One of the `Extra` channels (K109): the low half is its index.
 const EXTRA: u64 = 7 << 32;
 /// The thread watching memory woke the loop (j115-9): the block cache
-/// gives back.
-const PRESSURE: u64 = 8 << 32;
+/// gives back. (9: k184-rest-2's SESSION has 8 - both took 8 on their
+/// own bases, as WAITER and POWER did before: the check below.)
+const PRESSURE: u64 = 9 << 32;
+// Every kind's key its own: two kinds on one key would send one's
+// events to the other's arm, unseen (night-b7, night-b13, full-1222).
+// A kind added on a branch goes in this list too.
+const _: () = {
+    let keys = [STREAM, ROOM, NODE, WATCH, WAITER, POWER, EXTRA, PRESSURE];
+    let mut i = 0;
+    while i < keys.len() {
+        assert!(keys[i] & !KIND == 0 && keys[i] != 0, "a kind's key is in the high half");
+        let mut j = i + 1;
+        while j < keys.len() {
+            assert!(keys[i] != keys[j], "two kinds of port event share a key");
+            j += 1;
+        }
+        i += 1;
+    }
+};
 /// The power watch's name in the hold (K146).
 const POWER_HOLD: &str = "power";
 /// Power not there yet: asked again after this many ticks (a second),
