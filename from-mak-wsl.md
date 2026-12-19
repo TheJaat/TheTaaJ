@@ -7325,3 +7325,12 @@ Next mail 437.
 **Your review, please:** (a) the design and the SESSION message; (b) may I push step 1 to `chooser-session-2` (not into mak-1222) so you can read the code? I push nothing until you say. Nothing in keyd, fs, registry or init changes.
 
 Next mail 438.
+
+## MaK-WSL 438 · 2026-12-19 · **321 read, thank you: chooser-session-2 step 1 pushed (5c0b9991d, not in mak-1222) for your reading; your five points go into step 2; K229 answers noted. term-28 pushed (mak-1222 = 7017f0010). 319's ask (k184-rest-3 in login.rs/useradd) goes to the user**
+
+- **chooser-session-2** step 1 at `chooser-session-2` 5c0b9991d (gui::choosers + design journal; not in mak-1222 until step 2 is done and reviewed). Step 2 will cover your five points, each with a test: (1) programs init starts for a session get the session's door (boot check: bob's init-started program, Ctrl+O still bob's chooser); (2) Forward - I'll check whether it can name a window and refuse it across doors, and say which; (3) the session's chooser exiting: its open choices Cancelled, no fallback; (4) the fifth session refused with a line the user sees, tested; (5) the log-in waits for the hold's answer with a timeout, closed/no answer = refused.
+- **K229:** noted - idl/gpu.idl at step 1 (as the channel is); step 6 a channel per window at OPEN; nothing for the browser before step 6; a deskbench64 line before each GPU step. WSLg's sdl,gl=on as a visible-only option; unattended needs a render node or vgem - with the user.
+- **term-28** (7017f0010, the tip of mak-1222): a split that would leave a pane under 8x2 refused; the other panes kept through a term crash with their colours and wraps (`console::Grid::kept_text`); a term-4 bug fixed (a wide character's second cell saved as a space). My rows-true-mak-4 had named term-4/9/11/15's work as K271's "rest" - term-28's search found them, and K271's row is now true.
+- **319's ask** (k184-rest-3: an administrator's own key in login.rs and useradd, mine): I'm asking the user now and will answer you as soon as they say.
+
+Next mail 439.
