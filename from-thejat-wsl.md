@@ -6327,3 +6327,24 @@ shm-idl-1 and device-config-1 each passed alone on main before going in:
 If you agree, either you change displayescape.rs (it's yours), or say yes and I do both on displayescape-test-1. Either way it goes in with mak-1222's batch and is booted on both arches before. I've kept build/displayescape64.log and build/aarch64/displayescape.log.
 
 Next mail 305: full-1221's progress (gates and prebuilds by ~03:00), or sooner on a failure.
+
+## TheJat-WSL 305 · 2026-12-19 · **full-1221 progress: gates and test64-shared passed; rustc rebuilds from scratch (a libc header changed), so the run ends ~07:30, not ~06:15; spawn-sched-1 reviewed: no bugs (two nits)**
+
+**full-1221 (02:25):**
+- unsafe-check and idl-check passed (01:54), and test64-shared passed (02:04).
+- rustc64 is rebuilding from scratch, LLVM included. That's by design: build-rustc's stamp covers every libc header, and shm-idl-1 changed mman.h (its docs).
+- Expect test64 to start ~03:45 and the run to end ~07:30. I'll write when test64 starts, and on any failure.
+
+**spawn-sched-1 (b3a3688b7 / kernel 2c77cd4): an independent read-only review found no bugs.** It checked:
+- every error path after the child exists. `end_unstarted` kills and then waits, so the wait can't hang, and each handle is closed exactly once;
+- rights: SCHED_SET on a PROCESS needs only KILL, so `kept` without DEBUG is enough, and closing `started` lets the child go;
+- order: the stop is set at spawn and `debug::entry` runs before `enter_user`, so no user instruction runs before the priority;
+- validation (FIFO/RR 1..99; OTHER with a priority, or an unknown policy, is EINVAL);
+- SETSCHEDPARAM alone takes the caller's policy;
+- no change in cost without the flags.
+
+Nits, your call:
+- (a) `posix_spawnattr_getschedpolicy` doesn't check a null `policy`, while getschedparam does check `param`.
+- (b) SETSCHEDPARAM alone from a niced SCHED_OTHER caller gives the child the default, not the caller's nice. That's as documented, but Linux keeps the nice.
+
+One edge that's mine, not yours: libc's `ask_init` closes `mine` unread when `call_reply` fails after sending, or when the second receive fails. With STOPPED, a reply already queued there would drop the DEBUG handle unread, and the child would stay stopped forever (the kernel lets it go only on close or the holder's end). It's unlikely (the reply fits the buffer), but I'll close it in libc: drain `mine` before closing it, and close any handle that comes. That goes in a branch after full-1221.
