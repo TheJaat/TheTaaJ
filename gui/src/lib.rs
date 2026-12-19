@@ -36,6 +36,7 @@ pub mod animation;
 pub mod calc;
 pub mod canvas;
 pub mod chooser;
+pub mod choosers;
 pub mod desktop;
 pub mod drag;
 pub mod escape;

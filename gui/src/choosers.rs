@@ -1,0 +1,405 @@
+//! One file chooser per session (K279, chooser-session-2): which chooser
+//! a window's `Request::Choose` goes to, decided here and tested on the
+//! host. The display keeps one `Routes` and asks it at every step of a
+//! choice; it never decides by who logged in last.
+//!
+//! **Why.** chooser-session-1 kept the one machine-wide chooser to the
+//! view of "who is at the keyboard" - a file the log-in writes, the last
+//! session to start. With two sessions at once that over-granted: a user
+//! logged in, then an administrator, and the user's still-open programs
+//! chose through the whole disk.
+//!
+//! **What proves a window's session: the door it was opened through.**
+//! A user's session is given its own `windows` (a channel the log-in
+//! makes, handed by the registry's Give in place of the machine's), whose
+//! receiving end - the session's *door* - the display holds and waits on
+//! as it does on the machine's. A window opened through a session's door
+//! is that session's for its whole life: the tag is the display's, taken
+//! from the channel the OPEN came on, never from anything the program
+//! says. A program cannot open a window through another session's door
+//! (it has no copy of it), nor through the machine's (a user's session
+//! has no `windows` but its own).
+//!
+//! **What a session is to the display:** its door, the sending end of
+//! its own chooser's requests (a `chooser` process the log-in started
+//! with that session's `files` - its view, nothing else), and its *hold*:
+//! a channel end the log-in keeps for the session's life, so the other
+//! end closing says the session ended - even if the log-in crashed.
+//! Registered by the log-in on the machine's door; refused on a session's
+//! door, so a user cannot register a session of their own (or nest one).
+//!
+//! **When a session ends** (its hold closed): every choice of its windows
+//! not yet answered is answered `Cancelled` and its channel closed (the
+//! chooser gives up, a `NAME.saving` is removed) - nothing is handed out
+//! after the end. Its windows may stay open (a program that outlives its
+//! session), but a choice from them is refused from then on: `Ended`,
+//! never the machine's chooser.
+//!
+//! **A window whose session is not known** - one a display started again
+//! brought back from the hold (K204) without a session with it - is
+//! refused too (`Unknown`): failing closed, never falling back to the
+//! machine's chooser, which has the whole disk.
+//!
+//! The machine's door (the registry's `windows`: init's programs, the
+//! administrator's session, which has every name) keeps the machine's
+//! chooser, with the whole disk, as before.
+
+use alloc::vec::Vec;
+
+use crate::desktop::Id;
+
+/// A session's number in the display, from 1; never used again.
+pub type SessionId = u32;
+
+/// Sessions registered at once, at most: each adds two waits (its door
+/// and its hold) to the display's list.
+pub const SESSIONS_MAX: usize = 4;
+
+/// Where a window was opened, as the display saw it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Door {
+    /// The machine's door: init's programs, an administrator's session.
+    Machine,
+    /// A session's own door.
+    Session(SessionId),
+}
+
+/// Why a choice is not passed to any chooser.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// The window's session has ended.
+    Ended,
+    /// The window's session is not known (brought back after a restart
+    /// with nothing saying whose it is, or never seen opening).
+    Unknown,
+    /// The machine has no chooser.
+    NoChooser,
+}
+
+/// Which chooser a window's choice goes to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Route<H> {
+    /// The machine's chooser (the whole disk), if there is one.
+    Machine(H),
+    /// The chooser of the window's own session.
+    Session { session: SessionId, chooser: H },
+    Refused(Refusal),
+}
+
+/// Why a session was not registered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotRegistered {
+    /// It came through a session's door, not the machine's.
+    FromSession,
+    /// SESSIONS_MAX are registered.
+    Full,
+    /// One of its handles is another session's already: two sessions
+    /// never share a door, a chooser or a hold.
+    Shared,
+}
+
+/// A session, as the display holds it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Session<H> {
+    pub id: SessionId,
+    /// Its windows' door (receiving end).
+    pub door: H,
+    /// Its chooser's requests (sending end).
+    pub chooser: H,
+    /// Closed by the other side when the session ends.
+    pub hold: H,
+}
+
+/// A choice passed to a chooser and not over yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Pending {
+    window: Id,
+    door: Door,
+}
+
+/// The display's routing of choices.
+pub struct Routes<H> {
+    machine: Option<H>,
+    sessions: Vec<Session<H>>,
+    /// Sessions that ended (their windows are refused).
+    ended: Vec<SessionId>,
+    /// The door each window came through. A window not here is not
+    /// known.
+    windows: Vec<(Id, Door)>,
+    pending: Vec<Pending>,
+    next: SessionId,
+}
+
+impl<H: Copy + Eq> Routes<H> {
+    /// The machine's chooser's requests, if there is one (startup handle
+    /// 11).
+    pub fn new(machine: Option<H>) -> Routes<H> {
+        Routes { machine, sessions: Vec::new(), ended: Vec::new(), windows: Vec::new(), pending: Vec::new(), next: 1 }
+    }
+
+    /// The sessions registered and not ended.
+    pub fn sessions(&self) -> &[Session<H>] {
+        &self.sessions
+    }
+
+    /// A session registered: its door, its chooser, its hold - sent on
+    /// `came_through`, which must be the machine's door.
+    pub fn register(&mut self, came_through: Door, door: H, chooser: H, hold: H) -> Result<SessionId, NotRegistered> {
+        if came_through != Door::Machine {
+            return Err(NotRegistered::FromSession);
+        }
+        if self.sessions.len() >= SESSIONS_MAX {
+            return Err(NotRegistered::Full);
+        }
+        let mine = [door, chooser, hold];
+        let distinct = mine.iter().enumerate().all(|(at, h)| !mine[..at].contains(h));
+        let taken = self.sessions.iter().any(|s| [s.door, s.chooser, s.hold].iter().any(|h| mine.contains(h))) || self.machine.is_some_and(|m| mine.contains(&m));
+        if !distinct || taken {
+            return Err(NotRegistered::Shared);
+        }
+        let id = self.next;
+        self.next += 1;
+        self.sessions.push(Session { id, door, chooser, hold });
+        Ok(id)
+    }
+
+    /// Which door a handle the display waits on is: a session's.
+    pub fn door_of(&self, door: H) -> Option<SessionId> {
+        self.sessions.iter().find(|s| s.door == door).map(|s| s.id)
+    }
+
+    /// Which session a hold is.
+    pub fn hold_of(&self, hold: H) -> Option<SessionId> {
+        self.sessions.iter().find(|s| s.hold == hold).map(|s| s.id)
+    }
+
+    /// A window opened through `door` (or brought back from the hold
+    /// with the door it was kept with).
+    pub fn opened(&mut self, window: Id, door: Door) {
+        self.windows.retain(|&(w, _)| w != window);
+        // A session's door that is not live is not a door to open by.
+        if let Door::Session(s) = door {
+            if !self.sessions.iter().any(|x| x.id == s) {
+                return;
+            }
+        }
+        self.windows.push((window, door));
+    }
+
+    /// The door a window came through, if known: kept with the window
+    /// when the display keeps it (K204).
+    pub fn door(&self, window: Id) -> Option<Door> {
+        self.windows.iter().find(|&&(w, _)| w == window).map(|&(_, d)| d)
+    }
+
+    /// A window closed: forgotten, with a choice it had.
+    pub fn closed(&mut self, window: Id) {
+        self.windows.retain(|&(w, _)| w != window);
+        self.pending.retain(|p| p.window != window);
+    }
+
+    /// Where `window`'s choice would go now.
+    pub fn route(&self, window: Id) -> Route<H> {
+        match self.door(window) {
+            None => Route::Refused(Refusal::Unknown),
+            Some(Door::Machine) => match self.machine {
+                Some(chooser) => Route::Machine(chooser),
+                None => Route::Refused(Refusal::NoChooser),
+            },
+            Some(Door::Session(id)) => match self.sessions.iter().find(|s| s.id == id) {
+                Some(session) => Route::Session { session: id, chooser: session.chooser },
+                None if self.ended.contains(&id) => Route::Refused(Refusal::Ended),
+                None => Route::Refused(Refusal::Unknown),
+            },
+        }
+    }
+
+    /// `window`'s choice begun: where it goes, now pending - or refused.
+    pub fn begin(&mut self, window: Id) -> Route<H> {
+        let route = self.route(window);
+        if let (Route::Machine(_) | Route::Session { .. }, Some(door)) = (route, self.door(window)) {
+            self.pending.retain(|p| p.window != window);
+            self.pending.push(Pending { window, door });
+        }
+        route
+    }
+
+    /// A chooser answered `window`'s choice: true if what it sends may
+    /// be handed to the window - its choice is pending and its session
+    /// is live. False: the file that came with it is closed, not given.
+    pub fn deliver(&self, window: Id) -> bool {
+        let Some(pending) = self.pending.iter().find(|p| p.window == window) else { return false };
+        // The window still came through the door the choice was routed by.
+        self.door(window) == Some(pending.door)
+            && match pending.door {
+                Door::Machine => true,
+                Door::Session(id) => self.sessions.iter().any(|s| s.id == id),
+            }
+    }
+
+    /// `window`'s choice over (answered and done, given up, refused).
+    pub fn over(&mut self, window: Id) {
+        self.pending.retain(|p| p.window != window);
+    }
+
+    /// A session ended (its hold closed): no longer registered, its
+    /// windows refused from now on. Returns its handles, for the display
+    /// to close, and the windows whose choices were pending - each to be
+    /// answered `Cancelled`, its channel told ABANDONED and closed.
+    pub fn end(&mut self, id: SessionId) -> Option<(Session<H>, Vec<Id>)> {
+        let at = self.sessions.iter().position(|s| s.id == id)?;
+        let session = self.sessions.remove(at);
+        self.ended.push(id);
+        let mut cancelled = Vec::new();
+        self.pending.retain(|p| {
+            let mine = p.door == Door::Session(id);
+            if mine {
+                cancelled.push(p.window);
+            }
+            !mine
+        });
+        Some((session, cancelled))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    // Handles as numbers: the machine's chooser 11; session A's door,
+    // chooser and hold 20, 21, 22; session B's 30, 31, 32.
+    const MACHINE: u64 = 11;
+
+    fn two_sessions() -> (Routes<u64>, SessionId, SessionId) {
+        let mut routes = Routes::new(Some(MACHINE));
+        let a = routes.register(Door::Machine, 20, 21, 22).unwrap();
+        let b = routes.register(Door::Machine, 30, 31, 32).unwrap();
+        (routes, a, b)
+    }
+
+    #[test]
+    fn a_window_of_a_session_is_served_by_that_sessions_chooser_only() {
+        let (mut routes, a, b) = two_sessions();
+        assert_eq!(routes.door_of(20), Some(a));
+        assert_eq!(routes.door_of(30), Some(b));
+        routes.opened(1, Door::Session(a));
+        routes.opened(2, Door::Session(b));
+        routes.opened(3, Door::Machine);
+        assert_eq!(routes.route(1), Route::Session { session: a, chooser: 21 });
+        assert_eq!(routes.route(2), Route::Session { session: b, chooser: 31 });
+        assert_eq!(routes.route(3), Route::Machine(MACHINE));
+        // Never another's: A's window gets neither B's chooser nor the machine's.
+        for w in [1, 2] {
+            let Route::Session { chooser, .. } = routes.route(w) else { panic!("window {w}: {:?}", routes.route(w)) };
+            assert_ne!(chooser, MACHINE);
+        }
+    }
+
+    /// The over-grant of chooser-session-1: a user logs in, then an
+    /// administrator. The user's open window must keep the user's
+    /// chooser - the administrator's log-in changes nothing for it.
+    #[test]
+    fn a_later_administrators_log_in_does_not_widen_a_users_open_chooser() {
+        let mut routes = Routes::new(Some(MACHINE));
+        let user = routes.register(Door::Machine, 20, 21, 22).unwrap();
+        routes.opened(1, Door::Session(user));
+        assert_eq!(routes.begin(1), Route::Session { session: user, chooser: 21 });
+        // The administrator logs in: their session has every name, so its
+        // windows come through the machine's door (chooser 11, the whole
+        // disk); a session of theirs registered too changes nothing.
+        let admin = routes.register(Door::Machine, 40, 41, 42).unwrap();
+        routes.opened(5, Door::Machine);
+        routes.opened(6, Door::Session(admin));
+        assert_eq!(routes.route(1), Route::Session { session: user, chooser: 21 }, "the user's window must keep the user's chooser");
+        assert!(routes.deliver(1));
+        routes.over(1);
+        assert_eq!(routes.begin(1), Route::Session { session: user, chooser: 21 });
+        assert_eq!(routes.route(5), Route::Machine(MACHINE));
+        assert_eq!(routes.route(6), Route::Session { session: admin, chooser: 41 });
+        // And after the administrator's session ends, still the user's.
+        routes.end(admin).unwrap();
+        assert_eq!(routes.route(1), Route::Session { session: user, chooser: 21 });
+    }
+
+    #[test]
+    fn a_window_whose_session_ended_gets_nothing() {
+        let (mut routes, a, b) = two_sessions();
+        routes.opened(1, Door::Session(a));
+        routes.opened(2, Door::Session(b));
+        assert!(matches!(routes.begin(1), Route::Session { .. }));
+        assert!(matches!(routes.begin(2), Route::Session { .. }));
+        assert_eq!(routes.hold_of(22), Some(a));
+        let (session, cancelled) = routes.end(a).unwrap();
+        assert_eq!(session, Session { id: a, door: 20, chooser: 21, hold: 22 });
+        // Its open choice is answered Cancelled; an answer that comes
+        // after anyway is not handed out.
+        assert_eq!(cancelled, vec![1]);
+        assert!(!routes.deliver(1));
+        // A new choice from its window: refused, never the machine's.
+        assert_eq!(routes.begin(1), Route::Refused(Refusal::Ended));
+        assert!(!routes.deliver(1));
+        // Its door is no door now: a window "opened" through it is not known.
+        assert_eq!(routes.door_of(20), None);
+        routes.opened(9, Door::Session(a));
+        assert_eq!(routes.route(9), Route::Refused(Refusal::Unknown));
+        // B is untouched: its choice still pending and deliverable.
+        assert!(routes.deliver(2));
+        assert_eq!(routes.route(2), Route::Session { session: b, chooser: 31 });
+        // Ending twice does nothing.
+        assert!(routes.end(a).is_none());
+    }
+
+    #[test]
+    fn two_choosers_never_share_state() {
+        let (mut routes, a, b) = two_sessions();
+        // No handle of one session is another's, nor the machine's.
+        assert_eq!(routes.register(Door::Machine, 50, 21, 52), Err(NotRegistered::Shared));
+        assert_eq!(routes.register(Door::Machine, 50, MACHINE, 52), Err(NotRegistered::Shared));
+        assert_eq!(routes.register(Door::Machine, 50, 50, 52), Err(NotRegistered::Shared));
+        assert_eq!(routes.register(Door::Machine, 30, 51, 52), Err(NotRegistered::Shared));
+        // Each session's pending choices are its own: ending A ends only A's.
+        routes.opened(1, Door::Session(a));
+        routes.opened(2, Door::Session(b));
+        routes.begin(1);
+        routes.begin(2);
+        let (_, cancelled) = routes.end(b).unwrap();
+        assert_eq!(cancelled, vec![2]);
+        assert!(routes.deliver(1));
+        // Session numbers are never used again: a new session is not the
+        // ended one, and B's windows do not become its.
+        let c = routes.register(Door::Machine, 30, 31, 32).unwrap();
+        assert_ne!(c, b);
+        assert_eq!(routes.route(2), Route::Refused(Refusal::Ended));
+    }
+
+    #[test]
+    fn a_session_is_registered_only_through_the_machines_door() {
+        let (mut routes, a, _) = two_sessions();
+        assert_eq!(routes.register(Door::Session(a), 60, 61, 62), Err(NotRegistered::FromSession));
+        routes.register(Door::Machine, 60, 61, 62).unwrap();
+        routes.register(Door::Machine, 70, 71, 72).unwrap();
+        assert_eq!(routes.register(Door::Machine, 80, 81, 82), Err(NotRegistered::Full));
+    }
+
+    #[test]
+    fn a_window_not_known_is_refused_not_given_the_machines_chooser() {
+        let (mut routes, a, _) = two_sessions();
+        // Brought back after a restart with nothing saying whose it is.
+        assert_eq!(routes.route(7), Route::Refused(Refusal::Unknown));
+        assert_eq!(routes.begin(7), Route::Refused(Refusal::Unknown));
+        assert!(!routes.deliver(7));
+        // Closed and its number given to a machine window: the old tag is gone.
+        routes.opened(8, Door::Session(a));
+        routes.begin(8);
+        routes.closed(8);
+        assert!(!routes.deliver(8));
+        routes.opened(8, Door::Machine);
+        assert_eq!(routes.route(8), Route::Machine(MACHINE));
+        assert!(!routes.deliver(8), "the closed window's choice is not the new one's");
+        // No machine chooser: refused, not anything else.
+        let mut none: Routes<u64> = Routes::new(None);
+        none.opened(1, Door::Machine);
+        assert_eq!(none.route(1), Route::Refused(Refusal::NoChooser));
+    }
+}
