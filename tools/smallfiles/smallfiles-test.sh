@@ -17,6 +17,9 @@
 #    with no disk and no messages.
 #
 # QUICK=1: only the PC, only 1000 files - for trying a change.
+# SIZES="...": the file sizes, in bytes (default 0 100 4096) - e.g. a
+# file of 32 KiB, past a message, to time READ_INTO and WRITE_FROM
+# (fs-copy-1).
 # TIMES=1: `etc/fs-times` on the disks, so the file service says where
 # each kind of request's time goes (smallfiles-2); the lines in the summary.
 # NODEFER=1: `etc/fs-no-defer` on the disks, so a file made by OPEN is
@@ -65,7 +68,7 @@ disk() { # disk FILE PROGRAM: 65536 blocks of 4 KiB, the program in /bin
 }
 runs() { # runs COUNT...: the keys for every size at those counts
     for count in "$@"; do
-        for size in 0 100 4096; do
+        for size in $SIZES; do
             printf '%s ret ~~ ~~ ~~ ~~ ~~ ' "$(keys "with files fsbench small $size $count")"
         done
     done
@@ -75,6 +78,7 @@ runs() { # runs COUNT...: the keys for every size at those counts
 echo "J115: small files on TheTaaJ (x86-64, then AArch64 emulated), on Linux's ext4, and on the host (logs: $WORK)..."
 disk "$WORK/disk.x86_64" "$FSBENCH"
 QUICK=${QUICK:-}
+SIZES=${SIZES:-0 100 4096}
 X86_COUNTS=$([ -n "$QUICK" ] && echo 1000 || echo "1000 10000")
 ARCHES=$([ -n "$QUICK" ] && echo x86_64 || echo "x86_64 aarch64")
 # shellcheck disable=SC2086 # the counts are words
@@ -95,7 +99,7 @@ done
 counts_of() { [ "$1" = x86_64 ] && echo "$X86_COUNTS" || echo 1000; }
 for arch in $ARCHES; do
     for count in $(counts_of $arch); do
-        for size in 0 100 4096; do
+        for size in $SIZES; do
             grep -aEq "fsbench: small $size B x $count: made [0-9.]+ us, looked up [0-9.]+ us, read [0-9.]+ us, removed [0-9.]+ us each; made by name [0-9.]+ us each" "$WORK/$arch.log.text" \
                 || fail "$arch: no \"fsbench: small $size B x $count\""
         done
@@ -124,7 +128,7 @@ row() { # row LABEL FILE COUNT SIZE PATTERN-PREFIX
     echo "| $1 | $3 | $4 | $made | $looked | $read | $removed |" >> "$SUMMARY"
 }
 for count in 1000 10000; do
-    for size in 0 100 4096; do
+    for size in $SIZES; do
         row "TheTaaJ, TaajFS (PC, ${TAAJ_ACCEL:-tcg})" "$WORK/x86_64.log.text" $count $size "fsbench: small $size B x $count: made"
         [ -n "$LINUX" ] && row "Linux, ext4, fsync each" "$LINUX" $count $size "smallfiles: small $size B x $count (sync)"
         [ -n "$LINUX" ] && row "Linux, ext4, no fsync" "$LINUX" $count $size "smallfiles: small $size B x $count (nosync)"
