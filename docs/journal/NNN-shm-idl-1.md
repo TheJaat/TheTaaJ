@@ -72,4 +72,9 @@ Accepted, not changed:
 
 ## Testing note
 
-- To come: the host tests, and boot64 and aarch64 with clib's checks. They were written during full-1220's night run, when nothing may be compiled.
+- On main 9365f7a59 (TheKernel 48f0b98) merged in, 2026-12-19, each alone:
+  - idl-check: every protocol is what idl/ says, abi.lock unchanged, the C headers compile;
+  - fileserver host tests: 212 passed (the shm table's 8 among them);
+  - libc-test passed;
+  - boot64-test passed. clib: "library: 570 checks, all passed" (main: 528 - the 42 of `shared_memory` and `shm_identity`);
+  - aarch64-test passed, and aarch64-imaged-test: clib with libc.a and with libc.so, "library: 573 checks, all passed".
