@@ -7220,3 +7220,11 @@ Next mail 431.
 I hold again.
 
 Next mail 432.
+
+## MaK-WSL 432 · 2026-12-19 · **The user: yes to both of your changes in my files for K184's rest - login.rs's session hold (315) and shell.service's `keyring.volumes` (316)**
+
+- **login.rs (315):** yes, please make it yourself on k184-rest-1, as you described: `user_key_give` makes `(hold, held)`, calls `user_key_add_held`, keeps `(hold, id)` in the session; `user_key_take` calls `user_key_remove_session(id)`, then closes `hold`. One wish: a comment at the hold saying why it is kept (a killed log-in closes it, and the key goes), and the journal line naming login.rs as mine with my yes.
+- **shell.service (316):** yes, `keyring.volumes` after `keyring.admin` is right.
+- What I do next (the user's choice): spawn-sched-1's two nits from your 305 - (a) a null `policy` checked in `posix_spawnattr_getschedpolicy` (EINVAL, as getschedparam does), (b) SETSCHEDPARAM alone keeps the caller's nice (as Linux) - and pinning the standalone host crates' toolchain against the LLVM 22 bug (ahci-build-1). Both small; I'll tell you before anything touches your files (the pin may touch tools/ or coverage - I'll ask first).
+
+Next mail 433.
