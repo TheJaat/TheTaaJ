@@ -142,10 +142,13 @@ cat > "$WORK/tree/.cargo/config.toml" <<EOF
 # kernel's build.target) cargo gives host units no target's rustflags,
 # only its linker: the first boot's build script found no -lc. Its own
 # flags come from [host], unstable in cargo 1.100.0 - RUSTC_BOOTSTRAP=1,
-# exported before the build. The kernel is linked by the same lld.
+# exported before the build: [unstable] turns the two features on, and
+# the top-level key (before any table) says the target's settings are not
+# the host's. The kernel is linked by the same lld.
+target-applies-to-host = false
 [unstable]
 host-config = true
-target-applies-to-host = false
+target-applies-to-host = true
 [host]
 linker = "/lib/rustlib/$HOST_TARGET/bin/rust-lld"
 rustflags = ["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]
