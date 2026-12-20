@@ -15,7 +15,7 @@
 # and RUSTC (TheTaaJ's, make cargo64 and rustc64) go as /bin/cargo and
 # /bin/rustc; STD_DIR is std for x86_64-unknown-taaj (for the build
 # scripts, which run on TheTaaJ); LLVM_BIN is TheTaaJ's LLVM (make
-# llvm64): its clang and llvm-ar go in /bin, its lld as rust-lld, and
+# llvm64): its clang and llvm-ar go in the root, its lld as rust-lld, and
 # clang's own headers (LLVM_BIN/../lib/clang/23/include) in
 # /lib/clang/23/include; LIB_DIR's files (libc.a, cxx.ld) go in /lib.
 #
@@ -198,8 +198,10 @@ for d in bin lib lib/clang lib/clang/23 lib/clang/23/include lib/rustlib lib/rus
 done
 put bin/cargo "$CARGO"
 put bin/rustc "$RUSTC"
-put bin/clang "$LLVM_BIN/clang"
-put bin/llvm-ar "$LLVM_BIN/llvm-ar"
+# clang in the root, as on every TheTaaJ (its headers are lib/clang/23
+# from where it is: ports/llvm/taaj/clang-config.txt), llvm-ar beside it.
+put clang "$LLVM_BIN/clang"
+put llvm-ar "$LLVM_BIN/llvm-ar"
 put "lib/rustlib/$HOST_TARGET/bin/rust-lld" "$LLVM_BIN/lld"
 for file in "$STD_DIR"/*.rlib "$STD_DIR"/*.rmeta; do
     put "lib/rustlib/$HOST_TARGET/lib/$(basename "$file")" "$file"
