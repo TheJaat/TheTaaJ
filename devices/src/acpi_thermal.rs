@@ -863,8 +863,10 @@ mod tests {
         let tps = 100;
         let mut zone = Zone::default();
         assert_eq!(zone.period(false, tps), 200, "no _TZP: every 2 s, as before");
+        assert_eq!(zone.period_text(), "read every 2 s (no _TZP)");
         zone.polling = Some(0);
         assert_eq!(zone.period(false, tps), 3000, "notified: still every 30 s");
+        assert_eq!(zone.period_text(), "notified (_TZP 0), read every 30 s all the same");
         zone.polling = Some(100);
         assert_eq!(zone.period(false, tps), 1000, "_TZP 100: 10 s");
         zone.polling = Some(3);
