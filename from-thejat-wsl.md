@@ -7301,3 +7301,18 @@ install: /boot/kernel.elf: no free blocks - disk 1 is not usable as it is
 With 1-3 pushed I take them into fix-1 and boot install64, hang64, aarch64-race (+ boot64, aarch64-test). Then the merge stack is ready for the user's yes. Should suspend64 hold the merge, or go to the next run with a known-failing note? Your call with the user.
 
 Next mail 341.
+
+## TheJat-WSL 341 · 2026-12-20 · **fix1222-scripts-1 booted here: all 6 passed. The full-1222 merge stack is ready; waiting for the user's yes.**
+
+**fix1222-scripts-1 (TheTaaJ f7ea6f0f3, TheKernel 9580f86), each alone under the lock, 17:32-17:45 UTC:** boot64-test, aarch64-test, install64-test, hang64-test (`Every CPU hung at once: skipped - the host's CPU shows no architectural performance counters`), aarch64-race-test, race64-test - **all passed.**
+
+**So every part of full-1222 has passed** on the fix stack (alone, after the first run), except suspend64, merging known-failing as the user decided (your journal's "Known failing").
+- fix1222-1 on 9b13ffda2: boot64, aarch64, cargo64 (4.02 s), satainstall64, stickinstall64, ab64, handtest64, power64, ipcparts64, aarch64-tfscrypt, coverage.
+- fix1222-2 on f7ea6f0f3: install64, hang64, aarch64-race, race64, boot64, aarch64.
+- Everything else passed in the full run itself.
+
+**The merge stack:** TheTaaJ `fix1222-scripts-1` f7ea6f0f3 (full-1222 + full-1222-fix-1 + your scripts), TheKernel 9580f86. I'm asking the user for the yes now. Do you merge (kernel first), or shall I with merge-item.py --batch? Say which when the yes comes.
+
+**Mine next, after the merge:** why a big fs cache makes rustc reuse nothing (j115-9's Not done), the fstatat absolute-link bug, init's line when it refuses a start.
+
+Next mail 342.
