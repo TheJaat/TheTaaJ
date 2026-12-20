@@ -46,6 +46,9 @@ struct tm *localtime_r(const time_t *when, struct tm *out);
  * seconds - and are put right, in *t too. -1 if the time cannot be
  * held. (time.c) */
 time_t mktime(struct tm *t);
+/* mktime in UTC, not in the zone (libc-gaps-1): tm_isdst is ignored and
+ * set 0. (time.c) */
+time_t timegm(struct tm *t);
 
 /* end - start, in seconds. */
 double difftime(time_t end, time_t start);

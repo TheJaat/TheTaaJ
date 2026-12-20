@@ -1,5 +1,5 @@
 //! Sockets: socket, connect, bind, listen, accept, send, recv, sendto,
-//! recvfrom, shutdown, setsockopt, getsockname (sys/socket.h).
+//! recvfrom, shutdown, setsockopt, getsockname, getpeername (sys/socket.h).
 //!
 //! The Berkeley socket calls are how a C program has used the network
 //! since 1983, and most network code ever written is in them. Here
@@ -767,5 +767,32 @@ pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *m
     let nobody = if socket.six { Ip::V6(Ipv6::UNSPECIFIED) } else { Ip::V4(Ipv4::NONE) };
     // SAFETY: the caller's promise.
     unsafe { address_to(address, length, nobody, port, socket.six) };
+    0
+}
+
+/// `getpeername(fd, address, length)`: the machine and port at the other
+/// end - a connected stream's peer, or the address a datagram socket was
+/// connected to (libc-gaps-1, for LLDB). Not connected: ENOTCONN, as on
+/// Unix; a listening socket has no peer either.
+///
+/// # Safety
+/// As `getsockname`'s.
+#[no_mangle]
+pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *mut c_uint) -> c_int {
+    if address.is_null() || length.is_null() {
+        return fail(EFAULT);
+    }
+    let socket = match socket_of(fd) {
+        Ok(socket) => socket,
+        Err(code) => return fail(code),
+    };
+    let socket = socket.lock();
+    let (ip, port) = match &socket.is {
+        Is::Connected { stream, .. } => stream.peer(),
+        Is::Datagram { peer: Some(peer), .. } => *peer,
+        Is::Fresh { .. } | Is::Listening(_) | Is::Datagram { peer: None, .. } => return fail(ENOTCONN),
+    };
+    // SAFETY: the caller's promise.
+    unsafe { address_to(address, length, ip, port, socket.six) };
     0
 }

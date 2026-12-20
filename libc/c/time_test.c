@@ -21,6 +21,7 @@
 
 struct tm *taaj_localtime_r(const time_t *when, struct tm *out);
 time_t taaj_mktime(struct tm *t);
+time_t taaj_timegm(struct tm *t);
 void taaj_tzset(void);
 size_t taaj_strftime(char *to, size_t size, const char *format, const struct tm *t);
 extern char *taaj_tzname[2];
@@ -194,6 +195,60 @@ static void spoiled(const char *from)
     unlink(path);
 }
 
+/* timegm (libc-gaps-1) against glibc's: fields out of range both ways,
+ * years 1700 to 2300, and tm_isdst anything - ignored, in any TZ (set
+ * to one with daylight time, which timegm must not look at). */
+static void timegm_against_host(void)
+{
+    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+    tzset();
+    taaj_tzset();
+    for (int round = 0; round < 200000; round++) {
+        struct tm t;
+        memset(&t, 0, sizeof t);
+        t.tm_year = (int)(next() % 600) - 200;
+        t.tm_mon = (int)(next() % 40) - 14;
+        t.tm_mday = (int)(next() % 80) - 20;
+        t.tm_hour = (int)(next() % 60) - 15;
+        t.tm_min = (int)(next() % 200) - 70;
+        t.tm_sec = (int)(next() % 200) - 70;
+        t.tm_isdst = (int)(next() % 3) - 1;
+        t.tm_wday = 9;
+        t.tm_yday = 999;
+        struct tm o = t;
+        time_t mine = taaj_timegm(&o), host = timegm(&t);
+        checks++;
+        if (mine != host || !same_tm(&o, &t)) {
+            char what[160];
+            snprintf(what, sizeof what, "timegm of %d-%d-%d %d:%d:%d: %lld, the host's %lld", t.tm_year, t.tm_mon, t.tm_mday,
+                     t.tm_hour, t.tm_min, t.tm_sec, (long long)mine, (long long)host);
+            fail("timegm", what);
+        }
+    }
+    /* Years tm_year cannot hold once normalised (libcgaps-1's review):
+     * -1 and the fields left, where glibc says EOVERFLOW. */
+    static const int far[][2] = {{2147483647, 0}, {2147483647, 11}, {-2147483647 - 1, 0}, {2147481747, 12}};
+    for (unsigned i = 0; i < sizeof far / sizeof far[0]; i++) {
+        struct tm o;
+        memset(&o, 0, sizeof o);
+        o.tm_year = far[i][0];
+        o.tm_mon = far[i][1];
+        o.tm_mday = 1;
+        checks++;
+        if (taaj_timegm(&o) != (time_t)-1 || o.tm_year != far[i][0] || o.tm_mon != far[i][1])
+            fail("timegm", "a year tm_year cannot hold: not -1, or the fields changed");
+    }
+    /* A far year still in range: held, and its fields right. */
+    struct tm edge;
+    memset(&edge, 0, sizeof edge);
+    edge.tm_year = 2147000000;
+    edge.tm_mday = 1;
+    checks++;
+    if (taaj_timegm(&edge) == (time_t)-1 || edge.tm_year != 2147000000 || edge.tm_yday != 0)
+        fail("timegm", "a far year tm_year can hold: refused or wrong");
+    unsetenv("TZ");
+}
+
 int main(void)
 {
     static const char *const zones[] = {
@@ -235,6 +290,7 @@ int main(void)
         zone_file(files[i]);
     spoiled("/usr/share/zoneinfo/America/New_York");
     spoiled("/usr/share/zoneinfo/Europe/Dublin");
+    timegm_against_host();
     if (failures) {
         printf("time: %ld of %ld checks differ from the host's\n", failures, checks);
         return 1;

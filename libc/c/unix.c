@@ -5,10 +5,12 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <fnmatch.h>
 #include <getopt.h>
 #include <glob.h>
 #include <libgen.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -930,4 +932,69 @@ char *ptsname(int fd)
     (void)fd;
     errno = ENOTTY;
     return NULL;
+}
+
+/* No pseudo-terminals here either way (libc-gaps-1, for LLDB): the
+ * terminal is the one /dev/tty, and no service hands out pairs. So no
+ * master is ever opened - posix_openpt fails with ENOSYS, "TheTaaJ does
+ * not do that" (flags POSIX does not allow: EINVAL first, as anywhere) -
+ * and no descriptor is a master: grantpt and unlockpt say EINVAL, POSIX's
+ * "not a master pseudo-terminal", or EBADF for no descriptor at all. */
+int posix_openpt(int flags)
+{
+    if (flags & ~(O_RDWR | O_NOCTTY | O_CLOEXEC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    errno = ENOSYS;
+    return -1;
+}
+
+static int not_a_master(int fd)
+{
+    errno = fcntl(fd, F_GETFD) == -1 ? EBADF : EINVAL;
+    return -1;
+}
+
+int grantpt(int fd)
+{
+    return not_a_master(fd);
+}
+
+int unlockpt(int fd)
+{
+    return not_a_master(fd);
+}
+
+/* ---- FIFOs (libc-gaps-1, for LLDB) ---------------------------------- */
+
+/* TheTaaJ's file systems keep no FIFOs (pipes are pipe()'s, unnamed):
+ * a name that is taken is EEXIST, as POSIX says; a path that cannot be
+ * there (ENOTDIR, ENAMETOOLONG, ELOOP) says so; any other, ENOSYS. */
+int mkfifo(const char *path, mode_t mode)
+{
+    (void)mode;
+    if (path == NULL || *path == '\0') {
+        errno = ENOENT;
+        return -1;
+    }
+    if (access(path, F_OK) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT)
+        return -1;
+    /* The name is free: its directory must be there, or the answer is
+     * that one's (ENOENT, ENOTDIR), as POSIX says; only then ENOSYS. */
+    char parent[PATH_MAX];
+    size_t length = strlen(path);
+    if (length >= sizeof parent) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(parent, path, length + 1);
+    if (access(dirname(parent), F_OK) != 0)
+        return -1;
+    errno = ENOSYS;
+    return -1;
 }

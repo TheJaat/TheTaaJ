@@ -107,6 +107,10 @@ int lstat(const char *path, struct stat *out);
 /* Makes a directory, with `mode` (less 022, umask's) where modes are
  * kept. */
 int mkdir(const char *path, mode_t mode);
+/* A FIFO by name: TheTaaJ's file systems keep none, so -1 always:
+ * EEXIST if the name is taken, ENOTDIR and the like if the path cannot
+ * be, otherwise ENOSYS (unix.c). */
+int mkfifo(const char *path, mode_t mode);
 /* The same, with path taken from the directory dirfd is open on
  * (fcntl.h's AT_ flags). */
 int fstatat(int dirfd, const char *path, struct stat *out, int flags);

@@ -71,6 +71,13 @@ int posix_memalign(void **out, size_t alignment, size_t size);
 /* A pseudo-terminal's other end: there are no pseudo-terminals here, so
  * always NULL (ENOTTY). */
 char *ptsname(int fd);
+/* And no pseudo-terminal is ever made (unix.c): posix_openpt fails with
+ * ENOSYS (EINVAL for flags other than O_RDWR, O_NOCTTY, O_CLOEXEC);
+ * grantpt and unlockpt with EINVAL - no descriptor is a master - or
+ * EBADF. */
+int posix_openpt(int flags);
+int grantpt(int fd);
+int unlockpt(int fd);
 
 /* Text into a number: spaces, an optional sign, then digits in the
  * given base (2 to 36; letters are the digits past 9). Base 0 reads
