@@ -562,6 +562,9 @@ mod tests {
         assert_eq!(describe_tstates(&none), "100% 4000 mW, 50% 2000 mW, 25% 1000 mW (5 us); no _PTC: the processor block's register; _TPC 7: past the last state - ignored");
         let io = TStates { registers: Some((Register::Io { port: 0x410, bits: 4 }, Register::Io { port: 0x410, bits: 4 })), limit: 0, ..t.clone() };
         assert!(describe_tstates(&io).ends_with("control I/O 0x410 (4 bits); _TPC 0: all allowed"));
+        // A status register apart from the control one is said too (devices-cover-1).
+        let two = TStates { registers: Some((Register::Io { port: 0x410, bits: 4 }, Register::Io { port: 0x411, bits: 4 })), limit: 0, ..t.clone() };
+        assert!(describe_tstates(&two).ends_with("control I/O 0x410 (4 bits), status I/O 0x411 (4 bits); _TPC 0: all allowed"));
         // The cap each asks for (energy-cap-1): _TPC 1's 50%; past the
         // end, ignored; 0, none.
         assert_eq!(t.cap_percent(), 50);

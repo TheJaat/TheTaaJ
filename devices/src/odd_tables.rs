@@ -615,6 +615,143 @@ fn a_sleep_state_by_s3d_and_s3w() {
 }
 
 #[test]
+fn a_device_put_in_d1_for_a_sleep() {
+    // devices-cover-1: devpower-4's D1 (ACPI 6.5 7.3) - DEVJ wakes from
+    // S3 and has _S3D 1 without _S3W, so it goes to exactly D1: its _PR1
+    // (PJ1R) on before _PS1, its _PR0 (PJ0R) let go after. Its _PRW has
+    // a number among the resources after the GPE and the sleep state:
+    // not a resource, left out.
+    let resource = |n: &str, on: bool| device(n, &[name("_STA", int(u64::from(on))), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
+    let names = |items: &[&str]| package(&items.iter().map(|r| string(r)).collect::<Vec<_>>());
+    let mut aml = firmware(&[
+        resource("PJ0R", true),
+        resource("PJ1R", false),
+        device("DEVJ", &[
+            name("_HID", string("ODD0J00")),
+            name("_PR0", names(&["\\_SB_.PJ0R"])),
+            name("_PR1", names(&["\\_SB_.PJ1R"])),
+            name("_S3D", int(1)),
+            name("_PRW", package(&[int(0x0E), int(3), int(7)])),
+            name("PSTA", int(0)),
+            stores_byte("_PS0", 0, "PSTA"),
+            stores_byte("_PS1", 1, "PSTA"),
+            stores_byte("_PS3", 3, "PSTA"),
+        ]),
+    ]);
+    let host = &mut Nothing;
+    let int_at = |aml: &mut Interpreter, path: &str| match aml.evaluate(path, &[], &mut Nothing) {
+        Ok(Object::Integer(n)) => n,
+        other => panic!("{path}: {other:?}"),
+    };
+    let state = |aml: &mut Interpreter| ["\\_SB_.PJ0R._STA", "\\_SB_.PJ1R._STA", "\\_SB_.DEVJ.PSTA"].map(|p| int_at(aml, p));
+    let steps = |done: &acpi_power::Done| done.iter().map(|(p, m, e)| {
+        assert!(e.is_none(), "{p}.{m}: {e:?}");
+        std::format!("{p}.{m}")
+    }).collect::<Vec<_>>();
+    let list = acpi_power::devices(&mut aml, host);
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].wake, list[0].wake_power.len(), list[0].pr1.len()), (Some((0x0E, 3)), 0, 1), "the 7 is no resource");
+    assert_eq!(list[0].supports(), acpi_power::Supports { d1: true, d2: false, d3hot: false });
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    acpi_power::hold_at_start(&mut aml, host, &list, holders);
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    assert_eq!(steps(&done), ["\\_SB_.PJ1R._ON_", "\\_SB_.DEVJ._PS1", "\\_SB_.PJ0R._OFF"]);
+    assert_eq!(state(&mut aml), [0, 1, 1], "in D1, on D1's power only");
+    assert_eq!(holders.held_by("\\_SB_.DEVJ"), ["\\_SB_.PJ1R"]);
+    let done = acpi_power::to_wake(&mut aml, host, &list, &[], holders);
+    assert_eq!(steps(&done), ["\\_SB_.PJ0R._ON_", "\\_SB_.DEVJ._PS0", "\\_SB_.PJ1R._OFF"]);
+    assert_eq!(state(&mut aml), [1, 0, 0], "as at the start");
+}
+
+#[test]
+fn a_resource_that_will_not_turn_on_and_one_off_at_the_start() {
+    // devices-cover-1. DEVK wakes from S3 and has _PR3 (PKR_), so it
+    // goes to D3hot - but PKR_'s _ON_ fails: the failure is in the
+    // steps, DEVK does not hold PKR_ (so nothing turns it off later),
+    // and its _PS3 still runs. DEVL's _PR0 is half off at the start
+    // (PL1R on, PL2R off): it is not in D0, so it holds nothing - and
+    // its sleep turns off neither, which nobody holds.
+    let resource = |n: &str, on: bool| device(n, &[name("_STA", int(u64::from(on))), sets_sta("_ON_", true), sets_sta("_OFF", false)]);
+    let names = |items: &[&str]| package(&items.iter().map(|r| string(r)).collect::<Vec<_>>());
+    let d_state = || [name("PSTA", int(0)), stores_byte("_PS0", 0, "PSTA"), stores_byte("_PS3", 3, "PSTA")];
+    let mut devk = std::vec![name("_HID", string("ODD0K00")), name("_PR3", names(&["\\_SB_.PKR_"])), name("_PRW", package(&[int(0x0D), int(3)]))];
+    devk.extend(d_state());
+    let mut devl = std::vec![name("_HID", string("ODD0L00")), name("_PR0", names(&["\\_SB_.PL1R", "\\_SB_.PL2R"]))];
+    devl.extend(d_state());
+    let mut aml = firmware(&[
+        device("PKR_", &[name("_STA", int(0)), failing("_ON_"), sets_sta("_OFF", false)]),
+        resource("PL1R", true),
+        resource("PL2R", false),
+        device("DEVK", &devk),
+        device("DEVL", &devl),
+    ]);
+    let host = &mut Nothing;
+    let int_at = |aml: &mut Interpreter, path: &str| match aml.evaluate(path, &[], &mut Nothing) {
+        Ok(Object::Integer(n)) => n,
+        other => panic!("{path}: {other:?}"),
+    };
+    let list = acpi_power::devices(&mut aml, host);
+    assert_eq!(list.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(), ["\\_SB_.DEVK", "\\_SB_.DEVL"]);
+    let holders = &mut acpi_thermal::PowerHolders::default();
+    acpi_power::hold_at_start(&mut aml, host, &list, holders);
+    assert!(holders.held_by("\\_SB_.DEVL").is_empty(), "half its _PR0 off: not in D0, nothing held");
+    let done = acpi_power::to_sleep(&mut aml, host, &list, 3, holders);
+    let said: Vec<_> = done.iter().map(|(p, m, e)| (p.as_str(), *m, e.is_some())).collect();
+    assert_eq!(said, [("\\_SB_.PKR_", "_ON_", true), ("\\_SB_.DEVK", "_PS3", false), ("\\_SB_.DEVL", "_PS3", false)]);
+    assert!(holders.held_by("\\_SB_.DEVK").is_empty(), "a resource that did not turn on is not held");
+    assert_eq!(["PKR_", "PL1R", "PL2R"].map(|r| int_at(&mut aml, &std::format!("\\_SB_.{r}._STA"))), [0, 1, 0], "nothing turned off");
+    assert_eq!((int_at(&mut aml, "\\_SB_.DEVK.PSTA"), int_at(&mut aml, "\\_SB_.DEVL.PSTA")), (3, 3));
+    // The power service's log says resources apart from the devices' methods.
+    let (switched, methods): (Vec<_>, Vec<_>) = done.iter().map(|(_, m, _)| *m).partition(|m| acpi_power::is_resource_step(m));
+    assert_eq!((switched, methods), (std::vec!["_ON_"], std::vec!["_PS3", "_PS3"]));
+    assert!(acpi_power::is_resource_step("_OFF") && !acpi_power::is_resource_step("_PSW(1)") && !acpi_power::is_resource_step("_PS0"));
+}
+
+#[test]
+fn a_fan_only_a_thermal_zone_names_keeps_its_resources_out() {
+    // devices-cover-1: devpower-3 - a device some zone lists in an _ALx
+    // is a fan even without the fan's _HID (PNP0C0B): listed for its
+    // _PS0/_PS3, its _PR0 left to the fan policy. FANX is in _AL0, FANY
+    // in _AL2 (no _AL1: every level is looked at); DEVM, with the same
+    // _PR0 and no zone naming it, keeps its resources.
+    let pr0 = || name("_PR0", package(&[string("\\_SB_.PFXR")]));
+    let methods = || [empty("_PS0"), empty("_PS3")];
+    let with = |first: Vec<u8>| {
+        let mut parts = std::vec![first];
+        parts.extend(methods());
+        parts
+    };
+    let mut aml = firmware(&[
+        device("PFXR", &[name("_STA", int(1)), sets_sta("_ON_", true), sets_sta("_OFF", false)]),
+        device("FANX", &with(pr0())),
+        device("FANY", &with(pr0())),
+        device("DEVM", &with(pr0())),
+        zone("TZ00", &[name("_AL0", package(&[string("\\_SB_.FANX")])), name("_AL2", package(&[string("\\_SB_.FANY")]))]),
+    ]);
+    let list = acpi_power::devices(&mut aml, &mut Nothing);
+    let found: Vec<_> = list.iter().map(|d| (d.path.as_str(), d.ps0, d.ps3, d.pr0.len())).collect();
+    assert_eq!(found, [("\\_SB_.DEVM", true, true, 1), ("\\_SB_.FANX", true, true, 0), ("\\_SB_.FANY", true, true, 0)]);
+}
+
+#[test]
+fn fan_speeds_whose_methods_fail_or_answer_wrong() {
+    // devices-cover-1: fan-speed-1's _FIF and _FPS that cannot be read,
+    // and an _FPS that is no package - each a reason, and the fan
+    // switched on and off.
+    let fan = |extra: Vec<u8>| device("FAN0", &[name("LVL_", int(0)), fsl_storing(), extra]);
+    let host = &mut Nothing;
+    let mut aml = firmware(&[fan(failing("_FIF"))]);
+    let fif = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN0", host);
+    let mut aml = firmware(&[fan(failing("_FPS"))]);
+    let fps = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN0", host);
+    let mut aml = firmware(&[fan(name("_FPS", int(5)))]);
+    let not_package = acpi_thermal::read_fan_speeds(&mut aml, "\\_SB_.FAN0", host);
+    assert_eq!(fif, Some(Err("_FIF: NotFound(\"NONE\")".into())), "the error said");
+    assert_eq!(fps, Some(Err("_FPS: NotFound(\"NONE\")".into())));
+    assert_eq!(not_package, Some(Err("_FPS is not a package".into())));
+}
+
+#[test]
 fn a_zone_without_a_temperature_keeps_its_fans_and_is_said_once() {
     use acpi_thermal::{Stale, Staleness, STALE_READS};
     // fan-shared-2: a zone that never answered is said by thermal-1's line, not here.
