@@ -3821,7 +3821,7 @@ fn main() -> i64 {
         // up. suspend-lines-1 found vconsole ending five times in 9 ms,
         // its device's registers not back yet, and given up on for good.
         // A service that ends at once for ever is still given up on
-        // above, a few seconds later.
+        // above, a few seconds later (the pause is capped for that).
         let ran = now.saturating_sub(service.started_at);
         if ran >= QUICK_RUN {
             service.quick_ends = 0;
@@ -3829,7 +3829,11 @@ fn main() -> i64 {
             service.quick_ends += 1;
         }
         if service.quick_ends >= 2 {
-            let pause = quick_pause(service.quick_ends);
+            // Never so long that the file's rule could not be met: the
+            // pauses before its `restarts` ends take at most half its
+            // window, so one that ends at once for ever is still given
+            // up on.
+            let pause = quick_pause(service.quick_ends).min(seconds * TICKS_PER_SECOND / (2 * most.max(1) as u64));
             println!("[init] {} ran {} ms, as the start before it: started again in {} ms", service.name, ran * 1000 / TICKS_PER_SECOND, pause * 1000 / TICKS_PER_SECOND);
             service.process = 0;
             service.paused = true;
@@ -4468,8 +4472,10 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         }
         (Some(op @ (STOP | START | RESTART)), Some(at)) => {
             let service = &mut services[at];
-            // One waiting for memory is on its way: it can be stopped.
-            let running = matches!(state(service), "running" | "waiting-for-memory");
+            // One waiting for memory, or paused after quick ends
+            // (init-giveup-1), is on its way: it can be stopped - and
+            // is not started beside the one on its way.
+            let running = matches!(state(service), "running" | "waiting-for-memory" | "restarting");
             if op != START && (matches!(service.file.name, "registry" | "shell") || service.file.stays) {
                 let _ = write!(text, "{} cannot be stopped: the system runs on it", service.name);
                 REFUSED
@@ -4496,6 +4502,8 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                     match launch(service) {
                         Ok(process) => {
                             service.process = process;
+                            service.started_at = taaj::ticks();
+                            service.quick_ends = 0;
                             service.given_up = false;
                             service.stopped = false;
                             service.restart_count = 0;
@@ -4578,6 +4586,8 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                service.started_at = taaj::ticks();
+                service.quick_ends = 0;
                 service.restart_count = 0;
                 if let Some(watch) = service.watch.as_mut() {
                     watch.restarted(taaj::ticks());
