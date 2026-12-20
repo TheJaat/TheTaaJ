@@ -43,3 +43,4 @@ kernel-build-1's first full boot: cargo on TheTaaJ, building the kernel's crates
 - **Boots** (on main cdb77dd16, TheKernel 9580f86), under the lock:
   - d678c00af: aarch64-test passed ("all passed"). boot64-test failed only on cfile's count: 49 checks with the new one, where the Makefile still looked for 48. Fixed in the next commit. The C library's other checks all passed: "crypto: 111 checks, all passed", "disk check: all 10 checks passed".
   - With the count fixed (644b3f5d6; booted with kernel-build-1's commits on top, 9802e7410): boot64-test passed, cfile's "files: 49 checks, all passed" among the library's checks. And cargo on TheTaaJ ran its four jobs: kernel-build-test passed (kernel-build-1's entry).
+  - With the review's check (f2007cdf7): boot64-test passed, "library: 634 checks, all passed" (clib's three `many_handed` checks among them); aarch64-test passed ("all passed").
