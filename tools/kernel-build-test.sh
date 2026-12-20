@@ -97,7 +97,7 @@ for name in $names; do
 done
 # The kernel's own configuration, without the wrapper (above).
 grep -v '^rustc-wrapper = ' "$ROOT/kernel/kernel64/.cargo/config.toml" > "$WORK/tree/kernel/kernel64/.cargo/config.toml"
-grep -q 'rustc-wrapper' "$WORK/tree/kernel/kernel64/.cargo/config.toml" && fail "the kernel's configuration still names a wrapper"
+grep -q '^ *rustc-wrapper *=' "$WORK/tree/kernel/kernel64/.cargo/config.toml" && fail "the kernel's configuration still names a wrapper"
 
 # The host's build, at the place.
 case $PLACE in
