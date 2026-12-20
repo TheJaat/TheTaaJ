@@ -108,11 +108,47 @@ rm -rf /var/tmp/taaj-kernel-build
 mkdir -p "$PLACE"
 cp -r "$WORK/tree/." "$PLACE/"
 mkdir -p "$PLACE/.cargo"
+# As on TheTaaJ (below): the same unstable settings - they are part of
+# what cargo hashes into a build script's -C metadata, and so into the
+# kernel's (kernel64 has a build script). [host]'s flags themselves are
+# not hashed: none are needed here.
 cat > "$PLACE/.cargo/config.toml" <<EOF
+target-applies-to-host = false
+[unstable]
+host-config = true
+target-applies-to-host = true
+[host]
+rustflags = []
 [target.$TARGET]
 linker = "$HOST_LLD"
 EOF
-(cd "$PLACE/kernel/kernel64" && rustup run 1.100.0 cargo build --release --offline -q) > "$WORK/host-build.txt" 2>&1 \
+# The host's rustc, as TheTaaJ's says it is. Two things differ, and
+# neither is the compiler's work:
+# - `rustc -vV`'s "host:" line. Cargo hashes it into every host unit's
+#   -C metadata - the build script's - and the kernel's comes from its
+#   build script's: two kernels, their symbols' crate hashes apart (the
+#   first boot). So -vV says TheTaaJ's host; nothing else asks it.
+# - std's sources. With rust-src installed (user/'s toolchain has it)
+#   rustc writes their real place on the host into the debug lines, and
+#   LLVM's names for local symbols (".llvm.N") are hashed from them;
+#   TheTaaJ's rustc, with none, writes /rustc/COMMIT as the release did.
+#   So they are named back (as rustc-test.sh does). A wrapper's flags
+#   are not seen by cargo, so they change no hash.
+REAL_RUSTC=$SYSROOT/bin/rustc
+COMMIT=$("$REAL_RUSTC" -vV | sed -n 's/^commit-hash: //p')
+[ -n "$COMMIT" ] || fail "the host's rustc -vV has no commit-hash"
+cat > "$WORK/rustc-as-taaj" <<EOF
+#!/bin/sh
+# Written by kernel-build-test.sh: the host's rustc 1.100.0, saying
+# TheTaaJ's host, with std's sources named as on TheTaaJ.
+if [ "\$*" = "-vV" ]; then
+    "$REAL_RUSTC" -vV | sed 's/^host: .*/host: $HOST_TARGET/'
+    exit
+fi
+exec "$REAL_RUSTC" "\$@" "--remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc/$COMMIT"
+EOF
+chmod +x "$WORK/rustc-as-taaj"
+(cd "$PLACE/kernel/kernel64" && RUSTC="$WORK/rustc-as-taaj" RUSTC_BOOTSTRAP=1 rustup run 1.100.0 cargo build --release --offline -v) > "$WORK/host-build.txt" 2>&1 \
     || fail "the host's cargo did not build the kernel: $(tail -3 "$WORK/host-build.txt")"
 cp "$PLACE/kernel/kernel64/target/$TARGET/release/kernel64" "$WORK/host-kernel64"
 rm -rf /var/tmp/taaj-kernel-build
@@ -186,6 +222,12 @@ part() { # part NAME: the lines after "== NAME ==", up to the next mark
 grep -aq '== end ==$' "$WORK/log" || fail "the steps did not all run (the build took too long, or the machine stopped)"
 part version > "$WORK/version.txt"
 grep -aq '^cargo 1\.100\.0' "$WORK/version.txt" || fail "cargo -V did not say 1.100.0: $(head -3 "$WORK/version.txt" | tr '\n' ' ')"
+# rustc -vV there is what the host's build was told it is: the lines from
+# rustc's first to LLVM's, without a service's line between them.
+sed -n '/^rustc 1\.100\.0 /,/^LLVM version: /p' "$WORK/version.txt" | grep -avE '^\[[a-z0-9]+\] ' > "$WORK/taaj-vV.txt"
+"$WORK/rustc-as-taaj" -vV > "$WORK/host-vV.txt"
+cmp -s "$WORK/taaj-vV.txt" "$WORK/host-vV.txt" \
+    || fail "rustc -vV on TheTaaJ is not what the host's build was told: $(diff "$WORK/host-vV.txt" "$WORK/taaj-vV.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"
 part build > "$WORK/build.txt"
 grep -aE '^error' "$WORK/build.txt" | head -3 > "$WORK/errors.txt" || true
 [ -s "$WORK/errors.txt" ] && fail "cargo on TheTaaJ said: $(head -1 "$WORK/errors.txt")"
