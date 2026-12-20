@@ -48,6 +48,17 @@ None found in existing code. Found while writing the tests:
 - The host test can't call `lstat` from unix.c. glibc's kernel struct stat is 144 bytes and ours is 120, so the host's lstat would write past ours. `mkfifo` uses `access` instead (above).
 - The line-693 `stat` call already in unix.c has the same host-only hazard if a host test ever reaches it. It wasn't changed.
 
+- **Found by an independent review, fixed:**
+  - **timegm, and mktime before it, with a year tm_year cannot hold** (`tm_year = INT_MAX`): `gmtime_r` narrowed the calendar year to an int, and `year - 1900` overflowed. That is undefined behaviour, and the call returned a positive time with a garbage tm_year. glibc gives -1 and EOVERFLOW.
+    - Now `gmtime_r` returns NULL with EOVERFLOW past about 2^31 years either side of 1970, and `timegm`, `mktime` and `localtime_r` pass that on: -1, or NULL, with the fields left.
+    - The fuzz test covered only the years 1700-2300; the host test now has four such years and one far year still held. This was in mktime since J103.
+  - **mkfifo in a directory that isn't there** gave ENOSYS. POSIX says ENOENT: the parent is now checked first, and its error kept (ENOENT, ENOTDIR).
+  - **Lesser, not changed:**
+    - getpeername checks a NULL address before the descriptor (Linux: EBADF first);
+    - `mkfifo(NULL)` gives ENOENT (Linux: EFAULT);
+    - posix_openpt gives ENOSYS where glibc without /dev/ptmx gives ENOENT;
+    - getpwent finds no users, as getpwnam doesn't: both change together with K108.
+
 ## Mutations
 
 Each mutation was applied, the test run and seen to fail, then the code restored:
@@ -58,6 +69,9 @@ Each mutation was applied, the test run and seen to fail, then the code restored
 - grantpt/unlockpt always EINVAL: unix-test fails "of no descriptor: EBADF".
 - mkfifo never EEXIST: fails "of a name taken: EEXIST".
 - posix_openpt with no flag check: fails "a flag POSIX has not: EINVAL".
+- After the review:
+  - gmtime_r without the range check: time-test stops on UBSan's "signed integer overflow: -2147481749 - 1900";
+  - mkfifo without the parent check: unix-test fails "mkfifo in a directory not there: ENOENT, not ENOSYS".
 
 ## Not done
 

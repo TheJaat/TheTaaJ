@@ -487,6 +487,9 @@ int main(void)
         taaj_errno = 0;
         check(taaj_mkfifo("/etc/passwd/fifo", 0600) == -1 && taaj_errno == ENOTDIR, "mkfifo under a file: ENOTDIR");
         taaj_errno = 0;
+        check(taaj_mkfifo("/tmp/no-such-dir-libc-gaps/fifo", 0600) == -1 && taaj_errno == ENOENT,
+              "mkfifo in a directory not there: ENOENT, not ENOSYS");
+        taaj_errno = 0;
         check(taaj_mkfifo("", 0600) == -1 && taaj_errno == ENOENT, "mkfifo of \"\": ENOENT");
     }
     environment();

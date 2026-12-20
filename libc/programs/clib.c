@@ -4110,6 +4110,12 @@ static void for_lldb(void)
     t.tm_hour = -1;
     check(timegm(&t) == 1803855600 && t.tm_mon == 1 && t.tm_mday == 28 && t.tm_hour == 23 && t.tm_year == 127,
           "timegm puts fields out of range right");
+    memset(&t, 0, sizeof t);
+    t.tm_year = 2147483647;
+    t.tm_mday = 1;
+    errno = 0;
+    check(timegm(&t) == (time_t)-1 && errno == EOVERFLOW && t.tm_year == 2147483647,
+          "timegm of a year tm_year cannot hold: -1, EOVERFLOW, the fields left");
 
     setpwent();
     errno = 0;
@@ -4121,6 +4127,9 @@ static void for_lldb(void)
     errno = 0;
     check(mkfifo("clib-fifo", 0600) == -1 && errno == ENOSYS && access("clib-fifo", F_OK) == -1,
           "mkfifo: ENOSYS, no FIFOs here, and nothing made");
+    errno = 0;
+    check(mkfifo("clib-no-such-dir/fifo", 0600) == -1 && errno == ENOENT,
+          "mkfifo in a directory that is not there: ENOENT");
     errno = 0;
     check(posix_openpt(O_RDWR | O_NOCTTY) == -1 && errno == ENOSYS, "posix_openpt: ENOSYS, no pseudo-terminals");
     int file = open("welcome", O_RDONLY);

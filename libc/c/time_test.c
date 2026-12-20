@@ -225,6 +225,27 @@ static void timegm_against_host(void)
             fail("timegm", what);
         }
     }
+    /* Years tm_year cannot hold once normalised (libcgaps-1's review):
+     * -1 and the fields left, where glibc says EOVERFLOW. */
+    static const int far[][2] = {{2147483647, 0}, {2147483647, 11}, {-2147483647 - 1, 0}, {2147481747, 12}};
+    for (unsigned i = 0; i < sizeof far / sizeof far[0]; i++) {
+        struct tm o;
+        memset(&o, 0, sizeof o);
+        o.tm_year = far[i][0];
+        o.tm_mon = far[i][1];
+        o.tm_mday = 1;
+        checks++;
+        if (taaj_timegm(&o) != (time_t)-1 || o.tm_year != far[i][0] || o.tm_mon != far[i][1])
+            fail("timegm", "a year tm_year cannot hold: not -1, or the fields changed");
+    }
+    /* A far year still in range: held, and its fields right. */
+    struct tm edge;
+    memset(&edge, 0, sizeof edge);
+    edge.tm_year = 2147000000;
+    edge.tm_mday = 1;
+    checks++;
+    if (taaj_timegm(&edge) == (time_t)-1 || edge.tm_year != 2147000000 || edge.tm_yday != 0)
+        fail("timegm", "a far year tm_year can hold: refused or wrong");
     unsetenv("TZ");
 }
 

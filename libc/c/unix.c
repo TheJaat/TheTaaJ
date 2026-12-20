@@ -10,6 +10,7 @@
 #include <getopt.h>
 #include <glob.h>
 #include <libgen.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -977,9 +978,23 @@ int mkfifo(const char *path, mode_t mode)
         errno = ENOENT;
         return -1;
     }
-    if (access(path, F_OK) == 0)
+    if (access(path, F_OK) == 0) {
         errno = EEXIST;
-    else if (errno == ENOENT)
-        errno = ENOSYS;
+        return -1;
+    }
+    if (errno != ENOENT)
+        return -1;
+    /* The name is free: its directory must be there, or the answer is
+     * that one's (ENOENT, ENOTDIR), as POSIX says; only then ENOSYS. */
+    char parent[PATH_MAX];
+    size_t length = strlen(path);
+    if (length >= sizeof parent) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(parent, path, length + 1);
+    if (access(dirname(parent), F_OK) != 0)
+        return -1;
+    errno = ENOSYS;
     return -1;
 }

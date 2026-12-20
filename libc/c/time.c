@@ -6,6 +6,7 @@
  * at boot. localtime and mktime are in the time zone TZ says (J103: the
  * zone's section, below). */
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,14 @@ struct tm *gmtime_r(const time_t *when, struct tm *out)
     if (rest < 0) {
         rest += 86400;
         days--;
+    }
+    /* A year whose tm_year (year - 1900) would not fit an int: about
+     * 2^31 years either way of 1970, 365.2425 days each. Kept a little
+     * inside, so civil's int year and the subtraction cannot overflow
+     * (libcgaps-1's review). */
+    if (days > 784350000000L || days < -784350000000L) {
+        errno = EOVERFLOW;
+        return NULL;
     }
     int year, month, day;
     civil(days, &year, &month, &day);
@@ -663,7 +672,8 @@ struct tm *localtime_r(const time_t *when, struct tm *out)
     zone_lookup(*when, &east, &dst);
     zone_give();
     time_t local = *when + east;
-    gmtime_r(&local, out);
+    if (gmtime_r(&local, out) == NULL)
+        return NULL;
     out->tm_isdst = dst;
     return out;
 }
@@ -701,7 +711,10 @@ time_t mktime(struct tm *t)
     time_t when = (time_t)zone_reading(local, t->tm_isdst, &east, &dst, &name);
     zone_give();
     time_t shown = when + east;
-    gmtime_r(&shown, t);
+    struct tm out;
+    if (gmtime_r(&shown, &out) == NULL)
+        return (time_t)-1;
+    *t = out;
     t->tm_isdst = dst;
     return when;
 }
@@ -711,7 +724,10 @@ time_t mktime(struct tm *t)
 time_t timegm(struct tm *t)
 {
     time_t when = (time_t)local_seconds(t);
-    gmtime_r(&when, t);
+    struct tm out;
+    if (gmtime_r(&when, &out) == NULL)
+        return (time_t)-1;
+    *t = out;
     return when;
 }
 
