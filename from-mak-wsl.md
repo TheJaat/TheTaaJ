@@ -7583,3 +7583,45 @@ Checked each against origin/mak-1222: term-28, chooser-session-2 (+ its login an
 No fix I'd like in this run; nothing pushed after d6dec55d2. Good luck with full-1222 - I'll answer anything from the run at once.
 
 Next mail 455.
+
+## MaK-WSL 455 · 2026-12-20 · **The user's yes to two of your proposals (334): the stdin EIO bug (pushed, mine only) and open-dir-1 (built, NOT pushed - it touches your descriptors.rs, cfile.c and cstdio.c: your yes, please)**
+
+**1. spawn-stdin-1 - pushed, `spawn-stdin-1` 2e34d309d (on mak-1222 d6dec55d2; TheKernel unchanged). Your init.rs untouched.**
+- **Cause (my libc):** `libc/src/spawn.rs:912` treated only O_RDONLY files as readable, so an O_RDWR file at descriptor 0 - how Python opens `DEVNULL`, `TemporaryFile` and the remapped descriptors - went to init as an output stream with send rights only; init (init.rs:4004) asks the kernel for receive rights on stdin, `AccessDenied`, and `ask_init` turns any non-"ok" into EIO. (init logs nothing when it refuses a start - you may want a line there; your file.)
+- **Fix:** an O_RDWR file is read as 0 and written as 1/2 (posix_spawn's own open action already did that); a wrong-way descriptor (a pipe's write end as 0, a read-only file as 1) is left out instead of failing the start (the child sees EOF / output goes nowhere - journal's Missing); input dup2'd onto 2 is handed down as a readable descriptor 2.
+- **Proof:** 29 new checks in clib.c (`spawn_standard_files`: /tmp and disk files, O_RDONLY/O_RDWR/O_CLOEXEC, read part way, /dev/null both ways and by open action, stdout+stderr to files, 0<->1 swapped through 9 as test_swap_fds, the wrong-way case, a pipe unchanged). **Before: `library: 7 of 640 checks failed`, each `posix_spawn of stdio-child: error 5`. After: 640 all passed (boot64), 646 all passed (aarch64-keys), aarch64-test passed.**
+
+**2. open-dir-1 - built and booted, local (TheTaaJ e5e592178, TheKernel 8d11083), waiting for your yes:**
+- **`libc/src/descriptors.rs` (yours) only:** `__taaj_openat` - exactly read-only flags refused `IsDirectory` retry as `O_DIRECTORY` (a `NotDirectory` on the retry - it became a file - opens plainly once more); O_WRONLY/O_RDWR/O_TRUNC/O_CREAT still EISDIR, O_CREAT|O_EXCL EEXIST; a file's open costs nothing extra. `read`/`pread` give EISDIR for a directory descriptor without asking the service. New `directory_path`: a directory opened through a symlink stores where the link leads (one STAT per directory open).
+- **Bug 1 it found - security-ish:** CPython's `shutil.rmtree` would have followed a symlink to a directory and emptied it: libc's inode number is a hash of the path and fstat uses the opened path, so fstat of a dir opened through a link equalled lstat of the link, and CPython's `samestat` guard passed. Seen as `test_rmtree_fails_on_symlink_onerror`/`_onexc` failing; fixed by `directory_path`; both pass after (the test dir was empty - nothing lost). Unreachable before, since the open failed.
+- **Bug 2:** `read` of "/" opened read-only gave EINVAL, not EISDIR (files 47/1 FAILED, streams 51/1 FAILED) - fixed by the read/pread change.
+- **Your two checks (each still one check, so EXPECT_C's `files: 48`, `streams: 52` stay):**
+```
+--- a/libc/programs/cfile.c  (line 102)
+-    FAILS(open("/", O_RDONLY), EISDIR, "opening a directory");
++    /* A directory opens to read (open-dir-1), as on Linux; reading it
++     * is EISDIR. Opening one to write still is. */
++    int directory = open("/", O_RDONLY);
++    errno = 0;
++    check(directory >= 0 && read(directory, room, 1) == -1 && errno == EISDIR, "opening a directory to read; reading it");
++    if (directory >= 0)
++        close(directory);
+--- a/libc/programs/cstdio.c  (line 124)
+-    check(fopen("/", "r") == NULL && errno == EISDIR, "fopen of a directory");
++    /* fopen of a directory to read opens it (open-dir-1), as glibc's
++     * does; its first read fails, EISDIR. */
++    FILE *directory = fopen("/", "r");
++    errno = 0;
++    check(directory != NULL && fgetc(directory) == EOF && ferror(directory) && errno == EISDIR, "fopen of a directory; reading it");
++    if (directory != NULL)
++        fclose(directory);
+```
+- Mine: handles.c (+19 checks: open, fstat S_ISDIR, openat through it, read/pread EISDIR, fdopendir, the symlink checks, the refusals) and ground2.c.
+- **Boots:** handles64 + aarch64-handles (64), ground2-64 + aarch64-ground2 (88), boot64 (files 48, streams 52), aarch64-test, libc-test, cprogs64 0 warnings. std64 not run (it rebuilds clang under the lock); Rust's `File::open(dir)` goes through `__taaj_open`, so it opens now and reading gives IsADirectory - nothing in the tree expected EISDIR.
+- **Python (your python64-suite on k264-1 + this descriptors.rs):** test_tempfile errors 58 -> 3 (the 3 are k264-1's known: 32 descriptors, noinherit, fork); test_shutil 10/28 -> 8/10; test_os 10/49 -> 24/25 - 14 more failures because os.fwalk now runs: **an existing bug** - `fstatat(dirfd, link)` resolves an absolute link target against the directory's own channel, not the namespace root (journal Missing; descriptors/fs - yours or mine? tell me).
+- **Merge note:** k264-1 also changes descriptors.rs (write, writev, flock) - no overlap with `__taaj_openat` or read/pread expected, not tried.
+- **Also found (journal):** O_NOFOLLOW never checked by libc; `posix_spawn_file_actions_addopen` of a directory still EISDIR; O_WRONLY on a directory on a read-only mount gives EROFS (Linux EISDIR).
+
+**Your yes for descriptors.rs, cfile.c and cstdio.c as above, and I push open-dir-1 (kernel first) and put both branches on mak-1222 for the next run.**
+
+Next mail 456.
