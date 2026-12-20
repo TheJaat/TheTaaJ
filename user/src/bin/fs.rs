@@ -147,16 +147,19 @@ fn hold_suspends() -> Option<Handle> {
     }
 }
 
-/// The most blocks the cache may hold: a quarter of fs's memory, from
-/// 1 MiB to 1 GiB (j115-9; a 32nd, to 16 MiB, before - so 1000 files of
-/// 16 KB did not fit, and every read of them went to the disk). Its
-/// arena gets a page only when one is first used, so what it may hold
-/// costs nothing until it is held; and while memory runs low, the serve
+/// The most blocks the cache may hold: a 32nd of fs's memory, from 1 MiB
+/// to 16 MiB. j115-9 made it a quarter, up to 1 GiB, so that 1000 files
+/// of 16 KB fit; full-1222 found cargo64's incremental build then no
+/// faster than a full one (4.1 s -> 15.2 s, rustc seemingly reusing
+/// nothing; bisected to this size alone - 16 MiB on the same tree is
+/// 4.2 s). Back to the size before until the cause is known; the rest of
+/// j115-9 (the limit, giving back under pressure) stays. Its arena gets
+/// a page only when one is first used; while memory runs low, the serve
 /// loop holds it down and gives the pages back (`discard_pages`).
 fn cache_blocks() -> usize {
     const LEAST: usize = (1 << 20) / BLOCK_SIZE;
-    const MOST: usize = (1 << 30) / BLOCK_SIZE;
-    let share = taaj::memory_limit(0) / 4 / BLOCK_SIZE as u64;
+    const MOST: usize = (16 << 20) / BLOCK_SIZE;
+    let share = taaj::memory_limit(0) / 32 / BLOCK_SIZE as u64;
     usize::try_from(share).unwrap_or(MOST).clamp(LEAST, MOST)
 }
 
