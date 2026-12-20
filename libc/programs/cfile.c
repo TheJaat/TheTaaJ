@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 /* One descriptor, to its end, to standard output. */
@@ -186,12 +187,18 @@ static int check_files(void)
     free(sent);
     free(back);
 
-    /* Only so many at once - and a failure costs none of them. */
-    int opened[40];
+    /* Only so many at once - and a failure costs none of them. 256
+     * (open-max-1; 32 before, and cargo running four rustc at once met
+     * it), as sysconf and getrlimit say. */
+    long most = sysconf(_SC_OPEN_MAX);
+    struct rlimit files;
+    check(most == 256 && getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur == 256 && files.rlim_max == 256,
+          "256 descriptors, as sysconf and getrlimit say");
+    static int opened[300];
     int held = 0;
-    while (held < 40 && (opened[held] = open(SCRATCH, O_RDONLY)) >= 0)
+    while (held < 300 && (opened[held] = open(SCRATCH, O_RDONLY)) >= 0)
         held++;
-    check(held == 29 && errno == EMFILE, "32 descriptors at most, the three standard ones among them");
+    check(held == most - 3 && errno == EMFILE, "256 descriptors at most, the three standard ones among them");
     while (held > 0)
         close(opened[--held]);
     in = open(SCRATCH, O_RDONLY);

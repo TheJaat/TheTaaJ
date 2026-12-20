@@ -399,7 +399,7 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         // POSIX's least: a C program cannot start another yet anyway.
         SC_ARG_MAX => 4096,
         SC_CLK_TCK => abi::TICKS_PER_SECOND as c_long,
-        SC_OPEN_MAX => 32,
+        SC_OPEN_MAX => crate::descriptors::OPEN_MAX as c_long,
         SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => match taaj::sched_get(abi::sched::THREAD, 0, abi::sched::AFFINITY) {
             Ok(mask) => mask.count_ones().max(1) as c_long,
             Err(_) => 1,
@@ -657,7 +657,7 @@ const RLIMIT_NOFILE: c_int = 7;
 const RLIMIT_AS: c_int = 9;
 
 /// `getrlimit(resource, limit)`: how much of something this program may
-/// use. Descriptors: the library's table of 32. Memory (RLIMIT_AS and
+/// use. Descriptors: the library's table of 256. Memory (RLIMIT_AS and
 /// RLIMIT_DATA, the same thing here): the kernel's memory limit for this
 /// process (MEMORY_LIMIT). Nothing else has a limit: the stack is the
 /// size the program asked for when it was linked (the kernel reads it
@@ -669,7 +669,7 @@ const RLIMIT_AS: c_int = 9;
 #[no_mangle]
 pub unsafe extern "C" fn getrlimit(resource: c_int, limit: *mut Rlimit) -> c_int {
     let (current, maximum) = match resource {
-        RLIMIT_NOFILE => (32, 32),
+        RLIMIT_NOFILE => (crate::descriptors::OPEN_MAX as u64, crate::descriptors::OPEN_MAX as u64),
         RLIMIT_AS | RLIMIT_DATA => {
             let bytes = taaj::memory_limit(0);
             (bytes, bytes)

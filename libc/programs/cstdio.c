@@ -204,12 +204,14 @@ static int check_streams(void)
     free(sent);
     free(back);
 
-    /* Only so many at once, and fclose gives each back. */
-    FILE *held[40];
+    /* Only so many at once, and fclose gives each back: as many as
+     * descriptors (256, open-max-1). */
+    static FILE *held[300];
     int count = 0;
-    while (count < 40 && (held[count] = fopen(SCRATCH, "r")) != NULL)
+    while (count < 300 && (held[count] = fopen(SCRATCH, "r")) != NULL)
         count++;
-    check(count == 29 && errno == EMFILE, "29 streams, with the three every program has: 32");
+    check(count == FOPEN_MAX - 3 && count == sysconf(_SC_OPEN_MAX) - 3 && errno == EMFILE,
+          "253 streams, with the three every program has: 256");
     while (count > 0)
         fclose(held[--count]);
     in = fopen(SCRATCH, "r");

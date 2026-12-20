@@ -304,8 +304,9 @@ static void streams(void)
 }
 
 /* More than the service had room for (K55): 10 datagram sockets and 16
- * connections at most before. (Within the 32 descriptors a program has
- * here: 24 sockets; 12 connections, each two to the service.) */
+ * connections at most before. (24 sockets; 12 connections, each two to
+ * the service: chosen when a program had 32 descriptors, before
+ * open-max-1.) */
 static void many(void)
 {
     enum { SOCKETS = 24, CONNECTIONS = 12 };

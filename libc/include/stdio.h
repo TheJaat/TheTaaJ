@@ -65,7 +65,7 @@ extern "C" {
  * once, at least: as many as descriptors (OPEN_MAX, descriptors.rs) -
  * C asks for both, as constants. */
 #define FILENAME_MAX 4096
-#define FOPEN_MAX 32
+#define FOPEN_MAX 256
 
 /* A stream. What is inside is the library's business. */
 typedef struct _FILE FILE;

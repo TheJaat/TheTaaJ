@@ -273,7 +273,7 @@ unsafe fn add(actions: *mut FileActions, action: Action) -> c_int {
 }
 
 /// The descriptors a program may have (descriptors.rs's OPEN_MAX).
-const OPEN_MAX: c_int = 32;
+const OPEN_MAX: c_int = crate::descriptors::OPEN_MAX as c_int;
 
 /// `posix_spawn_file_actions_addopen(actions, fd, path, flags, mode)`:
 /// the new program's `fd` open on `path`. As 0, 1 or 2, a stream:

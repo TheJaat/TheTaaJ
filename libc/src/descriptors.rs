@@ -65,8 +65,17 @@ const SEEK_CUR: c_int = 1;
 const SEEK_END: c_int = 2;
 
 /// Most descriptors a program may have open at once, the three it
-/// starts with among them.
-const OPEN_MAX: usize = 32;
+/// starts with among them. 256: a descriptor handed to a program it
+/// starts is numbered in a byte (abi::descriptors), and the kernel lets
+/// a process hold 1024 handles (abi::HANDLES_MAX). It was 32, and cargo
+/// on TheTaaJ, building four crates at once, could not start the fifth
+/// rustc: its pipes and files took them all ("too many open descriptors",
+/// kernel-build-1; CPython's test_tempfile met it too, k264-1).
+pub(crate) const OPEN_MAX: usize = 256;
+
+/// Close-on-exec, a bit per descriptor.
+const CLOEXEC_WORDS: usize = OPEN_MAX / 64;
+const _: () = assert!(OPEN_MAX % 64 == 0 && OPEN_MAX - 1 <= u8::MAX as usize && OPEN_MAX <= abi::HANDLES_MAX);
 
 /// What a descriptor stands for. Cloning it is what `dup` does: the
 /// copy shares the file, socket or pipe end - and so, between threads,
@@ -146,10 +155,10 @@ impl File {
 pub(crate) struct State {
     /// The descriptors: the number is the index.
     pub(crate) table: Vec<Option<Open>>,
-    /// Close-on-exec, one bit per descriptor (OPEN_MAX is 32): those a
-    /// program this one starts does not get (spawn.rs). Every new
-    /// descriptor starts without it.
-    pub(crate) cloexec: u32,
+    /// Close-on-exec, one bit per descriptor: those a program this one
+    /// starts does not get (spawn.rs). Every new descriptor starts
+    /// without it.
+    pub(crate) cloexec: [u64; CLOEXEC_WORDS],
     /// The file service: not asked for until a file is first opened,
     /// and then once (the outer Option) - a program may have been
     /// given none (the inner). Shared, so that a thread can read a file
@@ -211,7 +220,7 @@ impl State {
     fn new() -> State {
         let mut table = Vec::with_capacity(OPEN_MAX);
         table.extend([Some(Open::Input), Some(Open::Output), Some(Open::Error)]);
-        let mut state = State { table, cloexec: 0, files: None, net: None };
+        let mut state = State { table, cloexec: [0; CLOEXEC_WORDS], files: None, net: None };
         state.inherit();
         state
     }
@@ -303,16 +312,17 @@ impl State {
     /// Marks descriptor `slot` close-on-exec, or not.
     pub(crate) fn set_cloexec(&mut self, slot: usize, on: bool) {
         if slot < OPEN_MAX {
+            let (word, bit) = (slot / 64, 1u64 << (slot % 64));
             if on {
-                self.cloexec |= 1 << slot;
+                self.cloexec[word] |= bit;
             } else {
-                self.cloexec &= !(1 << slot);
+                self.cloexec[word] &= !bit;
             }
         }
     }
 
     pub(crate) fn is_cloexec(&self, slot: usize) -> bool {
-        slot < OPEN_MAX && self.cloexec & (1 << slot) != 0
+        slot < OPEN_MAX && self.cloexec[slot / 64] & (1u64 << (slot % 64)) != 0
     }
 }
 

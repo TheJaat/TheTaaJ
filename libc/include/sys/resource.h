@@ -1,7 +1,7 @@
 /* sys/resource.h - limits on what a program may use, and what it has
  * used.
  *
- * Two limits are real here: the number of descriptors (32,
+ * Two limits are real here: the number of descriptors (256,
  * RLIMIT_NOFILE), and memory (RLIMIT_AS and RLIMIT_DATA, both the
  * kernel's memory limit for the process: what it may take, counted as
  * pages are touched). Memory's can be lowered with setrlimit - and the
