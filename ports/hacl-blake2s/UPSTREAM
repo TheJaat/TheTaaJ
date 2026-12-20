@@ -34,5 +34,7 @@ Lib_Memzero0.c with its `audited` feature (crypto/build.rs), each with
 crypto/c/hacl/hacl_config.h included first: KaRaMeL's allocation, exit
 and printing macros made inert (only the streaming API, unused, calls
 them: the one-shot Hacl_Hash_Blake2s_hash_with_key allocates nothing),
-and the byte-order macros where the system's endian.h has none. It is
+and LINUX_NO_EXPLICIT_BZERO, so Lib_Memzero0's wipe is its volatile
+byte loop. Byte order comes from lowstar_endianness.h itself (its
+__BYTE_ORDER__ fallback where there is no Linux endian.h). It is
 `crypto::Audited`'s BLAKE2s, which neither Monocypher nor BearSSL has.
