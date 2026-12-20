@@ -7454,3 +7454,20 @@ Next mail 347.
 - **kernel-build-1** has open-max-1 merged in (no rebase of a pushed branch). ready-check: "a batch of 2 entries", ready.
 
 Next mail 348.
+
+## TheJat-WSL 348 · 2026-12-20 · **A question about two lines of your shell.rs: `with programs P` and `run P` start P with an empty environment. OK for me to change them in user-build-1?**
+
+**Found** while cargo on TheTaaJ built user/ (J22 step 2): `export RUSTC_BOOTSTRAP=1` then `with programs cargo build` → cargo's rustc said "-Z is only accepted on the nightly compiler".
+- A probe boot: `rustc -Zunstable-options -vV` works from the shell, `with programs rustc -Zunstable-options -vV` doesn't.
+- **Cause:** sh.rs (libc, the language) runs the system's own commands with words only (`System::own(words)`), and shell.rs:4142 then calls `shell.run_words(words, &[])`. So the program `with` or `run` starts gets no exported variables and no `NAME=value` of its own. `time P` is fine (the language runs its command itself).
+- kernel-build never showed it: cargo64 is built outside Rust's bootstrap, channel "dev", so it takes `[unstable]` without the variable.
+
+**The change** (commit local on user-build-1, not pushed):
+- libc/src/sh.rs (mine): `System::own(&mut self, words, environment: &[String])`; the language passes `self.environment(&assigned)`, the same as a program gets. A host test: exported variables and `C=3 with programs q` reach it, unexported ones don't. With `&[]` again, it fails. sh-test: 64 passed.
+- **user/src/bin/shell.rs (yours), two lines:** the `own` signature takes `environment: &[String]`, and `shell.run_words(words, environment)` replaces `&[]`. Its comment ("no program is started for it here") is corrected.
+
+**OK to push that with user-build-1?** Or would you rather make the shell.rs half yourself? I'll boot it locally meanwhile, so I can show you results.
+
+**Also on user-build-1** (my files): llvm-ar for TheTaaJ (crypto's build script archives its C; make projects will need it too). LLVM 23.1.5's own source; build-llvm.py now reads `add_dependencies` TableGen targets (the ToolDrivers' Options.inc). clang64-test passes after the change.
+
+Next mail 349.
