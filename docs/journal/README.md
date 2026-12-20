@@ -1058,6 +1058,104 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1048 | [A Sound page in the settings window (settings-sound-1)](1048-settings-sound-1.md) | written | `32176bdd` (TheKernel `0f0042c`) |
 | 1049 | [suspend-wait-1: how long a suspend waits for its holders is a setting - `power.suspend-wait`, 100 to 10000 ms, 2 s when not set (K18 step 5, K158)](1049-suspend-wait-1.md) | written | `8745c5b1` (TheKernel `0f0042c`) |
 | 1050 | [full-1221-fix-1: init gave the system's disk to an empty SATA controller, raceescape's waits probe never ran, an empty manifest, and devices' coverage floor](1050-full-1221-fix-1.md) | written | `2cd4e86b` (TheKernel `0f0042c`) |
+| 1051 | [A hang of every CPU at once (nmi-watchdog-1: K223's rest)](1051-nmi-watchdog-1.md) | written | `4159856c` (TheKernel `9580f86`) |
+| 1052 | [A hang of every CPU at once, booted (nmi-watchdog-2: K223)](1052-nmi-watchdog-2.md) | written | `752769f5` (TheKernel `9580f86`) |
+| 1053 | [boot-rng-1: random bytes from the firmware for the kernel's generator - EFI_RNG_PROTOCOL in both UEFI loaders, a device tree's /chosen/rng-seed in the kernel, each zeroed once taken](1053-boot-rng-1.md) | written | `b748b109` (TheKernel `9580f86`) |
+| 1054 | [dt-coherent-1: a device's DMA coherence as the devicetree reads it - from the device's node or a bus above it (K206's rest)](1054-dt-coherent-1.md) | written | `878968d2` (TheKernel `9580f86`) |
+| 1055 | [The distances between NUMA nodes: ACPI's SLIT (slit-1)](1055-slit-1.md) | written | `b76126f7` (TheKernel `9580f86`) |
+| 1056 | [An idle CPU takes equal work from the nearest node (slit-balance-1)](1056-slit-balance-1.md) | written | `08fbc3d3` (TheKernel `9580f86`) |
+| 1057 | [AArch64's big and little cores told to the scheduler, from the device tree's capacities (dt-capacity-1, K255)](1057-dt-capacity-1.md) | written | `da9c424a` (TheKernel `9580f86`) |
+| 1058 | [A started program's policy before its first instruction (spawn-sched-1)](1058-spawn-sched-1.md) | written | `2c990ed9` (TheKernel `9580f86`) |
+| 1059 | [K281: a doorbell only when the disk asks for one - virtio-blk's EVENT_IDX (doorbell-1)](1059-doorbell-1.md) | written | `3b14748a` (TheKernel `9580f86`) |
+| 1060 | [K281: NVMe's shadow doorbells - the register only when the controller asks (doorbell-2)](1060-doorbell-2.md) | written | `4ff533ff` (TheKernel `9580f86`) |
+| 1061 | [K281: the other services' per-request mappings (memrw-2)](1061-memrw-2.md) | written | `2782bd35` (TheKernel `9580f86`) |
+| 1062 | [device-idle-1 (K83/K246): the disks' idle choices by power profile - NVMe's longest wake and SATA's link policy, as the drivers' own option words](1062-device-idle-1.md) | written | `859e898a` (TheKernel `9580f86`) |
+| 1063 | [device-idle-2 (K83/K246): a power profile's disk choices reach the running drivers - nvme and ahci take `options` at run time, power sends the profile on `power.profile`](1063-device-idle-2.md) | written | `0260b2e2` (TheKernel `9580f86`) |
+| 1064 | [device-idle-3 (K83/K246): USB selective suspend follows the power profile](1064-device-idle-3.md) | written | `b82fe7fc` (TheKernel `9580f86`) |
+| 1065 | [The firmware's thermal-zone, battery and adapter Notifys acted on; each zone read at its own `_TZP`; the passive formula worked out (thermal-notify-1)](1065-thermal-notify-1.md) | written | `895244df` (TheKernel `9580f86`) |
+| 1066 | [The processors' throttling states read and said: `_TSS`, `_PTC`, `_TPC`, `_TSD`, and the firmware's Notify 0x82 acted on (tstates-1)](1066-tstates-1.md) | written | `bad45843` (TheKernel `9580f86`) |
+| 1067 | [The CPU's speed cap: passive cooling and `_TPC` hold the CPU under a share of its fastest (energy-cap-1)](1067-energy-cap-1.md) | written | `31db3eb5` (TheKernel `9580f86`) |
+| 1068 | [Variable-speed fans: the active levels choose a speed (fan-speed-1)](1068-fan-speed-1.md) | written | `fda80a36` (TheKernel `9580f86`) |
+| 1069 | [usb-hub-deep-1: a slow device behind a full-speed hub behind a high-speed one goes through the high-speed hub's translator (K2)](1069-usb-hub-deep-1.md) | written | `d908f506` (TheKernel `9580f86`) |
+| 1070 | [usb-tt-1: a high-speed hub's think time and its translator per port, told to the controller (K2)](1070-usb-tt-1.md) | written | `78914247` (TheKernel `9580f86`) |
+| 1071 | [The boot menu's line editor gets a cursor (menu-edit-1)](1071-menu-edit-1.md) | written | `a7d2196c` (TheKernel `9580f86`) |
+| 1072 | [The boot menu's line editor gets the readline keys and Escape (menu-edit-2)](1072-menu-edit-2.md) | written | `b4f9c152` (TheKernel `9580f86`) |
+| 1073 | [edid-1 (K217): the monitor's EDID read - a parser for every display driver, and `bochs` offers the monitor's modes](1073-edid-1.md) | written | `1f234f41` (TheKernel `9580f86`) |
+| 1074 | [edid-2 (K217): virtio-gpu's monitors read with the same EDID parser - GET_EDID for every enabled scanout](1074-edid-2.md) | written | `140fa234` (TheKernel `9580f86`) |
+| 1075 | [More windows, and the task bar's "+N" when they do not fit (many-windows-1, K233's rest)](1075-many-windows-1.md) | written | `992c9760` (TheKernel `9580f86`) |
+| 1076 | [The list behind the task bar's "+N" (many-windows-2, K233's rest)](1076-many-windows-2.md) | written | `376c33ff` (TheKernel `9580f86`) |
+| 1077 | [access-keys-1 (K127): sticky keys and slow keys](1077-access-keys-1.md) | written | `244693d8` (TheKernel `9580f86`) |
+| 1078 | [Colemak, Swedish, Finnish, Portuguese, Swiss German and Russian keyboards (layouts-2: K234)](1078-layouts-2.md) | written | `1a2ab087` (TheKernel `9580f86`) |
+| 1079 | [Bounce keys and mouse keys (bounce-mouse-keys-1: K127's rest)](1079-bounce-mouse-keys-1.md) | written | `8ae06b1d` (TheKernel `9580f86`) |
+| 1080 | [The keyboard layout in use, shown in the panel (layout-shown-1: K234)](1080-layout-shown-1.md) | written | `6c1144d5` (TheKernel `9580f86`) |
+| 1081 | [The Sound page keeps the volume without waiting (settings-sound-2)](1081-settings-sound-2.md) | written | `40e7faae` (TheKernel `9580f86`) |
+| 1082 | [The window toolkit waits on other handles too (app-wait-1)](1082-app-wait-1.md) | written | `c7456874` (TheKernel `9580f86`) |
+| 1083 | [next_until without its old limit; player and video wait through the toolkit (app-wait-2)](1083-app-wait-2.md) | written | `5f75bf91` (TheKernel `9580f86`) |
+| 1084 | [The cursor's shape and origin mode (term-27)](1084-term-27.md) | written | `90d4de34` (TheKernel `9580f86`) |
+| 1085 | [The find bar counts its matches (term-find-count-1)](1085-term-find-count-1.md) | written | `d85ef026` (TheKernel `9580f86`) |
+| 1086 | [Named semaphores: unlink forgets the name, no lock across the wait (semopen-2)](1086-semopen-2.md) | written | `25ed9c25` (TheKernel `9580f86`) |
+| 1087 | [aac-1: AAC-LC, step 1 - ADTS frames read to dequantized spectral coefficients (K238's last format)](1087-aac-1.md) | written | `8d71ef46` (TheKernel `9580f86`) |
+| 1088 | [aac-2: AAC-LC, step 2 - the samples: stereo tools, noise, TNS, the filterbank, and `play` reading `.aac`](1088-aac-2.md) | written | `6bec7a8d` (TheKernel `9580f86`) |
+| 1089 | [MIDI files played: a Standard MIDI File reader and a small integer synthesizer, and `play` takes .mid (midi-1: K242)](1089-midi-1.md) | written | `fc646567` (TheKernel `9580f86`) |
+| 1090 | [The mixer's 16-bit hiss shaped, moved to where hearing is dull (noise-shape-1)](1090-noise-shape-1.md) | written | `b3236cba` (TheKernel `9580f86`) |
+| 1091 | [A fan two zones list runs as the hotter asks (fan-shared-1)](1091-fan-shared-1.md) | written | `ac874062` (TheKernel `9580f86`) |
+| 1092 | [A node's rank in another's list is one load (slit-balance-2)](1092-slit-balance-2.md) | written | `17e7b6dc` (TheKernel `9580f86`) |
+| 1093 | [A zone gone quiet, and the fans across a suspend (fan-shared-2)](1093-fan-shared-2.md) | written | `101a9029` (TheKernel `9580f86`) |
+| 1094 | [Devices' power resources across a sleep: D3hot and D3cold (devpower-3)](1094-devpower-3.md) | written | `c758e73d` (TheKernel `9580f86`) |
+| 1095 | [Each device's D-state for the sleep, from _S3D and _S3W (devpower-4)](1095-devpower-4.md) | written | `3c06ddc6` (TheKernel `9580f86`) |
+| 1096 | [m4a-1: `.m4a` - an MP4 reader for AAC, and `play` using it](1096-m4a-1.md) | written | `dac69bff` (TheKernel `9580f86`) |
+| 1097 | [The watchdog's start found idle CPUs "hung" 10 s later (watchdog-128, K223)](1097-watchdog-128.md) | written | `f05d31df` (TheKernel `9580f86`) |
+| 1098 | [A thread at pthread_create's gate blocks every signal (threads-sched-2)](1098-threads-sched-2.md) | written | `dc75fca1` (TheKernel `9580f86`) |
+| 1099 | [MIDI: a song ends at a minute's silence, reading costs what it says, running status across meta events (midi-2: K242)](1099-midi-2.md) | written | `aa415703` (TheKernel `9580f86`) |
+| 1100 | [m4a-2: `.m4a` trimmed at both ends, and read by offset at any size](1100-m4a-2.md) | written | `e925f3af` (TheKernel `9580f86`) |
+| 1101 | [ahci-build-1: `ahci`'s standalone release build no longer hangs in LLVM 22 - serving_order fills its list in one pass](1101-ahci-build-1.md) | written | `3444d057` (TheKernel `9580f86`) |
+| 1102 | [toolchain-pin-1: every host crate built with the repository's Rust, not each machine's default](1102-toolchain-pin-1.md) | written | `5cf7a927` (TheKernel `9580f86`) |
+| 1103 | [posix_spawn's scheduling attributes: two review nits (spawn-sched-2)](1103-spawn-sched-2.md) | written | `b5759497` (TheKernel `9580f86`) |
+| 1104 | [The terminal's panes: a split refused when it would not fit, and their colours kept through a crash (term-28)](1104-term-28.md) | written | `7017f001` (TheKernel `9580f86`) |
+| 1105 | [k229-design-1 (K229): the screen drawn by the GPU - a design note before any code](1105-k229-design-1.md) | written | `1ac3280c` (TheKernel `9580f86`) |
+| 1106 | [k229-1 (K229, step 1): the arrow on virtio-gpu's cursor plane, and `idl/gpu.idl`](1106-k229-1.md) | written | `76b05e0d` (TheKernel `9580f86`) |
+| 1107 | [What composing the screen costs at 1024x768, 1920x1080 and 2560x1440 (k229-measure-1, K229's step 2)](1107-k229-measure-1.md) | written | `ba0adc9e` (TheKernel `9580f86`) |
+| 1108 | [taaj::start drains an answer it didn't take (start-drain-1)](1108-start-drain-1.md) | written | `12f81c3d` (TheKernel `9580f86`) |
+| 1109 | [The doubled present a row at a time, and the blend four pixels at a time in SSE2 and NEON (k229-2, K229's step 2)](1109-k229-2.md) | written | `83509374` (TheKernel `9580f86`) |
+| 1110 | [One file chooser per session: the design, and the display's routing host-tested (chooser-session-2)](1110-chooser-session-2.md) | written | `5c0b9991` (TheKernel `9580f86`) |
+| 1111 | [A buried handle with DEBUG lets its process go (debug-buried-1)](1111-debug-buried-1.md) | written | `9df6c81f` (TheKernel `9580f86`) |
+| 1112 | [An administrator's file choices start in their home again (chooser-admin-1)](1112-chooser-admin-1.md) | written | `f854a729` (TheKernel `9580f86`) |
+| 1113 | [LLDB on TheTaaJ itself: the design, the libc gaps, the size (k262-1)](1113-k262-1.md) | written | `41de3fbc` (TheKernel `9580f86`) |
+| 1114 | [One Rust for the tree: ready-check compares every rust-toolchain.toml (toolchain-check-1)](1114-toolchain-check-1.md) | written | `a8d3e36c` (TheKernel `9580f86`) |
+| 1115 | [libc-drain-1: libc's `ask_init` takes init's answer left at its answer channel, and closes the handle it carries, before closing the channel - a child started stopped is no longer left stopped for ever](1115-libc-drain-1.md) | written | `f32d2a5c` (TheKernel `9580f86`) |
+| 1116 | [Rows that say what is built: K181 Done, K248's racing merged, K206's first step (rows-true-7)](1116-rows-true-7.md) | written | `f942fa02` (TheKernel `9580f86`) |
+| 1117 | [netescape's late datagrams: a child's socket settled before the next child (netescape-1)](1117-netescape-1.md) | written | `a16d867c` (TheKernel `9580f86`) |
+| 1118 | [displayescape-test-1: the window step of the escape fuzzer, booted - Ctrl+Space on and off into its victim, every attempt refused](1118-displayescape-test-1.md) | written | `a0b6f75a` (TheKernel `9580f86`) |
+| 1119 | [cargo on TheTaaJ from a local crate mirror (cargo-mirror-1: K261)](1119-cargo-mirror-1.md) | written | `204a4844` (TheKernel `9580f86`) |
+| 1120 | [A message with handles copied once, and a server's answer and next wait in one system call (k251-1, K251)](1120-k251-1.md) | written | `4eadbc3c` (TheKernel `9580f86`) |
+| 1121 | [The slot block checked by fsck, Argon2id's memory shown given back, and a design for keeping the key across an fs restart (k109-rest-1: K109's leftovers)](1121-k109-rest-1.md) | written | `1a5c8260` (TheKernel `9580f86`) |
+| 1122 | [The system disk stays open across a restart of the file service: its key kept in fs's hold (k109key-1: K109)](1122-k109key-1.md) | written | `86622c40` (TheKernel `9580f86`) |
+| 1123 | [K106's rest: programs a user builds, signed with a developer key an administrator trusts for that user alone (k106-dev-1)](1123-k106-dev-1.md) | written | `9c407151` (TheKernel `9580f86`) |
+| 1124 | [K106's rest: every test's own programs through the one signing step; a design for the release key and for programs a user builds (k106-rest-1)](1124-k106-rest-1.md) | written | `ff8cd452` (TheKernel `9580f86`) |
+| 1125 | [The network service measured with several connections at once; loopback's sums and frames dropped (K203, k203-1)](1125-k203-1.md) | written | `93ce2b8d` (TheKernel `9580f86`) |
+| 1126 | [The network measured beside Linux over a tap, and TCP tuned (k228-1, K228's steps 0 and 5)](1126-k228-1.md) | written | `92ba00f9` (TheKernel `9580f86`) |
+| 1127 | [A client's lent memory copied rather than mapped, measured: no faster, so not taken (fs-copy-1)](1127-fs-copy-1.md) | written | `94e1087b` (TheKernel `9580f86`) |
+| 1128 | [A small file's commit on the CPU: the copies of directory entries cut (j115-8, J115)](1128-j115-8.md) | written | `75abc246` (TheKernel `9580f86`) |
+| 1129 | [fs's block cache grows with use and gives memory back when it runs short (j115-9, J115)](1129-j115-9.md) | written | `9d4bf8fe` (TheKernel `9580f86`) |
+| 1130 | [A clone written in on the machine, watches told of a roll back, and when a snapshot was taken (j114-rest-1, J114)](1130-j114-rest-1.md) | written | `a3db3638` (TheKernel `9580f86`) |
+| 1131 | [K184's leftovers, part 1: mnt's narrow key channel, a removed key file wiped, a killed session's key let go (k184-rest-1)](1131-k184-rest-1.md) | written | `50c6d626` (TheKernel `9580f86`) |
+| 1132 | [K184's leftovers, part 2: a volume made on TheTaaJ through keyd, under the system ring's key derived for it (k184-rest-2)](1132-k184-rest-2.md) | written | `699bddd5` (TheKernel `9580f86`) |
+| 1133 | [K184's leftovers, part 3: an administrator's own key (k184-rest-3)](1133-k184-rest-3.md) | written | `e31607c3` (TheKernel `9580f86`) |
+| 1134 | [K184's leftovers, part 4: a key file removed and wiped in one call, crash-safe by a record (k184-rest-4)](1134-k184r4-1.md) | written | `ea645532` (TheKernel `9580f86`) |
+| 1135 | [CMake's archives, ctest's timeout and ctest ten times on TheTaaJ (k263-1)](1135-k263-1.md) | written | `849fabe8` (TheKernel `9580f86`) |
+| 1136 | [A program's heap made of swapd's paged objects, opt-in (k208-1, K208's first step)](1136-k208-1.md) | written | `dea84ec8` (TheKernel `9580f86`) |
+| 1137 | [k264-1: TheTaaJ's own Python tools run on TheTaaJ, subprocess's cwd= without fork, and CPython's own tests counted (K264)](1137-k264-1.md) | written | `eef02f36` (TheKernel `9580f86`) |
+| 1138 | [RISC-V on the network: a card in memory, the wire and QEMU's network, checked end to end (k169-1, K169)](1138-k169-1.md) | written | `27746d39` (TheKernel `9580f86`) |
+| 1139 | [k168-1: every Tier 1 test on both CPUs, or why not - the list rechecked, and the PC's scripts on AArch64 unchanged (K168)](1139-k168-1.md) | written | `8d24cefb` (TheKernel `9580f86`) |
+| 1140 | [k168-2: more of the PC's tests on AArch64, unchanged, through tools/on-aarch64.sh (K168)](1140-k168-2.md) | written | `c85bac69` (TheKernel `9580f86`) |
+| 1141 | [k180-2: BLAKE2s, ours takes over (K180 step 2) - HACL*'s formally verified BLAKE2s as the audited one to test ours against, BLAKE2's official KAT, RFC 7693's self-test; ML-KEM-768 and ML-DSA-65 left as entry 921 left them](1141-k180-2.md) | written | `39c06a78` (TheKernel `9580f86`) |
+| 1142 | [libcgaps-1 (K262): the libc calls LLDB's trial compile found missing](1142-libcgaps-1.md) | written | `dab6bbda` (TheKernel `9580f86`) |
+| 1143 | [The network service takes a few messages a socket a turn (net-drain-1)](1143-net-drain-1.md) | written | `eb910bd9` (TheKernel `9580f86`) |
+| 1144 | [cargo with no mirror ends with an error, not a panic (cargo-curl-1)](1144-cargo-curl-1.md) | written | `c97e773f` (TheKernel `9580f86`) |
+| 1145 | [A read past one message: no READ asked only to find links, no STAT, no object a file (j115-10, J115)](1145-j115-10.md) | written | `7dab8ae0` (TheKernel `9580f86`) |
+| 1146 | [k232-design-1 (K232): high-DPI, several monitors, touch - a design note before any code](1146-k232-design-1.md) | written | `3f1591a4` (TheKernel `9580f86`) |
+| 1147 | [Every line of `devices/` run by its host tests again (devices-cover-1)](1147-devices-cover-1.md) | written | `b77830a0` (TheKernel `9580f86`) |
+| 1148 | [Three test scripts that full-1222 outgrew, and suspend64 left known-failing (fix1222-scripts-1)](1148-fix1222-scripts-1.md) | written | `f7ea6f0f` (TheKernel `9580f86`) |
 
 ## How to run what the entries describe
 
