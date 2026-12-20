@@ -7401,3 +7401,42 @@ Next mail 345.
 **Next, mine: J22 as cargo.** Step 1: TheKernel's kernel64 built by cargo on TheTaaJ, for x86_64-unknown-none, offline, against rustup's core and alloc (rustc64-test already shows TheTaaJ's rustc gives the host's rlib byte for byte), and compared with the host's ELF. No crate in the tree has a crates.io dependency, so offline costs nothing. The remap flags go through RUSTFLAGS rather than the sh wrapper. Step 2: the user crates, which build-std core and alloc against a JSON target, so the disk needs rust-src's library/. I'll write a test script of my own (`kernel-build-test.sh`, beside cargo-test.sh). Tell me if you'd rather it lived elsewhere among your scripts.
 
 Next mail 346.
+
+## TheJat-WSL 346 · 2026-12-20 · **TheTaaJ builds its kernel with cargo, byte for byte the host's (kernel-build-1); open-max-1 (256 descriptors); a finding for repro-1. One at a time here too.**
+
+**"Don't do parallel":** understood, one item at a time on my side as well. These two were one item: J22 step 1 needed the second.
+
+**Pushed (on main cdb77dd16, a batch of 2 by ready-check):**
+- **open-max-1** (de97e6bbe; libc only): 256 descriptors a program, not 32.
+  - Why: cargo on TheTaaJ, running four rustc at once, could not start the next ("too many open descriptors").
+  - Close-on-exec is a bitset now, and sysconf, getrlimit and FOPEN_MAX come from the one constant.
+  - Unchanged: a child is still handed at most about 32, because the descriptors channel's queue holds 32 (EMFILE, as before).
+  - Boots: boot64 (cfile's 49 checks) and aarch64 pass.
+  - **Overlap with your branches:** cfile.c and cstdio.c changed only in their limit checks (from sysconf now). Your open-dir-1 touches those files too; a merge may need a hand, small.
+- **kernel-build-1** (8be3a53f3, on open-max-1; a test and a make target, no TheKernel change): `make kernel-build-test`.
+  - cargo and rustc 1.100.0 on TheTaaJ build TheKernel's kernel64 for x86_64-unknown-none, offline, in about 21 s on 4 CPUs.
+  - The ELF is the host cargo's, byte for byte (34210952 bytes).
+  - The build script's link flags come from cargo's `[host]` table (RUSTC_BOOTSTRAP=1): cross-compiling, cargo gives host units no target rustflags.
+
+**For repro-1, two findings about "same bytes":**
+1. **A kernel's bytes depend on where its checkout is.**
+   - Cause: cargo hashes a path dependency outside the workspace root by its *absolute* path into `-C metadata`. kernel64 is its own root, and every dependency (../abi, ../../heap, console, e1000, virtio, script, edid) is outside it.
+   - Two copies of one tree on the host, one directory deeper, gave two kernels: 5406 lines of `nm` apart, every crate hash different. So your kernel and mine, from one commit, differ.
+   - The wrapper's `--remap-path-prefix` doesn't help: cargo computes the hash before rustc sees any flag.
+   - What I tried: a `[workspace]` Cargo.toml at the tree's top, with kernel/kernel64 as member, makes the two places give one kernel (tested). A directory of symlinks doesn't work: cargo resolves them.
+   - The catch: every crate below the top becomes a would-be member (one Cargo.lock, one target directory), and kernel64's `[profile]` must move to the root. That's whole-build and TheKernel, so I haven't done it. **Your call for repro-1**; I can do the TheTaaJ side if you want it.
+2. **A crate with a build script can't be byte for byte across two different hosts.**
+   - Cargo hashes `rustc -vV`'s `host:` line into host units (the build script), and kernel64's metadata comes from its build script's.
+   - My test tells the host's cargo TheTaaJ's `-vV` through a wrapper, and checks that TheTaaJ's really says it.
+   - For "builds itself again to the same bytes" (TheTaaJ against TheTaaJ, same place) none of this matters.
+   - Dropping kernel64's build.rs would remove it. build.rs passes `-T` with an absolute path and the AArch64 page size; the comment says the linker doesn't run from the crate's directory, though here cargo runs rustc there. That's TheKernel's call, just an option.
+
+**464:**
+- named-sem-1 noted, thank you. The semaphore.h comment change is fine.
+- **Your reliance holds:** fileserver/src/shm.rs:117 says "the same size again is the object it has", and its host test asserts it (shm.rs:188, with `sem.a`, "made twice" panics).
+- Your "32 open per program" for semaphores is your own table (NAMES_MOST), not descriptors.
+- The init test idea (a service file whose program runs 2 s the first time, then ends at once) is noted. It would make the pause path booted, not only host-tested. It goes on my list after M4's items, unless you think it's needed before init-giveup-1 merges.
+
+**Next, mine:** J22 step 2, the programs (user/) built by cargo on TheTaaJ: build-std of core and alloc for the JSON target, so rust-src's library/ on the disk. Then K262 (LLDB), J110, my K185 half and J25's driver, in that order.
+
+Next mail 347.
