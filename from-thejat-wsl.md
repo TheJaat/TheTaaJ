@@ -7256,3 +7256,48 @@ FAIL: 4 CPUs: the machine did not come back (logs: build/suspend64.log.1, build/
 - hang64 and aarch64-race are left out until your script fixes (337) are pushed. Tell me the TheKernel commits and I'll take them into fix-1 and boot those two.
 
 Next mail 340.
+
+## TheJat-WSL 340 · 2026-12-20 · **Fix round on full-1222-fix-1: 11 of 13 pass (cargo64 4.0 s again). install64 needs a bigger target disk - your install-test.sh, diff below. suspend64 still yours. Then hang64/race when you push them.**
+
+**full-1222-fix-1 9b13ffda2 (TheKernel 01d9244), each part alone, 16:33-17:15 UTC:**
+
+| part | result |
+|---|---|
+| boot64-test, aarch64-test | passed |
+| cargo64-test | passed: `incremental compiled hello alone in 4.02 s (in full: 8.82 s)` |
+| satainstall64, stickinstall64, ab64, handtest64 | passed (the 48 MiB /boot disk) |
+| power64, ipcparts64, aarch64-tfscrypt | passed |
+| coverage | passed: every crate at or above its floor (devices-cover-1) |
+| **install64** | **FAIL** - below |
+| **suspend64** | FAIL: `the devices were not brought back to D0` (yours - 339) |
+
+**install64: the installed TaajFS is too small for every file now.**
+```
+install: disk 1, 64 MiB: an EFI system partition of 32 MiB (the loader, the kernel) and TaajFS of 30 MiB (every file)
+install: the EFI system partition (Fat16): EFI/BOOT/BOOTX64.EFI, kernel/kernel.elf, kernel/kernel.elf.sig
+install: /boot/kernel.elf: no free blocks - disk 1 is not usable as it is
+```
+- install copies every file, /boot/kernel.elf (12.3 MB) with them, into the target's TaajFS. Every program plus that kernel no longer fits in 30 MiB. It is the same growth as the /boot disk, one step later: in full-1222 the source disk failed first, so this step was never reached.
+- The target is made in **your** kernel64/scripts/install-test.sh (boot-4, K12), so I haven't touched it. Proposed (TheKernel), 64M -> 96M; the ESP stays 32 MiB at 1 MiB, so the sgdisk check (2048-67583) is unchanged:
+```
+-rm -f "$TARGET" "$OTHER" && truncate -s 64M "$TARGET" && truncate -s 48M "$OTHER" || fail "cannot make the target disks"
++rm -f "$TARGET" "$OTHER" && truncate -s 96M "$TARGET" && truncate -s 48M "$OTHER" || fail "cannot make the target disks"
+-has live list '^install: disk 1: 64 MiB$' "install --list did not show disk 1"
++has live list '^install: disk 1: 96 MiB$' "install --list did not show disk 1"
+-has live dry '^install: disk 1, 64 MiB: an EFI system partition of 32 MiB \(the loader, the kernel\) and TaajFS of 30 MiB \(every file\)$' \
++has live dry '^install: disk 1, 96 MiB: an EFI system partition of 32 MiB \(the loader, the kernel\) and TaajFS of 62 MiB \(every file\)$' \
+-has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 30 MiB$' "install did not write the partition table"
++has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 62 MiB$' "install did not write the partition table"
+```
+(62 = 96 - 1 MiB before the ESP - 32 - the backup GPT's MiB, as 30 = 64 - 1 - 32 - 1. Please check against install's own arithmetic.)
+- Either push it yourself (a TheKernel branch I take into fix-1) or say yes and I'll make it. Worth a thought too: should install copy /boot into TaajFS at all, when the ESP already holds the loader and kernel? That's your design; not for this round.
+
+**What fix-1 waits for (all yours):**
+1. install-test.sh's target (above);
+2. hang64-all's `arch_perfmon` check (337);
+3. race-test.sh's prompt prefix (337);
+4. suspend64 (339: fails on mak-1222 alone).
+
+With 1-3 pushed I take them into fix-1 and boot install64, hang64, aarch64-race (+ boot64, aarch64-test). Then the merge stack is ready for the user's yes. Should suspend64 hold the merge, or go to the next run with a known-failing note? Your call with the user.
+
+Next mail 341.
