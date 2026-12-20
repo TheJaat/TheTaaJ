@@ -92,6 +92,17 @@ pub const ARP_KEEP_MS: u64 = 60_000;
 pub const TCP_CONNECTIONS: usize = 64;
 pub const TCP_LISTENERS: usize = 16;
 pub const TCP_BACKLOG: usize = 16;
+/// In a batch (K228), data in order is acknowledged at least every this
+/// many segments: 2, as RFC 9293 (3.8.6.3) and RFC 1122 (4.2.3.2) ask.
+/// Over the tap (k228-1's journal) TCP in was about 300 MB/s with 2,
+/// 370 with 4, 420 with 8 and 485 with one acknowledgment a batch; the
+/// rule is kept, and the gain left to joined segments from the card
+/// (K228's step 3), which need fewer acknowledgments by RFC too.
+const ACK_EVERY: usize = 2;
+/// What each TCP connection keeps each way (K228): the most it has on
+/// its way unacknowledged, and the most window it offers. 16 KiB each
+/// way held a connection through a card to 16 KiB a round trip.
+pub const TCP_BUFFERS: Buffers = Buffers { send: 256 * 1024, receive: 256 * 1024 };
 /// The longest TCP segment over IPv6 (K36): a frame less the two
 /// headers, IPv6's being 40 bytes.
 pub const MSS6: u16 = (FRAME_MAX - INNER6_AT - tcp::HEADER) as u16;
@@ -552,6 +563,12 @@ pub struct Stack {
     unsummed: bool,
     /// Each interface's IPv6 (K36): off until `enable_ipv6`.
     six: Vec<six::Six>,
+    /// K228: while frames are received in a batch (`begin_batch` to
+    /// `end_of_batch`), the connections that took one segment of data in
+    /// order and whose answer waits for `end_of_batch`, or for their
+    /// second such segment - whichever comes first.
+    batching: bool,
+    deferred: Vec<(usize, usize)>,
 }
 
 impl Stack {
@@ -578,7 +595,36 @@ impl Stack {
             hint: None,
             unsummed: false,
             six: alloc::vec![six::Six::default()],
+            batching: false,
+            deferred: Vec::new(),
         }
+    }
+
+    /// A batch of frames begins (K228). Until `end_of_batch`, a TCP
+    /// segment that brings data in order is not answered at once: its
+    /// connection is answered at the batch's end, or when a second such
+    /// segment comes, whichever is first - an acknowledgment at least
+    /// every second segment, as RFC 9293 (3.8.6.3) asks. A segment that
+    /// arrives past a gap, or fills one, is answered at once (RFC 5681,
+    /// 4.2), as is anything without data. Outside a batch - DHCP's own
+    /// wait for its answer, anything else that receives - every segment
+    /// is answered at once.
+    pub fn begin_batch(&mut self) {
+        self.batching = true;
+    }
+
+    /// The batch is over: every connection that took data in it and was
+    /// not answered yet sends what it has to - its acknowledgment, and
+    /// what that let it send. Batching is off until the next
+    /// `begin_batch`.
+    pub fn end_of_batch(&mut self, now: u64, wire: &mut dyn Wire) {
+        self.batching = false;
+        let deferred = core::mem::take(&mut self.deferred);
+        for &(n, _) in &deferred {
+            self.tcp_flush(n, now, wire);
+        }
+        self.deferred = deferred;
+        self.deferred.clear();
     }
 
     /// A key nobody outside should know (K29: from the kernel's random
@@ -1730,7 +1776,7 @@ impl Stack {
             return Err(Sent::NoRoute);
         }
         let n = self.connections.iter().position(Option::is_none).ok_or(Sent::NoRoom)?;
-        let mut connection = Connection::connect(self.first_number(local_port, remote, remote_port, now), Buffers::default());
+        let mut connection = Connection::connect(self.first_number(local_port, remote, remote_port, now), TCP_BUFFERS);
         // Probed after two hours of quiet (K35, RFC 1122), so that a
         // connection whose other end is gone does not stay for ever.
         connection.set_keepalive(Some(crate::tcp::Keepalive::USUAL));
@@ -1809,6 +1855,10 @@ impl Stack {
     /// Sends everything connection `n` has to send now - and forgets
     /// the connection if it has ended and nobody will ask about it.
     fn tcp_flush(&mut self, n: usize, now: u64, wire: &mut dyn Wire) {
+        // Whatever it sends answers what it held back (K228).
+        if !self.deferred.is_empty() {
+            self.deferred.retain(|&(m, _)| m != n);
+        }
         let Some(at) = self.connections[n].as_ref().map(|slot| inner_at(slot.remote)) else { return };
         let data_at = at + tcp::HEADER;
         loop {
@@ -1879,9 +1929,32 @@ impl Stack {
     }
 
     fn receive_tcp(&mut self, from: Ip, segment: &tcp::Segment<'_>, now: u64, wire: &mut dyn Wire) {
+        // (Nothing held back outlives its batch, K228 - even if a batch
+        // was never ended.)
+        if !self.batching && !self.deferred.is_empty() {
+            self.end_of_batch(now, wire);
+        }
         if let Some(n) = self.tcp_find(segment.destination_port, from, segment.source_port) {
             if let Some(slot) = self.connections[n].as_mut() {
+                let had_gap = slot.connection.has_gap();
                 slot.connection.segment(segment, now);
+                // In a batch (K228): the first segment of data in order
+                // is answered at the batch's end; the second at once,
+                // for both (`tcp_flush` takes it off the list).
+                let in_order = !had_gap && !slot.connection.has_gap();
+                if self.batching && !segment.payload.is_empty() && slot.connection.state() == State::Established && in_order {
+                    match self.deferred.iter_mut().find(|(m, _)| *m == n) {
+                        None if ACK_EVERY > 1 => {
+                            self.deferred.push((n, 1));
+                            return;
+                        }
+                        Some((_, held)) if *held + 1 < ACK_EVERY => {
+                            *held += 1;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
             }
             return self.tcp_flush(n, now, wire);
         }
@@ -1895,7 +1968,7 @@ impl Stack {
             let place = self.connections.iter().position(Option::is_none);
             if let (Some(n), true) = (place, waiting < TCP_BACKLOG) {
                 let first = self.first_number(segment.destination_port, from, segment.source_port, now);
-                let mut connection = Connection::accept(first, segment, Buffers::default());
+                let mut connection = Connection::accept(first, segment, TCP_BUFFERS);
                 connection.set_keepalive(Some(crate::tcp::Keepalive::USUAL));
                 if matches!(from, Ip::V6(_)) {
                     connection.set_mss_ours(MSS6);
@@ -2786,6 +2859,76 @@ mod tests {
         let (n, from, from_port) = stack.tcp_accept(7).expect("a connection to take");
         assert_eq!((from, from_port), (Ip::V4(PEER), port));
         (n, first)
+    }
+
+    /// K228: in a batch, data that comes in order is acknowledged at
+    /// the batch's end or every second segment, whichever is first; data
+    /// past a gap, or filling one, and what is not data, at once; and
+    /// outside a batch every segment at once.
+    #[test]
+    fn data_in_a_batch_is_acknowledged_every_second_segment_and_a_gap_at_once() {
+        let (mut stack, mut wire) = with_peer();
+        assert!(stack.tcp_listen(7));
+        let (n, first) = accepted(&mut stack, &mut wire, 4000);
+        let ours = first.wrapping_add(1);
+        let data = |stack: &mut Stack, wire: &mut Sink, now: u64, sequence: u32| {
+            from_peer(stack, wire, now, &segment(4000, 7, sequence, ours, tcp::ACK, &[2; 100]));
+        };
+        // Outside a batch: one acknowledgment a segment.
+        data(&mut stack, &mut wire, 1, 101);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 201, tcp::ACK, vec![])]);
+        // One in a batch: nothing until its end, then one; a second end
+        // sends nothing.
+        stack.begin_batch();
+        data(&mut stack, &mut wire, 2, 201);
+        assert!(wire.0.is_empty(), "held to the batch's end");
+        stack.end_of_batch(2, &mut wire);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 301, tcp::ACK, vec![])]);
+        stack.end_of_batch(2, &mut wire);
+        assert!(wire.0.is_empty(), "once");
+        // Five in a batch: answered at the second and the fourth, and
+        // the fifth at the end.
+        stack.begin_batch();
+        let mut answers = Vec::new();
+        for k in 0..5u32 {
+            data(&mut stack, &mut wire, 3, 301 + 100 * k);
+            answers.push(segments(&mut wire).iter().map(|one| one.3).collect::<Vec<_>>());
+        }
+        assert_eq!(answers, [vec![], vec![501], vec![], vec![701], vec![]]);
+        stack.end_of_batch(3, &mut wire);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 801, tcp::ACK, vec![])]);
+        // Past a gap: at once, each time, saying where the gap is.
+        stack.begin_batch();
+        data(&mut stack, &mut wire, 4, 901);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 801, tcp::ACK, vec![])]);
+        data(&mut stack, &mut wire, 4, 1001);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 801, tcp::ACK, vec![])]);
+        // The segment that fills the gap whole: at once too (RFC 5681,
+        // 4.2), though no gap is left after it.
+        data(&mut stack, &mut wire, 4, 801);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 1101, tcp::ACK, vec![])]);
+        // A keepalive probe brings no data: answered at once.
+        from_peer(&mut stack, &mut wire, 4, &segment(4000, 7, 1100, ours, tcp::ACK, &[]));
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 1101, tcp::ACK, vec![])]);
+        // A batch never ended: the next receive outside one (DHCP's,
+        // between batches) answers what was held, and itself, at once.
+        data(&mut stack, &mut wire, 5, 1101);
+        assert!(wire.0.is_empty());
+        stack.batching = false;
+        data(&mut stack, &mut wire, 5, 1201);
+        assert_eq!(segments(&mut wire).iter().map(|one| one.3).collect::<Vec<_>>(), [1201, 1301]);
+        // After a batch, outside one: at once.
+        stack.begin_batch();
+        stack.end_of_batch(6, &mut wire);
+        data(&mut stack, &mut wire, 6, 1301);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 1401, tcp::ACK, vec![])]);
+        // A FIN brings no data: answered at once.
+        stack.begin_batch();
+        from_peer(&mut stack, &mut wire, 7, &segment(4000, 7, 1401, ours, tcp::ACK | tcp::FIN, &[]));
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, 1402, tcp::ACK, vec![])]);
+        stack.end_of_batch(7, &mut wire);
+        let mut all = vec![0u8; 2000];
+        assert_eq!(stack.tcp_peek(n, &mut all), 1300, "every byte kept");
     }
 
     #[test]

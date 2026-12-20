@@ -99,7 +99,11 @@ const FIRST_FREE_PORT: u16 = 49152;
 const MS_PER_TICK: u64 = 10;
 /// How many frames are taken from the driver before anyone else gets a
 /// turn: a flood from the wire must not starve the programs here.
-const FRAMES_AT_ONCE: usize = 16;
+/// 64 since K228: a batch is also what data in order is acknowledged
+/// once for (`Stack::end_of_batch`), and 64 took TCP in from about 400
+/// to about 460 MB/s over a tap; the programs still get a turn every
+/// 64 frames, well under a millisecond.
+const FRAMES_AT_ONCE: usize = 64;
 
 /// A port, and the channel that is its socket.
 #[derive(Clone, Copy)]
@@ -846,6 +850,15 @@ impl Service {
             }
         }
         None
+    }
+
+    /// A batch of frames is over (K228): the connections that took data
+    /// in it and were not answered yet are; batching is off until the
+    /// next `begin_batch`, so that no other receive (DHCP's) holds an
+    /// acknowledgment back.
+    fn end_of_batch(&mut self, card: &mut [Nic], now: u64) {
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
+        self.stack.end_of_batch(now * MS_PER_TICK, &mut wire);
     }
 
     /// One frame from the card, through the stack; what comes out for
@@ -2101,12 +2114,15 @@ fn main() -> i64 {
         // and the rest after the next wait, which is then no wait.
         for _ in 0..8 {
             let mut any = false;
-            // (A segment it wrote for itself comes back as checked: its
-            // sum was never made, K203.)
+            // A batch (K228): data in order acknowledged at its end, or
+            // every second segment. A segment it wrote for itself comes
+            // back as checked: its sum was never made (K203).
+            service.stack.begin_batch();
             while let Some((looped, checked)) = service.stack.take_looped_checked() {
                 service.frame(0, &looped, checked, &mut card, now);
                 any = true;
             }
+            service.end_of_batch(&mut card, now);
             if !any {
                 break;
             }
@@ -2183,6 +2199,8 @@ fn main() -> i64 {
             }
             key if KEY_FRAMES_OF.contains(&key) => {
                 let on = KEY_FRAMES_OF.iter().position(|&k| k == key).unwrap_or(0);
+                // A batch (K228), ended below whatever happens in it.
+                service.stack.begin_batch();
                 for _ in 0..FRAMES_AT_ONCE {
                     let Some(listened) = frames.get_mut(on).and_then(Option::as_mut) else { break };
                     if !listened.ready() {
@@ -2198,6 +2216,10 @@ fn main() -> i64 {
                         // nothing until one has - so not waited for here;
                         // its INFO's answer brings the next.
                         Err(_) if service.usb_slot == Some(on) => {
+                            // (The batch ends first: `usb_changed` may ask
+                            // DHCP, which receives, and must not hold an
+                            // acknowledgment back while it waits.)
+                            service.end_of_batch(&mut card, now);
                             let change = usb.plug.lost();
                             if let Some(driver) = usb.driver {
                                 service.usb_changed(change, driver, &mut card, &mut frames, now);
@@ -2215,6 +2237,7 @@ fn main() -> i64 {
                         }
                     }
                 }
+                service.end_of_batch(&mut card, now);
             }
             KEY_REQUESTS => {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

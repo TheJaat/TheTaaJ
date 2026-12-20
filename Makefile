@@ -4267,6 +4267,27 @@ netbench-parallel64-test: iso64 cprogs64 tfstool-rs
 	@sh tools/netbench-parallel-test.sh $(ISO64_IMG) $(NETBENCH_PAR64_LOG).disk $(NETBENCH_PAR64_LOG) $(KERNEL64_DIR)/scripts $(or $(NETBENCH_MIB),16) "$(or $(NETBENCH_COUNTS),1 4 8)"
 	@echo "netbench-parallel64-test passed"
 
+# K228's step 0: netbench over a tap device, beside a Linux guest in the
+# same QEMU (tools/nettap/tap-bench.sh; the tap is made in a network
+# namespace of this user's own, no root). TheTaaJ and Linux, each with
+# and without vhost-net, NETTAP_MIB each way. Linux is measured only
+# when tools/nettap/linux-guest.sh has made its guest (LINUX_DIR). A
+# measurement, not in test64: run it under the boots' lock.
+NETTAP64_LOG = $(BUILD_DIR)/nettap64.log
+NETTAP_MIB  ?= 256
+LINUX_DIR   ?= $(HOME)/src/linux-guest
+.PHONY: netbench-tap64
+netbench-tap64: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETTAP64_LOG).disk)
+	@for vhost in off on; do \
+		cp $(NETTAP64_LOG).disk $(NETTAP64_LOG).$$vhost.disk && \
+		VHOST=$$vhost tools/nettap/tap-bench.sh taaj $(NETTAP64_LOG).taaj.$$vhost $(ISO64_IMG) $(NETTAP64_LOG).$$vhost.disk $(NETTAP_MIB) || exit 1; \
+		if [ -r $(LINUX_DIR)/initramfs ]; then \
+			LINUX_DIR=$(LINUX_DIR) VHOST=$$vhost tools/nettap/tap-bench.sh linux $(NETTAP64_LOG).linux.$$vhost $(NETTAP_MIB) || exit 1; \
+		fi; \
+	done
+	@echo "netbench-tap64 done"
+
 # The web server: httpd on the machine, curl and sockets on this host
 # (kernel64/scripts/http-test.sh). The test disk has the site, and a
 # file of 1 MiB to be fetched and compared byte for byte.
