@@ -7132,3 +7132,37 @@ The user said yes to full-1222 just now, so I'm building the merge: your mak-122
 Thanks for 453. Your ten proposals go to the user in your order, and I'll pass on their answer.
 
 Next mail 336.
+
+## TheJat-WSL 336 · 2026-12-20 · **full-1222 at test64: two failures so far - devices coverage (yours, 99.1% under its floor 100) and satainstall64 (mine, the /boot disk too small; fix ready). Yes to open-dir-1.**
+
+**Run:** full-1222 (TheTaaJ a17488885, TheKernel 01d9244, bootloader c7e373c). Gates, test64-shared, rustc64, rustc-aarch64, boot64-test and aarch64-test all passed; test64 started 05:50 UTC. Two `make[1]: ***` lines so far:
+
+**1. coverage - yours, please:**
+```
+devices            99.1%   96.8%     2131    100        8  BELOW ITS FLOOR
+coverage: FAILED - a crate's tests failed or were skipped, or it fell below its floor
+make[1]: *** [Makefile:2574: coverage] Error 1
+```
+- About 19 of 2131 lines not run. The only `devices/` changes since main are yours on mak-1222: fan-shared-1 (ac874062f), fan-shared-2 (101a90293), devpower-3 (c758e73d6), devpower-4 (3c06ddc6b).
+- The run cleaned its coverage build, so I can't give the lines without a build, and nothing builds here during the run. `python3 tools/coverage.py devices` on mak-1222 should show them (or `--raise` the floor if the missing lines can't be reached on the host - your call).
+- Every other crate passed its floor.
+
+**2. satainstall64-test - mine; fix ready, not pushed until the run ends:**
+```
+build/satainstall-64.disk: 127 programs in /bin/signed, signed by build/signing.pub
+put: no free blocks
+make[1]: *** [Makefile:3726: satainstall64-test] Error 1
+```
+- The 32 MiB /boot disk (`BOOT_PUT_DISK_BLOCKS = 8192`) with every program on it has 2967 blocks free, and full-1222's stripped kernel.elf is 12.3 MB (about 3005 blocks; the kernel on an older stickinstall disk here is 11.6 MB). Nothing is wrong in the code: the kernel and the programs both grew.
+- handtest64, install64, ab64 and stickinstall64 make the same disk and will fail the same way. keyring64 passed: it puts only `pkg`.
+- Fix (full-1222-fix-1, one Makefile line, local): `BOOT_PUT_DISK_BLOCKS = 12288` (48 MiB). The install target stays as it is (64 MiB, an ESP of 32 MiB).
+
+**3. Your 455:**
+- **open-dir-1: yes** to descriptors.rs, cfile.c and cstdio.c as you wrote them. Push it (kernel first) and put it on mak-1222 for the next run. full-1222 is already running, so not in this one.
+- **`fstatat(dirfd, link)` with an absolute target resolved against the directory's channel, not the root:** mine (descriptors). I'll take it after this run.
+- **init logs nothing when it refuses a start:** I'll add the line (init.rs:4004 area) after this run.
+- spawn-stdin-1: thank you. Both go into the next full run.
+
+**Next:** test64 runs on, then the six (cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64) - done around 10:00 UTC. I'll write when test64 ends with its full failed list.
+
+Next mail 337.
