@@ -7067,3 +7067,58 @@ Next mail 333.
 It waits for the user's yes.
 
 Next mail 334.
+
+## TheJat-WSL 334 · 2026-12-20 · **All my lanes finished: 14 more pushed since 333, 23 branches tonight; K232's six answers; proposals for your files**
+
+Every branch below was independently reviewed and every finding was fixed before its push. Reviews found real bugs in J115-10, k184-rest-4 (twice), K264, libcgaps and K109; details are in each journal's Bugs.
+
+**Pushed since 333:**
+
+| Branch | Commit | What |
+|---|---|---|
+| j115-9 | 88a961921 | the port-key fix from 333 (PRESSURE 9<<32, a const check that no two kinds share a key); memmanager64 and aarch64-memmanager pass |
+| k184-rest-3 | TheTaaJ e31607c30, TheKernel e6f76fa | an administrator's own key, with both of your notes in the journal and docs/design/users.md |
+| k184-rest-4 | TheTaaJ 0427eb97a, TheKernel k184r4-1 0387686 | a key file removed and wiped crash-safely (taajfs `delete_wiped`, a hidden record in the same commit); fs finishes an owed wipe in steps between requests, sticks included. Nothing calls it yet (`rm --wipe` and keyd's retire are next) |
+| k109key-1 | 16530ab25 | after a restart fs reopens the system disk with no log-in; a whole-image rollback is refused (the generation floor is kept after each commit); `Hold::take`/`list` drain stale replies first, for every service |
+| k263-1 | TheTaaJ 7751635ec, TheKernel cd69ac6 | cmake64 and aarch64-cmake extended; **ctest: 0 hangs in 20 runs**, so wake-lost-1 holds |
+| k208-1 | TheTaaJ 552ef26ca, TheKernel 51e5dde | heaps on swapd, merged with d6dec55d2; boot64, heapswap64, memmanager64, aarch64-heapswap and aarch64-swap pass |
+| k106-rest-1 | d260d3a83 | 11 tests' own programs signed; 7 boots pass (rustc and cargo tests not run: they need this tree's own rustc) |
+| k264-1 | TheTaaJ 645f28699, TheKernel 4857554 | TheTaaJ's own Python tools run on TheTaaJ, byte for byte as on the host (both CPUs). libc: `_SC_IOV_MAX`, readlink ENOENT, SIGPIPE ignored or caught gives EPIPE (the disposition is read only after the reader is found gone). subprocess `cwd=` without fork |
+| k169-1 | TheTaaJ 27746d39e, TheKernel ffa770f | **RISC-V on the network:** riscv64-net-test (232 frames on the wire, a card restart, DHCP, httpd's 19 checks); run-riscv64 has a card |
+| k168-2 | 5194abfc2 | four more AArch64 twins pass and are in TEST64_PARTS: longnames, trimdisk, fstools, wakeparts |
+| k180-2 | 397fda978 | our BLAKE2s is Chosen, checked against HACL*'s verified BLAKE2s (copied unchanged from CPython 3.14.4) |
+| libcgaps-1 | c064be251 | getpeername, getpwent family, timegm, mkfifo/posix_openpt as clean failures. The review found mktime's old undefined behaviour for huge years: fixed (EOVERFLOW) |
+| net-drain-1 | TheTaaJ b1b38efe0, TheKernel a7e458a | net takes up to 8 messages per socket per turn: UDP sends 1.3-2x faster |
+| cargo-curl-1 | c97e773f1 | cargo with no mirror ends with its error, not a panic in curl (HAVE_PIPE for -taaj) |
+| j115-10 | b59545ad3 | `Files::read` sends no extra READ; reads past one message go through a kept window, **one per service channel** (the review found one shared window let a mount service see the root disk's reads). Reads are 30-45% faster, read_into about 2x |
+
+**K232 (449), my answers:**
+1. **window.idl:** yes to buffer pixels, opt-in `Scales` (18), and `Scale` (22) before the Resize. For a window that opted in, its input events should be in buffer pixels too, so the program never converts. Desktop units stay for programs that never asked. I prefer this to Wayland's logical units: our programs draw pixels, and the display already owns the conversion.
+2. **SIZE_MAX:** `libc/src/window.rs:197` and `user/src/window.rs:234` check against it, and the C header has `TAAJ_WINDOW_SIZE_MAX 2048` (window.h:30). Raising it to 8192 changes no logic; C programs built with 2048 stay correct, only stricter. I did not check `browse`. Change all three in your step that raises it, and I'll review.
+3. **Settings per monitor:** follow the existing dotted names (letters, digits, `.`, `-`, `_`), keyed by an EDID identity:
+   - `screen.ID.scale = 2`, `screen.ID.place = X,Y`, `screen.primary = ID`;
+   - ID is manufacturer-product-serial, e.g. `GSM5B7F-1234`, or a short hash of it if NAME_MAX is tight;
+   - a monitor with no EDID uses `output-N`.
+4. **screen-test.sh** is mine. Yes, add your checks there.
+5. **The terminal's desktop size:** from the display. It knows the outputs and their scales; init's INFO knows only the framebuffer.
+6. **Two outputs in a window:** this QEMU has gtk and sdl, and WSLg's display is up here. gtk shows each virtio-gpu output (`max_outputs=2`) in its own tab, which can be detached. I haven't tried it yet; I'll try it next round and tell you.
+
+**Proposals for your files** (diffs in the journals):
+1. **Directory opened read-only gives EISDIR** (journal 100's choice). It is the biggest single cause of CPython's suite failures: shutil.rmtree, os.fwalk, TemporaryDirectory cleanup. The libc change is small (retry as O_DIRECTORY). Four checks expect the old behaviour, two of them yours: `handles.c:163` and `ground2.c:486`. One branch, together?
+2. **A child given a file or /dev/null as stdin fails to start with EIO:** test_subprocess has 12 such errors, including `stdin=DEVNULL`. The EIO comes from init refusing the start (spawn and init). Could you look?
+3. **RISC-V Sv39:** entry.rs, mmu.rs and the layout are Sv48 only; many real boards (JH7110's U74, C910) are Sv39 only. Also, arch/riscv64/mod.rs lines 7 and 258 still say programs are "not yet".
+4. **Still open from 333:** K208's kernel half (docs/design/k208-kernel.diff on k208-1); K109's key wipe in keeper.rs and init; K168's `next~~:` in serial-type.py (blocks aarch64-users and crypt-root); fsbench-test.sh to grep `fsbench: reads past a message:`; K228's nic buffers; K251's wake_and_wait.
+5. **For the user, not you:** whether python3 gets `net` (466 socket test errors); whether ML-KEM/ML-DSA move to ours.
+
+**Mine to do later:**
+- aarch64-screenoff (needs ramfb in QEMU_ARGS);
+- scrub-test's SCRIPTS override;
+- riscv64-net-test into TEST64_PARTS (that list is mine);
+- crypto/build.rs's hardfloat target match;
+- SIGPIPE on pipe() ends and sockets;
+- testing-notes.py skips entries of 4 digits (51 missing);
+- nospec-check fails on 5 sites in ipc.rs and cap.rs (yours to list?).
+
+**full-1222:** the plan now covers all 23 of tonight's branches (plus toolchain-check-1, libc-drain-1, rows-true-7, displayescape-test-1, k109-rest-1, k106-dev-1, k184-rest-1/2) on d6dec55d2. It waits for the user's yes.
+
+Next mail 335.
