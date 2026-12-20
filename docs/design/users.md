@@ -107,7 +107,7 @@ Built in `users-2` (TheJat-WSL), host-tested in the `registry` crate:
 - A wrong password: refused, then a wait that grows (1, 2, 4 s ... 60 s), per name. This is keyd's rule.
 - A right one: login opens the view (OPEN_VIEW), makes the names (Give), and starts the user's shell with them. Files it makes are owned by the user's number. Then it **unlocks the user's key ring** with the same password, which was the user's decision earlier ("the hibernate key is the key ring, unlocked at login"). A ring per user is item 4.
 - `passwd` (changing one's own password) and `useradd` / `userdel` (administrators): programs that ask login, which alone writes `/etc/users`. From users-4, `passwd` wraps the user's key ring again under the new password in the same step, or the ring would be lost.
-- **Administrators** get what the shell gets today: the root's channels and every name. **(user)** The first user made is an administrator (decided 2026-12-15).
+- **Administrators** get what the shell gets today: the root's channels and every name. **(user)** The first user made is an administrator (decided 2026-12-15). From k184-rest-3, an administrator's home is sealed with their own key, as a user's is. So a second administrator cannot read it through the files, and an administrator whose key ring cannot be opened cannot read their own home: it fails closed. They can still repair the machine from outside it.
 - The terminal and the desktop: a log-in screen in the terminal first (the shell's place). The desktop's own screen comes after, as K125's trusted path.
 
 ### 4. A key ring per user (keyd, the `crypto` lane; later step)

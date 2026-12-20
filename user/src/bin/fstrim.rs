@@ -3,12 +3,21 @@
 //! steps between other requests, and never tells a block a tree a crash
 //! could come back to still needs; this asks, waits, and says how many.
 //!
+//! `--wipe` (k184-rest-1, K184) writes zeroes over every free block
+//! instead: for what files removed left on the disk - a key file taken
+//! into the key ring, then removed - and every older copy of them that
+//! copy-on-write left in blocks freed since. What a snapshot still
+//! reaches is not free, and stays. Not on an encrypted volume: its free
+//! blocks hold only what its key sealed.
+//!
 //! ```text
-//! fstrim [PATH]      PATH's volume ("/" if none)
+//! fstrim [PATH]          PATH's volume ("/" if none)
+//! fstrim --wipe [PATH]   the same volume's free space written with zeroes
 //! ```
 //!
-//! Exit status: 0 when done, 1 if the disk takes no discards, 2 if it
-//! could not be asked.
+//! Exit status: 0 when done, 1 if the disk takes no discards (or, with
+//! --wipe, the volume is encrypted or the file service cannot wipe), 2 if
+//! it could not be asked.
 
 #![no_std]
 #![no_main]
@@ -25,11 +34,15 @@ const PATIENCE: u64 = 60_000;
 
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let path = match arguments.as_slice() {
+    let (wipe, rest) = match arguments.split_first() {
+        Some((first, rest)) if first == "--wipe" => (true, rest),
+        _ => (false, arguments.as_slice()),
+    };
+    let path = match rest {
         [] => "/",
-        [path] => path.as_str(),
+        [path] if !path.starts_with("--") => path.as_str(),
         _ => {
-            eprintln!("usage: fstrim [PATH]");
+            eprintln!("usage: fstrim [--wipe] [PATH]");
             return 2;
         }
     };
@@ -37,6 +50,22 @@ fn main() -> i64 {
         eprintln!("fstrim: started without the file service");
         return 2;
     };
+    if wipe {
+        return match files.wipe(path, PATIENCE) {
+            Ok(written) => {
+                println!("fstrim: {path}: {written} free blocks written with zeroes");
+                0
+            }
+            Err(FileError::Refused(Status::NotSupported)) => {
+                eprintln!("fstrim: {path}: not wiped - an encrypted volume (nothing readable is free), or a file service that cannot");
+                1
+            }
+            Err(error) => {
+                eprintln!("fstrim: {path}: {}", error.describe());
+                2
+            }
+        };
+    }
     match files.trim(path, PATIENCE) {
         Ok(told) => {
             println!("fstrim: {path}: {told} blocks discarded");

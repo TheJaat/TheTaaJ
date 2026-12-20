@@ -103,6 +103,12 @@ pub const HIBERNATE_SALT: usize = 16;
 /// volume's 16-byte id, as HKDF's info after the kind (derive) - another
 /// kind than the hibernate key's (seal), so the two can never be one.
 pub const VOLUME_LABEL: &[u8] = b"TaajFS user key";
+/// What a volume's wrapping key is derived for (K184, k184-rest-2): this,
+/// then the volume's 16-byte id, after the kind (seal) - a `keyd-volume`
+/// slot's key, from the system ring. Seal, as the hibernate key is: the
+/// two infos differ in their first byte after the kind ('T', 't'), and
+/// are the same length, so neither can be the other.
+pub const VOLUME_WRAP_LABEL: &[u8] = b"TaajFS volume key";
 /// A TaajFS volume id's length.
 pub const VOLUME_ID: usize = 16;
 /// What the ring's check seals, and what it is bound to.
@@ -811,9 +817,10 @@ impl Ring {
     /// and nothing else derives it (keyd's Derive works on keys handed
     /// out, never on the master key). Refused while locked.
     ///
-    /// This and `volume_key` must stay the only keys derived from the
-    /// master key (`derive_from_master`'s two callers; a test counts
-    /// them). The
+    /// This, `volume_key` and `volume_wrap_key` (k184-rest-2, decided in
+    /// review: kind seal, its label's first byte not this one's) must stay
+    /// the only keys derived from the master key (`derive_from_master`'s
+    /// three callers; a test counts them). The
     /// master key's other use is sealing the kept keys, and a second
     /// derivation could collide with this one's info. A future one needs
     /// a Kind of its own, or a fixed prefix that `HIBERNATE_LABEL` can't
@@ -851,9 +858,24 @@ impl Ring {
         self.derive_from_master::<S>(Kind::Derive, &context)
     }
 
-    /// `derive` from the master key: private, called twice - by
-    /// `hibernate_key` and `volume_key` (see there), each with a kind of
-    /// its own.
+    /// The key a `keyd-volume` slot of the TaajFS volume `volume_id` is
+    /// wrapped under (K184, k184-rest-2): derived from this ring's master
+    /// key - HKDF-SHA256, the kind (seal) then `VOLUME_WRAP_LABEL` then
+    /// the id. The system ring's, in keyd only: made for one WrapVolume or
+    /// UnwrapVolume and wiped after. The same ring and volume always give
+    /// the same key; a rewrapped ring keeps it. Refused while locked.
+    pub fn volume_wrap_key<S: Suite>(&self, volume_id: &[u8]) -> Result<Secret, Error> {
+        if volume_id.len() != VOLUME_ID {
+            return Err(Error::Length);
+        }
+        let mut context = [0u8; VOLUME_WRAP_LABEL.len() + VOLUME_ID];
+        context[..VOLUME_WRAP_LABEL.len()].copy_from_slice(VOLUME_WRAP_LABEL);
+        context[VOLUME_WRAP_LABEL.len()..].copy_from_slice(volume_id);
+        self.derive_from_master::<S>(Kind::Seal, &context)
+    }
+
+    /// `derive` from the master key: private, called three times - by
+    /// `hibernate_key`, `volume_key` and `volume_wrap_key` (see there).
     fn derive_from_master<S: Suite>(&self, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
         derive::<S>(self.master()?, kind, context)
     }

@@ -423,10 +423,10 @@ impl Shell {
                     println!("[login] user {} logged in{}", user.number, if user.admin { " (an administrator)" } else { "" });
                     // Their files' key (K184) given to the file service
                     // for the session, and taken back after it.
-                    let keyed = ring.is_some() && self.user_key_give(user);
+                    let keyed = if ring.is_some() { self.user_key_give(user) } else { None };
                     self.session(user, ring);
-                    if keyed {
-                        self.user_key_take(user);
+                    if let Some(held) = keyed {
+                        self.user_key_take(user, held);
                     }
                     println!("[login] user {}'s session ended", user.number);
                     if signals::ending() {
@@ -445,14 +445,12 @@ impl Shell {
     /// The user's own key ring (users-4, TheJat-WSL's): keyd's Session,
     /// with their number and the password just checked - their ring
     /// unlocked, or made at their first log-in - and the channel to it,
-    /// send only, to be their session's "keyring". None for an
-    /// administrator, whose session has every name already and no room
-    /// for one more (Grant::Shell; their own ring is in users-4's Not
-    /// done), or if keyd could not: the session goes on without it.
+    /// send only, to be their session's "keyring" - an administrator's
+    /// too (k184-rest-3): their files' key comes from it, though their
+    /// session, which has every name already and no room for one more
+    /// (Grant::Shell), is not given it. None if keyd could not: the
+    /// session goes on without it.
     fn user_ring(&self, user: &User, password: &str) -> Option<Handle> {
-        if user.admin {
-            return None;
-        }
         let Some(admin) = self.keyring_admin() else {
             println!("[login] user {}'s key ring: no keyd (keyring.admin) here", user.number);
             return None;
@@ -528,6 +526,9 @@ impl Shell {
             }
         };
         let grant = if user.admin {
+            // Their ring was unlocked for their files' key (k184-rest-3),
+            // given to the file service before this; their session has
+            // keyring.admin among every name, and no room for one more.
             if let Some(ring) = ring {
                 let _ = taaj::close(ring);
             }
@@ -778,7 +779,7 @@ impl Shell {
         let _ = files.make_directory("/home");
         match files.make_directory(&home) {
             Ok(()) => {
-                self.home_keyed(&home, user.number, user.admin);
+                self.home_keyed(&home, user.number);
                 files.set_owner(&home, user.number, user.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set")
             }
             Err(FileError::Refused(Status::Exists)) => Ok(()),
@@ -786,11 +787,11 @@ impl Shell {
         }
     }
 
-    /// Per-user keys (K184): a new, empty home of a user who is not an
-    /// administrator given their key, on a disk made with them - what is
-    /// made in it is sealed with it. Elsewhere nothing changes.
-    fn home_keyed(&self, home: &str, number: u32, admin: bool) {
-        let (Some(files), false, Ok(user)) = (self.files.as_ref(), admin, u16::try_from(number)) else { return };
+    /// Per-user keys (K184): a new, empty home given its user's key - an
+    /// administrator's too (k184-rest-3) - on a disk made with them: what
+    /// is made in it is sealed with it. Elsewhere nothing changes.
+    fn home_keyed(&self, home: &str, number: u32) {
+        let (Some(files), Ok(user)) = (self.files.as_ref(), u16::try_from(number)) else { return };
         match files.user_key_set(home, user) {
             Ok(()) => println!("[login] user {number}'s home is sealed with their own key"),
             Err(FileError::Refused(Status::NotSupported)) => {}
@@ -800,47 +801,67 @@ impl Shell {
 
     /// Per-user keys (K184): the key user's files are sealed with, from
     /// their ring just unlocked (keyd's VolumeKey, for the system disk's
-    /// id), given to the file service - and wiped here. Whether it was:
-    /// on a disk made without per-user keys, false and nothing said.
-    fn user_key_give(&self, user: &User) -> bool {
-        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return false };
+    /// id), given to the file service - and wiped here. What it was given
+    /// with: the session's hold and number (k184-rest-1), for
+    /// `user_key_take`; on a disk made without per-user keys, None and
+    /// nothing said.
+    fn user_key_give(&self, user: &User) -> Option<(Handle, u32)> {
+        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return None };
         let volume = match files.user_key_volume("/") {
             Ok(volume) => volume,
-            Err(FileError::Refused(Status::NotSupported)) => return false,
+            Err(FileError::Refused(Status::NotSupported)) => return None,
             Err(error) => {
                 println!("[login] user {}'s files' key: the disk's id: {}", user.number, error.describe());
-                return false;
+                return None;
             }
         };
-        let Some(admin) = self.keyring_admin() else { return false };
+        let admin = self.keyring_admin()?;
         let mut key = match admin.volume_key(user.number, &volume) {
             Ok(key) => key,
             Err(error) => {
                 println!("[login] user {}'s files' key: keyd: {}", user.number, error.describe());
-                return false;
+                return None;
             }
         };
-        let given = files.user_key_add("/", number, &key);
+        // The session's hold (k184-rest-1, K184): its other end goes with
+        // the key, and this end is kept here until the session's end. If
+        // this log-in is killed first, the hold closes with it, and the
+        // file service counts the session out as a log-out would - the
+        // key let go at the user's last session - where it was kept
+        // until the file service restarted.
+        let given = match taaj::channel_create() {
+            Ok((hold, held)) => files.user_key_add_held("/", number, &key, held).map(|session| (hold, session)).map_err(|error| {
+                let _ = taaj::close(hold);
+                error
+            }),
+            Err(error) => Err(FileError::Unreachable(error)),
+        };
         crypto::ct::wipe(&mut key);
         match given {
-            Ok(()) => {
+            Ok(held) => {
                 println!("[login] user {}'s files' key given to the file service", user.number);
-                true
+                Some(held)
             }
             Err(error) => {
                 println!("[login] user {}'s files' key: the file service: {}", user.number, error.describe());
-                false
+                None
             }
         }
     }
 
     /// Their files' key taken back at the session's end: locked again.
-    fn user_key_take(&self, user: &User) {
-        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return };
-        match files.user_key_remove("/", number) {
+    /// The session counted out by its number, then its hold closed (if
+    /// the first failed, the second still counts it out).
+    fn user_key_take(&self, user: &User, (hold, session): (Handle, u32)) {
+        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else {
+            let _ = taaj::close(hold);
+            return;
+        };
+        match files.user_key_remove_session("/", number, session) {
             Ok(()) => println!("[login] user {}'s files locked again", user.number),
             Err(error) => println!("[login] user {}'s files' key: not taken back: {}", user.number, error.describe()),
         }
+        let _ = taaj::close(hold);
     }
 
     fn user_names(&self, user: &User, ring: Option<Handle>, door: Option<Handle>) -> Result<Handle, &'static str> {
@@ -987,7 +1008,7 @@ impl Shell {
                 let made = match files.make_directory(&home) {
                     // A new home: given their key (K184), while empty.
                     Ok(()) => {
-                        self.home_keyed(&home, number, admin);
+                        self.home_keyed(&home, number);
                         files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700))
                     }
                     Err(FileError::Refused(Status::Exists)) => files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700)),

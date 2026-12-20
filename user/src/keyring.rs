@@ -37,6 +37,8 @@ pub const STORAGE: u8 = 10;
 pub const RANDOM: u8 = 11;
 pub const MADE: u8 = 12;
 pub const FULL: u8 = 13;
+/// A `keyd-volume` slot's wrapped master key's length (k184-rest-2).
+pub const WRAPPED: usize = taajfs::seal::WRAPPED_SIZE;
 
 /// How long an answer may take: an unlock runs Argon2id, seconds on an
 /// emulated CPU. A keyd that stopped is not waited for for ever.
@@ -129,6 +131,13 @@ impl Keyring {
     /// "keyring.admin", if this program was given it.
     pub fn admin() -> Option<Keyring> {
         Keyring::named("keyring.admin")
+    }
+
+    /// "keyring.volumes" (k184-rest-1), if this program was given it:
+    /// a volume's sealing key opened, which unwraps the volume's master
+    /// key alone, and the wait for the ring.
+    pub fn volumes() -> Option<Keyring> {
+        Keyring::named("keyring.volumes")
     }
 
     fn named(name: &str) -> Option<Keyring> {
@@ -306,6 +315,31 @@ impl Keyring {
     pub fn volume_key(&self, user: u32, volume: &[u8; 16]) -> Result<[u8; 32], KeyError> {
         let mut message = [0u8; 8 + 16 + 8];
         let length = protocol::VolumeKey { user, volume }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        let (_, mut answer) = ask(self.channel, &message[..length], None)?;
+        let key: Option<[u8; 32]> = answer.get(..32).and_then(|bytes| bytes.try_into().ok());
+        crypto::ct::wipe(&mut answer);
+        key.ok_or(KeyError::Refused(LENGTH, String::from("keyd's answer is not a 32-byte key")))
+    }
+
+    /// keyring.admin's (k184-rest-2, mkvol's): a new TaajFS volume's
+    /// `master` key wrapped for the volume `volume` under the system
+    /// ring's key derived for it - a `keyd-volume` slot's 72 bytes. The
+    /// request's copy of `master` is wiped here once sent.
+    pub fn wrap_volume(&self, volume: &[u8; 16], master: &[u8; 32]) -> Result<[u8; WRAPPED], KeyError> {
+        let mut message = [0u8; 4 + 16 + 32 + 8];
+        let length = protocol::WrapVolume { volume, master }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()));
+        let asked = length.and_then(|length| ask(self.channel, &message[..length], None));
+        crypto::ct::wipe(&mut message);
+        let (_, answer) = asked?;
+        answer.get(..WRAPPED).and_then(|bytes| bytes.try_into().ok()).ok_or(KeyError::Refused(LENGTH, String::from("keyd's answer is not a 72-byte slot")))
+    }
+
+    /// keyring.admin's and keyring.volumes's (k184-rest-2, mnt's): a
+    /// `keyd-volume` slot's master key. FORGED if this machine's ring did
+    /// not wrap it for this volume.
+    pub fn unwrap_volume(&self, volume: &[u8; 16], wrapped: &[u8; WRAPPED]) -> Result<[u8; 32], KeyError> {
+        let mut message = [0u8; 4 + 16 + WRAPPED + 8];
+        let length = protocol::UnwrapVolume { volume, wrapped }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
         let (_, mut answer) = ask(self.channel, &message[..length], None)?;
         let key: Option<[u8; 32]> = answer.get(..32).and_then(|bytes| bytes.try_into().ok());
         crypto::ct::wipe(&mut answer);

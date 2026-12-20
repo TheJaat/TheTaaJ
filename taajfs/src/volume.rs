@@ -795,12 +795,21 @@ pub struct Trim {
     generation: u32,
     older: Option<Bitmap>,
     told: u32,
+    /// A wipe (`Volume::wipe_start`): zeroes written over the free
+    /// blocks, not discards.
+    zeroes: bool,
 }
 
 impl Trim {
-    /// How many blocks have been told so far.
+    /// How many blocks have been told so far - or, a wipe's, written with
+    /// zeroes.
     pub fn told(&self) -> u32 {
         self.told
+    }
+
+    /// Whether this is a wipe (`Volume::wipe_start`), not a trim.
+    pub fn wipes(&self) -> bool {
+        self.zeroes
     }
 }
 
@@ -3716,6 +3725,25 @@ impl<D: BlockDevice> Volume<D> {
         self.discard_batch = blocks.max(1);
     }
 
+    /// Writes zeroes over the blocks of `blocks` that are free (a wipe's
+    /// step, k184-rest-1), and makes the device keep them: how many. A
+    /// write that fails is an error - unlike a discard, the wipe is asked
+    /// to have happened.
+    fn zero_free(&mut self, blocks: impl Iterator<Item = u32>) -> Result<u32> {
+        let zero = empty_block();
+        let mut written = 0;
+        for number in blocks {
+            if number >= FIRST_DATA && self.used.get(number as usize) == Some(false) {
+                self.device.write_block(number, &zero)?;
+                written += 1;
+            }
+        }
+        if written > 0 {
+            self.device.flush()?;
+        }
+        Ok(written)
+    }
+
     /// Tells the device the blocks of `blocks` (in order) that are free,
     /// in runs. A discard that fails is no error: it was a hint, and the
     /// commit before it is on the medium already.
@@ -3765,7 +3793,39 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Encrypted("TRIM is off: it would show which blocks are free (turned on when the volume is opened)"));
         }
         self.commit_held_first()?;
-        Ok(Trim { next: FIRST_DATA, generation: self.sb.generation, older: self.older_tree(), told: 0 })
+        Ok(Trim { next: FIRST_DATA, generation: self.sb.generation, older: self.older_tree(), told: 0, zeroes: false })
+    }
+
+    /// The free space wiped (k184-rest-1, K184): every free block written
+    /// with zeroes, in steps as a trim's (`trim_step`). For what a file
+    /// removed leaves - a key file, say, taken into the key ring and then
+    /// removed (tfs-crypt-4's limit). Copy-on-write leaves more than the
+    /// file's last blocks: each change to it, or to the directory block a
+    /// small one is kept in, left an older copy in a block freed since.
+    /// Every one of those is free space, so all of it is written over.
+    ///
+    /// The tree is committed once more first (`commit_superblock`), so
+    /// that neither superblock slot names a tree from before the removal:
+    /// a trim leaves the other slot's tree alone, as `check::repair` may
+    /// go back to it, and that tree would still reach the file. What a
+    /// snapshot reaches is not free, and stays.
+    ///
+    /// Not on an encrypted volume: its free blocks hold only what was
+    /// sealed under its key, and are written through the seal tree.
+    pub fn wipe_start(&mut self) -> Result<Trim> {
+        if self.encrypted() {
+            return Err(Error::Encrypted("its free blocks hold only what was sealed with its key: there is nothing readable to wipe"));
+        }
+        self.commit_superblock()?;
+        Ok(Trim { next: FIRST_DATA, generation: self.sb.generation, older: self.older_tree(), told: 0, zeroes: true })
+    }
+
+    /// The free space wiped whole (`wipe_start`, then every step): how
+    /// many blocks were written with zeroes.
+    pub fn wipe(&mut self) -> Result<u32> {
+        let mut wipe = self.wipe_start()?;
+        while !self.trim_step(&mut wipe, u32::MAX)? {}
+        Ok(wipe.told)
     }
 
     /// Up to `budget` more of the volume's blocks looked at, and the free
@@ -3785,8 +3845,10 @@ impl<D: BlockDevice> Volume<D> {
         let held: alloc::collections::BTreeSet<u32> = self.freed.iter().copied().collect();
         let older = trim.older.take();
         let keep = |n: &u32| !held.contains(n) && older.as_ref().is_none_or(|reached| reached.get(*n as usize) != Some(true));
-        trim.told += self.discard_free((trim.next.min(end)..end).filter(keep));
+        let blocks = (trim.next.min(end)..end).filter(keep);
+        let told = if trim.zeroes { self.zero_free(blocks) } else { Ok(self.discard_free(blocks)) };
         trim.older = older;
+        trim.told += told?;
         trim.next = end;
         Ok(end >= total)
     }
@@ -14189,6 +14251,127 @@ mod tests {
         let mut v = clean(v);
         assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
         assert_eq!(read(&mut v, "y"), b"y");
+    }
+
+    // ---- the free space wiped (k184-rest-1) --------------------------------
+
+    /// Whether any block of the device holds `needle`.
+    fn device_holds(device: &MemDevice, needle: &[u8]) -> bool {
+        let whole: Vec<u8> = device.blocks.iter().flat_map(|block| block.iter().copied()).collect();
+        whole.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// 32 bytes no other file has: a key.
+    const KEY: [u8; 32] = *b"k184-rest-1 wipes this key 0123!";
+
+    #[test]
+    fn a_wipe_leaves_nothing_of_a_removed_file_nor_of_its_older_copies() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        // A key file, written as a person would - made, then written
+        // again - so older copies are in blocks freed since; and a bigger
+        // file beside it.
+        v.put("disk.key", &KEY).unwrap();
+        v.put("note", b"between").unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        // Not `bytes`: its sequence repeats inside "keep"'s.
+        let big = b"a big file, removed too. ".repeat(9 * BLOCK_SIZE / 25);
+        v.put("big", &big).unwrap();
+        v.delete("big").unwrap();
+        // The key's removal last: the commits after a removal give its
+        // blocks out again, so a removal just made is what is left.
+        v.delete("disk.key").unwrap();
+        assert!(device_holds(&v.device, &KEY), "a removal alone leaves the bytes");
+        assert!(device_holds(&v.device, &big[..64]), "and the big file's");
+        let wiped = v.wipe().unwrap();
+        assert!(wiped > 0);
+        assert!(!device_holds(&v.device, &KEY), "the key's bytes are gone, every copy");
+        assert!(!device_holds(&v.device, &big[..64]), "the big file's too");
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(read(&mut v, "note"), b"between");
+    }
+
+    #[test]
+    fn a_wipe_with_the_removal_held_commits_it_and_the_tree_again_first() {
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.hold();
+        v.delete("disk.key").unwrap();
+        v.wipe().unwrap();
+        assert!(!device_holds(&v.device, &KEY), "neither slot's tree reaches it: wiped");
+        // Both slots name a tree without it.
+        let other = if v.slot == SUPER_A { SUPER_B } else { SUPER_A };
+        let device = MemDevice { blocks: v.device.blocks.clone(), writes_left: None };
+        let Ok(mut older) = Volume::open(device, Some(other)) else { panic!("the other slot") };
+        assert!(older.lookup("disk.key").is_err());
+        clean(v);
+    }
+
+    #[test]
+    fn a_wipe_keeps_what_a_snapshot_reaches() {
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.snapshot("before").unwrap();
+        v.delete("disk.key").unwrap();
+        v.wipe().unwrap();
+        assert!(device_holds(&v.device, &KEY), "the snapshot still has it");
+        let mut v = clean(v);
+        assert_eq!(snapshot_bytes(&mut v, "before", "disk.key"), KEY);
+        v.delete_snapshot("before").unwrap();
+        v.wipe().unwrap();
+        assert!(!device_holds(&v.device, &KEY), "gone with the snapshot, and wiped");
+        clean(v);
+    }
+
+    #[test]
+    fn a_wipe_in_steps_with_commits_between_writes_over_no_block_a_tree_needs() {
+        let mut v = checked();
+        v.put("keep", &bytes(5 * BLOCK_SIZE, 1)).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.delete("disk.key").unwrap();
+        let mut wipe = v.wipe_start().unwrap();
+        assert!(wipe.wipes());
+        let mut round = 0u8;
+        while !v.trim_step(&mut wipe, 7).unwrap() {
+            round = round.wrapping_add(1);
+            // Changes between the steps: blocks given out, others freed.
+            v.put(&format!("f{}", round % 5), &bytes(usize::from(round % 3 + 1) * BLOCK_SIZE, round)).unwrap();
+        }
+        assert!(!device_holds(&v.device, &KEY));
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(5 * BLOCK_SIZE, 1));
+        // Each name as last written: whole.
+        for n in 1..=round {
+            let name = format!("f{}", n % 5);
+            let last = (n..=round).rev().find(|&m| m % 5 == n % 5).unwrap();
+            assert_eq!(read(&mut v, &name), bytes(usize::from(last % 3 + 1) * BLOCK_SIZE, last), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_power_cut_while_wiping_leaves_the_volume_whole() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.delete("disk.key").unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.wipe().is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1), "after {writes_allowed} writes");
+            assert!(v.lookup("disk.key").is_err());
+            if done {
+                assert!(!device_holds(&v.into_device(), &KEY));
+                break;
+            }
+        }
     }
 
     #[test]

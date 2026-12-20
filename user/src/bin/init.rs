@@ -2256,6 +2256,9 @@ fn main() -> i64 {
     // unlocked, locked and its kept keys listed and forgotten too.
     let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
     let Ok((keyring_admin_in, keyring_admin_out)) = keeper.pair("keyring.admin.in") else { return 2 };
+    // keyring.volumes (k184-rest-1): mounting's narrow channel to keyd,
+    // for mnt instead of keyring.admin.
+    let Ok((keyring_volumes_in, keyring_volumes_out)) = keeper.pair("keyring.volumes.in") else { return 2 };
     // keyring.hibernate (keyd-hibernate-1, K245): keyd's receiving end is
     // named below, for keyd.service's grant; the sending end is not - no
     // service file can ask for it, and the registry never has it. Init
@@ -2439,7 +2442,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 177] = [
+    let named: [(&str, Handle); 179] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2474,6 +2477,8 @@ fn main() -> i64 {
         ("keyring.out", keyring_out),
         ("keyring.admin.in", keyring_admin_in),
         ("keyring.admin.out", keyring_admin_out),
+        ("keyring.volumes.in", keyring_volumes_in),
+        ("keyring.volumes.out", keyring_volumes_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system_look),

@@ -1,0 +1,3 @@
+# holdcheck (k184-rest-1): the file service's session holds checked -
+# USER_KEY on the root channel, which an administrator's session has.
+uses files

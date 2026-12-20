@@ -604,9 +604,42 @@ fn the_hibernate_and_volume_keys_are_the_only_keys_derived_from_the_master_key()
     let code: String = source.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
     assert_eq!(code.matches("derive::<S>(self.master()").count(), 1, "a derive straight from the master key");
     assert_eq!(code.matches("derive::<S>(master").count(), 0, "a derive from the master key under another name");
-    assert_eq!(code.matches("self.derive_from_master::<").count(), 2, "derive_from_master called by more than hibernate_key and volume_key");
-    assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Seal").count(), 1, "the hibernate key alone is derived as a seal key");
+    // k184-rest-2, decided in review: a third, `volume_wrap_key`, kind
+    // seal as the hibernate key - kept apart by its label, which begins
+    // with another byte and has the same length (checked below).
+    assert_eq!(code.matches("self.derive_from_master::<").count(), 3, "derive_from_master called by more than hibernate_key, volume_key and volume_wrap_key");
+    assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Seal").count(), 2, "only the hibernate and volume wrap keys are derived as seal keys");
+    assert_ne!(HIBERNATE_LABEL[0], VOLUME_WRAP_LABEL[0], "the two seal labels must differ in their first byte");
+    assert_eq!(HIBERNATE_LABEL.len() + HIBERNATE_SALT, VOLUME_WRAP_LABEL.len() + VOLUME_ID, "same-length infos: neither a prefix of the other");
     assert_eq!(code.matches("self.derive_from_master::<S>(Kind::Derive").count(), 1, "the volume key alone is derived as a derive key");
+}
+
+#[test]
+fn a_volumes_wrap_key_is_the_same_for_the_ring_and_id_and_no_other_key() {
+    let mut disk = Disk::default();
+    let mut random = Counter(0);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"the system's passphrase", &mut disk, &mut random).unwrap();
+    let id = [7u8; VOLUME_ID];
+    let key = ring.volume_wrap_key::<Ours>(&id).unwrap();
+    assert_eq!(key.bytes().len(), 32);
+    assert_eq!(ring.volume_wrap_key::<Ours>(&id).unwrap().bytes(), key.bytes(), "the same each time");
+    assert_ne!(ring.volume_wrap_key::<Ours>(&[8u8; VOLUME_ID]).unwrap().bytes(), key.bytes(), "another volume, another key");
+    assert_ne!(ring.volume_key::<Ours>(&id).unwrap().bytes(), key.bytes(), "not the user key's derivation");
+    assert_ne!(ring.hibernate_key::<Ours>(&id).unwrap().bytes(), key.bytes(), "not the hibernate key");
+    assert_eq!(ring.volume_wrap_key::<Ours>(&[7u8; 17]).map(|_| ()), Err(Error::Length));
+    // Rewrapped under a new passphrase: the same master key, so the same key.
+    ring.rewrap::<Ours>(b"a new passphrase", &mut disk, &mut random).unwrap();
+    let mut again = Ring::new();
+    again.unlock::<Ours>(b"a new passphrase", &mut disk, &mut random).unwrap();
+    assert_eq!(again.volume_wrap_key::<Ours>(&id).unwrap().bytes(), key.bytes());
+    // Another machine's ring: another key.
+    let mut other_disk = Disk::default();
+    let mut other = Ring::new();
+    other.unlock::<Ours>(b"the system's passphrase", &mut other_disk, &mut Counter(1000)).unwrap();
+    assert_ne!(other.volume_wrap_key::<Ours>(&id).unwrap().bytes(), key.bytes());
+    ring.lock();
+    assert_eq!(ring.volume_wrap_key::<Ours>(&id).map(|_| ()), Err(Error::Locked));
 }
 
 // ---- hybrid signing keys (keyring-pq-1) ----
