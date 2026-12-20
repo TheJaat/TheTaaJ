@@ -2119,6 +2119,14 @@ static void count_pipe(int signal)
     pipes_caught++;
 }
 
+static void *ignore_pipe_later(void *unused)
+{
+    (void)unused;
+    usleep(100000);
+    signal(SIGPIPE, SIG_IGN);
+    return NULL;
+}
+
 static int job_child(const char *what)
 {
     /* sigmask-thread-1's: "exit" says 'r' and ends; "exec-mask" execs
@@ -2132,6 +2140,39 @@ static int job_child(const char *what)
      * then waits for 'g'). "pipe-ignore" ignores SIGPIPE: exit 0 if the
      * write failed with EPIPE. "pipe-catch" catches it: 0 if the handler
      * ran and then the write said EPIPE. "pipe-default": ended by it. */
+    /* "pipe-writev" (k264-1's review): SIGPIPE caught; a writev of 4 KiB
+     * and 1 MiB, whose reader takes the 4 KiB and goes - the writev says
+     * 4096, with no SIGPIPE (Linux's partial write); the next write meets
+     * the closed reader: the handler once, and EPIPE. Exit 0 if so. */
+    /* "pipe-late-ignore" (k264-1's review): SIGPIPE at its default while
+     * a write of 1 MiB waits for room; another thread ignores it 100 ms
+     * in; the reader goes at 500 ms. What SIGPIPE does is read when the
+     * reader is found gone: EPIPE, and the program goes on. Exit 0. */
+    if (strcmp(what, "pipe-late-ignore") == 0) {
+        static char big[1 << 20];
+        pthread_t later;
+        write(1, "r", 1);
+        if (pthread_create(&later, NULL, ignore_pipe_later, NULL) != 0)
+            return 6;
+        errno = 0;
+        ssize_t went = write(1, big, sizeof big);
+        pthread_join(later, NULL);
+        return went == -1 && errno == EPIPE ? 0 : 7;
+    }
+    if (strcmp(what, "pipe-writev") == 0) {
+        static char small[4096], big[1 << 20];
+        memset(small, 's', sizeof small);
+        signal(SIGPIPE, count_pipe);
+        write(1, "r", 1);
+        struct iovec two[2] = {{small, sizeof small}, {big, sizeof big}};
+        ssize_t went = writev(1, two, 2);
+        if (went != (ssize_t)sizeof small || pipes_caught != 0)
+            return 4;
+        errno = 0;
+        if (write(1, "x", 1) != -1 || errno != EPIPE || pipes_caught != 1)
+            return 5;
+        return 0;
+    }
     if (strncmp(what, "pipe-", 5) == 0) {
         if (strcmp(what, "pipe-ignore") == 0)
             signal(SIGPIPE, SIG_IGN);
@@ -2235,8 +2276,8 @@ static pid_t poll_change(pid_t child, int *status, int news)
  * ignores SIGPIPE, could not say BrokenPipeError.) */
 static void broken_pipes(void)
 {
-    const char *modes[] = {"pipe-default", "pipe-ignore", "pipe-catch"};
-    for (int i = 0; i < 3; i++) {
+    const char *modes[] = {"pipe-default", "pipe-ignore", "pipe-catch", "pipe-writev", "pipe-late-ignore"};
+    for (int i = 0; i < 5; i++) {
         /* Started here, not by start_job_child: every descriptor from 3
          * up closed in the child, or it would hold the pipe's read end
          * itself (it inherits what is not close-on-exec), and its write
@@ -2267,6 +2308,19 @@ static void broken_pipes(void)
             close(in[1]);
             continue;
         }
+        if (i == 3) {
+            /* The writev's first buffer, all of it; then gone. */
+            static char taken[4096];
+            size_t have = 0;
+            while (have < sizeof taken) {
+                ssize_t n = read(out[0], taken + have, sizeof taken - have);
+                if (n <= 0)
+                    break;
+                have += (size_t)n;
+            }
+        }
+        if (i == 4)
+            usleep(500000); /* the child's write waits; it ignores SIGPIPE at 100 ms */
         close(out[0]);
         write(in[1], "g", 1);
         close(in[1]);
@@ -2277,9 +2331,15 @@ static void broken_pipes(void)
         else if (i == 1)
             check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
                   "a write nobody reads, SIGPIPE ignored: EPIPE, and the writer goes on");
-        else
+        else if (i == 2)
             check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
                   "a write nobody reads, SIGPIPE caught: the handler, then EPIPE");
+        else if (i == 4)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "SIGPIPE ignored while a write waits for room: EPIPE when the reader goes, not the end");
+        else
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "a writev whose reader goes after its first buffer: that buffer's count, no SIGPIPE; the next write SIGPIPE and EPIPE");
     }
 }
 
