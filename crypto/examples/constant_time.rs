@@ -271,6 +271,11 @@ fn suite<S: Suite>(budget: Duration, name: &str) {
         let _ = S::blake2b(&mut out, key, &message);
         sink ^= out[0];
     });
+    measure("BLAKE2s keyed, the key (k180-2)", name, budget, |key| {
+        let mut out = [0u8; 32];
+        let _ = S::blake2s(&mut out, key, &message);
+        sink ^= out[0];
+    });
     measure("ChaCha20-Poly1305 seal, the key", name, budget, |key| {
         let mut data = message;
         sink ^= S::chacha20poly1305_seal(key, &[1; 12], b"ad", &mut data)[0];

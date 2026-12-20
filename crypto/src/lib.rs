@@ -109,7 +109,7 @@ pub enum Error {
     BadKey,
     /// Argon2's parameters out of range.
     Parameters,
-    /// Not in this suite: the audited libraries have no BLAKE2s.
+    /// Not here: a build the CPU cannot run (`audited::set_backend`).
     Unsupported,
 }
 

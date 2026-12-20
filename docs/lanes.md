@@ -286,7 +286,7 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K185 | 3 | SSH (after `network`'s K37 and K182) |
 | K181 | 3 | The CPU's crypto instructions (after Era 8's XSAVE) |
-| K180 | 3 | Ours takes over: step 1 built (entry 921). Left: ML-KEM-768, ML-DSA-65, BLAKE2s, hibernate.rs (MaK-WSL's) |
+| K180 | 3 | Ours takes over: step 1 built (entry 921); step 2 (`k180-2`): BLAKE2s ours, against HACL\*'s. Left: ML-KEM-768 and ML-DSA-65 (the user's decision: proofs), hibernate.rs (MaK-WSL's) |
 
 ### `arch` - TheJat-VM/arch · Era 28, every architecture
 

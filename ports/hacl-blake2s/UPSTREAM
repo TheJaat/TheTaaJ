@@ -1,0 +1,38 @@
+HACL*'s BLAKE2s (https://github.com/hacl-star/hacl-star), by INRIA, CMU,
+Microsoft Corporation and the HACL* contributors, under the MIT licence
+(LICENSE, as every .c and .h here says; KaRaMeL's headers in include/krml
+say "Apache 2.0 and MIT", and TheTaaJ takes them under MIT).
+
+Verified: HACL* is written in F* and proved memory safe, functionally
+correct against its specification of BLAKE2s (RFC 7693), and secret
+independent (no branch or memory index on a secret); this C is what
+KaRaMeL generates from the proved code. Not audited by a third party that
+we know of.
+
+Taken from CPython 3.14.4's release, which carries HACL*'s generated C
+for hashlib in Modules/_hacl - HACL* revision
+8ba599b2f6c9701b3dc961db895b0856a2210f76 (Modules/_hacl/refresh.sh) -
+the same tarball ports/python builds from:
+
+  https://www.python.org/ftp/python/3.14.4/Python-3.14.4.tar.xz
+  sha256 d923c51303e38e249136fc1bdf3568d56ecb03214efdef48516176d3d7faaef8
+  (as python.org's release page for 3.14.4 says; checked 2026-12-19)
+
+Copied unchanged from Modules/_hacl: Hacl_Hash_Blake2s.c and .h,
+Hacl_Hash_Blake2b.h and Hacl_Streaming_Types.h (types BLAKE2s's header
+uses), internal/Hacl_Hash_Blake2s.h, Hacl_Hash_Blake2b.h,
+Hacl_Streaming_Types.h and Hacl_Impl_Blake2_Constants.h, Lib_Memzero0.c
+and lib_memzero0.h, include/krml/ (KaRaMeL's headers). SHA256SUMS lists
+them; each is byte for byte the release's. Left out: everything else
+there (the other hashes, the SIMD BLAKE2s, HMAC) and CPython's own
+python_hacl_namespaces.h, which renames HACL*'s functions _Py_LibHacl_*:
+crypto/c/hacl/ has TheTaaJ's own in its place (taaj_hacl_*), so these
+names never meet Python's own HACL* on TheTaaJ.
+
+TheTaaJ's crypto crate (k180-2) builds Hacl_Hash_Blake2s.c and
+Lib_Memzero0.c with its `audited` feature (crypto/build.rs), each with
+crypto/c/hacl/hacl_config.h included first: KaRaMeL's allocation, exit
+and printing macros made inert (only the streaming API, unused, calls
+them: the one-shot Hacl_Hash_Blake2s_hash_with_key allocates nothing),
+and the byte-order macros where the system's endian.h has none. It is
+`crypto::Audited`'s BLAKE2s, which neither Monocypher nor BearSSL has.

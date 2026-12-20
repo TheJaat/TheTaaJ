@@ -2,7 +2,8 @@
 //! the crate calls (ports/monocypher, ports/bearssl), and mlkem-native's
 //! ML-KEM-768 (ports/mlkem-native, mlkem-2) and mldsa-native's ML-DSA-65
 //! (ports/mldsa-native, mldsa-2) - on x86_64 twice, portable and AVX2
-//! (pq-avx2-1) - compiled for the target and
+//! (pq-avx2-1) - and HACL*'s BLAKE2s (ports/hacl-blake2s, k180-2),
+//! compiled for the target and
 //! linked in, as libtaaj_audited.a. For the host's tests,
 //! with the host's compiler; for TheTaaJ, with the flags the C library
 //! is built with (the Makefile's TAAJ_CFLAGS and TAAJ_A64_CFLAGS).
@@ -80,6 +81,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../ports/mldsa-native");
     println!("cargo:rerun-if-changed=c/mldsa_config.h");
     println!("cargo:rerun-if-changed=c/audited.c");
+    println!("cargo:rerun-if-changed=../ports/hacl-blake2s");
+    println!("cargo:rerun-if-changed=c/hacl");
     if env::var_os("CARGO_FEATURE_AUDITED").is_none() {
         return;
     }
@@ -127,6 +130,10 @@ fn main() {
     for off in ["BR_AES_X86NI", "BR_SSE2", "BR_RDRAND", "BR_POWER8", "BR_USE_URANDOM", "BR_USE_UNIX_TIME", "BR_USE_WIN32_RAND", "BR_USE_WIN32_TIME"] {
         flags.push(format!("-D{off}=0"));
     }
+    // HACL*'s files get these flags and their own includes, not the
+    // other libraries': Lib_Memzero0.c includes any "config.h" it can
+    // find, and BearSSL's src/ has one.
+    let mut hacl_flags = flags.clone();
     let monocypher = root.join("ports/monocypher");
     let bearssl = root.join("ports/bearssl");
     for include in [monocypher.join("src"), monocypher.join("src/optional"), bearssl.join("inc"), bearssl.join("src")] {
@@ -140,6 +147,25 @@ fn main() {
             run(Command::new(&compiler).args(&flags).arg("-c").arg(base.join(file)).arg("-o").arg(&object));
             objects.push(object);
         }
+    }
+    // HACL*'s BLAKE2s (k180-2), as CPython builds it: C11 with GNU's
+    // extensions (on the host, for explicit_bzero). crypto/c/hacl/ has
+    // hacl_config.h, included first (allocation, exit and printing made
+    // inert), and TheTaaJ's python_hacl_namespaces.h (the names
+    // taaj_hacl_*), which ports/hacl-blake2s does not have.
+    let hacl = root.join("ports/hacl-blake2s");
+    for flag in hacl_flags.iter_mut().filter(|flag| *flag == "-std=c99") {
+        *flag = "-std=gnu11".into();
+    }
+    hacl_flags.push("-include".into());
+    hacl_flags.push(crate_dir.join("c/hacl/hacl_config.h").display().to_string());
+    for include in [hacl.clone(), hacl.join("include"), crate_dir.join("c/hacl")] {
+        hacl_flags.push(format!("-I{}", include.display()));
+    }
+    for file in ["Hacl_Hash_Blake2s.c", "Lib_Memzero0.c"] {
+        let object = out.join(format!("hacl_{}", file.replace(".c", ".o")));
+        run(Command::new(&compiler).args(&hacl_flags).arg("-c").arg(hacl.join(file)).arg("-o").arg(&object));
+        objects.push(object);
     }
     // mlkem-native (mlkem-2) and mldsa-native (mldsa-2): each its one C
     // unit, which includes all of its src/, configured by its file in
