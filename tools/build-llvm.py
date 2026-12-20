@@ -257,6 +257,15 @@ class Components:
         for call, words, variables in calls:
             if call == "add_public_tablegen_target" and words:
                 self.tablegen[words[0]] = directory
+            # A library's TableGen output named by add_dependencies, not
+            # in its DEPENDS: the ToolDrivers' Options.inc (llvm-ar's,
+            # add_dependencies(LLVMLibDriver LibOptionsTableGen)).
+            if call == "add_dependencies" and len(words) > 1:
+                key = (words[0][4:] if words[0].startswith("LLVM") else words[0]).lower()
+                if key in self.by_name:
+                    library = self.by_name[key]
+                    library.depends = library.depends + [w for w in words[1:] if w in self.tablegen and w not in library.depends]
+                continue
             # Clang's libraries: add_clang_library(clangAST files...
             # LINK_LIBS clangBasic ...), with the parts of LLVM they
             # need in LLVM_LINK_COMPONENTS, set just before. A library
@@ -683,10 +692,17 @@ def main():
     # LLVM's, that is: Clang's and lld's ("../...") are searched only by
     # their own directory's files, since two of them write an
     # Options.inc (Clang's driver, lld's ELF linker). Clang names its
-    # own by path: "clang/Driver/Options.inc".
+    # own by path: "clang/Driver/Options.inc". So are LLVM's that write
+    # a file another does too: the ToolDrivers' llvm-lib and
+    # llvm-dlltool (llvm-ar's), each an Options.inc.
+    written = {}
+    for directory in directories:
+        for _, output, _ in tablegen_jobs(directory):
+            written.setdefault(output, []).append(directory)
+    private = {d for found in written.values() if len(found) > 1 for d in found if not d.startswith("../")}
     includes = ["-I", os.path.join(gen, "include"), "-I", os.path.join(LLVM, "include")]
     for directory in directories:
-        if not directory.startswith("../"):
+        if not directory.startswith("../") and directory not in private:
             includes += ["-I", os.path.join(gen, directory)]
     if "clang" in tools:
         includes += ["-I", os.path.join(clang_gen, "include"), "-I", os.path.join(CLANG, "include")]
@@ -715,6 +731,8 @@ def main():
         # even declare a new type, llvm::tm.
         command = ["clang++", *cxxflags, *common, "-include", "cctype", "-include", "ctime", *includes,
                    "-I", os.path.join(LLVM, directory)]
+        if directory in private:
+            command += ["-I", os.path.join(gen, directory)]
         # A target's files include each other from the target's top
         # ("MCTargetDesc/X86BaseInfo.h"), as CMake lets them.
         m = re.match(r"(lib/Target/\w+)", directory)
