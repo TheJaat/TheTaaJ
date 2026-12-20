@@ -111,7 +111,13 @@ fn main() {
         ]
     };
     match target.as_str() {
-        "x86_64-unknown-none" => {
+        // The kernel's target, and the programs' since hardfloat-1
+        // (targets/x86_64-unknown-none-hardfloat.json: SSE2, no red zone).
+        // Until user-build-1 the programs' fell to the host's arm below:
+        // the audited C of every x86_64 program was compiled as host code,
+        // with the host's headers - found when TheTaaJ's clang, with no
+        // host to be, compiled it.
+        "x86_64-unknown-none" | "x86_64-unknown-none-hardfloat" => {
             flags.extend(freestanding("x86_64-unknown-none-elf"));
             flags.push("-mno-red-zone".into());
         }
@@ -123,8 +129,10 @@ fn main() {
             flags.push("-march=rv64gc".into());
             flags.push("-mabi=lp64d".into());
         }
-        // The host, for the tests.
-        _ => flags.push("-fPIC".into()),
+        // The host, for the tests. Any other target is an error, not
+        // the host's options (above).
+        _ if env::var("HOST").is_ok_and(|host| host == target) => flags.push("-fPIC".into()),
+        _ => panic!("crypto/build.rs: no C options for the target {target}"),
     }
     // BearSSL's CPU-specific code off: plain C, the same on every CPU.
     for off in ["BR_AES_X86NI", "BR_SSE2", "BR_RDRAND", "BR_POWER8", "BR_USE_URANDOM", "BR_USE_UNIX_TIME", "BR_USE_WIN32_RAND", "BR_USE_WIN32_TIME"] {
