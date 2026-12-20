@@ -907,9 +907,26 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         // A file as 0, 1 or 2 must be a stream: written to its end, or
         // read from where the descriptor had got to.
         let mut streams = Vec::new();
-        for (fd, source, _) in &mut table {
+        for (fd, source, dropped) in &mut table {
             if let (0..=2, Source::File { file, offset, flags }) = (*fd, &*source) {
-                let reads = flags & O_ACCMODE == O_RDONLY;
+                // Which way, as for an Open action above: a file opened
+                // to read and write is read as standard input, written
+                // as the others. (spawn-stdin-1: an O_RDWR file - Python's
+                // stdin=DEVNULL, its TemporaryFile - was made an output
+                // stream as 0, which init could not give as an input:
+                // the start failed, EIO.)
+                let reads = match flags & O_ACCMODE {
+                    O_RDONLY => true,
+                    O_RDWR => *fd == 0,
+                    _ => false,
+                };
+                // The wrong way round - a file only written as standard
+                // input, one only read as standard output - is not handed
+                // down (`wrong_way`): no stream opened for it.
+                if wrong_way(*fd, reads) {
+                    *dropped = true;
+                    continue;
+                }
                 // The file's lock let go before `source` is replaced.
                 let stream = {
                     let file = file.lock();
@@ -921,6 +938,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
             }
         }
         opened.extend(streams);
+        table.retain(|(_, _, dropped)| !dropped);
         Ok(table)
     });
     let made = result.and_then(|table| {
@@ -977,6 +995,12 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 }
             };
             match (*fd, made, source) {
+                // A pipe's write end as standard input, this program's
+                // input as standard output, and the like: not handed
+                // down (`wrong_way`).
+                (fd @ (0 | 1), Some((handle, reads)), _) if wrong_way(fd, reads) => {
+                    let _ = taaj::close(handle);
+                }
                 (0, made, _) => standard.input = made.map(|(handle, _)| handle),
                 (1, made, _) => standard.output = made.map(|(handle, _)| handle),
                 // Standard error: this program's own (the screen), or its
@@ -984,8 +1008,10 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // as descriptor 2 in the descriptors channel, as 3 and up
                 // do: the taaj crate's stderr is the screen only, so a
                 // pipe given there would never be written as a stream
-                // (K261: cargo reads rustc's warnings from a pipe).
-                (2, made, Source::Error | Source::Output | Source::Input) => standard.error = made.map(|(handle, _)| handle),
+                // (K261: cargo reads rustc's warnings from a pipe). So
+                // does this program's input as 2 (2<&0), a handle to read
+                // (spawn-stdin-1: as stderr init could not give it, EIO).
+                (2, made, Source::Error | Source::Output) => standard.error = made.map(|(handle, _)| handle),
                 (2, Some((handle, reads)), _) => {
                     standard.rest.push((2, if reads { Given::Read(handle) } else { Given::Write(handle) }))
                 }
@@ -1011,6 +1037,24 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let _ = taaj::close(handle);
     }
     made
+}
+
+/// Whether a stream as the new program's descriptor `fd` goes the wrong
+/// way: standard input one only to write (a pipe's write end, a file
+/// opened O_WRONLY), standard output one only to read. init hands the
+/// standard handles on with the rights their place needs (RECEIVE for
+/// the input, SEND for the output: init.rs's `serve_request`), which a
+/// handle the other way has not - the kernel refuses the start, and
+/// posix_spawn said EIO. Unix starts the child, whose read or write
+/// there fails (EBADF); here the child starts without it - its input at
+/// end of file, its output nowhere. Descriptor 2 and up carry either
+/// (the descriptors channel's Read and Write).
+fn wrong_way(fd: c_int, reads: bool) -> bool {
+    match fd {
+        0 => !reads,
+        1 => reads,
+        _ => false,
+    }
 }
 
 /// A pipe's read end for a new program's standard input when this
