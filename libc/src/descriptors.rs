@@ -495,23 +495,71 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
         // right to name things in it (the *at calls): to change them too,
         // if this program may - POSIX asks only what the program may do,
         // never how the directory was opened.
-        let wanted = open_flags(flags);
-        let opened = match flags & O_DIRECTORY {
-            0 => place.files.open(&place.name, wanted),
-            _ => match place.files.open(&place.name, wanted | taaj::files::open::WRITE) {
-                Err(FileError::Refused(taaj::files::Status::ReadOnly)) => place.files.open(&place.name, wanted),
-                opened => opened,
-            },
+        let open_as = |flags: c_int| {
+            let wanted = open_flags(flags);
+            match flags & O_DIRECTORY {
+                0 => place.files.open(&place.name, wanted),
+                _ => match place.files.open(&place.name, wanted | taaj::files::open::WRITE) {
+                    Err(FileError::Refused(taaj::files::Status::ReadOnly)) => place.files.open(&place.name, wanted),
+                    opened => opened,
+                },
+            }
         };
-        let opened = opened.map(|handle| File::new(handle, place.shown.clone(), 0, flags & !O_CLOEXEC));
-        let file = match opened {
-            Ok(file) => file,
+        let mut opened = open_as(flags);
+        // A directory opened only to read, without O_DIRECTORY, is opened
+        // as with it (open-dir-1), as Linux does: POSIX's EISDIR is for
+        // opening one to write. CPython's shutil.rmtree, os.fwalk and
+        // TemporaryDirectory's cleanup open each directory so, then walk
+        // it by the descriptor (fstat, fdopendir, the *at calls). The
+        // service says IsDirectory to an open without its DIRECTORY flag,
+        // so the second try is only ever made for a directory. O_CREAT
+        // (EISDIR, or EEXIST with O_EXCL) and O_TRUNC (EISDIR) on a
+        // directory stay refused, as on Linux. Had the directory become
+        // a file in between, the retry's NotDirectory is answered by a
+        // plain open again: what an open without O_DIRECTORY would say.
+        let only_reads = flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_DIRECTORY) == O_RDONLY;
+        if only_reads && matches!(opened, Err(FileError::Refused(taaj::files::Status::IsDirectory))) {
+            opened = match open_as(flags | O_DIRECTORY) {
+                Err(FileError::Refused(taaj::files::Status::NotDirectory)) => open_as(flags),
+                opened => opened,
+            };
+        }
+        let handle = match opened {
+            Ok(handle) => handle,
             Err(error) => return fail(reason(error)),
         };
-        state.table[slot] = Some(self::file(file));
+        let path = match handle.kind() {
+            Kind::Directory => directory_path(state, &place),
+            _ => place.shown.clone(),
+        };
+        state.table[slot] = Some(self::file(File::new(handle, path, 0, flags & !O_CLOEXEC)));
         state.set_cloexec(slot, flags & O_CLOEXEC != 0);
         slot as c_int
     })
+}
+
+/// The path a directory descriptor remembers (fchdir, fdopendir, the
+/// *at calls' `shown`) and fstat numbers it by (status.rs's `inode`,
+/// made from the path): the path it was opened by - or, if that ends in
+/// a symbolic link, where the link leads (open-dir-1). Else fstat of a
+/// directory opened through a link would say the link's number, as
+/// lstat of the link does, and CPython's shutil.rmtree - which opens
+/// what it is given, then refuses unless lstat and fstat agree, so as
+/// never to delete through a link (its GH-46010) - would go on into
+/// the directory the link leads to and empty it. os.fwalk checks the
+/// same way. One STAT more for each directory opened; a link only
+/// higher up the path (/tmp a link) changes nothing, as lstat of the
+/// whole path says the same number as before. Without the namespace
+/// (a program given only a directory) the link is not followed here:
+/// the path as opened, as before.
+fn directory_path(state: &mut State, place: &crate::at::Place) -> String {
+    if !matches!(place.files.lstat(&place.name), Ok((Kind::Symlink, _))) {
+        return place.shown.clone();
+    }
+    match state.files().map(|files| files.follow(&place.shown)) {
+        Some(Ok(target)) => target,
+        _ => place.shown.clone(),
+    }
 }
 
 /// /dev/stdin, /dev/stdout, /dev/stderr and /dev/tty (J65), and
@@ -597,6 +645,13 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
         Open::PipeRead(end) => end.read_as_asked(out),
         Open::File(file) => {
             let mut file = file.lock();
+            // A directory reads nothing: EISDIR, as on Linux, said here
+            // without asking - what the service says differs by where
+            // the directory is (a read of "/" opened to read came back
+            // EINVAL, cfile and cstdio in boot64-test: open-dir-1).
+            if file.file.kind() == Kind::Directory {
+                return fail(EISDIR);
+            }
             if !file.reads() {
                 return fail(EBADF);
             }
@@ -768,6 +823,9 @@ pub unsafe extern "C" fn pread(fd: c_int, buffer: *mut c_void, count: usize, off
     // SAFETY: the caller's promise, and `buffer` is not null.
     let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     let mut file = file.lock();
+    if file.file.kind() == Kind::Directory {
+        return fail(EISDIR); // as read's
+    }
     if !file.reads() {
         return fail(EBADF);
     }
