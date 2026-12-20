@@ -6340,6 +6340,10 @@ TEST64_PARTS = \
 	log64-test \
 	logspace64-test \
 	aarch64-log-test \
+	aarch64-longnames-test \
+	aarch64-trimdisk-test \
+	aarch64-fstools-test \
+	aarch64-wakeparts-test \
 	top64-test \
 	hibernate64-test \
 	hibernate-user64-test \
