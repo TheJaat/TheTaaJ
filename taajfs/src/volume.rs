@@ -3914,8 +3914,12 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The owed wipe done: its record removed (as a removal: a full
-    /// volume does not keep wiping at every mount).
+    /// volume does not keep wiping at every mount). Nothing to do if it is
+    /// gone already - a roll back to a snapshot from before it, say.
     pub fn wipe_owed_end(&mut self) -> Result<()> {
+        if self.find_in(self.whole_root(), WIPE_OWED_FILE)?.is_none() {
+            return Ok(());
+        }
         self.spending(Spending::Removal, |v| {
             v.change(|v| {
                 let root = v.rewrite_path_from(v.root(), &[], WIPE_OWED_FILE, None)?;
@@ -14520,6 +14524,16 @@ mod tests {
         v.wipe_owed_end().unwrap();
         assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none(), "not wiped again at every mount");
         assert!(!device_holds(&v.device, &KEY));
+        clean(v);
+    }
+
+    #[test]
+    fn an_owed_wipes_end_with_its_record_gone_already_changes_nothing() {
+        let mut v = checked();
+        v.put("keep", b"kept").unwrap();
+        let generation = v.superblock().generation;
+        v.wipe_owed_end().unwrap();
+        assert_eq!(v.superblock().generation, generation);
         clean(v);
     }
 

@@ -41,6 +41,9 @@ pub struct DiskStore<D: BlockDevice> {
     /// OWED_SAVE_EVERY of them.
     owed: Option<taajfs::Trim>,
     owed_steps: u32,
+    /// Why the owed wipe could not begin at the mount: said once, by the
+    /// next step (`owed_wipe_step`).
+    owed_failed: Option<Status>,
     /// Whether changes are refused for now (`rest_while`).
     resting: Option<fn() -> bool>,
     /// Per-user keys (K184, k184-3): how many sessions of each user hold
@@ -144,11 +147,15 @@ impl<D: BlockDevice> DiskStore<D> {
         // record says it reached, and stepped between requests
         // (`owed_wipe_step`), so the service answers meanwhile. Nothing
         // is written when none is owed; a disk refusing writes keeps the
-        // record for the next mount.
-        let owed = volume.wipe_owed_start().ok().flatten();
+        // record for the next mount, and why it could not begin is the
+        // first step's answer, for the service to say.
+        let (owed, owed_failed) = match volume.wipe_owed_start() {
+            Ok(owed) => (owed, None),
+            Err(error) => (None, Some(status(error))),
+        };
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        Ok(DiskStore { volume, scrub: None, trim: None, owed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new() })
+        Ok(DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new() })
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -576,8 +583,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         Ok(())
     }
 
+    /// Not while changes are refused (`rest_while`): the service would
+    /// only spin, its wait given up at once for a step that waits.
     fn owed_wipe(&self) -> bool {
-        self.owed.is_some()
+        (self.owed.is_some() || self.owed_failed.is_some()) && !self.resting.is_some_and(|resting| resting())
     }
 
     /// The owed wipe's next step: once done, its record removed and how
@@ -587,6 +596,9 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     fn owed_wipe_step(&mut self, budget: u32) -> Option<Result<u32, Status>> {
         if self.resting.is_some_and(|resting| resting()) {
             return None;
+        }
+        if let Some(failed) = self.owed_failed.take() {
+            return Some(Err(failed));
         }
         let mut wipe = self.owed.take()?;
         match self.changed().map(|v| v.trim_step(&mut wipe, budget)) {
@@ -782,7 +794,7 @@ impl<D: BlockDevice> DiskStore<D> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::protocol::{Request, APPEND, LIST, MESSAGE_MAX, READ};
     use crate::{serve, Access};
@@ -935,6 +947,54 @@ mod tests {
         assert!(file.time > 0 && file.stamp > 0, "a timed, stamped file: {file:?}");
         assert_eq!((s.stat_all("d", true).unwrap().time, s.metadata("d").unwrap().changed > 0), (0, true), "a directory: time 0 in STAT, though it has times");
         assert_eq!(s.stat_all("d/f", true).map(|all| (all.kind, all.size, all.meta.links)), Ok((Kind::File, 11, 2)));
+    }
+
+    /// A disk whose wiped removal of a key file was cut after its
+    /// removal and record were committed: a wipe owed (k184-rest-4).
+    pub(crate) fn owing_a_wipe() -> MemDevice {
+        let mut store = fresh();
+        store.write("disk.key", 0, b"k184-rest-4: a key owed a wipe!!").unwrap();
+        store.write("keep", 0, b"kept").unwrap();
+        let base = store.into_device();
+        for allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(allowed) };
+            let mut volume = Volume::mount(device).unwrap();
+            assert!(volume.delete_wiped("disk.key").is_err(), "no cut left a wipe owed");
+            let mut device = volume.into_device();
+            device.writes_left = None;
+            let probe = MemDevice { blocks: device.blocks.clone(), writes_left: None };
+            let mut volume = Volume::mount(probe).unwrap();
+            if volume.lookup("disk.key").is_err() {
+                return device;
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn an_owed_wipe_that_cannot_begin_says_why_once() {
+        let mut device = owing_a_wipe();
+        device.writes_left = Some(0);
+        let mut store = DiskStore::mount(device).unwrap();
+        assert!(store.owed_wipe(), "said, not dropped");
+        assert!(matches!(store.owed_wipe_step(16), Some(Err(_))));
+        assert!(!store.owed_wipe(), "once: the record waits for the next mount");
+    }
+
+    #[test]
+    fn an_owed_wipe_is_not_asked_for_while_changes_are_refused() {
+        let mut store = DiskStore::mount(owing_a_wipe()).unwrap();
+        assert!(store.owed_wipe());
+        store.rest_while(|| true);
+        assert!(!store.owed_wipe(), "resting: the service would spin on it");
+        assert!(store.owed_wipe_step(16).is_none());
+        store.rest_while(|| false);
+        assert!(store.owed_wipe());
+        while store.owed_wipe() {
+            if let Some(done) = store.owed_wipe_step(64) {
+                assert!(done.unwrap() > 0);
+            }
+        }
     }
 
     #[test]

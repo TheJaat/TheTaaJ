@@ -95,6 +95,9 @@ pub struct Mounts<K: Sticks> {
     /// Slots whose stick was found gone by a request: "nothing in the
     /// drive" until a listing or a stick.
     emptied: [bool; SLOTS],
+    /// Whose owed wipe (k184-rest-4) takes the next step: 0 the base,
+    /// 1 + a slot a stick's - in turn, so each gets to its end.
+    owed_turn: usize,
 }
 
 fn first(path: &str) -> (&str, &str) {
@@ -107,7 +110,7 @@ fn first(path: &str) -> (&str, &str) {
 
 impl<K: Sticks> Mounts<K> {
     pub fn new(base: Box<dyn Store>, sticks: K) -> Mounts<K> {
-        Mounts { base, sticks, slots: Default::default(), emptied: [false; SLOTS] }
+        Mounts { base, sticks, slots: Default::default(), emptied: [false; SLOTS], owed_turn: 0 }
     }
 
     /// The slots mounted now.
@@ -230,6 +233,17 @@ impl<K: Sticks> Mounts<K> {
 
     fn rest(path: &str) -> &str {
         first(path).1
+    }
+}
+
+impl<K: Sticks> Mounts<K> {
+    /// Whether `turn` (0 the base, 1 + a slot a stick) owes a wipe that
+    /// may be stepped.
+    fn owing(&self, turn: usize) -> bool {
+        match turn {
+            0 => self.base.owed_wipe(),
+            slot => self.slots[slot - 1].as_ref().is_some_and(|m| !m.read_only && m.volume.owed_wipe()),
+        }
     }
 }
 
@@ -453,12 +467,22 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.wipe_start()
     }
 
+    /// The base's owed wipe, and each stick's mounted to be written
+    /// (k184-rest-4: a stick pulled out in a wiped removal is wiped at
+    /// its next mount). One mounted only to be read is not written.
     fn owed_wipe(&self) -> bool {
-        self.base.owed_wipe()
+        (0..=SLOTS).any(|turn| self.owing(turn))
     }
 
+    /// A step of the next owed wipe in turn: the base's and the sticks'
+    /// take steps by turns, so none waits for another's to end.
     fn owed_wipe_step(&mut self, budget: u32) -> Option<Result<u32, Status>> {
-        self.base.owed_wipe_step(budget)
+        let turn = (0..=SLOTS).map(|n| (self.owed_turn + n) % (SLOTS + 1)).find(|&turn| self.owing(turn))?;
+        self.owed_turn = (turn + 1) % (SLOTS + 1);
+        match turn {
+            0 => self.base.owed_wipe_step(budget),
+            slot => self.slots[slot - 1].as_mut().and_then(|m| m.volume.owed_wipe_step(budget)),
+        }
     }
 
     fn quotas(&mut self, owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, Status> {
@@ -628,6 +652,46 @@ mod tests {
         fn left(&mut self, slot: usize) {
             self.0.borrow_mut().left.push(slot);
         }
+    }
+
+    /// Sticks whose volume owes a wipe (k184-rest-4): a real TaajFS
+    /// disk store, mounted read-write or only to be read.
+    struct OwingSticks {
+        read_only: bool,
+    }
+
+    impl Sticks for OwingSticks {
+        fn arrive(&mut self, slot: usize, _listing: bool) -> Option<Mounted> {
+            (slot == 1).then(|| Mounted {
+                volume: Box::new(crate::disk::DiskStore::mount(crate::disk::tests::owing_a_wipe()).unwrap()),
+                read_only: self.read_only,
+            })
+        }
+        fn present(&mut self, slot: usize) -> bool {
+            slot == 1
+        }
+    }
+
+    #[test]
+    fn a_sticks_owed_wipe_is_stepped_to_its_end_and_a_read_only_ones_not() {
+        let mut m = Mounts::new(Box::new(RamStore::new()), OwingSticks { read_only: false });
+        assert!(!m.owed_wipe());
+        m.look(1, false);
+        assert!(m.owed_wipe(), "the stick in slot 1 owes one");
+        let mut done = None;
+        let mut steps = 0;
+        while m.owed_wipe() {
+            steps += 1;
+            if let Some(result) = m.owed_wipe_step(16) {
+                done = Some(result.unwrap());
+            }
+        }
+        assert!(done.is_some_and(|blocks| blocks > 0) && steps > 2, "{done:?} in {steps} steps");
+        // Only to be read: not written, so not stepped.
+        let mut m = Mounts::new(Box::new(RamStore::new()), OwingSticks { read_only: true });
+        m.look(1, false);
+        assert!(!m.owed_wipe());
+        assert!(m.owed_wipe_step(16).is_none());
     }
 
     fn setup() -> (Mounts<TestSticks>, Rc<RefCell<World>>) {
