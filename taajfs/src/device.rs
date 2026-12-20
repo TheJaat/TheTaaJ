@@ -184,6 +184,19 @@ pub trait BlockDevice {
         None
     }
 
+    /// How many blocks a cache keeps now (`Cache::len`); 0 for a device
+    /// that is not a cache (j115-9).
+    fn cache_held(&self) -> usize {
+        0
+    }
+
+    /// A cache's limit set (Some: at most that many blocks, letting go
+    /// of what it must) or lifted (None) - `Cache::set_limit`. How many
+    /// blocks it let go; 0 for a device that is not a cache.
+    fn cache_limit(&mut self, _blocks: Option<usize>) -> usize {
+        0
+    }
+
     /// What the device keeps of its own, scrubbed (K184: an encrypted
     /// volume's seal tree, read in all its copies and mended): pieces
     /// read, copies mended, pieces lost. None for a device with nothing
@@ -433,6 +446,12 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     }
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.0.cache_counts()
+    }
+    fn cache_held(&self) -> usize {
+        self.0.cache_held()
+    }
+    fn cache_limit(&mut self, blocks: Option<usize>) -> usize {
+        self.0.cache_limit(blocks)
     }
     fn user_key(&self, user: u16) -> Option<bool> {
         self.0.user_key(user)

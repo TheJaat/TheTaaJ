@@ -147,11 +147,25 @@ fn hold_suspends() -> Option<Handle> {
     }
 }
 
+/// The most blocks the cache may hold: a quarter of fs's memory, from
+/// 1 MiB to 1 GiB (j115-9; a 32nd, to 16 MiB, before - so 1000 files of
+/// 16 KB did not fit, and every read of them went to the disk). Its
+/// arena gets a page only when one is first used, so what it may hold
+/// costs nothing until it is held; and while memory runs low, the serve
+/// loop holds it down and gives the pages back (`discard_pages`).
 fn cache_blocks() -> usize {
     const LEAST: usize = (1 << 20) / BLOCK_SIZE;
-    const MOST: usize = (16 << 20) / BLOCK_SIZE;
-    let share = taaj::memory_limit(0) / 32 / BLOCK_SIZE as u64;
-    (share as usize).clamp(LEAST, MOST)
+    const MOST: usize = (1 << 30) / BLOCK_SIZE;
+    let share = taaj::memory_limit(0) / 4 / BLOCK_SIZE as u64;
+    usize::try_from(share).unwrap_or(MOST).clamp(LEAST, MOST)
+}
+
+/// The cache's hook for blocks it let go (`Cache::with_discard`): their
+/// pages given back to the machine (MEMORY_DISCARD), zeros when next
+/// touched. Not given back if the kernel refuses: they are only kept,
+/// as before.
+fn discard_pages(start: *mut u8, length: usize) {
+    let _ = taaj::memory_discard(start, length as u64);
 }
 
 /// The disk as TaajFS sees it: 4 KiB blocks, each one request to the
@@ -289,7 +303,7 @@ fn mount(disk: Handle, say: bool) -> Result<Mounted, NoVolume> {
     if taajfs::seal::holds_user_slots(&mut region) {
         return Ok(Mounted::Locked(region, sectors, discards));
     }
-    match DiskStore::mount(Cache::new(region, cache_blocks())) {
+    match DiskStore::mount(Cache::new(region, cache_blocks()).with_discard(discard_pages)) {
         Ok(store) => ready(store, sectors, discards, say).map(Mounted::Plain),
         Err(error @ (VolumeError::Device(_) | VolumeError::Corrupt(_) | VolumeError::Checksum(_))) => {
             Err(NoVolume::Unknown(format!("cannot use the TaajFS volume on the disk ({error})")))
@@ -324,7 +338,7 @@ fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option
 /// The encrypted system disk, opened (by a log-in, or by the key kept),
 /// mounted and made ready.
 fn mount_unlocked(sealed: Sealed<DiskDevice, TaajCrypto>, sectors: u64, discards: Option<(u32, u32)>) -> Result<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>, NoVolume> {
-    match DiskStore::mount(Cache::new(sealed, cache_blocks())) {
+    match DiskStore::mount(Cache::new(sealed, cache_blocks()).with_discard(discard_pages)) {
         Ok(store) => ready(store, sectors, discards, true),
         Err(error) => Err(NoVolume::Unknown(format!("cannot use the TaajFS volume the log-in unlocked ({error})"))),
     }
