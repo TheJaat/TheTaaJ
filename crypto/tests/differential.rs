@@ -114,7 +114,13 @@ fn hashes_and_macs() {
         let key = r.bytes(key_length);
         let (mut a, mut b) = (vec![0u8; out], vec![0u8; out]);
         let (ra, rb) = (Ours::blake2b(&mut a, &key, &data), Audited::blake2b(&mut b, &key, &data));
-        same(&format!("BLAKE2b, {out} bytes out, a key of {key_length}"), (ra, a), (rb, b))
+        same(&format!("BLAKE2b, {out} bytes out, a key of {key_length}"), (ra, a), (rb, b))?;
+        // BLAKE2s against HACL*'s (k180-2): the same, to 34.
+        let (out, key_length) = (r.between(0, 34), r.between(0, 34));
+        let key = r.bytes(key_length);
+        let (mut a, mut b) = (vec![0u8; out], vec![0u8; out]);
+        let (ra, rb) = (Ours::blake2s(&mut a, &key, &data), Audited::blake2s(&mut b, &key, &data));
+        same(&format!("BLAKE2s, {out} bytes out, a key of {key_length}"), (ra, a), (rb, b))
     });
 }
 
@@ -621,11 +627,13 @@ fn mldsa65_against<A: Suite>() {
 fn chosen_takes_each_algorithm_from_its_table() {
     use crypto::Chosen;
     knob();
-    // BLAKE2s: neither audited library has it, and Chosen says so too.
-    let mut out = [0u8; 32];
-    assert_eq!(Ours::blake2s(&mut out, b"", b"abc"), Ok(()));
-    assert_eq!(Audited::blake2s(&mut out, b"", b"abc"), Err(Error::Unsupported));
-    assert_eq!(Chosen::blake2s(&mut out, b"", b"abc"), Err(Error::Unsupported));
+    // BLAKE2s: ours (k180-2). The two differ only past 4 GiB of data,
+    // which HACL*'s 32-bit lengths refuse: not tried here (too big), so
+    // what is checked is that Chosen gives what ours gives.
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    assert_eq!(Ours::blake2s(&mut a, b"k", b"abc"), Ok(()));
+    assert_eq!(Chosen::blake2s(&mut b, b"k", b"abc"), Ok(()));
+    assert_eq!(a, b);
     // Ed25519: ours. A public key that is no point: ours says BadKey,
     // the audited Forged.
     let signature = Ours::ed25519_sign(&[1; 32], b"m");

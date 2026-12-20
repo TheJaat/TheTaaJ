@@ -86,13 +86,8 @@ fn check<S: Suite>(fields: &[&str]) {
         }
         "blake2s" => {
             let mut out = [0u8; 32];
-            match S::blake2s(&mut out, &[], &f(1)) {
-                Err(Error::Unsupported) => {}
-                result => {
-                    result.unwrap();
-                    assert_eq!(out.to_vec(), f(2), "{who}");
-                }
-            }
+            S::blake2s(&mut out, &[], &f(1)).unwrap();
+            assert_eq!(out.to_vec(), f(2), "{who}");
         }
         "hmac-sha256" => assert_eq!(S::hmac_sha256(&f(1), &f(2)).to_vec(), f(3), "{who}"),
         "hmac-sha512" => assert_eq!(S::hmac_sha512(&f(1), &f(2)).to_vec(), f(3), "{who}"),
@@ -158,10 +153,8 @@ fn check<S: Suite>(fields: &[&str]) {
             let (key, data, want) = (f(2), f(3), f(4));
             let mut out = vec![0u8; fields[1].parse().unwrap()];
             let made = if fields[0] == "b" { S::blake2b(&mut out, &key, &data) } else { S::blake2s(&mut out, &key, &data) };
-            if made != Err(Error::Unsupported) {
-                made.unwrap();
-                assert_eq!(out, want, "{who}: blake2{} {} bytes, key {}", fields[0], fields[1], fields[2]);
-            }
+            made.unwrap();
+            assert_eq!(out, want, "{who}: blake2{} {} bytes, key {}", fields[0], fields[1], fields[2]);
         }
         other => panic!("no check for {other}"),
     }
@@ -200,6 +193,74 @@ fn openssl<S: Suite>() {
 fn openssl_agrees() {
     knob();
     for_each_suite!(openssl);
+}
+
+/// BLAKE2's own known answers for BLAKE2s (k180-2): the BLAKE2 project's
+/// testvectors/blake2s-kat.txt, made by its reference code - 256 cases,
+/// each the 32-byte hash keyed with 00 01 .. 1f of the input 00 01 ..
+/// of length 0 to 255. blake2s-kat.txt here has the length and the hash
+/// a line (tools/vectors.py --blake2).
+fn blake2s_kat<S: Suite>() {
+    let key: Vec<u8> = (0..32).collect();
+    let all = lines(include_str!("vectors/blake2s-kat.txt"));
+    for (line, fields) in all.iter().enumerate() {
+        let length: usize = fields[0].parse().unwrap();
+        assert_eq!(length, line, "the lengths in order");
+        let data: Vec<u8> = (0..length).map(|i| i as u8).collect();
+        let mut out = [0u8; 32];
+        S::blake2s(&mut out, &key, &data).unwrap();
+        assert_eq!(out.to_vec(), hex(fields[1]), "{}: BLAKE2s KAT, {length} bytes", S::NAME);
+    }
+    assert_eq!(all.len(), 256);
+}
+
+#[test]
+fn blake2s_known_answers() {
+    knob();
+    for_each_suite!(blake2s_kat);
+}
+
+/// RFC 7693's appendix E: `blake2s_selftest`. Each of four output
+/// lengths and six input lengths, unkeyed and keyed, inputs and keys
+/// from the RFC's generator; the 48 hashes go into one BLAKE2s-256,
+/// which must be the RFC's `blake2s_res`.
+fn rfc7693_selftest<S: Suite>() {
+    const RESULT: [u8; 32] = [
+        0x6A, 0x41, 0x1F, 0x08, 0xCE, 0x25, 0xAD, 0xCD, 0xFB, 0x02, 0xAB, 0xA6, 0x41, 0x45, 0x1C, 0xEC, 0x53, 0xC5, 0x98, 0xB2, 0x4F, 0x4F, 0xC7, 0x87, 0xFB, 0xDC,
+        0x88, 0x79, 0x7F, 0x4C, 0x1D, 0xFE,
+    ];
+    // The RFC's selftest_seq: a Fibonacci-like generator, the top byte.
+    fn sequence(length: usize, seed: u32) -> Vec<u8> {
+        let (mut a, mut b) = (0xDEAD_4BADu32.wrapping_mul(seed), 1u32);
+        (0..length)
+            .map(|_| {
+                let t = a.wrapping_add(b);
+                (a, b) = (b, t);
+                (t >> 24) as u8
+            })
+            .collect()
+    }
+    let mut all = Vec::new();
+    for out_length in [16, 20, 28, 32] {
+        for in_length in [0, 3, 64, 65, 255, 1024] {
+            let data = sequence(in_length, in_length as u32);
+            let mut md = vec![0u8; out_length];
+            S::blake2s(&mut md, &[], &data).unwrap();
+            all.extend_from_slice(&md);
+            let key = sequence(out_length, out_length as u32);
+            S::blake2s(&mut md, &key, &data).unwrap();
+            all.extend_from_slice(&md);
+        }
+    }
+    let mut result = [0u8; 32];
+    S::blake2s(&mut result, &[], &all).unwrap();
+    assert_eq!(result, RESULT, "{}: RFC 7693's self-test", S::NAME);
+}
+
+#[test]
+fn rfc7693_self_test() {
+    knob();
+    for_each_suite!(rfc7693_selftest);
 }
 
 /// Every case wrong, or none: a list of the first few if any.
@@ -381,6 +442,13 @@ fn pieces_at_a_time_are_the_same() {
         c.finish_into(&mut one);
         crypto::blake2::blake2b(&mut two, b"key", &data).unwrap();
         assert_eq!(one, two);
+        let mut d = crypto::blake2::Blake2s::new(32, b"key").unwrap();
+        d.update(&data[..split]);
+        d.update(&data[split..]);
+        let (mut one, mut two) = ([0u8; 32], [0u8; 32]);
+        d.finish_into(&mut one);
+        crypto::blake2::blake2s(&mut two, b"key", &data).unwrap();
+        assert_eq!(one, two);
         let mut p = crypto::poly1305::Poly1305::new(&[9; 32]);
         p.update(&data[..split]);
         p.update(&data[split..]);
@@ -394,6 +462,9 @@ fn refusals<S: Suite>() {
     assert_eq!(S::aes_gcm_seal(&[0; 16], &[], &[], &mut []), Err(Error::Length), "{who}");
     assert_eq!(S::blake2b(&mut [], &[], &[]), Err(Error::Length), "{who}");
     assert_eq!(S::blake2b(&mut [0; 65], &[], &[]), Err(Error::Length), "{who}");
+    assert_eq!(S::blake2s(&mut [], &[], &[]), Err(Error::Length), "{who}");
+    assert_eq!(S::blake2s(&mut [0; 33], &[], &[]), Err(Error::Length), "{who}");
+    assert_eq!(S::blake2s(&mut [0; 32], &[0; 33], &[]), Err(Error::Length), "{who}");
     let mut too_long = vec![0u8; 255 * 32 + 1];
     assert_eq!(S::hkdf_sha256(&[], b"ikm", &[], &mut too_long), Err(Error::Length), "{who}");
     let small = Params { passes: 1, memory: 7, lanes: 1 };
