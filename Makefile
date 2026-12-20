@@ -4255,6 +4255,18 @@ ifeq ($(HAVE_A64),yes)
 endif
 	@echo "netbench64-test passed"
 
+# Several connections at once (K203, tools/netbench-parallel-test.sh):
+# 1, 4 and 8 of them to the host, from it and through loopback, on four
+# CPUs - each one's rate, the total, and the CPU the network service
+# used meanwhile (one thread: 100% is all it can have). Measured, not
+# judged: the numbers are for the journal. NETBENCH_MIB and
+# NETBENCH_COUNTS change what is measured.
+NETBENCH_PAR64_LOG = $(BUILD_DIR)/netbench-parallel64.log
+netbench-parallel64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETBENCH_PAR64_LOG).disk)
+	@sh tools/netbench-parallel-test.sh $(ISO64_IMG) $(NETBENCH_PAR64_LOG).disk $(NETBENCH_PAR64_LOG) $(KERNEL64_DIR)/scripts $(or $(NETBENCH_MIB),16) "$(or $(NETBENCH_COUNTS),1 4 8)"
+	@echo "netbench-parallel64-test passed"
+
 # The web server: httpd on the machine, curl and sockets on this host
 # (kernel64/scripts/http-test.sh). The test disk has the site, and a
 # file of 1 MiB to be fetched and compared byte for byte.

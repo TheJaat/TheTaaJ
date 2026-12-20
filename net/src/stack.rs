@@ -520,8 +520,10 @@ pub struct Stack {
     /// (Room for a segment the card cuts up, K58: SEGMENTED_MAX.)
     out: Vec<u8>,
     /// Frames sent to this machine itself (K33), to be received as if
-    /// from the card: `take_looped`.
-    looped: alloc::collections::VecDeque<Vec<u8>>,
+    /// from the card: `take_looped`. With each, whether its TCP checksum
+    /// is known good without looking (K203: a segment this stack wrote
+    /// for itself is not summed, and not checked).
+    looped: alloc::collections::VecDeque<(Vec<u8>, bool)>,
     /// A number for each packet sent (for putting fragments together,
     /// which matters to others even if not here).
     identification: u16,
@@ -544,6 +546,10 @@ pub struct Stack {
     /// The HINT for the frame being sent (in `out`), if the card is to
     /// finish its checksum.
     hint: Option<Hint>,
+    /// The frame being sent (in `out`) is a TCP segment to this machine
+    /// itself whose checksum was left unsummed (K203): it goes back in
+    /// as checked. Nothing on a wire ever sees it.
+    unsummed: bool,
     /// Each interface's IPv6 (K36): off until `enable_ipv6`.
     six: Vec<six::Six>,
 }
@@ -570,6 +576,7 @@ impl Stack {
             rules: Vec::new(),
             offloads: alloc::vec![Offloads::default()],
             hint: None,
+            unsummed: false,
             six: alloc::vec![six::Six::default()],
         }
     }
@@ -887,6 +894,14 @@ impl Stack {
     /// The next frame this machine sent to itself (K33), to be given to
     /// `receive` as one from the card.
     pub fn take_looped(&mut self) -> Option<Vec<u8>> {
+        self.looped.pop_front().map(|(frame, _)| frame)
+    }
+
+    /// As `take_looped`, with whether the frame's TCP checksum is known
+    /// good (K203), for `receive_on`'s `checked`: a segment this stack
+    /// sent itself, whose sum it never wrote. A packet put together from
+    /// pieces that came from a card (K34) is not: its sum is checked.
+    pub fn take_looped_checked(&mut self) -> Option<(Vec<u8>, bool)> {
         self.looped.pop_front()
     }
 
@@ -1232,6 +1247,7 @@ impl Stack {
         let length = inner_at(to) + inner;
         // The card is to finish the checksum (K58) - only this frame's.
         let hint = self.hint.take();
+        let unsummed = core::mem::take(&mut self.unsummed);
         let route = self.route(to);
         let on = match route {
             Route::Via(on, _) | Route::Everyone(on) | Route::Group(on, _) => on,
@@ -1252,7 +1268,7 @@ impl Stack {
                 if let Some(hint) = hint {
                     hint.finish(&mut frame);
                 }
-                self.looped.push_back(frame);
+                self.looped.push_back((frame, unsummed));
                 return Sent::Sent;
             }
             Route::Everyone(_) | Route::Group(..) => {
@@ -1510,7 +1526,7 @@ impl Stack {
             return Received::Dropped(Why::Fragment);
         }
         self.counters.reassembled += 1;
-        self.looped.push_back(frame);
+        self.looped.push_back((frame, false));
         Received::Piece
     }
 
@@ -1796,9 +1812,13 @@ impl Stack {
         let Some(at) = self.connections[n].as_ref().map(|slot| inner_at(slot.remote)) else { return };
         let data_at = at + tcp::HEADER;
         loop {
-            let large = self.connections[n].as_ref().is_some_and(|slot| {
+            // To this machine itself (K203): a segment as long as for a
+            // card that cuts them up, and not cut - nothing on the way
+            // has a frame's limit - and not summed.
+            let (large, local) = self.connections[n].as_ref().map_or((false, false), |slot| {
                 let offloads = self.offloads_to(slot.remote);
-                offloads.segment && offloads.checksum
+                let local = matches!(self.route(slot.remote), Route::Local);
+                (offloads.segment && offloads.checksum || local, local)
             });
             let Some(slot) = self.connections[n].as_mut() else { return };
             let again = slot.connection.retransmitted();
@@ -1833,12 +1853,17 @@ impl Stack {
             );
             let source = self.source_for(remote);
             let partial = self.card_sums(remote);
-            let cut = large && out.payload > segment;
+            // To this machine itself (K203): no sum at all - the segment
+            // goes back in as checked (`take_looped_checked`), and the
+            // bytes are not read twice for a sum nobody needs. (Through
+            // loopback, the sums were a quarter of the service's time.)
+            let cut = large && !local && out.payload > segment;
             let length = if cut {
                 tcp::write_segmented(&mut self.out[at..], source, remote, &described, out.payload)
             } else {
-                tcp::write_with(&mut self.out[at..], source, remote, &described, out.payload, partial)
+                tcp::write_with(&mut self.out[at..], source, remote, &described, out.payload, partial || local)
             };
+            self.unsummed = local;
             if partial {
                 let segment = if cut { segment as u16 } else { 0 };
                 self.hint = Some(Hint { checksum_start: INNER_AT as u16, checksum_offset: tcp::CHECKSUM_AT as u16, segment });
@@ -2132,8 +2157,8 @@ mod tests {
     /// left (K33): what the service does between turns.
     fn drain(stack: &mut Stack, now: u64, wire: &mut Sink) -> Vec<(Ip, u16, u16, Vec<u8>)> {
         let mut datagrams = Vec::new();
-        while let Some(frame) = stack.take_looped() {
-            if let Received::Udp { from, from_port, to_port, payload, .. } = stack.receive(&frame, now, wire) {
+        while let Some((frame, checked)) = stack.take_looped_checked() {
+            if let Received::Udp { from, from_port, to_port, payload, .. } = stack.receive_checked(&frame, checked, now, wire) {
                 datagrams.push((from, from_port, to_port, payload.to_vec()));
             }
         }
@@ -3450,6 +3475,39 @@ mod tests {
     }
 
     #[test]
+    fn tcp_to_itself_is_not_summed_and_pieces_are_checked() {
+        // K203: a segment this stack sends itself goes back in unsummed,
+        // marked checked - and is taken only so; a packet put together
+        // from pieces is not marked, and its sum is looked at.
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        stack.tcp_connect(40000, Ipv4([127, 0, 0, 1]), 9000, 0, &mut cards).unwrap();
+        let (syn, checked) = stack.take_looped_checked().unwrap();
+        assert!(checked, "a segment to itself is marked checked");
+        let segment = &syn[INNER_AT..];
+        let sum = crate::checksum::finish(crate::checksum::add(crate::wire::pseudo(Ip::V4(LOOPBACK), Ip::V4(LOOPBACK), ipv4::PROTOCOL_TCP, segment.len()), segment));
+        assert_ne!(sum, 0, "its sum was not made");
+        // Not marked, it is refused as any frame with a wrong sum.
+        assert!(matches!(stack.receive(&syn, 0, &mut cards), Received::Dropped(Why::BadChecksum)));
+        // Marked, it is taken: the SYN answered (to itself again).
+        assert!(matches!(stack.receive_checked(&syn, true, 0, &mut cards), Received::Handled));
+        let (answer, checked) = stack.take_looped_checked().unwrap();
+        assert!(checked && answer[INNER_AT + 13] & tcp::SYN != 0, "the SYN-ACK came back, unsummed");
+        // A datagram to itself in pieces (K34): put together, and not
+        // marked - its sum is checked.
+        let mut wire = Sink::default();
+        let data = alloc::vec![7u8; 3000];
+        assert_eq!(stack.send_udp(4000, LOOPBACK, 53, &data, 0, &mut wire), Sent::Sent);
+        let mut marked = Vec::new();
+        while let Some((frame, checked)) = stack.take_looped_checked() {
+            marked.push(checked);
+            let _ = stack.receive_checked(&frame, checked, 0, &mut wire);
+        }
+        assert!(marked.iter().all(|&checked| !checked), "no datagram, piece or whole, is marked");
+    }
+
+    #[test]
     fn tcp_through_loopback_carries_much_whole() {
         let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
         let mut cards = Cards::default();
@@ -3459,8 +3517,8 @@ mod tests {
         let (mut written, mut got, mut b) = (0, Vec::new(), None);
         let mut piece = [0u8; 16384];
         for now in 0..200_000u64 {
-            while let Some(frame) = stack.take_looped() {
-                stack.receive(&frame, now, &mut cards);
+            while let Some((frame, checked)) = stack.take_looped_checked() {
+                stack.receive_checked(&frame, checked, now, &mut cards);
             }
             stack.tick(now, &mut cards, &mut |_| {});
             written += stack.tcp_write(a, &data[written..], now, &mut cards);
@@ -3481,6 +3539,47 @@ mod tests {
             }
         }
         assert!(cards.0.is_empty(), "nothing through loopback goes to a card");
+        assert!(b.and_then(|b| stack.tcp(b)).is_some_and(|c| c.finished()), "the end of the data (FIN) arrived");
+        assert!(got == data, "{} of {} bytes", got.len(), data.len());
+    }
+
+    #[test]
+    fn tcp_through_loopback_goes_in_long_segments() {
+        // K203: to itself, a segment is not held to a frame - the card's
+        // limit - but as long as one a card would cut up; the bytes all
+        // come, in order, whatever the reader takes at a time.
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let a = stack.tcp_connect(40000, Ipv4([127, 0, 0, 1]), 9000, 0, &mut cards).unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|n| (n * 7 + n / 1009) as u8).collect();
+        let (mut written, mut got, mut b, mut longest) = (0, Vec::new(), None, 0);
+        let mut piece = [0u8; 65536];
+        for now in 0..100_000u64 {
+            while let Some((frame, checked)) = stack.take_looped_checked() {
+                longest = longest.max(frame.len());
+                stack.receive_checked(&frame, checked, now, &mut cards);
+            }
+            stack.tick(now, &mut cards, &mut |_| {});
+            written += stack.tcp_write(a, &data[written..], now, &mut cards);
+            if written == data.len() {
+                stack.tcp_shutdown(a, now, &mut cards);
+            }
+            b = b.or_else(|| stack.tcp_accept(9000).map(|(n, _, _)| n));
+            if let Some(b) = b {
+                // Now all of it, now an odd few bytes.
+                let take = if now % 2 == 0 { piece.len() } else { 777 };
+                let count = stack.tcp_peek(b, &mut piece[..take]);
+                got.extend_from_slice(&piece[..count]);
+                stack.tcp_consume(b, count, now, &mut cards);
+            }
+            if got.len() == data.len() && b.and_then(|b| stack.tcp(b)).is_some_and(|c| c.finished()) {
+                break;
+            }
+        }
+        assert!(cards.0.is_empty(), "nothing through loopback goes to a card");
+        assert!(longest > FRAME_MAX, "segments to itself were cut to a frame (the longest {longest})");
+        assert!(longest <= SEGMENTED_MAX, "a segment longer than the stack's own most ({longest})");
         assert!(b.and_then(|b| stack.tcp(b)).is_some_and(|c| c.finished()), "the end of the data (FIN) arrived");
         assert!(got == data, "{} of {} bytes", got.len(), data.len());
     }

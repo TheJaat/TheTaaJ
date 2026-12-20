@@ -1,2 +1,6 @@
-# netbench: it uses the network.
+# netbench: it uses the network; and it looks at the processes, as top
+# does, to say the CPU the network service used while several
+# connections ran at once (K203, -p): the system's handle, which can
+# look and not touch.
 uses net
+uses system
