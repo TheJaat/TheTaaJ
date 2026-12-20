@@ -92,6 +92,14 @@ SYSROOT=$(rustup run 1.100.0 rustc --print sysroot) || fail "no host rustc 1.100
 LIBRARY=$SYSROOT/lib/rustlib/src/rust/library
 [ -f "$LIBRARY/Cargo.lock" ] || fail "no Rust sources in $LIBRARY (rustup component add rust-src --toolchain 1.100.0)"
 
+# What the programs say they were built from (user/src/machine.rs's
+# option_env!: sysinfo, proc, settings): the Makefile exports them; both
+# builds get the same, "unknown" when not given. The first full build:
+# 194 of 197 alike, those three apart - the host's build had make's
+# values, TheTaaJ's none.
+STAMP="TAAJ_COMMIT=${TAAJ_COMMIT:-unknown} TAAJ_KERNEL_COMMIT=${TAAJ_KERNEL_COMMIT:-unknown} TAAJ_BUILD_DATE=${TAAJ_BUILD_DATE:-unknown}"
+case $STAMP in *[!A-Za-z0-9_=.\ -]*) fail "a build stamp with characters the keys cannot type: $STAMP" ;; esac
+
 WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
 rm -rf "$WORK"
 mkdir -p "$WORK/tree/rust" "$WORK/tree/vendor" "$WORK/tree/home"
@@ -193,7 +201,7 @@ esac
 exec "$REAL_RUSTC" "\$@" "--remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc/$COMMIT"
 EOF
 chmod +x "$WORK/rustc-as-taaj"
-(cd "$PLACE/user" && PATH="$HOST_LLVM:$PATH" CARGO_HOME="$PLACE/home" __CARGO_TESTS_ONLY_SRC_ROOT="$PLACE/rust/library" \
+(cd "$PLACE/user" && export $STAMP && PATH="$HOST_LLVM:$PATH" CARGO_HOME="$PLACE/home" __CARGO_TESTS_ONLY_SRC_ROOT="$PLACE/rust/library" \
     RUSTC="$WORK/rustc-as-taaj" RUSTC_BOOTSTRAP=1 CARGO_BUILD_JOBS=4 rustup run 1.100.0 cargo build --release --offline) \
     > "$WORK/host-build.txt" 2>&1 || fail "the host's cargo did not build user/: $(grep -a '^error' "$WORK/host-build.txt" | head -2 | tr '\n' ' ')"
 OUT=user/target/$TARGET/release
@@ -265,7 +273,7 @@ step() { # step NAME COMMAND...
 steps="$(keys "cd $PLACE/user") ret ~"
 steps="$steps $(step version 'cargo -V' 'rustc -vV' 'clang --version')"
 steps="$steps $(step sysroot 'rustc --print sysroot')"
-for setting in RUSTC_BOOTSTRAP=1 "CARGO_HOME=$PLACE/home" "__CARGO_TESTS_ONLY_SRC_ROOT=$PLACE/rust/library" CARGO_BUILD_JOBS=4; do
+for setting in RUSTC_BOOTSTRAP=1 "CARGO_HOME=$PLACE/home" "__CARGO_TESTS_ONLY_SRC_ROOT=$PLACE/rust/library" CARGO_BUILD_JOBS=4 $STAMP; do
     steps="$steps $(keys "export $setting") ret ~"
 done
 steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs cargo build --release --offline') ret $WAIT"
