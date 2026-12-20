@@ -6714,6 +6714,7 @@ TEST64_PARTS = \
 	riscv64-test \
 	riscv64-disk-test \
 	riscv64-pci-test \
+	riscv64-net-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
@@ -6878,7 +6879,7 @@ repeat:
 # TEST64_PARTS. Both still run alone (make aarch64-clang-test), which
 # builds it.
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
-# riscv64-test, riscv64-disk-test and riscv64-pci-test.
+# riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
 TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
 
 test64-shared: $(TEST64_SHARED)
