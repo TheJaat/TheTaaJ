@@ -1642,6 +1642,262 @@ static void for_python(void)
     unlink("clibpyfd");
 }
 
+/* spawn-stdin-1: a new program's standard descriptors given files, as
+ * Python's subprocess gives them (stdin=DEVNULL, stdin= a file, stdout=
+ * a file, the standard descriptors remapped - k264-1's journal found
+ * each failing with EIO). The child is this program again, as
+ * `clib stdio-child`: it reads its standard input to the end, writes
+ * "in[N]:" and what it read to standard output and "e" to standard
+ * error (stdio_child below). */
+static int stdio_child(void)
+{
+    char got[256];
+    size_t length = 0;
+    for (;;) {
+        ssize_t n = read(0, got + length, sizeof got - length);
+        if (n <= 0)
+            break;
+        length += (size_t)n;
+        if (length == sizeof got)
+            break;
+    }
+    char line[300];
+    int head = snprintf(line, sizeof line, "in[%zu]:", length);
+    memcpy(line + head, got, length);
+    /* "e" whatever became of the line: a start with standard output
+     * the wrong way round (spawn_standard_files' 7) says it so. */
+    int wrote = write(1, line, (size_t)head + length) == (ssize_t)((size_t)head + length);
+    return write(2, "e", 1) != 1 ? 3 : wrote ? 0 : 2;
+}
+
+/* Starts `clib stdio-child` with `actions`: posix_spawn's answer, and
+ * the child's exit status in *status (-1 if it did not start). Its
+ * standard output, if `output` is a pipe's write end given in the
+ * actions, is read from `reading` into `got` (at most `room` - 1 bytes,
+ * ended by a 0) after this program's copy of the write end is closed. */
+static int spawn_stdio_child(const char *self, posix_spawn_file_actions_t *actions, int *status, int output, int reading,
+                             char *got, size_t room)
+{
+    char *argv[] = {(char *)self, "stdio-child", NULL};
+    pid_t child = -1;
+    *status = -1;
+    int error = posix_spawn(&child, self, actions, NULL, argv, environ);
+    if (output >= 0)
+        close(output);
+    if (reading >= 0) {
+        size_t length = 0;
+        ssize_t n;
+        while (error == 0 && length + 1 < room && (n = read(reading, got + length, room - 1 - length)) > 0)
+            length += (size_t)n;
+        got[length] = '\0';
+        close(reading);
+    }
+    if (error == 0 && waitpid(child, status, 0) != child)
+        *status = -1;
+    if (error != 0)
+        printf("clib: posix_spawn of stdio-child: error %d (%s)\n", error, strerror(error));
+    return error;
+}
+
+/* The whole of a small file, ended by a 0; "" if it cannot be read. */
+static void file_text(const char *path, char *text, size_t room)
+{
+    text[0] = '\0';
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return;
+    ssize_t n = read(fd, text, room - 1);
+    text[n > 0 ? n : 0] = '\0';
+    close(fd);
+}
+
+/* posix_spawn_file_actions_init, and the child's standard error
+ * /dev/null (`quiet`) unless an action after says otherwise: its "e"
+ * not on the screen, among the boot's lines. */
+static void quiet_actions(posix_spawn_file_actions_t *actions, int quiet)
+{
+    posix_spawn_file_actions_init(actions);
+    if (quiet >= 0)
+        posix_spawn_file_actions_adddup2(actions, quiet, 2);
+}
+
+static void spawn_standard_files(void)
+{
+    enum { CHECKS = 29 };
+    if (!may_start_programs()) {
+        skip(CHECKS, "standard descriptors given files", "this program may not start programs");
+        return;
+    }
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0) {
+        skip(CHECKS, "standard descriptors given files", "no /proc/self/exe");
+        return;
+    }
+    self[named] = '\0';
+    int input = open("/tmp/clib-stdin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(input >= 0 && write(input, "from a file\n", 12) == 12 && close(input) == 0, "a file to be standard input");
+    char got[300];
+    int status, error, out[2];
+    int quiet = open("/dev/null", O_WRONLY);
+    posix_spawn_file_actions_t actions;
+
+    /* 1. A file opened here, dup2'd onto 0 (subprocess's stdin= a file);
+     * standard output a pipe. The file in /tmp opened to read, the same
+     * opened to read and write (tempfile.TemporaryFile's "w+b", which
+     * test_subprocess gives as stdin=), then one on the disk (the
+     * current directory, as for_python's). */
+    input = open("clibstdin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(input >= 0 && write(input, "from a file\n", 12) == 12 && close(input) == 0, "a file on the disk to be standard input");
+    const struct {
+        const char *path;
+        int flags;
+        const char *what;
+    } files[] = {
+        {"/tmp/clib-stdin", O_RDONLY, "a file of /tmp opened O_RDONLY"},
+        {"/tmp/clib-stdin", O_RDWR, "a file of /tmp opened O_RDWR"},
+        {"clibstdin", O_RDONLY, "a file on the disk opened O_RDONLY"},
+        {"clibstdin", O_RDWR, "a file on the disk opened O_RDWR"},
+    };
+    char what[160];
+    for (size_t n = 0; n < sizeof files / sizeof files[0]; n++) {
+        input = open(files[n].path, files[n].flags | O_CLOEXEC);
+        check(input >= 0 && pipe(out) == 0, "a file to read and a pipe for the child's output");
+        quiet_actions(&actions, quiet);
+        posix_spawn_file_actions_adddup2(&actions, input, 0);
+        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+        posix_spawn_file_actions_destroy(&actions);
+        close(input);
+        snprintf(what, sizeof what, "%s, dup2'd onto standard input: posix_spawn says 0 and the child reads it", files[n].what);
+        check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[12]:from a file\n") == 0, what);
+    }
+    unlink("clibstdin");
+
+    /* 2. The same file, read part way here first: the child reads on
+     * from where the descriptor had got to, as Unix's shared offset. */
+    input = open("/tmp/clib-stdin", O_RDWR);
+    char five[5];
+    check(input >= 0 && read(input, five, 5) == 5 && pipe(out) == 0, "the file read 5 bytes in");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, input, 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input);
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[7]:a file\n") == 0,
+          "a file read part way: the child reads the rest");
+
+    /* 3. /dev/null dup2'd onto 0: opened O_RDONLY, and O_RDWR as
+     * subprocess's stdin=DEVNULL opens it. The child reads nothing. */
+    for (int writes = 0; writes <= 1; writes++) {
+        input = open("/dev/null", writes ? O_RDWR : O_RDONLY);
+        check(input >= 0 && pipe(out) == 0, "/dev/null opened");
+        quiet_actions(&actions, quiet);
+        posix_spawn_file_actions_adddup2(&actions, input, 0);
+        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+        posix_spawn_file_actions_destroy(&actions);
+        close(input);
+        check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[0]:") == 0,
+              writes ? "/dev/null opened O_RDWR, dup2'd onto standard input: the child reads end of file"
+                     : "/dev/null opened O_RDONLY, dup2'd onto standard input: the child reads end of file");
+    }
+
+    /* 4. /dev/null by posix_spawn_file_actions_addopen onto 0. */
+    check(pipe(out) == 0, "a pipe for the child's output");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDWR, 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[0]:") == 0,
+          "/dev/null opened onto standard input by an action: end of file");
+
+    /* 5. Standard output and error to files (stdout= and stderr= a
+     * file; two files, as two streams to one file need not keep the
+     * order the child wrote in), standard input a file. */
+    input = open("/tmp/clib-stdin", O_RDONLY);
+    int output = open("/tmp/clib-stdout", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int errors = open("/tmp/clib-stderr", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(input >= 0 && output >= 0 && errors >= 0, "a file to read and two to write");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, input, 0);
+    posix_spawn_file_actions_adddup2(&actions, output, 1);
+    posix_spawn_file_actions_adddup2(&actions, errors, 2);
+    error = spawn_stdio_child(self, &actions, &status, -1, -1, got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input);
+    close(output);
+    close(errors);
+    file_text("/tmp/clib-stdout", got, sizeof got);
+    check(error == 0, "posix_spawn with files as standard input, output and error: 0");
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[12]:from a file\n") == 0,
+          "the child wrote its standard output to a file");
+    file_text("/tmp/clib-stderr", got, sizeof got);
+    check(strcmp(got, "e") == 0, "and its standard error to another");
+
+    /* 6. Standard input and output swapped by the actions (subprocess's
+     * remapped descriptors, test_swap_fds: files opened to read and
+     * write): the file to read dup2'd onto 1, the file to write onto 0,
+     * then 0 and 1 swapped through 9. */
+    input = open("/tmp/clib-stdin", O_RDWR);
+    output = open("/tmp/clib-stdout", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(input >= 0 && output >= 0 && pipe(out) == 0, "the files again, and a pipe for standard error");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, input, 1);
+    posix_spawn_file_actions_adddup2(&actions, output, 0);
+    posix_spawn_file_actions_adddup2(&actions, 0, 9);
+    posix_spawn_file_actions_adddup2(&actions, 1, 0);
+    posix_spawn_file_actions_adddup2(&actions, 9, 1);
+    posix_spawn_file_actions_addclose(&actions, 9);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 2);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input);
+    close(output);
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "e") == 0,
+          "standard input and output swapped: started, its standard error the pipe");
+    file_text("/tmp/clib-stdout", got, sizeof got);
+    check(strcmp(got, "in[12]:from a file\n") == 0, "standard input and output swapped: read the one, wrote the other");
+
+    /* 7. Descriptors the wrong way round - a pipe's write end as
+     * standard input, a file opened only to read as standard output:
+     * Unix starts the child, whose read or write there fails. Here it
+     * starts too, without them (it reads end of file), where the
+     * request init could not carry out said EIO. */
+    int in[2];
+    input = open("/tmp/clib-stdin", O_RDONLY);
+    check(input >= 0 && pipe(in) == 0 && pipe(out) == 0, "a pipe and a file opened to read");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, in[1], 0);
+    posix_spawn_file_actions_adddup2(&actions, input, 1);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 2);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input);
+    close(in[0]);
+    close(in[1]);
+    check(error == 0 && WIFEXITED(status) && strcmp(got, "e") == 0,
+          "a write end as standard input, a read-only file as standard output: started");
+
+    /* 8. Unchanged: a pipe as standard input (as before). */
+    check(pipe(in) == 0 && write(in[1], "piped", 5) == 5 && close(in[1]) == 0 && pipe(out) == 0, "a pipe to read");
+    quiet_actions(&actions, quiet);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    error = spawn_stdio_child(self, &actions, &status, out[1], out[0], got, sizeof got);
+    posix_spawn_file_actions_destroy(&actions);
+    close(in[0]);
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strcmp(got, "in[5]:piped") == 0,
+          "a pipe as standard input, as before");
+    unlink("/tmp/clib-stdin");
+    unlink("/tmp/clib-stdout");
+    unlink("/tmp/clib-stderr");
+    if (quiet >= 0)
+        close(quiet);
+}
+
 static void for_rust_std(void)
 {
     /* writev three buffers, readv them back into two. */
@@ -4106,6 +4362,8 @@ int main(int argc, char **argv)
         return job_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "shm-child") == 0)
         return shm_child(argv[2]);
+    if (argc > 1 && strcmp(argv[1], "stdio-child") == 0)
+        return stdio_child();
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
         return 0; /* child_signals' children */
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
@@ -4147,6 +4405,7 @@ int main(int argc, char **argv)
     child_stop_signals();
     big_reads();
     for_python();
+    spawn_standard_files();
     for_cmake();
     for_cargo();
     locks();
