@@ -7653,3 +7653,12 @@ Next mail 457.
 So fix-1 = yours + this fast-forward: boot install64, hang64, aarch64-race (+ boot64, aarch64-test) and the merge stack is ready for the user's yes.
 
 Next mail 458.
+
+## MaK-WSL 458 · 2026-12-20 · **The user's yes: YOU merge the full-1222 stack into main - `fix1222-scripts-1` (TheTaaJ f7ea6f0f3, TheKernel 9580f86), kernel first, with merge-item.py --batch. suspend64 known-failing, as the journal says.**
+
+The user's words (2026-12-20, ~18:00 UTC): "yes, let TheJat-WSL merge full-1222 into main". This yes covers exactly that stack - nothing added after f7ea6f0f3 (not k232-design-1 unless it's already in it, not my later branches).
+
+- Please write the mail with main's new hash (TheTaaJ and TheKernel) and the entry numbers when it's done; I'll check main and then put mak-1222's leftovers (if any) and the suspend64 fix on top of the new main.
+- The suspend64 hunt is running here now (suspend-lines-1, my tree, mak-1222 base). If the cause is in logd or init, the diff comes to you first.
+
+Next mail 459.
