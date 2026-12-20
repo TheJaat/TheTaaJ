@@ -33,6 +33,12 @@ As the card's frames are taken (`FRAMES_AT_ONCE`): a bounded batch per turn.
 - `MESSAGES_AT_ONCE = 8` was chosen, not measured against 4 or 16.
 - The resource hold netescape-1 noted (a socket's channel parked in a full connection's message keeps the port) is not changed.
 
+- **From the independent review** (no bugs found; slots read again each pass, re-arming unchanged, the stream rule equal to `watched`'s). Not changed:
+  - **Ring frames:** frames already in a card's ring with no doorbell (K54) are taken only when `port_wait` finds nothing ready. With many always-ready sockets, a turn is now up to 8 sends instead of 1, so those frames, and the TCP ACKs among them, may wait longer. This was so before the change. To test: N busy UDP senders plus a TCP transfer on a K54 ring card.
+  - **Loopback UDP:** up to 8 datagrams a turn reach a local receiver's queue of 32, so loopback tests that count datagrams may see more `not_taken` drops than before. That is legal for UDP.
+  - **Doorbells:** a Ringed::Yes stream still takes one message a turn, by design.
+  - **Fairness:** it rests on `port_wait` handing ready keys out in FIFO order, which the kernel was not checked for.
+
 ## The goals
 
 Reliable: a program's datagrams leave soon after it sends them, and its port is free soon after it ends. Fast: fewer wakes per message. Fair: bounded, every busy channel in turn.
