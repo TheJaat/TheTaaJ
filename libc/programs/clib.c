@@ -4013,6 +4013,43 @@ static void masked_wait_race(void)
           "ppoll and pselect: a SIGUSR1 handled in the call ends it with EINTR, whenever it comes (400 rounds)");
 }
 
+/* Descriptors handed to a program it starts (open-max-1): each that is
+ * not close-on-exec goes to the child as one message on a channel filled
+ * before it starts, and a channel holds 32. A program may have 256
+ * open, so with 40 to hand on posix_spawn says EMFILE - and costs the
+ * parent none of them (what went were copies). Close-on-exec, they stay
+ * here, and the start works. */
+static void many_handed(void)
+{
+    enum { MANY = 40 };
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0) {
+        check(0, "many handed: /proc/self/exe");
+        return;
+    }
+    self[named] = '\0';
+    int held[MANY], opened = 0;
+    while (opened < MANY && (held[opened] = open(self, O_RDONLY)) >= 0)
+        opened++;
+    check(opened == MANY, "40 descriptors open, not close-on-exec");
+    char *argv[] = {self, "exit", NULL};
+    pid_t child;
+    int error = posix_spawn(&child, self, NULL, NULL, argv, environ);
+    int still = 0;
+    for (int n = 0; n < opened; n++)
+        still += fcntl(held[n], F_GETFD) == 0;
+    check(error == EMFILE && still == opened, "40 to hand on: posix_spawn says EMFILE, and all 40 are still here");
+    for (int n = 0; n < opened; n++)
+        fcntl(held[n], F_SETFD, FD_CLOEXEC);
+    int status = -1;
+    error = posix_spawn(&child, self, NULL, NULL, argv, environ);
+    check(error == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "the same 40 close-on-exec: the start works");
+    while (opened > 0)
+        close(held[--opened]);
+}
+
 static void child_signals(void)
 {
     char self[PATH_MAX];
@@ -4406,6 +4443,7 @@ int main(int argc, char **argv)
     sigwait_checks();
     named_semaphores();
     child_signals();
+    many_handed();
     masked_wait_race();
     shared_memory();
     for_lldb();
