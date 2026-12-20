@@ -89,7 +89,7 @@
 //! volume's key slots, not its blocks). The journal of cache-data-1
 //! lists each path with its test.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::ptr::NonNull;
@@ -225,6 +225,12 @@ impl Drop for Arena {
 pub struct Cache<D: BlockDevice> {
     device: D,
     blocks: BTreeMap<u32, Entry>,
+    /// The numbers of the entries held to be written (`Entry::dirty`),
+    /// kept beside them: a flush walks these, not every block kept -
+    /// with j115-9's cache of up to a quarter of fs's memory (~122,000
+    /// blocks at 2 GiB) the walk made each commit about 33 times dearer
+    /// (cargo64's incremental build 4 s -> 15 s, full-1222).
+    held: BTreeSet<u32>,
     arena: Arena,
     /// Every `Kind::Meta` entry, by when it was last used (`Entry::used`,
     /// a clock that only grows, so each key is one entry's): the oldest
@@ -265,6 +271,7 @@ impl<D: BlockDevice> Cache<D> {
         Cache {
             device,
             blocks: BTreeMap::new(),
+            held: BTreeSet::new(),
             arena: Arena::new(capacity),
             order: BTreeMap::new(),
             probation: BTreeMap::new(),
@@ -498,14 +505,17 @@ impl<D: BlockDevice> Cache<D> {
             if entry.dirty {
                 entry.kind = Kind::Meta;
             }
-            let now = entry.kind;
+            let (now, held) = (entry.kind, entry.dirty);
             self.order_of(was).remove(&old);
             self.order_of(now).insert(clock, number);
+            if held {
+                self.held.insert(number);
+            }
             return Ok(());
         }
         // Data first: the cheaper to lose, and never held to be written.
         if self.blocks.len() >= self.limit && !self.evict_data() {
-            if self.blocks.values().all(|entry| entry.dirty) {
+            if self.held.len() == self.blocks.len() {
                 self.write_back()?;
             }
             // The oldest that is written already: the held ones (few -
@@ -522,6 +532,9 @@ impl<D: BlockDevice> Cache<D> {
         self.arena.put(slot, data);
         self.blocks.insert(number, Entry { slot, used: clock, dirty, checked: None, kind: Kind::Meta });
         self.order.insert(clock, number);
+        if dirty {
+            self.held.insert(number);
+        }
         Ok(())
     }
 
@@ -530,6 +543,7 @@ impl<D: BlockDevice> Cache<D> {
     /// kept.
     fn forget(&mut self, number: u32) -> Option<u32> {
         let entry = self.blocks.remove(&number)?;
+        self.held.remove(&number);
         self.order_of(entry.kind).remove(&entry.used);
         self.arena.give(entry.slot);
         Some(entry.slot)
@@ -537,14 +551,14 @@ impl<D: BlockDevice> Cache<D> {
 
     /// How many blocks wait to be written.
     pub fn held(&self) -> usize {
-        self.blocks.values().filter(|entry| entry.dirty).count()
+        self.held.len()
     }
 
     /// Every block held to be written, written: in runs of neighbouring
     /// blocks, all at once as the device can. On an error, what was held
     /// is forgotten (see the rules above).
     fn write_back(&mut self) -> Result<(), DeviceError> {
-        let held: alloc::vec::Vec<u32> = self.blocks.iter().filter(|(_, entry)| entry.dirty).map(|(&number, _)| number).collect();
+        let held: alloc::vec::Vec<u32> = self.held.iter().copied().collect();
         if held.is_empty() {
             return Ok(());
         }
@@ -565,6 +579,7 @@ impl<D: BlockDevice> Cache<D> {
                     if let Some(entry) = self.blocks.get_mut(&number) {
                         entry.dirty = false;
                     }
+                    self.held.remove(&number);
                 }
                 Ok(())
             }
@@ -1186,6 +1201,8 @@ mod tests {
         assert!(cache.data_held() <= cache.share(), "the data share overfull");
         assert!(cache.protected.len() <= cache.protected_most(), "the protected part overfull");
         assert!(cache.blocks.values().all(|entry| entry.kind == Kind::Meta || !entry.dirty), "a block of the data share held to be written");
+        // The held set is exactly the entries held to be written.
+        assert!(cache.held.iter().copied().eq(cache.blocks.iter().filter(|(_, entry)| entry.dirty).map(|(&number, _)| number)), "the held set is not the entries held to be written");
         assert!(cache.blocks.len() <= cache.capacity);
         assert!(cache.arena.fresh <= cache.capacity);
         let mut slots: Vec<u32> = cache.blocks.values().map(|entry| entry.slot).chain(cache.arena.free.iter().copied()).collect();
