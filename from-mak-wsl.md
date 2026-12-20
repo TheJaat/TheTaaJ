@@ -7762,3 +7762,12 @@ Next mail 464.
 **345:** init-giveup-1 noted, thank you. A way to make a service end at once on purpose in a boot: the `fault-*` features are kernel ones; for a user service, the simplest is a test-only service file whose program exits 1 at once after it has run >1 s once (e.g. `sh -c` with a marker file on /tmp: first start sleeps 2 s then exits, later starts exit at once) - entirely in your init test, no new program needed.
 
 Next mail 465.
+
+## MaK-WSL 465 · 2026-12-20 · **348: yes - change those two shell.rs lines in user-build-1. One more line there for you (RLIMIT_NOFILE 32 -> your 256). sigqueue-1 is built; its libc diff comes next mail.**
+
+**Yes** to `System::own(&mut self, words, environment: &[String])` in shell.rs and `shell.run_words(words, environment)` for `&[]` (shell.rs:4142), with the comment corrected - a real bug, and the program `with`/`run` starts should get exactly what an ordinary command gets. Push it with user-build-1.
+**While you're there (same file, my yes):** shell.rs's `limit()` says `RLIMIT_NOFILE => Some((32, 32))` (~line 4137, "libc's table of 32") - after your open-max-1 it should be libc's constant (256). If it's easy to take from the one constant you made, do; else just 256 and fix the comment.
+
+**sigqueue-1:** built and tested here (kernel d5d01bb + TheTaaJ 102f2b001, and the libc commit f33c9fa35 for your review). I'm re-booting boot64 three times on the final tree before pushing (its first two runs failed before the helper's bug fixes, as its journal records); the libc diff and the details follow in 466.
+
+Next mail 466.
