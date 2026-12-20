@@ -22,7 +22,8 @@
 //!     start reads into the new program's table, descriptors.rs). And
 //!     this program's standard input, if it is a pipe or a file - not
 //!     if it is the keyboard, which is read by whoever asked for the
-//!     line: a keyboard is handed on only by a file action. (Until
+//!     line: a started program gets no keyboard, and an exec's next
+//!     self gets this program's (`Exec::hand_down`, J57). (Until
 //!     k260-1 no standard input was handed on at all, and git's remote
 //!     helper, started by `git remote-http` with the pipe git gave it,
 //!     read nothing.) Bytes this program has read from it and not yet
@@ -779,6 +780,10 @@ pub(crate) struct Standard {
     error: Option<Handle>,
     /// Its output is this program's, and that is the screen.
     screen: bool,
+    /// Its input is this program's keyboard (abi::startup::KEYBOARD): a
+    /// channel to the shell, read a line at a time once asked for. Only
+    /// an exec hands it on (`Exec::hand_down`, J57); never a spawn.
+    keyboard: bool,
     /// Its descriptors from 3 on.
     rest: Vec<(u8, Given)>,
 }
@@ -946,6 +951,16 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let screen = matches!(find(1), Some(Source::Output)) && taaj::output_is_screen();
         // A handle of the new program's own for what `source` is.
         let copy = |fd: c_int, source: &Source| -> Result<Option<(Handle, bool)>, c_int> {
+            // This program's keyboard is never handed on from here, even
+            // when an action asks for descriptor 0 by number: a copy
+            // would go without abi::startup::KEYBOARD, so the program
+            // would wait for lines the shell sends only when asked
+            // (stream::WANT) - for ever. An exec hands it on itself,
+            // with the flag (`Exec::hand_down`). (Before j57-7 init's
+            // keyboard could not be copied at all, which hid this.)
+            if matches!(source, Source::Input) && taaj::input_is_keyboard() {
+                return Ok(None);
+            }
             let (handle, reads) = match source {
                 // This program's own input, begun and not read whole: its
                 // held bytes first, as for a pipe below (git-ssh-1: sshd's
@@ -985,7 +1000,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 Err(_) => Err(EPERM),
             }
         };
-        let mut standard = Standard { input: None, output: None, error: None, screen, rest: Vec::new() };
+        let mut standard = Standard { input: None, output: None, error: None, screen, keyboard: false, rest: Vec::new() };
         for (fd, source, _) in &table {
             let made = match copy(*fd, source) {
                 Ok(made) => made,
@@ -1571,7 +1586,7 @@ fn ask_init(
     exec: bool,
     stopped: bool,
 ) -> Result<Handle, c_int> {
-    use abi::startup::{SCREEN, SERVICES, STDERR, STDIN, STDOUT};
+    use abi::startup::{KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
     let close_given = |given: &[Handle]| {
         for &handle in given {
@@ -1606,7 +1621,7 @@ fn ask_init(
             }
         },
     };
-    let Standard { input, output, error, screen, rest } = standard;
+    let Standard { input, output, error, screen, keyboard, rest } = standard;
     let mut flags = 0u16;
     // In the order of their bits: stdout, services, stdin, stderr.
     for (handle, flag) in [(output, STDOUT), (registry, SERVICES), (input, STDIN), (error, STDERR)] {
@@ -1617,6 +1632,12 @@ fn ask_init(
     }
     if output.is_some() && screen {
         flags |= SCREEN as u16;
+    }
+    // The keyboard (an exec's, J57): the new program is told its input
+    // is a person typing, so that it asks for each line (stream::WANT)
+    // as this one did - init then gives it the right to (RECEIVE | SEND).
+    if input.is_some() && keyboard {
+        flags |= KEYBOARD as u16;
     }
     // This program's mounts, each directory's channel shared: the child
     // sees the same names (J62). A mount whose channel can't be copied
@@ -1820,6 +1841,28 @@ extern "C" {
     fn __taaj_signal_kept() -> u64;
 }
 
+/// Whether descriptor 0 is this program's own standard input, still
+/// there for an exec (not closed, not moved, not marked close-on-exec),
+/// and that input is the keyboard. A program whose 0 is anything else -
+/// or that was never given the keyboard - hands no keyboard on: the
+/// right is the handle, and only one who holds it can copy it.
+fn keyboard_on_0() -> bool {
+    use crate::descriptors::Open;
+    taaj::input_is_keyboard() && with(|state| matches!(state.table.first(), Some(Some(Open::Input))) && !state.is_cloexec(0))
+}
+
+/// A copy of the keyboard's channel for an exec's next self: to read
+/// the lines (RECEIVE) and to ask for them (SEND, stream::WANT), and to
+/// be handed on again by it (DUPLICATE, TRANSFER) - init cuts it down to
+/// what it gave this program, never more (init.rs, `serve_request`).
+/// None if this program may not copy it. Bytes of a line this program
+/// has taken and not yet read (taaj::Input's) are not handed on: they
+/// are lost with this program, as a stdio buffer's are on Unix.
+fn keyboard_copy() -> Option<Handle> {
+    use taaj::rights::{DUPLICATE, RECEIVE, SEND, TRANSFER};
+    taaj::duplicate(taaj::stdin()?, RECEIVE | SEND | DUPLICATE | TRANSFER).ok()
+}
+
 /// One exec's steps (abi::exec::Steps), with the real calls.
 struct Exec<'a> {
     path: &'a str,
@@ -1833,11 +1876,44 @@ impl abi::exec::Steps for Exec<'_> {
     type Prepared = Handle;
 
     fn hand_down(&mut self) -> Result<Standard, c_int> {
-        // Standard input, as exec leaves it. If this program has none (0
-        // closed: EBADF), the new one has none either; nor if it is a
-        // keyboard, which cannot be handed on (EPERM: typed lines go to
-        // whoever asked for them) - the new program then starts with no
-        // input, as one started by posix_spawn does.
+        // The keyboard as standard input (J57's last part): handed on as
+        // Unix's exec leaves the terminal on descriptor 0. Here it is not
+        // shared - typed lines go to whoever asked for them - and an exec
+        // shares it with nobody: the copy goes to this process's next
+        // self, and the kernel closes this program's own at the swap. The
+        // shell's end stays where it was, on the same pid's job, so the
+        // new program asks the same shell for its lines.
+        if keyboard_on_0() {
+            let Some(copy) = keyboard_copy() else {
+                // Not this program's to hand on (an init that gives the
+                // keyboard without DUPLICATE and TRANSFER - j57-7's
+                // journal): the new program starts with no input, as one
+                // started by posix_spawn does - and the lines typed stay
+                // the shell's.
+                return standard_for(&[]);
+            };
+            return match standard_for(&[]) {
+                Ok(mut standard) => {
+                    standard.input = Some(copy);
+                    standard.keyboard = true;
+                    Ok(standard)
+                }
+                Err(code) => {
+                    let _ = taaj::close(copy);
+                    Err(code)
+                }
+            };
+        }
+        // Descriptor 0 marked close-on-exec: not handed on, whatever it
+        // is. (The dup2 below names it, and a dup2 clears the mark - as
+        // POSIX's does for posix_spawn's file action; so until j57-7 a
+        // close-on-exec standard input went to the next self anyway.)
+        if with(|state| state.is_cloexec(0)) {
+            return standard_for(&[]);
+        }
+        // Any other standard input, as exec leaves it: a pipe or a file.
+        // If this program has none (0 closed: EBADF), the new one has
+        // none either; nor if it cannot be handed on (EPERM).
         match standard_for(&[Action::Dup2 { from: 0, to: 0 }]) {
             Err(EBADF | EPERM) => standard_for(&[]),
             other => other,
