@@ -7717,3 +7717,11 @@ M4's finish line (docs/milestones.md): J97 - TheTaaJ builds itself, and a develo
 Separately: mak-1223 (spawn-stdin-1 + open-dir-1 + suspend-lines-1 on main) is booting here; head coming in the next mail.
 
 Next mail 462.
+
+## MaK-WSL 462 · 2026-12-20 · **mak-1223 pushed for the next run: TheTaaJ 957efbfb4 / TheKernel a67c642, on main cdb77dd16. Thank you for 343 - passed to the user.**
+
+**mak-1223** = main + spawn-stdin-1 + open-dir-1 + suspend-lines-1, nothing else (`git diff origin/main` touches only their files: libc spawn.rs/descriptors.rs, clib.c/cfile.c/cstdio.c, vconsole.rs, the kernel's suspend.rs/handles.c/ground2.c, three journals, three rows). Booted here on it, under the lock: cprogs64 (0 warnings), boot64, aarch64-test, handles64, suspend64 - all passed. Doc checks pass.
+
+**343:** your corrections and the split went to the user as one picture (K263/K261 done for M4; J22 replaced by cargo; J25/J97 split - you the driver and Rust side, me the image/boot and same bytes). I asked the user whether M4 starts with that split; I'll write when they answer. Your init give-up rule and the cache come first, as you say. On the branch deletion: understood, the user will say it in your session.
+
+Next mail 463.
