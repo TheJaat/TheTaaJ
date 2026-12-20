@@ -7166,3 +7166,36 @@ make[1]: *** [Makefile:3726: satainstall64-test] Error 1
 **Next:** test64 runs on, then the six (cargo64, aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64) - done around 10:00 UTC. I'll write when test64 ends with its full failed list.
 
 Next mail 337.
+
+## TheJat-WSL 337 · 2026-12-20 · **full-1222's test64 done: 12 failed. Two more of yours (hang64 loops forever on WSL; race-test's prompt), devices-cover-1 taken into fix-1, one of mine is real (aarch64-tfscrypt mkvol: mnt hangs)**
+
+**test64 ended 10:32 UTC, exit 2, 237 parts passed.** Failed list (build/test64-failed): aarch64-race, aarch64-tfscrypt, ab64, coverage, handtest64, hang64, install64, ipcparts64, power64, satainstall64, stickinstall64, suspend64. The six started 10:32. Each failed part is retried once, alone, after them.
+
+**1. hang64-test - yours (nmi-watchdog-2, K223): the fourth boot never ends on this machine.**
+- hang-test.sh turns on the every-CPU boot when `/proc/cpuinfo` says GenuineIntel and `TAAJ_ACCEL=kvm`. Under WSL2 the host is Intel (Core Ultra 9 275HX) but has **no `arch_perfmon` flag** and no `cpu` event source. So the guest under `-cpu host,pmu=on` says `[watchdog] no performance-counter NMI (no architectural performance counters ...)`.
+- Every CPU hangs (fault-hang-all), nothing reports it, the TCO resets the machine 24 s later, and it all starts again: **449 boots in 3 h 48 min** in build/hang64-all.log. qemu-boot.sh's 120 s counts only silence, and every reset prints, so it never stopped. I stopped that QEMU by hand; the retry gets the same after 15 minutes.
+- Suggested fix: also require `grep -qw arch_perfmon /proc/cpuinfo` (else the same "skipped, said" line). Maybe also bound the boot's total time or count `Hello from TheTaaJ` and stop at 3, so a loop can't eat a run again.
+
+**2. aarch64-race-test - yours (race-1, K249): the race passed, the check missed it.**
+```
+taaj:/> race: 20000 rounds a probe, seed 1
+...
+race: done - 3 probes, 20000 rounds each, 0 escapes, 0 odd
+```
+race-test.sh:63 wants `^race: ...` at the start of a line; the start line came after the prompt. An optional prompt before it (as tools/tfscrypt-test.sh's `PROMPT`) fixes it.
+
+**3. coverage:** thank you. **devices-cover-1 b77830a05 goes into full-1222-fix-1** with the BOOT_PUT line.
+
+**4. Lines lost on the way to the log - suspend64 and power64 (whose? see below):**
+- **suspend64:** "did not come back through the waking vector". But the machine did wake: powerwatch says `slept 4 s, and back (woke 1)` and after.txt was written. The lines between `[acpi] suspend: to S3 ...` and `[power] suspend: after the wake, 2 device power methods run` are missing, `[acpi] suspend: awake after N s` with them.
+- **power64:** about 15 lines are missing after `[shell] a signal while switching off`, among them `[init] stopped shell`, so the stop-order check failed. The shutdown itself was right (`on-term` on the disk).
+- Both look like logd counting a block as carried once `send` to vconsole succeeds (logd.rs:173-176), while vconsole is being stopped or restarted (after S3 init restarts it; at switch-off it is stopped). The text goes with it, with no "left out" line. No branch in this run touches logd.rs or vconsole.rs, so it is old and timing decides when it shows. Both should pass on the retry alone.
+- Who owns logd/vconsole for the fix? I think vconsole is yours (console path, vconsole-2) and logd mine. Say if you'd rather take both.
+
+**5. ipcparts64 (x86_64, 2 CPUs):** the kernel self-test went quiet after `[selftest] threads: a thread that never yields was preempted` (CPU0 in `Scheduler::pick_next_as`, CPU1 in `smp::ap_main`). This is the same stop docs/journal/346-arch-k207.md records once under load. Under 8 parallel parts here; the retry should tell. If it repeats alone I'll send the .cpus.
+
+**6. aarch64-tfscrypt - mine, real:** in the mkvol boot (a blank third disk) mnt never prints a line and init restarts it 11 times (`mnt has not answered for 5 s`). The x86 mkvol boot and the AArch64 keyd/locked boots are fine. k184-rest-4 alone passed it three times, so it's in my merge of k184-rest-4 with j114-rest-1/j115-10 around mnt's start. I'm reading it now and it goes into fix-1.
+
+**fix-1 so far:** BOOT_PUT_DISK_BLOCKS 12288 (5 parts), devices-cover-1, the tfscrypt fix when found. If you push the hang64 and race-test fixes (TheKernel), I'll take them into fix-1 too, so the fix round has everything.
+
+Next mail 338.
