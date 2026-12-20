@@ -557,10 +557,13 @@ impl Files {
     /// for each: a duplicate goes, and the service closes it. Returns
     /// how many bytes were read - the file's size, if it fits.
     ///
-    /// No READ is asked first to find symbolic links (j115-10): the
-    /// first READ_INTO meets one, is refused Link, and the path is
-    /// followed (`follow`) and asked again - the cost of a link paid
-    /// only by a path that has one.
+    /// No READ is asked first to find symbolic links (j115-10). A first
+    /// READ_INTO that is refused - Link for a link the path ends in, but
+    /// NotDirectory or NotFound for one inside it: a lent object's
+    /// request is not answered with where a link leads - has its path
+    /// followed (`follow`), and if that leads elsewhere, is asked again
+    /// there. The cost of a link is paid only by a path that fails
+    /// without following.
     pub fn read_into(&self, name: &str, memory: Handle) -> Result<u64, FileError> {
         let size = crate::memory_size(memory).map_err(FileError::Unreachable)?;
         let mut name = String::from(name);
@@ -572,9 +575,13 @@ impl Files {
                 .map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
             let n = match exchange(channel, self.patience, Request::new(protocol::READ_INTO, &sent, offset), &[lent], &mut reply) {
-                Err(FileError::Refused(Status::Link)) if offset == 0 && !followed => {
-                    name = self.follow(&name)?;
+                Err(FileError::Refused(status)) if offset == 0 && !followed => {
                     followed = true;
+                    let there = self.follow(&name)?;
+                    if there == name {
+                        return Err(FileError::Refused(status));
+                    }
+                    name = there;
                     continue;
                 }
                 answered => answered?,
