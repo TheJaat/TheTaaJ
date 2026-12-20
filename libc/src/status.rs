@@ -1061,8 +1061,13 @@ pub unsafe extern "C" fn readlinkat(dirfd: c_int, path: *const c_char, buffer: *
     };
     let target = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| match place.files.read_link(&place.name) {
         Ok(target) => Ok(target),
-        // Not a link: EINVAL, as POSIX says.
-        Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => Err(EINVAL),
+        // Not a link: EINVAL, as POSIX says. The service says the same
+        // of a name that is not there, which is ENOENT (or what else
+        // lstat finds wrong): CPython's test_os asks (k264-1).
+        Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => match place.files.lstat(&place.name) {
+            Ok(_) => Err(EINVAL),
+            Err(error) => Err(reason(error)),
+        },
         Err(error) => Err(reason(error)),
     });
     match target {

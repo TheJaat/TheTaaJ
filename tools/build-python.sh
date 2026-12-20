@@ -18,7 +18,8 @@
 # ports/python/python-taaj.patch. CPython's own configure and Makefile
 # build it, cross-compiling: ports/python/config.site answers what
 # configure cannot find out by running what it built. A new patch,
-# config.site or this script unpacks and configures it again.
+# config.site, C library header or this script unpacks and configures
+# it again.
 #
 # Cross-building needs a Python of the same version on the host, to run
 # CPython's own build steps (freezing modules, writing sysconfig's
@@ -123,7 +124,14 @@ chmod +x "$OUT/taaj-cc.new"
 cmp -s "$OUT/taaj-cc.new" "$OUT/taaj-cc" 2>/dev/null || mv "$OUT/taaj-cc.new" "$OUT/taaj-cc"
 rm -f "$OUT/taaj-cc.new"
 
-stamp=$(cat "$PORT/python-taaj.patch" "$PORT/config.site" "$0" | sha256sum | cut -d' ' -f1)
+# The C library's headers too: configure's answers and every object are
+# made from them, and CPython's Makefile does not know they are there. A
+# tree configured before a header changed kept building with what it
+# found then - CPython did not build once a fresh tree met cmake-2's
+# ttyname_r (python-tty-1), and os.sysconf did not learn _SC_IOV_MAX
+# when unistd.h gained it (k264-1).
+stamp=$( (cat "$PORT/python-taaj.patch" "$PORT/config.site" "$0" &&
+    find "$ROOT/libc/include" -type f | LC_ALL=C sort | xargs cat) | sha256sum | cut -d' ' -f1)
 if [ ! -f "$SRC/.taaj-stamp" ] || [ "$(cat "$SRC/.taaj-stamp")" != "$stamp" ]; then
     echo "build-python: making the tree in $SRC..."
     rm -rf "$SRC"

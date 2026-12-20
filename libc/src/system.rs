@@ -380,6 +380,7 @@ const SC_NPROCESSORS_ONLN: c_int = 84;
 const SC_GETPW_R_SIZE_MAX: c_int = 70;
 const SC_HOST_NAME_MAX: c_int = 180;
 const SC_TTY_NAME_MAX: c_int = 72;
+const SC_IOV_MAX: c_int = 60;
 
 /// The longest name gethostname gives, without its zero (utsname's 65
 /// bytes, less it).
@@ -409,6 +410,11 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         // os.ttyname asks it whenever there is a ttyname_r (cmake-2
         // gave one), and did not build without it (python-tty-1).
         SC_TTY_NAME_MAX => 32,
+        // readv's and writev's most buffers (sys/uio.h's IOV_MAX).
+        // CPython's asyncio asks it as it is imported: without it
+        // `import asyncio` - and so unittest.mock, doctest and pdb -
+        // failed (k264-1).
+        SC_IOV_MAX => crate::descriptors::IOV_MAX as c_long,
         // There is no user entry to need room (pwd.h): no limit, which
         // sysconf says by -1 with errno left as it was.
         SC_GETPW_R_SIZE_MAX => -1,

@@ -4751,6 +4751,45 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Python boot is not run"
 endif
 
+# TheTaaJ's own Python tools (tools/*.py that need no git, cargo or
+# QEMU) run on TheTaaJ, each one's output, exit code and files the
+# host's (kernel64/scripts/python-tools-test.sh, k264-1).
+.PHONY: python64-tools-test aarch64-python-tools-test
+PYTHON_TOOLS64_LOG   = $(BUILD_DIR)/python-tools64.log
+PYTHON_TOOLS_A64_LOG = $(BUILD_DIR)/aarch64/python-tools.log
+python64-tools-test: iso64 python64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/python-tools-test.sh x86_64 $(ISO64_IMG) $(PYTHON_TOOLS64_LOG).disk $(PYTHON_TOOLS64_LOG) $(PYTHON_X86_DIR)/root
+	@echo "python64-tools-test passed"
+else
+	@echo "FAIL: Python needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-python-tools-test: kernel-aarch64 python-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/python-tools-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_TOOLS_A64_LOG).disk $(PYTHON_TOOLS_A64_LOG) $(PYTHON_A64_DIR)/root
+	@echo "aarch64-python-tools-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Python tools boot is not run"
+endif
+
+# CPython's own tests on TheTaaJ, some modules of them: not pass or fail,
+# but what unittest counted for each (kernel64/scripts/python-suite.sh,
+# k264-1); each module's output in LOG.work/out. PYTHON_SUITE names the
+# modules, PYTHON_SUITE_WAITS the 90-second waits the boot may take.
+.PHONY: python64-suite aarch64-python-suite
+PYTHON_SUITE ?= test_json test_re test_tempfile test_os
+PYTHON_SUITE_WAITS ?= 6
+PYTHON_SUITE64_LOG   = $(BUILD_DIR)/python-suite64.log
+PYTHON_SUITE_A64_LOG = $(BUILD_DIR)/aarch64/python-suite.log
+python64-suite: iso64 python64 cprogs64 tfstool-rs
+	@WAITS=$(PYTHON_SUITE_WAITS) TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh x86_64 $(ISO64_IMG) $(PYTHON_SUITE64_LOG).disk $(PYTHON_SUITE64_LOG) $(PYTHON_X86_DIR)/root $(PYTHON_SUITE)
+
+aarch64-python-suite: kernel-aarch64 python-aarch64 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@WAITS=$(PYTHON_SUITE_WAITS) TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_SUITE_A64_LOG).disk $(PYTHON_SUITE_A64_LOG) $(PYTHON_A64_DIR)/root $(PYTHON_SUITE)
+
 # tcc on TheTaaJ compiles three programs there, which run there; then
 # the C library and every C program, by a script (libc/build.taaj);
 # then a program typed into the editor. What it wrote is compared, byte

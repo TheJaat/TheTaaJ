@@ -13,18 +13,26 @@ it tests and documentation. tools/build-python.sh downloads it once into
 host-tools/, checks it, unpacks it into the build directory and applies
 what is here:
 
-  python-taaj.patch  TheTaaJ's change to the release (`diff -u` of seven
+  python-taaj.patch  TheTaaJ's change to the release (`diff -u` of nine
                      files against the unpacked release):
                      - configure, configure.ac: the host *-unknown-none
                        is TheTaaJ (sys.platform "thetaaj"), and its
                        HACL* hash code is linked in as static libraries,
                        as WASI's is (every module is built in);
+                     - pyconfig.h.in, and configure and configure.ac
+                       again: a check for
+                       posix_spawn_file_actions_addchdir_np (k264-1);
                      - Lib/subprocess.py: no fork() - posix_spawn() for
                        every start it can do (posix_spawnp() for a name
-                       with no directory), and the shell is /sh;
+                       with no directory), and the shell is /sh; cwd= by
+                       os.POSIX_SPAWN_CHDIR, the error naming cwd as the
+                       fork path's does;
                      - Modules/getpath.c: on TheTaaJ (__TAAJ__) the
                        program's own path from /proc/self/exe, since
                        there is no PATH or execute bit to find it by;
+                     - Modules/posixmodule.c: os.POSIX_SPAWN_CHDIR, a
+                       file action of os.posix_spawn, beside
+                       POSIX_SPAWN_CLOSEFROM;
                      - Modules/posixmodule.h: signal sets (sigset_t)
                        for os.posix_spawn's setsigdef - and so
                        subprocess - where pthread_sigmask is but none
@@ -38,7 +46,7 @@ what is here:
                      by running a program: no /dev/ptmx, no dlopen
 
 To change the patch: unpack the release into a/, copy the build tree's
-seven files over a copy of it in b/ (or edit them there), and
+nine files over a copy of it in b/ (or edit them there), and
 `diff -u a/FILE b/FILE` each into python-taaj.patch, as `patch -p1` from
 the tree's top reads it.
 
