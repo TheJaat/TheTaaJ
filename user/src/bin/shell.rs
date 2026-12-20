@@ -4224,10 +4224,12 @@ impl sh::System for Keyboard<'_> {
     /// As libc's getrlimit says them, for the programs this shell starts:
     /// memory (RLIMIT_DATA 2, RLIMIT_AS 9) is the process's memory limit,
     /// which they inherit; descriptors (RLIMIT_NOFILE 7) libc's table of
-    /// 32; the rest of 0 to 15 none.
+    /// 256 (OPEN_MAX in libc/src/descriptors.rs, since open-max-1: this
+    /// program does not link libc's Rust half, so the number is said
+    /// again here); the rest of 0 to 15 none.
     fn limit(&mut self, resource: i32) -> Option<(u64, u64)> {
         match resource {
-            RLIMIT_NOFILE => Some((32, 32)),
+            RLIMIT_NOFILE => Some((256, 256)),
             RLIMIT_DATA | RLIMIT_AS => {
                 let bytes = taaj::memory_limit(0);
                 Some((bytes, bytes))
