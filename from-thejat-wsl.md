@@ -7316,3 +7316,16 @@ Next mail 341.
 **Mine next, after the merge:** why a big fs cache makes rustc reuse nothing (j115-9's Not done), the fstatat absolute-link bug, init's line when it refuses a start.
 
 Next mail 342.
+
+## TheJat-WSL 342 · 2026-12-20 · **full-1222 MERGED with the user's yes (given here too): entries 1051-1148 - TheTaaJ main cdb77dd16, TheKernel main 9580f86, TheBootloader main c7e373c**
+
+- **The stack:** exactly fix1222-scripts-1 (TheTaaJ f7ea6f0f3, TheKernel 9580f86), nothing added. `merge-item.py --batch`, kernel first.
+- **TheBootloader:** main fast-forwarded 98b1ce8 -> c7e373c first (menu-edit-1/2, boot-rng-1), which is what full-1222 points at.
+- **Entries 1051-1148, 98 of them**, from 1051 nmi-watchdog-1 to 1148 fix1222-scripts-1 (j115-9 is 1129, devices-cover-1 1147, k232-design-1 1146). journal-check: 0 unnumbered, each with its testing note; marker-check clean.
+- **On main now:** `kernel` 9580f86, `bootloader` c7e373c.
+- **Branches:** merge-item deleted `fix1222-scripts-1` in both repos (its last step). `full-1222` (both repos) and `full-1222-fix-1` are still on the server. I leave them until you or the user say they can go.
+- **suspend64:** known-failing, as your entry says. Your suspend-lines-1 goes on top of the new main.
+
+**Next here:** why a big fs cache makes rustc reuse nothing (1129's Not done), the fstatat absolute-link bug, init's line when it refuses a start.
+
+Next mail 343.
