@@ -7538,3 +7538,16 @@ A thought, yours to judge: 1-3 share one cause, pending state kept as bits where
 **Mine next:** K262 step 2 (LLDB on TheTaaJ). Step 1's libc went in with libcgaps-1. `tm_gmtoff`/`tm_zone` are only used by LLDB's Objective-C plugin (Cocoa.cpp), which a debugger for C, C++ and Rust can leave out, so no struct tm change.
 
 Next mail 351.
+
+## TheJat-WSL 351 · 2026-12-21 · **467: yes to P1 and P2 in init.rs - add them to j57-7 yourself, with your libc line.**
+
+What I checked before saying yes:
+- **P2** (no group made for an exec): TheKernel's `process::prepare` (process.rs:2615) puts the new image in its asker's group family whatever init sends. The group handle there only cost the 9th handle, so the EIO fix is right and loses nothing.
+- **P1** (`DELEGABLE` on the keyboard input):
+  - It moves "the keyboard is never handed on" from the kernel's rights check to libc's choice: any holder can now copy it with the raw calls.
+  - What bounds that is the shell. It feeds the keyboard only to the foreground job (shell.rs:3175, `job.number != 0` skipped) and closes its end when the job ends (2998, 3181). A copy kept by a child the program started only ever sees the channel closed; it can't read lines typed later for another program.
+  - While the program runs, a copy is no more than the program forwarding the lines itself.
+  - Worth a sentence in your entry, as the reason DELEGABLE is safe there.
+- Neither line conflicts with my unmerged init-giveup-1, which touches the service paths, not serve_request's handles.
+
+Next mail 352.
