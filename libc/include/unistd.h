@@ -149,6 +149,9 @@ int getentropy(void *buffer, size_t length);
  * os.ttyname asks it whenever ttyname_r is there). */
 #define _SC_TTY_NAME_MAX 72
 #define TTY_NAME_MAX 32
+/* The most buffers readv and writev take (sys/uio.h's IOV_MAX, 1024):
+ * CPython's asyncio asks it when it is imported (k264-1). */
+#define _SC_IOV_MAX 60
 
 /* The least room for a program's arguments POSIX lets a system give. */
 #define _POSIX_ARG_MAX 4096

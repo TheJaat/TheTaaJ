@@ -624,6 +624,18 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
 /// `buffer` must point to `count` readable bytes, as C's `write` asks.
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { write_part(fd, buffer, count, false) }
+}
+
+/// write, or one buffer of a writev after others went (`after_some`):
+/// then a reader gone is only EPIPE - no SIGPIPE, no end - so writev
+/// says how many bytes went, as Linux's does; the next write meets the
+/// closed reader whole (k264-1's review).
+///
+/// # Safety
+/// As write.
+unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some: bool) -> isize {
     if buffer.is_null() && count != 0 {
         return fail(EFAULT);
     }
@@ -636,7 +648,7 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -
     let bytes = unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), count) };
     // The table is let go: a write may wait for room (see STATE).
     match open {
-        Open::Output => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
+        Open::Output => output(bytes, after_some),
         Open::Error | Open::Terminal => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
         Open::Socket(socket) => socket.lock().write(bytes),
         Open::PipeWrite(end) => crate::pipes::write(&end, bytes),
@@ -671,7 +683,7 @@ pub struct Iovec {
 }
 
 /// readv's and writev's most buffers (sys/uio.h's IOV_MAX).
-const IOV_MAX: c_int = 1024;
+pub(crate) const IOV_MAX: c_int = 1024;
 
 /// The buffers of a readv or writev, checked as POSIX says: 1 to IOV_MAX
 /// of them, their lengths' sum fitting the result (EINVAL otherwise).
@@ -736,7 +748,7 @@ pub unsafe extern "C" fn writev(fd: c_int, buffers: *const Iovec, count: c_int) 
     let mut total: isize = 0;
     for buffer in list.iter().filter(|b| b.length > 0) {
         // SAFETY: the caller's promise for this buffer.
-        let put = unsafe { write(fd, buffer.base, buffer.length) };
+        let put = unsafe { write_part(fd, buffer.base, buffer.length, total > 0) };
         if put < 0 {
             return if total == 0 { put } else { total };
         }
@@ -1311,6 +1323,48 @@ pub extern "C" fn __taaj_flock(fd: c_int, operation: c_int) -> c_int {
 
 extern "C" {
     fn __taaj_handlers_run() -> core::ffi::c_ulong;
+    /// signal.c: 0 a signal's default, 1 ignored, 2 caught or blocked.
+    fn __taaj_signal_disposition(signal: c_int) -> c_int;
+    fn raise(signal: c_int) -> c_int;
+}
+
+/// SIGPIPE's number (Linux's, signal.h).
+const SIGPIPE: c_int = 13;
+
+/// A write to standard output. When it is a stream whose reader has
+/// gone, what SIGPIPE does decides: at its default the program ends
+/// there, with NO_READER (which waitpid says as SIGPIPE), as taaj::write
+/// ends it; ignored, write fails with EPIPE; caught (or blocked, to
+/// wait), SIGPIPE is raised and write fails with EPIPE - POSIX's write.
+/// So Python - which ignores SIGPIPE - says BrokenPipeError, as on
+/// Linux, where it was ended (CPython's test_json, k264-1). What SIGPIPE
+/// does is read only once the reader is found gone: a write may wait
+/// long for room, and a sigaction on another thread meanwhile counts
+/// (k264-1's review). `after_some`: a later buffer of a writev, after
+/// bytes went - EPIPE alone (write_part).
+fn output(bytes: &[u8], after_some: bool) -> isize {
+    let count = bytes.len() as isize;
+    match taaj::stdout() {
+        Some(stream) if !taaj::output_is_screen() => match taaj::write_to_stream(stream, bytes) {
+            Ok(()) => count,
+            Err(Error::PeerClosed) if after_some => fail(EPIPE),
+            Err(Error::PeerClosed) => {
+                // SAFETY: signal.c's; reads its table.
+                match unsafe { __taaj_signal_disposition(SIGPIPE) } {
+                    0 => taaj::exit(abi::NO_READER),
+                    1 => {}
+                    // SAFETY: signal.c's raise: runs the handler, or
+                    // keeps the signal pending while it is blocked.
+                    _ => unsafe {
+                        raise(SIGPIPE);
+                    },
+                }
+                fail(EPIPE)
+            }
+            Err(_) => fail(EIO),
+        },
+        _ => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count),
+    }
 }
 
 /// For a lock's wait (locks-2): whether a signal's handler has run since

@@ -238,6 +238,22 @@ static void tell_kernel(void)
     } while (load32(&changes) != seen);
 }
 
+/* What a signal does to this program now, as write (descriptors.rs)
+ * asks of SIGPIPE: 0 its default (the kernel's: the program ends), 1
+ * ignored (SIG_IGN), 2 caught or blocked by the calling thread - then it
+ * must be raised, to run or to wait (k264-1). */
+int __taaj_signal_disposition(int signal)
+{
+    if (signal <= 0 || signal >= NSIG)
+        return 0;
+    sighandler_t handler = actions[signal].sa_handler;
+    if (handler == SIG_IGN)
+        return 1;
+    if (handler != SIG_DFL || (load(&me()->blocked) & bit(signal)))
+        return 2;
+    return 0;
+}
+
 /* The running thread's mask now: what an exec gives the program after
  * (J57, spawn.rs) - the mask of the thread that called it. */
 uint64_t __taaj_signal_blocked(void)

@@ -1592,6 +1592,16 @@ static void for_python(void)
     check(linkat(AT_FDCWD, "clibpylink", AT_FDCWD, "clibpysame", 0) == 0 && lstat("clibpysame", &found) == 0 && S_ISLNK(found.st_mode),
           "linkat with no flags: the link itself");
     check(symlink("clibpynowhere", "clibpydangling") == 0, "a link to nothing");
+    {
+        char target[64];
+        ssize_t n = readlink("clibpydangling", target, sizeof target);
+        check(n == 13 && memcmp(target, "clibpynowhere", 13) == 0, "readlink of a link to nothing: what it names");
+        errno = 0;
+        check(readlink("clibpy", target, sizeof target) == -1 && errno == EINVAL, "readlink of a file: EINVAL");
+        errno = 0;
+        check(readlink("clibpynothere", target, sizeof target) == -1 && errno == ENOENT,
+              "readlink of nothing: ENOENT (k264-1: it said EINVAL)");
+    }
     errno = 0;
     check(linkat(AT_FDCWD, "clibpydangling", AT_FDCWD, "clibpyx", AT_SYMLINK_FOLLOW) == -1 && errno == ENOENT,
           "linkat AT_SYMLINK_FOLLOW of a link to nothing: ENOENT");
@@ -1704,6 +1714,7 @@ static void for_rust_std(void)
     check(sysconf(_SC_HOST_NAME_MAX) == 64, "sysconf _SC_HOST_NAME_MAX");
     check(sysconf(_SC_TTY_NAME_MAX) == TTY_NAME_MAX && TTY_NAME_MAX > (long)sizeof "/dev/tty",
           "sysconf _SC_TTY_NAME_MAX: room for ttyname_r's name");
+    check(sysconf(_SC_IOV_MAX) == IOV_MAX, "sysconf _SC_IOV_MAX: sys/uio.h's IOV_MAX");
 
     /* Socket options: what getsockopt says, and TCP_NODELAY - if this
      * program may make sockets at all. */
@@ -2101,6 +2112,21 @@ static void unlinking_links(void)
 static int masks_exec_child(void);
 static int masks_report(void);
 
+static volatile sig_atomic_t pipes_caught;
+static void count_pipe(int signal)
+{
+    (void)signal;
+    pipes_caught++;
+}
+
+static void *ignore_pipe_later(void *unused)
+{
+    (void)unused;
+    usleep(100000);
+    signal(SIGPIPE, SIG_IGN);
+    return NULL;
+}
+
 static int job_child(const char *what)
 {
     /* sigmask-thread-1's: "exit" says 'r' and ends; "exec-mask" execs
@@ -2109,6 +2135,58 @@ static int job_child(const char *what)
     if (strcmp(what, "exit") == 0) {
         write(1, "r", 1);
         return 0;
+    }
+    /* k264-1: writes to its output once the reader is gone (it says 'r',
+     * then waits for 'g'). "pipe-ignore" ignores SIGPIPE: exit 0 if the
+     * write failed with EPIPE. "pipe-catch" catches it: 0 if the handler
+     * ran and then the write said EPIPE. "pipe-default": ended by it. */
+    /* "pipe-writev" (k264-1's review): SIGPIPE caught; a writev of 4 KiB
+     * and 1 MiB, whose reader takes the 4 KiB and goes - the writev says
+     * 4096, with no SIGPIPE (Linux's partial write); the next write meets
+     * the closed reader: the handler once, and EPIPE. Exit 0 if so. */
+    /* "pipe-late-ignore" (k264-1's review): SIGPIPE at its default while
+     * a write of 1 MiB waits for room; another thread ignores it 100 ms
+     * in; the reader goes at 500 ms. What SIGPIPE does is read when the
+     * reader is found gone: EPIPE, and the program goes on. Exit 0. */
+    if (strcmp(what, "pipe-late-ignore") == 0) {
+        static char big[1 << 20];
+        pthread_t later;
+        write(1, "r", 1);
+        if (pthread_create(&later, NULL, ignore_pipe_later, NULL) != 0)
+            return 6;
+        errno = 0;
+        ssize_t went = write(1, big, sizeof big);
+        pthread_join(later, NULL);
+        return went == -1 && errno == EPIPE ? 0 : 7;
+    }
+    if (strcmp(what, "pipe-writev") == 0) {
+        static char small[4096], big[1 << 20];
+        memset(small, 's', sizeof small);
+        signal(SIGPIPE, count_pipe);
+        write(1, "r", 1);
+        struct iovec two[2] = {{small, sizeof small}, {big, sizeof big}};
+        ssize_t went = writev(1, two, 2);
+        if (went != (ssize_t)sizeof small || pipes_caught != 0)
+            return 4;
+        errno = 0;
+        if (write(1, "x", 1) != -1 || errno != EPIPE || pipes_caught != 1)
+            return 5;
+        return 0;
+    }
+    if (strncmp(what, "pipe-", 5) == 0) {
+        if (strcmp(what, "pipe-ignore") == 0)
+            signal(SIGPIPE, SIG_IGN);
+        if (strcmp(what, "pipe-catch") == 0)
+            signal(SIGPIPE, count_pipe);
+        write(1, "r", 1);
+        char go = 0;
+        while (read(0, &go, 1) != 1) {
+        }
+        errno = 0;
+        ssize_t wrote = write(1, "x", 1);
+        if (wrote == -1 && errno == EPIPE)
+            return strcmp(what, "pipe-catch") == 0 && pipes_caught != 1 ? 3 : 0;
+        return wrote == 1 ? 1 : 2;
     }
     if (strcmp(what, "exec-mask") == 0)
         return masks_exec_child();
@@ -2189,6 +2267,80 @@ static pid_t poll_change(pid_t child, int *status, int news)
         usleep(10000);
     }
     return 0;
+}
+
+/* k264-1: a write to an output whose reader has gone. SIGPIPE's default
+ * ends the writer (as SIGPIPE); ignored, the write fails with EPIPE and
+ * the program goes on; caught, its handler runs and the write fails with
+ * EPIPE. (It ended the writer whatever it had asked: CPython, which
+ * ignores SIGPIPE, could not say BrokenPipeError.) */
+static void broken_pipes(void)
+{
+    const char *modes[] = {"pipe-default", "pipe-ignore", "pipe-catch", "pipe-writev", "pipe-late-ignore"};
+    for (int i = 0; i < 5; i++) {
+        /* Started here, not by start_job_child: every descriptor from 3
+         * up closed in the child, or it would hold the pipe's read end
+         * itself (it inherits what is not close-on-exec), and its write
+         * would find a reader. */
+        char self[PATH_MAX];
+        ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+        int out[2], in[2], status = 0;
+        if (named <= 0 || pipe(out) != 0 || pipe(in) != 0) {
+            check(0, "a child to write to a pipe nobody reads");
+            continue;
+        }
+        self[named] = '\0';
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+        posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+        char *argv[] = {self, "job-child", (char *)modes[i], NULL};
+        pid_t child = -1;
+        int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        close(out[1]);
+        close(in[0]);
+        char ready = 0;
+        if (error != 0 || read(out[0], &ready, 1) != 1 || ready != 'r') {
+            check(0, "a child to write to a pipe nobody reads");
+            close(out[0]);
+            close(in[1]);
+            continue;
+        }
+        if (i == 3) {
+            /* The writev's first buffer, all of it; then gone. */
+            static char taken[4096];
+            size_t have = 0;
+            while (have < sizeof taken) {
+                ssize_t n = read(out[0], taken + have, sizeof taken - have);
+                if (n <= 0)
+                    break;
+                have += (size_t)n;
+            }
+        }
+        if (i == 4)
+            usleep(500000); /* the child's write waits; it ignores SIGPIPE at 100 ms */
+        close(out[0]);
+        write(in[1], "g", 1);
+        close(in[1]);
+        pid_t got = waitpid(child, &status, 0);
+        if (i == 0)
+            check(got == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE,
+                  "a write nobody reads, SIGPIPE at its default: the writer ends by SIGPIPE");
+        else if (i == 1)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "a write nobody reads, SIGPIPE ignored: EPIPE, and the writer goes on");
+        else if (i == 2)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "a write nobody reads, SIGPIPE caught: the handler, then EPIPE");
+        else if (i == 4)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "SIGPIPE ignored while a write waits for room: EPIPE when the reader goes, not the end");
+        else
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "a writev whose reader goes after its first buffer: that buffer's count, no SIGPIPE; the next write SIGPIPE and EPIPE");
+    }
 }
 
 static void job_control(void)
@@ -4144,6 +4296,7 @@ int main(int argc, char **argv)
     zones();
     for_rust_std();
     job_control();
+    broken_pipes();
     child_stop_signals();
     big_reads();
     for_python();
