@@ -76,6 +76,12 @@ Also from the review, noted, not changed:
    - Fix: the pattern is `\[init\] fs ended .* giving up`: fs given up is what this test must not see.
    - Proof: the second run passed.
 
+2. **AArch64's boot test failed on a prompt sharing fs's line** (found by the test's first AArch64 run, step 2).
+   - Evidence: `FAIL: ... fs did not open the disk with its kept key after the restart and after the kill`, while the log has both lines - the first as `taaj:/> [fs] the disk opened again with the key kept in fs's hold: no log-in asked (k109key-1)`: at the serial console the shell's prompt and fs's line share one line.
+   - Cause: the test counted `^\[fs\] the disk opened again`, anchored at the line's start.
+   - Fix: not anchored.
+   - Proof: the rerun (testing note).
+
 ## Not done
 
 - **A boot that empties the hold while the machine runs.** The only way today is init giving fs up (5 ends in 30 s), after which nothing can start fs again from a shell: `service` is a program on the disk, which fs serves, and a copy in /tmp is not signed (K106) and runs with no names. So the negative case on a boot is the hold emptied by a power-off (the second boot), and the refusals of a wrong, stale or foreign key are host tests (below).
@@ -95,7 +101,7 @@ Also from the review, noted, not changed:
   with `wipe` as fs's (volatile writes, then a compiler fence).
 - **Per-user keys (K184)** loaded for a session are not kept: a session's own key comes back from keyd at its next start, as before. A restarted fs serves the disk's own blocks at once; a user's home sealed with their key waits for that.
 - **A "lock the disk now" request** (forget the key and lock the running volume) does not exist; not asked for.
-- **AArch64's boot was not run:** `make aarch64-crypt-restart-test` is written, but C: was at 19 GB free (under the 20 GB line) when it was due, so no AArch64 build was started. Its waits use `see~~:` (serial-type.py has no `next~~`), untried.
+- **Step 2's fix 2 (stale TAKE answers) has no test of its own:** it is a loop over the kernel's receive, which no host test reaches, and a boot cannot make init answer late on purpose. It runs in every boot (each TAKE of fs's and `Hold::take`'s), and crypt-restart's boots pass through it; no mutation was run for it.
 
 ## Testing note
 
@@ -113,5 +119,10 @@ Also from the review, noted, not changed:
   3. `VolumeKey::read` taking any version: caught by the same;
   4. `reopen` keeping a key that is Damaged: caught by fileserver's test.
 - **Boot:** `make crypt-restart64-test`, x86_64 under KVM, 2026-12-19, passed (the second run; bug 1 for the first). The unlock took 202 ms; after `service restart fs` and after `service kill fs`, fs said "opened again" and was ready in 2.7 to 3.9 ms of mounting, no log-in asked (one `[login] the disk is locked` line in the whole boot), and the files were read and written. The second boot asked again.
-- **Not run:** `aarch64-crypt-restart-test` (disk space, above); `make test64`.
+- **Step 2 (after the review):**
+  - `cd taajfs && cargo test`: 385 + 23 + **22** + 8, passed. New: `a_whole_image_copied_before_the_key_was_kept_and_written_back_is_refused` (an image from before the key was kept refused, the password opens it; the image as kept and newer open; a key taken after another commit refuses the image of the first keep) and `a_slot_block_that_cannot_be_read_is_a_disk_error_not_damage` (the newest copy unreadable: Device with the key; both copies gone, one unreadable: Device for a password too; readable again: opens). fileserver 213 + 3, tfstool 12 + 7: passed.
+  - Mutations: the generation floor not checked - caught by the image test; `Sealed::generation` not moved by superblock writes - caught by the same (the re-kept key's generation); a read error skipped as before - caught by the read-error test. Fix 2: none (above).
+  - Boot: `make crypt-restart64-test`, x86_64 under KVM, passed again with step 2 (both "opened again" lines; the key kept again after commits, no "could not be kept"; the fsck log has no password).
+  - Boot: `make aarch64-crypt-restart-test` (TCG): the first run failed (bug 2) with the feature working - the unlock took 1488 ms, and fs reopened the disk with the kept key after the restart and after the kill (mounted in 25 and 21 ms). The rerun passed.
+- **Not run:** `make test64`.
 - `python3 -I tools/ready-check.py` (ready), `journal-check.py` and `lanes-check.py`: passed.

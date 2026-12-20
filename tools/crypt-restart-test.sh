@@ -90,7 +90,7 @@ has "$L" '^\[fs\] the disk is encrypted: every request is answered Locked until 
 [ "$(count "$L" '^\[login\] the disk is locked - asking for a name$')" -eq 1 ] || fail "$L: the log-in asked for the disk again after fs started again"
 has "$L" '^\[init\] stopped fs, when asked' "fs was not restarted"
 has "$L" '^\[init\] killing fs, when asked' "fs was not killed"
-[ "$(count "$L" '^\[fs\] the disk opened again with the key kept in fs.s hold: no log-in asked')" -eq 2 ] \
+[ "$(count "$L" '\[fs\] the disk opened again with the key kept in fs.s hold: no log-in asked')" -eq 2 ] \
     || fail "$L: fs did not open the disk with its kept key after the restart and after the kill"
 hasnt "$L" 'the key kept in fs.s hold did not open the disk' "the kept key was refused"
 hasnt "$L" 'the disk.s key could not be kept' "the key was not kept"
