@@ -35,7 +35,7 @@
 //!   tfstool shrink <image> <blocks>           the same, smaller: what is past the end moved below it;
 //!                                             an encrypted one's seal tree after it (--key-file, shrink-2)
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
-//!   tfstool snapshot <image> list                 the snapshots' names
+//!   tfstool snapshot <image> list                 the snapshots' names, and when each was taken
 //!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
 //!   tfstool snapshot <image> get <snapshot> <name>  a file as the snapshot keeps it, to stdout
 //!   tfstool snapshot <image> rollback <snapshot> [--keep NAME | --no-keep]
@@ -495,12 +495,12 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
             println!("snapshot: {name} is a writable clone of {snapshot}");
         }
         ["clones"] => {
-            let mut names = v.clones().map_err(|e| format!("snapshot: {e}"))?;
-            names.sort();
-            for name in &names {
-                println!("  {name}");
+            let mut list = v.clone_times().map_err(|e| format!("snapshot: {e}"))?;
+            list.sort();
+            for (name, time) in &list {
+                println!("  {name}  {}", when(*time, "made"));
             }
-            println!("  {} clones", names.len());
+            println!("  {} clones", list.len());
         }
         ["delete-clone", name] => {
             v.delete_clone(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
@@ -543,12 +543,12 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
             }
         }
         ["list"] => {
-            let mut names = v.snapshots().map_err(|e| format!("snapshot: {e}"))?;
-            names.sort();
-            for name in &names {
-                println!("  {name}");
+            let mut list = v.snapshot_times().map_err(|e| format!("snapshot: {e}"))?;
+            list.sort();
+            for (name, time) in &list {
+                println!("  {name}  {}", when(*time, "taken"));
             }
-            println!("  {} snapshots", names.len());
+            println!("  {} snapshots", list.len());
         }
         ["ls", name, directory @ ..] if directory.len() <= 1 => {
             let directory = directory.first().copied().unwrap_or("");
@@ -945,6 +945,33 @@ fn open(image: &str) -> Result<Volume<Disk>, String> {
     Ok(volume)
 }
 
+/// When a snapshot was taken or a clone made (j114-rest-1): "taken
+/// 2026-12-19 10:00:00 UTC", or that it is not known - one from before
+/// times were kept, or taken with no clock.
+fn when(nanoseconds: u64, what: &str) -> String {
+    match nanoseconds / 1_000_000_000 {
+        0 => format!("{what} at a time not kept"),
+        seconds => format!("{what} {} UTC", date(seconds)),
+    }
+}
+
+/// `seconds` since 1970 as a UTC date and time, by Howard Hinnant's
+/// days-to-civil reckoning (as TheTaaJ's ls).
+fn date(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let second = seconds % 86_400;
+    let z = days + 719_468; // days since 0000-03-01
+    let era = z / 146_097;
+    let of_era = z - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let m = (5 * day_of_year + 2) / 153; // 0 = March
+    let day = day_of_year - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}", second / 3600, second / 60 % 60, second % 60)
+}
+
 /// Nanoseconds since 1970, from the host's clock (0 if it says the
 /// time is before then).
 fn host_time() -> u64 {
@@ -964,6 +991,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn a_time_is_said_as_a_utc_date() {
+        assert_eq!(when(0, "taken"), "taken at a time not kept");
+        assert_eq!(when(999_999_999, "made"), "made at a time not kept");
+        assert_eq!(when(1_765_000_000_000_000_000, "taken"), "taken 2025-12-06 05:46:40 UTC");
+        assert_eq!(date(951_782_400), "2000-02-29 00:00:00", "a leap day of a year divisible by 400");
+        assert_eq!(date(4_107_542_399), "2100-02-28 23:59:59", "no leap day in 2100");
+        assert_eq!(date(1), "1970-01-01 00:00:01");
     }
 
     fn image(name: &str) -> Image {
@@ -1005,6 +1042,13 @@ mod tests {
         assert_eq!(clone.len(), 2, "{clone:?}");
         drop(v);
         run(&["snapshot", &image.0, "clones"]).unwrap();
+        // When each was taken or made (j114-rest-1): by the host's clock.
+        let mut v = open(&image.0).unwrap();
+        let now = host_time();
+        for (name, time) in v.snapshot_times().unwrap().into_iter().chain(v.clone_times().unwrap()) {
+            assert!(time > 0 && time <= now && now - time < 600_000_000_000, "{name}: {time} (now {now})");
+        }
+        drop(v);
         run(&["snapshot", &image.0, "delete-clone", "c"]).unwrap();
         run(&["fsck", &image.0]).unwrap();
     }

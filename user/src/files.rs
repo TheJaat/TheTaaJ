@@ -920,6 +920,31 @@ impl Files {
         Ok((!kept.is_empty()).then(|| String::from(kept)))
     }
 
+    /// The snapshots of the volume `path` is on, each with when it was
+    /// taken (j114-rest-1): nanoseconds since 1970, 0 if not known.
+    pub fn snapshots_timed(&self, path: &str) -> Result<Vec<(String, u64)>, FileError> {
+        self.snap_timed(protocol::SNAPSHOT, path)
+    }
+
+    /// The writable clones, each with when it was made.
+    pub fn clones_timed(&self, path: &str) -> Result<Vec<(String, u64)>, FileError> {
+        self.snap_timed(protocol::CLONE, path)
+    }
+
+    /// SNAP_LIST_TIMED; of a service from before it (BadRequest), the
+    /// names alone, their times not known (0).
+    fn snap_timed(&self, op: u8, path: &str) -> Result<Vec<(String, u64)>, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        match self.call_with(op, path, protocol::SNAP_LIST_TIMED, &[], &mut reply) {
+            Ok(n) => {
+                let list = protocol::timed_list(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))?;
+                Ok(list.into_iter().map(|(name, time)| (String::from(name), time)).collect())
+            }
+            Err(FileError::Refused(Status::BadRequest)) => Ok(self.snap_names(op, path)?.into_iter().map(|name| (name, 0)).collect()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn snap_names(&self, op: u8, path: &str) -> Result<Vec<String>, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
         let n = self.call_with(op, path, protocol::SNAP_LIST, &[], &mut reply)?;

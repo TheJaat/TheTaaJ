@@ -471,8 +471,8 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.snapshot_take(name)
     }
 
-    fn snapshot_names(&mut self) -> Result<Vec<String>, Status> {
-        self.base.snapshot_names()
+    fn snapshot_list(&mut self) -> Result<Vec<(String, u64)>, Status> {
+        self.base.snapshot_list()
     }
 
     fn snapshot_delete(&mut self, name: &str) -> Result<(), Status> {
@@ -483,8 +483,8 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.clone_make(snapshot, name)
     }
 
-    fn clone_names(&mut self) -> Result<Vec<String>, Status> {
-        self.base.clone_names()
+    fn clone_list(&mut self) -> Result<Vec<(String, u64)>, Status> {
+        self.base.clone_list()
     }
 
     fn clone_delete(&mut self, name: &str) -> Result<(), Status> {

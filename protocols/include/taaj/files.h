@@ -730,7 +730,7 @@ static inline size_t files_read_into_at_encode(unsigned char *out, size_t room, 
     return at;
 }
 
-/* The snapshots of the volume `name` is on (J114, snap-3), by `number`: 0 take, 1 list, 2 delete. Take and delete name the snapshot in `data` (one name, as a path's); list answers an Answer whose payload is each snapshot's name as a text8. Only on the root channel that may change files, as Resize (ReadOnly on one for reading, NotPermitted on an opened file's); NotSupported where the store keeps none (not TaajFS). Handles: answer. Its length, or 0 if it does not fit. */
+/* The snapshots of the volume `name` is on (J114, snap-3), by `number`: 0 take, 1 list, 2 delete, 3 list with times (j114-rest-1). Take and delete name the snapshot in `data` (one name, as a path's); list answers an Answer whose payload is each snapshot's name as a text8; list with times, each record when it was taken - nanoseconds since 1970, u64 LE, 0 if not known - then the name as a text8 (an older service: BadRequest). Only on the root channel that may change files, as Resize (ReadOnly on one for reading, NotPermitted on an opened file's); NotSupported where the store keeps none (not TaajFS). Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_snapshot_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -745,7 +745,7 @@ static inline size_t files_snapshot_encode(unsigned char *out, size_t room, cons
     return at;
 }
 
-/* The writable clones of the volume `name` is on (J114, snap-3), by `number`: 0 make - `data` the snapshot's name as a text8, then the clone's; 1 list, answered as Snapshot's; 2 delete, `data` the clone's name. Refused as Snapshot is. Handles: answer. Its length, or 0 if it does not fit. */
+/* The writable clones of the volume `name` is on (J114, snap-3), by `number`: 0 make - `data` the snapshot's name as a text8, then the clone's; 1 list, answered as Snapshot's; 2 delete, `data` the clone's name; 3 list with times (when each was made), as Snapshot's. A clone's files are at `.clones/NAME/...` on the volume (j114-rest-1). Refused as Snapshot is. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_clone_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;

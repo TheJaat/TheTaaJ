@@ -407,6 +407,11 @@ pub mod protocol {
     pub const SNAP_TAKE: u64 = 0;
     pub const SNAP_LIST: u64 = 1;
     pub const SNAP_DELETE: u64 = 2;
+    /// SNAP_LIST with when each was taken (j114-rest-1): each record the
+    /// time - nanoseconds since 1970, u64 LE, 0 if not known - then the
+    /// name as a text8 (`timed_list`). An older service answers it
+    /// BadRequest, and SNAP_LIST still answers names alone.
+    pub const SNAP_LIST_TIMED: u64 = 3;
     /// ROLLBACK's `number` to keep no snapshot of the live tree.
     pub const ROLLBACK_NO_KEEP: u64 = 1;
     /// Per-user keys (K184, k184-2), by `number`: USER_KEY_ADD (`data` the
@@ -475,6 +480,27 @@ pub mod protocol {
         }
         Some(out)
     }
+    /// One record of SNAP_LIST_TIMED's answer: the time, then the name.
+    pub fn timed(out: &mut alloc::vec::Vec<u8>, name: &str, time: u64) {
+        out.extend_from_slice(&time.to_le_bytes());
+        out.extend_from_slice(&text8s(&[name]));
+    }
+
+    /// The records of a SNAP_LIST_TIMED answer; None if one runs past its
+    /// end or its name is not UTF-8.
+    pub fn timed_list(payload: &[u8]) -> Option<alloc::vec::Vec<(&str, u64)>> {
+        let mut out = alloc::vec::Vec::new();
+        let mut at = 0;
+        while at < payload.len() {
+            let time = u64::from_le_bytes(payload.get(at..at + 8)?.try_into().ok()?);
+            let length = usize::from(*payload.get(at + 8)?);
+            let name = payload.get(at + 9..at + 9 + length)?;
+            out.push((core::str::from_utf8(name).ok()?, time));
+            at += 9 + length;
+        }
+        Some(out)
+    }
+
     /// QUOTA_GET's `number` for every owner.
     pub const ALL_OWNERS: u64 = u64::MAX;
     /// One owner's quota in QUOTA_GET's answer: the owner (u32), then the
@@ -1423,8 +1449,9 @@ pub trait Store {
     fn snapshot_take(&mut self, _name: &str) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
-    /// The snapshots' names.
-    fn snapshot_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+    /// The snapshots: each one's name, and when it was taken
+    /// (j114-rest-1) - nanoseconds since 1970, 0 if not known.
+    fn snapshot_list(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u64)>, Status> {
         Err(Status::NotSupported)
     }
     /// The snapshot `name` deleted.
@@ -1435,8 +1462,9 @@ pub trait Store {
     fn clone_make(&mut self, _snapshot: &str, _name: &str) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
-    /// The clones' names.
-    fn clone_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+    /// The clones: each one's name, and when it was made, as
+    /// `snapshot_list`.
+    fn clone_list(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u64)>, Status> {
         Err(Status::NotSupported)
     }
     /// The clone `name` deleted.
@@ -1482,6 +1510,33 @@ pub fn admin_allowed(access: Access, root: bool) -> Result<(), Status> {
     Ok(())
 }
 
+/// The root of the tree an admin request replaces behind the requests,
+/// if it is one (j114-rest-1): a ROLLBACK the live tree's, ""; a CLONE
+/// made or deleted the clone's, `.clones/NAME`. Whatever watches, live
+/// queries, the MAP cache and open nodes knew of it must be worked out
+/// again once it answers OK. None for a channel it is not allowed on
+/// (`admin_allowed`): the service then looks at nothing for it - a
+/// refused request costs no look at every watched path.
+pub fn replaced_tree(access: Access, root: bool, message: &[u8]) -> Option<alloc::string::String> {
+    admin_allowed(access, root).ok()?;
+    let request = Request::decode(message)?;
+    match request.op {
+        protocol::ROLLBACK => Some(alloc::string::String::new()),
+        protocol::CLONE => {
+            let clone = match request.number {
+                protocol::SNAP_TAKE => match protocol::text8_list(request.data).as_deref() {
+                    Some([_, clone]) => alloc::string::String::from(*clone),
+                    _ => return None,
+                },
+                protocol::SNAP_DELETE => alloc::string::String::from(core::str::from_utf8(request.data).ok()?),
+                _ => return None,
+            };
+            Some(alloc::format!("{}/{clone}", crate::disk::CLONES))
+        }
+        _ => None,
+    }
+}
+
 /// QUOTA_GET, QUOTA_SET and RESIZE answered (fstools-1), `root` whether
 /// the message came on a root channel: the reply's length - or None if
 /// the message is none of them, for the rest of the service to answer.
@@ -1525,15 +1580,21 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                         Some([snapshot, clone]) => store.clone_make(snapshot, clone).map(|()| alloc::vec::Vec::new()),
                         _ => Err(Status::BadRequest),
                     },
-                    protocol::SNAP_LIST => {
-                        let mut names = if snapshots { store.snapshot_names()? } else { store.clone_names()? };
-                        names.sort();
+                    protocol::SNAP_LIST | protocol::SNAP_LIST_TIMED => {
+                        let mut list = if snapshots { store.snapshot_list()? } else { store.clone_list()? };
+                        list.sort();
+                        // With the times (j114-rest-1): 8 bytes more each.
+                        let timed = request.number == protocol::SNAP_LIST_TIMED;
                         let mut out = alloc::vec::Vec::new();
-                        for name in &names {
-                            if out.len() + 1 + name.len() > MESSAGE_MAX - 1 {
+                        for (name, time) in &list {
+                            let length = if timed { 9 } else { 1 } + name.len().min(255);
+                            if out.len() + length > MESSAGE_MAX - 1 {
                                 break;
                             }
-                            out.extend_from_slice(&protocol::text8s(&[name]));
+                            match timed {
+                                true => protocol::timed(&mut out, name, *time),
+                                false => out.extend_from_slice(&protocol::text8s(&[name])),
+                            }
                         }
                         Ok(out)
                     }
@@ -2766,6 +2827,78 @@ mod tests {
         assert_eq!(admin(&mut ram, rw, true, protocol::ROLLBACK, 0, &protocol::text8s(&["s"])).0, Status::NotSupported);
         let mut device = store.into_device();
         assert!(taajfs::check::check(&mut device).unwrap().problems.is_empty());
+    }
+
+    /// The tree a request replaces (j114-rest-1): a roll back the live
+    /// one, a clone made or deleted the clone's, anything else none - and
+    /// none on a channel the request will be refused on, so that the
+    /// service looks at nothing for it.
+    #[test]
+    fn the_tree_a_request_replaces() {
+        let message = |op, number, data: &[u8]| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op, name: "", number, data }.encode(&mut message).unwrap();
+            message[..n].to_vec()
+        };
+        let rollback = message(protocol::ROLLBACK, 0, &protocol::text8s(&["s"]));
+        let made = message(protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["s", "c"]));
+        let deleted = message(protocol::CLONE, protocol::SNAP_DELETE, b"c");
+        let listed = message(protocol::CLONE, protocol::SNAP_LIST, &[]);
+        let snapshot = message(protocol::SNAPSHOT, protocol::SNAP_TAKE, b"s");
+        let allowed = |m: &[u8]| replaced_tree(Access::ReadWrite, true, m);
+        assert_eq!(allowed(&rollback).as_deref(), Some(""));
+        assert_eq!(allowed(&made).as_deref(), Some(".clones/c"));
+        assert_eq!(allowed(&deleted).as_deref(), Some(".clones/c"));
+        assert_eq!(allowed(&listed), None);
+        assert_eq!(allowed(&snapshot), None, "a snapshot taken changes no tree");
+        for m in [&rollback, &made, &deleted] {
+            assert_eq!(replaced_tree(Access::ReadOnly, true, m), None, "a read-only root channel is refused");
+            assert_eq!(replaced_tree(Access::ReadWrite, false, m), None, "a file's channel is refused");
+        }
+    }
+
+    /// SNAP_LIST_TIMED (j114-rest-1): each name with when it was taken or
+    /// made, in name order; SNAP_LIST still the names alone; refused as
+    /// SNAP_LIST is; and a name past 255 bytes or a list past a message
+    /// never sent half.
+    #[test]
+    fn snapshots_and_clones_are_listed_with_their_times() {
+        fn at_1765000000() -> u64 {
+            1_765_000_000_000_000_000
+        }
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        store.set_clock(at_1765000000);
+        let rw = Access::ReadWrite;
+        ask(&mut store, rw, WRITE, "f", b"x");
+        for name in ["b", "a"] {
+            assert_eq!(admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_TAKE, name.as_bytes()).0, Status::Ok);
+        }
+        assert_eq!(admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["a", "c"])).0, Status::Ok);
+        let (status, payload) = admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_LIST_TIMED, &[]);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(protocol::timed_list(&payload).unwrap(), [("a", 1_765_000_000_000_000_000), ("b", 1_765_000_000_000_000_000)]);
+        let (status, payload) = admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_LIST_TIMED, &[]);
+        assert_eq!((status, protocol::timed_list(&payload).unwrap()), (Status::Ok, vec![("c", 1_765_000_000_000_000_000)]));
+        assert_eq!(protocol::text8_list(&admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_LIST, &[]).1).unwrap(), ["a", "b"]);
+        assert_eq!(admin(&mut store, Access::ReadOnly, true, protocol::SNAPSHOT, protocol::SNAP_LIST_TIMED, &[]).0, Status::ReadOnly);
+        assert_eq!(admin(&mut ram::RamStore::new(), rw, true, protocol::CLONE, protocol::SNAP_LIST_TIMED, &[]).0, Status::NotSupported);
+        // The records read back whole, or not at all.
+        let mut out = Vec::new();
+        protocol::timed(&mut out, "x", 7);
+        assert_eq!(protocol::timed_list(&out), Some(vec![("x", 7)]));
+        assert_eq!(protocol::timed_list(&out[..out.len() - 1]), None);
+        assert_eq!(protocol::timed_list(&out[..5]), None);
+        assert_eq!(protocol::timed_list(&[]), Some(vec![]));
+        // As many as fit, each whole: 40 snapshots of 20-byte names.
+        for n in 0..40 {
+            admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_TAKE, alloc::format!("snapshot-{n:011}").as_bytes());
+        }
+        let (status, payload) = admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_LIST_TIMED, &[]);
+        assert_eq!(status, Status::Ok);
+        let listed = protocol::timed_list(&payload).unwrap();
+        assert!(payload.len() < MESSAGE_MAX && listed.len() == 42 || payload.len() + 29 > MESSAGE_MAX - 1, "{} of 42 in {} bytes", listed.len(), payload.len());
     }
 
     #[test]

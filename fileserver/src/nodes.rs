@@ -54,6 +54,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::protocol::{self, open, Kind, Request, Status, MESSAGE_MAX};
+use crate::disk::CLONES;
 use crate::view::View;
 use crate::watch::{Change, What};
 use crate::{names, Access, Store, Stream};
@@ -62,6 +63,44 @@ use crate::{names, Access, Store, Stream};
 /// volume. No client can name it (`Nodes::resolve`), and LIST leaves it
 /// out; it exists only while it holds something.
 pub const REMOVED: &str = ".taaj-removed";
+
+/// The root of the tree `path` is in (j114-rest-1): a writable clone's,
+/// `.clones/NAME`, for a path in one; the live tree's, "", for any other.
+/// Each tree keeps its own REMOVED: a file is set aside by a rename, and
+/// a rename never crosses from one tree to another (CrossMount).
+fn tree_of(path: &str) -> String {
+    let parts: Vec<&str> = names(path).take(2).collect();
+    match parts[..] {
+        [first, clone] if first == CLONES => format!("{CLONES}/{clone}"),
+        _ => String::new(),
+    }
+}
+
+/// `name` at the root `root` ("" the live tree's).
+fn at_root(root: &str, name: &str) -> String {
+    if root.is_empty() { String::from(name) } else { format!("{root}/{name}") }
+}
+
+/// The REMOVED a file at `path` waits in once removed while open: its
+/// tree's.
+pub fn removed_dir(path: &str) -> String {
+    at_root(&tree_of(path), REMOVED)
+}
+
+/// Whether `path` is a REMOVED, or in one: the live tree's or a clone's.
+pub fn in_removed(path: &str) -> bool {
+    let dir = removed_dir(path);
+    let parts: Vec<&str> = names(path).collect();
+    let depth = names(&dir).count();
+    parts.len() >= depth && parts[..depth].iter().copied().eq(names(&dir))
+}
+
+/// Whether the directory `dir` is a tree's root, where a REMOVED may be:
+/// the live root, or a clone's (`.clones/NAME`).
+pub fn holds_removed(dir: &str) -> bool {
+    let parts: Vec<&str> = names(dir).collect();
+    parts.is_empty() || (parts.len() == 2 && parts[0] == CLONES)
+}
 
 /// What a MAP asks for (J79; `Nodes::map_target`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,17 +180,58 @@ impl Nodes {
     /// whatever a service that stopped left in REMOVED, removed.
     pub fn new(store: &mut impl Store) -> Nodes {
         let root = |access| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false, view: None });
-        let nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new(), last_opened: Opened::Unchanged };
+        let mut nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new(), last_opened: Opened::Unchanged };
+        // The live tree's REMOVED, and each writable clone's (j114-rest-1).
+        let mut clones: Vec<String> = Vec::new();
+        let _ = store.list(CLONES, 0, &mut |name, kind, _| {
+            if kind == Kind::Directory {
+                clones.push(format!("{CLONES}/{name}"));
+            }
+            true
+        });
+        nodes.tidy_removed(store, "");
+        for clone in &clones {
+            nodes.tidy_removed(store, clone);
+        }
+        nodes
+    }
+
+    /// The REMOVED of the tree whose root is `root` ("" the live one;
+    /// `.clones/NAME`) emptied of every file no open node waits on, and
+    /// removed if that leaves it empty.
+    fn tidy_removed(&mut self, store: &mut impl Store, root: &str) {
+        let dir = at_root(root, REMOVED);
         let mut left: Vec<String> = Vec::new();
-        let _ = store.list(REMOVED, 0, &mut |name, _, _| {
-            left.push(format!("{REMOVED}/{name}"));
+        let _ = store.list(&dir, 0, &mut |name, _, _| {
+            left.push(format!("{dir}/{name}"));
             true
         });
         for path in &left {
-            let _ = store.remove(path);
+            if !self.slots.iter().flatten().any(|node| node.removed && !node.gone && node.path == *path) {
+                let _ = store.remove(path);
+            }
         }
-        let _ = store.remove(REMOVED);
-        nodes
+        let _ = store.remove(&dir);
+    }
+
+    /// The tree whose root is `root` was replaced behind the requests
+    /// (`crate::replaced_tree`, j114-rest-1): rolled back, or a clone
+    /// made or deleted. The files that waited in its REMOVED went with
+    /// it - their nodes find nothing - and what is there now (the
+    /// snapshot's own, which waited for nodes long closed) is removed;
+    /// a tree that is gone takes every node in it.
+    pub fn tree_replaced(&mut self, store: &mut impl Store, root: &str) {
+        let dir = at_root(root, REMOVED);
+        let prefix = format!("{dir}/");
+        let tree_gone = !root.is_empty() && store.stat(root).is_err();
+        let inside = format!("{root}/");
+        for node in self.slots.iter_mut().flatten() {
+            let in_tree = !root.is_empty() && (node.path == root || node.path.starts_with(&inside));
+            if (node.removed && node.path.starts_with(&prefix)) || (tree_gone && in_tree) {
+                node.gone = true;
+            }
+        }
+        self.tidy_removed(store, root);
     }
 
     /// The node `id` stands for, if it is open.
@@ -195,8 +275,9 @@ impl Nodes {
             return Err(Status::BadName);
         }
         let path = if node.path.is_empty() { names(name).collect::<Vec<_>>().join("/") } else { format!("{}/{}", node.path, names(name).collect::<Vec<_>>().join("/")) };
-        // Reached through a name: REMOVED is the service's own.
-        if names(&path).next() == Some(REMOVED) {
+        // Reached through a name: REMOVED is the service's own (a
+        // clone's too, j114-rest-1).
+        if in_removed(&path) {
             return Err(Status::NotFound);
         }
         if path.len() > protocol::NAME_MAX {
@@ -353,8 +434,8 @@ impl Nodes {
             protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
-            protocol::LIST | protocol::QUERY if path.is_empty() => {
-                let hidden = self.hidden_place(store);
+            protocol::LIST | protocol::QUERY if holds_removed(&path) => {
+                let hidden = self.hidden_place(store, &path);
                 crate::answer_request(store, access, &Request { name: &path, ..request }, out, hidden.map(|place| (REMOVED, place)))
             }
             // Needs the handle that comes with it: not a request for a
@@ -364,13 +445,13 @@ impl Nodes {
         }
     }
 
-    /// Where REMOVED is among the root's names, if it is there: how many
-    /// come before it.
-    fn hidden_place(&self, store: &mut impl Store) -> Option<usize> {
-        store.stat(REMOVED).ok()?;
+    /// Where REMOVED is among the names of the tree's root `root`, if it
+    /// is there: how many come before it.
+    fn hidden_place(&self, store: &mut impl Store, root: &str) -> Option<usize> {
+        store.stat(&at_root(root, REMOVED)).ok()?;
         let mut place = 0;
         let mut found = false;
-        let _ = store.list("", 0, &mut |name, _, _| {
+        let _ = store.list(root, 0, &mut |name, _, _| {
             if name == REMOVED {
                 found = true;
                 return false;
@@ -695,11 +776,11 @@ impl Nodes {
             return;
         }
         let Some(node) = self.slots.get_mut(id).and_then(Option::take) else { return };
-        if node.removed && !self.slots.iter().flatten().any(|other| other.path == node.path) {
+        if node.removed && !node.gone && !self.slots.iter().flatten().any(|other| other.path == node.path) {
             let _ = store.remove(&node.path);
             // Empty now? Then it goes too (a directory with files in it
             // is refused, and stays).
-            let _ = store.remove(REMOVED);
+            let _ = store.remove(&removed_dir(&node.path));
         }
     }
 
@@ -765,14 +846,16 @@ impl Nodes {
     /// Moves the file at `path`, which is open, into REMOVED; its nodes
     /// go with it.
     fn set_aside(&mut self, store: &mut impl Store, path: &str) -> Result<(), Status> {
-        match store.make_directory(REMOVED) {
+        // Its own tree's REMOVED: a clone's file waits in the clone's.
+        let dir = removed_dir(path);
+        match store.make_directory(&dir) {
             Ok(()) | Err(Status::Exists) => {}
             Err(status) => return Err(status),
         }
-        let aside = format!("{REMOVED}/{}", self.next_removed);
+        let aside = format!("{dir}/{}", self.next_removed);
         self.next_removed += 1;
         if let Err(status) = store.rename(path, &aside) {
-            let _ = store.remove(REMOVED); // made for nothing, if empty
+            let _ = store.remove(&dir); // made for nothing, if empty
             return Err(status);
         }
         for node in self.slots.iter_mut().flatten() {
@@ -853,7 +936,8 @@ impl Nodes {
     /// Undoes `set_aside` of the file that was at `path`: the rename it
     /// was for failed.
     fn put_back(&mut self, store: &mut impl Store, path: &str) {
-        let aside = format!("{REMOVED}/{}", self.next_removed - 1);
+        let dir = removed_dir(path);
+        let aside = format!("{dir}/{}", self.next_removed - 1);
         if store.rename(&aside, path).is_ok() {
             for node in self.slots.iter_mut().flatten() {
                 if node.removed && node.path == aside {
@@ -861,7 +945,7 @@ impl Nodes {
                     node.removed = false;
                 }
             }
-            let _ = store.remove(REMOVED);
+            let _ = store.remove(&dir);
         }
     }
 }
@@ -1243,6 +1327,112 @@ mod tests {
         let _nodes = Nodes::new(&mut store);
         assert!(store.stat(REMOVED).is_err(), "and gone once a service starts");
         assert!(store.free_blocks() > free, "its blocks free again");
+    }
+
+    /// A volume with room for a clone, its snapshot "s" taken with "b"
+    /// in it, and the clone "c" made of it (j114-rest-1).
+    fn with_a_clone() -> (DiskStore<MemDevice>, Nodes) {
+        let mut device = MemDevice::new(2048);
+        format_volume(&mut device, 2048).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "b", b"old"), Status::Ok);
+        store.snapshot_take("s").unwrap();
+        store.clone_make("s", "c").unwrap();
+        (store, nodes)
+    }
+
+    /// In a clone as in the live tree, a file replaced by a RENAME, or
+    /// removed, while open is kept for its readers - in the clone's own
+    /// REMOVED, which a rename can reach (a rename never crosses trees) -
+    /// and goes when they close it; the clone's REMOVED is neither listed
+    /// nor reachable by name, as the live tree's is not.
+    #[test]
+    fn a_file_open_in_a_clone_is_kept_when_replaced_or_removed() {
+        let (mut store, mut nodes) = with_a_clone();
+        let nodes = &mut nodes;
+        let store = &mut store;
+        let open = open_node(nodes, store, ROOT, ".clones/c/b", open::READ).unwrap();
+        assert_eq!(write(nodes, store, ROOT, ".clones/c/b.tmp", b"new"), Status::Ok);
+        assert_eq!(ask(nodes, store, ROOT, protocol::RENAME, ".clones/c/b.tmp", 0, b".clones/c/b").0, Status::Ok, "a file open in a clone replaced");
+        assert_eq!(read(nodes, store, open, ""), Ok(b"old".to_vec()), "its reader keeps the old one");
+        assert_eq!(read(nodes, store, ROOT, ".clones/c/b"), Ok(b"new".to_vec()));
+        let aside = format!(".clones/c/{REMOVED}");
+        assert!(store.stat(&aside).is_ok(), "kept in the clone's REMOVED");
+        assert!(store.stat(REMOVED).is_err(), "not the live tree's");
+        assert_eq!(listed(nodes, store, ROOT, ".clones/c"), vec!["b"], "the clone's REMOVED is not listed");
+        assert_eq!(read(nodes, store, ROOT, &format!("{aside}/0")), Err(Status::NotFound), "nor reachable by name");
+        let again = open_node(nodes, store, ROOT, ".clones/c/b", open::READ).unwrap();
+        assert_eq!(ask(nodes, store, ROOT, protocol::REMOVE, ".clones/c/b", 0, &[]).0, Status::Ok);
+        assert_eq!(read(nodes, store, again, ""), Ok(b"new".to_vec()), "removed while open: still read");
+        assert_eq!(read(nodes, store, ROOT, ".clones/c/b"), Err(Status::NotFound));
+        nodes.close(store, open);
+        assert!(store.stat(&aside).is_ok(), "one still waits");
+        nodes.close(store, again);
+        assert!(store.stat(&aside).is_err(), "the last close takes the clone's REMOVED");
+        assert_eq!(read(nodes, store, ROOT, "b"), Ok(b"old".to_vec()), "the live tree untouched");
+    }
+
+    /// A clone's REMOVED left by a service that stopped goes when one
+    /// starts; one a clone was made with (its snapshot's, from the live
+    /// tree, while a file waited there) goes when it is made; a clone
+    /// deleted takes its open nodes; and a roll back takes the files that
+    /// waited in the live REMOVED - their nodes find nothing - and what
+    /// the snapshot's REMOVED had (j114-rest-1).
+    #[test]
+    fn a_tree_s_removed_is_tidied_when_the_tree_changes() {
+        let (mut store, mut nodes) = with_a_clone();
+        let reader = open_node(&mut nodes, &mut store, ROOT, ".clones/c/b", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, ".clones/c/b", 0, &[]).0, Status::Ok);
+        let aside = format!(".clones/c/{REMOVED}");
+        assert!(store.stat(&aside).is_ok());
+        let _ = reader;
+        // Stopped here; started again.
+        let mut nodes = Nodes::new(&mut store);
+        assert!(store.stat(&aside).is_err(), "a clone's REMOVED gone at the start");
+        // A file open and removed in the live tree when a snapshot is
+        // taken: the snapshot has it in its REMOVED.
+        let live = open_node(&mut nodes, &mut store, ROOT, "b", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "b", 0, &[]).0, Status::Ok);
+        store.snapshot_take("t").unwrap();
+        let admin = |nodes: &mut Nodes, store: &mut DiskStore<MemDevice>, op: u8, number: u64, data: &[u8]| {
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op, name: "", number, data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            crate::serve_admin(store, Access::ReadWrite, true, &message[..n], &mut reply).unwrap();
+            assert_eq!(Status::from_u8(reply[0]), Status::Ok);
+            nodes.tree_replaced(store, &crate::replaced_tree(Access::ReadWrite, true, &message[..n]).expect("a tree replaced"));
+        };
+        admin(&mut nodes, &mut store, protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["t", "d"]));
+        assert!(store.stat(&format!(".clones/d/{REMOVED}")).is_err(), "a clone made does not keep its snapshot's REMOVED");
+        assert_eq!(read(&mut nodes, &mut store, live, ""), Ok(b"old".to_vec()), "the live one's file still waits");
+        let in_d = open_node(&mut nodes, &mut store, ROOT, ".clones/d", open::READ | open::DIRECTORY).unwrap();
+        admin(&mut nodes, &mut store, protocol::CLONE, protocol::SNAP_DELETE, b"d");
+        assert_eq!(ask(&mut nodes, &mut store, in_d, protocol::STAT, "", 0, &[]).0, Status::NotFound, "a clone deleted: its nodes find nothing");
+        assert_eq!(ask(&mut nodes, &mut store, in_d, protocol::LIST, "", 0, &[]).0, Status::NotFound);
+        admin(&mut nodes, &mut store, protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["t", "d"]));
+        assert_eq!(ask(&mut nodes, &mut store, in_d, protocol::STAT, "", 0, &[]).0, Status::NotFound, "nor in another clone made by its name");
+        admin(&mut nodes, &mut store, protocol::CLONE, protocol::SNAP_DELETE, b"d");
+        // A roll back to "s", which has no REMOVED: the file that waited
+        // went with the tree.
+        admin(&mut nodes, &mut store, protocol::ROLLBACK, 0, &protocol::text8s(&["s"]));
+        assert_eq!(read(&mut nodes, &mut store, live, ""), Err(Status::NotFound), "what waited is gone");
+        nodes.close(&mut store, live);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "b"), Ok(b"old".to_vec()), "the roll back's b, not removed by the close");
+        // To "t", whose REMOVED held a file: removed, not shown.
+        admin(&mut nodes, &mut store, protocol::ROLLBACK, 0, &protocol::text8s(&["t"]));
+        assert!(store.stat(REMOVED).is_err(), "the snapshot's REMOVED, which no node waits on, removed");
+        // A service started again numbers REMOVED from 0 again: a file
+        // waiting at the name the snapshot's REMOVED has another at is
+        // not taken for it.
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "y", b"y's"), Status::Ok);
+        let waits = open_node(&mut nodes, &mut store, ROOT, "y", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "y", 0, &[]).0, Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, waits, ""), Ok(b"y's".to_vec()));
+        admin(&mut nodes, &mut store, protocol::ROLLBACK, 0, &protocol::text8s(&["t"]));
+        assert_eq!(read(&mut nodes, &mut store, waits, ""), Err(Status::NotFound), "not the snapshot's file of that name");
+        assert!(store.stat(REMOVED).is_err());
     }
 
     /// A TaajFS store, for what only it keeps (owners, modes, links).

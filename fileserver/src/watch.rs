@@ -13,7 +13,15 @@
 //! client watches the new one if it wants to. As inotify does it, near
 //! enough: one level - a watched directory hears of the names in it,
 //! not of what happens inside its subdirectories.
+//!
+//! A change made behind the requests - a roll back to a snapshot, a
+//! writable clone made or deleted (J114, j114-rest-1) - changes files no
+//! request named. Each watch is told of it all the same: what every
+//! watch can see is looked at before (`Watchers::look`) and after
+//! (`Watchers::replaced`), and the differences become the changes a
+//! request would have noted - a name made, removed, or changed.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -21,7 +29,7 @@ use alloc::vec::Vec;
 use crate::view::View;
 use crate::Store;
 
-use crate::protocol::event;
+use crate::protocol::{event, Kind, Status};
 
 /// What a change did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +42,16 @@ pub enum What {
     Removed,
     /// Renamed, to `Change::to`.
     Renamed,
+    /// Anything under the path may have changed, behind the requests: a
+    /// roll back (j114-rest-1). For what follows changes whole trees - a
+    /// live query runs again, the MAP cache forgets - never told to a
+    /// watch as it is: each hears what `Watchers::replaced` found.
+    Replaced,
+    /// The directory at the path changed behind the requests in ways not
+    /// worked out - too many names to compare (`LOOK_MAX`): a watch on
+    /// it hears OVERFLOWED, with the other changes, once they are on the
+    /// disk (j114-rest-1).
+    Overflowed,
 }
 
 /// One change a request made: what, to which path from the root, and -
@@ -70,6 +88,11 @@ fn message(code: u8, name: &str) -> Vec<u8> {
 /// The event a watch on `watched` (a directory, or a file) hears of
 /// `change`, if any: the message to send on its channel.
 pub fn event(watched: &str, directory: bool, change: &Change) -> Option<Vec<u8>> {
+    match change.what {
+        What::Replaced => return None,
+        What::Overflowed => return (directory && change.path == watched).then(|| alloc::vec![event::OVERFLOWED]),
+        _ => {}
+    }
     let to = change.to.as_deref();
     // What is watched, itself.
     if change.path == watched {
@@ -77,6 +100,7 @@ pub fn event(watched: &str, directory: bool, change: &Change) -> Option<Vec<u8>>
             What::Made => message(event::MADE, ""),
             What::Changed => message(event::CHANGED, ""),
             What::Removed => message(event::REMOVED, ""),
+            What::Replaced | What::Overflowed => return None,
             What::Renamed => {
                 let mut bytes = message(event::RENAMED, "");
                 bytes.push(0);
@@ -225,6 +249,143 @@ pub fn seen(view: &View, change: &Change) -> Option<Change> {
     }
 }
 
+/// The most names of one watched directory compared across a change made
+/// behind the requests (`Watchers::replaced`): a watch on a bigger one
+/// hears OVERFLOWED instead - anything may have changed, look again.
+pub const LOOK_MAX: usize = 1024;
+
+/// What a watch can see of one thing (j114-rest-1): enough to tell
+/// whether a request would have said it changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    kind: Kind,
+    size: u64,
+    stamp: u64,
+    time: u64,
+    owner: u32,
+    group: u32,
+    mode: u32,
+}
+
+/// `path` as a watch sees it; None if nothing is there.
+fn seen_at(store: &mut impl Store, path: &str) -> Option<Seen> {
+    match store.stat_all(path, false) {
+        Ok(all) => Some(Seen { kind: all.kind, size: all.size, stamp: all.stamp, time: all.time, owner: all.meta.owner, group: all.meta.group, mode: all.meta.mode }),
+        Err(Status::NotFound | Status::NotDirectory) => None,
+        // There, but not to be described (a file whose user's key is not
+        // loaded): its kind and size, which a stat would give.
+        Err(_) => store.stat(path).ok().map(|(kind, size)| Seen { kind, size, stamp: 0, time: 0, owner: 0, group: 0, mode: 0 }),
+    }
+}
+
+/// What one watched path looked like.
+#[derive(Debug)]
+struct Looked {
+    path: String,
+    /// Watched as a directory: its names looked at, if it is one.
+    directory: bool,
+    itself: Option<Seen>,
+    /// A directory's names, each as seen; None for a file, or for a
+    /// directory past LOOK_MAX names.
+    names: Option<BTreeMap<String, Seen>>,
+    too_many: bool,
+}
+
+fn look_at(store: &mut impl Store, path: &str, directory: bool) -> Looked {
+    let itself = seen_at(store, path);
+    let mut too_many = false;
+    let names = match &itself {
+        Some(seen) if directory && seen.kind == Kind::Directory => {
+            let mut listed: Vec<String> = Vec::new();
+            let _ = store.list(path, 0, &mut |name, _, _| {
+                listed.push(String::from(name));
+                too_many = listed.len() > LOOK_MAX;
+                !too_many
+            });
+            // The file service's own, at a tree's root: never told of.
+            listed.retain(|name| !(crate::nodes::holds_removed(path) && name == crate::nodes::REMOVED));
+            match too_many {
+                true => None,
+                false => Some(
+                    listed
+                        .into_iter()
+                        .filter_map(|name| {
+                            let full = if path.is_empty() { name.clone() } else { alloc::format!("{path}/{name}") };
+                            seen_at(store, &full).map(|seen| (name, seen))
+                        })
+                        .collect(),
+                ),
+            }
+        }
+        _ => None,
+    };
+    Looked { path: String::from(path), directory, itself, names, too_many }
+}
+
+/// What every watch could see before a change made behind the requests:
+/// each watched path once (`Watchers::look`).
+#[derive(Debug, Default)]
+pub struct Look {
+    looked: Vec<Looked>,
+}
+
+impl Look {
+    /// Whether there was nothing to look at: nobody watches.
+    pub fn is_empty(&self) -> bool {
+        self.looked.is_empty()
+    }
+}
+
+/// The changes between `before` and `after` of one watched path, as a
+/// request would have noted them, onto `out` (`replaced` puts them in
+/// order).
+fn differences(before: &Looked, after: &Looked, out: &mut Vec<Change>) {
+    let path = before.path.as_str();
+    let kind = |seen: &Option<Seen>| seen.as_ref().map(|seen| seen.kind);
+    // The path itself: made, removed, or another kind in its place.
+    let mut itself = Vec::new();
+    match (&before.itself, &after.itself) {
+        (None, Some(_)) => itself.push(Change::new(What::Made, path)),
+        (Some(_), None) => itself.push(Change::new(What::Removed, path)),
+        (Some(_), Some(_)) if kind(&before.itself) != kind(&after.itself) => {
+            itself.push(Change::new(What::Removed, path));
+            itself.push(Change::new(What::Made, path));
+        }
+        // A file's bytes, time or metadata (a directory's own are not
+        // what a watch on it hears of: its names are).
+        (Some(old), Some(new)) if old.kind != Kind::Directory && old != new => itself.push(Change::new(What::Changed, path)),
+        _ => {}
+    }
+    // Its names: none where it is no directory; not compared where it
+    // has too many, before or after (`replaced` says OVERFLOWED).
+    if before.too_many || after.too_many {
+        out.extend(itself);
+        return;
+    }
+    let empty = BTreeMap::new();
+    let mut names = Vec::new();
+    names_differ(path, before.names.as_ref().unwrap_or(&empty), after.names.as_ref().unwrap_or(&empty), &mut names);
+    out.extend(itself.into_iter().chain(names));
+}
+
+fn names_differ(path: &str, old: &BTreeMap<String, Seen>, new: &BTreeMap<String, Seen>, out: &mut Vec<Change>) {
+    let full = |name: &str| if path.is_empty() { String::from(name) } else { alloc::format!("{path}/{name}") };
+    for (name, seen) in old {
+        match new.get(name) {
+            None => out.push(Change::new(What::Removed, &full(name))),
+            Some(now) if now.kind != seen.kind => {
+                out.push(Change::new(What::Removed, &full(name)));
+                out.push(Change::new(What::Made, &full(name)));
+            }
+            Some(now) if now.kind != Kind::Directory && now != seen => out.push(Change::new(What::Changed, &full(name))),
+            Some(_) => {}
+        }
+    }
+    for name in new.keys().filter(|name| !old.contains_key(*name)) {
+        out.push(Change::new(What::Made, &full(name)));
+    }
+}
+
 /// The service's watches (J69). Each one's channel wakes the service
 /// when its client closes it (`bind`): the watch goes then, with its
 /// hold entry - not at the next change it would hear of, which on a
@@ -283,6 +444,70 @@ impl Watchers {
                 index += 1;
             }
         }
+    }
+
+    /// What every watch can see now (j114-rest-1), before a change made
+    /// behind the requests: each watched path once.
+    pub fn look(&self, store: &mut impl Store) -> Look {
+        let mut look = Look::default();
+        for watcher in &self.list {
+            match look.looked.iter_mut().find(|looked| looked.path == watcher.path) {
+                // A file's watch and a directory's on one path: the
+                // directory's look holds the file's.
+                Some(looked) if watcher.directory && !looked.directory => {
+                    *looked = look_at(store, &watcher.path, true);
+                }
+                Some(_) => {}
+                None => look.looked.push(look_at(store, &watcher.path, watcher.directory)),
+            }
+        }
+        look
+    }
+
+    /// After a change made behind the requests (a roll back, a clone made
+    /// or deleted): what every watch can see compared with `before`, and
+    /// the differences as the changes requests note - each once, in the
+    /// order found - for the caller to note with the request's
+    /// (`Nodes::note`), so that every watch is told once they are on the
+    /// disk, as of any change. A directory too big to compare, before or
+    /// after: what happened to it itself, and Overflowed - its watches
+    /// hear OVERFLOWED, a watch on it as a file its own change.
+    pub fn replaced(&self, store: &mut impl Store, before: Look) -> Vec<Change> {
+        let mut changes: Vec<Change> = Vec::new();
+        let mut overflowed: Vec<Change> = Vec::new();
+        for old in &before.looked {
+            let new = look_at(store, &old.path, old.directory);
+            if old.too_many || new.too_many {
+                overflowed.push(Change::new(What::Overflowed, &old.path));
+            }
+            let mut found = Vec::new();
+            differences(old, &new, &mut found);
+            for change in found {
+                if !changes.contains(&change) {
+                    changes.push(change);
+                }
+            }
+        }
+        // In the order requests could have made them, whichever watch
+        // found each: what was removed, the deepest first (a directory's
+        // names before it); what changed; what was made, the shallowest
+        // first (a directory before its names).
+        let depth = |change: &Change| crate::names(&change.path).count();
+        changes.sort_by(|a, b| {
+            let phase = |change: &Change| match change.what {
+                What::Removed => 0,
+                What::Made => 2,
+                _ => 1,
+            };
+            let order = |change: &Change| match change.what {
+                What::Removed => usize::MAX - depth(change),
+                _ => depth(change),
+            };
+            (phase(a), order(a), &a.path).cmp(&(phase(b), order(b), &b.path))
+        });
+        // OVERFLOWED last: a watch hears anything else first.
+        changes.extend(overflowed);
+        changes
     }
 
     /// Every watch told of `changes`, in order. A channel that is full
@@ -477,5 +702,184 @@ mod tests {
         channels.gone.push(2);
         watchers.tell(&[Change::new(What::Made, "d/f")], &mut channels);
         assert_eq!((watchers.len(), channels.held.clone()), (1, vec![1001]));
+    }
+
+    // ---- told of a roll back, a clone made or deleted (j114-rest-1) ------
+
+    fn disk(blocks: u32) -> crate::disk::DiskStore<taajfs::MemDevice> {
+        let mut device = taajfs::MemDevice::new(blocks);
+        taajfs::format_volume(&mut device, blocks).unwrap();
+        crate::disk::DiskStore::mount(device).unwrap()
+    }
+
+    fn watch_as(watchers: &mut Watchers, channels: &mut Pretend, channel: u64, path: &str, directory: bool) {
+        channels.held.push(channel + 1000);
+        watchers.add(Watcher { channel, path: String::from(path), directory, key: channel + 1000, overflowed: false, view: None }, channels);
+    }
+
+    fn heard(channels: &Pretend, channel: u64) -> Vec<(u8, String)> {
+        channels.sent.iter().filter(|(c, _)| *c == channel).map(|(_, bytes)| (bytes[0], String::from_utf8(bytes[1..].to_vec()).unwrap())).collect()
+    }
+
+    /// A roll back changes files no request named: each watch hears what
+    /// changed of what it watches - names made, removed, changed, of
+    /// another kind; a file itself; a directory that goes, its names
+    /// first - and nothing of what it does not (one level, as J69), and a
+    /// watch on a quiet directory nothing at all. Each change once.
+    #[test]
+    fn a_roll_back_is_told_as_the_changes_it_made() {
+        let mut s = disk(2048);
+        s.make_directory("d").unwrap();
+        s.make_directory("d/sub").unwrap();
+        s.make_directory("q").unwrap();
+        for (path, bytes) in [("d/same", &b"same"[..]), ("d/changed", b"before"), ("d/back", b"back"), ("d/kind", b"a file"), ("d/sub/deep", b"deep"), ("watched", b"before"), ("q/quiet", b"quiet")] {
+            s.write(path, 0, bytes).unwrap();
+        }
+        s.snapshot_take("s").unwrap();
+        // After it: what the roll back will undo.
+        s.write("d/changed", 0, b"after!").unwrap();
+        s.remove("d/back").unwrap();
+        s.write("d/new", 0, b"new").unwrap();
+        s.remove("d/kind").unwrap();
+        s.make_directory("d/kind").unwrap();
+        s.write("d/sub/deep", 0, b"DEEP").unwrap();
+        s.set_mode("watched", 0o600).unwrap();
+        s.make_directory("e").unwrap();
+        s.write("e/x", 0, b"x").unwrap();
+        let mut watchers = Watchers::new();
+        let mut channels = Pretend::default();
+        watch_as(&mut watchers, &mut channels, 1, "d", true);
+        watch_as(&mut watchers, &mut channels, 2, "watched", false);
+        watch_as(&mut watchers, &mut channels, 3, "e", true);
+        watch_as(&mut watchers, &mut channels, 4, "q", true);
+        watch_as(&mut watchers, &mut channels, 5, "", true);
+        watch_as(&mut watchers, &mut channels, 6, "d", true);
+        let look = watchers.look(&mut s);
+        assert_eq!(look.looked.len(), 5, "each path looked at once");
+        s.roll_back("s", None).unwrap();
+        let changes = watchers.replaced(&mut s, look);
+        assert!(channels.sent.is_empty(), "nothing told before the caller tells");
+        watchers.tell(&changes, &mut channels);
+        let d = [
+            (REMOVED, String::from("kind")),
+            (REMOVED, String::from("new")),
+            (CHANGED, String::from("changed")),
+            (MADE, String::from("back")),
+            (MADE, String::from("kind")),
+        ];
+        assert_eq!(heard(&channels, 1), d);
+        assert_eq!(heard(&channels, 6), d, "two watches on one path, each told");
+        assert_eq!(heard(&channels, 2), [(CHANGED, String::new())], "its mode went back");
+        assert_eq!(heard(&channels, 3), [(REMOVED, String::from("x")), (REMOVED, String::new())], "its names, then itself");
+        assert!(heard(&channels, 4).is_empty(), "nothing changed in q");
+        assert_eq!(heard(&channels, 5), [(REMOVED, String::from("e")), (CHANGED, String::from("watched"))]);
+        let mut unique = changes.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), changes.len());
+        assert!(!changes.iter().any(|c| c.path.starts_with("d/sub/")), "one level: {changes:?}");
+        // A directory that comes back: itself, then its names.
+        s.make_directory("e").unwrap();
+        s.write("e/y", 0, b"y").unwrap();
+        s.snapshot_take("with-e").unwrap();
+        s.remove("e/y").unwrap();
+        s.remove("e").unwrap();
+        let mut channels = Pretend::default();
+        let mut watchers = Watchers::new();
+        watch_as(&mut watchers, &mut channels, 3, "e", true);
+        let look = watchers.look(&mut s);
+        s.roll_back("with-e", None).unwrap();
+        let changes = watchers.replaced(&mut s, look);
+        watchers.tell(&changes, &mut channels);
+        assert_eq!(heard(&channels, 3), [(MADE, String::new()), (MADE, String::from("y"))], "itself, then its names");
+    }
+
+    /// A directory too big to compare: its watch hears OVERFLOWED at once
+    /// (anything may have changed), and the others their changes.
+    #[test]
+    fn a_directory_too_big_to_compare_is_told_overflowed() {
+        let mut s = disk(8192);
+        s.make_directory("big").unwrap();
+        s.hold();
+        for n in 0..=LOOK_MAX {
+            s.write(&alloc::format!("big/{n}"), 0, b"").unwrap();
+        }
+        s.commit_held().unwrap();
+        s.write("small", 0, b"before").unwrap();
+        s.snapshot_take("s").unwrap();
+        s.write("small", 0, b"after!").unwrap();
+        let mut watchers = Watchers::new();
+        let mut channels = Pretend::default();
+        watch_as(&mut watchers, &mut channels, 1, "big", true);
+        watch_as(&mut watchers, &mut channels, 2, "small", false);
+        let look = watchers.look(&mut s);
+        s.roll_back("s", None).unwrap();
+        let changes = watchers.replaced(&mut s, look);
+        assert!(channels.sent.is_empty(), "nothing told before the changes are on the disk, OVERFLOWED neither");
+        watchers.tell(&changes, &mut channels);
+        assert_eq!(heard(&channels, 1), [(OVERFLOWED, String::new())], "told with the others");
+        assert_eq!(heard(&channels, 2), [(CHANGED, String::new())]);
+        assert!(!watchers.list[0].overflowed, "told, not owed");
+    }
+
+    /// A file's watch and a directory's on one directory too big to
+    /// compare, which a roll back removes: each hears something - the
+    /// directory's OVERFLOWED and the removal, the file's the removal.
+    #[test]
+    fn every_watch_on_a_directory_too_big_hears_of_it() {
+        let mut s = disk(8192);
+        s.snapshot_take("s").unwrap();
+        s.make_directory("big").unwrap();
+        s.hold();
+        for n in 0..=LOOK_MAX {
+            s.write(&alloc::format!("big/{n}"), 0, b"").unwrap();
+        }
+        s.commit_held().unwrap();
+        let mut watchers = Watchers::new();
+        let mut channels = Pretend::default();
+        watch_as(&mut watchers, &mut channels, 1, "big", true);
+        watch_as(&mut watchers, &mut channels, 2, "big", false);
+        let look = watchers.look(&mut s);
+        s.roll_back("s", None).unwrap();
+        let changes = watchers.replaced(&mut s, look);
+        watchers.tell(&changes, &mut channels);
+        assert_eq!(heard(&channels, 1), [(REMOVED, String::new()), (OVERFLOWED, String::new())]);
+        assert_eq!(heard(&channels, 2), [(REMOVED, String::new())], "the file's watch is not left out");
+    }
+
+    /// A clone made and deleted: a watch on .clones hears it made and
+    /// removed; one in the clone hears its names go with it - not the
+    /// REMOVED its snapshot had, the file service's own in a clone too.
+    #[test]
+    fn a_clone_made_and_deleted_is_told() {
+        let mut s = disk(2048);
+        s.write("f", 0, b"f").unwrap();
+        s.make_directory(crate::nodes::REMOVED).unwrap();
+        s.write(&alloc::format!("{}/0", crate::nodes::REMOVED), 0, b"waits").unwrap();
+        s.snapshot_take("s").unwrap();
+        let mut watchers = Watchers::new();
+        let mut channels = Pretend::default();
+        watch_as(&mut watchers, &mut channels, 1, ".clones", true);
+        watch_as(&mut watchers, &mut channels, 2, ".clones/c", true);
+        let look = watchers.look(&mut s);
+        s.clone_make("s", "c").unwrap();
+        let changes = watchers.replaced(&mut s, look);
+        watchers.tell(&changes, &mut channels);
+        assert_eq!(heard(&channels, 1), [(MADE, String::from("c"))]);
+        assert_eq!(heard(&channels, 2), [(MADE, String::new()), (MADE, String::from("f"))]);
+        let mut channels = Pretend::default();
+        let look = watchers.look(&mut s);
+        s.clone_delete("c").unwrap();
+        let changes = watchers.replaced(&mut s, look);
+        watchers.tell(&changes, &mut channels);
+        assert_eq!(heard(&channels, 1), [(REMOVED, String::from("c"))]);
+        assert_eq!(heard(&channels, 2), [(REMOVED, String::from("f")), (REMOVED, String::new())]);
+    }
+
+    #[test]
+    fn replaced_is_never_told_as_it_is() {
+        let change = Change::new(What::Replaced, "");
+        assert_eq!(said("", true, change.clone()), None);
+        assert_eq!(said("d", true, Change::new(What::Replaced, "d/a")), None);
+        assert_eq!(said("d/a", false, Change::new(What::Replaced, "d/a")), None);
     }
 }

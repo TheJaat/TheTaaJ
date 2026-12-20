@@ -521,10 +521,10 @@ impl Store for Later<'_> {
         grow(blocks: Option<u32>) -> Result<(u32, u32), Status>;
         shrink(blocks: u32) -> Result<(u32, u32), Status>;
         snapshot_take(name: &str) -> Result<(), Status>;
-        snapshot_names() -> Result<Vec<String>, Status>;
+        snapshot_list() -> Result<Vec<(String, u64)>, Status>;
         snapshot_delete(name: &str) -> Result<(), Status>;
         clone_make(snapshot: &str, name: &str) -> Result<(), Status>;
-        clone_names() -> Result<Vec<String>, Status>;
+        clone_list() -> Result<Vec<(String, u64)>, Status>;
         clone_delete(name: &str) -> Result<(), Status>;
         roll_back(name: &str, keep: Option<&str>) -> Result<Option<String>, Status>;
     }
