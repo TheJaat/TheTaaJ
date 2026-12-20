@@ -239,4 +239,5 @@ grep -aE '"(cargo|rustc|rust-lld|build-script-build)" killed' "$WORK/log" && fai
 cmp -s "$WORK/kernel64" "$WORK/host-kernel64" \
     || fail "the kernel built on TheTaaJ is not the host's ($(wc -c < "$WORK/kernel64") and $(wc -c < "$WORK/host-kernel64") bytes; both in $WORK)"
 took=$(grep -aEo '^took [0-9.]+ s' "$WORK/build.txt" | head -1)
-echo "kernel-build: cargo on TheTaaJ built TheKernel's kernel64 ($(find "$ROOT/kernel/kernel64/src" -name '*.rs' | xargs cat | wc -l) lines, 7 crates) for $TARGET offline${took:+ (${took#took } s)}; the ELF is the host cargo's, byte for byte ($(wc -c < "$WORK/kernel64") bytes)"
+crates=$(grep -aoE 'rustc --crate-name [a-z0-9_]+' "$WORK/build.txt" | sort -u | grep -vc 'build_script_build')
+echo "kernel-build: cargo on TheTaaJ built TheKernel's kernel64 ($(find "$ROOT/kernel/kernel64/src" -name '*.rs' | xargs cat | wc -l) lines; $crates crates compiled) for $TARGET offline${took:+ in ${took#took }}; the ELF is the host cargo's, byte for byte ($(wc -c < "$WORK/kernel64") bytes)"
