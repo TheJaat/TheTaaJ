@@ -193,6 +193,72 @@ fn big_file(files: &Files) -> Result<(), (&'static str, FileError)> {
     Ok(())
 }
 
+/// j115-10: a file past a message read by `Files::read`, which asks no
+/// READ first to find links and goes on through the window it keeps -
+/// checked here on TaajFS, which has links (fscheck's store has none):
+/// every byte, by its own name, through a link to it, through a link to
+/// its directory, after a file grown past the first window; and a link
+/// to nothing still NotFound, one to itself still Link.
+fn reads_past_a_message(files: &Files) -> Result<(), (&'static str, FileError)> {
+    let wrong = |what| (what, FileError::Refused(taaj::files::Status::BadRequest));
+    let byte = |n: usize| (n * 7 + n / 251) as u8;
+    let same = |name: &str, length: usize| -> Result<bool, FileError> {
+        let mut at = 0;
+        let mut good = true;
+        let read = files.read(name, |piece| {
+            good &= piece.iter().enumerate().all(|(i, &b)| b == byte(at + i));
+            at += piece.len();
+        })?;
+        Ok(good && read == length as u64 && at == length)
+    };
+    files.make_directory("fsbench/past").map_err(|e| ("making fsbench/past", e))?;
+    for length in [40_000, 200_000] {
+        let data: Vec<u8> = (0..length).map(byte).collect();
+        files.write("fsbench/past/f", &data).map_err(|e| ("writing a file past a message", e))?;
+        if !same("fsbench/past/f", length).map_err(|e| ("reading it", e))? {
+            return Err(wrong("reading a file past a message: not its bytes"));
+        }
+        if length == 40_000 {
+            files.symlink("f", "fsbench/past/l").map_err(|e| ("making a link to it", e))?;
+            files.symlink("past", "fsbench/d").map_err(|e| ("making a link to its directory", e))?;
+        }
+        if !same("fsbench/past/l", length).map_err(|e| ("reading it through a link", e))? {
+            return Err(wrong("reading a file past a message through a link: not its bytes"));
+        }
+        if !same("fsbench/d/f", length).map_err(|e| ("reading it through a linked directory", e))? {
+            return Err(wrong("reading a file past a message through a linked directory: not its bytes"));
+        }
+        // read_into, which asks no READ first either: through both links.
+        for name in ["fsbench/past/l", "fsbench/d/f"] {
+            let memory = taaj::memory_create(length as u64).map_err(|e| ("an object to read into", FileError::Unreachable(e)))?;
+            let got = files.read_into(name, memory);
+            let bytes = taaj::memory_map(memory, false).map(|base| {
+                // SAFETY: the object is `length` bytes, mapped here to read.
+                let good = unsafe { core::slice::from_raw_parts(base, length) }.iter().enumerate().all(|(n, &b)| b == byte(n));
+                let _ = taaj::memory_unmap(base);
+                good
+            });
+            let _ = taaj::close(memory);
+            if got.map_err(|e| ("read_into through a link", e))? != length as u64 || bytes != Ok(true) {
+                return Err(wrong("read_into through a link: not its bytes"));
+            }
+        }
+    }
+    files.symlink("nothing", "fsbench/past/dangling").map_err(|e| ("making a link to nothing", e))?;
+    files.symlink("self", "fsbench/past/self").map_err(|e| ("making a link to itself", e))?;
+    if files.read("fsbench/past/dangling", |_| {}) != Err(FileError::Refused(taaj::files::Status::NotFound)) {
+        return Err(wrong("reading a link to nothing: not NotFound"));
+    }
+    if files.read("fsbench/past/self", |_| {}) != Err(FileError::Refused(taaj::files::Status::Link)) {
+        return Err(wrong("reading a link to itself: not Link"));
+    }
+    for name in ["fsbench/past/self", "fsbench/past/dangling", "fsbench/past/l", "fsbench/past/f", "fsbench/d", "fsbench/past"] {
+        files.remove(name).map_err(|e| ("removing fsbench/past", e))?;
+    }
+    println!("fsbench: reads past a message: 40000 and 200000 bytes, by name, through a link and a linked directory, every byte; read_into through both; a link to nothing and a loop refused");
+    Ok(())
+}
+
 fn many_names(files: &Files) -> Result<(), (&'static str, FileError)> {
     files.make_directory("fsbench/many").map_err(|e| ("making fsbench/many", e))?;
     let name = |n: usize| format!("fsbench/many/n{n:04}");
@@ -244,6 +310,7 @@ fn small_sized(files: &Files, size: usize, count: usize) -> Result<(), (&'static
     if total != (count * size) as u64 || sizes != total {
         return Err(("reading the small files back: not every byte came", FileError::Refused(taaj::files::Status::BadRequest)));
     }
+    let parts = read_parts(files, size, count, &name)?;
     // What a request costs apart from TaajFS: STAT of dev/null (the same
     // protocol, answered by `dev`, which looks nothing up on a disk), and
     // STAT on a file already open (`fs`, with no path to resolve).
@@ -270,7 +337,42 @@ fn small_sized(files: &Files, size: usize, count: usize) -> Result<(), (&'static
         "fsbench: small {size} B x {count}: a request's floor - STAT of dev/null {floor} us, STAT on an open file {} us each",
         mean(on_open, count)
     );
+    println!("fsbench: small {size} B x {count}: a read's parts - {parts}");
     Ok(())
+}
+
+/// J115 (j115-10): what a whole read of each file is made of, each part
+/// timed alone over the same files, so the read's mean can be taken
+/// apart: one READ from 0 (a message's worth), one READ from READ_MAX
+/// (the second message's worth; nothing for a file that fits one), a
+/// memory object of the file's size made, mapped, unmapped and closed
+/// (what a read past a message made each time), and the file read into
+/// an object of its size kept for all of them (`Files::read_into`: its
+/// READ_INTO, after the READ that `read_into` asks first).
+fn read_parts(files: &Files, size: usize, count: usize, name: &impl Fn(usize) -> String) -> Result<String, (&'static str, FileError)> {
+    let read_max = fileserver::protocol::READ_MAX as u64;
+    let first = timed(count, |n| files.read_from(&name(n), 0, |_| {}).map(|_| ())).map_err(|e| ("a READ from 0", e))?;
+    let second = timed(count, |n| files.read_from(&name(n), read_max, |_| {}).map(|_| ())).map_err(|e| ("a READ from READ_MAX", e))?;
+    let object = timed(count, |_| {
+        let memory = taaj::memory_create(size.max(1) as u64).map_err(FileError::Unreachable)?;
+        let mapped = taaj::memory_map(memory, false).map(|base| {
+            let _ = taaj::memory_unmap(base);
+        });
+        let _ = taaj::close(memory);
+        mapped.map_err(FileError::Unreachable)
+    })
+    .map_err(|e| ("an object made and mapped", e))?;
+    let kept = taaj::memory_create(size.max(1) as u64).map_err(|e| ("an object to read into", FileError::Unreachable(e)))?;
+    let into = timed(count, |n| files.read_into(&name(n), kept).map(|_| ()));
+    let _ = taaj::close(kept);
+    let into = into.map_err(|e| ("reading into an object", e))?;
+    Ok(format!(
+        "READ from 0 {} us, READ from READ_MAX {} us, an object made, mapped, unmapped, closed {} us, read_into a kept object {} us",
+        mean(first, count),
+        mean(second, count),
+        mean(object, count),
+        mean(into, count)
+    ))
 }
 
 /// TaajFS's own code, here, as `fs` runs it (built as every program
@@ -330,7 +432,7 @@ fn all(files: &Files) -> i64 {
     if let Err(error) = files.make_directory("fsbench") {
         return failed("making fsbench", error);
     }
-    for step in [small_files, small_files_together, big_file, many_names] {
+    for step in [small_files, small_files_together, big_file, reads_past_a_message, many_names] {
         if let Err((what, error)) = step(files) {
             return failed(what, error);
         }

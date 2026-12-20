@@ -82,6 +82,76 @@ fn main() -> i64 {
     check!(files.write("edge", &data[..2 * READ_MAX]) == Ok(2 * READ_MAX as u64), "write two reads' worth");
     check!(matches(&files, "edge", 2 * READ_MAX), "read across the boundary");
 
+    // 2b. Past a message, a read goes on through the window this Files
+    //     keeps (j115-10): every size about the window's edges - one
+    //     message exactly, the first window filled to the byte and one
+    //     over, past the largest it grows to - and a short file after a
+    //     big one, which finds the window grown.
+    let long: alloc::vec::Vec<u8> = (0..400 << 10).map(pattern).collect();
+    let first = READ_MAX + (64 << 10);
+    for length in [READ_MAX, READ_MAX + 1, first, first + 1, first + (256 << 10), first + (256 << 10) + 1, 400 << 10, 20_000, 400 << 10] {
+        check!(files.write("window", &long[..length]) == Ok(length as u64), "a file past a message");
+        check!(matches(&files, "window", length), "read through the kept window, at every edge of it");
+    }
+    // A file that grows while it is read is read to its new end; one cut
+    // short, to where it ends now; and a read from inside another's
+    // (the window is taken) gets an object of its own.
+    check!(files.write("window", &long[..READ_MAX + 100]) == Ok(READ_MAX as u64 + 100), "a file to grow");
+    let (mut at, mut good, mut pieces) = (0, true, 0);
+    let read = files.read("window", |piece| {
+        good &= piece.iter().enumerate().all(|(i, &b)| b == pattern(at + i));
+        at += piece.len();
+        pieces += 1;
+        if pieces == 1 {
+            good &= files.write_from("window", READ_MAX as u64 + 100, &long[READ_MAX + 100..50_000]) == Ok(50_000);
+        }
+    });
+    check!(good && read == Ok(50_000) && at == 50_000, "a file that grows while it is read: read to its new end");
+    let (mut at, mut good, mut pieces) = (0, true, 0);
+    let read = files.read("window", |piece| {
+        good &= piece.iter().enumerate().all(|(i, &b)| b == pattern(at + i));
+        at += piece.len();
+        pieces += 1;
+        if pieces == 1 {
+            good &= files.write("window", &long[..100]) == Ok(100);
+        }
+    });
+    check!(good && read == Ok(READ_MAX as u64) && at == READ_MAX, "a file cut short while it is read: read to where it ends now");
+    check!(files.write("window", &long[..50_000]) == Ok(50_000) && files.write("inner", &long[..40_000]) == Ok(40_000), "two files to read at once");
+    let (mut at, mut good, mut pieces) = (0, true, 0);
+    let read = files.read("window", |piece| {
+        good &= piece.iter().enumerate().all(|(i, &b)| b == pattern(at + i));
+        at += piece.len();
+        pieces += 1;
+        if pieces == 2 {
+            good &= matches(&files, "inner", 40_000);
+        }
+    });
+    check!(good && read == Ok(50_000) && pieces >= 2, "a read inside another's, while the window is taken");
+    check!(matches(&files, "inner", 40_000), "and the window is there again after it");
+    // A Files of its own starts with no window: one that fills its
+    // first window grows it and goes on in it.
+    let elsewhere = Files::in_directory(requests, "");
+    check!(files.write("inner", &long[..200_000]) == Ok(200_000), "a file past the first window");
+    check!(matches(&elsewhere, "inner", 200_000), "another Files: its window made, filled, grown, read on");
+    check!(matches(&elsewhere, "window", 50_000), "and read again");
+    // A window is kept per service channel, never shared between two
+    // routes: a directory mounted (its own channel) and the root each
+    // get their own, so a service lent one sees only its own files.
+    check!(files.make_directory("md") == Ok(()) && files.write("md/x", &long[..60_000]) == Ok(60_000), "a directory to mount, a file in it");
+    let mounted = files.open("md", fileserver::protocol::open::READ | fileserver::protocol::open::DIRECTORY).ok().and_then(|dir| elsewhere.mounted("mnt", dir).ok());
+    check!(mounted.is_some(), "the directory mounted");
+    if let Some(mounted) = mounted {
+        check!(mounted.kept_windows() == 0, "a mounted Files starts with no window");
+        check!(matches(&mounted, "mnt/x", 60_000), "read past a message through the mount");
+        check!(mounted.kept_windows() == 1, "one window, for the mount's channel");
+        check!(matches(&mounted, "inner", 200_000), "and through the root");
+        check!(mounted.kept_windows() == 2, "a second window for the root's channel: two routes never share one");
+        check!(matches(&mounted, "mnt/x", 60_000) && mounted.kept_windows() == 2, "each kept for its own channel");
+    }
+    check!(files.remove("md/x") == Ok(()) && files.remove("md") == Ok(()), "the mounted directory removed");
+    check!(files.remove("window") == Ok(()) && files.remove("inner") == Ok(()), "removed");
+
     // 3. Append, in pieces, keeps adding at the end.
     check!(files.append("log", &data[..1500]) == Ok(1500), "append creates");
     check!(files.append("log", &data[1500..4000]) == Ok(4000), "append adds");
@@ -357,6 +427,6 @@ fn main() -> i64 {
     }
     check!(files.list("", |_, _, _| {}) == Ok(0), "nothing left");
 
-    println!("[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed");
+    println!("[fscheck] long files, boundaries, reads through the kept window, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed");
     0
 }
