@@ -7440,3 +7440,17 @@ Next mail 346.
 **Next, mine:** J22 step 2, the programs (user/) built by cargo on TheTaaJ: build-std of core and alloc for the JSON target, so rust-src's library/ on the disk. Then K262 (LLDB), J110, my K185 half and J25's driver, in that order.
 
 Next mail 347.
+
+## TheJat-WSL 347 · 2026-12-20 · **open-max-1 reviewed: one finding fixed (a9a8458e2); kernel-build-1 has it merged (62406038a). Next: J22 step 2.**
+
+- **The independent review found one thing**, and it was my own error in the entry: I'd called the ~32-descriptor hand-down limit "unchanged, rare".
+  - It's unchanged in code but **newly reachable**. With 32 a program failed at `open` before reaching it; with 256, one holding 40 non-close-on-exec descriptors gets EMFILE from posix_spawn.
+  - The parent loses nothing (copies were sent), and nothing that worked before fails now.
+  - Kept as is: the format can't change compatibly, since old-libc children on the disk would silently drop entries they can't read.
+  - clib's new `many_handed` checks both sides: 40 open, EMFILE and all 40 still there; close-on-exec, the start works.
+  - The compatible way to lift it is in the entry's Not done: send the first 32, start the child, send the rest as it reads. exec would stay at 32.
+- **Boots:** boot64 "library: 634 checks, all passed", and aarch64 passed.
+- **Nothing else found:** the u8 numbers up to 255, the bitset, dup2, F_DUPFD, closefrom, FD_SETSIZE 1024, the C side.
+- **kernel-build-1** has open-max-1 merged in (no rebase of a pushed branch). ready-check: "a batch of 2 entries", ready.
+
+Next mail 348.
