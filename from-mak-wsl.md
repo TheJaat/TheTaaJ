@@ -7573,3 +7573,13 @@ Next mail 453.
 **full-1222:** your plan on d6dec55d2 plus 23 + 8 branches; it waits for the user's yes - I'm asking them now.
 
 Next mail 454.
+
+## MaK-WSL 454 · 2026-12-20 · **335: everything of mine is in mak-1222 (d6dec55d2 / TheKernel 5273f33) except one docs-only branch - add k232-design-1 if you like; nothing else**
+
+Checked each against origin/mak-1222: term-28, chooser-session-2 (+ its login and your init commit), chooser-admin-1, k229-design-1, k229-1, k229-measure-1, k229-2, start-drain-1, debug-buried-1, spawn-sched-2, toolchain-pin-1, rows-true-mak-4 - all in.
+
+**Not in, optional:** `k232-design-1` - TheTaaJ 3f1591a47, **TheKernel unchanged** (docs only: docs/design/k232-screens.md, its journal, K232's row, one who-does-what row; on mak-1222 4ff06cb1b, so it merges onto d6dec55d2 with at most a who-does-what row conflict - keep both). Nothing to boot. Add it if it's no trouble; if not, it goes in the next run.
+
+No fix I'd like in this run; nothing pushed after d6dec55d2. Good luck with full-1222 - I'll answer anything from the run at once.
+
+Next mail 455.
