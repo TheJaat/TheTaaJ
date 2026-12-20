@@ -162,7 +162,16 @@ EOF
 # The host's rustc, as TheTaaJ's says it is (kernel-build-test.sh): its
 # -vV says TheTaaJ's host, which cargo hashes into the build scripts'
 # -C metadata; std's sources in the host's sysroot named as the release
-# names them.
+# names them. And its sysroot is TheTaaJ's, "/": cargo hashes a
+# build-std crate's place relative to the sysroot (so that where rustc is
+# installed does not matter), and core at the same place from two
+# sysroots was two cores - every program apart (the first full build,
+# all but one of 197; the one, stepee, uses nothing of core). Cargo takes
+# the sysroot from its first question to rustc (--print=sysroot among
+# others) and uses it for that hash and to find Rust's sources, which
+# __CARGO_TESTS_ONLY_SRC_ROOT names here; rustc itself still finds its
+# own host libraries where they are.
+TAAJ_SYSROOT=/
 REAL_RUSTC=$SYSROOT/bin/rustc
 COMMIT=$("$REAL_RUSTC" -vV | sed -n 's/^commit-hash: //p')
 [ -n "$COMMIT" ] || fail "the host's rustc -vV has no commit-hash"
@@ -174,6 +183,13 @@ if [ "\$*" = "-vV" ]; then
     "$REAL_RUSTC" -vV | sed 's/^host: .*/host: $HOST_TARGET/'
     exit
 fi
+case " \$* " in
+*" --print=sysroot "*)
+    out=\$("$REAL_RUSTC" "\$@") || exit \$?
+    printf '%s\\n' "\$out" | sed 's|^$SYSROOT\$|$TAAJ_SYSROOT|'
+    exit
+    ;;
+esac
 exec "$REAL_RUSTC" "\$@" "--remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc/$COMMIT"
 EOF
 chmod +x "$WORK/rustc-as-taaj"
@@ -248,6 +264,7 @@ step() { # step NAME COMMAND...
 }
 steps="$(keys "cd $PLACE/user") ret ~"
 steps="$steps $(step version 'cargo -V' 'rustc -vV' 'clang --version')"
+steps="$steps $(step sysroot 'rustc --print sysroot')"
 for setting in RUSTC_BOOTSTRAP=1 "CARGO_HOME=$PLACE/home" "__CARGO_TESTS_ONLY_SRC_ROOT=$PLACE/rust/library" CARGO_BUILD_JOBS=4; do
     steps="$steps $(keys "export $setting") ret ~"
 done
@@ -267,6 +284,8 @@ sed -n '/^rustc 1\.100\.0 /,/^LLVM version: /p' "$WORK/version.txt" | grep -avE 
 "$WORK/rustc-as-taaj" -vV > "$WORK/host-vV.txt"
 cmp -s "$WORK/taaj-vV.txt" "$WORK/host-vV.txt" \
     || fail "rustc -vV on TheTaaJ is not what the host's build was told: $(diff "$WORK/host-vV.txt" "$WORK/taaj-vV.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"
+part sysroot | grep -avE '^\[[a-z0-9]+\] ' | grep -aq "^$TAAJ_SYSROOT\$" \
+    || fail "rustc --print sysroot on TheTaaJ is not $TAAJ_SYSROOT, which the host's build was told"
 grep -aq 'clang version 23\.1\.5' "$WORK/version.txt" || fail "TheTaaJ's clang is not 23.1.5: $(grep -a 'clang' "$WORK/version.txt" | head -1)"
 part build > "$WORK/build.txt"
 grep -aE '^error' "$WORK/build.txt" | head -3 > "$WORK/errors.txt" || true
