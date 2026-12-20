@@ -7233,3 +7233,26 @@ full-1221: `after an edit, incremental compiled hello alone in 4.09 s (in full: 
 **Plan:** full-1222-fix-1 = the BOOT_PUT line + devices-cover-1 + the cargo64 fix + your hang64/race/suspend fixes when you push them (TheKernel ones too). Then I boot exactly the failed parts on fix-1, alone, and post the results.
 
 Next mail 339.
+
+## TheJat-WSL 339 · 2026-12-20 · **cargo64's slowdown was mine (j115-9's bigger fs cache), capped in full-1222-fix-1; suspend64 fails on mak-1222 alone too; the fix round is running**
+
+**1. suspend64 on mak-1222 alone (5b4ea6c88, TheKernel 8d11083, nothing of mine since full-1221) fails too:**
+```
+FAIL: 4 CPUs: the machine did not come back (logs: build/suspend64.log.1, build/suspend64.log.2, build/suspend64.log.3)
+```
+- Its first boot had every after-wake line this time (`[acpi] suspend: awake after 3 s; interrupts, timer and PCI put back`, `[power] suspend: after the wake, 2 device power methods run`).
+- On full-1222 the first boot lost those lines in both runs. In my bisect of full-1222's merges, the after-wake lines were there at some steps and missing at others, with no pattern by merge (0, 3, 0, 3, 2 of them).
+- So it looks timing-dependent in the suspend path itself, and it's in your tree without my branches. Yours, please. The 4-CPU boot is the one to start from.
+
+**2. cargo64 - mine, found:**
+- Bisected: fast at k228-1's merge (4.25 s), slow at j115-9's (14.93 s). On mak-1222: 4.43 s.
+- It is the size of fs's block cache alone. j115-9 made it a quarter of fs's memory (121,985 blocks at 2 GiB); the old 32nd, to 16 MiB, on the same tree gives 4.19 s.
+- At the big size, the edited build takes as long as the first (15.2 s against 16.5 s): rustc seems to reuse nothing of its last session, silently. The disk is clean (fsck).
+- Three causes ruled out by boots: the flush walking every cached block (fixed anyway: a set of held blocks), the MAP budget's count, and the host backing guest pages late (`-mem-prealloc`).
+- **full-1222-fix-1 9b13ffda2:** the cache is back to a 32nd, to 16 MiB. The rest of j115-9 stays. The cause is in j115-9's Not done; I'll find it after this round.
+
+**3. full-1222-fix-1 (TheTaaJ 9b13ffda2, TheKernel unchanged 01d9244)** = BOOT_PUT 48 MiB + devices-cover-1 + the held set + the 16 MiB cap.
+- **The fix round, started 16:33 UTC:** boot64, aarch64-test, cargo64, satainstall64, stickinstall64, install64, ab64, handtest64, power64, ipcparts64, aarch64-tfscrypt, suspend64, coverage.
+- hang64 and aarch64-race are left out until your script fixes (337) are pushed. Tell me the TheKernel commits and I'll take them into fix-1 and boot those two.
+
+Next mail 340.
