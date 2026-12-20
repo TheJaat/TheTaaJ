@@ -228,6 +228,21 @@ fn reads_past_a_message(files: &Files) -> Result<(), (&'static str, FileError)> 
         if !same("fsbench/d/f", length).map_err(|e| ("reading it through a linked directory", e))? {
             return Err(wrong("reading a file past a message through a linked directory: not its bytes"));
         }
+        // read_into, which asks no READ first either: through both links.
+        for name in ["fsbench/past/l", "fsbench/d/f"] {
+            let memory = taaj::memory_create(length as u64).map_err(|e| ("an object to read into", FileError::Unreachable(e)))?;
+            let got = files.read_into(name, memory);
+            let bytes = taaj::memory_map(memory, false).map(|base| {
+                // SAFETY: the object is `length` bytes, mapped here to read.
+                let good = unsafe { core::slice::from_raw_parts(base, length) }.iter().enumerate().all(|(n, &b)| b == byte(n));
+                let _ = taaj::memory_unmap(base);
+                good
+            });
+            let _ = taaj::close(memory);
+            if got.map_err(|e| ("read_into through a link", e))? != length as u64 || bytes != Ok(true) {
+                return Err(wrong("read_into through a link: not its bytes"));
+            }
+        }
     }
     files.symlink("nothing", "fsbench/past/dangling").map_err(|e| ("making a link to nothing", e))?;
     files.symlink("self", "fsbench/past/self").map_err(|e| ("making a link to itself", e))?;
@@ -240,7 +255,7 @@ fn reads_past_a_message(files: &Files) -> Result<(), (&'static str, FileError)> 
     for name in ["fsbench/past/self", "fsbench/past/dangling", "fsbench/past/l", "fsbench/past/f", "fsbench/d", "fsbench/past"] {
         files.remove(name).map_err(|e| ("removing fsbench/past", e))?;
     }
-    println!("fsbench: reads past a message: 40000 and 200000 bytes, by name, through a link and a linked directory, every byte; a link to nothing and a loop refused");
+    println!("fsbench: reads past a message: 40000 and 200000 bytes, by name, through a link and a linked directory, every byte; read_into through both; a link to nothing and a loop refused");
     Ok(())
 }
 

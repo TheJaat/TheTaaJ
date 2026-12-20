@@ -556,16 +556,29 @@ impl Files {
     /// exchange (protocol::READ_INTO). The object is lent to the service
     /// for each: a duplicate goes, and the service closes it. Returns
     /// how many bytes were read - the file's size, if it fits.
+    ///
+    /// No READ is asked first to find symbolic links (j115-10): the
+    /// first READ_INTO meets one, is refused Link, and the path is
+    /// followed (`follow`) and asked again - the cost of a link paid
+    /// only by a path that has one.
     pub fn read_into(&self, name: &str, memory: Handle) -> Result<u64, FileError> {
-        let name = self.follow_if(name, protocol::READ)?;
-        let (channel, name, _) = self.route(&name);
         let size = crate::memory_size(memory).map_err(FileError::Unreachable)?;
+        let mut name = String::from(name);
+        let mut followed = false;
         let mut offset = 0u64;
         loop {
+            let (channel, sent, _) = self.route(&name);
             let lent = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
                 .map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
-            let n = exchange(channel, self.patience, Request::new(protocol::READ_INTO, &name, offset), &[lent], &mut reply)?;
+            let n = match exchange(channel, self.patience, Request::new(protocol::READ_INTO, &sent, offset), &[lent], &mut reply) {
+                Err(FileError::Refused(Status::Link)) if offset == 0 && !followed => {
+                    name = self.follow(&name)?;
+                    followed = true;
+                    continue;
+                }
+                answered => answered?,
+            };
             if n < 8 {
                 return Err(FileError::Refused(Status::BadRequest));
             }
