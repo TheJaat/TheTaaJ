@@ -58,7 +58,7 @@ use crate::format::{
     VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
-    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, Quota,
+    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, WIPE_OWED_FILE, Quota,
     FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_KEYS, VERSION_ENCRYPTED, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
 };
@@ -811,6 +811,20 @@ impl Trim {
     pub fn wipes(&self) -> bool {
         self.zeroes
     }
+}
+
+/// What `Volume::delete_wiped` did (k184-rest-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wiped {
+    /// Removed, and the free space written with zeroes: this many blocks.
+    /// No copy of the file's bytes is left on the device.
+    Blocks(u32),
+    /// Removed and the free space wiped, but a snapshot or another name
+    /// of the file still reaches its bytes: they stay until those go.
+    StillReached(u32),
+    /// Removed only, by design: an encrypted volume's free blocks hold
+    /// nothing but what its key sealed.
+    Sealed,
 }
 
 /// Whether an error says the disk holds something damaged - not a
@@ -3106,7 +3120,7 @@ impl<D: BlockDevice> Volume<D> {
                 Some(new) => self.entries(new)?.into_iter().filter(|e| e.inode != 0).collect(),
                 None => Vec::new(),
             };
-            let skip = |entry: &DirEntry| depth == 0 && [INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE].iter().any(|name| entry.is_named(name));
+            let skip = |entry: &DirEntry| depth == 0 && [INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE, WIPE_OWED_FILE].iter().any(|name| entry.is_named(name));
             for entry in after {
                 let old = before.remove(&entry.name);
                 if skip(&entry) {
@@ -3826,6 +3840,128 @@ impl<D: BlockDevice> Volume<D> {
         let mut wipe = self.wipe_start()?;
         while !self.trim_step(&mut wipe, u32::MAX)? {}
         Ok(wipe.told)
+    }
+
+    /// A key file removed and its bytes wiped (k184-rest-4, K184): for
+    /// key material only - a key taken into the key ring, a retired
+    /// user's key - since it writes over all the free space (`wipe`),
+    /// the one way to reach the older copies copy-on-write left.
+    ///
+    /// Crash-safe by a record: the record (`WIPE_OWED_FILE`) and the
+    /// removal go to the disk in one commit, or neither does (a failure
+    /// of either drops both). After a crash there is either the key file
+    /// still, whole, or the record, and `wipe_owed` (or its steps,
+    /// `wipe_owed_start`) wipes again. The record goes once the wipe is
+    /// done. Both it and the removal may take what a full volume keeps
+    /// for removals.
+    ///
+    /// What it did (`Wiped`): on an encrypted volume the removal only;
+    /// where a snapshot or another name of the file still reaches its
+    /// bytes, the wipe cannot reach them, and it says so. Refused inside
+    /// a clone: the record is the whole volume's. A caller holding
+    /// changes (J71) has those committed first, and still holds after.
+    pub fn delete_wiped(&mut self, path: &str) -> Result<Wiped> {
+        self.not_in_clone()?;
+        if self.encrypted() {
+            self.delete(path)?;
+            return Ok(Wiped::Sealed);
+        }
+        self.commit_held_first()?;
+        let was_holding = core::mem::replace(&mut self.holding, false);
+        let result = self.delete_wiped_now(path);
+        self.holding = was_holding;
+        result
+    }
+
+    fn delete_wiped_now(&mut self, path: &str) -> Result<Wiped> {
+        let other_names = self.metadata(path)?.links > 1;
+        let snapshots = match self.snapshots_dir(self.root())? {
+            Some(dir) => !self.entries(dir)?.is_empty(),
+            None => false,
+        };
+        self.hold();
+        let made = self
+            .spending(Spending::Removal, |v| v.change(|v| v.write_wipe_record(0)))
+            .and_then(|()| self.delete(path));
+        if let Err(error) = made {
+            // Neither the record alone nor the removal alone: the held
+            // tree is dropped, nothing committed.
+            if self.pending.is_some() && self.lost.is_none() {
+                self.lost = Some(Error::Corrupt("a wiped removal that failed".into()));
+            }
+            let _ = self.commit_held();
+            return Err(error);
+        }
+        self.commit_held()?;
+        let wiped = self.wipe_owed()?.unwrap_or(0);
+        Ok(if other_names || snapshots { Wiped::StillReached(wiped) } else { Wiped::Blocks(wiped) })
+    }
+
+    /// The record of a wipe owed, saying the block it has reached
+    /// (0: none yet), in the tree being changed.
+    fn write_wipe_record(&mut self, next: u32) -> Result<()> {
+        let entry = self.write_whole(WIPE_OWED_FILE, &next.to_le_bytes())?;
+        let root = self.rewrite_path_from(self.root(), &[], WIPE_OWED_FILE, Some(entry))?;
+        self.commit(root)
+    }
+
+    /// The wipe a crash left owed (`delete_wiped`'s record), done whole,
+    /// and the record removed: how many blocks were written with zeroes,
+    /// or none if no wipe was owed.
+    pub fn wipe_owed(&mut self) -> Result<Option<u32>> {
+        let Some(mut wipe) = self.wipe_owed_start()? else {
+            return Ok(None);
+        };
+        while !self.trim_step(&mut wipe, u32::MAX)? {}
+        self.wipe_owed_end()?;
+        Ok(Some(wipe.told))
+    }
+
+    /// The wipe owed begun, if one is (`delete_wiped`'s record), to be
+    /// stepped as a trim (`trim_step`) between other work - so a big
+    /// volume's mount need not wait for it - from where the record says
+    /// an earlier one reached (`wipe_owed_save`): a machine reset again
+    /// and again still gets to the end. `wipe_owed_end` once it is done.
+    pub fn wipe_owed_start(&mut self) -> Result<Option<Trim>> {
+        if self.encrypted() || self.clone.is_some() {
+            return Ok(None);
+        }
+        let Some(entry) = self.find_in(self.whole_root(), WIPE_OWED_FILE)? else {
+            return Ok(None);
+        };
+        let saved = self.read_whole(&entry)?;
+        let from = match saved.get(..4) {
+            Some(bytes) => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            None => 0,
+        };
+        let mut wipe = self.wipe_start()?;
+        wipe.next = wipe.next.max(from).min(self.sb.total_blocks);
+        Ok(Some(wipe))
+    }
+
+    /// How far the owed wipe `wipe` has come, kept in its record: the
+    /// blocks before it were free and written with zeroes after the
+    /// removal was committed, so a wipe begun again starts there. (A block
+    /// given out and freed since holds what was written after the key
+    /// was gone.)
+    pub fn wipe_owed_save(&mut self, wipe: &Trim) -> Result<()> {
+        let next = wipe.next;
+        self.spending(Spending::Removal, |v| v.change(|v| v.write_wipe_record(next)))
+    }
+
+    /// The owed wipe done: its record removed (as a removal: a full
+    /// volume does not keep wiping at every mount). Nothing to do if it is
+    /// gone already - a roll back to a snapshot from before it, say.
+    pub fn wipe_owed_end(&mut self) -> Result<()> {
+        if self.find_in(self.whole_root(), WIPE_OWED_FILE)?.is_none() {
+            return Ok(());
+        }
+        self.spending(Spending::Removal, |v| {
+            v.change(|v| {
+                let root = v.rewrite_path_from(v.root(), &[], WIPE_OWED_FILE, None)?;
+                v.commit(root)
+            })
+        })
     }
 
     /// Up to `budget` more of the volume's blocks looked at, and the free
@@ -5764,7 +5900,7 @@ impl<D: BlockDevice> Volume<D> {
         let firsts = self.descend_from(root, &dirs)?;
         let mut listed = Vec::new();
         for entry in self.entries(firsts[dirs.len()])? {
-            if dirs.is_empty() && [TABLE_NAME, INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE].iter().any(|name| entry.is_named(name)) {
+            if dirs.is_empty() && [TABLE_NAME, INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE, WIPE_OWED_FILE].iter().any(|name| entry.is_named(name)) {
                 continue;
             }
             let entry = self.resolve(root, entry)?;
@@ -14372,6 +14508,249 @@ mod tests {
                 break;
             }
         }
+    }
+
+    // ---- a key file removed and wiped (k184-rest-4) --------------------
+
+    #[test]
+    fn a_wiped_removal_leaves_no_copy_of_the_key_and_no_record() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        // Written twice, a note between: older copies in freed blocks.
+        v.put("disk.key", &KEY).unwrap();
+        v.put("note", b"between").unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        // Sealed key material bigger than a block: data blocks of its own.
+        let sealed = KEY.repeat(3 * BLOCK_SIZE / KEY.len());
+        v.put("user.sealed", &sealed).unwrap();
+        assert!(device_holds(&v.device, &KEY));
+        // A plain removal of the same leaves the bytes (on a copy).
+        let mut plain = mounted(&v.device);
+        plain.delete("user.sealed").unwrap();
+        plain.delete("disk.key").unwrap();
+        assert!(device_holds(&plain.device, &KEY), "a removal alone leaves the bytes");
+        assert!(matches!(v.delete_wiped("user.sealed").unwrap(), Wiped::Blocks(n) if n > 0));
+        assert!(matches!(v.delete_wiped("disk.key").unwrap(), Wiped::Blocks(n) if n > 0));
+        assert!(!device_holds(&v.device, &KEY), "no copy of the key on the raw device");
+        assert!(v.lookup("disk.key").is_err());
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none(), "the record is gone");
+        assert_eq!(v.wipe_owed().unwrap(), None, "nothing owed");
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(read(&mut v, "note"), b"between");
+        assert!(matches!(v.delete_wiped("disk.key"), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn a_power_cut_in_a_wiped_removal_leaves_the_key_file_or_a_wipe_owed() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        let base = v.into_device();
+        let mut owed_seen = false;
+        // Every cut up to the removal's commit and well past it, then one
+        // in 29: each wipe writes the whole free space, so every cut of it
+        // would take minutes.
+        let mut writes_allowed = 0;
+        loop {
+            writes_allowed += if writes_allowed < 96 { 1 } else { 29 };
+            let writes_allowed = writes_allowed - 1;
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.delete_wiped("disk.key").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1), "after {writes_allowed} writes");
+            // What the next mount's user does first.
+            owed_seen |= v.wipe_owed().unwrap().is_some();
+            if v.lookup("disk.key").is_ok() {
+                assert!(!done, "after {writes_allowed} writes");
+                assert_eq!(read(&mut v, "disk.key"), KEY, "the key file whole, to be removed again");
+            } else {
+                assert!(!device_holds(&v.device, &KEY), "removed, so wiped: after {writes_allowed} writes");
+            }
+            assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none());
+            let _ = clean(v);
+            if done {
+                break;
+            }
+        }
+        assert!(owed_seen, "some cut fell between the removal and the end of its wipe");
+    }
+
+    /// The volume filled until a change is refused as full: at what it
+    /// keeps for removals.
+    fn at_the_reserve() -> Volume<MemDevice> {
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.put("keep", b"kept").unwrap();
+        for (size, step) in [(64 * BLOCK_SIZE, "big"), (BLOCK_SIZE, "small")] {
+            for n in 0.. {
+                match v.put(&format!("{step}{n}"), &bytes(size, 5)) {
+                    Ok(()) => {}
+                    Err(Error::Full) => break,
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+        }
+        assert!(matches!(v.put("one-more", &bytes(BLOCK_SIZE, 6)), Err(Error::Full)));
+        v
+    }
+
+    #[test]
+    fn a_wiped_removal_at_the_reserve_removes_records_and_wipes() {
+        let mut v = at_the_reserve();
+        assert!(matches!(v.delete_wiped("disk.key").unwrap(), Wiped::Blocks(_)));
+        assert!(v.lookup("disk.key").is_err());
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none(), "the record removed, at the reserve too");
+        assert!(!device_holds(&v.device, &KEY));
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), b"kept");
+    }
+
+    #[test]
+    fn a_wiped_removal_that_fails_commits_neither_the_record_nor_the_removal() {
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/inside", b"x").unwrap();
+        let generation = v.superblock().generation;
+        // The record is made first; the removal then fails (not empty).
+        assert!(matches!(v.delete_wiped("d"), Err(Error::NotEmpty)));
+        assert_eq!(v.superblock().generation, generation, "nothing committed");
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none());
+        let mut v = clean(v);
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none(), "no record on the disk");
+        assert_eq!(read(&mut v, "d/inside"), b"x");
+        assert_eq!(read(&mut v, "disk.key"), KEY);
+    }
+
+    #[test]
+    fn a_wiped_removal_says_what_still_reaches_the_bytes() {
+        // Another name of the file.
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.link("disk.key", "again.key").unwrap();
+        assert!(matches!(v.delete_wiped("disk.key").unwrap(), Wiped::StillReached(_)));
+        assert_eq!(read(&mut v, "again.key"), KEY);
+        assert!(matches!(v.delete_wiped("again.key").unwrap(), Wiped::Blocks(_)));
+        assert!(!device_holds(&v.device, &KEY));
+        // A snapshot.
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.snapshot("s").unwrap();
+        assert!(matches!(v.delete_wiped("disk.key").unwrap(), Wiped::StillReached(_)));
+        assert!(device_holds(&v.device, &KEY), "the snapshot keeps it");
+        clean(v);
+    }
+
+    #[test]
+    fn a_wiped_removal_is_refused_inside_a_clone() {
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.snapshot("s").unwrap();
+        v.clone_snapshot("s", "c").unwrap();
+        let refused = v.in_clone("c", |v| v.delete_wiped("disk.key"));
+        assert!(matches!(refused, Err(Error::InClone(_))), "{refused:?}");
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none());
+        assert_eq!(v.in_clone("c", |v| Ok(read(v, "disk.key"))).unwrap(), KEY);
+        clean(v);
+    }
+
+    #[test]
+    fn a_wiped_removal_leaves_the_callers_changes_held() {
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.hold();
+        v.put("before", b"1").unwrap();
+        assert!(matches!(v.delete_wiped("disk.key").unwrap(), Wiped::Blocks(_)));
+        let generation = v.superblock().generation;
+        v.put("after", b"2").unwrap();
+        assert_eq!(v.superblock().generation, generation, "still held after it");
+        v.commit_held().unwrap();
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "before"), b"1");
+        assert_eq!(read(&mut v, "after"), b"2");
+    }
+
+    #[test]
+    fn an_owed_wipe_cut_short_starts_again_where_its_record_says() {
+        let mut v = checked();
+        v.put("keep", &bytes(40 * BLOCK_SIZE, 1)).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        // The removal and its record, committed: as a crash right after.
+        v.hold();
+        v.spending(Spending::Removal, |v| v.change(|v| v.write_wipe_record(0))).unwrap();
+        v.delete("disk.key").unwrap();
+        v.commit_held().unwrap();
+        let mut wipe = v.wipe_owed_start().unwrap().unwrap();
+        for _ in 0..3 {
+            assert!(!v.trim_step(&mut wipe, 16).unwrap());
+        }
+        v.wipe_owed_save(&wipe).unwrap();
+        let reached = wipe.next;
+        // Reset: begun again from where it reached, not the start.
+        let mut v = mounted(&v.into_device());
+        let mut wipe = v.wipe_owed_start().unwrap().unwrap();
+        assert_eq!(wipe.next, reached);
+        while !v.trim_step(&mut wipe, 16).unwrap() {}
+        v.wipe_owed_end().unwrap();
+        assert!(!device_holds(&v.device, &KEY), "the first part's zeroes and the rest's");
+        assert_eq!(v.wipe_owed().unwrap(), None);
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(40 * BLOCK_SIZE, 1));
+    }
+
+    #[test]
+    fn an_owed_wipe_at_the_reserve_still_removes_its_record() {
+        let mut v = at_the_reserve();
+        v.hold();
+        v.spending(Spending::Removal, |v| v.change(|v| v.write_wipe_record(0))).unwrap();
+        v.delete("disk.key").unwrap();
+        v.commit_held().unwrap();
+        let mut wipe = v.wipe_owed_start().unwrap().unwrap();
+        while !v.trim_step(&mut wipe, u32::MAX).unwrap() {}
+        // What the removal and the wipe's commit gave back, taken again
+        // (handed out and not written): exactly at what a change leaves.
+        while v.allocate().is_ok() {}
+        assert_eq!(v.free_blocks(), v.reserve(Spending::Change));
+        v.wipe_owed_end().unwrap();
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none(), "not wiped again at every mount");
+        assert!(!device_holds(&v.device, &KEY));
+        clean(v);
+    }
+
+    #[test]
+    fn an_owed_wipes_end_with_its_record_gone_already_changes_nothing() {
+        let mut v = checked();
+        v.put("keep", b"kept").unwrap();
+        let generation = v.superblock().generation;
+        v.wipe_owed_end().unwrap();
+        assert_eq!(v.superblock().generation, generation);
+        clean(v);
+    }
+
+    #[test]
+    fn the_wipe_record_is_hidden_from_a_listing() {
+        let mut v = checked();
+        v.put("disk.key", &KEY).unwrap();
+        v.hold();
+        v.delete("disk.key").unwrap();
+        v.change(|v| v.write_wipe_record(0)).unwrap();
+        v.commit_held().unwrap();
+        assert!(v.list().unwrap().is_empty(), "nothing a user made is left");
+        let mut v = clean(v);
+        assert!(device_holds(&v.device, &KEY), "a removal alone leaves the bytes");
+        assert!(v.wipe_owed().unwrap().unwrap() > 0);
+        assert!(!device_holds(&v.device, &KEY));
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none());
+        clean(v);
     }
 
     #[test]

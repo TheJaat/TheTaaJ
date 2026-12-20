@@ -1224,7 +1224,7 @@ pub fn serve_extra<'a, S: Store>(
         }
         // A scrub under way (J116) goes on while nothing else is asked:
         // the wait gives up at once, and a step is taken.
-        let wait = (service.scrub.is_some() || service.trim.is_some()).then(taaj::ticks);
+        let wait = (service.scrub.is_some() || service.trim.is_some() || service.store.owed_wipe()).then(taaj::ticks);
         // (The top of the loop is counted to the request before.)
         service.times.lap(TOP);
         if service.times.on && service.times.count + 1 >= TIMES_EVERY {
@@ -2040,10 +2040,22 @@ fn scrub_step<S: Store>(service: &mut Service<S>) {
     }
 }
 
+/// One step of a wipe owed since a crash (k184-rest-4), if one is under
+/// way: begun at the mount, from where its record says it reached, and
+/// stepped as a wipe asked for is, so requests are answered meanwhile.
+fn owed_wipe_step<S: Store>(service: &mut Service<S>) {
+    match service.store.owed_wipe_step(WIPE_BUDGET) {
+        None => {}
+        Some(Ok(blocks)) => println!("[{}] the wipe a key file's removal owed is done: {blocks} blocks written with zeroes", service.name),
+        Some(Err(status)) => println!("[{}] the wipe a key file's removal owed stopped: {}; again at the next mount", service.name, status.describe()),
+    }
+}
+
 /// One step of the trim under way, if there is one; its answer sent when
 /// it is done - or fails, with why.
 fn trim_step<S: Store>(service: &mut Service<S>) {
     let Some(trim) = service.trim.as_mut() else {
+        owed_wipe_step(service);
         return;
     };
     let began = taaj::monotonic_ns();

@@ -1442,6 +1442,16 @@ pub trait Store {
     fn wipe_start(&mut self) -> Result<(), Status> {
         Err(Status::NotSupported)
     }
+    /// Whether a wipe owed since a crash is under way (k184-rest-4,
+    /// taajfs's `delete_wiped` record), begun at the mount.
+    fn owed_wipe(&self) -> bool {
+        false
+    }
+    /// Up to `budget` more blocks of the owed wipe: once it is done (or
+    /// stopped), how many blocks were written with zeroes, else None.
+    fn owed_wipe_step(&mut self, _budget: u32) -> Option<Result<u32, Status>> {
+        None
+    }
     /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported
     /// where none are kept.
     fn quotas(&mut self, _owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
