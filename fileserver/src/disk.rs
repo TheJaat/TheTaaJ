@@ -25,12 +25,22 @@ use taajfs::{BlockDevice, Error, Volume};
 use crate::protocol::{self, Kind, Status};
 use crate::{names, valid_directory, valid_path, Store};
 
+/// How many steps of an owed wipe between saves of how far it came
+/// (k184-rest-4): with the service's 256 blocks a step, one commit for
+/// each 64 MiB.
+const OWED_SAVE_EVERY: u32 = 64;
+
 pub struct DiskStore<D: BlockDevice> {
     volume: Volume<D>,
     /// A scrub under way (J116).
     scrub: Option<taajfs::Scrub>,
     /// A whole-volume trim under way (fstools-1).
     trim: Option<taajfs::Trim>,
+    /// A wipe owed since a crash (k184-rest-4), under way, and how many
+    /// steps it has taken: its record says how far it came every
+    /// OWED_SAVE_EVERY of them.
+    owed: Option<taajfs::Trim>,
+    owed_steps: u32,
     /// Whether changes are refused for now (`rest_while`).
     resting: Option<fn() -> bool>,
     /// Per-user keys (K184, k184-3): how many sessions of each user hold
@@ -130,13 +140,15 @@ impl<D: BlockDevice> DiskStore<D> {
         // From the first change, as above.
         volume.set_record_raise(true);
         // A key file's removal whose wipe a crash cut short (k184-rest-4,
-        // `Volume::delete_wiped`'s record): wiped now, before anything
-        // else is written. Nothing is written when none is owed; a disk
-        // refusing writes keeps the record for the next mount.
-        let _ = volume.wipe_owed();
+        // `Volume::delete_wiped`'s record): begun now, from where its
+        // record says it reached, and stepped between requests
+        // (`owed_wipe_step`), so the service answers meanwhile. Nothing
+        // is written when none is owed; a disk refusing writes keeps the
+        // record for the next mount.
+        let owed = volume.wipe_owed_start().ok().flatten();
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        Ok(DiskStore { volume, scrub: None, trim: None, resting: None, sessions: alloc::collections::BTreeMap::new() })
+        Ok(DiskStore { volume, scrub: None, trim: None, owed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new() })
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -564,6 +576,34 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         Ok(())
     }
 
+    fn owed_wipe(&self) -> bool {
+        self.owed.is_some()
+    }
+
+    /// The owed wipe's next step: once done, its record removed and how
+    /// many blocks were written with zeroes. It stops if a step fails,
+    /// its record kept for the next mount; it waits while changes are
+    /// refused (`rest_while`).
+    fn owed_wipe_step(&mut self, budget: u32) -> Option<Result<u32, Status>> {
+        if self.resting.is_some_and(|resting| resting()) {
+            return None;
+        }
+        let mut wipe = self.owed.take()?;
+        match self.changed().map(|v| v.trim_step(&mut wipe, budget)) {
+            Err(status) => Some(Err(status)),
+            Ok(Err(error)) => Some(Err(status(error))),
+            Ok(Ok(false)) => {
+                self.owed_steps += 1;
+                if self.owed_steps % OWED_SAVE_EVERY == 0 {
+                    let _ = self.volume.wipe_owed_save(&wipe);
+                }
+                self.owed = Some(wipe);
+                None
+            }
+            Ok(Ok(true)) => Some(self.volume.wipe_owed_end().map(|()| wipe.told()).map_err(status)),
+        }
+    }
+
     /// The trim's next step; it is over, done or not, if the step fails.
     fn trim_step(&mut self, budget: u32) -> Result<Option<u64>, Status> {
         let Some(mut trim) = self.trim.take() else {
@@ -914,11 +954,29 @@ mod tests {
             device.writes_left = None;
             let cut_with_bytes = holds(&device);
             let mut store = DiskStore::mount(device).unwrap();
-            let mut kept = [0u8; 16];
-            let n = store.read("keep", 0, &mut kept).unwrap();
-            assert_eq!(&kept[..n], b"kept");
+            // The service answers while the owed wipe goes on in steps.
+            let mut steps = 0;
+            loop {
+                let mut kept = [0u8; 16];
+                let n = store.read("keep", 0, &mut kept).unwrap();
+                assert_eq!(&kept[..n], b"kept");
+                if !store.owed_wipe() {
+                    break;
+                }
+                steps += 1;
+                if let Some(done) = store.owed_wipe_step(16) {
+                    done.unwrap();
+                }
+            }
+            assert!(steps == 0 || steps > 2, "{steps} steps: in steps, not at once");
             let gone = store.metadata("disk.key").is_err();
             let device = store.into_device();
+            // Done: its record gone, so the next mount owes nothing.
+            let device = {
+                let again = DiskStore::mount(device).unwrap();
+                assert!(!again.owed_wipe(), "after {allowed} writes: owed again");
+                again.into_device()
+            };
             if gone {
                 owed += usize::from(cut_with_bytes);
                 assert!(!holds(&device), "removed, so wiped at the mount: after {allowed} writes");

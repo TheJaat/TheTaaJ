@@ -453,6 +453,14 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.wipe_start()
     }
 
+    fn owed_wipe(&self) -> bool {
+        self.base.owed_wipe()
+    }
+
+    fn owed_wipe_step(&mut self, budget: u32) -> Option<Result<u32, Status>> {
+        self.base.owed_wipe_step(budget)
+    }
+
     fn quotas(&mut self, owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, Status> {
         self.base.quotas(owner)
     }

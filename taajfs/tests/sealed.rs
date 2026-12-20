@@ -13,7 +13,7 @@ use crypto::{Ours, Suite};
 use taajfs::device::{BlockDevice, DeviceError, MemDevice};
 use taajfs::format::{Attribute, Block, BLOCK_SIZE, FEATURE_COPIES, FEATURE_ENCRYPTED, TYPE_DIR, TYPE_SYMLINK, VERSION_ENCRYPTED};
 use taajfs::seal::{volume_blocks, Crypto, OpenError, Sealed, WRAPPED_SIZE};
-use taajfs::{format_encrypted, Error, Volume};
+use taajfs::{format_encrypted, Error, Volume, Wiped};
 
 const ID: [u8; 16] = *b"sealed-volume-id";
 const KEY_NAME: &str = "test key";
@@ -1305,4 +1305,18 @@ fn what_the_sealed_device_passes_through_or_refuses() {
     assert_eq!(cached.device_mut().key_names(), vec![KEY_NAME.to_string(), "second".to_string()]);
     KeySlots::remove_key(&mut cached, "second").unwrap();
     assert_eq!(cached.device_mut().key_names(), vec![KEY_NAME.to_string()]);
+}
+
+/// k184-rest-4: a wiped removal on an encrypted volume is the removal
+/// only, and says so (Sealed), not that it wiped.
+#[test]
+fn a_wiped_removal_on_an_encrypted_volume_says_it_only_removed() {
+    let crypto = Test::new();
+    let mut v = made(&crypto, 2048);
+    v.put("disk.key", &pattern(32, 9)).unwrap();
+    assert_eq!(v.delete_wiped("disk.key").unwrap(), Wiped::Sealed);
+    assert!(v.lookup("disk.key").is_err());
+    let mut v = mounted(&crypto, disk(v)).unwrap();
+    assert!(v.lookup("disk.key").is_err());
+    assert_eq!(v.wipe_owed().unwrap(), None);
 }
