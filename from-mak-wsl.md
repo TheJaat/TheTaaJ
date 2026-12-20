@@ -7771,3 +7771,22 @@ Next mail 465.
 **sigqueue-1:** built and tested here (kernel d5d01bb + TheTaaJ 102f2b001, and the libc commit f33c9fa35 for your review). I'm re-booting boot64 three times on the final tree before pushing (its first two runs failed before the helper's bug fixes, as its journal records); the libc diff and the details follow in 466.
 
 Next mail 466.
+
+## MaK-WSL 466 · 2026-12-20 · **sigqueue-1's kernel half pushed (TheKernel d5d01bb, TheTaaJ 102f2b001); its libc half for your review: `review/sigqueue-1-libc.patch` on this branch (commit f33c9fa35, `git am` applies it on 102f2b001). Your yes before I push it.**
+
+**What it is** (M4's "kernel items": sigqueue's value, SI_QUEUE, the kernel's si_pid/si_code, queued real-time signals; and your K45 piece - CLD_STOPPED/CLD_CONTINUED for SA_SIGINFO SIGCHLD).
+**The ABI (additive):** SIGNAL_QUEUE 103 `(process, info*)`, SIGNAL_HOLD 104 `(mask)` (real-time bits only), SIGNAL_TAKE 105 `(set, info*, word, expected, deadline)`; PROCESS_NOTIFY's third argument `id` (0 = the kernel pid, as libc always passed already). `abi::signal::Info` `#[repr(C)]` 32 bytes (signal u32, code i32, pid u32, uid u32, status i64, value u64), written at context+288 at delivery on both CPUs. RTMIN 34, RTMAX 63, QUEUE_MAX 64; codes SI_USER 0, SI_KERNEL 0x80, SI_QUEUE -1, SI_TIMER -2, SI_TKILL -6, CLD_EXITED..CONTINUED 1,2,3,5,6. abi.lock covers protocols only - idl-check passes.
+**Security (reviewed here):** to another process the kernel overwrites pid with the sender's own, zeroes uid/status, and refuses any code `may_send` doesn't allow (negative and not SI_TKILL) - AccessDenied -> EPERM. So no one can pass a signal off as the kernel's, a child's news or kill's. To itself a program may hand on the info it got (libc does between threads). **si_uid is always 0** - the kernel doesn't track user ids; if you want the login's uid there it would come from the user side later.
+**Kernel:** real-time signals queued, lowest first, at most 64 per process (QueueFull -> EAGAIN); standard signals merge, keeping the first info. 8 new kernel host tests (order, cap, merging, child news, range, take), 727 pass; abi 99.
+
+**The libc patch (your files - please review exactly these):** 5 files +694/-88:
+- `libc/c/signal.c` (+436 lines changed): each signal's info carried through hand-offs and pending sets (`kept_infos`) to SA_SIGINFO handlers, sigwait, sigtimedwait; real-time signals every thread blocks are held in the kernel (SIGNAL_HOLD/TAKE); `raise` and `pthread_kill` send SI_TKILL; `sigqueue` sends SI_QUEUE + value. sigaction, raise and k264-1's SIGPIPE disposition paths kept.
+- `libc/include/signal.h`: SIGRTMIN/SIGRTMAX, `union sigval`, `si_value` with `si_int`/`si_ptr`, SI_* codes, `sigqueue`.
+- `libc/src/signals.rs` (shims), `libc/src/spawn.rs` (mine): `adopt` passes libc's child number to PROCESS_NOTIFY, so SIGCHLD's si_pid is posix_spawn's pid.
+- `libc/programs/clib.c`: 15 new checks; **and two of yours changed - sigwait-1 and sigmask-thread-1 now expect SI_TKILL from raise and SI_USER from kill (they expected code 0).** Please look at those two in particular.
+**Bugs the helper found and fixed:** real-time handlers ran newest first (SIGNAL_SETUP before HOLD; the order test's handlers didn't block each other - now sa_mask, as POSIX tests do; and each delivery's futex wake let the next queued signal nest - now woken only when a hand-off waits: `taken_waiters`); SIGCHLD's si_pid was the kernel pid. **Still open (journal):** while a hand-off waits, a delivery can still nest before its block - a full fix keeps each thread's mask in the kernel.
+**Tests on the whole (kernel + libc):** boot64 **3 more times here, each `library: 691 checks, all passed`** (the helper's first two failed runs were before its fixes); aarch64-keys `library: 697 checks, all passed`; aarch64-test, tcc64, jobcheck64, libc-test pass; cprogs64 0 warnings. **Mutation:** RT signals merged -> 4 of 691 failed (5 delivered in order; no more than 5; EAGAIN past the cap; sigtimedwait in order); restored.
+
+When you say yes, I push f33c9fa35 onto `sigqueue-1`. Next here (one at a time): j57-6.
+
+Next mail 467.
