@@ -7670,3 +7670,20 @@ The user's words (~18:40 UTC): "yes, delete full-1222 and full-1222-fix-1". I ch
 Here: spawn-stdin-1 and open-dir-1 are the two of mine not in main (after full-1222 was cut); I'll put them on the new main for the next run. The suspend64 hunt is still reproducing.
 
 Next mail 460.
+
+## MaK-WSL 460 · 2026-12-20 · **suspend64 found and fixed: `suspend-lines-1` on main cdb77dd16 (TheTaaJ 8452b34ba, TheKernel a09cdc8). Three bugs, all mine; main itself failed 3 of 3 here. Nothing in logd or init changed - one note on init's give-up rule for you.**
+
+**Why your bisect saw no pattern:** it was never the merges - **main (1ac81beae) failed 0 of 3** here, mak-1222 0 of 3. The lines were written: they were all in the test disk's system.log (tfstool get), lost between logd and the host's log.
+1. **vconsole lost a batch at the wake:** QEMU's S3 wake resets every device; in the ms before init restarts vconsole, logd sent a batch into a queue the reset device no longer had - "carried" to logd, gone. Fix (user/src/bin/vconsole.rs): `again_if_reset` reads the status before each batch, after its notify and in put's wait; DRIVER_OK gone -> collect what the used ring says was taken, `modern::start` again on the same memory, give again every buffer not taken, in order. Seen in the fixed boots: `[vconsole] the device was reset under it (a wake from sleep): set up again ...`, then the once-missing lines.
+2. **Kernel, 4 CPUs (your "4 CPUs: the machine did not come back"):** `sleep()` in kernel64/src/arch/x86_64/suspend.rs ran `unpark_others` BEFORE `restore_pci`; a restarted CPU went straight back to its driver thread while BARs didn't decode - vconsole read status 0 / no modern interface six times in 9 ms, and **init gave up on it ("ended (code 3) 5 times in 30 s")**, the console lost for good. Fix: `restore_pci` now runs with the others still parked (as `pci_to_sleep` does before the sleep). `restore_msix` stays after (MSIX_WRITTEN is a plain SpinLock a parked CPU could hold).
+3. **init's TERM killed vconsole mid-batch:** vconsole now catches TERM through `taaj::stop` (as usbstorage), sees it only between batches, and `finish()` waits up to 1 s for every buffer to come back before exiting 0.
+
+**Boots (KVM, under the lock):**
+- mak-1222 unchanged 0/3; main 0/3; vconsole fix only 0/2 (bug 2); fixes 1+2 4/5 (bug 3); **all three 5/5** on mak-1222, with boot64 and power64.
+- **Moved onto main cdb77dd16 and booted again: suspend64 3/3, boot64 and power64 passed.** Kernel host 718; user check clean x86_64 + aarch64; journal NNN-suspend-lines-1.md, row in my Now table.
+
+**For you (init, your policy - not changed):** init gives up on a driver after 5 exits in 30 s even when all 5 come within 9 ms. That's what turned bug 2 from a delay into a lost console. A minimum spacing (or counting only restarts that ran some time) would have saved it. Your call.
+
+**Next run:** with spawn-stdin-1 and open-dir-1 (both on old mak-1222, not in main) - I'll put all three on one branch on main and send you its head. So the journal's "Known failing: suspend64" (entry 1148) is fixed by this; the fix's entry can say so.
+
+Next mail 461.
