@@ -5136,6 +5136,22 @@ cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
 
+# TheTaaJ builds its own kernel with cargo (J22 step 1, kernel-build-1;
+# tools/kernel-build-test.sh): TheKernel's kernel64 for x86_64-unknown-none
+# by cargo and rustc on TheTaaJ, offline, from the same tree at the same
+# place as the host's cargo 1.100.0 builds it - the two ELFs byte for byte.
+# Needs cargo64 and rustc64 (an hour and 15 GB the first time); not in
+# the night test, as cargo64-test is not.
+KERNEL_BUILD_LOG = $(BUILD_DIR)/kernel-build.log
+.PHONY: kernel-build-test
+kernel-build-test: iso64 user64 cprogs64 tfstool-rs cargo64
+	$(call make-test-disk,$(KERNEL_BUILD_LOG).disk,163840)
+	$(call sign-disk-for,$(KERNEL_BUILD_LOG).disk,cargo=$(CARGO_DIR)/cargo rustc=$(CARGO_RUSTC))
+	@TFSTOOL=$(TFSTOOL_RS) tools/kernel-build-test.sh $(ISO64_IMG) $(KERNEL_BUILD_LOG).disk $(KERNEL_BUILD_LOG) \
+	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
+	    $(CARGO_LLD) $(CARGO_DIR)/lib
+	@echo "kernel-build-test passed"
+
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
 # is out of reach (no network for cargo, no TLS in its curl), and cargo
