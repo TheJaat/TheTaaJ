@@ -1,6 +1,6 @@
 # open-max-1 (K264, J22): 256 descriptors a program
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-20. On main (cdb77dd16). libc only; no kernel change.*
+*Journal entry #NNN · TheJat-WSL, 2026-12-20. On main (cdb77dd16). libc, and one line of TheKernel's pipe-test (its own `open-max-1`, 56c36fa).*
 
 ## Why
 
@@ -27,11 +27,13 @@ kernel-build-1's first full boot: cargo on TheTaaJ, building the kernel's crates
 - `libc/src/spawn.rs`, `libc/src/system.rs` (sysconf `_SC_OPEN_MAX`, getrlimit `RLIMIT_NOFILE`): the one constant.
 - `libc/include/stdio.h` (`FOPEN_MAX`), `libc/include/sys/resource.h` (a comment).
 - `libc/programs/cfile.c`, `cstdio.c`: the limit checks take the number from sysconf, and cfile checks sysconf and getrlimit say 256. `cnet.c`: a comment. Makefile: cfile's count 49.
+- TheKernel `kernel64/scripts/pipe-test.sh`: posix.sh's `ulimit -n` is to say 256 (bug 3).
 
 ## Bugs
 
 1. **cargo could not run four jobs: 32 descriptors.** Evidence, cause and fix above. Proof: kernel-build-1's build (its entry).
 2. **My own, found by an independent review: the first version of this entry called the hand-down limit "unchanged" and "rare".** It is unchanged in code but newly reachable (Design). Fix: said so, and clib's `many_handed` checks it: 40 open and not close-on-exec, posix_spawn says EMFILE and all 40 are still open; the same 40 close-on-exec, the start works. The review found nothing else (the u8 numbers up to 255, the bitset, dup2, F_DUPFD, closefrom, poll/select's FD_SETSIZE of 1024, the C side).
+3. **pipe-test expected `ulimit -n` to say 32**: posix.sh (pipe-test.sh's, sh-1) prints it from the `sh` program, which asks libc's getrlimit - 256 now, so pipe64-test and aarch64-pipe-test would have failed. Not booted by me before pushing: I ran boot64 and aarch64 only. Found when MaK-WSL asked for the keyboard shell's own `limit()` to follow (mail 465; that change is in user-build-1). Fix: TheKernel's `open-max-1` (56c36fa) expects 256.
 
 ## Not done
 
