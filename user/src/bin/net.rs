@@ -1308,8 +1308,28 @@ impl Service {
     }
 
     /// Stream `n`'s program has sent something - bytes to send, or "no
-    /// more" - or has gone.
+    /// more" - or has gone. Bytes up to MESSAGES_AT_ONCE messages
+    /// (net-drain-1), each only while the connection has room for a
+    /// whole one - the rule that makes a program wait for the network
+    /// (`watched`) holds for each, not only the first.
     fn stream(&mut self, n: usize, card: &mut [Nic], now: u64) {
+        for taken in 0..MESSAGES_AT_ONCE {
+            if taken > 0 {
+                let Some(stream) = self.streams[n].as_ref() else { return };
+                let room = self.stack.tcp(n).map_or(0, |connection| connection.writable());
+                // (Rings: the bytes are there, not in messages - a
+                // doorbell a turn is enough.)
+                let more = stream.ringed == Ringed::No && !stream.shut && room >= protocol::STREAM_DATA_MAX;
+                if !more || !waiting(stream.channel) {
+                    return;
+                }
+            }
+            self.stream_message(n, card, now);
+        }
+    }
+
+    /// One message of stream `n`'s, or its program's going.
+    fn stream_message(&mut self, n: usize, card: &mut [Nic], now: u64) {
         let Some(stream) = self.streams[n].as_mut() else { return };
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -1871,10 +1891,23 @@ impl Service {
         }
     }
 
-    /// Socket `n` has something: a datagram to send, or its program
-    /// has gone.
+    /// Socket `n` has something: datagrams to send, or its program
+    /// has gone. Up to MESSAGES_AT_ONCE of them, while more are there
+    /// (net-drain-1): one a turn left a fast program's queue to trickle
+    /// out after it, its port bound until the last.
     fn socket(&mut self, n: usize, card: &mut [Nic], now: u64) {
-        let Some(socket) = self.sockets[n] else { return };
+        for taken in 0..MESSAGES_AT_ONCE {
+            let Some(socket) = self.sockets[n] else { return };
+            // (The first is there: the port said so.)
+            if taken > 0 && !waiting(socket.channel) {
+                return;
+            }
+            self.socket_message(n, socket, card, now);
+        }
+    }
+
+    /// One message of socket `n`'s, or its program's going.
+    fn socket_message(&mut self, n: usize, socket: Socket, card: &mut [Nic], now: u64) {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         match taaj::receive(socket.channel, &mut message, &mut handles) {
@@ -1898,6 +1931,21 @@ impl Service {
             Err(_) => self.close_socket(n),
         }
     }
+}
+
+/// How many messages are taken from one socket's or stream's channel
+/// before anyone else gets a turn (net-drain-1), as FRAMES_AT_ONCE for
+/// the card: a few, so that a fast program's queue (CHANNEL_QUEUE_MAX,
+/// 32) is emptied in four turns, not 32 - and no more, so that a
+/// program sending all it can does not keep the others waiting. The
+/// port hands its channels out in turn, each re-armed after its turn,
+/// so each busy channel gets this many before any gets more.
+const MESSAGES_AT_ONCE: usize = 8;
+
+/// Whether a message (or the channel's closing) waits on `channel`: a
+/// receive would not wait.
+fn waiting(channel: Handle) -> bool {
+    matches!(taaj::poll(&[channel]), Ok(Some(_)))
 }
 
 /// Whether a program may bind or listen on port `asked` (K56): any
