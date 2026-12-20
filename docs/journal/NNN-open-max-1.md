@@ -15,7 +15,11 @@ kernel-build-1's first full boot: cargo on TheTaaJ, building the kernel's crates
   256 is the most the byte allows. A compile-time check in descriptors.rs ties the constant to both.
 - **The close-on-exec bits** were one `u32`, a bit per descriptor. Now they are `[u64; 4]`.
 - **One constant.** spawn.rs had its own `OPEN_MAX = 32`, sysconf said 32 and getrlimit `(32, 32)`. All now come from `descriptors::OPEN_MAX`. stdio.h's `FOPEN_MAX` (a C constant, so a number in the header) is 256 too: a stream is a descriptor, and stdio keeps no table of its own.
-- **Not changed: a child can be handed at most about 32 descriptors.** Its descriptors beyond 0, 1 and 2 go to it as messages on one channel, filled before it starts, and a channel holds 32 messages (`CHANNEL_QUEUE_MAX`). More fails cleanly, as before: posix_spawn says EMFILE (`descriptors_channel`). It is rare, since Rust's std and most programs open everything close-on-exec, and close-on-exec descriptors are not handed on.
+- **A child is still handed at most about 32 descriptors, and that is now reachable.** Its descriptors beyond 0, 1 and 2 go to it as messages on one channel, one each, filled before it starts, and a channel holds 32 messages (`CHANNEL_QUEUE_MAX`). With 32 descriptors a program could never reach that: it failed at `open` first. With 256 it can: a program holding 40 open, not close-on-exec, gets EMFILE from posix_spawn. The parent loses nothing (what was sent were copies), and no program that worked before fails now, but it is a new place for EMFILE. Left so because:
+  - the tools M4 needs don't meet it: Rust's std (cargo, rustc) opens everything close-on-exec, and make and the shell hold few descriptors;
+  - the format can't change compatibly. Programs on the disk are linked with older libcs, and an old child would drop entries it can't read (closing their handles) where today the parent gets an error.
+
+  clib checks both sides (below). The way to lift it is in Not done.
 
 ## What changed
 
@@ -27,10 +31,11 @@ kernel-build-1's first full boot: cargo on TheTaaJ, building the kernel's crates
 ## Bugs
 
 1. **cargo could not run four jobs: 32 descriptors.** Evidence, cause and fix above. Proof: kernel-build-1's build (its entry).
+2. **My own, found by an independent review: the first version of this entry called the hand-down limit "unchanged" and "rare".** It is unchanged in code but newly reachable (Design). Fix: said so, and clib's `many_handed` checks it: 40 open and not close-on-exec, posix_spawn says EMFILE and all 40 are still open; the same 40 close-on-exec, the start works. The review found nothing else (the u8 numbers up to 255, the bitset, dup2, F_DUPFD, closefrom, poll/select's FD_SETSIZE of 1024, the C side).
 
 ## Not done
 
-- More than about 32 descriptors handed to one child (the channel's queue, above). A second message kind holding several descriptors would lift it; nothing needs it now.
+- **More than about 32 descriptors handed to one child** (Design). A compatible way: posix_spawn sends the first 32, starts the child, and sends the rest as the child reads them. Its libc reads the channel until the parent closes its end, so an old libc works too. exec can't do that (the parent is the child by then), so it would stay at 32.
 
 ## Testing note
 
