@@ -55,7 +55,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use abi::{call, rights, Error};
-pub use allocator::{heap_free_blocks, heap_usage};
+pub use allocator::{heap_free_blocks, heap_from_swap, heap_regions, heap_swap_service, heap_usage};
 
 /// A handle: a number naming an entry in this process's handle table.
 pub type Handle = u64;
@@ -1531,6 +1531,13 @@ pub fn page_size() -> u64 {
 /// to the pager (`abi::pager::STORE`) before memory short takes it (E5).
 pub fn memory_paged(size: u64, channel: Handle, key: u64, swap: bool) -> Result<Handle, Error> {
     let flags = if swap { abi::pager::SWAP } else { 0 };
+    abi::decode(syscall5(call::MEMORY_PAGED, size, channel, key, flags, 0))
+}
+
+/// `memory_paged` with MEMORY_PAGED's flags as they are
+/// (`abi::pager::SWAP`, ...): InvalidArgument for a flag this kernel
+/// does not know.
+pub fn memory_paged_flags(size: u64, channel: Handle, key: u64, flags: u64) -> Result<Handle, Error> {
     abi::decode(syscall5(call::MEMORY_PAGED, size, channel, key, flags, 0))
 }
 

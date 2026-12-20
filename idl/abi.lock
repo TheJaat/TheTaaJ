@@ -530,3 +530,5 @@ keyring 6 WrapVolume 34 volume:bytes8 master:bytes8 &answer
 keyring 6 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
 keyring 6 WaitUnlocked 24 name:text8 &answer
 keyring 6 Answer reply status:u8 data:bytes
+swap 1 Heap 3 &answer &session
+swap 1 Piece 4 key:u64 size:u64 &answer &memory

@@ -48,3 +48,25 @@ What a request is answered: 0 OK, 1 FULL (the swap file has no room), 2 REFUSED;
 
 Handles, in order: memory.
 
+## Heap (request 3)
+
+A heap's session (K208): the asker's heap made of swap objects of its own. Answered Given with OK and `memory` the sending end of a pager channel of the asker's own (SEND only): it makes each piece of its heap itself - memory_paged with the SWAP flag, asking on that end - so the pages are counted against it, and registers each on `session` (Piece). The session lasts while `session`'s other end is open: closing it, or ending, gives every piece back.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 3 |
+
+Handles, in order: answer, session.
+
+## Piece (request 4)
+
+Sent on a heap's session, not on "swap": the piece `memory` (a swap object asking on the session's pager channel, with WRITE), `key` the key it was made with - one no other piece of the session has. Answered Given on `answer`: OK, its stretch of the file kept for it; FULL, no room (the asker uses other memory); REFUSED.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 4 |
+| 1 | key | u64 |
+| 9 | size | u64 |
+
+Handles, in order: answer, memory.
+

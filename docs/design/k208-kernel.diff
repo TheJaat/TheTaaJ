@@ -1,0 +1,300 @@
+diff --git a/abi/src/lib.rs b/abi/src/lib.rs
+index c7e743d..4f93db1 100644
+--- a/abi/src/lib.rs
++++ b/abi/src/lib.rs
+@@ -1081,6 +1081,12 @@ pub mod pager {
+     pub const STORE: u8 = 2;
+     /// MEMORY_PAGED's flag: a swap object.
+     pub const SWAP: u64 = 1;
++    /// MEMORY_PAGED's flag, with SWAP only (K208): a page never sent to
++    /// the pager in a STORE is zero-filled by the kernel at its first
++    /// touch, counted against the object's maker - no FILL is sent for
++    /// it. MEMORY_DISCARD of a writable mapping of one drops its pages,
++    /// zero again at their next touch. A heap made of swap.
++    pub const ZERO: u64 = 2;
+     /// A message's bytes before a STORE's page.
+     pub const HEADER: usize = 17;
+ 
+diff --git a/kernel64/src/ipc.rs b/kernel64/src/ipc.rs
+index 175e867..6ad928f 100644
+--- a/kernel64/src/ipc.rs
++++ b/kernel64/src/ipc.rs
+@@ -1533,7 +1533,9 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
+ 
+ /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
+ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
+-    if size == 0 || size > abi::MEMORY_MAX || flags & !abi::pager::SWAP != 0 {
++    let known = abi::pager::SWAP | abi::pager::ZERO;
++    // ZERO only with SWAP (K208): a clean object's pages are its pager's.
++    if size == 0 || size > abi::MEMORY_MAX || flags & !known != 0 || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0) {
+         return Err(Error::InvalidArgument);
+     }
+     let process = me()?;
+@@ -1545,7 +1547,7 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
+         return Err(Error::TooManyHandles);
+     }
+     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
+-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0).ok_or(Error::OutOfMemory)?;
++    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0).ok_or(Error::OutOfMemory)?;
+     // Its pages are counted against its maker as they arrive.
+     object.charged_to(Arc::clone(&process.account));
+     object.made_at(process.sched_priority());
+diff --git a/kernel64/src/memory_object.rs b/kernel64/src/memory_object.rs
+index dbe3ab4..938c6ab 100644
+--- a/kernel64/src/memory_object.rs
++++ b/kernel64/src/memory_object.rs
+@@ -46,6 +46,9 @@ use crate::threads::WaitQueue;
+ /// A page of a paged object (K88).
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub enum Page {
++    /// Not there, and never sent to the pager (a ZERO object's, K208):
++    /// zero-filled by the kernel at its first touch.
++    Fresh,
+     /// Not there; the pager not asked yet.
+     Missing,
+     /// Not there; the pager asked.
+@@ -56,6 +59,15 @@ pub enum Page {
+     Evicting(PhysAddr),
+ }
+ 
++/// Why a Fresh page could not be filled (K208).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum ZeroRefused {
++    /// The account is at its limit: the toucher is ended for it.
++    OverLimit,
++    /// No frame free: the toucher waits for memory, as for reserved memory.
++    NoFrame,
++}
++
+ /// A paged object's pages, and its pager (K88).
+ pub struct Paged {
+     size: u64,
+@@ -65,6 +77,8 @@ pub struct Paged {
+     key: u64,
+     /// A swap object (E5): pages written by programs, kept by the pager.
+     pub swap: bool,
++    /// Pages never stored are zero-filled here, not asked for (K208).
++    pub zero: bool,
+     /// Woken when a page arrives or an eviction ends.
+     pub changed: WaitQueue,
+     /// Where it is mapped: (process, start), for an eviction to take a
+@@ -130,7 +144,7 @@ impl Paged {
+             let mut pages = self.pages.lock();
+             let slot = &mut pages[n as usize];
+             match slot {
+-                Page::Missing | Page::Asked => {
++                Page::Fresh | Page::Missing | Page::Asked => {
+                     *slot = Page::Present(frame);
+                     true
+                 }
+@@ -159,6 +173,72 @@ impl Paged {
+         self.mapped.lock().iter().filter_map(|(process, start)| process.upgrade().map(|process| (process, *start))).collect()
+     }
+ 
++    /// A Fresh page made present, zeroed (K208), charged to `account`:
++    /// Ok if it is not Fresh any more, whoever made it so.
++    pub fn fill_zero(&self, n: u64, account: Option<&Arc<Account>>) -> Result<(), ZeroRefused> {
++        if self.page(n) != Page::Fresh {
++            return Ok(());
++        }
++        if account.is_some_and(|account| !account.charge(1)) {
++            return Err(ZeroRefused::OverLimit);
++        }
++        let Some(frame) = mm::with_frames(|frames| frames.allocate_for_program()) else {
++            if let Some(account) = account {
++                account.uncharge(1);
++            }
++            return Err(ZeroRefused::NoFrame);
++        };
++        // SAFETY: a fresh frame, through the direct map: zeroed, so that
++        // what its last owner left there does not leak.
++        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
++        let taken = {
++            let mut pages = self.pages.lock();
++            let fresh = pages.get(n as usize) == Some(&Page::Fresh);
++            if fresh {
++                pages[n as usize] = Page::Present(frame);
++            }
++            fresh
++        };
++        if !taken {
++            mm::with_frames(|frames| frames.free(frame));
++            if let Some(account) = account {
++                account.uncharge(1);
++            }
++        }
++        Ok(())
++    }
++
++    /// Starts dropping page `n` of a ZERO object for MEMORY_DISCARD
++    /// (K208): its frame if it is there (now Evicting, to be taken out of
++    /// every mapping and freed by `end_discard`). A page not there is
++    /// Fresh at once - its copy at the pager, if any, never asked for
++    /// again. A page the pager is asked for, or being evicted, stays.
++    pub fn begin_discard(&self, n: u64) -> Option<PhysAddr> {
++        let mut pages = self.pages.lock();
++        match pages.get(n as usize).copied() {
++            Some(Page::Present(frame)) => {
++                pages[n as usize] = Page::Evicting(frame);
++                Some(frame)
++            }
++            Some(Page::Missing) => {
++                pages[n as usize] = Page::Fresh;
++                None
++            }
++            _ => None,
++        }
++    }
++
++    /// Ends `begin_discard`: the page Fresh, its waiters woken.
++    pub fn end_discard(&self, n: u64) {
++        {
++            let mut pages = self.pages.lock();
++            if let Some(Page::Evicting(_)) = pages.get(n as usize) {
++                pages[n as usize] = Page::Fresh;
++            }
++        }
++        self.changed.wake_all();
++    }
++
+     /// Starts evicting page `n` if it is there: its frame, now Evicting.
+     pub fn begin_eviction(&self, n: u64) -> Option<PhysAddr> {
+         let mut pages = self.pages.lock();
+@@ -380,16 +460,17 @@ impl MemoryObject {
+     /// A paged object of `pages` pages, none there yet (K88): asked of
+     /// the pager through `pager` as they are touched. None if the list
+     /// of its pages has no room.
+-    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool) -> Option<MemoryObject> {
++    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool, zero: bool) -> Option<MemoryObject> {
+         let mut list = Vec::new();
+         list.try_reserve_exact(pages as usize).ok()?;
+-        list.resize(pages as usize, Page::Missing);
++        list.resize(pages as usize, if zero { Page::Fresh } else { Page::Missing });
+         let paged = Paged {
+             size: pages * PAGE_SIZE,
+             pages: IrqLock::new(list),
+             pager,
+             key,
+             swap,
++            zero,
+             changed: WaitQueue::new(),
+             mapped: IrqLock::new(Vec::new()),
+             hand: AtomicU64::new(0),
+diff --git a/kernel64/src/process.rs b/kernel64/src/process.rs
+index 6153f5e..580e892 100644
+--- a/kernel64/src/process.rs
++++ b/kernel64/src/process.rs
+@@ -1073,6 +1073,9 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
+ /// a chunk at a time, a fault in the range waiting meanwhile.
+ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
+     let process = current().ok_or(Error::InvalidArgument)?;
++    if let Some(done) = discard_paged(&process, start, length) {
++        return done;
++    }
+     let range = {
+         let mut mappings = begin_walk(&process, start, length)?;
+         // A big page only partly given back is split first (K91).
+@@ -1108,6 +1111,44 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
+     Ok(0)
+ }
+ 
++/// MEMORY_DISCARD in a writable mapping of a ZERO object (K208): each
++/// page there taken out of every mapping, as an eviction does, and its
++/// frame freed - Fresh again, zeroed at its next touch, its copy at the
++/// pager never asked for. None if the range is not in such a mapping.
++fn discard_paged(process: &Arc<Process>, start: u64, length: u64) -> Option<Result<u64, Error>> {
++    if !start.is_multiple_of(PAGE_SIZE) || !length.is_multiple_of(PAGE_SIZE) || length == 0 {
++        return None;
++    }
++    let (object, at) = {
++        let mappings = process.mappings.lock();
++        match mappings.find(start) {
++            Some((range, Mapping::Object(mapping)))
++                if mapping.writable && !mapping.private && mapping.object.pager().is_some_and(|paged| paged.zero) && start.checked_add(length).is_some_and(|end| end <= range.end) =>
++            {
++                (Arc::clone(&mapping.object), range.start)
++            }
++            _ => return None,
++        }
++    };
++    let paged = object.pager()?;
++    let mappings = paged.mappings();
++    let first = (start - at) / PAGE_SIZE;
++    let mut freed = 0;
++    for n in first..first + length / PAGE_SIZE {
++        let Some(frame) = paged.begin_discard(n) else { continue };
++        for (holder, mapped_at) in &mappings {
++            unmap_paged(holder, &object, *mapped_at, n, frame);
++        }
++        paged.end_discard(n);
++        mm::with_frames(|frames| frames.free(frame));
++        freed += 1;
++    }
++    if let Some(account) = object.account() {
++        account.uncharge(freed);
++    }
++    Some(Ok(0))
++}
++
+ /// Checks `start..start+length` (`reserved_range`) and marks it as being
+ /// walked in its reservation's record (K?-long-unmap), waiting first for
+ /// any walk already under way there. Returns with the mappings' lock
+@@ -1373,6 +1414,39 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
+                 None => {}
+             }
+         }
++        // Never stored (a ZERO object's, K208): zeroed here, counted
++        // against the object's maker, and mapped at the next look.
++        if paged.zero && paged.page(n) == crate::memory_object::Page::Fresh {
++            // Room first, if memory is short, as MEMORY_SUPPLY makes it
++            // (K89): a program touching its heap makes no system call,
++            // on whose way out reclaim would otherwise run - without
++            // this, 160 MiB touched on a 192 MiB machine ran it out of
++            // memory before a page was sent to swap. No lock is held.
++            crate::reclaim::make_room();
++            // Still short: the pages taken are on their way to their
++            // pager, whose channel takes only so many - a tick at a time
++            // for it, two seconds at most (then the frame is taken, or
++            // memory is out, as for reserved memory). Without the wait a
++            // program writing its heap outran swapd's writes: memd ended
++            // it with the machine out of memory, and the file service
++            // swapd writes through stood still for want of any.
++            let mut waited = 0;
++            while waited < 200 && crate::reclaim::short() {
++                if !crate::threads::sleep(1) {
++                    return Some(Fault::Filled); // a kill or a signal first
++                }
++                crate::reclaim::make_room();
++                waited += 1;
++            }
++            match paged.fill_zero(n, object.account()) {
++                Ok(()) => continue,
++                Err(crate::memory_object::ZeroRefused::OverLimit) => {
++                    let account = object.account();
++                    return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
++                }
++                Err(_) => return Some(Fault::NoMemory),
++            }
++        }
+         // Not there: the pager asked, and a wait until the page comes -
+         // or an eviction ends, or the page goes missing again, when it
+         // is asked for once more.
+diff --git a/kernel64/src/reclaim.rs b/kernel64/src/reclaim.rs
+index dbd40d2..f21f612 100644
+--- a/kernel64/src/reclaim.rs
++++ b/kernel64/src/reclaim.rs
+@@ -96,6 +96,14 @@ pub fn make_room() {
+     run();
+ }
+ 
++/// Whether memory is still short of what reclaim aims for, with paged
++/// objects there to take pages of (K208): a zero-filled first touch
++/// then waits for the pages sent to their pager rather than take the
++/// last frames.
++pub fn short() -> bool {
++    any_paged() && wanted() > 0
++}
++
+ /// Gives back up to `want` pages: clean ones first, then swap pages.
+ fn reclaim(want: usize) {
+     if RUNNING.swap(true, Ordering::Acquire) {

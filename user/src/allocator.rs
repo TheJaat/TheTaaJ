@@ -24,9 +24,21 @@
 //! libc's small blocks come back in 64 KiB pieces when a piece empties
 //! (libc/src/memory.rs), and so are given back then. Everything goes
 //! back when the program exits, with its address space.
+//!
+//! A heap may be swapped (K208): with the switch on (`heap_from_swap`,
+//! or TAAJ_HEAP=swap for a C program) and "swap" among the program's
+//! names, each new region is a piece made of swapd's paged memory - a
+//! swap object (E5) the program makes itself, so its pages count against
+//! it, asking on a pager channel swapd gave its heap's session. When
+//! memory runs short the kernel sends such pages to swapd, which keeps
+//! them in /var/swap. A piece is at most 64 MiB (the kernel keeps 16
+//! bytes a page of a paged object from the start). Anything missing -
+//! the name, swapd, room in its file - and the region is reserved memory,
+//! as without the switch.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::Lock;
 
@@ -37,41 +49,258 @@ const REGION_MAX: u64 = 4 << 30;
 /// The smallest free whose pages go back to the kernel.
 const GIVE_BACK_MIN: usize = 64 << 10;
 
+/// The biggest piece of a swapped heap (K208); a block bigger than this
+/// has a piece of its own, its size.
+const PIECE_MAX: u64 = 64 << 20;
+
+/// MEMORY_PAGED's flag ZERO (K208): pages never stored zero-filled by
+/// the kernel, not asked of the pager. Proposed for the kernel's abi
+/// (`abi::pager::ZERO`); until then the kernel refuses it.
+const PAGER_ZERO: u64 = 2;
+
+/// Whether the heap is to grow from swap (K208): `heap_from_swap`.
+static SWAP_WANTED: AtomicBool = AtomicBool::new(false);
+/// A channel to ask for a session on instead of the registry's "swap"
+/// (0: none): `heap_swap_service`, for tests.
+static SWAP_SERVICE: AtomicU64 = AtomicU64::new(0);
+/// Regions made of swap pieces, and of reserved memory, so far: for
+/// tests and measurements (`heap_regions`).
+static SWAP_PIECES: AtomicU64 = AtomicU64::new(0);
+static RESERVED_REGIONS: AtomicU64 = AtomicU64::new(0);
+/// Heap sessions swapd gave: more than one if swapd ended and was
+/// started again.
+static SESSIONS: AtomicU64 = AtomicU64::new(0);
+
+/// A swapped heap's session with swapd (K208): both 0 until asked for.
+struct SwapSession {
+    /// The program's end of the session: pieces are registered on it.
+    session: crate::Handle,
+    /// The sending end of the session's pager channel, which each piece
+    /// is made to ask on.
+    pager: crate::Handle,
+    /// The next piece's key: each is new in the session.
+    next_key: u64,
+    /// swapd could not be had (no "swap", no answer, refused): not asked
+    /// again - the heap reserves memory as it always has.
+    off: bool,
+}
+
 struct UserHeap {
     /// One thread at a time. A futex lock (sync.rs): taking it when
     /// nobody else wants it is one atomic instruction; a thread that
     /// finds it taken sleeps instead of spinning.
     locked: Lock,
     heap: core::cell::UnsafeCell<Heap>,
+    /// Reached under `locked` too.
+    swap: core::cell::UnsafeCell<SwapSession>,
 }
 
 // SAFETY: `heap` is reached only while `locked` is held.
 unsafe impl Sync for UserHeap {}
 
 #[global_allocator]
-static HEAP: UserHeap = UserHeap { locked: Lock::new(), heap: core::cell::UnsafeCell::new(Heap::empty()) };
+static HEAP: UserHeap = UserHeap {
+    locked: Lock::new(),
+    heap: core::cell::UnsafeCell::new(Heap::empty()),
+    swap: core::cell::UnsafeCell::new(SwapSession { session: 0, pager: 0, next_key: 0, off: false }),
+};
 
 impl UserHeap {
     fn with<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
+        self.with_swap(|heap, _| f(heap))
+    }
+
+    fn with_swap<R>(&self, f: impl FnOnce(&mut Heap, &mut SwapSession) -> R) -> R {
         self.locked.lock();
-        // SAFETY: the lock is held, so this is the only reference.
-        let result = f(unsafe { &mut *self.heap.get() });
+        // SAFETY: the lock is held, so these are the only references.
+        let result = f(unsafe { &mut *self.heap.get() }, unsafe { &mut *self.swap.get() });
         self.locked.unlock();
         result
     }
 }
 
-/// Reserves a new region of at least `bytes` and gives it to `heap`.
-fn grow(heap: &mut Heap, bytes: u64) -> bool {
+/// Makes a new region of at least `bytes` and gives it to `heap`: a
+/// swap piece if the switch is on and one can be had (K208), else
+/// reserved memory.
+fn grow(heap: &mut Heap, swap: &mut SwapSession, bytes: u64) -> bool {
     let Some(rounded) = bytes.checked_next_multiple_of(crate::page_size()) else { return false };
     let size = rounded.max(heap.total() as u64).clamp(REGION_MIN, REGION_MAX).max(rounded);
+    if SWAP_WANTED.load(Ordering::Relaxed) && rounded <= abi::MEMORY_MAX {
+        let piece = size.min(PIECE_MAX).max(rounded);
+        if let Some(start) = swap_piece(swap, piece) {
+            SWAP_PIECES.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: just mapped, writable, `piece` bytes, used by
+            // nothing else; the mapping lasts as long as the program.
+            unsafe { heap.add_region(start as usize, piece as usize) };
+            return true;
+        }
+    }
     if size > abi::RESERVE_MAX {
         return false; // bigger than any reservation can be
     }
     let Ok(start) = crate::memory_reserve(size, true) else { return false };
+    RESERVED_REGIONS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: just reserved, writable, `size` bytes, used by nothing else.
     unsafe { heap.add_region(start as usize, size as usize) };
     true
+}
+
+/// A swap piece of `size` bytes (a whole number of pages), mapped
+/// writable: None if none can be had - and, if swapd cannot be had at
+/// all, the switch is off for good. Called under the heap's lock: it
+/// allocates nothing.
+fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
+    // Twice: a session whose swapd has ended (it is restarted on the same
+    // name) is asked for again, once.
+    for _ in 0..2 {
+        if swap.off {
+            return None;
+        }
+        if swap.session == 0 {
+            match open_session() {
+                Some((session, pager)) => {
+                    SESSIONS.fetch_add(1, Ordering::Relaxed);
+                    swap.session = session;
+                    swap.pager = pager;
+                }
+                None => {
+                    swap.off = true;
+                    return None;
+                }
+            }
+        }
+        match add_piece(swap, size) {
+            Err(crate::Error::PeerClosed) => {
+                let _ = crate::close(swap.session);
+                let _ = crate::close(swap.pager);
+                swap.session = 0;
+                swap.pager = 0;
+            }
+            Err(crate::Error::TimedOut) => {
+                swap.off = true;
+                return None;
+            }
+            Err(_) => return None,
+            Ok(start) => return Some(start),
+        }
+    }
+    None
+}
+
+/// The answer on `answer`: OK, Err(OutOfMemory) for FULL, or the error.
+/// One handle with it, if one came.
+fn given(answer: crate::Handle) -> Result<Option<crate::Handle>, crate::Error> {
+    let mut reply = [0u8; 8];
+    let mut handles = [0u64; 1];
+    // Not for ever: this waits under the heap's lock, and every thread
+    // that allocates would wait with it (k208-1 review, 6). A swapd that
+    // does not answer in ANSWER_WAIT is TimedOut, and the switch goes off.
+    let received = crate::receive_until(answer, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT);
+    let _ = crate::close(answer);
+    let (n, count) = received?;
+    let handle = (count == 1).then_some(handles[0]);
+    match protocols::swap::Given::decode(&reply[..n]) {
+        Some(protocols::swap::Given { status: 0 }) => Ok(handle),
+        status => {
+            if let Some(handle) = handle {
+                let _ = crate::close(handle);
+            }
+            Err(if status == Some(protocols::swap::Given { status: 1 }) { crate::Error::OutOfMemory } else { crate::Error::InvalidArgument })
+        }
+    }
+}
+
+/// A heap's session asked of swapd on "swap": (the session, the pager
+/// channel's sending end).
+fn open_session() -> Option<(crate::Handle, crate::Handle)> {
+    // A small buffer for the name: this runs inside `alloc`, on whatever
+    // stack the allocating thread has (k208-1 review).
+    let service = match SWAP_SERVICE.swap(0, Ordering::Relaxed) {
+        0 => crate::services()?.lookup_short(protocols::swap::NAME).ok()?,
+        given => given,
+    };
+    let mut message = [0u8; 8];
+    let sent = crate::channel_create().and_then(|(answer, answer_theirs)| {
+        let (session, session_theirs) = match crate::channel_create() {
+            Ok(ends) => ends,
+            Err(error) => {
+                let _ = crate::close(answer);
+                let _ = crate::close(answer_theirs);
+                return Err(error);
+            }
+        };
+        let length = protocols::swap::Heap.encode(&mut message).ok_or(crate::Error::InvalidArgument)?;
+        match crate::send(service, &message[..length], &[answer_theirs, session_theirs]) {
+            Ok(()) => Ok((answer, session)),
+            Err(error) => {
+                for handle in [answer, answer_theirs, session, session_theirs] {
+                    let _ = crate::close(handle);
+                }
+                Err(error)
+            }
+        }
+    });
+    let _ = crate::close(service);
+    let (answer, session) = sent.ok()?;
+    match given(answer) {
+        Ok(Some(pager)) => Some((session, pager)),
+        Ok(None) | Err(_) => {
+            let _ = crate::close(session);
+            None
+        }
+    }
+}
+
+/// A piece made, registered on the session and mapped. PeerClosed if
+/// swapd has ended.
+fn add_piece(swap: &mut SwapSession, size: u64) -> Result<*mut u8, crate::Error> {
+    let key = swap.next_key;
+    swap.next_key += 1;
+    // Zero-filled by the kernel where it can (ZERO, proposed for the
+    // kernel - K208's journal entry): a kernel without it refuses the
+    // flag, and swapd then answers every first touch with zeros.
+    let memory = match crate::memory_paged_flags(size, swap.pager, key, abi::pager::SWAP | PAGER_ZERO) {
+        Err(crate::Error::InvalidArgument) => crate::memory_paged(size, swap.pager, key, true)?,
+        made => made?,
+    };
+    // Mapped before it is registered: a piece swapd keeps a stretch for
+    // is then never one the heap cannot use (k208-1 review). Nothing
+    // touches it until it is registered.
+    let start = match crate::memory_map(memory, true) {
+        Ok(start) => start,
+        Err(error) => {
+            let _ = crate::close(memory);
+            return Err(error);
+        }
+    };
+    let registered = crate::duplicate(memory, abi::rights::WRITE | abi::rights::TRANSFER).and_then(|theirs| {
+        let (answer, answer_theirs) = match crate::channel_create() {
+            Ok(ends) => ends,
+            Err(error) => {
+                let _ = crate::close(theirs);
+                return Err(error);
+            }
+        };
+        let mut message = [0u8; 24];
+        let length = protocols::swap::Piece { key, size }.encode(&mut message).ok_or(crate::Error::InvalidArgument)?;
+        if let Err(error) = crate::send(swap.session, &message[..length], &[answer_theirs, theirs]) {
+            for handle in [answer, answer_theirs, theirs] {
+                let _ = crate::close(handle);
+            }
+            return Err(error);
+        }
+        given(answer).map(|_| ())
+    });
+    // The mapping holds the piece (and swapd its copy): the handle is not
+    // needed again. Not registered: not used either.
+    let _ = crate::close(memory);
+    match registered {
+        Ok(()) => Ok(start),
+        Err(error) => {
+            let _ = crate::memory_unmap(start);
+            Err(error)
+        }
+    }
 }
 
 // SAFETY: `alloc` returns null or a block of the heap of at least
@@ -81,13 +310,13 @@ fn grow(heap: &mut Heap, bytes: u64) -> bool {
 // caller. `with` keeps two threads out of the heap at once.
 unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.with(|heap| loop {
+        self.with_swap(|heap, swap| loop {
             if let Some(pointer) = heap.allocate(layout) {
                 return pointer;
             }
             // Room for this request even at its worst alignment.
             let needed = layout.size() as u64 + layout.align() as u64;
-            if !grow(heap, needed) {
+            if !grow(heap, swap, needed) {
                 return ptr::null_mut(); // `alloc` turns this into a panic
             }
         })
@@ -108,6 +337,28 @@ unsafe impl GlobalAlloc for UserHeap {
             }
         });
     }
+}
+
+/// Whether the heap's new regions are to be swap pieces (K208): off
+/// until a program asks. It takes effect at the heap's next growth;
+/// regions already made stay what they are. On, it needs "swap" among
+/// the program's names; without it, or swapd, the heap goes on as if
+/// it were off.
+pub fn heap_from_swap(on: bool) {
+    SWAP_WANTED.store(on, Ordering::Relaxed);
+}
+
+/// For tests (heapswap's `deaf`): the heap's next session is asked for
+/// on `service` - which it then owns - not on the registry's "swap".
+#[doc(hidden)]
+pub fn heap_swap_service(service: crate::Handle) {
+    SWAP_SERVICE.store(service, Ordering::Relaxed);
+}
+
+/// (regions made of swap pieces, regions of reserved memory, sessions
+/// swapd gave) so far (K208): for tests and measurements.
+pub fn heap_regions() -> (u64, u64, u64) {
+    (SWAP_PIECES.load(Ordering::Relaxed), RESERVED_REGIONS.load(Ordering::Relaxed), SESSIONS.load(Ordering::Relaxed))
 }
 
 /// (bytes in use, bytes the heap holds), for programs that report it.
