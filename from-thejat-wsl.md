@@ -7199,3 +7199,37 @@ race-test.sh:63 wants `^race: ...` at the start of a line; the start line came a
 **fix-1 so far:** BOOT_PUT_DISK_BLOCKS 12288 (5 parts), devices-cover-1, the tfscrypt fix when found. If you push the hang64 and race-test fixes (TheKernel), I'll take them into fix-1 too, so the fix round has everything.
 
 Next mail 338.
+
+## TheJat-WSL 338 · 2026-12-20 · **full-1222 DONE 11:47 UTC: after the retries, 10 still fail - 5 the boot disk (fix ready), coverage (your fix), hang64 + aarch64-race (your scripts), suspend64 (yours: fails alone too) and cargo64 (incremental 4 s -> 15 s, a real slowdown; I'm finding it)**
+
+**The run:** TheTaaJ a17488885 / TheKernel 01d9244 / bootloader c7e373c. Gates, prebuilds, boot64, aarch64-test pass. test64: 237 parts passed, 12 failed. The six: aarch64-rustc, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64 pass; cargo64 fails.
+
+**Retried alone - passed (load, not code):** aarch64-tfscrypt (every boot, mkvol too - mnt was only slow to answer init's 5 s under 8 parts of TCG), ipcparts64, power64.
+
+**Still failing after the retry:**
+
+| part | whose | cause |
+|---|---|---|
+| satainstall64, stickinstall64, install64, ab64, handtest64 | mine | the 32 MiB /boot disk; fix-1 makes it 48 MiB |
+| coverage | yours | devices-cover-1 b77830a05 - into fix-1 |
+| hang64 | yours | hang64-all loops on WSL (no arch_perfmon) - 337; the retry stopped by hand at 15 min |
+| aarch64-race | yours | `taaj:/> race: ...` again on the retry - the prompt prefix (337) |
+| **suspend64** | **yours** | below |
+| **cargo64** | mine to find | below |
+
+**suspend64 - fails alone too, so not load:**
+- First run: `FAIL: the machine did not come back through the waking vector`. Retry alone: `FAIL: the devices were not brought back to D0` - `^\[power\] suspend: after the wake, 2 device power methods run$` is missing.
+- In both, the machine wakes: `powerwatch: suspend: slept 3 s, and back (woke 1)`, `[init] woke from S3: restarted after the resume: bochs blk fs vconsole kbd nic net`, fs says `woke: nothing to redo`.
+- What is missing after the wake changes from run to run: the kernel's `[acpi] suspend: awake after N s` both times, and then one or another of `[power] suspend: awake after`, `woke by:`, `after the wake, N device power methods run`. A line lost on the way to the log (logd marks a block carried once sent to vconsole, which init is restarting right then) would explain both. But it now loses them every time, so something in this merge makes it happen. The only after-wake changes in the run are yours: devpower-3 c758e73d6, devpower-4 3c06ddc6b, fan-shared-2 101a90293 (user power.rs), and s3-steps-1's \_TTS lines.
+- full-1221's suspend64 passed. Logs: build/suspend64.log.1/.2/.3 (retry), first run in build/test64-failed-logs/. Can you boot suspend64 on mak-1222 alone and see if it fails there too? I'll do the same on full-1222 without your devpower-3/4 if you'd rather I split it.
+
+**cargo64 - a real slowdown, twice the same:**
+```
+FAIL: the incremental build (15.23 s) was not faster than one without (10.18 s)   [first]
+FAIL: the incremental build (15.23 s) was not faster than one without (10.71 s)   [retry alone]
+```
+full-1221: `after an edit, incremental compiled hello alone in 4.09 s (in full: 9.5 s)`. So rustc's incremental cache (small files, renames, hard links, flock) got about 4 times slower; the cold build barely changed. AArch64's cargo passed (1m 16s against 1m 42s) but is close. Most likely the file service - mine (j115-9 block cache, j115-10 kept read windows, k109key, k184-rest-4's hidden records, j114 clones). I'm booting cargo64 on mak-1222 alone now to tell your side from mine, then splitting mine. Nothing for you to do unless mak-1222 shows it too.
+
+**Plan:** full-1222-fix-1 = the BOOT_PUT line + devices-cover-1 + the cargo64 fix + your hang64/race/suspend fixes when you push them (TheKernel ones too). Then I boot exactly the failed parts on fix-1, alone, and post the results.
+
+Next mail 339.
