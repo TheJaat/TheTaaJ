@@ -914,6 +914,9 @@ DISK_PROGRAMS += displayescape
 DISK_PROGRAMS += raceescape
 # K106: signed programs, checked from a program.
 DISK_PROGRAMS += signcheck
+# devsign (K106's rest, k106-dev-1): signs the programs a user built,
+# ~/bin/signed, through the session's own key ring.
+DISK_PROGRAMS += devsign
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
 # What the system is and runs on (K227): its release, build, CPU,
@@ -1002,6 +1005,16 @@ define sign-run-disk
 	@$(PKGTOOL) sign-bin $(1).signed --key $(SIGNING_KEY).seed $$(tac $(1).tosign | awk -F/ '!seen[$$NF]++') > /dev/null
 	@$(TFSTOOL_RS) rm $(1) bin/signed > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/signed $(1).signed > /dev/null && rm -f $(1).signed
 	@echo "$(1): $$(sort -u $(1).tosign | awk -F/ '{print $$NF}' | sort -u | wc -l) programs in /bin/signed, signed by $(SIGNING_KEY).pub"
+endef
+# sign-disk-for DISK NAME=FILE... (k106-rest-1): a test's own programs,
+# which it or its script puts in DISK's /bin as NAME after the disk is
+# made, signed into /bin/signed with the disk's other programs. The list
+# names a program by its size and SHA-256, so the same bytes put there
+# later by the script are signed as well as those make put there. NAME
+# is a link to FILE in DISK.as, since sign-bin takes a file's own name.
+define sign-disk-for
+	@mkdir -p $(1).as && for pair in $(2); do [ -f "$${pair#*=}" ] || { echo "FAIL: no $${pair#*=} to sign for $(1) (build it first)" >&2; exit 1; }; ln -sfn "$$(realpath "$${pair#*=}")" "$(1).as/$${pair%%=*}" && echo "$(1).as/$${pair%%=*}" >> $(1).tosign || exit 1; done
+	$(call sign-run-disk,$(1))
 endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS] [APPS] [MKFS]: APPS (some of APP_PROGRAMS) go on too, MKFS is more
 # options for mkfs (make-test-disk); the programs are those
@@ -1096,10 +1109,11 @@ define make-test-disk-from
 	@# which signed the packages above - and /bin/signed, every program
 	@# just put in /bin, its size and SHA-256, signed by it. A program the
 	@# list does not name runs with no names.
-	@$(TFSTOOL_RS) mkdir $(1) packages > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) packages/trusted > /dev/null 2>&1; true
-	@$(TFSTOOL_RS) put $(1) packages/trusted/build.pub $(SIGNING_KEY).pub > /dev/null
-	@$(PKGTOOL) sign-bin $(1).signed --key $(SIGNING_KEY).seed $(addprefix $(2)/,$(DISK_PROGRAMS) $(5)) $(addprefix $(3)/,$(C_PROGRAMS)) > /dev/null
-	@$(TFSTOOL_RS) put $(1) bin/signed $(1).signed > /dev/null && rm -f $(1).signed
+	@# k106-rest-1: through sign-run-disk, the one signing step, from
+	@# DISK.tosign, so that a test's own programs put later (sign-disk-for)
+	@# are signed into the same list.
+	@printf '%s\n' $(addprefix $(2)/,$(DISK_PROGRAMS) $(5)) $(addprefix $(3)/,$(C_PROGRAMS)) > $(1).tosign
+	$(call sign-run-disk,$(1))
 	@head -c 300 $(2)/primes > $(1).broken && $(TFSTOOL_RS) put $(1) broken $(1).broken > /dev/null
 	@seq 300 | sed 's/.*/line & of 300/' > $(1).long && $(TFSTOOL_RS) put $(1) long $(1).long > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) docs > /dev/null && printf 'Read me, from the host\n' > $(1).readme \
@@ -2227,6 +2241,7 @@ suspend64-test: iso64 cprogs64 tfstool-rs
 	@# Boot 3 (4 CPUs, suspend-2) runs threadcheck after the wake: not one
 	@# of DISK_PROGRAMS, so put in /bin here, as the run disk has it.
 	@$(call put-program,$(SUSPEND64_LOG).disk,threadcheck,$(USER_BIN)/threadcheck)
+	$(call sign-disk-for,$(SUSPEND64_LOG).disk,threadcheck=$(USER_BIN)/threadcheck)
 	@$(KERNEL64_DIR)/scripts/suspend-test.sh $(ISO64_IMG) $(SUSPEND64_LOG).disk $(SUSPEND64_LOG) $(CURDIR)/tools/fake-ssdt.py $(CURDIR)/tools/fake-wdat.py
 	@echo "suspend64-test passed"
 
@@ -2280,6 +2295,7 @@ debugserver64-test: iso64 cprogs64 tfstool-rs
 	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_BIN)/debugee.o
 	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
 	@$(call put-program,$(DEBUGSERVER64_LOG).disk,debugee,$(C_BIN)/debugee)
+	$(call sign-disk-for,$(DEBUGSERVER64_LOG).disk,debugee=$(C_BIN)/debugee)
 	@$(KERNEL64_DIR)/scripts/debugserver-test.sh $(ISO64_IMG) $(DEBUGSERVER64_LOG).disk $(DEBUGSERVER64_LOG) $(C_BIN)/debugee
 	@echo "debugserver64-test passed"
 
@@ -2298,6 +2314,7 @@ lldb64-test: iso64 cprogs64 tfstool-rs
 	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_BIN)/debugee.o
 	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
 	@$(call put-program,$(LLDB64_LOG).disk,debugee,$(C_BIN)/debugee)
+	$(call sign-disk-for,$(LLDB64_LOG).disk,debugee=$(C_BIN)/debugee)
 	@$(KERNEL64_DIR)/scripts/lldb-test.sh x86_64 $(ISO64_IMG) $(LLDB64_LOG).disk $(LLDB64_LOG) $(C_BIN)/debugee
 	@echo "lldb64-test passed"
 endif
@@ -3838,6 +3855,7 @@ rusthello-aarch64: rust-std cprogs-aarch64 cxx-aarch64
 
 std64-test: iso64 cprogs64 tfstool-rs rusthello64
 	$(call make-test-disk,$(STD64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	$(call sign-disk-for,$(STD64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-x86_64)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/std-test.sh x86_64 $(ISO64_IMG) $(STD64_LOG).disk $(STD64_LOG) $(RUST_STD_DIR)/rusthello-x86_64
 	@echo "std64-test passed"
 
@@ -3845,6 +3863,7 @@ aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthell
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
+	$(call sign-disk-for,$(STD_A64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-aarch64)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/std-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STD_A64_LOG).disk $(STD_A64_LOG) $(RUST_STD_DIR)/rusthello-aarch64
 	@echo "aarch64-std-test passed"
 else
@@ -4335,6 +4354,18 @@ tfscrypt64-test: iso64 cprogs64 tfstool-rs
 	@sh tools/tfscrypt-test.sh x86_64 $(ISO64_IMG) $(TFSCRYPT64_LOG).disk $(TFSCRYPT64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
 	@echo "tfscrypt64-test passed"
 
+# Programs a user builds (K106's rest, k106-dev-1): a developer key in
+# bob's own ring, trusted by an administrator for him alone; devsign's
+# list and the shell's grant (tools/devkeys-test.sh: two boots). On the
+# PC only, as every log-in test (users64, user-keys64, crypt-root64):
+# AArch64's serial typer has no long wait for a log-in's prompts.
+DEVKEYS64_LOG = $(BUILD_DIR)/devkeys64.log
+.PHONY: devkeys64-test
+devkeys64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DEVKEYS64_LOG).disk)
+	@sh tools/devkeys-test.sh $(ISO64_IMG) $(DEVKEYS64_LOG).disk $(DEVKEYS64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "devkeys64-test passed"
+
 aarch64-tfscrypt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -4400,6 +4431,7 @@ ifeq ($(HAVE_CC),yes)
 	$(call make-test-disk,$(FSTOOLS64_LOG).disk)
 	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/cquota.c -o $(C_BIN)/cquota.o
 	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/cquota.o $(LIBC_A) -o $(C_BIN)/cquota
+	$(call sign-disk-for,$(FSTOOLS64_LOG).disk,cquota=$(C_BIN)/cquota)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fstools-test.sh $(ISO64_IMG) $(FSTOOLS64_LOG).disk $(FSTOOLS64_LOG) $(C_BIN)/cquota
 	@echo "fstools64-test passed"
 else
@@ -4959,6 +4991,7 @@ endif
 
 cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	$(call make-test-disk,$(CARGO64_LOG).disk,163840)
+	$(call sign-disk-for,$(CARGO64_LOG).disk,cargo=$(CARGO_DIR)/cargo rustc=$(CARGO_RUSTC))
 	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append STD_STAMP=$(CARGO_STD)/x86_64-unknown-taaj/libstd-stamp \
 	    $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
 	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
@@ -4988,6 +5021,7 @@ aarch64-cargo-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(CARGO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),163840)
+	$(call sign-disk-for,$(CARGO_A64_LOG).disk,cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64))
 	@ARCH=aarch64 SPEED=$(CARGO_A64_SPEED) TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append \
 	    STD_STAMP=$(CARGO_STD)/aarch64-unknown-taaj/libstd-stamp \
 	    $(KERNEL64_DIR)/scripts/cargo-test.sh $(KERNEL_A64_IMAGE) $(CARGO_A64_LOG).disk $(CARGO_A64_LOG) \
@@ -6000,6 +6034,7 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_A64_BIN)/debugee.o
 	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugee.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugee
 	@$(call put-program,$(LLDB_A64_LOG).disk,debugee,$(C_A64_BIN)/debugee)
+	$(call sign-disk-for,$(LLDB_A64_LOG).disk,debugee=$(C_A64_BIN)/debugee)
 	@$(KERNEL64_DIR)/scripts/lldb-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLDB_A64_LOG).disk $(LLDB_A64_LOG) $(C_A64_BIN)/debugee
 	@echo "aarch64-lldb-test passed"
 else
@@ -6258,6 +6293,7 @@ ifeq ($(HAVE_A64),yes)
 	@tools/build-rustc.sh check-libs aarch64
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(RUSTC_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),98304)
+	$(call sign-disk-for,$(RUSTC_A64_LOG).disk,rustc=$(RUSTC_TAAJ_A64))
 	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(KERNEL_A64_IMAGE) $(RUSTC_A64_LOG).disk $(RUSTC_A64_LOG) $(RUSTC_TAAJ_A64)
 	@echo "aarch64-rustc-test passed"
 else
@@ -6269,6 +6305,7 @@ endif
 rustc64-test: iso64 cprogs64 tfstool-rs rustc64
 	@tools/build-rustc.sh check-libs
 	$(call make-test-disk,$(RUSTC64_LOG).disk,98304)
+	$(call sign-disk-for,$(RUSTC64_LOG).disk,rustc=$(RUSTC_TAAJ))
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(ISO64_IMG) $(RUSTC64_LOG).disk $(RUSTC64_LOG) $(RUSTC_TAAJ)
 	@echo "rustc64-test passed"
 

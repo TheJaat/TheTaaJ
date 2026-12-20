@@ -1,0 +1,5 @@
+# devsign (K106's rest): signs the programs a user built - it reads ~/bin
+# and writes ~/bin/signed, and signs through the session's own key ring.
+# Never keyring.admin: a developer key is a user's own.
+uses files
+uses keyring

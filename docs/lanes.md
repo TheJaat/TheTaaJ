@@ -281,7 +281,7 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98
 
 | Item | Wave | Note |
 |---|---|---|
-| K106 | 2 | Signed programs: built (entries 851, 889, 892, 909). Left: the test scripts' own disks, programs a user builds, a release key (K107, K250) |
+| K106 | 2 | Signed programs: built (entries 851, 889, 892, 909); programs a user builds in `k106-dev-1` (unmerged). Left: a release key (K107, K250) |
 | J99 | 2 | The package service, as packagefs - **first** (the user, 2026-12-08), on TheJat-WSL: `pkgfs-1`. The shell's view of `/system` (programs in `/system/bin`, their manifests) is a small `shell.rs` change for MaK-WSL |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K185 | 3 | SSH (after `network`'s K37 and K182) |
