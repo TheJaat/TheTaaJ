@@ -30,16 +30,22 @@
              .define("RECV_TYPE_ARG2", "void*")
              .define("RECV_TYPE_ARG3", "size_t")
              .define("RECV_TYPE_ARG4", "int")
-@@ -420,6 +424,14 @@
+@@ -420,6 +424,20 @@
              .define("SIZEOF_INT", "4")
              .define("SIZEOF_SHORT", "2");
  
 +        // TheTaaJ (ports/cargo): no Unix sockets there (socketpair and
-+        // AF_UNIX fail).
++        // AF_UNIX fail). A multi handle wakes itself through a pipe
++        // there (cargo-curl-1): with neither a pipe nor socketpair,
++        // curl made a TCP connection to 127.0.0.1 for it, which a
++        // program without the network cannot, and curl_multi_init gave
++        // NULL - curl's crate then panicked.
 +        if !target.contains("-taaj") {
 +            cfg.define("HAVE_SOCKETPAIR", None)
 +                .define("HAVE_SYS_UN_H", None)
 +                .define("USE_UNIX_SOCKETS", None);
++        } else {
++            cfg.define("HAVE_PIPE", None).define("HAVE_PIPE2", None);
 +        }
 +
          if target.contains("-apple-") {

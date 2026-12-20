@@ -4934,6 +4934,16 @@ cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
 
+# cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
+# a project naming a crates.io dependency, no source replacement; crates.io
+# is out of reach (no network for cargo, no TLS in its curl), and cargo
+# must say so and end - no panic (curl_multi_init gave NULL before).
+CARGO64_NOMIRROR_LOG = $(BUILD_DIR)/cargo64-nomirror.log
+cargo64-nomirror-test: iso64 cprogs64 tfstool-rs cargo64
+	$(call make-test-disk,$(CARGO64_NOMIRROR_LOG).disk,32768)
+	@TFSTOOL=$(TFSTOOL_RS) tools/cargo-nomirror-test.sh $(ISO64_IMG) $(CARGO64_NOMIRROR_LOG).disk $(CARGO64_NOMIRROR_LOG) $(CARGO_DIR)/cargo
+	@echo "cargo64-nomirror-test passed"
+
 # cargo for AArch64 TheTaaJ (rustc-aarch64-1), from the same release, with
 # rustc for AArch64 (make rustc-aarch64) and lld for AArch64 TheTaaJ
 # (make llvm-aarch64). aarch64-cargo-test is cargo64-test there, under
