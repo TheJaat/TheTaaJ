@@ -201,6 +201,7 @@ fn resting() -> bool {
 /// The last rest this service took, as its hold says: until when, and
 /// how long.
 fn last_rest(hold: &taaj::hold::Hold) -> Option<(u64, u64)> {
+    drain_hold(hold.channel());
     let (bytes, _) = hold.take(REFUSED)?;
     let word = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
     Some((word(0)?, word(8)?))
@@ -320,6 +321,116 @@ fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option
     Ok(store)
 }
 
+/// The encrypted system disk, opened (by a log-in, or by the key kept),
+/// mounted and made ready.
+fn mount_unlocked(sealed: Sealed<DiskDevice, TaajCrypto>, sectors: u64, discards: Option<(u32, u32)>) -> Result<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>, NoVolume> {
+    match DiskStore::mount(Cache::new(sealed, cache_blocks())) {
+        Ok(store) => ready(store, sectors, discards, true),
+        Err(error) => Err(NoVolume::Unknown(format!("cannot use the TaajFS volume the log-in unlocked ({error})"))),
+    }
+}
+
+// ---- the disk's key in fs's hold (k109key-1) --------------------------
+//
+// Once a log-in has unlocked the system disk, its key (the volume id and
+// the master key, `taajfs::seal::VolumeKey`) is kept in fs's hold, so
+// that fs, started again after a crash or a `service restart`, opens the
+// disk with no password asked. init keeps a hold for its service's own
+// process (the hold channel it made for it), in keeper's memory, never
+// on a disk. The messages are the keeper protocol's (abi::keeper), as
+// `taaj::hold::Hold` sends them, but from buffers wiped once used: the
+// key is in this process's memory only while it is sent or tried. It is
+// never printed.
+
+/// Bytes wiped so that the compiler keeps the writes.
+fn wipe(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// A keeper request for `name` with `data` into `out`: its length.
+fn hold_request(out: &mut [u8], op: u8, name: &str, data: &[u8]) -> usize {
+    let n = 2 + name.len() + data.len();
+    out[0] = op;
+    out[1] = name.len() as u8;
+    out[2..2 + name.len()].copy_from_slice(name.as_bytes());
+    out[2 + name.len()..n].copy_from_slice(data);
+    n
+}
+
+/// The unlocked disk's key kept in the hold (whose channel is `hold`),
+/// with the generation the volume is at (k109key-2). True if sent.
+fn keep_key(hold: Handle, sealed: &Sealed<DiskDevice, TaajCrypto>) -> bool {
+    let mut key = [0u8; taajfs::seal::VolumeKey::SIZE];
+    if !lock::key_to_keep(sealed, &mut key) {
+        return false;
+    }
+    let mut message = [0u8; 2 + abi::keeper::NAME_MAX + taajfs::seal::VolumeKey::SIZE];
+    let n = hold_request(&mut message, abi::keeper::KEEP, lock::KEPT_KEY, &key);
+    wipe(&mut key);
+    let sent = taaj::send(hold, &message[..n], &[]);
+    wipe(&mut message);
+    if sent.is_err() {
+        println!("[fs] the disk's key could not be kept (init's queue is full): a restart of fs will ask for a log-in");
+    }
+    sent.is_ok()
+}
+
+/// Every message waiting on the hold's channel read and wiped, before a
+/// TAKE (k109key-2): the keeper protocol has no request ids, so an
+/// answer that came after its wait gave up (or after an fs killed while
+/// waiting) would be read as the next TAKE's - the key's bytes as
+/// another name's, out of step from then on.
+fn drain_hold(hold: Handle) {
+    let mut stale = [0u8; 1 + abi::keeper::DATA_MAX];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    while let Ok((_, count)) = taaj::receive_until(hold, &mut stale, &mut handles, taaj::ticks()) {
+        for &handle in &handles[..count] {
+            let _ = taaj::close(handle);
+        }
+    }
+    wipe(&mut stale);
+}
+
+/// The disk opened with the key kept in the hold, if one is kept and
+/// opens it; else the device back, and a key that is not this disk's
+/// forgotten. The reply's bytes are wiped once tried.
+fn reopen_kept(hold: &taaj::hold::Hold, device: DiskDevice) -> Result<Sealed<DiskDevice, TaajCrypto>, DiskDevice> {
+    drain_hold(hold.channel());
+    let mut request = [0u8; 2 + abi::keeper::NAME_MAX];
+    let n = hold_request(&mut request, abi::keeper::TAKE, lock::KEPT_KEY, &[]);
+    if taaj::send(hold.channel(), &request[..n], &[]).is_err() {
+        return Err(device);
+    }
+    let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let kept = match taaj::receive_until(hold.channel(), &mut reply, &mut handles, taaj::ticks() + taaj::ANSWER_WAIT) {
+        Ok((n, count)) => {
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+            (n >= 1 && reply[0] == abi::keeper::OK).then_some(n)
+        }
+        Err(_) => None,
+    };
+    let Some(n) = kept else {
+        wipe(&mut reply);
+        return Err(device);
+    };
+    let opened = lock::reopen(device, TaajCrypto, &reply[1..n]);
+    wipe(&mut reply);
+    opened.map_err(|(not, device)| {
+        println!("[fs] the key kept in fs's hold did not open the disk ({}): asking for a log-in", not.why);
+        if not.forget {
+            hold.forget(lock::KEPT_KEY);
+        }
+        device
+    })
+}
+
 fn main() -> i64 {
     let Some(requests) = taaj::startup_handle(0) else {
         println!("[fs] started without a request channel");
@@ -345,12 +456,32 @@ fn main() -> i64 {
     let hold = taaj::hold::Hold::find();
     let why = match open(true) {
         Ok(Mounted::Plain(store)) => {
+            // No encrypted disk: no key to keep for it (k109key-1).
+            if let Some(hold) = hold.as_ref() {
+                hold.forget(lock::KEPT_KEY);
+            }
             let mut plain = Plain(names);
             return serve_disk(store, started, hold.as_ref(), requests, look, &mut plain);
         }
-        Ok(Mounted::Locked(region, sectors, discards)) => {
+        Ok(Mounted::Locked(region, sectors, discards)) => 'locked: {
+            let mut region = region;
             if let Some(hold) = hold.as_ref() {
                 hold.keep(SERVED, &[], &[]);
+                // Started again after a log-in unlocked the disk (k109key-1):
+                // opened with the key kept in the hold, no password asked.
+                match reopen_kept(hold, region) {
+                    Ok(sealed) => {
+                        println!("[fs] the disk opened again with the key kept in fs's hold: no log-in asked (k109key-1)");
+                        match mount_unlocked(sealed, sectors, discards) {
+                            Ok(store) => return serve_disk(store, started, Some(hold), requests, look, &mut Unlocked::new(names.clone(), Some(hold))),
+                            Err(why) => {
+                                hold.forget(lock::KEPT_KEY);
+                                break 'locked why;
+                            }
+                        }
+                    }
+                    Err(back) => region = back,
+                }
             }
             println!("[fs] the disk is encrypted: every request is answered Locked until a log-in unlocks it (K109)");
             let mut unlocking = Unlocking::new(names.clone(), region);
@@ -362,21 +493,35 @@ fn main() -> i64 {
                 return code;
             }
             let Some(sealed) = unlocking.opened.take() else { return 2 };
+            // The key kept for the next start of this service (k109key-1).
+            if let Some(hold) = hold.as_ref() {
+                keep_key(hold.channel(), &sealed);
+            }
             let started = taaj::monotonic_ns();
-            match DiskStore::mount(Cache::new(sealed, cache_blocks())) {
-                Ok(store) => match ready(store, sectors, discards, true) {
-                    Ok(store) => {
-                        let mut unlocked = Unlocked(unlocking.names.clone());
-                        return serve_disk(store, started, hold.as_ref(), requests, look, &mut unlocked);
+            match mount_unlocked(sealed, sectors, discards) {
+                Ok(store) => {
+                    let mut unlocked = Unlocked::new(unlocking.names.clone(), hold.as_ref());
+                    return serve_disk(store, started, hold.as_ref(), requests, look, &mut unlocked);
+                }
+                Err(why) => {
+                    if let Some(hold) = hold.as_ref() {
+                        hold.forget(lock::KEPT_KEY);
                     }
-                    Err(why) => why,
-                },
-                Err(error) => NoVolume::Unknown(format!("cannot use the TaajFS volume the log-in unlocked ({error})")),
+                    why
+                }
             }
         }
         Err(why) => why,
     };
-    let served = hold.as_ref().is_some_and(|hold| hold.take(SERVED).is_some());
+    // No disk, or something else on it: the key kept, if any, is not for
+    // it (k109key-1). One that cannot be read now keeps it.
+    if let (Some(hold), NoVolume::None(_)) = (hold.as_ref(), &why) {
+        hold.forget(lock::KEPT_KEY);
+    }
+    let served = hold.as_ref().is_some_and(|hold| {
+        drain_hold(hold.channel());
+        hold.take(SERVED).is_some()
+    });
     let mut plain = Plain(names);
     match why {
         NoVolume::None(why) if !served => {
@@ -722,11 +867,35 @@ impl<S> serve::Extra<S> for Unlocking {
 }
 
 /// The disk unlocked: its slots kept on files.slots.
-struct Unlocked(LockNames);
+struct Unlocked {
+    names: LockNames,
+    /// The hold's channel, and the generation of the key last kept there
+    /// (k109key-2): kept again after each commit that moved it, so that
+    /// an image of the disk copied before that commit and written back
+    /// is refused at fs's next start. A KEEP is one message, no answer,
+    /// 59 bytes; a commit is at least two writes and a flush of the disk.
+    hold: Option<(Handle, u32)>,
+}
+
+impl Unlocked {
+    fn new(names: LockNames, hold: Option<&taaj::hold::Hold>) -> Unlocked {
+        // The key was kept at the open: its generation is the volume's.
+        Unlocked { names, hold: hold.map(|hold| (hold.channel(), 0)) }
+    }
+}
 
 impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked {
     fn channels(&self) -> &[Handle] {
-        &self.0.list
+        &self.names.list
+    }
+
+    fn between(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>) {
+        let Some((hold, kept)) = self.hold.as_mut() else { return };
+        let sealed = store.device().device();
+        let now = sealed.generation();
+        if now > *kept && keep_key(*hold, sealed) {
+            *kept = now;
+        }
     }
 
     fn served(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>, index: usize, message: &[u8], handles: &[Handle]) -> bool {
@@ -734,7 +903,7 @@ impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked
         if common(&request, handles, lock::STATE_UNLOCKED) {
             return false;
         }
-        let on_slots = self.0.on(index) == On::Slots;
+        let on_slots = self.names.on(index) == On::Slots;
         let status = match request {
             Some(wire::Request::SlotAdd(add)) if on_slots => {
                 let mut salt = [0u8; 16];
