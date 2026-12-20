@@ -1072,7 +1072,10 @@ BOOT_TEST_DISK_BLOCKS = 8192
 # size) did not fit beside them: "put: no free blocks" (its night test,
 # 2026-12-06).
 # 32 MiB since night-c1: never less than the others' (TEST_DISK_BLOCKS).
-BOOT_PUT_DISK_BLOCKS = 8192
+# 48 MiB since full-1222: every program left about 3000 blocks, and the
+# 12.3 MB kernel needs about 3005 - satainstall64-test's "put: no free
+# blocks" (2026-12-20). keyring64 and aarch64-keyring put only pkg and fit.
+BOOT_PUT_DISK_BLOCKS = 12288
 # The least a test disk may have free once its files are on it, in 4 KiB
 # blocks (tools/disk-room.sh, checked where each disk is made and after
 # put-boot): 768 KiB. Measured on 2026-12-07: a new 12 MiB disk had 262
