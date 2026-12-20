@@ -51,6 +51,7 @@ pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT
 pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
+use crate::sync::Mutex;
 use crate::{Error, Handle};
 
 /// What `Files::shm_open` answers (J59).
@@ -159,6 +160,12 @@ pub struct Files {
     /// its own. A name under one goes to that directory's channel, with
     /// the rest of the path; any other name goes to `requests`.
     mounts: Vec<Mount>,
+    /// The memory object a read of a file past one message goes on
+    /// through (j115-10), kept from one such read to the next: none made
+    /// until the first, KEPT_FIRST bytes then, grown up to KEPT_MAX by a
+    /// read that fills it. Each `Files` has its own: those made from
+    /// this one (`moved_to`, `mounted`) start without.
+    window: Mutex<ReadWindow>,
 }
 
 /// A directory, seen at `at` in this program's namespace.
@@ -220,7 +227,7 @@ fn not_kept(error: FileError) -> Result<(), FileError> {
 
 impl Files {
     pub fn new(requests: Handle) -> Files {
-        Files { requests, patience: crate::ANSWER_WAIT, directory: String::new(), mounts: Vec::new() }
+        Files { requests, patience: crate::ANSWER_WAIT, directory: String::new(), mounts: Vec::new(), window: Mutex::new(ReadWindow::new()) }
     }
 
     /// The same, for someone in `directory`: names are taken from there.
@@ -237,7 +244,7 @@ impl Files {
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
     pub fn moved_to(&self, directory: &str) -> Files {
-        Files { requests: self.requests, patience: self.patience, directory: self.path(directory), mounts: self.mounts.clone() }
+        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, ..Files::new(self.requests) }
     }
 
     /// The same, with `directory` - an open directory - seen at `at`
@@ -489,16 +496,49 @@ impl Files {
 
     /// The whole file, a piece at a time. Returns its size.
     ///
-    /// A file that fits a message - most - is one READ. One that does
-    /// not goes on through a window of memory (cp-big-2): READ_INTO_AT,
-    /// up to READ_INTO_MAX bytes an exchange, where READs were a message
-    /// each. A service from before refuses that, and the READs go on.
+    /// A file that fits a message - most - is one READ: the first READ
+    /// itself meets a symbolic link on the way, and the request goes
+    /// again where it leads, as `call` does (j115-10: no READ asked
+    /// first only to find links, whose answer was thrown away). One that
+    /// does not fit goes on through a window of memory (cp-big-2):
+    /// READ_INTO_AT, into an object this `Files` keeps for it (j115-10:
+    /// no STAT, and no object made and mapped, for each file), read again
+    /// while a read fills it. A service from before refuses that, and the
+    /// READs go on.
     pub fn read(&self, name: &str, mut each: impl FnMut(&[u8])) -> Result<u64, FileError> {
-        let name = self.follow_if(name, protocol::READ)?;
-        let (channel, name, _) = self.route(&name);
         let mut reply = [0u8; MESSAGE_MAX];
-        let mut offset = 0u64;
-        let mut window = true;
+        let mut name = String::from(name);
+        let mut first = None;
+        for _ in 0..=LINKS_MAX {
+            let (channel, sent, _) = self.route(&name);
+            match exchange(channel, self.patience, Request::new(protocol::READ, &sent, 0), &[], &mut reply) {
+                Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
+                answered => {
+                    first = Some(answered?);
+                    break;
+                }
+            }
+        }
+        let n = first.ok_or(FileError::Refused(Status::Link))?;
+        let (channel, name, _) = self.route(&name);
+        if n > 0 {
+            each(&reply[1..=n]);
+        }
+        let mut offset = n as u64;
+        if n < protocol::READ_MAX {
+            return Ok(offset);
+        }
+        // Past a message. The kept window, unless another thread is
+        // reading through it (or this one is, from inside `each`): then
+        // an object for this read alone, as before.
+        let rest = match self.window.try_lock() {
+            Some(mut window) => read_through_kept(&mut window, channel, self.patience, &name, offset, &mut each)?,
+            None => read_through_window(channel, self.patience, &name, offset, &mut each)?.map_or(Rest::Reads(offset), Rest::Done),
+        };
+        match rest {
+            Rest::Done(size) => return Ok(size),
+            Rest::Reads(from) => offset = from,
+        }
         loop {
             let n = exchange(channel, self.patience, Request::new(protocol::READ, &name, offset), &[], &mut reply)?;
             if n > 0 {
@@ -507,12 +547,6 @@ impl Files {
             offset += n as u64;
             if n < protocol::READ_MAX {
                 return Ok(offset);
-            }
-            if window {
-                match read_through_window(channel, self.patience, &name, offset, &mut each)? {
-                    Some(size) => return Ok(size),
-                    None => window = false,
-                }
             }
         }
     }
@@ -1219,6 +1253,60 @@ impl Default for ReadWindow {
 impl Drop for ReadWindow {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// How a read past one message went on (j115-10): to the end of the
+/// file, its size; or to be gone on with READs from an offset - the
+/// service does not know READ_INTO_AT, and nothing past that offset
+/// was given.
+enum Rest {
+    Done(u64),
+    Reads(u64),
+}
+
+/// The window a `Files` first keeps for reads past a message: 64 KiB,
+/// a file of up to 80 KiB in one READ and one READ_INTO_AT.
+const KEPT_FIRST: usize = 64 << 10;
+
+/// The most it grows to: 256 KiB. A file longer still goes on, past
+/// it, through an object of the rest's size made for that read
+/// (`read_through_window`): a program that once read a big file keeps
+/// no more than this.
+const KEPT_MAX: usize = 256 << 10;
+
+/// The rest of a file from `offset`, through `window` (j115-10): no
+/// STAT, no object made or mapped once the window is there. READ_INTO_AT
+/// a window's worth, each given to `each`, until one comes up short - so
+/// a file that grows meanwhile is read to its new end, and one cut
+/// short to where it ends now. A read that fills the window grows it,
+/// four times, up to KEPT_MAX; one that fills it at KEPT_MAX goes on
+/// as `read_through_window` does.
+fn read_through_kept(window: &mut ReadWindow, channel: Handle, patience: u64, name: &str, mut offset: u64, each: &mut impl FnMut(&[u8])) -> Result<Rest, FileError> {
+    let mut first = true;
+    loop {
+        window.ensure(window.size().max(KEPT_FIRST))?;
+        let size = window.size();
+        let got = match read_into_at(channel, patience, name, offset, window.memory, size) {
+            Ok(got) => got,
+            Err(error) if first && not_known(&error) => return Ok(Rest::Reads(offset)),
+            Err(error) => return Err(error),
+        };
+        first = false;
+        if got > 0 {
+            // SAFETY: the object is `size` bytes, mapped here for
+            // reading; the service wrote its `got` bytes and let it go
+            // before it answered.
+            each(unsafe { core::slice::from_raw_parts(window.base, got) });
+        }
+        offset += got as u64;
+        if got < size {
+            return Ok(Rest::Done(offset));
+        }
+        if size >= KEPT_MAX {
+            return Ok(read_through_window(channel, patience, name, offset, each)?.map_or(Rest::Reads(offset), Rest::Done));
+        }
+        window.ensure((size * 4).min(KEPT_MAX))?;
     }
 }
 

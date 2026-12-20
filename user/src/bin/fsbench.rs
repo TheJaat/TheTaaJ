@@ -193,6 +193,57 @@ fn big_file(files: &Files) -> Result<(), (&'static str, FileError)> {
     Ok(())
 }
 
+/// j115-10: a file past a message read by `Files::read`, which asks no
+/// READ first to find links and goes on through the window it keeps -
+/// checked here on TaajFS, which has links (fscheck's store has none):
+/// every byte, by its own name, through a link to it, through a link to
+/// its directory, after a file grown past the first window; and a link
+/// to nothing still NotFound, one to itself still Link.
+fn reads_past_a_message(files: &Files) -> Result<(), (&'static str, FileError)> {
+    let wrong = |what| (what, FileError::Refused(taaj::files::Status::BadRequest));
+    let byte = |n: usize| (n * 7 + n / 251) as u8;
+    let same = |name: &str, length: usize| -> Result<bool, FileError> {
+        let mut at = 0;
+        let mut good = true;
+        let read = files.read(name, |piece| {
+            good &= piece.iter().enumerate().all(|(i, &b)| b == byte(at + i));
+            at += piece.len();
+        })?;
+        Ok(good && read == length as u64 && at == length)
+    };
+    files.make_directory("fsbench/past").map_err(|e| ("making fsbench/past", e))?;
+    for length in [40_000, 200_000] {
+        let data: Vec<u8> = (0..length).map(byte).collect();
+        files.write("fsbench/past/f", &data).map_err(|e| ("writing a file past a message", e))?;
+        if !same("fsbench/past/f", length).map_err(|e| ("reading it", e))? {
+            return Err(wrong("reading a file past a message: not its bytes"));
+        }
+        if length == 40_000 {
+            files.symlink("f", "fsbench/past/l").map_err(|e| ("making a link to it", e))?;
+            files.symlink("past", "fsbench/d").map_err(|e| ("making a link to its directory", e))?;
+        }
+        if !same("fsbench/past/l", length).map_err(|e| ("reading it through a link", e))? {
+            return Err(wrong("reading a file past a message through a link: not its bytes"));
+        }
+        if !same("fsbench/d/f", length).map_err(|e| ("reading it through a linked directory", e))? {
+            return Err(wrong("reading a file past a message through a linked directory: not its bytes"));
+        }
+    }
+    files.symlink("nothing", "fsbench/past/dangling").map_err(|e| ("making a link to nothing", e))?;
+    files.symlink("self", "fsbench/past/self").map_err(|e| ("making a link to itself", e))?;
+    if files.read("fsbench/past/dangling", |_| {}) != Err(FileError::Refused(taaj::files::Status::NotFound)) {
+        return Err(wrong("reading a link to nothing: not NotFound"));
+    }
+    if files.read("fsbench/past/self", |_| {}) != Err(FileError::Refused(taaj::files::Status::Link)) {
+        return Err(wrong("reading a link to itself: not Link"));
+    }
+    for name in ["fsbench/past/self", "fsbench/past/dangling", "fsbench/past/l", "fsbench/past/f", "fsbench/d", "fsbench/past"] {
+        files.remove(name).map_err(|e| ("removing fsbench/past", e))?;
+    }
+    println!("fsbench: reads past a message: 40000 and 200000 bytes, by name, through a link and a linked directory, every byte; a link to nothing and a loop refused");
+    Ok(())
+}
+
 fn many_names(files: &Files) -> Result<(), (&'static str, FileError)> {
     files.make_directory("fsbench/many").map_err(|e| ("making fsbench/many", e))?;
     let name = |n: usize| format!("fsbench/many/n{n:04}");
@@ -366,7 +417,7 @@ fn all(files: &Files) -> i64 {
     if let Err(error) = files.make_directory("fsbench") {
         return failed("making fsbench", error);
     }
-    for step in [small_files, small_files_together, big_file, many_names] {
+    for step in [small_files, small_files_together, big_file, reads_past_a_message, many_names] {
         if let Err((what, error)) = step(files) {
             return failed(what, error);
         }
