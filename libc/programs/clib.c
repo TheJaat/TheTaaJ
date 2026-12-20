@@ -3951,11 +3951,41 @@ static void *waited_interrupter(void *main_thread)
     return NULL;
 }
 
-/* semopen-1 (J59): named semaphores' checks before the memory a name
- * stands for - /shm, TheJat-WSL's, not there yet: a bad name, a value
- * too big and a close of what sem_open never gave are refused as POSIX
- * says; a good name reaches the one step that waits for /shm, ENOSYS.
- * When /shm is there, the ENOSYS lines become the real checks. */
+/* named-sem-1 (J59): the child of named_semaphores_between, started as
+ * "clib sem-child NAME": opens the parent's semaphore by its name (no
+ * O_CREAT), waits on it - at most 10 s, so a semaphore that is not
+ * shared ends it rather than hangs it, and it must have been woken
+ * well before that - then posts it twice, the parent's answer. 0 if
+ * all of that worked. */
+static int sem_child(const char *name)
+{
+    sem_t *go = sem_open(name, 0);
+    if (go == SEM_FAILED)
+        return 2;
+    struct timespec deadline, began, ended;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 10;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    if (sem_timedwait(go, &deadline) != 0)
+        return 3;
+    /* Woken by the parent's post, 100 ms after the start, not found at
+     * the deadline: sem_timedwait takes what is there when its time is
+     * up, so a wake lost between the programs would still say 0. */
+    clock_gettime(CLOCK_MONOTONIC, &ended);
+    if (ended.tv_sec - began.tv_sec >= 5)
+        return 6;
+    if (sem_post(go) != 0 || sem_post(go) != 0)
+        return 4;
+    return sem_close(go) == 0 ? 0 : 5;
+}
+
+/* Named semaphores (J59): semopen-1's checks of what sem_open refuses,
+ * and since named-sem-1 - /shm there (shm-idl-1) - the semaphores
+ * themselves: made once (O_EXCL), the same address for a second open
+ * in one program, the count kept across closes and opens and set only
+ * by its maker, a name removed while it is open, and two programs on
+ * one semaphore - the child waits, the parent posts, each sees the
+ * other's. */
 static void named_semaphores(void)
 {
     char long_name[300];
@@ -3975,13 +4005,87 @@ static void named_semaphores(void)
     check(sem_open("/clib-sem", O_CREAT, 0600, (unsigned)SEM_VALUE_MAX + 1u) == SEM_FAILED && errno == EINVAL,
           "sem_open with a value past SEM_VALUE_MAX: EINVAL");
     errno = 0;
-    check(sem_open("/clib-sem", O_CREAT | O_EXCL, 0600, 1u) == SEM_FAILED && errno == ENOSYS, "sem_open of a good name: ENOSYS until /shm");
-    errno = 0;
     check(sem_close(&local) == -1 && errno == EINVAL, "sem_close of a semaphore sem_open never gave: EINVAL");
     errno = 0;
-    check(sem_unlink("/clib-sem") == -1 && errno == ENOSYS, "sem_unlink of a good name: ENOSYS until /shm");
-    errno = 0;
     check(sem_unlink("clib-sem") == -1 && errno == EINVAL, "sem_unlink of a name without '/': EINVAL");
+
+    char name[48];
+    snprintf(name, sizeof name, "/clib-sem-%d", (int)getpid());
+    sem_unlink(name); /* a run before that ended early */
+    errno = 0;
+    check(sem_open(name, 0) == SEM_FAILED && errno == ENOENT, "sem_open without O_CREAT of a name not there: ENOENT");
+    sem_t *made = sem_open(name, O_CREAT | O_EXCL, 0600, 3u);
+    check(made != SEM_FAILED, "sem_open O_CREAT|O_EXCL makes a named semaphore");
+    if (made == SEM_FAILED)
+        return;
+    errno = 0;
+    check(sem_open(name, O_CREAT | O_EXCL, 0600, 1u) == SEM_FAILED && errno == EEXIST, "sem_open O_CREAT|O_EXCL of one there: EEXIST");
+    errno = 0;
+    check(shm_open(name, O_RDWR, 0) < 0 && errno == ENOENT, "a semaphore's name is not a shared memory object's (Linux's sem. prefix)");
+    sem_t *again = sem_open(name, 0);
+    int value = -1;
+    check(again == made && sem_getvalue(again, &value) == 0 && value == 3,
+          "a second sem_open of a name in one program: the same address, the maker's count");
+    check(sem_wait(made) == 0 && sem_getvalue(made, &value) == 0 && value == 2, "sem_wait on a named semaphore takes one");
+    check(sem_close(again) == 0 && sem_getvalue(made, &value) == 0 && value == 2, "sem_close of one of two opens: the other still works");
+    check(sem_close(made) == 0, "sem_close of the last open");
+    sem_t *reopened = sem_open(name, O_CREAT, 0600, 9u);
+    check(reopened != SEM_FAILED && sem_getvalue(reopened, &value) == 0 && value == 2,
+          "closed and opened again (O_CREAT with another value): the count kept, the value only its maker's");
+    if (reopened == SEM_FAILED) {
+        sem_unlink(name);
+        return;
+    }
+
+    check(sem_trywait(reopened) == 0 && sem_trywait(reopened) == 0 && sem_trywait(reopened) == -1 && errno == EAGAIN,
+          "the count taken down to 0: sem_trywait EAGAIN");
+
+    /* Removed while open. */
+    check(sem_unlink(name) == 0, "sem_unlink of a named semaphore that is open");
+    errno = 0;
+    check(sem_open(name, 0) == SEM_FAILED && errno == ENOENT, "sem_open of its name after: ENOENT");
+    check(sem_post(reopened) == 0 && sem_getvalue(reopened, &value) == 0 && value == 1, "the semaphore unlinked still works for who has it");
+    sem_t *fresh = sem_open(name, O_CREAT | O_EXCL, 0600, 0u);
+    check(fresh != SEM_FAILED && fresh != reopened && sem_getvalue(fresh, &value) == 0 && value == 0 &&
+              sem_getvalue(reopened, &value) == 0 && value == 1,
+          "a new semaphore of the same name is another, with its own count");
+    errno = 0;
+    check(sem_unlink(name) == 0 && sem_unlink(name) == -1 && errno == ENOENT, "sem_unlink of a name not there: ENOENT");
+    check((fresh == SEM_FAILED || sem_close(fresh) == 0) && sem_close(reopened) == 0, "both closed");
+}
+
+/* Two programs on one named semaphore (named-sem-1): one of its own,
+ * so that it is checked whatever named_semaphores found. The child
+ * (sem_child) sem_waits on the name, the parent posts it, and the
+ * child's two posts are seen here - through the memory the two map
+ * shared, and the shared futex (K211) that wakes the one from the
+ * other. */
+static void named_semaphores_between(void)
+{
+    char name[48];
+    snprintf(name, sizeof name, "/clib-sem2-%d", (int)getpid());
+    sem_unlink(name); /* a run before that ended early */
+    sem_t *go = sem_open(name, O_CREAT | O_EXCL, 0600, 0u);
+    int value = -1;
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int status = -1;
+    if (go != SEM_FAILED && named > 0) {
+        self[named] = '\0';
+        char *argv[] = {self, "sem-child", name, NULL};
+        pid_t child = -1;
+        if (posix_spawn(&child, self, NULL, NULL, argv, environ) == 0) {
+            struct timespec moment = {0, 100 * 1000000L}; /* the child asleep in sem_wait by then, most likely */
+            nanosleep(&moment, NULL);
+            sem_post(go);
+            waitpid(child, &status, 0);
+        }
+    }
+    check(go != SEM_FAILED && WIFEXITED(status) && WEXITSTATUS(status) == 0 && sem_getvalue(go, &value) == 0 && value == 2,
+          "another program waits on a named semaphore, the parent's sem_post wakes it, and its two posts are seen here");
+    if (go != SEM_FAILED)
+        sem_close(go);
+    sem_unlink(name);
 }
 
 static void sigwait_checks(void)
@@ -4612,6 +4716,8 @@ int main(int argc, char **argv)
         return job_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "shm-child") == 0)
         return shm_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "sem-child") == 0)
+        return sem_child(argv[2]);
     if (argc > 1 && strcmp(argv[1], "stdio-child") == 0)
         return stdio_child();
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
@@ -4664,6 +4770,7 @@ int main(int argc, char **argv)
     pipes_nonblocking();
     sigwait_checks();
     named_semaphores();
+    named_semaphores_between();
     child_signals();
     masked_wait_race();
     shared_memory();
