@@ -4967,6 +4967,41 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cargo boot is not run"
 endif
 
+# A local crate mirror (cargo-mirror-1): tools/cargo-mirror.py makes a
+# directory cargo reads as a local registry (an index and .crate files)
+# from crates' sources; on TheTaaJ, /.cargo/config.toml makes it what
+# crates.io stands for. tools/cargo-mirror-test.sh puts one on the disk
+# (two crates of its own, one in four versions with a yanked one and a
+# build script, and three of the release's vendored crates) and builds a
+# project that only names its dependencies, with a plain `cargo build`.
+# cargo-mirror-host-test is the same with the host's cargo, no boot.
+.PHONY: cargo-mirror-host-test cargo64-mirror-test aarch64-cargo-mirror-test
+CARGO_MIRROR_VENDOR ?= host-tools/rustc-1.100.0/vendor
+cargo-mirror-host-test:
+	@mkdir -p $(BUILD_DIR)
+	@VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) tools/cargo-mirror-test.sh host $(BUILD_DIR)/cargo-mirror-host.log
+
+cargo64-mirror-test: iso64 user64 cprogs64 tfstool-rs cargo64
+	$(call make-test-disk,$(BUILD_DIR)/cargo64-mirror.log.disk,163840)
+	@TFSTOOL=$(TFSTOOL_RS) VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) STD_STAMP=$(CARGO_STD)/x86_64-unknown-taaj/libstd-stamp \
+	    tools/cargo-mirror-test.sh x86_64 $(ISO64_IMG) $(BUILD_DIR)/cargo64-mirror.log.disk $(BUILD_DIR)/cargo64-mirror.log \
+	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
+	    $(CARGO_LLD) $(CARGO_DIR)/lib
+	@echo "cargo64-mirror-test passed"
+
+aarch64-cargo-mirror-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(BUILD_DIR)/aarch64/cargo-mirror.log.disk,$(A64_USER_BIN),$(C_A64_BIN),163840)
+	@TFSTOOL=$(TFSTOOL_RS) VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) STD_STAMP=$(CARGO_STD)/aarch64-unknown-taaj/libstd-stamp \
+	    tools/cargo-mirror-test.sh aarch64 $(KERNEL_A64_IMAGE) $(BUILD_DIR)/aarch64/cargo-mirror.log.disk $(BUILD_DIR)/aarch64/cargo-mirror.log \
+	    $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib \
+	    $(CARGO_A64_LLD) $(CARGO_A64_DIR)/lib
+	@echo "aarch64-cargo-mirror-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cargo mirror boot is not run"
+endif
+
 # make on TheTaaJ: pdpmake builds a program with tcc there, and then
 # only what each change puts out of date (journal entry 078).
 MAKE64_LOG   = $(BUILD_DIR)/make64.log

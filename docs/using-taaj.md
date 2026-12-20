@@ -184,6 +184,17 @@ with programs make
 
 **Clang and LLVM** run on TheTaaJ too, but are big: they go on a disk of their own. On your machine, `make llvm-put` builds them and puts them on `build/llvm-disk.img` (the first time takes many minutes); then `make run64 RUN_DISK=build/llvm-disk.img`.
 
+**Rust and cargo** run on TheTaaJ as well (rustc and cargo 1.100.0, x86_64 and AArch64), with no network: crates come from a local mirror on the disk. On your machine, `python3 tools/cargo-mirror.py MIRROR CRATE_DIR...` makes one from crates' sources (the release's `host-tools/rustc-1.100.0/vendor/NAME-VERSION`, or your own); put it on the disk, say as `/lib/crates`, and tell cargo in `/.cargo/config.toml` (cargo's home there):
+
+```
+[source.crates-io]
+replace-with = "mirror"
+[source.mirror]
+local-registry = "/lib/crates"
+```
+
+Then a project whose `Cargo.toml` only names its dependencies (`itoa = "1"`) builds with `with programs cargo build`, as anywhere else. `make cargo64-mirror-test` shows the whole of it, the linker lines for that file included. Not yet: crates that need proc-macros (serde's derive), and crates.io itself.
+
 **On your own machine**, building with clang for TheTaaJ and putting the program on the disk: see [Writing a C program for TheTaaJ](c-programs.md) - `make cput C=mine`, then `mine` at the prompt.
 
 ## The network
