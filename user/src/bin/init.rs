@@ -391,16 +391,8 @@ const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
 /// Ticks in a second: restart windows are in seconds in the files.
 const TICKS_PER_SECOND: u64 = 100;
 
-/// A start that ends sooner than this ended quickly (init-giveup-1).
-const QUICK_RUN: u64 = TICKS_PER_SECOND;
-
-/// The pause before the restart after the `quick`th quick end in a row
-/// (2 or more; the first is restarted at once): 100 ms, doubling, at most
-/// 2 s.
-fn quick_pause(quick: u32) -> u64 {
-    let tenths = 1u64 << quick.saturating_sub(2).min(5);
-    (tenths * TICKS_PER_SECOND / 10).min(2 * TICKS_PER_SECOND)
-}
+// init's ticks are servicefile::quick's (its pauses are in them).
+const _: () = assert!(TICKS_PER_SECOND == servicefile::quick::TICKS_PER_SECOND);
 
 // The service files, built in (user/build.rs): SERVICE_FILES, each
 // file's name and text, and INIT_CONF.
@@ -634,8 +626,9 @@ struct Service {
     paused: bool,
     /// The tick its present process was started at.
     started_at: u64,
-    /// How many starts in a row ended within QUICK_RUN.
-    quick_ends: u32,
+    /// Its quick ends in a row, and whether it has worked here: the
+    /// pause before a restart (servicefile::quick, init-giveup-1).
+    starts: servicefile::quick::Starts,
     /// For a service that answers requests: is it still answering?
     watch: Option<Watch>,
     /// What is done before it is stopped at shutdown (K149), and on
@@ -2852,7 +2845,7 @@ fn main() -> i64 {
             again_at: None,
             paused: false,
             started_at: 0,
-            quick_ends: 0,
+            starts: servicefile::quick::Starts::default(),
             watch,
             finish,
             hold,
@@ -3814,26 +3807,13 @@ fn main() -> i64 {
         service.restart_count += 1;
 
         println!("[init] {} ended with code {code} - restarting it", service.name);
-        // Ended again within QUICK_RUN of its start, as the one before
-        // (init-giveup-1): started again after a pause that doubles, so
-        // a moment's trouble - a device that does not answer yet, as
-        // after a wake from sleep - passes before its restarts are used
-        // up. suspend-lines-1 found vconsole ending five times in 9 ms,
-        // its device's registers not back yet, and given up on for good.
-        // A service that ends at once for ever is still given up on
-        // above, a few seconds later (the pause is capped for that).
+        // A service that worked here and now ends at once, twice and
+        // more in a row, is started again after a pause, so a moment's
+        // trouble - vconsole after a wake, its device not back yet -
+        // does not use up its restarts in milliseconds (init-giveup-1;
+        // the rule and its tests in servicefile::quick).
         let ran = now.saturating_sub(service.started_at);
-        if ran >= QUICK_RUN {
-            service.quick_ends = 0;
-        } else {
-            service.quick_ends += 1;
-        }
-        if service.quick_ends >= 2 {
-            // Never so long that the file's rule could not be met: the
-            // pauses before its `restarts` ends take at most half its
-            // window, so one that ends at once for ever is still given
-            // up on.
-            let pause = quick_pause(service.quick_ends).min(seconds * TICKS_PER_SECOND / (2 * most.max(1) as u64));
+        if let Some(pause) = service.starts.ended(ran, most, seconds) {
             println!("[init] {} ran {} ms, as the start before it: started again in {} ms", service.name, ran * 1000 / TICKS_PER_SECOND, pause * 1000 / TICKS_PER_SECOND);
             service.process = 0;
             service.paused = true;
@@ -4287,6 +4267,11 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
 /// Stops a running service: ended, its handle closed. Whether it ended
 /// within 2 s of SIGKILL, if it came to that.
 fn stop_service(service: &mut Service) -> bool {
+    // Stopped after a long run (a resume stops the drivers so): it works
+    // here (init-giveup-1).
+    if service.process != 0 {
+        service.starts.stopped(taaj::ticks().saturating_sub(service.started_at));
+    }
     // Between two processes, for want of memory: nothing to end.
     if service.again_at.take().is_some() {
         service.paused = false;
@@ -4503,7 +4488,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                         Ok(process) => {
                             service.process = process;
                             service.started_at = taaj::ticks();
-                            service.quick_ends = 0;
+                            service.starts.quick_ends = 0;
                             service.given_up = false;
                             service.stopped = false;
                             service.restart_count = 0;
@@ -4587,7 +4572,7 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
             Ok(process) => {
                 service.process = process;
                 service.started_at = taaj::ticks();
-                service.quick_ends = 0;
+                service.starts.quick_ends = 0;
                 service.restart_count = 0;
                 if let Some(watch) = service.watch.as_mut() {
                     watch.restarted(taaj::ticks());
