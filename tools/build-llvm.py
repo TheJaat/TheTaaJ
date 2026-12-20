@@ -8,7 +8,7 @@
     CXXFLAGS  clang's flags for a TheTaaJ C++ program, include paths and
               all (TAAJ_LLVM_CXXFLAGS in the Makefile)
     CFLAGS    the same for C (LLVM has a few C files: BLAKE3)
-    TOOL      the programs to build: llvm-tblgen, llc, llvm-mc, clang, lld;
+    TOOL      the programs to build: llvm-tblgen, llc, llvm-mc, llvm-ar, clang, lld;
               or lib:NAME, a library (lib:X86CodeGen, lib:ipo) and those it
               needs, archived as OUT/lib/libLLVMNAME.a too and linked into
               nothing: rustc's LLVM (J21, tools/build-rustc.sh)
@@ -90,6 +90,9 @@ JOBS = int(os.environ.get("LLVM_JOBS") or 0) or os.cpu_count() or 4
 TOOL_DIRECTORIES = {
     "llvm-tblgen": "utils/TableGen",
     "llvm-mc": "tools/llvm-mc",
+    # The archiver (user-build-1): a build script making a C library -
+    # crypto's - needs one, as make does for C.
+    "llvm-ar": "tools/llvm-ar",
     "llc": "tools/llc",
     "clang": "../clang/tools/driver",
     "lld": "../lld/tools/lld",
@@ -770,13 +773,14 @@ def main():
         archives[library] = (os.path.join(out, "lib", "LLVM" + library + ".a"),
                              objects_of(sources, component.directory))
 
-    # The tools' own sources. Clang's and lld's mains are not among them: CMake
-    # writes it (GENERATE_DRIVER), from LLVM's template
-    # (llvm/cmake/modules/llvm-driver-template.cpp.in), as here.
-    for name, made in (("clang", clang_gen), ("lld", lld_gen)):
+    # The tools' own sources. Clang's, lld's and llvm-ar's mains are not
+    # among them: CMake writes it (GENERATE_DRIVER), from LLVM's template
+    # (llvm/cmake/modules/llvm-driver-template.cpp.in), as here - the
+    # function's name is the tool's with "_" for "-" (llvm_ar_main).
+    for name, made in (("clang", clang_gen), ("lld", lld_gen), ("llvm-ar", gen)):
         if name in tools:
             driver = os.path.join(made, f"tools/{os.path.basename(TOOL_DIRECTORIES[name])}/{name}-driver.cpp")
-            write_if_changed(driver, DRIVER_MAIN.replace("@TOOL_NAME@", name))
+            write_if_changed(driver, DRIVER_MAIN.replace("@TOOL_NAME@", name.replace("-", "_")))
             wanted[name][0].append(driver)
     tool_objects = {name: objects_of(wanted[name][0], TOOL_DIRECTORIES[name]) for name in tools}
 

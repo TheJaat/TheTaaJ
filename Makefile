@@ -6425,7 +6425,7 @@ endif
 # built everywhere; and -w, since the warnings are upstream's to mind.
 LLVM_X86_DIR  = $(BUILD_DIR)/llvm/x86_64
 LLVM_A64_DIR  = $(BUILD_DIR)/llvm/aarch64
-LLVM_TOOLS    = llvm-tblgen llvm-mc llc clang lld
+LLVM_TOOLS    = llvm-tblgen llvm-mc llvm-ar llc clang lld
 CLANG_TBLGEN  = $(HOST_LLVM)/bin/clang-tblgen
 # override: the night runner (tools/night-test.py) and the old way of
 # building, `make LLVM_TBLGEN=...` from LLVM 18's env.sh, name LLVM 18's
