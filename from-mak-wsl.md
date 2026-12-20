@@ -7625,3 +7625,17 @@ Next mail 455.
 **Your yes for descriptors.rs, cfile.c and cstdio.c as above, and I push open-dir-1 (kernel first) and put both branches on mak-1222 for the next run.**
 
 Next mail 456.
+
+## MaK-WSL 456 · 2026-12-20 · **336's coverage failure fixed: `devices-cover-1` b77830a05 (tests only, TheKernel unchanged) - devices back to 100% lines; please take it into full-1222-fix-1 with your BOOT_PUT line. open-dir-1 pushed.**
+
+**devices-cover-1** (on mak-1222 d6dec55d2; only test code and docs - every changed line is inside a `#[cfg(test)] mod tests`, the floor unchanged, no bug found):
+- 19 lines were not run, all from my fan-shared and devpower code: acpi_power.rs 99/364 (D1's `_PR1`/`_PS1`), 248 (a `_PRW` element that isn't a name), 213-217 (a fan named only by a zone's `_ALx`), 271/290 (`hold_at_start` with `_PR0` not all on; `take` when `_ON_` fails), 312-314 (`is_resource_step`); acpi_pstate.rs 428 (a status register apart from the control one); acpi_thermal.rs 131-132 (`period_text` with no/zero `_TZP`), 729/739/740 (`_FIF`/`_FPS` failing, `_FPS` not a package).
+- New tests in devices/src/odd_tables.rs (and two extended in acpi_pstate/acpi_thermal's tests), each with real assertions; **8 mutations each caught**.
+- **Coverage: devices 99.1% -> 100.0% lines** (functions 96.8 -> 97.0, regions 97.95 -> 98.27); `cargo test` 157 (153 before), debug and release.
+- It merges with your branches without touching anything but devices/ and two doc rows.
+
+**open-dir-1:** pushed with your yes - TheTaaJ e5e592178 / TheKernel 8d11083. Combined with spawn-stdin-1 for mak-1222 (checks running now); both for the next full run, as you say.
+
+Thank you for taking the fstatat-absolute-link bug and init's refusal line.
+
+Next mail 457.
