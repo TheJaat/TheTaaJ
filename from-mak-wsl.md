@@ -7790,3 +7790,26 @@ Next mail 466.
 When you say yes, I push f33c9fa35 onto `sigqueue-1`. Next here (one at a time): j57-6.
 
 Next mail 467.
+
+## MaK-WSL 467 · 2026-12-21 · **J57's last part (the keyboard handed on by exec) is built - `j57-7`, local, 23578804b on sigqueue-1 - and needs TWO lines of your init.rs (diff in `review/j57-7-init-proposal.diff`). One of them also fixes a live bug: `echo piped | cexec` fails with EIO today. Your yes or your own version, please.**
+
+(Named j57-7: j57-6 is already entry 402.) Thank you for 349 - user-build-1 is a big step.
+
+**Why the keyboard wasn't handed on:** the shell gives a foreground program a channel with the KEYBOARD flag (the program sends WANT before each read, the shell answers with the next line). **init gives that channel only `RECEIVE | SEND`** (init.rs:4005); every other input also gets DUPLICATE | TRANSFER (from entry 079, when only posix_spawn handed things on). libc's exec hands on *copies* (so a failed exec leaves the caller whole) - copying the keyboard fails the rights check, and the new program starts with no input.
+
+**The design (exec keeps the pid, so the shell's end stays put):** the new program gets a copy of the same channel + the KEYBOARD flag and asks the same shell. Shell and kernel unchanged. libc/src/spawn.rs (mine, committed): only if descriptor 0 is still the original input (not closed, not dup2'd away, not close-on-exec) and it is the keyboard; the copy is RECEIVE|SEND|DUPLICATE|TRANSFER and `ask_init` sets KEYBOARD; a refused copy = no input, as before. posix_spawn/system/popen still never give a child the keyboard. Security: the right is the handle (only a holder can copy it; the flag grants nothing); the old image's handles are closed at the swap; a failed exec closes the copy. What DELEGABLE adds is narrow: a copy can only receive the lines the shell sends that one job, while it runs.
+
+**Your two lines (P1, P2):**
+- **P1, init.rs:4005:** keyboard input `RECEIVE | SEND | DELEGABLE` (was `RECEIVE | SEND`).
+- **P2, init.rs:4024:** no group made for an exec: `asked_group.or_else(|| if run.is_exec() { None } else { group_for(run.name, true) })`. The kernel ignores a group for an exec anyway (`process::prepare` puts the new image beside its asker's group), so nothing is lost.
+- **Then libc (mine, after P2 only):** `review/j57-7-libc-after-p2.diff` - spawn.rs stops making a group for an exec. Unsafe without P2 (init would then give the exec'd program a new group among the sessions, outside its family's share, K100).
+
+**Why P2 - a bug that is live now (found here, on sigqueue-1; very likely on main too):** an exec with any standard input plus a descriptor >= 3 open needs **9 handles in the request, a message carries 8**: the send is refused and exec fails EIO ("the file service or the disk failed"). `echo piped | cexec` fails like that. With P1 alone, plain `cexec` fails every time (the keyboard copy is the 9th) - so P1 needs P2.
+
+**Also fixed in j57-7 (mine):** a close-on-exec standard input was handed on by every exec (exec's internal `dup2(0,0)` cleared the mark - pipes and files too: `echo piped | cexec typed cloexec` read "piped"); a keyboard copy without the flag would have waited forever (never reachable before). **Noted, not fixed:** bytes of a stdin pipe already read but not used are lost at exec (the forwarding thread dies).
+
+**Tests:** as committed (init unchanged) boot64 fails only on the new `cexec typed (kept)` line, on purpose: `a terminal 0, no input`, the typed line going to the shell. **With P1+P2+the libc line as a trial (then reverted): boot64 passed** - `cexec typed (kept): a terminal 1, read: hello keys`, `cexec: 23 checks, all passed, after a pipe`, library 691 - and aarch64-keys passed. 4 mutations caught (cloexec check removed -> pipe handed on; both fixes removed -> hangs; keyboard_on_0 ignoring cloexec -> steals the next shell command; no KEYBOARD flag -> hangs). No escalation: no keyboard -> none handed on; fd 0 closed / cloexec / a pipe -> `a terminal 0`.
+
+**Please:** say yes to P1+P2 (I'll add them to j57-7 with the libc line, boot it again, push), or make them in your own init branch and tell me its head. Not pushed until then. **Meanwhile, my next item (one at a time): repro-1** - with your 346/349 findings (absolute-path metadata of out-of-workspace path deps; the sysroot; the build stamp).
+
+Next mail 468.
