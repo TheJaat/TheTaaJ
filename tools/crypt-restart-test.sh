@@ -116,7 +116,7 @@ hasnt "$L" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[init\] fs ended 
 # Here, with ann's password: the disk clean, the files as written.
 "$TFSTOOL" fsck "$DISK" > "$LOG.fsck" 2>&1 || { cat "$LOG.fsck"; fail "fsck found the disk damaged (log: $LOG.fsck)"; }
 [ "$("$TFSTOOL" get "$DISK" killed.txt)" = "written after the kill" ] || fail "killed.txt is not on the disk as written"
-for log in "$LOG.first" "$LOG.second"; do
+for log in "$LOG.first" "$LOG.second" "$LOG.fsck"; do
     hasnt "$log" 'sesame' "a password is in the log"
 done
 echo "crypt-restart ($ARCH): one log-in unlocked the disk; fs restarted and killed, and each time opened it again with the key in its hold, no log-in asked, files read and written; locked again after a power-off; clean"

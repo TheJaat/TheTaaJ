@@ -182,12 +182,18 @@ impl Drop for Master {
 pub struct VolumeKey {
     volume_id: [u8; VOLUME_ID_SIZE],
     master: Master,
+    /// The volume's superblock generation when the key was taken: a disk
+    /// whose newest superblock is older is refused (k109key-2) - an image
+    /// of this same disk copied earlier and written back.
+    generation: u32,
 }
 
 impl VolumeKey {
-    /// Its bytes, as kept: this version, the volume id, the master key.
-    pub const SIZE: usize = 1 + VOLUME_ID_SIZE + 32;
-    pub const VERSION: u8 = 1;
+    /// Its bytes, as kept: this version, the volume id, the master key,
+    /// the generation (u32 LE). Version 2 since k109key-2 (1 had no
+    /// generation, and is refused: the log-in is asked once).
+    pub const SIZE: usize = 1 + VOLUME_ID_SIZE + 32 + 4;
+    pub const VERSION: u8 = 2;
 
     /// The volume it opens.
     pub fn volume_id(&self) -> [u8; VOLUME_ID_SIZE] {
@@ -198,7 +204,13 @@ impl VolumeKey {
     pub fn write(&self, out: &mut [u8; VolumeKey::SIZE]) {
         out[0] = VolumeKey::VERSION;
         out[1..1 + VOLUME_ID_SIZE].copy_from_slice(&self.volume_id);
-        out[1 + VOLUME_ID_SIZE..].copy_from_slice(&self.master.0);
+        out[1 + VOLUME_ID_SIZE..1 + VOLUME_ID_SIZE + 32].copy_from_slice(&self.master.0);
+        out[1 + VOLUME_ID_SIZE + 32..].copy_from_slice(&self.generation.to_le_bytes());
+    }
+
+    /// The generation it was taken at: the oldest state it opens.
+    pub fn generation(&self) -> u32 {
+        self.generation
     }
 
     /// The key in `bytes`, as `write` puts it: None if they are not
@@ -207,9 +219,10 @@ impl VolumeKey {
         if bytes.len() != VolumeKey::SIZE || bytes[0] != VolumeKey::VERSION {
             return None;
         }
-        let mut key = VolumeKey { volume_id: [0; VOLUME_ID_SIZE], master: Master([0; 32]) };
+        let generation = u32::from_le_bytes(bytes[1 + VOLUME_ID_SIZE + 32..].try_into().ok()?);
+        let mut key = VolumeKey { volume_id: [0; VOLUME_ID_SIZE], master: Master([0; 32]), generation };
         key.volume_id.copy_from_slice(&bytes[1..1 + VOLUME_ID_SIZE]);
-        key.master.0.copy_from_slice(&bytes[1 + VOLUME_ID_SIZE..]);
+        key.master.0.copy_from_slice(&bytes[1 + VOLUME_ID_SIZE..1 + VOLUME_ID_SIZE + 32]);
         Some(key)
     }
 }
@@ -342,6 +355,9 @@ pub struct Sealed<D: BlockDevice, C: Crypto> {
     /// Blocks to be sealed with a user's key when next written
     /// (`BlockDevice::key_block`, from the volume): taken by the write.
     keyed: BTreeMap<u32, u16>,
+    /// The generation of the newest superblock opened or written: the
+    /// floor a key kept for this volume carries (`VolumeKey`, k109key-2).
+    generation: u32,
 }
 
 /// The seal tree's pieces read with their copies, and what was done
@@ -466,6 +482,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             user_keys_on: false,
             user_keys: BTreeMap::new(),
             keyed: BTreeMap::new(),
+            generation: 0,
             users: None,
         };
         sealed.mount_id = sealed.new_mount_id(&[0; 16]);
@@ -577,10 +594,12 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             user_keys_on: false,
             user_keys: BTreeMap::new(),
             keyed: BTreeMap::new(),
+            generation: 0,
             users: None,
         };
         sealed.mount_id = sealed.new_mount_id(&last);
         sealed.user_keys_on = sb.features() & FEATURE_USER_KEYS != 0;
+        sealed.generation = sb.generation;
         Ok(sealed)
     }
 
@@ -700,7 +719,10 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// falling back to the older superblock (`try_open_user` does, for
     /// one rotten sector): a key that opens only an older state of the
     /// disk is refused (`Damaged`), and the caller asks for a password,
-    /// whose open decides as always.
+    /// whose open decides as always. The same for a whole image of the
+    /// disk from before the key was kept (k109key-2): its MACs hold under
+    /// the same master key, so the key carries the generation it was kept
+    /// at, and a newest superblock older than that is refused.
     pub fn try_open_user_with_key(inner: D, mut crypto: C, key: &VolumeKey) -> Result<Sealed<D, C>, (OpenError, D)> {
         let mut inner = inner;
         let found = match read_slot_copy(&mut inner, &mut crypto) {
@@ -711,7 +733,13 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             return Err((OpenError::WrongKey(alloc::vec![String::from(USERS_KEY_NAME)]), inner));
         }
         if found.used != found.newest {
-            return Err((OpenError::Damaged("the newest superblock's slot block could not be read"), inner));
+            // Not read (the disk's error: the key is kept for the next
+            // start), or not what the newest superblock names.
+            let error = match found.unread {
+                Some(error) => OpenError::Device(error),
+                None => OpenError::Damaged("the newest superblock's slot block is not the one it names"),
+            };
+            return Err((error, inner));
         }
         // The newest superblock's MAC, under the key: else the open below
         // would take the older one, if its MAC held.
@@ -722,6 +750,12 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         if !newest_holds {
             return Err((OpenError::Damaged("the newest superblock's MAC does not hold under the key kept"), inner));
         }
+        // An image of this disk from before the key was last kept, written
+        // back: its MACs hold (the master key is the same), but it is not
+        // the state the key was kept at. Only a password opens it.
+        if Superblock::parse(&found.blocks[found.newest]).generation < key.generation {
+            return Err((OpenError::Damaged("the disk is older than the key kept: an earlier copy of it"), inner));
+        }
         Sealed::open_user_with_master(inner, crypto, found, Master(key.master.0), false)
     }
 
@@ -730,7 +764,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// volume without user slots.
     pub fn volume_key(&self) -> Option<VolumeKey> {
         let users = self.users.as_ref()?;
-        Some(VolumeKey { volume_id: self.volume_id, master: Master(users.master.0) })
+        Some(VolumeKey { volume_id: self.volume_id, master: Master(users.master.0), generation: self.generation })
     }
 
     /// The rest of a user's open, once the master key is known: the
@@ -1324,14 +1358,23 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// moves the seal tree first (`write_moved_tree`); one of any other
     /// size than the tree's is refused.
     fn superblock_write(&mut self, number: u32, block: &Block) -> Result<(), DeviceError> {
-        let total = Superblock::parse(block).total_blocks;
-        if total == self.total {
-            return self.write_tree(number, block);
-        }
-        if self.resizing != Some(total) {
+        let sb = Superblock::parse(block);
+        let written = if sb.total_blocks == self.total {
+            self.write_tree(number, block)
+        } else if self.resizing != Some(sb.total_blocks) {
             return Err(DeviceError::new("a superblock of another size than the seal tree's"));
+        } else {
+            self.write_moved_tree(number, block, sb.total_blocks)
+        };
+        if written.is_ok() {
+            self.generation = self.generation.max(sb.generation);
         }
-        self.write_moved_tree(number, block, total)
+        written
+    }
+
+    /// The generation of the newest superblock this mount opened or wrote.
+    pub fn generation(&self) -> u32 {
+        self.generation
     }
 
     /// The most blocks the volume may be made smaller to (shrink-2): the
@@ -1771,35 +1814,47 @@ struct SlotCopy {
     copy: Block,
     /// The newest superblock's volume id.
     volume_id: [u8; VOLUME_ID_SIZE],
+    /// A copy named that could not be read (the disk's error), skipped
+    /// for an older one: a key kept is not judged by it (k109key-2).
+    unread: Option<DeviceError>,
 }
 
 /// Both superblocks, and the slot block the newest that can be read
 /// names: the copy at its current place, whose generation and BLAKE2b
-/// are the superblock's. `NotEncrypted` if neither names one; `Damaged`
-/// if no copy named is what its superblock says.
+/// are the superblock's. `NotEncrypted` if neither names one; `Device`
+/// if none was found and one could not be read; `Damaged` if no copy
+/// named is what its superblock says.
 fn read_slot_copy<D: BlockDevice, C: Crypto>(inner: &mut D, crypto: &mut C) -> Result<SlotCopy, OpenError> {
     let (blocks, encrypted) = read_heads(inner)?;
     // The newest superblock first (by its generation, which cannot be
     // checked yet: a changed one is found by its MAC later).
     let mut order: Vec<usize> = (0..2).filter(|&s| encrypted[s]).collect();
     order.sort_by_key(|&s| core::cmp::Reverse(Superblock::parse(&blocks[s]).generation));
+    let mut unread = None;
     for &s in &order {
         let Some(binding) = binding_of(&blocks[s]) else { continue };
         let mut copy = empty_block();
         let Ok(place) = u32::try_from(binding.place()) else { continue };
-        if inner.read_block(place, &mut copy).is_err() || slots::hash(crypto, &copy) != binding.hash {
+        if let Err(error) = inner.read_block(place, &mut copy) {
+            unread = Some(error);
+            continue;
+        }
+        if slots::hash(crypto, &copy) != binding.hash {
             continue;
         }
         match SlotBlock::parse(&copy) {
             Ok(block) if block.generation == binding.generation => {
                 let volume_id: [u8; VOLUME_ID_SIZE] = blocks[order[0]][VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].try_into().expect("16 bytes");
-                return Ok(SlotCopy { newest: order[0], used: s, binding, block, copy, volume_id, blocks, encrypted });
+                return Ok(SlotCopy { newest: order[0], used: s, binding, block, copy, volume_id, blocks, encrypted, unread });
             }
             _ => continue,
         }
     }
     if order.iter().all(|&s| binding_of(&blocks[s]).is_none()) {
         return Err(OpenError::NotEncrypted);
+    }
+    if let Some(error) = unread {
+        return Err(OpenError::Device(error));
     }
     Err(OpenError::Damaged("the user slot block is not the one the superblock names"))
 }

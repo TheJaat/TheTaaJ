@@ -8,16 +8,16 @@
 
 **Now.** fs keeps the key in its hold (K146) under `volume.key`, and a restarted fs opens the disk with it before it answers anything Locked.
 
-- **What is kept:** 49 bytes, `taajfs::seal::VolumeKey`: a version byte (1), the volume id (16), the master key (32). No handles.
-- **When it is kept:** right after a log-in's password unlocks the disk (the Argon2id run), before the volume is mounted.
+- **What is kept:** 53 bytes, `taajfs::seal::VolumeKey`: a version byte (2), the volume id (16), the master key (32), and the volume's superblock generation (u32) when it was kept (step 2, below; version 1 had none). No handles.
+- **When it is kept:** right after a log-in's password unlocks the disk (the Argon2id run), before the volume is mounted; and again after every commit that moved the generation (step 2).
 - **At start** (fs finds a disk with user slots, `Mounted::Locked`): it asks its hold for `volume.key`.
   - Nothing kept (the first start of the machine): locked, as before. Nothing is said.
   - Kept: `fileserver::unlock::reopen` -> `Sealed::try_open_user_with_key`. If it opens, the disk is mounted and served at once: `[fs] the disk opened again with the key kept in fs's hold: no log-in asked (k109key-1)`. No Argon2id run (a few ms instead of seconds under emulation).
-  - Kept but refused: said with the reason (never the key), the key forgotten (`hold.forget`), and fs starts locked and asks for a log-in, as before. Only a disk that could not be read keeps the key for the next try.
-- **What the key must pass** (`try_open_user_with_key`) - stricter than a password's open, so a wrong or stale key never mounts anything:
+  - Kept but refused: said with the reason (never the key), the key forgotten (`hold.forget`), and fs starts locked and asks for a log-in, as before. Only a disk that could not be read keeps the key for the next try (since step 2 also when the slot block itself could not be read).
+- **What the key must pass** (`try_open_user_with_key`) - stricter than a password's open:
   - its volume id is the disk's (else WrongKey: another disk);
   - the newest superblock's slot block is the one read (its BLAKE2b and generation);
-  - the newest superblock's MAC holds under the key (else Damaged). A password's open falls back to the older superblock when the newest's MAC fails (TheJat-WSL 177, one rotten sector); the kept key never does, so it cannot open an older state of the disk. The password decides then, as always;
+  - the newest superblock's MAC holds under the key (else Damaged). A password's open falls back to the older superblock when the newest's MAC fails (TheJat-WSL 177, one rotten sector); the kept key never does, so it cannot open the older of the two superblocks. That alone did not stop an older state: a whole image of the same disk, copied earlier and written back, has superblocks whose MACs hold under the same master key (the review's finding, step 2). Since step 2 the newest superblock's generation must also be at least the one the key was kept at. The password decides then, as always;
   - then the same checks as a password's open: the superblock the MAC chose names that slot block, and the block's own MAC holds.
   - A disk made again (another master key for the same id), another disk, a disk with no user slots, bytes of another length or version: each refused, the device given back whole for the log-in.
 - **When it is forgotten:**
@@ -30,17 +30,17 @@
   There is no "lock the disk" request (idl/files_unlock.idl has none): a disk unlocked stays unlocked until the machine stops, as before. So "the volume locked or unmounted" means these cases.
 - **The key's copies in fs:**
   - `VolumeKey` wipes its master key when dropped (`Master`'s Drop, volatile writes).
-  - fs sends the keeper protocol's KEEP and TAKE itself (`keep_key`, `reopen_kept`), from stack buffers it wipes with volatile writes once sent or tried, rather than through `Hold::keep`/`take`, whose message `Vec` and reply buffer are not wiped. The protocol is the same (abi::keeper); `taaj::hold` is unchanged.
+  - fs sends the keeper protocol's KEEP and TAKE itself (`keep_key`, `reopen_kept`), from stack buffers it wipes with volatile writes once sent or tried, rather than through `Hold::keep`/`take`, whose message `Vec` and reply buffer are not wiped. The protocol is the same (abi::keeper). Since step 2, every answer waiting on the hold's channel is read and wiped before each TAKE (below).
   - The opened volume holds the master key for as long as it is mounted, as before (a slot change wraps it).
   - The key is never printed: `VolumeKey` has no Debug, and every line says only why a key was refused.
 - **Who can reach it:** only fs's own process, on the hold channel init made for it (`held.fs.volume.key`). The restarted fs is the same program from the kernel image, with the same grants. /tmp's service is the same program but has its own hold (`held.tmp.`), and never finds a locked disk.
 
-**Not changed:** init.rs and keeper.rs (MaK-WSL's). The client side only: `taaj::hold::Hold::find` and `forget`, and the hold's channel.
+**Not changed:** init.rs and keeper.rs (MaK-WSL's). The client side only: `taaj::hold` (this side's file, `git log`: The-Jat only; step 2 changes it) and the hold's channel.
 
 ## What changed
 
 - **TaajFS** (`taajfs/src/seal.rs`):
-  - `VolumeKey` (public): `volume_id`, `write` into 49 bytes, `read` from them (None for another length or version). Wiped when dropped.
+  - `VolumeKey` (public): `volume_id`, `generation`, `write` into 53 bytes, `read` from them (None for another length or version). Wiped when dropped.
   - `Sealed::volume_key`: the key of an opened volume with user slots (None without).
   - `Sealed::try_open_user_with_key`: the open above, the device given back with the error.
   - `try_open_user` split, unchanged in what it does: `read_slot_copy` (the superblocks and the slot block the newest readable one names, before any key) and `open_user_with_master` (the rest once the master key is known; `fallback` false for the kept key).
@@ -50,6 +50,23 @@
   - **first boot:** the disk locked; ann's password unlocks it. `cat /welcome`, a file written. `service restart fs`: fs opens the disk with the kept key, no log-in asked; files read, one written. `service kill fs` (a crash): the same. poweroff.
   - **second boot - the hold emptied** (it goes with the machine): the disk locked again, no key tried; a wrong password refused, ann's unlocks; the files written after the restart and after the kill are there.
   - **here:** `tfstool fsck` with ann's password clean; killed.txt read back; no password in either log.
+
+## Step 2: after an independent security review
+
+The review found no bug in what step 1 claimed within one image, and three things to fix:
+
+1. **A whole image written back** (rollback). Someone who can write the disk copies it at T1, writes the copy back while the machine runs, and makes fs restart. The copy's newest superblock MACs under the unchanged master key, so step 1 reopened it with no log-in - an older state, files deleted since back, slot changes since undone (a removed user's slot back, though only with their old password). Step 1's journal said "cannot open an older state", true only of the two superblocks of one image.
+   - **Fix:** `VolumeKey` version 2 carries the superblock generation. `Sealed` tracks the newest generation it opened or wrote (`Sealed::generation`, set when a superblock write succeeds). `try_open_user_with_key` refuses a disk whose newest superblock (MAC-checked) is older: `Damaged("the disk is older than the key kept: an earlier copy of it")`, the key forgotten, a password asked.
+   - **Kept again after commits, not only at the unlock:** with the unlock's generation alone as a floor, an image copied after the log-in would still open. So fs keeps the key again whenever a commit moved the generation: `serve::Extra::between`, a new hook called at the top of the serve loop (after every group of requests and every commit on its own), which `Unlocked` uses. Cheap enough to do every time: a KEEP is one message of 59 bytes with no answer, and it goes only after a commit, which is at least two disk writes and a flush. The floor is then the last commit's: only an image of the current state opens - which is no rollback.
+   - Left: an attacker who can write the disk while it runs can still damage it, and a user's password still opens an old image (as before K109's keep): that is what the slot block's own rollback check (entry 842) and the superblock generations are for, not the kept key.
+2. **A late TAKE answer read as the next one's.** The keeper protocol has no request ids. An answer that came after `receive_until` gave up (10 s), or after an fs was killed waiting, stays on the hold's channel, and the next TAKE read it: out of step from then on, and the key's bytes could land in `Hold::take`'s unwiped `to_vec()` as another name's (SERVED, REFUSED).
+   - **Fix:** every message waiting is read and dropped before each TAKE: in fs (`drain_hold`, its buffer wiped, before its own TAKE of the key and before each `Hold::take`), and in `Hold::take` and `Hold::list` themselves (`Hold::drain`), for every service. init sends nothing on a hold's channel but answers to TAKE and LIST, so nothing else is lost.
+3. **A slot block that could not be read was called damage.** `read_slot_copy` skipped a copy it could not read and went on to the older superblock's, ending in Damaged - which forgot the key, though step 1 said a read error keeps it.
+   - **Fix:** a read error is kept: with no copy found, `OpenError::Device`; with the kept key, when the newest superblock's copy was the one not read, Device too (the key kept for the next start). A password's open that found the older copy still opens with it, as before.
+
+Also from the review, noted, not changed:
+- **`Sealed` has no Drop:** its `data_key` and `super_key` (and the users' data keys, K184) are not wiped when a volume is dropped (code from before K109; the master key in `Users` is). Proposed: a Drop for `Sealed` wiping `data_key`, `super_key` and each `user_keys` value with volatile writes - a few lines in taajfs/src/seal.rs, for a later step (it touches every encrypted volume's teardown, so it wants its own tests).
+- The boot test now also looks for the password in `tfstool fsck`'s log.
 
 ## Bugs
 

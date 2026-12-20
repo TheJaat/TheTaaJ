@@ -201,6 +201,7 @@ fn resting() -> bool {
 /// The last rest this service took, as its hold says: until when, and
 /// how long.
 fn last_rest(hold: &taaj::hold::Hold) -> Option<(u64, u64)> {
+    drain_hold(hold.channel());
     let (bytes, _) = hold.take(REFUSED)?;
     let word = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
     Some((word(0)?, word(8)?))
@@ -360,26 +361,45 @@ fn hold_request(out: &mut [u8], op: u8, name: &str, data: &[u8]) -> usize {
     n
 }
 
-/// The unlocked disk's key kept in the hold.
-fn keep_key(hold: &taaj::hold::Hold, sealed: &Sealed<DiskDevice, TaajCrypto>) {
+/// The unlocked disk's key kept in the hold (whose channel is `hold`),
+/// with the generation the volume is at (k109key-2). True if sent.
+fn keep_key(hold: Handle, sealed: &Sealed<DiskDevice, TaajCrypto>) -> bool {
     let mut key = [0u8; taajfs::seal::VolumeKey::SIZE];
     if !lock::key_to_keep(sealed, &mut key) {
-        return;
+        return false;
     }
     let mut message = [0u8; 2 + abi::keeper::NAME_MAX + taajfs::seal::VolumeKey::SIZE];
     let n = hold_request(&mut message, abi::keeper::KEEP, lock::KEPT_KEY, &key);
     wipe(&mut key);
-    let sent = taaj::send(hold.channel(), &message[..n], &[]);
+    let sent = taaj::send(hold, &message[..n], &[]);
     wipe(&mut message);
     if sent.is_err() {
         println!("[fs] the disk's key could not be kept (init's queue is full): a restart of fs will ask for a log-in");
     }
+    sent.is_ok()
+}
+
+/// Every message waiting on the hold's channel read and wiped, before a
+/// TAKE (k109key-2): the keeper protocol has no request ids, so an
+/// answer that came after its wait gave up (or after an fs killed while
+/// waiting) would be read as the next TAKE's - the key's bytes as
+/// another name's, out of step from then on.
+fn drain_hold(hold: Handle) {
+    let mut stale = [0u8; 1 + abi::keeper::DATA_MAX];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    while let Ok((_, count)) = taaj::receive_until(hold, &mut stale, &mut handles, taaj::ticks()) {
+        for &handle in &handles[..count] {
+            let _ = taaj::close(handle);
+        }
+    }
+    wipe(&mut stale);
 }
 
 /// The disk opened with the key kept in the hold, if one is kept and
 /// opens it; else the device back, and a key that is not this disk's
 /// forgotten. The reply's bytes are wiped once tried.
 fn reopen_kept(hold: &taaj::hold::Hold, device: DiskDevice) -> Result<Sealed<DiskDevice, TaajCrypto>, DiskDevice> {
+    drain_hold(hold.channel());
     let mut request = [0u8; 2 + abi::keeper::NAME_MAX];
     let n = hold_request(&mut request, abi::keeper::TAKE, lock::KEPT_KEY, &[]);
     if taaj::send(hold.channel(), &request[..n], &[]).is_err() {
@@ -453,7 +473,7 @@ fn main() -> i64 {
                     Ok(sealed) => {
                         println!("[fs] the disk opened again with the key kept in fs's hold: no log-in asked (k109key-1)");
                         match mount_unlocked(sealed, sectors, discards) {
-                            Ok(store) => return serve_disk(store, started, Some(hold), requests, look, &mut Unlocked(names.clone())),
+                            Ok(store) => return serve_disk(store, started, Some(hold), requests, look, &mut Unlocked::new(names.clone(), Some(hold))),
                             Err(why) => {
                                 hold.forget(lock::KEPT_KEY);
                                 break 'locked why;
@@ -475,12 +495,12 @@ fn main() -> i64 {
             let Some(sealed) = unlocking.opened.take() else { return 2 };
             // The key kept for the next start of this service (k109key-1).
             if let Some(hold) = hold.as_ref() {
-                keep_key(hold, &sealed);
+                keep_key(hold.channel(), &sealed);
             }
             let started = taaj::monotonic_ns();
             match mount_unlocked(sealed, sectors, discards) {
                 Ok(store) => {
-                    let mut unlocked = Unlocked(unlocking.names.clone());
+                    let mut unlocked = Unlocked::new(unlocking.names.clone(), hold.as_ref());
                     return serve_disk(store, started, hold.as_ref(), requests, look, &mut unlocked);
                 }
                 Err(why) => {
@@ -498,7 +518,10 @@ fn main() -> i64 {
     if let (Some(hold), NoVolume::None(_)) = (hold.as_ref(), &why) {
         hold.forget(lock::KEPT_KEY);
     }
-    let served = hold.as_ref().is_some_and(|hold| hold.take(SERVED).is_some());
+    let served = hold.as_ref().is_some_and(|hold| {
+        drain_hold(hold.channel());
+        hold.take(SERVED).is_some()
+    });
     let mut plain = Plain(names);
     match why {
         NoVolume::None(why) if !served => {
@@ -844,11 +867,35 @@ impl<S> serve::Extra<S> for Unlocking {
 }
 
 /// The disk unlocked: its slots kept on files.slots.
-struct Unlocked(LockNames);
+struct Unlocked {
+    names: LockNames,
+    /// The hold's channel, and the generation of the key last kept there
+    /// (k109key-2): kept again after each commit that moved it, so that
+    /// an image of the disk copied before that commit and written back
+    /// is refused at fs's next start. A KEEP is one message, no answer,
+    /// 59 bytes; a commit is at least two writes and a flush of the disk.
+    hold: Option<(Handle, u32)>,
+}
+
+impl Unlocked {
+    fn new(names: LockNames, hold: Option<&taaj::hold::Hold>) -> Unlocked {
+        // The key was kept at the open: its generation is the volume's.
+        Unlocked { names, hold: hold.map(|hold| (hold.channel(), 0)) }
+    }
+}
 
 impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked {
     fn channels(&self) -> &[Handle] {
-        &self.0.list
+        &self.names.list
+    }
+
+    fn between(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>) {
+        let Some((hold, kept)) = self.hold.as_mut() else { return };
+        let sealed = store.device().device();
+        let now = sealed.generation();
+        if now > *kept && keep_key(*hold, sealed) {
+            *kept = now;
+        }
     }
 
     fn served(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>, index: usize, message: &[u8], handles: &[Handle]) -> bool {
@@ -856,7 +903,7 @@ impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked
         if common(&request, handles, lock::STATE_UNLOCKED) {
             return false;
         }
-        let on_slots = self.0.on(index) == On::Slots;
+        let on_slots = self.names.on(index) == On::Slots;
         let status = match request {
             Some(wire::Request::SlotAdd(add)) if on_slots => {
                 let mut salt = [0u8; 16];

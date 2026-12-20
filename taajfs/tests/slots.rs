@@ -999,3 +999,90 @@ fn a_kept_key_never_opens_an_older_state_where_a_password_would_fall_back() {
     assert!(unlock(rotten.clone_blocks(), "ann", "a", &Derive::default()).is_ok(), "a password falls back");
     assert!(matches!(reopen(rotten, &kept), Err((OpenError::Damaged(_), _))), "the kept key opens no older state");
 }
+
+/// A disk whose block `bad` cannot be read (a sector gone, a driver
+/// restarting): every other read and write as `MemDevice`'s.
+struct Unreadable {
+    disk: MemDevice,
+    bad: u32,
+}
+
+impl taajfs::BlockDevice for Unreadable {
+    fn read_block(&mut self, number: u32, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        if number == self.bad {
+            return Err(taajfs::DeviceError::new("unreadable"));
+        }
+        self.disk.read_block(number, buffer)
+    }
+    fn write_block(&mut self, number: u32, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        self.disk.write_block(number, buffer)
+    }
+    fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_whole_image_copied_before_the_key_was_kept_and_written_back_is_refused() {
+    // k109key-2: an earlier copy of the whole disk, written back while
+    // the machine runs, then fs made to restart. Its MACs hold under the
+    // same master key; only the generation the key was kept at tells it.
+    let mut v = made(1024, "ann", "a");
+    v.put("note", b"first").unwrap();
+    let early = disk(v);
+    // Unlocked later, after more commits: the key kept then.
+    let mut v = mounted(early.clone_blocks(), "ann", "a");
+    v.put("note", b"second").unwrap();
+    v.put("more", b"later").unwrap();
+    let late = disk(v);
+    let kept = kept_bytes(&late, "ann", "a");
+    let floor = VolumeKey::read(&kept).unwrap().generation();
+    assert_eq!(floor, newest(&late).1.generation, "kept at the newest generation");
+    assert!(newest(&early).1.generation < floor);
+    // The early image: refused with the key, opened by the password.
+    assert!(matches!(reopen(early.clone_blocks(), &kept), Err((OpenError::Damaged(_), _))), "an earlier image opened with the key");
+    assert!(unlock(early.clone_blocks(), "ann", "a", &Derive::default()).is_ok());
+    // The disk as it was kept, and newer: opened.
+    assert!(reopen(late.clone_blocks(), &kept).is_ok());
+    let mut v = Volume::mount(reopen(late.clone_blocks(), &kept).ok().unwrap()).unwrap();
+    v.put("newer", b"x").unwrap();
+    // A key taken from this mount after its commits carries the newer
+    // generation (fs keeps it again after each): the late image is now
+    // older than it, and refused.
+    let again = v.device().volume_key().unwrap();
+    assert_eq!(again.generation(), newest(&disk_ref(&v)).1.generation);
+    let mut rekept = [0u8; VolumeKey::SIZE];
+    again.write(&mut rekept);
+    let newer = disk(v);
+    assert!(reopen(newer, &rekept).is_ok());
+    assert!(matches!(reopen(late, &rekept), Err((OpenError::Damaged(_), _))), "the image from the first keep, after the second");
+}
+
+/// The disk under a mounted volume, copied.
+fn disk_ref(v: &Volume<Disk>) -> MemDevice {
+    v.device().inner_ref().clone_blocks()
+}
+
+#[test]
+fn a_slot_block_that_cannot_be_read_is_a_disk_error_not_damage() {
+    // k109key-2: the newest superblock's slot block unreadable. A read
+    // error keeps the key (fs tries it at its next start); damage does not.
+    let mut v = made(1024, "ann", "a");
+    set(&mut v, "bob", "b", 2);
+    let d = disk(v);
+    let kept = kept_bytes(&d, "ann", "a");
+    let (n, _) = newest(&d);
+    let place = u32::try_from(binding_of(&d, n as usize).place()).unwrap();
+    let key = VolumeKey::read(&kept).unwrap();
+    let opened = Sealed::try_open_user_with_key(Unreadable { disk: d.clone_blocks(), bad: place }, Test::new(), &key);
+    assert!(matches!(opened, Err((OpenError::Device(_), _))), "the newest copy unreadable: {:?}", opened.as_ref().err().map(|e| &e.0));
+    // Both copies unreadable: a password's open says Device too.
+    let other = u32::try_from(binding_of(&d, 1 - n as usize).place()).unwrap();
+    assert_ne!(other, place);
+    let mut both = d.clone_blocks();
+    both.blocks[other as usize].fill(0xAA);
+    let opened = Sealed::try_open_user(Unreadable { disk: both, bad: place }, Test::new(), "ann", DUMMY, |c, s| Derive::key("a", c, s));
+    assert!(matches!(opened, Err((OpenError::Device(_), _))), "{:?}", opened.as_ref().err().map(|e| &e.0));
+    // Readable again: the key opens.
+    assert!(reopen(d, &kept).is_ok());
+}

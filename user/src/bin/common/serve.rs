@@ -612,6 +612,10 @@ pub trait Extra<S> {
     /// A message on `channels()[index]`, with the handles it brought,
     /// which this answers and closes. True: serving ends, `EXTRA_END`.
     fn served(&mut self, store: &mut S, index: usize, message: &[u8], handles: &[Handle]) -> bool;
+    /// Called at the top of the loop, before each wait: after every
+    /// group of requests and every commit on its own (fs keeps the
+    /// disk's key again when a commit moved its generation, k109key-2).
+    fn between(&mut self, _store: &mut S) {}
 }
 
 impl Times {
@@ -999,6 +1003,9 @@ pub fn serve_extra<'a, S: Store>(
         if service.store.over() {
             println!("[{name}] the disk answers again: ending, for the next one to use it");
             return 4;
+        }
+        if let Some(extra) = service.extra.as_mut() {
+            extra.between(service.store);
         }
         service.times.start();
         send_inputs(service.store, &mut service.streams, &mut service.message);

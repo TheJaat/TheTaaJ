@@ -64,8 +64,24 @@ impl Hold {
         let _ = self.request(FORGET, name, &[], &[]);
     }
 
+    /// Answers left from an earlier TAKE or LIST read and dropped (their
+    /// handles closed), before a new one is asked: the protocol has no
+    /// request ids, and an answer that came after its wait gave up - or
+    /// after the service before this one was killed waiting - would be
+    /// read as the next one's (k109key-2). init sends nothing else here.
+    fn drain(&self) {
+        let mut stale = [0u8; 1 + abi::keeper::DATA_MAX];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        while let Ok((_, count)) = crate::receive_until(self.channel, &mut stale, &mut handles, crate::ticks()) {
+            for &handle in &handles[..count] {
+                let _ = crate::close(handle);
+            }
+        }
+    }
+
     /// What is kept under `name`: its bytes and copies of its handles.
     pub fn take(&self, name: &str) -> Option<(Vec<u8>, Vec<Handle>)> {
+        self.drain();
         self.request(TAKE, name, &[], &[]).ok()?;
         let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -75,6 +91,7 @@ impl Hold {
 
     /// The names kept that begin with `prefix`.
     pub fn list(&self, prefix: &str) -> Vec<String> {
+        self.drain();
         if self.request(LIST, prefix, &[], &[]).is_err() {
             return Vec::new();
         }
