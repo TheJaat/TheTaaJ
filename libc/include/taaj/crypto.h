@@ -72,8 +72,10 @@ int taaj_argon2id(uint8_t *out, size_t out_length, const uint8_t *password, size
 /* The same, from the audited libraries beside ours (K177): Monocypher
  * 4.0.3 (BLAKE2b, SHA-512 and its HMAC and HKDF, ChaCha20-Poly1305,
  * X25519, Ed25519, Argon2id) and BearSSL 0.6 (SHA-256 and its HMAC and
- * HKDF, AES-GCM), in ports/. Each refuses what ours refuses, and
- * taaj_audited_blake2s always fails: neither library has BLAKE2s. One
+ * HKDF, AES-GCM), in ports/, and HACL*'s formally verified BLAKE2s
+ * (ports/hacl-blake2s, k180-2: neither of the two has BLAKE2s). Each
+ * refuses what ours refuses (taaj_audited_blake2s also more than 4 GiB
+ * of data: HACL*'s lengths are 32-bit). One
  * known difference: taaj_audited_ed25519_verify accepts an R that
  * encodes x = 0 with the sign bit set, which ours refuses. Until K180,
  * secrets that matter use these. */

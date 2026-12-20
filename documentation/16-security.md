@@ -1357,7 +1357,7 @@ The user chose two small C libraries, copied unchanged into `ports/` with their 
 | Monocypher 4.0.3 | BLAKE2b, SHA-512, HMAC/HKDF-SHA-512, ChaCha20-Poly1305, X25519, Ed25519, Argon2id | Cure53, 2020 |
 | BearSSL 0.6 | SHA-256, HMAC/HKDF-SHA-256, AES-GCM (constant-time `aes_ct64` and `ghash_ctmul64`) | none published that the author knows of |
 
-Entry 194 corrects its own earlier word: BearSSL was called "audited" when the choice was offered, "and that was wrong". It is there for what Monocypher lacks and for its constant-time design. BLAKE2s is in neither, so the audited suite says `Unsupported` for it.
+Entry 194 corrects its own earlier word: BearSSL was called "audited" when the choice was offered, "and that was wrong". It is there for what Monocypher lacks and for its constant-time design. BLAKE2s is in neither, so the audited suite said `Unsupported` for it until k180-2 gave it HACL\*'s formally verified BLAKE2s (ports/hacl-blake2s); ours was then tested against that and took over in `Chosen`.
 
 Both are reached through one Rust **trait**, `Suite`:
 

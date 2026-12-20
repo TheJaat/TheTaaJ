@@ -96,10 +96,8 @@ static void hashes(void)
     check(S->blake2b(out, 64, NULL, 0, (const uint8_t *)"abc", 3) == 0 &&
               is(out, 64, "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"),
           "BLAKE2b-512 of abc (RFC 7693)");
-    if (S == &AUDITED)
-        check(S->blake2s(out, 32, NULL, 0, (const uint8_t *)"abc", 3) == -1, "no BLAKE2s in the audited libraries: -1");
-    else
-        check(S->blake2s(out, 32, NULL, 0, (const uint8_t *)"abc", 3) == 0 && is(out, 32, "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"), "BLAKE2s-256 of abc");
+    /* Both suites since k180-2: the audited one's is HACL*'s. */
+    check(S->blake2s(out, 32, NULL, 0, (const uint8_t *)"abc", 3) == 0 && is(out, 32, "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"), "BLAKE2s-256 of abc");
     check(S->blake2s(out, 33, NULL, 0, NULL, 0) == -1, "BLAKE2s refuses 33 bytes out");
     const char *jefe = "what do ya want for nothing?";
     S->hmac_sha256((const uint8_t *)"Jefe", 4, (const uint8_t *)jefe, strlen(jefe), out);
