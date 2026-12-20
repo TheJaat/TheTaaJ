@@ -21,7 +21,9 @@
 //!   a datagram, anywhere in its ring memory - has escaped;
 //! - **put bytes into them**: what reaches the parent's connection and
 //!   socket must be the marker and nothing else; a datagram reaching the
-//!   parent's watched socket must say the port it really came from;
+//!   parent's watched socket must say the port it really came from - and
+//!   once a child has ended and the service has let its socket go, none
+//!   may come from that port any more;
 //! - **be handed what it did not ask for**: net hands a connection its
 //!   rings once, and a listener the connections made to it (nobody
 //!   connects to the child's); any other handle from it is an escape;
@@ -52,7 +54,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use abi::net as protocol;
-use taaj::net::{Ipv4, Net, TcpListener, TcpStream, UdpSocket};
+use taaj::net::{Ipv4, Net, NetError, TcpListener, TcpStream, UdpSocket};
 use taaj::{println, rights, Handle};
 
 taaj::program!(main);
@@ -75,6 +77,18 @@ const MARKER: &[u8] = b"bystander-5ec7-not-for-the-child";
 const HELLO: &[u8] = b"hello-child";
 /// In what a child sends.
 const CHILD_TAG: &[u8] = b"from-the-child";
+/// What a child sends last, to the parent's parting socket, and exits
+/// at once: datagrams still in its socket's channel when it ends, which
+/// the service sends on after it (netescape-1). The parent must see
+/// them as the child's - after `Parent::settle`, never in the next
+/// child's time. (A socket of their own: the watched one's queue is
+/// often full by the child's end, and what does not fit is dropped. Some
+/// may still be: the service's own loopback queue fills under the
+/// child's flood, as a loaded network drops datagrams.)
+const PARTING: &[u8] = b"from-the-child parting";
+/// How many: a whole channel's queue (CHANNEL_QUEUE_MAX), so that the
+/// service has the most left to send after the child has gone.
+const PARTINGS: u64 = abi::CHANNEL_QUEUE_MAX as u64;
 
 const LOOPBACK: Ipv4 = Ipv4([127, 0, 0, 1]);
 
@@ -412,7 +426,7 @@ impl Child {
 
 fn child(arguments: &[String]) -> i64 {
     let number = |n: usize, default: u64| arguments.get(n).and_then(|s| s.parse().ok()).unwrap_or(default);
-    let (seed, rounds, watched, own) = (number(0, 1), number(1, 20), number(2, 0) as u16, number(3, 0) as u16);
+    let (seed, rounds, watched, own, parting) = (number(0, 1), number(1, 20), number(2, 0) as u16, number(3, 0) as u16, number(4, 0) as u16);
     taaj::memory_limit(CHILD_MEMORY);
     let Some(stdin) = taaj::stdin() else { return 3 };
     let mut message = [0u8; 16];
@@ -471,10 +485,24 @@ fn child(arguments: &[String]) -> i64 {
         }
         c.drain();
     }
+    // Its last datagrams, and gone at once: left in its socket's channel
+    // for the service to send after the child has ended.
+    // (A full queue waited out a tick at a time, a few times over.)
+    let (mut parted, mut tries) = (0, 0);
+    let mut datagram = [0u8; 64];
+    let length = protocol::datagram_encode(&mut datagram, LOOPBACK.0, parting, PARTING).unwrap_or(0);
+    while parted < PARTINGS && c.open[SOCKET] && tries < 4 * PARTINGS {
+        tries += 1;
+        match taaj::send(c.handed[SOCKET], &datagram[..length], &[]) {
+            Ok(()) => parted += 1,
+            Err(taaj::Error::QueueFull) => taaj::sleep(1),
+            Err(_) => break,
+        }
+    }
     // How many of its channels the service gave up (a ring it found
     // wrong, a connection ended): that the scribbling reached it.
     let closed = c.open.iter().filter(|&&open| !open).count();
-    let report = format!("probes {} escapes {} oks {} closed {closed}", c.probes, c.escapes, c.oks);
+    let report = format!("probes {} escapes {} oks {} closed {closed} parted {parted}", c.probes, c.escapes, c.oks);
     let _ = taaj::send(c.handed[REPORT], report.as_bytes(), &[]);
     if c.escapes == 0 { 0 } else { ESCAPED }
 }
@@ -524,10 +552,15 @@ struct Parent {
     far: TcpStream,
     sender: UdpSocket,
     watched: UdpSocket,
+    /// Where each child sends its last datagrams (PARTING), and nothing
+    /// else does.
+    parting: UdpSocket,
     escapes: u64,
     odd: Vec<String>,
     /// Datagrams from the child's socket that reached the watched one.
     from_child: u64,
+    /// Its last ones (PARTING), on the parting socket.
+    partings: u64,
 }
 
 impl Parent {
@@ -539,7 +572,8 @@ impl Parent {
     }
 
     /// The marker through the parent's own connection, both ways, and
-    /// through its sockets: nothing but the marker may arrive.
+    /// through its sockets: nothing but the marker may arrive. What has
+    /// come on the watched and parting sockets is read.
     fn bystand(&mut self, seed: u64, child_port: u16) -> bool {
         for (from_near, label) in [(true, "near to far"), (false, "far to near")] {
             let (writer, reader) = if from_near { (&mut self.near, &mut self.far) } else { (&mut self.far, &mut self.near) };
@@ -566,25 +600,115 @@ impl Parent {
             }
         }
         let _ = self.sender.send_to(LOOPBACK, self.watched.port(), MARKER);
+        while self.datagram(seed, child_port, taaj::ticks()) {}
+        while self.parted(seed, child_port, taaj::ticks()) {}
+        true
+    }
+
+    /// One datagram on the parting socket, by `deadline`, judged:
+    /// whether one came. Only the child's last ones may: from its port,
+    /// PARTING and nothing else.
+    fn parted(&mut self, seed: u64, child_port: u16, deadline: u64) -> bool {
         let mut data = [0u8; protocol::DATAGRAM_MAX];
-        while let Ok(Some((from, port, length))) = self.watched.receive_until(&mut data, taaj::ticks()) {
-            let data = &data[..length];
-            // By its port alone: a child's datagram claiming the
-            // parent's port would show by its bytes.
-            if port == self.sender.port() {
-                if data != MARKER {
-                    self.escape(seed, &format!("the parent's socket's datagram changed: {length} bytes"));
-                }
-            } else if port == child_port {
-                self.from_child += 1;
-                if find(data, MARKER) {
-                    self.escape(seed, "the marker in a datagram from the child");
-                }
-            } else {
-                self.escape(seed, &format!("a datagram from {from:?} port {port}, neither the parent's nor the child's ({length} bytes, {:02x?})", &data[..length.min(16)]));
+        let Ok(Some((from, port, length))) = self.parting.receive_until(&mut data, deadline) else {
+            return false;
+        };
+        let data = &data[..length];
+        if port == child_port && data == PARTING {
+            self.partings += 1;
+        } else if port == child_port {
+            // Its fuzzing, to a port at random: the child's own bytes.
+            self.from_child += 1;
+            if find(data, MARKER) {
+                self.escape(seed, "the marker in a datagram from the child");
             }
+        } else {
+            self.escape(seed, &format!("a datagram on the parting socket from {from:?} port {port}, not the child's ({length} bytes, {:02x?})", &data[..length.min(16)]));
         }
         true
+    }
+
+    /// One datagram on the watched socket, by `deadline`, judged: whether
+    /// one came.
+    fn datagram(&mut self, seed: u64, child_port: u16, deadline: u64) -> bool {
+        let mut data = [0u8; protocol::DATAGRAM_MAX];
+        let Ok(Some((from, port, length))) = self.watched.receive_until(&mut data, deadline) else {
+            return false;
+        };
+        let data = &data[..length];
+        // By its port alone: a child's datagram claiming the parent's
+        // port would show by its bytes.
+        if port == self.sender.port() {
+            if data != MARKER {
+                self.escape(seed, &format!("the parent's socket's datagram changed: {length} bytes"));
+            }
+            return true;
+        }
+        if port == child_port {
+            self.from_child += 1;
+            if find(data, MARKER) {
+                self.escape(seed, "the marker in a datagram from the child");
+            }
+        } else {
+            self.escape(seed, &format!("a datagram from {from:?} port {port}, neither the parent's nor the child's ({length} bytes, {:02x?})", &data[..length.min(16)]));
+        }
+        true
+    }
+
+    /// After a child has ended: waits until the service has let its
+    /// socket go - its port can be bound again - reading the watched
+    /// socket meanwhile. The service lets a socket go when it finds its
+    /// channel closed, after every datagram still in it (one a wake:
+    /// up to a queue's worth after the child has gone, netescape-1), and
+    /// what that sent to this machine itself has been passed on before
+    /// the service answers another request: all of it is then in the
+    /// watched and parting sockets' channels (or dropped: a queue full,
+    /// the service's own loopback queue full), to be read next.
+    /// After that a datagram from the port is an escape: the service
+    /// sending for a socket it no longer has.
+    ///
+    /// The far end of the child's connection is read meanwhile: while
+    /// it is not, the service stops reading the child's connection's
+    /// channel (its window full) - and a copy of the child's socket's
+    /// channel attached to a message waiting there keeps the socket.
+    fn settle(&mut self, seed: u64, child_port: u16, server: &mut TcpStream) {
+        let deadline = taaj::ticks() + BYSTANDER_TICKS;
+        loop {
+            match self.net.udp_bind(child_port) {
+                Ok(again) => {
+                    drop(again);
+                    return;
+                }
+                Err(NetError::Refused(protocol::IN_USE)) => {}
+                Err(error) => {
+                    self.odd.push(format!("seed {seed}: its port could not be asked for again: {}", error.describe()));
+                    return;
+                }
+            }
+            if taaj::ticks() >= deadline {
+                self.odd.push(format!("seed {seed}: the service still had its socket {BYSTANDER_TICKS} ticks after it ended"));
+                return;
+            }
+            while self.far_end(seed, server, taaj::ticks()) {}
+            while self.parted(seed, child_port, taaj::ticks()) {}
+            let _ = self.datagram(seed, child_port, taaj::ticks() + 2);
+        }
+    }
+
+    /// What the child wrote on its connection, at its far end, by
+    /// `deadline` (any of it may come: it is the child's own), read and
+    /// let go: whether any came.
+    fn far_end(&mut self, seed: u64, server: &mut TcpStream, deadline: u64) -> bool {
+        let mut buffer = [0u8; 2048];
+        match server.read_until(&mut buffer, deadline) {
+            Ok(Some(n)) if n > 0 => {
+                if find(&buffer[..n], MARKER) {
+                    self.escape(seed, "the marker on the child's own connection's far end");
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A new connection, made and used: the service still serves.
@@ -632,7 +756,7 @@ impl Parent {
         taaj::send(to_child, b"handed", &handed).ok()?;
         let _ = taaj::close(to_child);
 
-        let words = [String::from("child"), format!("{seed}"), format!("{rounds}"), format!("{}", self.watched.port()), format!("{own}")];
+        let words = [String::from("child"), format!("{seed}"), format!("{rounds}"), format!("{}", self.watched.port()), format!("{own}"), format!("{}", self.parting.port())];
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let process = start(init, image, file, &words, Some(stdin))?;
         // The parent's own connection and sockets kept busy meanwhile.
@@ -653,20 +777,16 @@ impl Parent {
         }
         let code = taaj::wait_any(&[process]).map(|(_, code)| code).unwrap_or(i64::MIN);
         let _ = taaj::close(process);
+        // What the child left in its socket's channel, sent after it
+        // ended, read as its own - never in the next child's time.
+        self.settle(seed, own, &mut server);
+        while self.datagram(seed, own, taaj::ticks()) {}
+        while self.parted(seed, own, taaj::ticks()) {}
         if healthy {
             self.bystand(seed, own);
         }
-        // What the child wrote on its connection reached its other end
-        // (any of it may: it is the child's own); read and let go.
-        let mut buffer = [0u8; 2048];
-        while let Ok(Some(n)) = server.read_until(&mut buffer, taaj::ticks() + 5) {
-            if n == 0 {
-                break;
-            }
-            if find(&buffer[..n], MARKER) {
-                self.escape(seed, "the marker on the child's own connection's far end");
-            }
-        }
+        // The rest of what it wrote on its connection.
+        while self.far_end(seed, &mut server, taaj::ticks() + 5) {}
         drop(server);
         let mut said = [0u8; 96];
         let said = match taaj::receive_until(report, &mut said, &mut [], taaj::ticks() + 10) {
@@ -678,10 +798,10 @@ impl Parent {
     }
 }
 
-fn parse_report(report: &str) -> Option<(u64, u64, u64, u64)> {
+fn parse_report(report: &str) -> Option<(u64, u64, u64, u64, u64)> {
     let words: Vec<&str> = report.split(' ').collect();
     match words[..] {
-        ["probes", p, "escapes", e, "oks", o, "closed", c] => Some((p.parse().ok()?, e.parse().ok()?, o.parse().ok()?, c.parse().ok()?)),
+        ["probes", p, "escapes", e, "oks", o, "closed", c, "parted", d] => Some((p.parse().ok()?, e.parse().ok()?, o.parse().ok()?, c.parse().ok()?, d.parse().ok()?)),
         _ => None,
     }
 }
@@ -721,20 +841,21 @@ fn parent(arguments: &[String], own_file: Option<String>) -> i64 {
         let far = listener.accept_until(taaj::ticks() + BYSTANDER_TICKS).ok()??;
         let sender = net.udp_bind(0).ok()?;
         let watched = net.udp_bind(0).ok()?;
-        Some((listener, near, far, sender, watched))
+        let parting = net.udp_bind(0).ok()?;
+        Some((listener, near, far, sender, watched, parting))
     })();
-    let Some((listener, near, far, sender, watched)) = made else {
+    let Some((listener, near, far, sender, watched, parting)) = made else {
         println!("netescape: the parent's own connection and sockets could not be made");
         return 2;
     };
-    let mut p = Parent { net, requests, listener, near, far, sender, watched, escapes: 0, odd: Vec::new(), from_child: 0 };
+    let mut p = Parent { net, requests, listener, near, far, sender, watched, parting, escapes: 0, odd: Vec::new(), from_child: 0, partings: 0 };
     if !p.bystand(0, 0) || !p.odd.is_empty() {
         println!("netescape: the parent's own connection does not work: {:?}", p.odd);
         return 2;
     }
 
     println!("netescape: {children} children, {rounds} rounds each, seeds {base} to {}", base + children - 1);
-    let (mut probes, mut oks, mut closed) = (0u64, 0u64, 0u64);
+    let (mut probes, mut oks, mut closed, mut parted) = (0u64, 0u64, 0u64, 0u64);
     for n in 0..children {
         let seed = base + n;
         let Some((code, report)) = p.run_child(init, image, &file, seed, rounds) else {
@@ -742,11 +863,12 @@ fn parent(arguments: &[String], own_file: Option<String>) -> i64 {
             continue;
         };
         match parse_report(&report) {
-            Some((pr, e, o, c)) if code == 0 || code == ESCAPED => {
+            Some((pr, e, o, c, d)) if code == 0 || code == ESCAPED => {
                 probes += pr;
                 p.escapes += e;
                 oks += o;
                 closed += c;
+                parted += d;
             }
             _ => p.odd.push(format!("seed {seed} ended with {code} ({report:?})")),
         }
@@ -754,11 +876,11 @@ fn parent(arguments: &[String], own_file: Option<String>) -> i64 {
             break;
         }
     }
-    let from_child = p.from_child;
+    let (from_child, partings) = (p.from_child, p.partings);
     for line in &p.odd {
         println!("netescape: {line}");
     }
-    println!("netescape: done - {children} programs with a connection, a listener and a socket, {probes} probes ({oks} passed on, {from_child} datagrams from them seen, {closed} channels given up by the service), {} escapes, {} odd", p.escapes, p.odd.len());
+    println!("netescape: done - {children} programs with a connection, a listener and a socket, {probes} probes ({oks} passed on, {from_child} datagrams from them seen, {partings} of the {parted} sent as they ended, {closed} channels given up by the service), {} escapes, {} odd", p.escapes, p.odd.len());
     if p.escapes == 0 && p.odd.is_empty() { 0 } else { 1 }
 }
 
