@@ -16,6 +16,12 @@ were lost to them, each found after its 25-minute test (entry 283):
     write one leaves the tree changed, and merge-item.py merges nothing
     (devices-audio: a new dependency of `devices`, libc/Cargo.lock);
   - the tools' own host tests (`--self-test`): boot-timeline.py;
+  - one Rust for the tree (toolchain-check-1): every rust-toolchain.toml
+    but fuzz/'s - the top's, user/'s, libc/'s, the kernel's - names the
+    same `channel`. They say "raised only on purpose, in all at once",
+    and a file left behind builds that part with another compiler
+    without a word (toolchain-pin-1). fuzz/ keeps its own: cargo-fuzz
+    wants a nightly of its own choosing;
   - with --full, make unsafe-check: an `unsafe` block without its
     `// SAFETY:` comment (devices-audio's driver). It builds with
     clippy - minutes, not seconds - so run it under the test64 lock:
@@ -30,6 +36,7 @@ import glob
 import os
 import subprocess
 import sys
+import tomllib
 
 ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
                       check=True).stdout.strip()
@@ -104,6 +111,54 @@ def locks():
                             + (f" ({said[0][:120]})" if said else ""))
 
 
+# Its own: cargo-fuzz needs a nightly, so fuzz/ may name another Rust.
+TOOLCHAIN_APART = {"fuzz/rust-toolchain.toml"}
+
+
+def channels(files, read):
+    """The problems in `files` (paths from the root), each read by
+    `read(path) -> text`: one without a channel, one that is not TOML,
+    or more than one channel among them - each named with its files."""
+    found, said = {}, []
+    for path in sorted(set(files) - TOOLCHAIN_APART):
+        try:
+            channel = tomllib.loads(read(path)).get("toolchain", {}).get("channel")
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            said.append(f"rust-toolchain: {path} could not be read ({error})")
+            continue
+        if not isinstance(channel, str) or not channel:
+            said.append(f"rust-toolchain: {path} names no [toolchain] channel")
+            continue
+        found.setdefault(channel, []).append(path)
+    if len(found) > 1:
+        each = "; ".join(f"{channel} in {', '.join(paths)}" for channel, paths in sorted(found.items()))
+        said.append(f"rust-toolchain: not one Rust for the tree - {each} (raise them all at once; fuzz/ is apart)")
+    return said
+
+
+def toolchains():
+    files = subprocess.run(["git", "ls-files", "--recurse-submodules", "*rust-toolchain.toml"], cwd=ROOT,
+                           capture_output=True, text=True, check=True).stdout.split()
+    problems.extend(channels(files, lambda path: open(os.path.join(ROOT, path), encoding="utf-8").read()))
+
+
+def channels_self_test():
+    """`channels` on made-up files: --self-test, and every run."""
+    def check(files, want):
+        got = channels(list(files), lambda path: files[path])
+        assert len(got) == len(want) and all(w in g for g, w in zip(got, want)), (files, got)
+    same = 'channel = "1.100.0"\n'
+    pin = lambda text: "[toolchain]\n" + text
+    check({"rust-toolchain.toml": pin(same), "user/rust-toolchain.toml": pin(same)}, [])
+    check({"rust-toolchain.toml": pin(same), "fuzz/rust-toolchain.toml": pin('channel = "nightly"\n')}, [])
+    check({"rust-toolchain.toml": pin(same), "libc/rust-toolchain.toml": pin('channel = "1.101.0"\n')},
+          ["1.100.0 in rust-toolchain.toml; 1.101.0 in libc/rust-toolchain.toml"])
+    check({"rust-toolchain.toml": pin(same), "user/rust-toolchain.toml": pin('profile = "minimal"\n')},
+          ["user/rust-toolchain.toml names no [toolchain] channel"])
+    check({"user/rust-toolchain.toml": 'channel = "1.100.0"\n'}, ["names no [toolchain] channel"])
+    check({"user/rust-toolchain.toml": "[toolchain\n"}, ["user/rust-toolchain.toml could not be read"])
+
+
 def markers():
     """A marker line a hand merge left behind (tools/marker-check.py):
     in a table or a document nothing else would notice it."""
@@ -138,12 +193,18 @@ def unsafe():
         problems.append("unsafe-check: " + " / ".join(errors + said[-6:]))
 
 
+if "--self-test" in sys.argv[1:]:
+    channels_self_test()
+    print("ready-check: self-test passed")
+    sys.exit(0)
 entry()
 lanes()
 markers()
 makefile_order()
 locks()
 self_tests()
+channels_self_test()
+toolchains()
 if FULL:
     unsafe()
 for problem in problems:
