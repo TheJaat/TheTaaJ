@@ -137,8 +137,16 @@ done
 mkdir -p "$WORK/tree/.cargo"
 cat > "$WORK/tree/.cargo/config.toml" <<EOF
 # The kernel's build script runs on TheTaaJ: linked as any Rust program
-# there is (cargo-test.sh). And the kernel by the same lld.
-[target.$HOST_TARGET]
+# there is (cargo-test.sh), with its C library and the system's linker
+# script. A build script is a host unit, and with a --target (the
+# kernel's build.target) cargo gives host units no target's rustflags,
+# only its linker: the first boot's build script found no -lc. Its own
+# flags come from [host], unstable in cargo 1.100.0 - RUSTC_BOOTSTRAP=1,
+# exported before the build. The kernel is linked by the same lld.
+[unstable]
+host-config = true
+target-applies-to-host = false
+[host]
 linker = "/lib/rustlib/$HOST_TARGET/bin/rust-lld"
 rustflags = ["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]
 [target.$TARGET]
@@ -162,6 +170,7 @@ step() { # step NAME COMMAND...
 }
 steps="$(keys "cd $PLACE/kernel/kernel64") ret ~"
 steps="$steps $(step version 'cargo -V' 'rustc -vV')"
+steps="$steps $(keys 'export RUSTC_BOOTSTRAP=1') ret ~"
 steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs cargo build --release --offline -v') ret $WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
