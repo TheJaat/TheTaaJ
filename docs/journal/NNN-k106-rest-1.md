@@ -73,7 +73,7 @@ k106-dev-1 built the first half: `devsign` signs `~/bin/signed` with a developer
 
 - The script-made disks above (MaK-WSL's scripts): proposed, not changed.
 - The release key and the rest of programs a user builds: designs above, nothing built.
-- AArch64 boots and the rustc/cargo/std/lldb tests were not run here (the 30-minute lane; rustc and cargo need their own builds).
+- rustc64-test, cargo64-test and their AArch64 twins, suspend64-test, were not run. rustc64-test starts with `build-rustc.sh check-libs`, which refuses a rustc linked with another tree's libraries, so it cannot reuse another tree's rustc. That needs this tree's own rustc and cxx builds.
 - cargo64's rust-lld is put at `lib/rustlib/TARGET/bin/rust-lld`, outside /bin, and is not signed: if the shell checks programs started from outside /bin, its "not signed" line still shows there.
 - A test's disk now leaves `DISK.tosign` and `DISK.as/` beside it (clutter only; fstools-test.sh deletes its disk but not these).
 
@@ -85,5 +85,11 @@ An independent read-only review (`make -n` of the 11 targets and of boot64, gui6
 
 - `make -n` of fstools64-test and std64-test: the expansion signs the disk once at its making and again with the test's program, NAME as on the disk.
 - `tools/ready-check.py` and `tools/lanes-check.py` pass.
-- **No boot was run.** fstools64-test, debugserver64-test and boot64-test were started, but the fresh tree's build (ten lanes at once, load 17) had not finished the user programs when the lane's time ran out, and it was stopped. They are the first to run: each must pass, and its log must have no `is not signed (not in the signed list)` line for cquota or debugee. Then std64-test, rustc64-test and cargo64-test (their own toolchains), and the AArch64 ones.
-- No new logic in a tool, so no host test or mutation; the Makefile change is checked only by `make -n`.
+- **Boots, all passed, one run each, at 10fde6b7e** (each under the test lock):
+  - fstools64-test, debugserver64-test, lldb64-test, std64-test (PC);
+  - aarch64-std-test, aarch64-lldb-test (AArch64);
+  - boot64-test.
+- **In every one of the six tests that sign a program of their own:** the disk's list grew from 122 programs to 123, and the boot's log has no `is not signed` line for that program (cquota, debugee, rusthello). In fstools64, std64 and aarch64-std the registry's line shows the shell granted the program its names (`shell gave cquota: files tmp dev proc`, `shell gave rusthello: ...`). std64 and aarch64-std show that a program the disk names otherwise than its file (`rusthello-x86_64`, `rusthello-aarch64`) is signed under its /bin name.
+- **boot64-test:** its "not signed" lines are only the refusals test64 means to make (`welcome`, `broken`, `./given`, `tools/given`).
+- **rusthello came from another tree:** std64-test and aarch64-std-test used rusthello built in another tree (`RUST_STD_DIR=` that tree's build/rust-taaj, read only, with `-o rusthello64 -o rusthello-aarch64`), not one built here.
+- No new logic in a tool, so no host test or mutation.
