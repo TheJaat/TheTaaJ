@@ -76,10 +76,9 @@ Each mutation was applied, the test run and seen to fail, then the code restored
 ## Not done
 
 - **`tm_gmtoff`/`tm_zone`**. Adding them changes struct tm's size, so every C program and C++'s library has to be rebuilt in the same step, and time.c should fill them in `localtime_r`/`mktime` (zone_lookup already knows both). For a later lane. LLDB can use `#ifdef`-free code meanwhile; k262-1 lists a patch for it.
-- **Boot tests not yet run**: clib's `for_lldb` (x86_64 test64's clib line, AArch64's) has been compiled only: `clang -fsyntax-only -Werror` for both CPUs against libc's headers, and `cargo build --release` of libc. iso64 and cprogs64 built (x86_64); the boot itself waited behind other lanes' boots on the test lock past the time budget and was stopped before it started.
 
 ## Testing note
 
 - Host: the time-test and unix-test steps of `make libc-test`, run by hand with the Makefile's own flags. Output: "time: 2840843 checks of 15 time zones and 28 zone files, all the same as the host's" and "unix: 350 checks, all the same as the host's or as POSIX says".
 - Target: libc's Rust built (`cargo build --release`). clib.c, unix.c, users.c and time.c compile with -Werror for x86_64 and aarch64.
-- Not run: any boot (boot64-test / aarch64 clib). To check it: `make boot64-test`, then the line "library: N checks, all passed" with N grown by 17.
+- **Boots** (91d727f78 on mak-1222, TheKernel 5273f33): boot64-test passed, with clib's for_lldb and the review's two checks among "library: 622 checks, all passed"; aarch64-test passed.
