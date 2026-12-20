@@ -156,6 +156,62 @@ pub extern "C" fn __taaj_signal_self(signal: c_int) -> c_int {
     }
 }
 
+/// An error of a send as errno's number: EAGAIN for a real-time signal
+/// the target has abi::signal::QUEUE_MAX of waiting (sigqueue), EPERM
+/// for a code it may not be sent, EINVAL for the rest.
+pub(crate) fn send_errno(error: abi::Error) -> c_int {
+    match error {
+        abi::Error::QueueFull => crate::errno::EAGAIN,
+        abi::Error::AccessDenied => EPERM,
+        _ => EINVAL,
+    }
+}
+
+/// `__taaj_signal_queue_self(info)` (sigqueue-1): `info`'s signal to
+/// this program with `info` - what the handler is told, as it is: a
+/// program's word to itself (abi::call::SIGNAL_QUEUE). 0, or an error
+/// number.
+///
+/// # Safety
+/// `info` must point to an abi::signal::Info.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_queue_self(info: *const abi::signal::Info) -> c_int {
+    // SAFETY: the caller's promise.
+    match taaj::signal_queue(abi::signal::SELF, unsafe { &*info }) {
+        Ok(()) => 0,
+        Err(error) => send_errno(error),
+    }
+}
+
+/// `__taaj_signal_hold(mask)` (sigqueue-1): the real-time signals every
+/// thread blocks, kept pending by the kernel (abi::call::SIGNAL_HOLD).
+#[no_mangle]
+pub extern "C" fn __taaj_signal_hold(mask: u64) {
+    let _ = taaj::signal_hold(mask & abi::signal::REALTIME);
+}
+
+/// `__taaj_signal_take(set, info, word, seen, ns)` (sigqueue-1, for
+/// sigtimedwait): a signal of `set` the kernel holds (SIGNAL_HOLD),
+/// taken, its info at `info`: its number, or 0. With `word` not null
+/// and none held, waits first - while `*word` is `seen`, at most `ns`
+/// nanoseconds, or until a signal of `set` is held - and returns 0: the
+/// caller looks again.
+///
+/// # Safety
+/// `info` must point to an abi::signal::Info; `word`, if not null, to
+/// a live, 4-byte-aligned word.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_take(set: u64, info: *mut abi::signal::Info, word: *const u32, seen: u32, ns: u64) -> c_int {
+    // SAFETY: the caller's promise; an AtomicU32 has a u32's layout.
+    let wait = unsafe { (word as *const core::sync::atomic::AtomicU32).as_ref() }
+        .map(|word| (word, seen, taaj::monotonic_ns().saturating_add(ns)));
+    // SAFETY: the caller's promise.
+    match taaj::signal_take(set, unsafe { &mut *info }, wait) {
+        Ok(signal) => signal as c_int,
+        Err(_) => 0,
+    }
+}
+
 /// `alarm(seconds)`: SIGALRM in that many seconds, in place of any alarm
 /// set before; 0 only cancels. Returns the seconds the one before had
 /// left, rounded up - or 0 if there was none.

@@ -2777,6 +2777,209 @@ static void child_stop_signals(void)
     alarm(0);
 }
 
+/* sigqueue-1 (M4): a signal's info - who sent it and how - and the
+ * real-time signals, each send queued. The kernel fills si_pid; libc
+ * hands the info to an SA_SIGINFO handler and to sigtimedwait. */
+#define INFOS_KEPT 80
+static volatile sig_atomic_t infos_seen;
+static volatile int info_signals[INFOS_KEPT], info_codes[INFOS_KEPT], info_pids[INFOS_KEPT], info_values[INFOS_KEPT],
+    info_statuses[INFOS_KEPT];
+
+static void on_info(int signal, siginfo_t *info, void *context)
+{
+    (void)context;
+    int n = infos_seen;
+    if (n < INFOS_KEPT) {
+        info_signals[n] = signal;
+        info_codes[n] = info->si_code;
+        info_pids[n] = info->si_pid;
+        info_values[n] = info->si_value.sival_int;
+        info_statuses[n] = info->si_status;
+    }
+    infos_seen = n + 1;
+}
+
+/* Waits up to two seconds for `count` infos; how many came. */
+static int infos_after(int count)
+{
+    for (int i = 0; i < 200 && infos_seen < count; i++)
+        usleep(10000);
+    return infos_seen;
+}
+
+static union sigval int_value(int n)
+{
+    union sigval value;
+    value.sival_ptr = NULL;
+    value.sival_int = n;
+    return value;
+}
+
+static void *queue_later(void *unused)
+{
+    (void)unused;
+    usleep(100000);
+    sigqueue(getpid(), SIGRTMIN, int_value(77));
+    return NULL;
+}
+
+static void signal_infos(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, old_usr1, old_rt, old_rt1;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, &old_usr1);
+    /* Each real-time handler blocks both while it runs, as POSIX's own
+     * tests of the order do: the lowest is delivered first, but one not
+     * blocked meanwhile is delivered on top of it - its handler then
+     * runs first (Linux too). */
+    sigaddset(&action.sa_mask, SIGRTMIN);
+    sigaddset(&action.sa_mask, SIGRTMIN + 1);
+    sigaction(SIGRTMIN, &action, &old_rt);
+    sigaction(SIGRTMIN + 1, &action, &old_rt1);
+    check(SIGRTMIN == 34 && SIGRTMAX == 63 && SIGRTMAX < NSIG, "SIGRTMIN 34 and SIGRTMAX 63, inside NSIG");
+
+    infos_seen = 0;
+    check(sigqueue(getpid(), SIGUSR1, int_value(4242)) == 0 && infos_after(1) == 1 && info_codes[0] == SI_QUEUE &&
+              info_values[0] == 4242 && info_pids[0] == getpid(),
+          "sigqueue to itself: SI_QUEUE, its value and its own pid");
+    infos_seen = 0;
+    check(kill(getpid(), SIGUSR1) == 0 && infos_after(1) == 1 && info_codes[0] == SI_USER && info_pids[0] == getpid(),
+          "kill: SI_USER and the sender's pid");
+    infos_seen = 0;
+    check(pthread_kill(pthread_self(), SIGUSR1) == 0 && infos_seen == 1 && info_codes[0] == SI_TKILL && info_pids[0] == getpid(),
+          "pthread_kill: SI_TKILL");
+    infos_seen = 0;
+    check(raise(SIGUSR1) == 0 && infos_seen == 1 && info_codes[0] == SI_TKILL, "raise: SI_TKILL");
+
+    /* Queued while blocked, every send its own delivery, in order. */
+    sigset_t rt, usr1, old;
+    sigemptyset(&rt);
+    sigaddset(&rt, SIGRTMIN);
+    sigaddset(&rt, SIGRTMIN + 1);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &rt, &old);
+    infos_seen = 0;
+    int sent = 0;
+    for (int i = 0; i < 5; i++)
+        sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+    usleep(50000);
+    check(sent == 5 && infos_seen == 0, "5 SIGRTMIN sent while blocked: none delivered yet");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    int delivered = infos_after(5), in_order = 1;
+    for (int i = 0; i < 5; i++)
+        in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+    check(delivered == 5 && in_order, "unblocked: 5 SIGRTMIN delivered, each with its value, in order");
+    usleep(50000);
+    check(infos_seen == 5, "and no more than 5");
+
+    sigprocmask(SIG_BLOCK, &rt, NULL);
+    infos_seen = 0;
+    sigqueue(getpid(), SIGRTMIN + 1, int_value(1));
+    sigqueue(getpid(), SIGRTMIN, int_value(0));
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(infos_after(2) == 2 && info_signals[0] == SIGRTMIN && info_signals[1] == SIGRTMIN + 1,
+          "SIGRTMIN+1 sent before SIGRTMIN: SIGRTMIN delivered first");
+
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    infos_seen = 0;
+    for (int i = 0; i < 5; i++)
+        kill(getpid(), SIGUSR1);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    usleep(50000);
+    check(infos_seen == 1, "5 SIGUSR1 sent while blocked: one delivery (a standard signal merges)");
+
+    /* The kernel's cap: EAGAIN, and every one before it still there for
+     * sigtimedwait, with its info. */
+    sigprocmask(SIG_BLOCK, &rt, NULL);
+    int queued = 0, error = 0;
+    while (queued < 1000) {
+        if (sigqueue(getpid(), SIGRTMIN, int_value(queued)) != 0) {
+            error = errno;
+            break;
+        }
+        queued++;
+    }
+    check(queued >= 32 && queued < 1000 && error == EAGAIN, "real-time signals past the queue's limit: EAGAIN");
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    int taken = 0, all_right = 1;
+    while (sigtimedwait(&rt, &info, &none) == SIGRTMIN) {
+        all_right &= info.si_code == SI_QUEUE && info.si_value.sival_int == taken && info.si_pid == getpid();
+        taken++;
+    }
+    check(taken == queued && all_right && errno == EAGAIN, "sigtimedwait takes each queued one, in order, with its info");
+
+    /* A wait the queued signal ends: sent by another thread, held by the
+     * kernel (every thread blocks it), taken by sigtimedwait. */
+    pthread_t sender;
+    struct timespec five = {5, 0}, start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int got = -1;
+    if (pthread_create(&sender, NULL, queue_later, NULL) == 0) {
+        got = sigtimedwait(&rt, &info, &five);
+        pthread_join(sender, NULL);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    double waited = (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+    check(got == SIGRTMIN && info.si_value.sival_int == 77 && waited < 4.0,
+          "sigtimedwait woken by a real-time signal another thread queues");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    sigaction(SIGRTMIN + 1, &old_rt1, NULL);
+    alarm(0);
+}
+
+/* SIGCHLD's info at a child's stop and continue (K45's last piece,
+ * TheJat-WSL's mail 345): CLD_STOPPED and CLD_CONTINUED with the
+ * child's pid; with SA_NOCLDSTOP none; CLD_KILLED at its end. */
+static void child_infos(void)
+{
+    int output, status;
+    pid_t child = start_job_child("wait", &output, NULL);
+    if (child <= 0) {
+        skip(3, "SIGCHLD's info at stops", "this program may not start programs");
+        return;
+    }
+    alarm(60);
+    struct sigaction action = {0}, old;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGCHLD, &action, &old);
+    usleep(300000); /* a SIGCHLD from an earlier child lands first */
+    infos_seen = 0;
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    infos_after(1);
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    check(infos_after(2) == 2 && info_signals[0] == SIGCHLD && info_codes[0] == CLD_STOPPED && info_pids[0] == child &&
+              info_statuses[0] == SIGSTOP && info_codes[1] == CLD_CONTINUED && info_pids[1] == child &&
+              info_statuses[1] == SIGCONT,
+          "SA_SIGINFO SIGCHLD: CLD_STOPPED, then CLD_CONTINUED, with the child's pid");
+    usleep(300000);
+
+    action.sa_flags = SA_SIGINFO | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &action, NULL);
+    infos_seen = 0;
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    kill(child, SIGCONT);
+    waitpid(child, &status, WCONTINUED);
+    usleep(300000);
+    check(infos_seen == 0, "SA_SIGINFO with SA_NOCLDSTOP: no SIGCHLD at a stop or a continue");
+    check(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child && infos_after(1) == 1 &&
+              info_codes[0] == CLD_KILLED && info_pids[0] == child && info_statuses[0] == SIGKILL,
+          "its end: CLD_KILLED, SIGKILL, the child's pid");
+    sigaction(SIGCHLD, &old, NULL);
+    close(output);
+    alarm(0);
+}
+
 /* A file in clibq with a typed rating (fs_attr.h): its descriptor
  * closed again. */
 static int rated(const char *path, int32_t rating)
@@ -3573,15 +3776,17 @@ static void thread_masks(void)
      * here directly has. */
     masks_count = 0;
     check(raise(SIGUSR1) == 0 && masks_seen() == 1 && pthread_equal(masks_on, pthread_self()), "raise, unblocked: run here");
-    int signo = masks_signo, code = masks_code, pid = masks_pid;
+    int code = masks_code, pid = masks_pid;
     masks_set(SIG_BLOCK, SIGUSR1);
     pthread_t taker;
     masks_start_taker(&taker);
     masks_count = 0;
     check(kill(getpid(), SIGUSR1) == 0 && masks_wait(1, 2000) && pthread_equal(masks_on, taker),
           "a signal to the process: run on the thread that does not block it");
-    check(masks_signo == signo && masks_code == code && masks_pid == pid && signo == SIGUSR1 && pid == getpid(),
-          "its siginfo handed on with it: si_signo, si_code, si_pid as when run directly");
+    /* raise's is SI_TKILL, kill's SI_USER (sigqueue-1): the kernel's,
+     * carried through the hand-off. */
+    check(masks_signo == SIGUSR1 && masks_code == SI_USER && masks_pid == getpid() && code == SI_TKILL && pid == getpid(),
+          "its siginfo handed on with it: si_signo, kill's SI_USER and si_pid (raise's: SI_TKILL)");
     check(masks_blocks(SIGUSR1) && masks_seen() == 1, "this thread's mask is its own: SIGUSR1 still blocked here, run once");
     masks_stop_taker(taker);
 
@@ -4115,9 +4320,9 @@ static void sigwait_checks(void)
     /* A pending one: taken, its handler not run, its siginfo filled. */
     raise(SIGUSR1);
     memset(&info, 0x5a, sizeof info);
-    check(sigtimedwait(&usr1, &info, &none) == SIGUSR1 && info.si_signo == SIGUSR1 && info.si_code == 0 &&
+    check(sigtimedwait(&usr1, &info, &none) == SIGUSR1 && info.si_signo == SIGUSR1 && info.si_code == SI_TKILL &&
               info.si_pid == getpid() && waited_handler_runs == 0,
-          "sigtimedwait: a pending SIGUSR1 taken, its handler not run, siginfo its number, SI_USER, this process");
+          "sigtimedwait: a pending SIGUSR1 taken, its handler not run, siginfo its number, raise's SI_TKILL, this process");
     sigset_t now_pending;
     sigpending(&now_pending);
     check(!sigismember(&now_pending, SIGUSR1), "and it is no longer pending");
@@ -4760,6 +4965,8 @@ int main(int argc, char **argv)
     job_control();
     broken_pipes();
     child_stop_signals();
+    signal_infos();
+    child_infos();
     big_reads();
     for_python();
     spawn_standard_files();

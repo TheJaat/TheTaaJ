@@ -702,10 +702,11 @@ pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: boo
 /// A child just started: numbered, listed for waitpid, and watched, so
 /// that its end sends this program SIGCHLD (which does nothing unless
 /// caught - signal.c). init started it, so it is not the kernel's idea
-/// of this program's child: the kernel is asked to tell (PROCESS_NOTIFY).
+/// of this program's child: the kernel is asked to tell (PROCESS_NOTIFY)
+/// - its SIGCHLD's si_pid this number, not the kernel's pid (sigqueue-1).
 pub(crate) fn adopt(process: Handle) -> c_int {
-    let _ = taaj::process_notify(process, abi::signal::SIGCHLD);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let _ = taaj::process_notify_as(process, abi::signal::SIGCHLD, id as u64);
     children(|list| list.push((id, process)));
     id
 }
@@ -2032,6 +2033,8 @@ pub struct SigInfo {
     si_addr: *mut u8,
     si_uid: u32,
     si_status: c_int,
+    /// sigqueue's value (sigqueue-1): none for a child's news.
+    si_value: usize,
 }
 
 const P_ALL: c_int = 0;
@@ -2074,7 +2077,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
     }
     // SAFETY: the caller's promise.
     let info = unsafe { &mut *info };
-    *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0 };
+    *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0, si_value: 0 };
     let ends = options & WEXITED != 0;
     let no_hang = options & WNOHANG != 0;
     let (child, handle, change) = loop {
@@ -2131,6 +2134,26 @@ pub extern "C" fn __taaj_signal_child(id: c_int, signal: c_int) -> c_int {
     match taaj::signal_send(handle, signal as u64) {
         Ok(()) => 0,
         Err(_) => crate::errno::EINVAL,
+    }
+}
+
+/// `__taaj_signal_queue_child(id, info)` (for signal.c's sigqueue,
+/// sigqueue-1): `info`'s signal to the child numbered `id`, with its
+/// code and value - the kernel says who sent it. 0, or an error number:
+/// EPERM as `__taaj_signal_child`, or for a code no program may send;
+/// EAGAIN for a real-time signal the child has too many of waiting.
+///
+/// # Safety
+/// `info` must point to an abi::signal::Info.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_queue_child(id: c_int, info: *const abi::signal::Info) -> c_int {
+    let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
+        return EPERM;
+    };
+    // SAFETY: the caller's promise.
+    match taaj::signal_queue(handle, unsafe { &*info }) {
+        Ok(()) => 0,
+        Err(error) => crate::signals::send_errno(error),
     }
 }
 
