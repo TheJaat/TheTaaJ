@@ -160,12 +160,20 @@ pub struct Files {
     /// its own. A name under one goes to that directory's channel, with
     /// the rest of the path; any other name goes to `requests`.
     mounts: Vec<Mount>,
-    /// The memory object a read of a file past one message goes on
-    /// through (j115-10), kept from one such read to the next: none made
-    /// until the first, KEPT_FIRST bytes then, grown up to KEPT_MAX by a
-    /// read that fills it. Each `Files` has its own: those made from
-    /// this one (`moved_to`, `mounted`) start without.
-    window: Mutex<ReadWindow>,
+    /// The memory objects a read of a file past one message goes on
+    /// through (j115-10), kept from one such read to the next: one for
+    /// each service channel a read went to (`requests`, a mount's), made
+    /// at its first such read, KEPT_FIRST bytes then, grown up to
+    /// KEPT_MAX by a read that fills it. One per channel because each
+    /// READ_INTO_AT lends the service a duplicate it could keep: a
+    /// service may then see, or write into, only the bytes of files it
+    /// serves itself - never another's (the root disk's, through a window
+    /// lent before to /mnt's service). The channels are this `Files`'s
+    /// own for as long as it lives (`requests`, and its mounts' open
+    /// directories), so a handle names one service here. Each `Files`
+    /// has its own: those made from this one (`moved_to`, `mounted`)
+    /// start without.
+    windows: Mutex<Vec<(Handle, ReadWindow)>>,
 }
 
 /// A directory, seen at `at` in this program's namespace.
@@ -227,7 +235,7 @@ fn not_kept(error: FileError) -> Result<(), FileError> {
 
 impl Files {
     pub fn new(requests: Handle) -> Files {
-        Files { requests, patience: crate::ANSWER_WAIT, directory: String::new(), mounts: Vec::new(), window: Mutex::new(ReadWindow::new()) }
+        Files { requests, patience: crate::ANSWER_WAIT, directory: String::new(), mounts: Vec::new(), windows: Mutex::new(Vec::new()) }
     }
 
     /// The same, for someone in `directory`: names are taken from there.
@@ -270,6 +278,13 @@ impl Files {
         }
         let mounts = self.mounts.iter().filter(|mount| mount.at != at).cloned().collect();
         Ok(Files { mounts, ..self.moved_to(".") })
+    }
+
+    /// How many windows this `Files` keeps for reads past a message
+    /// (j115-10): one for each service channel such a read went to. For
+    /// tests: two routes to two services never share one.
+    pub fn kept_windows(&self) -> usize {
+        self.windows.lock().len()
     }
 
     /// Every mount, in the order they were made: to hand them down to a
@@ -531,8 +546,17 @@ impl Files {
         // Past a message. The kept window, unless another thread is
         // reading through it (or this one is, from inside `each`): then
         // an object for this read alone, as before.
-        let rest = match self.window.try_lock() {
-            Some(mut window) => read_through_kept(&mut window, channel, self.patience, &name, offset, &mut each)?,
+        let rest = match self.windows.try_lock() {
+            Some(mut windows) => {
+                let at = match windows.iter().position(|(kept, _)| *kept == channel) {
+                    Some(at) => at,
+                    None => {
+                        windows.push((channel, ReadWindow::new()));
+                        windows.len() - 1
+                    }
+                };
+                read_through_kept(&mut windows[at].1, channel, self.patience, &name, offset, &mut each)?
+            }
             None => read_through_window(channel, self.patience, &name, offset, &mut each)?.map_or(Rest::Reads(offset), Rest::Done),
         };
         match rest {
@@ -1301,11 +1325,15 @@ const KEPT_MAX: usize = 256 << 10;
 /// a file that grows meanwhile is read to its new end, and one cut
 /// short to where it ends now. A read that fills the window grows it,
 /// four times, up to KEPT_MAX; one that fills it at KEPT_MAX goes on
-/// as `read_through_window` does.
+/// as `read_through_window` does. One that cannot be made or grown -
+/// memory short - goes on by READs from where it is.
 fn read_through_kept(window: &mut ReadWindow, channel: Handle, patience: u64, name: &str, mut offset: u64, each: &mut impl FnMut(&[u8])) -> Result<Rest, FileError> {
     let mut first = true;
     loop {
-        window.ensure(window.size().max(KEPT_FIRST))?;
+        // No memory for it: the rest by READs, from here.
+        if window.ensure(window.size().max(KEPT_FIRST)).is_err() {
+            return Ok(Rest::Reads(offset));
+        }
         let size = window.size();
         let got = match read_into_at(channel, patience, name, offset, window.memory, size) {
             Ok(got) => got,
@@ -1326,7 +1354,9 @@ fn read_through_kept(window: &mut ReadWindow, channel: Handle, patience: u64, na
         if size >= KEPT_MAX {
             return Ok(read_through_window(channel, patience, name, offset, each)?.map_or(Rest::Reads(offset), Rest::Done));
         }
-        window.ensure((size * 4).min(KEPT_MAX))?;
+        if window.ensure((size * 4).min(KEPT_MAX)).is_err() {
+            return Ok(Rest::Reads(offset));
+        }
     }
 }
 

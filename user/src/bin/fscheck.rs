@@ -135,6 +135,21 @@ fn main() -> i64 {
     check!(files.write("inner", &long[..200_000]) == Ok(200_000), "a file past the first window");
     check!(matches(&elsewhere, "inner", 200_000), "another Files: its window made, filled, grown, read on");
     check!(matches(&elsewhere, "window", 50_000), "and read again");
+    // A window is kept per service channel, never shared between two
+    // routes: a directory mounted (its own channel) and the root each
+    // get their own, so a service lent one sees only its own files.
+    check!(files.make_directory("md") == Ok(()) && files.write("md/x", &long[..60_000]) == Ok(60_000), "a directory to mount, a file in it");
+    let mounted = files.open("md", fileserver::protocol::open::READ | fileserver::protocol::open::DIRECTORY).ok().and_then(|dir| elsewhere.mounted("mnt", dir).ok());
+    check!(mounted.is_some(), "the directory mounted");
+    if let Some(mounted) = mounted {
+        check!(mounted.kept_windows() == 0, "a mounted Files starts with no window");
+        check!(matches(&mounted, "mnt/x", 60_000), "read past a message through the mount");
+        check!(mounted.kept_windows() == 1, "one window, for the mount's channel");
+        check!(matches(&mounted, "inner", 200_000), "and through the root");
+        check!(mounted.kept_windows() == 2, "a second window for the root's channel: two routes never share one");
+        check!(matches(&mounted, "mnt/x", 60_000) && mounted.kept_windows() == 2, "each kept for its own channel");
+    }
+    check!(files.remove("md/x") == Ok(()) && files.remove("md") == Ok(()), "the mounted directory removed");
     check!(files.remove("window") == Ok(()) && files.remove("inner") == Ok(()), "removed");
 
     // 3. Append, in pieces, keeps adding at the end.
