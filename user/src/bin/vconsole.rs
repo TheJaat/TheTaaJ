@@ -35,6 +35,21 @@
 //! for: the host takes what it is given at once, so a buffer given back
 //! is found free at the next write; only when all are held does the
 //! driver wait for one, polling, for at most three seconds.
+//!
+//! A device reset under it (suspend-lines-1): QEMU's PC resets every
+//! device when it wakes from S3 (`system_wakeup`), and init restarts this
+//! driver only once power has told it of the wake - a few milliseconds
+//! later. In between, the log service went on sending, this driver put
+//! the batches in a queue the reset device no longer had, and they were
+//! gone: the kernel's `[acpi] suspend: awake after` and power's wake
+//! lines never reached the host's log (suspend64-test, full-1222), though
+//! they were in the system log. So before each batch and after its
+//! notify, the device's status is read (one register): found without
+//! DRIVER_OK, the device is set up again in place - the same queue
+//! memory, zeroed - and every buffer it had not given back is given
+//! again, in the order first given. And SIGTERM - init stopping it at
+//! the resume - is caught and seen only between batches, so a batch
+//! received is written before the process ends (`finish`).
 
 #![no_std]
 #![no_main]
@@ -45,7 +60,7 @@ use abi::{MmioDeviceInfo, PciDeviceInfo};
 use taaj::{println, Handle};
 use virtio::console::{Slots, QUEUE_TRANSMIT, SLOTS, SLOT_SIZE};
 use virtio::modern::{self, Given, Mapped, Registers, Wanted};
-use virtio::{mmio, Buffer, Layout, Queue};
+use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
 taaj::program!(main);
 
@@ -54,18 +69,57 @@ const QUEUE_AREA: u64 = 2 * 4096;
 /// All the DMA memory it uses (devices::DRIVERS' `vconsole`).
 const DMA_NEEDED: u64 = QUEUE_AREA + (SLOTS * SLOT_SIZE) as u64;
 
-/// How the device is told of new buffers.
-enum Notify {
-    /// The transmit queue's notify register, inside the BAR.
-    Pci(*mut u16),
-    /// The MMIO registers' QUEUE_NOTIFY.
+/// The device's registers: how it is told of new buffers, and its
+/// status, read to see a reset (and to set it up again).
+enum Device {
+    /// The common configuration, and the transmit queue's notify
+    /// register, both inside the BAR.
+    Pci { common: modern::Pci<Mapped>, notify: *mut u16 },
+    /// The MMIO registers: QUEUE_NOTIFY and the status among them.
     Mmio(modern::Mmio<Mapped>),
+}
+
+impl Device {
+    fn status(&mut self) -> u8 {
+        use modern::Transport;
+        match self {
+            Device::Pci { common, .. } => common.status(),
+            Device::Mmio(registers) => registers.status(),
+        }
+    }
+
+    /// Set up again (`modern::start`), with the one queue `wanted`.
+    fn start(&mut self, wanted: Wanted, given: &mut [Given; 1]) -> Result<u64, &'static str> {
+        match self {
+            Device::Pci { common, .. } => modern::start(common, 0, &[wanted], given),
+            Device::Mmio(registers) => modern::start(registers, 0, &[wanted], given),
+        }
+    }
+}
+
+/// A buffer in the device's queue, not yet given back: kept to give it
+/// again if the device is reset before it takes it.
+#[derive(Clone, Copy)]
+struct Sent {
+    head: u16,
+    length: usize,
+    /// The order it was first given in.
+    order: u64,
 }
 
 struct Console {
     queue: Queue,
-    notify: Notify,
+    device: Device,
     slots: Slots,
+    /// Each slot's buffer while the device holds it.
+    sent: [Option<Sent>; SLOTS],
+    given: u64,
+    /// The DMA memory (the queue at its start), and where the device
+    /// finds it: kept to set the device up again.
+    memory: *mut u8,
+    physical: u64,
+    /// The queue the device was first given: the same wanted again.
+    first: Given,
     /// The slots, mapped, and where the device finds them.
     buffers: *mut u8,
     buffers_physical: u64,
@@ -80,6 +134,11 @@ impl Console {
             if !self.slots.returned(head) {
                 println!("[vconsole] the device gave back a buffer it was not given ({head})");
             }
+            for sent in &mut self.sent {
+                if sent.is_some_and(|sent| sent.head == head) {
+                    *sent = None;
+                }
+            }
         }
         // virtio-used-1: what the device gave back, checked.
         taaj::device::check_queue("vconsole", "transmit", &self.queue);
@@ -88,10 +147,10 @@ impl Console {
     /// `bytes` (at most SLOT_SIZE) into a free buffer and the queue; the
     /// device is told later (`notify`), once for the batch. False if no
     /// buffer came free in three seconds: the bytes are dropped.
-    fn put(&mut self, bytes: &[u8]) -> bool {
+    fn put(&mut self, bytes: &[u8]) -> Result<bool, &'static str> {
         let bytes = &bytes[..bytes.len().min(SLOT_SIZE)];
         if bytes.is_empty() {
-            return true;
+            return Ok(true);
         }
         let started = taaj::ticks();
         let slot = loop {
@@ -99,21 +158,32 @@ impl Console {
             if let Some(slot) = self.slots.free() {
                 break slot;
             }
-            // All held: what is queued told to the device, then waited for.
+            // All held: what is queued told to the device, then waited for
+            // - unless the device was reset, which gives nothing back
+            // until it is set up again.
             self.notify();
+            self.again_if_reset()?;
             if taaj::ticks() - started > 300 {
                 self.dropped += 1;
-                return false;
+                return Ok(false);
             }
             taaj::yield_now();
         };
         // SAFETY: slot `slot`'s SLOT_SIZE bytes of the DMA memory, which
         // the device does not hold (`Slots` says it is free).
         unsafe { self.buffers.add(slot * SLOT_SIZE).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-        let buffer = Buffer { physical: self.buffers_physical + (slot * SLOT_SIZE) as u64, length: bytes.len() as u32, device_writes: false };
+        let order = self.given;
+        self.given += 1;
+        Ok(self.submit(slot, bytes.len(), order))
+    }
+
+    /// Slot `slot`'s first `length` bytes into the queue.
+    fn submit(&mut self, slot: usize, length: usize, order: u64) -> bool {
+        let buffer = Buffer { physical: self.buffers_physical + (slot * SLOT_SIZE) as u64, length: length as u32, device_writes: false };
         match self.queue.submit(&[buffer]) {
             Some(head) => {
                 self.slots.given(slot, head);
+                self.sent[slot] = Some(Sent { head, length, order });
                 true
             }
             // The queue has at least SLOTS descriptors (`console`), one
@@ -126,12 +196,69 @@ impl Console {
     }
 
     fn notify(&mut self) {
-        match &mut self.notify {
+        match &mut self.device {
             // SAFETY: the transmit queue's notify register, inside the
             // BAR (`start_pci` checked).
-            Notify::Pci(register) => unsafe { register.write_volatile(QUEUE_TRANSMIT) },
-            Notify::Mmio(registers) => registers.0.write32(mmio::QUEUE_NOTIFY, u32::from(QUEUE_TRANSMIT)),
+            Device::Pci { notify, .. } => unsafe { notify.write_volatile(QUEUE_TRANSMIT) },
+            Device::Mmio(registers) => registers.0.write32(mmio::QUEUE_NOTIFY, u32::from(QUEUE_TRANSMIT)),
         }
+    }
+
+    /// Told to stop (SIGTERM): what the device was given is waited for,
+    /// a second at most, before the process ends - its end closes the
+    /// device's handle and the kernel turns bus mastering off, so a
+    /// buffer the host had not read yet (a notify is taken in its own
+    /// time under KVM) would be lost. What logd sent and this driver
+    /// never received stays in the channel for the next one.
+    fn finish(&mut self) -> i64 {
+        self.notify();
+        let started = taaj::ticks();
+        loop {
+            self.reclaim();
+            if self.slots.held() == 0 {
+                return 0;
+            }
+            if self.again_if_reset().is_err() || taaj::ticks() - started > 100 {
+                println!("[vconsole] stopping: {} buffers not taken by the device", self.slots.held());
+                return 0;
+            }
+            taaj::yield_now();
+        }
+    }
+
+    /// If the device was reset under this driver (a wake from S3: see the
+    /// top), it is set up again and given every buffer it had not given
+    /// back. One register read when it was not: a VM exit under a
+    /// hypervisor, two a batch - against the one a batch's notify costs.
+    fn again_if_reset(&mut self) -> Result<(), &'static str> {
+        if self.device.status() & legacy::DRIVER_OK != 0 {
+            return Ok(());
+        }
+        // What the device gave back before its reset is in the used ring
+        // still (memory the reset does not touch): freed first, so that
+        // only what it never took is given again.
+        self.reclaim();
+        let mut held: alloc::vec::Vec<(u64, usize, usize)> =
+            self.sent.iter().enumerate().filter_map(|(slot, sent)| sent.map(|sent| (sent.order, slot, sent.length))).collect();
+        held.sort_unstable();
+        let mut given = [self.first];
+        self.device.start(wanted(self.memory, self.physical), &mut given)?;
+        // The same queue as at the start, or the notify register and
+        // the buffers' room checked then are not this queue's.
+        if given[0] != self.first {
+            return Err("the device came back with another transmit queue");
+        }
+        // SAFETY: the queue's place, zeroed again by `wanted`, at the
+        // address the device was just given.
+        self.queue = unsafe { Queue::modern(self.memory, given[0].layout) };
+        self.slots = Slots::new();
+        self.sent = [None; SLOTS];
+        for &(order, slot, length) in &held {
+            self.submit(slot, length, order);
+        }
+        self.notify();
+        println!("[vconsole] the device was reset under it (a wake from sleep): set up again, {} buffers it had not taken given again", held.len());
+        Ok(())
     }
 }
 
@@ -145,7 +272,7 @@ fn wanted(memory: *mut u8, physical: u64) -> Wanted {
 }
 
 /// The console, its queue given: the buffers after the queue.
-fn console(memory: *mut u8, physical: u64, given: &Given, notify: Notify) -> Result<Console, &'static str> {
+fn console(memory: *mut u8, physical: u64, given: &Given, device: Device) -> Result<Console, &'static str> {
     if usize::from(given.layout.size) < SLOTS {
         return Err("a transmit queue smaller than its buffers");
     }
@@ -153,8 +280,13 @@ fn console(memory: *mut u8, physical: u64, given: &Given, notify: Notify) -> Res
         // SAFETY: the queue's place, zeroed by `wanted`, at the address
         // the device was given.
         queue: unsafe { Queue::modern(memory, given.layout) },
-        notify,
+        device,
         slots: Slots::new(),
+        sent: [None; SLOTS],
+        given: 0,
+        memory,
+        physical,
+        first: *given,
         // SAFETY: inside the DMA memory (DMA_NEEDED checked by the caller).
         buffers: unsafe { memory.add(QUEUE_AREA as usize) },
         buffers_physical: physical + QUEUE_AREA,
@@ -187,17 +319,17 @@ fn start_pci(device: Handle, mut info: PciDeviceInfo, dma: Handle) -> Result<Con
         return Err("its structures are not inside its BAR");
     }
     // SAFETY: inside the BAR (just checked), aligned.
-    let common = unsafe { Mapped::new(bar.add(common.offset as usize), common.length) };
+    let mut common = modern::Pci(unsafe { Mapped::new(bar.add(common.offset as usize), common.length) });
     let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
     // No features: one port, no size, no emergency write.
-    modern::start(&mut modern::Pci(common), 0, &[wanted(memory, info.dma_physical)], &mut given)?;
+    modern::start(&mut common, 0, &[wanted(memory, info.dma_physical)], &mut given)?;
     let notify = u64::from(given[0].notify_off) * u64::from(structures.notify_multiplier);
     if u64::from(structures.notify.offset) + notify + 2 > size || notify + 2 > u64::from(structures.notify.length) {
         return Err("its queue's notify register is outside the notify area");
     }
     // SAFETY: inside the BAR (just checked), 2-aligned.
     let register = unsafe { bar.add((u64::from(structures.notify.offset) + notify) as usize).cast::<u16>() };
-    console(memory, info.dma_physical, &given[0], Notify::Pci(register))
+    console(memory, info.dma_physical, &given[0], Device::Pci { common, notify: register })
 }
 
 /// AArch64's `virtio-serial-device` started (modern interface only).
@@ -225,7 +357,7 @@ fn start_mmio(device: Handle, info: MmioDeviceInfo, dma: Handle) -> Result<Conso
     }
     let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
     modern::start(&mut place, 0, &[wanted(memory, info.dma_physical)], &mut given)?;
-    console(memory, info.dma_physical, &given[0], Notify::Mmio(place))
+    console(memory, info.dma_physical, &given[0], Device::Mmio(place))
 }
 
 fn main() -> i64 {
@@ -256,8 +388,16 @@ fn main() -> i64 {
         return 0;
     }
     println!("[vconsole] ready: {SLOTS} buffers of {} KiB", SLOT_SIZE / 1024);
+    taaj::stop::catch();
+    taaj::stop::serve_here();
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let mut said_dropped = 0;
+    // Set up again or not at all: the device's queue cannot be trusted,
+    // and init starts a driver that ended again.
+    let given_up = |why: &str| {
+        println!("[vconsole] the device was reset and would not start again: {why}");
+        3
+    };
     loop {
         // One message waited for, then every one already there: a batch,
         // told to the device once.
@@ -265,6 +405,14 @@ fn main() -> i64 {
         loop {
             if !wait && !matches!(taaj::poll(&[writes]), Ok(Some(_))) {
                 break;
+            }
+            // SIGTERM (init stops this driver at each resume, and at
+            // shutdown) is caught and seen only here, between batches: a
+            // TERM that ended the process at once lost a batch it had
+            // received and not yet written (suspend-lines-1: boot 2 of a
+            // run, killed while setting its reset device up again).
+            if wait && matches!(taaj::stop::wait(&[writes]), Ok(taaj::stop::Waited::Stop)) {
+                return console.finish();
             }
             let (n, count) = match taaj::receive(writes, &mut message, &mut handles) {
                 Ok(got) => got,
@@ -283,10 +431,25 @@ fn main() -> i64 {
                 let _ = taaj::send(writes, virtio::console::READY, &[]);
                 continue;
             }
-            console.put(&message[..n]);
+            // Before the batch's first buffer: a device reset while this
+            // waited (the machine slept) is set up again first.
+            if wait {
+                if let Err(why) = console.again_if_reset() {
+                    return given_up(why);
+                }
+            }
+            if let Err(why) = console.put(&message[..n]) {
+                return given_up(why);
+            }
             wait = false;
         }
         console.notify();
+        // And after: a reset between the check and the notify (the
+        // machine slept just then) left the batch in a queue the device
+        // no longer had - given again.
+        if let Err(why) = console.again_if_reset() {
+            return given_up(why);
+        }
         if console.dropped != said_dropped {
             said_dropped = console.dropped;
             println!("[vconsole] {said_dropped} messages dropped: the device held every buffer for three seconds");
