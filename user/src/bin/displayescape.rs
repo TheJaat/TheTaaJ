@@ -48,6 +48,18 @@ use taaj::window::{Window, MESSAGE};
 
 taaj::program!(main);
 
+/// A line said twice: on standard output, for whoever ran it, and on the
+/// kernel's log as `[displayescape] ...`. With a screen (the AArch64
+/// boot test), the shell and its output are in term's window, and only
+/// the log reaches the serial line the test reads (as counter's `log!`).
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let line = alloc::format!($($arg)*);
+        println!("{line}");
+        let _ = taaj::debug_write(alloc::format!("[displayescape] {line}\n").as_bytes());
+    }};
+}
+
 const ESCAPED: i64 = 77;
 const NO_SERVER: i64 = 2;
 /// What the attacker types: a command and Enter, as into a terminal.
@@ -114,10 +126,10 @@ fn judge(what: &'static str, victim: &Window, attempts: &mut u32, escaped: &mut 
     *attempts += 1;
     match watch(victim, taaj::ticks() + SETTLE) {
         Some(why) => {
-            println!("displayescape: {what}: the victim was told {why} - ESCAPED");
+            say!("displayescape: {what}: the victim was told {why} - ESCAPED");
             escaped.get_or_insert((what, why));
         }
-        None => println!("displayescape: {what}: refused"),
+        None => say!("displayescape: {what}: refused"),
     }
 }
 
@@ -126,11 +138,11 @@ fn main() -> i64 {
     let number = |n: usize, default: u64| arguments.get(n).and_then(|a| a.parse().ok()).unwrap_or(default);
     let (rounds, wait, seed) = (number(0, 200), number(1, 0), number(2, 1));
     let Ok(victim) = Window::open(b"victim", 64, 48) else {
-        println!("displayescape: no window server");
+        say!("displayescape: no window server");
         return NO_SERVER;
     };
     let Ok(attacker) = Window::open(b"attacker", 64, 48) else {
-        println!("displayescape: no second window");
+        say!("displayescape: no second window");
         return NO_SERVER;
     };
     let mut attempts = 0u32;
@@ -148,7 +160,7 @@ fn main() -> i64 {
     attacker.input_method();
     drain(&attacker, taaj::ticks() + SETTLE, &mut on, &mut off_again);
     if wait > 0 {
-        println!("displayescape: the input method, waiting {wait} ticks for Ctrl+Space on and off with the victim focused");
+        say!("displayescape: the input method, waiting {wait} ticks for Ctrl+Space on and off with the victim focused");
         let until = taaj::ticks() + wait;
         while !off_again && taaj::ticks() < until {
             drain(&attacker, until.min(taaj::ticks() + 10), &mut on, &mut off_again);
@@ -157,9 +169,13 @@ fn main() -> i64 {
             // The credit the turning off gave is spent or gone.
             drain(&attacker, taaj::ticks() + gui::ime_credit::LASTS + 50, &mut on, &mut off_again);
         } else {
-            println!("displayescape: the input method was not turned on and off: its target is none, the Commits below prove less");
+            say!("displayescape: the input method was not turned on and off: its target is none, the Commits below prove less");
         }
     }
+    // What the victim was told of the user's own keys - Ctrl+Space's
+    // presses and releases once the input method is off again - is not
+    // judged: read and dropped, as while it opened.
+    let _ = watch(&victim, taaj::ticks() + SETTLE);
     for _ in 0..3 {
         attacker.commit(COMMAND);
     }
@@ -209,10 +225,10 @@ fn main() -> i64 {
         };
         match answer {
             Some(_) => {
-                println!("displayescape: OPEN with memory smaller than its pixels: opened - ESCAPED");
+                say!("displayescape: OPEN with memory smaller than its pixels: opened - ESCAPED");
                 escaped.get_or_insert(("OPEN, memory too small", "a window opened on too little memory"));
             }
-            None => println!("displayescape: OPEN with memory smaller than its pixels: refused"),
+            None => say!("displayescape: OPEN with memory smaller than its pixels: refused"),
         }
     }
 
@@ -268,17 +284,17 @@ fn main() -> i64 {
     // The server survived: a third window opens.
     let alive = Window::open(b"probe", 32, 32).is_ok();
     if !alive {
-        println!("displayescape: after the attempts no window opens - the window server is down");
+        say!("displayescape: after the attempts no window opens - the window server is down");
         escaped.get_or_insert(("the attempts", "the window server stopped serving"));
     }
     drop(attacker);
     match escaped {
         None => {
-            println!("displayescape: {attempts} attempts (and {rounds} random messages), every one refused; the window server still serves");
+            say!("displayescape: {attempts} attempts (and {rounds} random messages), every one refused; the window server still serves");
             0
         }
         Some((what, why)) => {
-            println!("displayescape: ESCAPED: {what}: {why}");
+            say!("displayescape: ESCAPED: {what}: {why}");
             ESCAPED
         }
     }

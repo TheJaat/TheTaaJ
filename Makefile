@@ -5523,6 +5523,31 @@ else
 	@echo "NOTE: aarch64-settingsescape-test skipped - it needs qemu-system-aarch64"
 endif
 
+# The window step of the escape fuzzer (K248, displayescape-1, with
+# ime-credit-1), on the desktop: displayescape is typed in the terminal,
+# Ctrl+Space turns the input method on into its victim and off while it
+# waits, and every attempt must be refused, the window server still
+# serving (scripts/displayescape-test.sh). How many random messages,
+# how many ticks it waits for Ctrl+Space, and the seed:
+# DISPLAYESCAPE_ARGS.
+DISPLAYESCAPE64_LOG   = $(BUILD_DIR)/displayescape64.log
+DISPLAYESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/displayescape.log
+DISPLAYESCAPE_ARGS   ?= 200 3000 1
+displayescape64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DISPLAYESCAPE64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/displayescape-test.sh x86_64 $(ISO64_IMG) $(DISPLAYESCAPE64_LOG).disk $(DISPLAYESCAPE64_LOG) $(DISPLAYESCAPE_ARGS)
+	@echo "displayescape64-test passed"
+
+aarch64-displayescape-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(DISPLAYESCAPE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/displayescape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(DISPLAYESCAPE_A64_LOG).disk $(DISPLAYESCAPE_A64_LOG) $(DISPLAYESCAPE_ARGS)
+	@echo "aarch64-displayescape-test passed"
+else
+	@echo "NOTE: aarch64-displayescape-test skipped - it needs qemu-system-aarch64"
+endif
+
 # The network-escape fuzzer (K248's network step, escape-net-1):
 # programs handed only a connection with its rings, a listener and a
 # socket send every message, attach handles and scribble over the rings
@@ -6308,6 +6333,8 @@ TEST64_PARTS = \
 	aarch64-keyescape-test \
 	settingsescape64-test \
 	aarch64-settingsescape-test \
+	displayescape64-test \
+	aarch64-displayescape-test \
 	smp64-test \
 	big64-test \
 	stage2-test \
