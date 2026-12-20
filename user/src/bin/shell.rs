@@ -4126,7 +4126,7 @@ impl sh::System for Keyboard<'_> {
     /// One of the shell's own commands. `time COMMAND` is the language's
     /// to run - `time source build`, `time f` - with the clocks read
     /// before (here) and after (`own_after`).
-    fn own(&mut self, words: &[String]) -> sh::Own {
+    fn own(&mut self, words: &[String], environment: &[String]) -> sh::Own {
         let shell = self.shell;
         if let [time, command @ ..] = words {
             if time == "time" && !command.is_empty() {
@@ -4137,9 +4137,9 @@ impl sh::System for Keyboard<'_> {
         }
         shell.failed.set(false);
         shell.status.set(0);
-        // One of the shell's own commands, called by the language: no
-        // program is started for it here.
-        shell.run_words(words, &[]);
+        // One of the shell's own commands, called by the language; the
+        // program `with` or `run` starts gets the command's environment.
+        shell.run_words(words, environment);
         sh::Own::Done(shell.outcome())
     }
 

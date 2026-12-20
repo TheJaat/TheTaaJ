@@ -222,9 +222,11 @@ pub trait System {
         let _ = name;
         false
     }
-    /// Runs one of the system's own commands.
-    fn own(&mut self, words: &[String]) -> Own {
-        let _ = words;
+    /// Runs one of the system's own commands. `environment` is what a
+    /// program it starts gets (`with programs P`, `run P`): the exported
+    /// variables and the command's own `NAME=value`, as for any program.
+    fn own(&mut self, words: &[String], environment: &[String]) -> Own {
+        let _ = (words, environment);
         Own::Done(127)
     }
     /// After the command of `Own::Around` has run, with its status.
@@ -3384,7 +3386,14 @@ impl<S: System> Shell<S> {
         if !SPECIAL.contains(&name) && function.is_none() && self.system.owns(name) {
             let line = Command { words: words.clone(), redirections: Vec::new(), environment: Vec::new(), shell: None };
             self.trace(core::slice::from_ref(&line));
-            let run = |shell: &mut Self| shell.own(&words);
+            // Some start a program (`with programs P`, `run P`): it gets
+            // the environment as any program does. Without it, `export
+            // RUSTC_BOOTSTRAP=1` never reached the cargo `with programs`
+            // started (user-build-1).
+            let assigned: Vec<(String, String)> =
+                simple.assignments.iter().map(|(name, word)| (name.clone(), self.single(word))).collect();
+            let environment = self.environment(&assigned);
+            let run = |shell: &mut Self| shell.own(&words, &environment);
             self.status = if simple.redirections.is_empty() { run(self) } else { self.redirected(&simple.redirections, run) };
             return self.status;
         }
@@ -3406,8 +3415,8 @@ impl<S: System> Shell<S> {
 
     /// One of the system's own commands; one that wraps a command
     /// (`time ...`) has it run here, then is told how it went.
-    fn own(&mut self, words: &[String]) -> i32 {
-        match self.system.own(words) {
+    fn own(&mut self, words: &[String], environment: &[String]) -> i32 {
+        match self.system.own(words, environment) {
             Own::Done(status) => status,
             Own::Around { words: inner, token } => {
                 let status = if inner.is_empty() {
@@ -4993,6 +5002,8 @@ mod tests {
         started: Vec<(Vec<Command>, String)>,
         own: Vec<String>,
         asked: Vec<String>,
+        /// The environment each own command was given (user-build-1).
+        own_environments: Vec<Vec<String>>,
         sourced: Vec<(String, usize, String)>,
         /// Ctrl+C, pressed when `interrupted` has been asked this many
         /// times more (None: never).
@@ -5238,8 +5249,9 @@ mod tests {
             self.own.iter().any(|own| own == name)
         }
 
-        fn own(&mut self, words: &[String]) -> Own {
+        fn own(&mut self, words: &[String], environment: &[String]) -> Own {
             self.asked.push(words.join(" "));
+            self.own_environments.push(environment.to_vec());
             match words[0].as_str() {
                 "time" => Own::Around { words: words[1..].to_vec(), token: 7 },
                 "ps" => {
@@ -6230,6 +6242,21 @@ mod tests {
         sh.run("other() { true; }; other");
         assert_eq!(sh.status(), 0);
         assert!(sh.system.ran.is_empty(), "nothing started as a program");
+    }
+
+    #[test]
+    fn the_systems_own_commands_get_the_environment() {
+        // `with programs P` starts P: it gets the exported variables and
+        // the command's own, as any program does (user-build-1: the cargo
+        // started so never saw RUSTC_BOOTSTRAP). Not the unexported.
+        let mut sh = shell();
+        sh.system.own = vec![String::from("with")];
+        sh.run("export A=1; B=2; with programs p; C=3 with programs q");
+        assert_eq!(sh.system.asked, ["with programs p", "with programs q"]);
+        // The test shell starts with HOME and CC exported.
+        assert_eq!(sh.system.own_environments, [vec!["HOME=/home", "CC=tcc", "A=1"], vec!["HOME=/home", "CC=tcc", "A=1", "C=3"]]);
+        assert_eq!(sh.run("echo $C"), 0);
+        assert_eq!(sh.system.out, "\n", "C=3 was the command's only");
     }
 
     #[test]
