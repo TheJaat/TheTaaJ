@@ -111,9 +111,14 @@ else()
     posix/LockFilePosix.cpp
     posix/MainLoopPosix.cpp
     posix/PipePosix.cpp
-    posix/ProcessLauncherPosixFork.cpp
     posix/Support.cpp
     )
+  # TheTaaJ has no fork (and no ptrace): its own launcher, over posix_spawn.
+  if (NOT CMAKE_SYSTEM_NAME MATCHES "TaaJ")
+    add_host_subdirectory(posix
+      posix/ProcessLauncherPosixFork.cpp
+      )
+  endif()
 
   if (CMAKE_SYSTEM_NAME MATCHES "Darwin")
     add_subdirectory(macosx/objcxx)
@@ -171,6 +176,13 @@ else()
     add_host_subdirectory(openbsd
       openbsd/Host.cpp
       openbsd/HostInfoOpenBSD.cpp
+      )
+
+  elseif (CMAKE_SYSTEM_NAME MATCHES "TaaJ")
+    add_host_subdirectory(taaj
+      taaj/Host.cpp
+      taaj/HostInfoTaaJ.cpp
+      taaj/ProcessLauncherPosixSpawn.cpp
       )
 
   elseif (CMAKE_SYSTEM_NAME MATCHES "AIX")

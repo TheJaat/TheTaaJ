@@ -11,7 +11,6 @@
 #include <cstring>
 #include <optional>
 
-#include "Plugins/ObjectFile/wasm/ObjectFileWasm.h"
 #include "lldb/Core/Debugger.h"
 #include "lldb/Core/Module.h"
 #include "lldb/Core/ModuleList.h"

@@ -67,6 +67,8 @@
 #if defined(_WIN32)
 #include "lldb/Host/windows/ConnectionGenericFileWindows.h"
 #include "lldb/Host/windows/ProcessLauncherWindows.h"
+#elif defined(__TAAJ__)
+#include "lldb/Host/taaj/ProcessLauncherPosixSpawn.h"
 #else
 #include "lldb/Host/posix/ProcessLauncherPosixFork.h"
 #endif
@@ -586,6 +588,8 @@ Status Host::LaunchProcess(ProcessLaunchInfo &launch_info) {
   std::unique_ptr<ProcessLauncher> delegate_launcher;
 #if defined(_WIN32)
   delegate_launcher.reset(new ProcessLauncherWindows());
+#elif defined(__TAAJ__)
+  delegate_launcher.reset(new ProcessLauncherPosixSpawn());
 #else
   delegate_launcher.reset(new ProcessLauncherPosixFork());
 #endif

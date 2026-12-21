@@ -52,6 +52,9 @@
 #elif defined(__OpenBSD__)
 #include "lldb/Host/openbsd/HostInfoOpenBSD.h"
 #define HOST_INFO_TYPE HostInfoOpenBSD
+#elif defined(__TAAJ__)
+#include "lldb/Host/taaj/HostInfoTaaJ.h"
+#define HOST_INFO_TYPE HostInfoTaaJ
 #elif defined(__APPLE__)
 #include "lldb/Host/macosx/HostInfoMacOSX.h"
 #define HOST_INFO_TYPE HostInfoMacOSX
