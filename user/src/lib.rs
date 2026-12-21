@@ -40,6 +40,8 @@ pub mod signed;
 pub mod stop;
 pub mod sync;
 pub mod pool;
+// The SSH session's terminal (K185, pty-2): input::pty on channels.
+pub mod pty;
 pub mod thread;
 pub mod window;
 pub mod wav;

@@ -75,6 +75,13 @@ pub fn function_key(number: u8) -> Option<&'static [u8]> {
     }
 }
 
+/// How long a lone ESC is held for the rest of its sequence before
+/// `Decoder::flush` gives it up as the Escape key, in ticks (10 ms):
+/// a terminal sends a sequence's bytes together, a person cannot type
+/// ESC and the next key 30 ms apart. The serial driver's timer, and the
+/// SSH pty's (`taaj::pty::Session::deadline`, pty-2) - one wait for both.
+pub const SEQUENCE_WAIT: u64 = 3;
+
 /// The size of a terminal at the far end of a line that does not say
 /// its own: 80 by 24, as a Unix system says for a serial terminal it
 /// knows nothing of (the serial driver's answer to SIZE, K44; the SSH

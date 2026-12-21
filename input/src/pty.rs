@@ -124,6 +124,22 @@ pub const PIECES_MAX: usize = 4;
 pub const PASTES_ON: &[u8] = b"\x1b[?2004h";
 pub const PASTES_OFF: &[u8] = b"\x1b[?2004l";
 
+/// The longest terminal name (pty-req's TERM) `term_name` takes:
+/// terminfo's names are far shorter ("xterm-256color" is 14).
+pub const TERM_MAX: usize = 64;
+
+/// The terminal's name as the client sent it in pty-req (SSH's string:
+/// any bytes), if it is one to put in a program's environment as TERM:
+/// 1 to `TERM_MAX` bytes of letters, digits and `-` `.` `+` `_`, as
+/// terminfo names are. Anything else - empty, a space, a control code,
+/// a `=` - is no name: the shell's own TERM then stands (pty-2;
+/// winch-1 passes it on).
+pub fn term_name(term: &[u8]) -> Option<&str> {
+    let fits = (1..=TERM_MAX).contains(&term.len());
+    let named = term.iter().all(|&byte| byte.is_ascii_alphanumeric() || b"-.+_".contains(&byte));
+    (fits && named).then(|| core::str::from_utf8(term).ok()).flatten()
+}
+
 const CTRL_C: u8 = 0x03;
 const CTRL_Z: u8 = 0x1A;
 
@@ -964,6 +980,18 @@ mod tests {
                 let (columns, rows) = pty.size();
                 assert!(columns > 0 && rows > 0);
             }
+        }
+    }
+
+    #[test]
+    fn a_terminal_name_is_letters_digits_and_four_marks() {
+        for good in ["xterm-256color", "vt100", "screen.xterm-256color", "rxvt-unicode+x", "a_b"] {
+            assert_eq!(term_name(good.as_bytes()), Some(good));
+        }
+        let long = [b'x'; TERM_MAX + 1];
+        assert_eq!(term_name(&long[..TERM_MAX]).map(str::len), Some(TERM_MAX));
+        for bad in [&b""[..], b"xterm 256", b"TERM=x", b"x\x1b[2J", b"caf\xc3\xa9", b"a/b", b"x\n", &long[..]] {
+            assert_eq!(term_name(bad), None, "{bad:?}");
         }
     }
 }

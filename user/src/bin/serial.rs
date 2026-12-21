@@ -47,7 +47,9 @@
 
 use input::discipline::{Discipline, PIECE_MAX};
 use input::held::{Held, Sent};
-use input::serial::{Decoder, Input};
+// SEQUENCE_WAIT: how long an ESC is held for the rest of its sequence,
+// in ticks - shared with the SSH pty (pty-2).
+use input::serial::{Decoder, Input, SEQUENCE_WAIT};
 use taaj::{println, Error, Handle};
 
 taaj::program!(main);
@@ -57,8 +59,6 @@ use pl011::Port;
 #[cfg(target_arch = "riscv64")]
 use ns16550::Port;
 
-/// How long an ESC is held for the rest of its sequence, in ticks.
-const SEQUENCE_WAIT: u64 = 3;
 /// How soon a key is offered again to a reader that had no room.
 const RETRY_WAIT: u64 = 1;
 

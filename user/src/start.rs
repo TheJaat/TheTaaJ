@@ -198,9 +198,44 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
             }));
         }
     };
+    ask_init(init, name, &path, Some(image), arguments, environment, given)
+}
+
+/// Starts `name`, a program built into the kernel image that init starts
+/// for anyone who asks (init's RUNNABLE: `shell`, `term`, `hello`, ...),
+/// with `arguments`, `environment` and `given`, as `start_with_environment`
+/// starts one from the disk. For a shell on ends of the starter's own
+/// (pty-2: `taaj::pty::Session`'s, for sshd): `shell` is not a file on
+/// the disk, so `start` cannot find it. Needs only the service `init`.
+/// The handles in `given` are handed over, started or not.
+pub fn start_built_in(name: &str, arguments: &[&str], environment: &[&str], given: Given) -> Result<Handle, String> {
+    let Some(init) = crate::services().and_then(|_| kept(Kept::Init)) else {
+        for handle in [given.output, given.input, given.error].into_iter().flatten() {
+            let _ = crate::close(handle);
+        }
+        return Err(String::from("not given init"));
+    };
+    ask_init(init, name, "", None, arguments, environment, given)
+}
+
+/// The request to init (abi::init::Run) and its answer, for both kinds of
+/// start: from `image` - the program's file at `path`, IMAGE - or, with
+/// none, the program built in under `name` (BUILT_IN, with no file). The
+/// image and the handles in `given` are handed over whatever happens.
+fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, arguments: &[&str], environment: &[&str], given: Given) -> Result<Handle, String> {
+    let close_given = || {
+        for handle in [given.output, given.input, given.error].into_iter().flatten() {
+            let _ = crate::close(handle);
+        }
+    };
+    let close_image = || {
+        if let Some(image) = image {
+            let _ = crate::close(image);
+        }
+    };
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut length) = abi::arguments::encode(arguments.iter().copied(), &mut encoded) else {
-        let _ = crate::close(image);
+        close_image();
         close_given();
         return Err(String::from("arguments too long"));
     };
@@ -210,7 +245,7 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         let packed_length = abi::arguments::encode(environment.iter().copied(), &mut words)
             .and_then(|words_length| abi::init::pack(&encoded[..length], &words[..words_length], &mut packed));
         let Some(packed_length) = packed_length else {
-            let _ = crate::close(image);
+            close_image();
             close_given();
             return Err(String::from("arguments and environment too long"));
         };
@@ -220,8 +255,9 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
     let mut flags = 0u64;
     // The handles in the flags' order (STDOUT, SERVICES, STDIN, STDERR,
     // GROUP), after the image; the reply's last. SCREEN brings no
-    // handle: it says what the output is.
-    let mut handles: Vec<Handle> = alloc::vec![image];
+    // handle: it says what the output is. A built-in program has no
+    // image: the flags' handles come first.
+    let mut handles: Vec<Handle> = image.into_iter().collect();
     if let Some(output) = given.output {
         flags |= abi::startup::STDOUT;
         if given.screen {
@@ -256,7 +292,7 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
     }
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.
-        kind: abi::init::IMAGE
+        kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN })
             | abi::init::REPLY
             | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 }
             | if given.stopped { abi::init::STOPPED } else { 0 }
@@ -264,7 +300,7 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         flags: flags as u16,
         name,
         directory: "",
-        file: &path,
+        file: path,
         arguments: &encoded[..length],
     };
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
