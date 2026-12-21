@@ -22,7 +22,7 @@ The exec keeps the pid, and the shell tracks the job by its process: the shell's
    - `ask_init` sets `abi::startup::KEYBOARD` in the request's flags for such an input. init already accepts the flag from any asker (it says what the input is, it gives no right) and gives the input RECEIVE | SEND with it.
    - If the copy is refused (today's init), the next self starts with no input, exactly as before: the fallback is `standard_for(&[])`, which never touches the bytes `taaj::Input` holds.
    - `posix_spawn`, `system` and `popen` still give a started child no keyboard: `standard_for` leaves it out of the table, and now also refuses it when an action names descriptor 0 by number (Bugs, 2). `keyboard` is only ever set by the exec.
-2. **init (`init.rs`, TheJat-WSL's): proposed, not committed.** Two lines in `serve_request`:
+2. **init (`init.rs`, TheJat-WSL's): two lines in `serve_request`, committed here with TheJat-WSL's yes (mail 351, 2026-12-21).**
    - **P1, the keyboard input with DELEGABLE**, as every other input already has:
 
      ```
@@ -39,7 +39,7 @@ The exec keeps the pid, and the shell tracks the job by its process: the shell's
      ```
 
      (comment: "An exec's next self stays in its asker's family whatever is handed over - the kernel puts it there (process.rs, `prepare`) - so none is made for it.")
-3. **libc, after P2 (not committed: unsafe before it):** `ask_init` makes and sends no group for an exec - `if let Some(group) = (!exec).then(|| taaj::sched_group_create(None).ok()).flatten()`. Before P2 this would make init hand the exec'd program a fresh group among the sessions, outside its own family (K100's share), so it waits for P2 and goes in the same merge.
+3. **libc, after P2 (committed with it; unsafe without it):** `ask_init` makes and sends no group for an exec - `if let Some(group) = (!exec).then(|| taaj::sched_group_create(None).ok()).flatten()`. Before P2 this would make init hand the exec'd program a fresh group among the sessions, outside its own family (K100's share), so it waits for P2 and goes in the same merge.
 
 ### The handles in an exec's request
 
@@ -50,6 +50,8 @@ A message carries at most 8 handles (`abi::MESSAGE_HANDLES_MAX`). An exec's requ
 - **The right is the handle.** Only a program holding the keyboard channel can copy it; libc never makes one from nothing. KEYBOARD is a flag that says what an input is; init gives no right for it, and a program setting it on a channel of its own gets its own channel back. A program without the keyboard that execs hands none on (the new test's `close` and `cloexec` cases, and the pipe case: `a terminal 0`).
 - **After the exec the old image has none.** The kernel closes every handle of the old program at the swap (`close_all_handles`, entry 400), so one reader of the job's channel goes and one comes.
 - **A failed exec leaves the caller as it was** (entry 401's second rule): the copy goes to init with the request and is closed with it; the caller's own handle is never moved. That is why the right needed is DUPLICATE as well as TRANSFER: with TRANSFER alone, the handle itself would go to init and be lost if init refused.
+**Why DELEGABLE on the keyboard is safe (TheJat-WSL's review, mail 351).** P1 moves "the keyboard is never handed on" from the kernel's rights check to libc's choice: any holder can now copy it with the raw calls. What bounds that is the shell: it feeds the keyboard only to the foreground job (shell.rs, `job.number != 0` skipped) and closes its end when the job ends. A copy kept by a child the program started only ever sees the channel closed - it cannot read lines typed later for another program. While the program runs, a copy is no more than the program forwarding the lines itself.
+
 - **What DELEGABLE adds.** A program at the keyboard could already read every line the shell gives its job and pass it to anyone (through a pipe). With DELEGABLE it can also give a copy of the channel to a program it starts by hand (raw `taaj` calls; libc's posix_spawn does not). That copy reaches only lines the shell sends to this job, and only while the job runs: when the job ends the shell closes its end (`attend`, PeerClosed for every copy). No other job's lines, and none of the shell's own (a password typed at the prompt), ever go down that channel.
 - **The other way considered:** the kernel carrying descriptor 0 itself across the swap (a fourth PROCESS_EXEC argument, moved into the prepared table at the STDIN place), which would keep the keyboard non-delegable. It means the kernel reordering startup handles that init laid out, and setting startup flags itself - much more code in the kernel for the same result to the shell. Not taken; written down in case TheJat-WSL prefers it to the init line.
 
@@ -119,7 +121,6 @@ All on MaK-WSL under KVM, each boot alone under the test lock.
 
 ## What is still missing
 
-- **init's two lines, P1 and P2** (above), TheJat-WSL's file, **and libc's group line after them**. Until they are in, this branch's boot64-test fails on `cexec typed (kept)` and on `cexec: ... after a pipe` - on purpose: the test says what J57 promises, and the branch must not be merged without them.
 - **A test of `posix_spawn_file_actions_adddup2(0, ...)` with a keyboard** (Bugs, 2's path for a spawn): none yet.
 - **Bytes of a typed line taken and not yet read** (a `read(0, buf, 1)` of "abc\n") are lost at an exec. On Unix the terminal would keep them for the next program. Here they are in `taaj::Input`, this program's memory; they could be handed on only by a forwarder, which an exec ends.
 - **The forwarder and the exec** (Bugs): a pipe input with held bytes, exec'd, loses the rest of the pipe. The fix is to hand the held bytes on without a thread at an exec (in the descriptors channel, or a pipe filled before the swap when they fit) - spawn.rs, a step of its own.
@@ -134,6 +135,5 @@ Unix's exec as programs expect it: the terminal is still standard input after an
 
 How a person checks it: boot TheTaaJ (`make run64`), and at the shell type `cexec typed`, then a line - `hello keys` - and Enter. The program has exec'd itself (same pid) before reading, and says `cexec typed (kept): a terminal 1, read: hello keys`. `cexec typed close` and `cexec typed cloexec` say `a terminal 0, no input` and the next line typed is the shell's again; `echo piped | cexec typed` says `(kept after a pipe): a terminal 0, read: piped`; `echo piped | cexec` says `cexec: 23 checks, all passed, after a pipe`.
 
-**Needs init's P1 and P2 and libc's group line first** (this journal's design, TheJat-WSL's file): without them `cexec typed` says `a terminal 0, no input` and `echo piped | cexec` fails with "the file service or the disk failed".
 
 The automatic boots that run it: `boot64-test` and `aarch64-keys-test` (the C programs' typed session, C_KEYS / EXPECT_C).

@@ -1679,7 +1679,7 @@ fn ask_init(
     // the last it passes on. Sent, it is the child's (the send moves it);
     // not sent, `close_given` closes it with the rest. Without one - no
     // group could be made - init puts the program among the sessions.
-    if let Ok(group) = taaj::sched_group_create(None) {
+    if let Some(group) = (!exec).then(|| taaj::sched_group_create(None).ok()).flatten() {
         given.push(group);
         flags |= abi::startup::GROUP as u16;
     }
