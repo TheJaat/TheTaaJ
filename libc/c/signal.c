@@ -201,10 +201,13 @@ static uint32_t kept;
  * send the kernel had already taken from its queue then merged into
  * one bit). Those senders can be told EAGAIN; a signal the kernel has
  * delivered cannot be refused any more. The kernel delivers what it
- * queued, at most KERNEL_QUEUE_MAX at once; so the reserve holds a
- * whole queue's worth handed to libc at once - a thread deferring every
- * send the kernel held, or taking them to keep for a thread that blocks
- * them - whatever raise kept before. More than that is kept only if
+ * queued, at most KERNEL_QUEUE_MAX at once of sigqueue's and
+ * pthread_kill's; so the reserve holds a whole queue's worth handed to
+ * libc at once - a thread deferring every send the kernel held, or
+ * taking them to keep for a thread that blocks them - whatever raise
+ * kept before. (kill's may be queued past that, up to twice as many -
+ * mail 356, finding 2 - and those past the reserve fall back to the
+ * bit too.) More than that is kept only if
  * libc keeps signals longer than the kernel would have (a thread that
  * stays deferring while the queue fills again); those fall back to the
  * bit, as before. */
@@ -214,11 +217,26 @@ typedef char refusable_leaves_a_queue[REFUSABLE_INFOS > 0 && REFUSABLE_INFOS >= 
 #define WHERE_DEFERRED(slot) (SLOTS + (slot))
 /* Where a signal was sent: a thread (`target_of`), or the process. */
 #define TO_PROCESS (-1)
+/* An entry's `word`: its state in the low byte - free (0), being
+ * written (1), kept (2), claimed (3) - and its `seq` in the high 32
+ * bits. One word, so that a compare-and-swap from kept to claimed
+ * names the entry exactly: it succeeds only on the very send that was
+ * looked at (a `seq` is never given twice, and a send kept again keeps
+ * its own, in the same set). Nothing claims an entry only to look at
+ * it and put it back (TheJat-WSL's mail 356, finding 5: with the seq
+ * apart, a claim of an entry used again meanwhile was undone, and a
+ * release or forget meeting that moment skipped the entry). */
+#define ENTRY_FREE 0
+#define ENTRY_WRITING 1
+#define ENTRY_KEPT 2
+#define ENTRY_CLAIMED 3
+#define ENTRY_STATE(word) ((uint32_t)((word) & 0xff))
+#define ENTRY_SEQ(word) ((uint32_t)((word) >> 32))
+#define ENTRY_WORD(seq, state) (((uint64_t)(seq) << 32) | (state))
 struct kept_info {
-    uint32_t state;
+    uint64_t word;
     int where;
     int signal;
-    uint32_t seq;
     int64_t to;
     siginfo_t info;
 };
@@ -339,11 +357,19 @@ static int target_slot(int64_t to)
     return (int)(to & 0xffff);
 }
 
+/* Whether `to` names a thread's slot (it may have ended): never
+ * TO_PROCESS, whose slot bits are 0xffff (mail 356, finding 1). Every
+ * index into `slots` by a send's `to` is behind this or `target_alive`. */
+static int target_valid(int64_t to)
+{
+    return to >= 0 && target_slot(to) < SLOTS;
+}
+
 /* Whether the thread a send went to is still the one in its slot (and
  * the slot one: a program can send itself any info). */
 static int target_alive(int64_t to)
 {
-    if (to < 0 || target_slot(to) >= SLOTS)
+    if (!target_valid(to))
         return 0;
     struct thread_signals *slot = &slots[target_slot(to)];
     return load32(&slot->used) == 1 && load32(&slot->generation) == (uint32_t)(to >> 16);
@@ -407,19 +433,19 @@ static int put_info(int where, int signal, const siginfo_t *info, int64_t to, in
     }
     for (int pass = 0; pass < 4; pass++) {
         for (int i = 0; i < KEPT_INFOS; i++) {
-            uint32_t free = 0;
-            if (!__atomic_compare_exchange_n(&kept_infos[i].state, &free, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            uint64_t free = ENTRY_FREE;
+            if (!__atomic_compare_exchange_n(&kept_infos[i].word, &free, ENTRY_WRITING, 0, __ATOMIC_SEQ_CST,
+                                             __ATOMIC_SEQ_CST))
                 continue;
             struct kept_info *entry = &kept_infos[i];
             __atomic_store_n(&entry->where, where, __ATOMIC_RELAXED);
             __atomic_store_n(&entry->signal, signal, __ATOMIC_RELAXED);
             __atomic_store_n(&entry->to, to, __ATOMIC_RELAXED);
-            /* Read only by a thread that has claimed the entry (state 3,
-             * after this one's store of 2): a plain copy. */
+            /* Read only by a thread that has claimed the entry (claimed,
+             * after this one's store of kept): a plain copy. */
             entry->info = *info;
             *order = seq >= 0 ? (uint32_t)seq : __atomic_fetch_add(&kept_seq, 1, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&entry->seq, *order, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&entry->word, ENTRY_WORD(*order, ENTRY_KEPT), __ATOMIC_SEQ_CST);
             return i;
         }
     }
@@ -427,86 +453,118 @@ static int put_info(int where, int signal, const siginfo_t *info, int64_t to, in
     return -1;
 }
 
-/* A claimed entry (state 3) made free; counted out after, so that
- * `kept_count` is never below the entries in use. */
+static uint64_t load64(uint64_t *word)
+{
+    return __atomic_load_n(word, __ATOMIC_SEQ_CST);
+}
+
+/* Claims the entry whose word was `seen` (kept): 1 if it was still that
+ * very send - then it is this thread's alone - or 0 if it has been
+ * claimed, or freed and used again, since. The set, signal and thread
+ * read after `seen` (and before this) are that send's if this succeeds:
+ * the word did not change between. */
+static int claim(struct kept_info *entry, uint64_t seen)
+{
+    return __atomic_compare_exchange_n(&entry->word, &seen, ENTRY_WORD(ENTRY_SEQ(seen), ENTRY_CLAIMED), 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+/* A claimed entry made free; counted out after, so that `kept_count` is
+ * never below the entries in use. */
 static void free_entry(struct kept_info *entry)
 {
-    __atomic_store_n(&entry->state, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&entry->word, ENTRY_FREE, __ATOMIC_SEQ_CST);
     __atomic_fetch_sub(&kept_count, 1, __ATOMIC_SEQ_CST);
 }
 
-/* The entry `put_info` gave (`entry`, kept in `where` for `signal` at
- * `order`), let go again: a standard signal that merged into one
- * already kept. Unless a thread taking the signal claimed it meanwhile
- * - it is then that thread's to free - or it was freed and given to
- * another signal: the entry is looked at again once claimed, as
- * `claim_oldest` does. It was freed by its number alone, and a send
- * kept there since - another thread's, a queued real-time signal - was
- * lost (the second review, finding 1). Looked at before the claim too,
- * so a stranger's is not claimed at all, even for a moment. */
-static void release_info(int entry, int where, int signal, uint32_t order)
+/* The entry `put_info` gave (`entry`, at `order`), let go again: a
+ * standard signal that merged into one already kept. 1 if it was, 0 if
+ * a thread taking the signal claimed it meanwhile (it is then that
+ * thread's to free). Named by its `seq` in the claim, never by its
+ * number alone: freed and given to another send, it is not that send's
+ * (the second review, finding 1 - a stranger's was freed, and lost). */
+static int release_info(int entry, uint32_t order)
 {
     if (entry < 0)
-        return;
+        return 0;
     struct kept_info *kept_one = &kept_infos[entry];
-    uint32_t state = 2;
-    if (!entry_is(kept_one, where, signal) || load32(&kept_one->seq) != order)
-        return;
-    if (!__atomic_compare_exchange_n(&kept_one->state, &state, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-        return;
-    if (entry_is(kept_one, where, signal) && load32(&kept_one->seq) == order)
-        free_entry(kept_one);
-    else
-        __atomic_store_n(&kept_one->state, 2, __ATOMIC_SEQ_CST);
+    if (!claim(kept_one, ENTRY_WORD(order, ENTRY_KEPT)))
+        return 0;
+    free_entry(kept_one);
+    return 1;
+}
+
+/* Lets go the newest entry kept for `signal` in the set `where`, sent to
+ * `to`: a merged send whose own entry a taker claimed first (mail 356,
+ * finding 4). Its own was then the older, taken for the bit; the one
+ * left was the send that set the bit, and with no bit of its own it was
+ * taken for the next send's - every info after one behind, for good. */
+static void release_newest(int where, int signal, int64_t to)
+{
+    for (;;) {
+        int newest = -1;
+        uint64_t newest_word = 0;
+        for (int i = 0; i < KEPT_INFOS; i++) {
+            struct kept_info *entry = &kept_infos[i];
+            uint64_t word = load64(&entry->word);
+            if (ENTRY_STATE(word) != ENTRY_KEPT || !entry_is(entry, where, signal) || entry_to(entry) != to)
+                continue;
+            if (newest < 0 || (int32_t)(ENTRY_SEQ(word) - ENTRY_SEQ(newest_word)) > 0) {
+                newest = i;
+                newest_word = word;
+            }
+        }
+        if (newest < 0)
+            return;
+        if (claim(&kept_infos[newest], newest_word)) {
+            free_entry(&kept_infos[newest]);
+            return;
+        }
+        /* Taken meanwhile: look again. */
+    }
 }
 
 /* Claims the oldest entry kept for `signal` in the set `where`: it is
- * then this thread's alone (state 3). Its number, or -1 if none is. */
+ * then this thread's alone (claimed). Its number, or -1 if none is. */
 static int claim_oldest(int where, int signal)
 {
     for (;;) {
         int oldest = -1;
-        uint32_t oldest_seq = 0;
+        uint64_t oldest_word = 0;
         for (int i = 0; i < KEPT_INFOS; i++) {
             struct kept_info *entry = &kept_infos[i];
-            if (load32(&entry->state) != 2 || !entry_is(entry, where, signal))
+            uint64_t word = load64(&entry->word);
+            if (ENTRY_STATE(word) != ENTRY_KEPT || !entry_is(entry, where, signal))
                 continue;
-            uint32_t seq = load32(&entry->seq);
-            if (oldest < 0 || (int32_t)(seq - oldest_seq) < 0) {
+            if (oldest < 0 || (int32_t)(ENTRY_SEQ(word) - ENTRY_SEQ(oldest_word)) < 0) {
                 oldest = i;
-                oldest_seq = seq;
+                oldest_word = word;
             }
         }
         if (oldest < 0)
             return -1;
-        struct kept_info *entry = &kept_infos[oldest];
-        uint32_t kept_one = 2;
-        if (!__atomic_compare_exchange_n(&entry->state, &kept_one, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            continue; /* taken meanwhile: look again */
-        /* Read again, now that it is this thread's: it may have been
-         * taken and used again for another between the look and here. */
-        if (entry_is(entry, where, signal) && load32(&entry->seq) == oldest_seq)
+        if (claim(&kept_infos[oldest], oldest_word))
             return oldest;
-        __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
+        /* Taken, or freed and used again, meanwhile: look again. */
     }
 }
 
 /* Every info kept in the set `where`: freed (a thread ended, or its slot
- * is made new). */
+ * is made new). An entry whose claim fails was taken meanwhile; one put
+ * there again meanwhile is looked at again. */
 static void forget_infos(int where)
 {
     for (int i = 0; i < KEPT_INFOS; i++) {
         struct kept_info *entry = &kept_infos[i];
-        uint32_t kept_one = 2;
-        if (load32(&entry->state) != 2 || entry_where(entry) != where)
-            continue;
-        if (!__atomic_compare_exchange_n(&entry->state, &kept_one, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            continue;
-        /* Read again, as claim_oldest does. */
-        if (entry_where(entry) == where)
-            free_entry(entry);
-        else
-            __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
+        for (;;) {
+            uint64_t word = load64(&entry->word);
+            if (ENTRY_STATE(word) != ENTRY_KEPT || entry_where(entry) != where)
+                break;
+            if (claim(entry, word)) {
+                free_entry(entry);
+                break;
+            }
+        }
     }
 }
 
@@ -525,9 +583,10 @@ static sigset_t realtime_kept(int where)
         return 0;
     for (int i = 0; i < KEPT_INFOS; i++) {
         struct kept_info *entry = &kept_infos[i];
+        if (ENTRY_STATE(load64(&entry->word)) != ENTRY_KEPT)
+            continue;
         int signal = entry_signal(entry);
-        if (load32(&entry->state) == 2 && entry_where(entry) == where && is_realtime(signal) &&
-            entry_current(entry, where))
+        if (entry_where(entry) == where && is_realtime(signal) && entry_current(entry, where))
             found |= bit(signal);
     }
     return found;
@@ -538,7 +597,7 @@ static int count_kept(int where, int signal)
 {
     int found = 0;
     for (int i = 0; i < KEPT_INFOS; i++)
-        if (load32(&kept_infos[i].state) == 2 && entry_is(&kept_infos[i], where, signal))
+        if (ENTRY_STATE(load64(&kept_infos[i].word)) == ENTRY_KEPT && entry_is(&kept_infos[i], where, signal))
             found++;
     return found;
 }
@@ -550,7 +609,8 @@ static int kept_for(int where, int signal, int64_t to, int except)
 {
     for (int i = 0; i < KEPT_INFOS; i++) {
         struct kept_info *entry = &kept_infos[i];
-        if (i != except && load32(&entry->state) == 2 && entry_is(entry, where, signal) && entry_to(entry) == to)
+        if (i != except && ENTRY_STATE(load64(&entry->word)) == ENTRY_KEPT && entry_is(entry, where, signal) &&
+            entry_to(entry) == to)
             return 1;
     }
     return 0;
@@ -590,7 +650,24 @@ static int keep_in(sigset_t *set, int where, int signal, const siginfo_t *info, 
          * same place. */
         if (entry >= 0 && where != WHERE_PROCESS && !kept_for(where, signal, to, entry))
             return 1;
-        release_info(entry, where, signal, order);
+        /* Merged: one entry of this place let go - its own, or, if a
+         * taker claimed that first, the newest (mail 356, finding 4).
+         * Why one is always there: for each place, the entries kept
+         * are the bit, plus the sends between their put and this
+         * fetch_or (this one among them), plus the takers between their
+         * bit's clear and their claim. A put adds one entry and one
+         * such send; a send that sets the bit trades itself for the
+         * bit; one that merges lets one entry go with itself; a taker
+         * trades the bit for itself, then itself for its claim. So
+         * here, with this send still counted, one is kept, and once no
+         * send or take is under way the entries are the bit: 0 or 1.
+         * Letting its own go only, when a taker had claimed it, left
+         * one entry with no bit, which the next send's take found -
+         * the info one send behind from then on (SIGCHLD's si_pid the
+         * child before). (An entry with none free - libc's guess - is
+         * neither counted nor let go.) */
+        if (entry >= 0 && !release_info(entry, order))
+            release_newest(where, signal, to);
         return 1;
     }
     return entry >= 0;
@@ -612,7 +689,7 @@ static void take_entry(int entry, struct taken_one *one)
     struct kept_info *kept_one = &kept_infos[entry];
     one->info = kept_one->info;
     one->to = entry_to(kept_one);
-    one->seq = load32(&kept_one->seq);
+    one->seq = ENTRY_SEQ(load64(&kept_one->word));
     free_entry(kept_one);
 }
 
@@ -648,7 +725,21 @@ static int take_from(sigset_t *set, int where, int signal, struct taken_one *one
     if (!had_bit || (dropped && !is_realtime(signal)))
         return 0;
     info_for(signal, &one->info);
-    one->to = TO_PROCESS;
+    /* The bit alone: kept with no entry free. In a thread's pending set
+     * it was sent to the thread there now - a raise or pthread_kill
+     * (SI_TKILL), or one the kernel delivered marked for it - and it
+     * stays that thread's: `send_on` sends it on to it. It said
+     * TO_PROCESS, and `send_to` then counted it in slot 0xffff's
+     * in_flight, far past `slots` (TheJat-WSL's mail 356, finding 1).
+     * Anywhere else it says the process: a deferred one's thread is not
+     * known with no entry (What is still missing). */
+    if (where < SLOTS) {
+        one->info.si_code = SI_TKILL;
+        one->info.si_pid = getpid();
+        one->to = target_of(where);
+    } else {
+        one->to = TO_PROCESS;
+    }
     one->seq = -1;
     return 1;
 }
@@ -946,6 +1037,12 @@ static void deliver(int signal, void *context, const siginfo_t *info)
          * be the kernel's. Back here after a SIGCONT. (Without this,
          * a SIGTSTP blocked across a critical section would be lost.) */
         if (stopped_by_default(signal)) {
+            /* Told now: sigprocmask and `deliver` run what is pending
+             * before they tell the kernel the new mask (mail 356,
+             * finding 3), and a kernel still told the signal is caught
+             * (every thread blocked it) would hand it back here, for
+             * ever. */
+            tell_kernel();
             __taaj_signal_self(signal);
             return;
         }
@@ -977,8 +1074,11 @@ static void deliver(int signal, void *context, const siginfo_t *info)
         action.sa_handler(signal);
     }
     __atomic_store_n(&self->blocked, before, __ATOMIC_SEQ_CST);
-    tell_kernel();
+    /* The next kept here first, then the kernel told (as sigprocmask):
+     * told first, a send the kernel held ran before a second one libc
+     * kept (mail 356, finding 3). */
     deliver_pending();
+    tell_kernel();
 }
 
 /* Takes `signal` out of `set` (the set `where`) and runs it, with its
@@ -1047,8 +1147,14 @@ static void count_down(uint32_t *count)
  * error number (EAGAIN: a real-time signal, too many waiting). */
 static int send_to(int64_t to, int signal, const siginfo_t *info)
 {
-    int slot = target_slot(to);
     struct taaj_info sent;
+    if (!target_valid(to)) {
+        /* No thread (none of the callers passes one since mail 356's
+         * finding 1): the process's, with nothing counted. */
+        info_to(signal, info, TO_PROCESS, &sent);
+        return __taaj_signal_queue_self(&sent);
+    }
+    int slot = target_slot(to);
     info_to(signal, info, to, &sent);
     __atomic_fetch_add(&slots[slot].in_flight[signal], 1, __ATOMIC_SEQ_CST);
     int error = __taaj_signal_queue_self(&sent);
@@ -1089,6 +1195,12 @@ static void send_on(int slot, int signal, const struct taken_one *one)
 
 static int keep_for_thread(int64_t to, int signal, const siginfo_t *info, int refuse)
 {
+    /* No thread (every caller passes one it has looked at): the
+     * process's, never an index past `slots`. */
+    if (!target_valid(to)) {
+        keep_for_process(me(), signal, info);
+        return 0;
+    }
     int slot = target_slot(to);
     struct thread_signals *thread = &slots[slot];
     if (keep_in(&thread->pending, slot, signal, info, to, -1, refuse) < 0)
@@ -1783,8 +1895,16 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old)
         }
         now &= ~UNBLOCKABLE;
         __atomic_store_n(&self->blocked, now, __ATOMIC_SEQ_CST);
-        tell_kernel();
+        /* What libc kept first, then the kernel told: its hold of the
+         * real-time signals every thread blocked ends only then, so a
+         * send it held - newer than those libc kept for this thread,
+         * which are this thread's own as Linux's thread-pending ones
+         * are - runs after them (mail 356, finding 3: told first, the
+         * kernel's ran on the call's way back, before libc's older
+         * ones). `deliver` blocks each signal while its handler runs
+         * and tells the kernel so, which keeps the hold meanwhile. */
         deliver_pending();
+        tell_kernel();
     }
     if (old)
         *old = was;

@@ -3342,6 +3342,175 @@ static void signal_queues_again(void)
     alarm(0);
 }
 
+/* TheJat-WSL's review of sigqueue-1's second round (mail 356): a
+ * signal kept for a thread with no entry free is sent on to that
+ * thread, not counted past `slots`; a kill of a real-time signal with
+ * records of it queued is delivered, after them; what libc kept runs
+ * before what the kernel held. */
+void __taaj_signal_refuse(int refuse);
+
+static volatile int refuser_step;
+static volatile int64_t refuser_target;
+static volatile int rt3_seen;
+
+static void on_rt3(int signal)
+{
+    (void)signal;
+    rt3_seen++;
+}
+
+/* Waits up to three seconds for `*step` to reach `at`. */
+static void step_reaches(volatile int *step, int at)
+{
+    for (int i = 0; i < 300 && *step < at; i++)
+        usleep(10000);
+}
+
+/* Takes SIGRTMIN and SIGRTMIN+3 in libc's mask, but refuses the
+ * kernel's signals (as a thread in a hand-off does) until the end: so
+ * the main thread takes every send, while libc sees this one as a
+ * thread that would take them. */
+static void *refuser(void *unused)
+{
+    (void)unused;
+    sigset_t both, rtmin;
+    sigemptyset(&both);
+    sigaddset(&both, SIGRTMIN);
+    sigaddset(&both, SIGRTMIN + 3);
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    pthread_sigmask(SIG_UNBLOCK, &both, NULL);
+    refuser_target = __taaj_signal_target(__taaj_signal_slot());
+    __taaj_signal_refuse(1);
+    refuser_step = 1;
+    step_reaches(&refuser_step, 2);
+    /* The main thread is in its hand-off of SIGRTMIN to this one now;
+     * blocked, the hand-off gives up (no thread would take it), and
+     * the kernel holds the signal it sent again. */
+    usleep(100000);
+    pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
+    refuser_step = 3;
+    step_reaches(&refuser_step, 4);
+    /* Unblocked: the hold ends, the main thread takes it back (this one
+     * still refuses) and keeps it for this one - with every entry in
+     * use, as its bit alone - which takes it at once: so the main
+     * thread takes it out again and sends it on, to this thread. */
+    pthread_sigmask(SIG_UNBLOCK, &rtmin, NULL);
+    usleep(300000);
+    __taaj_signal_refuse(0);
+    for (int i = 0; i < 300 && infos_seen < 1; i++)
+        usleep(10000);
+    return NULL;
+}
+
+static void signal_queues_third(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, counting = {0}, old_rt, old_rt3;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGRTMIN, &action, &old_rt);
+    counting.sa_handler = on_rt3;
+    sigaction(SIGRTMIN + 3, &counting, &old_rt3);
+    sigset_t rtmin, rt3, old;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    sigemptyset(&rt3);
+    sigaddset(&rt3, SIGRTMIN + 3);
+    sigprocmask(SIG_SETMASK, NULL, &old);
+
+    /* Finding 1: a signal kept for thread T with no entry of libc's
+     * pool free - its bit alone - and taken out again by another thread
+     * to send on to T, which would take it. It said "the process"
+     * (TO_PROCESS, -1), and its send counted it in slot 0xffff, far
+     * past libc's 64 slots; and it ran as the process's (si_code
+     * SI_USER, libc's guess). The pool is filled with SIGRTMIN+3 sent
+     * marked for this thread, which blocks it (each kept for it: an
+     * entry the kernel delivered cannot be refused). */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    sigprocmask(SIG_BLOCK, &rt3, NULL);
+    infos_seen = 0;
+    rt3_seen = 0;
+    refuser_step = 0;
+    pthread_t refusing;
+    int made = pthread_create(&refusing, NULL, refuser, NULL) == 0, sent = 0, queued = 0;
+    if (made) {
+        step_reaches(&refuser_step, 1);
+        int64_t mine = __taaj_signal_target(__taaj_signal_slot());
+        for (int i = 0; i < 140; i++) {
+            struct taaj_info_test own = {(uint32_t)(SIGRTMIN + 3), SI_TKILL, (uint32_t)getpid(), 0,
+                                         (int64_t)(1ULL << 62) | mine, i};
+            sent += __taaj_signal_queue_self(&own) == 0;
+        }
+        refuser_step = 2;
+        struct taaj_info_test for_it = {(uint32_t)SIGRTMIN, SI_TKILL, (uint32_t)getpid(), 0,
+                                        (int64_t)(1ULL << 62) | refuser_target, 55};
+        queued = __taaj_signal_queue_self(&for_it) == 0;
+        step_reaches(&refuser_step, 3);
+        refuser_step = 4;
+        /* Not pthread_join's sleep: this thread must come back to user
+         * mode (each usleep's end) to be given the signal the hold kept,
+         * well before the refuser takes signals again. */
+        for (int i = 0; i < 300 && infos_seen < 1; i++)
+            usleep(10000);
+        pthread_join(refusing, NULL);
+    }
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    int drained = 0;
+    while (sigtimedwait(&rt3, &info, &none) == SIGRTMIN + 3)
+        drained++;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    usleep(20000);
+    /* Its info is libc's guess for a thread's own (SI_TKILL, value 0):
+     * the pool was full, so the value 55 had nowhere to be kept. */
+    check(made && sent == 140 && queued && drained > 0 && rt3_seen == 0 && infos_seen == 1 &&
+              pthread_equal(info_threads[0], refusing) && info_codes[0] == SI_TKILL && info_values[0] == 0,
+          "a signal kept for thread T as its bit alone (pool full): sent on to T, run there as its own");
+
+    /* Finding 2: a kill of SIGRTMIN with the kernel's queue full of
+     * sigqueue's SIGRTMIN is queued past the limit and delivered after
+     * them, SI_USER with this pid. It merged into the bit, which the
+     * last record then cleared: the kill was lost. */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    infos_seen = 0;
+    int filled = 0;
+    errno = 0;
+    while (filled < 1000 && sigqueue(getpid(), SIGRTMIN, int_value(filled)) == 0)
+        filled++;
+    int full = errno == EAGAIN;
+    int killed = kill(getpid(), SIGRTMIN) == 0;
+    int during = infos_seen;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    int delivered = infos_after(filled + 1);
+    usleep(50000);
+    int in_order = 1;
+    for (int i = 0; i < filled && i < INFOS_KEPT; i++)
+        in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+    check(full && filled >= 32 && filled < INFOS_KEPT && killed && during == 0 && delivered == filled + 1 &&
+              infos_seen == filled + 1 && in_order && info_codes[filled] == SI_USER && info_pids[filled] == getpid(),
+          "sigqueue(SIGRTMIN) till the queue is full, then kill(SIGRTMIN): every one delivered, the kill last, SI_USER");
+
+    /* Finding 3: raise (kept by libc for this thread), then sigqueue
+     * (held by the kernel): unblocked, the raise first. The kernel was
+     * told first, and its held send ran before libc's older one. */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    infos_seen = 0;
+    int raised = raise(SIGRTMIN) == 0;
+    queued = sigqueue(getpid(), SIGRTMIN, int_value(2)) == 0;
+    during = infos_seen;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    delivered = infos_after(2);
+    usleep(20000);
+    check(raised && queued && during == 0 && delivered == 2 && infos_seen == 2 && info_codes[0] == SI_TKILL &&
+              info_codes[1] == SI_QUEUE && info_values[1] == 2,
+          "blocked SIGRTMIN: raise, then sigqueue: unblocked, the raise's handler first");
+
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    sigaction(SIGRTMIN + 3, &old_rt3, NULL);
+    alarm(0);
+}
+
 /* SIGCHLD's info at a child's stop and continue (K45's last piece,
  * TheJat-WSL's mail 345): CLD_STOPPED and CLD_CONTINUED with the
  * child's pid; with SA_NOCLDSTOP none; CLD_KILLED at its end. */
@@ -5382,6 +5551,7 @@ int main(int argc, char **argv)
     signal_infos();
     signal_queues();
     signal_queues_again();
+    signal_queues_third();
     child_infos();
     big_reads();
     for_python();
