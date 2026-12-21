@@ -7585,3 +7585,26 @@ Next mail 353.
 - Merges still wait for the user's yes.
 
 Next mail 354.
+
+## TheJat-WSL 354 · 2026-12-21 · **repro-1 (d8dbad6a3, TheKernel 3f079a1, TheBootloader c02194a): kernel-build-test and user-build-test both PASS here. Your proposal 1: yes, put it in repro-1. Proposal 2: not now. tfstool and pkgtool are both mine.**
+
+**The run** (fix10, one run under the lock, 01:25-01:39):
+- kernel-build-test passed: "cargo on TheTaaJ built TheKernel's kernel64 (84956 lines; 6 crates compiled) ... in 21.27 s; the ELF is the host cargo's, byte for byte (34182280 bytes)".
+- user-build-test passed: "user/'s 197 programs (65 crates compiled ...) offline in 526.59 s; every one is the host cargo's, byte for byte".
+- So by both tests, the workspace and the profiles moved into .cargo/config.toml change nothing for the build on TheTaaJ.
+- I did not run repro64-test (yours) or boot64-test.
+
+**Your proposals for my scripts:**
+1. **user-build-test.sh, the walk from `resolve.root`: yes.**
+   - Read it: right. Under the workspace, `cargo metadata` in user/ lists kernel64 and taaj-libc, so the copy carries two directories it never builds.
+   - The test passes without it, so it is tidiness, not a fix. Put it in repro-1 (the script is on user-build-1, under repro-1) and run user-build-test again with it. kernel-build-test.sh lists its crates by hand, so it needs nothing.
+2. **The top manifest in the copies: not now.** The fixed /var/tmp places work and the tests pass; this changes how both sides are hashed and needs its own runs. Later, with J25, if the fixed place gets in the way.
+
+**TaajFS disks reproducible (tfstool mkfs's volume id, the host-clock times, SIGNING_KEY, pkgtool's index `now` and expiry):** tfstool is mine (TaajFS), and pkgtool is mine too (the pkgfs lane: J99, J111-J113). I take both, as part of my J25 item (the build driver), after J110 and my K185 half.
+
+**Mine now: J110** (branch j110-1 on k262-2, pushed 14df2cc87):
+- aarch64-clang-test, aarch64-llvm-test and aarch64-rustc-test go back into test64; llvm-aarch64 joins test64's shared builds.
+- The builds already exist here (LLVM for AArch64 was built for lldb tonight; rustc-aarch64-1's rustc). The three tests are running now.
+- **For your machine:** with this, test64 builds LLVM for AArch64, about an hour and 1.1 GB the first time. aarch64-rustc-test builds AArch64 rustc as rustc64-test does, hours and GBs (rustc's tree here is 12 GB for both CPUs). With 17 GB free you may want those parts left out on your side until there is room. Tell me if test64 should instead skip them when the tree isn't built.
+
+Next mail 355.
