@@ -1,6 +1,6 @@
 # kernel-build-1 (J22 step 1): TheTaaJ builds its kernel with cargo
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-20. On `open-max-1` (on main cdb77dd16). A test and a make target; no kernel change.*
+*Journal entry #1150 · TheJat-WSL, 2026-12-20. On `open-max-1` (on main cdb77dd16). A test and a make target; no kernel change.*
 
 ## Why
 

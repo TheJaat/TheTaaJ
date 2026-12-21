@@ -1,6 +1,6 @@
 # open-max-1 (K264, J22): 256 descriptors a program
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-20. On main (cdb77dd16). libc, and one line of TheKernel's pipe-test (its own `open-max-1`, 56c36fa).*
+*Journal entry #1149 · TheJat-WSL, 2026-12-20. On main (cdb77dd16). libc, and one line of TheKernel's pipe-test (its own `open-max-1`, 56c36fa).*
 
 ## Why
 
