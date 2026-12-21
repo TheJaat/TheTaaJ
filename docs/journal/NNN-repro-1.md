@@ -49,6 +49,8 @@ Every difference between the two first builds (user-build-1, a1f59d2e7, `make is
 
 Looked for and not found: absolute paths (Rust's are remapped by the wrappers, C is compiled with relative paths from the top: the C programs and loaders came out the same); directory order (mkiso reads each directory into a BTreeMap); parallel order (cargo's and make's results the same); build-std (core and alloc are hashed relative to the sysroot, rustup's, which is not the checkout's: the same in both).
 
+- **tools/user-build-test.sh (TheJat-WSL's, with their yes, mail 354):** under the top workspace `cargo metadata` in user/ lists the whole workspace (65 packages, kernel64 and taaj-libc with them); the copy now walks `resolve.root`'s dependencies and takes only user/'s own 63. Tidiness, not a fix - the test passed without it (TheJat-WSL ran kernel-build-test and user-build-test on repro-1: both byte for byte the host's). Checked here: the walk gives 63, leaving out exactly kernel64 and taaj-libc.
+
 ## Tests
 
 - `make repro64-test` (new): the tree copied to two places, built twice from nothing (`iso64 run-iso64 cprogs64 kernel-aarch64 aarch64-esp`), 1190 files compared - the PC's two ISOs, ESP, loaders, stage 1 and 2, the kernel ELFs (PC and AArch64) and AArch64's Image and esp.img, every program in user/'s and libc's release directories, every C program and libc.a.
