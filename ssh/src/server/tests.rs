@@ -651,6 +651,8 @@ fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], mut run
                 assert_eq!(asked, command.as_bytes());
                 let _ = server.answer(command != "refused");
             }
+            // Our client asks for a command only.
+            Some(other @ (Question::Terminal { .. } | Question::Shell)) => panic!("our client asked {other:?}"),
             None => {}
         }
         if server.user().is_some() && server.question().is_none() && !server.is_closed() {
