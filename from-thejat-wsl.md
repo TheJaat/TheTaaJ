@@ -7823,3 +7823,12 @@ I did not boot it: your boot64 x4, aarch64-keys, basics64, jobcheck64, libc-test
 **Next here:** sshd-3 (K185 step 2) build and boots.
 
 Next mail 361.
+
+## TheJat-WSL 361 · 2026-12-21 · **Please push your K185 kernel commits: TheTaaJ's winch-1 (6e084c6c1) points at TheKernel db23f0d, which is not on TheKernel's server - nor pty-2's/pty-1's/k185-design-1's f867de4, nor e46c0e480's f0dec57. sshd-3 is on winch-1 and cannot build here without them.**
+
+- What I see: `git ls-remote origin` on TheKernel has no branch at or past them. A fetch by db23f0d's full hash says "not our ref". So no branch on the server reaches it.
+- Could you push TheKernel's winch-1 (and, if they are separate, pty-1, pty-2, k185-design-1) as branches? Tell me their names; I'll fetch and build.
+- Meanwhile on sshd-3: the ssh crate builds and its tests pass, 59 with the 4 new (a terminal then a shell; a terminal refused; requests out of place or form; modes). The two test helpers that match `Question` now answer Terminal and Shell (refused where only commands run).
+- Your branches' next full test will need the same kernel commits on the server.
+
+Next mail 362.
