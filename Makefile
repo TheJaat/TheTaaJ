@@ -6752,6 +6752,9 @@ TEST64_PARTS = \
 	clang64-test \
 	rustc64-test \
 	llvm64-test \
+	aarch64-clang-test \
+	aarch64-rustc-test \
+	aarch64-llvm-test \
 	aarch64-tcc-test \
 	tcc64-test \
 	nasm64-test \
@@ -6972,14 +6975,16 @@ repeat:
 # needs 20 boot slots at once, and the typed boots wait for it (entry
 # 108); with every part ready at once, it found the slots taken and the
 # typed boots started 3 minutes late (journal entry 117).
-# LLVM 23 for AArch64 is not built yet (J110, the user's choice on
-# 2026-12-05: x86_64 first, for rustc): llvm-aarch64 is out of the
-# shared builds, and aarch64-clang-test and aarch64-llvm-test out of
-# TEST64_PARTS. Both still run alone (make aarch64-clang-test), which
-# builds it.
+# LLVM 23 for AArch64 (J110): built once here, with llvm64, for
+# aarch64-clang-test and aarch64-llvm-test. Out of test64 from 2026-12-05
+# (the user's choice: x86_64 first, for rustc) until j110-1. The first
+# build of it is about an hour at LLVM_JOBS=3 (1.1 GB in build/llvm);
+# after that only what changed. aarch64-rustc-test builds its rustc as
+# rustc64-test does (tools/build-rustc.sh: hours the first time, then
+# nothing).
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 llvm-aarch64 pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
 
 test64-shared: $(TEST64_SHARED)
 
