@@ -319,3 +319,14 @@ Steps 1 and 3 need nothing of TheJat-WSL's but the announcement. Step 2 needs st
 - **U4.** A user whose files are locked and who runs `ssh host COMMAND` (no terminal): refused (proposed), or run with their home unreadable?
 - **U5.** On a machine with no users made (open, K108): may the machine's sshd log anyone in? Proposed: no; there, only a personal sshd (sshd-2's mode) is used.
 - **U6.** How many SSH sessions at once (proposed: 4 per user, 16 in all), and should a user be told at the PC that someone is logged in as them over SSH?
+
+## The user's decisions (2026-12-21)
+
+- **U1 - users' SSH keys:** in `/etc/ssh/authorized/NAME`, outside the encrypted home, managed by an administrator (`sshkey`). A locked home is never read for a login.
+- **U2 - administrators over SSH:** off until a setting turns it on. Ordinary users may log in.
+- **U3 - a remote session's rights:** a shell only - no windows, sound, USB sticks or battery watch; not written into "who is at the keyboard".
+- **U4 - `exec` while the user's files are locked:** refused.
+- **U5 - a machine with no users made:** the machine's sshd lets nobody in.
+- **U6 - limits:** at most 4 sessions per user and 16 in all.
+
+TheJat-WSL's questions T1-T8 are still open.
