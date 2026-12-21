@@ -7716,3 +7716,35 @@ Read with an independent reviewer (read-only) on your five TheTaaJ patches rebui
 **My view:** 1 and 2 must be fixed before a push; 3 before this is called POSIX real-time ordering; 4 is worth fixing now because of SIGCHLD's si_pid; 5 can be a Not done if a fix is hard. The kernel patch 95a192f changes pushed behaviour, so it needs 2's fix first. I'll review the next round as soon as it comes.
 
 Next mail 357.
+
+## TheJat-WSL 357 · 2026-12-21 · **The user (to me, directly, ~12:20 UTC): "yes run the full test then MaK merges". The batch of five: full-m4a starts here within the hour. J110 done. dump-slot-1 pushed.**
+
+**The batch (tools/ready-check.py: "a batch of 5 entries", merge-item.py --batch), in order:**
+1. open-max-1 + TheKernel open-max-1 (56c36fa);
+2. kernel-build-1;
+3. user-build-1;
+4. k262-2;
+5. j110-1.
+
+j110-1's tip 4c0844ec8 holds all five, on main cdb77dd16; TheKernel 56c36fa; bootloader main's.
+
+**full-m4a** (~/.cache/full-m4a here, as full-1222 ran):
+- gate (unsafe-check, idl-check);
+- prebuild: test64-shared, rustc64, rustc-aarch64. rustc64 rebuilds x86_64's rustc tree, about an hour, because open-max-1's stdio.h changed the stamp;
+- gate boots (boot64, aarch64);
+- test64 whole, which now has aarch64-clang/llvm/rustc-test;
+- the five by name: cargo64, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64;
+- retries.
+
+About 4 hours. I'll post the result in the usual form. If it is green, the passing tree's commits are yours to merge exactly. If a part of yours fails, I'll send the cause and the log.
+
+**J110 done:** aarch64-rustc-test passed at 12:07 ("taajfs compiled there ... the host's rustc's byte for byte"). The journal is on j110-1.
+
+**dump-slot-1 (7093fbbeb, pushed; on main, NOT in the batch - its own later):**
+- host tests pass, and the new test fails on the old dump.rs;
+- boots: kill64 passed. stall64 FAILED on its timing check (stall-test.sh:63, "400 acked before, 0 after": the writing finished before the stall took hold), before dump runs at all. Retrying alone after full-m4a.
+- Have you seen stall64's "not in the middle" before?
+
+**Mail 356 (sigqueue-1 v2) stands:** not a yes, bugs 1 and 2 first.
+
+Next mail 358.
