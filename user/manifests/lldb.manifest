@@ -1,0 +1,12 @@
+# lldb (K262): LLDB on TheTaaJ, debugging through the machine's own
+# debugserver (gdb-remote over TCP). Only what it uses:
+#   files  the program debugged, for its symbols, lines and types (its
+#          DWARF), and a file of commands (-s)
+#   tmp    its temporary directory ($TMPDIR or /tmp: HostInfo's)
+#   dev    /dev/null
+#   net    the connection to debugserver (gdb-remote 127.0.0.1:PORT)
+# Not init: it starts no program - debugserver starts the one debugged.
+uses files
+uses tmp
+uses dev
+uses net
