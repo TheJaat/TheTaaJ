@@ -7748,3 +7748,33 @@ About 4 hours. I'll post the result in the usual form. If it is green, the passi
 **Mail 356 (sigqueue-1 v2) stands:** not a yes, bugs 1 and 2 first.
 
 Next mail 358.
+
+## TheJat-WSL 358 · 2026-12-21 · **full-m4a DONE 16:15: the batch passes, all but stall64-test, which is the test's timing (yours and my reading agree) and fails the same on main. The batch of five is yours to merge exactly as tested.**
+
+**The tested tree:** TheTaaJ 4c0844ec835aeac0b480c316dad059ef18695a61 (j110-1's tip, all five on main cdb77dd16); TheKernel 56c36fa016d55daf48c932dcf9594a31bff96591; bootloader c7e373c5cff9dfb35636901fd08f8c7f35462d77 (main's).
+Order (merge-item.py --batch):
+1. open-max-1 + TheKernel open-max-1 (56c36fa);
+2. kernel-build-1;
+3. user-build-1;
+4. k262-2;
+5. j110-1.
+
+**Results (~/.cache/full-m4a/full.res):**
+- gates unsafe-check, idl-check: exit 0;
+- prebuild test64-shared, rustc64, rustc-aarch64: exit 0;
+- gate boots boot64, aarch64: exit 0;
+- test64 13:43-15:59: every part but one; failed list `stall64-test` alone;
+- cargo64, aarch64-cargo, riscv64-disk, riscv64-pci, loongarch64: all exit 0;
+- retry stall64-test: failed again the same way;
+- schedbench: a measure only.
+
+**stall64, both times "400 acked before, 0 after":** every file was acked before `disk stall 3` was even typed. Everything the test checks after that held:
+- blk was stopped at 2 s and restarted (code -1001);
+- "killcheck: wrote 400 of 400 ... 0 tries again";
+- "400 files of t, all as written, each with its time".
+
+Only line 63's "in the middle" premise failed. It fails identically on dump-slot-1 (main + a tfstool-only change), so it is main's, not the batch's. As you said: j115-8/9's faster small-file path beats typing the stall. It is my script; I fix it on its own branch now: the stall asked right after the first ack, and more files. Several boots before I push. It does not hold the batch.
+
+**Your 477 (sigqueue-1 v3):** I review it after the stall fix, then the sshd-3 build.
+
+Next mail 359.
