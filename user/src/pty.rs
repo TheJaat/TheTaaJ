@@ -22,7 +22,7 @@
 //!   - the client's bytes to `input`, as many as it takes (it says how
 //!     many; the rest wait in the SSH layer, whose window then closes),
 //!     and only while `input_room`;
-//!   - `resize` on window-change;
+//!   - `resize` on window-change (the shell is told: stream::RESIZED);
 //!   - `step` each time round: keys sent, screen messages read, output
 //!     handed to the client, a lone ESC given up when its time came;
 //!   - `waits` and `deadline` for the wait;
@@ -133,9 +133,10 @@ impl Session {
     }
 
     /// `TERM=name` for the shell's environment, if pty-req named a
-    /// terminal `term_name` takes. (Today the shell sets its own TERM,
-    /// xterm-256color, which the client's terminal is told nothing else
-    /// about: winch-1 lets this one stand.)
+    /// terminal `term_name` takes. The shell keeps it, exported, as its
+    /// TERM (winch-1): the client's terminal reads what is sent, so its
+    /// own name is the right one. With none, the shell's own default
+    /// (xterm-256color, unexported) stands.
     pub fn environment(&self) -> Option<alloc::string::String> {
         let term = core::str::from_utf8(self.term.as_deref()?).ok()?;
         Some(alloc::format!("TERM={term}"))
@@ -162,8 +163,10 @@ impl Session {
     }
 
     /// The client's window changed (window-change). True if the size is
-    /// another now (for winch-1's stream::RESIZED); the next SIZE
-    /// question is answered with it.
+    /// another now: the next SIZE question is answered with it, and the
+    /// shell is sent a `stream::RESIZED` piece by the next `step`s, in
+    /// its place among the keys (winch-1) - it sends SIGWINCH to what
+    /// runs.
     pub fn resize(&mut self, columns: u32, rows: u32) -> bool {
         self.pty.resize(columns, rows)
     }

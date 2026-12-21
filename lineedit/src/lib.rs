@@ -887,6 +887,52 @@ impl Editor {
         self.cut = false;
     }
 
+    /// The terminal's width changed while this line is typed (winch-1:
+    /// its RESIZED), to `columns` cells (0: not known - taken as 80).
+    /// The width is kept for what fits: Backspace's moves, Tab's lists.
+    ///
+    /// A line on one row at the old width and at the new needs nothing:
+    /// it is whole where it was, and the cursor with it. Any other was,
+    /// or now is, wrapped by the terminal - and a terminal may wrap its
+    /// text again at a new width, or not: where the line's rows and the
+    /// cursor are is no longer known here. So it is drawn again on a row
+    /// of its own, after the prompt, as `show` draws a line that does
+    /// not fit. If the row holds it all, it is drawn as any change is,
+    /// from nothing: the suggestion cut to the new width, the cursor
+    /// where the editor has it. If not, whole, and the cursor at its end
+    /// - where `feed` keeps it on a line that does not fit.
+    pub fn resize(&mut self, columns: usize, out: &mut Vec<u8>) {
+        let columns = if columns == 0 { 80 } else { columns };
+        if columns == self.columns {
+            return;
+        }
+        let fitted = self.fits(&self.shown);
+        self.columns = columns;
+        if fitted && self.fits(&self.shown) {
+            return;
+        }
+        out.push(b'\n');
+        out.extend_from_slice(self.prompt.as_bytes());
+        if self.fits(&self.shown) {
+            self.shown.clear();
+            self.shown_styles.clear();
+            self.shown_cursor = 0;
+            if self.search.is_some() {
+                self.show_search(out);
+            } else {
+                self.show_line(out);
+            }
+        } else {
+            push_styled(out, &self.shown, &self.shown_styles);
+            self.shown_cursor = self.shown.len();
+            // As `feed` keeps it: a line that does not fit on its row is
+            // edited at its end.
+            if self.search.is_none() {
+                self.cursor = self.line.len();
+            }
+        }
+    }
+
     /// Ctrl+C (the terminal's, and the shell has shown "^C"): the line
     /// is dropped. A half-read key with it.
     pub fn cancel(&mut self) {

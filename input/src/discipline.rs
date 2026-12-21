@@ -675,18 +675,19 @@ mod tests {
         for piece in sent {
             let marked = piece.len() > 1 && piece[0] == 0;
             assert!(!marked || (piece.starts_with(abi::stream::LITERAL) && piece.len() == abi::stream::LITERAL.len() + 1), "a mark sent: {piece:?}");
-            assert!(abi::stream::start_in(piece).is_none() && abi::stream::pane_asked(piece).is_none() && abi::stream::launched(piece).is_none() && abi::stream::opened(piece).is_none());
+            assert!(abi::stream::start_in(piece).is_none() && abi::stream::pane_asked(piece).is_none() && abi::stream::launched(piece).is_none() && abi::stream::opened(piece).is_none() && abi::stream::resized(piece).is_none());
         }
     }
 
     #[test]
     fn no_typing_or_paste_can_make_a_mark() {
-        let marks: [&[u8]; 4] = [b"\0start-in\0/etc", b"\0pane\0/etc", b"\0launch\0x", b"\0open\0/etc"];
+        // winch-1: RESIZED too, a size of 80 by 24.
+        let marks: [&[u8]; 5] = [b"\0start-in\0/etc", b"\0pane\0/etc", b"\0launch\0x", b"\0open\0/etc", b"\0resized\0\x50\0\x18\0"];
         for mode in [0, SIGNALS, CANONICAL | ECHO | SIGNALS] {
             // As one key (an input method's text, a driver's bytes).
             let mut discipline = Discipline::new();
             discipline.set_mode(mode, &mut |_: &[u8]| {});
-            let (_, sent) = run(&mut discipline, &[marks[0], marks[1], marks[2], marks[3], b"\n"]);
+            let (_, sent) = run(&mut discipline, &[marks[0], marks[1], marks[2], marks[3], marks[4], b"\n"]);
             no_mark_in(&sent);
             // Typed a byte at a time, then Enter.
             let mut discipline = Discipline::new();

@@ -15,6 +15,12 @@
 //!     the client gets has a "\r" before it;
 //!   - `stty size` is answered with the size given at the start, and
 //!     with the new one after `resize`;
+//!   - a resize while a program runs in the foreground sends it SIGWINCH
+//!     (winch-1): `ptytest winch`, this program again, catches it and
+//!     finds the new size by SIZE, as TIOCGWINSZ does; `stty size` says
+//!     it after;
+//!   - TERM is the client's (pty-req's "screen-256color", not the
+//!     shell's own xterm-256color): `echo $TERM`;
 //!   - Ctrl+C stops a program that sleeps (`forever sleep`), and the
 //!     prompt comes back;
 //!   - `exit` ends the session: the screen closes, the pastes are turned
@@ -22,6 +28,13 @@
 //!
 //! It says "ptytest: N checks, all passed", or each failure and then
 //! "ptytest: K of N checks failed" (code 1).
+//!
+//!   ptytest winch
+//!
+//! The foreground program of the resize check: catches SIGWINCH, says
+//! "ptytest winch: waiting", and when the signal comes, "ptytest winch:
+//! caught, size ROWS COLUMNS" - asked of its terminal - and ends (0); 1
+//! if none came within PATIENCE.
 
 #![no_std]
 #![no_main]
@@ -43,9 +56,15 @@ const PATIENCE: u64 = 3000;
 /// The shell's prompt with no PS1, in the root (shell.rs's `prompt`).
 const PROMPT: &[u8] = b"taaj:/> ";
 
-/// The size the session starts with, and the one it is changed to.
+/// The size the session starts with, the one it is changed to at the
+/// prompt, and the one while `ptytest winch` runs.
 const START: (u32, u32) = (100, 30);
 const RESIZED: (u32, u32) = (120, 40);
+const WINCHED: (u32, u32) = (90, 25);
+
+/// The terminal's name the client says: not the shell's own default
+/// (xterm-256color), so that `echo $TERM` shows which one stood.
+const TERM: &[u8] = b"screen-256color";
 
 struct Test {
     session: Session,
@@ -145,8 +164,52 @@ fn tail(bytes: &[u8]) -> String {
     text
 }
 
+/// `ptytest winch`: waits for SIGWINCH, then says the terminal's size.
+fn winch() -> i64 {
+    if !taaj::caught::catch(abi::signal::bit(abi::signal::SIGWINCH)) {
+        println!("ptytest winch: SIGWINCH cannot be caught");
+        return 1;
+    }
+    println!("ptytest winch: waiting");
+    let end = taaj::ticks() + PATIENCE;
+    // taaj's sleep is made again after a signal: short ones, looking.
+    while !taaj::caught::take(abi::signal::SIGWINCH) {
+        if taaj::ticks() >= end {
+            println!("ptytest winch: no SIGWINCH");
+            return 1;
+        }
+        taaj::sleep(1);
+    }
+    match terminal_size() {
+        Some((columns, rows)) => println!("ptytest winch: caught, size {rows} {columns}"),
+        None => println!("ptytest winch: caught, but the terminal did not say its size"),
+    }
+    0
+}
+
+/// The columns and rows of this program's terminal, asked as libc's
+/// TIOCGWINSZ asks (abi::display::SIZE on standard output, the screen).
+fn terminal_size() -> Option<(u16, u16)> {
+    let screen = taaj::stdout().filter(|_| taaj::output_is_screen())?;
+    let (answer_to, answers) = taaj::channel_create().ok()?;
+    let asked = taaj::send(screen, &[abi::display::SIZE], &[answer_to]);
+    if asked.is_err() {
+        let _ = taaj::close(answer_to);
+    }
+    let mut answer = [0u8; abi::display::SIZE_ANSWER];
+    let size = match asked.and_then(|()| taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + PATIENCE)) {
+        Ok((n, _)) => abi::display::size_of_answer(&answer[..n]),
+        Err(_) => None,
+    };
+    let _ = taaj::close(answers);
+    size
+}
+
 fn main() -> i64 {
-    let terminal = Terminal { term: b"xterm-256color", columns: START.0, rows: START.1 };
+    if taaj::arguments().first().is_some_and(|mode| mode == "winch") {
+        return winch();
+    }
+    let terminal = Terminal { term: TERM, columns: START.0, rows: START.1 };
     let (session, ends) = match Session::new(&terminal) {
         Ok(made) => made,
         Err(error) => {
@@ -192,6 +255,20 @@ fn main() -> i64 {
     let changed = test.session.resize(RESIZED.0, RESIZED.1);
     test.check(changed, "resize did not say the size changed");
     test.exchange(b"stty size\r", b"40 120\r\ntaaj:/> ", "stty size did not say 40 120 after resize");
+
+    // winch-1: a resize while a program runs - the shell sends it
+    // SIGWINCH, and it finds the new size. Resized only once it says it
+    // waits: it catches the signal before that.
+    test.exchange(b"ptytest winch\r", b"ptytest winch: waiting", "ptytest winch did not start");
+    let changed = test.session.resize(WINCHED.0, WINCHED.1);
+    test.check(changed, "resize to 90x25 did not say the size changed");
+    let from = test.exchange(b"", b"ptytest winch: caught, size 25 90", "the foreground program got no SIGWINCH, or not the new size");
+    let back = test.until(from, &|_, got| after(got, b"caught, size").is_some_and(|at| contains(&got[at..], PROMPT)));
+    test.check(back, "no prompt after ptytest winch");
+    test.exchange(b"stty size\r", b"25 90\r\ntaaj:/> ", "stty size did not say 25 90 after the resize");
+
+    // TERM: the client's, from pty-req, not the shell's own.
+    test.exchange(b"echo $TERM\r", b"screen-256color\r\ntaaj:/> ", "TERM was not the client's screen-256color");
 
     // Ctrl+C: the discipline sends it alone, the shell stops its
     // foreground program, and the prompt comes back.

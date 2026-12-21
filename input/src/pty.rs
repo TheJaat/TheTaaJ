@@ -99,7 +99,7 @@
 
 use crate::discipline::{Discipline, CANONICAL, PASTE_END, PASTE_START, SIGNALS};
 use crate::serial::{self, Decoder, Input, COLUMNS_UNKNOWN, KEY_MAX, ROWS_UNKNOWN};
-use abi::display;
+use abi::{display, stream};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -244,11 +244,28 @@ impl Pty {
     }
 
     /// The client's window changed (window-change). True if the size is
-    /// another now - what winch-1 will tell the shell (stream::RESIZED).
+    /// another now: then the shell is told, by a `stream::RESIZED` piece
+    /// (winch-1), and sends SIGWINCH to what runs - as `term` tells it
+    /// when its window is resized. SIZE is answered with the new size
+    /// from now on, so a program woken by the signal finds it.
+    ///
+    /// One RESIZED waits at most: a client dragging its window corner
+    /// sends a window-change for each step, and a shell that is slow to
+    /// read needs only the last size - the one waiting is made that
+    /// size, in its place. Not held back by PIECES_MAX (it is not typing,
+    /// and must not wait behind it): it adds one piece at most to what
+    /// waits. Nothing after `hang_up`: the keys are closed.
     pub fn resize(&mut self, columns: u32, rows: u32) -> bool {
         let size = (dimension(columns, COLUMNS_UNKNOWN), dimension(rows, ROWS_UNKNOWN));
         let changed = size != (self.columns, self.rows);
         (self.columns, self.rows) = size;
+        if changed && !self.hung_up {
+            let told = stream::resized_message(size.0, size.1);
+            match self.pieces.iter_mut().find(|piece| stream::resized(piece).is_some()) {
+                Some(waiting) => *waiting = told.to_vec(),
+                None => self.pieces.push_back(told.to_vec()),
+            }
+        }
         changed
     }
 
@@ -702,6 +719,55 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_tells_the_shell_once_per_change() {
+        let mut pty = asked();
+        // At the start (pty-req's size): nothing to tell.
+        assert!(pieces(&mut pty).is_empty());
+        assert!(pty.resize(132, 43));
+        assert_eq!(pieces(&mut pty), [stream::resized_message(132, 43).to_vec()]);
+        // The same size again: no change, nothing told.
+        assert!(!pty.resize(132, 43));
+        assert!(pieces(&mut pty).is_empty());
+        // 0 is 80 by 24 (`dimension`): a change, told as 80 by 24.
+        assert!(pty.resize(0, 0));
+        assert_eq!(pieces(&mut pty), [stream::resized_message(80, 24).to_vec()]);
+        assert!(out(&mut pty).is_empty(), "nothing for the client");
+    }
+
+    #[test]
+    fn a_shell_slow_to_read_gets_only_the_last_size_and_keys_never_hold_it_up() {
+        let mut pty = asked();
+        mode(&mut pty, 0);
+        assert_eq!(pty.input(b"a"), 1);
+        // A drag: many window-changes before the shell reads.
+        for width in 81..=99 {
+            assert!(pty.resize(width, 30));
+        }
+        // The key, then one size: the last.
+        assert_eq!(pieces(&mut pty), [b"a".to_vec(), stream::resized_message(99, 30).to_vec()]);
+        // No room for keys (the reader has not asked again; the
+        // discipline keeps what it can): a size is told all the same.
+        let mut typed = 0;
+        while pty.input_room() && typed < 10_000 {
+            typed += pty.input(b"x");
+        }
+        assert!(!pty.input_room());
+        let waiting = pty.pieces_waiting();
+        assert!(pty.resize(120, 40));
+        assert_eq!(pty.pieces_waiting(), waiting + 1);
+        assert_eq!(pieces(&mut pty).last().map(|piece| stream::resized(piece)), Some(Some((120, 40))));
+    }
+
+    #[test]
+    fn after_the_hang_up_a_resize_tells_nobody() {
+        let mut pty = asked();
+        pty.hang_up();
+        assert!(pty.resize(132, 43));
+        assert!(pieces(&mut pty).is_empty());
+        assert_eq!(pty.screen(&[display::SIZE], 1), Some(display::size_answer(132, 43)));
+    }
+
+    #[test]
     fn display_only_messages_are_dropped() {
         let mut pty = asked();
         for message in [&[display::PANE, 1][..], &[display::DIRECTORY, b'/'], &[display::STALL, 1, 0, 0, 0, 0, 0, 0, 0], &[display::READER], &[]] {
@@ -900,8 +966,11 @@ mod tests {
         // pieces are never longer than a line.
         let mut pty = asked();
         mode(&mut pty, PROMPT);
-        let (_, sent) = typed(&mut pty, b"\0launch\0");
+        let (_, mut sent) = typed(&mut pty, b"\0launch\0");
+        // Nor a size (winch-1): only `resize` tells the shell one.
+        sent.extend(typed(&mut pty, b"\0resized\0\x50\0\x18\0").1);
         for piece in &sent {
+            assert!(stream::resized(piece).is_none(), "{piece:?}");
             assert!(piece.len() <= PIECE_MAX);
             assert!(!(piece.len() > 1 && piece[0] == 0 && !piece.starts_with(LITERAL)), "{piece:?}");
         }
@@ -973,10 +1042,13 @@ mod tests {
                 // PIECES_MAX from the keys; past that only what a READ
                 // or a MODE makes of keys already kept - one-byte keys
                 // and their lengths, at most KEPT_MAX / 2.
-                assert!(pty.pieces_waiting() <= PIECES_MAX + KEPT_MAX / 2, "{}", pty.pieces_waiting());
+                // And one RESIZED (winch-1), the last size.
+                assert!(pty.pieces_waiting() <= PIECES_MAX + KEPT_MAX / 2 + 1, "{}", pty.pieces_waiting());
                 for piece in &pty.pieces {
                     assert!(!piece.is_empty() && piece.len() <= PIECE_MAX);
                 }
+                let resized: Vec<(u16, u16)> = pty.pieces.iter().filter_map(|piece| stream::resized(piece)).collect();
+                assert!(resized.len() <= 1 && resized.iter().all(|&size| size == pty.size()), "{resized:?}");
                 let (columns, rows) = pty.size();
                 assert!(columns > 0 && rows > 0);
             }

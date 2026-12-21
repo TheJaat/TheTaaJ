@@ -5,7 +5,9 @@ bytes a program writes to it - since K269 (branch term-1), a subset of
 xterm's. The shell sets `TERM=xterm-256color` (its own variable, not
 exported: since shell-env-1 programs get the exported variables, and
 exporting TERM is a step of its own), and
-everything below is what a program told that may send.
+everything below is what a program told that may send. A shell given a
+TERM in its environment keeps that one instead, exported (winch-1): an
+SSH session's, the name of the client's own terminal (pty-req).
 
 ## Characters and control codes
 
@@ -253,6 +255,15 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   were. The other panes' **shells** do not survive: their screens and
   keys were the crashed terminal's. Keeping them would need init to hold
   every pane's channels, as it holds the first's.
+- **A pane's size changes** (the window resized, a split, a pane
+  closed, a line moved, zoom): the terminal sends `\0resized\0` and
+  the new columns and rows (`abi::stream::RESIZED`, winch-1) on that
+  pane's shell's keys, after the keys typed before it. The shell sends
+  SIGWINCH to its foreground job's running programs (ignored unless
+  caught, as on Unix), which ask the size again (`TIOCGWINSZ`); at the
+  prompt it draws the line typed so far again if it wraps at the old
+  width or the new. An SSH session's terminal (`input::pty`) sends the
+  same on the client's window-change.
 - **The panel's menu** starts programs through the first pane's shell.
 - **The theme** (K231, term-4): `display theme light` (or the settings
   window) draws the terminal's own colours dark on pale (`gui::terminal::
