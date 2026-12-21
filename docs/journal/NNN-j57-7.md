@@ -1,6 +1,6 @@
 # Exec that keeps the pid, step 7: the keyboard handed on by an exec (j57-7)
 
-*Journal entry #NNN · J57's last part (milestone M4). Written on MaK-WSL/sched, 2026-12-21. On sigqueue-1 (f33c9fa35). TheTaaJ only: libc's `spawn.rs` (the exec's `hand_down`, the start request's KEYBOARD flag), `cexec` (a new `typed` mode) and the C programs' boot test. TheKernel unchanged (d5d01bb). **Needs two lines in init.rs (TheJat-WSL's), proposed below and not committed here, and then one line in libc:** without them the exec'd program still starts with no input, as before, and boot64-test's new `cexec typed (kept)` and `cexec: N checks, all passed, after a pipe` lines fail. (The branch is `j57-7`: `j57-6` is already entry 402.)*
+*Journal entry #NNN · J57's last part (milestone M4). Written on MaK-WSL/sched, 2026-12-21. On sigqueue-1 (102f2b001, its kernel half; not on its libc commit, which waits for TheJat-WSL's review). TheTaaJ only: libc's `spawn.rs` (the exec's `hand_down`, the start request's KEYBOARD flag), `cexec` (a new `typed` mode) and the C programs' boot test. TheKernel unchanged (d5d01bb). **Needs two lines in init.rs (TheJat-WSL's), proposed below and not committed here, and then one line in libc:** without them the exec'd program still starts with no input, as before, and boot64-test's new `cexec typed (kept)` and `cexec: N checks, all passed, after a pipe` lines fail. (The branch is `j57-7`: `j57-6` is already entry 402.)*
 
 ## Why
 
