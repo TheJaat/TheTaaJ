@@ -79,4 +79,51 @@ done
 # lld: the ELF linker only.
 copy lld/CMakeLists.txt lld/include lld/Common lld/ELF lld/tools/lld lld/LICENSE.TXT
 
+# LLDB (K262): the lldb program - its driver, the libraries under
+# source/, and of the plugins those below, which are what it links (the
+# ones journal entry 1113, k262-1, chose - the gdb-remote client to
+# TheTaaJ's own debugserver, ELF and DWARF, C's, C++'s and Rust's types
+# through Clang's, x86-64 and AArch64 - and their LINK_LIBS). Of the
+# Host layer only common/ and posix/ (TheTaaJ's own, taaj/, is not
+# upstream). With scripts/generate-sbapi-dwarf-enum.py, which writes the
+# API's SBLanguages.h, and utils/TableGen, the source of lldb-tblgen
+# (tools/build-host-lldb-tblgen.sh builds the host's). Not the tests,
+# the bindings, the documentation or the other tools.
+LLDB_PLUGINS="ABI/AArch64 ABI/X86 Architecture/AArch64 Disassembler/LLVMC DynamicLoader/POSIX-DYLD
+    DynamicLoader/Static ExpressionParser/Clang Instruction/ARM64 JITLoader/GDB Language/CPlusPlus
+    Language/ObjC Language/ObjCPlusPlus LanguageRuntime/CPlusPlus LanguageRuntime/ObjC
+    LanguageRuntime/ObjC/AppleObjCRuntime ObjectContainer/BSD-Archive ObjectFile/ELF ObjectFile/Mach-O
+    ObjectFile/PDB ObjectFile/Placeholder Platform/gdb-server Process/Utility Process/elf-core
+    Process/gdb-remote ScriptInterpreter/None SymbolFile/DWARF SymbolFile/NativePDB SymbolFile/PDB
+    SymbolFile/Symtab SymbolLocator/Default SymbolVendor/ELF TypeSystem/Clang UnwindAssembly/InstEmulation
+    UnwindAssembly/x86"
+copy lldb/CMakeLists.txt lldb/include lldb/source lldb/tools/driver lldb/utils/TableGen \
+    lldb/scripts/generate-sbapi-dwarf-enum.py lldb/LICENSE.TXT
+# Of source/Plugins, deepest first: a directory in the list stays; any
+# other library (a directory whose CMakeLists.txt adds one) goes, even
+# inside one that stays (LanguageRuntime/ObjC's GNUstepObjCRuntime); a
+# directory that is neither stays inside one in the list (a library's
+# own subdirectories) and elsewhere goes if no library is left beneath.
+PLUGINS=$PORT/lldb/source/Plugins
+for directory in $(cd "$PLUGINS" && find . -mindepth 1 -depth -type d); do
+    directory=${directory#./}
+    listed= inside=
+    for plugin in $LLDB_PLUGINS; do
+        [ "$directory" = "$plugin" ] && listed=1
+        case "$directory" in "$plugin"/*) inside=1 ;; esac
+    done
+    [ -n "$listed" ] && continue
+    if grep -qs add_lldb_library "$PLUGINS/$directory/CMakeLists.txt"; then
+        rm -rf "${PLUGINS:?}/$directory"
+    elif [ -z "$inside" ] && ! grep -rqs add_lldb_library --include=CMakeLists.txt "$PLUGINS/$directory"; then
+        rm -rf "${PLUGINS:?}/$directory"
+    fi
+done
+for host in "$PORT"/lldb/source/Host/*/; do
+    case $(basename "$host") in
+    common | posix) ;;
+    *) rm -rf "$host" ;;
+    esac
+done
+
 echo "import-llvm: $(basename "$SOURCE") in ports/llvm ($(du -sh "$PORT" | cut -f1))"
