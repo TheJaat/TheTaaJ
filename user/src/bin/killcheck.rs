@@ -74,7 +74,7 @@ fn main() -> i64 {
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let (action, set, count) = match words.as_slice() {
         [action @ ("write" | "check" | "times" | "check-times"), set, count] => match count.parse::<u32>() {
-            Ok(count @ 1..=1000) => (*action, *set, count),
+            Ok(count @ 1..=10000) => (*action, *set, count),
             _ => return usage(),
         },
         _ => return usage(),
@@ -150,6 +150,6 @@ fn main() -> i64 {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: killcheck write|check|times|check-times SET COUNT (COUNT 1 to 1000)");
+    eprintln!("usage: killcheck write|check|times|check-times SET COUNT (COUNT 1 to 10000)");
     2
 }
