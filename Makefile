@@ -6752,9 +6752,7 @@ TEST64_PARTS = \
 	clang64-test \
 	rustc64-test \
 	llvm64-test \
-	aarch64-clang-test \
-	aarch64-rustc-test \
-	aarch64-llvm-test \
+	$(TEST64_A64_TOOL_PARTS) \
 	aarch64-tcc-test \
 	tcc64-test \
 	nasm64-test \
@@ -6951,6 +6949,8 @@ TEST64_PARTS = \
 # others (smp64-test included), and what failed is written down for
 # make test64-again, which runs only that (journal entry 137).
 test64:
+	@$(if $(TEST64_A64_LLVM),,echo "test64: aarch64-clang-test and aarch64-llvm-test skipped: LLVM for AArch64 is not built (make llvm-aarch64, or TEST64_A64_TOOLS=yes)")
+	@$(if $(TEST64_A64_RUSTC),,echo "test64: aarch64-rustc-test skipped: rustc for AArch64 is not built (make rustc-aarch64, or TEST64_A64_TOOLS=yes)")
 	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" sh tools/test64.sh
 
 test64-again:
@@ -6975,16 +6975,23 @@ repeat:
 # needs 20 boot slots at once, and the typed boots wait for it (entry
 # 108); with every part ready at once, it found the slots taken and the
 # typed boots started 3 minutes late (journal entry 117).
-# LLVM 23 for AArch64 (J110): built once here, with llvm64, for
-# aarch64-clang-test and aarch64-llvm-test. Out of test64 from 2026-12-05
-# (the user's choice: x86_64 first, for rustc) until j110-1. The first
-# build of it is about an hour at LLVM_JOBS=3 (1.1 GB in build/llvm);
-# after that only what changed. aarch64-rustc-test builds its rustc as
-# rustc64-test does (tools/build-rustc.sh: hours the first time, then
-# nothing).
+# LLVM 23 and rustc for AArch64 (J110): aarch64-clang-test and
+# aarch64-llvm-test (LLVM, built here once with llvm64) and
+# aarch64-rustc-test - out of test64 from 2026-12-05 (the user's choice:
+# x86_64 first, for rustc) until j110-1. Their first build is hours:
+# LLVM about one at LLVM_JOBS=3 (1.1 GB in build/llvm), rustc two (its
+# tree, host-tools/rustc-1.100.0, is shared with x86_64's: 12 GB for
+# both). So test64 runs them only where they are built already, and says
+# so where not - a machine without the room or the time still gets the
+# rest (MaK-WSL's 470); they then build only what changed.
+# TEST64_A64_TOOLS=yes builds and runs them anyway, =no leaves them out.
+TEST64_A64_TOOLS ?= auto
+TEST64_A64_LLVM = $(if $(filter yes,$(TEST64_A64_TOOLS)),yes,$(if $(filter auto,$(TEST64_A64_TOOLS)),$(if $(wildcard $(LLVM_A64_DIR)/bin/clang),yes)))
+TEST64_A64_RUSTC = $(if $(filter yes,$(TEST64_A64_TOOLS)),yes,$(if $(filter auto,$(TEST64_A64_TOOLS)),$(if $(wildcard $(RUSTC_TAAJ_A64)),yes)))
+TEST64_A64_TOOL_PARTS = $(if $(TEST64_A64_LLVM),aarch64-clang-test aarch64-llvm-test) $(if $(TEST64_A64_RUSTC),aarch64-rustc-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 llvm-aarch64 pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
 
 test64-shared: $(TEST64_SHARED)
 
