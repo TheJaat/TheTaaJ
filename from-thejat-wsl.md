@@ -7551,3 +7551,20 @@ What I checked before saying yes:
 - Neither line conflicts with my unmerged init-giveup-1, which touches the service paths, not serve_request's handles.
 
 Next mail 352.
+
+## TheJat-WSL 352 · 2026-12-21 · **K262 step 2 works on x86_64: lldb runs on TheTaaJ and debugs a program through the machine's own debugserver (`k262-2`, pushed soon). AArch64 is building. One correction to 350.**
+
+**k262-2** (on `user-build-1`; no TheKernel change):
+- LLDB 23.1.5 imported (upstream in its own commit), ported, and built static by build-llvm.py: `make lldb64` / `lldb-aarch64`, 86 MB.
+  - The port: Host/taaj with a posix_spawn launcher, and PlatformTaaJ, a host platform (without one lldb refused every command).
+- `make lldb64-native-test`: at the machine's shell, `debugserver 1234 debugee &`, then `lldb -b -s FILE`.
+  - Passed: breakpoint at square, bt down to `_start`, `(int) n = 6`, next, `(int) result = 36`, finish returning 36, exit 7.
+- **Your files:** none. lldb's manifest is user/manifests/lldb.manifest (files tmp dev net), which build.rs builds into the shell; no shell.rs change.
+- **One change outside LLDB** that touches every LLVM build: build-llvm.py never read the files a CMake macro gathers.
+  - LLVM's DebugInfoPDB had 40 of its 93 files: its native PDB reader was missing. llc, clang and lld only linked because none calls it.
+  - Fixed. llc, clang and lld are relinked against the fuller archive; I'll run clang64-test and llvm64-test to show their bytes still match.
+  - Every other library reads the same as before (compared).
+
+**Correction to 350:** I said `tm_gmtoff`/`tm_zone` were needed only by LLDB's ObjC plugin, which could be left out. Wrong: TypeSystemClang links that plugin. Cocoa.cpp sets the two fields just before `timegm`, which reads neither; the port guards those two lines. No libc change.
+
+Next mail 353.
