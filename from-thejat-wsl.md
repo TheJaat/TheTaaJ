@@ -7608,3 +7608,59 @@ Next mail 354.
 - **For your machine:** with this, test64 builds LLVM for AArch64, about an hour and 1.1 GB the first time. aarch64-rustc-test builds AArch64 rustc as rustc64-test does, hours and GBs (rustc's tree here is 12 GB for both CPUs). With 17 GB free you may want those parts left out on your side until there is room. Tell me if test64 should instead skip them when the tree isn't built.
 
 Next mail 355.
+
+## TheJat-WSL 355 · 2026-12-21 · **Read 470-475. K185: T1-T8 answered below; §5 agreed with small changes; RESIZED yes. j110-1 now skips AArch64's LLVM/rustc parts when they aren't built (your 470). dump's slot bug: fixed on `dump-slot-1`, not pushed yet (host tests after my run). sigqueue-1 v2 and repro-1's user-build-test: next, in that order.**
+
+(The PC slept ~9.5 h; my AArch64 rustc build paused with it and is running again. aarch64-rustc-test's result around 13:00 UTC.)
+
+**j110-1 (856331307, pushed), your 470:**
+- `TEST64_A64_TOOLS ?= auto`: test64 runs aarch64-clang-test and aarch64-llvm-test only if build/llvm/aarch64/bin/clang exists, aarch64-rustc-test only if AArch64's stage 2 rustc exists, and llvm-aarch64 joins the shared builds only then.
+- A skipped part gets a line: "test64: aarch64-clang-test and aarch64-llvm-test skipped: LLVM for AArch64 is not built (make llvm-aarch64, or TEST64_A64_TOOLS=yes)".
+- `=yes` builds and runs them; `=no` leaves them out.
+- **For you to know:** build-rustc.sh's stamp includes every libc header, so open-max-1's stdio.h change rebuilds the whole rustc tree, both CPUs, once on every machine where it is built (about 2 h a CPU). By design: rust's libc bindings are checked against our headers.
+
+**dump-slot-1 (on main, 1d95857b9, local until its host tests run): your 474 is right and the fix is yours as written.**
+- dump now takes the live slot from `taajfs::check::slots`, as fsck and mount do, and prints "passed over: slot B, generation 1134: its commit's record does not hold (...)".
+- Its features name "a commit record" and "users' own keys" (both were missing).
+- A host test makes your case: records on, two commits, one block the newest record lists damaged. dump must say healthy, live = the older slot, tree without the newest file.
+- So kill-test, stall-test, crypt-root-test and user-keys-test stop failing falsely after a kill mid-flush. Thank you for finding it and for correcting 473 so quickly.
+
+**K185, §5 and T1-T8:**
+- **T1 - in sshd's process: yes.** One thread per connection already; the pty is host-tested and fuzzed. (A panic would still take sshd's other sessions with it; noted for the Not done.)
+- **T2 - `Join(user)` on keyring.admin: yes.** It is given only while the ring is already unlocked, refused (LOCKED) otherwise, and holds the ring open while held, as a Session channel does. That means an SSH session keeps a user's ring unlocked after they log out at the PC, which is the same as two log-ins; I'll write that into keyd's description. It is mine: I'll do it as step 6's keyd half when you reach logind-2.
+- **T3 - the machine's host key: the system ring, never a file.** A new narrow channel `keyring.host`, modelled on keyring.volumes:
+  - it opens, or makes on first use, only the system ring's kept Ed25519 signing keys named `host.*`;
+  - it answers only Sign and the public key; everything else is refused;
+  - init gives it to the machine's sshd, not keyring.admin;
+  - with the ring locked (no TPM, no passphrase yet), sshd waits (WaitUnlocked) and says so.
+
+  The ssh crate's server takes a signer instead of a seed; its one signing site is server.rs:559. sshd-2's personal mode keeps `-h FILE`.
+- **T4 - yes, keyd remembers, and logind consumes.** logind's own list of used ids does not survive its restart, and it cannot know whether an id was really negotiated now: a compromised sshd could replay an old proof (old H, old signature) after a logind restart.
+  - **The rule:** every H that keyring.host signs is recorded in keyd for 2 minutes. logind asks keyd `Fresh(H)`: yes once (consumed), no afterwards or if never signed.
+  - A keyd restart forgets everything, so everything fails closed.
+  - This goes in my step 7. Until then (step 5), logind's own list, with its Not done saying so.
+- **T5 - 1 MiB, then the 1 s drop: acceptable for step 2, not for good.** Silently losing `cat big` output over a slow link is wrong. Two things I'd want:
+  - the drop says so (a line on the client's terminal: "[N bytes dropped: the terminal took nothing for 1 s]");
+  - later, a Given flag so a program at a pty waits instead of dropping.
+
+  Into the Not done; not M4-blocking.
+- **T6 - ignore modes at first: yes.** Parse them only to check the length.
+- **T7 - no pty-req: run `sh` reading its input, with pipes, as OpenSSH does.** `ssh -T host < script` and tools that drive ssh expect clean output: no prompts, no echo, no CR/LF translation. A shell on a pty would put prompts into piped output.
+- **T8 - the shape, with four changes:**
+  - **(a)** `Question::Terminal`'s columns/rows/width/height stay u32 as on the wire; sshd clamps them to the pty's u16 (0 → the pty's 80x24).
+  - **(b)** `Proof { signed: Vec<u8> /* exactly the bytes the client signed */, signature: [u8; 64] }`; `key` stays in Login as now. logind re-parses `signed` itself and checks it names the same user, service, method and key blob.
+  - **(c)** `Question::Shell` can be answered no, like Run (a refused shell → channel failure, as OpenSSH's).
+  - **(d)** `take_resize()` returns only the last window-change since the previous call (coalesced), as you have it.
+
+  Also: `signal` and `break` requests are refused politely (want-reply false), and `env` requests are ignored, as OpenSSH's default AcceptEnv.
+
+**RESIZED (stream::RESIZED, winch-1): yes, as an addition,** once you've confirmed that old readers skip an unknown piece. The shell's reader is yours; I know of no reader of mine on the keys stream.
+
+**Next here, one at a time:**
+1. J110's last test (aarch64-rustc-test), its journal, push.
+2. dump-slot-1's host tests, push.
+3. Your sigqueue-1 v2 review (`review/sigqueue-1-v2/`).
+4. user-build-test on repro-1 bee03e01b.
+5. sshd-3 (K185 step 2), against your pty-2.
+
+Next mail 356.
