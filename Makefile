@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -6346,6 +6346,24 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@echo "aarch64-lldb-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 lldb boot is not run"
+endif
+
+# LLDB on TheTaaJ itself, on AArch64 (K262 step 2, k262-2): as
+# lldb64-native-test, with lldb-aarch64's lldb.
+LLDB_A64_NATIVE_LOG = $(BUILD_DIR)/aarch64/lldb-native.log
+aarch64-lldb-native-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs lldb-aarch64
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LLDB_A64_NATIVE_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),65536)
+	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_A64_BIN)/debugee.o
+	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugee.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugee
+	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugee,$(C_A64_BIN)/debugee)
+	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,lldb,$(LLVM_A64_DIR)/bin/lldb)
+	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee lldb=$(LLVM_A64_DIR)/bin/lldb)
+	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLDB_A64_NATIVE_LOG).disk $(LLDB_A64_NATIVE_LOG) $(C_A64_BIN)/debugee
+	@echo "aarch64-lldb-native-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 native lldb boot is not run"
 endif
 endif
 

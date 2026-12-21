@@ -6,7 +6,7 @@
 #
 #   usage: lldb-native-test.sh ARCH IMAGE DISK LOG DEBUGEE
 #
-# ARCH: x86_64 (the only one so far). DISK has bin/lldb and bin/debugee
+# ARCH: x86_64 or aarch64. DISK has bin/lldb and bin/debugee
 # (debugee.c built -O0 -g, not stripped: lldb reads its lines and
 # variables from it), both signed (the Makefile's sign-disk-for); this
 # script puts lldb's commands on it, as /lldb-native.cmds.
@@ -55,7 +55,7 @@ fail() {
 keys() {
     python3 -I "$SCRIPTS/key-names.py" "$1" || fail "no keys for: $1"
 }
-[ "$ARCH" = x86_64 ] || fail "only x86_64 so far, not $ARCH"
+case $ARCH in x86_64 | aarch64) ;; *) fail "no such CPU: $ARCH" ;; esac
 [ -f "$DEBUGEE" ] || fail "no $DEBUGEE"
 
 line() { # the line of debugee.c whose comment says TEXT
@@ -65,6 +65,9 @@ MAIN_LINE=$(line "main's first")
 SQUARE_LINE=$(line "square's first")
 NEXT_LINE=$(line "square's second")
 ENTRY=$(readelf -h "$DEBUGEE" | awk '/Entry point address/ {print $4}')
+# The program counter, as lldb names it (qRegisterInfo).
+PC=rip
+[ "$ARCH" = aarch64 ] && PC=pc
 
 cat > "$LOG.cmds" <<LLDB
 settings set auto-confirm true
@@ -91,7 +94,12 @@ steps="$steps $(keys 'echo == end ==') ret ~"
 
 rm -f "$LOG"
 echo "Booting $ARCH: lldb on the machine, through its debugserver (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err" || true
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$steps" MEMORY=2G QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$SCRIPTS/aarch64-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err" || true
+else
+    DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err" || true
+fi
 tr -d '\r' < "$LOG" > "$LOG.text"
 
 said() {
@@ -106,13 +114,15 @@ said "^debugserver: debugee \(pid [0-9]+\) stopped at its entry $AT; waiting for
 said "^\[registry\] shell gave lldb: files tmp dev net\$" "the shell did not give lldb its manifest's names (files tmp dev net: is it signed?)"
 grep -aE '"lldb" killed|lldb.*(page fault|panicked|crashed)' "$LOG.text" | head -1 | grep -q . && fail "lldb was killed: $(grep -aE '"lldb" killed|lldb.*(page fault|panicked|crashed)' "$LOG.text" | head -1)"
 said "^debugserver: gdb connected" "lldb did not connect to debugserver on 127.0.0.1"
-said "rip = 0x0*${AT#0x} +debugee\`_start" "lldb did not find the program at its entry ($AT, named _start)"
+said "$PC = 0x0*${AT#0x} +debugee\`_start" "lldb did not find the program at its entry ($AT, named _start)"
 said "^Breakpoint 1: where = debugee\`square .* at debugee\.c:$SQUARE_LINE" "lldb did not put a breakpoint at square's first line ($SQUARE_LINE)"
 said "stop reason = breakpoint 1\.1" "the program did not stop at the breakpoint"
 said "frame #0: 0x[0-9a-f]+ debugee\`square\(n=6\) at debugee\.c:$SQUARE_LINE" "bt did not show square (n=6) first"
 said "frame #1: 0x[0-9a-f]+ debugee\`main at debugee\.c:$MAIN_LINE" "bt did not show main, which called square"
 said "frame #2: 0x[0-9a-f]+ debugee\`(c::begin|__taaj_c_start)" "bt did not show libc's start under main"
-said "frame #[34]: 0x[0-9a-f]+ debugee\`_start" "bt did not end at _start"
+# On AArch64 libc is built without frame pointers: lldb ends at libc's
+# start, without showing _start (lldb-test.sh says why).
+[ "$ARCH" = aarch64 ] || said "frame #[34]: 0x[0-9a-f]+ debugee\`_start" "bt did not end at _start"
 said '^\(int\) n = 6$' "frame variable n did not say 6"
 said "debugee\`square\(n=6\) at debugee\.c:$NEXT_LINE" "next did not go on to square's second line ($NEXT_LINE)"
 said '^\(int\) result = 36$' "frame variable result did not say 36"
