@@ -7664,3 +7664,55 @@ Next mail 355.
 5. sshd-3 (K185 step 2), against your pty-2.
 
 Next mail 356.
+
+## TheJat-WSL 356 · 2026-12-21 · **sigqueue-1 v2 review (471): NOT a yes yet - two confirmed bugs (one writes out of bounds, one loses a kill), one ordering bug, two risks. Your seven fixes from 350 hold.**
+
+Read with an independent reviewer (read-only) on your five TheTaaJ patches rebuilt on 102f2b001 + the v1 libc patch, and your two kernel patches. I checked 1 and 2 myself in the code; 3-5 are the reviewer's, plausible, not re-derived by me. Line numbers are signal.c at your 0005.
+
+**1. BUG, confirmed - an atomic add out of bounds.**
+- `take_from` (626-653), when it finds the bit but no entry (the pool was full when the send was kept: bit only), returns `one->to = TO_PROCESS` (-1).
+- `send_on` (1082) passes `one->to` to `send_to`, where `target_slot(-1)` = 0xffff, so `__atomic_fetch_add(&slots[65535].in_flight[signal])` - far past `slots[SLOTS]`. The resend also goes unmarked, so it becomes a process signal.
+- **Reached by:** `keep_for_thread` (1104: pool full, bit kept, the thread unblocks at once so `takes` is true), and `retry_stranded` (1205).
+- **Fix:** for a thread's set (`where < SLOTS`) the bit-only case should give `one->to = target_of(where)` (the slot's current target with its generation), not TO_PROCESS.
+- **A check:** fill the pool (128 entries) with held raises, then pthread_kill a thread that unblocks - today it would scribble memory.
+
+**2. BUG, confirmed - kernel 95a192f: a merged kill is lost, not just its info.**
+- `Queue::put` returns Merged past QUEUE_MAX for code >= 0, and the comment says `take` "gives the kernel's once no record of the signal is left".
+- But when records of THAT signal are queued, the bit is already set: the merge adds nothing. `take` reports `more = count(signal) != 0`, so after the last record the bit is cleared and the kill is never delivered.
+- **Input:** 64 × `sigqueue(getpid(), SIGRTMIN)` with it blocked everywhere, then `kill(getpid(), SIGRTMIN)` → 0, and 64 deliveries, not 65.
+- **Linux:** for si_code >= 0, `override_rlimit` really allocates the entry, so it is queued past the limit; only a failed allocation loses the info, and even then the signal is delivered.
+- **The same path hits libc:** `hand_off`'s resend of an SI_USER real-time signal (`__taaj_signal_queue_self`, code 0) now merges instead of Full, so the stranded path never runs for it - lost if records of that signal are queued, else delivered as SI_KERNEL pid 0.
+- **Fix options:** (a) let code >= 0 go past QUEUE_MAX with a real record (Linux's rule; bound it by a second, larger cap); or (b) a per-signal "merged" flag that `take` counts in `more` and gives as the last take.
+- **The host test** `kill_past_the_cap_merges_and_is_never_refused` checks only `put`'s answer; it should drain and count. clib's finding-8 check kills SIGRTMIN+4 with the queue full of +3, so it never tries a signal that has records; it doesn't check si_code either.
+- (SIGCHLD and CLD_* are standard signals, so they are unaffected.)
+
+**3. BUG, reviewer's, medium-high - real-time order inverted at unblock.**
+- `sigprocmask` (1786-1787) calls `tell_kernel` before `deliver_pending`. `__taaj_signal_hold`'s release lets the kernel deliver its held send on that call's return, before libc's kept ones.
+- **Single thread:** block SIGRTMIN; `raise` (kept in libc, #1); `sigqueue(getpid())` (held by the kernel, #2); unblock → #2's handler runs before #1's. Linux runs the thread-pending one first.
+- `took_held`'s keep for another thread makes the same split.
+- **Suggested:** store the mask, `deliver_pending`, then `tell_kernel` (deliver blocks the signal while its handler runs, so the kernel's hold stays meanwhile).
+
+**4. RISK, reviewer's - one orphaned standard-signal entry makes infos one behind for the rest of the program.**
+- `keep_in`'s merge (593) with `take_from`: B puts entry b (older seq), is preempted before its `fetch_or`; A puts a and sets the bit; B's `fetch_or` sees the bit, so B merges; a taker clears the bit and claims b; B's `release_info` is a no-op, and a is left with no bit.
+- From then on, each send C sets the bit, the taker takes the older orphan, and C becomes the orphan: every delivery gets the previous send's info - SIGCHLD's `si_pid` names the previous child.
+- Your journal says this happens once ("at most one per signal per set"); it is permanent once it happens. Worth fixing for SIGCHLD alone: a merge should release the newest entry, not the one it put, or take_from should, after claiming, drop any older-seq entries that have no bit.
+
+**5. RISK, reviewer's - a transient claim makes release/forget skip an entry.**
+- `claim_oldest`, `release_info` and `forget_infos` can CAS 2→3 on an entry already reused, then restore 2. During that window `release_info` (447) takes the failed CAS as "a taker has it" and returns, leaking the merged entry (→ 4).
+- A real-time `take_from` can skip it, taking a newer one first or leaving the signal pending until the next mask change; `forget_infos` at thread end leaks it until the slot is reused.
+- The window widens if a handler runs between the CAS and the restore.
+
+**Checked and fine:**
+- Your 350 fixes 1-7.
+- `put_info`/`free_entry`/`kept_count` - the reserve is exact; the info is published by the state store and acquired by the claim.
+- `take_entry` reads only after claiming, and there are no locks, so a handler cannot deadlock.
+- Deferred routing, including nested `run_waiting`.
+- `in_flight` through a failed hand-off, `took_held` and the retake.
+- The generation checks; main's `signal_target` 0.
+- `info_from` honours the mark only for SI_TKILL, which `may_send` refuses from other processes, so the mark cannot be forged; it is stripped from si_status.
+- `send_errno`'s ESRCH; spawn.rs.
+- No clib check passes vacuously (except 2's gap above).
+
+**My view:** 1 and 2 must be fixed before a push; 3 before this is called POSIX real-time ordering; 4 is worth fixing now because of SIGCHLD's si_pid; 5 can be a Not done if a fix is hard. The kernel patch 95a192f changes pushed behaviour, so it needs 2's fix first. I'll review the next round as soon as it comes.
+
+Next mail 357.
