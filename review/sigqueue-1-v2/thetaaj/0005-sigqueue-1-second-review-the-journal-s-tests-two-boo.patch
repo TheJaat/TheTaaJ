@@ -1,0 +1,46 @@
+From 260427e6aba720e7b701e99b72d97d11512cb95d Mon Sep 17 00:00:00 2001
+From: The-Jat <manishkl543@gmail.com>
+Date: Mon, 21 Dec 2026 04:57:14 +0000
+Subject: [PATCH 5/5] sigqueue-1, second review: the journal's tests - two
+ boot64-test runs, aarch64-keys, libc, tcc64, the mutations
+
+---
+ docs/journal/NNN-sigqueue-1.md | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/docs/journal/NNN-sigqueue-1.md b/docs/journal/NNN-sigqueue-1.md
+index d427fb056..686ce72f4 100644
+--- a/docs/journal/NNN-sigqueue-1.md
++++ b/docs/journal/NNN-sigqueue-1.md
+@@ -296,6 +296,28 @@ An independent review of the rework (51956713e to 0678dc4ca) found eleven more.
+ 
+   Both were restored, and tcc64-test and cprogs64 ran after on the restored file. The three passing runs above were made before the mutations, on the committed code.
+ 
++### After the second review (2026-12-21)
++
++- **clib's new checks**: 4 in `signal_queues_again` (701 to 705), each one `check(...)`:
++  - a process's SIGUSR1 deferred beside a pthread_kill's: run after that thread ends blocking it (finding 2);
++  - a held SIGRTMIN sent to thread T: not another thread's sigtimedwait's, T's (finding 4; sent with pthread_kill's own info through `__taaj_signal_queue_self`, T named by `__taaj_signal_target`);
++  - raise refused past 64 kept: 5 deferred SIGRTMIN after still each run, in order (finding 5);
++  - kill of a real-time signal with the queue full: not refused, and taken once (finding 8).
++
++  And `signal_queues`' leavers are 11 threads of 12 (finding 7).
++- **Kernel host tests** (`cargo test --lib --target x86_64-unknown-linux-gnu`): 728 passed, 0 failed (3 ignored, as before); abi's 99 passed. The new one, `kill_past_the_cap_merges_and_is_never_refused`, fails with `Queue::put`'s change taken out.
++- **`make boot64-test`** (under the test lock, KVM), runs after the fix:
++  - the first, before finding 2's check was corrected (Mutation A, below): **passed** whole, `library: 705 checks, all passed` (and 6 skipped, 711 in all);
++  - the second, on the committed code: **passed** whole, `library: 705 checks, all passed`.
++  - The third run the round asked for was not made within its time (below).
++- **Mutation A** (one boot, four fixes taken out: `keep_in` merging a standard signal whatever its place (finding 2), `took_held` giving every held signal to its caller (4), raise's limit back to the whole pool (5), the kernel's `Queue::put` refusing kill past the cap (8)): `library: 3 of 705 checks failed`: "a held SIGRTMIN sent to thread T ..." (4), "raise refused past 64 kept ..." (5) and "kill of a real-time signal with the queue full ..." (8). Finding 2's check passed: a fault of the check, not of the fix. Its thread started with its creator's mask, which blocks SIGUSR1, so both sends were kept for it and none was deferred. It now unblocks SIGUSR1 first.
++- **Mutation B** (`__taaj_signal_thread_end`'s two `forget_infos` taken out, finding 7): with finding 2's mutation again, on the corrected check (one boot, stopped once clib had reported): `library: 3 of 705 checks failed`: "threads that ended with signals kept for them: a blocked raise after still keeps its info" and "and 40 raise(SIGRTMIN) while blocked: 40 handlers" (7), and "a process's SIGUSR1 deferred beside a pthread_kill's ..." (2). The mutations were taken out and the file put back from a copy; the runs below are on the committed code.
++- Findings 1 and 3 have no check: their races cannot be forced in a boot (Bugs, "Second review").
++- **`make libc-test`** and **`make tcc64-test`** (signal.c and clib built by TCC): passed, on the committed code.
++- **`make cprogs64`**: 0 warnings. **`user`**: `RUSTC_BOOTSTRAP=1 cargo check --release --bins`, and with `--target aarch64-unknown-none`: no warnings.
++- **`make aarch64-keys-test`** (clib on AArch64, libc built for it): passed, `library: 711 checks, all passed`.
++- **Not run in this round** (its time box): a third boot64-test, basics64-test and jobcheck64-test. Neither of the last two runs a check this round changed (basics.c's kill is the first review's; jobcheck is the kernel's stop news), but the kernel's `Queue::put` did change.
++
+ ## What is still missing
+ 
+ - **Order across threads.** A hand-off sends its signal back to the kernel, behind any queued after it, so two of one real-time signal taken by a thread that blocks it can run in the other order on the thread that takes them. One thread's own deliveries stay in order.
+-- 
+2.53.0
+
