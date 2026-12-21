@@ -36,7 +36,8 @@ TableGen jobs lldb_tablegen's, run with the host's lldb-tblgen
 (LLDB_TBLGEN, tools/build-host-lldb-tblgen.sh); and since which files
 its Host layer is made of is decided by if()s, LLDB's CMakeLists.txt
 are read with their if()s followed, the variables they ask being
-ports/llvm/taaj/lldb-config.txt's.
+ports/llvm/taaj/lldb-config.txt's (followed_calls; LLVM's files are
+read so only where a macro gathers a library's files).
 
 LLVM's own build is CMake, which TheTaaJ's host does not have and which
 does not know TheTaaJ. What CMake would do for this configuration is
@@ -310,29 +311,47 @@ def condition(words, values):
     return result
 
 
-def lldb_calls(path, values):
-    """The calls of one of LLDB's CMakeLists.txt as CMake runs them: of
-    each if()/elseif()/else()/endif() only the branch whose condition
-    holds, with `values` the variables set (lldb-config.txt's); each
-    foreach(VAR items...) body once for each item, ${VAR} replaced (ABI's
-    over the targets). Not the bodies of function() and macro(), which
-    are definitions. And Host's add_host_subdirectory(group files...), its
-    macro, as what it does: the files appended to HOST_SOURCES."""
-    return followed(cmake_calls(path), values, path)
+def gathering(path):
+    """Whether a CMakeLists.txt gathers a library's sources with a macro of
+    its own (macro(NAME group) list(APPEND VAR ${ARGN}) ...): LLDB's Host,
+    LLVM's DebugInfo/PDB and LogicalView. Those are read as CMake runs
+    them (followed_calls): which files a macro gathers is decided by
+    if()s around its calls (PDB's DIA, Windows' only; Host's OSes)."""
+    with open(path) as f:
+        return re.search(r"\blist\s*\(\s*APPEND\s+\w+\s+\$\{ARGN\}\s*\)", f.read()) is not None
 
 
-def followed(calls, values, path):
-    found, stack, defining, at = [], [], 0, 0
+def followed_calls(path, values):
+    """The calls of a CMakeLists.txt as CMake runs them: of each
+    if()/elseif()/else()/endif() only the branch whose condition holds,
+    with `values` the variables set; each foreach(VAR items...) body once
+    for each item, ${VAR} replaced (LLDB's ABI's, over the targets). Not
+    the bodies of function() and macro(), which are definitions; but a
+    call of a macro that appends its arguments to a list (gathering) is
+    read as what it does, set(VAR ${VAR} files...). LLDB's files are all
+    read so (lldb-config.txt's values), and LLVM's that gather (llvm-
+    config.txt's): the other files of LLVM's are read as they always
+    were, every call whatever the if()s."""
+    return followed(cmake_calls(path), values, path, {})
+
+
+def followed(calls, values, path, appending):
+    found, stack, defining, at = [], [], None, 0
     while at < len(calls):
         call, arguments = calls[at]
         at += 1
+        # A definition: only what a gathering macro appends to is kept,
+        # (the list, how many of the call's words are its parameters).
         if call in ("function", "macro"):
-            defining += 1
+            defining = (call, arguments[0] if arguments else "", len(arguments) - 1)
             continue
         if call in ("endfunction", "endmacro"):
-            defining -= 1
+            defining = None
             continue
         if defining:
+            if (defining[0] == "macro" and call == "list" and len(arguments) == 3 and arguments[0] == "APPEND"
+                    and arguments[2] == "${ARGN}"):
+                appending[defining[1]] = (arguments[1], defining[2])
             continue
         # The stack: for each if() open, (whether a branch has been
         # taken, whether this one is running, whether the if() itself
@@ -370,7 +389,7 @@ def followed(calls, values, path):
                     items.append(word)
             for item in items:
                 found += followed([(c, [a.replace("${" + variable + "}", item) for a in words]) for c, words in body],
-                                  values, path)
+                                  values, path, appending)
             continue
         if call == "if":
             holds = running and condition(arguments, values)
@@ -391,8 +410,9 @@ def followed(calls, values, path):
             continue
         if not running:
             continue
-        if call == "add_host_subdirectory" and arguments:
-            found.append(("set", ["HOST_SOURCES", "${HOST_SOURCES}", *arguments[1:]]))
+        if call in appending:
+            variable, parameters = appending[call]
+            found.append(("set", [variable, "${" + variable + "}", *arguments[parameters:]]))
             continue
         found.append((call, arguments))
     if stack or defining:
@@ -440,6 +460,7 @@ class Components:
         # LLDBOptionsTableGen)).
         self.plugins, self.tool_depends = [], {}
         self.lldb_values = dict(CMAKE_VARIABLES, **read_values("lldb-config.txt"))
+        self.llvm_values = dict(CMAKE_VARIABLES, **read_values())
         for top in SCAN + SCAN_TABLEGEN:
             if not os.path.isdir(os.path.join(LLVM, top)):
                 continue  # LLDB, Clang or lld not in this llvm-project (rustc's)
@@ -471,7 +492,7 @@ class Components:
             if not os.path.exists(path):
                 return
             subdirectories = []
-            for call, arguments in lldb_calls(path, self.lldb_values):
+            for call, arguments in followed_calls(path, self.lldb_values):
                 if call != "add_subdirectory" or not arguments:
                     continue
                 subdirectories.append(arguments[0])
@@ -484,7 +505,9 @@ class Components:
     def read(self, directory):
         path = os.path.join(LLVM, directory, "CMakeLists.txt")
         if directory.startswith("../lldb/"):
-            calls = expanded(lldb_calls(path, self.lldb_values))
+            calls = expanded(followed_calls(path, self.lldb_values))
+        elif gathering(path):
+            calls = expanded(followed_calls(path, self.llvm_values))
         else:
             calls = expanded(cmake_calls(path))
         for call, words, variables in calls:
