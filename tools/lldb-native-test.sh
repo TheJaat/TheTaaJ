@@ -105,7 +105,7 @@ tr -d '\r' < "$LOG" > "$LOG.text"
 said() {
     grep -aEq "$1" "$LOG.text" || { echo "--- the machine said, from lldb on:"; sed -n '/== lldb ==$/,$p' "$LOG.text" | tail -60; fail "$2"; }
 }
-said '== end ==$' "the steps did not all run (lldb took too long, or the machine stopped)"
+said '^== end ==$' "the steps did not all run (lldb took too long, or the machine stopped)"
 # Where the program was put (aslr-c-1): its entry, moved by whole pages.
 AT=$(sed -n 's/^debugserver: debugee (pid [0-9]*) stopped at its entry \(0x[0-9a-f]*\);.*/\1/p' "$LOG.text" | head -1)
 [ -n "$AT" ] || fail "debugserver did not start the program stopped at its entry"
@@ -115,16 +115,16 @@ said "^\[registry\] shell gave lldb: files tmp dev net\$" "the shell did not giv
 grep -aE '"lldb" killed|lldb.*(page fault|panicked|crashed)' "$LOG.text" | head -1 | grep -q . && fail "lldb was killed: $(grep -aE '"lldb" killed|lldb.*(page fault|panicked|crashed)' "$LOG.text" | head -1)"
 said "^debugserver: gdb connected" "lldb did not connect to debugserver on 127.0.0.1"
 said "$PC = 0x0*${AT#0x} +debugee\`_start" "lldb did not find the program at its entry ($AT, named _start)"
-said "^Breakpoint 1: where = debugee\`square .* at debugee\.c:$SQUARE_LINE" "lldb did not put a breakpoint at square's first line ($SQUARE_LINE)"
+said "^Breakpoint 1: where = debugee\`square .* at debugee\.c:$SQUARE_LINE[^0-9]" "lldb did not put a breakpoint at square's first line ($SQUARE_LINE)"
 said "stop reason = breakpoint 1\.1" "the program did not stop at the breakpoint"
-said "frame #0: 0x[0-9a-f]+ debugee\`square\(n=6\) at debugee\.c:$SQUARE_LINE" "bt did not show square (n=6) first"
-said "frame #1: 0x[0-9a-f]+ debugee\`main at debugee\.c:$MAIN_LINE" "bt did not show main, which called square"
+said "frame #0: 0x[0-9a-f]+ debugee\`square\(n=6\) at debugee\.c:$SQUARE_LINE[^0-9]" "bt did not show square (n=6) first"
+said "frame #1: 0x[0-9a-f]+ debugee\`main at debugee\.c:$MAIN_LINE[^0-9]" "bt did not show main, which called square"
 said "frame #2: 0x[0-9a-f]+ debugee\`(c::begin|__taaj_c_start)" "bt did not show libc's start under main"
 # On AArch64 libc is built without frame pointers: lldb ends at libc's
 # start, without showing _start (lldb-test.sh says why).
 [ "$ARCH" = aarch64 ] || said "frame #[34]: 0x[0-9a-f]+ debugee\`_start" "bt did not end at _start"
 said '^\(int\) n = 6$' "frame variable n did not say 6"
-said "debugee\`square\(n=6\) at debugee\.c:$NEXT_LINE" "next did not go on to square's second line ($NEXT_LINE)"
+said "debugee\`square\(n=6\) at debugee\.c:$NEXT_LINE[^0-9]" "next did not go on to square's second line ($NEXT_LINE)"
 said '^\(int\) result = 36$' "frame variable result did not say 36"
 said "Return value: \(int\) \\\$0 = 36" "finish did not return to main with 36"
 said "^Process [0-9]+ exited with status = 7" "the program did not finish with its exit code (7) under lldb"

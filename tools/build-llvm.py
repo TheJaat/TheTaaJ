@@ -453,7 +453,10 @@ class Components:
     target (intrinsics_gen, X86CommonTableGen, ...) by the directory
     whose tablegen() lines it runs."""
 
-    def __init__(self):
+    def __init__(self, lldb=False):
+        """`lldb`: LLDB's directories too - only when lldb is built: rustc's
+        llvm-project (LLVM_PROJECT) has the whole of LLDB, not the port's
+        part, and its lists ask what lldb-config.txt does not say."""
         self.by_name, self.tablegen = {}, {}
         # LLDB's plugins (add_lldb_library's PLUGIN), in the order read,
         # and the TableGen targets a tool waits for (add_dependencies(lldb
@@ -462,8 +465,10 @@ class Components:
         self.lldb_values = dict(CMAKE_VARIABLES, **read_values("lldb-config.txt"))
         self.llvm_values = dict(CMAKE_VARIABLES, **read_values())
         for top in SCAN + SCAN_TABLEGEN:
+            if top.startswith("../lldb/") and not lldb:
+                continue
             if not os.path.isdir(os.path.join(LLVM, top)):
-                continue  # LLDB, Clang or lld not in this llvm-project (rustc's)
+                continue  # Clang or lld not in this llvm-project
             for here, directories, names in os.walk(os.path.join(LLVM, top)):
                 directories.sort()
                 if "CMakeLists.txt" in names:
@@ -907,7 +912,7 @@ def main():
                      "//extension handlers\n#undef HANDLE_EXTENSION\n")
 
     # 2. TableGen, for the libraries the tools need.
-    components = Components()
+    components = Components(lldb="lldb" in tools)
     wanted = {}
     needed = []
     tool_tablegen = []

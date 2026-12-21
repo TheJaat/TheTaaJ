@@ -6347,6 +6347,7 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 lldb boot is not run"
 endif
+endif
 
 # LLDB on TheTaaJ itself, on AArch64 (K262 step 2, k262-2): as
 # lldb64-native-test, with lldb-aarch64's lldb.
@@ -6364,7 +6365,6 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@echo "aarch64-lldb-native-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 native lldb boot is not run"
-endif
 endif
 
 # C++ (journal entry 072): LLVM's runtimes - libunwind, libc++abi and

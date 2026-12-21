@@ -49,9 +49,12 @@ PlatformSP PlatformTaaJ::CreateInstance(bool force, const ArchSpec *arch) {
 
   bool create = force;
 #if defined(__TAAJ__)
-  // An unknown OS, not named as such ("x86_64-unknown-taaj" reads so).
+  // An unknown OS, only when none was named (as OpenBSD's): a program's
+  // ELF names none. One named - x86_64-unknown-none, a kernel debugged
+  // through QEMU's gdbstub - is not TheTaaJ's.
   if (!create && arch && arch->IsValid())
-    create = arch->GetTriple().getOS() == llvm::Triple::UnknownOS;
+    create = arch->GetTriple().getOS() == llvm::Triple::UnknownOS &&
+             !arch->TripleOSWasSpecified();
 #endif
   LLDB_LOG(log, "create = {0}", create);
   if (create)
