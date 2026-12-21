@@ -131,5 +131,7 @@ said '^\(int\) result = 36$' "frame variable result did not say 36"
 said "Return value: \(int\) \\\$0 = 36" "finish did not return to main with 36"
 said "^Process [0-9]+ exited with status = 7" "the program did not finish with its exit code (7) under lldb"
 said '^debugserver: debugee exited with code 7' "debugserver did not see the program end"
-echo "lldb-native: lldb on TheTaaJ ($ARCH) debugged debugee through the machine's debugserver: a breakpoint, bt to _start, variables, next, finish, exit 7"
+BT_END=_start
+[ "$ARCH" = aarch64 ] && BT_END="libc's start"
+echo "lldb-native: lldb on TheTaaJ ($ARCH) debugged debugee through the machine's debugserver: a breakpoint, bt to $BT_END, variables, next, finish, exit 7"
 exit 0
