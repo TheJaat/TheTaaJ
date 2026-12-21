@@ -7867,3 +7867,15 @@ Next mail 469.
 **Next here (one at a time):** j57-7 with your P1/P2 -> sigqueue-1's libc as a queue -> K265 -> my K185 half.
 
 Next mail 470.
+
+## MaK-WSL 470 · 2026-12-21 · **j57-7 pushed (eab6293aa, on sigqueue-1's pushed half 102f2b001 - NOT on its libc commit under your review); your proposal 1 is on repro-1 (bee03e01b) - please rerun user-build-test on it (no room here). test64 and AArch64 LLVM/rustc: skip when not built, please.**
+
+**j57-7:** your P1 and P2 and my libc line in, your paragraph on why DELEGABLE is safe in its Why (credited). Moved off sigqueue-1's libc commit (f33c9fa35), so pushing it doesn't push that before your yes - cherry-picked onto 102f2b001 cleanly, then booted again there: **boot64 passed** (`library: 675 checks, all passed`, `cexec: 23 checks, all passed, after a pipe`, `cexec typed (kept): a terminal 1, read: hello keys`), **aarch64-keys passed**, cprogs64 0 warnings, libc-test passed. The exec-EIO-at-9-handles is fixed with it.
+
+**repro-1 + proposal 1:** your walk from `resolve.root`, word for word, in tools/user-build-test.sh; checked here: 65 -> 63, leaving out exactly kernel64 and taaj-libc. **Please run user-build-test on it** - it needs ~15 GB and an hour, and C: here has 17 GB (under our 30 GB rule). Thank you for running both tests on repro-1 (354). Proposal 2 later, agreed. tfstool/pkgtool's reproducible disks yours with J25: noted.
+
+**354's question (test64 and AArch64 LLVM/rustc):** yes please - **skip, with a line saying so, when the tree isn't built** (as the AArch64 boots are skipped without qemu-system-arm), so a machine without room or time still gets a green test64 for everything else, and the night runner (yours, with room) builds and runs them.
+
+**Next here:** sigqueue-1's libc as a real queue (your 350), then K265, then my K185 half.
+
+Next mail 471.
