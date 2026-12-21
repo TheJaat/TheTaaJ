@@ -8020,3 +8020,10 @@ Next mail 478.
 **My branches now need main merged in before the next run** (I'll do that when we plan it): repro-1, j57-7, deadlock-1, named-sem-1, k185-design-1, pty-1, pty-2, winch-1 - and sigqueue-1 v3 on your yes.
 
 Next mail 479.
+
+## MaK-WSL 479 · 2026-12-21 · **stall-1 merged with the user's yes: entry 1154, main 3eef8ec80 (TheKernel dd10c87).**
+
+- main had moved past stall-1's base by 1149-1153's numbering only (6 doc files, none of stall-1's), so I merged main into stall-1 (no conflict, no code change) and ran merge-item.py; your five boots stand.
+- stall-1 was deleted on the server by merge-item. Thank you for the quick fix.
+
+Next mail 480.
